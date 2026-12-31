@@ -144,7 +144,9 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
             | "detach.request"
             | "exclusions.txt"
             | "exclusions.manual.txt"
-            | "exclusions.lock" => (),
+            | "exclusions.lock"
+            | "explorer-processor-policy.json"
+            | "explorer-split-policy-v2.json" => (),
             // A process may have crashed before publishing its new cursor.
             // Never adopt, open or remove unpublished generations.
             n if n.starts_with(TEMP) => (),
@@ -202,7 +204,7 @@ fn validate(root_id: &str, snapshot: &Snapshot, baseline: &Baseline) -> Result<(
                     // Graph may report the sum of the children's sizes.
                     entry.size == 0 && entry.hash.is_empty()
                 } else {
-                    item.size == entry.size && valid_hash(&entry.hash)
+                    item.size == entry.stored_size.unwrap_or(entry.size) && valid_hash(&entry.hash)
                 },
             "inconsistent OneDrive baseline entry"
         );
@@ -330,6 +332,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dynamic_transform_entry_equality_validate_and_layout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join(INDEX), b"{}")?;
+        fs::write(dir.path().join("explorer-processor-policy.json"), b"{}")?;
+        fs::write(dir.path().join("explorer-split-policy-v2.json"), b"{}")?;
+        check_layout(dir.path(), false)?;
+
+        let local_entry = Entry {
+            local_id: "id-1".into(),
+            folder: false,
+            hash: "a".repeat(64),
+            size: 100,
+            stored_codec: None,
+            stored_size: None,
+        };
+        let baseline_entry = Entry {
+            local_id: "id-1".into(),
+            folder: false,
+            hash: "a".repeat(64),
+            size: 100,
+            stored_codec: Some("zstd+crypt".into()),
+            stored_size: Some(148),
+        };
+        assert_eq!(local_entry, baseline_entry);
+
+        let item = super::super::Item {
+            id: "r1".into(),
+            parent_id: "root".into(),
+            name: "doc.txt".into(),
+            etag: "e1".into(),
+            ctag: None,
+            folder: false,
+            size: 148,
+            modified: 1,
+            hashes: super::super::hashes::FileHashes::default(),
+        };
+        let snapshot = Snapshot {
+            cursor: "cursor-1".into(),
+            items: BTreeMap::from([(item.id.clone(), item)]),
+            logical_names: BTreeMap::new(),
+            review_base: BTreeMap::new(),
+            resync_upload: false,
+            retained_remote_missing: std::collections::BTreeSet::new(),
+        };
+        let baseline = BTreeMap::from([("doc.txt".into(), baseline_entry)]);
+        validate("root", &snapshot, &baseline)?;
+        Ok(())
+    }
+
+    #[test]
     fn exclusive_binding_survives_interrupted_first_pass() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("files");
@@ -367,6 +419,8 @@ mod tests {
                 folder: true,
                 hash: String::new(),
                 size: 0,
+                stored_codec: None,
+                stored_size: None,
             },
         );
         assert!(owner.commit(snap("new"), bad).is_err());

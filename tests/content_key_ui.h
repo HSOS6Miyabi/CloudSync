@@ -30,7 +30,7 @@ if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_CONTENT_KEYS_ONLY",only,8)==1&&on
     check(panel->setup.ActualWidth()>0&&panel->backup.Visibility()==Visibility::Collapsed&&!panel->status.IsTextTrimmed(),"empty state");
     capture(L"content-key-empty");
     editor->defaultCrypt.IsOn(true);co_await settle();
-    check(!editor->defaultCrypt.IsOn()&&panel->form.Visibility()==Visibility::Visible,"encryption requires key");
+    check(!editor->defaultCrypt.IsOn()&&panel->dialogOpen&&panel->form.Visibility()==Visibility::Visible,"encryption requires key");
     for(auto const& box:{panel->password,panel->confirmation,panel->salt})
         check(box.PasswordRevealMode()==PasswordRevealMode::Hidden&&box.ActualWidth()>0,"masked key input");
     reveal(panel->form);co_await settle();

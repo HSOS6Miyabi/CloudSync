@@ -35,6 +35,10 @@ english.ButtonInstall=&Enable
 chinesesimplified.ButtonInstall=启用(&E)
 
 [CustomMessages]
+english.DialogDiagnosticsEnabled=CloudSync crash diagnostics enabled
+chinesesimplified.DialogDiagnosticsEnabled=已启用 CloudSync 崩溃转储
+english.DialogDiagnosticsPreserved=Existing crash diagnostics preserved
+chinesesimplified.DialogDiagnosticsPreserved=已保留现有崩溃转储配置
 english.Enabled=Enabled. Reproduce the crash under your normal Windows account. Look for cloudsync.exe.*.dmp in %LOCALAPPDATA%\CloudSync\CrashDumps.
 chinesesimplified.Enabled=已启用。请按平时的普通权限重新连接。若再次崩溃，在 %LOCALAPPDATA%\CloudSync\CrashDumps 查看 cloudsync.exe.*.dmp。
 english.Existing=Existing custom settings for cloudsync.exe have been preserved. The configured location may differ.
@@ -54,7 +58,7 @@ begin
   if State = 0 then RaiseException(CustomMessage('Failed'));
   if not WizardSilent then
   begin
-    if State = 1 then MsgBox(CustomMessage('Enabled'), mbInformation, MB_OK)
-    else MsgBox(CustomMessage('Existing'), mbInformation, MB_OK);
+    if State = 1 then TaskDialogMsgBox(CustomMessage('DialogDiagnosticsEnabled'), CustomMessage('Enabled'), mbInformation, MB_OK, [], 0)
+    else TaskDialogMsgBox(CustomMessage('DialogDiagnosticsPreserved'), CustomMessage('Existing'), mbInformation, MB_OK, [], 0);
   end;
 end;

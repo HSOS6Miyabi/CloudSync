@@ -9,7 +9,7 @@ struct Args{
     command:Command,
     #[arg(long,env="CLOUDSYNC_DESKTOP_PROFILE",global=true,hide=true)]
     desktop_profile:Option<String>,
-    /// Append a suffix on remote files, e.g. exe=csy,msi=csy. Local names stay unchanged.
+    /// Append a suffix on remote files, e.g. exe,msi or exe=clsy,msi=clsy (default suffix: clsy). Local names stay unchanged.
     #[arg(long,global=true)]
     extension_map:Option<String>,
     /// Maximum number of independent physical files in flight.

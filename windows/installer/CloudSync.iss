@@ -291,7 +291,7 @@ begin
   begin
     Log('CloudSync desktop is still running.');
     if not UninstallSilent then
-      MsgBox('CloudSync is still synchronizing. Wait for it to finish and quit it, then uninstall again.', mbError, MB_OK);
+      TaskDialogMsgBox('CloudSync is still synchronizing', 'CloudSync is still synchronizing. Wait for it to finish and quit it, then uninstall again.', mbError, MB_OK, [], 0);
     exit;
   end;
   Log('Checking installed agent and Files On-Demand workspace.');
@@ -306,15 +306,15 @@ begin
   begin
     Log('Unable to run CloudSync maintenance command.');
     if not UninstallSilent then
-      MsgBox('Could not check the CloudSync folder. Reinstall CloudSync before uninstalling.', mbError, MB_OK);
+      TaskDialogMsgBox('Could not verify the CloudSync folder', 'Could not check the CloudSync folder. Reinstall CloudSync before uninstalling.', mbError, MB_OK, [], 0);
     exit;
   end;
   Log('CloudSync maintenance exit code: ' + IntToStr(ExitCode));
   if ExitCode <> 0 then
   begin
     if not UninstallSilent then
-      MsgBox('Quit any running CloudSync agents. If online-only files remain, open CloudSync, connect to the server, and select Keep files locally and disconnect in Account settings before uninstalling.',
-        mbError, MB_OK);
+      TaskDialogMsgBox('CloudSync cannot be safely uninstalled yet', 'Quit any running CloudSync agents. If online-only files remain, open CloudSync, connect to the server, and select Keep files locally and disconnect in Account settings before uninstalling.',
+        mbError, MB_OK, [], 0);
     exit;
   end;
   if not ConfigureShell(True) then exit;

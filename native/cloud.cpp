@@ -22,11 +22,13 @@
 #include <atomic>
 #include "hydration_admission.h"
 #include "workspace_retirement_idle.h"
+#include "search_scope_readiness.h"
 extern "C" int32_t cs_shell_register_with_outcome(const wchar_t*,const uint8_t*,uint32_t,int32_t,int32_t*,int32_t*);
 extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
 extern "C" int32_t cs_root_owned(const wchar_t*);
 extern "C" void cs_shell_record_notification(int32_t is_dir_refresh);
+extern "C" int32_t cs_shell_hydration_index_cleanup(const wchar_t*);
 
 namespace {
 struct Handle {
@@ -102,6 +104,11 @@ struct Context{
     // The provider's ordinary loop publishes its acknowledged pause policy.
     // New hydrate requests never wait on the loop, filesystem or read session.
     HydrationAdmission hydration_admission;
+    SearchScopeTicket search_ticket;
+    std::mutex search_maintenance_mutex;
+    ULONGLONG next_search_retry=0;
+    int32_t last_search_advice=-1;
+    bool search_repair_allowed=true;
 };
 struct CallbackActivity{
     Context& context;
@@ -353,6 +360,36 @@ Progress2 progress_api() noexcept {
     }();
     return api;
 }
+// One advisory scope per live transfer key. Each epoch belongs to exactly one
+// still-live FETCH_DATA callback and uses that callback's actual range/session.
+// Siblings can refresh its last sample, never mix simultaneous denominators or
+// sum overlapping ranges. Retired owners cannot leave long request chains
+// pinned to stale progress. Participant lifetime is independent of the job;
+// cancellation/destruction only retires the token, never waits on the API lock.
+struct HydrationParticipant { std::atomic<bool> retired{false}; uint64_t trace_id=0; };
+struct HydrationReportScope {
+    int64_t total;
+    DWORD session;
+    std::shared_ptr<HydrationParticipant> owner;
+    const uint64_t trace_scope_id;
+    std::mutex mutex;
+    int64_t reported=0,acknowledged=0;
+    ULONGLONG last_success_tick=GetTickCount64(),last_attempt_tick=0;
+    uint64_t epoch=1;
+    bool attempted=false,legacy=false;
+    HydrationReportScope(int64_t required,DWORD session_id,std::shared_ptr<HydrationParticipant> participant)
+        :total(required),session(session_id),owner(std::move(participant)),trace_scope_id(owner->trace_id){}
+    // Publication mutex is held by the caller. Watchdog/attempt timestamps
+    // survive handoff, so rapid zero-progress retirement cannot postpone it.
+    bool handover(const std::shared_ptr<HydrationParticipant>& participant,int64_t required,DWORD session_id) noexcept{
+        if(!owner->retired||participant->retired)return false;
+        owner=participant;
+        total=required; session=session_id;
+        reported=0; acknowledged=0; attempted=false; legacy=false;
+        ++epoch;
+        return true;
+    }
+};
 // CF_CALLBACK_INFO and its pointers expire when the platform callback
 // returns. Own exactly the fields needed by CfExecute and pin Context until
 // the last range has either completed or been rejected.
@@ -365,14 +402,17 @@ struct DeferredFetch {
     const int64_t off,end;
     std::atomic<int64_t> delivered;
     std::atomic<bool> cancelled{false};
+    std::shared_ptr<HydrationParticipant> native_participant=std::make_shared<HydrationParticipant>();
+    std::shared_ptr<HydrationReportScope> native_scope;
+    bool initial_native_leader=false;
     DeferredFetch* next=nullptr;
     DWORD session=MAXDWORD;
     uint64_t activity=0,trace_id=0;
-    // A new range must not reset a sibling's visible progress to zero.
-    // The first positive sample is immediate; zero is only a watchdog pulse.
-    int64_t reported=0,read_end=0;
-    ULONGLONG last_tick=GetTickCount64();
-    bool legacy=false;
+    // Provider-read samples and successfully published hydration progress are
+    // different witnesses. CfExecute acknowledges bytes to the filter, while
+    // network progress can be ahead of the verified/accepted range.
+    int64_t observed=0,tray_reported=0,read_end=0;
+    ULONGLONG last_tray_tick=GetTickCount64();
     DeferredFetch(Context& ctx,const CF_CALLBACK_INFO& ci,FetchRange required,int64_t from,int64_t to)
         :lease(ctx),range(required),off(from),end(to),delivered(from){
         if(ci.ProcessInfo&&ci.ProcessInfo->StructSize>=offsetof(CF_PROCESS_INFO,SessionId)+sizeof(DWORD))
@@ -397,11 +437,23 @@ struct DeferredFetch {
             static std::atomic<uint64_t> sequence{0};
             trace_id=++sequence;
         }
+        native_participant->trace_id=trace_id;
         std::lock_guard<std::mutex> lock(ctx.mutex);
+        for(auto* sibling=ctx.fetches;sibling;sibling=sibling->next){
+            if(sibling->info.TransferKey.QuadPart==info.TransferKey.QuadPart){
+                native_scope=sibling->native_scope;
+                break;
+            }
+        }
+        if(!native_scope){
+            native_scope=std::make_shared<HydrationReportScope>(range.last-range.first,session,native_participant);
+            initial_native_leader=true;
+        }
         next=ctx.fetches;
         ctx.fetches=this;
     }
     ~DeferredFetch(){
+        retire_native(3);
         auto& ctx=lease.context;
         {
             std::lock_guard<std::mutex> lock(ctx.mutex);
@@ -418,38 +470,90 @@ struct DeferredFetch {
         if(trace_id)std::fprintf(stderr,"cf-fetch id=%llu tick=%llu event=%s a=%lld b=%lld hr=%08lx\n",
             trace_id,GetTickCount64(),event,a,b,static_cast<unsigned long>(hr));
     }
+    // First logical retirement wins. Trace ordering may interleave with an
+    // already-elected successor; scope/participant ids correlate it precisely.
+    void retire_native(int64_t reason) noexcept{
+        if(!native_participant->retired.exchange(true))
+            trace("participant-retired",static_cast<int64_t>(native_scope->trace_scope_id),reason,S_OK);
+    }
     // Serialized within this job: Rust borrows the request only for read().
     // Never use a file offset as a progress numerator. The filter itself owns
     // cross-request range accounting and completion after TRANSFER_DATA.
     void report(int64_t cursor,bool acknowledged=false) noexcept {
         if(cancelled)return;
-        const auto done=std::max(reported,range.completed(cursor)),total=range.last-range.first;
+        observed=std::max(observed,range.completed(cursor));
+        const auto done=observed,total=range.last-range.first;
+        const auto accepted=range.completed(delivered.load());
         const auto now=GetTickCount64();
-        if(done==total||(done==reported&&now-last_tick<9500))return;
-        if(!acknowledged&&reported>0&&done>reported&&now-last_tick<100)return;
-        LARGE_INTEGER denominator{},numerator{};
-        denominator.QuadPart=total;
-        numerator.QuadPart=done;
-        const auto api=progress_api();
-        HRESULT hr=E_NOTIMPL;
-        if(api&&session!=MAXDWORD&&!legacy){
-            hr=api(info.ConnectionKey,info.TransferKey,info.RequestKey,denominator,numerator,session);
-            trace("progress2",done,total,hr);
-            if(hr==E_INVALIDARG||hr==E_NOTIMPL||hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))legacy=true;
-        }
-        if(cancelled)return;
-        if(!api||session==MAXDWORD||legacy){
-            hr=CfReportProviderProgress(info.ConnectionKey,info.TransferKey,denominator,numerator);
-            trace("progress",done,total,hr);
-        }
-        if(FAILED(hr)){
-            static std::atomic_flag warned=ATOMIC_FLAG_INIT;
-            if(!warned.test_and_set())std::fprintf(stderr,"CloudSync: hydration progress unavailable (0x%08lx).\n",static_cast<unsigned long>(hr));
-        }
-        if(activity&&done>reported&&done>0&&!cancelled)
+        // Neither a network callback reaching the end of a read nor the
+        // advisory API authorizes a 100% completion. CfExecute owns that.
+        if(activity&&done<total&&done>tray_reported&&
+           (acknowledged||tray_reported==0||now-last_tray_tick>=100)&&!cancelled){
             lease.context.progress(nullptr,0,FetchProgress,activity,done,total);
-        reported=done;
-        last_tick=now;
+            tray_reported=done;
+            last_tray_tick=now;
+        }
+        // An accepted terminal range relinquishes its advisory epoch before a
+        // sibling can publish a stale heartbeat. CfExecute owns all completion.
+        if(accepted==total){retire_native(1);return;}
+        // A sibling sends the live leader's watchdog, or takes a new epoch
+        // after that leader retires. CfExecute accounts for actual accepted
+        // ranges independently, including overlapping and out-of-order I/O.
+        try{
+            auto& scope=*native_scope;
+            // Do not hold Context::mutex across a possibly reentrant Windows API.
+            // A concurrent publisher already services the group's watchdog.
+            std::unique_lock<std::mutex> publication(scope.mutex,std::try_to_lock);
+            if(!publication.owns_lock()||cancelled||native_participant->retired)return;
+            const auto former_owner=scope.owner->trace_id;
+            if(scope.handover(native_participant,total,session))
+                trace("leader-handover",static_cast<int64_t>(former_owner),total,S_OK);
+            const bool native_leader=scope.owner==native_participant;
+            if(scope.owner->retired||cancelled)return;
+            const auto native_now=GetTickCount64();
+            const bool heartbeat=native_now-scope.last_success_tick>=9500;
+            // The received-prefix advisory is not accepted CF transfer bytes.
+            // Never publish the last observed byte before CF completion.
+            const auto value=native_leader&&done<total?std::max(scope.reported,done):scope.reported;
+            const bool provider_advance=native_leader&&value>scope.reported;
+            const bool ack_advance=native_leader&&acknowledged&&accepted<total&&accepted>scope.acknowledged;
+            if(!ack_advance&&!provider_advance&&!heartbeat)return;
+            if(!ack_advance&&scope.last_attempt_tick&&native_now-scope.last_attempt_tick<100&&
+               (!provider_advance||scope.attempted))return;
+            LARGE_INTEGER denominator{},numerator{};
+            denominator.QuadPart=scope.total;
+            numerator.QuadPart=value;
+            const auto api=progress_api();
+            HRESULT hr=E_NOTIMPL;
+            bool called=false;
+            if(scope.owner->retired||cancelled)return;
+            if(api&&scope.session!=MAXDWORD&&!scope.legacy){
+                // CfReportProviderProgress itself invokes Progress2 with a zero
+                // RequestKey. A nonzero key selects an operation other than
+                // hydration. Preserve the original callback key for CfExecute.
+                const CF_REQUEST_KEY hydration_key{};
+                called=true;
+                hr=api(info.ConnectionKey,info.TransferKey,hydration_key,denominator,numerator,scope.session);
+                trace(native_leader?"progress2":"progress2-shared-heartbeat",value,scope.total,hr);
+                if(hr==E_INVALIDARG||hr==E_NOTIMPL||hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))scope.legacy=true;
+            }
+            if(!cancelled&&!scope.owner->retired&&(!api||scope.session==MAXDWORD||scope.legacy)){
+                called=true;
+                hr=CfReportProviderProgress(info.ConnectionKey,info.TransferKey,denominator,numerator);
+                trace(native_leader?"progress":"progress-shared-heartbeat",value,scope.total,hr);
+            }
+            if(!called)return;
+            scope.attempted=true;
+            scope.last_attempt_tick=native_now;
+            if(SUCCEEDED(hr)){
+                scope.last_success_tick=native_now;
+                scope.reported=value;
+                if(native_leader)scope.acknowledged=accepted;
+            }else{
+                static std::atomic_flag warned=ATOMIC_FLAG_INIT;
+                if(!warned.test_and_set())std::fprintf(stderr,"CloudSync: hydration progress unavailable (0x%08lx).\n",static_cast<unsigned long>(hr));
+            }
+        }catch(...){/* advisory state must never interrupt data delivery */}
     }
 };
 void CALLBACK cancel_fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
@@ -462,8 +566,10 @@ void CALLBACK cancel_fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETE
         // partial overlaps to the filter; never discard an unrelated suffix.
         if(job->info.TransferKey.QuadPart==ci->TransferKey.QuadPart&&
            job->info.RequestKey.QuadPart==ci->RequestKey.QuadPart&&
-           job->range.cancelled_by(part.FileOffset.QuadPart,part.Length.QuadPart,job->delivered.load()))
+           job->range.cancelled_by(part.FileOffset.QuadPart,part.Length.QuadPart,job->delivered.load())){
             job->cancelled=true;
+            job->retire_native(2);
+        }
     }
 }
 void run_fetch(void* request,int32_t cancelled) noexcept {
@@ -496,6 +602,7 @@ void run_fetch(void* request,int32_t cancelled) noexcept {
             if(FAILED(hr))return;
             off+=n;
             job->delivered=off;
+            job->trace("accepted",job->range.completed(off),job->range.last-job->range.first,hr);
             job->report(off,true);
         }
     }catch(...){if(off<end&&!job->cancelled)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
@@ -525,6 +632,9 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
         try {
             auto* job=new DeferredFetch(*ctx,*ci,range,off,end);
             job->trace("request",start,length,S_OK);
+            job->trace("request-session",job->session,static_cast<int64_t>(p->FetchData.Flags),S_OK);
+            job->trace("scope-member",static_cast<int64_t>(job->native_scope->trace_scope_id),job->initial_native_leader?1:0,S_OK);
+            if(!job->initial_native_leader)job->trace("shared-transfer",job->range.first,job->range.last,S_OK);
             // Submission consumes the lease even on queue rejection.
             ctx->submit(run_fetch,job);
             return;
@@ -940,6 +1050,29 @@ int32_t cs_notify_sync_result(const wchar_t* path){
         return notify_shell_parent(display,true)?S_OK:HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
     }catch(...){return E_FAIL;}
 }
+// Called only from normal worker lifecycle ticks, never from a CF callback.
+int32_t cs_provider_search_maintenance(void* ptr,int32_t* advice) noexcept {
+    if(!ptr||!advice)return E_INVALIDARG;
+    try{
+        auto* c=static_cast<Context*>(ptr);
+        std::unique_lock<std::mutex> lock(c->search_maintenance_mutex,std::try_to_lock);
+        if(!lock.owns_lock())return S_FALSE;
+        const auto now=GetTickCount64();
+        if(now<c->next_search_retry)return S_FALSE;
+        const auto state=cs_shell_search_scope_maintain(&c->search_ticket,c->search_repair_allowed);
+        // Once inclusion or a deliberate/ambiguous boundary was observed,
+        // never automatically recreate a missing scope in this connection.
+        if(state==SearchReadiness::scope_included||state==SearchReadiness::scope_excluded||
+           state==SearchReadiness::not_content_indexed||state==SearchReadiness::receipt_ambiguous||
+           state==SearchReadiness::scope_missing_manual||state==SearchReadiness::root_unqualified)
+            c->search_repair_allowed=false;
+        const bool deferred=state==SearchReadiness::deferred_service||state==SearchReadiness::service_unavailable||state==SearchReadiness::query_unavailable;
+        c->next_search_retry=GetTickCount64()+(deferred?30'000:300'000);
+        const auto value=static_cast<int32_t>(state);
+        if(c->last_search_advice==value)return S_FALSE;
+        c->last_search_advice=value;*advice=value;return S_OK;
+    }catch(...){return S_FALSE;}
+}
 int32_t cs_provider_status(void* ptr,int32_t status){
     if(!ptr)return E_INVALIDARG;
     auto value=status==1?CF_PROVIDER_STATUS_SYNC_INCREMENTAL:status==2?CF_PROVIDER_STATUS_ERROR:CF_PROVIDER_STATUS_IDLE;
@@ -1058,6 +1191,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,SubmitFetch submit,CachePr
         {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},
         {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,notify_dehydrate_completion},
         CF_CALLBACK_REGISTRATION_END};
+    if(shell==S_OK)(void)cs_shell_search_scope_capture(root,&context->search_ticket);
     checkpoint(3); // last operation before callbacks can run
     hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,&context->key);
     if(FAILED(hr))return hr;
@@ -1215,10 +1349,14 @@ int32_t cs_unregister(const wchar_t* root){
     auto shell=cs_shell_unregister(root);
     if(shell==S_OK){
         own=cs_root_owned(root);if(FAILED(own))return own;
-        return own==S_OK?CfUnregisterSyncRoot(root):S_OK;
+        const auto hr=own==S_OK?CfUnregisterSyncRoot(root):S_OK;
+        if(SUCCEEDED(hr))(void)cs_shell_hydration_index_cleanup(root);
+        return hr;
     }
     if(FAILED(shell))return shell;
-    return CfUnregisterSyncRoot(root);
+    const auto hr=CfUnregisterSyncRoot(root);
+    if(SUCCEEDED(hr))(void)cs_shell_hydration_index_cleanup(root);
+    return hr;
 }
 int32_t cs_create_version(const wchar_t* dir,const wchar_t* name,int64_t size,uint64_t modified,const uint8_t* id,uint32_t len){
     CF_PLACEHOLDER_CREATE_INFO p{};p.RelativeFileName=name;p.FsMetadata=metadata(size);

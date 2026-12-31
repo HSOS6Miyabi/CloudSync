@@ -530,7 +530,7 @@ inline PolicySnapshot run_ipc(CliRequest const& req) {
     if (!request.empty()) SecureZeroMemory(request.data(), request.size());
     if (ok) {
         auto snap = parse_policy_receipt(response);
-        if (snap.success && snap.executionScope == L"wps_storage_transforms" && !req.storageConfig.empty()) {
+        if (snap.success && (snap.executionScope == L"wps_storage_transforms" || snap.executionScope == L"storage_transforms") && !req.storageConfig.empty()) {
             snap.keyState = processor_keys::query(req.storageConfig);
             if (snap.keyState != processor_keys::State::Unsupported && snap.keyState != processor_keys::State::External)
                 snap.keyReady = snap.keyState == processor_keys::State::Ready;
@@ -1091,12 +1091,12 @@ inline std::wstring format_execution_scope_message(
         case BackendKind::Wps365:
             if (!storageConfig.empty()) {
                 return tr_text(
-                    L"Bound to WPS 365 transparent encryption and compression configuration; changes are written directly to storage config on save.",
-                    L"已绑定 WPS 365 透明加密与压缩配置，保存后立即写入存储配置。");
+                    L"Transparent compression, content encryption, and path rules can be changed anytime and apply to subsequent writes while existing files remain readable.",
+                    L"透明压缩、内容加密与路径规则可随时调整，对后续写入生效，已有文件保持兼容读取。");
             }
             return tr_text(
-                L"WPS 365 workspace preprocessor policy loaded. Bind a storage configuration to write changes directly on save.",
-                L"WPS 365 工作区预处理策略已加载，绑定存储配置后保存将立即写入存储配置。");
+                L"Workspace preprocessor policy loaded. Bind a storage configuration to write changes directly on save.",
+                L"工作区预处理策略已加载，绑定存储配置后保存将立即写入存储配置。");
         case BackendKind::DirectS3:
             return tr_text(
                 L"Bound to Direct S3 small-file packing and large-file split routing; saved rules update workspace preprocessor routing.",
@@ -1688,7 +1688,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         bool canMutate = !value && configured && qualifiedSnapshot;
         bool canFormat = canMutate && lastSnapshot.formatEditable;
         bool canLevel = canMutate && lastSnapshot.compressionLevelEditable;
-        bool supportsExtra = canFormat && lastSnapshot.executionScope != L"wps_storage_transforms";
+        bool supportsExtra = canFormat && lastSnapshot.executionScope != L"wps_storage_transforms" && lastSnapshot.executionScope != L"storage_transforms";
         if (saveDefaultBtn) saveDefaultBtn.IsEnabled(canFormat || (canLevel &&
             (lastSnapshot.defaults.compression == L"gzip" || lastSnapshot.defaults.compression == L"zstd")));
         if (saveRuleBtn) saveRuleBtn.IsEnabled(canFormat || canLevel);
@@ -2155,12 +2155,12 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         } catch (...) {
             snap = fail_snapshot(L"unexpected-ui-failure");
         }
-        if (wps && snap.executionScope != L"wps_storage_transforms" && !req.storageConfig.empty())
+        if (wps && snap.executionScope != L"wps_storage_transforms" && snap.executionScope != L"storage_transforms" && !req.storageConfig.empty())
             snap.keyState = processor_keys::query(req.storageConfig);
         // Preparing a local key does not grant permission to edit a bound
         // sync format. The storage writer independently rechecks eligibility.
         const bool localOnly = snap.success && snap.formatBound && !snap.defaults.contentCrypt &&
-            snap.executionScope == L"wps_storage_transforms" &&
+            (snap.executionScope == L"wps_storage_transforms" || snap.executionScope == L"storage_transforms") &&
             (snap.keyState == processor_keys::State::Empty || snap.keyState == processor_keys::State::Ready) &&
             processor_keys::preparable(req.storageConfig);
         co_await ui_thread;
@@ -2583,7 +2583,7 @@ inline void populate_editor_cards(
             tr_text(L"Content encryption", L"内容加密"),
             tr_text(L"rclone / OpenList transparent crypt", L"rclone / OpenList 透明加密"),
             L"DefaultContentCrypt");
-        state->keyPanel = ContentKeyPanel::create();
+        state->keyPanel = ContentKeyPanel::create(state->dialog != nullptr);
         cryptTile.Children().Append(state->keyPanel->root);
         state->keyPanel->send = [weak=weakState](KeyAction action, std::shared_ptr<KeyInput> input) {
             if (auto live=weak.lock(); live && !live->closed) live->key_action(action, std::move(input));
@@ -3505,6 +3505,7 @@ inline winrt::fire_and_forget show_dialog(
     Automation::AutomationProperties::SetAutomationId(dialog, L"PreprocessorPolicyDialog");
     state->dialog = dialog;
     state->themeRoot = dialog;
+    if (state->keyPanel) state->keyPanel->insideOuterDialog = true;
     auto weakState = std::weak_ptr<EditorState>(state);
     dialog.Closing([weak = weakState](auto&&, auto const& args) {
         if (auto live = weak.lock()) {

@@ -1,6 +1,7 @@
 #pragma once
 // Called only by the production machine desktop after admission, before WinUI.
 #include <windows.h>
+#include "modern_dialog.h"
 #include <shellapi.h>
 // ShellExecute is also an IShellDispatch2 member. Keep the declarations
 // and the call in the same macro context, including standalone builds.
@@ -137,10 +138,11 @@ inline std::optional<int> handle(bool admitted) noexcept {
         if(delegate_to_desktop(desktop))return 0;
     }
     const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
-    MessageBoxW(nullptr,zh?
-        L"无法通过当前用户的资源管理器启动 CloudSync。请从开始菜单正常打开 CloudSync，不要选择“以管理员身份运行”。":
-        L"CloudSync could not start through your desktop. Open CloudSync normally from Start without using Run as administrator.",
-        L"CloudSync",MB_OK|MB_ICONINFORMATION);
+    modern_dialog::alert(nullptr,L"CloudSync",
+        zh?L"无法通过当前用户启动 CloudSync":L"CloudSync could not start from your desktop",
+        zh?L"请从开始菜单正常打开 CloudSync，不要选择“以管理员身份运行”。":
+        L"Open CloudSync normally from Start without using Run as administrator.",
+        modern_dialog::icon::information);
     return ERROR_NOT_SUPPORTED;
 }
 }

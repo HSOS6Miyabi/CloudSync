@@ -63,6 +63,23 @@ pub fn valid_hash(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+/// Whether a single path segment is a reserved dot or CloudSync internal name.
+///
+/// Ordinary user dotfiles such as `.config`, `.jpg`, or `.gitignore` are valid
+/// sync items and must return `false`.
+pub fn is_reserved_dot_segment(segment: &str) -> bool {
+    segment == "."
+        || segment == ".."
+        || segment.eq_ignore_ascii_case(WORK)
+        || (segment.len() >= 10 && segment[..10].eq_ignore_ascii_case(".cloudsync"))
+        || (segment.len() >= 18 && segment[..18].eq_ignore_ascii_case(".wps-sdk-download-"))
+}
+
+/// Whether any `/`-separated segment of `path` is a reserved dot or internal name.
+pub fn has_reserved_dot_segment(path: &str) -> bool {
+    path.split('/').any(is_reserved_dot_segment)
+}
+
 /// Whether a relative `/`-separated path is safe on Windows and portable.
 ///
 /// Mirrors the validation CloudSync applies to remote WPS names: no empty,

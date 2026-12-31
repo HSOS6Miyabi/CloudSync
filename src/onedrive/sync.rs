@@ -35,14 +35,71 @@ pub struct Sync {
     state: State,
     drive: Drive,
     local: Local,
+    transforms: Option<crate::storage_transforms::WorkspaceTransforms>,
     delete_local: bool,
     delete_remote: bool,
 }
 
-fn upload_file(disk: &Local, drive: &Drive, remote: &Remote, path: &str, entry: &Entry) -> Result<Item> {
+fn copy_via_iocp(src: &std::fs::File, dst: &mut dyn std::io::Write) -> Result<()> {
+    use std::io::Read;
+    let mut reader = cloudsync_transfer_io::file::Reader::new(src, 0)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+    }
+    dst.flush()?;
+    Ok(())
+}
+
+fn upload_file(
+    disk: &Local,
+    drive: &Drive,
+    remote: &Remote,
+    work: &Path,
+    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    path: &str,
+    entry: &Entry,
+) -> Result<(Item, Option<String>, Option<u64>)> {
     let mut file = disk.stage(path, entry)?;
+    let mut stored_codec = None;
+    let mut stored_size = None;
+    let mut progress_size = entry.size;
+    if let Some(tx) = transforms {
+        if tx.active_for_path(path)? {
+            let plain_tmp = tempfile::NamedTempFile::new_in(work)?;
+            {
+                let mut reader = file.reader_at(0)?;
+                let mut writer = cloudsync_transfer_io::file::Writer::new(plain_tmp.as_file(), 0)?;
+                use std::io::{Read, Write};
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                }
+                writer.flush()?;
+            }
+            if let Some((enc_stage, wire_size, codec)) = tx.encode_for_path(path, plain_tmp.path(), work)? {
+                let mut encoded = super::upload::UploadSource::create_temp(work)?;
+                {
+                    let mut out = encoded.writer()?;
+                    copy_via_iocp(enc_stage.as_file(), &mut *out)?;
+                }
+                file = encoded;
+                stored_codec = Some(codec.to_string());
+                stored_size = Some(wire_size);
+                progress_size = wire_size;
+            }
+        }
+    }
     let mut progress = crate::transfer::FileProgress::start(
-        disk.root_path(), path, true, entry.size, Some(&entry.local_id),
+        disk.root_path(), path, true, progress_size, Some(&entry.local_id),
     );
     let name = match remote.get(path) {
         Some(item)=>std::borrow::Cow::Borrowed(item.name.as_str()),
@@ -54,16 +111,72 @@ fn upload_file(disk: &Local, drive: &Drive, remote: &Remote, path: &str, entry: 
     ).with_context(|| format!("upload {path}"))?;
     disk.verify_file(path, entry)?;
     progress.complete();
-    Ok(item)
+    Ok((item, stored_codec, stored_size))
 }
 
-fn receive_file(disk: &Local, drive: &Drive, path: &str, old: Option<&Entry>, item: &Item) -> Result<Entry> {
+fn non_plain_codec(recorded_codec: Option<&str>) -> bool {
+    recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain")
+}
+
+fn download_decoded_to_writer(
+    drive: &Drive,
+    work: &Path,
+    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    recorded_codec: Option<&str>,
+    path: &str,
+    item: &Item,
+    out: &mut impl std::io::Write,
+) -> Result<(Option<String>, Option<u64>)> {
+    if transforms.is_none() && !non_plain_codec(recorded_codec) {
+        drive.download(item, 0, item.size, out)?;
+        return Ok((None, None));
+    }
+    let tx = transforms.with_context(|| {
+        format!(
+            "cannot download transformed OneDrive file {path} ({}) without configured preprocessor key",
+            recorded_codec.unwrap_or("unknown")
+        )
+    })?;
+    let wire_tmp = tempfile::NamedTempFile::new_in(work)?;
+    {
+        let mut wire_writer = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
+        drive.download(item, 0, item.size, &mut wire_writer)?;
+        use std::io::Write;
+        wire_writer.flush()?;
+    }
+    let dec_tmp = tempfile::NamedTempFile::new_in(work)?;
+    let (_, detected) = tx.decode_to_file(path, recorded_codec, wire_tmp.path(), dec_tmp.path())?;
+    copy_via_iocp(dec_tmp.as_file(), out)?;
+    if detected != "plain" {
+        Ok((Some(detected.to_string()), Some(item.size)))
+    } else {
+        Ok((None, None))
+    }
+}
+
+fn receive_file(
+    disk: &Local,
+    drive: &Drive,
+    work: &Path,
+    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    recorded_codec: Option<&str>,
+    path: &str,
+    old: Option<&Entry>,
+    item: &Item,
+) -> Result<Entry> {
     let mut progress = crate::transfer::FileProgress::start(
         disk.root_path(), path, false, item.size, old.map(|e| e.local_id.as_str()),
     );
-    let received = disk.receive(path, old, (item.modified != 0).then_some(item.modified),
-        |out| drive.download(item, 0, item.size, &mut progress.writer(out)),
+    let mut meta = (None, None);
+    let mut received = disk.receive(path, old, (item.modified != 0).then_some(item.modified),
+        |out| {
+            let mut writer = progress.writer(out);
+            meta = download_decoded_to_writer(drive, work, transforms, recorded_codec, path, item, &mut writer)?;
+            Ok(())
+        },
     ).with_context(|| format!("download {path}"))?;
+    received.stored_codec = meta.0;
+    received.stored_size = meta.1;
     progress.complete();
     Ok(received)
 }
@@ -180,10 +293,24 @@ fn check_paths_pre_moves(
 
 impl Sync {
     pub fn open(root: &Path, state: &Path, config: &Config, initialize: bool) -> Result<Self> {
-        Self::with_drive(root, state, Drive::open(config)?, initialize)
+        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(
+            &config.options,
+            &config.credentials,
+        )?;
+        Self::with_drive_and_transforms(root, state, Drive::open(config)?, transforms, initialize)
     }
 
     pub fn with_drive(root: &Path, state: &Path, drive: Drive, initialize: bool) -> Result<Self> {
+        Self::with_drive_and_transforms(root, state, drive, None, initialize)
+    }
+
+    pub(crate) fn with_drive_and_transforms(
+        root: &Path,
+        state: &Path,
+        drive: Drive,
+        transforms: Option<crate::storage_transforms::WorkspaceTransforms>,
+        initialize: bool,
+    ) -> Result<Self> {
         let state = State::open(root, state, &drive, initialize)?;
         drive.attach_token_cache(state.workspace.state.join(TOKEN_CACHE));
         let local = Local::open(&state.workspace.root)?;
@@ -191,6 +318,7 @@ impl Sync {
             state,
             drive,
             local,
+            transforms,
             delete_local: false,
             delete_remote: false,
         })
@@ -679,14 +807,19 @@ impl Sync {
                 }
                 let disk=&self.local;
                 let drive=&self.drive;
+                let work=&self.state.workspace.work;
+                let transforms=self.transforms.as_ref();
                 let results=workers.run(batch,|(p,send)|{
                     if send{
-                        let entry=&local[p];
-                        let item=upload_file(disk,drive,&remote,p,entry)?;
-                        Ok((p,entry.clone(),Some(item)))
+                        let mut entry=local[p].clone();
+                        let (item,codec,wire_size)=upload_file(disk,drive,&remote,work,transforms,p,&entry)?;
+                        entry.stored_codec=codec;
+                        entry.stored_size=wire_size;
+                        Ok((p,entry,Some(item)))
                     }else{
                         let item=&remote[p];
-                        let entry=receive_file(disk,drive,p,local.get(p),item)?;
+                        let recorded_codec=baseline.get(p).and_then(|b|b.stored_codec.as_deref());
+                        let entry=receive_file(disk,drive,work,transforms,recorded_codec,p,local.get(p),item)?;
                         Ok((p,entry,None))
                     }
                 })?;
@@ -771,7 +904,8 @@ impl Sync {
                     let stamp = std::fs::symlink_metadata(&fp)?.modified()?.duration_since(UNIX_EPOCH).ok();
                     let data = ReviewItem::capture(&(entry,item,previous,old.get(path),stamp),
                         stamp.map_or(0,|d|d.as_secs()),item.modified,entry.size,item.size)?;
-                    if item.size == entry.size && !review.already_compared(path,&data) {
+                    let recorded_codec = previous.and_then(|b| b.stored_codec.as_deref());
+                    if !non_plain_codec(recorded_codec) && self.transforms.is_none() && item.size == entry.size && !review.already_compared(path,&data) {
                         let mut hash = blake3::Hasher::new();
                         self.drive.download(item,0,item.size,&mut hash)?;
                         self.local.verify_file(path,entry)?;
@@ -798,9 +932,19 @@ impl Sync {
                 }
             }
             let entry = match (l, r) {
-                (Some(entry), Some(_)) if unchanged && Some(entry) == previous => entry.clone(),
+                (Some(entry), Some(_)) if unchanged && Some(entry) == previous => {
+                    previous.cloned().unwrap_or_else(|| entry.clone())
+                }
                 (Some(entry), _) if r.is_none() || unchanged || choice==Some(Choice::Local) => {
-                    let item = upload_file(&self.local, &self.drive, &remote, path, entry)?;
+                    let (item, codec, wire_size) = upload_file(
+                        &self.local,
+                        &self.drive,
+                        &remote,
+                        &self.state.workspace.work,
+                        self.transforms.as_ref(),
+                        path,
+                        entry,
+                    )?;
                     remote.insert(path.clone(), item);
                     sync_protocol::emit_activity(
                         path,
@@ -809,10 +953,14 @@ impl Sync {
                         entry.size,
                         now_unix_secs(),
                     );
-                    entry.clone()
+                    let mut stamped = entry.clone();
+                    stamped.stored_codec = codec;
+                    stamped.stored_size = wire_size;
+                    stamped
                 }
                 (Some(entry), Some(item)) if Some(entry) != previous && choice!=Some(Choice::Remote) => {
-                    let merged = self.merge(path, entry, item)?;
+                    let recorded_codec = previous.and_then(|b| b.stored_codec.as_deref());
+                    let merged = self.merge(path, entry, item, recorded_codec)?;
                     sync_protocol::emit_activity(
                         path,
                         "download",
@@ -823,7 +971,17 @@ impl Sync {
                     merged
                 }
                 (_, Some(item)) => {
-                    let received = receive_file(&self.local, &self.drive, path, l, item)?;
+                    let recorded_codec = previous.and_then(|b| b.stored_codec.as_deref());
+                    let received = receive_file(
+                        &self.local,
+                        &self.drive,
+                        &self.state.workspace.work,
+                        self.transforms.as_ref(),
+                        recorded_codec,
+                        path,
+                        l,
+                        item,
+                    )?;
                     sync_protocol::emit_activity(
                         path,
                         "download",
@@ -1012,7 +1170,7 @@ impl Sync {
         Ok(())
     }
 
-    fn merge(&self, path: &str, entry: &Entry, item: &Item) -> Result<Entry> {
+    fn merge(&self, path: &str, entry: &Entry, item: &Item, recorded_codec: Option<&str>) -> Result<Entry> {
         let (parent, name) = split(path);
         let prefix = if parent.is_empty() {
             String::new()
@@ -1024,13 +1182,28 @@ impl Sync {
             name.chars().take(90).collect::<String>(),
             crate::model::new_id()
         );
-        self.local.receive_conflict(
+        let mut meta = (None, None);
+        let mut merged = self.local.receive_conflict(
             path,
             entry,
             &conflict,
             (item.modified != 0).then_some(item.modified),
-            |out| self.drive.download(item, 0, item.size, out),
-        )
+            |out| {
+                meta = download_decoded_to_writer(
+                    &self.drive,
+                    &self.state.workspace.work,
+                    self.transforms.as_ref(),
+                    recorded_codec,
+                    path,
+                    item,
+                    out,
+                )?;
+                Ok(())
+            },
+        )?;
+        merged.stored_codec = meta.0;
+        merged.stored_size = meta.1;
+        Ok(merged)
     }
 }
 

@@ -19,6 +19,7 @@ inline constexpr wchar_t conflict_property[]=L"CloudSync.Toast.FileConflict.v1";
 // Windows may deliver activation to a different running workspace. Only the
 // original live window recognizes the random token. Never consume a shell path.
 inline void (*openChooser)()=nullptr;
+inline bool (*openMappedFileToken)(std::wstring const&,bool)=nullptr;
 inline void dispatch(std::wstring const& arg,std::wstring_view selected={}) {
     if(arg==workspace_action){
         if(openChooser)openChooser();
@@ -26,6 +27,12 @@ inline void dispatch(std::wstring const& arg,std::wstring_view selected={}) {
     }
     auto action=action_for(arg,selected);
     if(!action)return;
+    if(*action==Action::open_restored_file||*action==Action::open_restored_folder){
+        if(openMappedFileToken){
+            (void)openMappedFileToken(arg.substr(0,16),*action==Action::open_restored_folder);
+        }
+        return;
+    }
     struct Request { Action action; LPARAM token; };
     Request request{*action,static_cast<LPARAM>(std::stoull(arg.substr(0,16),nullptr,16))};
     if(!request.token)return;

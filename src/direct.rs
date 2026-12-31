@@ -297,7 +297,7 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
     ensure!(after==before,"Direct FTP published target changed during read: {p}");
     Ok(after)
 }
-pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -377,6 +377,7 @@ impl Direct{
             CREATE TABLE IF NOT EXISTS direct_protected_missing(path TEXT PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS direct_retained_remote_dirs(path TEXT PRIMARY KEY,reason TEXT NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS direct_delete_identity(path TEXT PRIMARY KEY,physical TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS direct_oneway_transform_v1(path TEXT PRIMARY KEY,codec TEXT NOT NULL,wire_size INTEGER NOT NULL,wire_digest TEXT NOT NULL) WITHOUT ROWID;
         ")?;
         let fingerprint=config.fingerprint()?;
         let existing:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='direct_storage'",[],|r|r.get(0)).optional()?;
@@ -430,7 +431,7 @@ impl Direct{
         }else{None};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
-            let d=Self{review:Default::default(),w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{review:Default::default(),w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -456,7 +457,10 @@ impl Direct{
             ensure!(mode==DirectMode::OneWay,"Direct S3 Pack/Split route requires ordinary Direct OneWay workspace mode");
             crate::direct_s3_processor_route::DirectS3RouteAttachment::load_default_if_enabled(&store,&w.state,None)?
         }else{None};
-        Ok(Self{review:Default::default(),w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        let transforms=if s3_processor_route.is_none(){
+            crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
+        }else{None};
+        Ok(Self{review:Default::default(),w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
@@ -602,16 +606,39 @@ impl Direct{
         Ok(())
     }
     fn verify_remote(&self)->Result<()>{
-        let mut q=self.db.db.prepare("SELECT path,stamp FROM direct_files WHERE json_extract(entry,'$.kind')='file' AND NOT cloudsync_excluded(path) ORDER BY path")?;
+        let mut q=self.db.db.prepare("SELECT d.path,d.stamp,t.wire_size FROM direct_files d LEFT JOIN direct_oneway_transform_v1 t ON t.path=d.path WHERE json_extract(d.entry,'$.kind')='file' AND NOT cloudsync_excluded(d.path) ORDER BY d.path")?;
         let mut rows=q.query([])?;
         while let Some(r)=rows.next()?{
-            let p:String=r.get(0)?;let old:Stat=serde_json::from_str(&r.get::<_,String>(1)?)?;
+            let p:String=r.get(0)?;
+            let mut old:Stat=serde_json::from_str(&r.get::<_,String>(1)?)?;
+            if let Some(wire_size)=r.get::<_,Option<i64>>(2)?{
+                old.size=u64::try_from(wire_size).context("invalid stored wire_size")?;
+            }
             ensure!(old.modified.is_some(),"remote backend does not expose file mtime");
             ensure!(self.store.stat(&Self::remote_path(&p))?.as_ref()==Some(&old),"remote file changed externally: {p}");
         }
         Ok(())
     }
+    fn load_oneway_transform(&self,p:&str)->Result<Option<(String,crate::ordinary_file::Identity)>>{
+        let row:Option<(String,i64,String)>=self.db.db.query_row(
+            "SELECT codec,wire_size,wire_digest FROM direct_oneway_transform_v1 WHERE path=?1",[p],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        Ok(row.map(|(codec,sz,digest)|(codec,crate::ordinary_file::Identity{size:u64::try_from(sz).unwrap_or(0),digest})))
+    }
+    fn hash_staged_iocp(path:&Path,expected_len:u64)->Result<crate::ordinary_file::Identity>{
+        let f=File::open(path)?;
+        let mut reader=cloudsync_transfer_io::file::Reader::new(&f,0)?;
+        crate::ordinary_file::copy_checked(&mut reader,&mut std::io::sink(),expected_len)
+    }
     fn verified_source(&self,p:&str,e:&Entry)->Result<tempfile::NamedTempFile>{
+        if let Some((_,bytes,strm_entry))=crate::links::read_symlink_strm_for_rel(&self.w.root,p)?{
+            ensure!(strm_entry.size==e.size&&strm_entry.hash==e.hash,"local symlink .strm changed during copy: {p}");
+            let tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
+            let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
+            output.write_all(&bytes)?;
+            output.flush()?;
+            return Ok(tmp);
+        }
         let source=File::open(self.w.path(p)?)?;
         let mut f=cloudsync_transfer_io::file::Reader::new(&source,0)?;
         let tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
@@ -720,6 +747,8 @@ impl Direct{
         let mut s3_attempt=None;
         let mut webdav_published=None;
         let mut progress=None;
+        let mut wire_meta:Option<(String,crate::ordinary_file::Identity)>=None;
+        let prior_wire=self.load_oneway_transform(p)?;
         let stamp=if e.kind=="file"{
             if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
             if !old.same(e){
@@ -727,7 +756,18 @@ impl Direct{
                 // any type-replacement directory mutation.
                 ensure!(!self.store.is_webdav()||self.store.direct_webdav_supported(),"Direct WebDAV MOVE scope unavailable; preserve remote versions");
                 let mut at=gap.is_some().then(std::time::Instant::now);
-                let src=self.verified_source(p,e)?;
+                let mut src=self.verified_source(p,e)?;
+                let mut wire_entry=e.clone();
+                if self.s3_processor_route.is_none(){
+                    if let Some(tx)=&self.transforms{
+                        if let Some((enc_stage,wire_size,codec))=tx.encode_for_path(p,src.path(),&self.w.work)?{
+                            let wire_id=Self::hash_staged_iocp(enc_stage.path(),wire_size)?;
+                            wire_entry=Entry{kind:"file".into(),size:wire_id.size,hash:wire_id.digest.clone(),..e.clone()};
+                            wire_meta=Some((codec.to_string(),wire_id));
+                            src=enc_stage;
+                        }
+                    }
+                }
                 if let Some(gap)=gap.as_deref_mut(){gap.verify_us+=gap_lap(&mut at);}
                 // Only pending HTTP publications pay for a full predecessor
                 // read, even with the optional pass-wide Stat scan disabled.
@@ -735,9 +775,10 @@ impl Direct{
                 if self.store.is_webdav()||self.store.is_s3(){
                     if old.exists(){
                         ensure!(old.kind=="file"&&old.valid(),"invalid Direct HTTP file baseline: {p}");
-                        let actual=self.store.copy_full_checked(&dest,old.size,&mut std::io::sink())
+                        let (exp_size,exp_digest)=prior_wire.as_ref().map(|(_,id)|(id.size,id.digest.as_str())).unwrap_or((old.size,old.hash.as_str()));
+                        let actual=self.store.copy_full_checked(&dest,exp_size,&mut std::io::sink())
                             .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
-                        ensure!(actual.digest==old.hash,"Direct remote content conflict: {p}");
+                        ensure!(actual.digest==exp_digest,"Direct remote content conflict: {p}");
                     }else{
                         ensure!(self.store.stat(&dest)?.is_none(),"Direct remote create conflict: {p}");
                     }
@@ -749,9 +790,10 @@ impl Direct{
                 // is not an atomic conditional replacement or reverse-sync proof.
                 if matches!(&self.store,Store::Local(_))&&old.kind=="file"{
                     ensure!(old.valid(),"invalid Direct Local file baseline: {p}");
-                    let actual=self.store.copy_full_checked(&dest,old.size,&mut std::io::sink())
+                    let (exp_size,exp_digest)=prior_wire.as_ref().map(|(_,id)|(id.size,id.digest.as_str())).unwrap_or((old.size,old.hash.as_str()));
+                    let actual=self.store.copy_full_checked(&dest,exp_size,&mut std::io::sink())
                         .with_context(||format!("Direct cannot verify previous remote file: {p}"))?;
-                    ensure!(actual.digest==old.hash,"Direct remote content conflict: {p}");
+                    ensure!(actual.digest==exp_digest,"Direct remote content conflict: {p}");
                 }
                 // FTP/FTPS verified upload stages do not qualify the previous
                 // destination. Observe file replacements and first creates
@@ -759,7 +801,10 @@ impl Direct{
                 // Existing explicit directory-to-file removal is a separate
                 // path with its existing deletion guard; do not reclassify it.
                 if matches!(&self.store,Store::Ftp(_))&&(old.kind=="file"||!old.exists()){
-                    verify_ftp_file_predecessor(&self.store,&dest,old,p)?;
+                    let check_old=if let Some((_,id))=&prior_wire{
+                        Entry{kind:"file".into(),size:id.size,hash:id.digest.clone(),..old.clone()}
+                    }else{old.clone()};
+                    verify_ftp_file_predecessor(&self.store,&dest,&check_old,p)?;
                 }
                 // Keep the verified staged bytes alive before removing the old
                 // remote directory. Failed source verification must not mutate it.
@@ -767,48 +812,59 @@ impl Direct{
                     ensure!(self.remove_selected_directory(p,old,rules)?,"remote directory contains retained or unverified data; resolve type change explicitly: {p}");
                     at=gap.is_some().then(std::time::Instant::now);
                 }
-                progress=Some(crate::transfer::FileProgress::start(&self.w.root,p,true,e.size,Some(&e.file_key)));
+                progress=Some(crate::transfer::FileProgress::start(&self.w.root,p,true,wire_entry.size,Some(&e.file_key)));
                 if self.store.is_webdav(){
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
-                    let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
-                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.mode.discovers(),|w|direct_webdav_move::begin(&self.db.db,p,old,e,w))?;
+                    let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
+                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.mode.discovers(),|w|direct_webdav_move::begin(&self.db.db,p,old,&wire_entry,w))?;
                     webdav_attempt=Some(attempt);webdav_published=Some(published);
                 }else{
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
                     if self.store.is_s3(){
                         // Local source verification above is pre-dispatch.
                         // Once armed even a crash before the first write is HOLD.
-                        if self.mode.discovers(){self.store.qualify_s3_addition(e.size)?;}
-                        s3_attempt=Some(direct_s3_publication::begin(&self.db.db,p,&dest,old,e,&self.owner)?);
+                        if self.mode.discovers(){self.store.qualify_s3_addition(wire_entry.size)?;}
+                        s3_attempt=Some(direct_s3_publication::begin(&self.db.db,p,&dest,old,&wire_entry,&self.owner)?);
                     }
                     if self.mode.discovers()&&self.store.is_s3(){
-                        self.store.create_s3_addition(&dest,src.path(),e.size)?;
+                        self.store.create_s3_addition(&dest,src.path(),wire_entry.size)?;
                     }else{
-                        publication=self.publish_owned_file(&dest,src.path(),old,e,&Default::default(),progress.as_mut())?;
+                        let old_wire=if let Some((_,id))=&prior_wire{
+                            Entry{kind:"file".into(),size:id.size,hash:id.digest.clone(),..old.clone()}
+                        }else{old.clone()};
+                        publication=self.publish_owned_file(&dest,src.path(),&old_wire,&wire_entry,&Default::default(),progress.as_mut())?;
                     }
                 }
                 if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
+                let mut at=gap.is_some().then(std::time::Instant::now);
+                let s=if let Some(lease)=publication.as_ref(){
+                    let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
+                    lease.baseline_stamp(&expected)?
+                }else if let Some(published)=webdav_published.as_ref(){published.stamp.clone()}
+                else if self.store.is_s3(){
+                    // Only a freshly published Direct S3 file requires this full
+                    // readback. Failure returns before any baseline/pending commit.
+                    let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
+                    self.store.direct_s3_published_stamp(&dest,&expected)?
+                }
+                else if matches!(&self.store,Store::Ftp(_)){
+                    // Stage verification predates the server rename; independently
+                    // verify the final target before the pending/baseline SQL.
+                    verified_ftp_published_stamp(&self.store,&dest,&wire_entry,p)?
+                }
+                else{self.store.stat(&dest)?.context("uploaded file missing")?};
+                if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
+                ensure!(s.file&&s.size==wire_entry.size,"uploaded file length mismatch");
+                s
+            }else{
+                let mut at=gap.is_some().then(std::time::Instant::now);
+                let s=self.store.stat(&dest)?.context("uploaded file missing")?;
+                let expected_size=prior_wire.as_ref().map(|(_,id)|id.size).unwrap_or(e.size);
+                if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
+                ensure!(s.file&&s.size==expected_size,"uploaded file length mismatch");
+                wire_meta=prior_wire;
+                s
             }
-            let mut at=gap.is_some().then(std::time::Instant::now);
-            let s=if let Some(lease)=publication.as_ref(){
-                let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
-                lease.baseline_stamp(&expected)?
-            }else if let Some(published)=webdav_published.as_ref(){published.stamp.clone()}
-            else if !old.same(e)&&self.store.is_s3(){
-                // Only a freshly published Direct S3 file requires this full
-                // readback. Failure returns before any baseline/pending commit.
-                let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
-                self.store.direct_s3_published_stamp(&dest,&expected)?
-            }
-            else if !old.same(e)&&matches!(&self.store,Store::Ftp(_)){
-                // Stage verification predates the server rename; independently
-                // verify the final target before the pending/baseline SQL.
-                verified_ftp_published_stamp(&self.store,&dest,e,p)?
-            }
-            else{self.store.stat(&dest)?.context("uploaded file missing")?};
-            if let Some(gap)=gap.as_deref_mut(){gap.stat_us+=gap_lap(&mut at);}
-            ensure!(s.file&&s.size==e.size,"uploaded file length mismatch");
-            s
         }else if e.kind=="dir"{
             if type_changed&&old.kind=="file"{self.mutated_in_pass.store(true,Ordering::Relaxed);self.delete_owned_file(&dest,old)?;}
             self.mutated_in_pass.store(true,Ordering::Relaxed);
@@ -844,12 +900,13 @@ impl Direct{
             }
             Stat{file:false,size:0,modified:None}
         };
-        self.commit_publication(p,e,old,stamp,publication,webdav_published,webdav_attempt,s3_attempt,gap)?;
+        self.commit_publication(p,e,old,stamp,wire_meta,publication,webdav_published,webdav_attempt,s3_attempt,gap)?;
         if let Some(progress)=progress {progress.complete();}
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     fn commit_publication(&self,p:&str,e:&Entry,old:&Entry,stamp:Stat,
+        wire_meta:Option<(String,crate::ordinary_file::Identity)>,
         publication:Option<crate::remote_store::DirectPublishedLease>,
         webdav_published:Option<crate::remote_store::DirectWebdavPublished>,
         webdav_attempt:Option<direct_webdav_move::Attempt>,
@@ -872,11 +929,18 @@ impl Direct{
             t.execute("INSERT OR IGNORE INTO direct_dirty SELECT DISTINCT shard FROM direct_files WHERE path>=?1 AND path<?2",[&lo,&hi])?;
             t.execute("DELETE FROM direct_files WHERE path>=?1 AND path<?2",[&lo,&hi])?;
             t.execute("DELETE FROM direct_delete_identity WHERE path>=?1 AND path<?2",[&lo,&hi])?;
+            t.execute("DELETE FROM direct_oneway_transform_v1 WHERE path>=?1 AND path<?2",[&lo,&hi])?;
             t.execute("DELETE FROM client_pending WHERE path>=?1 AND path<?2",[&lo,&hi])?;
         }
         if e.exists(){
             t.execute("INSERT INTO direct_files VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET entry=excluded.entry,stamp=excluded.stamp",params![p,shard,serde_json::to_string(&e.wire())?,serde_json::to_string(&stamp)?])?;
         }else{t.execute("DELETE FROM direct_files WHERE path=?1",[p])?;}
+        if let Some((codec,wire_id))=wire_meta.as_ref(){
+            let sz=i64::try_from(wire_id.size).context("wire size overflow")?;
+            t.execute("INSERT INTO direct_oneway_transform_v1 VALUES(?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET codec=excluded.codec,wire_size=excluded.wire_size,wire_digest=excluded.wire_digest",params![p,codec,sz,wire_id.digest])?;
+        }else{
+            t.execute("DELETE FROM direct_oneway_transform_v1 WHERE path=?1",[p])?;
+        }
         if let Some(physical)=physical{
             t.execute("INSERT INTO direct_delete_identity VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET physical=excluded.physical",params![p,physical])?;
         }else{
@@ -887,7 +951,7 @@ impl Direct{
         #[cfg(test)]
         if let (Some(probe),Some(lease))=(&self.publication_before_commit,publication.as_ref()){probe(lease)?;}
         if let Some(lease)=publication.as_ref(){
-            let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
+            let expected=wire_meta.as_ref().map(|(_,id)|id.clone()).unwrap_or_else(||crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()});
             ensure!(lease.baseline_stamp(&expected)?==stamp,"Direct held publication changed before baseline commit");
         }
         if let Some(attempt)=webdav_attempt.as_ref(){attempt.retire(&t)?;}
@@ -1087,7 +1151,7 @@ impl Direct{
                 if l.same(&r){
                     self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;continue;
                 }
-                if file_limit>1 && l.kind=="file" && (!r.exists()||r.kind=="file") {
+                if file_limit>1 && l.kind=="file" && (!r.exists()||r.kind=="file") && self.plain_file_batch_eligible(&p)? {
                     let key=p.to_lowercase();
                     if files.iter().any(|(prev,_,_)|{
                         let prev=prev.to_lowercase();

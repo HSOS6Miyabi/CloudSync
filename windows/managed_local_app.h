@@ -407,7 +407,7 @@ winrt::fire_and_forget open_new_managed_profile(std::wstring id,Button action){
     action.IsEnabled(false);co_await winrt::resume_background();auto capabilities=parse_transport_capabilities(probe_transport_capabilities());co_await ui;action.IsEnabled(capabilities.confirmed&&capabilities.managedManual);
     if(!capabilities.confirmed||!capabilities.managedManual){settings_message(managed_text(L"The companion has not confirmed managed Local manual setup support.",L"该配套程序未确认支持受管理本地仓库手动设置。"),2);co_return;}
     if(profile_exists(id)){settings_message(managed_text(L"The profile name is already in use.",L"该配置名称已被占用。"),2);co_return;}
-    bool opened=false;try{open_profile(id,false,true);opened=true;}catch(...){settings_message(managed_text(L"Could not open the new managed profile.",L"无法打开新的受管理配置。"),2);}
+    bool opened=false,packedBlocked=false;try{open_profile(id,false,true,[this,&packedBlocked]{packedBlocked=true;show_packed_marker2_owner_notice();});opened=!packedBlocked;}catch(...){settings_message(managed_text(L"Could not open the new managed profile.",L"无法打开新的受管理配置。"),2);}
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     if(managedLauncherTestRequested){managedLauncherOpened=opened;managedLauncherFinished=true;}
 #endif

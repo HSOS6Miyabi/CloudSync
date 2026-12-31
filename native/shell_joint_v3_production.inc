@@ -284,6 +284,7 @@ extern "C" int32_t cs_shell_register_fresh_joint_v3(const wchar_t* root,const ui
             return E_ACCESSDENIED;
 
         const auto id=root_id(root);
+        search_scope_reconcile_pending(root);
         if(!joint_v3_registry_key_absent(id))return E_ACCESSDENIED;
 
         operation="check WinRT ById absence";
@@ -382,6 +383,7 @@ extern "C" int32_t cs_shell_register_fresh_joint_v3(const wchar_t* root,const ui
             std::fprintf(stderr,"CloudSync Explorer fresh V3 registration dual readback mismatch; preserve evidence\n");
             return E_ACCESSDENIED;
         }
+        search_scope_enroll_verified(root,reinterpret_cast<const uint8_t*>(&expected_identity),sizeof expected_identity);
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
     catch(...){return shell_exception_code();}
@@ -430,6 +432,7 @@ extern "C" int32_t cs_shell_unregister_joint_v3(const wchar_t* root,const uint8_
                     result=E_ACCESSDENIED;return;
                 }
 
+                search_scope_prepare_detach(root,reinterpret_cast<const uint8_t*>(&expected_identity),sizeof expected_identity);
                 for(int attempt=0;attempt<3;++attempt){
                     if(!joint_v3_registry_key_absent(id)){
                         try{StorageProviderSyncRootManager::Unregister(id);}
@@ -463,6 +466,7 @@ extern "C" int32_t cs_shell_unregister_joint_v3(const wchar_t* root,const uint8_
                     const auto cf_absent=cs_sync_root_definitely_absent(root);
                     if(joint_v3_registry_key_absent(id)&&by_id_absent&&by_folder_absent&&cf_absent==S_OK&&
                        identity(held.h,expected_volume,expected_file)&&same_path(final_name(held.h),initial_name)){
+                        search_scope_cleanup_after_detach(root);
                         result=S_OK;return;
                     }
                     Sleep(200*(attempt+1));
@@ -856,6 +860,7 @@ extern "C" int32_t cs_shell_rejoin_retired_joint_v3(
             return E_ACCESSDENIED;
 
         const auto id=root_id(root);
+        search_scope_reconcile_pending(root);
         if(!joint_v3_registry_key_absent(id))return E_ACCESSDENIED;
 
         operation="check WinRT ById absence before rejoin";
@@ -961,6 +966,7 @@ extern "C" int32_t cs_shell_rejoin_retired_joint_v3(
             std::fprintf(stderr,"CloudSync Explorer rejoined V3 registration dual readback mismatch; preserve evidence\n");
             return E_ACCESSDENIED;
         }
+        search_scope_enroll_verified(root,reinterpret_cast<const uint8_t*>(&expected_identity),sizeof expected_identity);
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
     catch(...){return shell_exception_code();}

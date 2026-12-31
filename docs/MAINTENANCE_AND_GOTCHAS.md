@@ -193,3 +193,11 @@
 - **C++ / WinUI 3 构建**：必须在 `vcvars64.bat` 初始化的环境中调用 CMake + Ninja（`windows/build-release`）；运行 `CloudSyncIpcTest.exe <cloudsync.exe>`、`CloudSyncShellTest.exe <CloudSyncShell.dll>`、`CloudSyncThumbnailTest.exe <CloudSyncThumbnail.dll> <png>` 时需传入对应产物路径。
 - **图标资源 `app.rc.res` 陈旧陷阱（Ninja）**：`app.rc` 通过 `configure_file` 生成，若未声明 `OBJECT_DEPENDS` 列出 `cloudsync.ico` 与全部 `state-*.ico`，即使 `make-assets.ps1` 重新生成了新图标，Ninja 也不会重编 `app.rc.res`，导致窗口与托盘仍嵌着旧图标。`windows/CMakeLists.txt` 已补齐 `OBJECT_DEPENDS`；若手动替换过资产，确认 `app.rc.res` 时间戳晚于 `cloudsync.ico`。
 - **Go 挂载辅助测试**：`mount-helper/` 使用 `go test ./...`。
+
+## Windows 消息弹窗准则
+
+经典消息框不用于产品及安装器。仅当当前活动 WinUI 3 窗口有有效 XamlRoot 且可安全显示非阻塞对话框时使用 ContentDialog；启动之前、窗口销毁后、无 WinUI 上下文的 Shell Host/原生入口和安装器使用 TaskDialog（Inno Setup 使用内置 TaskDialog API）。保留错误/警告/确认语义、本地化标题和说明，有取消或拒绝语义时不得默认执行。静默安装不弹窗，保留既有退出码。现代弹窗失败时记录或通过已有应用内入口报告，不退回经典消息框。维护 UI 时同步更新本文件和 AGENTS.md，并运行 tests/no-classic-messageboxes.ps1。
+
+涉及已有一次性 SyncRootManager 权限修复时，先用原生 TaskDialog 的命令链接说明目的；修复操作呈现 Windows 盾牌图标，将「修复并继续」置于首位、醒目盾牌并设为默认焦点，「暂不修复」作为次要选项；选择继续后仍需系统 UAC 的独立确认。UAC 被拒绝或无法完成时给对应的现代警告；不再自动循环提权，不把一般失败误报为用户拒绝。无 WinUI 上下文的原生 Rust/C++ 调用同样需要嵌入 Common Controls v6 激活清单。
+
+安装器结束进程确认默认收起具体进程清单，正文保留数量、操作后果及不能自动结束进程的警告。只有明确选择继续才执行既有结束进程逻辑。交互安装在 PrepareToInstall 预检全过程显示实际阶段和不确定时长的活动条，退出或发生错误后隐藏；不得伪造百分比，也不为静默安装增加 UI。

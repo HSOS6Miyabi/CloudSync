@@ -44,6 +44,7 @@ extern "C"{
     fn cs_mark_local_outside(root:*const u16,p:*const u16,volume:u64,file:u64)->i32;
     fn cs_exclusion_pin(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
     fn cs_provider_status(p:*mut c_void,status:i32)->i32;
+    fn cs_provider_search_maintenance(p:*mut c_void,advice:*mut i32)->i32;
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
     fn cs_report_hydration_progress(request:*const c_void,completed:u64,total_hint:u64);
@@ -1104,6 +1105,17 @@ fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<M
     };
     Ok(Some(witness))
 }
+// Shared worker-only maintenance, advisory events do not alter sync status.
+pub(crate) fn provider_search_maintenance(ptr:*mut c_void){
+    let mut value=-1;
+    if unsafe{cs_provider_search_maintenance(ptr,&mut value)}!=0{return;}
+    let status=match value{
+        0=>"scope_included",1=>"deferred_service",2=>"service_disabled",3=>"service_missing",
+        4=>"service_unavailable",5=>"not_content_indexed",6=>"scope_excluded",
+        7=>"receipt_ambiguous",8=>"root_unqualified",9=>"query_unavailable",10=>"scope_missing_manual",_=>return,
+    };
+    crate::sync_protocol::emit_provider_notice("cloudsync","search-readiness-v1",&serde_json::json!({"state":status}));
+}
 pub struct Provider{ptr:*mut c_void,pub(crate) directories:DirectoryFeedback,startup_feedback:std::cell::Cell<bool>,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
@@ -1126,9 +1138,11 @@ impl Provider{
             return Err(err);
         }
         connection_checkpoint("ready");
+        provider_search_maintenance(ptr);
         Ok(Self{ptr,directories:Default::default(),startup_feedback:std::cell::Cell::new(true),_net:Some(net),_machine_witness:machine_witness})
     }
-    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);}
+    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
@@ -1593,9 +1607,11 @@ impl ResticCloud{
             return Err(err);
         }
         connection_checkpoint("ready");
+        provider_search_maintenance(ptr);
         Ok(Self{ptr,directories:Default::default(),_session:Some(context),_machine_witness:machine_witness})
     }
-    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);}
+    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
@@ -1801,9 +1817,11 @@ impl WpsCloud{
         connection_checkpoint("scope");
         (provider.scope,provider.scope_root)=start_selection_scope(root,provider._machine_witness.clone());
         connection_checkpoint("ready");
+        provider_search_maintenance(ptr);
         Ok(provider)
     }
-    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);}
+    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())

@@ -41,6 +41,8 @@ impl Config{
     }
     pub fn fingerprint(&self)->Result<String>{
         let mut identity=self.clone();
+        identity.options.retain(|k,_|!k.starts_with("transform_"));
+        identity.credentials.retain(|k,_|!k.starts_with("transform_"));
         for key in ["multipart_part_mib","multipart_concurrency"]{
             if identity.backend=="s3"{identity.options.remove(key);}
         }
@@ -101,8 +103,12 @@ impl Config{
         // connection. The mapping is saved only; ordinary SFTP stays in use.
         let mapping=sftp_path_mapping::LexicalMapping::from_options(&self.backend,&self.options,&self.credentials)?;
         initialize_tls();
-        let mut options:HashMap<String,String>=self.options.clone().into_iter().collect();
+        let mut options:HashMap<String,String>=self.options.iter()
+            .filter(|(k,_)|!k.starts_with("transform_"))
+            .map(|(k,v)|(k.clone(),v.clone()))
+            .collect();
         for (k,v) in &self.credentials{
+            if k.starts_with("transform_"){continue;}
             options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);
         }
         let multipart=if self.backend=="s3"{

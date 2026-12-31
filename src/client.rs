@@ -1734,6 +1734,8 @@ impl Client{
                 let _=wait_event(&mut rx);continue;
             }
             if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
+            #[cfg(windows)]
+            if let Some(provider)=&self.cloud{provider.maintain_search_index();}
             let manual=controls.take_sync(observation.paused)?;
             let force=manual||self.review.requested()||last.elapsed()>Duration::from_secs(900);
             if self.review.pending(){self.idle=None;}

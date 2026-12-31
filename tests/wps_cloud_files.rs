@@ -138,6 +138,7 @@ struct State {
     blob_corrupt: bool,
     bump_revision_on_blob: Option<i64>,
     blob_response_delay_ms: u64,
+    blob_body_pace_ms: u64,
     upload_response_delay_ms: u64,
     upload_read_delay_ms: u64,
     observation_gate: Option<Arc<ObservationGate>>,
@@ -180,6 +181,7 @@ impl State {
             blob_corrupt: false,
             bump_revision_on_blob: None,
             blob_response_delay_ms: 0,
+            blob_body_pace_ms: 0,
             upload_response_delay_ms: 0,
             upload_read_delay_ms: 0,
             observation_gate: None,
@@ -562,6 +564,12 @@ impl MockWps {
     fn set_blob_response_delay(&self, delay_ms: u64) {
         lock(&self.state).blob_response_delay_ms = delay_ms;
     }
+    // Test-only: pace small range bodies after the unchanged HTTP headers.
+    // Cap both delay and body size to preserve the fixture's bounded lease.
+    fn set_blob_body_pace(&self, delay_ms: u64) {
+        assert!(delay_ms <= 400);
+        lock(&self.state).blob_body_pace_ms = delay_ms;
+    }
     fn set_upload_response_delay(&self, delay_ms:u64){
         lock(&self.state).upload_response_delay_ms=delay_ms;
     }
@@ -740,6 +748,10 @@ fn read_request(stream: &mut TcpStream,upload_delay_ms:u64,observation:Option<&O
 }
 
 fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Result<()> {
+    write_response_paced(stream, response, 0)
+}
+
+fn write_response_paced(stream: &mut TcpStream, response: HttpResponse, body_pace_ms: u64) -> std::io::Result<()> {
     let reason = match response.status {
         200 => "OK", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized",
         404 => "Not Found", 416 => "Range Not Satisfiable", 500 => "Internal Server Error", _ => "Status",
@@ -751,6 +763,22 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
         out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
     }
     out.extend_from_slice(b"\r\n");
+    // Only an explicitly paced, small successful range can be streamed slowly.
+    // All ordinary replies and size/truncation fixtures retain their exact old path.
+    if body_pace_ms > 0 && response.status == 206 &&
+        response.body.len() <= 256 * 1024 && declared == response.body.len() {
+        stream.set_nodelay(true)?;
+        stream.write_all(&out)?;
+        let mut chunks = response.body.chunks(16 * 1024).peekable();
+        while let Some(chunk) = chunks.next() {
+            stream.write_all(chunk)?;
+            stream.flush()?;
+            if chunks.peek().is_some() {
+                thread::sleep(Duration::from_millis(body_pace_ms));
+            }
+        }
+        return Ok(());
+    }
     out.extend_from_slice(&response.body);
     stream.write_all(&out)?;
     stream.flush()
@@ -764,6 +792,7 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()
     // Do not hold the mock State mutex across the observation pause.
     let Some(request) = read_request(&mut stream,upload_delay,observation.as_deref())? else { return Ok(()) };
     let response = handle(state, &request);
+    let mut body_pace_ms = 0;
     if request.path.starts_with("/blob/") {
         // Deterministically race the selected revision after constructing
         // the bytes but before allowing the client to receive them.
@@ -772,6 +801,7 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()
             if let Some(id)=st.bump_revision_on_blob.take() {
                 st.nodes.get_mut(&id).unwrap().fver+=1;
             }
+            body_pace_ms = st.blob_body_pace_ms;
             st.blob_response_delay_ms
         };
         if delay > 0 {
@@ -781,7 +811,7 @@ fn serve(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<()
         let delay=lock(state).upload_response_delay_ms;
         if delay>0{thread::sleep(Duration::from_millis(delay));}
     }
-    write_response(&mut stream, response)
+    write_response_paced(&mut stream, response, body_pace_ms)
 }
 
 fn json_body(req: &HttpRequest) -> Result<Value, String> {
@@ -805,13 +835,13 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
     let path = req.path.as_str();
     if let Some(rest) = path.strip_prefix("/blob/") {
         let Some(file_id) = parse_file_id(rest) else { return HttpResponse::json(400, json!({"error": "bad blob"})) };
-        let Some(node) = st.nodes.get(&file_id).cloned() else { return HttpResponse::json(404, json!({"error": "missing blob"})) };
+        let Some(node) = st.nodes.get(&file_id) else { return HttpResponse::json(404, json!({"error": "missing blob"})) };
         let cookie = req.header("cookie").map(str::to_owned);
         let range = req.header("range").map(str::to_owned);
         if st.force_200 || range.is_none() {
             let status = if st.blob_full_206 { 206 } else { 200 };
             let total = node.content.len();
-            let mut body = node.content;
+            let mut body = node.content.clone();
             if st.blob_corrupt && !body.is_empty() {
                 body[0] ^= 0xff;
             }
@@ -842,8 +872,10 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
             return HttpResponse::json(416, json!({"error": "range"})).with_header("Content-Range", format!("bytes */{total}"));
         }
         let end = end.min(total - 1);
+        // Clone only the requested range, not the whole synthetic large object.
+        let body = node.content[start..=end].to_vec();
         st.blob_requests.push(BlobRequest { file_id, range, cookie, status: 206 });
-        let response = HttpResponse::bytes(206, node.content[start..=end].to_vec());
+        let response = HttpResponse::bytes(206, body);
         return if st.omit_content_range { response } else { response.with_header("Content-Range", format!("bytes {start}-{end}/{total}")) };
     }
     if let Some(token) = path.strip_prefix("/upload/") {
@@ -1176,10 +1208,12 @@ fn baseline_paths(state: &std::path::Path) -> Vec<String> {
 fn remote_excluded_and_hidden_items_are_untouched_and_not_baselined() {
     let mock = MockWps::start();
     let keep = mock.add_file(0, "keep.txt", &data(71, 300));
+    let dot_config = mock.add_file(0, ".config", &data(75, 64));
+    let dot_jpg = mock.add_file(0, ".jpg", &data(76, 80));
     let temp = mock.add_file(0, "notes.tmp", &data(72, 120));
     let docs = mock.add_folder(0, "docs");
     let guide = mock.add_file(docs, "guide.txt", &data(73, 400));
-    let hidden = mock.add_file(0, ".hidden.txt", &data(74, 90));
+    let hidden = mock.add_file(0, ".cloudsync-tmp", &data(74, 90));
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
     std::fs::create_dir(&root).unwrap();
@@ -1188,18 +1222,24 @@ fn remote_excluded_and_hidden_items_are_untouched_and_not_baselined() {
     sync.sync(true).unwrap();
     let team = root.join("Team");
     assert_eq!(std::fs::read(team.join("keep.txt")).unwrap(), data(71, 300));
+    assert_eq!(std::fs::read(team.join(".config")).unwrap(), data(75, 64), "extension-only dotfiles must sync");
+    assert_eq!(std::fs::read(team.join(".jpg")).unwrap(), data(76, 80), "extension-only dotfiles must sync");
     assert!(team.join("docs").join("guide.txt").exists());
     assert!(!team.join("notes.tmp").exists(), "default *.tmp exclusion must not download remotely");
-    assert!(!team.join(".hidden.txt").exists(), "dot-prefixed remote entries stay cloud-only");
+    assert!(!team.join(".cloudsync-tmp").exists(), "reserved .cloudsync-* remote entries stay cloud-only");
     let baseline = baseline_paths(&state);
     assert!(baseline.iter().any(|p| p == "Team/keep.txt"));
+    assert!(baseline.iter().any(|p| p == "Team/.config"));
+    assert!(baseline.iter().any(|p| p == "Team/.jpg"));
     assert!(baseline.iter().any(|p| p == "Team/docs/guide.txt"));
-    assert!(!baseline.iter().any(|p| p.contains("notes.tmp") || p.contains(".hidden")), "{baseline:?}");
+    assert!(!baseline.iter().any(|p| p.contains("notes.tmp") || p.contains(".cloudsync-tmp")), "{baseline:?}");
     // A second pass must not turn the skipped remote items into remote deletions.
     sync.sync(true).unwrap();
     assert_eq!(mock.content(temp), data(72, 120));
     assert_eq!(mock.content(hidden), data(74, 90));
     assert_eq!(mock.content(keep), data(71, 300));
+    assert_eq!(mock.content(dot_config), data(75, 64));
+    assert_eq!(mock.content(dot_jpg), data(76, 80));
     assert!(!team.join("notes.tmp").exists());
 
     // Excluding an already-synced directory leaves both sides untouched and

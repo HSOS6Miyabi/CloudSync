@@ -239,6 +239,8 @@ pub(super) fn parse_rfc3339(s: &str) -> Option<SystemTime> {
 struct Record {
     local: Entry,
     remote: Item,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored_codec: Option<String>,
 }
 
 impl Item {
@@ -346,6 +348,7 @@ impl Drive {
             client,
             scope,
             account,
+            transforms,
         } = self;
         let w = Workspace::open(root, state)?;
         let (local_tx, mut local_rx) = crate::observer::wake_channel();
@@ -392,7 +395,7 @@ impl Drive {
                 }
                 sync_protocol::emit_sync_start();
                 if !once { review.begin(&w.root,&w.state,observer.as_ref()); }
-                let result = sync::sync_with_review(&client, &w, &scope, &account, delete_local, delete_remote, &mut review);
+                let result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
                 match result {
                     Ok(()) => {
                         last_error = false;

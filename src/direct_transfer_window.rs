@@ -22,6 +22,16 @@ impl Direct {
         c
     }
 
+    // The parallel receipt records a plaintext identity only. Route active
+    // transforms and prior encoded wire identities through apply_measured,
+    // including toggling a previously encoded object back to plaintext.
+    pub(super) fn plain_file_batch_eligible(&self, path: &str) -> Result<bool> {
+        if self.transforms.as_ref().map(|tx| tx.active_for_path(path)).transpose()?.unwrap_or(false) {
+            return Ok(false);
+        }
+        Ok(self.load_oneway_transform(path)?.is_none())
+    }
+
     pub(super) fn flush_files(
         &self,
         pool: &mut FileBatches,
@@ -41,6 +51,9 @@ impl Direct {
         let mut witnesses = Vec::new();
         let targets: Vec<_> = jobs.iter().map(|(p, _, _)| Self::remote_path(p)).collect();
         for ((p, e, old), dest) in jobs.iter().zip(&targets) {
+            // No raw source or prior logical hash may enter this route when
+            // a codec or previously encoded wire witness is required.
+            ensure!(self.plain_file_batch_eligible(p)?, "Direct batch requires plaintext source and predecessor: {p}");
             ensure!(
                 e.kind == "file"
                     && e.valid()
@@ -167,7 +180,7 @@ impl Direct {
                     stamp.file && stamp.size == e.size,
                     "uploaded file length mismatch"
                 );
-                self.commit_publication(p, e, old, stamp, lease, moved, attempt, s3, None)
+                self.commit_publication(p, e, old, stamp, None, lease, moved, attempt, s3, None)
             })();
             if let Err(error) = result {
                 failure.get_or_insert(error);

@@ -202,7 +202,9 @@ fn proposed_baseline(db:&Connection,state:&Path,r:&Record,remaining:&mut u64)->R
         parents.verify()?;
         Some((path,parents,archive,got))
     }else{None};
-    let value=Baseline{upload_revision:revision,kind:"file".into(),hash:f.hash.clone(),size:f.size,
+    // The v1 replacement journal does not persist a codec witness. Match
+    // Baseline::from_parts: None means unknown/legacy, not known plaintext.
+    let value=Baseline{upload_revision:revision,stored_codec:None,kind:"file".into(),hash:f.hash.clone(),size:f.size,
         local_mtime:f.modified,local_file_key:f.legacy.clone(),group_id:r.remote.group,remote_id:r.remote.file,
         parent_id:r.remote.parent,remote_name:r.remote.name.clone(),fver:r.remote.version,
         remote_mtime:r.remote.mtime,remote_size:r.remote.stored_size,fsha:r.remote.stored_sha1.clone()};

@@ -292,6 +292,7 @@ struct DirCache {
 struct BridgeState {
     root: Root,
     dirs: HashMap<(i64, i64), DirCache>,
+    ext_rules: crate::extension_rules::SuffixRules,
 }
 
 #[derive(Clone, Debug)]
@@ -318,11 +319,12 @@ struct WpsBridgeCore {
     state: tokio::sync::Mutex<BridgeState>,
     token: String,
     read_only: bool,
+    ext_rules: crate::extension_rules::SuffixRules,
 }
 
 impl BridgeState {
     fn new(root: Root) -> Self {
-        Self { root, dirs: HashMap::new() }
+        Self { root, dirs: HashMap::new(), ext_rules: crate::extension_rules::SuffixRules::default() }
     }
 }
 
@@ -407,8 +409,13 @@ impl WpsBridgeCore {
             state.dirs.clear();
         }
 
+        let ext_rules = match config.options.get("extension_rules").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(raw) => crate::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for WPS mount bridge")?,
+            None => crate::extension_rules::worker().clone(),
+        };
+        state.ext_rules = ext_rules.clone();
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        Ok(Self { ops, state: tokio::sync::Mutex::new(state), token, read_only })
+        Ok(Self { ops, state: tokio::sync::Mutex::new(state), token, read_only, ext_rules })
     }
 }
 
@@ -506,6 +513,20 @@ fn find_child(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, p
     Ok(cache.children.get(idx).cloned())
 }
 
+fn find_child_ext(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, name: &str, ext_rules: &crate::extension_rules::SuffixRules, fresh: bool) -> Result<Option<WpsFile>, ApiError> {
+    if let Some(hit) = find_child(ops, state, group, parent_id, name, fresh)? {
+        return Ok(Some(hit));
+    }
+    if ext_rules.active() {
+        if let Ok(mapped) = ext_rules.stored(name, crate::processor_policy::NameMode::Plain) {
+            if mapped.as_ref() != name {
+                return find_child(ops, state, group, parent_id, mapped.as_ref(), fresh);
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn temporary_move_name(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, file_id: i64) -> Result<String, ApiError> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     for round in 0..32u32 {
@@ -566,9 +587,14 @@ fn resolve(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, raw: &str, fresh
             (entry.group, entry.folder_id, 1usize)
         }
     };
+    let ext_rules = state.ext_rules.clone();
     for (i, part) in parts.iter().enumerate().skip(start) {
         let is_last = i + 1 == parts.len();
-        let Some(file) = find_child(ops, state, group, parent, part, fresh)? else { return Ok(None) };
+        let Some(file) = (if is_last {
+            find_child_ext(ops, state, group, parent, part, &ext_rules, fresh)?
+        } else {
+            find_child(ops, state, group, parent, part, fresh)?
+        }) else { return Ok(None) };
         let actual_group = if file.groupid != 0 { file.groupid } else { group };
         if is_last {
             return Ok(Some(Resolved::Node(Located { group: actual_group, parent_group: group, parent_id: parent, file })));
@@ -672,9 +698,17 @@ fn logical_size(ops: &Arc<dyn WpsMountOps>, group: i64, file: &WpsFile) -> Resul
     ops.logical_size(group, file).map_err(ApiError::from_wps)
 }
 
-fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located) -> Result<Value, ApiError> {
-    let name = if loc.file.fname.is_empty() { String::new() } else { loc.file.fname.clone() };
+fn node_json(ops: &Arc<dyn WpsMountOps>, loc: &Located, ext_rules: &crate::extension_rules::SuffixRules) -> Result<Value, ApiError> {
     let is_dir = loc.file.is_folder();
+    let name = if loc.file.fname.is_empty() {
+        String::new()
+    } else if !is_dir && ext_rules.active() {
+        ext_rules.logical(&loc.file.fname, crate::processor_policy::NameMode::Plain, None)
+            .map(|c| c.to_owned())
+            .unwrap_or_else(|_| loc.file.fname.clone())
+    } else {
+        loc.file.fname.clone()
+    };
     let size = logical_size(ops, loc.group, &loc.file)?;
     Ok(entry_json(&name, hash_id(&["wps", &loc.group.to_string(), &loc.file.id.to_string()]), size, modified_unix(&loc.file), is_dir))
 }
@@ -689,7 +723,7 @@ fn virtual_entry_json(e: &VirtualEntry) -> Value {
     )
 }
 
-fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64) -> Result<Vec<Value>, ApiError> {
+fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i64, parent_id: i64, ext_rules: &crate::extension_rules::SuffixRules) -> Result<Vec<Value>, ApiError> {
     ensure_dir_loaded(ops, state, group, parent_id, false)?;
     let children = state.dirs.get(&(group, parent_id)).map(|c| c.children.clone()).unwrap_or_default();
     let mut out = Vec::with_capacity(children.len());
@@ -697,12 +731,42 @@ fn list_dir_entries(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: 
         let actual = if file.groupid != 0 { file.groupid } else { group };
         let is_dir = file.is_folder();
         let size = logical_size(ops, actual, file)?;
-        out.push(entry_json(&file.fname, hash_id(&["wps", &actual.to_string(), &file.id.to_string()]), size, modified_unix(file), is_dir));
+        let display_name = if !is_dir && ext_rules.active() {
+            ext_rules.logical(&file.fname, crate::processor_policy::NameMode::Plain, None)
+                .map(|c| c.to_owned())
+                .unwrap_or_else(|_| file.fname.clone())
+        } else {
+            file.fname.clone()
+        };
+        out.push(entry_json(&display_name, hash_id(&["wps", &actual.to_string(), &file.id.to_string()]), size, modified_unix(file), is_dir));
     }
     Ok(out)
 }
 
 impl WpsBridgeCore {
+    /// Resolve an in-mount `.strm` file target (including OpenList `http(s)://<host>/d/...`).
+    fn resolve_strm_rel(&self, state: &mut BridgeState, rel: &str) -> Result<String, ApiError> {
+        if !crate::links::is_strm_name(rel) {
+            return Ok(rel.to_owned());
+        }
+        let resolved = crate::links::resolve_strm_chain(rel, |cur| {
+            let located = match resolve(&self.ops, state, cur, false).ok()?? {
+                Resolved::Node(loc) => loc,
+                _ => return None,
+            };
+            if located.file.is_folder() {
+                return None;
+            }
+            let size = located.file.fsize.max(0) as u64;
+            if size == 0 || size > crate::links::MAX_STRM_BYTES {
+                return None;
+            }
+            let bytes = self.ops.read_range(located.group, located.file.id, 0, size as usize, Some(size)).ok()?;
+            String::from_utf8(bytes).ok()
+        });
+        Ok(resolved.unwrap_or_else(|| rel.to_owned()))
+    }
+
     /// `stat` handler logic. A cache miss refreshes its parent listing once so
     /// newly created remote files appear without waiting for the TTL.
     fn stat(&self, raw: &str) -> Result<Value, ApiError> {
@@ -711,24 +775,26 @@ impl WpsBridgeCore {
         if rel.is_empty() {
             return Ok(self.root_entry(&state));
         }
-        let resolved = match resolve(&self.ops, &mut state, &rel, false)? {
+        let effective = self.resolve_strm_rel(&mut state, &rel)?;
+        let resolved = match resolve(&self.ops, &mut state, &effective, false)? {
             Some(r) => Some(r),
-            None => resolve(&self.ops, &mut state, &rel, true)?,
+            None => resolve(&self.ops, &mut state, &effective, true)?,
         };
         match resolved {
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}"))),
             Some(Resolved::Root) => Ok(self.root_entry(&state)),
             Some(Resolved::VirtualEntry { index }) => Ok(virtual_entry_json(virtual_entry(&state, index)?)),
-            Some(Resolved::Node(loc)) => node_json(&self.ops, &loc),
+            Some(Resolved::Node(loc)) => node_json(&self.ops, &loc, &self.ext_rules),
         }
     }
 
     fn list(&self, raw: &str) -> Result<Value, ApiError> {
         let mut state = self.lock()?;
         let rel = validate_rel(raw)?;
-        let resolved = match resolve(&self.ops, &mut state, &rel, false)? {
+        let effective = self.resolve_strm_rel(&mut state, &rel)?;
+        let resolved = match resolve(&self.ops, &mut state, &effective, false)? {
             Some(r) => Some(r),
-            None => resolve(&self.ops, &mut state, &rel, true)?,
+            None => resolve(&self.ops, &mut state, &effective, true)?,
         };
         let entries = match resolved {
             None => return Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}"))),
@@ -739,18 +805,18 @@ impl WpsBridgeCore {
                 }
                 Root::Real { group, folder_id } => {
                     let (group, folder_id) = (*group, *folder_id);
-                    list_dir_entries(&self.ops, &mut state, group, folder_id)?
+                    list_dir_entries(&self.ops, &mut state, group, folder_id, &self.ext_rules)?
                 }
             },
             Some(Resolved::VirtualEntry { index }) => {
                 let e = virtual_entry(&state, index)?.clone();
-                list_dir_entries(&self.ops, &mut state, e.group, e.folder_id)?
+                list_dir_entries(&self.ops, &mut state, e.group, e.folder_id, &self.ext_rules)?
             }
             Some(Resolved::Node(loc)) => {
                 if !loc.file.is_folder() {
                     return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("not a WPS folder: {raw}")));
                 }
-                list_dir_entries(&self.ops, &mut state, loc.group, loc.file.id)?
+                list_dir_entries(&self.ops, &mut state, loc.group, loc.file.id, &self.ext_rules)?
             }
         };
         Ok(json!({"entries": entries}))
@@ -762,6 +828,7 @@ impl WpsBridgeCore {
         if rel.is_empty() {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
         }
+        let rel = self.resolve_strm_rel(&mut state, &rel)?;
         let mut last_error: Option<ApiError> = None;
         for attempt in 0..2 {
             let located = match resolve(&self.ops, &mut state, &rel, attempt > 0)? {
@@ -853,7 +920,7 @@ impl WpsBridgeCore {
                 }
                 Err(err) => return Err(err),
             };
-            let existing = match find_child(&self.ops, &mut state, group, parent_id, &name, true) {
+            let existing = match find_child_ext(&self.ops, &mut state, group, parent_id, &name, &self.ext_rules, true) {
                 Ok(v) => v,
                 Err(err) if attempt == 0 && retryable(err.status) => {
                     state.dirs.clear();
@@ -870,7 +937,14 @@ impl WpsBridgeCore {
                     return Err(ApiError::new(StatusCode::CONFLICT, format!("already exists: {raw}")));
                 }
             }
-            match self.ops.upload_file(group, parent_id, &name, tmp, existing.as_ref()) {
+            let upload_name = match &existing {
+                Some(file) => file.fname.clone(),
+                None if self.ext_rules.active() => self.ext_rules.stored(&name, crate::processor_policy::NameMode::Plain)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| name.clone()),
+                None => name.clone(),
+            };
+            match self.ops.upload_file(group, parent_id, &upload_name, tmp, existing.as_ref()) {
                 Ok(_) => {
                     state.dirs.remove(&(group, parent_id));
                     return Ok(());

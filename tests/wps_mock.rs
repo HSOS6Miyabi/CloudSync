@@ -1377,7 +1377,7 @@ fn json_object(req: &HttpRequest) -> Result<Value, String> {
 }
 
 fn validate_file_name(name: &str) -> Result<(), String> {
-    if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err(format!("invalid WPS file name {name:?}"));
     }
     Ok(())
@@ -7993,4 +7993,121 @@ fn owned_loopback_extension_rules_map_file_names_only_and_survive_rename_reopen(
     assert_eq!(conflicting_remote.server.child(ROOT_ID, "x.EXE").unwrap().content, b"unmapped remote name");
     assert_eq!(conflicting_remote.server.child(ROOT_ID, "x.EXE.csy").unwrap().content, b"mapped remote name");
     assert!(conflicting_remote.server.commits().is_empty(), "remote projection conflict must not publish a write");
+}
+
+#[test]
+fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    h.write_local("Root/.config", b"dot config bytes");
+    h.write_local("Root/.jpg", b"dot jpg bytes");
+    h.write_local("Root/.cloudsync-tmp", b"internal staging stays local");
+    h.write_local("Root/tool.EXE", b"shorthand clsy payload");
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_extension_rules(cloudsync::extension_rules::SuffixRules::parse("exe").unwrap()).unwrap();
+    sync.sync(false).expect("sync shorthand clsy and extension-only dotfiles");
+    assert_eq!(h.server.child(ROOT_ID, ".config").unwrap().content, b"dot config bytes");
+    assert_eq!(h.server.child(ROOT_ID, ".jpg").unwrap().content, b"dot jpg bytes");
+    assert!(h.server.child(ROOT_ID, ".cloudsync-tmp").is_none(), "reserved .cloudsync-* must stay excluded");
+    assert_eq!(h.server.child(ROOT_ID, "tool.EXE.clsy").unwrap().content, b"shorthand clsy payload");
+    assert!(h.server.child(ROOT_ID, "tool.EXE").is_none());
+
+    // Rename an extension-only dotfile and confirm it settles cleanly.
+    std::fs::rename(h.root.join("Root/.config"), h.root.join("Root/.env")).unwrap();
+    sync.sync(false).expect("rename dotfile");
+    assert!(h.server.child(ROOT_ID, ".config").is_none());
+    assert_eq!(h.server.child(ROOT_ID, ".env").unwrap().content, b"dot config bytes");
+    let creates_before = state_lock(&h.server.state).create_update_bodies.len();
+    drop(sync);
+    let mut reopened = h.open_parallel_no_rapid();
+    reopened.set_extension_rules(cloudsync::extension_rules::SuffixRules::parse("exe").unwrap()).unwrap();
+    reopened.sync(false).expect("reopen dotfile + clsy must stay settled");
+    assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_before);
+}
+
+#[test]
+fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
+    use wps365_sdk::transform::{zstd_decompress, RcloneCrypt, CRYPT_MAGIC};
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    if !cfg!(feature = "owned-wps-loopback-fixture") {
+        return;
+    }
+
+    // Phase 1: sync plaintext files (including extension-only dotfile).
+    let plain_a = b"legacy plaintext file a".to_vec();
+    let plain_dot = b"legacy dotfile config".to_vec();
+    h.write_local("Root/a.txt", &plain_a);
+    h.write_local("Root/.config", &plain_dot);
+    {
+        let mut s = h.open_parallel_no_rapid();
+        s.sync(false).expect("phase 1 plaintext sync");
+    }
+    assert_eq!(h.server.child(ROOT_ID, "a.txt").unwrap().content, plain_a);
+    assert_eq!(h.server.child(ROOT_ID, ".config").unwrap().content, plain_dot);
+
+    // Phase 2: enable zstd + crypt on the SAME workspace & existing wps-sync.db.
+    let mut on_cfg = h.config.clone();
+    on_cfg.options.insert("transform_compress".into(), "zstd".into());
+    on_cfg.options.insert("transform_encrypt".into(), "true".into());
+    on_cfg.options.insert("transform_crypt_password".into(), "dynamic-toggle-key-1234".into());
+    let plain_b = b"dynamic encrypted zstd payload; ".repeat(200);
+    h.write_local("Root/b.txt", &plain_b);
+    let creates_before_b = state_lock(&h.server.state).create_update_bodies.len();
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    {
+        let mut s = WpsSync::open_owned_sync_fixture(
+            &h.temp,
+            &h.server.fixture_listener,
+            OwnedSyncFixture::Transform(&on_cfg),
+        )
+        .expect("reopen existing workspace with transforms enabled must NOT fail TransformMismatch");
+        s.sync(false).expect("phase 2 encrypted upload");
+    }
+    let node_b = h.server.child(ROOT_ID, "b.txt").expect("uploaded b.txt");
+    assert!(node_b.content.starts_with(CRYPT_MAGIC), "b.txt must be encrypted on WPS");
+    let crypt = RcloneCrypt::new("dynamic-toggle-key-1234", None).unwrap();
+    let mut inner = Vec::new();
+    crypt.decrypt(&node_b.content[..], &mut inner).unwrap();
+    let mut dec_b = Vec::new();
+    zstd_decompress(&inner[..], &mut dec_b).unwrap();
+    assert_eq!(dec_b, plain_b);
+    assert_eq!(
+        state_lock(&h.server.state).create_update_bodies.len(),
+        creates_before_b + 1,
+        "only b.txt should upload; a.txt and .config must stay untouched"
+    );
+
+    // Phase 3: toggle transforms OFF (keeping crypt key) on the SAME workspace.
+    let mut off_cfg = h.config.clone();
+    off_cfg.options.insert("transform_compress".into(), "off".into());
+    off_cfg.options.insert("transform_encrypt".into(), "false".into());
+    off_cfg.options.insert("transform_crypt_password".into(), "dynamic-toggle-key-1234".into());
+    let plain_c = b"post-toggle plaintext file c".to_vec();
+    h.write_local("Root/c.txt", &plain_c);
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    {
+        let mut s = WpsSync::open_owned_sync_fixture(
+            &h.temp,
+            &h.server.fixture_listener,
+            OwnedSyncFixture::Transform(&off_cfg),
+        )
+        .expect("reopen with transforms toggled OFF (key kept) must succeed");
+        s.sync(false).expect("phase 3 plaintext upload");
+    }
+    assert_eq!(h.server.child(ROOT_ID, "c.txt").unwrap().content, plain_c);
+    assert!(h.server.child(ROOT_ID, "b.txt").unwrap().content.starts_with(CRYPT_MAGIC));
+
+    // Phase 4: changing to a DIFFERENT crypt password while encrypted rows exist MUST fail closed.
+    let mut bad_key_cfg = on_cfg.clone();
+    bad_key_cfg.options.insert("transform_crypt_password".into(), "WRONG-different-key-9999".into());
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    {
+        let res = WpsSync::open_owned_sync_fixture(
+            &h.temp,
+            &h.server.fixture_listener,
+            OwnedSyncFixture::Transform(&bad_key_cfg),
+        );
+        assert!(res.is_err(), "changing active encryption key with existing encrypted rows must fail closed");
+    }
 }

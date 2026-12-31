@@ -144,10 +144,22 @@ pub(super) fn fetch(
     work: &Path,
     progress: Option<&TransferProgress>,
 ) -> Result<wps365_sdk::Download> {
+    fetch_with_codec(client, node, path, None, work, progress)
+}
+
+pub(super) fn fetch_with_codec(
+    client: &WpsClient,
+    node: &RemoteNode,
+    path: &str,
+    recorded_codec: Option<&str>,
+    work: &Path,
+    progress: Option<&TransferProgress>,
+) -> Result<wps365_sdk::Download> {
     if pathless_ordinary_transfer_shortcut(
         client.transform_active(),
         client.transform_policy().is_some(),
     ) && WpsSync::placeholder_eligible(path)
+        && recorded_codec.is_none_or(|c| c == "plain")
     {
         let workers = client.transfer_threads(node.size);
         if workers > 1 && node.fsha.len() == 40 && node.fsha.bytes().all(|b| b.is_ascii_hexdigit())
@@ -165,7 +177,7 @@ pub(super) fn fetch(
             progress,
         )
     } else {
-        client.download_to_for_path_with_progress(node.group_id, node.id, path, work, progress)
+        client.download_to_for_path_with_codec(node.group_id, node.id, path, recorded_codec, work, progress)
     }
 }
 
@@ -518,6 +530,7 @@ impl WpsSync {
             self.seed_only_diag_revision = SeedOnlyRevisionObservation::Confirmed;
         }
         let mut base = Baseline::from_parts(&actual, &uploaded, parent_id);
+        base.stored_codec = Some(self.client.codec_tag_for_path(&path)?.to_owned());
         base.upload_revision = Some(upload_revision);
         base.group_id = group_id;
         if let Some(provider) = self.provider.as_ref() {

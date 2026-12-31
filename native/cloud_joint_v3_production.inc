@@ -64,6 +64,7 @@ extern "C" int32_t cs_connect_joint_v3(const wchar_t* root,const uint8_t* expect
         context->read=read;
         context->user=user;
         context->hydration_admission.set_pause_reject(reject_initial!=0);
+        (void)cs_shell_search_scope_capture(root,&context->search_ticket);
         static const CF_CALLBACK_REGISTRATION callbacks[]={
             {CF_CALLBACK_TYPE_FETCH_DATA,fetch},
             {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},

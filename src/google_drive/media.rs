@@ -122,6 +122,13 @@ pub(super) fn open_ordinary_file(path: &Path) -> Result<File> {
 fn verify_ordinary_ancestors(w: &Workspace, target: &Path) -> Result<()> {
     for parent in target.ancestors().skip(1).take_while(|p| *p != w.root) {
         let md = fs::symlink_metadata(parent)?;
+        if crate::links::is_approved_junction(parent, &w.root) {
+            ensure!(
+                fs::metadata(parent)?.is_dir(),
+                "Google Drive approved junction target is not a directory"
+            );
+            continue;
+        }
         ensure!(
             md.is_dir() && !md.file_type().is_symlink(),
             "Google Drive ancestor is not an ordinary directory"
@@ -143,9 +150,39 @@ fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> R
         expected.kind == "file" && expected.valid(),
         "expected an ordinary local file"
     );
+    if let Some((_, bytes, strm_entry)) = crate::links::read_symlink_strm_for_rel(&w.root, path)? {
+        ensure!(
+            strm_entry.same(expected),
+            "local Google Drive symlink .strm changed"
+        );
+        let hashes = transfer(&bytes[..], dst, strm_entry.size)?;
+        ensure!(
+            hashes.entry.same(expected),
+            "local Google Drive symlink .strm content changed during transfer"
+        );
+        return Ok(hashes);
+    }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
-    let src = open_ordinary_file(&target)?;
+    let src = if crate::links::is_approved_hardlink(&target, &w.root) {
+        let f = File::open(&target)?;
+        let md = f.metadata()?;
+        ensure!(
+            md.is_file() && !md.file_type().is_symlink(),
+            "expected an approved hardlink regular file"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            ensure!(
+                md.file_attributes() & 0x400 == 0,
+                "Google Drive refuses reparse points"
+            );
+        }
+        f
+    } else {
+        open_ordinary_file(&target)?
+    };
     let metadata = src.metadata()?;
     ensure!(
         metadata.len() == expected.size,
@@ -181,6 +218,102 @@ pub(super) fn snapshot(
     let hashes = read_local(w, path, expected, &mut out)?;
     drop(out);
     Ok((stage, hashes))
+}
+
+pub(super) fn hash_file(path: &Path) -> Result<Hashes> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut reader = cloudsync_transfer_io::file::Reader::new(&file, 0)?;
+    transfer(&mut reader, io::sink(), size)
+}
+
+pub(super) fn encode_snapshot(
+    w: &Workspace,
+    transforms: &crate::storage_transforms::WorkspaceTransforms,
+    path: &str,
+    source: &super::writes::UploadSource,
+    plain_size: u64,
+) -> Result<Option<(super::writes::UploadSource, Hashes, &'static str)>> {
+    if !transforms.active_for_path(path)? {
+        return Ok(None);
+    }
+    let plain_tmp = tempfile::NamedTempFile::new_in(&w.work)?;
+    {
+        let mut reader = source.reader_at(0)?;
+        let mut writer = cloudsync_transfer_io::file::Writer::new(plain_tmp.as_file(), 0)?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+    }
+    let _ = plain_size;
+    let Some((enc_stage, wire_size, codec)) =
+        transforms.encode_for_path(path, plain_tmp.path(), &w.work)?
+    else {
+        return Ok(None);
+    };
+    let wire_hashes = hash_file(enc_stage.path())?;
+    ensure!(
+        wire_hashes.entry.size == wire_size,
+        "encoded Google Drive stage size mismatch"
+    );
+    let upload = super::writes::UploadSource::create_temp(&w.work)?;
+    {
+        let mut reader = cloudsync_transfer_io::file::Reader::new(enc_stage.as_file(), 0)?;
+        let mut writer = upload.writer()?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+    }
+    Ok(Some((upload, wire_hashes, codec)))
+}
+
+pub(super) fn decode_stage(
+    w: &Workspace,
+    transforms: &crate::storage_transforms::WorkspaceTransforms,
+    path: &str,
+    recorded_codec: Option<&str>,
+    item: &Item,
+    wire: DownloadStage,
+) -> Result<(DownloadStage, Entry, &'static str)> {
+    let decoded_tmp = tempfile::Builder::new()
+        .prefix("google-drive-download-")
+        .rand_bytes(32)
+        .tempfile_in(&w.work)?;
+    let (_, detected) =
+        transforms.decode_to_file(path, recorded_codec, &wire.path, decoded_tmp.path())?;
+    let hashes = hash_file(decoded_tmp.path())?;
+    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
+        decoded_tmp.as_file().set_modified(modified)?;
+    }
+    decoded_tmp.as_file().sync_all()?;
+    w.verify()?;
+    crate::model::sync_dir(&w.work)?;
+    let leaf = decoded_tmp
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid decoded download stage name")?
+        .to_owned();
+    let (_, path) = decoded_tmp.keep().map_err(|err| err.error)?;
+    let stage = DownloadStage {
+        name: leaf,
+        path,
+        journaled: false,
+    };
+    drop(wire);
+    Ok((stage, hashes.entry, detected))
 }
 
 /// Own cleanup between NamedTempFile::keep and the durable apply journal.
@@ -383,6 +516,68 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         assert!(open_ordinary_file(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_decode_stage_and_record_codec_roundtrip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir(&root)?;
+        let w = Workspace::open(&root, &dir.path().join("state"))?;
+        let plain = b"google drive dynamic transform payload";
+        fs::write(root.join("note.txt"), plain)?;
+        let local = w.inspect("note.txt", None, true)?;
+        let (src, _) = snapshot(&w, "note.txt", &local)?;
+
+        let opts = std::collections::BTreeMap::from([
+            ("transform_compress".into(), "zstd".into()),
+            ("transform_encrypt".into(), "true".into()),
+            ("transform_crypt_password".into(), "gd-test-passphrase-1234".into()),
+        ]);
+        let tx = crate::storage_transforms::WorkspaceTransforms::from_config(
+            &opts,
+            &std::collections::BTreeMap::new(),
+        )?
+        .unwrap();
+        let (enc, wire_hashes, codec) = encode_snapshot(&w, &tx, "note.txt", &src, local.size)?.unwrap();
+        assert_eq!(codec, "zstd+crypt");
+
+        let wire_leaf = format!("google-drive-download-{}", "a".repeat(32));
+        let wire_path = w.work.join(&wire_leaf);
+        {
+            let mut r = enc.reader_at(0)?;
+            let mut out = File::create(&wire_path)?;
+            let mut buf = Vec::new();
+            r.read_to_end(&mut buf)?;
+            out.write_all(&buf)?;
+            out.sync_all()?;
+        }
+        assert_ne!(fs::read(&wire_path)?, plain);
+        let item: Item = serde_json::from_value(serde_json::json!({
+            "id": "gd1", "name": "note.txt", "mimeType": "text/plain", "version": "1",
+            "trashed": false, "parents": ["root"], "size": wire_hashes.entry.size.to_string(),
+        }))?;
+        let (dec_stage, dec_entry, detected) = decode_stage(
+            &w,
+            &tx,
+            "note.txt",
+            Some(codec),
+            &item,
+            DownloadStage { name: wire_leaf, path: wire_path, journaled: false },
+        )?;
+        assert_eq!(detected, "zstd+crypt");
+        assert_eq!(dec_entry.size as usize, plain.len());
+        assert_eq!(fs::read(&dec_stage.path)?, plain);
+
+        let record = super::super::Record {
+            local: dec_entry,
+            remote: item,
+            stored_codec: Some(codec.into()),
+        };
+        let encoded = serde_json::to_string(&record)?;
+        let decoded: super::super::Record = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded.stored_codec.as_deref(), Some("zstd+crypt"));
         Ok(())
     }
 }

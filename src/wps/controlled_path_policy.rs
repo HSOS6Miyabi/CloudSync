@@ -463,7 +463,7 @@ fn split_projected_path<'a>(scope: &FreshScopeProjection, path: &'a str) -> Resu
     ensure!(
         !parts.is_empty()
             && parts.len() <= 64
-            && parts.iter().all(|s| !s.is_empty() && !s.starts_with('.')),
+            && parts.iter().all(|s| !s.is_empty() && !crate::model::is_reserved_dot_segment(s)),
         "invalid projected path segments"
     );
     let leaf = parts[parts.len() - 1];

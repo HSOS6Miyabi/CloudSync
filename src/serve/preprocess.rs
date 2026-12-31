@@ -189,6 +189,7 @@ struct Inner {
     compress_level: u32,
     name_mode: NameEncryptionMode,
     name_encoding: NameEncoding,
+    ext_rules: crate::extension_rules::SuffixRules,
     split_mode: SplitMode,
     split_threshold_bytes: u64,
     split_part_bytes: u64,
@@ -282,6 +283,7 @@ impl Preprocessor {
             compress_level: 6,
             name_mode: NameEncryptionMode::Off,
             name_encoding: NameEncoding::Base32,
+            ext_rules: crate::extension_rules::SuffixRules::default(),
             split_mode: SplitMode::Off,
             split_threshold_bytes: DEFAULT_SPLIT_THRESHOLD_BYTES,
             split_part_bytes: DEFAULT_SPLIT_PART_BYTES,
@@ -613,14 +615,24 @@ impl Preprocessor {
             _ => None,
         };
 
+        let ext_rules = match opt("extension_rules").as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => crate::extension_rules::SuffixRules::parse(raw)?,
+            None => crate::extension_rules::worker().clone(),
+        };
+        #[cfg(windows)]
+        let v4_active = v4_manifest_codec.is_some();
+        #[cfg(not(windows))]
+        let v4_active = false;
         let active = default_encrypt
             || default_compress != CompressModeV2::Off
             || any_rule_encrypt
             || any_rule_compress
             || name_mode != NameEncryptionMode::Off
+            || (name_mode == NameEncryptionMode::Off && ext_rules.active())
             || split_mode != SplitMode::Off
             || pack_enabled
-            || catalog_db_present;
+            || catalog_db_present
+            || v4_active;
 
         let policy = if default_encrypt
             || default_compress != CompressModeV2::Off
@@ -666,6 +678,7 @@ impl Preprocessor {
             compress_level,
             name_mode,
             name_encoding,
+            ext_rules,
             split_mode,
             split_threshold_bytes,
             split_part_bytes,
@@ -887,9 +900,55 @@ impl Preprocessor {
         Ok((phys_parent, logical_leaf.to_owned(), rel.to_owned()))
     }
 
+    /// Resolve an in-root `.strm` file target (including OpenList `http(s)://<host>/d/...`
+    /// URLs auto-stripped & percent-decoded). Confines strictly inside `self.0.prefix`.
+    fn resolve_strm_full(&self, store: &Store, full_path: &str) -> String {
+        let rel = self.rel_path(full_path);
+        if !crate::links::is_strm_name(rel) {
+            return full_path.to_owned();
+        }
+        let prefix = self.0.prefix.trim_end_matches('/');
+        let resolved = crate::links::resolve_strm_chain(rel, |cur| {
+            let full = if prefix.is_empty() {
+                cur.to_owned()
+            } else {
+                format!("{prefix}/{cur}")
+            };
+            let st = raw_stat(store, &full).ok()??;
+            if !st.file || st.size == 0 || st.size > crate::links::MAX_STRM_BYTES {
+                return None;
+            }
+            let bytes = store.read(&full, 0, st.size).ok()?;
+            String::from_utf8(bytes).ok()
+        });
+        match resolved {
+            Some(target_rel) => {
+                if prefix.is_empty() {
+                    target_rel
+                } else {
+                    format!("{prefix}/{target_rel}")
+                }
+            }
+            None => full_path.to_owned(),
+        }
+    }
+
     pub fn list_logical(&self, store: &Store, full_dir: &str) -> Result<Vec<(String, Stat)>> {
+        let full_dir_owned = self.resolve_strm_full(store, full_dir);
+        let full_dir = full_dir_owned.as_str();
         if !self.0.active {
-            return raw_children(store, full_dir);
+            let mut entries = raw_children(store, full_dir)?;
+            for (child_full, st) in &mut entries {
+                if st.file && crate::links::is_strm_name(child_full) {
+                    let target = self.resolve_strm_full(store, child_full);
+                    if target != *child_full {
+                        if let Ok(Some(tst)) = raw_stat(store, &target) {
+                            *st = tst;
+                        }
+                    }
+                }
+            }
+            return Ok(entries);
         }
         let rel_dir = self.rel_path(full_dir).to_owned();
         let phys_dir = self.resolve_phys_dir(store, full_dir)?;
@@ -1173,6 +1232,11 @@ impl Preprocessor {
                     }
                 }
             }
+            if st.file && self.0.name_mode == NameEncryptionMode::Off && self.0.ext_rules.active() {
+                if let Ok(mapped) = self.0.ext_rules.logical(&logical_leaf, crate::processor_policy::NameMode::Plain, None) {
+                    logical_leaf = mapped.to_owned();
+                }
+            }
             let logical_rel = if rel_dir.is_empty() {
                 logical_leaf
             } else {
@@ -1424,6 +1488,24 @@ impl Preprocessor {
                     }
                 }
             }
+            // Check extension-mapped stored filename (e.g. `app.exe` -> `app.exe.clsy`)
+            // before falling back to the literal path so pre-rule files remain readable.
+            if self.0.ext_rules.active() {
+                if let Ok(mapped) = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain) {
+                    if mapped.as_ref() != logical_leaf.as_str() {
+                        let mapped_full = join_child(&phys_parent, mapped.as_ref());
+                        if let Some(st) = raw_stat(store, &mapped_full)? {
+                            if st.file {
+                                return Ok(Some(PhysicalMatch::Single {
+                                    phys_path: mapped_full,
+                                    stat: st,
+                                    is_rclone_crypt_bin: false,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
             // Direct single-object path.
             let direct_full = join_child(&phys_parent, &logical_leaf);
             if let Some(st) = raw_stat(store, &direct_full)? {
@@ -1444,6 +1526,8 @@ impl Preprocessor {
     }
 
     pub fn stat_logical(&self, store: &Store, full_path: &str) -> Result<Option<Stat>> {
+        let full_path_owned = self.resolve_strm_full(store, full_path);
+        let full_path = full_path_owned.as_str();
         if !self.0.active {
             return raw_stat(store, full_path);
         }
@@ -1599,22 +1683,21 @@ impl Preprocessor {
         let is_zstd = magic_len >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd];
 
         let out_file = tempfile::NamedTempFile::new()?;
-        let decoded_len = if is_crypt || eff.encrypt {
+        let decoded_len = if is_crypt {
             let crypt = self.require_crypt()?;
-            if eff.compress != CompressModeV2::Off {
-                let dec_spool = tempfile::NamedTempFile::new()?;
-                crypt.decrypt(input(raw_file.as_file())?, &mut Writer::new(dec_spool.as_file(), 0)?)?;
-                match eff.compress {
-                    CompressModeV2::Gzip => {
-                        transform::gzip_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-                    }
-                    CompressModeV2::Zstd => {
-                        transform::zstd_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-                    }
-                    CompressModeV2::Off => unreachable!(),
-                }
+            let dec_spool = tempfile::NamedTempFile::new()?;
+            let dec_len = crypt.decrypt(input(raw_file.as_file())?, &mut Writer::new(dec_spool.as_file(), 0)?)?;
+            let mut inner = [0u8; 4];
+            let inner_len = dec_len.min(inner.len() as u64) as usize;
+            if inner_len > 0 {
+                Reader::new(dec_spool.as_file(), 0)?.read_exact(&mut inner[..inner_len])?;
+            }
+            if eff.compress == CompressModeV2::Gzip && inner_len >= 2 && inner[0] == 0x1f && inner[1] == 0x8b {
+                transform::gzip_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
+            } else if eff.compress == CompressModeV2::Zstd && inner_len >= 4 && inner[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+                transform::zstd_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
             } else {
-                crypt.decrypt(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
+                std::io::copy(&mut input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
             }
         } else if eff.compress == CompressModeV2::Gzip && is_gzip {
             transform::gzip_decompress(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
@@ -1634,6 +1717,8 @@ impl Preprocessor {
         pos: u64,
         len: u64,
     ) -> Result<Bytes> {
+        let full_path_owned = self.resolve_strm_full(store, full_path);
+        let full_path = full_path_owned.as_str();
         if !self.0.active {
             store.check_serve_path(full_path)?;
             return Ok(store.read(full_path, pos, len)?.into());
@@ -1891,11 +1976,13 @@ impl Preprocessor {
             return Ok(());
         }
 
-        // Route 3: Single object (TransformV2 compress+encrypt, or RcloneCrypt, or raw).
+        // Route 3: Single object (TransformV2 compress+encrypt, or RcloneCrypt, or extension-mapped, or raw).
         let target_leaf = if self.0.name_mode != NameEncryptionMode::Off {
             self.encrypt_leaf(&logical_leaf)?
         } else if eff.encrypt {
             format!("{logical_leaf}.bin")
+        } else if self.0.ext_rules.active() {
+            self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)?.into_owned()
         } else {
             logical_leaf.clone()
         };
@@ -3049,6 +3136,85 @@ mod tests {
         // Delete removes manifest and both parts.
         pp.delete_logical(&store, "large.dat")?;
         assert!(raw_children(&store, "")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn strm_resolves_relative_root_and_openlist_url_in_serve() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        std::fs::create_dir_all(root.join("kuake_open/Video"))?;
+        std::fs::create_dir_all(root.join("Links"))?;
+        std::fs::write(root.join("kuake_open/Video/电影 01.mkv"), b"hello-strm-video-bytes")?;
+        std::fs::write(root.join("Links/abs_root.strm"), b"/kuake_open/Video\n")?;
+        std::fs::write(
+            root.join("Links/openlist_url.strm"),
+            b"https://pan.example.com:8443/d/kuake_open/Video/%E7%94%B5%E5%BD%B1%2001.mkv?sign=1\n",
+        )?;
+        std::fs::write(root.join("Links/external.strm"), b"F:/KenvixPrivateData\n")?;
+        std::fs::write(root.join("Links/loop1.strm"), b"loop2.strm\n")?;
+        std::fs::write(root.join("Links/loop2.strm"), b"loop1.strm\n")?;
+
+        let cfg = Config {
+            backend: "local".into(),
+            options: BTreeMap::from([("root".into(), root.to_string_lossy().into_owned())]),
+            credentials: BTreeMap::new(),
+        };
+        let store = cfg.open()?;
+        let pp = Preprocessor::disabled();
+
+        // Directory .strm resolves cleanly
+        let list = pp.list_logical(&store, "Links/abs_root.strm")?;
+        assert_eq!(list.len(), 1);
+        assert!(list[0].0.ends_with("电影 01.mkv"));
+
+        // OpenList HTTPS URL .strm strips origin + /d/ and percent-decodes
+        let st = pp.stat_logical(&store, "Links/openlist_url.strm")?.unwrap();
+        assert!(st.file);
+        assert_eq!(st.size, 22);
+        let bytes = pp.read_logical_range(&store, "Links/openlist_url.strm", 6, 4)?;
+        assert_eq!(bytes.as_ref(), b"strm");
+
+        // External absolute path & cycles NEVER escape root (served as raw .strm metadata)
+        let ext = pp.stat_logical(&store, "Links/external.strm")?.unwrap();
+        assert!(ext.file && ext.size == 21);
+        let cyc = pp.stat_logical(&store, "Links/loop1.strm")?.unwrap();
+        assert!(cyc.file && cyc.size == 11);
+        Ok(())
+    }
+
+    #[test]
+    fn extension_rules_clsy_roundtrip_in_serve() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("share");
+        std::fs::create_dir_all(&root)?;
+        let cfg = Config {
+            backend: "local".into(),
+            options: BTreeMap::from([
+                ("root".into(), root.to_string_lossy().into_owned()),
+                ("extension_rules".into(), "exe".into()),
+            ]),
+            credentials: BTreeMap::new(),
+        };
+        let store = cfg.open()?;
+        let pp = Preprocessor::load(&cfg, &PreprocessOptions::default(), &store, "")?;
+        assert!(pp.active());
+
+        let src = dir.path().join("sample.exe");
+        std::fs::write(&src, b"MZ-serve-ext-rule")?;
+        pp.write_logical_file(&store, "sample.exe", &src)?;
+
+        // Stored physically with default `.clsy` suffix
+        assert!(root.join("sample.exe.clsy").is_file());
+        assert!(!root.join("sample.exe").exists());
+
+        // Listed, stat'd, and read back under logical name `sample.exe`
+        let listed = pp.list_logical(&store, "")?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "sample.exe");
+        assert_eq!(pp.stat_logical(&store, "sample.exe")?.unwrap().size, 17);
+        let read = pp.read_logical_range(&store, "sample.exe", 0, 17)?;
+        assert_eq!(read.as_ref(), b"MZ-serve-ext-rule");
         Ok(())
     }
 }

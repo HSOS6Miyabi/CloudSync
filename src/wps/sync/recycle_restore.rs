@@ -532,7 +532,7 @@ mod explicit_attempt_tests{
             group:2,parent:3,remote_id:4,remote_ver:5,remote_name:"file".into(),local_key:"1:2".into(),
             full_key:format!("{:016x}:{:032x}",1,2),hash:"b".repeat(64),size:5};
         db.execute("INSERT INTO wps_meta VALUES('binding',?1)",[&e.scope]).unwrap();
-        let b=super::super::Baseline{upload_revision:None,kind:"file".into(),hash:e.hash.clone(),size:e.size,local_mtime:1,
+        let b=super::super::Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:e.hash.clone(),size:e.size,local_mtime:1,
             local_file_key:e.local_key.clone(),group_id:e.group,remote_id:e.remote_id,parent_id:e.parent,remote_name:e.remote_name.clone(),
             fver:e.remote_ver,remote_mtime:2,remote_size:e.size,fsha:"c".repeat(40)};
         let raw=serde_json::to_string(&b).unwrap();
@@ -563,7 +563,7 @@ mod explicit_attempt_tests{
             CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
             CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
         let logical="root/file";
-        let b=super::super::Baseline{upload_revision:None,kind:"file".into(),hash:"b".repeat(64),size:5,local_mtime:1,
+        let b=super::super::Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:"b".repeat(64),size:5,local_mtime:1,
             local_file_key:"1:2".into(),group_id:7,remote_id:8,parent_id:9,remote_name:"file".into(),fver:10,remote_mtime:2,remote_size:5,fsha:"c".repeat(40)};
         let raw=serde_json::to_string(&b).unwrap();db.execute("INSERT INTO wps_meta VALUES('binding',?1)",["a".repeat(64)]).unwrap();
         db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint','off')",[]).unwrap();

@@ -10,6 +10,7 @@
         auto entry=provider_registry::from_persisted_int(selected);
         return entry&&provider_registry::descriptor(*entry).supports_extension_map;
     }
+    static constexpr wchar_t default_extension_suffix[]=L"clsy";
     static ParsedExtensionMap parse_extension_editor(std::wstring raw,bool zh){
         ParsedExtensionMap out;
         auto bad=[&](wchar_t const* en,wchar_t const* cn){out.error=zh?cn:en;return out;};
@@ -33,17 +34,17 @@
             if(row.empty())continue;
             auto split=row.find(L'=');
             auto from=lower(token(row.substr(0,split)));
-            auto suffix=split==std::wstring::npos?L"":token(row.substr(split+1));
-            if(from.empty()||suffix.empty())return bad(L"Use one rule per line, such as exe=csy. Use 1–24 letters or numbers, with optional dashes or underscores after the first character.",
-                L"每行写一条规则，例如 exe=csy。两侧各限 1–24 个英文字母、数字、短横线或下划线，以字母或数字开头。");
-            if(!entries.emplace(from,lower(suffix)).second)
+            auto suffix=split==std::wstring::npos?std::wstring(default_extension_suffix):lower(token(row.substr(split+1)));
+            if(from.empty()||suffix.empty())return bad(L"Use one rule per line, such as exe (appends .clsy) or exe=custom. Use 1–24 letters or numbers, with optional dashes or underscores after the first character.",
+                L"每行写一条规则，例如 exe（默认追加 .clsy）或 exe=自定义后缀。两侧各限 1–24 个英文字母、数字、短横线或下划线，以字母或数字开头。");
+            if(!entries.emplace(from,suffix).second)
                 return bad(L"Enter each extension only once.",L"同一扩展名只能设置一次。");
             if(entries.size()>32)return bad(L"Use up to 32 rules.",L"最多支持 32 条规则。");
             if(out.preview.empty())out.preview=(zh?L"示例　应用.":L"Example   App.")+from+(zh?L"  →  应用.":L"  →  App.")+from+L"."+suffix;
             if(!out.argument.empty())out.argument+=L",";
             out.argument+=from+L"="+suffix;
         }
-        if(entries.empty())return bad(L"Add a rule such as exe=csy.",L"请添加一条规则，例如 exe=csy。");
+        if(entries.empty())return bad(L"Add a rule such as exe or exe=clsy.",L"请添加一条规则，例如 exe 或 exe=clsy。");
         for(auto const& entry:entries)if(entries.count(entry.second))
             return bad(L"A suffix cannot also be an extension to change.",L"追加的后缀不能同时作为要更改的扩展名。");
         return out;
@@ -88,8 +89,8 @@
         extensionEditor=TextBox();
         extensionEditor.AcceptsReturn(true);extensionEditor.TextWrapping(TextWrapping::Wrap);
         extensionEditor.MinHeight(86);extensionEditor.MaxHeight(176);extensionEditor.MaxLength(4096);
-        extensionEditor.Header(box_value(hstring(zh?L"扩展名=追加的后缀，每行一条":L"Extension=suffix, one rule per line")));
-        extensionEditor.PlaceholderText(L"exe=csy\rmsi=csy");
+        extensionEditor.Header(box_value(hstring(zh?L"每行一条，可直接写扩展名（默认追加 .clsy）或 扩展名=后缀":L"One rule per line: extension (appends .clsy) or extension=suffix")));
+        extensionEditor.PlaceholderText(L"exe\rmsi\rbat=clsy");
         extensionEditor.Text(hstring(load_setting(L"ExtensionRules")));
         Automation::AutomationProperties::SetAutomationId(extensionEditor,L"ExtensionRules");
         content.Children().Append(extensionEditor);

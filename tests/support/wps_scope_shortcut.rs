@@ -13,24 +13,33 @@ fn wps_fod_scope_shortcut_created_during_watch() -> anyhow::Result<()> {
     fs::write(&target, target_bytes)?;
     let target_key = cloud::file_id(&target)?;
     let sample = temp.path().join("inert.lnk");
+    let exe_sample = temp.path().join("exe-target.lnk");
+    let exe_target = std::path::PathBuf::from(r"C:\Windows\System32\notepad.exe");
     // WScript saves a link but never executes it. Both names are private.
     let script = r#"$ErrorActionPreference='Stop'
         $shell=New-Object -ComObject WScript.Shell
         $link=$shell.CreateShortcut($env:CLOUDSYNC_TEST_LINK)
         $link.TargetPath=$env:CLOUDSYNC_TEST_TARGET
-        $link.Save()"#;
+        $link.Save()
+        $exeLink=$shell.CreateShortcut($env:CLOUDSYNC_TEST_EXE_LINK)
+        $exeLink.TargetPath=$env:CLOUDSYNC_TEST_EXE_TARGET
+        $exeLink.Save()"#;
     let status = std::process::Command::new("powershell.exe")
         .args(["-NoProfile","-NonInteractive","-Command",script])
         .creation_flags(0x08000000)
-        .env("CLOUDSYNC_TEST_LINK",&sample).env("CLOUDSYNC_TEST_TARGET",&target).status()?;
+        .env("CLOUDSYNC_TEST_LINK",&sample).env("CLOUDSYNC_TEST_TARGET",&target)
+        .env("CLOUDSYNC_TEST_EXE_LINK",&exe_sample).env("CLOUDSYNC_TEST_EXE_TARGET",&exe_target).status()?;
     anyhow::ensure!(status.success(),"could not build isolated shortcut");
     let bytes=fs::read(&sample)?;
+    let exe_bytes=fs::read(&exe_sample)?;
     anyhow::ensure!(bytes.len()>=76 && bytes[..4]==[76,0,0,0],"invalid Shell link header");
+    anyhow::ensure!(exe_bytes.len()>=76 && exe_bytes[..4]==[76,0,0,0],"invalid exe Shell link header");
     let mut sync=open_upload(&temp,&mock,true);
     let check=Arc::new(Mutex::new(None::<anyhow::Result<()>>));
     let result=check.clone();
     let active_root=root.clone();
     let payload=bytes.clone();
+    let exe_payload=exe_bytes.clone();
     let visual=std::env::var("CLOUDSYNC_CFAPI_SCOPE_VISUAL").as_deref()==Ok("1");
     let inspect=|path:&Path| -> anyhow::Result<bool> {
         let item=cloud::shell_read_item_properties(path)?;
@@ -42,12 +51,14 @@ fn wps_fod_scope_shortcut_created_during_watch() -> anyhow::Result<()> {
         if !matches!(kind, EventKind::SyncSummary) {return false;}
         let observation=(|| -> anyhow::Result<()> {
             let link=active_root.join("Snow Shot.lnk");
+            let exe_link=active_root.join("Notepad Ref.lnk");
             let other=active_root.join("compare.txt");
             let folder=active_root.join("outside-folder");
             fs::write(&link,&payload)?;
+            fs::write(&exe_link,&exe_payload)?;
             fs::write(&other,b"scope-control")?;
             fs::create_dir(&folder)?;
-            let entries=[link,other,folder];
+            let entries=[link,exe_link,other,folder];
             let start=Instant::now();
             let mut shown=false;
             // A normal cloud poll is 120s away. Only local changes can help.
@@ -77,7 +88,7 @@ fn wps_fod_scope_shortcut_created_during_watch() -> anyhow::Result<()> {
     });
     let live_check=check.lock().unwrap().take();
     let initial_commits=mock.commits().len();
-    let not_in_cloud=lock(&mock.state).nodes.values().all(|n|!matches!(n.name.as_str(),"Snow Shot.lnk"|"outside-folder"|"compare.txt"));
+    let not_in_cloud=lock(&mock.state).nodes.values().all(|n|!matches!(n.name.as_str(),"Snow Shot.lnk"|"Notepad Ref.lnk"|"outside-folder"|"compare.txt"));
     let link=root.join("Snow Shot.lnk");
     let original=fs::read(&link).ok();
     let moved=root.join("Team/Snow Shot.lnk");

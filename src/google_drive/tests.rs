@@ -919,6 +919,7 @@ fn shared_store_roundtrip_and_boundaries() -> Result<()> {
             root_id: ROOT.into(),
             drive_id: None,
         },
+        transforms: None,
     };
     drive.store_mkdir("nest")?;
     let src1 = f.temp.path().join("src1.bin");

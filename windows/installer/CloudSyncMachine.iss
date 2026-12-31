@@ -71,6 +71,7 @@ DefaultGroupName=CloudSync
 DisableProgramGroupPage=yes
 DisableDirPage=yes
 PrivilegesRequired=admin
+ChangesAssociations=yes
 ; Machine installer patches the outer SetupLdr manifest to requireAdministrator in build.ps1.
 ; Never offer a per-user/non-admin override for this machine installer.
 PrivilegesRequiredOverridesAllowed=
@@ -110,6 +111,20 @@ english.AdminPrivilegesRequired=Windows did not supply an enabled administrator 
 chinesesimplified.AdminPrivilegesRequired=Windows 未提供有效的管理员令牌，安装无法继续。如果您已同意系统权限提升提示，请核实账户提升策略或联系管理员。请勿关闭用户账户控制。
 
 [CustomMessages]
+english.DialogCloseOccupying=Close the listed CloudSync processes?
+chinesesimplified.DialogCloseOccupying=关闭列出的 CloudSync 占用进程？
+english.DialogCloseOccupyingTitle=CloudSync Setup
+chinesesimplified.DialogCloseOccupyingTitle=CloudSync 安装程序
+english.DialogOccupancyExpand=Show process details
+chinesesimplified.DialogOccupancyExpand=查看进程详情
+english.DialogOccupancyCollapse=Hide process details
+chinesesimplified.DialogOccupancyCollapse=收起进程详情
+english.DialogOccupancyUnavailable=Could not open the process confirmation. No processes were terminated. Close the occupying programs manually and try again.
+chinesesimplified.DialogOccupancyUnavailable=无法打开进程确认窗口，未终止任何进程。请手动关闭占用程序后重试。
+english.DialogUninstallPaused=CloudSync removal paused
+chinesesimplified.DialogUninstallPaused=CloudSync 卸载已暂停
+english.DialogRemovalPending=CloudSync cleanup is pending
+chinesesimplified.DialogRemovalPending=CloudSync 清理尚未完成
 english.ProtectedPath=CloudSync machine setup requires the protected Program Files installation directory.
 chinesesimplified.ProtectedPath=CloudSync 全局安装必须使用受保护的 Program Files 安装目录。
 english.OwnerAdmission=Machine ownership or admission state is not qualified.
@@ -118,10 +133,10 @@ english.BusyAdmission=CloudSync is in use or its machine admission lock is not r
 chinesesimplified.BusyAdmission=CloudSync 正在使用，或计算机级准入锁尚未就绪。请正常退出后重试。
 english.GenerationPreflight=Machine generation preflight failed. Close CloudSync normally or resolve conflicting runtime files.
 chinesesimplified.GenerationPreflight=安装代际预检失败。请正常退出 CloudSync 或处理冲突的运行时文件。
-english.OccupancyPromptHeader=The following running processes or file locks are occupying CloudSync (%1 found):
-chinesesimplified.OccupancyPromptHeader=检测到以下正在运行或占用 CloudSync 文件的进程（共 %1 个）：
-english.OccupancyPromptAsk=Do you want to terminate all killable processes listed above at once and continue installing CloudSync?%n%nClick "Yes" to close/kill them automatically and continue.%nClick "No" to cancel setup.
-chinesesimplified.OccupancyPromptAsk=是否立即一次性结束以上全部可终止的占用进程并继续安装？%n%n点击“是”将自动关闭/强杀上述进程并继续安装；点击“否”将中止安装。
+english.OccupancyPromptHeader=Detected %1 processes using CloudSync or locking its files.
+chinesesimplified.OccupancyPromptHeader=检测到 %1 个正在使用 CloudSync 或占用其文件的进程。
+english.OccupancyPromptAsk=Setup can close these processes (force-stop when needed) and continue. Select No to cancel.
+chinesesimplified.OccupancyPromptAsk=安装程序可以关闭这些进程（必要时强制结束）后继续安装。选择“否”可取消。
 english.OccupancyNonKillNote=(System process such as explorer.exe will not be auto-killed; please close its open folder or restart it if needed.)
 chinesesimplified.OccupancyNonKillNote=（注：explorer.exe 等系统进程不会自动强杀，如仅其占用请先关闭对应文件夹窗口或手动处理。）
 english.OccupancyUserDeclined=Installation canceled because occupying processes are still running:
@@ -130,6 +145,36 @@ english.OccupancyKillFailed=Some occupying processes could not be terminated aut
 chinesesimplified.OccupancyKillFailed=以下占用进程未能自动结束，请手动关闭后重试：
 english.PreflightDetailPrefix=Details:
 chinesesimplified.PreflightDetailPrefix=详细原因：
+english.PreflightTitle=Preparing CloudSync installation
+chinesesimplified.PreflightTitle=正在准备 CloudSync 安装
+english.PreflightDescription=Please wait while setup checks the installation and required components.
+chinesesimplified.PreflightDescription=正在检查安装环境和所需组件，请稍候。
+english.PreflightPath=Checking the installation directory…
+chinesesimplified.PreflightPath=正在检查安装目录…
+english.PreflightOccupancy=Checking for running processes and occupied files…
+chinesesimplified.PreflightOccupancy=正在检查运行中的进程及文件占用…
+english.PreflightClosing=Closing the approved processes…
+chinesesimplified.PreflightClosing=正在关闭已确认的占用进程…
+english.PreflightOccupancyRecheck=Checking whether files are still occupied…
+chinesesimplified.PreflightOccupancyRecheck=正在复查文件占用…
+english.PreflightAcl=Checking installation permissions…
+chinesesimplified.PreflightAcl=正在检查安装路径权限…
+english.PreflightAclFix=Repairing installation permissions…
+chinesesimplified.PreflightAclFix=正在修复安装路径权限…
+english.PreflightAdmission=Checking machine installation ownership…
+chinesesimplified.PreflightAdmission=正在检查计算机级安装所有权…
+english.PreflightLock=Checking the installation lock…
+chinesesimplified.PreflightLock=正在检查安装准入锁…
+english.PreflightShell=Checking File Explorer integration…
+chinesesimplified.PreflightShell=正在检查资源管理器组件…
+english.PreflightGeneration=Checking installed component versions…
+chinesesimplified.PreflightGeneration=正在检查已安装组件版本…
+english.PreflightCleanup=Cleaning obsolete installation components…
+chinesesimplified.PreflightCleanup=正在清理旧版安装组件…
+english.PreflightMaintenance=Preparing to replace installation components…
+chinesesimplified.PreflightMaintenance=正在准备更新安装组件…
+english.PreflightWait=This step may take a few moments.
+chinesesimplified.PreflightWait=此步骤可能需要一点时间。
 english.AclFixFailed=Setup could not automatically fix all path permission issues:
 chinesesimplified.AclFixFailed=安装程序未能自动修复全部路径权限问题：
 english.RootCrtTransition=This installer contains a different app-local Visual C++ runtime from the existing installation. Setup has not overwritten it. Closing CloudSync and retrying alone will not resolve this mismatch. Use a matching installer or request a supported runtime transition.
@@ -260,6 +305,8 @@ var
   SetupFailureHelper: String;
   SetupFailureChildExit: Integer;
   SetupFailureDetail: String;
+  PreflightPage: TOutputMarqueeProgressWizardPage;
+  PreflightVisible: Boolean;
 
 function CSGetCurrentProcessId(): DWORD;
 external 'GetCurrentProcessId@kernel32.dll stdcall';
@@ -335,6 +382,45 @@ end;
 function InitializeSetup(): Boolean;
 begin
   Result := SilentMaintenanceMayProceed(WizardSilent);
+end;
+
+procedure InitializeWizard();
+begin
+  if not WizardSilent then
+    PreflightPage := CreateOutputMarqueeProgressPage(CustomMessage('PreflightTitle'),
+      CustomMessage('PreflightDescription'));
+end;
+
+{ The existing synchronous Inno child calls pump wizard messages while
+  waiting. Paint the phase before each child starts; the marquee conveys
+  unknown duration, not an invented completion percentage. }
+procedure SetPreflightStatus(MessageKey: String);
+begin
+  if not PreflightVisible then exit;
+  PreflightPage.SetText(CustomMessage(MessageKey), CustomMessage('PreflightWait'));
+  PreflightPage.Msg1Label.Refresh;
+  PreflightPage.Msg2Label.Refresh;
+  WizardForm.Update;
+end;
+
+procedure BeginPreflightProgress();
+begin
+  if WizardSilent then exit;
+  PreflightVisible := True;
+  PreflightPage.SetText(CustomMessage('PreflightPath'), CustomMessage('PreflightWait'));
+  PreflightPage.Show;
+  PreflightPage.Animate;
+  PreflightPage.Msg1Label.Refresh;
+  PreflightPage.Msg2Label.Refresh;
+  PreflightPage.ProgressBar.Refresh;
+  WizardForm.Update;
+end;
+
+procedure EndPreflightProgress();
+begin
+  if not PreflightVisible then exit;
+  PreflightVisible := False;
+  PreflightPage.Hide;
 end;
 
 procedure DeinitializeSetup();
@@ -565,11 +651,106 @@ begin
     DisplayList := DisplayList + #13#10 + '... (+' + IntToStr(Count - Shown) + ')';
 end;
 
+{ Inno Setup 6 is a 32-bit process even in 64-bit install mode.
+  TASKDIALOGCONFIG is packed in the Windows SDK: 24 DWORD slots, 96 bytes
+  in x86. Keep the full native record and fail closed for another ABI. }
+type
+  TCSOccupancyTaskDialog = record
+    cbSize, Owner, Instance, Flags, CommonButtons, Title, MainIcon,
+    Instruction, Content, ButtonCount, Buttons, DefaultButton,
+    RadioCount, RadioButtons, DefaultRadio, Verification, ExpandedInfo,
+    ExpandedText, CollapsedText, FooterIcon, Footer, Callback, CallbackData,
+    Width: DWORD;
+  end;
+
+function CSDialogAlloc(Flags, Bytes: DWORD): DWORD;
+  external 'LocalAlloc@kernel32.dll stdcall';
+function CSDialogFree(Memory: DWORD): DWORD;
+  external 'LocalFree@kernel32.dll stdcall';
+function CSDialogCopyText(Destination: DWORD; Text: String): DWORD;
+  external 'lstrcpyW@kernel32.dll stdcall';
+function CSOccupancyTaskDialog(var Config: TCSOccupancyTaskDialog;
+  var Button: Integer; Radio, Verification: DWORD): LongInt;
+  external 'TaskDialogIndirect@comctl32.dll stdcall delayload';
+
+function CSDialogString(Text: String): DWORD;
+begin
+  Result := CSDialogAlloc(0, (Length(Text) + 1) * 2);
+  if Result = 0 then RaiseException('TaskDialog string allocation failed');
+  try
+    if CSDialogCopyText(Result, Text) = 0 then
+      RaiseException('TaskDialog string copy failed');
+  except
+    CSDialogFree(Result);
+    RaiseException('TaskDialog string copy failed');
+  end;
+end;
+
+function ConfirmOccupancyDetails(Owner: HWND; Instruction, Summary, Details: String;
+  var Available: Boolean): Boolean;
+var
+  Config: TCSOccupancyTaskDialog;
+  Button: Integer;
+begin
+  Result := False;
+  Available := False;
+  if (SizeOf(Owner) <> 4) or (SizeOf(Config) <> 96) then exit;
+  { Explicitly initialize every native slot: no callback or hidden state. }
+  Config.cbSize := SizeOf(Config);
+  Config.Owner := Owner;
+  Config.Instance := 0;
+  Config.Flags := $0008; { TDF_ALLOW_DIALOG_CANCELLATION; initially collapsed }
+  Config.CommonButtons := $0006; { TDCBF_YES_BUTTON or TDCBF_NO_BUTTON }
+  Config.Title := 0;
+  Config.MainIcon := $FFFF; { TD_WARNING_ICON (MAKEINTRESOURCEW(-1)) }
+  Config.Instruction := 0;
+  Config.Content := 0;
+  Config.ButtonCount := 0;
+  Config.Buttons := 0;
+  Config.DefaultButton := IDNO;
+  Config.RadioCount := 0;
+  Config.RadioButtons := 0;
+  Config.DefaultRadio := 0;
+  Config.Verification := 0;
+  Config.ExpandedInfo := 0;
+  Config.ExpandedText := 0;
+  Config.CollapsedText := 0;
+  Config.FooterIcon := 0;
+  Config.Footer := 0;
+  Config.Callback := 0;
+  Config.CallbackData := 0;
+  Config.Width := 0;
+  try
+    try
+      Config.Title := CSDialogString(CustomMessage('DialogCloseOccupyingTitle'));
+      Config.Instruction := CSDialogString(Instruction);
+      Config.Content := CSDialogString(Summary);
+      Config.ExpandedInfo := CSDialogString(Details);
+      Config.ExpandedText := CSDialogString(CustomMessage('DialogOccupancyCollapse'));
+      Config.CollapsedText := CSDialogString(CustomMessage('DialogOccupancyExpand'));
+      Button := IDNO;
+      Available := CSOccupancyTaskDialog(Config, Button, 0, 0) = 0;
+      Result := Available and (Button = IDYES);
+    except
+      Available := False;
+      Result := False;
+      Log('CloudSync: native occupancy confirmation unavailable.');
+    end;
+  finally
+    if Config.Title <> 0 then CSDialogFree(Config.Title);
+    if Config.Instruction <> 0 then CSDialogFree(Config.Instruction);
+    if Config.Content <> 0 then CSDialogFree(Config.Content);
+    if Config.ExpandedInfo <> 0 then CSDialogFree(Config.ExpandedInfo);
+    if Config.ExpandedText <> 0 then CSDialogFree(Config.ExpandedText);
+    if Config.CollapsedText <> 0 then CSDialogFree(Config.CollapsedText);
+  end;
+end;
+
 function ResolveOccupyingProcessesInteractive(var AbortReason: String): Boolean;
 var
   ScriptPath, Args, KillablePids, DisplayList, PromptText: String;
   ExitCode, FoundCount, AfterCount: Integer;
-  HasNonKill, AfterNonKill: Boolean;
+  HasNonKill, AfterNonKill, DialogAvailable: Boolean;
   Output: TExecOutput;
 begin
   Result := True;
@@ -577,6 +758,7 @@ begin
   if WizardSilent then exit;
   ScriptPath := ExpandConstant('{tmp}\cs-occupancy-check.ps1');
   if not WriteOccupancyHelperScript(ScriptPath) then exit;
+  SetPreflightStatus('PreflightOccupancy');
   try
     Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
       '" -Action Scan -InstallDir "' + ExpandConstant('{app}') + '" -InstallerPid ' + IntToStr(CSGetCurrentProcessId());
@@ -592,20 +774,28 @@ begin
       exit;
     end;
     PromptText := FmtMessage(CustomMessage('OccupancyPromptHeader'), [IntToStr(FoundCount)]) + #13#10#13#10 +
-      DisplayList + #13#10#13#10 + CustomMessage('OccupancyPromptAsk');
+      CustomMessage('OccupancyPromptAsk');
     if HasNonKill then
       PromptText := PromptText + #13#10#13#10 + CustomMessage('OccupancyNonKillNote');
-    if MsgBox(PromptText, mbConfirmation, MB_YESNO) <> IDYES then
+    if not ConfirmOccupancyDetails(WizardForm.Handle, CustomMessage('DialogCloseOccupying'), PromptText, DisplayList, DialogAvailable) then
     begin
-      AbortReason := CustomMessage('OccupancyUserDeclined') + #13#10#13#10 + DisplayList;
+      if DialogAvailable then
+        AbortReason := CustomMessage('OccupancyUserDeclined') + #13#10#13#10 + DisplayList
+      else
+      begin
+        AbortReason := CustomMessage('DialogOccupancyUnavailable');
+        TaskDialogMsgBox(CustomMessage('DialogCloseOccupying'), AbortReason, mbError, MB_OK, [], 0);
+      end;
       Result := False;
       exit;
     end;
+    SetPreflightStatus('PreflightClosing');
     Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
       '" -Action Kill -Pids "' + KillablePids + '" -InstallerPid ' + IntToStr(CSGetCurrentProcessId());
     ExitCode := -1;
     ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Args,
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output);
+    SetPreflightStatus('PreflightOccupancyRecheck');
     Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
       '" -Action Scan -InstallDir "' + ExpandConstant('{app}') + '" -InstallerPid ' + IntToStr(CSGetCurrentProcessId());
     ExitCode := -1;
@@ -861,6 +1051,7 @@ begin
   Result := True;
   AbortReason := '';
   if WizardSilent then exit;
+  SetPreflightStatus('PreflightAcl');
   ScriptPath := ExpandConstant('{tmp}\cs-acl-check.ps1');
   if not WriteAclPreflightHelperScript(ScriptPath) then exit;
   try
@@ -871,6 +1062,7 @@ begin
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) or (ExitCode <> 0) then exit;
     ParseAclIssueLines(Output.StdOut, IssueCount, DisplayList);
     if IssueCount = 0 then exit;
+    SetPreflightStatus('PreflightAclFix');
     Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
       '" -Action Fix -InstallDir "' + ExpandConstant('{app}') + '"';
     ExitCode := -1;
@@ -909,7 +1101,9 @@ begin
     '$reg=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)' + #13#10 +
     'try{' + #13#10 +
     '  foreach($s in @("40","41","42","43","44","45","46","47","48","50")){ $reg.DeleteSubKeyTree("Software\Classes\CLSID\{c41ee697-c171-4b53-bc66-d48830897a"+$s+"}",$false) }' + #13#10 +
-    '  foreach($t in @("*","Directory","Drive")){ $reg.DeleteSubKeyTree("Software\Classes\"+$t+"\shell\CloudSync",$false) }' + #13#10 +
+    '  foreach($t in @("*","Directory","Drive","lnkfile")){ $reg.DeleteSubKeyTree("Software\Classes\"+$t+"\shell\CloudSync",$false) }' + #13#10 +
+    '  $clsyKey=$reg.OpenSubKey("Software\Classes\.clsy",$false); if($clsyKey){ try{ if($clsyKey.GetValue("") -ieq "CloudSync.MappedFile"){ $reg.DeleteSubKeyTree("Software\Classes\.clsy",$false) } }finally{ $clsyKey.Dispose() } }' + #13#10 +
+    '  $reg.DeleteSubKeyTree("Software\Classes\CloudSync.MappedFile",$false)' + #13#10 +
     '  $verbs=@{Exclude=@("*","Directory");Include=@("*","Directory");History=@("*");Mount=@("*","Directory");Unmount=@("Drive","Directory");Open=@("*","Directory","Drive");Pin=@("Directory","Drive");ProcessorPolicy=@("*","Directory")}' + #13#10 +
     '  foreach($vn in $verbs.Keys){ foreach($vt in $verbs[$vn]){ $reg.DeleteSubKeyTree("Software\Classes\"+$vt+"\shell\CloudSync."+$vn,$false) } }' + #13#10 +
     '  $reg.DeleteSubKeyTree("Software\CloudSync",$false)' + #13#10 +
@@ -1130,6 +1324,7 @@ var
 begin
   if Preflight then
   begin
+    SetPreflightStatus('PreflightGeneration');
     ExtractTemporaryFile('Validate-ShellGeneration.ps1');
     ExtractTemporaryFile('shell-generation-preflight.manifest');
     Script := ExpandConstant('{tmp}\Validate-ShellGeneration.ps1');
@@ -1168,6 +1363,7 @@ var
   Script, Args: String;
   ExitCode: Integer;
 begin
+  if Preflight and not IsUninstaller then SetPreflightStatus('PreflightShell');
   if IsUninstaller then Script := ExpandConstant('{app}\register-shell-machine.ps1') else begin
     if Preflight then ExtractTemporaryFile('register-shell-machine.ps1');
     Script := ExpandConstant('{tmp}\register-shell-machine.ps1');
@@ -1188,6 +1384,10 @@ var
   Script, Args, Guard: String;
   ExitCode: Integer;
 begin
+  if not IsUninstaller then begin
+    if Mode = 'Probe' then SetPreflightStatus('PreflightAdmission')
+    else SetPreflightStatus('PreflightMaintenance');
+  end;
   if IsUninstaller then begin
     if Mode = 'FinishRemove' then Script := ExpandConstant('{tmp}\machine-registration-finalize.ps1') else
       Script := ExpandConstant('{app}\Initialize-MachineRegistration.ps1');
@@ -1267,6 +1467,7 @@ begin
     old CRT mismatch, stale shortcuts/COM keys, partial markers) is cleaned
     automatically in interactive mode without touching HKCU or user workspaces. }
   ResetSetupFailure();
+  SetPreflightStatus('PreflightCleanup');
   ResetScript := ExpandConstant('{tmp}\cs-reset-prior.ps1');
   if WriteCleanPriorInstallHelperScript(ResetScript) then
   begin
@@ -1291,6 +1492,8 @@ var
   OccupancyAbort: String;
 begin
   Result := '';
+  try
+  BeginPreflightProgress();
   ResetSetupFailure();
   if CompareText(ExpandConstant('{app}'), ExpandConstant('{autopf}\CloudSync')) <> 0 then
   begin
@@ -1298,6 +1501,7 @@ begin
     Result := CustomMessage('ProtectedPath');
     exit;
   end;
+  SetPreflightStatus('PreflightOccupancy');
   if not ResolveOccupyingProcessesInteractive(OccupancyAbort) then
   begin
     Result := OccupancyAbort;
@@ -1318,6 +1522,7 @@ begin
   ResetSetupFailure();
   if MachineExisting then
   begin
+    SetPreflightStatus('PreflightLock');
     if not AcquireAdmission() or not ConfigureMachineAdmission('Probe') then
     begin
       ReleaseAdmission();
@@ -1341,6 +1546,7 @@ begin
   { Runtime failure must not enter machine maintenance before product files
     can be installed. Keep existing exclusive admission through this prerequisite. }
   ResetSetupFailure();
+  SetPreflightStatus('RuntimeInstalling');
   WizardForm.StatusLabel.Caption := CustomMessage('RuntimeInstalling');
   ExtractTemporaryFile('WindowsAppRuntimeInstall-{#AppArch}.exe');
   if not Exec(ExpandConstant('{tmp}\WindowsAppRuntimeInstall-{#AppArch}.exe'), '--quiet',
@@ -1386,6 +1592,9 @@ begin
     LogSetupBlocked('begin_maintenance');
     Result := CustomMessage('BeginMaintenance');
     exit;
+  end;
+  finally
+    EndPreflightProgress();
   end;
 end;
 
@@ -1492,7 +1701,7 @@ procedure MachineRemovalBlocked(Code, Reason: String);
 begin
   ReleaseAdmission();
   Log('CS_UNINSTALL blocked stage=' + Code);
-  if not UninstallSilent then MsgBox(Reason, mbError, MB_OK);
+  if not UninstallSilent then TaskDialogMsgBox(CustomMessage('DialogUninstallPaused'), Reason, mbError, MB_OK, [], 0);
 end;
 function PrepareConfirmedMachineRemoval(): Boolean;
 var Prior, Reason, PhaseBefore, Phase: String;
@@ -1503,7 +1712,7 @@ begin
 #ifdef ResidentWorkerAvailable
   if not VerifyMachineFile('CloudSyncResidentWorker.exe', '{#MachineRootHash6}') then
   begin
-    if not UninstallSilent then MsgBox(CustomMessage('WorkerMismatch'), mbError, MB_OK);
+    if not UninstallSilent then TaskDialogMsgBox(CustomMessage('DialogUninstallPaused'), CustomMessage('WorkerMismatch'), mbError, MB_OK, [], 0);
     exit;
   end;
 #endif
@@ -1589,7 +1798,7 @@ begin
     if not ConfigureMachineAdmission('FinishRemove') then
     begin
       Log('Machine state cleanup pending; admission remains closed and no unknown entries were removed.');
-      if not UninstallSilent then MsgBox(CustomMessage('FinishRemovePending'), mbInformation, MB_OK);
+      if not UninstallSilent then TaskDialogMsgBox(CustomMessage('DialogRemovalPending'), CustomMessage('FinishRemovePending'), mbInformation, MB_OK, [], 0);
     end;
   end;
 end;

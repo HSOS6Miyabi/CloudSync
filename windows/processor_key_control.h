@@ -159,8 +159,13 @@ inline bool value(Text const& path,StorageJson const& json,StorageMap const& ref
     byte_count(output);
     return true;
 }
+inline bool supports_transform_backend(std::wstring_view backend) noexcept {
+    return backend == L"wps" || backend == L"onedrive" || backend == L"google-drive" ||
+           backend == L"s3" || backend == L"webdav" || backend == L"ftp" ||
+           backend == L"ftps" || backend == L"sftp";
+}
 inline State inspect_config(Text const& path,StorageJson const& json,Keys& keys){
-    if(json.GetNamedString(L"backend")!=L"wps")return State::Unsupported;
+    if(!supports_transform_backend(json.GetNamedString(L"backend")))return State::Unsupported;
     if(json.HasKey(L"options")){
         auto options=json.GetNamedObject(L"options");
         if(options.GetNamedString(L"track_original_recovery",L"false")!=L"false"||
@@ -191,7 +196,7 @@ inline State query(Text const& storage) noexcept try {
 // That binding includes the pair only if encryption is enabled. The agent
 // independently checks the current database binding before publication.
 inline bool neutral(StorageJson const& json){
-    if(json.GetNamedString(L"backend")!=L"wps")return false;
+    if(!supports_transform_backend(json.GetNamedString(L"backend")))return false;
     if(!json.HasKey(L"options"))return true;
     auto opts=json.GetNamedObject(L"options");
     if(opts.HasKey(L"transform_encrypt")){
@@ -304,14 +309,15 @@ inline void store(Text const& storage,Text const& password,Text const& salt,Text
     const bool inactive=neutral(json);
     const bool linked=bound(state);
     Handle index;
-    if(linked){
-        require(inactive||(status==State::Missing&&recovery));
-        // Hold the same index entry until the reference update is published.
+    if(linked && !inactive && status==State::Missing && recovery){
+        // Hold the same index entry only when restoring a lost active key on a
+        // bound encrypted WPS workspace. Setting a new key on an existing plain
+        // workspace is now allowed anytime across all storage backends.
         index.reset(CreateFileW((fs::path(state)/L"wps-sync.db").c_str(),FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         inspect(index.get());
         verify_binding(workspace,state,storage,password,salt,inactive);
-    }else{
+    }else if(!linked){
         // Never restore lost active credentials without a trusted binding.
         require(inactive||status!=State::Missing);
     }

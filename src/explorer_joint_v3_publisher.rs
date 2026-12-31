@@ -1880,6 +1880,7 @@ impl JointV3RootOwner {
             self.disconnect_cf().context("retain qualified owner failure on close HOLD")?;
             return Err(error);
         }
+        if let Some(conn)=self.cf_connection.as_ref(){crate::cloud::provider_search_maintenance(conn.ptr);}
         Ok(())
     }
 

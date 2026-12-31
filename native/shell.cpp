@@ -6,9 +6,11 @@
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include "../windows/modern_dialog.h"
 #include <propkey.h>
 #include <propvarutil.h>
 #include <propsys.h>
+#include <searchapi.h>
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"propsys.lib")
 #pragma comment(lib,"ole32.lib")
@@ -670,6 +672,22 @@ bool try_auto_elevated_sync_root_acl_repair(const std::wstring& id,const wchar_t
         std::lock_guard<std::mutex> lock(repair_mutex);
         if(!attempted.insert(id).second)return false;
     }
+    // Explain the narrowly scoped repair first. Declining here, closing the
+    // dialog, or an unavailable TaskDialog never reaches ShellExecuteExW.
+    wchar_t language[32]{};
+    const auto language_len=GetEnvironmentVariableW(L"CLOUDSYNC_UI_LANGUAGE",language,32);
+    const bool zh=language_len>0&&language_len<32?
+        CompareStringOrdinal(language,-1,L"zh-CN",-1,TRUE)==CSTR_EQUAL:
+        PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+    if(!modern_dialog::confirm_elevation(nullptr,L"CloudSync",
+            zh?L"需要修复当前工作区的注册权限":L"Repair this workspace's registration permissions?",
+            zh?L"Windows 未能通过当前工作区的同步根注册权限检查。CloudSync 可以请求一次管理员权限，仅用于修复当前工作区的注册权限，然后重新检查。你也可以暂不修复，此时不会请求提升权限。":
+               L"Windows could not complete the registration permission check for this workspace. CloudSync can request administrator permission once to repair this workspace's registration permissions and then check again. You can cancel without requesting elevation.",
+            zh?L"修复并继续\n将打开 Windows 用户账户控制的确认窗口":L"Repair and continue\nOpen Windows User Account Control for confirmation",
+            zh?L"暂不修复\n保持当前设置，不请求提升权限":L"Not now\nKeep current settings without requesting elevation")){
+        std::fprintf(stderr,"CloudSync Explorer preflight: ACL repair prompt not accepted; no UAC requested\n");
+        return false;
+    }
     const auto params=L"repair-sync-root-acl --root "+quote_win32_arg(shell_path(root))+L" --sid "+quote_win32_arg(sid);
     SHELLEXECUTEINFOW sei{};
     sei.cbSize=sizeof(sei);
@@ -679,8 +697,24 @@ bool try_auto_elevated_sync_root_acl_repair(const std::wstring& id,const wchar_t
     sei.lpParameters=params.c_str();
     sei.nShow=SW_HIDE;
     std::fprintf(stderr,"CloudSync Explorer preflight: requesting one-time UAC elevation to repair SyncRootManager key ACL\n");
-    if(!ShellExecuteExW(&sei)||!sei.hProcess){
-        std::fprintf(stderr,"CloudSync Explorer preflight: UAC elevation declined or unavailable (%lu)\n",GetLastError());
+    const BOOL launched=ShellExecuteExW(&sei);
+    if(!launched||!sei.hProcess){
+        const DWORD error=launched?ERROR_INVALID_HANDLE:GetLastError();
+        if(error==ERROR_CANCELLED){
+            std::fprintf(stderr,"CloudSync Explorer preflight: UAC elevation canceled by user\n");
+            modern_dialog::alert(nullptr,L"CloudSync",
+                zh?L"未获得管理员权限":L"Administrator permission was not granted",
+                zh?L"你取消了 Windows 用户账户控制确认。CloudSync 未执行本次注册权限修复。如需继续，请重新打开 CloudSync 并重试。":
+                   L"You canceled the Windows User Account Control confirmation. CloudSync did not perform this registration permission repair. Reopen CloudSync and try again when ready.",
+                modern_dialog::icon::warning);
+        }else{
+            std::fprintf(stderr,"CloudSync Explorer preflight: could not confirm elevated ACL repair launch (%lu)\n",error);
+            modern_dialog::alert(nullptr,L"CloudSync",
+                zh?L"无法确认注册权限修复已启动":L"Could not confirm the registration permission repair started",
+                zh?L"Windows 未能确认修复程序已成功启动。请重新打开 CloudSync 后重试；如果问题仍然存在，请联系管理员。":
+                   L"Windows could not confirm that the repair started. Reopen CloudSync and try again. If the problem persists, contact your administrator.",
+                modern_dialog::icon::warning);
+        }
         return false;
     }
     Handle proc{sei.hProcess};
@@ -1268,12 +1302,73 @@ bool update_primary_issue(IShellItem2* item,int state,UINT32 flags) noexcept {
 // vector. Only diagnostics, exclusions and a standalone meter are ours.
 // A joint scope/processor vector is republished by its own verified writer.
 // Keep the standard transfer result even if custom state cannot be read.
+bool owned_cloudsync_link_item(IShellItem2* item,std::wstring& fqidOut){
+    fqidOut.clear();
+    PropertyValue id;
+    if(item->GetProperty(PKEY_StorageProviderFullyQualifiedId,&id.value)==S_OK&&
+       id.value.vt==VT_LPWSTR&&id.value.pwszVal&&_wcsnicmp(id.value.pwszVal,L"CloudSync!",10)==0){
+        auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(id.value.pwszVal);
+        if(info&&info.Path()&&cs_root_owned(info.Path().Path().c_str())==S_OK){
+            fqidOut=id.value.pwszVal;
+            return true;
+        }
+        return false;
+    }
+    // On classic Explorer / .lnk items, GetProperty(PKEY_StorageProviderFullyQualifiedId)
+    // can fail when no extrinsic states exist yet. Fall back to checking the owning sync root
+    // via the parent folder without resolving the shortcut target.
+    LPWSTR rawPath=nullptr;
+    if(FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&rawPath))||!rawPath||!*rawPath)return false;
+    std::wstring path(rawPath);
+    CoTaskMemFree(rawPath);
+    auto parent=std::filesystem::path(path).parent_path();
+    while(!parent.empty()&&parent!=parent.root_path()){
+        try{
+            auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(parent.c_str())).get();
+            auto info=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
+            if(info&&!info.Id().empty()&&info.Path()){
+                std::wstring rootId(info.Id());
+                if(_wcsnicmp(rootId.c_str(),L"CloudSync!",10)==0&&
+                   cs_root_owned(info.Path().Path().c_str())==S_OK){
+                    fqidOut=std::move(rootId);
+                    return true;
+                }
+            }
+        }catch(...){}
+        auto next=parent.parent_path();
+        if(next==parent)break;
+        parent=std::move(next);
+    }
+    return false;
+}
+
 bool may_replace_legacy_badges(IShellItem2* item,bool& has_badges,bool* outside=nullptr,bool* upload=nullptr){
     if(upload)*upload=false;
     has_badges=false;
     constexpr PROPERTYKEY states={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},120};
     PropertyValue blob;
-    if(item->GetProperty(states,&blob.value)!=S_OK)return false;
+    const HRESULT readHr=item->GetProperty(states,&blob.value);
+    if(readHr!=S_OK){
+        // On .lnk Shell items, reading an absent custom-states property can return
+        // S_FALSE / ERROR_NOT_FOUND / TYPE_E_ELEMENTNOTFOUND. Confirm against the
+        // extrinsic property store before treating it as empty.
+        if(readHr==S_FALSE||readHr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND)||readHr==TYPE_E_ELEMENTNOTFOUND){
+            winrt::com_ptr<IPropertyStore> extStore;
+            if(SUCCEEDED(item->GetPropertyStore(GPS_EXTRINSICPROPERTIESONLY,__uuidof(IPropertyStore),extStore.put_void()))){
+                PropVariantClear(&blob.value);
+                const HRESULT extHr=extStore->GetValue(states,&blob.value);
+                if(extHr==S_FALSE||extHr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND)||extHr==TYPE_E_ELEMENTNOTFOUND||
+                   (extHr==S_OK&&(blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL))){
+                    return true;
+                }
+                if(extHr!=S_OK)return false;
+            }else{
+                return false;
+            }
+        }else{
+            return false;
+        }
+    }
     if(blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL)return true;
     const BYTE* bytes=nullptr;ULONG size=0;
     if(blob.value.vt==(VT_VECTOR|VT_UI1)){
@@ -1424,7 +1519,8 @@ std::wstring sync_badge_icon_resource(int state){
 // StorageFile::GetFileFromPathAsync, which rejects or resolves shortcuts.
 void write_link_custom_states(IShellItem2* item,
     const std::vector<std::pair<std::wstring,std::pair<std::wstring,std::wstring>>>& entries){
-    if(!owned_diagnostic_item(item))return;
+    std::wstring ownerFqid;
+    if(!owned_cloudsync_link_item(item,ownerFqid))return;
     winrt::com_ptr<IPropertyStore> store;
     check_hresult(item->GetPropertyStore(static_cast<GETPROPERTYSTOREFLAGS>(
         GPS_READWRITE|GPS_EXTRINSICPROPERTIESONLY),__uuidof(IPropertyStore),store.put_void()));
@@ -1433,15 +1529,22 @@ void write_link_custom_states(IShellItem2* item,
         PROPVARIANT empty{};
         check_hresult(store->SetValue(custom_states_key,empty));
         check_hresult(store->Commit());
+        (void)item->Update(nullptr);
         return;
     }
     PropertyValue fqid;
-    check_hresult(item->GetProperty(PKEY_StorageProviderFullyQualifiedId,&fqid.value));
-    if(fqid.value.vt!=VT_LPWSTR||!fqid.value.pwszVal||!*fqid.value.pwszVal)return;
+    const wchar_t* fqidStr=nullptr;
+    if(item->GetProperty(PKEY_StorageProviderFullyQualifiedId,&fqid.value)==S_OK&&
+       fqid.value.vt==VT_LPWSTR&&fqid.value.pwszVal&&*fqid.value.pwszVal){
+        fqidStr=fqid.value.pwszVal;
+    }else if(!ownerFqid.empty()){
+        fqidStr=ownerFqid.c_str();
+    }
+    if(!fqidStr||!*fqidStr)return;
     winrt::com_ptr<IPropertyStore> mem;
     check_hresult(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),mem.put_void()));
     PropertyValue fq_val,ids_val,vals_val,icons_val,blob_val;
-    check_hresult(InitPropVariantFromString(fqid.value.pwszVal,&fq_val.value));
+    check_hresult(InitPropVariantFromString(fqidStr,&fq_val.value));
     std::vector<PCWSTR> ids,vals,icons;
     ids.reserve(entries.size());vals.reserve(entries.size());icons.reserve(entries.size());
     for(const auto& e:entries){
@@ -1470,6 +1573,7 @@ void write_link_custom_states(IShellItem2* item,
     check_hresult(InitPropVariantFromBuffer(raw,bytes,&blob_val.value));
     check_hresult(store->SetValue(custom_states_key,blob_val.value));
     check_hresult(store->Commit());
+    (void)item->Update(nullptr);
 }
 }
 // Moving a file can drop STS_EXCLUDED while the property vector follows it.
@@ -1631,6 +1735,7 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         return S_OK;
     }catch(...){return shell_exception_code();}
 }
+#include "shell_search_scope.inc"
 extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration,int32_t* fallback_safe,int32_t* retry_safe){
     if(!fallback_safe||!retry_safe)return E_INVALIDARG;
     *fallback_safe=0;
@@ -1680,6 +1785,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
     try{
         Apartment apartment;
         auto id=root_id(root);
+        search_scope_reconcile_pending(root);
         operation="read existing registration";
         const bool existing=registry_root(id,root);
         ScopeIcons scope_icons;
@@ -1696,7 +1802,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
                     auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
                     stage="lookup by folder";
                     auto by_folder=StorageProviderSyncRootManager::GetSyncRootInformationForFolder(folder);
-                    if(same_lifecycle_registration(by_folder,root,&stage))return S_OK;
+                    if(same_lifecycle_registration(by_folder,root,&stage)){search_scope_enroll_ordinary(root,current);return S_OK;}
                 }
                 std::fprintf(stderr,"CloudSync Explorer existing WinRT registration mismatch (%s)\n",stage);
                 return E_ACCESSDENIED;
@@ -1706,13 +1812,6 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
                              stage,static_cast<unsigned long>(hr.value));
                 return hr;
             }
-        }
-        // Fresh explicit V2 must not create a V2 context with no matching
-        // property definitions. Existing roots have already taken their
-        // unchanged lifecycle path, and no fallback admission is issued here.
-        if(!cs_registration::fresh_scope_schema_allowed(new_scope_registration,existing,qualified_joint)){
-            std::fprintf(stderr,"CloudSync Explorer fresh joint schema resource qualification unavailable; registration not attempted\n");
-            return HRESULT_FROM_WIN32(ERROR_NOT_READY);
         }
         if(is_appdata_descendant(root)){
             // Windows 11 StorageProviderSyncRootManager writes SyncRootManager
@@ -1734,6 +1833,13 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
             *fallback_safe=(preflight!=PreflightOutcome::OverlapForeign&&
                 cs_registration::fresh_scope_fallback_allowed(new_scope_registration))?1:0;
             return FAILED(preflight_hr)?preflight_hr:E_ACCESSDENIED;
+        }
+        // Fresh explicit V2 must not create a V2 context with no matching
+        // property definitions. Existing roots have already taken their
+        // unchanged lifecycle path, and no fallback admission is issued here.
+        if(!cs_registration::fresh_scope_schema_allowed(new_scope_registration,existing,qualified_joint)){
+            std::fprintf(stderr,"CloudSync Explorer fresh joint schema resource qualification unavailable; registration not attempted\n");
+            return HRESULT_FROM_WIN32(ERROR_NOT_READY);
         }
         // Only an established absent mapping and a failure before Register may
         // justify the caller's second attempt after the Cloud Filter attaches.
@@ -1807,6 +1913,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
                 return E_ACCESSDENIED;
             }
         }
+        search_scope_enroll_ordinary(root,by_id);
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
     catch(...){return shell_exception_code();}
@@ -1845,6 +1952,7 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
                         std::fprintf(stderr,"CloudSync Explorer unregister qualification refused (%s)\n",stage);
                         result=E_ACCESSDENIED;return;
                     }
+                    search_scope_prepare_ordinary_detach(root,current);
                     operation="unregister sync root";
                     stage="WinRT unregister";
                     try{StorageProviderSyncRootManager::Unregister(id);}

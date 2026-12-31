@@ -300,7 +300,7 @@ mod tests{
         db.execute("INSERT INTO wps_meta VALUES('binding',?1)",["a".repeat(64)]).unwrap();
         db.execute("INSERT INTO wps_meta VALUES('transform_fingerprint','off')",[]).unwrap();db
     }
-    fn base()->Baseline{Baseline{upload_revision:None,kind:"file".into(),hash:"b".repeat(64),size:5,local_mtime:1,local_file_key:"1:2".into(),
+    fn base()->Baseline{Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:"b".repeat(64),size:5,local_mtime:1,local_file_key:"1:2".into(),
         group_id:10,remote_id:11,parent_id:12,remote_name:"file".into(),fver:13,remote_mtime:2,remote_size:5,fsha:"c".repeat(40)}}
     fn arm(db:&mut Connection,path:&str,b:&Baseline,required:bool)->Result<super::super::remote_delete::Intent>{
         #[cfg(feature="owned-wps-loopback-fixture")]

@@ -2,6 +2,7 @@
 // Native installed-process admission. Portable copies outside the fixed machine
 // image do not acquire the global lock or read its marker. No creation/repair.
 #include <windows.h>
+#include "modern_dialog.h"
 #include <shlobj.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -190,7 +191,13 @@ public:
 };
 inline void explain(outcome state) noexcept{
     const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
-    const wchar_t* message=state==outcome::maintenance?(zh?L"CloudSync 正在安装、更新或卸载。请等待维护完成后重新打开。":L"CloudSync is being installed, updated or removed. Wait for maintenance to finish, then reopen it."):(zh?L"无法验证 CloudSync 的系统安装状态。请通过正式安装程序修复后重试。":L"The CloudSync machine installation could not be verified. Repair it using the official installer, then retry.");
-    MessageBoxW(nullptr,message,L"CloudSync",MB_OK|MB_ICONWARNING);
+    const bool maintaining=state==outcome::maintenance;
+    const wchar_t* instruction=maintaining?
+        (zh?L"CloudSync 正在维护":L"CloudSync is undergoing maintenance"):
+        (zh?L"无法验证 CloudSync 的安装状态":L"The CloudSync installation could not be verified");
+    const wchar_t* message=maintaining?
+        (zh?L"正在安装、更新或卸载。请等待维护完成后重新打开。":L"Installation, update or removal is in progress. Wait for maintenance to finish, then reopen CloudSync."):
+        (zh?L"请通过正式安装程序修复后重试。":L"Repair CloudSync using the official installer, then retry.");
+    modern_dialog::alert(nullptr,L"CloudSync",instruction,message,modern_dialog::icon::warning);
 }
 }

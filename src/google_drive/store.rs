@@ -16,6 +16,7 @@ pub struct Drive {
     pub(super) client: Client,
     pub(super) scope: Scope,
     pub(super) account: String,
+    pub(super) transforms: Option<std::sync::Arc<crate::storage_transforms::WorkspaceTransforms>>,
 }
 
 fn file_size(item: &Item) -> Result<u64> {
@@ -32,11 +33,17 @@ fn file_size(item: &Item) -> Result<u64> {
 
 impl Drive {
     pub fn open(config: &crate::remote_store::Config) -> Result<Self> {
+        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(
+            &config.options,
+            &config.credentials,
+        )?
+        .map(std::sync::Arc::new);
         let (client, scope, account) = super::connect(config)?;
         Ok(Self {
             client,
             scope,
             account,
+            transforms,
         })
     }
 

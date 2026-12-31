@@ -495,6 +495,7 @@ mod tests {
                 "version":"1", "trashed": false, "parents": ["scope"]
             }))
             .unwrap(),
+            stored_codec: None,
         }
     }
 

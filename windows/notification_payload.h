@@ -9,7 +9,7 @@
 #include <utility>
 
 namespace cs_notice {
-enum class Kind { complete, attention, conflict, retained, missing, missing_many, missing_protected, conflict_choice, conflict_restricted, upload_check, retry_sync, repair, processors, pressure, test };
+enum class Kind { complete, attention, conflict, retained, missing, missing_many, missing_protected, conflict_choice, conflict_restricted, upload_check, retry_sync, repair, processors, pressure, mapped_restored, test };
 inline bool is_recovery(Kind kind) noexcept {
     return kind==Kind::upload_check||kind==Kind::retry_sync||kind==Kind::repair;
 }
@@ -26,7 +26,8 @@ inline bool is_missing(Kind kind) noexcept {
 enum class Action : std::uintptr_t {
     activity=1, folder=2, restore=3, review=4,
     conflict_details, keep_both, keep_latest, keep_remote, keep_local,
-    remove, verify, retry, details, repair, processors, lower_limits, parallel_settings
+    remove, verify, retry, details, repair, processors, lower_limits, parallel_settings,
+    open_restored_file, open_restored_folder
 };
 inline bool is_pressure_action(Action a) noexcept {
     return a==Action::lower_limits||a==Action::parallel_settings;
@@ -50,7 +51,9 @@ inline constexpr const wchar_t* choice_label(Action a,bool zh) noexcept {
     }
 }
 inline std::optional<Action> action_for(std::wstring const& arg,std::wstring_view selection={}) noexcept {
-    if(arg.size()<17 || arg.size()>25 || arg.find_first_not_of(L"0123456789abcdef")!=16)return {};
+    if(arg.size()<17 || arg.size()>27 || arg.find_first_not_of(L"0123456789abcdef")!=16)return {};
+    if(arg.ends_with(L".openfile") && arg.size()==25)return Action::open_restored_file;
+    if(arg.ends_with(L".openfolder") && arg.size()==27)return Action::open_restored_folder;
     if(arg.ends_with(L".activity") && arg.size()==25)return Action::activity;
     if(arg.ends_with(L".lower") && arg.size()==22)return Action::lower_limits;
     if(arg.ends_with(L".limits") && arg.size()==23)return Action::parallel_settings;
@@ -166,7 +169,7 @@ inline std::wstring payload(Kind kind, bool chinese, std::wstring const& title,
     const auto folder = key + L".folder";
     std::wstring xml = L"<toast launch=\"";
     xml += is_file_choice(kind)?key+L".conflict":is_missing(kind)?key+L".review":
-        is_recovery(kind)?key+L".details":kind==Kind::pressure?key+L".limits":kind==Kind::processors?key+L".setup":kind==Kind::complete?folder:activity;
+        is_recovery(kind)?key+L".details":kind==Kind::pressure?key+L".limits":kind==Kind::processors?key+L".setup":kind==Kind::mapped_restored?key+L".openfolder":kind==Kind::complete?folder:activity;
     xml += L"\"><visual><binding template=\"ToastGeneric\"><text>";
     detail::append_text(xml, title, 96);
     xml += L"</text><text>";
@@ -206,6 +209,9 @@ inline std::wstring payload(Kind kind, bool chinese, std::wstring const& title,
     } else if(kind==Kind::processors){
         button(chinese?L"配置前处理器":L"Set up preprocessors",key+L".setup");
         button(chinese?L"查看活动":L"View activity",activity);
+    } else if(kind==Kind::mapped_restored){
+        button(chinese?L"打开文件":L"Open file",key+L".openfile");
+        button(chinese?L"打开所在文件夹":L"Show in folder",key+L".openfolder");
     } else if(is_recovery(kind)){
         if(kind==Kind::upload_check)button(chinese?L"核对上传并继续":L"Verify uploads",key+L".verify");
         else if(kind==Kind::retry_sync)button(chinese?L"立即重试":L"Retry now",key+L".retry");

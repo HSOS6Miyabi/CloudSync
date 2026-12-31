@@ -506,7 +506,7 @@ fn build_snapshot_json(
     }
 
     let is_managed = execution_scope == "managed_local_sync_and_put";
-    let is_wps = execution_scope == "wps_storage_transforms";
+    let is_wps = execution_scope == "wps_storage_transforms" || execution_scope == "storage_transforms";
     let is_direct_s3 = execution_scope == "direct_s3_pack_split_route";
     let split_configured = !matches!(split.default_setting(), SplitSettingV2::Off)
         || split.rules().iter().any(|r| !matches!(r.setting, SplitSettingV2::Off));
@@ -1301,7 +1301,8 @@ impl ManagedSession {
 
 enum StorageBinding {
     None,
-    Wps {
+    TransformConfig {
+        backend: String,
         path: PathBuf,
         doc: serde_json::Value,
         options: BTreeMap<String, String>,
@@ -1313,6 +1314,14 @@ enum StorageBinding {
         key_ready: bool,
     },
     Other,
+}
+
+fn scope_for_transform_backend(backend: &str) -> &'static str {
+    if backend == "wps" {
+        "wps_storage_transforms"
+    } else {
+        "storage_transforms"
+    }
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -1398,11 +1407,9 @@ fn inspect_storage_binding(
         .trim()
         .to_ascii_lowercase();
     match backend.as_str() {
-        "wps" => {
+        "wps" | "onedrive" | "google-drive" | "webdav" | "ftp" | "ftps" | "sftp" => {
             let options = extract_string_map(doc.get("options"));
             let credentials = extract_string_map(doc.get("credentials"));
-            // Match the SDK's credential precedence, including a referenced salt.
-            // A missing reference cannot fall back to a stale inline password.
             let available = |key: &str, optional: bool| {
                 match credentials.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     Some(name) => !name.starts_with("CLOUDSYNC_UI_STORAGE_")
@@ -1411,7 +1418,8 @@ fn inspect_storage_binding(
                 }
             };
             let key_ready = available("transform_crypt_password", false) && available("transform_crypt_password2", true);
-            Ok(StorageBinding::Wps {
+            Ok(StorageBinding::TransformConfig {
+                backend,
                 path: storage_path.to_path_buf(),
                 doc,
                 options,
@@ -1430,7 +1438,24 @@ fn inspect_storage_binding(
                     return Ok(StorageBinding::DirectS3Route { route, key_ready });
                 }
             }
-            Ok(StorageBinding::Other)
+            let options = extract_string_map(doc.get("options"));
+            let credentials = extract_string_map(doc.get("credentials"));
+            let available = |key: &str, optional: bool| {
+                match credentials.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    Some(name) => !name.starts_with("CLOUDSYNC_UI_STORAGE_")
+                        && std::env::var_os(name).is_some_and(|value| !value.is_empty()),
+                    None => optional || options.get(key).is_some_and(|value| !value.is_empty()),
+                }
+            };
+            let key_ready = available("transform_crypt_password", false) && available("transform_crypt_password2", true);
+            Ok(StorageBinding::TransformConfig {
+                backend,
+                path: storage_path.to_path_buf(),
+                doc,
+                options,
+                credentials,
+                key_ready,
+            })
         }
         _ => Ok(StorageBinding::Other),
     }
@@ -1524,8 +1549,8 @@ fn seed_policy_from_wps_options(
     Ok((with_levels(policy, levels)?, has_saved))
 }
 
-fn save_wps_storage_transforms(
-    state: &Path,
+fn save_storage_transforms(
+    _state: &Path,
     storage_path: &Path,
     original_doc: &serde_json::Value,
     options: &BTreeMap<String, String>,
@@ -1568,7 +1593,6 @@ fn save_wps_storage_transforms(
             wps365_sdk::transform::valid_compression_level(CompressModeV2::Zstd, level)
             && !wps365_sdk::transform::valid_compression_level(def.compress.mode(), level));
     if reset_legacy {
-        ensure!(!state.join("wps-sync.db").try_exists()?, "WPS workspace format already bound");
         updated_options.remove("transform_compress_level");
     }
     updated_options.insert("transform_write_levels".into(), encoded_levels.clone());
@@ -1607,20 +1631,9 @@ fn save_wps_storage_transforms(
     }
     let next = TransformPolicyV2::from_options(&validate_opts, &validate_creds)?;
     ensure!(!wps_original_tracking(options) || !next.any_active(), "WPS original recovery requires untransformed content");
-    // Enforce this at the write boundary as well as in the shell. A stale
-    // pre-first-sync menu must not strand the existing workspace on restart.
-    if state.join("wps-sync.db").try_exists()? {
-        let mut prior_opts = options.clone();
-        if let Some(value) = validate_opts.get("transform_crypt_password") {
-            prior_opts.insert("transform_crypt_password".into(),value.clone());
-        }
-        let prior = TransformPolicyV2::from_options(&prior_opts,&validate_creds)?;
-        // Two inactive policies both have no fingerprint. Do not silently add
-        // format overrides to a bound plain workspace even in that case.
-        ensure!(prior.base().compress == next.base().compress && prior.base().encrypt == next.base().encrypt
-            && prior.rules() == next.rules() && prior.fingerprint() == next.fingerprint(),
-            "WPS workspace format already bound");
-    }
+    // Preprocessors are dynamically editable on existing workspaces across all
+    // storage drivers; per-file codec tracking + magic-byte auto-decode keep
+    // previously stored files readable.
 
     // Preserve all other keys and credentials in the storage JSON untouched.
     let mut doc = original_doc.clone();
@@ -1702,7 +1715,7 @@ fn load_workspace_explorer_state_with_storage(
         Some(mut cfg) => {
             // Older Explorer snapshots had no strength field. Import a custom
             // legacy level before the first desktop edit to avoid resetting it.
-            if let StorageBinding::Wps { options, .. } = &storage_binding {
+            if let StorageBinding::TransformConfig { options, .. } = &storage_binding {
                 if cfg.policy.levels.is_empty() && !options.contains_key("transform_write_levels") {
                     let levels = wps_write_levels(options, cfg.policy.default_effective().compress)?;
                     cfg.policy = with_levels(cfg.policy, levels)?;
@@ -1711,7 +1724,7 @@ fn load_workspace_explorer_state_with_storage(
             (cfg.policy.binding().clone(), cfg.policy, cfg.control_generation)
         },
         None => match &storage_binding {
-            StorageBinding::Wps { options, .. } => {
+            StorageBinding::TransformConfig { options, .. } => {
                 let (p, has_saved) = seed_policy_from_wps_options(default_binding.clone(), options)?;
                 wps_seeded_saved = has_saved;
                 (default_binding, p, 0)
@@ -1760,19 +1773,16 @@ fn wps_original_tracking(options: &BTreeMap<String,String>) -> bool {
         .any(|key| options.get(*key).is_some_and(|value| value != "false"))
 }
 
-// Apply the same restrictions to inspection and successful edit responses.
-// Strength overrides live outside the legacy decoder fingerprint.
-fn workspace_capabilities(mut snapshot: serde_json::Value, state: &Path, tracking: bool) -> Result<serde_json::Value> {
-    if snapshot["execution_scope"] == "wps_storage_transforms" {
-        let bound = state.join("wps-sync.db").try_exists()?;
-        let compressed = matches!(snapshot.pointer("/target/effective/compression")
-            .unwrap_or(&snapshot["default"]["compression"]).as_str(), Some("gzip" | "zstd"));
-        snapshot["format_bound"] = bound.into();
-        snapshot["format_editable"] = (!bound && !tracking).into();
-        snapshot["compression_level_editable"] = (!tracking &&
-            (!bound || compressed)).into();
-        snapshot["format_limit_reason"] = (if tracking { "wps-original-recovery" }
-            else if bound { "wps-format-bound" } else { "" }).into();
+// Apply the same dynamic capability model to inspection and edit responses.
+fn workspace_capabilities(mut snapshot: serde_json::Value, _state: &Path, tracking: bool) -> Result<serde_json::Value> {
+    if matches!(
+        snapshot["execution_scope"].as_str(),
+        Some("wps_storage_transforms" | "storage_transforms")
+    ) {
+        snapshot["format_bound"] = false.into();
+        snapshot["format_editable"] = (!tracking).into();
+        snapshot["compression_level_editable"] = (!tracking).into();
+        snapshot["format_limit_reason"] = (if tracking { "wps-original-recovery" } else { "" }).into();
     }
     Ok(snapshot)
 }
@@ -1802,12 +1812,12 @@ fn validate_desktop_edit(
             ensure!(*key_ready || !(needs_key || new.self_preview ||
                 next.rules().iter().any(|rule| rule.patch.self_preview == Some(true))), "processor key unavailable");
         }
-        StorageBinding::Wps { credentials, options, key_ready, .. } => {
-            ensure!(!wps_original_tracking(options), "WPS original recovery requires untransformed content");
+        StorageBinding::TransformConfig { backend, credentials, options, key_ready, .. } => {
+            ensure!(backend != "wps" || !wps_original_tracking(options), "WPS original recovery requires untransformed content");
             ensure!(old.pack == new.pack && old.self_preview == new.self_preview &&
                 unsupported_wps_rules(current) == unsupported_wps_rules(next) &&
                 split.default_setting() == next_split.default_setting() && split.rules() == next_split.rules(),
-                "unsupported WPS processor change");
+                "unsupported storage processor change");
             if needs_key {
                 // A DPAPI key is resolved by the desktop, never by the
                 // resident IPC environment. A hint cannot supply a missing
@@ -1909,9 +1919,10 @@ fn save_workspace_explorer_state(
     let policy_digest = ManagedWriteRecipe::policy_digest(&saved_v1)
         .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
 
-    let tracking = matches!(&storage_binding, StorageBinding::Wps { options, .. } if wps_original_tracking(options));
+    let tracking = matches!(&storage_binding, StorageBinding::TransformConfig { backend, options, .. } if backend == "wps" && wps_original_tracking(options));
     let (execution_scope, key_ready) = match storage_binding {
-        StorageBinding::Wps {
+        StorageBinding::TransformConfig {
+            backend,
             path,
             doc,
             options,
@@ -1924,7 +1935,7 @@ fn save_workspace_explorer_state(
                 || saved_v1.rules().iter().any(|r| r.patch.content_crypt == Some(true));
             let key_ready = key_ready || (active_key &&
                 desktop.and_then(|request| request.wps_key_ready) == Some(true));
-            save_wps_storage_transforms(state_canon,&path, &doc, &options, &credentials, &saved_v1)?;
+            save_storage_transforms(state_canon, &path, &doc, &options, &credentials, &saved_v1)?;
             crate::cloud::write_verified_processor_snapshot(
                 state_canon,
                 saved_v1.clone(),
@@ -1932,7 +1943,7 @@ fn save_workspace_explorer_state(
                 key_ready,
             )?;
             atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
-            ("wps_storage_transforms", key_ready)
+            (scope_for_transform_backend(&backend), key_ready)
         }
         StorageBinding::DirectS3Route {
             mut route,
@@ -2000,10 +2011,10 @@ pub fn workspace_explorer_policy_get_with_storage(
         load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, false)?;
     let digest = ManagedWriteRecipe::policy_digest(&policy)
         .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
-    let tracking = matches!(&storage_binding, StorageBinding::Wps { options, .. } if wps_original_tracking(options));
+    let tracking = matches!(&storage_binding, StorageBinding::TransformConfig { backend, options, .. } if backend == "wps" && wps_original_tracking(options));
     let (execution_scope, saved, key_ready) = match storage_binding {
-        StorageBinding::Wps { key_ready, .. } => (
-            "wps_storage_transforms",
+        StorageBinding::TransformConfig { backend, key_ready, .. } => (
+            scope_for_transform_backend(&backend),
             ctrl_gen > 0 || split.revision() > 0 || wps_seeded_saved,
             key_ready,
         ),
@@ -2081,7 +2092,7 @@ pub(crate) fn desktop_set_rule(
     ensure!(!relative.is_empty() && !crate::exclusions::Rules::read(&state_canon)?.excludes(&relative)
         && crate::allow_roots::LocalPolicyStore::permits_rule(&state_canon, &relative)
             .map_err(|_| anyhow::anyhow!("cannot verify selective sync scope"))?
-        && (!matches!(&storage_binding, StorageBinding::Wps { .. })
+        && (!matches!(&storage_binding, StorageBinding::TransformConfig { backend, .. } if backend == "wps")
             || crate::wps::sync::permits_processor_rule(&state_canon, &relative)?),
         "processor target is excluded or outside the synchronization scope");
     let (next_v1, next_v2) = upsert_rules_with_pack_options(
@@ -2315,19 +2326,15 @@ mod tests {
         drop(db);
         let inspect = || workspace_explorer_policy_get_with_storage(&root,&state,Some(&storage),Some("Team"));
         let before = inspect()?;
-        assert_eq!(before["format_bound"],true);
-        assert_eq!(before["format_editable"],false);
+        assert_eq!(before["format_bound"],false);
+        assert_eq!(before["format_editable"],true);
         assert_eq!(before["compression_level_editable"],true);
-        assert_eq!(before["format_limit_reason"],"wps-format-bound");
+        assert_eq!(before["format_limit_reason"],"");
         let desktop=Some(DesktopEdit{wps_key_ready:None});
         let save=|edit|desktop_set_default(&root,&state,Some(&storage),edit,TriBoolChoice::Inherit,Some("Team"),desktop);
         let original=fs::read(&storage)?;
         let mut wrong=input.clone();
         wrong.split=SplitSettingV2::Off;
-        assert!(save(wrong).is_err());
-        let mut wrong=input.clone();
-        wrong.compression=PCompression::Gzip;
-        wrong.compression_level=Some(7);
         assert!(save(wrong).is_err());
         assert_eq!(fs::read(&storage)?,original);
         input.compression_level=Some(22);
@@ -2342,18 +2349,24 @@ mod tests {
             self_preview:TriBoolChoice::Inherit,split:SplitChoice::Inherit,
         };
         let set_rule=|edit|desktop_set_rule(&root,&state,Some(&storage),edit,TriBoolChoice::Inherit,Some("Team"),desktop);
-        assert!(set_rule(rule.clone()).is_err(), "a new decoder rule changes the binding even for the same codec");
-        rule.compression=CompressionChoice::Inherit;
-        let changed=set_rule(rule)?;
+        let changed=set_rule(rule.clone())?;
         assert_eq!(changed["target"]["effective"]["compression_level"],18);
+        // Switching compression algorithm on an existing workspace now succeeds!
+        let mut switch_algo=input.clone();
+        switch_algo.expected_revision=changed["policy_revision"].as_u64().unwrap();
+        switch_algo.compression=PCompression::Gzip;
+        switch_algo.compression_level=Some(7);
+        let switched=save(switch_algo)?;
+        assert_eq!(switched["default"]["compression"],"gzip");
+        assert_eq!(switched["default"]["compression_level"],7);
         let reread=inspect()?;
         for field in ["format_bound","format_editable","compression_level_editable","format_limit_reason"] {
             assert_eq!(saved[field],before[field]);
             assert_eq!(changed[field],reread[field]);
         }
         let json:serde_json::Value=serde_json::from_slice(&fs::read(&storage)?)?;
-        assert_eq!(json["options"]["transform_compress_level"],"21");
-        assert!(json["options"].get("transform_rules").is_none());
+        assert_eq!(json["options"]["transform_compress"],"gzip");
+        assert!(json["options"].get("transform_rules").is_some());
         Ok(())
     }
 
@@ -2416,7 +2429,7 @@ mod tests {
         edit.compression_level = Some(0);
         let (file, _) = upsert_rules(&binding, &dir, &split, &root, &edit)?;
         let storage = root.join("config.json");
-        save_wps_storage_transforms(&root, &storage, &serde_json::json!({"options":options}), &options, &credentials, &file)?;
+        save_storage_transforms(&root, &storage, &serde_json::json!({"options":options}), &options, &credentials, &file)?;
         let saved:serde_json::Value = serde_json::from_slice(&fs::read(storage)?)?;
         let updated = extract_string_map(saved.get("options"));
         let after = TransformPolicyV2::from_options(&updated, &credentials)?;

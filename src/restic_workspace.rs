@@ -765,6 +765,8 @@ impl Mounted{
                     Err(error)=>{if !observation.reject_new_fetch||self.provider.is_none(){return Err(error)}crate::sync_protocol::emit_detach_error(&format!("{error:#}"));}
                 }
             }
+            #[cfg(windows)]
+            if !observation.paused{self.provider().maintain_search_index();}
             let now=Instant::now();
             if observer.is_none()&&last_observer_retry.elapsed()>=Duration::from_secs(30){
                 last_observer_retry=now;

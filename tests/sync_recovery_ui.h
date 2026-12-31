@@ -1147,7 +1147,7 @@ winrt::fire_and_forget smoke_sync_recovery() {
             extensionRoot.Children().Append(build_extension_settings());
             settings.Content(extensionRoot);
             settings.Activate();fit_settings(settings,440,640,true);co_await winrt::resume_after(std::chrono::milliseconds(120));co_await uiThread;
-            extensionEditor.Text(L".EXE=csy\r\n.MSI=csy; doc=dat");
+            extensionEditor.Text(L"exe\r\n.MSI; doc=dat");
             extensionEnabled.IsOn(true);refresh_extension_settings();extensionRoot.UpdateLayout();
             co_await winrt::resume_after(std::chrono::milliseconds(120));co_await uiThread;extensionRoot.UpdateLayout();
             auto normalized=extension_argument(mode());
@@ -1162,9 +1162,9 @@ winrt::fire_and_forget smoke_sync_recovery() {
                 " trimmed="+std::to_string(extensionHelp.IsTextTrimmed())+"/"+
                 std::to_string(extensionPreview.IsTextTrimmed()));
             capture_visual(settings,visualDirectory,L"extension-rules-narrow-valid-v12");
-            check(normalized==L"exe=csy,msi=csy,doc=dat"&&
+            check(normalized==L"exe=clsy,msi=clsy,doc=dat"&&
                 extensionEnabled.Visibility()==Visibility::Visible&&extensionEditor.Visibility()==Visibility::Visible&&
-                extensionPreview.Visibility()==Visibility::Visible&&std::wstring(extensionPreview.Text()).find(L".csy")!=std::wstring::npos&&
+                extensionPreview.Visibility()==Visibility::Visible&&std::wstring(extensionPreview.Text()).find(L".clsy")!=std::wstring::npos&&
                 extensionHelp.ActualWidth()>0&&extensionHelp.ActualHeight()>0&&!extensionHelp.IsTextTrimmed()&&
                 extensionEditor.ActualWidth()>0&&extensionEditor.ActualHeight()>0&&
                 extensionPreview.ActualWidth()>0&&extensionPreview.ActualHeight()>0&&!extensionPreview.IsTextTrimmed(),
@@ -1174,10 +1174,10 @@ winrt::fire_and_forget smoke_sync_recovery() {
             try{(void)extension_argument(mode());}catch(hresult_error const& e){invalidRejected=e.code()==E_INVALIDARG;}
             check(invalidRejected&&std::wstring(extensionPreview.Text()).find(L"每行写一条规则")!=std::wstring::npos,
                 "invalid extension token did not show a safe inline error and reject command mapping");
-            extensionEditor.Text(L"exe=csy\n.EXE=bin");refresh_extension_settings();
+            extensionEditor.Text(L"exe=clsy\n.EXE=bin");refresh_extension_settings();
             check(std::wstring(extensionPreview.Text()).find(L"同一扩展名只能设置一次")!=std::wstring::npos,
                 "duplicate extension was not rejected in the preview");
-            extensionEditor.Text(L"exe=csy\ncsy=bin");refresh_extension_settings();
+            extensionEditor.Text(L"exe=clsy\nclsy=bin");refresh_extension_settings();
             check(std::wstring(extensionPreview.Text()).find(L"追加的后缀不能同时")!=std::wstring::npos,
                 "extension suffix collision was not explained");
             extensionEnabled.IsOn(false);refresh_extension_settings();

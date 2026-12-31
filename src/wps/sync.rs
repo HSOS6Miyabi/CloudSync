@@ -279,6 +279,8 @@ struct UploadRevision { id:String, hash:String, size:u64 }
 struct Baseline {
     #[serde(default)]
     upload_revision: Option<UploadRevision>,
+    #[serde(default)]
+    stored_codec: Option<String>,
     kind: String,
     hash: String,
     size: u64,
@@ -308,6 +310,7 @@ impl Baseline {
     fn from_parts(local: &Entry, remote: &WpsFile, parent_id: i64) -> Self {
         Self {
             upload_revision: None,
+            stored_codec: None,
             kind: if remote.is_folder() { "dir".into() } else { "file".into() },
             hash: local.hash.clone(),
             size: local.size,
@@ -326,6 +329,7 @@ impl Baseline {
     fn dir(group_id: i64, remote_id: i64, parent_id: i64, remote_name: &str, remote_mtime: i64, fver: i64) -> Self {
         Self {
             upload_revision: None,
+            stored_codec: None,
             kind: "dir".into(),
             hash: String::new(),
             size: 0,
@@ -1612,7 +1616,7 @@ fn ordinary_recycle_startup_allowed(active:bool, requested_cloud:bool, owned_clo
     !active||(!requested_cloud&&!owned_cloud_root)
 }
 pub(crate) fn permits_processor_rule(state:&Path, relative:&str)->Result<bool>{
-    if relative.split('/').any(|p|p.starts_with('.')){return Ok(false)}
+    if model::has_reserved_dot_segment(relative){return Ok(false)}
     let db_path=state.join("wps-sync.db");
     if !db_path.try_exists()?{return Ok(true)} // pre-configuration before initial connection
     let db=Connection::open_with_flags(&db_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -2954,30 +2958,96 @@ impl WpsSync {
             ensure!(!seed_only_ephemeral&&ordinary_recycle_startup_allowed(true,options.cloud_files,owned),
                 "WPS local recycle journal requires ordinary non-placeholder startup; retained");
         }
-        // Transparent compression/encryption changes the bytes stored in WPS.
-        // Bind the workspace to the non-secret transform fingerprint so a
-        // changed key/mode cannot silently mix plaintext and ciphertext objects.
+        // Dynamic transparent preprocessors: users may toggle compression,
+        // encryption, and per-path rules at any time. Existing rows retain
+        // their recorded `stored_codec` (or auto-detect on read). Only reject
+        // replacing an active encryption key when encrypted rows already exist.
         enter(Stage::Transforms)?;
         let transform_fingerprint = client.transform_fingerprint().unwrap_or_else(|| "off".to_owned());
+        let crypt_key_fp = client.crypt_key_fingerprint();
         let previous_transform: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
+        let previous_key_fp: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='crypt_key_fingerprint_v1'", [], |r| r.get(0)).optional()?;
+        let stamp_existing_codecs = |tx: &rusqlite::Transaction<'_>, default_tag: &str| -> Result<bool> {
+            let mut has_encrypted = false;
+            let mut updates: Vec<(String, String)> = Vec::new();
+            {
+                let mut q = tx.prepare("SELECT path, data FROM wps_base")?;
+                let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                for row in rows {
+                    let (p, data) = row?;
+                    if let Ok(mut b) = serde_json::from_str::<Baseline>(&data) {
+                        if b.kind == "file" {
+                            if b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
+                                has_encrypted = true;
+                            }
+                            if b.stored_codec.is_none() {
+                                b.stored_codec = Some(default_tag.to_owned());
+                                if default_tag.contains("crypt") {
+                                    has_encrypted = true;
+                                }
+                                updates.push((p, serde_json::to_string(&b)?));
+                            }
+                        }
+                    }
+                }
+            }
+            if !updates.is_empty() {
+                let mut upd = tx.prepare("UPDATE wps_base SET data=?2 WHERE path=?1")?;
+                for (p, data) in updates {
+                    upd.execute(rusqlite::params![p, data])?;
+                }
+            }
+            Ok(has_encrypted)
+        };
         if let Some(previous) = previous_transform {
-            if reporting&&previous!=transform_fingerprint{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
-            ensure!(
-                previous == transform_fingerprint,
-                "WPS transparent transform configuration changed for this workspace; restore the original transform settings or use a new index directory"
-            );
+            if previous != transform_fingerprint {
+                let default_tag = if previous == "off" { "plain" } else { "auto" };
+                let has_encrypted = stamp_existing_codecs(&tx, default_tag)?;
+                if has_encrypted {
+                    if let (Some(prev_k), Some(new_k)) = (previous_key_fp.as_deref(), crypt_key_fp.as_deref()) {
+                        if prev_k != new_k {
+                            if reporting { return Err(startup::explicit(Stage::Transforms, Code::TransformMismatch)); }
+                            bail!("WPS encryption key changed while encrypted files exist; restore the original key");
+                        }
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO wps_meta VALUES('transform_fingerprint',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [&transform_fingerprint],
+                )?;
+            }
         } else {
             ensure!(!original_restore_only,"original restore requires existing transform binding");
             let history_present=missing_transform_fingerprint_has_history(&tx)?||startup_recycle_active;
-            if reporting&&history_present{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
-            ensure!(!history_present,"WPS transform provenance is missing for existing upload history; retain the original index");
-            let baseline_count: i64 = tx.query_row("SELECT COUNT(*) FROM wps_base", [], |r| r.get(0))?;
-            if reporting&&baseline_count!=0&&transform_fingerprint!="off"{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
-            ensure!(
-                baseline_count == 0 || transform_fingerprint == "off",
-                "enabling transparent transform on an existing plaintext WPS workspace requires a new index directory or a fresh full upload"
-            );
+            if reporting&&history_present&&transform_fingerprint!="off"{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
+            let _ = stamp_existing_codecs(&tx, "plain")?;
             tx.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
+        }
+        if let Some(ref key_fp) = crypt_key_fp {
+            if previous_key_fp.as_deref() != Some(key_fp.as_str()) {
+                let has_encrypted: bool = {
+                    let mut q = tx.prepare("SELECT data FROM wps_base")?;
+                    let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+                    let mut found = false;
+                    for row in rows {
+                        if let Ok(b) = serde_json::from_str::<Baseline>(&row?) {
+                            if b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    found
+                };
+                if has_encrypted && previous_key_fp.is_some() {
+                    if reporting { return Err(startup::explicit(Stage::Transforms, Code::TransformMismatch)); }
+                    bail!("WPS encryption key changed while encrypted files exist; restore the original key");
+                }
+                tx.execute(
+                    "INSERT INTO wps_meta VALUES('crypt_key_fingerprint_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [key_fp],
+                )?;
+            }
         }
         enter(Stage::Index)?;
         // Bind editor decisions to the same disambiguated names used by the scanner.
@@ -3134,12 +3204,11 @@ impl WpsSync {
 
     /// The single visibility predicate shared by local scanning, remote
     /// snapshotting and baseline pruning: only paths under a selected root,
-    /// not excluded and without hidden/dot segments may participate in sync.
-    /// Excluded and hidden cloud items are therefore left untouched and are
-    /// not represented in the baseline.
+    /// not excluded and without reserved dot/internal segments may participate
+    /// in sync. Ordinary user dotfiles such as `.config` and `.jpg` are synced.
     fn is_synced_path(&self, rules: &Rules, name: &str) -> bool {
         let under_root = self.roots.iter().any(|root| name == root.display || name.starts_with(&format!("{}/", root.display)));
-        under_root && !rules.excludes(name) && !name.split('/').any(|segment| segment.starts_with('.'))
+        under_root && !rules.excludes(name) && !model::has_reserved_dot_segment(name)
     }
 
     fn prune_unsynced_baseline(&mut self, rules: &Rules,recycle:&LocalRecycleShield) -> Result<()> {
@@ -3633,7 +3702,7 @@ impl WpsSync {
             }
             let Some(old_remote) = remote.get(&old).cloned() else { continue };
             let (new_parent, new_segment) = split_parent(&new_path);
-            if new_segment.starts_with('.') || !parent_ready_local(new_parent, local) {
+            if model::is_reserved_dot_segment(new_segment) || !parent_ready_local(new_parent, local) {
                 continue;
             }
             let (target_group, target_parent) = if new_parent.is_empty() {
@@ -4184,6 +4253,23 @@ impl WpsSync {
     /// real content is computed while the read callback hydrates the file.
     fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64,Option<SeedOnlyHeldOriginal>)> {
         use sha1::Digest;
+        if self.seed_only_scope.is_none() {
+            if let Some((_, bytes, strm_entry)) = crate::links::read_symlink_strm_for_rel(&self.w.root, path)? {
+                ensure!(
+                    strm_entry.size == entry.size && strm_entry.hash == entry.hash,
+                    "local symlink .strm changed while staging: {path}"
+                );
+                let temp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                let mut output = cloudsync_transfer_io::file::Writer::new(temp.as_file(), 0)?;
+                use std::io::Write;
+                output.write_all(&bytes)?;
+                output.flush()?;
+                let mut sha1 = sha1::Sha1::new();
+                sha1.update(&bytes);
+                let sha1 = sha1.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
+                return Ok((temp, strm_entry.hash, sha1, strm_entry.size, None));
+            }
+        }
         let source = self.w.path(path)?;
         let placeholder = entry.kind == "file"
             && wps_placeholder_at(&source, path).ok().flatten().is_some_and(|id| id.hash() == entry.hash && id.size == entry.size);
@@ -4701,7 +4787,10 @@ impl WpsSync {
         }else if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
             self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?
-        }else{transfers::fetch(&self.client,&node,path,&self.w.work,progress)?};
+        }else{
+            let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
+            transfers::fetch_with_codec(&self.client,&node,path,recorded_codec,&self.w.work,progress)?
+        };
         Self::verify_listed_download(path, &node, &download)?;
         if reviewed {
             self.check_conflict_version(path,expected_local.context("WPS conflict original unavailable")?,&node)?;
@@ -5116,7 +5205,8 @@ impl WpsSync {
         }
         self.ensure_local_unchanged(path, Some(&le))?;
         if le.kind == "file" && re.kind == "file" {
-            let download = self.client.download_to_for_path(re.group_id, re.id, path, &self.w.work)?;
+            let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
+            let download = self.client.download_to_for_path_with_codec(re.group_id, re.id, path, recorded_codec, &self.w.work, None)?;
             Self::verify_listed_download(path, &re, &download)?;
             if reviewed {self.check_conflict_version(path,&le,&re)?;}
             // Preserve edits made while the remote version was downloading.
@@ -6357,6 +6447,8 @@ impl WpsSync {
             }
             let mut synced = false;
             if !paused {
+                #[cfg(windows)]
+                if let Some(provider)=&self.provider{provider.maintain_search_index();}
                 controls.take_sync(paused)?;
                 local_rx.clear();
                 if let Some(obs) = &observer {
@@ -7289,7 +7381,7 @@ impl WpsPathHistory {
             registration.workspace.profile == profile
                 && registration.workspace.mode == "wps"
                 && !registration.excluded
-                && !registration.relative.split('/').any(|part|part.starts_with('.')),
+                && !model::has_reserved_dot_segment(&registration.relative),
             "Select a synchronized WPS file in this workspace"
         );
         // The desktop watcher owns the primary lease and instance locks.
@@ -7633,11 +7725,11 @@ fn resolve_roots(config: &Config, options: &Options, spaces: &[WpsSpace], client
 // same-handle, ancestor-pinned operation is available.
 fn verify_wps_selected_local_tree(root:&Path,dest:&Path,path:&str,local:&BTreeMap<String,Entry>,
     selected:impl Fn(&str)->bool,inspect:impl Fn(&str)->Result<Entry>)->Result<()>{
- ensure!(model::valid_path(path)&&selected(path)&&!path.split('/').any(|segment|segment.starts_with('.')),"WPS recursive target is outside selection");
+ ensure!(model::valid_path(path)&&selected(path)&&!model::has_reserved_dot_segment(path),"WPS recursive target is outside selection");
  for entry in walkdir::WalkDir::new(dest).follow_links(false){
     let entry=entry?;
     let name=entry.path().strip_prefix(root)?.to_str().context("non-UTF8 WPS tree path")?.replace('\\',"/");
-    ensure!(model::valid_path(&name)&&(name==path||is_descendant(&name,path))&&selected(&name)&&!name.split('/').any(|segment|segment.starts_with('.')),
+    ensure!(model::valid_path(&name)&&(name==path||is_descendant(&name,path))&&selected(&name)&&!model::has_reserved_dot_segment(&name),
         "WPS recursive action intersects excluded, hidden or unmapped local entry; folder retained");
     let metadata=fs::symlink_metadata(entry.path())?;
     ensure!((metadata.is_file()||metadata.is_dir())&&!metadata.file_type().is_symlink(),
@@ -7653,7 +7745,7 @@ fn verify_wps_selected_local_tree(root:&Path,dest:&Path,path:&str,local:&BTreeMa
  }
  for (name,expected) in local.iter(){
     if name==path||is_descendant(name,path){
-        ensure!(selected(name)&&!name.split('/').any(|segment|segment.starts_with('.')),"WPS recursive action intersects excluded local baseline; folder retained");
+        ensure!(selected(name)&&!model::has_reserved_dot_segment(name),"WPS recursive action intersects excluded local baseline; folder retained");
         let current=inspect(name)?;
         ensure!(!expected.file_key.is_empty()&&current.file_key==expected.file_key&&current.same(expected),
             "WPS recursive action local physical observation changed; folder retained");
@@ -7690,7 +7782,7 @@ mod wps_recursive_exclusion_safety_tests{
     let (excluded,excluded_entries)=fixture("excluded-tree",&["visible","excluded"]);
     assert!(verify_wps_selected_local_tree(root,&excluded,"excluded-tree",&excluded_entries,|n|n!="excluded-tree/excluded",
         |n|excluded_entries.get(n).cloned().context("missing synthetic row")).is_err());
-    let (hidden,hidden_entries)=fixture("hidden-tree",&["visible",".hidden"]);
+    let (hidden,hidden_entries)=fixture("hidden-tree",&["visible",".cloudsync-tmp"]);
     assert!(verify_wps_selected_local_tree(root,&hidden,"hidden-tree",&hidden_entries,|_|true,
         |n|hidden_entries.get(n).cloned().context("missing synthetic row")).is_err());
     let (unknown,mut unknown_entries)=fixture("unknown-tree",&["visible","new"]);
@@ -7699,7 +7791,7 @@ mod wps_recursive_exclusion_safety_tests{
         |n|unknown_entries.get(n).cloned().context("missing synthetic row")).is_err());
     fs::write(root.join("sibling"),b"own sibling").unwrap();
     assert_eq!(fs::read(excluded.join("excluded")).unwrap(),b"own synthetic bytes");
-    assert_eq!(fs::read(hidden.join(".hidden")).unwrap(),b"own synthetic bytes");
+    assert_eq!(fs::read(hidden.join(".cloudsync-tmp")).unwrap(),b"own synthetic bytes");
     assert_eq!(fs::read(unknown.join("new")).unwrap(),b"own synthetic bytes");
     assert_eq!(fs::read(clean.join("visible")).unwrap(),b"own synthetic bytes");
     assert_eq!(fs::read(root.join("sibling")).unwrap(),b"own sibling");
@@ -8843,7 +8935,7 @@ mod local_recycle_workspace_restart_guard_tests{
         let dir=tempfile::tempdir().unwrap();
         let path=dir.path().join("recycle-armed.sqlite");
         let scope="a".repeat(64);
-        let data=Baseline{upload_revision:None,kind:"file".into(),hash:"b".repeat(64),size:5,
+        let data=Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:"b".repeat(64),size:5,
             local_mtime:1,local_file_key:"1:3".into(),group_id:1,remote_id:3,parent_id:2,remote_name:"file".into(),
             fver:4,remote_mtime:2,remote_size:5,fsha:"c".repeat(40)};
         let base_data=serde_json::to_string(&data).unwrap();
@@ -8924,7 +9016,7 @@ mod local_recycle_workspace_restart_guard_tests{
         assert!(!LocalRecycleShield::load(&db).unwrap().active());
         for phase in ["armed-unknown","no-request","observed-current-only","fully-deleted-incident"]{
             db.execute("DELETE FROM wps_local_recycle_intent_v1",[]).unwrap();
-            let data=Baseline{upload_revision:None,kind:"file".into(),hash:"b".repeat(64),size:5,
+            let data=Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:"b".repeat(64),size:5,
                 local_mtime:1,local_file_key:"1:3".into(),group_id:1,remote_id:3,parent_id:2,remote_name:"file".into(),
                 fver:4,remote_mtime:2,remote_size:5,fsha:"c".repeat(40)};
             let base_data=serde_json::to_string(&data).unwrap();

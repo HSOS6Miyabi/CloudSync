@@ -570,7 +570,7 @@ impl Syncer {
     }
 
     fn can_retire(&self, path: &str) -> bool {
-        valid_path(path) && !path.split('/').any(|part| part.starts_with('.'))
+        valid_path(path) && !crate::model::has_reserved_dot_segment(path)
             && !prefixes(path).any(|p| self.globs.is_match(p))
             && !self.pending_restore.iter().any(|p| remote_delete::overlaps_case(p, path))
     }
@@ -658,7 +658,7 @@ impl Syncer {
             }
             let Ok(relative) = entry.path().strip_prefix(&walk_root) else { return false };
             let relative = relative.to_string_lossy().replace('\\', "/");
-            if relative == WORK || relative.split('/').any(|part| part.starts_with('.')) {
+            if relative == WORK || crate::model::has_reserved_dot_segment(&relative) {
                 return false;
             }
             !globs.is_match(&relative)
@@ -716,7 +716,7 @@ impl Syncer {
                 ensure!(!child.fname.contains('/') && !child.fname.is_empty(), "WPS returned an invalid directory entry under {prefix:?}");
                 let path = if prefix.is_empty() { child.fname.clone() } else { format!("{prefix}/{}", child.fname) };
                 ensure!(valid_path(&path), "WPS entry sanitized to an unsupported local path: {path}");
-                let excluded = path.split('/').any(|part| part.starts_with('.')) || self.globs.is_match(&path);
+                let excluded = crate::model::has_reserved_dot_segment(&path) || self.globs.is_match(&path);
                 if let Some(previous_excluded) = names.insert(path.to_lowercase(), excluded) {
                     // Only distinct, visible spellings can both reach the planner.
                     ensure!(!excluded && !previous_excluded && !out.contains_key(&path), "ambiguous WPS sync path: {path}");

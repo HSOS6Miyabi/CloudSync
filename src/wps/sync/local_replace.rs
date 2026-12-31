@@ -327,7 +327,7 @@ mod tests{
             old.writer().write_all(OLD)?;old.sync_all()?;drop(old);
             let expected=w.inspect("a.bin",None,true)?;
             ensure!(expected.hash==blake3::hash(OLD).to_hex().as_str(),"fixture original differs");
-            let base=Baseline{upload_revision:None,kind:"file".into(),hash:expected.hash.clone(),size:expected.size,
+            let base=Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:expected.hash.clone(),size:expected.size,
                 local_mtime:expected.modified,local_file_key:expected.file_key.clone(),group_id:7,remote_id:9,parent_id:6,
                 remote_name:"a.bin".into(),fver:1,remote_mtime:1,remote_size:OLD.len() as u64,fsha:String::new()};
             let db_path=w.state.join("replace-test.sqlite");

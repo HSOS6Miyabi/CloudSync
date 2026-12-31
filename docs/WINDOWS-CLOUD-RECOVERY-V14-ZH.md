@@ -38,7 +38,9 @@
 
 上传由共享观察器接收实际字节数。按传输标识记录累计值，向各级祖先增量更新已知大小和已传字节，不扫描兄弟目录。每次更新经过的节点数量随路径深度增长，Shell 发布另行节流。目录进度仅覆盖已知的活动传输。最后一个传输结束时撤下临时状态，恢复前重新核对目录身份和变更。未知总量与失败不能显示为 100%。
 
-下载由 Windows 指定读取范围。压缩包软件可能只要文件尾的 160 KiB，复制程序也可能把 678 MiB 文件拆成多个独立请求。桌面显示当前请求量，Windows 复制窗口按目标已写入的字节统计。[CfReportProviderProgress2](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfreportproviderprogress2) 可用时使用请求进程的会话，不可用时回退到 [CfReportProviderProgress](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfreportproviderprogress)。只计算请求范围内的进度，跳读偏移和对齐填充不计作已完成。首段尽早交给 Windows，取消时停止提交。按需下载与释放空间的完成事件独立于同步周期。
+下载由 Windows 指定读取范围。压缩包软件可能只要文件尾的 160 KiB，复制程序也可能把 678 MiB 文件拆成多个独立请求。桌面显示当前请求量，Windows 复制窗口由系统自行计算与展示。Microsoft 文档明确 [CfReportProviderProgress2](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfreportproviderprogress2) 的 RequestKey 用于指向水合之外的特定操作，TargetSessionId 用于指定目标会话；[CfReportProviderProgress](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfreportproviderprogress) 则可报告水合的带外进度并重置 FETCH_DATA 超时。本机版本 26100 的 Windows `cldapi.dll` 符号反汇编亦观察到旧接口调用 Progress2 时将第三个参数 RequestKey 置零、目标会话设为 UINT_MAX；这是本机 DLL 行为的实证（不是所有 Windows 版本的保证，也不是复制窗口视觉回执）。当前公共 `native/cloud.cpp` 路径在 Progress2 可用且消费者会话已知时，以零 RequestKey 上报水合进度，保留实际目标会话；不支持（包含 E_INVALIDARG、E_NOTIMPL、ERROR_NOT_SUPPORTED）或会话未知时回退旧接口。[CfExecute](https://learn.microsoft.com/en-us/windows/win32/api/cfapi/nf-cfapi-cfexecute) 实际 TRANSFER_DATA 仍带回原始回调的 RequestKey、连接键、传输键和相关向量，不能用进度接口的零键替代。只计算请求范围内的进度，跳读偏移和对齐填充不计作已完成。首段尽早交给 Windows，取消时停止提交。按需下载与释放空间的完成事件独立于同步周期。API 返回成功仅证明调用获接受，不等于已显示复制进度。
+
+Windows 同一活动 TransferKey 的并行 FETCH_DATA 请求共享随请求生命周期释放的 HydrationReportScope（shared_ptr）。当前实现按活动请求的 epoch 维护唯一仍存活的报告者，每个请求有独立的原子存活令牌；实际数据接受完毕、取消或析构时退休，不等待发布锁。epoch 内固定当前报告者的真实范围长度及消费者会话，由其已观察连续读取前缀发布单调递增、未达 100% 的带外提示；同组存活兄弟仅在距上次成功发布 9.5 秒时重报当前 epoch 的最后成功值，既不竞争分母也不累加重叠范围。旧报告者退休后，仍存活的后继在发布锁内接任，切换到后继自己的总量、会话及进度，保留跨交接的 watchdog 成功/尝试时间，防止快速交接推迟心跳。共享发布使用独立的 try_lock，不把 Context 锁持有到 Windows API 调用中。各请求真实数据范围仍由原始回调身份的 CfExecute 独立验收，桌面收到字节事件也保持独立；只有已被 CfExecute 接受的实际数据才构成完成依据，不能把网络读完或带外提示当作完成。此修改属于公共 Windows 下载路径，并不针对 WPS 品牌特判，具体驱动的严格复制窗口验收仍需各自给出实测回执。
 
 ### 复测步骤
 
@@ -49,7 +51,7 @@
 
 ### 验收边界
 
-本轮以隔离的 WPS 回环服务、真实 Windows Cloud Files 和桌面测试为主。发行包禁止启用测试专用回环功能。用户现场安装、该账号与机器上的普通权限崩溃以及不同 Windows 版本的外观需单独验证。其他存储驱动按要求只列入待办，优先复测公共路径、能力降级和进度。Linux Serve 的后续工作见 [同步盘交接](SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md)。
+本轮以隔离的 WPS 回环服务、真实 Windows Cloud Files 和桌面测试为主。发行包禁止启用测试专用回环功能。用户现场安装、该账号与机器上的普通权限崩溃以及不同 Windows 版本的外观需单独验证。历史本轮按当时要求仅把其他存储驱动列入待办，优先复测公共路径、能力降级和进度；不据此宣称其他驱动已验收。今后修复、新功能和需求变更默认覆盖全部适用驱动，即使用户只举 WPS 为例，按 [全驱动范围规则](ADDING_A_STORAGE_BACKEND.md#需求范围与共享实现)逐一核对公共实现、适配器接线及实际验收。Linux Serve 的后续工作见 [同步盘交接](SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md)。
 
 ## 0.1.4 的本机回执
 
@@ -77,7 +79,7 @@
 | 静态策略检查 | `tests/transfer-io-policy.ps1`、`tests/no-classic-notifications.ps1`、`tests/windows-installer-launch.ps1` 均返回 0。 |
 | 范围外 `.lnk` 实窗图标 | 非视觉：`cfapi-evidence-v12/v12-scope-shortcut-link-badge-novisual.log`（`TEST_EXIT=0`）。实窗：`explorer-early/scope-f424bab9d321433b90983be83109a23e/manifest.json`（`OBS_EXIT=0`，`1 passed; 0 failed`），`Snow Shot`、`compare.txt`、`outside-folder` 均可见排除图标（⊖），`Team` 显示云朵，`shortcut_opened=false`。测试二进制：`rust-opt-tests/debug/build/cloudsync/0a2f8ebf212d902f/out/wps_cloud_files-0a2f8ebf212d902f.exe`。 |
 | 988 MiB 无 F5 上传进度 | `explorer-early/upload-ed756818-4dbb-4f16-887d-bc2e7ab620ab/manifest.json`（使用预编优化测试二进制 `95a82b898e1267ed`，耗时 136 秒，`1 passed; 0 failed`）。同一未选中窗口、无 F5 下，`sample-01`（1.41% / 14.6 MB）即出现蓝色进度条，`sample-08`（8.10%）、`sample-50`（50.87%）持续推进，`sample-100` 切为绿勾并清除进度。父目录 `Team` 独立读回 `progress_u32=50,100`、`sync_status=1540`（`team-parent-transfer-50.txt`）。 |
-| 在线 ZIP 外部复制（`IFileOperation` 与 `CopyFileExW` 边界） | `IFileOperation` 复测通过：`cfapi-evidence-v12/v12-zip-shell-copy-post-link-fix.log`（二进制 `0a2f8ebf212d902f`，`TEST_EXIT=0`，`sink=true`，进度 1024..2050/2050）。在 Windows Server 2025 24H2（Build 26100.33650）上，`CopyFileExW` 仅在「预读 160 KiB 尾段 + 文件尾未 4 KiB 对齐（`32 MiB + 118 B`）+ `CF_HYDRATION_POLICY_PROGRESSIVE`」组合下于 `33,554,432 / 33,554,550` 处返回 `os error 379`（所有 `cf-fetch` 均返回 `hr=00000000`，报错后文件属性已转为 `0x20`，同文件再次 `CopyFileExW`、`fs::copy` 与尾段直读均立即成功）；无尾段预读的全在线 `32 MiB + 118 B` 文件和精确 4 KiB 对齐的 `32 MiB` 预读尾段文件下，`CopyFileExW` 均直接通过。 |
+| 在线 ZIP 外部复制（`IFileOperation` 与 `CopyFileExW` 边界） | `IFileOperation` 非视觉功能复测通过：`cfapi-evidence-v12/v12-zip-shell-copy-post-link-fix.log`（二进制 `0a2f8ebf212d902f`，`TEST_EXIT=0`，`sink=true`，进度 1024..2050/2050；这是 IFileOperation 进度接收器及复制功能的非视觉回执，不是系统复制窗口中间进度验收。同一日志实窗标题样本仅 `[(1361,0)]`（约 1,361 ms 时 0%），旧断言允许实窗进度或 sink 之一通过；另一次历史 `v12-zip-shell-copy-external-opt-v014.log` 曾在 3,406 ms 显示 11%，结果不稳定。不能据此宣称严格可见进度已通过）。在 Windows Server 2025 24H2（Build 26100.33650）上，`CopyFileExW` 仅在「预读 160 KiB 尾段 + 文件尾未 4 KiB 对齐（`32 MiB + 118 B`）+ `CF_HYDRATION_POLICY_PROGRESSIVE`」组合下于 `33,554,432 / 33,554,550` 处返回 `os error 379`（所有 `cf-fetch` 均返回 `hr=00000000`，报错后文件属性已转为 `0x20`，同文件再次 `CopyFileExW`、`fs::copy` 与尾段直读均立即成功）；无尾段预读的全在线 `32 MiB + 118 B` 文件和精确 4 KiB 对齐的 `32 MiB` 预读尾段文件下，`CopyFileExW` 均直接通过。 |
 
 ## 0.1.4 `cloudsync.exe.53412.dmp` 崩溃根因与修复
 
@@ -105,3 +107,79 @@
 - `tests/transfer-io-policy.ps1`、`tests/no-classic-notifications.ps1`、`tests/windows-machine-installer-smoke.ps1 -SelfTest`（91 项）：均返回 0。
 - `CloudSyncDesktop.exe` Release（含统一 WebView2 数据目录）：VS18 CMake 增量重编通过（`GUI_BUILD_EXIT=0`，9,685,504 字节）。
 - 边界说明：本机隔离环境不弹 UAC，实际提权修复流程及用户原机 `SyncRootManager` 残留键仍需在用户机上用新安装包验证。
+
+## 2026-12-31 托盘活动面板布局与双语回归
+
+- 根据实际外观调整活动面板为 420 DIP 宽、494 DIP 首选高度（内容多时仍允许扩至 540 DIP，工作区尺寸覆盖所有首选值），保留任务栏锚点与独立正文滚动、底部操作区。标题默认只显示 CloudSync；有不同的工作区名称时显示 CloudSync · 工作区名，完整名称保留在辅助功能和工具提示中。
+- 供应商及云端容量移到标题下方的单行副标题，取消重复容量条；未配置时使用「个人工作区」/ Personal workspace，不编造额度。容量刷新按钮移至「最近活动」右侧，保留原远端容量刷新动作、工具提示和能力/忙碌禁用条件。底部操作统一单行、保留完整辅助名称；英文暂停/恢复过程仅在底部显示较短的 Pausing sync… / Resuming sync…，不改变其他界面或活动文件名的换行规则。
+- 同一最终桌面二进制（SHA-256 3F78A5A222D801F13CA028F8E74438DCF86A5F983CF944521E9B7C4DED9102BF）在 WVM Windows x64、175% DPI（168）中运行隔离的 --smoke-test，zh-CN 与 en-US 均返回 0 / PASS。两次实机外窗 735×865 px，客户区 729×859 px；按客户区核对正文、标题与底部之和，避免误用外窗尺寸导致 6 px 非客户区假失败。实际 UIA 中禁用的中文「正在继续同步…」和英文 Resuming sync… 文本均为 161×28 px，与单行正常标签高度一致（英文完整辅助名称仍为 Resuming synchronization…）；容量副标题与刷新控件实机读回均位于新位置。包含命名工作区、供应商/容量回退、加载提示、双语单行测量与边界布局的桌面检查均通过。
+- 此为开发机隔离桌面回归，使用已有可运行的核心程序配合测试，不是安装到用户实际工作区的验收；未获取满足前景归属条件的截图，因此不宣称截图验收通过。测试详情保存于本次本机回执 tray-final-validation-receipt.json 与双语烟测日志。托盘改造的成功不替代本文件所述 CFAPI 严格复制进度实测；R5 独立结果见下节，不能据托盘验收推定通过。
+
+## 2026-12-31 R5 严格实机复制进度：512 MiB 两场景
+
+本轮使用隔离 WPS 回环夹具、真实 Windows Cloud Files 及系统 Shell 复制窗口（非自制进度窗口），单文件 536,871,030 字节（512 MiB + 118 B）。严格判据为：在最后一次 CFAPI 数据接受完成之前，真实复制窗口须出现至少两个不同的 1–99% 中间百分比；仅 COM/IFileOperation sink 有进度、最终阶段快闪百分比或接口返回 S_OK 均不能替代该实窗判据。
+
+| 场景 | 数据路径与窗口实证 | 严格结论 |
+|---|---|---|
+| 完全未水合（cold full） | 完整文件 FETCH_DATA 请求，显式 flags=2；641 次 Progress2 返回 S_OK，129 次 CfExecute 数据接受。水合最后一次数据接受于复制起点后 103,171 ms 完成，而 COM 首次非零进度于 103,184 ms（晚 13 ms）。同一真实复制窗口标题只观察到 0%（1,324 ms），水合过程中无中间百分比。 | 退出 101，实窗严格验收失败。 |
+| 已预读尾段（partial-tail） | 真实系统复制同一大小的部分水合文件；独立 UIA 对同一 HWND 共采集 304 个有效可见样本，其中 301 个为 0%，仅出现 3%、53%、94% 分别在最后一次 CFAPI 数据接受后 62、469、890 ms。复制窗口标题回执仅见 0% 和末段 3%；不能视为水合过程中推进。 | 退出 101，实窗严格验收失败。 |
+
+两场景均成功完成实际文件字节准确性核对、正常断开同步根及专用临时目录清理（TEMP 残留 0）。R5 公共 native 水合进度通路在上述夹具中已实测确实向 CFAPI 成功报告进度、实际数据也由过滤器接受；但 **用户可见的 Windows 复制进度仍未修复完成**。此结果不能外推为 Windows 在所有版本、复制方式或驱动下都无法展示水合进度；后续独立的系统自动下载通知观察、legacy/Progress2 A/B 及 Bandizip 水合请求链实证见下节；不能将原生验收等同于用户可见系统通知或复制窗口验收。
+
+本机验收证据目录 dot-cs-cfapi-progress-20261231-r1/evidence：wps-shell-full.log、wps-shell-partial.log、wps-shell-partial-uia.jsonl，分别记录冷启动、部分水合及真实窗口逐次 UIA 样本；candidate-build-wps-enlarged-r5.log 与 input-hashes-before-wps-enlarged-r5.json / input-hashes-after-wps-enlarged-r5.json 用于对应本轮二进制和构建输入。保留原始回执、失败退出及时间对照，不能以重新标记测试成功来掩盖实际窗口未推进。
+
+## 2026-12-31 水合请求生命周期修复及系统进度边界复测
+
+独立合成 provider 使用真实 Windows Cloud Files 根，不调用 WPS 生产账号。Windows Server 2025 Datacenter 24H2（Build 26100.33650，cldapi.dll 10.0.26100.33648，Session 2）上的原生 A/B 对照冻结旧 native/cloud.cpp（SHA-256 A11A72300E84B3D836FDE8A2C6E0779C590BA67E00A6A9A6393C9A395CE3FCC2），唯一诊断差异为使用旧 CfReportProviderProgress 或零 RequestKey 的 Progress2。双方均为初始未水合的 64 MiB + 118 B 文件、显式水合 flags=0x2、相同消费者会话，均 144 次带外调用 S_OK、17 次 CfExecute 数据接受，实际内容准确且正常注销。
+
+| 原生接口 | 同一真实复制窗口采样 | 结论 |
+| --- | --- | --- |
+| 旧接口 v1 | 最后一次数据接受前 63 个有效 0% 样本、无非零样本；第一个 22% 在数据接受完成后 391 ms 出现。 | 未观察到水合过程中的用户可见复制进度。 |
+| Progress2 v2 | 最后一次数据接受前 54 个有效 0% 样本、无非零样本；第一个 11% 在数据接受完成后 219 ms 出现。 | 同样未通过水合过程中的用户可见复制进度验收。 |
+
+本组结果与此前 R5 512 MiB 实测一致：更正 RequestKey 和会话能够保证原生调用语义正确，但没有解决当前 Server 2025 测试中的系统复制窗口 0% 问题。不应据此宣称其他 Windows 客户端、版本或复制路径都存在同样限制。
+
+非显式下载及请求链另行验收：
+
+- 冻结旧 native 的 WPS 外部尾读（真实外部进程、独立 ZIP 尾段）回执 wps-shell-tail.log：163,958 字节请求内 10 次递增且未达终值的 Progress2 返回 S_OK，最后 CfExecute 接受和实际字节检查通过。另有合成 provider 的非显式外部尾读（flags=0）请求从偏移 50,331,648 读取 16,777,334 字节，外部应用准确读回 16 MiB，4 KiB 同组请求取消且正常清理。独立系统自动下载通知观察未找到符合归属条件的可见通知；原生正向进度不代表已通过系统自动下载通知的视觉验收。
+- 实际 Bandizip 7.40 读取 ZIP 的旧版本 R2 暴露独立生命周期缺陷：首个 16 KiB 请求已退休，却仍固定整个 TransferKey 的领导者和分母；96 个总请求中 95 个后继无法接任，心跳仍可能沿用旧值。原有同组共享不能以永远固定首个请求代替活动 epoch。
+- 当前公共 native/cloud.cpp（SHA-256 831C265C5C20AB41F9998D82237801B862D6B853E967584E7D00097C47A8FD06）实施上文存活令牌和 epoch 交接，并通过精确源码的生命周期 harness 与 x64 原生编译。在相同受控真实 Bandizip R3 请求链中，严格检查参数 -RequireHandover -RequireCancel 均通过：64 个请求、63 个完成及数据接受、1 个准确取消、无其他错误，同一 TransferKey 的 1 个共享 scope 发生 60 次领导者交接；30 次有效正向带外提示（其中 15 次为接任者），Bandizip 实际窗口显示 2 个归档成员，正常注销、根不存在。此证明接任机制和真实范围读回，不是系统复制窗口中间百分比或自动下载通知视觉验收。
+- 诊断按 scope-member、participant-retired、leader-handover 区分请求与 epoch；原始请求身份、取消、数据接受和真实完成仍独立核对。在快速交接情况下保持 watchdog 时间，不将错误或旧范围冒充新请求进度。
+
+本机独立原生证据目录 dot-cs-cfapi-ab-60a6f36ddafa41f3af838b107ab6ef80：native-ab-receipt.json、bandizip-r2-stderr.log、bandizip-r3-stderr.log、bandizip-r3-epoch-check.log、bandizip-r3-owned-ui.json、bandizip-r3-stdout.log、epoch-artifact-pins.json、test-epoch-final.log、compile-epoch-final.log。R3 原生夹具可执行 SHA-256 01DF4E3CEC975D6D94DB450EB76955273EE91C088BB47C76203A0DAD3526DB50。旧 native 的 WPS 外部尾读回执位于 dot-cs-cfapi-progress-20261231-r1/evidence/wps-shell-tail.log；本轮新 epoch 的 Rust 分组构建/实机复验（epoch-r6）现已完成，详见下节；原生独立验收仍作为单独证据保留。
+
+## 2026-12-31 epoch-r6 分组构建与真实运行回执
+
+Rust 优化测试配置分组编译（对应 native/cloud.cpp SHA-256 831C265C5C20AB41F9998D82237801B862D6B853E967584E7D00097C47A8FD06）返回 0，耗时 472 秒（7m52s），WPS、Native、Restic 三组指定真实运行用例均通过并确认专用 TEMP 残留 0。构建前后核对 15 个输入，其中外部并行修改造成 src/vfs_mount/wps_bridge.rs 一处漂移，其他相关 native/WPS 输入一致。以下结论限定该组指定测试及精确构建产物，不代表所有测试或全部仓库树在构建期间均未变动。
+
+| 实机测试 | 具体通过范围 | 回执 SHA-256 |
+| --- | --- | --- |
+| WPS 外部 ZIP 尾部水合/通知路径 | 外部真实消费者的非显式读取（flags=0）10 次正向 Progress2 S_OK，最后带外值 163,840 / 163,958 字节，实际数据接受、字节核对及清理通过。嵌套外部消费者和主测试均 1 passed。 | epoch-r6-tail.log：3017F47F0A89CB2F70DB0C434C12F606B94A7A5B21252444BC28BA70BE74433A |
+| Native 普通权限真实 Cloud Files 上传、水合及进度 | 6 次正向原生报告、2 次 CfExecute 数据接受，2,097,251 / 2,097,251 字节真实完成；指定测试 1 passed。 | epoch-r6-native.log：452AB8C38491CC5F03B481C8C85F0D5E420885841739C10CA2E2C00D2F27FE5B |
+| Restic 挂载暂停/重连/断开 | mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit 1 passed（15.90 秒），已验证原始数据及离线修改保留。该回执无原始 cf-fetch 轨迹，不据此推定系统进度或通知可见。 | epoch-r6-restic.log：BF903CAE15813053B68A95C5FFCEFCDC1E11372BDEECC222BD2A2A01CF4B1FFB |
+
+证据位于同一独立验证目录 dot-cs-cfapi-progress-20261231-r1/evidence：candidate-build-epoch-r6.log、input-hashes-before-epoch-r6.json、input-hashes-after-epoch-r6.json 及以上三个运行日志，每个用例另有对应的 -artifact.json（包含测试二进制 SHA-256、native 源码 SHA-256 和输入漂移记录）。
+
+此轮通过证明最新 epoch 代码已完成对应 Rust 分组编译及三个指定途径的真实运行验收；**Windows Explorer 复制窗口在水合期间显示中间进度的严格视觉验收仍未解决**，亦未取得系统自动下载通知的合格可见回执。属性值、仅已接受数据上报及 FULL 诊断仍在独立验证，不能将上述成功日志误作这些验收的通过证明。
+
+## Windows Search 索引生命周期与所有权边界（源码已接入，实机回归待完成）
+
+真实复制窗口可以通过索引范围与临时 Shell 属性通路获得水合进度，但索引启用不得成为同步或注销的必要条件。普通与 V3 根共享 `native/shell_search_scope.inc`：仅在 Windows Search 已运行、确认为当前 CloudSync 根且没有冲突的用户/策略规则时，为准确的单个本地同步根添加默认包含规则；已包含的范围不属于 CloudSync，不能被注销操作删除。现有用户排除、策略排除、未知规则覆盖和无法确认的身份均保留。不得启动服务、修改全局索引或清除 `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`。
+
+所有权记录仅在持久化待处理凭据、添加后重新打开范围管理器并确认单个准确默认规则及父范围版本后，提升为已拥有。`GetParentScopeVersionId` 是额外变化检测依据，不是规则创建者凭证；Windows Search 公开规则接口没有提供可原子校验创建者或条件删除的 CAS 契约，不能据此声称能够识别外部程序完全相同内容的替换。注销只在已持久化的 `detach_pending` 状态、相同物理根与 URL、四路注销缺失和最新规则/版本核对全部满足时清理。若服务暂时不可用、路径或所有权变化、规则判断不明，保留待处理凭据而不扩大删除范围。注册前会优先尝试当前物理根已有的待处理凭据，随后每进程只执行一次有限的登记扫描（最多 32 个子项，最多 2 个实际清理候选，并在调用间检查时间预算）；只对经过重新核验的原物理根进入原清理函数。路径消失、注册已恢复、规则或版本已改变时不清理。已有用户范围不能被后续注册重试自动重建或移除。
+
+Windows Server 2025 独立只读探针发现 Search 范围枚举及默认包含属性正常，但现有默认规则的 get_FollowFlags 返回 E_NOTIMPL (0x80004001)。不得对无关规则请求此可选属性，或把不支持等同于不满足所有索引范围判据。准确默认规则的 flags 不支持以明确日志记录，只能依赖已记录的创建参数（0）、默认包含准确回读、持久化所有权与可用且未变化的版本共同约束；已知非零或其他 API 错误仍不合格。不将这个兼容性修复本身当作实机验收通过。
+
+## 2027-01-01 `v14-fix3` 完整回执（全驱动前处理、链接/`.strm`、`mount`/`serve` 对齐与预检顺序修复）
+
+本轮严格遵循「需求默认覆盖全部适用存储驱动、公共化实现」原则，未在主安装包内打入 PDB 或增加运行时栈回溯开销（完整 PDB 仅独立归档供排障）。
+
+| 交付项 | 内容与验证 |
+| --- | --- |
+| 安装包 | `target/p0-20261231/win-package-dist-shared-v14-fix3/CloudSync-Setup-0.1.4-x64.exe`（262,607,375 字节，未签名，未在本机安装或改动 `F:` / `C:\Program Files\CloudSync`），SHA-256：`6C7AB820095F2833915F8F7CEA53ED04C4DE3A1D29406AAC12F0ACA5B48051B6`。暂存 755 个文件，0 个 `.pdb`，0 个测试可执行文件。 |
+| 核心二进制与归档 PDB | `cloudsync.exe`（`release-fast`，未启用 `owned-wps-loopback-fixture`）：SHA-256 `403A19D52AE2F994C2004ABE1184E02F2E3B9547B3EE838DFBE44FE96DBED68C`；归档 PDB `target/p0-20261231/v14-fix3-symbols/cloudsync.pdb`（SHA-256 `B6DBA59E5E59518902C96CB1A46CFA4625DB75D3FAA6D672BE2025B081C7D27B`，TimeDateStamp `0x6B368144`，RSDS `{2FBD48CC-0908-4C78-9910-49D90A7B60B8}` Age `1`）。 |
+| WinUI / Shell 组件 | `CloudSyncDesktop.exe` SHA-256 `26D47FB7229C78B8C50CD4E067AE7BD392571955F00CDF371DDCD2C554B6EDFD`；`CloudSyncShell.dll` SHA-256 `BA34C3A37602AFF1A2EBF5D1AB932EF4857B2E9EFCA138B5B69C3F5AC46873DF`。 |
+| 8 项主要修复与功能 | 1) 纯扩展名 dotfile（`.config`/`.jpg`）同步（含清理 `tests/wps_mock.rs` 旧 `starts_with('.')` 拦截）；2) 范围外 `.lnk` 显示 `9001` 排除图标；3) 范围内 `.lnk` 右键菜单与安装器 `.clsy` 关联恢复（非覆盖去后缀 + 单次令牌 `ToastGeneric`）；4) 密钥设置 UI 紧凑重设计与窄行换行无裁切复核；5) 扩展名映射默认后缀 `.clsy` 及无 `=` 简写；6) 全驱动动态随时可调透明前处理（`src/storage_transforms.rs`）；7) 目录链接/硬链接（`CS.LINK` EA + 与 C++ 一致的 FNV-1a `workspace_id` + 查重自愈）与 OpenList 兼容 `.strm` 软链接（详见 [LINKS-AND-STRM-ZH.md](LINKS-AND-STRM-ZH.md)）；8) `native/shell.cpp` 将 `sync_root_register_preflight` 移至 `fresh_scope_schema_allowed` 之前（`is_appdata_descendant` 保持最前），重叠根始终返回 `E_ACCESSDENIED`。 |
+| `.strm` 路径规则 | **非必要不使用绝对路径**：优先父目录相对（`Video`），其次同步根相对（`/kuake_open/Video`）；**`/` 始终表示同步根目录，绝不表示系统根目录**；仅跨盘/根外无法相对化时才生成 `file:///`（如 `file:///C:/Users/Kenvix/Downloads`、`file:///mnt/data/Video`）。读取向下兼容旧裸盘符与任意域名 `http(s)://<host>/d/`、`/p/` URL（先拦截原始 `..` / `%2e%2e` 再解析与 UTF-8 解码）。 |
+| 全驱动 / `mount` / `serve` 对齐与实测 | 静态策略：`transfer-io-policy`、`no-classic-notifications`、`no-classic-messageboxes` 均 `EXIT=0`；`windows-modern-menu-manifest`（51 项）、`windows-machine-installer-smoke -SelfTest`（91 项）通过。Rust 单测（218 项通过）：覆盖 `links::tests`（UTF-8 `is_strm_name` 修复、目录链接 canonicalize 查重修复）、`storage_transforms`、`extension_rules`、`onedrive`（含批准目录链接/硬链接）、`google_drive`（含批准祖先/硬链接）、`direct_bidirectional`（含动态前处理与批准祖先）、`serve::preprocess`（`.clsy`、`.strm`、V4 manifest `v4_active` 折叠修复）、`vfs_mount::bridge`（Direct 桥 IOCP 前处理 + `.clsy` + `.strm` + 空 `prefix` 修复）与 `vfs_mount::wps_bridge`（`.clsy`）。回环：`wps_mock`（3/3）与非实盘 `wps_cloud_files`（1/1）通过。实盘 CFAPI（非 `AppData` 隔离目录）：`wps_fod_scope_shortcut_created_during_watch` 与 `wps_shell_register_overlap_preflight_returns_access_denied_without_crash` 均通过。端到端：`serve.cjs`、`serve_stream.cjs`、`CloudSyncRecoveryUiTest.exe --smoke-processor-key-only` 均返回 `0`。 |
+| 未验证 / 待办（如实列出） | OneDrive / Google Drive 线上账号实盘与独立 WinFsp `mount` 桥、Direct 远端服务器实盘、WinFsp 实盘挂载及用户本机 `SyncRootManager` / UAC 现场验证仍为待办；路径寻址 Direct 后端保持 `supports_extension_map = false`（仅 `serve` 与 `mount` 按配置支持 `extension_rules`）；系统复制窗口严格中间进度仍受前文所述 Windows 24H2 限制。 |

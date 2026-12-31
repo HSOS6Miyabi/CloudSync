@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::{self, File}, io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, time::UNIX_EPOCH};
 use walkdir::WalkDir;
 
-pub use wps365_sdk::model::{digest, valid_hash, valid_path, Entry, WORK};
+pub use wps365_sdk::model::{
+    digest, has_reserved_dot_segment, is_reserved_dot_segment, valid_hash, valid_path, Entry, WORK,
+};
 #[path="ordinary_root_claim.rs"] pub(crate) mod ordinary_root_claim;
 
 pub const MAX_CHUNK: usize = 1024 * 1024;
@@ -378,9 +380,13 @@ impl Workspace {
             p.push(part);
             match fs::symlink_metadata(&p){
                 Ok(m)=>{
-                    ensure!(!m.file_type().is_symlink(),"symbolic link in workspace path");
-                    if it.peek().is_some()&&!m.is_dir(){if inspect{return Ok(None);}ensure!(false,"parent is not a directory");}
-                    else if it.peek().is_none(){ensure!(m.is_dir()||m.is_file()||crate::cloud::is_placeholder(&p),"unsupported file type");}
+                    if m.file_type().is_symlink() {
+                        ensure!(inspect && it.peek().is_none(), "symbolic link in workspace path");
+                        return Ok(Some(p));
+                    }
+                    let approved_junc = it.peek().is_some() && crate::links::is_approved_junction(&p, &self.root);
+                    if it.peek().is_some()&&!m.is_dir()&&!approved_junc{if inspect{return Ok(None);}ensure!(false,"parent is not a directory");}
+                    else if it.peek().is_none(){ensure!(m.is_dir()||m.is_file()||crate::cloud::is_placeholder(&p)||crate::links::is_approved_junction(&p,&self.root),"unsupported file type");}
                 }
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
                 Err(e)=>return Err(e.into()),
@@ -393,7 +399,7 @@ impl Workspace {
     }
     pub fn inspect_content(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool)->Result<(Entry,Option<Manifest>)>{
         let Some(p)=self.checked_path(name,verify_root,true)? else{return Ok((Entry::default(),None));};
-        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok((Entry::default(),None)),Err(e)=>return Err(e.into())};
+        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some((_,_,entry))=crate::links::read_symlink_strm_for_rel(&self.root,name)?{return Ok((entry,None));}return Ok((Entry::default(),None));},Err(e)=>return Err(e.into())};
         let key=file_key(&p,&m);
         if m.is_dir(){return Ok((Entry{file_key:key,..Entry::directory()},None));}
         let cloud=crate::cloud::is_placeholder(&p);
@@ -429,17 +435,52 @@ impl Workspace {
     }
     pub fn scan_each_filtered_typed(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)->Result<()>{
         self.verify()?;
-        for d in WalkDir::new(&self.root).min_depth(1).into_iter().filter_entry(|d|{
-            if d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK){return false;}
-            d.path().strip_prefix(&self.root).ok().and_then(|p|p.to_str()).is_none_or(|p|include(&p.replace('\\',"/"),d.file_type().is_dir()))
-        }){
-            let d=d?;
-            let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
-            ensure!(valid_path(&name),"unsupported path: {name}");
-            let old=if force{None}else{lookup(&name)?};
-            let (e,m)=self.inspect_content(&name,old.as_ref(),force,true,false)?;
-            ensure!(e.exists(),"entry changed during scan");
-            visit(name,e,m)?;
+        let mut stack = vec![self.root.clone()];
+        let mut seen_dirs = std::collections::HashSet::new();
+        while let Some(dir) = stack.pop() {
+            for item in fs::read_dir(&dir)? {
+                let item = item?;
+                let full = item.path();
+                let fname = item.file_name();
+                if dir == self.root && fname.to_string_lossy().eq_ignore_ascii_case(WORK) {
+                    continue;
+                }
+                let name = full.strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\', "/");
+                ensure!(valid_path(&name), "unsupported path: {name}");
+                let md = fs::symlink_metadata(&full)?;
+                // Project local symbolic links as OpenList-compatible `.strm` entries.
+                if md.file_type().is_symlink() {
+                    if let Some((strm_rel, _bytes, strm_entry)) = crate::links::inspect_symlink_as_strm(&full, &name, &self.root)? {
+                        if include(&strm_rel, false) {
+                            visit(strm_rel, strm_entry, None)?;
+                        }
+                        continue;
+                    }
+                }
+                let approved_junc = crate::links::is_approved_junction(&full, &self.root);
+                let is_dir = approved_junc || md.is_dir();
+                if !include(&name, is_dir) {
+                    continue;
+                }
+                if is_dir {
+                    let key = if approved_junc {
+                        let tmd = fs::metadata(&full)?;
+                        file_key(&full, &tmd)
+                    } else {
+                        file_key(&full, &md)
+                    };
+                    if !key.is_empty() && !seen_dirs.insert(key.clone()) {
+                        continue;
+                    }
+                    visit(name, Entry { file_key: key, ..Entry::directory() }, None)?;
+                    stack.push(full);
+                    continue;
+                }
+                let old = if force { None } else { lookup(&name)? };
+                let (e, m) = self.inspect_content(&name, old.as_ref(), force, true, false)?;
+                ensure!(e.exists(), "entry changed during scan");
+                visit(name, e, m)?;
+            }
         }
         self.verify()
     }

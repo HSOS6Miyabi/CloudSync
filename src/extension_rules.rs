@@ -4,6 +4,8 @@ use crate::processor_policy::NameMode;
 use anyhow::{ensure, Context, Result};
 use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
 
+pub const DEFAULT_SUFFIX: &str = "clsy";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SuffixRules {
     suffixes: BTreeMap<String, String>,
@@ -46,11 +48,10 @@ impl SuffixRules {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (from, to) = row
-                .split_once('=')
-                .context("use extension=suffix, for example exe=csy")?;
-            let from = token(from)?.to_ascii_lowercase();
-            let to = token(to)?;
+            let (from, to) = match row.split_once('=') {
+                Some((from, to)) => (token(from)?.to_ascii_lowercase(), token(to)?),
+                None => (token(row)?.to_ascii_lowercase(), DEFAULT_SUFFIX.to_owned()),
+            };
             ensure!(
                 suffixes.insert(from, to).is_none(),
                 "duplicate extension rule"
@@ -214,10 +215,10 @@ mod tests {
     }
     #[test]
     fn prior_binding_and_mixed_case_escapes_are_exact() {
-        let rules = SuffixRules::parse("exe=csy").unwrap();
-        for name in ["x.ExE.CSY", "x.eXe.Csy.csy", "x.exe.csy.CSY.csy"] {
+        let rules = SuffixRules::parse("exe=clsy").unwrap();
+        for name in ["x.ExE.CLSY", "x.eXe.Clsy.clsy", "x.exe.clsy.CLSY.clsy"] {
             let stored = rules.stored(name, NameMode::Plain).unwrap();
-            assert_eq!(stored, format!("{name}.csy"));
+            assert_eq!(stored, format!("{name}.clsy"));
             assert_eq!(rules.logical(&stored, NameMode::Plain, None).unwrap(), name);
             assert_eq!(
                 rules
@@ -228,17 +229,26 @@ mod tests {
             assert!(bound_leaf(name, &stored, false));
             assert!(!bound_leaf(name, &stored, true));
         }
-        for raw in ["x.exe. csy", "x.exe.csy ", "x.exe..csy "] {
+        for raw in ["x.exe. clsy", "x.exe.clsy ", "x.exe..clsy "] {
             assert_eq!(
                 rules.logical(raw, NameMode::Plain, Some("x.exe")).unwrap(),
                 raw
             );
         }
+        // Shorthand omits "=suffix" and defaults to DEFAULT_SUFFIX ("clsy").
+        let short = SuffixRules::parse("exe, .MSI; doc=dat").unwrap();
+        assert_eq!(short.stored("a.EXE", NameMode::Plain).unwrap(), "a.EXE.clsy");
+        assert_eq!(short.stored("b.msi", NameMode::Plain).unwrap(), "b.msi.clsy");
+        assert_eq!(short.stored("c.doc", NameMode::Plain).unwrap(), "c.doc.dat");
+        assert_eq!(short.logical("a.EXE.clsy", NameMode::Plain, None).unwrap(), "a.EXE");
+        // Legacy explicit "=csy" configs remain supported.
+        let legacy = SuffixRules::parse("exe=csy").unwrap();
+        assert_eq!(legacy.stored("x.EXE", NameMode::Plain).unwrap(), "x.EXE.csy");
     }
     #[test]
     fn rejects_ambiguous_unsafe_or_oversize_names() {
         for bad in [
-            "exe", "exe=exe", "x=y,y=z", "X=a,x=b", "x=../z", "x=.", "x=:a", "x=..x", "x=s/a",
+            "exe=", "=clsy", "clsy", "exe,clsy=bin", "exe=exe", "x=y,y=z", "X=a,x=b", "x=../z", "x=.", "x=:a", "x=..x", "x=s/a",
         ] {
             assert!(SuffixRules::parse(bad).is_err(), "{bad}");
         }

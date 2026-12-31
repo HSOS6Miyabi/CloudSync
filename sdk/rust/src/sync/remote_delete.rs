@@ -83,7 +83,7 @@ impl Intent {
                 .to_string_lossy()
                 .replace('\\', "/");
             ensure!(
-                !part.starts_with('.') && !sync.globs.is_match(&rel),
+                !crate::model::is_reserved_dot_segment(part) && !sync.globs.is_match(&rel),
                 "pending WPS SDK deletion excluded"
             );
             if missing {

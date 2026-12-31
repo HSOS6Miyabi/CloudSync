@@ -19,13 +19,29 @@ use std::{
 #[cfg(windows)]
 const UNSUPPORTED_WINDOWS_ATTRS: u32 = 0x40 | 0x400 | 0x1000 | 0x40000 | 0x100000 | 0x400000;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Entry {
     pub(super) local_id: String,
     pub(super) folder: bool,
     pub(super) hash: String,
     pub(super) size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stored_codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stored_size: Option<u64>,
 }
+
+// Ignore remote wire codec/size metadata when comparing freshly scanned local
+// files against persisted baseline entries so transformed files never re-upload.
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.local_id == other.local_id
+            && self.folder == other.folder
+            && self.hash == other.hash
+            && self.size == other.size
+    }
+}
+impl Eq for Entry {}
 
 impl Entry {
     fn directory(path: &Path) -> Result<Self> {
@@ -34,6 +50,8 @@ impl Entry {
             folder: true,
             hash: String::new(),
             size: 0,
+            stored_codec: None,
+            stored_size: None,
         })
     }
 
@@ -62,6 +80,8 @@ impl Entry {
             folder: false,
             hash: id.digest,
             size: id.size,
+            stored_codec: None,
+            stored_size: None,
         })
     }
 }
@@ -91,6 +111,34 @@ fn directory_key(path: &Path) -> Result<String> {
     let key = file_key(path, &m);
     ensure!(!key.is_empty(), "cannot verify directory identity");
     Ok(key)
+}
+
+fn open_approved_hardlink(path: &Path) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_READ};
+        options
+            .custom_flags(FILE_FLAG_OPEN_NO_RECALL)
+            .share_mode(FILE_SHARE_READ);
+    }
+    let file = options.open(path)?;
+    let m = file.metadata()?;
+    ensure!(
+        m.is_file() && !m.file_type().is_symlink(),
+        "expected approved hardlink regular file"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            m.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
+            "OneDrive sync refuses reparse/offline hardlink"
+        );
+    }
+    Ok(file)
 }
 
 fn read_file(path: &Path) -> Result<File> {
@@ -172,7 +220,27 @@ impl Target {
             leases: Vec::new(),
         }
     }
-    fn hold_directory(&mut self) -> Result<()> {
+    fn hold_directory(&mut self, workspace_root: &Path) -> Result<()> {
+        if crate::links::is_approved_junction(&self.path, workspace_root) {
+            ensure!(
+                fs::metadata(&self.path)?.is_dir(),
+                "local approved junction target isn't a directory"
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                };
+                let lease = fs::OpenOptions::new()
+                    .access_mode(0x0080) // FILE_READ_ATTRIBUTES
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&self.path)?;
+                self.leases.push(lease);
+            }
+            return Ok(());
+        }
         ensure!(
             ordinary(&self.path)?.is_dir(),
             "local parent isn't a directory"
@@ -197,15 +265,16 @@ impl Local {
     }
     pub(super) fn open(root: &Path) -> Result<Self> {
         let root_key = directory_key(root)?;
-        let mut root = Target::new(root.canonicalize()?);
-        root.hold_directory()?;
+        let root_path = root.canonicalize()?;
+        let mut root = Target::new(root_path.clone());
+        root.hold_directory(&root_path)?;
         let mut work = Target::new(root.path.join(WORK));
         match fs::create_dir(&work.path) {
             Ok(()) => sync_dir(&root.path)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(e.into()),
         }
-        work.hold_directory()?;
+        work.hold_directory(&root_path)?;
         let work_key = directory_key(&work.path)?;
         let local = Self {
             root,
@@ -235,7 +304,7 @@ impl Local {
             validate_name(part)?;
             target.path.push(part);
             if parts.peek().is_some() {
-                target.hold_directory()?;
+                target.hold_directory(&self.root.path)?;
             }
         }
         Ok(target)
@@ -258,7 +327,7 @@ impl Local {
                 Target::new(self.root.path.clone())
             } else {
                 let mut dir = self.target(&parent)?;
-                dir.hold_directory()?;
+                dir.hold_directory(&self.root.path)?;
                 dir
             };
             let mut names = HashSet::new();
@@ -298,12 +367,58 @@ impl Local {
                 if rules.excludes(&path) {
                     continue;
                 }
-                let entry = if ordinary(&child.path())?.is_dir() {
+                let child_path = child.path();
+                if let Some((strm_rel, strm_bytes, strm_entry)) =
+                    crate::links::inspect_symlink_as_strm(&child_path, &path, &self.root.path)?
+                {
+                    if !rules.excludes(&strm_rel) {
+                        ensure!(
+                            !entries.contains_key(&strm_rel),
+                            "OneDrive symlink .strm collision at {strm_rel}"
+                        );
+                        entries.insert(
+                            strm_rel,
+                            Entry {
+                                local_id: strm_entry.file_key,
+                                folder: false,
+                                hash: strm_entry.hash,
+                                size: strm_bytes.len() as u64,
+                                stored_codec: None,
+                                stored_size: None,
+                            },
+                        );
+                    }
+                    continue;
+                }
+                let approved_junction = crate::links::is_approved_junction(&child_path, &self.root.path);
+                let approved_hardlink = !approved_junction && crate::links::is_approved_hardlink(&child_path, &self.root.path);
+                let entry = if approved_junction || ordinary(&child_path)?.is_dir() {
                     pending.push(path.clone());
-                    Entry::directory(&child.path())?
+                    let m = fs::metadata(&child_path)?;
+                    Entry {
+                        local_id: file_key(&child_path, &m),
+                        folder: true,
+                        hash: String::new(),
+                        size: 0,
+                        stored_codec: None,
+                        stored_size: None,
+                    }
+                } else if approved_hardlink {
+                    let file = fs::File::open(&child_path).with_context(|| format!("open approved hardlink {path}"))?;
+                    let m = file.metadata()?;
+                    let mut reader = cloudsync_transfer_io::file::Reader::new(&file, 0)?;
+                    let id = copy_checked(&mut reader, &mut io::sink(), m.len())?;
+                    Entry {
+                        local_id: file_key(&child_path, &m),
+                        folder: false,
+                        hash: id.digest,
+                        size: id.size,
+                        stored_codec: None,
+                        stored_size: None,
+                    }
                 } else {
                     let mut file =
-                        read_file(&child.path()).with_context(|| format!("open {path}"))?;
+                        read_file(&child_path).with_context(|| format!("open {path}"))?;
                     Entry::read(&mut file, &mut io::sink())?
                 };
                 entries.insert(path, entry);
@@ -325,8 +440,26 @@ impl Local {
     }
 
     pub(super) fn verify_file(&self, path: &str, expected: &Entry) -> Result<()> {
+        if let Some((_, bytes, strm_entry)) =
+            crate::links::read_symlink_strm_for_rel(&self.root.path, path)?
+        {
+            let actual = Entry {
+                local_id: strm_entry.file_key,
+                folder: false,
+                hash: strm_entry.hash,
+                size: bytes.len() as u64,
+                stored_codec: None,
+                stored_size: None,
+            };
+            ensure!(actual == *expected, "local symlink .strm changed: {path}");
+            return Ok(());
+        }
         let source = self.target(path)?;
-        let mut file = read_file(&source.path)?;
+        let mut file = if crate::links::is_approved_hardlink(&source.path, &self.root.path) {
+            open_approved_hardlink(&source.path)?
+        } else {
+            read_file(&source.path)?
+        };
         ensure!(
             Entry::read(&mut file, &mut io::sink())? == *expected,
             "local file changed: {path}"
@@ -335,8 +468,31 @@ impl Local {
     }
 
     pub(super) fn stage(&self, path: &str, expected: &Entry) -> Result<super::upload::UploadSource> {
+        if let Some((_, bytes, strm_entry)) =
+            crate::links::read_symlink_strm_for_rel(&self.root.path, path)?
+        {
+            let actual = Entry {
+                local_id: strm_entry.file_key,
+                folder: false,
+                hash: strm_entry.hash,
+                size: bytes.len() as u64,
+                stored_codec: None,
+                stored_size: None,
+            };
+            ensure!(actual == *expected, "upload symlink .strm changed: {path}");
+            let mut stage = super::upload::UploadSource::create_temp(&self.work.path)?;
+            let mut out = stage.writer()?;
+            out.write_all(&bytes)?;
+            out.flush()?;
+            drop(out);
+            return Ok(stage);
+        }
         let source = self.target(path)?;
-        let mut file = read_file(&source.path)?;
+        let mut file = if crate::links::is_approved_hardlink(&source.path, &self.root.path) {
+            open_approved_hardlink(&source.path)?
+        } else {
+            read_file(&source.path)?
+        };
         let modified = file.metadata()?.modified().ok();
         let mut stage = super::upload::UploadSource::create_temp(&self.work.path)?;
         let mut out = stage.writer()?;
@@ -457,7 +613,7 @@ impl Local {
         // independently of the index, including after a crash.
         for part in path.split('/') {
             fs::create_dir(&dest.path)?;
-            dest.hold_directory()?;
+            dest.hold_directory(&self.root.path)?;
             sync_dir(dest.path.parent().context("missing archive parent")?)?;
             dest.path.push(part);
         }

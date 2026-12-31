@@ -245,7 +245,7 @@ fn both_absent_keeps_filtered_and_pending_paths() -> Result<()> {
             });
             #[cfg(unix)]
             std::os::unix::fs::symlink("missing", sync.abs("link"))?;
-            let protected = ["skip/sub", "gone/a.bak", ".hidden/sub", "restore", "restore/sub",
+            let protected = ["skip/sub", "gone/a.bak", ".cloudsync-work/sub", "restore", "restore/sub",
                 #[cfg(unix)] "link/sub"];
 
             for path in protected.into_iter().chain(["gone", "retire"]) {

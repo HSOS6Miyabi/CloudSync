@@ -24,6 +24,7 @@ struct IntentRow {
 fn baseline_for(row: &IntentRow) -> Baseline {
     Baseline {
         upload_revision: None,
+        stored_codec: None,
         kind: "file".into(),
         hash: row.hash.clone(),
         size: row.size,

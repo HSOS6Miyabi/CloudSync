@@ -66,10 +66,14 @@ struct BridgeCore {
     prefix: String,
     token: String,
     read_only: bool,
+    transforms: Option<Arc<crate::storage_transforms::WorkspaceTransforms>>,
+    ext_rules: crate::extension_rules::SuffixRules,
+    decoded_sizes: std::sync::Mutex<HashMap<(String, u64, Option<String>), u64>>,
 }
 
 type AppState = Arc<BridgeCore>;
 
+#[derive(Debug)]
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -120,7 +124,13 @@ fn validate_rel(raw: &str) -> Result<String, ApiError> {
 impl BridgeCore {
     fn full(&self, raw: &str) -> Result<String, ApiError> {
         let rel = validate_rel(raw)?;
-        let full = if rel.is_empty() { self.prefix.clone() } else { format!("{}/{}", self.prefix, rel) };
+        let full = if rel.is_empty() {
+            self.prefix.clone()
+        } else if self.prefix.is_empty() {
+            rel
+        } else {
+            format!("{}/{}", self.prefix, rel)
+        };
         Ok(full)
     }
     fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T, ApiError>) -> Result<T, ApiError> {
@@ -131,6 +141,111 @@ impl BridgeCore {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "mount is read-only"));
         }
         Ok(())
+    }
+    /// Transparently resolve an in-root `.strm` symlink (max 8 hops, cycle-safe)
+    /// for `stat`, `readdir`, and `read` without allowing escapes outside `prefix`.
+    fn resolve_strm(&self, rel: &str) -> Result<String, ApiError> {
+        if !crate::links::is_strm_name(rel) {
+            return Ok(rel.to_owned());
+        }
+        let resolved = crate::links::resolve_strm_chain(rel, |cur| {
+            let full = if cur.is_empty() {
+                self.prefix.clone()
+            } else if self.prefix.is_empty() {
+                cur.to_owned()
+            } else {
+                format!("{}/{}", self.prefix, cur)
+            };
+            let st = self.with_store(|s| s.stat_dir_or_file(&full).map_err(ApiError::internal)).ok()??;
+            if !st.file || st.size == 0 || st.size > crate::links::MAX_STRM_BYTES {
+                return None;
+            }
+            let bytes = self.with_store(|s| s.read(&full, 0, st.size).map_err(ApiError::internal)).ok()?;
+            String::from_utf8(bytes).ok()
+        });
+        Ok(resolved.unwrap_or_else(|| rel.to_owned()))
+    }
+    fn map_stored_rel(&self, rel: &str) -> Result<String, ApiError> {
+        if !self.ext_rules.active() || rel.is_empty() {
+            return Ok(rel.to_owned());
+        }
+        let (parent, leaf) = parent_and_name(rel);
+        let mapped = self.ext_rules.stored(&leaf, crate::processor_policy::NameMode::Plain).map_err(ApiError::internal)?;
+        Ok(if parent.is_empty() { mapped.into_owned() } else { format!("{parent}/{}", mapped) })
+    }
+    fn map_logical_leaf(&self, leaf: &str) -> String {
+        if !self.ext_rules.active() {
+            return leaf.to_owned();
+        }
+        self.ext_rules
+            .logical(leaf, crate::processor_policy::NameMode::Plain, None)
+            .map(|c| c.to_owned())
+            .unwrap_or_else(|_| leaf.to_owned())
+    }
+    fn resolve_stored_full_for_read(&self, logical_rel: &str) -> Result<(String, String), ApiError> {
+        let mapped_rel = self.map_stored_rel(logical_rel)?;
+        if mapped_rel != logical_rel {
+            let mapped_full = self.full(&mapped_rel)?;
+            if self.with_store(|s| s.stat_dir_or_file(&mapped_full).map_err(ApiError::internal))?.is_some() {
+                return Ok((mapped_rel, mapped_full));
+            }
+        }
+        let full = self.full(logical_rel)?;
+        Ok((logical_rel.to_owned(), full))
+    }
+    /// Download and decode a transformed object via shared `WorkspaceTransforms`
+    /// using IOCP temp files (`cloudsync_transfer_io::file`). Returns `Ok(None)`
+    /// when the object is plain or transforms are absent.
+    fn decode_to_temp(&self, rel: &str, full: &str, stat: &Stat) -> Result<Option<(tempfile::NamedTempFile, u64)>, ApiError> {
+        let Some(ref tx) = self.transforms else { return Ok(None); };
+        if !stat.file || stat.size == 0 {
+            return Ok(None);
+        }
+        // Only materialize when transforms/key exist and either policy targets `rel`
+        // or the object carries a compression/crypt magic header.
+        let need_check = tx.active_for_path(rel).map_err(ApiError::internal)? || tx.crypt_key_fingerprint().is_some();
+        if !need_check {
+            return Ok(None);
+        }
+        let raw_tmp = tempfile::Builder::new().prefix("cloudsync-vfs-raw-").suffix(".part").tempfile().map_err(|e| ApiError::internal(e.into()))?;
+        {
+            let mut out = cloudsync_transfer_io::file::Writer::new(raw_tmp.as_file(), 0).map_err(|e| ApiError::internal(e.into()))?;
+            let mut offset = 0u64;
+            while offset < stat.size {
+                let want = COPY_CHUNK.min(stat.size - offset);
+                let chunk = self.with_store(|s| s.read(full, offset, want).map_err(ApiError::internal))?;
+                if chunk.is_empty() { break; }
+                offset += chunk.len() as u64;
+                out.write_all(&chunk).map_err(|e| ApiError::internal(e.into()))?;
+            }
+            out.flush().map_err(|e| ApiError::internal(e.into()))?;
+        }
+        let dec_tmp = tempfile::Builder::new().prefix("cloudsync-vfs-dec-").suffix(".part").tempfile().map_err(|e| ApiError::internal(e.into()))?;
+        let (decoded_len, codec) = tx.decode_to_file(rel, None, raw_tmp.path(), dec_tmp.path()).map_err(ApiError::internal)?;
+        if codec == "plain" {
+            return Ok(None);
+        }
+        Ok(Some((dec_tmp, decoded_len)))
+    }
+    fn logical_file_size(&self, rel: &str, full: &str, stat: &Stat) -> Result<u64, ApiError> {
+        if !stat.file || self.transforms.is_none() {
+            return Ok(stat.size);
+        }
+        let key = (full.to_owned(), stat.size, stat.modified.clone());
+        if let Ok(cache) = self.decoded_sizes.lock() {
+            if let Some(&sz) = cache.get(&key) {
+                return Ok(sz);
+            }
+        }
+        let sz = match self.decode_to_temp(rel, full, stat)? {
+            Some((_, decoded_len)) => decoded_len,
+            None => stat.size,
+        };
+        if let Ok(mut cache) = self.decoded_sizes.lock() {
+            if cache.len() > 4096 { cache.clear(); }
+            cache.insert(key, sz);
+        }
+        Ok(sz)
     }
 }
 
@@ -244,11 +359,18 @@ async fn stat_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
     check_auth(&headers, &core)?;
     let value = run_store(core, move |core| {
         let rel = validate_rel(&req.path)?;
-        let full = core.full(&rel)?;
-        core.with_store(|store| match store.stat_dir_or_file(&full).map_err(ApiError::internal)? {
-            Some(stat) => Ok(entry_json(&rel, &stat)),
+        let effective = core.resolve_strm(&rel)?;
+        let (_, full) = core.resolve_stored_full_for_read(&effective)?;
+        let stat = core.with_store(|store| store.stat_dir_or_file(&full).map_err(ApiError::internal))?;
+        match stat {
+            Some(mut st) => {
+                if st.file {
+                    st.size = core.logical_file_size(&effective, &full, &st)?;
+                }
+                Ok(entry_json(&rel, &st))
+            }
             None => Err(ApiError::new(StatusCode::NOT_FOUND, format!("not found: {}", req.path))),
-        })
+        }
     })
     .await?;
     Ok(Json(value))
@@ -258,17 +380,39 @@ async fn list_handler(State(core): State<AppState>, headers: HeaderMap, Json(req
     check_auth(&headers, &core)?;
     let entries = run_store(core, move |core| {
         let rel = validate_rel(&req.path)?;
-        let full = core.full(&rel)?;
+        let effective = core.resolve_strm(&rel)?;
+        let full = core.full(&effective)?;
         let children = core.with_store(|store| store.list_with_stat(&full).map_err(ApiError::internal))?;
         let mut entries = Vec::with_capacity(children.len());
         for (child, stat) in children {
             let child = child.trim_end_matches('/');
-            let name = entry_name(child);
-            if name.is_empty() || name == "." || name == ".." {
+            let raw_name = entry_name(child);
+            if raw_name.is_empty() || raw_name == "." || raw_name == ".." {
                 continue;
             }
-            let child_rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            entries.push(entry_json(&child_rel, &stat));
+            let display_name = if stat.file { core.map_logical_leaf(&raw_name) } else { raw_name.clone() };
+            let child_raw_rel = if rel.is_empty() { raw_name } else { format!("{rel}/{raw_name}") };
+            let child_rel = if rel.is_empty() { display_name } else { format!("{rel}/{display_name}") };
+            let mut effective_stat = if stat.file && crate::links::is_strm_name(&child_raw_rel) {
+                let target_rel = core.resolve_strm(&child_raw_rel).unwrap_or_else(|_| child_raw_rel.clone());
+                if target_rel != child_raw_rel {
+                    core.resolve_stored_full_for_read(&target_rel).ok().and_then(|(_, tf)| {
+                        core.with_store(|s| s.stat_dir_or_file(&tf).map_err(ApiError::internal)).ok().flatten()
+                    }).unwrap_or(stat)
+                } else {
+                    stat
+                }
+            } else {
+                stat
+            };
+            if effective_stat.file && core.transforms.is_some() {
+                if let Ok(cf) = core.full(&child_raw_rel) {
+                    if let Ok(sz) = core.logical_file_size(&child_rel, &cf, &effective_stat) {
+                        effective_stat.size = sz;
+                    }
+                }
+            }
+            entries.push(entry_json(&child_rel, &effective_stat));
         }
         entries.sort_by(|a, b| {
             let an = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -286,22 +430,32 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
     let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
     let offset: u64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
     let requested: Option<u64> = q.get("length").and_then(|v| v.parse().ok());
-    let (full, len) = run_store(core.clone(), {
+    let (full, len, decoded_tmp) = run_store(core.clone(), {
         let raw = raw.clone();
         move |core| {
-            let full = core.full(&raw)?;
+            let rel = validate_rel(&raw)?;
+            let effective = core.resolve_strm(&rel)?;
+            let (_, full) = core.resolve_stored_full_for_read(&effective)?;
             let stat = core
                 .with_store(|store| store.stat_dir_or_file(&full).map_err(ApiError::internal))?
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("not found: {raw}")))?;
             if !stat.file {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
             }
+            if let Some((dec_tmp, decoded_len)) = core.decode_to_temp(&effective, &full, &stat)? {
+                if offset >= decoded_len {
+                    return Ok((full, 0, Some(dec_tmp)));
+                }
+                let remaining = decoded_len - offset;
+                let len = requested.unwrap_or(remaining).min(remaining);
+                return Ok((full, len, Some(dec_tmp)));
+            }
             if offset >= stat.size {
-                return Ok((full, 0));
+                return Ok((full, 0, None));
             }
             let remaining = stat.size - offset;
             let len = requested.unwrap_or(remaining).min(remaining);
-            Ok((full, len))
+            Ok((full, len, None))
         }
     })
     .await?;
@@ -309,6 +463,23 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
         let mut response = Body::from(Vec::<u8>::new()).into_response();
         response.headers_mut().insert("Content-Type", "application/octet-stream".parse().unwrap());
         response.headers_mut().insert("Content-Length", "0".parse().unwrap());
+        return Ok(response);
+    }
+    if let Some(dec_tmp) = decoded_tmp {
+        let data = crate::transfer::dispatch::spawn(move || -> Result<Vec<u8>, ApiError> {
+            use std::io::Read as _;
+            let mut r = cloudsync_transfer_io::file::Reader::new(dec_tmp.as_file(), offset)
+                .map_err(|e| ApiError::internal(e.into()))?;
+            let mut buf = vec![0u8; usize::try_from(len).map_err(|e| ApiError::internal(e.into()))?];
+            r.read_exact(&mut buf).map_err(|e| ApiError::internal(e.into()))?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| ApiError::internal(anyhow!("decoded read task failed: {e}")))??;
+        let actual_len = data.len();
+        let mut response = Body::from(data).into_response();
+        response.headers_mut().insert("Content-Type", "application/octet-stream".parse().unwrap());
+        response.headers_mut().insert("Content-Length", actual_len.to_string().parse().unwrap());
         return Ok(response);
     }
     if len <= READ_STREAM_THRESHOLD {
@@ -395,7 +566,17 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     let publish_result = run_store(core, {
         let raw = raw.clone();
         move |core| {
-            let full = core.full(&raw)?;
+            let rel = validate_rel(&raw)?;
+            let stored_rel = core.map_stored_rel(&rel)?;
+            let full = core.full(&stored_rel)?;
+            if let Some(ref tx) = core.transforms {
+                if tx.active_for_path(&rel).map_err(ApiError::internal)? {
+                    let work = std::env::temp_dir();
+                    if let Some((enc_stage, _, _)) = tx.encode_for_path(&rel, &tmp, &work).map_err(ApiError::internal)? {
+                        return core.with_store(|store| store.publish(&full, enc_stage.path()).map_err(ApiError::internal));
+                    }
+                }
+            }
             core.with_store(|store| store.publish(&full, &tmp).map_err(ApiError::internal))
         }
     })
@@ -646,8 +827,23 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
             store.mkdir(&prefix).with_context(|| format!("create remote path {prefix}"))?;
         }
     }
+    let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(&config.options, &config.credentials)
+        .context("load transparent preprocessor policy for mount bridge")?
+        .map(Arc::new);
+    let ext_rules = match config.options.get("extension_rules").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(raw) => crate::extension_rules::SuffixRules::parse(raw).context("parse extension_rules for mount bridge")?,
+        None => crate::extension_rules::worker().clone(),
+    };
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let core: AppState = Arc::new(BridgeCore { store: BridgeStore::new(store), prefix, token: token.clone(), read_only });
+    let core: AppState = Arc::new(BridgeCore {
+        store: BridgeStore::new(store),
+        prefix,
+        token: token.clone(),
+        read_only,
+        transforms,
+        ext_rules,
+        decoded_sizes: std::sync::Mutex::new(HashMap::new()),
+    });
     let app = Router::new()
         .route("/vfs/stat", post(stat_handler))
         .route("/vfs/list", post(list_handler))
@@ -740,6 +936,57 @@ mod tests {
         // Staging directory is cleaned up.
         let leftovers: Vec<_> = std::fs::read_dir(dir.join("files")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with(".cloudsync-rename-")).collect();
         assert!(leftovers.is_empty(), "leftover staged dirs: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_roundtrip_with_zstd_crypt_ext_rules_and_strm() {
+        let (store, dir) = local_store();
+        let opts = std::collections::BTreeMap::from([
+            ("transform_compress".into(), "zstd".into()),
+            ("transform_encrypt".into(), "true".into()),
+            ("transform_crypt_password".into(), "bridge-test-passphrase-1234".into()),
+            ("extension_rules".into(), "exe".into()),
+        ]);
+        let tx = crate::storage_transforms::WorkspaceTransforms::from_config(&opts, &Default::default())
+            .unwrap()
+            .map(Arc::new);
+        let ext_rules = crate::extension_rules::SuffixRules::parse("exe").unwrap();
+        let core = BridgeCore {
+            store: BridgeStore::new(store),
+            prefix: String::new(),
+            token: "t".into(),
+            read_only: false,
+            transforms: tx.clone(),
+            ext_rules,
+            decoded_sizes: std::sync::Mutex::new(HashMap::new()),
+        };
+
+        // Write transformed payload via mapped name `tool.exe.clsy`
+        let plain = b"MZ-mount-bridge-zstd-crypt-payload";
+        let plain_file = dir.join("plain.exe");
+        std::fs::write(&plain_file, plain).unwrap();
+        let (enc, _, _) = tx.as_ref().unwrap().encode_for_path("tool.exe", &plain_file, &dir).unwrap().unwrap();
+        let stored_rel = core.map_stored_rel("tool.exe").unwrap();
+        assert_eq!(stored_rel, "tool.exe.clsy");
+        core.with_store(|s| s.publish(&stored_rel, enc.path()).map_err(ApiError::internal)).unwrap();
+
+        // Logical leaf mapping & decoded size
+        assert_eq!(core.map_logical_leaf("tool.exe.clsy"), "tool.exe");
+        let (resolved_rel, resolved_full) = core.resolve_stored_full_for_read("tool.exe").unwrap();
+        assert_eq!(resolved_rel, "tool.exe.clsy");
+        let st = core.with_store(|s| s.stat_dir_or_file(&resolved_full).map_err(ApiError::internal)).unwrap().unwrap();
+        assert_eq!(core.logical_file_size("tool.exe", &resolved_full, &st).unwrap(), plain.len() as u64);
+
+        // Decoded read matches exact plaintext
+        let (dec_tmp, dec_len) = core.decode_to_temp("tool.exe", &resolved_full, &st).unwrap().unwrap();
+        assert_eq!(dec_len as usize, plain.len());
+        assert_eq!(std::fs::read(dec_tmp.path()).unwrap(), plain);
+
+        // In-root `.strm` resolves cleanly
+        std::fs::write(dir.join("files/link.strm"), b"/tool.exe.clsy\n").unwrap();
+        assert_eq!(core.resolve_strm("link.strm").unwrap(), "tool.exe.clsy");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

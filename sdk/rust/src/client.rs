@@ -3127,6 +3127,33 @@ impl WpsClient {
         }
         self.transform.as_ref().map(|transform| transform.config().fingerprint())
     }
+    pub fn crypt_key_fingerprint(&self) -> Option<String> {
+        if let Some(policy) = &self.transform_policy {
+            return policy.crypt_key_fingerprint();
+        }
+        self.transform.as_ref().and_then(|t| {
+            let cfg = t.config();
+            if cfg.crypt_password.is_empty() {
+                return None;
+            }
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"cloudsync-crypt-key-v1\0");
+            hasher.update(blake3::hash(cfg.crypt_password.as_bytes()).as_bytes());
+            hasher.update(blake3::hash(cfg.crypt_password2.as_deref().unwrap_or("").as_bytes()).as_bytes());
+            Some(hasher.finalize().to_hex().to_string())
+        })
+    }
+    pub fn codec_tag_for_path(&self, relative_path: &str) -> Result<&'static str> {
+        if let Some(policy) = &self.transform_policy {
+            return Ok(policy.resolve(relative_path)?.codec_tag());
+        }
+        if let Some(legacy) = &self.transform {
+            let cfg = legacy.config();
+            let eff = TransformEffectiveV2 { encrypt: cfg.encrypt, compress: cfg.compress };
+            return Ok(eff.codec_tag());
+        }
+        Ok("plain")
+    }
 
     /// Active per-subfolder / per-file transform policy, if configured.
     pub fn transform_policy(&self) -> Option<&TransformPolicyV2> {
@@ -4034,15 +4061,39 @@ impl WpsClient {
         self.download_to_for_path_with_progress(group_id, file_id, relative_path, work, None)
     }
     pub fn download_to_with_progress(&self, group_id:i64,file_id:i64,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        self.download_to_inner(group_id, file_id, None, work, progress)
+        self.download_to_inner(group_id, file_id, None, None, work, progress)
     }
     pub fn download_to_for_path_with_progress(&self, group_id:i64,file_id:i64,relative_path:&str,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        self.download_to_inner(group_id, file_id, Some(relative_path), work, progress)
+        self.download_to_inner(group_id, file_id, Some(relative_path), None, work, progress)
     }
-    fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
-        let transform = self.select_transform_for_path(relative_path)?;
+    pub fn download_to_for_path_with_codec(&self, group_id:i64,file_id:i64,relative_path:&str,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        self.download_to_inner(group_id, file_id, Some(relative_path), recorded_codec, work, progress)
+    }
+    fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<Download>{
+        let legacy_transform = self.select_transform_for_path(relative_path)?;
         let stored = self.download_stored(group_id, file_id, work, progress,None,None)?;
-        let Some(transform) = transform else { return Ok(stored) };
+        if let Some(policy) = &self.transform_policy {
+            let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
+            let (_, actual_codec) = policy
+                .decode_auto_file(relative_path, recorded_codec, stored.file.path(), plain.path())
+                .with_context(|| format!("decode WPS file {group_id}/{file_id}"))?;
+            if actual_codec == "plain" {
+                return Ok(stored);
+            }
+            plain.flush().context("flush decoded download")?;
+            plain.as_file().sync_all().context("sync decoded download")?;
+            let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
+            return Ok(Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 });
+        }
+        if recorded_codec == Some("plain") {
+            return Ok(stored);
+        }
+        let Some(transform) = legacy_transform else {
+            if let Some(codec) = recorded_codec.filter(|c| *c != "plain" && *c != "auto") {
+                bail!("WPS file {group_id}/{file_id} requires transform codec {codec:?}, which is not configured");
+            }
+            return Ok(stored);
+        };
         let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
         {
             let input = payload::input(stored.file.as_file()).context("open stored download for decoding")?;
@@ -5990,7 +6041,7 @@ impl WpsClient {
         self.upload_seed_only_observed_exact(group_id,parent_id,name,source,expected_size,expected_hash,progress)
     }
     pub fn upload_seed_only_observed_exact(&self,group_id:i64,parent_id:i64,name:&str,source:&mut File,expected_size:u64,expected_hash:&str,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
-        ensure!(self.seed_only_ephemeral&&!self.transform_active()&&group_id>0&&parent_id>0&&!name.is_empty()&&!name.starts_with('.'),"saved-seed held upload unavailable");
+        ensure!(self.seed_only_ephemeral&&!self.transform_active()&&group_id>0&&parent_id>0&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name),"saved-seed held upload unavailable");
         let meta=source.metadata()?;ensure!(meta.is_file()&&meta.len()==expected_size,"saved-seed held upload metadata differs");
         let payload=read_seed_only_upload_payload(payload::Reader::new(source,0)?,expected_size,expected_hash)?;
         let mut hint=None;let mut stored_sha1=String::new();
@@ -6013,7 +6064,7 @@ impl WpsClient {
         self.upload_file_observed_inner(group_id, parent_id, Some(relative_path), name, source, existing, progress)
     }
     fn upload_file_observed_inner(&self, group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&Path,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
-        ensure!(!name.starts_with('.') && !name.is_empty(), "WPS cannot store names beginning with a dot");
+        ensure!(!name.is_empty() && !crate::model::is_reserved_dot_segment(name), "WPS cannot store reserved dot names");
         require_upload_identity(group_id,parent_id,existing)?;
         let transform = self.select_transform_for_path(relative_path)?;
         let metadata = fs::metadata(source)?;
@@ -6050,7 +6101,7 @@ impl WpsClient {
         self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,None,name,source,expected_size,expected_hash,expected_sha1,None,progress,true)
     }
     pub(crate) fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&dyn HeldInput,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
-        ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!name.starts_with('.'),"WPS ordinary held stage unavailable");
+        ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name),"WPS ordinary held stage unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
         let transform = self.select_transform_for_path(relative_path)?;

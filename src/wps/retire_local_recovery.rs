@@ -275,7 +275,7 @@ mod tests{
         let root=parent.join("root");fs::create_dir(&root).unwrap();let recovery=parent.join("recovery");
         let payload=b"owned synthetic content";fs::write(root.join("known"),payload).unwrap();
         fs::write(root.join("unknown"),b"preserve me").unwrap();fs::write(root.join("changed"),b"changed").unwrap();
-        let base=Baseline{upload_revision:None,kind:"file".into(),hash:model::digest(payload),size:payload.len() as u64,
+        let base=Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:model::digest(payload),size:payload.len() as u64,
             local_mtime:0,local_file_key:model::file_key(&root.join("known"),&fs::symlink_metadata(root.join("known")).unwrap()),group_id:3,remote_id:7,parent_id:4,remote_name:"known".into(),
             fver:2,remote_mtime:10,remote_size:payload.len() as u64,fsha:format!("{:x}",Sha1::digest(payload))};
         let observation=wps365_sdk::client::CommitMetadataObservation{file_id:7,version:2,group_id:3,parent_id:Some(4),

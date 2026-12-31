@@ -109,6 +109,27 @@ impl TransformEffectiveV2 {
     pub fn active(self) -> bool {
         self.encrypt || self.compress != CompressModeV2::Off
     }
+    pub fn codec_tag(self) -> &'static str {
+        match (self.compress, self.encrypt) {
+            (CompressModeV2::Off, false) => "plain",
+            (CompressModeV2::Gzip, false) => "gzip",
+            (CompressModeV2::Zstd, false) => "zstd",
+            (CompressModeV2::Off, true) => "crypt",
+            (CompressModeV2::Gzip, true) => "gzip+crypt",
+            (CompressModeV2::Zstd, true) => "zstd+crypt",
+        }
+    }
+    pub fn from_codec_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "plain" => Some(Self { compress: CompressModeV2::Off, encrypt: false }),
+            "gzip" => Some(Self { compress: CompressModeV2::Gzip, encrypt: false }),
+            "zstd" => Some(Self { compress: CompressModeV2::Zstd, encrypt: false }),
+            "crypt" => Some(Self { compress: CompressModeV2::Off, encrypt: true }),
+            "gzip+crypt" => Some(Self { compress: CompressModeV2::Gzip, encrypt: true }),
+            "zstd+crypt" => Some(Self { compress: CompressModeV2::Zstd, encrypt: true }),
+            _ => None,
+        }
+    }
     fn slot_index(self) -> usize {
         let c = match self.compress {
             CompressModeV2::Off => 0,
@@ -127,9 +148,7 @@ fn canonicalize_transform_rel_path(raw: &str) -> Result<String> {
     for segment in raw.split('/') {
         ensure!(
             !segment.is_empty()
-                && segment != "."
-                && segment != ".."
-                && !segment.starts_with('.')
+                && !crate::model::is_reserved_dot_segment(segment)
                 && !segment.chars().any(|c| c.is_control()),
             "invalid transform rule path segment in {raw:?}"
         );
@@ -215,7 +234,7 @@ impl TransformPolicyV2 {
                 .then_with(|| a.kind.cmp(&b.kind))
         });
 
-        let shared_crypt = if needs_crypt {
+        let shared_crypt = if needs_crypt || !base.crypt_password.is_empty() {
             ensure!(
                 !base.crypt_password.is_empty(),
                 "transform encryption rule requires transform_crypt_password (option) or credentials.transform_crypt_password (environment variable name)"
@@ -420,6 +439,190 @@ impl TransformPolicyV2 {
             config: t.config.clone(),
             engine: TransformEngine { compress: eff.compress, level, crypt: t.engine.crypt.clone() },
         })
+    }
+
+    /// Non-secret BLAKE3 digest of ONLY the configured crypt key material
+    /// (`password`, `password2`), independent of active compression/encryption rules.
+    pub fn crypt_key_fingerprint(&self) -> Option<String> {
+        if self.base.crypt_password.is_empty() {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cloudsync-crypt-key-v1\0");
+        hasher.update(blake3::hash(self.base.crypt_password.as_bytes()).as_bytes());
+        hasher.update(
+            blake3::hash(self.base.crypt_password2.as_deref().unwrap_or("").as_bytes()).as_bytes(),
+        );
+        Some(hasher.finalize().to_hex().to_string())
+    }
+
+    pub fn has_crypt_key(&self) -> bool {
+        !self.base.crypt_password.is_empty()
+    }
+
+    /// Build a decoder/encoder matching an explicit recorded codec tag.
+    pub fn transform_for_codec(&self, codec: &str) -> Result<Option<TransformV2>> {
+        let eff = TransformEffectiveV2::from_codec_tag(codec)
+            .with_context(|| format!("unknown stored codec tag: {codec:?}"))?;
+        if !eff.active() {
+            return Ok(None);
+        }
+        let crypt = if eff.encrypt {
+            ensure!(
+                !self.base.crypt_password.is_empty(),
+                "encrypted file requires the configured crypt key (codec {codec})"
+            );
+            Some(RcloneCrypt::new(
+                &self.base.crypt_password,
+                self.base.crypt_password2.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let level = WriteLevels::encoder(0, eff.compress);
+        let cfg = TransformConfigV2 {
+            encrypt: eff.encrypt,
+            compress: eff.compress,
+            crypt_password: if eff.encrypt { self.base.crypt_password.clone() } else { String::new() },
+            crypt_password2: if eff.encrypt { self.base.crypt_password2.clone() } else { None },
+            gzip_level: level,
+        };
+        let engine = TransformEngine { compress: eff.compress, level, crypt };
+        Ok(Some(TransformV2 { config: cfg, engine }))
+    }
+
+    /// Decode `src` to `dst` using `recorded_codec` when known, or magic-byte
+    /// auto-detection when `None` / `"auto"` (preserving mixed plaintext and
+    /// compressed/encrypted objects after dynamic policy changes).
+    pub fn decode_auto_file(
+        &self,
+        relative_path: Option<&str>,
+        recorded_codec: Option<&str>,
+        src: &Path,
+        dst: &Path,
+    ) -> Result<(u64, &'static str)> {
+        let copy_raw = || -> Result<u64> {
+            let input = File::open(src)
+                .with_context(|| format!("open transform input {}", src.display()))?;
+            let output = File::create(dst)
+                .with_context(|| format!("create transform output {}", dst.display()))?;
+            let written = std::io::copy(
+                &mut payload::input(&input)?,
+                &mut payload::Writer::new(&output, 0)?,
+            )
+            .with_context(|| format!("copy plaintext {} -> {}", src.display(), dst.display()))?;
+            output.sync_all().context("sync plaintext output")?;
+            Ok(written)
+        };
+        let copy_from_file = |from: &File| -> Result<u64> {
+            let output = File::create(dst)
+                .with_context(|| format!("create transform output {}", dst.display()))?;
+            let written = std::io::copy(
+                &mut payload::input(from)?,
+                &mut payload::Writer::new(&output, 0)?,
+            )
+            .context("copy decrypted output")?;
+            output.sync_all().context("sync decrypted output")?;
+            Ok(written)
+        };
+
+        if let Some(tag) = recorded_codec.filter(|t| !t.is_empty() && *t != "auto") {
+            let eff = TransformEffectiveV2::from_codec_tag(tag)
+                .with_context(|| format!("unknown stored codec tag: {tag:?}"))?;
+            if !eff.active() {
+                return Ok((copy_raw()?, "plain"));
+            }
+            let tx = self.transform_for_codec(tag)?
+                .context("expected transform decoder for active codec")?;
+            let written = tx.decode_file(src, dst)?;
+            return Ok((written, eff.codec_tag()));
+        }
+
+        // Auto-detect based on container magic bytes so legacy plaintext files
+        // remain readable after enabling compression/encryption, and vice versa.
+        let mut head = [0u8; 8];
+        let head_len = {
+            let input = File::open(src)
+                .with_context(|| format!("open auto-decode input {}", src.display()))?;
+            let mut r = payload::input(&input)?;
+            let mut read = 0usize;
+            while read < head.len() {
+                let n = r.read(&mut head[read..])?;
+                if n == 0 {
+                    break;
+                }
+                read += n;
+            }
+            read
+        };
+        let expected = relative_path
+            .and_then(|p| self.resolve(p).ok())
+            .unwrap_or(TransformEffectiveV2 {
+                encrypt: self.base.encrypt,
+                compress: self.base.compress,
+            });
+        if head_len >= CRYPT_MAGIC.len() && &head[..CRYPT_MAGIC.len()] == CRYPT_MAGIC {
+            ensure!(
+                !self.base.crypt_password.is_empty(),
+                "encrypted object detected but no crypt key is configured"
+            );
+            let crypt = RcloneCrypt::new(
+                &self.base.crypt_password,
+                self.base.crypt_password2.as_deref(),
+            )?;
+            let work = dst.parent().unwrap_or_else(|| Path::new("."));
+            let spill = PrivateStage::new_in(work).context("create auto-decrypt spill")?;
+            let input = File::open(src)?;
+            crypt.decrypt(payload::input(&input)?, spill.writer()?)?;
+            let mut inner_head = [0u8; 4];
+            let inner_len = {
+                let mut r = spill.reader()?;
+                let mut read = 0usize;
+                while read < inner_head.len() {
+                    let n = r.read(&mut inner_head[read..])?;
+                    if n == 0 {
+                        break;
+                    }
+                    read += n;
+                }
+                read
+            };
+            if expected.compress == CompressModeV2::Gzip
+                && inner_len >= 2
+                && inner_head[..2] == [0x1f, 0x8b]
+            {
+                let output = File::create(dst)?;
+                let written = gzip_decompress(spill.reader()?, payload::Writer::new(&output, 0)?)?;
+                output.sync_all()?;
+                return Ok((written, "gzip+crypt"));
+            }
+            if expected.compress == CompressModeV2::Zstd
+                && inner_len >= 4
+                && inner_head[..4] == [0x28, 0xb5, 0x2f, 0xfd]
+            {
+                let output = File::create(dst)?;
+                let written = zstd_decompress(spill.reader()?, payload::Writer::new(&output, 0)?)?;
+                output.sync_all()?;
+                return Ok((written, "zstd+crypt"));
+            }
+            let output = File::create(dst)?;
+            let written = std::io::copy(&mut spill.reader()?, &mut payload::Writer::new(&output, 0)?)?;
+            output.sync_all()?;
+            let _ = copy_from_file;
+            return Ok((written, "crypt"));
+        }
+        if expected.compress == CompressModeV2::Gzip && head_len >= 2 && head[..2] == [0x1f, 0x8b] {
+            let tx = self.transform_for_codec("gzip")?.context("gzip decoder")?;
+            return Ok((tx.decode_file(src, dst)?, "gzip"));
+        }
+        if expected.compress == CompressModeV2::Zstd
+            && head_len >= 4
+            && head[..4] == [0x28, 0xb5, 0x2f, 0xfd]
+        {
+            let tx = self.transform_for_codec("zstd")?.context("zstd decoder")?;
+            return Ok((tx.decode_file(src, dst)?, "zstd"));
+        }
+        Ok((copy_raw()?, "plain"))
     }
 
     /// Return the pre-initialized [`TransformV2`] for `relative_path`, or `None` when raw/off.

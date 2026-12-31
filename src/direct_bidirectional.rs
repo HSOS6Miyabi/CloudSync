@@ -273,7 +273,13 @@ fn ensure_bidir_schema(db: &Connection) -> Result<()> {
             state TEXT NOT NULL
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS direct_bidirectional_pending_op_v1
-            ON direct_bidirectional_journal_v1(op_id) WHERE state='PENDING';",
+            ON direct_bidirectional_journal_v1(op_id) WHERE state='PENDING';
+        CREATE TABLE IF NOT EXISTS direct_bidirectional_transform_v1(
+            path TEXT PRIMARY KEY,
+            codec TEXT NOT NULL,
+            wire_size INTEGER NOT NULL,
+            wire_digest TEXT NOT NULL
+        ) WITHOUT ROWID;",
     )?;
     #[cfg(windows)]
     pull_receipt_schema(db,true)?;
@@ -660,11 +666,62 @@ impl Direct {
         Ok(())
     }
 
+    fn load_bidir_transform(&self, path: &str) -> Result<Option<(String, Identity)>> {
+        let row: Option<(String, i64, String)> = self
+            .db
+            .db
+            .query_row(
+                "SELECT codec,wire_size,wire_digest FROM direct_bidirectional_transform_v1 WHERE path=?1",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(codec, sz, digest)| {
+            (codec, Identity { size: u64::try_from(sz).unwrap_or(0), digest })
+        }))
+    }
+
+    fn load_all_bidir_transforms(&self) -> Result<BTreeMap<String, (String, Identity)>> {
+        let mut q = self
+            .db
+            .db
+            .prepare("SELECT path,codec,wire_size,wire_digest FROM direct_bidirectional_transform_v1")?;
+        let mut out = BTreeMap::new();
+        for row in q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (p, codec, sz, digest) = row?;
+            out.insert(p, (codec, Identity { size: u64::try_from(sz).unwrap_or(0), digest }));
+        }
+        Ok(out)
+    }
+
+    fn save_bidir_transform(&self, path: &str, wire: Option<&(String, Identity)>) -> Result<()> {
+        if let Some((codec, id)) = wire {
+            let sz = i64::try_from(id.size).context("wire size exceeds SQLite INTEGER")?;
+            self.db.db.execute(
+                "INSERT INTO direct_bidirectional_transform_v1(path,codec,wire_size,wire_digest)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(path) DO UPDATE SET codec=excluded.codec,wire_size=excluded.wire_size,wire_digest=excluded.wire_digest",
+                params![path, codec, sz, id.digest],
+            )?;
+        } else {
+            self.db.db.execute("DELETE FROM direct_bidirectional_transform_v1 WHERE path=?1", [path])?;
+        }
+        Ok(())
+    }
+
     fn remove_baseline_row(&self, path: &str, op_id: Option<&str>) -> Result<()> {
         let shard = model::prefix(path) as i64;
         let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM direct_files WHERE path=?1", [path])?;
         tx.execute("DELETE FROM direct_delete_identity WHERE path=?1", [path])?;
+        tx.execute("DELETE FROM direct_bidirectional_transform_v1 WHERE path=?1", [path])?;
         tx.execute(
             "DELETE FROM direct_bidirectional_baseline_v1 WHERE path=?1",
             [path],
@@ -1139,6 +1196,7 @@ impl Direct {
 
     fn scan_local_bidirectional(&self, rules: &Rules) -> Result<ScannedSide<LocalObserved>> {
         fn walk(
+            root: &Path,
             dir: &Path,
             prefix: &str,
             rules: &Rules,
@@ -1169,6 +1227,24 @@ impl Direct {
                 }
                 let full = item.path();
                 let meta = fs::symlink_metadata(&full)?;
+                let approved_junction = crate::links::is_approved_junction(&full, root);
+                let approved_hardlink = !approved_junction && crate::links::is_approved_hardlink(&full, root);
+                if meta.file_type().is_symlink() {
+                    if let Some((strm_rel, _bytes, strm_entry)) =
+                        crate::links::inspect_symlink_as_strm(&full, &logical, root)?
+                    {
+                        if rules.scope(&strm_rel) == Scope::Include {
+                            out.files.insert(
+                                strm_rel,
+                                LocalObserved {
+                                    identity: Identity { size: strm_entry.size, digest: strm_entry.hash },
+                                    file_id: Some(strm_entry.file_key),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                }
                 ensure!(
                     !meta.file_type().is_symlink(),
                     "symbolic link in workspace: {logical}"
@@ -1177,20 +1253,27 @@ impl Direct {
                 {
                     use std::os::windows::fs::MetadataExt;
                     ensure!(
-                        meta.file_attributes() & 0x400 == 0,
+                        approved_junction || meta.file_attributes() & 0x400 == 0,
                         "reparse point in workspace: {logical}"
                     );
                 }
-                if meta.is_dir() {
+                if approved_junction || meta.is_dir() {
                     if scope == Scope::Include {
                         out.dirs.insert(logical.clone());
                     } else {
                         out.traverse_dirs.insert(logical.clone());
                     }
-                    walk(&full, &logical, rules, out)?;
+                    walk(root, &full, &logical, rules, out)?;
                 } else if meta.is_file() {
                     if scope == Scope::Include {
-                        if let Some(obs) = inspect_local_file_exact(&full)? {
+                        let obs = if approved_hardlink {
+                            let f = fs::File::open(&full)?;
+                            let m = f.metadata()?;
+                            let mut r = cloudsync_transfer_io::file::Reader::new(&f, 0)?;
+                            let id = crate::ordinary_file::copy_checked(&mut r, &mut std::io::sink(), m.len())?;
+                            Some(LocalObserved { identity: id, file_id: Some(model::file_key(&full, &m)) })
+                        } else { inspect_local_file_exact(&full)? };
+                        if let Some(obs) = obs {
                             out.files.insert(logical, obs);
                         }
                     } else {
@@ -1203,7 +1286,7 @@ impl Direct {
             Ok(())
         }
         let mut out = ScannedSide::default();
-        walk(&self.w.root, "", rules, &mut out)?;
+        walk(&self.w.root, &self.w.root, "", rules, &mut out)?;
         Ok(out)
     }
 
@@ -1294,7 +1377,7 @@ impl Direct {
                     {
                         use std::os::windows::fs::MetadataExt;
                         ensure!(
-                            m.file_attributes() & 0x400 == 0,
+                            crate::links::is_approved_junction(&dir_path, &self.w.root) || m.file_attributes() & 0x400 == 0,
                             "local parent is a reparse point: {prefix}"
                         );
                     }
@@ -1340,19 +1423,51 @@ impl Direct {
                 None,
             ),
         };
-        let op_id = self.record_journal_begin(
-            path,
-            action,
-            expected_local,
-            Some(&remote_obs.identity),
-            aux,
-        )?;
-        let stage_path = self.w.work.join(format!("bidir-stage-{op_id}"));
         let remote_source_path = match action_override {
             Some(("CONFLICT_COPY_PULL", src)) => src,
             _ => path,
         };
+        let recorded_transform = self.load_bidir_transform(remote_source_path)?;
+        let recorded_codec = recorded_transform.as_ref().map(|(c, _)| c.as_str());
+        let needs_decode = self.transforms.is_some()
+            || recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain");
         let remote_key = Self::remote_path(remote_source_path);
+
+        let (decoded_stage_tmp, decoded_wire_meta, target_identity) = if needs_decode {
+            let tx = self.transforms.as_ref().with_context(|| {
+                format!(
+                    "cannot pull transformed Direct file {path} ({}) without configured preprocessor key",
+                    recorded_codec.unwrap_or("unknown")
+                )
+            })?;
+            let wire_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+            {
+                let mut output = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
+                self.store.read_direct_verified(&remote_key, remote_obs, &mut output)?;
+                output.flush()?;
+            }
+            let dec_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+            let (dec_size, detected) =
+                tx.decode_to_file(remote_source_path, recorded_codec, wire_tmp.path(), dec_tmp.path())?;
+            let dec_id = Self::hash_staged_iocp(dec_tmp.path(), dec_size)?;
+            let wmeta = if detected != "plain" {
+                Some((detected.to_string(), remote_obs.identity.clone()))
+            } else {
+                None
+            };
+            (Some(dec_tmp), wmeta, dec_id)
+        } else {
+            (None, None, remote_obs.identity.clone())
+        };
+
+        let op_id = self.record_journal_begin(
+            path,
+            action,
+            expected_local,
+            Some(&target_identity),
+            aux,
+        )?;
+        let stage_path = self.w.work.join(format!("bidir-stage-{op_id}"));
 
         #[cfg(windows)]
         let stage_file = crate::managed_local_security::open_move_io(&stage_path, true)?;
@@ -1364,14 +1479,27 @@ impl Direct {
             .open(&stage_path)?;
 
         let downloaded = (|| -> Result<DirectRemoteObservation> {
-            #[cfg(windows)]
-            let mut output = stage_file.writer();
-            #[cfg(not(windows))]
-            let mut output = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
-            let obs = self
-                .store
-                .read_direct_verified(&remote_key, remote_obs, &mut output)?;
-            drop(output);
+            let mut obs = remote_obs.clone();
+            if let Some(dec_tmp) = decoded_stage_tmp.as_ref() {
+                let mut reader = cloudsync_transfer_io::file::Reader::new(dec_tmp.as_file(), 0)?;
+                #[cfg(windows)]
+                let mut output = stage_file.writer();
+                #[cfg(not(windows))]
+                let mut output = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
+                let copied = crate::ordinary_file::copy_checked(&mut reader, &mut output, target_identity.size)?;
+                ensure!(copied == target_identity, "decoded stage copy mismatch: {path}");
+                drop(output);
+                obs.identity = target_identity.clone();
+            } else {
+                #[cfg(windows)]
+                let mut output = stage_file.writer();
+                #[cfg(not(windows))]
+                let mut output = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
+                obs = self
+                    .store
+                    .read_direct_verified(&remote_key, remote_obs, &mut output)?;
+                drop(output);
+            }
             stage_file.sync_all()?;
             #[cfg(windows)]
             let mut input = stage_file.reader();
@@ -1380,10 +1508,10 @@ impl Direct {
             let readback = crate::ordinary_file::copy_checked(
                 &mut input,
                 &mut std::io::sink(),
-                remote_obs.identity.size,
+                target_identity.size,
             )?;
             ensure!(
-                readback == remote_obs.identity,
+                readback == target_identity,
                 "local staged download readback mismatch: {path}"
             );
             self.w.verify()?;
@@ -1514,6 +1642,7 @@ impl Direct {
             self.commit_file_baseline_with_pull(path,&obs.identity,obs.strong_etag.as_deref(),final_local.file_id.as_deref(),&stamp,Some(&op_id),None,Some((&receipt_binding.0,&receipt_binding.1)))?;
             #[cfg(not(windows))]
             self.commit_file_baseline(path,&obs.identity,obs.strong_etag.as_deref(),final_local.file_id.as_deref(),&stamp,Some(&op_id),None)?;
+            self.save_bidir_transform(path, decoded_wire_meta.as_ref())?;
         }
         Ok(PullOutcome::Applied)
     }
@@ -1660,7 +1789,26 @@ impl Direct {
             hash: local_obs.identity.digest.clone(),
             ..Entry::default()
         };
-        let snapshot = self.verified_source(path, &entry)?;
+        let mut snapshot = self.verified_source(path, &entry)?;
+        let mut wire_entry = entry.clone();
+        let mut wire_identity = local_obs.identity.clone();
+        let mut wire_meta: Option<(String, Identity)> = None;
+        if let Some(tx) = &self.transforms {
+            if let Some((enc_stage, wire_size, codec)) =
+                tx.encode_for_path(path, snapshot.path(), &self.w.work)?
+            {
+                let wid = Self::hash_staged_iocp(enc_stage.path(), wire_size)?;
+                wire_entry = Entry {
+                    kind: "file".into(),
+                    size: wid.size,
+                    hash: wid.digest.clone(),
+                    ..entry.clone()
+                };
+                wire_identity = wid.clone();
+                wire_meta = Some((codec.to_string(), wid));
+                snapshot = enc_stage;
+            }
+        }
         let (action, aux) = match action_override {
             Some((act, a)) => (act, Some(a)),
             None => (
@@ -1703,7 +1851,7 @@ impl Direct {
         let s3_prior=observed_remote.and_then(|o|o.strong_etag.as_deref());
         if self.store.is_s3() && (expected_remote.is_some() && (s3_prior.is_none()
             || live_remote.as_ref().and_then(|o|o.strong_etag.as_deref())!=s3_prior)
-            || !self.store.supports_direct_s3_conditional_publish(s3_prior,local_obs.identity.size)
+            || !self.store.supports_direct_s3_conditional_publish(s3_prior,wire_identity.size)
             || expected_remote.is_some_and(|old|!self.store.supports_direct_s3_conditional_publish(None,old.size))) {
             conflict()?;
             println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_conditional_publication_unavailable","resolution":"preserved_both"}));
@@ -1716,16 +1864,17 @@ impl Direct {
             // Preserve the original scan generation, not a refreshed identity
             // after another program may have replaced the peer pathname.
             let publication=if let Some(prior)=observed_remote{
-                self.store.direct_publish_local_peer_replacement(&remote_key,snapshot.path(),&local_obs.identity,prior,&op_id,&dispatch).map_err(failed)?
+                self.store.direct_publish_local_peer_replacement(&remote_key,snapshot.path(),&wire_identity,prior,&op_id,&dispatch).map_err(failed)?
             }else{
-                self.store.direct_publish_local_new(&remote_key,snapshot.path(),&local_obs.identity,&dispatch).map_err(failed)?
+                self.store.direct_publish_local_new(&remote_key,snapshot.path(),&wire_identity,&dispatch).map_err(failed)?
             };
             let Some(lease)=publication else{
                 conflict()?;
                 return Ok((false,false));
             };
-            let stamp=lease.baseline_stamp(&local_obs.identity)?;
+            let stamp=lease.baseline_stamp(&wire_identity)?;
             self.commit_file_baseline(path,&local_obs.identity,None,local_obs.file_id.as_deref(),&stamp,Some(&op_id),None)?;
+            self.save_bidir_transform(path, wire_meta.as_ref())?;
             // Peer file, archive and all parents stay held through commit.
             drop(lease);
             return Ok((true,false));
@@ -1762,7 +1911,7 @@ impl Direct {
                 }
             }
             progress = Some(crate::transfer::FileProgress::start(
-                &self.w.root, path, true, local_obs.identity.size, local_obs.file_id.as_deref(),
+                &self.w.root, path, true, wire_identity.size, local_obs.file_id.as_deref(),
             ));
             let old_entry = match expected_remote {
                 Some(old) => Entry {
@@ -1780,11 +1929,11 @@ impl Direct {
                 let publish_res = self.store.direct_webdav_publish(
                     &remote_key,
                     snapshot.path(),
-                    &local_obs.identity,
+                    &wire_identity,
                     false,
                     |w| {
                         let attempt = direct_webdav_move::begin_bidirectional(
-                            &self.db.db, path, &op_id, action, aux, expected_remote, &entry, w)?;
+                            &self.db.db, path, &op_id, action, aux, expected_remote, &wire_entry, w)?;
                         dispatch.begin();
                         Ok(attempt)
                     },
@@ -1807,7 +1956,7 @@ impl Direct {
                 webdav_attempt = Some(attempt);
                 webdav_published = Some(published);
             } else if self.store.is_s3(){
-                s3_receipt=self.store.direct_s3_conditional_publish(&remote_key,snapshot.path(),&local_obs.identity,s3_prior,&dispatch).map_err(failed)?;
+                s3_receipt=self.store.direct_s3_conditional_publish(&remote_key,snapshot.path(),&wire_identity,s3_prior,&dispatch).map_err(failed)?;
                 if s3_receipt.is_none(){
                     conflict()?;
                     println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_precondition_changed","resolution":"preserved_both"}));
@@ -1815,19 +1964,19 @@ impl Direct {
                 }
             } else {
                 let _lease =
-                    self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry, &dispatch, progress.as_mut()).map_err(failed)?;
+                    self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &wire_entry, &dispatch, progress.as_mut()).map_err(failed)?;
             }
         }
 
         let confirmed=if self.store.is_s3(){
             let tag=s3_receipt.as_deref().context("S3 actual publication receipt missing; pending operation retained")?;
-            self.store.verify_direct_s3_receipt(&remote_key,&local_obs.identity,tag)?
+            self.store.verify_direct_s3_receipt(&remote_key,&wire_identity,tag)?
         }else{
             self.store.observe_direct_verified(&remote_key,MAX_BIDIR_FILE_BYTES)?
                 .context("uploaded remote file missing on post-publish verification")?
         };
         ensure!(
-            confirmed.identity == local_obs.identity,
+            confirmed.identity == wire_identity,
             "uploaded remote file digest mismatch on post-publish verification: {path}"
         );
         let stamp = Stat {
@@ -1840,13 +1989,14 @@ impl Direct {
         }
         self.commit_file_baseline(
             path,
-            &confirmed.identity,
+            &local_obs.identity,
             confirmed.strong_etag.as_deref(),
             local_obs.file_id.as_deref(),
             &stamp,
             Some(&op_id),
             webdav_attempt.as_ref(),
         )?;
+        self.save_bidir_transform(path, wire_meta.as_ref())?;
         if let Some(progress) = progress { progress.complete(); }
         Ok((true, used_sftp_copy))
     }
@@ -1981,6 +2131,7 @@ impl Direct {
             }
         }
 
+        let transform_map = self.load_all_bidir_transforms()?;
         let remote_scan = self.scan_remote_bidirectional(rules, base_files.is_empty() && base_dirs.is_empty())?;
 
         // Selection transition protection: never turn rule changes into deletions.
@@ -2292,7 +2443,10 @@ impl Direct {
                 None => Seen::Missing,
             };
             let right = match remote_scan.files.get(&p) {
-                Some(r) => Seen::File(r.identity.clone()),
+                Some(r) => match (base.as_ref(), transform_map.get(&p)) {
+                    (Some(b), Some((_, wire_id))) if &r.identity == wire_id => Seen::File(b.clone()),
+                    _ => Seen::File(r.identity.clone()),
+                },
                 None => Seen::Missing,
             };
             let mut plan=ordinary_reconcile::plan(base.as_ref(), &left, &right, &delete_policy);
@@ -2427,7 +2581,8 @@ impl Direct {
                         None
                     };
                     let previous=remote_scan.files.get(&p);
-                    ensure!(previous.map(|o|&o.identity)==expected.as_ref(),"push plan remote observation mismatch");
+                    let expected_wire=expected.as_ref().map(|e|transform_map.get(&p).filter(|_|base.as_ref()==Some(e)).map(|(_,w)|w).unwrap_or(e));
+                    ensure!(previous.map(|o|&o.identity)==expected_wire,"push plan remote observation mismatch");
                     let (ok, sftp_copied) =
                         self.push_local_to_remote(&p, l, previous, sftp_donor, None)?;
                     if sftp_copied {
@@ -2465,7 +2620,8 @@ impl Direct {
                     expected,
                 } => {
                     let observed=&remote_scan.files[&p];
-                    ensure!(observed.identity==expected,"delete plan remote observation mismatch");
+                    let expected_wire=transform_map.get(&p).filter(|_|base.as_ref()==Some(&expected)).map(|(_,w)|w).unwrap_or(&expected);
+                    ensure!(&observed.identity==expected_wire,"delete plan remote observation mismatch");
                     if self.review.active() {
                         self.w.verify()?;
                         ensure!(!self.w.inspect(&p,None,true)?.exists(),"Direct missing path reappeared");
@@ -3925,6 +4081,68 @@ mod tests {
             "412 Precondition Failed",
         ));
         assert!(is_concurrent_remote_read_drift(&cond_err));
+        Ok(())
+    }
+
+    #[test]
+    fn direct_bidirectional_dynamic_transforms_roundtrip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root_a = tmp.path().join("root_a");
+        let state_a = tmp.path().join("state_a");
+        let root_b = tmp.path().join("root_b");
+        let state_b = tmp.path().join("state_b");
+        let peer = tmp.path().join("peer");
+        for p in [&root_a, &state_a, &root_b, &state_b, &peer] {
+            fs::create_dir_all(p)?;
+        }
+
+        let plain_cfg = local_cfg(&peer);
+        let plain_a = b"direct bidir plaintext a".to_vec();
+        fs::write(root_a.join("a.txt"), &plain_a)?;
+        {
+            let mut d = open_bidir(&root_a, &state_a, &plain_cfg, true, BidirectionalOptions::default())?;
+            d.sync(true)?;
+        }
+        assert_eq!(fs::read(peer.join("files/a.txt"))?, plain_a);
+
+        let mut on_cfg = local_cfg(&peer);
+        on_cfg.options.insert("transform_compress".into(), "zstd".into());
+        on_cfg.options.insert("transform_encrypt".into(), "true".into());
+        on_cfg.options.insert("transform_crypt_password".into(), "direct-bidir-key-1234".into());
+        let plain_b = b"direct bidir encrypted zstd payload; ".repeat(64);
+        fs::write(root_a.join("b.txt"), &plain_b)?;
+        {
+            let mut d = open_bidir(&root_a, &state_a, &on_cfg, false, BidirectionalOptions::default())?;
+            d.sync(true)?;
+            let wire_b = fs::read(peer.join("files/b.txt"))?;
+            assert!(wire_b.starts_with(wps365_sdk::transform::CRYPT_MAGIC), "peer must store ciphertext");
+            assert_ne!(wire_b, plain_b);
+            let (applied, _, _, _) = d.sync_bidirectional_pass(&d.read_rules()?, false, false)?;
+            assert_eq!(applied, 0, "transformed file must stay settled on subsequent pass");
+        }
+
+        let mut off_cfg = local_cfg(&peer);
+        off_cfg.options.insert("transform_compress".into(), "off".into());
+        off_cfg.options.insert("transform_encrypt".into(), "false".into());
+        off_cfg.options.insert("transform_crypt_password".into(), "direct-bidir-key-1234".into());
+        {
+            let mut d = open_bidir(&root_a, &state_a, &off_cfg, false, BidirectionalOptions::default())?;
+            let (applied, _, _, _) = d.sync_bidirectional_pass(&d.read_rules()?, false, false)?;
+            assert_eq!(applied, 0, "toggling transforms off must keep existing files settled");
+        }
+
+        {
+            let mut d = open_bidir(&root_a, &state_a, &off_cfg, false, BidirectionalOptions::default())?;
+            let rules = d.read_rules()?;
+            let obs_a = d.store.observe_direct_verified("files/a.txt", MAX_BIDIR_FILE_BYTES)?.context("missing remote a.txt")?;
+            let obs_b = d.store.observe_direct_verified("files/b.txt", MAX_BIDIR_FILE_BYTES)?.context("missing remote b.txt")?;
+            fs::remove_file(root_a.join("a.txt"))?;
+            fs::remove_file(root_a.join("b.txt"))?;
+            assert_eq!(d.pull_remote_to_local("a.txt", &obs_a, None, &rules, &BTreeSet::new(), &BTreeSet::new(), None)?, PullOutcome::Applied);
+            assert_eq!(d.pull_remote_to_local("b.txt", &obs_b, None, &rules, &BTreeSet::new(), &BTreeSet::new(), None)?, PullOutcome::Applied);
+        }
+        assert_eq!(fs::read(root_a.join("a.txt"))?, plain_a);
+        assert_eq!(fs::read(root_a.join("b.txt"))?, plain_b);
         Ok(())
     }
 }

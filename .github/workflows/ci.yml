@@ -844,6 +844,8 @@ jobs:
         shell: pwsh
         run: |
           & ./tests/no-classic-notifications.ps1
+          & ./tests/no-classic-messageboxes.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build windows/build --config Release --target CloudSyncNotificationPayloadTest CloudSyncNotificationRoutingTest CloudSyncRecoveryGuidanceTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncNotificationPayloadTest.exe

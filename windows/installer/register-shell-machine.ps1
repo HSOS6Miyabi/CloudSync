@@ -53,7 +53,9 @@ if(-not $Preflight -and -not $Remove){
     if($line.StartsWith('crt/')){$parts=$line.Split([char]9);if($parts.Count-ne4){throw 'Invalid CRT manifest row'};Assert-MachineProtected (Join-Path $base $parts[1]) $false}
   }
 }
-$rootVerb=@{Key='CloudSync';Id='c41ee697-c171-4b53-bc66-d48830897a40';Types=@('*','Directory','Drive')}
+$rootVerb=@{Key='CloudSync';Id='c41ee697-c171-4b53-bc66-d48830897a40';Types=@('*','Directory','Drive','lnkfile')}
+$mappedExt='.clsy'
+$mappedProgId='CloudSync.MappedFile'
 $legacyVerbs=@(
 @{Name='Exclude';Id='c41ee697-c171-4b53-bc66-d48830897a41';Types=@('*','Directory')},
 @{Name='Include';Id='c41ee697-c171-4b53-bc66-d48830897a42';Types=@('*','Directory')},
@@ -175,12 +177,20 @@ try{
   Assert-Shape $class @('','DisableProcessIsolation') @('InprocServer32')
   Assert-Shape $inproc @('','ThreadingModel') @()
   Assert-Owned (Get-Value $inproc '') 'CloudSyncThumbnail.dll'
+  $existingMappedExt=Get-Value "$classes\$mappedExt" ''
+  $existingMappedProg=Get-Value "$classes\$mappedProgId" ''
+  if($Preflight -and (-not $Existing -or $finalizerResidue)){
+    if($existingMappedProg){throw 'Machine mapped file ProgID already exists; clean install refuses unknown previous ownership'}
+    if($existingMappedExt -and $existingMappedExt -ieq $mappedProgId){throw 'Machine .clsy association already points to CloudSync; clean install refuses unknown previous ownership'}
+  }
   if($Preflight){return}
   if($Remove){
     foreach($type in $rootVerb.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\$($rootVerb.Key)",$false)}
     foreach($v in $legacyVerbs){foreach($type in $v.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($v.Name)",$false)}}
     foreach($sc in $shellClasses){$id='{'+$sc.Id+'}';$machine.DeleteSubKeyTree("$classes\CLSID\$id",$false)}
     $machine.DeleteSubKeyTree("$classes\CLSID\$thumb",$false)
+    if($existingMappedExt -ieq $mappedProgId){$machine.DeleteSubKeyTree("$classes\$mappedExt",$false)}
+    $machine.DeleteSubKeyTree("$classes\$mappedProgId",$false)
     foreach($path in $ownedShortcuts){
       Assert-MachineProtected $path $false
       $shell=New-Object -ComObject WScript.Shell
@@ -200,6 +210,14 @@ try{
   Set-Value "$classes\CLSID\$thumb" 'DisableProcessIsolation' 1 DWord
   Set-Value "$classes\CLSID\$thumb\InprocServer32" '' (Join-Path $dir 'CloudSyncThumbnail.dll') String
   Set-Value "$classes\CLSID\$thumb\InprocServer32" 'ThreadingModel' 'Apartment' String
+  $desktopExe=Join-Path $base 'CloudSyncDesktop.exe'
+  Set-Value "$classes\$mappedProgId" '' 'CloudSync Mapped File' String
+  Set-Value "$classes\$mappedProgId\DefaultIcon" '' ($desktopExe+',0') String
+  Set-Value "$classes\$mappedProgId\shell\open" '' 'Restore extension with CloudSync' String
+  Set-Value "$classes\$mappedProgId\shell\open\command" '' ('"'+$desktopExe+'" --restore-mapped-file "%1"') String
+  if(-not $existingMappedExt -or $existingMappedExt -ieq $mappedProgId){
+    Set-Value "$classes\$mappedExt" '' $mappedProgId String
+  }
   # Register the machine class only. Never overwrite per-user thumbnail
   # associations or elevated HKCU, and do not set global provider ownership.
   Write-Output "MACHINE_SHELL_GENERATION_COMPLETE $ShellGeneration"

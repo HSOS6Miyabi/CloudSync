@@ -25,6 +25,10 @@ extern "system" {
 extern "system" {
     fn SHCreateItemFromParsingName(path: Wide, bind: Ptr, iid: &GUID, out: *mut Ptr) -> Hr;
 }
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetTickCount64() -> u64;
+}
 #[link(name = "user32")]
 extern "system" {
     fn EnumWindows(callback: unsafe extern "system" fn(Ptr, isize) -> i32, data: isize) -> i32;
@@ -56,7 +60,7 @@ unsafe extern "system" fn caption(window: Ptr, data: isize) -> i32 {
 // UpdateProgress only at the beginning and end of a single-item operation.
 fn watch_dialog(start: Instant, stop: &AtomicBool) -> Vec<(u128, u32)> {
     let mut samples = Vec::new();
-    while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(50) {
+    while !stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(220) {
         let mut percent = u32::MAX;
         unsafe { EnumWindows(caption, std::ptr::addr_of_mut!(percent) as isize); }
         if percent <= 100 && samples.last().map(|&(_, p)| p) != Some(percent) {
@@ -151,7 +155,7 @@ unsafe extern "system" fn update(this: Ptr, total: u32, done: u32) -> Hr {
     if let Ok(mut samples) = sink.samples.lock() {
         if samples.len() < 4096 { samples.push((elapsed.as_millis(), done, total)); }
     }
-    if elapsed >= Duration::from_secs(45) { return 0x80004004u32 as Hr; }
+    if elapsed >= Duration::from_secs(110) { return 0x80004004u32 as Hr; }
     0
 }
 unsafe extern "system" fn noop(_: Ptr) -> Hr { 0 }
@@ -202,6 +206,7 @@ pub(super) fn copy(source: &Path, destination: &Path, bytes: &[u8]) -> Result<()
         // FOF_RENAMEONCOLLISION | FOF_NOERRORUI | FOFX_EARLYFAILURE. No silent flag.
         check((vt.flags)(op, 0x8 | 0x400 | 0x100000), "SetOperationFlags")?;
         let start = Instant::now();
+        eprintln!("WPS_SHELL_COPY_START tick={}", GetTickCount64());
         let sink = Com(Box::into_raw(Box::new(Sink {
             table: &TABLE, refs: AtomicU32::new(1), start, samples: Mutex::new(Vec::new()),
         })).cast());
@@ -223,11 +228,15 @@ pub(super) fn copy(source: &Path, destination: &Path, bytes: &[u8]) -> Result<()
         check(unadvised, "Unadvise")?;
         let mut aborted = 0;
         check((vt.aborted)(op, &mut aborted), "GetAnyOperationsAborted")?;
-        ensure!(aborted == 0 && fs::read(destination)? == bytes, "Shell copy aborted or ZIP differs");
-        let visible = titles.iter().any(|&(_, p)| (1..100).contains(&p));
+        ensure!(aborted == 0 && equal_file(destination, bytes)?, "Shell copy aborted or ZIP differs");
+        let visible_values: std::collections::BTreeSet<_> = titles.iter().map(|&(_, p)| p)
+            .filter(|p| (1..100).contains(p)).collect();
+        let visible = visible_values.len() >= 2;
         let intermediate = samples.iter().any(|&(_, done, total)| done > 0 && done < total);
-        eprintln!("WPS_SHELL_INTERMEDIATE visible_title={visible} sink={intermediate}");
-        ensure!(visible || intermediate, "no intermediate Shell progress observed");
+        eprintln!("WPS_SHELL_INTERMEDIATE visible_title={visible} sink={intermediate} distinct_visible={}", visible_values.len());
+        // The sink alone does not establish that the user-visible copy UI
+        // left 0%; a real caption in 1..99 is required for this opt-in test.
+        ensure!(visible, "real Shell title lacks two distinct intermediate percentages (visible={visible_values:?}, sink intermediate={intermediate})");
     }
     Ok(())
 }

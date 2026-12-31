@@ -388,9 +388,8 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         L"TextFillColorSecondaryBrush", initialTheme,
         {255, 196, 196, 196}, {255, 96, 96, 96});
 
-    // Tray Sync Popup: ultra-compact 1-line remote cloud quota pill (NO local disk!).
-    // Collapses completely when no remote cloud quota is available so Recent Activity
-    // owns the main vertical body of the popup.
+    // Tray subtitle: one compact provider/capacity line below the CloudSync title.
+    // The activity heading owns the refresh button and spinner (never two parents).
     if (traySurface) {
         view.divider = nullptr;
         view.detailsExpander = nullptr;
@@ -398,37 +397,16 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         view.local = DualCapacitySlotControls{};
         view.remote = DualCapacitySlotControls{};
 
-        auto strip = Border();
-        strip.CornerRadius({6, 6, 6, 6});
-        strip.BorderThickness({0, 0, 0, 0});
-        strip.Background(subtleBg);
-        strip.Padding(Thickness{8, 3, 6, 3});
-        strip.MinHeight(26);
-        strip.Visibility(Visibility::Collapsed);
-        Automation::AutomationProperties::SetAutomationId(strip, dual_capacity::automation_ids::card);
-        view.card = strip;
-
-        auto row = Grid();
-        row.ColumnSpacing(6);
-        col_def(row, GridUnitType::Auto);
-        col_def(row, GridUnitType::Star);
-        col_def(row, GridUnitType::Auto);
-        col_def(row, GridUnitType::Auto);
-
-        view.remote.icon = glyph(L"\uE753", 12);
-        view.remote.icon.VerticalAlignment(VerticalAlignment::Center);
-        view.remote.icon.Foreground(accentFill);
-        Automation::AutomationProperties::SetAutomationId(view.remote.icon, dual_capacity::automation_ids::remote_icon);
-        row.Children().Append(view.remote.icon);
-
-        view.remote.summary = raw_text(L"", 11.5, false);
+        auto subtitle = Border();
+        Automation::AutomationProperties::SetAutomationId(subtitle, dual_capacity::automation_ids::card);
+        view.card = subtitle;
+        view.remote.summary = raw_text(zh ? L"个人工作区" : L"Personal workspace", 12, false);
         view.remote.summary.Foreground(secondaryText);
         view.remote.summary.VerticalAlignment(VerticalAlignment::Center);
         ellipsis(view.remote.summary);
-        Grid::SetColumn(view.remote.summary, 1);
         Automation::AutomationProperties::SetAutomationId(
             view.remote.summary, dual_capacity::automation_ids::summary_panel);
-        row.Children().Append(view.remote.summary);
+        subtitle.Child(view.remote.summary);
         view.headerTitle = view.remote.summary;
 
         view.progress = ProgressRing();
@@ -437,8 +415,6 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         view.progress.IsActive(false);
         view.progress.Visibility(Visibility::Collapsed);
         view.progress.VerticalAlignment(VerticalAlignment::Center);
-        Grid::SetColumn(view.progress, 2);
-        row.Children().Append(view.progress);
 
         view.refreshIcon = glyph(L"\uE72C", 11);
         view.refreshIcon.Foreground(secondaryText);
@@ -459,7 +435,6 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
         auto refreshLabel = ui::htr(L"Refresh storage usage");
         Automation::AutomationProperties::SetName(view.refresh, refreshLabel);
         ToolTipService::SetToolTip(view.refresh, box_value(refreshLabel));
-        Grid::SetColumn(view.refresh, 3);
         Automation::AutomationProperties::SetAutomationId(
             view.refresh, dual_capacity::automation_ids::refresh_panel);
         view.refresh.Click([weak = get_weak()](auto&&, auto&&) {
@@ -467,15 +442,13 @@ UIElement make_dual_capacity_view(DualCapacityView& view, bool compact, bool sid
                 self->refresh_dual_capacity(true, true, false);
             }
         });
-        row.Children().Append(view.refresh);
 
-        strip.Child(row);
-        strip.ActualThemeChanged([weak = get_weak()](FrameworkElement const&, auto&&) {
+        subtitle.ActualThemeChanged([weak = get_weak()](FrameworkElement const&, auto&&) {
             if (auto self = weak.get(); self && !self->quitting) {
                 self->apply_dual_capacity();
             }
         });
-        return strip;
+        return subtitle;
     }
 
     // Settings sidebar: full Windows 11 WinUI 3 Fluent dual-slot card (Remote + Local Disk).
@@ -763,28 +736,14 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
     const bool canRefreshRemote = canProbeRemote && !dualRemoteBusy;
 
     if (traySurface) {
-        if (!v.card || !v.remote.summary || !v.remote.icon) return;
+        if (!v.card || !v.remote.summary) return;
         auto isQuotaKind = [](dual_capacity::SlotPresentationKind kind) {
             return kind == dual_capacity::SlotPresentationKind::QuotaBar ||
                    kind == dual_capacity::SlotPresentationKind::UsedOnly ||
                    kind == dual_capacity::SlotPresentationKind::SftpVolume ||
                    kind == dual_capacity::SlotPresentationKind::TotalOnly;
         };
-        const bool hasRemoteQuota = isQuotaKind(remoteDisplay.kind);
-        const bool hasRemoteError = remoteDisplay.kind == dual_capacity::SlotPresentationKind::Error;
-
-        if (!dualRemoteBusy && !hasRemoteQuota && !hasRemoteError) {
-            v.card.Visibility(Visibility::Collapsed);
-            if (v.progress) {
-                v.progress.IsActive(false);
-                v.progress.Visibility(Visibility::Collapsed);
-            }
-            if (v.refresh) v.refresh.IsEnabled(!quitting && canRefreshRemote);
-            return;
-        }
-
         v.card.Visibility(Visibility::Visible);
-        v.card.Background(subtleBg);
         if (v.refreshIcon) v.refreshIcon.Foreground(secondaryText);
 
         auto shownDisplay = remoteDisplay;
@@ -798,9 +757,16 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
             }
         }
 
+        // Do not display a selected-but-unconfigured provider or substitute
+        // a stale quota for an unknown account. No workspace-name duplicate.
+        const bool noRemoteConfig = !canProbeRemote && !dualCapacityScope.connecting && !dualRemoteBusy;
         std::wstring line;
-        if (showingBusyFallback) {
+        if (noRemoteConfig) {
+            line = zh ? L"个人工作区" : L"Personal workspace";
+        } else if (showingBusyFallback) {
             line = shownDisplay.title + L" \u00b7 " + (zh ? L"正在刷新云端空间…" : L"Refreshing cloud space…");
+        } else if (shownDisplay.kind == dual_capacity::SlotPresentationKind::Disconnected) {
+            line = shownDisplay.title + L" \u00b7 " + (zh ? L"可刷新查询云端空间" : L"Refresh to check cloud space");
         } else {
             line = shownDisplay.title + L" \u00b7 " + shownDisplay.summary;
             if (shownDisplay.show_bar && !shownDisplay.percent_label.empty() && !shownDisplay.is_over_quota) {
@@ -809,18 +775,16 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
         }
         v.remote.summary.Text(hstring(line));
 
-        if (!dualRemoteBusy && (shownDisplay.is_over_quota || shownDisplay.is_error)) {
-            v.remote.icon.Foreground(criticalFill);
+        if (!noRemoteConfig && !dualRemoteBusy && (shownDisplay.is_over_quota || shownDisplay.is_error)) {
             v.remote.summary.Foreground(criticalFill);
-        } else if (!dualRemoteBusy && shownDisplay.is_warning) {
-            v.remote.icon.Foreground(cautionFill);
-            v.remote.summary.Foreground(secondaryText);
+        } else if (!noRemoteConfig && !dualRemoteBusy && shownDisplay.is_warning) {
+            v.remote.summary.Foreground(cautionFill);
         } else {
-            v.remote.icon.Foreground(accentFill);
             v.remote.summary.Foreground(secondaryText);
         }
 
-        auto tip = hstring(showingBusyFallback ? line : shownDisplay.tooltip);
+        auto tip = hstring(noRemoteConfig || showingBusyFallback || shownDisplay.kind == dual_capacity::SlotPresentationKind::Disconnected
+            ? line : shownDisplay.tooltip);
         Automation::AutomationProperties::SetName(v.remote.summary, hstring(line));
         Automation::AutomationProperties::SetHelpText(v.remote.summary, tip);
         ToolTipService::SetToolTip(v.card, box_value(tip));
@@ -830,6 +794,8 @@ void apply_dual_capacity_surface(DualCapacityView& v, ElementTheme theme) {
             v.progress.IsActive(dualRemoteBusy);
             v.progress.Visibility(dualRemoteBusy ? Visibility::Visible : Visibility::Collapsed);
         }
+        // Refresh moved to the Recent activity heading; its remote-capacity
+        // action, tooltip, and authorization remain the same.
         if (v.refresh) v.refresh.IsEnabled(!quitting && canRefreshRemote);
         return;
     }

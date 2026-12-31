@@ -48,12 +48,19 @@ const wchar_t* args[]={
     L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy",
     L"--shell-conflict-decision"
 };
-constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,rootMenuAction=14;
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,separatorAction=14,createEntityLinkAction=15,createSymlinkAction=16,rootMenuAction=17;
 constexpr const wchar_t* processorsZh[]={L"压缩",L"内容加密",L"分块",L"打包",L"预览"};
 constexpr const wchar_t* processorsEn[]={L"compression",L"content encryption",L"splitting",L"packing",L"previews"};
 constexpr unsigned processorIcons[]={242,241,245,243,244};
-static_assert(firstToggleAction==std::size(ids)&&rootMenuAction==firstToggleAction+std::size(processorIcons));
-constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,openAction};
+static_assert(firstToggleAction==std::size(ids)&&separatorAction==firstToggleAction+std::size(processorIcons));
+constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,openAction,separatorAction,createEntityLinkAction,createSymlinkAction};
+std::wstring lower_copy(std::wstring value);
+inline bool eligible_link_target(std::wstring const& p) noexcept {
+    if(p.size()<=3||!iswalpha(p[0])||p[1]!=L':'||p[2]!=L'\\')return false;
+    auto low=lower_copy(p);
+    if(low.find(L"\\.cloudsync-work")!=std::wstring::npos)return false;
+    return true;
+}
 
 // Cache theme foreground polarity briefly so opening a 7-item submenu does not
 // activate WinRT UISettings 7 times in the same millisecond.
@@ -632,6 +639,16 @@ public:
     HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray* items,LPWSTR* out) override{
         try{
             const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+            if(action==separatorAction)return duplicate(L"",out);
+            if(action==createEntityLinkAction){
+                std::wstring p;bool isDir=false;
+                if(SUCCEEDED(selection(items,p))&&!p.empty()){
+                    DWORD attr=GetFileAttributesW(normal(p).c_str());
+                    isDir=(attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY)!=0);
+                }
+                return duplicate(zh?(isDir?L"创建目录链接":L"创建硬链接"):(isDir?L"Create directory junction":L"Create hard link"),out);
+            }
+            if(action==createSymlinkAction)return duplicate(zh?L"创建软链接":L"Create symbolic link",out);
             if(action<firstToggleAction)return duplicate((zh?titles_zh:titles)[action],out);
             const auto index=action-firstToggleAction,bit=1u<<index;
             std::wstring path;
@@ -650,6 +667,8 @@ public:
             // A failed module lookup must not yield a successful relative
             // icon location such as ",-201". Do not probe the filesystem here.
             if(exe.empty()||!exe.is_absolute())return E_FAIL;
+            if(action==separatorAction)return E_NOTIMPL;
+            if(action==createEntityLinkAction||action==createSymlinkAction)return duplicate(exe.wstring()+L",-101",out);
             if(action>=firstToggleAction)return duplicate(exe.wstring()+L",-"+std::to_wstring(processorIcons[action-firstToggleAction]),out);
             if(action==conflictDecisionAction)return duplicate(exe.wstring()+L",-233",out);
             return duplicate(exe.wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);
@@ -709,6 +728,13 @@ public:
                 case pinAction:
                     if((workspace_normalized(p,false,nullptr,true)||mounted())&&directory_selection(items,p,true))*out=ECS_ENABLED;
                     break;
+                case separatorAction:
+                    if(workspace_normalized(p,false,nullptr,true)||managed_workspace_normalized(p)||mounted())*out=ECS_ENABLED;
+                    break;
+                case createEntityLinkAction:
+                case createSymlinkAction:
+                    if(eligible_link_target(p))*out=ECS_ENABLED;
+                    break;
                 default:
                     if(action>=firstToggleAction&&observe(p,false))*out=ECS_ENABLED;
                     break;
@@ -742,7 +768,11 @@ private:
             if(action==processorPolicyAction&&!inWorkspace)return E_ACCESSDENIED;
             if(action==openAction&&mounted_root(p)){auto owner=mount_owner_profile(p);if(!owner.empty())profile=owner;}
             std::wstring cmd=quote(exe.wstring());
-            if(action>=firstToggleAction){
+            if(action==createEntityLinkAction){
+                cmd+=L" --shell-create-entity-link "+quote(p);
+            }else if(action==createSymlinkAction){
+                cmd+=L" --shell-create-symlink "+quote(p);
+            }else if(action>=firstToggleAction){
                 profile.clear();
                 auto path=normal(p);
                 auto current=decision_for(path,&profile,nullptr,true);
@@ -791,7 +821,10 @@ public:
             if(FAILED(selection(items,path))||path.empty())return E_ACCESSDENIED;
             auto request=std::make_unique<Launch>();
             request->action=action;
-            if(action>=firstToggleAction){
+            if(action==separatorAction)return E_ACCESSDENIED;
+            if(action==createEntityLinkAction||action==createSymlinkAction){
+                if(!eligible_link_target(normal(path)))return E_ACCESSDENIED;
+            }else if(action>=firstToggleAction){
                 if(!cloudsync_shell_mount::local_path(path))return E_ACCESSDENIED;
                 std::unique_lock lock(offerLock,std::try_to_lock);
                 if(lock)request->offer=offered;
@@ -817,7 +850,7 @@ public:
             return S_OK;
         }catch(...){return E_FAIL;}
     }
-    HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override{if(!out)return E_POINTER;*out=ECF_DEFAULT;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override{if(!out)return E_POINTER;*out=action==separatorAction?ECF_ISSEPARATOR:ECF_DEFAULT;return S_OK;}
     HRESULT STDMETHODCALLTYPE EnumSubCommands(IEnumExplorerCommand** out) override{if(out)*out=nullptr;return E_NOTIMPL;}
 };
 
@@ -913,13 +946,13 @@ public:
             if(!fOkToBeSlow){
                 std::wstring fastPath;
                 if(!try_normalize_fast_local(rawPath,fastPath))return E_PENDING;
-                if(workspace_normalized(fastPath,false,nullptr,true)||managed_workspace_normalized(fastPath)||known_mount(fastPath)){
+                if(workspace_normalized(fastPath,false,nullptr,true)||managed_workspace_normalized(fastPath)||known_mount(fastPath)||eligible_link_target(fastPath)){
                     *out=ECS_ENABLED;
                 }
                 return S_OK;
             }
             rawPath=normal(rawPath);
-            if(workspace_normalized(rawPath,false,nullptr,true)||managed_workspace_normalized(rawPath)||known_mount(rawPath)){
+            if(workspace_normalized(rawPath,false,nullptr,true)||managed_workspace_normalized(rawPath)||known_mount(rawPath)||eligible_link_target(rawPath)){
                 *out=ECS_ENABLED;
             }
         }catch(...){}

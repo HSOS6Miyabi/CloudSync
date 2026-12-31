@@ -35,6 +35,10 @@ fn main(){
             println!("cargo:rerun-if-changed=native/wps_shell_restore_owned_fixture.h");
         }
         build.compile("cloudsync_cf");
+        // Native TaskDialogIndirect requires the Common Controls v6 manifest to be embedded.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref()==Ok("msvc"){
+            println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        }
         println!("cargo:rustc-link-lib=windowsapp");
         println!("cargo:rustc-link-lib=CldApi");
         println!("cargo:rustc-link-lib=Advapi32");
@@ -48,6 +52,9 @@ fn main(){
     println!("cargo:rerun-if-changed=native/workspace_retirement_idle.h");
     println!("cargo:rerun-if-changed=native/hydration_admission.h");
     println!("cargo:rerun-if-changed=native/shell.cpp");
+    println!("cargo:rerun-if-changed=native/shell_search_scope.inc");
+    println!("cargo:rerun-if-changed=native/search_scope_readiness.h");
+    println!("cargo:rerun-if-changed=windows/modern_dialog.h");
     println!("cargo:rerun-if-changed=native/shell_selection_scope.inc");
     println!("cargo:rerun-if-changed=native/shell_processor_glyph_map.inc");
     println!("cargo:rerun-if-changed=native/signature.cpp");

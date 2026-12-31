@@ -87,8 +87,45 @@ pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
             {
                 use std::os::windows::fs::MetadataExt;
                 if metadata.file_attributes() & 0x400 != 0 {
+                    let child_fs = entry.path();
+                    if crate::links::is_approved_junction(&child_fs, root) {
+                        if let Ok(tm) = std::fs::metadata(&child_fs) {
+                            if tm.is_dir() {
+                                let modified = tm.modified().ok()
+                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                    .map(|t| t.as_nanos().to_string());
+                                out.push((child, Stat { file: false, size: 0, modified }));
+                            }
+                        }
+                    } else if metadata.file_type().is_symlink() {
+                        if let Ok(Some((strm_rel, strm_bytes, _))) =
+                            crate::links::inspect_symlink_as_strm(&child_fs, &child, root)
+                        {
+                            if valid(&strm_rel) && !temporary(&strm_rel) && !out.iter().any(|(k, _)| k == &strm_rel) {
+                                let modified = metadata.modified().ok()
+                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                    .map(|t| t.as_nanos().to_string());
+                                out.push((strm_rel, Stat { file: true, size: strm_bytes.len() as u64, modified }));
+                            }
+                        }
+                    }
                     continue;
                 }
+            }
+            #[cfg(not(windows))]
+            if metadata.file_type().is_symlink() {
+                let child_fs = entry.path();
+                if let Ok(Some((strm_rel, strm_bytes, _))) =
+                    crate::links::inspect_symlink_as_strm(&child_fs, &child, root)
+                {
+                    if valid(&strm_rel) && !temporary(&strm_rel) && !out.iter().any(|(k, _)| k == &strm_rel) {
+                        let modified = metadata.modified().ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|t| t.as_nanos().to_string());
+                        out.push((strm_rel, Stat { file: true, size: strm_bytes.len() as u64, modified }));
+                    }
+                }
+                continue;
             }
             let modified = metadata.modified().ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

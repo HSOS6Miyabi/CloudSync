@@ -22,7 +22,7 @@ fn prefixes(selected: &[String]) -> BTreeSet<String> {
 }
 fn candidate(name: &str, selected: &BTreeSet<String>) -> bool {
     !selected.is_empty() && !selected.contains("") && !name.contains('/')
-        && valid_path(name) && !name.starts_with('.') && !selected.contains(&name.to_lowercase())
+        && valid_path(name) && !crate::model::is_reserved_dot_segment(name) && !selected.contains(&name.to_lowercase())
 }
 fn shell_link(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
@@ -37,9 +37,9 @@ fn confirmed(path: &Path) -> bool {
     item.sync_transfer_status.is_some_and(|flags| flags & 0x127 == 0x100)
         && item.transfer_progress.is_none()
         && !matches!(item.provider_state, Some(4 | 5 | 6 | 10))
-        && (shell_link(path) || item.custom_states.iter().any(|v| {
+        && item.custom_states.iter().any(|v| {
             v.id == 9001 && v.value == "未在同步范围内"
-        }))
+        })
 }
 pub(super) fn show(root: &Path, path: &Path, id: &str) -> bool {
     let Some((volume, number)) = id.split_once(':') else { return false };
