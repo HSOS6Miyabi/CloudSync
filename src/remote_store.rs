@@ -37,7 +37,11 @@ impl Config{
     }
     pub fn read(p:&Path)->Result<Self>{
         ensure!(fs::metadata(p)?.len()<=1024*1024,"storage configuration is too large");
-        Ok(serde_json::from_reader(File::open(p)?)?)
+        let mut raw=Vec::new();
+        File::open(p)?.take(1024*1024+1).read_to_end(&mut raw)?;
+        ensure!(raw.len()<=1024*1024,"storage configuration is too large");
+        let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+        Ok(serde_json::from_slice(bytes)?)
     }
     pub fn fingerprint(&self)->Result<String>{
         let mut identity=self.clone();

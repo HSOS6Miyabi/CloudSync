@@ -1583,16 +1583,53 @@ fn run()->Result<()>{
             cloudsync::workspaces::check_onedrive_storage(&root,&state,&storage)?;
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
-            let drive=if sign_in{cloudsync::onedrive::Drive::sign_in(&config)?}else{cloudsync::onedrive::Drive::open(&config)?};
-            let mut sync=if let Some(profile)=&a.desktop_profile{
-                cloudsync::workspaces::Registry::user()?.open_onedrive(profile,&root,&state,drive)?
-            }else{cloudsync::onedrive::Sync::with_drive(&root,&state,drive,initialize)?};
+            let config_cell=std::cell::RefCell::new(config);
+            let mut sync=cloudsync::sync_autorepair::open_with_repair_retry(
+                "onedrive",
+                Some(&state),
+                3,
+                ||false,
+                |_|{
+                    let cfg=config_cell.borrow();
+                    let drive=if sign_in{cloudsync::onedrive::Drive::sign_in(&cfg)?}else{cloudsync::onedrive::Drive::open(&cfg)?};
+                    if let Some(profile)=&a.desktop_profile{
+                        cloudsync::workspaces::Registry::user()?.open_onedrive(profile,&root,&state,drive)
+                    }else{cloudsync::onedrive::Sync::with_drive(&root,&state,drive,initialize)}
+                },
+                |kind,_err,_attempt|match kind{
+                    cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                        if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
+                            if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
+                                *config_cell.borrow_mut()=fresh;
+                                return !repairs.is_empty();
+                            }
+                        }
+                        false
+                    }
+                    cloudsync::sync_autorepair::ErrorKind::AuthExpired=>{
+                        config_cell.borrow().credentials.contains_key("refresh_token")
+                            &&cloudsync::sync_autorepair::backup_and_remove_stale_file(
+                                &state.join("onedrive-token.json"),
+                                Some(&state),
+                                "onedrive-token",
+                            )
+                    }
+                    cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                    |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                    |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                    |cloudsync::sync_autorepair::ErrorKind::StaleRemoteCursor=>true,
+                    _=>false,
+                },
+            )?;
+            let config=config_cell.into_inner();
             sync.set_deletions(delete_local,delete_remote);
             sync.load_transforms_from_storage(&storage,&config)?;
             sync.run(once,interval)
         }
         Command::StorageTest{storage,write,saved_card_mode}=>{
-            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            let _=cloudsync::sync_autorepair::auto_repair_storage_config_inner(&storage,None,&mut config,false);
             let saved_readonly=saved_card_test_guard(&config.backend,write,saved_card_mode.as_deref())?;
             if config.backend=="onedrive"{return cloudsync::onedrive::Drive::open(&config)?.connection_test(write)}
             if config.backend=="google-drive"{return google_drive_connection_test(&config,write)}
@@ -1701,8 +1738,43 @@ fn run()->Result<()>{
                 Some(StartupIssue::report(cloudsync::workspaces::Registry::user()
                     .and_then(|registry|registry.begin_direct_registration(profile,&root,&state)),StartupIssue::RegistrationRejected,desktop)?)
             }else{None};
-            let mut d=StartupIssue::report(if sync_bidirectional{Direct::open_bidirectional(&root,&state,&config,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},preflight)}else if sync_local_updates{Direct::open_local_updates(&root,&state,&config,initialize,preflight)}else if sync_additions{Direct::open_additions(&root,&state,&config,initialize,preflight)}else{Direct::open_preflight(&root,&state,&config,initialize,check_remote_mtime,delete_remote,preflight)},
+            let backend_name=config.backend.clone();
+            let config_cell=std::cell::RefCell::new(config);
+            let mut d=StartupIssue::report(
+                cloudsync::sync_autorepair::open_with_repair_retry(
+                    &backend_name,
+                    Some(&state),
+                    3,
+                    ||false,
+                    |_|{
+                        let cfg=config_cell.borrow();
+                        let attempt_preflight=if let Some(profile)=&a.desktop_profile{Direct::preflight_desktop_index(&root,&state,initialize,profile)?}
+                        else{Direct::preflight_index(&root,&state,initialize)?};
+                        if sync_bidirectional{Direct::open_bidirectional(&root,&state,&cfg,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},attempt_preflight)}
+                        else if sync_local_updates{Direct::open_local_updates(&root,&state,&cfg,initialize,attempt_preflight)}
+                        else if sync_additions{Direct::open_additions(&root,&state,&cfg,initialize,attempt_preflight)}
+                        else{Direct::open_preflight(&root,&state,&cfg,initialize,check_remote_mtime,delete_remote,attempt_preflight)}
+                    },
+                    |kind,_err,_attempt|match kind{
+                        cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                            if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
+                                if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
+                                    *config_cell.borrow_mut()=fresh;
+                                    return !repairs.is_empty();
+                                }
+                            }
+                            false
+                        }
+                        cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                        |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                        |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                        |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                        |cloudsync::sync_autorepair::ErrorKind::MultipartOrUploadContention=>true,
+                        _=>false,
+                    },
+                ),
                 StartupIssue::DestinationUnverified,desktop)?;
+            let config=config_cell.into_inner();
             d.load_transforms_from_storage(&storage,&config)?;
             if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
             if let Some(env_name)=s3_route_master_key_env{
@@ -1772,7 +1844,31 @@ fn run()->Result<()>{
             let mut config=cloudsync::remote_store::Config::read(&storage)?;
             ensure!(config.backend=="google-drive","google-drive requires a Google Drive storage configuration");
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
-            let drive=cloudsync::google_drive::Drive::open_with_storage(&config,Some(&storage))?;
+            let config_cell=std::cell::RefCell::new(config);
+            let drive=cloudsync::sync_autorepair::open_with_repair_retry(
+                "google-drive",
+                Some(&state),
+                3,
+                ||false,
+                |_|cloudsync::google_drive::Drive::open_with_storage(&config_cell.borrow(),Some(&storage)),
+                |kind,_err,_attempt|match kind{
+                    cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                        if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
+                            if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
+                                *config_cell.borrow_mut()=fresh;
+                                return !repairs.is_empty();
+                            }
+                        }
+                        false
+                    }
+                    cloudsync::sync_autorepair::ErrorKind::AuthExpired=>config_cell.borrow().credentials.contains_key("refresh_token"),
+                    cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                    |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                    |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace=>true,
+                    _=>false,
+                },
+            )?;
             register(&root,&state,"google-drive",false)?;
             drive.run_with_storage(&root,&state,Some(&storage),once,interval,delete_local,delete_remote)
         }
@@ -1787,13 +1883,17 @@ fn run()->Result<()>{
             let result=sync.restore_observed_original(&path,nonce.as_deref().unwrap_or(""),receipt_digest.as_deref().unwrap_or(""),execute)?;
             println!("{}",result);Ok(())
         }
-        Command::Wps{root,state,storage,desktop_startup_stop_pipe_handle:_,once,interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
+        Command::Wps{root,state,storage,desktop_startup_stop_pipe_handle:_,once,mut interval,pause_hydration,seed_only_ephemeral,seed_only_metadata_only,seed_only_file,seed_only_remote_id,seed_only_remote_version,seed_only_scope_digest,seed_only_storage_authority,seed_only_provider_signed_storage}=>{
             use cloudsync::wps::startup::{self,Stage};
             let mut seed_only_failure_reported=false;
             let report_seed_only_failure=seed_only_ephemeral&&seed_only_provider_signed_storage&&!seed_only_metadata_only;
             let result=(||->Result<()>{
 
                 startup::desktop_stop_checkpoint()?;
+                if !seed_only_ephemeral&&interval<10{
+                    interval=10;
+                    cloudsync::sync_protocol::emit_auto_repair("config-options","clamped-cli-interval",true,"wps: interval->10");
+                }
                 startup::step(Stage::Options,||{ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");Ok(())})?;
                 let mut config=startup::step(Stage::Configuration,||{
                     let config=cloudsync::remote_store::Config::read(&storage)?;
@@ -1815,7 +1915,45 @@ fn run()->Result<()>{
                     cloudsync::wps::WpsSync::open_reported_seed_only_ephemeral(&root,&state,&config,scope)?
                 }else{
                     startup::step(Stage::Registration,||register(&root,&state,"wps",cloud))?;
-                    let mut s=cloudsync::wps::WpsSync::open_reported_with_pause_hydration_and_storage(&root,&state,&config,Some(&storage),pause_hydration)?;
+                    let config_cell=std::cell::RefCell::new(config);
+                    let mut s=cloudsync::sync_autorepair::open_with_repair_retry(
+                        "wps",
+                        Some(&state),
+                        3,
+                        ||startup::desktop_stop_requested().unwrap_or(false),
+                        |_|cloudsync::wps::WpsSync::open_reported_with_pause_hydration_and_storage(&root,&state,&config_cell.borrow(),Some(&storage),pause_hydration),
+                        |kind,_err,_attempt|match kind{
+                            cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                                if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
+                                    if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
+                                        *config_cell.borrow_mut()=fresh;
+                                        return !repairs.is_empty();
+                                    }
+                                }
+                                false
+                            }
+                            cloudsync::sync_autorepair::ErrorKind::AuthExpired=>{
+                                let has_auto_login={
+                                    let cfg=config_cell.borrow();
+                                    cfg.credentials.contains_key("nwafu_username")
+                                        ||cfg.credentials.contains_key("email")
+                                        ||cfg.credentials.contains_key("wps_email")
+                                };
+                                has_auto_login&&cloudsync::sync_autorepair::backup_and_remove_stale_file(
+                                    &state.join("wps-session.json"),
+                                    Some(&state),
+                                    "wps-session",
+                                )
+                            }
+                            cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                            |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                            |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                            |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                            |cloudsync::sync_autorepair::ErrorKind::CloudProviderOrShellDrift
+                            |cloudsync::sync_autorepair::ErrorKind::StaleRemoteCursor=>true,
+                            _=>false,
+                        },
+                    )?;
                     s.set_storage_config_path(storage.clone());
                     s
                 };
@@ -1951,7 +2089,21 @@ fn run()->Result<()>{
   Command::Client{root,state,server,once,cloud_files,notify,interval,parallelism,pause_hydration,..}=>{
             let token=a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?;
             register(&root,&state,"native",cloud_files)?;
-            let mut c=Client::open_with_pause_hydration(&root,&state,server,token,cloud_files,pause_hydration)?;
+            let mut c=cloudsync::sync_autorepair::open_with_repair_retry(
+                "native",
+                Some(&state),
+                3,
+                ||false,
+                |_|Client::open_with_pause_hydration(&root,&state,server.clone(),token.clone(),cloud_files,pause_hydration),
+                |kind,_err,_attempt|matches!(
+                    kind,
+                    cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                    |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                    |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                    |cloudsync::sync_autorepair::ErrorKind::CloudProviderOrShellDrift
+                ),
+            )?;
             if let Some(pipe)=prequalified_desktop_advisory.take(){let _=c.install_desktop_advisory_v2(pipe);}
             c.set_parallelism(a.file_threads.unwrap_or(parallelism) as usize)?;
             use cloudsync::transfer::{Capabilities,Method};

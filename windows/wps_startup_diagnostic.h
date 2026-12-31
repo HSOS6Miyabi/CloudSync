@@ -2,6 +2,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <algorithm>
 #include <array>
 
 // Only fixed protocol names map to UI messages. No provider message, ID,
@@ -106,11 +107,24 @@ static_assert(metadata_category(Kind::Retry,L"scope",L"selection-not-folder",L"f
 static_assert(metadata_category(Kind::Error,L"sign-in",L"selection-not-folder",L"file")==MetadataType::None);
 static_assert(metadata_category(Kind::Error,L"scope",L"selection-not-folder",L"missing")==MetadataType::None);
 struct State {
-    std::wstring stage,code;
+    std::wstring stage,code,detail;
     MetadataType metadata=MetadataType::None;
     bool terminal=false,retrying=false,cloudFallback=false;
-    void reset(){stage.clear();code.clear();metadata=MetadataType::None;terminal=retrying=cloudFallback=false;}
-    bool accept(Kind kind,std::wstring_view backend,std::wstring_view next,std::wstring_view reason={},std::wstring_view metadataType={}){
+    static std::wstring sanitize_detail(std::wstring_view raw){
+        std::wstring out;
+        out.reserve(std::min<size_t>(raw.size(),320));
+        for(wchar_t c:raw){
+            if(c==L'\r'||c==L'\n'||c==L'\t')c=L' ';
+            else if(c<0x20||c==0x7f)continue;
+            if(out.size()>=320)break;
+            out.push_back(c);
+        }
+        while(!out.empty()&&out.back()==L' ')out.pop_back();
+        size_t first=0;while(first<out.size()&&out[first]==L' ')++first;
+        return first?out.substr(first):out;
+    }
+    void reset(){stage.clear();code.clear();detail.clear();metadata=MetadataType::None;terminal=retrying=cloudFallback=false;}
+    bool accept(Kind kind,std::wstring_view backend,std::wstring_view next,std::wstring_view reason={},std::wstring_view metadataType={},std::wstring_view detailText={}){
         if(backend!=L"wps"||!stage_text(next))return false;
         if(kind!=Kind::Stage&&!code_text(reason))return false;
         if(reason==L"reconciliation-required"&&(next!=L"synchronization"||kind==Kind::Stage||kind==Kind::Warning))return false;
@@ -121,14 +135,15 @@ struct State {
         if(terminal)return false;
         stage=next;
         metadata=metadata_category(kind,next,reason,metadataType);
-        if(kind==Kind::Stage){code.clear();retrying=false;return true;}
+        if(kind==Kind::Stage){code.clear();detail.clear();retrying=false;return true;}
         code=reason;
+        detail=sanitize_detail(detailText);
         terminal=kind==Kind::Error;retrying=kind==Kind::Retry;return true;
     }
     // A following retry attempt must never display the previous attempt's
     // error as if it were newly received.
-    void next_attempt(){if(retrying&&!terminal){code.clear();metadata=MetadataType::None;retrying=false;}}
-    void success(){stage.clear();code.clear();metadata=MetadataType::None;terminal=retrying=false;}
+    void next_attempt(){if(retrying&&!terminal){code.clear();detail.clear();metadata=MetadataType::None;retrying=false;}}
+    void success(){stage.clear();code.clear();detail.clear();metadata=MetadataType::None;terminal=retrying=false;}
     wchar_t const* phase()const{return stage_text(stage);}
     wchar_t const* reason()const{return code_text(code);}
 };

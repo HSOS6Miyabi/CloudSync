@@ -216,7 +216,9 @@ pub fn run(a: Args) -> Result<()> {
     } else if let Some(p) = a.storage {
         quota_storage = Some(p.clone());
         source_kind = "storage".into();
-        Config::read(&p)?
+        let mut c = Config::read(&p)?;
+        let _ = crate::sync_autorepair::auto_repair_storage_config(&p, None, &mut c);
+        c
     } else {
         #[cfg(windows)]
         {
@@ -233,7 +235,22 @@ pub fn run(a: Args) -> Result<()> {
         }
     };
     let backend_name = cfg.backend.clone();
-    let store = cfg.open()?;
+    let store = crate::sync_autorepair::open_with_repair_retry(
+        &backend_name,
+        profile_state.as_deref(),
+        3,
+        || false,
+        |_| cfg.open(),
+        |kind, _err, _attempt| {
+            matches!(
+                kind,
+                crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                    | crate::sync_autorepair::ErrorKind::RateLimitOrService
+                    | crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    | crate::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+            )
+        },
+    )?;
     ensure!(
         prefix.is_empty() || valid(&prefix) && stat(&store, &prefix)?.is_some_and(|s| !s.file),
         "invalid or missing prefix"

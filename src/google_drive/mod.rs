@@ -459,13 +459,37 @@ impl Drive {
                                         let _ = idx.clear_change_state();
                                     }
                                 }
+                                crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                                | crate::sync_autorepair::ErrorKind::RateLimitOrService
+                                | crate::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
+                                    token = None;
+                                }
                                 crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
-                                    if let Ok(Some(cfg)) = reloader.reload_if_changed() {
-                                        if let Ok(next) = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
-                                            transforms = next.map(std::sync::Arc::new);
-                                            badges.clear();
+                                    if let Some(path) = storage {
+                                        if let Ok(mut cfg) = Config::read(path) {
+                                            let _ = crate::sync_autorepair::auto_repair_storage_config(path, Some(&w.state), &mut cfg);
                                         }
                                     }
+                                    if let Ok(Some(cfg)) = reloader.reload_if_changed() {
+                                        if let Ok(next) = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
+                                            let ok = (|| -> bool {
+                                                let Ok(idx) = index::Index::open(&w, &scope, &account) else { return true; };
+                                                let Ok(base) = idx.load() else { return true; };
+                                                let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
+                                                if !has_enc { return true; }
+                                                let old_fp = transforms.as_ref().and_then(|t| t.crypt_key_fingerprint());
+                                                let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
+                                                old_fp.is_none() || new_fp == old_fp
+                                            })();
+                                            if ok {
+                                                transforms = next.map(std::sync::Arc::new);
+                                                badges.clear();
+                                            }
+                                        }
+                                    }
+                                }
+                                crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
+                                    badges.clear();
                                 }
                                 _ => {}
                             }

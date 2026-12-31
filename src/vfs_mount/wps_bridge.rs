@@ -1479,8 +1479,9 @@ fn build_router(core: Arc<WpsBridgeCore>) -> Router {
 /// inline (`options.cookie`) or through an environment variable
 /// (`credentials.cookie`), exactly like `cloudsync wps`.
 pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, read_only: bool) -> Result<WpsBridgeHandle> {
-    let config = Config::read(config_path).with_context(|| format!("read WPS storage configuration {} for remote mount", config_path.display()))?;
+    let mut config = Config::read(config_path).with_context(|| format!("read WPS storage configuration {} for remote mount", config_path.display()))?;
     ensure!(config.backend == "wps", "direct WPS tree mounting requires a storage configuration with backend 'wps'");
+    let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, state_dir, &mut config);
     let mut client_config = config.clone();
     for key in ["transform_crypt_password", "transform_crypt_password2"] {
         if let Some(env_name) = config.credentials.get(key).map(|s| s.trim()).filter(|s| s.starts_with("CLOUDSYNC_UI_STORAGE_")) {
@@ -1498,7 +1499,22 @@ pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, re
             }
         }
     }
-    let client = WpsClient::from_config(&client_config, state_dir).context("initialize WPS session for remote mount (configured cookie, saved state, or NWAFU auto-login)")?;
+    let client = crate::sync_autorepair::open_with_repair_retry(
+        "wps-mount",
+        state_dir,
+        2,
+        || false,
+        |_| WpsClient::from_config(&client_config, state_dir),
+        |kind, _err, _attempt| {
+            matches!(
+                kind,
+                crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                    | crate::sync_autorepair::ErrorKind::RateLimitOrService
+                    | crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                    | crate::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+            )
+        },
+    ).context("initialize WPS session for remote mount (configured cookie, saved state, or NWAFU auto-login)")?;
     let ops: Arc<dyn WpsMountOps> = Arc::new(SdkOps::new(client));
     let core = Arc::new(WpsBridgeCore::new(ops, &config, remote_path, read_only).context("resolve WPS mount root")?);
     spawn_bridge(core)

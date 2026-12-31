@@ -146,7 +146,9 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
             | "exclusions.manual.txt"
             | "exclusions.lock"
             | "explorer-processor-policy.json"
-            | "explorer-split-policy-v2.json" => (),
+            | "explorer-split-policy-v2.json"
+            | "preprocessor-reconcile-queue.json" => (),
+            n if n.starts_with("repaired-config-backup-") && n.ends_with(".json") => (),
             // A process may have crashed before publishing its new cursor.
             // Never adopt, open or remove unpublished generations.
             n if n.starts_with(TEMP) => (),

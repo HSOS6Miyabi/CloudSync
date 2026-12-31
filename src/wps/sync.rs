@@ -6693,19 +6693,31 @@ impl WpsSync {
                                 crate::sync_autorepair::ErrorKind::AuthExpired => {
                                     let _ = self.client.refresh_session();
                                 }
-                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
+                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor
+                                | crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                                | crate::sync_autorepair::ErrorKind::RateLimitOrService
+                                | crate::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
                                     event_cursor = None;
                                 }
                                 crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging => {
                                     let _ = self.db.busy_timeout(Duration::from_secs(5));
                                 }
                                 crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                    if let Some(path) = self.reloader.storage_path().map(Path::to_path_buf) {
+                                        if let Ok(mut cfg) = Config::read(&path) {
+                                            let _ = crate::sync_autorepair::auto_repair_storage_config(&path, Some(&self.w.state), &mut cfg);
+                                        }
+                                    }
                                     let _ = self.reload_transforms_if_changed();
                                 }
                                 crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
                                     self.badges.clear();
                                     #[cfg(windows)]
                                     { self.startup_refresh = None; }
+                                }
+                                crate::sync_autorepair::ErrorKind::UploadCommitPending => {
+                                    // Read-only reconciliation retry; never replays commit-armed uploads.
+                                    event_cursor = None;
                                 }
                                 _ => {}
                             }

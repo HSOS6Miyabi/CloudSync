@@ -121,6 +121,10 @@ inline std::optional<CycleError> parse_cycle_error(std::string_view line){
 inline std::optional<Copy> auxiliary(std::string_view line){
     if(line=="WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files")
         return Copy{L"WPS 已启用预处理，按需文件关闭，将下载普通文件。",L"WPS preprocessing is enabled; Files On-Demand is disabled and regular files are downloaded."};
+    if(line.starts_with("WPS transparent transforms are enabled; keeping Files On-Demand active"))
+        return Copy{L"WPS 已启用预处理，普通文件继续使用按需文件，已转换文件保持本地可用。",L"WPS preprocessing is enabled; plain files stay Files On-Demand while transformed files remain local."};
+    if(line.starts_with("WPS transparent preprocessor policy hot-reloaded"))
+        return Copy{L"WPS 透明预处理规则已热更新。",L"WPS transparent preprocessor policy hot-reloaded."};
     if(line=="WPS Files On-Demand unavailable; downloading files normally")
         return Copy{L"WPS 按需文件不可用，改为普通下载。",L"WPS Files On-Demand is unavailable; downloading normally."};
     if(line.starts_with("WPS native change notifications unavailable"))

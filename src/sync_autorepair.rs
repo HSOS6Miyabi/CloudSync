@@ -94,19 +94,6 @@ pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
             )
             .unwrap_or(false);
         if has_meta && matches!(meta_table, "wps_meta" | "meta") {
-            let key_hit: bool = db
-                .query_row(
-                    &format!(
-                        "SELECT EXISTS(SELECT 1 FROM {meta_table} WHERE \
-                         key IN ('crypt_key_fingerprint_v1','crypt_key_fingerprint') AND length(value)>0)"
-                    ),
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if key_hit {
-                return true;
-            }
             let fp_hit: bool = db
                 .query_row(
                     &format!(
@@ -294,6 +281,37 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
+    // 2b. `transform_compress`: trim/lowercase; remove none/off or corrupt (only when unencrypted).
+    if let Some(raw) = config.options.get("transform_compress").cloned() {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "" | "none" | "off" => {
+                config.options.remove("transform_compress");
+                repairs.push(ConfigRepair {
+                    field: "transform_compress".into(),
+                    action: "removed-disabled-codec".into(),
+                });
+            }
+            "gzip" | "zstd" => {
+                if raw != norm {
+                    config.options.insert("transform_compress".into(), norm);
+                    repairs.push(ConfigRepair {
+                        field: "transform_compress".into(),
+                        action: "normalized-codec".into(),
+                    });
+                }
+            }
+            _ if !has_encrypted => {
+                config.options.remove("transform_compress");
+                repairs.push(ConfigRepair {
+                    field: "transform_compress".into(),
+                    action: "removed-invalid-codec".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
     // 3. `transform_compress_level`: clamp to valid range per codec (gzip 1..=9, zstd 1..=22).
     if let Some(raw) = config.options.get("transform_compress_level").cloned() {
         let algo = config
@@ -385,6 +403,30 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
+    // 6b. `cloud_thumbnail_preferred`: normalize or remove invalid legacy bool alias.
+    if let Some(raw) = config.options.get("cloud_thumbnail_preferred").cloned() {
+        match normalize_bool_str(&raw) {
+            Some(norm) => {
+                if raw != norm {
+                    config
+                        .options
+                        .insert("cloud_thumbnail_preferred".into(), norm.into());
+                    repairs.push(ConfigRepair {
+                        field: "cloud_thumbnail_preferred".into(),
+                        action: "normalized-boolean".into(),
+                    });
+                }
+            }
+            None => {
+                config.options.remove("cloud_thumbnail_preferred");
+                repairs.push(ConfigRepair {
+                    field: "cloud_thumbnail_preferred".into(),
+                    action: "removed-invalid-boolean".into(),
+                });
+            }
+        }
+    }
+
     // 7. Boolean options: normalize yes/on/1 & no/off/0, remove malformed non-security flags.
     for key in [
         "cloud_files",
@@ -422,17 +464,36 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
-    // 8. Explicit delete mode keys: normalize whitespace/case for "off", and
-    //    conservatively fill a missing sibling legacy bool with "false" so we
-    //    never accidentally enable deletions.
-    for key in ["delete_remote_mode", "delete_local_mode"] {
-        if let Some(raw) = config.options.get(key).cloned() {
+    // 8. Explicit delete mode keys: normalize whitespace/case for "off", remove
+    //    empty/whitespace-only keys, remove redundant legacy bool when explicit
+    //    mode is present (prevents ambiguity error), and conservatively fill a
+    //    missing sibling legacy bool with "false" so we never accidentally
+    //    enable deletions.
+    for (mode_key, legacy_key) in [
+        ("delete_remote_mode", "delete_remote"),
+        ("delete_local_mode", "delete_local"),
+    ] {
+        if let Some(raw) = config.options.get(mode_key).cloned() {
             let norm = raw.trim().to_ascii_lowercase();
-            if norm == "off" && raw != "off" {
-                config.options.insert(key.into(), "off".into());
+            if norm.is_empty() {
+                config.options.remove(mode_key);
                 repairs.push(ConfigRepair {
-                    field: key.into(),
+                    field: mode_key.into(),
+                    action: "removed-empty-delete-mode".into(),
+                });
+                continue;
+            }
+            if norm == "off" && raw != "off" {
+                config.options.insert(mode_key.into(), "off".into());
+                repairs.push(ConfigRepair {
+                    field: mode_key.into(),
                     action: "normalized-delete-mode".into(),
+                });
+            }
+            if norm == "off" && config.options.remove(legacy_key).is_some() {
+                repairs.push(ConfigRepair {
+                    field: legacy_key.into(),
+                    action: "removed-redundant-legacy-flag".into(),
                 });
             }
         }
@@ -456,9 +517,71 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
-    // 9. WPS `scope`: never silently expand empty `folders` to whole `drive`,
-    //    only normalize casing/whitespace or invalid non-folders scope values.
+    // 9. WPS options: normalize scope (never expand empty `folders` to whole
+    //    `drive`), trim/dedupe `folders`, trim endpoint base URLs, and normalize
+    //    optional recovery boolean flags.
     if config.backend == "wps" {
+        if let Some(raw) = config.options.get("folders").cloned() {
+            let mut seen = std::collections::HashSet::new();
+            let cleaned = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .filter(|t| seen.insert((*t).to_owned()))
+                .collect::<Vec<_>>()
+                .join(",");
+            if cleaned != raw {
+                if cleaned.is_empty() {
+                    config.options.remove("folders");
+                } else {
+                    config.options.insert("folders".into(), cleaned);
+                }
+                repairs.push(ConfigRepair {
+                    field: "folders".into(),
+                    action: "normalized-folders-list".into(),
+                });
+            }
+        }
+        for key in ["drive_base", "account_base", "plus_base"] {
+            if let Some(raw) = config.options.get(key).cloned() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    config.options.remove(key);
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "removed-empty-base-url".into(),
+                    });
+                } else if trimmed != raw {
+                    config.options.insert(key.into(), trimmed.to_owned());
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "trimmed-whitespace".into(),
+                    });
+                }
+            }
+        }
+        for key in ["track_original_recovery", "restore_returned_original"] {
+            if let Some(raw) = config.options.get(key).cloned() {
+                match normalize_bool_str(&raw) {
+                    Some(norm) => {
+                        if raw != norm {
+                            config.options.insert(key.into(), norm.into());
+                            repairs.push(ConfigRepair {
+                                field: key.into(),
+                                action: "normalized-boolean".into(),
+                            });
+                        }
+                    }
+                    None => {
+                        config.options.remove(key);
+                        repairs.push(ConfigRepair {
+                            field: key.into(),
+                            action: "removed-invalid-boolean".into(),
+                        });
+                    }
+                }
+            }
+        }
         if let Some(raw) = config.options.get("scope").cloned() {
             let norm = raw.trim().to_ascii_lowercase();
             let valid_folders = config
@@ -535,7 +658,10 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
-    // 12. OneDrive `account_type`: normalize to auto|personal|business.
+    // 12. OneDrive options: normalize `account_type`, trim IDs/paths, strip
+    //     explicitly known benign cross-backend UI drift keys. NEVER strip
+    //     secret/test keys (`access_token`, `refresh_token`, `client_secret`,
+    //     `test_endpoint`, `test_token_endpoint`, etc.).
     if config.backend == "onedrive" {
         if let Some(raw) = config.options.get("account_type").cloned() {
             let norm = raw.trim().to_ascii_lowercase();
@@ -550,6 +676,176 @@ pub fn auto_repair_storage_config_inner(
                     field: "account_type".into(),
                     action: "normalized-account-type".into(),
                 });
+            }
+        }
+        for key in ["drive_id", "tenant", "client_id", "root"] {
+            if let Some(raw) = config.options.get(key).cloned() {
+                let mut trimmed = raw.trim();
+                if key == "root" {
+                    trimmed = trimmed.trim_matches('/');
+                }
+                if trimmed.is_empty() && key != "client_id" {
+                    config.options.remove(key);
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "removed-empty-option".into(),
+                    });
+                } else if trimmed != raw {
+                    config.options.insert(key.into(), trimmed.to_owned());
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "trimmed-whitespace".into(),
+                    });
+                }
+            }
+        }
+        for key in [
+            "cloud_files",
+            "check_seconds",
+            "conflict_policy",
+            "thumbnail_policy",
+            "cloud_thumbnail_preferred",
+            "delete_remote",
+            "delete_local",
+            "delete_remote_mode",
+            "delete_local_mode",
+            "scope",
+            "folders",
+            "enable_rapid_upload",
+        ] {
+            if config.options.remove(key).is_some() {
+                repairs.push(ConfigRepair {
+                    field: key.into(),
+                    action: "removed-cross-backend-ui-option".into(),
+                });
+            }
+        }
+    }
+
+    // 13. Google Drive options: trim IDs, strip empty `drive_id`, and strip ONLY
+    //     explicitly known benign cross-backend UI drift keys. NEVER strip
+    //     secret/test keys (`access_token`, `refresh_token`, `client_secret`, etc.).
+    if config.backend == "google-drive" {
+        for key in ["root_id", "drive_id"] {
+            if let Some(raw) = config.options.get(key).cloned() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() && key == "drive_id" {
+                    config.options.remove(key);
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "removed-empty-option".into(),
+                    });
+                } else if trimmed != raw {
+                    config.options.insert(key.into(), trimmed.to_owned());
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "trimmed-whitespace".into(),
+                    });
+                }
+            }
+        }
+        for key in [
+            "cloud_files",
+            "check_seconds",
+            "conflict_policy",
+            "thumbnail_policy",
+            "cloud_thumbnail_preferred",
+            "delete_remote",
+            "delete_local",
+            "delete_remote_mode",
+            "delete_local_mode",
+            "scope",
+            "folders",
+            "enable_rapid_upload",
+            "account_type",
+        ] {
+            if config.options.remove(key).is_some() {
+                repairs.push(ConfigRepair {
+                    field: key.into(),
+                    action: "removed-cross-backend-ui-option".into(),
+                });
+            }
+        }
+    }
+
+    // 14. Direct storage backends (S3 / WebDAV / FTP / FTPS / SFTP / Local):
+    //     trim surrounding whitespace on endpoints/paths, remove empty `region`
+    //     or empty `tls_ca_file` (never remove a non-empty `tls_ca_file`!), and
+    //     clamp/normalize S3 multipart tuning & WebDAV HTTP/2/3 flags.
+    if matches!(
+        config.backend.as_str(),
+        "s3" | "webdav" | "ftp" | "ftps" | "sftp" | "local"
+    ) {
+        for key in ["endpoint", "region", "bucket", "root", "host", "port", "tls_ca_file"] {
+            if let Some(raw) = config.options.get(key).cloned() {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    && ((config.backend == "s3" && key == "region") || key == "tls_ca_file")
+                {
+                    config.options.remove(key);
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "removed-empty-option".into(),
+                    });
+                } else if trimmed != raw {
+                    config.options.insert(key.into(), trimmed.to_owned());
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "trimmed-whitespace".into(),
+                    });
+                }
+            }
+        }
+        if config.backend == "s3" {
+            for (key, min_v, max_v) in [
+                ("multipart_part_mib", 5u64, 5120u64),
+                ("multipart_concurrency", 1u64, 16u64),
+            ] {
+                if let Some(raw) = config.options.get(key).cloned() {
+                    match raw.trim().parse::<u64>() {
+                        Ok(v) => {
+                            let next = v.clamp(min_v, max_v).to_string();
+                            if raw != next {
+                                config.options.insert(key.into(), next);
+                                repairs.push(ConfigRepair {
+                                    field: key.into(),
+                                    action: "clamped-to-valid-range".into(),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            config.options.remove(key);
+                            repairs.push(ConfigRepair {
+                                field: key.into(),
+                                action: "removed-invalid-integer".into(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if config.backend == "webdav" {
+            for key in ["http2", "http3"] {
+                if let Some(raw) = config.options.get(key).cloned() {
+                    match normalize_bool_str(&raw) {
+                        Some(norm) => {
+                            if raw != norm {
+                                config.options.insert(key.into(), norm.into());
+                                repairs.push(ConfigRepair {
+                                    field: key.into(),
+                                    action: "normalized-boolean".into(),
+                                });
+                            }
+                        }
+                        None => {
+                            config.options.remove(key);
+                            repairs.push(ConfigRepair {
+                                field: key.into(),
+                                action: "removed-invalid-boolean".into(),
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -728,7 +1024,14 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
             || msg.contains("cannot change encryption key")
             || msg.contains("host identity")
             || msg.contains("host key")
+            || msg.contains("sftp_direct_confinement_unavailable")
+            || msg.contains("-2146762487")
+            || msg.contains("-2146762481")
             || msg.contains("certificate trust")
+            || msg.contains("certificate verify failed")
+            || msg.contains("invalid certificate")
+            || msg.contains("unknown issuer")
+            || msg.contains("untrusted root")
             || msg.contains("webdav_move_unresolved")
             || msg.contains("s3_publication_unresolved")
             || msg.contains("recursive remote directory deletion")
@@ -737,9 +1040,16 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
             || msg.contains("state belongs to")
             || msg.contains("different account or folder selection")
             || msg.contains("different account, folder or local root")
-            || msg.contains("quota exceeded")
+            || msg.contains("reserved local metadata name")
+            || msg.contains("database disk image is malformed")
+            || msg.contains("file is not a database")
+            || (msg.contains("quota exceeded") && !msg.contains("rate"))
+            || msg.contains("storage quota exceeded")
+            || msg.contains("disk quota")
             || msg.contains("insufficient storage")
             || msg.contains("storage full")
+            || msg.contains("http 507")
+            || msg.contains("status 507")
             || msg.contains("file-type-denied")
             || msg.contains("upload-type-denied")
             || msg.contains("tracked directory was replaced")
@@ -755,14 +1065,30 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
         if msg.contains("resyncrequired")
             || msg.contains("invalid startpagetoken")
             || msg.contains("syncstatenotfound")
+            || msg.contains("sync state not found")
             || msg.contains("delta token expired")
+            || msg.contains("delta token")
+            || msg.contains("page token")
+            || msg.contains("change token")
+            || msg.contains("invalid_token")
             || msg.contains("http 410")
             || msg.contains("status 410")
         {
             has_410 = true;
         }
         if msg.contains("invalid_grant")
+            || msg.contains("tokeninvalid")
+            || msg.contains("invalidwpssid")
+            || msg.contains("poptokeninvalid")
+            || msg.contains("usernotlogin")
+            || msg.contains("sessionidnotexist")
+            || msg.contains("expiredtoken")
+            || msg.contains("token has expired")
             || msg.contains("token expired")
+            || msg.contains("unauthenticated")
+            || msg.contains("authentication required")
+            || msg.contains("login required")
+            || msg.contains("sign-in")
             || msg.contains("unauthorized")
             || msg.contains("http 401")
             || msg.contains("status 401")
@@ -772,7 +1098,13 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
         {
             has_401 = true;
         }
-        if msg.contains("database is locked") || msg.contains("database is busy") {
+        if msg.contains("database is locked")
+            || msg.contains("database is busy")
+            || msg.contains("database table is locked")
+            || msg.contains("sqlite_busy")
+            || msg.contains("sqlite_locked")
+            || msg.contains("disk i/o error")
+        {
             has_sqlite_busy = true;
         }
         if msg.contains("no space left") || msg.contains("disk full") || msg.contains("not enough space") {
@@ -785,8 +1117,15 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
             || msg.contains("appeared since scan")
             || msg.contains("appeared before placeholder")
             || msg.contains("changed before marking it in sync")
+            || msg.contains("file vanished")
+            || msg.contains("disappeared")
             || msg.contains("sharing violation")
+            || msg.contains("lock violation")
+            || msg.contains("resource temporarily unavailable")
+            || msg.contains("being used by another process")
             || msg.contains("used by another process")
+            || msg.contains("parentchanged")
+            || msg.contains("namealreadyexists")
             || msg.contains("os error 32")
             || msg.contains("os error 33")
         {
@@ -795,39 +1134,96 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
         if msg.contains("too many requests")
             || msg.contains("rate limit")
             || msg.contains("ratelimitexceeded")
+            || msg.contains("userratelimitexceeded")
             || msg.contains("service unavailable")
+            || msg.contains("internal server error")
             || msg.contains("bad gateway")
             || msg.contains("backenderror")
+            || msg.contains("slowdown")
+            || msg.contains("throttl")
             || msg.contains("http 429")
+            || msg.contains("status 429")
             || msg.contains("http 500")
+            || msg.contains("status 500")
             || msg.contains("http 502")
+            || msg.contains("status 502")
             || msg.contains("http 503")
+            || msg.contains("status 503")
             || msg.contains("http 504")
+            || msg.contains("status 504")
         {
             has_429_or_5xx = true;
         }
         if msg.contains("timed out")
             || msg.contains("timeout")
+            || msg.contains("request timeout")
+            || msg.contains("gateway timeout")
             || msg.contains("connection reset")
             || msg.contains("connection refused")
+            || msg.contains("connection closed")
+            || msg.contains("unexpected eof")
+            || msg.contains("error sending request")
+            || msg.contains("channel closed")
+            || msg.contains("tls handshake")
             || msg.contains("broken pipe")
             || msg.contains("network")
             || msg.contains("dns error")
+            || msg.contains("http 408")
+            || msg.contains("status 408")
+            || msg.contains("os error 10053")
+            || msg.contains("os error 10054")
+            || msg.contains("os error 10060")
+            || msg.contains("os error 10061")
+            || msg.contains("os error 11001")
+            || msg.contains("epipe")
+            || msg.contains("econnreset")
+            || msg.contains("etimedout")
+            || msg.contains("peer reset")
+            || msg.contains("session closed")
         {
             has_timeout_or_net = true;
         }
         if msg.contains("options-invalid")
             || msg.contains("transform_rules")
+            || msg.contains("transform_write_levels")
+            || msg.contains("transform_compress")
+            || msg.contains("transform_split")
             || msg.contains("policy.reload")
             || msg.contains("missing wps credential")
             || msg.contains("transform codec")
+            || msg.contains("must be true or false")
+            || msg.contains("must be between")
+            || msg.contains("must be copy, latest")
+            || msg.contains("check_seconds")
+            || msg.contains("thumbnail policy")
+            || msg.contains("account_type")
+            || msg.contains("extension_map")
         {
             return ErrorKind::ConfigOrTransformDrift;
         }
-        if msg.contains("placeholder") || msg.contains("cloud filter") || msg.contains("0x800701") {
+        if msg.contains("placeholder")
+            || msg.contains("cloud filter")
+            || msg.contains("cfapi")
+            || msg.contains("sync root")
+            || msg.contains("not a cloud file")
+            || msg.contains("0x800701")
+        {
             return ErrorKind::CloudProviderOrShellDrift;
         }
-        if msg.contains("part-send") || msg.contains("part-ticket") || msg.contains("multipart") || msg.contains("http 409") {
+        if msg.contains("part-send")
+            || msg.contains("part-ticket")
+            || msg.contains("multipart")
+            || msg.contains("upload session")
+            || msg.contains("precondition failed")
+            || msg.contains("conditionnotmatch")
+            || msg.contains("etag")
+            || msg.contains("http 409")
+            || msg.contains("status 409")
+            || msg.contains("http 412")
+            || msg.contains("status 412")
+            || msg.contains("http 423")
+            || msg.contains("status 423")
+        {
             has_409 = true;
         }
         if msg.contains("forbidden") || msg.contains("access denied") || msg.contains("http 403") {
@@ -1023,33 +1419,72 @@ impl AutoRepair {
             }
             ErrorKind::MultipartOrUploadContention => {
                 crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Parts, 1);
-                sync_protocol::emit_auto_repair(
-                    kind.key(),
-                    "step-down-part-concurrency",
-                    true,
-                    &self.backend,
-                );
-                RepairDecision::BackoffWithPressure { kind }
+                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "step-down-part-concurrency-retry",
+                        true,
+                        &format!("{}: attempt {attempt}/2", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(900 * u64::from(attempt)),
+                    }
+                } else {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "step-down-part-concurrency",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::BackoffWithPressure { kind }
+                }
             }
             ErrorKind::RateLimitOrService => {
                 crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
-                sync_protocol::emit_auto_repair(
-                    kind.key(),
-                    "step-down-file-concurrency",
-                    true,
-                    &self.backend,
-                );
-                RepairDecision::BackoffWithPressure { kind }
+                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "step-down-file-concurrency-retry",
+                        true,
+                        &format!("{}: attempt {attempt}/2", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(1500 * u64::from(attempt)),
+                    }
+                } else {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "step-down-file-concurrency",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::BackoffWithPressure { kind }
+                }
             }
             ErrorKind::NetworkOrTransport => {
                 crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
-                sync_protocol::emit_auto_repair(
-                    kind.key(),
-                    "backoff-network-retry",
-                    true,
-                    &self.backend,
-                );
-                RepairDecision::BackoffWithPressure { kind }
+                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "network-quick-retry",
+                        true,
+                        &format!("{}: attempt {attempt}/2", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(1000 * u64::from(attempt)),
+                    }
+                } else {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "backoff-network-retry",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::BackoffWithPressure { kind }
+                }
             }
             ErrorKind::UploadCommitPending => {
                 if self.take_budget(kind, 1, Duration::from_secs(300)).is_some() {
@@ -1104,6 +1539,79 @@ impl AutoRepair {
     }
 }
 
+/// Back up and remove a stale cached auth/session file ONLY when called by an
+/// auto-login capable startup repair path (e.g., WPS with saved auto-login
+/// credentials or OneDrive with a configured `refresh_token`).
+pub fn backup_and_remove_stale_file(path: &Path, state_dir: Option<&Path>, label: &str) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let backup = if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
+        dir.join(format!("{label}.bak-{}", unix_secs()))
+    } else {
+        path.with_extension(format!("bak-{}", unix_secs()))
+    };
+    let _ = fs::copy(path, &backup);
+    fs::remove_file(path).is_ok()
+}
+
+/// Shared bounded startup open-with-repair-and-retry helper for all storage
+/// drivers (`WPS`, `OneDrive`, `Google Drive`, `Direct`, `Native`, `Mount`,
+/// `Serve`). Fails closed immediately on [`ErrorKind::HoldUserAction`], when
+/// `should_stop()` becomes true, or when `repair_fn` declines to retry.
+pub fn open_with_repair_retry<T, F, R, S>(
+    backend: &str,
+    state_dir: Option<&Path>,
+    max_attempts: u32,
+    mut should_stop: S,
+    mut open_fn: F,
+    mut repair_fn: R,
+) -> Result<T>
+where
+    S: FnMut() -> bool,
+    F: FnMut(u32) -> Result<T>,
+    R: FnMut(ErrorKind, &anyhow::Error, u32) -> bool,
+{
+    let total = max_attempts.max(1);
+    let mut attempt = 1u32;
+    loop {
+        match open_fn(attempt) {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                let kind = classify_error(&err);
+                if attempt >= total || kind == ErrorKind::HoldUserAction || should_stop() {
+                    return Err(err);
+                }
+                if kind == ErrorKind::IndexBusyOrDiskStaging {
+                    if let Some(dir) = state_dir {
+                        let _ = prune_orphaned_staging_temps(dir, Duration::from_secs(300));
+                    }
+                }
+                if !repair_fn(kind, &err, attempt) {
+                    return Err(err);
+                }
+                sync_protocol::emit_auto_repair(
+                    kind.key(),
+                    "startup-retry",
+                    true,
+                    &format!("{backend}: attempt {attempt}/{total}"),
+                );
+                let total_delay = Duration::from_millis((600u64 * u64::from(attempt)).min(2500));
+                let mut waited = Duration::ZERO;
+                while waited < total_delay {
+                    if should_stop() {
+                        return Err(err);
+                    }
+                    let slice = (total_delay - waited).min(Duration::from_millis(150));
+                    cloudsync_transfer_io::sleep(slice);
+                    waited += slice;
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,12 +1645,25 @@ mod tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().starts_with("repaired-config-backup-")));
 
-        // Create an index DB with an encrypted row and confirm fail-closed.
+        // Unused key fingerprint with ZERO encrypted rows must NOT block repairing corrupt rules.
         let db = Connection::open(state.join("wps-sync.db")).unwrap();
         db.execute_batch(
             "CREATE TABLE wps_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE wps_base(path TEXT PRIMARY KEY, data TEXT NOT NULL);
              INSERT INTO wps_meta VALUES('crypt_key_fingerprint_v1', 'abc123');",
+        )
+        .unwrap();
+        let mut unused_key = cfg("wps", &[("transform_rules", "not-json")]);
+        let repairs =
+            auto_repair_storage_config_inner(&storage, Some(&state), &mut unused_key, false)
+                .unwrap();
+        assert!(!repairs.is_empty());
+        assert!(!unused_key.options.contains_key("transform_rules"));
+
+        // Actual encrypted row in wps_base MUST fail-closed and block removing rules/encrypt.
+        db.execute(
+            "INSERT INTO wps_base VALUES('vault/a.bin', '{\"kind\":\"file\",\"stored_codec\":\"zstd+crypt\"}')",
+            [],
         )
         .unwrap();
         drop(db);
@@ -1244,5 +1765,167 @@ mod tests {
         assert_eq!(classify_error(&anyhow::anyhow!("WEBDAV_MOVE_UNRESOLVED")), ErrorKind::HoldUserAction);
         assert_eq!(classify_error(&anyhow::anyhow!("S3_PUBLICATION_UNRESOLVED")), ErrorKind::HoldUserAction);
         assert_eq!(classify_error(&anyhow::anyhow!("quota exceeded")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("Secure error: (os error -2146762487)")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("database disk image is malformed")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("HTTP 507 insufficient storage")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("userRateLimitExceeded: quota exceeded")), ErrorKind::RateLimitOrService);
+        assert_eq!(classify_error(&anyhow::anyhow!("HTTP 408 request timeout")), ErrorKind::NetworkOrTransport);
+        assert_eq!(classify_error(&anyhow::anyhow!("HTTP 412 precondition failed etag")), ErrorKind::MultipartOrUploadContention);
+        assert_eq!(classify_error(&anyhow::anyhow!("HTTP 423 locked")), ErrorKind::MultipartOrUploadContention);
+
+        // Quick retries precede outer BackoffWithPressure.
+        let mut ar2 = AutoRepair::new("direct", dir.path().to_path_buf());
+        for err_msg in ["HTTP 409 conflict", "HTTP 429 too many requests", "connection reset by peer"] {
+            let err = anyhow::anyhow!(err_msg);
+            assert!(matches!(ar2.plan(&err), RepairDecision::RetryAfter { .. }));
+            assert!(matches!(ar2.plan(&err), RepairDecision::RetryAfter { .. }));
+            assert!(matches!(ar2.plan(&err), RepairDecision::BackoffWithPressure { .. }));
+        }
+    }
+
+    #[test]
+    fn expands_cross_driver_config_repairs_and_preserves_secret_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+
+        let mut wps = cfg(
+            "wps",
+            &[
+                ("folders", " 1:2 , , 1:2 , 3:4 "),
+                ("drive_base", "  https://drive.example  "),
+                ("track_original_recovery", "YES"),
+                ("transform_compress", "none"),
+                ("delete_remote_mode", "   "),
+            ],
+        );
+        let r = auto_repair_storage_config_inner(&storage, None, &mut wps, false).unwrap();
+        assert!(r.len() >= 5);
+        assert_eq!(wps.options["folders"], "1:2,3:4");
+        assert_eq!(wps.options["drive_base"], "https://drive.example");
+        assert_eq!(wps.options["track_original_recovery"], "true");
+        assert!(!wps.options.contains_key("transform_compress"));
+        assert!(!wps.options.contains_key("delete_remote_mode"));
+
+        let mut od = cfg(
+            "onedrive",
+            &[
+                ("root", " /docs/work/ "),
+                ("cloud_files", "true"),
+                ("access_token", "must-stay-for-guard"),
+            ],
+        );
+        let _ = auto_repair_storage_config_inner(&storage, None, &mut od, false).unwrap();
+        assert_eq!(od.options["root"], "docs/work");
+        assert!(!od.options.contains_key("cloud_files"));
+        assert_eq!(od.options.get("access_token").map(String::as_str), Some("must-stay-for-guard"));
+
+        let mut gd = cfg(
+            "google-drive",
+            &[
+                ("root_id", "  folder123  "),
+                ("drive_id", "   "),
+                ("scope", "drive"),
+                ("access_token", "must-stay-for-guard"),
+            ],
+        );
+        let _ = auto_repair_storage_config_inner(&storage, None, &mut gd, false).unwrap();
+        assert_eq!(gd.options["root_id"], "folder123");
+        assert!(!gd.options.contains_key("drive_id"));
+        assert!(!gd.options.contains_key("scope"));
+        assert_eq!(gd.options.get("access_token").map(String::as_str), Some("must-stay-for-guard"));
+
+        let mut s3 = cfg(
+            "s3",
+            &[
+                ("endpoint", " https://s3.example "),
+                ("region", "   "),
+                ("multipart_part_mib", "2"),
+                ("multipart_concurrency", "99"),
+            ],
+        );
+        let _ = auto_repair_storage_config_inner(&storage, None, &mut s3, false).unwrap();
+        assert_eq!(s3.options["endpoint"], "https://s3.example");
+        assert!(!s3.options.contains_key("region"));
+        assert_eq!(s3.options["multipart_part_mib"], "5");
+        assert_eq!(s3.options["multipart_concurrency"], "16");
+
+        let mut dav = cfg(
+            "webdav",
+            &[
+                ("http2", "ON"),
+                ("http3", "invalid"),
+                ("tls_ca_file", "  C:/ca.pem  "),
+            ],
+        );
+        let _ = auto_repair_storage_config_inner(&storage, None, &mut dav, false).unwrap();
+        assert_eq!(dav.options["http2"], "true");
+        assert!(!dav.options.contains_key("http3"));
+        assert_eq!(dav.options["tls_ca_file"], "C:/ca.pem");
+    }
+
+    #[test]
+    fn open_with_repair_retry_recovers_transient_and_fails_closed() {
+        let mut calls = 0u32;
+        let mut repaired = 0u32;
+        let ok = open_with_repair_retry(
+            "wps",
+            None,
+            3,
+            || false,
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(anyhow::anyhow!("connection reset by peer"))
+                } else {
+                    Ok("connected")
+                }
+            },
+            |kind, _, _| {
+                assert_eq!(kind, ErrorKind::NetworkOrTransport);
+                repaired += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(ok, "connected");
+        assert_eq!(calls, 2);
+        assert_eq!(repaired, 1);
+
+        // HoldUserAction must fail closed on attempt 1 without invoking repair_fn.
+        let mut calls = 0u32;
+        let mut repaired = 0u32;
+        let err = open_with_repair_retry::<(), _, _, _>(
+            "wps",
+            None,
+            3,
+            || false,
+            |_| {
+                calls += 1;
+                Err(anyhow::anyhow!("encryption key changed"))
+            },
+            |_, _, _| {
+                repaired += 1;
+                true
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(calls, 1);
+        assert_eq!(repaired, 0);
+
+        // Declining repair must also fail closed on attempt 1.
+        let mut calls = 0u32;
+        let err = open_with_repair_retry::<(), _, _, _>(
+            "onedrive",
+            None,
+            3,
+            || false,
+            |_| {
+                calls += 1;
+                Err(anyhow::anyhow!("HTTP 401 unauthorized"))
+            },
+            |_, _, _| false,
+        );
+        assert!(err.is_err());
+        assert_eq!(calls, 1);
     }
 }

@@ -1747,20 +1747,30 @@ impl Client{
             let resume=!force;
             first=false;if force{last=std::time::Instant::now();}
             let should_interrupt=||controls.stop_path().exists()||controls.detach_path().exists()||watch_pause_requires_interrupt(controls.pause_path());
-            match self.sync_scan_with_interrupt(mode,observer.as_ref(),resume,Some(&should_interrupt)){
+            let mut outcome=self.sync_scan_with_interrupt(mode,observer.as_ref(),resume,Some(&should_interrupt));
+            let mut auto_retries=0u32;
+            while let Err(ref e)=outcome{
+                if auto_retries>=3||should_interrupt(){break;}
+                match auto_repair.plan(e){
+                    crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
+                        first=true;
+                        if matches!(kind,crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift|crate::sync_autorepair::ErrorKind::StaleRemoteCursor){self.idle=None;}
+                        if kind==crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
+                        auto_retries+=1;
+                        cloudsync_transfer_io::sleep(delay);
+                        if should_interrupt(){break;}
+                        let retry_mode=observer.as_ref().map(|o|o.take(true)).unwrap_or(Scan::Full(true));
+                        outcome=self.sync_scan_with_interrupt(retry_mode,observer.as_ref(),false,Some(&should_interrupt));
+                    }
+                    crate::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{first=true;break;}
+                    crate::sync_autorepair::RepairDecision::Escalate{..}=>{break;}
+                }
+            }
+            match outcome{
                 Ok(true)=>{auto_repair.record_ok();backoff.record_ok();crate::sync_protocol::emit_sync_ok();}
                 Ok(false)=>{first=true;continue;}
                 Err(e)=>{
                     backoff.record_err();
-                    match auto_repair.plan(&e){
-                        crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
-                            first=true;
-                            if kind==crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift{self.idle=None;}
-                            cloudsync_transfer_io::sleep(delay);
-                        }
-                        crate::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{first=true;}
-                        crate::sync_autorepair::RepairDecision::Escalate{..}=>{}
-                    }
                     if let Some(c)=&self.cloud{c.status(2);}
                     crate::sync_protocol::emit_sync_error(&format!("{e:#}"));
                 },

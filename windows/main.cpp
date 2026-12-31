@@ -2255,7 +2255,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             *link=std::move(old->next);
         }
     }
-    HANDLE child=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;
+    HANDLE child=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;std::wstring lastAgentErrorLine;
     std::shared_ptr<binary_event_pipe::BinaryEventPipeServer> eventPipe;
     void close_event_pipe() noexcept{if(eventPipe){eventPipe->close();eventPipe.reset();}searchReadiness.reset();try{render_search_readiness();}catch(...){}}
     HWND trayWindow=nullptr;
@@ -5241,7 +5241,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(child)return;
         firstWizardRetryHoldChild=nullptr;
         directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
-        directFirstUseFailure.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
+        directFirstUseFailure.clear();lastAgentErrorLine.clear();directMoveStartupHold=false;pendingMoveReason=false;pendingS3Reason=false;wpsStartup.reset();tlsStartupFailure=TlsStartupFailure::None;
         nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
         auto selectedMode=mode();
         std::wstring endpoint(server.Text()),folder(root.Text()),db(state.Text()),secret(is_drive_mode(selectedMode)?std::wstring{}:std::wstring(token.Password()));
@@ -6050,6 +6050,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(auto message=wps_startup_ui::metadata_message(wpsStartup.metadata,ui::chinese()))detail+=message;
             else if(wpsStartup.code==L"reconciliation-required"&&wpsStartup.stage==L"synchronization"){auto copy=wps_watch_ui::attention_copy(wps_watch_ui::Attention::Reconcile);detail+=std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en);}else detail+=ui::tr(reason);
             detail+=L" "+ui::tr(L"Diagnostic code: ")+wpsStartup.code;
+            if(!wpsStartup.detail.empty())detail+=std::wstring(ui::chinese()?L"\n具体原因：":L"\nCause: ")+wpsStartup.detail;
         }
         auto tls=tls_startup_detail();if(!tls.empty()){if(!detail.empty())detail+=L"\n";detail+=tls;}
         auto cf=native_cf_first_use_detail();if(!cf.empty()){if(!detail.empty())detail+=L"\n";detail+=cf;}
@@ -6215,7 +6216,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
     }
     void log_wps_child_line(std::string const& line,bool detach=false){
-        if(!current_wps_diagnostic_child()){add_log(to_hstring(line).c_str());return;}
+        if(!current_wps_diagnostic_child()){
+            if(line.starts_with("Error: ")&&line.size()>7){
+                auto safe=wps_startup_ui::State::sanitize_detail(std::wstring(to_hstring(line.substr(7))));
+                auto lower=safe;for(auto& c:lower)if(c>=L'A'&&c<=L'Z')c=static_cast<wchar_t>(c+(L'a'-L'A'));
+                if(lower.find(L"http://")==std::wstring::npos&&lower.find(L"https://")==std::wstring::npos&&lower.find(L"bearer ")==std::wstring::npos&&lower.find(L"token=") == std::wstring::npos&&lower.find(L"cookie=")==std::wstring::npos&&lower.find(L"wps_sid")==std::wstring::npos)
+                    lastAgentErrorLine=safe.substr(0,240);
+            }
+            add_log(to_hstring(line).c_str());return;
+        }
         auto fault=wps_watch_ui::parse(line);
         if(fault&&((detach&&fault->operation==wps_watch_ui::Operation::detach)||(!detach&&fault->operation!=wps_watch_ui::Operation::detach))){
             auto phase=fault->stage==L"synchronization"&&fault->operation!=wps_watch_ui::Operation::startup?
@@ -6244,7 +6253,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         // The worker also prints an aggregate. Never show raw item paths
         // or emit a separate log warning for each successful conversion.
-        if(line.starts_with("IN-SYNC RETROFIT "))return;
+        if(line.starts_with("IN-SYNC RETROFIT ")||line.starts_with("Error: WPS startup stage ")||line.starts_with("CloudSync auto-repaired "))return;
         if(auto known=wps_watch_ui::auxiliary(line)){add_log(std::wstring(ui::chinese()?known->zh:known->en));return;}
         // Old companions may emit multiline provider error chains. Never copy
         // arbitrary continuation text, headers, URLs or response bodies.
@@ -6446,9 +6455,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto event=JsonObject::Parse(to_hstring(line.substr(prefix)));
                 auto backend=event.GetNamedString(L"backend"),stage=event.GetNamedString(L"stage");
                 auto code=event.GetNamedString(L"code",L"");
-                std::wstring metadataType;
+                std::wstring metadataType,detailText;
                 if(*startupKind==StartupKind::Error){try{metadataType=event.GetNamedString(L"metadata_type",L"");}catch(...){}}
-                if(wpsStartup.accept(*startupKind,std::wstring(backend),std::wstring(stage),std::wstring(code),metadataType)){
+                if(*startupKind==StartupKind::Error||*startupKind==StartupKind::Retry){try{detailText=event.GetNamedString(L"detail",L"");}catch(...){}}
+                if(wpsStartup.accept(*startupKind,std::wstring(backend),std::wstring(stage),std::wstring(code),metadataType,detailText)){
                     if(*startupKind!=StartupKind::Warning)agentExit.lastStage=wpsStartup.stage;
                     if(*startupKind==StartupKind::Warning){
                         add_log(ui::tr(L"Files On-Demand is unavailable; synchronizing regular local files."));
@@ -6548,7 +6558,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             return;
         }
-        if(line=="SYNC OK"){
+        if(line=="SYNC OK"){lastAgentErrorLine.clear();
             auto protectedMissing=protectedMissingSelectedEntries;
             if(!child||protectedMissingPassChild!=child||connectedWorkspaceMode!=1)protectedMissing.reset();
             clear_protected_missing_pass();
@@ -6989,6 +6999,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             else exitDetail=ui::chinese()?L"同步进程意外退出。请重新连接工作区。如果再次中断，请复制技术详情。":
                 L"The sync process stopped unexpectedly. Reconnect the workspace. If it stops again, copy the technical details.";
             nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
+            if(!crashed&&code&&exitDetail.empty()&&!lastAgentErrorLine.empty()){
+                exitDetail=(ui::chinese()?L"具体原因：":L"Cause: ")+lastAgentErrorLine;
+            }
             if(!crashed&&code&&!directFirstUseFailure.empty()){
                 if(!exitDetail.empty())exitDetail+=L"\n";
                 exitDetail+=directFirstUseFailure;
@@ -7009,7 +7022,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(crashed&&!smoke&&!wizardActive&&!wasDetaching&&!directMoveStartupHold&&
                current_recovery_fix()==sync_recovery::Fix::Reconnect)
                 notify_sync_issue(cs_notice::SyncIssue::retry,crashTitle,exitDetail);
-            directFirstUseFailure.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
+            directFirstUseFailure.clear();lastAgentErrorLine.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
             if(!restart&&setupWizard&&setupWizard->waiting_for_reconnect()){
                 const bool canceled=wizard_close_gate::confirmed_cancel_stop(wizardRequestedStop,stopWasPending,
                     drain==AgentDrainDecision::Drained,code==0,ordinaryNoRestart,exitDetail.empty()&&!moveStartupHold&&!setupWizard->first_sync_protective_held());

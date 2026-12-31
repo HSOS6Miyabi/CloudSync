@@ -136,6 +136,11 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
             .as_ref()
             .map(|r| r.join(".cloudsync-work").join("index"))
     });
+    let _ = crate::sync_autorepair::auto_repair_storage_config(
+        Path::new(&storage_path),
+        state_dir.as_deref(),
+        &mut cfg,
+    );
 
     let mut preprocess = super::preprocess::PreprocessOptions {
         state_dir: state_dir.clone(),

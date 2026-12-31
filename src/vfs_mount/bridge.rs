@@ -810,8 +810,23 @@ async fn close_handler(State(core): State<AppState>, headers: HeaderMap, _body: 
 /// CloudSync direct storage. Creates the tree when missing on a writable
 /// mount; a read-only mount requires it to exist.
 pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bool) -> Result<BridgeHandle> {
-    let config = Config::read(config_path).context("read storage configuration for bridge")?;
-    let store = config.open().context("open storage backend for bridge")?;
+    let mut config = Config::read(config_path).context("read storage configuration for bridge")?;
+    let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, None, &mut config);
+    let store = crate::sync_autorepair::open_with_repair_retry(
+        &config.backend,
+        None,
+        2,
+        || false,
+        |_| config.open(),
+        |kind, _err, _attempt| {
+            matches!(
+                kind,
+                crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                    | crate::sync_autorepair::ErrorKind::RateLimitOrService
+                    | crate::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+            )
+        },
+    ).context("open storage backend for bridge")?;
     let rel = validate_rel(remote_path).map_err(|e| anyhow!(e.message))?;
     let prefix = if rel.is_empty() { "files".to_string() } else { format!("files/{rel}") };
     match store.stat_dir_or_file(&prefix).with_context(|| format!("stat remote path {prefix}"))? {

@@ -349,3 +349,38 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 - Rust 单元测试（`--features webdav-http3`）：`sync_autorepair`、`sync_protocol`、`wps::sync::tests`、`onedrive::tests`、`google_drive::http::tests` **38/38** 通过。
 - `CloudSyncDesktop.exe` Release（VS 2026）与 `cloudsync.exe` `release-fast`（`--features webdav-http3`）均编译成功；`v14-fix6` 安装包已打包并核对哈希。
 - **待补充 / 未验证**：本轮 `wps_mock` 回环测试结果待回执补记；未在本机安装覆盖或触碰 `F:` 同步盘；WPS / OneDrive / Google Drive / Direct 真实账号实盘仍待人工/实盘验收。
+
+## `v14-fix7` — 修复 `v14-fix6` 旧包错打、详细脱敏报错与全驱动启动/运行时最大努力自动修复
+
+- **安装包（未签名 x64）**：`target/p0-20261231/win-package-dist-shared-v14-fix7/CloudSync-Setup-0.1.4-x64.exe`（261,003,653 B，SHA-256：`BAE5577EEA129DC94D361F4ACB791BFE39BCB2D48601275BB069EB0FF2739D4E`，与 `.sha256` 一致）
+- **匹配符号归档**：`target/p0-20261231/v14-fix7-symbols/cloudsync.pdb`（170,168,320 B，SHA-256：`91F2A1446D999F1F60CC1E9DF1B2141F4435ACE7E80F055CCDDFC3B4BBC7DE41`，未打入安装包）
+- **关键二进制与打包后强制校验（全部通过）**：
+  - `cloudsync.exe`（`target/release-fast/cloudsync.exe` → 暂存 `installer-stage-v14-fix7/cloudsync.exe`，`match=True`）：82,903,552 B，SHA-256 `959F39FE28C6082751AD4C4FEA644EF6F0710888E28D801E9928FA69BA9067BF`（确认**不是**旧版 `2EE3BAD7...`）
+  - `CloudSyncDesktop.exe`（VS 18 MSBuild Release → 暂存目录，`match=True`）：9,969,152 B，SHA-256 `29888126C199AB853D9F9746B27CA3C11D4CFC563718E3D55EFECEA5B9A6B714`
+  - 暂存目录核对：755 个文件，0 个 `.pdb`，0 个测试 `.exe`。
+  - 二进制字符串门禁：`WPS workspace per-path transform rules require verified remote codec provenance` = `False`；`CloudSync auto-repaired` = `True`；`AUTO REPAIR` = `True`；`startup-retry` = `True`。
+
+### 为什么 `v14-fix6` 仍然报 `options-invalid`（根因如实记录）
+
+- `v14-fix6` 打包时误将 `-AgentPath` 指向了旧构建产物 `target/p0-20261230/rust-release-fast/release-fast/cloudsync.exe`（SHA-256 `2EE3BAD7F53FCD7FD58CEB2C77DDBF05B558C827A5EAA90C0C57EE06B16F0E03`，与 `v14-fix4`、`v14-fix5` 完全相同），而未打包实际编译出的 `target/release-fast/cloudsync.exe`。因此用户装上 `v14-fix6` 后仍运行着含旧 `transform_rules` 硬拦截的旧核心程序。
+- **永久防呆**：今后所有打包命令必须显式传入 `D:\Users\azusa\Documents\CloudSync\target\release-fast\cloudsync.exe`，并在打包完成后执行哈希一致性、时间戳与关键嵌入式字符串校验。
+
+### 详细脱敏错误原因展示
+
+- `src/wps/startup.rs`：`safe_error_detail` / `payload_with_error` 按白名单输出脱敏原因（`UploadFault`、`ApiError` 状态码/标识、`reqwest`、`rusqlite` 错误码、`io::Error` 类型/OS 码、安全的 WPS/前处理校验前缀），自动遮蔽 URL、Cookie、Token、Windows 绝对路径与任意服务端响应体。
+- `windows/wps_startup_diagnostic.h`（补 `<algorithm>`）与 `windows/main.cpp`（修复第 6053 行指针相加编译错误）：在诊断面板展示 `具体原因：` / `Cause: `；抑制对 `Error: WPS startup stage ` 与 `CloudSync auto-repaired ` 的错误归类「WPS 提供了未分类诊断，原始细节不显示。」。
+
+### 全驱动最大努力自动修复与有界重试矩阵
+
+| 层级 | 覆盖驱动 / 入口 | 关键修复与有界重试 | 仍保持 fail-closed 的硬红线 |
+| --- | --- | --- | --- |
+| 配置读取与预修复（`src/remote_store.rs`、`src/sync_autorepair.rs`、`src/onedrive/state.rs`） | WPS、OneDrive、Google Drive、Direct（Local/WebDAV/S3/FTP/FTPS/SFTP）、Mount、Serve、`StorageTest` | 有界 `File::take` 自动剥离 UTF-8 BOM；`transform_compress` 归一化/清理；WPS `folders` 去重去空、base URL 裁剪、恢复布尔与空白 `delete_*_mode`；OneDrive/Google Drive ID 裁剪、`root` 去首尾斜杠、仅剔除明确跨后端 UI 冗余键（**绝不**剔除 `access_token`/`refresh_token`/`client_secret`/`test_endpoint`）；S3 `region`/`multipart_part_mib`/`multipart_concurrency` 与 WebDAV `http2`/`http3` 归一化、保留非空 `tls_ca_file`；OneDrive `check_layout` 放行 `repaired-config-backup-*.json` 与 `preprocessor-reconcile-queue.json`。 | 索引含加密行时绝不移除/关闭加密规则或 `transform_encrypt`；绝不将空 `folders` 静默扩为整盘；绝不剥离敏感/测试凭据键。 |
+| 启动/打开自动修复与重试（`open_with_repair_retry` + `src/main.rs` + `vfs_mount` + `serve`） | WPS、OneDrive、Google Drive、Direct、Native、Mount、Serve | WPS CLI `--interval < 10` 自动钳制到 `10`；最多 3 次（Mount 为 2 次）启动尝试：按类别触发 `auto_repair_storage_config` 重修重读、具备自动登录/刷新凭据时备份并清理过期 `wps-session.json` / `onedrive-token.json`、清理过期 `work/*.tmp`、短退避重试瞬时网络/429/5xx/SQLite 忙锁/Cloud Provider 抖动。 | `HoldUserAction`（加密密钥变更、TLS 证书不受信任/主机名不匹配、SFTP 主机密钥拒信、`SFTP_DIRECT_CONFINEMENT_UNAVAILABLE`、数据库损坏、507/存储配额耗尽、工作区/账号绑定不匹配、文件类型拒传）或无自动登录凭据/重修无变化时第 1 次即退出并输出脱敏详情。 |
+| 运行时守护循环（单轮最多 3 次有界重修重试） | `src/wps/sync.rs`、`src/onedrive/sync.rs`、`src/google_drive/mod.rs`、`src/direct.rs`、`src/client.rs` | `MultipartOrUploadContention`（含 409/412/423/ETag）、`RateLimitOrService`（含 429/5xx/`userRateLimitExceeded`）、`NetworkOrTransport`（含 408/超时/断线/EOF）先压制并发并做 2 次有界快重试，再退回外层退避；WPS `ConfigOrTransformDrift` 先重修配置再热重载，`UploadCommitPending` 仅做一次只读对账重试（不重放 `commit-armed` 上传）；OneDrive/Google Drive/Direct/Native 同步接入配置重修、游标重置、SQLite `busy_timeout(5s)`、Shell 徽标刷新与（Direct 非变异失败边界下的）SFTP 重连。 | `direct_webdav_move::Hold`、`direct_s3_publication::Hold`、`SftpHostIdentityError` 立即进入永久 HOLD，零重试；Google Drive 热重载保留加密密钥保护校验。 |
+
+### 验证结果
+
+- **静态与安装器自测**：`tests/transfer-io-policy.ps1`、`tests/no-classic-messageboxes.ps1`、`tests/no-classic-notifications.ps1`、`tests/windows-machine-installer-smoke.ps1 -SelfTest`（91/91）全部通过（EXIT 0）。
+- **Rust 单元测试（`--features webdav-http3`）**：`sync_autorepair`、`wps::startup::tests`、`sync_protocol`、`onedrive::tests`、`google_drive::http::tests` **38 passed; 0 failed**（含新增跨驱动配置修复与秘密保护、`classify_error` 扩展分类、快重试→退避压制转换及 `open_with_repair_retry` 回归）。
+- **WPS 回环重开测试（`tests/wps_mock.rs`）**：`owned_loopback_reopen_with_transform_rules_and_options_valid`（修正夹具 `set_storage_config_path` 写入顺序后）**1 passed; 0 failed**（`0.72s`；`a.txt` 2,040 B→56 B zstd、`plain.txt` 明文、重开 0 重传、新增 `b.txt` 2,220 B→59 B zstd）。
+- **尚未验证 / 待办**：未在本机安装覆盖或触碰 `F:` 同步盘；WPS、OneDrive、Google Drive、Direct 真实账号线上端到端及用户机实装验证仍为待办。

@@ -1511,41 +1511,89 @@ impl Direct{
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
                 // mutating failure must not trigger this automatic reconnect.
-                let result=if let Some(config)=sftp_config{
-                    if sftp_state.pending{
-                        match self.reconnect_sftp_at_pass_boundary(config){
-                            Ok(())=>{
-                                sftp_state.pending=false;
-                                verify_boundary=true;
-                                let result=self.sync_with_journal_boundary(true,verify_boundary);
-                                let mutated=self.mutated_in_pass.load(Ordering::Relaxed);
-                                sftp_state.on_pass_result(&result,mutated);
-                                if result.is_ok(){last=std::time::Instant::now();}
-                                result
+                let mut auto_retries=0u32;
+                let mut hold_triggered=false;
+                let mut result;
+                loop{
+                    result=if let Some(config)=sftp_config{
+                        if sftp_state.pending{
+                            match self.reconnect_sftp_at_pass_boundary(config){
+                                Ok(())=>{
+                                    sftp_state.pending=false;
+                                    verify_boundary=true;
+                                    let res=self.sync_with_journal_boundary(true,verify_boundary);
+                                    let mutated=self.mutated_in_pass.load(Ordering::Relaxed);
+                                    sftp_state.on_pass_result(&res,mutated);
+                                    if res.is_ok(){last=std::time::Instant::now();}
+                                    res
+                                }
+                                Err(e)=>{
+                                    sftp_state.on_reconnect_err(&e);
+                                    Err(e)
+                                }
                             }
-                            Err(e)=>{
-                                sftp_state.on_reconnect_err(&e);
-                                Err(e)
-                            }
+                        }else{
+                            let res=self.sync_with_journal_boundary(force,verify_boundary);
+                            let mutated=self.mutated_in_pass.load(Ordering::Relaxed);
+                            sftp_state.on_pass_result(&res,mutated);
+                            res
                         }
-                    }else{
-                        let result=self.sync_with_journal_boundary(force,verify_boundary);
-                        let mutated=self.mutated_in_pass.load(Ordering::Relaxed);
-                        sftp_state.on_pass_result(&result,mutated);
-                        result
+                    }else{self.sync_with_journal_boundary(force,verify_boundary)};
+                    result=self.classify_publication_result(result);
+                    if let Err(e)=&result{
+                        if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
+                            sync_protocol::emit_sync_status_error("permanent-error",Some("WEBDAV_MOVE_UNRESOLVED"),&format!("{e:#}"));
+                            webdav_move_hold=true;hold_triggered=true;break;
+                        }
+                        if e.downcast_ref::<direct_s3_publication::Hold>().is_some(){
+                            sync_protocol::emit_sync_status_error("permanent-error",Some("S3_PUBLICATION_UNRESOLVED"),&format!("{e:#}"));
+                            s3_publication_hold=true;hold_triggered=true;break;
+                        }
+                        if let Some(identity)=Self::sftp_identity_rejection(e).filter(|_|sftp_config.is_some()){
+                            sync_protocol::emit_sync_status_error("permanent-error",Some("SFTP_HOST_IDENTITY_REJECTED"),&format!("{identity}"));
+                            sftp_identity_hold=true;hold_triggered=true;break;
+                        }
+                        if auto_retries>=3{break;}
+                        match auto_repair.plan(e){
+                            crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
+                                verify_boundary=true;
+                                match kind{
+                                    crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                                        if let Some(path)=self.reloader.storage_path().map(Path::to_path_buf){
+                                            if let Ok(mut cfg)=Config::read(&path){
+                                                let _=crate::sync_autorepair::auto_repair_storage_config(&path,Some(&self.w.state),&mut cfg);
+                                            }
+                                        }
+                                        let _=self.reload_transforms_if_changed();
+                                    }
+                                    crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging=>{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
+                                    crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                                    |crate::sync_autorepair::ErrorKind::RateLimitOrService
+                                    |crate::sync_autorepair::ErrorKind::AuthExpired=>{
+                                        if sftp_config.is_some()&&!self.mutated_in_pass.load(Ordering::Relaxed){
+                                            sftp_state.pending=true;
+                                        }
+                                    }
+                                    crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift=>{self.badges.clear();}
+                                    _=>{}
+                                }
+                                auto_retries+=1;
+                                if controls.stop_pending().unwrap_or(true){break;}
+                                cloudsync_transfer_io::sleep(delay);
+                                local_rx.clear();
+                                if let Some(obs)=&observer{let _=obs.take(false);}
+                                continue;
+                            }
+                            crate::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{
+                                verify_boundary=true;
+                                break;
+                            }
+                            crate::sync_autorepair::RepairDecision::Escalate{..}=>{break;}
+                        }
                     }
-                }else{self.sync_with_journal_boundary(force,verify_boundary)};
-                let result=self.classify_publication_result(result);
-                if let Err(e)=&result{
-                    if e.downcast_ref::<direct_webdav_move::Hold>().is_some(){
-                        sync_protocol::emit_sync_status_error("permanent-error",Some("WEBDAV_MOVE_UNRESOLVED"),&format!("{e:#}"));
-                        webdav_move_hold=true;continue;
-                    }
-                    if e.downcast_ref::<direct_s3_publication::Hold>().is_some(){
-                        sync_protocol::emit_sync_status_error("permanent-error",Some("S3_PUBLICATION_UNRESOLVED"),&format!("{e:#}"));
-                        s3_publication_hold=true;continue;
-                    }
+                    break;
                 }
+                if hold_triggered{continue;}
                 if let Some(before)=guarded_manual{
                     if fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m))).as_ref()==Some(&before){let _=ControlFiles::consume_request(&sync);}
                 }
@@ -1564,27 +1612,7 @@ impl Direct{
                     Err(e)=>{
                         last_error=true;
                         backoff.record_err();
-                        if let Some(identity)=Self::sftp_identity_rejection(&e).filter(|_|sftp_config.is_some()){
-                            sync_protocol::emit_sync_status_error("permanent-error",Some("SFTP_HOST_IDENTITY_REJECTED"),&format!("{identity}"));
-                            sftp_identity_hold=true;continue;
-                        }else{
-                            match auto_repair.plan(&e){
-                                crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
-                                    verify_boundary=true;
-                                    match kind{
-                                        crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{let _=self.reload_transforms_if_changed();}
-                                        crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging=>{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
-                                        _=>{}
-                                    }
-                                    cloudsync_transfer_io::sleep(delay);
-                                }
-                                crate::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{
-                                    verify_boundary=true;
-                                }
-                                crate::sync_autorepair::RepairDecision::Escalate{..}=>{}
-                            }
-                            sync_protocol::emit_sync_error(&format!("{e:#}"));
-                        }
+                        sync_protocol::emit_sync_error(&format!("{e:#}"));
                     }
                 }
             }

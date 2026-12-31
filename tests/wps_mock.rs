@@ -8374,11 +8374,11 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
     let cfg_path = h.temp.path().join("wps-storage.json");
     let mut cfg = h.config.clone();
+    write_storage_json(&cfg_path, &cfg);
     let rules = serde_json::json!([
         {"kind":"directory","path":"Root/Compressed","patch":{"compress":"zstd"}}
     ]);
     cfg.options.insert("transform_rules".into(), rules.to_string());
-    write_storage_json(&cfg_path, &cfg);
 
     // Cold option parsing MUST accept valid non-empty transform_rules (regression for options-invalid loop).
     let parsed_opts = cloudsync::wps::WpsSyncOptions::from_config(&cfg)
@@ -8393,6 +8393,7 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
 
     let mut sync = h.open_parallel_no_rapid();
     sync.set_storage_config_path(cfg_path.clone());
+    write_storage_json(&cfg_path, &cfg);
     std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
     sync.sync(false).expect("first sync with active transform_rules");
     let comp_dir = h.server.child(ROOT_ID, "Compressed").expect("Compressed dir");
@@ -8407,8 +8408,12 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
     drop(sync);
 
     // Step 2: Reopen WpsSync cleanly with transform_rules persisted on disk; unchanged files must NOT re-upload.
+    let mut base_cfg = h.config.clone();
+    base_cfg.options.remove("transform_rules");
+    write_storage_json(&cfg_path, &base_cfg);
     let mut reopened = h.open_parallel_no_rapid();
     reopened.set_storage_config_path(cfg_path.clone());
+    write_storage_json(&cfg_path, &cfg);
     std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
     reopened.sync(false).expect("reopen sync with persisted transform_rules");
     assert_eq!(

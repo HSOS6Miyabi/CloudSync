@@ -116,18 +116,18 @@ pub fn warning(stage:Stage,code:Code){
 pub fn step<T>(phase:Stage,run:impl FnOnce()->Result<T>)->Result<T>{
     stage(phase);run().map_err(|e|tag(phase,e))
 }
-/// The process boundary reports only fixed metadata, then returns the fixed
-/// fault without forwarding the arbitrary provider error chain to stdout.
+/// The process boundary reports fixed metadata plus an optional allowlisted,
+/// redacted cause detail, without forwarding arbitrary provider error chains.
 pub fn report_failure(error:Error)->Error{
     let fault=classify(Stage::Synchronization,&error);
-    crate::sync_protocol::emit_startup_error(&payload(fault));
+    crate::sync_protocol::emit_startup_error(&payload_with_error(fault,&error));
     // Keep the fixed recovery guidance, never the private index path.
     if error.is::<LocalRootMismatch>(){return Error::new(fault).context(LocalRootMismatch)}
     fault.into()
 }
 pub fn retry_failure(error:&Error)->Fault{
     let fault=classify(Stage::Synchronization,error);
-    eprintln!("STARTUP RETRY {}",payload(fault));
+    eprintln!("STARTUP RETRY {}",payload_with_error(fault,error));
     fault
 }
 /// Fixed watch/detach display, not a returned SDK error. Never format the
@@ -139,9 +139,117 @@ pub(crate) fn public_watch_failure(stage:Stage,error:&Error)->String{
     }
     format!("WPS watch stage {} ({})",fault.stage.key(),fault.code.key())
 }
+fn is_safe_ascii_ident(value:&str)->bool{
+    !value.is_empty() && value.len()<=48 && value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')
+}
+fn looks_sensitive_or_path(text:&str)->bool{
+    let lower=text.to_ascii_lowercase();
+    lower.contains("http://")||lower.contains("https://")||lower.contains("wps_sid")||lower.contains("cookie=")
+        ||lower.contains("bearer ")||lower.contains("token=")||lower.contains("password=")||lower.contains("secret=")
+        ||text.contains(":\\")||text.contains("\\\\")||lower.contains("/users/")
+}
+fn sanitize_single_line_capped(raw:&str,max_chars:usize)->String{
+    let mut out=String::new();
+    for ch in raw.chars(){
+        let ch=if ch=='\r'||ch=='\n'||ch=='\t'{' '}else if ch.is_control(){continue}else{ch};
+        if out.chars().count()>=max_chars{break;}
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+/// Extract a concise, strictly non-secret root-cause detail suitable for user
+/// diagnostics when an unrecoverable/startup error occurs.
+pub fn safe_error_detail(error:&Error)->Option<String>{
+    if let Some(diag)=wps365_sdk::client::upload_ticket_fault_diagnostic(error){
+        return Some(sanitize_single_line_capped(&diag,240));
+    }
+    const SAFE_PREFIXES:&[&str]=&[
+        "WPS option ",
+        "WPS polling interval",
+        "WPS folders scope",
+        "WPS check_seconds",
+        "WPS deletion policy",
+        "WPS fresh path-policy",
+        "WPS sync requires",
+        "WPS track_original_recovery",
+        "WPS original tracking",
+        "WPS encryption key",
+        "WPS sync state belongs",
+        "WPS local folder",
+        "invalid WPS ",
+        "parse WPS option ",
+        "invalid transform ",
+        "invalid base compression",
+        "compression level",
+        "transform rule",
+        "transform_rules",
+        "duplicate transform rule",
+        "CloudSync auto-repaired",
+        "Unconfirmed WPS ",
+        "WPS Files On-Demand",
+        "cannot change encryption key",
+    ];
+    for cause in error.chain(){
+        if let Some(fault)=cause.downcast_ref::<wps365_sdk::client::UploadFault>(){
+            return Some(format!("stage={} reason={} http={}",fault.stage,fault.reason,fault.http));
+        }
+        if let Some(api)=cause.downcast_ref::<ApiError>(){
+            return Some(if is_safe_ascii_ident(&api.result){
+                format!("HTTP {} ({})",api.status,api.result)
+            }else{
+                format!("HTTP {}",api.status)
+            });
+        }
+        if let Some(req)=cause.downcast_ref::<reqwest::Error>(){
+            return Some(if req.is_timeout(){
+                "network timeout".to_owned()
+            }else if req.is_connect(){
+                "connection failed".to_owned()
+            }else if let Some(status)=req.status(){
+                format!("HTTP {}",status.as_u16())
+            }else{
+                "network transport error".to_owned()
+            });
+        }
+        if let Some(sq)=cause.downcast_ref::<rusqlite::Error>(){
+            return Some(match sq{
+                rusqlite::Error::SqliteFailure(e,_)=>format!("SQLite error ({:?})",e.code),
+                _=>"SQLite error".to_owned(),
+            });
+        }
+        if let Some(io)=cause.downcast_ref::<std::io::Error>(){
+            return Some(match io.raw_os_error(){
+                Some(code)=>format!("OS error {code} ({:?})",io.kind()),
+                None=>format!("I/O error ({:?})",io.kind()),
+            });
+        }
+        let msg=cause.to_string();
+        if SAFE_PREFIXES.iter().any(|p|msg.starts_with(p)){
+            let cleaned=sanitize_single_line_capped(&msg,240);
+            if !looks_sensitive_or_path(&cleaned){
+                return Some(cleaned);
+            }
+            // Keep only the safe static prefix before the first ':'.
+            if let Some((head,_))=cleaned.split_once(':'){
+                let head=head.trim();
+                if !head.is_empty()&&!looks_sensitive_or_path(head){
+                    return Some(head.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
 pub fn payload(fault:Fault)->serde_json::Value{
     let mut v=serde_json::json!({"backend":"wps","stage":fault.stage.key(),"code":fault.code.key()});
     if let Some(category)=fault.metadata_type{v["metadata_type"]=serde_json::json!(category.key());}
+    v
+}
+pub fn payload_with_error(fault:Fault,error:&Error)->serde_json::Value{
+    let mut v=payload(fault);
+    if let Some(detail)=safe_error_detail(error){
+        v["detail"]=serde_json::json!(detail);
+    }
     v
 }
 #[cfg(test)]
@@ -237,6 +345,40 @@ mod tests{
         let safe=report_failure(unknown);
         assert!(!format!("{safe:#}").contains(secret));
         assert_eq!(safe.downcast_ref::<Fault>().unwrap().stage,Stage::Registration);
+    }
+
+    #[test]
+    fn payload_with_error_includes_safe_detail_and_redacts_secrets_and_paths(){
+        let opt=tag(Stage::Options,anyhow::anyhow!("WPS option conflict_policy must be copy, latest, local, or remote"));
+        let p=payload_with_error(classify(Stage::Options,&opt),&opt);
+        assert_eq!(p["detail"],"WPS option conflict_policy must be copy, latest, local, or remote");
+
+        let io=tag(Stage::Workspace,Error::new(std::io::Error::from_raw_os_error(32)));
+        let p=payload_with_error(classify(Stage::Workspace,&io),&io);
+        assert!(p["detail"].as_str().unwrap().contains("OS error 32"));
+
+        let api=tag(Stage::SignIn,Error::new(ApiError{status:401,result:"TokenExpired".into(),message:"secret-body".into()}));
+        let p=payload_with_error(classify(Stage::SignIn,&api),&api);
+        assert_eq!(p["detail"],"HTTP 401 (TokenExpired)");
+        assert!(!p.to_string().contains("secret-body"));
+
+        let sq=tag(Stage::Index,Error::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), Some("C:\\Users\\secret\\wps.db".into()))));
+        let p=payload_with_error(classify(Stage::Index,&sq),&sq);
+        assert!(p["detail"].as_str().unwrap().contains("SQLite error"));
+        assert!(!p.to_string().contains("C:\\Users\\secret"));
+
+        for leaky in [
+            "synthetic-never-forward-this-body",
+            "https://example.com/signed?wps_sid=secret",
+            "WPS option cookie=wps_sid=secret",
+            "WPS local folder missing: C:\\Users\\Alice\\Secret",
+        ]{
+            let e=tag(Stage::Options,anyhow::anyhow!(leaky));
+            let p=payload_with_error(classify(Stage::Options,&e),&e);
+            assert!(!p.to_string().contains("secret"),"leaked in {p}");
+            assert!(!p.to_string().contains("never-forward"),"leaked in {p}");
+        }
     }
 }
 

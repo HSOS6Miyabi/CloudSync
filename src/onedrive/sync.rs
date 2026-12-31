@@ -557,11 +557,22 @@ impl Sync {
                                 crate::sync_autorepair::ErrorKind::AuthExpired => {
                                     self.drive.invalidate_cached_token();
                                 }
-                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
+                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor
+                                | crate::sync_autorepair::ErrorKind::NetworkOrTransport
+                                | crate::sync_autorepair::ErrorKind::RateLimitOrService
+                                | crate::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
                                     self.state.snapshot = None;
                                 }
                                 crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                    if let Some(path) = self.reloader.storage_path().map(Path::to_path_buf) {
+                                        if let Ok(mut cfg) = Config::read(&path) {
+                                            let _ = crate::sync_autorepair::auto_repair_storage_config(&path, Some(&self.state.workspace.state), &mut cfg);
+                                        }
+                                    }
                                     let _ = self.reload_transforms_if_changed();
+                                }
+                                crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
+                                    self.badges.clear();
                                 }
                                 _ => {}
                             }
