@@ -33,7 +33,12 @@ fn file_size(item: &Item) -> Result<u64> {
 
 impl Drive {
     pub fn open(config: &crate::remote_store::Config) -> Result<Self> {
-        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(
+        Self::open_with_storage(config, None)
+    }
+    pub fn open_with_storage(config: &crate::remote_store::Config, storage_path: Option<&Path>) -> Result<Self> {
+        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            storage_path,
+            &config.backend,
             &config.options,
             &config.credentials,
         )?

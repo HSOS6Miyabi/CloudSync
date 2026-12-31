@@ -393,6 +393,8 @@ impl Drive {
         };
         let controls = ControlFiles::new(&w.state);
         let mut review = crate::sync_decision::Review::default();
+        let mut auto_repair = crate::sync_autorepair::AutoRepair::new("google-drive", w.state.clone());
+        let mut backoff = crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
         let mut paused = false;
         let mut token = None;
         let mut last_error = false;
@@ -439,10 +441,55 @@ impl Drive {
                         Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
                     }
                 }
-                let result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
+                let mut result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
+                let mut auto_retries = 0u32;
+                while let Err(ref e) = result {
+                    if once || auto_retries >= 3 {
+                        break;
+                    }
+                    let delay = match auto_repair.plan(e) {
+                        crate::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
+                            match kind {
+                                crate::sync_autorepair::ErrorKind::AuthExpired => {
+                                    client.invalidate_cached_token();
+                                }
+                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
+                                    token = None;
+                                    if let Ok(idx) = index::Index::open(&w, &scope, &account) {
+                                        let _ = idx.clear_change_state();
+                                    }
+                                }
+                                crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                    if let Ok(Some(cfg)) = reloader.reload_if_changed() {
+                                        if let Ok(next) = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
+                                            transforms = next.map(std::sync::Arc::new);
+                                            badges.clear();
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            delay
+                        }
+                        crate::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => break,
+                        crate::sync_autorepair::RepairDecision::Escalate { .. } => break,
+                    };
+                    auto_retries += 1;
+                    if controls.stop_pending().unwrap_or(true) {
+                        break;
+                    }
+                    cloudsync_transfer_io::sleep(delay);
+                    local_rx.clear();
+                    if let Some(obs) = &observer {
+                        let _ = obs.take(false);
+                    }
+                    result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
+                }
                 match result {
                     Ok(()) => {
                         last_error = false;
+                        backoff.record_ok();
+                        auto_repair.record_ok();
                         if cfg!(windows) && crate::cloud::owned_root(&w.root).unwrap_or(false) {
                             if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
                                 if let Ok(base) = idx.load() {
@@ -465,6 +512,7 @@ impl Drive {
                     Err(e) if once => return Err(e),
                     Err(e) => {
                         last_error = true;
+                        backoff.record_err();
                         sync_protocol::emit_sync_error(&format!("{e:#}"));
                     }
                 }
@@ -473,7 +521,11 @@ impl Drive {
                 return Ok(());
             }
             let wait_started = Instant::now();
-            let mut wait_dur = Duration::from_secs(interval);
+            let mut wait_dur = if paused {
+                Duration::from_secs(interval)
+            } else {
+                backoff.next_wait(Duration::from_secs(interval))
+            };
             if !paused {
                 if let Some(due) = crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&w.state) {
                     wait_dur = wait_dur.min(due.max(Duration::from_millis(250)));

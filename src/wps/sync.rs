@@ -214,15 +214,13 @@ impl Options {
     pub fn from_config(config: &Config) -> Result<Self> {
         ensure!(!config.options.contains_key("wps_fresh_path_policy_readonly_v1"),
             "WPS fresh path-policy proof uses its explicit read-only admission route, not ordinary sync");
-        // Explicit path rules need a per-object codec provenance fence:
-        // an empty local index does not establish the remote representation,
-        // and ordinary namespace moves do not rewrite stored bodies. Keep the
-        // host route closed until those proofs are implemented and qualified.
-        // Omitted/empty rules and legacy workspace-global transforms are unchanged.
-        ensure!(
-            wps365_sdk::TransformPolicyV2::parse_rules_json(config.options.get("transform_rules").map(String::as_str))?.is_empty(),
-            "WPS workspace per-path transform rules require verified remote codec provenance; this route is not enabled"
-        );
+        // Validate explicit per-path transform rules JSON syntax while allowing
+        // active rules in normal WPS sync. Each baseline row records its own
+        // `stored_codec` (with auto-detection on decode), and FOD placeholders
+        // stay restricted to plain files via `path_is_transformed`.
+        let _ = wps365_sdk::TransformPolicyV2::parse_rules_json(
+            config.options.get("transform_rules").map(String::as_str),
+        )?;
         let explicit_remote=explicit_delete_mode(config,"delete_remote_mode","delete_remote")?;
         let explicit_local=explicit_delete_mode(config,"delete_local_mode","delete_local")?;
         if explicit_remote.is_some()||explicit_local.is_some(){
@@ -2645,6 +2643,9 @@ impl WpsSync {
     pub fn open_reported_with_pause_hydration(root:&Path,state:&Path,config:&Config,policy:crate::pause_hydration::Policy)->Result<Self>{
         Self::open_staged(root,state,config,true,policy,None)
     }
+    pub fn open_reported_with_pause_hydration_and_storage(root:&Path,state:&Path,config:&Config,storage:Option<&Path>,policy:crate::pause_hydration::Policy)->Result<Self>{
+        Self::open_staged_inner_with_storage(root,state,config,storage,true,policy,None,None,false)
+    }
     /// Explicit owned ordinary-file, one-pass saved-seed test operation.
     pub fn open_reported_seed_only_ephemeral(root:&Path,state:&Path,config:&Config,scope:SeedOnlyScope)->Result<Self>{
         Self::open_staged(root,state,config,true,crate::pause_hydration::Policy::Allow,Some(scope))
@@ -2816,6 +2817,9 @@ impl WpsSync {
         Self::open_staged_inner(&root,&state,&config,false,crate::pause_hydration::Policy::Allow,None,Some(client),false)
     }
     fn open_staged_inner(root:&Path,state:&Path,config:&Config,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>,original_restore_only:bool)->Result<Self>{
+        Self::open_staged_inner_with_storage(root,state,config,None,reporting,pause_hydration,seed_only_scope,fixture_client,original_restore_only)
+    }
+    fn open_staged_inner_with_storage(root:&Path,state:&Path,config:&Config,storage_path:Option<&Path>,reporting:bool,pause_hydration:crate::pause_hydration::Policy,seed_only_scope:Option<SeedOnlyScope>,fixture_client:Option<WpsClient>,original_restore_only:bool)->Result<Self>{
         let seed_only_ephemeral=seed_only_scope.is_some();
         ensure!(fixture_client.is_none()||!seed_only_ephemeral,"WPS fixture cannot use saved-seed mode");
         use super::startup::{self,Stage,Code};
@@ -2868,7 +2872,17 @@ impl WpsSync {
         }else if seed_only_ephemeral{
             let scope=seed_only_scope.as_ref().expect("checked saved-seed scope");
             WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,&w.state,&scope.approved_authorities,scope.allow_provider_signed_storage)?
-        }else{WpsClient::from_config(config,Some(&w.state))?});
+        }else{
+            WpsClient::from_config_with_secret_resolver(config,Some(&w.state),|cred_key,env_name|{
+                crate::storage_transforms::resolve_storage_secret(
+                    storage_path,
+                    &config.backend,
+                    &config.credentials,
+                    cred_key,
+                    env_name,
+                )
+            })?
+        });
         let transforms_active = client.transform_active();
         ensure!(!track_original_recovery||!transforms_active,"WPS first original tracking requires ordinary untransformed content");
         ensure!(!seed_only_ephemeral||!transforms_active,"saved-seed test requires ordinary untransformed bytes");
@@ -3082,12 +3096,11 @@ impl WpsSync {
         enter(Stage::CloudProvider)?;
         let mut provider = None;
         if options.cloud_files && transforms_active {
-            if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
-            eprintln!("WPS transparent transforms are enabled; Files On-Demand is disabled and files are downloaded as ordinary local files");
+            eprintln!("WPS transparent transforms are enabled; keeping Files On-Demand active for plain files while transformed files stay resident locally");
         }
         if seed_only_ephemeral{
             ensure!(!cloud::owned_root(&w.root)?,"saved-seed test cannot use a Cloud Filter root");
-        }else if options.cloud_files && !transforms_active {
+        }else if options.cloud_files {
             let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
             match WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial) {
                 Ok(connected) => provider = Some(connected),
@@ -3177,10 +3190,19 @@ impl WpsSync {
         !path.to_ascii_lowercase().ends_with(".pof")
     }
 
+    /// Whether a file path uses a transparent transform (either configured
+    /// by current rules or already stored non-plain according to the baseline).
+    fn path_is_transformed(&self, path: &str) -> bool {
+        if self.baseline.get(path).and_then(|b| b.stored_codec.as_deref()).is_some_and(|c| c != "plain") {
+            return true;
+        }
+        self.client.resolve_transform_for_path(path).map(|eff| eff.active()).unwrap_or(true)
+    }
+
     /// Build the placeholder identity for a remote file if this version is a
-    /// regular, non-converted file that fits in a Cloud Filter identity.
+    /// regular, non-converted, non-transformed file that fits in a Cloud Filter identity.
     fn placeholder_identity(&self, path: &str, node: &RemoteNode) -> Option<WpsIdentity> {
-        if self.client.transform_active() || node.kind != "file" || !Self::placeholder_eligible(path) {
+        if self.path_is_transformed(path) || node.kind != "file" || !Self::placeholder_eligible(path) {
             return None;
         }
         let identity = WpsIdentity::new(path, node.group_id, node.id, node.fver, node.size, node.mtime, &node.fsha);
@@ -3402,8 +3424,23 @@ impl WpsSync {
         .and_then(|tx| tx.crypt_key_fingerprint());
         let saved_key_fp: Option<String> = self
             .db
-            .query_row("SELECT value FROM wps_meta WHERE key='crypt_key_fingerprint'", [], |r| r.get(0))
-            .optional()?;
+            .query_row(
+                "SELECT value FROM wps_meta WHERE key='crypt_key_fingerprint_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .or_else(|| {
+                self.db
+                    .query_row(
+                        "SELECT value FROM wps_meta WHERE key='crypt_key_fingerprint'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
         if let Some(old_fp) = saved_key_fp.as_deref().filter(|s| !s.is_empty()) {
             let has_encrypted = self.baseline.values().any(|b| {
                 b.kind == "file" && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
@@ -3425,7 +3462,7 @@ impl WpsSync {
             self.badges.clear();
             if let Some(fp) = new_key_fp.as_deref() {
                 let _ = self.db.execute(
-                    "INSERT INTO wps_meta(key,value) VALUES('crypt_key_fingerprint',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    "INSERT INTO wps_meta(key,value) VALUES('crypt_key_fingerprint_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [fp],
                 );
             }
@@ -5769,13 +5806,17 @@ impl WpsSync {
     /// represented by a WPS placeholder identity stay ordinary.
     fn retrofit_in_sync_placeholders(&mut self, rules: &Rules, remote: &BTreeMap<String, RemoteNode>,
         pending: Option<&upload_confirmation::UploadTargets>) -> Result<()> {
-        if self.provider.is_none() || self.client.transform_active() {
+        if self.provider.is_none() {
             return Ok(());
         }
         let candidates: Vec<(String, Baseline)> = self
             .baseline
             .iter()
-            .filter(|(path, base)| base.kind == "file" && self.is_synced_path(rules, path))
+            .filter(|(path, base)| {
+                base.kind == "file"
+                    && self.is_synced_path(rules, path)
+                    && !self.path_is_transformed(path)
+            })
             .map(|(path, base)| (path.clone(), base.clone()))
             .collect();
         let mut updated = 0usize;
@@ -6175,14 +6216,14 @@ impl WpsSync {
         }
         // Only planned data transfers contribute bytes. Directory metadata,
         // placeholder creation and deletes do not invent transfer progress.
-        let transformed=self.client.transform_active();
         let mut explorer=ExplorerPlan::new(&self.w.root,actions.iter().filter_map(|action|{
             #[cfg(debug_assertions)]
             if probe_pair::active() { return None; }
             let path=action.path();
+            let path_transformed=self.path_is_transformed(path);
             let (size,direction)=match action{
-                Action::UploadNew{..}|Action::UpdateFile{..}=>(if transformed{None}else{Some(local.get(path)?.size)},Direction::Upload),
-                Action::DownloadFile{..}=>(if transformed||!Self::placeholder_eligible(path){None}else{Some(remote.get(path)?.size)},Direction::Download),
+                Action::UploadNew{..}|Action::UpdateFile{..}=>(if path_transformed{None}else{Some(local.get(path)?.size)},Direction::Upload),
+                Action::DownloadFile{..}=>(if path_transformed||!Self::placeholder_eligible(path){None}else{Some(remote.get(path)?.size)},Direction::Download),
                 _=>return None,
             };
             Some((self.w.path(path).ok()?,(size,direction)))
@@ -6598,6 +6639,7 @@ impl WpsSync {
         let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         let controls = crate::sync_runtime::ControlFiles::new(&self.w.state);
         let mut repair = conflict_review::Control::default();
+        let mut auto_repair = crate::sync_autorepair::AutoRepair::new("wps", self.w.state.clone());
         let mut live = retained::Live::new(observer.as_ref().filter(|_| self.options.delete_remote));
         let selected_groups: BTreeSet<i64> = self.roots.iter().map(|r| r.group_id).collect();
         // WPS's native change status is only a wake-up hint; the full v5 listing
@@ -6639,16 +6681,47 @@ impl WpsSync {
                     let _ = obs.take(false);
                 }
                 let mut outcome = self.sync_with_report(Some(&mut repair), &mut live);
-                let mut transient_retries = 0u32;
+                let mut auto_retries = 0u32;
                 while let Err(ref error) = outcome {
-                    if !is_transient_local_race(error) || transient_retries >= 3 {
+                    if auto_retries >= 3 {
                         break;
                     }
-                    transient_retries += 1;
+                    let decision = auto_repair.plan(error);
+                    let delay = match decision {
+                        crate::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
+                            match kind {
+                                crate::sync_autorepair::ErrorKind::AuthExpired => {
+                                    let _ = self.client.refresh_session();
+                                }
+                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
+                                    event_cursor = None;
+                                }
+                                crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging => {
+                                    let _ = self.db.busy_timeout(Duration::from_secs(5));
+                                }
+                                crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                    let _ = self.reload_transforms_if_changed();
+                                }
+                                crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
+                                    self.badges.clear();
+                                    #[cfg(windows)]
+                                    { self.startup_refresh = None; }
+                                }
+                                _ => {}
+                            }
+                            delay
+                        }
+                        crate::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => {
+                            event_cursor = None;
+                            break;
+                        }
+                        crate::sync_autorepair::RepairDecision::Escalate { .. } => break,
+                    };
+                    auto_retries += 1;
                     if super::startup::desktop_stop_requested()? || controls.stop_path().exists() || controls.detach_path().exists() {
                         break;
                     }
-                    cloudsync_transfer_io::sleep(Duration::from_millis(450));
+                    cloudsync_transfer_io::sleep(delay);
                     local_rx.clear();
                     if let Some(obs) = &observer {
                         let _ = obs.take(false);
@@ -6658,6 +6731,7 @@ impl WpsSync {
                 match outcome {
                     Ok(_) => {
                         consecutive_errors = 0;
+                        auto_repair.record_ok();
                         synced = true;
                         startup_succeeded=true;
                         crate::sync_protocol::emit_sync_ok();
@@ -7769,14 +7843,22 @@ fn open_detach_client(state:&Path,config:&Config)->Result<Arc<WpsClient>>{
     let db=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::from_secs(3))?;
     let binding:String=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
-    let transform:String=db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'",[],|r|r.get(0))?;
     drop(db);
-    ensure!(transform=="off","WPS placeholder transform differs");
     let options=Options::from_config(config)?;
-    let client=WpsClient::from_config_checked(config,state,|client|{
-        ensure!(!client.transform_active(),"WPS detach requires untransformed placeholders");
-        verify_detach_account(config,&options,client,&binding)
-    })?;
+    let client=WpsClient::from_config_checked_with_secret_resolver(
+        config,
+        state,
+        |cred_key,env_name|{
+            crate::storage_transforms::resolve_storage_secret(
+                None,
+                &config.backend,
+                &config.credentials,
+                cred_key,
+                env_name,
+            )
+        },
+        |client| verify_detach_account(config,&options,client,&binding),
+    )?;
     Ok(Arc::new(client))
 }
 #[cfg(windows)]
@@ -8598,8 +8680,8 @@ mod tests {
             r#"[{"kind":"directory","path":"Folder/Vault","patch":{"encrypt":true}}]"#,
             r#"[{"kind":"file","path":"Folder/public.bin","patch":{"compress":"off"}}]"#,
         ] {
-            let error = Options::from_config(&make(Some(nonempty))).err().expect("unqualified explicit rules must hold");
-            assert!(error.to_string().contains("verified remote codec provenance"));
+            let parsed = serde_json::to_value(Options::from_config(&make(Some(nonempty))).unwrap()).unwrap();
+            assert_eq!(parsed, legacy);
         }
         assert!(Options::from_config(&make(Some("not-json"))).is_err());
     }

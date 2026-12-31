@@ -136,6 +136,10 @@ impl Http {
         self.auth.attach_token_cache(path);
     }
 
+    pub(super) fn invalidate_cached_token(&self) {
+        self.auth.invalidate_access();
+    }
+
     fn graph_url(&self, value: &str) -> Result<Url> {
         let url = absolute(value)?;
         ensure!(

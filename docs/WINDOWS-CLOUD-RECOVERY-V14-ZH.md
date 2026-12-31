@@ -316,3 +316,36 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 - 静态与安装器自测：`transfer-io-policy.ps1`、`no-classic-messageboxes.ps1`、`no-classic-notifications.ps1`、`windows-modern-menu-manifest.ps1`（51 项断言）、`windows-machine-installer-smoke.ps1 -SelfTest`（91 项）全部通过。
 - **工作流程规则**：已将「并行测试与编译发版」写入 `AGENTS.md`。
 - **尚未验证 / 待办**：未在本机安装覆盖或触碰 `F:` 同步盘；WPS 真实账号线上端到端、OneDrive / Google Drive / Direct 真实账号实盘、以及非 WPS 后端的云占位符缩略图媒体服务（当前本地落盘文件走系统 WIC/Shell 缩略图，云端媒体服务仅覆盖 WPS）仍列入待办。
+
+## `v14-fix6` — 修复 `options-invalid` 启动死循环 & 全驱动统一自动修复引擎
+
+- **安装包（未签名 x64）**：`target/p0-20261231/win-package-dist-shared-v14-fix6/CloudSync-Setup-0.1.4-x64.exe`（SHA-256：`3d048c42290b7b5fa47559b621d97a897ea8e1a079ad1037e0c9b6c16b1b8317`）
+- **匹配符号归档**：`target/p0-20261231/v14-fix6-symbols/cloudsync.pdb`
+- **关键二进制校验**：
+  - `cloudsync.exe`（`release-fast`）：`2EE3BAD7F53FCD7FD58CEB2C77DDBF05B558C827A5EAA90C0C57EE06B16F0E03`
+  - `CloudSyncDesktop.exe`（Release）：`7185CF79C4ABCB17FB6C2F19FC0CC7AA70276EE46863606F401FF9A39586B4F8`
+  - 暂存目录核对：0 个 `.pdb`、0 个测试 `.exe`。
+
+### 根因（用户反馈的 `options-invalid` / `代理退出，代码 1` 循环）
+
+- 直接原因是早期残留的硬性拦截门禁：启用目录/文件前处理规则后，配置中写入了非空 `transform_rules`，重启时 `src/wps/sync.rs` 的 `Options::from_config`（及 `sdk/rust/src/sync.rs` 的 `Syncer::open`）无条件拒绝非空 `transform_rules`，在 `Stage::Options` 直接报 `options-invalid` 退出。
+- 同类普查还在 **OneDrive**（`src/onedrive/mod.rs`）、**Google Drive**（`src/google_drive/http.rs`）、**WPS 云端媒体服务**（`src/wps/media.rs`）、**WPS 挂载桥**（`src/vfs_mount/wps_bridge.rs`）和 **WPS 按需文件连接** 发现 5 处同类问题并一并修复：
+  1. `src/wps/sync.rs`：移除 `Options::from_config` 的非空 `transform_rules` 硬拦截（保留 JSON 语法校验）；新增 `open_reported_with_pause_hydration_and_storage` 通过 `WpsClient::from_config_with_secret_resolver` 冷启动读取 Windows DPAPI 密钥；当 `options.cloud_files=true` 且启用前处理器时**不再注销同步根**，改为按文件 `path_is_transformed(path)` 决定占位符/普通文件，保留云端状态与 Explorer `#241–#245` 角标；`finish_upload` 仅在 `stored_codec == "plain"` 时标记占位符，已转换文件自动退回普通本地文件；统一 `crypt_key_fingerprint_v1` 键名；`open_detach_client` 支持带转换工作区安全断开。
+  2. `sdk/rust/src/{client,ops,sync}.rs`：新增 `from_config_with_secret_resolver` 与 `from_config_checked_with_secret_resolver`；`upload_connection_test_observed` 与 `ops.rs` 下载回读改为传入相对路径；移除 `Syncer::open` 旧 `transform_policy().is_none()` 硬拦截。
+  3. `src/wps/media.rs` & `src/vfs_mount/wps_bridge.rs`：冷启动接入 DPAPI 密钥解析；挂载桥补充路径感知 `read_range_for_path` / `upload_file_for_path`（调用 `upload_file_for_path_with_stats`）/ `logical_size_for_path`。
+  4. `src/onedrive/{mod,auth,http,sync}.rs`：允许 `transform_*` / `extension_map` 选项与 `transform_*` 凭据键；新增 `invalidate_cached_token` 与 `open_with_storage`。
+  5. `src/google_drive/{http,store}.rs`：允许 `transform_*` / `extension_map` 选项并在凭据校验中过滤 `transform_*`；新增 `Drive::open_with_storage`。
+
+### 全驱动统一自动修复引擎（`src/sync_autorepair.rs`）
+
+- **启动前配置自动修复（`auto_repair_storage_config`）**：覆盖 WPS、OneDrive、Google Drive、Direct（WebDAV/S3/FTP/FTPS/SFTP）。自动修复空/`[]`/（仅在索引无加密行时）损坏的 `transform_rules` 与 `transform_write_levels`（修复前备份原始 JSON）、`transform_compress_level`（gzip `1..=9`、zstd `1..=22`）、`check_seconds`（`10..=86400`）、`conflict_policy`、`thumbnail_policy`、布尔选项、保守填充缺失删除布尔值、`scope` 空白/大小写、`transform_split_chunk_mib`（对齐 4 MiB 倍数）、`transform_split_threshold_mib`、`extension_map`、`account_type`。**红线**：索引存在加密行时绝不移除/关闭加密配置；绝不把空的 `folders` 静默扩为整盘 `drive`。
+- **运行时错误分类与熔断恢复（`AutoRepair`）**：接入 WPS、OneDrive、Google Drive（补充 `RetryBackoff`）、Direct、Native（补充 `RetryBackoff`）。涵盖 11 类错误（瞬时本地占用/竞态退避重试、401 会话/令牌刷新、410 游标重置、SQLite 忙等待与仅清理 `work/*.tmp` 过期暂存、409/429/5xx/网络压制降并发与指数退避、单次只读上传待核对、配置热重载、Cloud Filter 壳状态刷新），而冲突、加密密钥变更、SFTP 主机密钥拒信、WebDAV/S3 未决发布、配额/类型拒绝等一律 `Escalate`，零破坏性自动改动。
+- **桌面端事件展示（`src/sync_protocol.rs`、`windows/main.cpp`）**：新增 `AUTO REPAIR` 生命周期事件（CSAE v1），桌面端以脱敏中/英文记录写入活动日志，不泄露密钥或原始路径。
+
+### 验证结果（并行编译打包与测试）
+
+- 静态与安装器自检：`transfer-io-policy.ps1`、`no-classic-messageboxes.ps1`、`no-classic-notifications.ps1`、`windows-machine-installer-smoke.ps1 -SelfTest`（91 项）全部通过。
+- `sdk/rust`：`transform_policy`、`explicit_path_policy`、`automatic_syncer_holds_active_path_rules_before_state_or_request` **8/8** 通过。
+- Rust 单元测试（`--features webdav-http3`）：`sync_autorepair`、`sync_protocol`、`wps::sync::tests`、`onedrive::tests`、`google_drive::http::tests` **38/38** 通过。
+- `CloudSyncDesktop.exe` Release（VS 2026）与 `cloudsync.exe` `release-fast`（`--features webdav-http3`）均编译成功；`v14-fix6` 安装包已打包并核对哈希。
+- **待补充 / 未验证**：本轮 `wps_mock` 回环测试结果待回执补记；未在本机安装覆盖或触碰 `F:` 同步盘；WPS / OneDrive / Google Drive / Direct 真实账号实盘仍待人工/实盘验收。

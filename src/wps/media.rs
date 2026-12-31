@@ -161,8 +161,20 @@ impl WpsMediaService {
         ensure!(config.backend == "wps", "cloud thumbnail service requires a WPS storage configuration (backend 'wps')");
         let policy = ThumbnailPolicy::from_config(&config).context("resolve WPS thumbnail_policy")?;
         let options = CloudMediaOptions::from_config(&config).context("resolve WPS cloud thumbnail media options")?;
-        let client = wps365_sdk::WpsClient::from_config(&config, Some(state))
-            .context("initialize WPS client for cloud thumbnails and properties")?;
+        let client = wps365_sdk::WpsClient::from_config_with_secret_resolver(
+            &config,
+            Some(state),
+            |cred_key, env_name| {
+                crate::storage_transforms::resolve_storage_secret(
+                    Some(storage_config),
+                    &config.backend,
+                    &config.credentials,
+                    cred_key,
+                    env_name,
+                )
+            },
+        )
+        .context("initialize WPS client for cloud thumbnails and properties")?;
         // Per-file untransformed verification happens in `lookup_baseline` using
         // each row's persisted `stored_codec` (with legacy `transform_fingerprint`
         // fallback for older rows). When workspace transforms are active, plain

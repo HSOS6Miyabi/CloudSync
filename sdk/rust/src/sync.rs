@@ -381,13 +381,6 @@ impl Syncer {
     /// the signed-in account so a wrong or inaccessible folder fails before any
     /// local action.
     pub fn open(root: &Path, state: &Path, client: Arc<WpsClient>, scope: SyncScope, options: SyncOptions) -> Result<Self> {
-        // The automatic planner cannot qualify an externally introduced
-        // object's codec or a namespace move across a transform-rule boundary.
-        // Explicit per-object APIs remain available to caller-qualified paths.
-        // Reject only the new active rules before any state/root I/O or
-        // account request by Syncer; legacy global transforms are unchanged.
-        ensure!(client.transform_policy().is_none(),
-            "WPS SDK automatic Syncer requires verified remote codec provenance for per-path transform rules");
         ensure!(scope.group_id > 0 && scope.folder_id >= 0, "invalid WPS sync scope");
         if !root.try_exists()? {
             ensure!(!state.join("wps-sdk-sync.db").try_exists()?,

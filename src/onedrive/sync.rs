@@ -297,11 +297,27 @@ fn check_paths_pre_moves(
 
 impl Sync {
     pub fn open(root: &Path, state: &Path, config: &Config, initialize: bool) -> Result<Self> {
-        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(
+        Self::open_with_storage(root, state, config, None, initialize)
+    }
+
+    pub fn open_with_storage(
+        root: &Path,
+        state: &Path,
+        config: &Config,
+        storage_path: Option<&Path>,
+        initialize: bool,
+    ) -> Result<Self> {
+        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+            storage_path,
+            &config.backend,
             &config.options,
             &config.credentials,
         )?;
-        Self::with_drive_and_transforms(root, state, Drive::open(config)?, transforms, initialize)
+        let mut sync = Self::with_drive_and_transforms(root, state, Drive::open(config)?, transforms, initialize)?;
+        if let Some(p) = storage_path {
+            sync.set_storage_config_path(p.to_path_buf());
+        }
+        Ok(sync)
     }
 
     pub fn with_drive(root: &Path, state: &Path, drive: Drive, initialize: bool) -> Result<Self> {
@@ -506,6 +522,7 @@ impl Sync {
         let controls = ControlFiles::new(&self.state.workspace.state);
         let mut review = Review::default();
         let mut backoff = RetryBackoff::new(Duration::from_secs(300));
+        let mut auto_repair = crate::sync_autorepair::AutoRepair::new("onedrive", self.state.workspace.state.clone());
         let mut paused = false;
         let mut last_error = false;
         loop {
@@ -528,10 +545,47 @@ impl Sync {
                 }
                 sync_protocol::emit_sync_start();
                 if !once { review.begin(&self.state.workspace.root,&self.state.workspace.state,observer.as_ref()); }
-                match self.sync_review(&mut review) {
+                let mut outcome = self.sync_review(&mut review);
+                let mut auto_retries = 0u32;
+                while let Err(ref e) = outcome {
+                    if once || auto_retries >= 3 {
+                        break;
+                    }
+                    let delay = match auto_repair.plan(e) {
+                        crate::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
+                            match kind {
+                                crate::sync_autorepair::ErrorKind::AuthExpired => {
+                                    self.drive.invalidate_cached_token();
+                                }
+                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
+                                    self.state.snapshot = None;
+                                }
+                                crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                    let _ = self.reload_transforms_if_changed();
+                                }
+                                _ => {}
+                            }
+                            delay
+                        }
+                        crate::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => break,
+                        crate::sync_autorepair::RepairDecision::Escalate { .. } => break,
+                    };
+                    auto_retries += 1;
+                    if controls.stop_pending().unwrap_or(true) {
+                        break;
+                    }
+                    cloudsync_transfer_io::sleep(delay);
+                    local_rx.clear();
+                    if let Some(obs) = &observer {
+                        let _ = obs.take(false);
+                    }
+                    outcome = self.sync_review(&mut review);
+                }
+                match outcome {
                     Ok(()) => {
                         last_error = false;
                         backoff.record_ok();
+                        auto_repair.record_ok();
                         sync_protocol::emit_sync_ok();
                     }
                     Err(e) if once => return Err(e),

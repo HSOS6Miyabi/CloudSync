@@ -529,7 +529,7 @@ fn connection_test_with_payload(client:&WpsClient,group_id:i64,parent_id:i64,sco
     verify_connection_test_metadata(&metadata,&observation,group_id,parent_id,&name).map_err(|_|connection_test_failure(&name,"committed-metadata",None))?;
     let directory = tempfile::tempdir().map_err(|_|connection_test_failure(&name,"readback",None))?;
     let verify = (|| -> Result<()> {
-        let download = client.download_to(group_id, uploaded.id, directory.path()).with_context(|| format!("download WPS test object {name}"))?;
+        let download = client.download_to_for_path(group_id, uploaded.id, &name, directory.path()).with_context(|| format!("download WPS test object {name}"))?;
         ensure!(download.size == payload.len() as u64 && download.hash == model::digest(&payload), "WPS test object read-back differs from uploaded content");
         Ok(())
     })();

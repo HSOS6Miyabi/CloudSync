@@ -6255,6 +6255,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                line.starts_with("SYNC STATUS ")||line.starts_with("SYNC ERROR")||
                line.starts_with("SYNC SUMMARY ")||line.starts_with("ACTIVITY ")||
                line.starts_with("TRANSFER ")||line.starts_with("STARTUP ERROR ")||
+               line.starts_with("AUTO REPAIR ")||
                line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR")||
                line.starts_with("PROVIDER NOTICE ");
     }
@@ -6270,6 +6271,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     else if(ev==L"sync_ok")handle_line("SYNC OK",advisoryAuthority);
                     else if(ev==L"sync_paused")handle_line("SYNC PAUSED",advisoryAuthority);
                     else if(ev==L"sync_resumed")handle_line("SYNC RESUMED",advisoryAuthority);
+                    else if(ev==L"auto_repair")handle_line("AUTO REPAIR "+frame.payload_utf8,advisoryAuthority);
                     else if(ev==L"detach_start")handle_line("DETACH START",advisoryAuthority);
                     else if(ev==L"detach_ok")handle_line("DETACH OK",advisoryAuthority);
                     break;
@@ -6418,6 +6420,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!current_wps_diagnostic_child()&&line.starts_with("SYNC SFTP CAPABILITIES ")){read_sftp_capabilities(line);return;}
         if(!current_wps_diagnostic_child()&&line.starts_with("SYNC RETAINED ")){read_retained_remote_event(line);return;}
         if(line.starts_with("SYNC HYDRATION POLICY ")){read_pause_hydration_actual(line.substr(sizeof("SYNC HYDRATION POLICY ")-1));return;}
+        if(line.starts_with("AUTO REPAIR ")){
+            try{
+                auto event=Windows::Data::Json::JsonObject::Parse(to_hstring(line.substr(12)));
+                auto cat=capped_text(std::wstring(event.GetNamedString(L"category",L"")),64);
+                auto act=capped_text(std::wstring(event.GetNamedString(L"action",L"")),64);
+                if(!cat.empty()||!act.empty()){
+                    add_log(ui::chinese()
+                        ? L"已自动尝试修复同步问题："+cat+L"（"+act+L"）"
+                        : L"Auto-repair attempted for sync issue: "+cat+L" ("+act+L")");
+                }
+            }catch(...){}
+            return;
+        }
         using Windows::Data::Json::JsonObject;
         using StartupKind=wps_startup_ui::Kind;
         std::optional<StartupKind> startupKind;

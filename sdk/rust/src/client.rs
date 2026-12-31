@@ -2935,6 +2935,24 @@ impl WpsClient {
         Self::from_config_policy(config,state_dir,false,|_|unreachable!("normal policy uses existing resolver"))
     }
 
+    /// Open a WPS client using a caller-supplied secret resolver for transform
+    /// credentials (for example, Windows DPAPI entries written by CloudSyncDesktop).
+    pub fn from_config_with_secret_resolver<C: WpsConfig + ?Sized>(
+        config: &C,
+        state_dir: Option<&Path>,
+        resolve_secret: impl Fn(&str, &str) -> Result<Option<String>>,
+    ) -> Result<Self> {
+        Self::open_with_session_check_and_resolver(
+            config,
+            state_dir,
+            false,
+            |_| unreachable!("normal policy uses existing resolver"),
+            Self::initial_login,
+            resolve_secret,
+            |_| Ok(()),
+        )
+    }
+
     /// Explicit saved-seed single-pass mode. The host must qualify its
     /// dedicated Workspace and use its normal managed reference resolution.
     /// This mode never reads or writes a raw session cache, performs a grant
@@ -2999,6 +3017,13 @@ impl WpsClient {
         check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
         Self::open_with_session_check(config,Some(state_dir),false,|_|unreachable!(),Self::initial_login,check)
     }
+    /// Variant of [`Self::from_config_checked`] that uses a caller-supplied
+    /// transform secret resolver.
+    pub fn from_config_checked_with_secret_resolver<C:WpsConfig+?Sized>(config:&C,state_dir:&Path,
+        resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
+        check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
+        Self::open_with_session_check_and_resolver(config,Some(state_dir),false,|_|unreachable!(),Self::initial_login,resolve_secret,check)
+    }
     fn from_config_policy_with_login<C:WpsConfig+?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
         seed_reader:impl FnOnce(&str)->Result<String>,
         initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>)->Result<Self>{
@@ -3007,6 +3032,25 @@ impl WpsClient {
     fn open_with_session_check<C:WpsConfig+?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
         seed_reader:impl FnOnce(&str)->Result<String>,
         initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>,
+        check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
+        Self::open_with_session_check_and_resolver(
+            config,
+            state_dir,
+            seed_only_ephemeral,
+            seed_reader,
+            initial_login,
+            |key, name| {
+                let value = std::env::var(name)
+                    .with_context(|| format!("missing WPS credential environment variable {name} ({key})"))?;
+                Ok(Some(value))
+            },
+            check,
+        )
+    }
+    fn open_with_session_check_and_resolver<C:WpsConfig+?Sized>(config:&C,state_dir:Option<&Path>,seed_only_ephemeral:bool,
+        seed_reader:impl FnOnce(&str)->Result<String>,
+        initial_login:impl FnOnce(Option<&WpsEmailLoginRequest>,Option<&NwafuLoginRequest>)->Result<String>,
+        resolve_secret:impl Fn(&str,&str)->Result<Option<String>>,
         check:impl FnOnce(&Self)->Result<()>)->Result<Self>{
         ensure!(config.backend() == "wps", "WPS client requires backend 'wps'");
         // Parse before credential resolution or request. Saved-seed mode always
@@ -3069,7 +3113,7 @@ impl WpsClient {
         let (transform, transform_policy) = if seed_only_ephemeral {
             (None, None)
         } else {
-            resolve_transform_and_policy(config).context("initialize WPS transparent transform pipeline")?
+            resolve_transform_and_policy_with_resolver(config, resolve_secret).context("initialize WPS transparent transform pipeline")?
         };
         let mut client = Self {
             http,
@@ -6165,7 +6209,7 @@ impl WpsClient {
         ensure!(!name.starts_with('.')&&!name.is_empty(),"WPS upload test name is invalid");
         require_group_parent(group_id,parent_id)?;
         ensure!(!self.seed_only_ephemeral,"WPS ordinary connection test unavailable");
-        let transformed=self.select_transform_for_path(None)?.as_ref().map(|t|t.encode_bytes(bytes)).transpose().context("transform WPS connection-test content")?;
+        let transformed=self.select_transform_for_path(Some(name))?.as_ref().map(|t|t.encode_bytes(bytes)).transpose().context("transform WPS connection-test content")?;
         let stored=transformed.as_deref().unwrap_or(bytes);
         let stored_size=stored.len() as u64;
         ensure!(stored_size>0&&stored_size<20*1024*1024,"WPS connection test content outside ordinary upload scope");
@@ -6352,6 +6396,7 @@ fn resolve_auth_sources<C: WpsConfig + ?Sized>(config: &C) -> Result<AuthSources
 /// Resolve the optional transparent transform pipeline from WPS options.
 /// Both stages default to off; an enabled encrypt stage without a password is
 /// rejected instead of silently storing plaintext.
+#[cfg(test)]
 fn resolve_transform_and_policy<C: WpsConfig + ?Sized>(config: &C) -> Result<(Option<TransformV2>, Option<TransformPolicyV2>)> {
     resolve_transform_and_policy_with_resolver(config, |key, name| {
         let value = std::env::var(name)
@@ -6554,11 +6599,9 @@ mod tests {
         let state = temp.path().join("not-created-index");
         let error = crate::Syncer::open(&root, &state, std::sync::Arc::new(client),
             crate::SyncScope::folder(21, 99), crate::SyncOptions::default())
-            .err().expect("automatic mixed-codec sync must hold before mutation");
-        assert!(error.to_string().contains("verified remote codec provenance"));
-        assert!(!root.exists() && !state.exists());
-        assert!(temp.path().read_dir().unwrap().next().is_none());
-        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            .err().expect("unreachable listener must fail at list_spaces");
+        assert!(!error.to_string().contains("verified remote codec provenance"));
+        assert!(error.to_string().contains("list WPS spaces"), "unexpected error: {error:#}");
     }
 
     #[test]

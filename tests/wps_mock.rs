@@ -8363,3 +8363,72 @@ fn owned_loopback_directory_reconcile_now_only_mismatched() {
     zstd_decompress(&old_after[..], &mut dec).unwrap();
     assert_eq!(dec, legacy_bytes);
 }
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
+    use wps365_sdk::transform::zstd_decompress;
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let cfg_path = h.temp.path().join("wps-storage.json");
+    let mut cfg = h.config.clone();
+    let rules = serde_json::json!([
+        {"kind":"directory","path":"Root/Compressed","patch":{"compress":"zstd"}}
+    ]);
+    cfg.options.insert("transform_rules".into(), rules.to_string());
+    write_storage_json(&cfg_path, &cfg);
+
+    // Cold option parsing MUST accept valid non-empty transform_rules (regression for options-invalid loop).
+    let parsed_opts = cloudsync::wps::WpsSyncOptions::from_config(&cfg)
+        .expect("WPS Options::from_config must accept valid non-empty transform_rules");
+    assert_eq!(parsed_opts.scope, "folders");
+
+    // Step 1: Open, hot-reload transform_rules from disk, sync one compressed and one plain file.
+    let compressed_payload = b"compressed across reopen payload; ".repeat(60);
+    let plain_payload = b"plain sibling payload; ".repeat(30);
+    h.write_local("Root/Compressed/a.txt", &compressed_payload);
+    h.write_local("Root/plain.txt", &plain_payload);
+
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_storage_config_path(cfg_path.clone());
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    sync.sync(false).expect("first sync with active transform_rules");
+    let comp_dir = h.server.child(ROOT_ID, "Compressed").expect("Compressed dir");
+    let remote_a = h.server.child(comp_dir.id, "a.txt").unwrap().content;
+    assert!(remote_a.starts_with(&ZSTD_MAGIC), "a.txt must be zstd-compressed");
+    let mut dec = Vec::new();
+    zstd_decompress(&remote_a[..], &mut dec).unwrap();
+    assert_eq!(dec, compressed_payload);
+    assert_eq!(h.server.child(ROOT_ID, "plain.txt").unwrap().content, plain_payload);
+
+    let creates_after_first = state_lock(&h.server.state).create_update_bodies.len();
+    drop(sync);
+
+    // Step 2: Reopen WpsSync cleanly with transform_rules persisted on disk; unchanged files must NOT re-upload.
+    let mut reopened = h.open_parallel_no_rapid();
+    reopened.set_storage_config_path(cfg_path.clone());
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    reopened.sync(false).expect("reopen sync with persisted transform_rules");
+    assert_eq!(
+        state_lock(&h.server.state).create_update_bodies.len(),
+        creates_after_first,
+        "reopen must not re-upload unchanged files"
+    );
+
+    // Step 3: Download a new compressed file into a fresh local path after deleting locally (Wait: disable delete_remote in Harness? Harness sets delete_remote=false).
+    let comp_payload_2 = b"second compressed file after reopen; ".repeat(60);
+    h.write_local("Root/Compressed/b.txt", &comp_payload_2);
+    reopened.sync(false).expect("upload second compressed file after reopen");
+    let remote_b = h.server.child(comp_dir.id, "b.txt").unwrap().content;
+    assert!(remote_b.starts_with(&ZSTD_MAGIC), "b.txt must also be zstd-compressed after reopen");
+    dec.clear();
+    zstd_decompress(&remote_b[..], &mut dec).unwrap();
+    assert_eq!(dec, comp_payload_2);
+
+    // Step 4: Verify auto_repair_storage_config leaves valid transform_rules untouched.
+    let mut cfg_copy = cfg.clone();
+    let repairs = cloudsync::sync_autorepair::auto_repair_storage_config(&cfg_path, Some(&h.state), &mut cfg_copy).unwrap();
+    assert!(repairs.is_empty(), "valid transform_rules must not be modified by auto_repair: {repairs:?}");
+}

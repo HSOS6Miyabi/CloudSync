@@ -353,16 +353,24 @@ fn options(config: &Config) -> Result<Options> {
         ensure!(
             matches!(
                 key.as_str(),
-                "drive_id" | "account_type" | "root" | "tenant" | "client_id"
-            ) || cfg!(test)
-                && matches!(
-                    key.as_str(),
-                    "test_endpoint" | "test_token_endpoint" | "access_token" | "refresh_token"
-                ),
+                "drive_id" | "account_type" | "root" | "tenant" | "client_id" | "extension_map"
+            ) || key.starts_with("transform_")
+                || cfg!(test)
+                    && matches!(
+                        key.as_str(),
+                        "test_endpoint" | "test_token_endpoint" | "access_token" | "refresh_token"
+                    ),
             "unknown OneDrive option or inline secret (use credentials for tokens)"
         );
     }
-    let mut options = Options(config.options.clone().into_iter().collect());
+    let mut options = Options(
+        config
+            .options
+            .iter()
+            .filter(|(k, _)| !k.starts_with("transform_") && k.as_str() != "extension_map")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
     ensure!(
         matches!(
             options.get("account_type").map(String::as_str),
@@ -379,6 +387,9 @@ fn options(config: &Config) -> Result<Options> {
         id(&Value::String(drive.clone()))?;
     }
     for (key, var) in &config.credentials {
+        if key.starts_with("transform_") {
+            continue;
+        }
         ensure!(
             matches!(
                 key.as_str(),
@@ -599,6 +610,10 @@ impl Drive {
 
     pub(super) fn attach_token_cache(&self, path: std::path::PathBuf) {
         self.http.attach_token_cache(path);
+    }
+
+    pub(super) fn invalidate_cached_token(&self) {
+        self.http.invalidate_cached_token();
     }
 
     fn item_url(&self, id: &str) -> String {
@@ -846,5 +861,31 @@ mod tests {
                 "expected error for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn options_accepts_preprocessor_and_extension_map_keys() {
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("account_type".into(), "personal".into());
+        opts.insert("transform_compress".into(), "zstd".into());
+        opts.insert("transform_encrypt".into(), "true".into());
+        opts.insert(
+            "transform_rules".into(),
+            r#"[{"kind":"directory","path":"Docs","patch":{"compress":"zstd"}}]"#.into(),
+        );
+        opts.insert("extension_map".into(), "exe,msi".into());
+        let mut creds = std::collections::BTreeMap::new();
+        creds.insert("transform_crypt_password".into(), "NONEXISTENT_ONEDRIVE_TEST_KEY".into());
+        let cfg = Config {
+            backend: "onedrive".into(),
+            options: opts,
+            credentials: creds,
+        };
+        let parsed = options(&cfg).expect("OneDrive must accept transform_* and extension_map keys");
+        assert!(!parsed.contains_key("transform_compress"));
+        assert!(!parsed.contains_key("transform_rules"));
+        assert!(!parsed.contains_key("extension_map"));
+        assert!(!parsed.contains_key("transform_crypt_password"));
+        assert_eq!(parsed.get("account_type").map(String::as_str), Some("personal"));
     }
 }

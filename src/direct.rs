@@ -1468,6 +1468,11 @@ impl Direct{
         let mut last=std::time::Instant::now();
         let controls=ControlFiles::new(&self.w.state);
         let sync=controls.sync_path().to_path_buf();
+        let mut auto_repair=crate::sync_autorepair::AutoRepair::new(
+            sftp_config.map(|c|c.backend.as_str()).unwrap_or("direct"),
+            self.w.state.clone(),
+        );
+        let mut backoff=crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
         let mut paused=false;
         let mut verify_boundary=true;
         let mut last_error=false;
@@ -1547,6 +1552,8 @@ impl Direct{
                 match result{
                     Ok(())=>{
                         last_error=false;
+                        backoff.record_ok();
+                        auto_repair.record_ok();
                         verify_boundary=false;
                         if force{last=std::time::Instant::now();}
                         if let Err(e)=self.reconcile_due_oneway_transforms(){eprintln!("Direct reconcile skipped: {e:#}");}
@@ -1556,17 +1563,33 @@ impl Direct{
                     }
                     Err(e)=>{
                         last_error=true;
+                        backoff.record_err();
                         if let Some(identity)=Self::sftp_identity_rejection(&e).filter(|_|sftp_config.is_some()){
                             sync_protocol::emit_sync_status_error("permanent-error",Some("SFTP_HOST_IDENTITY_REJECTED"),&format!("{identity}"));
                             sftp_identity_hold=true;continue;
                         }else{
+                            match auto_repair.plan(&e){
+                                crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
+                                    verify_boundary=true;
+                                    match kind{
+                                        crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{let _=self.reload_transforms_if_changed();}
+                                        crate::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging=>{let _=self.db.db.busy_timeout(Duration::from_secs(5));}
+                                        _=>{}
+                                    }
+                                    cloudsync_transfer_io::sleep(delay);
+                                }
+                                crate::sync_autorepair::RepairDecision::BackoffWithPressure{..}=>{
+                                    verify_boundary=true;
+                                }
+                                crate::sync_autorepair::RepairDecision::Escalate{..}=>{}
+                            }
                             sync_protocol::emit_sync_error(&format!("{e:#}"));
                         }
                     }
                 }
             }
             let wait_started=std::time::Instant::now();
-            let mut wait_dur=interval.min(Duration::from_secs(3600));
+            let mut wait_dur=if paused{interval.min(Duration::from_secs(3600))}else{backoff.next_wait(interval).min(Duration::from_secs(3600))};
             if !paused{if let Some(due)=crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&self.w.state){wait_dur=wait_dur.min(due.max(Duration::from_millis(250)));}}
             let deadline=wait_started+wait_dur;
             while std::time::Instant::now()<deadline{

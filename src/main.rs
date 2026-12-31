@@ -1581,7 +1581,8 @@ fn run()->Result<()>{
             ensure!(a.desktop_profile.is_none()||!(sign_in||initialize||delete_local||delete_remote),
                 "Desktop OneDrive requires configured credentials and non-deleting sync");
             cloudsync::workspaces::check_onedrive_storage(&root,&state,&storage)?;
-            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             let drive=if sign_in{cloudsync::onedrive::Drive::sign_in(&config)?}else{cloudsync::onedrive::Drive::open(&config)?};
             let mut sync=if let Some(profile)=&a.desktop_profile{
                 cloudsync::workspaces::Registry::user()?.open_onedrive(profile,&root,&state,drive)?
@@ -1692,8 +1693,9 @@ fn run()->Result<()>{
                 if let Some(profile)=&a.desktop_profile{Direct::preflight_desktop_index(&root,&state,initialize,profile)}
                 else{Direct::preflight_index(&root,&state,initialize)},StartupIssue::IndexUnverified,desktop)?;
             let preflight_us=cli_at.map(|start|start.elapsed().as_micros());
-            let config=StartupIssue::report(cloudsync::remote_store::Config::read(&storage),StartupIssue::ConfigUnreadable,desktop)?;
+            let mut config=StartupIssue::report(cloudsync::remote_store::Config::read(&storage),StartupIssue::ConfigUnreadable,desktop)?;
             if recover_local_update{return Direct::recover_local_update(&root,&state,&config,preflight)}
+            let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             let config_us=cli_at.map(|start|start.elapsed().as_micros());
             let pending=if let Some(profile)=&a.desktop_profile{
                 Some(StartupIssue::report(cloudsync::workspaces::Registry::user()
@@ -1767,9 +1769,10 @@ fn run()->Result<()>{
         Command::DirectS3Route(args)=>cloudsync::direct_s3_route_cli::run(args),
         Command::GoogleDrive{root,state,storage,once,interval,delete_local,delete_remote}=>{
             cloudsync::workspaces::check_google_drive_storage(&root,&storage)?;
-            let config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut config=cloudsync::remote_store::Config::read(&storage)?;
             ensure!(config.backend=="google-drive","google-drive requires a Google Drive storage configuration");
-            let drive=cloudsync::google_drive::Drive::open(&config)?;
+            let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
+            let drive=cloudsync::google_drive::Drive::open_with_storage(&config,Some(&storage))?;
             register(&root,&state,"google-drive",false)?;
             drive.run_with_storage(&root,&state,Some(&storage),once,interval,delete_local,delete_remote)
         }
@@ -1792,11 +1795,14 @@ fn run()->Result<()>{
 
                 startup::desktop_stop_checkpoint()?;
                 startup::step(Stage::Options,||{ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");Ok(())})?;
-                let config=startup::step(Stage::Configuration,||{
+                let mut config=startup::step(Stage::Configuration,||{
                     let config=cloudsync::remote_store::Config::read(&storage)?;
                     ensure!(config.backend=="wps","WPS sync requires a storage configuration with backend 'wps'");
                     Ok(config)
                 })?;
+                if !seed_only_ephemeral {
+                    let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
+                }
                 let cloud=startup::step(Stage::Options,||Ok(cloudsync::wps::WpsSyncOptions::from_config(&config)?.cloud_files))?;
                 startup::desktop_stop_checkpoint()?;
                 let mut sync=if seed_only_ephemeral{
@@ -1809,7 +1815,7 @@ fn run()->Result<()>{
                     cloudsync::wps::WpsSync::open_reported_seed_only_ephemeral(&root,&state,&config,scope)?
                 }else{
                     startup::step(Stage::Registration,||register(&root,&state,"wps",cloud))?;
-                    let mut s=cloudsync::wps::WpsSync::open_reported_with_pause_hydration(&root,&state,&config,pause_hydration)?;
+                    let mut s=cloudsync::wps::WpsSync::open_reported_with_pause_hydration_and_storage(&root,&state,&config,Some(&storage),pause_hydration)?;
                     s.set_storage_config_path(storage.clone());
                     s
                 };

@@ -451,6 +451,21 @@ impl EventSink {
         );
     }
 
+    pub fn emit_auto_repair(&self, category: &str, action: &str, repaired: bool, detail: &str) {
+        let cat = sanitize_single_line(category);
+        let act = sanitize_single_line(action);
+        let det = sanitize_single_line(detail);
+        let payload = json!({
+            "event": "auto_repair",
+            "category": cat,
+            "action": act,
+            "repaired": repaired,
+            "detail": det,
+        });
+        let line = format!("AUTO REPAIR {payload}");
+        self.emit(EventKind::SyncLifecycle, &payload, &[line]);
+    }
+
     pub fn emit_sync_error(&self, msg: &str) {
         let clean = sanitize_single_line(msg);
         self.emit(
@@ -737,6 +752,10 @@ pub fn emit_sync_ok() {
 
 pub fn emit_sync_paused(paused: bool) {
     global_sink().emit_sync_paused(paused);
+}
+
+pub fn emit_auto_repair(category: &str, action: &str, repaired: bool, detail: &str) {
+    global_sink().emit_auto_repair(category, action, repaired, detail);
 }
 
 pub fn emit_sync_error(msg: &str) {

@@ -1,0 +1,1248 @@
+//! Unified cross-driver auto-repair engine for CloudSync.
+//!
+//! Covers ALL storage backends (WPS 365, OneDrive, Google Drive, Direct
+//! WebDAV/S3/FTP/FTPS/SFTP, Native, Mount, Serve) with two layers:
+//!
+//! 1. **Pre-startup configuration auto-repair** ([`auto_repair_storage_config`]):
+//!    Fixes recoverable option drift (empty/malformed non-encrypted
+//!    `transform_rules`, out-of-range compression levels, unaligned split chunk
+//!    sizes, invalid `check_seconds`, `conflict_policy`, `thumbnail_policy`,
+//!    OneDrive `account_type`, whitespace booleans, legacy delete-mode pairs,
+//!    `extension_map`) while backing up the original JSON before rewriting.
+//!    **Fail-closed invariant**: never strips or disables encryption options
+//!    (`transform_rules`, `transform_write_levels`, `transform_encrypt`) when a
+//!    workspace index contains encrypted rows, and never expands a missing
+//!    `folders` scope to the whole drive.
+//!
+//! 2. **Runtime sync error classifier & bounded recovery** ([`AutoRepair`]):
+//!    Classifies errors across every driver into fixed [`ErrorKind`] buckets
+//!    and applies circuit-broken automatic recovery (transient lock retries,
+//!    token/session refreshes, stale delta cursor resets, SQLite busy waits,
+//!    orphaned `work/*.tmp` cleanup, concurrency pressure step-down, config
+//!    hot-reload, one-shot read-only upload verification, and Explorer badge
+//!    re-settlement). Non-recoverable or user-decision errors return
+//!    [`RepairDecision::Escalate`] with zero destructive mutation.
+//!
+//! Never emits secrets, cookies, passphrases, or raw user file paths in logs
+//! or `AUTO REPAIR` protocol events. Uses only small metadata/config file ops
+//! and never spawns blocking I/O threads or Rayon pools.
+
+use crate::remote_store::Config;
+use crate::sync_protocol;
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_STAGING_BACKUP_FILES: usize = 5;
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// A single safe repair applied to a storage configuration file before startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigRepair {
+    pub field: String,
+    pub action: String,
+}
+
+/// Read-only check across known workspace SQLite indexes in `state_dir` for
+/// evidence of encrypted files or active legacy encryption bindings.
+///
+/// Conservative on read error: returns `true` (fail-closed) only if an index
+/// file actually exists and either records encrypted rows or cannot be proven
+/// free of encrypted rows. If no index file exists yet, returns `false`.
+pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
+    let Some(dir) = state_dir else {
+        return false;
+    };
+    if !dir.is_dir() {
+        return false;
+    }
+    let candidates = [
+        ("wps-sync.db", "wps_base", "wps_meta"),
+        ("onedrive.db", "baseline", "meta"),
+        ("google-drive.db", "baseline", "binding"),
+        ("direct.db", "direct_files", "meta"),
+    ];
+    for (file, base_table, meta_table) in candidates {
+        let path = dir.join(file);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(db) = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            // Index exists but unreadable right now -> assume protected.
+            return true;
+        };
+        let _ = db.busy_timeout(Duration::from_millis(500));
+        // Check metadata tables for active encryption fingerprints.
+        let has_meta: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [meta_table],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_meta && matches!(meta_table, "wps_meta" | "meta") {
+            let key_hit: bool = db
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {meta_table} WHERE \
+                         key IN ('crypt_key_fingerprint_v1','crypt_key_fingerprint') AND length(value)>0)"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if key_hit {
+                return true;
+            }
+            let fp_hit: bool = db
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {meta_table} WHERE \
+                         key='transform_fingerprint' AND value!='off' AND value LIKE '%crypt%')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if fp_hit {
+                return true;
+            }
+        }
+        // Check baseline table rows for stored_codec mentioning crypt.
+        let has_base: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [base_table],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_base {
+            let col = match base_table {
+                "wps_base" => "data",
+                "direct_files" => "entry",
+                _ => "record",
+            };
+            let found: bool = db
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {base_table} WHERE {col} LIKE '%\"stored_codec\":\"%crypt%\"%' OR {col} LIKE '%\"stored_codec\": \"%crypt%\"%')"
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if found {
+                return true;
+            }
+        }
+        // Check Direct one-way transform ledger if present.
+        let has_direct_tx: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_oneway_transform_v1')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_direct_tx {
+            let found: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM direct_oneway_transform_v1 WHERE codec LIKE '%crypt%')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn backup_storage_config(storage_path: &Path, state_dir: Option<&Path>, raw_bytes: &[u8]) {
+    let ts = unix_secs();
+    let backup_path = if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
+        prune_old_backups(dir);
+        dir.join(format!("repaired-config-backup-{ts}.json"))
+    } else {
+        storage_path.with_extension(format!("json.bak-{ts}"))
+    };
+    let _ = fs::write(&backup_path, raw_bytes);
+}
+
+fn prune_old_backups(state_dir: &Path) {
+    let Ok(rd) = fs::read_dir(state_dir) else {
+        return;
+    };
+    let mut backups: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("repaired-config-backup-") && n.ends_with(".json"))
+        })
+        .collect();
+    if backups.len() < MAX_STAGING_BACKUP_FILES {
+        return;
+    }
+    backups.sort();
+    let remove_count = backups.len().saturating_sub(MAX_STAGING_BACKUP_FILES - 1);
+    for old in backups.into_iter().take(remove_count) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+fn write_config_atomic(storage_path: &Path, config: &Config) -> Result<()> {
+    let parent = storage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let data = serde_json::to_vec_pretty(config).context("serialize repaired storage config")?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".cloudsync-cfg-repair-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .context("create temporary file for repaired storage config")?;
+    tmp.as_file_mut().write_all(&data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(storage_path)
+        .map_err(|e| e.error)
+        .context("atomically replace repaired storage config")?;
+    Ok(())
+}
+
+fn normalize_bool_str(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some("true"),
+        "false" | "0" | "no" | "off" => Some("false"),
+        _ => None,
+    }
+}
+
+/// Inspect and safely auto-repair recoverable option drift in `config`.
+///
+/// If any repair is made and `persist` is true, backs up the original file
+/// bytes before atomically rewriting `storage_path`, and emits a structured
+/// `AUTO REPAIR` event (never printing secret values).
+pub fn auto_repair_storage_config(
+    storage_path: &Path,
+    state_dir: Option<&Path>,
+    config: &mut Config,
+) -> Result<Vec<ConfigRepair>> {
+    auto_repair_storage_config_inner(storage_path, state_dir, config, true)
+}
+
+pub fn auto_repair_storage_config_inner(
+    storage_path: &Path,
+    state_dir: Option<&Path>,
+    config: &mut Config,
+    persist: bool,
+) -> Result<Vec<ConfigRepair>> {
+    let mut repairs = Vec::new();
+    let has_encrypted = workspace_has_encrypted_files(state_dir);
+
+    // 1. `transform_rules`: remove empty/whitespace/`[]`; repair malformed JSON
+    //    only when no encrypted files exist in the workspace index.
+    if let Some(raw) = config.options.get("transform_rules").cloned() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "[]" {
+            config.options.remove("transform_rules");
+            repairs.push(ConfigRepair {
+                field: "transform_rules".into(),
+                action: "removed-empty-rules".into(),
+            });
+        } else if wps365_sdk::TransformPolicyV2::parse_rules_json(Some(trimmed)).is_err() {
+            if !has_encrypted {
+                config.options.remove("transform_rules");
+                repairs.push(ConfigRepair {
+                    field: "transform_rules".into(),
+                    action: "removed-corrupt-rules-with-backup".into(),
+                });
+            }
+        }
+    }
+
+    // 2. `transform_write_levels`: remove corrupt JSON only when unencrypted.
+    if let Some(raw) = config.options.get("transform_write_levels").cloned() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            config.options.remove("transform_write_levels");
+            repairs.push(ConfigRepair {
+                field: "transform_write_levels".into(),
+                action: "removed-empty-write-levels".into(),
+            });
+        } else if wps365_sdk::transform::WriteLevels::from_json(trimmed).is_err() && !has_encrypted {
+            config.options.remove("transform_write_levels");
+            repairs.push(ConfigRepair {
+                field: "transform_write_levels".into(),
+                action: "removed-corrupt-write-levels-with-backup".into(),
+            });
+        }
+    }
+
+    // 3. `transform_compress_level`: clamp to valid range per codec (gzip 1..=9, zstd 1..=22).
+    if let Some(raw) = config.options.get("transform_compress_level").cloned() {
+        let algo = config
+            .options
+            .get("transform_compress")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let (min_lvl, max_lvl, fallback) = if algo == "gzip" {
+            (1i64, 9i64, 6i64)
+        } else {
+            (1i64, 22i64, 3i64)
+        };
+        let fixed = match raw.trim().parse::<i64>() {
+            Ok(v) if (min_lvl..=max_lvl).contains(&v) => {
+                if raw != v.to_string() {
+                    Some(v.to_string())
+                } else {
+                    None
+                }
+            }
+            Ok(v) => Some(v.clamp(min_lvl, max_lvl).to_string()),
+            Err(_) => Some(fallback.to_string()),
+        };
+        if let Some(next) = fixed {
+            config
+                .options
+                .insert("transform_compress_level".into(), next);
+            repairs.push(ConfigRepair {
+                field: "transform_compress_level".into(),
+                action: "clamped-to-valid-range".into(),
+            });
+        }
+    }
+
+    // 4. `check_seconds`: trim/parse/clamp to 10..=86400.
+    if let Some(raw) = config.options.get("check_seconds").cloned() {
+        let fixed = match raw.trim().parse::<u64>() {
+            Ok(v) if (10..=86_400).contains(&v) => {
+                if raw != v.to_string() {
+                    Some(v.to_string())
+                } else {
+                    None
+                }
+            }
+            Ok(v) => Some(v.clamp(10, 86_400).to_string()),
+            Err(_) => Some("60".to_owned()),
+        };
+        if let Some(next) = fixed {
+            config.options.insert("check_seconds".into(), next);
+            repairs.push(ConfigRepair {
+                field: "check_seconds".into(),
+                action: "normalized-interval".into(),
+            });
+        }
+    }
+
+    // 5. `conflict_policy`: normalize to copy|latest|local|remote.
+    if let Some(raw) = config.options.get("conflict_policy").cloned() {
+        let norm = raw.trim().to_ascii_lowercase();
+        let next = if matches!(norm.as_str(), "copy" | "latest" | "local" | "remote") {
+            norm
+        } else {
+            "copy".to_owned()
+        };
+        if raw != next {
+            config.options.insert("conflict_policy".into(), next);
+            repairs.push(ConfigRepair {
+                field: "conflict_policy".into(),
+                action: "reset-to-valid-policy".into(),
+            });
+        }
+    }
+
+    // 6. `thumbnail_policy`: normalize to local|cloud_first|local_first.
+    if let Some(raw) = config.options.get("thumbnail_policy").cloned() {
+        let norm = raw.trim().to_ascii_lowercase();
+        let next = match norm.as_str() {
+            "local" | "cloud_first" | "local_first" => norm,
+            "cloud" | "cloud-first" => "cloud_first".to_owned(),
+            "local-first" => "local_first".to_owned(),
+            _ => "local".to_owned(),
+        };
+        if raw != next {
+            config.options.insert("thumbnail_policy".into(), next);
+            repairs.push(ConfigRepair {
+                field: "thumbnail_policy".into(),
+                action: "normalized-thumbnail-policy".into(),
+            });
+        }
+    }
+
+    // 7. Boolean options: normalize yes/on/1 & no/off/0, remove malformed non-security flags.
+    for key in [
+        "cloud_files",
+        "delete_remote",
+        "delete_local",
+        "enable_rapid_upload",
+        "transform_encrypt",
+        "transform_pack",
+        "transform_split",
+        "transform_encrypt_names",
+    ] {
+        let Some(raw) = config.options.get(key).cloned() else {
+            continue;
+        };
+        match normalize_bool_str(&raw) {
+            Some(norm) => {
+                if raw != norm {
+                    config.options.insert(key.into(), norm.into());
+                    repairs.push(ConfigRepair {
+                        field: key.into(),
+                        action: "normalized-boolean".into(),
+                    });
+                }
+            }
+            None => {
+                if key == "transform_encrypt" && has_encrypted {
+                    continue;
+                }
+                config.options.remove(key);
+                repairs.push(ConfigRepair {
+                    field: key.into(),
+                    action: "removed-invalid-boolean".into(),
+                });
+            }
+        }
+    }
+
+    // 8. Explicit delete mode keys: normalize whitespace/case for "off", and
+    //    conservatively fill a missing sibling legacy bool with "false" so we
+    //    never accidentally enable deletions.
+    for key in ["delete_remote_mode", "delete_local_mode"] {
+        if let Some(raw) = config.options.get(key).cloned() {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm == "off" && raw != "off" {
+                config.options.insert(key.into(), "off".into());
+                repairs.push(ConfigRepair {
+                    field: key.into(),
+                    action: "normalized-delete-mode".into(),
+                });
+            }
+        }
+    }
+    let has_remote_mode = config.options.contains_key("delete_remote_mode");
+    let has_local_mode = config.options.contains_key("delete_local_mode");
+    if has_remote_mode || has_local_mode {
+        if !has_remote_mode && !config.options.contains_key("delete_remote") {
+            config.options.insert("delete_remote".into(), "false".into());
+            repairs.push(ConfigRepair {
+                field: "delete_remote".into(),
+                action: "filled-conservative-false".into(),
+            });
+        }
+        if !has_local_mode && !config.options.contains_key("delete_local") {
+            config.options.insert("delete_local".into(), "false".into());
+            repairs.push(ConfigRepair {
+                field: "delete_local".into(),
+                action: "filled-conservative-false".into(),
+            });
+        }
+    }
+
+    // 9. WPS `scope`: never silently expand empty `folders` to whole `drive`,
+    //    only normalize casing/whitespace or invalid non-folders scope values.
+    if config.backend == "wps" {
+        if let Some(raw) = config.options.get("scope").cloned() {
+            let norm = raw.trim().to_ascii_lowercase();
+            let valid_folders = config
+                .options
+                .get("folders")
+                .is_some_and(|f| !f.trim().is_empty());
+            let next = match norm.as_str() {
+                "drive" | "folders" => norm,
+                _ if valid_folders => "folders".to_owned(),
+                _ => "drive".to_owned(),
+            };
+            if raw != next {
+                config.options.insert("scope".into(), next);
+                repairs.push(ConfigRepair {
+                    field: "scope".into(),
+                    action: "normalized-scope".into(),
+                });
+            }
+        }
+    }
+
+    // 10. Split chunk size (4 MiB multiple in 4..=4096) and threshold >= chunk size.
+    let mut chunk_mib: Option<u64> = None;
+    if let Some(raw) = config.options.get("transform_split_chunk_mib").cloned() {
+        let parsed = raw.trim().parse::<u64>().unwrap_or(64);
+        let clamped = parsed.clamp(4, 4096);
+        let aligned = ((clamped + 3) / 4) * 4;
+        let aligned = aligned.clamp(4, 4096);
+        let next = aligned.to_string();
+        chunk_mib = Some(aligned);
+        if raw != next {
+            config
+                .options
+                .insert("transform_split_chunk_mib".into(), next);
+            repairs.push(ConfigRepair {
+                field: "transform_split_chunk_mib".into(),
+                action: "aligned-to-4mib-multiple".into(),
+            });
+        }
+    }
+    if let Some(raw) = config.options.get("transform_split_threshold_mib").cloned() {
+        let min_threshold = chunk_mib.unwrap_or(4);
+        let parsed = raw.trim().parse::<u64>().unwrap_or(min_threshold);
+        let next = parsed.clamp(min_threshold, 1_048_576).to_string();
+        if raw != next {
+            config
+                .options
+                .insert("transform_split_threshold_mib".into(), next);
+            repairs.push(ConfigRepair {
+                field: "transform_split_threshold_mib".into(),
+                action: "raised-above-chunk-size".into(),
+            });
+        }
+    }
+
+    // 11. `extension_map`: trim whitespace and drop empty comma tokens.
+    if let Some(raw) = config.options.get("extension_map").cloned() {
+        let cleaned = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        if cleaned != raw {
+            if cleaned.is_empty() {
+                config.options.remove("extension_map");
+            } else {
+                config.options.insert("extension_map".into(), cleaned);
+            }
+            repairs.push(ConfigRepair {
+                field: "extension_map".into(),
+                action: "normalized-entries".into(),
+            });
+        }
+    }
+
+    // 12. OneDrive `account_type`: normalize to auto|personal|business.
+    if config.backend == "onedrive" {
+        if let Some(raw) = config.options.get("account_type").cloned() {
+            let norm = raw.trim().to_ascii_lowercase();
+            let next = if matches!(norm.as_str(), "auto" | "personal" | "business") {
+                norm
+            } else {
+                "auto".to_owned()
+            };
+            if raw != next {
+                config.options.insert("account_type".into(), next);
+                repairs.push(ConfigRepair {
+                    field: "account_type".into(),
+                    action: "normalized-account-type".into(),
+                });
+            }
+        }
+    }
+
+    if !repairs.is_empty() {
+        if persist && storage_path.exists() {
+            if let Ok(raw_bytes) = fs::read(storage_path) {
+                backup_storage_config(storage_path, state_dir, &raw_bytes);
+            }
+            write_config_atomic(storage_path, config)?;
+        }
+        let fields = repairs
+            .iter()
+            .map(|r| format!("{}={}", r.field, r.action))
+            .collect::<Vec<_>>()
+            .join(",");
+        eprintln!(
+            "CloudSync auto-repaired {} configuration option(s) ({}): {}",
+            repairs.len(),
+            config.backend,
+            fields
+        );
+        sync_protocol::emit_auto_repair("config-options", "repaired", true, &fields);
+    }
+
+    Ok(repairs)
+}
+
+/// Fixed cross-driver runtime error classification used by [`AutoRepair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    TransientLocalLockOrRace,
+    NetworkOrTransport,
+    RateLimitOrService,
+    AuthExpired,
+    StaleRemoteCursor,
+    IndexBusyOrDiskStaging,
+    MultipartOrUploadContention,
+    UploadCommitPending,
+    ConfigOrTransformDrift,
+    CloudProviderOrShellDrift,
+    HoldUserAction,
+}
+
+impl ErrorKind {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TransientLocalLockOrRace => "transient-local-lock",
+            Self::NetworkOrTransport => "network-transport",
+            Self::RateLimitOrService => "rate-limit-service",
+            Self::AuthExpired => "auth-expired",
+            Self::StaleRemoteCursor => "stale-remote-cursor",
+            Self::IndexBusyOrDiskStaging => "index-busy-disk",
+            Self::MultipartOrUploadContention => "multipart-contention",
+            Self::UploadCommitPending => "upload-commit-pending",
+            Self::ConfigOrTransformDrift => "config-transform-drift",
+            Self::CloudProviderOrShellDrift => "cloud-provider-drift",
+            Self::HoldUserAction => "hold-user-action",
+        }
+    }
+}
+
+/// Action returned by [`AutoRepair::classify_and_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairDecision {
+    /// Retry immediately after waiting `delay` (bounded transient local race,
+    /// token refresh, cursor reset, SQLite busy wait, or config reload).
+    RetryAfter { kind: ErrorKind, delay: Duration },
+    /// Apply concurrency step-down and wait for the normal backoff schedule.
+    BackoffWithPressure { kind: ErrorKind },
+    /// Do not auto-mutate or retry tightly; surface the error cleanly to user.
+    Escalate { kind: ErrorKind },
+}
+
+/// Classify an error from any storage driver without leaking provider secrets.
+pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
+    // Hard security/integrity holds ALWAYS escalate immediately.
+    if error
+        .downcast_ref::<crate::remote_store::SftpHostIdentityError>()
+        .is_some()
+    {
+        return ErrorKind::HoldUserAction;
+    }
+
+    let mut has_timeout_or_net = false;
+    let mut has_401 = false;
+    let mut has_403 = false;
+    let mut has_409 = false;
+    let mut has_410 = false;
+    let mut has_429_or_5xx = false;
+    let mut has_sqlite_busy = false;
+    let mut has_disk_full = false;
+    let mut has_local_lock = false;
+
+    for cause in error.chain() {
+        if let Some(api) = cause.downcast_ref::<wps365_sdk::client::ApiError>() {
+            match api.status {
+                401 => has_401 = true,
+                403 => has_403 = true,
+                409 => has_409 = true,
+                410 => has_410 = true,
+                429 | 500..=599 => has_429_or_5xx = true,
+                _ => {}
+            }
+            if matches!(
+                api.result.as_str(),
+                "TokenInvalid"
+                    | "InvalidWpssid"
+                    | "PopTokenInvalid"
+                    | "userNotLogin"
+                    | "SessionIDNotExist"
+                    | "InvalidGrant"
+                    | "TokenExpired"
+            ) {
+                has_401 = true;
+            }
+        }
+        if let Some(fault) = cause.downcast_ref::<wps365_sdk::client::UploadFault>() {
+            return match fault.reason {
+                "file-type-denied" => ErrorKind::HoldUserAction,
+                "permission-denied" => ErrorKind::HoldUserAction,
+                "sign-in" => ErrorKind::AuthExpired,
+                "rate-limited" | "service-unavailable" => ErrorKind::RateLimitOrService,
+                _ => match fault.stage {
+                    "upload-commit" => ErrorKind::UploadCommitPending,
+                    "part-ticket" | "part-send" | "block-init" | "merge-ticket" | "merge-send" => {
+                        ErrorKind::MultipartOrUploadContention
+                    }
+                    _ => ErrorKind::NetworkOrTransport,
+                },
+            };
+        }
+        if let Some(req) = cause.downcast_ref::<reqwest::Error>() {
+            if req.is_timeout() || req.is_connect() || req.is_request() || req.is_body() {
+                has_timeout_or_net = true;
+            }
+        }
+        if let Some(sq) = cause.downcast_ref::<rusqlite::Error>() {
+            if let rusqlite::Error::SqliteFailure(e, _) = sq {
+                if matches!(
+                    e.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) {
+                    has_sqlite_busy = true;
+                }
+            }
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if cfg!(windows) && matches!(io.raw_os_error(), Some(225 | 226)) {
+                return ErrorKind::HoldUserAction;
+            }
+            if cfg!(windows) && matches!(io.raw_os_error(), Some(32 | 33)) {
+                has_local_lock = true;
+            }
+            if cfg!(windows) && io.raw_os_error() == Some(112) {
+                has_disk_full = true;
+            }
+            if io.kind() == std::io::ErrorKind::WouldBlock {
+                has_local_lock = true;
+            }
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                has_timeout_or_net = true;
+            }
+        }
+
+        let msg = cause.to_string().to_ascii_lowercase();
+        // Hard holds checked before fuzzy recovery categories.
+        if msg.contains("encryption key changed")
+            || msg.contains("cannot change encryption key")
+            || msg.contains("host identity")
+            || msg.contains("host key")
+            || msg.contains("certificate trust")
+            || msg.contains("webdav_move_unresolved")
+            || msg.contains("s3_publication_unresolved")
+            || msg.contains("recursive remote directory deletion")
+            || msg.contains("recursive local directory deletion")
+            || msg.contains("directory conflict relocation")
+            || msg.contains("state belongs to")
+            || msg.contains("different account or folder selection")
+            || msg.contains("different account, folder or local root")
+            || msg.contains("quota exceeded")
+            || msg.contains("insufficient storage")
+            || msg.contains("storage full")
+            || msg.contains("file-type-denied")
+            || msg.contains("upload-type-denied")
+            || msg.contains("tracked directory was replaced")
+        {
+            return ErrorKind::HoldUserAction;
+        }
+        if msg.contains("unconfirmed wps upload")
+            || msg.contains("preserve pending revision")
+            || msg.contains("reconciliation-required")
+        {
+            return ErrorKind::UploadCommitPending;
+        }
+        if msg.contains("resyncrequired")
+            || msg.contains("invalid startpagetoken")
+            || msg.contains("syncstatenotfound")
+            || msg.contains("delta token expired")
+            || msg.contains("http 410")
+            || msg.contains("status 410")
+        {
+            has_410 = true;
+        }
+        if msg.contains("invalid_grant")
+            || msg.contains("token expired")
+            || msg.contains("unauthorized")
+            || msg.contains("http 401")
+            || msg.contains("status 401")
+            || msg.contains("returned 401")
+            || msg.contains("session account no longer verified")
+            || msg.contains("re-login")
+        {
+            has_401 = true;
+        }
+        if msg.contains("database is locked") || msg.contains("database is busy") {
+            has_sqlite_busy = true;
+        }
+        if msg.contains("no space left") || msg.contains("disk full") || msg.contains("not enough space") {
+            has_disk_full = true;
+        }
+        if msg.contains("file changed while")
+            || msg.contains("changed since scan")
+            || msg.contains("changed during scan")
+            || msg.contains("changed while staging")
+            || msg.contains("appeared since scan")
+            || msg.contains("appeared before placeholder")
+            || msg.contains("changed before marking it in sync")
+            || msg.contains("sharing violation")
+            || msg.contains("used by another process")
+            || msg.contains("os error 32")
+            || msg.contains("os error 33")
+        {
+            has_local_lock = true;
+        }
+        if msg.contains("too many requests")
+            || msg.contains("rate limit")
+            || msg.contains("ratelimitexceeded")
+            || msg.contains("service unavailable")
+            || msg.contains("bad gateway")
+            || msg.contains("backenderror")
+            || msg.contains("http 429")
+            || msg.contains("http 500")
+            || msg.contains("http 502")
+            || msg.contains("http 503")
+            || msg.contains("http 504")
+        {
+            has_429_or_5xx = true;
+        }
+        if msg.contains("timed out")
+            || msg.contains("timeout")
+            || msg.contains("connection reset")
+            || msg.contains("connection refused")
+            || msg.contains("broken pipe")
+            || msg.contains("network")
+            || msg.contains("dns error")
+        {
+            has_timeout_or_net = true;
+        }
+        if msg.contains("options-invalid")
+            || msg.contains("transform_rules")
+            || msg.contains("policy.reload")
+            || msg.contains("missing wps credential")
+            || msg.contains("transform codec")
+        {
+            return ErrorKind::ConfigOrTransformDrift;
+        }
+        if msg.contains("placeholder") || msg.contains("cloud filter") || msg.contains("0x800701") {
+            return ErrorKind::CloudProviderOrShellDrift;
+        }
+        if msg.contains("part-send") || msg.contains("part-ticket") || msg.contains("multipart") || msg.contains("http 409") {
+            has_409 = true;
+        }
+        if msg.contains("forbidden") || msg.contains("access denied") || msg.contains("http 403") {
+            has_403 = true;
+        }
+    }
+
+    if has_local_lock {
+        ErrorKind::TransientLocalLockOrRace
+    } else if has_sqlite_busy || has_disk_full {
+        ErrorKind::IndexBusyOrDiskStaging
+    } else if has_410 {
+        ErrorKind::StaleRemoteCursor
+    } else if has_401 {
+        ErrorKind::AuthExpired
+    } else if has_409 {
+        ErrorKind::MultipartOrUploadContention
+    } else if has_429_or_5xx {
+        ErrorKind::RateLimitOrService
+    } else if has_timeout_or_net {
+        ErrorKind::NetworkOrTransport
+    } else if has_403 {
+        ErrorKind::HoldUserAction
+    } else {
+        ErrorKind::HoldUserAction
+    }
+}
+
+/// Delete ONLY orphaned temporary staging files (`*.tmp`) inside
+/// `<state_dir>/work` older than `min_age`. Never touches SQLite databases,
+/// WAL/SHM files, upload journals, `wps-upload-history-v1`, or request files.
+pub fn prune_orphaned_staging_temps(state_dir: &Path, min_age: Duration) -> usize {
+    let work = state_dir.join("work");
+    if !work.is_dir() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    let Ok(rd) = fs::read_dir(&work) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".tmp") && !lower.starts_with(".tmp") {
+            continue;
+        }
+        if lower.contains(".db") || lower.contains("lock") || lower.contains("journal") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+struct BudgetState {
+    count: u32,
+    window_start: Instant,
+}
+
+/// Per-daemon bounded auto-repair state machine with circuit breakers.
+pub struct AutoRepair {
+    backend: String,
+    state_dir: PathBuf,
+    budgets: HashMap<ErrorKind, BudgetState>,
+}
+
+impl AutoRepair {
+    pub fn new(backend: impl Into<String>, state_dir: PathBuf) -> Self {
+        Self {
+            backend: backend.into(),
+            state_dir,
+            budgets: HashMap::new(),
+        }
+    }
+
+    /// Reset transient recovery budgets after a successful sync pass.
+    pub fn record_ok(&mut self) {
+        self.budgets.remove(&ErrorKind::TransientLocalLockOrRace);
+        self.budgets.remove(&ErrorKind::IndexBusyOrDiskStaging);
+        self.budgets.remove(&ErrorKind::MultipartOrUploadContention);
+        self.budgets.remove(&ErrorKind::UploadCommitPending);
+        self.budgets.remove(&ErrorKind::ConfigOrTransformDrift);
+        self.budgets.remove(&ErrorKind::RateLimitOrService);
+        self.budgets.remove(&ErrorKind::NetworkOrTransport);
+    }
+
+    fn take_budget(&mut self, kind: ErrorKind, max: u32, window: Duration) -> Option<u32> {
+        let now = Instant::now();
+        let entry = self.budgets.entry(kind).or_insert(BudgetState {
+            count: 0,
+            window_start: now,
+        });
+        if now.duration_since(entry.window_start) >= window {
+            entry.count = 0;
+            entry.window_start = now;
+        }
+        if entry.count >= max {
+            return None;
+        }
+        entry.count += 1;
+        Some(entry.count)
+    }
+
+    /// Classify `error`, apply safe local side-effects (concurrency pressure or
+    /// orphaned staging cleanup), emit a redacted `AUTO REPAIR` event when an
+    /// automatic strategy runs, and return the bounded [`RepairDecision`].
+    pub fn plan(&mut self, error: &anyhow::Error) -> RepairDecision {
+        let kind = classify_error(error);
+        match kind {
+            ErrorKind::TransientLocalLockOrRace => {
+                if let Some(attempt) = self.take_budget(kind, 3, Duration::from_secs(60)) {
+                    let delay = Duration::from_millis(450u64 * (1u64 << (attempt - 1)));
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "retry-transient-lock",
+                        true,
+                        &format!("{}: attempt {attempt}/3", self.backend),
+                    );
+                    RepairDecision::RetryAfter { kind, delay }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::AuthExpired => {
+                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(1800)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "refresh-session",
+                        true,
+                        &format!("{}: attempt {attempt}/2", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(500),
+                    }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::StaleRemoteCursor => {
+                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(900)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "reset-delta-cursor",
+                        true,
+                        &format!("{}: attempt {attempt}/2", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(300),
+                    }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::IndexBusyOrDiskStaging => {
+                let pruned = prune_orphaned_staging_temps(&self.state_dir, Duration::from_secs(600));
+                if let Some(attempt) = self.take_budget(kind, 2, Duration::from_secs(120)) {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        if pruned > 0 {
+                            "pruned-temp-and-retry"
+                        } else {
+                            "wait-sqlite-busy"
+                        },
+                        true,
+                        &format!("{}: attempt {attempt}/2 pruned={pruned}", self.backend),
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(750),
+                    }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::MultipartOrUploadContention => {
+                crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Parts, 1);
+                sync_protocol::emit_auto_repair(
+                    kind.key(),
+                    "step-down-part-concurrency",
+                    true,
+                    &self.backend,
+                );
+                RepairDecision::BackoffWithPressure { kind }
+            }
+            ErrorKind::RateLimitOrService => {
+                crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
+                sync_protocol::emit_auto_repair(
+                    kind.key(),
+                    "step-down-file-concurrency",
+                    true,
+                    &self.backend,
+                );
+                RepairDecision::BackoffWithPressure { kind }
+            }
+            ErrorKind::NetworkOrTransport => {
+                crate::transfer::backoff::pressure(crate::transfer::backoff::Axis::Files, 1);
+                sync_protocol::emit_auto_repair(
+                    kind.key(),
+                    "backoff-network-retry",
+                    true,
+                    &self.backend,
+                );
+                RepairDecision::BackoffWithPressure { kind }
+            }
+            ErrorKind::UploadCommitPending => {
+                if self.take_budget(kind, 1, Duration::from_secs(300)).is_some() {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "verify-pending-upload",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_secs(1),
+                    }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::ConfigOrTransformDrift => {
+                if self.take_budget(kind, 1, Duration::from_secs(120)).is_some() {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "reload-transform-policy",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(250),
+                    }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::CloudProviderOrShellDrift => {
+                if self.take_budget(kind, 1, Duration::from_secs(300)).is_some() {
+                    sync_protocol::emit_auto_repair(
+                        kind.key(),
+                        "refresh-shell-state",
+                        true,
+                        &self.backend,
+                    );
+                    RepairDecision::RetryAfter {
+                        kind,
+                        delay: Duration::from_millis(500),
+                    }
+                } else {
+                    RepairDecision::Escalate { kind }
+                }
+            }
+            ErrorKind::HoldUserAction => RepairDecision::Escalate { kind },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn cfg(backend: &str, opts: &[(&str, &str)]) -> Config {
+        Config {
+            backend: backend.into(),
+            options: opts
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect::<BTreeMap<_, _>>(),
+            credentials: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn repairs_corrupt_transform_rules_only_when_unencrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+
+        let mut c = cfg("wps", &[("transform_rules", "not-json")]);
+        fs::write(&storage, serde_json::to_vec(&c).unwrap()).unwrap();
+        let repairs = auto_repair_storage_config(&storage, Some(&state), &mut c).unwrap();
+        assert!(!repairs.is_empty());
+        assert!(!c.options.contains_key("transform_rules"));
+        assert!(fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("repaired-config-backup-")));
+
+        // Create an index DB with an encrypted row and confirm fail-closed.
+        let db = Connection::open(state.join("wps-sync.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE wps_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE wps_base(path TEXT PRIMARY KEY, data TEXT NOT NULL);
+             INSERT INTO wps_meta VALUES('crypt_key_fingerprint_v1', 'abc123');",
+        )
+        .unwrap();
+        drop(db);
+
+        let mut protected = cfg(
+            "wps",
+            &[("transform_rules", "not-json"), ("transform_encrypt", "oops")],
+        );
+        let repairs =
+            auto_repair_storage_config_inner(&storage, Some(&state), &mut protected, false)
+                .unwrap();
+        assert!(repairs.is_empty());
+        assert_eq!(protected.options.get("transform_rules").map(String::as_str), Some("not-json"));
+        assert_eq!(protected.options.get("transform_encrypt").map(String::as_str), Some("oops"));
+    }
+
+    #[test]
+    fn repairs_options_across_drivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+        let mut c = cfg(
+            "wps",
+            &[
+                ("transform_rules", "  []  "),
+                ("transform_compress", "gzip"),
+                ("transform_compress_level", "22"),
+                ("check_seconds", "3"),
+                ("conflict_policy", "UNKNOWN"),
+                ("thumbnail_policy", "cloud"),
+                ("cloud_files", "YES"),
+                ("delete_remote_mode", " OFF "),
+                ("transform_split_chunk_mib", "5"),
+                ("transform_split_threshold_mib", "2"),
+                ("extension_map", " exe , , msi "),
+            ],
+        );
+        let repairs = auto_repair_storage_config_inner(&storage, None, &mut c, false).unwrap();
+        assert!(repairs.len() >= 10);
+        assert!(!c.options.contains_key("transform_rules"));
+        assert_eq!(c.options["transform_compress_level"], "9");
+        assert_eq!(c.options["check_seconds"], "10");
+        assert_eq!(c.options["conflict_policy"], "copy");
+        assert_eq!(c.options["thumbnail_policy"], "cloud_first");
+        assert_eq!(c.options["cloud_files"], "true");
+        assert_eq!(c.options["delete_remote_mode"], "off");
+        assert_eq!(c.options["delete_local"], "false");
+        assert_eq!(c.options["transform_split_chunk_mib"], "8");
+        assert_eq!(c.options["transform_split_threshold_mib"], "8");
+        assert_eq!(c.options["extension_map"], "exe,msi");
+
+        let mut od = cfg("onedrive", &[("account_type", "enterprise")]);
+        let r = auto_repair_storage_config_inner(&storage, None, &mut od, false).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(od.options["account_type"], "auto");
+
+        // Zstd allows up to 22 (clamps 99 -> 22).
+        let mut z = cfg(
+            "google-drive",
+            &[("transform_compress", "zstd"), ("transform_compress_level", "99")],
+        );
+        let r = auto_repair_storage_config_inner(&storage, None, &mut z, false).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(z.options["transform_compress_level"], "22");
+    }
+
+    #[test]
+    fn classify_and_circuit_break_all_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let stale_tmp = work.join("orphan.tmp");
+        let keep_db = work.join("keep.db.tmp");
+        fs::write(&stale_tmp, b"tmp").unwrap();
+        fs::write(&keep_db, b"db").unwrap();
+
+        assert_eq!(prune_orphaned_staging_temps(dir.path(), Duration::ZERO), 1);
+        assert!(!stale_tmp.exists());
+        assert!(keep_db.exists());
+
+        let mut ar = AutoRepair::new("wps", dir.path().to_path_buf());
+        let lock_err = anyhow::anyhow!("local file changed since scan");
+        assert!(matches!(ar.plan(&lock_err), RepairDecision::RetryAfter { kind: ErrorKind::TransientLocalLockOrRace, .. }));
+        assert!(matches!(ar.plan(&lock_err), RepairDecision::RetryAfter { kind: ErrorKind::TransientLocalLockOrRace, .. }));
+        assert!(matches!(ar.plan(&lock_err), RepairDecision::RetryAfter { kind: ErrorKind::TransientLocalLockOrRace, .. }));
+        assert!(matches!(ar.plan(&lock_err), RepairDecision::Escalate { kind: ErrorKind::TransientLocalLockOrRace }));
+        ar.record_ok();
+        assert!(matches!(ar.plan(&lock_err), RepairDecision::RetryAfter { kind: ErrorKind::TransientLocalLockOrRace, .. }));
+
+        assert_eq!(classify_error(&anyhow::anyhow!("HTTP 401 unauthorized")), ErrorKind::AuthExpired);
+        assert_eq!(classify_error(&anyhow::anyhow!("resyncRequired: delta token expired")), ErrorKind::StaleRemoteCursor);
+        assert_eq!(classify_error(&anyhow::anyhow!("HTTP 429 too many requests")), ErrorKind::RateLimitOrService);
+        assert_eq!(classify_error(&anyhow::anyhow!("connection reset by peer")), ErrorKind::NetworkOrTransport);
+        assert_eq!(classify_error(&anyhow::anyhow!("database is locked")), ErrorKind::IndexBusyOrDiskStaging);
+        assert_eq!(classify_error(&anyhow::anyhow!("part-send failed HTTP 409")), ErrorKind::MultipartOrUploadContention);
+        assert_eq!(classify_error(&anyhow::anyhow!("Unconfirmed WPS upload")), ErrorKind::UploadCommitPending);
+        assert_eq!(classify_error(&anyhow::anyhow!("options-invalid")), ErrorKind::ConfigOrTransformDrift);
+        assert_eq!(classify_error(&anyhow::anyhow!("Cloud Filter placeholder error")), ErrorKind::CloudProviderOrShellDrift);
+        assert_eq!(classify_error(&anyhow::anyhow!("encryption key changed while encrypted files exist")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("WEBDAV_MOVE_UNRESOLVED")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("S3_PUBLICATION_UNRESOLVED")), ErrorKind::HoldUserAction);
+        assert_eq!(classify_error(&anyhow::anyhow!("quota exceeded")), ErrorKind::HoldUserAction);
+    }
+}

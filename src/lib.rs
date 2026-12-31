@@ -154,6 +154,7 @@ pub mod direct_s3_catalog_enrollment;
 mod direct_s3_qualification_model;
 
 pub mod workspace_paths;
+pub mod sync_autorepair;
 pub mod sync_protocol;
 mod sync_decision;
 pub mod sync_runtime;

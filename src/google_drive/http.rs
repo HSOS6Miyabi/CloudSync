@@ -89,7 +89,7 @@ fn credentials(config: &Config) -> Result<Credentials> {
         config
             .options
             .keys()
-            .all(|k| matches!(k.as_str(), "root_id" | "drive_id"))
+            .all(|k| matches!(k.as_str(), "root_id" | "drive_id" | "extension_map") || k.starts_with("transform_"))
             && config
                 .options
                 .get("root_id")
@@ -101,6 +101,7 @@ fn credentials(config: &Config) -> Result<Credentials> {
         "Google Drive requires options.root_id and accepts only an optional drive_id"
     );
     let vars = &config.credentials;
+    let auth_keys: Vec<&String> = vars.keys().filter(|k| !k.starts_with("transform_")).collect();
     let read = |key: &str| -> Result<Zeroizing<String>> {
         let name = vars
             .get(key)
@@ -122,10 +123,10 @@ fn credentials(config: &Config) -> Result<Credentials> {
         );
         Ok(value)
     };
-    if vars.len() == 1 && vars.contains_key("access_token") {
+    if auth_keys.len() == 1 && vars.contains_key("access_token") {
         return Ok(Credentials::Access(read("access_token")?));
     }
-    ensure!(vars.len() == 3 && ["client_id", "client_secret", "refresh_token"].iter().all(|key| vars.contains_key(*key)),
+    ensure!(auth_keys.len() == 3 && ["client_id", "client_secret", "refresh_token"].iter().all(|key| vars.contains_key(*key)),
         "Google Drive credentials must reference access_token or client_id, client_secret and refresh_token");
     Ok(Credentials::Offline(Mutex::new(Refresh {
         #[cfg(test)]
@@ -940,5 +941,31 @@ mod tests {
             Some(Duration::from_secs(MAX_RETRY_AFTER_SECS))
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn credentials_accepts_preprocessor_and_extension_map_keys() {
+        let env_name = "CLOUDSYNC_GD_TRANSFORM_KEY_TEST_TOKEN";
+        unsafe { std::env::set_var(env_name, "ya29.fake-test-token"); }
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("root_id".into(), "root_folder_123".into());
+        opts.insert("transform_compress".into(), "zstd".into());
+        opts.insert("transform_encrypt".into(), "true".into());
+        opts.insert(
+            "transform_rules".into(),
+            r#"[{"kind":"directory","path":"Docs","patch":{"compress":"zstd"}}]"#.into(),
+        );
+        opts.insert("extension_map".into(), "exe,msi".into());
+        let mut creds = std::collections::BTreeMap::new();
+        creds.insert("access_token".into(), env_name.into());
+        creds.insert("transform_crypt_password".into(), "UNUSED_GD_TRANSFORM_KEY_ENV".into());
+        let cfg = Config {
+            backend: "google-drive".into(),
+            options: opts,
+            credentials: creds,
+        };
+        let res = credentials(&cfg);
+        unsafe { std::env::remove_var(env_name); }
+        assert!(res.is_ok(), "Google Drive must accept transform_* and extension_map keys: {:?}", res.err());
     }
 }

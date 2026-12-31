@@ -317,6 +317,14 @@ impl Auth {
         }
     }
 
+    pub(super) fn invalidate_access(&self) {
+        let mut tokens = cloudsync_transfer_io::wait(self.tokens.lock());
+        if tokens.refresh.is_some() || tokens.pending_device {
+            tokens.access = None;
+            tokens.refresh_at = None;
+        }
+    }
+
     /// Use the Graph client's no-redirect policy also for confidential POSTs.
     /// Pass `stale_generation` from a prior 401 so concurrent callers share a
     /// single refresh instead of racing refresh-token rotation.

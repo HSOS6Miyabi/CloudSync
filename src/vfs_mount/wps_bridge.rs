@@ -76,8 +76,14 @@ pub trait WpsMountOps: Send + Sync {
     fn list_children(&self, group_id: i64, parent_id: i64) -> Result<Vec<WpsFile>>;
     fn metadata(&self, file_id: i64) -> Result<WpsFile>;
     fn read_range(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>>;
+    fn read_range_for_path(&self, group_id: i64, file_id: i64, _rel_path: &str, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
+        self.read_range(group_id, file_id, offset, len, expected_size)
+    }
     fn create_folder(&self, group_id: i64, parent_id: i64, name: &str) -> Result<WpsFile>;
     fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>>;
+    fn upload_file_for_path(&self, group_id: i64, parent_id: i64, _rel_path: &str, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
+        self.upload_file(group_id, parent_id, name, source, existing)
+    }
     fn rename(&self, group_id: i64, file_id: i64, new_name: &str) -> Result<()>;
     fn move_node(&self, source_group: i64, file_id: i64, target_group: i64, target_parent: i64) -> Result<()>;
     fn delete_node(&self, group_id: i64, file_id: i64) -> Result<()>;
@@ -91,6 +97,9 @@ pub trait WpsMountOps: Send + Sync {
     /// Logical (user-visible) file size for a listed file.
     fn logical_size(&self, _group_id: i64, file: &WpsFile) -> Result<u64> {
         Ok(file.fsize.max(0) as u64)
+    }
+    fn logical_size_for_path(&self, group_id: i64, _rel_path: &str, file: &WpsFile) -> Result<u64> {
+        self.logical_size(group_id, file)
     }
 }
 
@@ -120,10 +129,35 @@ impl WpsMountOps for SdkOps {
     fn read_range(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
         self.client.read_range_with_size(group_id, file_id, offset, len, expected_size)
     }
+    fn read_range_for_path(&self, group_id: i64, file_id: i64, rel_path: &str, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
+        if self.client.transform_policy().is_some() {
+            let work = tempfile::tempdir().context("create WPS decode work directory")?;
+            let decoded = self.client.download_to_for_path(group_id, file_id, rel_path, work.path())
+                .with_context(|| format!("decode WPS file {rel_path}"))?;
+            let start = offset as usize;
+            if start >= decoded.size as usize {
+                return Ok(Vec::new());
+            }
+            let end = (offset.saturating_add(len as u64)).min(decoded.size);
+            let want = (end - offset) as usize;
+            let mut reader = cloudsync_transfer_io::file::Reader::new(decoded.file.as_file(), offset)?;
+            let mut out = vec![0u8; want];
+            use std::io::Read;
+            reader.read_exact(&mut out)?;
+            return Ok(out);
+        }
+        self.client.read_range_with_size(group_id, file_id, offset, len, expected_size)
+    }
     fn create_folder(&self, group_id: i64, parent_id: i64, name: &str) -> Result<WpsFile> {
         self.client.create_folder(group_id, parent_id, name)
     }
     fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
+        self.client.upload_file(group_id, parent_id, name, source, existing)
+    }
+    fn upload_file_for_path(&self, group_id: i64, parent_id: i64, rel_path: &str, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
+        if self.client.transform_policy().is_some() {
+            return self.client.upload_file_for_path_with_stats(group_id, parent_id, rel_path, name, source, existing).map(|o| o.file);
+        }
         self.client.upload_file(group_id, parent_id, name, source, existing)
     }
     fn rename(&self, group_id: i64, file_id: i64, new_name: &str) -> Result<()> {
@@ -139,6 +173,9 @@ impl WpsMountOps for SdkOps {
         self.client.transform_active()
     }
     fn logical_size(&self, group_id: i64, file: &WpsFile) -> Result<u64> {
+        self.logical_size_for_path(group_id, &file.fname, file)
+    }
+    fn logical_size_for_path(&self, group_id: i64, rel_path: &str, file: &WpsFile) -> Result<u64> {
         if !self.client.transform_active() {
             return Ok(file.fsize.max(0) as u64);
         }
@@ -149,7 +186,7 @@ impl WpsMountOps for SdkOps {
             }
         }
         let work = tempfile::tempdir().context("create WPS decode work directory")?;
-        let decoded = self.client.download_to(group_id, file.id, work.path()).with_context(|| format!("decode WPS file {} for its logical size", file.fname))?;
+        let decoded = self.client.download_to_for_path(group_id, file.id, rel_path, work.path()).with_context(|| format!("decode WPS file {} for its logical size", file.fname))?;
         if let Ok(mut cache) = self.logical_sizes.lock() {
             cache.insert(key, decoded.size);
         }
@@ -759,7 +796,7 @@ impl WpsBridgeCore {
             if size == 0 || size > crate::links::MAX_STRM_BYTES {
                 return None;
             }
-            let bytes = self.ops.read_range(located.group, located.file.id, 0, size as usize, Some(size)).ok()?;
+            let bytes = self.ops.read_range_for_path(located.group, located.file.id, cur, 0, size as usize, Some(size)).ok()?;
             String::from_utf8(bytes).ok()
         });
         Ok(resolved.unwrap_or_else(|| rel.to_owned()))
@@ -858,7 +895,7 @@ impl WpsBridgeCore {
             let mut failed: Option<ApiError> = None;
             while pos < end {
                 let want = (end - pos).min(MAX_RANGE_READ) as usize;
-                match self.ops.read_range(located.group, located.file.id, pos, want, Some(stored_size)) {
+                match self.ops.read_range_for_path(located.group, located.file.id, &rel, pos, want, Some(stored_size)) {
                     Ok(part) if part.len() == want => {
                         out.extend_from_slice(&part);
                         pos += want as u64;
@@ -941,7 +978,7 @@ impl WpsBridgeCore {
                     .map(|c| c.into_owned())
                     .unwrap_or_else(|_| name.clone()),
             };
-            match self.ops.upload_file(group, parent_id, &upload_name, tmp, existing.as_ref()) {
+            match self.ops.upload_file_for_path(group, parent_id, &rel, &upload_name, tmp, existing.as_ref()) {
                 Ok(_) => {
                     state.dirs.remove(&(group, parent_id));
                     return Ok(());

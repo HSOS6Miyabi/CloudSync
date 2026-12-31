@@ -559,7 +559,8 @@ impl WpsSync {
                 uploaded.mtime,
                 &uploaded.fsha,
             );
-            let mark = if next.validate().is_ok()
+            let mark = if base.stored_codec.as_deref() == Some("plain")
+                && next.validate().is_ok()
                 && serde_json::to_vec(&next).is_ok_and(|bytes| bytes.len() <= 4096)
             {
                 Some(provider.mark(&source_path, &next, &actual))
