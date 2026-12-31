@@ -1715,3 +1715,587 @@ fn read_401_refreshes_automatically_and_write_401_invalidates_cached_token() -> 
     assert_eq!(f.drive().writes, 1);
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Acceptance tests for Google Drive multi-page files/changes pagination,
+// startPageToken cursor preservation across pending decisions, native Google
+// Docs boundary, parallel overlapping Range downloads + 200 fallback, and
+// real Windows named-pipe conflict/missing-item review.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multipage_files_and_changes_pagination_with_empty_intermediate_pages() -> Result<()> {
+    let f = Fixture::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let base = format!("http://{}", listener.local_addr()?);
+
+    let sha_hex = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let f1_data = b"alpha-page-1";
+    let f2_data = b"beta-page-3";
+    let f3_data = b"gamma-change-page-3";
+    let file_obj = |id: &str, name: &str, data: &[u8], version: &str| {
+        json!({
+            "id": id,
+            "name": name,
+            "mimeType": "text/plain",
+            "version": version,
+            "trashed": false,
+            "parents": [ROOT],
+            "size": data.len().to_string(),
+            "sha256Checksum": sha_hex(data)
+        })
+    };
+    let f1 = file_obj("f1", "alpha.txt", f1_data, "1");
+    let f2 = file_obj("f2", "beta.txt", f2_data, "1");
+    let f3 = file_obj("f3", "gamma.txt", f3_data, "1");
+    let root_meta = json!({
+        "id": ROOT,
+        "name": "My Drive",
+        "mimeType": FOLDER,
+        "version": "1",
+        "trashed": false,
+        "parents": []
+    });
+
+    let f3_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let app = Router::new().fallback({
+        let f1 = f1.clone();
+        let f2 = f2.clone();
+        let f3 = f3.clone();
+        let root_meta = root_meta.clone();
+        let f3_live = f3_live.clone();
+        move |_method: Method, uri: Uri, Query(q): Query<BTreeMap<String, String>>| {
+            let f1 = f1.clone();
+            let f2 = f2.clone();
+            let f3 = f3.clone();
+            let root_meta = root_meta.clone();
+            let f3_live = f3_live.clone();
+            async move {
+                match uri.path() {
+                    "/drive/v3/about" => {
+                        Json(json!({"user":{"permissionId":ACCOUNT}})).into_response()
+                    }
+                    "/drive/v3/changes/startPageToken" => {
+                        Json(json!({"startPageToken": "tok-init"})).into_response()
+                    }
+                    "/drive/v3/files" => match q.get("pageToken").map(String::as_str) {
+                        None => Json(json!({
+                            "files": [f1],
+                            "nextPageToken": "fp2",
+                            "incompleteSearch": false
+                        })).into_response(),
+                        // Empty intermediate page allowed by Drive v3 API.
+                        Some("fp2") => Json(json!({
+                            "files": [],
+                            "nextPageToken": "fp3",
+                            "incompleteSearch": false
+                        })).into_response(),
+                        Some("fp3") => {
+                            let tail = if f3_live.load(std::sync::atomic::Ordering::SeqCst) {
+                                vec![f2, f3]
+                            } else {
+                                vec![f2]
+                            };
+                            Json(json!({
+                                "files": tail,
+                                "incompleteSearch": false
+                            })).into_response()
+                        }
+                        other => panic!("unexpected files pageToken: {other:?}"),
+                    },
+                    "/drive/v3/changes" => match q.get("pageToken").map(String::as_str) {
+                        Some("tok-init") => Json(json!({
+                            "changes": [],
+                            "nextPageToken": "cp2"
+                        })).into_response(),
+                        Some("cp2") => Json(json!({
+                            "changes": [],
+                            "nextPageToken": "cp3"
+                        })).into_response(),
+                        Some("cp3") => {
+                            f3_live.store(true, std::sync::atomic::Ordering::SeqCst);
+                            Json(json!({
+                                "changes": [{
+                                    "changeType": "file",
+                                    "fileId": "f3",
+                                    "removed": false,
+                                    "file": f3
+                                }],
+                                "newStartPageToken": "tok-after-cp3"
+                            })).into_response()
+                        }
+                        other => panic!("unexpected changes pageToken: {other:?}"),
+                    },
+                    p if p == format!("/drive/v3/files/{ROOT}") => {
+                        ([("etag", "\"1\"")], Json(root_meta)).into_response()
+                    }
+                    "/drive/v3/files/f1" if q.get("alt").map(String::as_str) == Some("media") => {
+                        f1_data.as_slice().into_response()
+                    }
+                    "/drive/v3/files/f2" if q.get("alt").map(String::as_str) == Some("media") => {
+                        f2_data.as_slice().into_response()
+                    }
+                    "/drive/v3/files/f3" if q.get("alt").map(String::as_str) == Some("media") => {
+                        f3_data.as_slice().into_response()
+                    }
+                    "/drive/v3/files/f1" => ([("etag", "\"1\"")], Json(f1)).into_response(),
+                    "/drive/v3/files/f2" => ([("etag", "\"1\"")], Json(f2)).into_response(),
+                    "/drive/v3/files/f3" => ([("etag", "\"1\"")], Json(f3)).into_response(),
+                    other => panic!("unexpected path: {other}"),
+                }
+            }
+        }
+    });
+    rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = Client::for_test(&base);
+    let tmp = tempfile::tempdir()?;
+    let root_dir = tmp.path().join("local");
+    fs::create_dir(&root_dir)?;
+    let w = Workspace::open(&root_dir, &tmp.path().join("state"))?;
+    let scope = Scope {
+        root_id: ROOT.into(),
+        drive_id: None,
+    };
+
+    // Pass 1: 3-page files.list with empty intermediate page.
+    sync_once(&client, &w, &scope, ACCOUNT, false, false)?;
+    assert_eq!(fs::read(root_dir.join("alpha.txt"))?, f1_data);
+    assert_eq!(fs::read(root_dir.join("beta.txt"))?, f2_data);
+    assert!(!root_dir.join("gamma.txt").exists());
+
+    // Pass 2: 3-page changes.list with empty intermediate pages.
+    sync_once(&client, &w, &scope, ACCOUNT, false, false)?;
+    assert_eq!(fs::read(root_dir.join("gamma.txt"))?, f3_data);
+    let _ = f;
+    Ok(())
+}
+
+#[test]
+fn native_google_docs_boundary_never_downloads_or_overwrites() -> Result<()> {
+    let f = Fixture::new();
+    {
+        let mut d = f.drive();
+        d.insert("plain", ROOT, "ordinary.txt", Some(b"binary-ok"));
+        d.files.insert(
+            "gdoc1".into(),
+            json!({
+                "id": "gdoc1",
+                "name": "QuarterlyPlan",
+                "mimeType": "application/vnd.google-apps.document",
+                "version": "1",
+                "trashed": false,
+                "parents": [ROOT]
+            }),
+        );
+    }
+    // Initial pass downloads ordinary.txt and leaves native Google Doc untouched.
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("ordinary.txt"))?, b"binary-ok");
+    assert!(!f.root.join("QuarterlyPlan").exists());
+    assert_eq!(f.drive().writes, 0);
+
+    // Direct media download attempt on a native Google Doc fails closed.
+    let gdoc: Item = serde_json::from_value(f.drive().files["gdoc1"].clone())?;
+    let w = Workspace::open(&f.root, &f.temp.path().join("state"))?;
+    let dl_err = media::download(&f.client, &w, &gdoc, "QuarterlyPlan", &Entry::default())
+        .err()
+        .expect("native Google Doc must not be downloaded via alt=media");
+    assert!(
+        format!("{dl_err:#}").contains("downloadable Google Drive file"),
+        "unexpected error: {dl_err:#}"
+    );
+    drop(w);
+
+    // Local file created with the same name as a native Google Doc fails closed
+    // without overwriting or trashing the native Doc.
+    fs::write(f.root.join("QuarterlyPlan"), b"local-attempt")?;
+    let err = f.pass(true, true).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unsupported native Google object collides"),
+        "unexpected collision error: {err:#}"
+    );
+    assert_eq!(f.drive().writes, 0);
+    assert_eq!(f.drive().files["gdoc1"]["trashed"], false);
+    assert_eq!(fs::read(f.root.join("QuarterlyPlan"))?, b"local-attempt");
+    Ok(())
+}
+
+#[test]
+fn parallel_range_download_overlapping_206_and_200_fallback_with_checksum() -> Result<()> {
+    let size: usize = 32 << 20; // Default threshold_mib=32 -> threads_for(32 MiB) == 2.
+    assert!(crate::transfer::threads_for(size as u64) >= 2);
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..size)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+            .collect(),
+    );
+    let sha = format!("{:x}", Sha256::digest(payload.as_ref()));
+    let meta = json!({
+        "id": "big1",
+        "name": "big.bin",
+        "mimeType": "application/octet-stream",
+        "version": "1",
+        "trashed": false,
+        "parents": [ROOT],
+        "size": size.to_string(),
+        "sha256Checksum": sha
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+    let base = format!("http://{}", listener.local_addr()?);
+
+    let ignore_range = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let corrupt_full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let range_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let full_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let app = Router::new().fallback({
+        let payload = payload.clone();
+        let meta = meta.clone();
+        let ignore_range = ignore_range.clone();
+        let corrupt_full = corrupt_full.clone();
+        let barrier = barrier.clone();
+        let overlapped = overlapped.clone();
+        let range_reqs = range_reqs.clone();
+        let full_reqs = full_reqs.clone();
+        move |uri: Uri, headers: HeaderMap, Query(q): Query<BTreeMap<String, String>>| {
+            let payload = payload.clone();
+            let meta = meta.clone();
+            let ignore_range = ignore_range.clone();
+            let corrupt_full = corrupt_full.clone();
+            let barrier = barrier.clone();
+            let overlapped = overlapped.clone();
+            let range_reqs = range_reqs.clone();
+            let full_reqs = full_reqs.clone();
+            async move {
+                assert_eq!(uri.path(), "/drive/v3/files/big1");
+                if q.get("alt").map(String::as_str) == Some("media") {
+                    assert_eq!(headers["if-match"], "\"1\"");
+                    if let Some(range) = headers.get(reqwest::header::RANGE) {
+                        let n = range_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if ignore_range.load(std::sync::atomic::Ordering::SeqCst) {
+                            return (StatusCode::OK, payload.as_ref().clone()).into_response();
+                        }
+                        if n < 2 {
+                            let res = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                barrier.wait(),
+                            )
+                            .await;
+                            assert!(res.is_ok(), "Drive Range requests did not overlap");
+                            overlapped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let (a, b) = range
+                            .to_str()
+                            .unwrap()
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap();
+                        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                        let slice = payload[a..=b].to_vec();
+                        return (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                ("content-range", format!("bytes {a}-{b}/{}", payload.len())),
+                                ("content-length", slice.len().to_string()),
+                            ],
+                            slice,
+                        )
+                            .into_response();
+                    }
+                    full_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut body = payload.as_ref().clone();
+                    if corrupt_full.load(std::sync::atomic::Ordering::SeqCst) {
+                        body[0] ^= 0xff;
+                    }
+                    return (
+                        StatusCode::OK,
+                        [("content-length", body.len().to_string())],
+                        body,
+                    )
+                        .into_response();
+                }
+                ([("etag", "\"1\"")], Json(meta)).into_response()
+            }
+        }
+    });
+    rt.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = Client::for_test(&base);
+    let tmp = tempfile::tempdir()?;
+    let root_dir = tmp.path().join("local");
+    fs::create_dir(&root_dir)?;
+    let w = Workspace::open(&root_dir, &tmp.path().join("state"))?;
+    let item: Item = serde_json::from_value(meta)?;
+
+    // 1. Overlapping 206 partial content responses + SHA-256 verification.
+    let (stage, entry, _) = media::download(&client, &w, &item, "big.bin", &Entry::default())?;
+    assert!(overlapped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(range_reqs.load(std::sync::atomic::Ordering::SeqCst) >= 8);
+    assert_eq!(entry.size, size as u64);
+    assert!(fs::read(w.work.join(&stage.name))? == *payload);
+    drop(stage);
+
+    // 2. Range ignored (200 OK) -> falls back to full-body GET and verifies SHA-256.
+    ignore_range.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (stage2, entry2, _) = media::download(&client, &w, &item, "big.bin", &Entry::default())?;
+    assert_eq!(full_reqs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(entry2.size, size as u64);
+    assert!(fs::read(w.work.join(&stage2.name))? == *payload);
+    drop(stage2);
+
+    // 3. Corrupted full-body fallback fails checksum verification.
+    corrupt_full.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = media::download(&client, &w, &item, "big.bin", &Entry::default())
+        .err()
+        .expect("corrupted fallback must fail");
+    assert!(format!("{err:#}").contains("checksum mismatch"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn review_conflict_cursor_preservation_and_five_choices() -> Result<()> {
+    use crate::onedrive::wire_tests::test_pipe;
+    use crate::sync_decision::Review;
+
+    let session = test_pipe::acquire();
+    let f = Fixture::new();
+    let t_old = "2026-01-01T00:00:10.000Z";
+    let t_new = "2026-01-01T00:01:10.000Z";
+    let t_tie = "2026-01-01T00:02:10.000Z";
+    {
+        let mut d = f.drive();
+        d.insert("both", ROOT, "both.txt", Some(b"base-both"));
+        d.insert("rem", ROOT, "rem.txt", Some(b"base-rem"));
+        d.insert("loc", ROOT, "loc.txt", Some(b"base-loc"));
+        d.insert("lat_l", ROOT, "lat_local.txt", Some(b"base-ll"));
+        d.insert("lat_r", ROOT, "lat_remote.txt", Some(b"base-lr"));
+        d.insert("lat_t", ROOT, "lat_tie.txt", Some(b"base-lt"));
+        for id in ["both", "rem", "loc", "lat_l", "lat_r", "lat_t"] {
+            d.files.get_mut(id).unwrap()["modifiedTime"] = json!(t_old);
+        }
+    }
+    f.pass(false, false)?;
+
+    let w = Workspace::open(&f.root, &f.temp.path().join("state"))?;
+    let scope = Scope {
+        root_id: ROOT.into(),
+        drive_id: None,
+    };
+    let set_mtime = |path: &std::path::Path, rfc: &str| -> Result<()> {
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(parse_rfc3339(rfc).unwrap())?;
+        Ok(())
+    };
+
+    // Trigger conflict on both.txt.
+    fs::write(f.root.join("both.txt"), b"local-both")?;
+    set_mtime(&f.root.join("both.txt"), t_new)?;
+    {
+        let mut d = f.drive();
+        d.edit("both", b"remote-both");
+        d.files.get_mut("both").unwrap()["modifiedTime"] = json!(t_old);
+    }
+
+    let mut review = Review::default();
+
+    // Pass 1 (changes.list), Pass 2 (idle cursor), Pass 3 (410 expired token rebuild):
+    // unresolved conflict MUST stay a conflict and never turn into a one-sided edit.
+    for expire in [false, false, true] {
+        if expire {
+            f.drive().expire_change_token = true;
+        }
+        session.clear();
+        review.begin(&w.root, &w.state, None);
+        sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+        let held = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+        assert_eq!(held["count"], 1);
+        assert_eq!(held["items"][0]["path"], "both.txt");
+        assert_eq!(held["items"][0]["can_local"], true);
+        assert_eq!(fs::read(f.root.join("both.txt"))?, b"local-both");
+        assert_eq!(f.drive().content["both"], b"remote-both");
+    }
+
+    // Choose keep_both -> remote preserved in sibling copy, local uploaded to primary.
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    let n_both = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    test_pipe::signal_event("KeepBoth", n_both["signal"].as_str().unwrap())?;
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    assert_eq!(fs::read(f.root.join("both.txt"))?, b"local-both");
+    assert_eq!(f.drive().content["both"], b"local-both");
+    let has_copy = fs::read_dir(&f.root)?
+        .filter_map(Result::ok)
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("both (conflict ")
+                && fs::read(e.path()).ok().as_deref() == Some(b"remote-both".as_slice())
+        });
+    assert!(has_copy, "expected preserved remote conflict sibling");
+
+    // Choose keep_remote on rem.txt.
+    fs::write(f.root.join("rem.txt"), b"local-rem")?;
+    f.drive().edit("rem", b"remote-rem");
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    let n_rem = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    test_pipe::signal_event("KeepRemote", n_rem["remote"].as_str().unwrap())?;
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    assert_eq!(fs::read(f.root.join("rem.txt"))?, b"remote-rem");
+    assert_eq!(f.drive().content["rem"], b"remote-rem");
+
+    // Choose keep_local on loc.txt.
+    fs::write(f.root.join("loc.txt"), b"local-loc")?;
+    f.drive().edit("loc", b"remote-loc");
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    let n_loc = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    test_pipe::signal_event("KeepLocal", n_loc["local"].as_str().unwrap())?;
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    assert_eq!(fs::read(f.root.join("loc.txt"))?, b"local-loc");
+    assert_eq!(f.drive().content["loc"], b"local-loc");
+
+    // Choose keep_latest across 3 files: local newer, remote newer, same-second tie (keeps both).
+    fs::write(f.root.join("lat_local.txt"), b"ll-local")?;
+    set_mtime(&f.root.join("lat_local.txt"), t_new)?;
+    {
+        let mut d = f.drive();
+        d.edit("lat_l", b"ll-remote");
+        d.files.get_mut("lat_l").unwrap()["modifiedTime"] = json!(t_old);
+    }
+    fs::write(f.root.join("lat_remote.txt"), b"lr-local")?;
+    set_mtime(&f.root.join("lat_remote.txt"), t_old)?;
+    {
+        let mut d = f.drive();
+        d.edit("lat_r", b"lr-remote");
+        d.files.get_mut("lat_r").unwrap()["modifiedTime"] = json!(t_new);
+    }
+    fs::write(f.root.join("lat_tie.txt"), b"lt-local")?;
+    set_mtime(&f.root.join("lat_tie.txt"), t_tie)?;
+    {
+        let mut d = f.drive();
+        d.edit("lat_t", b"lt-remote");
+        d.files.get_mut("lat_t").unwrap()["modifiedTime"] = json!(t_tie);
+    }
+
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    let n_lat = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    assert_eq!(n_lat["count"], 3);
+    test_pipe::signal_event("KeepLatest", n_lat["latest"].as_str().unwrap())?;
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+
+    assert_eq!(f.drive().content["lat_l"], b"ll-local");
+    assert_eq!(fs::read(f.root.join("lat_local.txt"))?, b"ll-local");
+    assert_eq!(fs::read(f.root.join("lat_remote.txt"))?, b"lr-remote");
+    assert_eq!(f.drive().content["lat_r"], b"lr-remote");
+    assert_eq!(fs::read(f.root.join("lat_tie.txt"))?, b"lt-local");
+    assert_eq!(f.drive().content["lat_t"], b"lt-local");
+    let tie_copy = fs::read_dir(&f.root)?
+        .filter_map(Result::ok)
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("lat_tie (conflict ")
+                && fs::read(e.path()).ok().as_deref() == Some(b"lt-remote".as_slice())
+        });
+    assert!(tie_copy, "same-second tie must keep both versions");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
+    use crate::onedrive::wire_tests::test_pipe;
+    use crate::sync_decision::Review;
+
+    let session = test_pipe::acquire();
+    let f = Fixture::new();
+    {
+        let mut d = f.drive();
+        d.insert("del", ROOT, "delete_me.txt", Some(b"bye"));
+        d.insert("res", ROOT, "restore_me.txt", Some(b"back"));
+        d.insert("chg", ROOT, "changed_me.txt", Some(b"v1"));
+        d.insert("dir", ROOT, "nonempty", None);
+        d.insert("child", "dir", "nested.txt", Some(b"keep"));
+    }
+    f.pass(false, false)?;
+
+    fs::remove_file(f.root.join("delete_me.txt"))?;
+    fs::remove_file(f.root.join("restore_me.txt"))?;
+    fs::remove_file(f.root.join("changed_me.txt"))?;
+    fs::remove_dir_all(f.root.join("nonempty"))?;
+    f.drive().edit("chg", b"v2");
+
+    let w = Workspace::open(&f.root, &f.temp.path().join("state"))?;
+    let scope = Scope {
+        root_id: ROOT.into(),
+        drive_id: None,
+    };
+    let mut review = Review::default();
+
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    let held = session.wait_notice("repair-held-v1", Duration::from_secs(5))?;
+    let items = held["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["path"], "changed_me.txt");
+    assert_eq!(items[0]["blocked"], "changed");
+    assert_eq!(items[1]["path"], "delete_me.txt");
+    assert_eq!(items[1]["blocked"], "");
+    assert_eq!(items[2]["path"], "nonempty");
+    assert_eq!(items[2]["blocked"], "nonempty");
+    assert_eq!(items[3]["path"], "restore_me.txt");
+    assert_eq!(items[3]["blocked"], "");
+
+    // Attempting to remove protected item (2 on changed_me.txt) must be rejected fail-closed.
+    test_pipe::signal_selection(held["apply"].as_str().unwrap(), &[2, 0, 0, 0])?;
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    assert_eq!(f.drive().files["chg"]["trashed"], false);
+    let held2 = session.wait_notice("repair-held-v1", Duration::from_secs(5))?;
+
+    // Explicitly restore restore_me.txt (index 3 -> 1).
+    test_pipe::signal_selection(held2["apply"].as_str().unwrap(), &[0, 0, 0, 1])?;
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    assert_eq!(fs::read(f.root.join("restore_me.txt"))?, b"back");
+    let held3 = session.wait_notice("repair-held-v1", Duration::from_secs(5))?;
+    assert_eq!(held3["count"], 3);
+
+    // Explicitly trash delete_me.txt (index 1 -> 2), leaving changed_me.txt and nonempty intact.
+    test_pipe::signal_selection(held3["apply"].as_str().unwrap(), &[0, 2, 0])?;
+    session.clear();
+    review.begin(&w.root, &w.state, None);
+    sync::sync_with_review(&f.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+    assert_eq!(f.drive().files["del"]["trashed"], true);
+    assert_eq!(f.drive().files["chg"]["trashed"], false);
+    assert_eq!(f.drive().files["dir"]["trashed"], false);
+    assert_eq!(f.drive().files["child"]["trashed"], false);
+    Ok(())
+}

@@ -48,9 +48,8 @@ impl Drive {
         if write {
             let name = format!(".cloudsync-connection-test-{}", crate::model::new_id());
             let bytes = b"CloudSync storage connection test";
-            let mut source = tempfile::tempfile()?;
-            source.write_all(bytes)?;
-            source.rewind()?;
+            let mut source = super::upload::UploadSource::create_temp(&std::env::temp_dir())?;
+            source.writer()?.write_all(bytes)?;
             // Never clean up by name. A failed creation or ambiguous response
             // must not remove an unrelated file that happens to occupy it.
             let created = self.upload(&self.root_id, &name, None, &mut source)?;
@@ -181,7 +180,8 @@ impl Drive {
                 "ambiguous OneDrive destination"
             );
         }
-        self.upload(&parent_id, name, prior.as_ref(), &mut File::open(source)?)?;
+        let mut source = super::upload::UploadSource::from_file(File::open(source)?);
+        self.upload(&parent_id, name, prior.as_ref(), &mut source)?;
         Ok(())
     }
 

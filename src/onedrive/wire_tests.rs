@@ -329,8 +329,13 @@ impl Graph {
                     entry.0["eTag"] = json!(etag);
                     entry.0["fileSystemInfo"] = json!({"lastModifiedDateTime": mtime});
                     let updated = entry.0.clone();
-                    if self.changes.last().is_some_and(|c| c["id"] == id) {
-                        *self.changes.last_mut().unwrap() = updated.clone();
+                    if let Some(prev) = self
+                        .changes
+                        .iter_mut()
+                        .rev()
+                        .find(|c| c["id"] == id && c["deleted"].is_null())
+                    {
+                        *prev = updated.clone();
                     } else {
                         self.changes.push(updated.clone());
                     }
@@ -1157,5 +1162,771 @@ fn native_quota_reads_graph_drive_quota_facet() -> Result<()> {
     assert_eq!(quota.state.as_deref(), Some("normal"));
     assert_eq!(quota.drive_type, "personal");
     assert_eq!(drive.store_quota()?, Some((4096, 1_099_511_627_776)));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shared Windows CSAE v1 loopback event pipe & Win32 review signal harness.
+// Used by both OneDrive and Google Drive interactive Review wire tests.
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+pub(crate) mod test_pipe {
+    use crate::sync_protocol::{self, decode_header, EventKind, EVENT_HEADER_LEN};
+    use anyhow::{ensure, Context, Result};
+    use serde_json::Value;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
+        time::{Duration, Instant},
+    };
+    use tokio::{io::AsyncReadExt, net::windows::named_pipe::ServerOptions};
+
+    struct Queue {
+        frames: Mutex<VecDeque<(EventKind, Value)>>,
+        cv: Condvar,
+    }
+
+    struct GlobalPipe {
+        lock: Mutex<()>,
+        queue: Arc<Queue>,
+    }
+
+    static GLOBAL_PIPE: OnceLock<GlobalPipe> = OnceLock::new();
+
+    pub(crate) struct PipeSession {
+        _guard: MutexGuard<'static, ()>,
+        queue: Arc<Queue>,
+    }
+
+    pub(crate) fn acquire() -> PipeSession {
+        let pipe = GLOBAL_PIPE.get_or_init(|| {
+            let queue = Arc::new(Queue {
+                frames: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+            });
+            let pipe_name = format!(
+                r"\\.\pipe\cloudsync-review-test-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            );
+            let server_name = pipe_name.clone();
+            let q = queue.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+            let rt = cloudsync_transfer_io::runtime().expect("shared tokio runtime");
+            rt.spawn(async move {
+                let mut server = ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .create(&server_name)
+                    .expect("create review test pipe");
+                let _ = ready_tx.send(());
+                server.connect().await.expect("accept review test pipe");
+                let mut hdr = [0u8; EVENT_HEADER_LEN];
+                loop {
+                    if server.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    let header = decode_header(&hdr).expect("valid CSAE header");
+                    let mut body = vec![0u8; header.length];
+                    if server.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    let val: Value = serde_json::from_slice(&body).expect("valid CSAE json");
+                    let mut frames = q.frames.lock().unwrap();
+                    frames.push_back((header.kind, val));
+                    q.cv.notify_all();
+                }
+            });
+            ready_rx.recv().expect("review test pipe ready");
+            sync_protocol::init_event_pipe(&pipe_name).expect("init review test pipe");
+            GlobalPipe {
+                lock: Mutex::new(()),
+                queue,
+            }
+        });
+        let guard = pipe.lock.lock().unwrap_or_else(|e| e.into_inner());
+        pipe.queue.frames.lock().unwrap().clear();
+        PipeSession {
+            _guard: guard,
+            queue: pipe.queue.clone(),
+        }
+    }
+
+    impl PipeSession {
+        pub(crate) fn clear(&self) {
+            self.queue.frames.lock().unwrap().clear();
+        }
+
+        pub(crate) fn wait_notice(&self, notice_kind: &str, timeout: Duration) -> Result<Value> {
+            let deadline = Instant::now() + timeout;
+            let mut frames = self.queue.frames.lock().unwrap();
+            loop {
+                if let Some(pos) = frames.iter().position(|(k, v)| {
+                    *k == EventKind::ProviderNotice && v["code"] == notice_kind
+                }) {
+                    let (_, val) = frames.remove(pos).unwrap();
+                    return Ok(val["payload"].clone());
+                }
+                let now = Instant::now();
+                ensure!(
+                    now < deadline,
+                    "timed out waiting for provider notice {notice_kind}"
+                );
+                let (next, _) = self.queue.cv.wait_timeout(frames, deadline - now).unwrap();
+                frames = next;
+            }
+        }
+    }
+
+    pub(crate) fn signal_event(action: &str, id: &str) -> Result<()> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+        let name = format!(r"Local\CloudSync-{action}-{id}");
+        let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+        ensure!(!handle.is_null(), "open review event {name} failed");
+        let _owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
+        let ok = unsafe { SetEvent(handle) };
+        ensure!(ok != 0, "SetEvent failed for {name}");
+        Ok(())
+    }
+
+    pub(crate) fn signal_selection(apply_id: &str, choices: &[u8]) -> Result<()> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Memory::{
+            MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_WRITE,
+        };
+        let name = format!(r"Local\CloudSync-Selection-{apply_id}");
+        let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_WRITE, 0, wide.as_ptr()) };
+        ensure!(!handle.is_null(), "open selection mapping {name} failed");
+        let _owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
+        unsafe {
+            let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, choices.len());
+            ensure!(!view.Value.is_null(), "MapViewOfFile failed");
+            std::ptr::copy_nonoverlapping(choices.as_ptr(), view.Value.cast::<u8>(), choices.len());
+            UnmapViewOfFile(view);
+        }
+        signal_event("Apply", apply_id).context("signal Apply event")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance tests for OneDrive multi-page delta, cursor preservation,
+// same-name replacement, 403 permission denial, parallel Range download
+// (overlapping 206 + 200 fallback), and interactive conflict/missing review.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multipage_delta_pagination_cross_page_hierarchy_and_failed_page_safety() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let tmp = tempfile::tempdir()?;
+    let root_dir = tmp.path().join("root");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir(&root_dir)?;
+    fs::create_dir(&state_dir)?;
+
+    let step = Arc::new(Mutex::new(0usize));
+    let fail_page3 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let polls = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    let origin = format!("http://{}", socket.local_addr()?);
+    let origin_ref = origin.clone();
+
+    let v1_bytes = b"version-one";
+    let v2_bytes = b"version-two-wins";
+    let child_bytes = b"child-inside-folder";
+
+    let router = Router::new().fallback({
+        let step = step.clone();
+        let fail_page3 = fail_page3.clone();
+        let polls = polls.clone();
+        let origin = origin_ref.clone();
+        move |method: Method, uri: Uri, headers: HeaderMap| {
+            let step = step.clone();
+            let fail_page3 = fail_page3.clone();
+            let polls = polls.clone();
+            let origin = origin.clone();
+            async move {
+                let path = uri.path();
+                let query = uri.query().unwrap_or("");
+                if path.starts_with("/cdn/") {
+                    assert!(!headers.contains_key("authorization"));
+                    return match path {
+                        "/cdn/f1" => {
+                            let s = *step.lock().unwrap();
+                            if s == 0 {
+                                v1_bytes.as_slice().into_response()
+                            } else {
+                                v2_bytes.as_slice().into_response()
+                            }
+                        }
+                        "/cdn/c1" => child_bytes.as_slice().into_response(),
+                        _ => Status::NOT_FOUND.into_response(),
+                    };
+                }
+                if path == "/v1.0/me/drive" {
+                    return Json(json!({"id":"drive","driveType":"personal"})).into_response();
+                }
+                if path == "/v1.0/drives/drive/root" {
+                    return Json(root()).into_response();
+                }
+                if path == "/v1.0/drives/drive/items/f1" {
+                    let s = *step.lock().unwrap();
+                    let (bytes, tag) = if s == 0 {
+                        (v1_bytes.as_slice(), "\"e1\"")
+                    } else {
+                        (v2_bytes.as_slice(), "\"e2\"")
+                    };
+                    return Json(json!({
+                        "id":"f1","name":"a.txt","parentReference":{"id":"root","driveId":"drive"},
+                        "eTag":tag,"file":{"hashes":super::hashes::compute_all(bytes)},"size":bytes.len(),
+                        "lastModifiedDateTime":WHEN
+                    })).into_response();
+                }
+                if path == "/v1.0/drives/drive/items/c1" {
+                    return Json(json!({
+                        "id":"c1","name":"child.txt","parentReference":{"id":"d1","driveId":"drive"},
+                        "eTag":"\"c1\"","file":{"hashes":super::hashes::compute_all(child_bytes)},"size":child_bytes.len(),
+                        "lastModifiedDateTime":WHEN
+                    })).into_response();
+                }
+                if path.ends_with("/content") {
+                    let id = path.trim_start_matches(ITEMS).trim_end_matches("/content");
+                    return (Status::FOUND, [("location", format!("{origin}/cdn/{id}"))]).into_response();
+                }
+                assert_eq!(method, Method::GET);
+                assert_eq!(path, DELTA);
+                polls.lock().unwrap().push(query.to_owned());
+                let base = format!("{origin}{DELTA}");
+                let s = *step.lock().unwrap();
+                if s == 0 {
+                    match query {
+                        "" => Json(json!({
+                            "value": [
+                                root(),
+                                // Child arrives on page 1 BEFORE its parent folder on page 2.
+                                {"id":"c1","name":"child.txt","parentReference":{"id":"d1","driveId":"drive"},
+                                 "eTag":"\"c1\"","file":{"hashes":super::hashes::compute_all(child_bytes)},"size":child_bytes.len(),
+                                 "lastModifiedDateTime":WHEN},
+                                {"id":"f1","name":"a.txt","parentReference":{"id":"root","driveId":"drive"},
+                                 "eTag":"\"e1\"","file":{"hashes":super::hashes::compute_all(v1_bytes)},"size":v1_bytes.len(),
+                                 "lastModifiedDateTime":WHEN}
+                            ],
+                            "@odata.nextLink": format!("{base}?p=2")
+                        })).into_response(),
+                        "p=2" => Json(json!({
+                            "value": [
+                                {"id":"d1","name":"folder","parentReference":{"id":"root","driveId":"drive"},
+                                 "eTag":"\"d1\"","folder":{},"lastModifiedDateTime":WHEN}
+                            ],
+                            "@odata.nextLink": format!("{base}?p=3")
+                        })).into_response(),
+                        "p=3" => Json(json!({
+                            "value": [],
+                            "@odata.deltaLink": format!("{base}?token=t1")
+                        })).into_response(),
+                        _ => panic!("unexpected query {query}"),
+                    }
+                } else {
+                    match query {
+                        "token=t1" => Json(json!({
+                            "value": [
+                                // Stale record superseded by page 2 (last-record-wins across pages).
+                                {"id":"f1","name":"a.txt","parentReference":{"id":"root","driveId":"drive"},
+                                 "eTag":"\"e1\"","file":{"hashes":super::hashes::compute_all(v1_bytes)},"size":v1_bytes.len(),
+                                 "lastModifiedDateTime":WHEN}
+                            ],
+                            "@odata.nextLink": format!("{base}?u=2")
+                        })).into_response(),
+                        "u=2" => Json(json!({
+                            "value": [
+                                {"id":"f1","name":"a.txt","parentReference":{"id":"root","driveId":"drive"},
+                                 "eTag":"\"e2\"","file":{"hashes":super::hashes::compute_all(v2_bytes)},"size":v2_bytes.len(),
+                                 "lastModifiedDateTime":WHEN}
+                            ],
+                            "@odata.nextLink": format!("{base}?u=3")
+                        })).into_response(),
+                        "u=3" => {
+                            if fail_page3.load(std::sync::atomic::Ordering::SeqCst) {
+                                return Status::BAD_GATEWAY.into_response();
+                            }
+                            Json(json!({
+                                "value": [],
+                                "@odata.deltaLink": format!("{base}?token=t2")
+                            })).into_response()
+                        }
+                        _ => panic!("unexpected query {query}"),
+                    }
+                }
+            }
+        }
+    });
+    runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+    let config = Config {
+        backend: "onedrive".into(),
+        options: BTreeMap::from([
+            ("test_endpoint".into(), format!("{origin}/v1.0")),
+            ("access_token".into(), "test".into()),
+            ("account_type".into(), "personal".into()),
+        ]),
+        credentials: BTreeMap::new(),
+    };
+
+    // Pass 1: 3 pages with child before parent.
+    OneDriveSync::open(&root_dir, &state_dir, &config, true)?.sync_once()?;
+    assert_eq!(fs::read(root_dir.join("folder/child.txt"))?, child_bytes);
+    assert_eq!(fs::read(root_dir.join("a.txt"))?, v1_bytes);
+
+    // Pass 2: page 3 fails -> cursor stays at t1 and local a.txt stays v1.
+    *step.lock().unwrap() = 1;
+    fail_page3.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(OneDriveSync::open(&root_dir, &state_dir, &config, false)?.sync_once().is_err());
+    assert_eq!(fs::read(root_dir.join("a.txt"))?, v1_bytes);
+
+    // Pass 3: page 3 succeeds -> replays from t1, last-record-wins applies v2.
+    fail_page3.store(false, std::sync::atomic::Ordering::SeqCst);
+    OneDriveSync::open(&root_dir, &state_dir, &config, false)?.sync_once()?;
+    assert_eq!(fs::read(root_dir.join("a.txt"))?, v2_bytes);
+    let recorded = polls.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "", "p=2", "p=3", "token=t1", "u=2", "u=3", "u=3", "u=3", "u=3", "token=t1", "u=2",
+            "u=3"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn same_name_replacement_preserves_both_and_403_fails_closed() -> Result<()> {
+    let f = Fixture::new("business")?;
+    f.remote().put("id1", "report.txt", b"original-v1");
+    let mut sync = f.open(true)?;
+    sync.sync_once()?;
+    let local = f.root.join("report.txt");
+    assert_eq!(fs::read(&local)?, b"original-v1");
+
+    // Remote deletes id1 and creates a brand-new item id2 at the same name while local edits.
+    fs::write(&local, b"local-edit")?;
+    {
+        let mut graph = f.remote();
+        graph.remove("id1");
+        graph.put("id2", "report.txt", b"remote-replacement");
+    }
+    sync.sync_once()?;
+    sync.sync_once()?;
+    {
+        let graph = f.remote();
+        assert_eq!(graph.files.len(), 2, "must not silently overwrite replacement");
+        assert_eq!(graph.files["id2"].1, b"remote-replacement");
+        assert!(graph.files.values().any(|(_, b)| b == b"local-edit"));
+    }
+
+    // HTTP 403 permission denial on Graph must fail closed without leaking body.
+    let origin = f.remote().origin.clone();
+    let denied_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let socket = denied_runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    let denied_origin = format!("http://{}", socket.local_addr()?);
+    let denied_router = Router::new().fallback(|uri: Uri| async move {
+        if uri.path() == "/v1.0/me/drive" {
+            return Json(json!({"id":"drive","driveType":"business"})).into_response();
+        }
+        (
+            Status::FORBIDDEN,
+            Json(json!({"error":{"code":"accessDenied","message":"secret-acl-token-999"}})),
+        )
+            .into_response()
+    });
+    denied_runtime.spawn(async move { axum::serve(socket, denied_router).await.unwrap() });
+    let denied_cfg = Config {
+        backend: "onedrive".into(),
+        options: BTreeMap::from([
+            ("test_endpoint".into(), format!("{denied_origin}/v1.0")),
+            ("access_token".into(), "test".into()),
+            ("account_type".into(), "business".into()),
+        ]),
+        credentials: BTreeMap::new(),
+    };
+    let err = Drive::open(&denied_cfg)
+        .err()
+        .expect("expected 403 error from Drive::open");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("403"), "expected 403 denial, got: {msg}");
+    assert!(!msg.contains("secret-acl-token-999"), "leaked 403 body: {msg}");
+    let _ = origin;
+    Ok(())
+}
+
+#[test]
+fn parallel_range_download_overlapping_206_and_200_fallback() -> Result<()> {
+    crate::remote_store::initialize_tls();
+    let size: usize = 32 << 20; // Default threshold_mib=32 -> threads_for(32 MiB) == 2.
+    assert!(crate::transfer::threads_for(size as u64) >= 2);
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..size)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+            .collect(),
+    );
+    let metadata = json!({
+        "id":"big","name":"big.bin","file":{"hashes":super::hashes::compute_all(&payload)},
+        "size":size,"eTag":"\"big-v1\"","lastModifiedDateTime":WHEN,
+        "parentReference":{"id":"r","driveId":"d"}
+    });
+    let item = super::parse_item(metadata.clone())?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    let base = format!("http://{}", socket.local_addr()?);
+
+    let ignore_range = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let overlapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let full_get_after_fallback = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let range_reqs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let app = Router::new().fallback({
+        let payload = payload.clone();
+        let metadata = metadata.clone();
+        let signed = format!("{base}/cdn/big?sig=secret");
+        let ignore_range = ignore_range.clone();
+        let barrier = barrier.clone();
+        let overlapped = overlapped.clone();
+        let full_get_after_fallback = full_get_after_fallback.clone();
+        let range_reqs = range_reqs.clone();
+        move |req: axum::extract::Request| {
+            let payload = payload.clone();
+            let metadata = metadata.clone();
+            let signed = signed.clone();
+            let ignore_range = ignore_range.clone();
+            let barrier = barrier.clone();
+            let overlapped = overlapped.clone();
+            let full_get_after_fallback = full_get_after_fallback.clone();
+            let range_reqs = range_reqs.clone();
+            async move {
+                let path = req.uri().path().to_owned();
+                if path == "/cdn/big" {
+                    assert!(!req.headers().contains_key(reqwest::header::AUTHORIZATION));
+                    if let Some(range) = req.headers().get(reqwest::header::RANGE) {
+                        let n = range_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if ignore_range.load(std::sync::atomic::Ordering::SeqCst) {
+                            // Simulate proxy silently ignoring Range and returning 200 full body.
+                            return axum::http::Response::builder()
+                                .status(Status::OK)
+                                .body(axum::body::Body::from(payload.as_ref().clone()))
+                                .unwrap();
+                        }
+                        if n < 2 {
+                            // Prove two range requests are genuinely in flight simultaneously.
+                            let res = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                barrier.wait(),
+                            )
+                            .await;
+                            assert!(res.is_ok(), "Range requests did not overlap in flight");
+                            overlapped.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let (a, b) = range
+                            .to_str()
+                            .unwrap()
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap();
+                        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+                        let slice = payload[a..=b].to_vec();
+                        return axum::http::Response::builder()
+                            .status(Status::PARTIAL_CONTENT)
+                            .header("content-range", format!("bytes {a}-{b}/{}", payload.len()))
+                            .header("content-length", slice.len().to_string())
+                            .body(axum::body::Body::from(slice))
+                            .unwrap();
+                    }
+                    full_get_after_fallback.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return axum::http::Response::builder()
+                        .status(Status::OK)
+                        .header("content-length", payload.len().to_string())
+                        .body(axum::body::Body::from(payload.as_ref().clone()))
+                        .unwrap();
+                }
+                if path.ends_with("/content") {
+                    return (Status::FOUND, [("location", signed)]).into_response();
+                }
+                Json(metadata).into_response()
+            }
+        }
+    });
+    runtime.spawn(async move { axum::serve(socket, app).await.unwrap() });
+
+    let drive = Drive {
+        http: super::http::Http::new(&std::collections::HashMap::from([
+            ("access_token".into(), "test".into()),
+            ("test_endpoint".into(), format!("{base}/v1.0")),
+        ]))?,
+        drive_id: "d".into(),
+        root_id: "r".into(),
+        drive_root_id: "r".into(),
+    };
+
+    // 1. Overlapping 206 partial content responses.
+    let mut out = Vec::with_capacity(size);
+    drive.download(&item, 0, item.size, &mut out)?;
+    assert!(overlapped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(range_reqs.load(std::sync::atomic::Ordering::SeqCst) >= 8);
+    assert_eq!(out.len(), size);
+    assert!(out == *payload);
+
+    // 2. Range ignored (200 OK) -> falls back cleanly to single full-body GET.
+    ignore_range.store(true, std::sync::atomic::Ordering::SeqCst);
+    out.clear();
+    drive.download(&item, 0, item.size, &mut out)?;
+    assert_eq!(full_get_after_fallback.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(out.len(), size);
+    assert!(out == *payload);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn review_conflict_five_choices_and_cursor_hold_across_pending_decision() -> Result<()> {
+    use crate::sync_decision::Review;
+    use std::time::Duration;
+
+    let session = test_pipe::acquire();
+    let f = Fixture::new("personal")?;
+    let t_old = "2026-01-01T00:00:10Z";
+    let t_new = "2026-01-01T00:01:10Z";
+    let t_tie = "2026-01-01T00:02:10Z";
+    {
+        let mut g = f.remote();
+        g.put_with_mtime("root", "both", "both.txt", b"base-both", t_old);
+        g.put_with_mtime("root", "rem", "rem.txt", b"base-rem", t_old);
+        g.put_with_mtime("root", "loc", "loc.txt", b"base-loc", t_old);
+        g.put_with_mtime("root", "lat_l", "lat_local.txt", b"base-ll", t_old);
+        g.put_with_mtime("root", "lat_r", "lat_remote.txt", b"base-lr", t_old);
+        g.put_with_mtime("root", "lat_t", "lat_tie.txt", b"base-lt", t_old);
+    }
+    let mut sync = f.open(true)?;
+    sync.sync_once()?;
+    let (wroot, wstate) = sync.workspace_paths();
+    let (wroot, wstate) = (wroot.to_owned(), wstate.to_owned());
+
+    let set_mtime = |path: &std::path::Path, rfc: &str| -> Result<()> {
+        let secs = super::parse_rfc3339(rfc)?;
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(super::unix_to_system_time(secs).unwrap())?;
+        Ok(())
+    };
+
+    // Trigger a conflict on both.txt.
+    fs::write(f.root.join("both.txt"), b"local-both")?;
+    set_mtime(&f.root.join("both.txt"), t_new)?;
+    f.remote()
+        .put_with_mtime("root", "both", "both.txt", b"remote-both", t_old);
+
+    let mut review = Review::default();
+
+    // Pass 1 & Pass 2: view_details (no choice signaled) holds conflict even
+    // after delta cursor advances past the remote edit (review_base holds old).
+    for _ in 0..2 {
+        session.clear();
+        review.begin(&wroot, &wstate, None);
+        sync.sync_with_review(&mut review)?;
+        let notice = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+        assert_eq!(notice["count"], 1);
+        assert_eq!(notice["items"][0]["path"], "both.txt");
+        assert_eq!(notice["items"][0]["can_local"], true);
+        assert_eq!(fs::read(f.root.join("both.txt"))?, b"local-both");
+        assert_eq!(f.remote().files["both"].1, b"remote-both");
+    }
+
+    // Stale-decision guard: remote changes again after signal issued -> must hold again.
+    let notice = {
+        session.clear();
+        review.begin(&wroot, &wstate, None);
+        sync.sync_with_review(&mut review)?;
+        session.wait_notice("conflict-held-v1", Duration::from_secs(5))?
+    };
+    test_pipe::signal_event("KeepLocal", notice["local"].as_str().unwrap())?;
+    f.remote()
+        .put_with_mtime("root", "both", "both.txt", b"remote-both-v2", t_old);
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    let stale_held = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    assert_eq!(stale_held["count"], 1);
+    assert_eq!(f.remote().files["both"].1, b"remote-both-v2");
+
+    // Choose keep_both -> remote kept at primary name, local preserved in conflict sibling.
+    test_pipe::signal_event("KeepBoth", stale_held["signal"].as_str().unwrap())?;
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    assert_eq!(fs::read(f.root.join("both.txt"))?, b"remote-both-v2");
+    assert_eq!(f.remote().files["both"].1, b"remote-both-v2");
+    let has_copy = fs::read_dir(&f.root)?
+        .filter_map(Result::ok)
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("both.txt (OneDrive conflict ")
+                && fs::read(e.path()).ok().as_deref() == Some(b"local-both".as_slice())
+        });
+    assert!(has_copy, "expected preserved local conflict copy");
+
+    // Choose keep_remote on rem.txt.
+    fs::write(f.root.join("rem.txt"), b"local-rem")?;
+    f.remote()
+        .put_with_mtime("root", "rem", "rem.txt", b"remote-rem", t_new);
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    let n_rem = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    test_pipe::signal_event("KeepRemote", n_rem["remote"].as_str().unwrap())?;
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    assert_eq!(fs::read(f.root.join("rem.txt"))?, b"remote-rem");
+    assert_eq!(f.remote().files["rem"].1, b"remote-rem");
+
+    // Choose keep_local on loc.txt.
+    fs::write(f.root.join("loc.txt"), b"local-loc")?;
+    f.remote()
+        .put_with_mtime("root", "loc", "loc.txt", b"remote-loc", t_new);
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    let n_loc = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    test_pipe::signal_event("KeepLocal", n_loc["local"].as_str().unwrap())?;
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    assert_eq!(fs::read(f.root.join("loc.txt"))?, b"local-loc");
+    assert_eq!(f.remote().files["loc"].1, b"local-loc");
+
+    // Choose keep_latest across 3 files: local newer, remote newer, same-second tie (keep both).
+    fs::write(f.root.join("lat_local.txt"), b"ll-local")?;
+    set_mtime(&f.root.join("lat_local.txt"), t_new)?;
+    f.remote()
+        .put_with_mtime("root", "lat_l", "lat_local.txt", b"ll-remote", t_old);
+
+    fs::write(f.root.join("lat_remote.txt"), b"lr-local")?;
+    set_mtime(&f.root.join("lat_remote.txt"), t_old)?;
+    f.remote()
+        .put_with_mtime("root", "lat_r", "lat_remote.txt", b"lr-remote", t_new);
+
+    fs::write(f.root.join("lat_tie.txt"), b"lt-local")?;
+    set_mtime(&f.root.join("lat_tie.txt"), t_tie)?;
+    f.remote()
+        .put_with_mtime("root", "lat_t", "lat_tie.txt", b"lt-remote", t_tie);
+
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    let n_lat = session.wait_notice("conflict-held-v1", Duration::from_secs(5))?;
+    assert_eq!(n_lat["count"], 3);
+    test_pipe::signal_event("KeepLatest", n_lat["latest"].as_str().unwrap())?;
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+
+    assert_eq!(f.remote().files["lat_l"].1, b"ll-local");
+    assert_eq!(fs::read(f.root.join("lat_local.txt"))?, b"ll-local");
+    assert_eq!(fs::read(f.root.join("lat_remote.txt"))?, b"lr-remote");
+    assert_eq!(f.remote().files["lat_r"].1, b"lr-remote");
+    assert_eq!(fs::read(f.root.join("lat_tie.txt"))?, b"lt-remote");
+    let tie_copy = fs::read_dir(&f.root)?
+        .filter_map(Result::ok)
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("lat_tie.txt (OneDrive conflict ")
+                && fs::read(e.path()).ok().as_deref() == Some(b"lt-local".as_slice())
+        });
+    assert!(tie_copy, "same-second tie must keep both versions");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
+    use crate::sync_decision::Review;
+    use std::time::Duration;
+
+    let session = test_pipe::acquire();
+    let f = Fixture::new("business")?;
+    {
+        let mut g = f.remote();
+        g.put("del", "delete_me.txt", b"bye");
+        g.put("res", "restore_me.txt", b"back");
+        g.put("chg", "changed_me.txt", b"v1");
+        g.folder("root", "dir", "nonempty");
+        g.put_in("dir", "child", "nested.txt", b"keep");
+    }
+    let mut sync = f.open(true)?;
+    // delete_remote = false; explicit selection must still remove ONLY eligible item.
+    sync.set_deletions(false, false);
+    sync.sync_once()?;
+    let (wroot, wstate) = sync.workspace_paths();
+    let (wroot, wstate) = (wroot.to_owned(), wstate.to_owned());
+
+    // Offline local deletions + remote edit on changed_me.txt.
+    fs::remove_file(f.root.join("delete_me.txt"))?;
+    fs::remove_file(f.root.join("restore_me.txt"))?;
+    fs::remove_file(f.root.join("changed_me.txt"))?;
+    fs::remove_dir_all(f.root.join("nonempty"))?;
+    f.remote().put("chg", "changed_me.txt", b"v2");
+
+    let mut review = Review::default();
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    let held = session.wait_notice("repair-held-v1", Duration::from_secs(5))?;
+    let items = held["items"].as_array().unwrap();
+    // Sorted order: changed_me.txt, delete_me.txt, nonempty, restore_me.txt
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["path"], "changed_me.txt");
+    assert_eq!(items[0]["blocked"], "changed");
+    assert_eq!(items[1]["path"], "delete_me.txt");
+    assert_eq!(items[1]["blocked"], "");
+    assert_eq!(items[2]["path"], "nonempty");
+    assert_eq!(items[2]["blocked"], "nonempty");
+    assert_eq!(items[3]["path"], "restore_me.txt");
+    assert_eq!(items[3]["blocked"], "");
+
+    // Attempting to remove a protected item (2 on changed_me.txt) must be rejected fail-closed.
+    test_pipe::signal_selection(held["apply"].as_str().unwrap(), &[2, 0, 0, 0])?;
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    assert!(f.remote().files.contains_key("chg"), "protected item must not be deleted");
+    let held2 = session.wait_notice("repair-held-v1", Duration::from_secs(5))?;
+
+    // Explicitly restore restore_me.txt (index 3 -> 1).
+    test_pipe::signal_selection(held2["apply"].as_str().unwrap(), &[0, 0, 0, 1])?;
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    assert_eq!(fs::read(f.root.join("restore_me.txt"))?, b"back");
+    let held3 = session.wait_notice("repair-held-v1", Duration::from_secs(5))?;
+    assert_eq!(held3["count"], 3);
+
+    // Explicitly delete delete_me.txt (index 1 -> 2), leaving changed_me.txt and nonempty intact.
+    test_pipe::signal_selection(held3["apply"].as_str().unwrap(), &[0, 2, 0])?;
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    assert!(!f.remote().files.contains_key("del"));
+    assert!(f.remote().files.contains_key("chg"));
+    assert!(f.remote().files.contains_key("dir"));
+    assert!(f.remote().files.contains_key("child"));
     Ok(())
 }

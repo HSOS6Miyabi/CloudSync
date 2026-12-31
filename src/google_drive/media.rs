@@ -170,11 +170,16 @@ pub(super) fn hashes(w: &Workspace, path: &str, expected: &Entry) -> Result<Hash
 }
 
 /// Send an immutable snapshot, so a writer cannot change the request mid-stream.
-pub(super) fn snapshot(w: &Workspace, path: &str, expected: &Entry) -> Result<(File, Hashes)> {
+pub(super) fn snapshot(
+    w: &Workspace,
+    path: &str,
+    expected: &Entry,
+) -> Result<(super::writes::UploadSource, Hashes)> {
     w.verify()?;
-    let mut stage = tempfile::tempfile_in(&w.work)?;
-    let hashes = read_local(w, path, expected, &mut stage)?;
-    stage.rewind()?;
+    let stage = super::writes::UploadSource::create_temp(&w.work)?;
+    let mut out = stage.writer()?;
+    let hashes = read_local(w, path, expected, &mut out)?;
+    drop(out);
     Ok((stage, hashes))
 }
 
@@ -335,10 +340,10 @@ mod tests {
         let original = vec![0xab; 70_000];
         std::fs::write(&file, &original)?;
         let expected = w.inspect("example.bin", None, true)?;
-        let (mut stage, _) = snapshot(&w, "example.bin", &expected)?;
+        let (stage, _) = snapshot(&w, "example.bin", &expected)?;
         std::fs::write(&file, vec![0xcd; original.len()])?;
         let mut copied = Vec::new();
-        stage.read_to_end(&mut copied)?;
+        stage.reader_at(0)?.read_to_end(&mut copied)?;
         assert_eq!(copied, original);
         assert!(snapshot(&w, "example.bin", &expected).is_err());
         Ok(())

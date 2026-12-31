@@ -11,7 +11,7 @@ mod store;
 mod sync;
 mod upload;
 #[cfg(test)]
-mod wire_tests;
+pub(crate) mod wire_tests;
 
 pub use sync::Sync;
 
