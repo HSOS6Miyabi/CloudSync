@@ -12,6 +12,7 @@ mod preprocess;
 mod s3;
 mod share;
 mod stream;
+pub mod sync_drive;
 mod zip_stream;
 
 #[derive(Clone, Copy, clap::ValueEnum, PartialEq)]
@@ -113,6 +114,9 @@ pub struct Args {
     /// Persistent multipart state directory, outside the exported tree.
     #[arg(long)]
     state: Option<PathBuf>,
+    /// Optional explicit Sync Drive workspace JSON config (enables /_cloudsync/sync/v1).
+    #[arg(long)]
+    sync_workspace: Option<PathBuf>,
     /// Administrator password and S3 secret. Prefer the environment variable.
     #[arg(long, env = "CLOUDSYNC_SERVE_PASSWORD", hide_env_values = true)]
     password: String,
@@ -343,12 +347,26 @@ pub fn run(a: Args) -> Result<()> {
         base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", a.user, a.password))
     );
     builder.set_auth(s3s::auth::SimpleAuth::from_single(a.user, a.password));
+    let sessions: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        Default::default();
+    let sync_drive = a
+        .sync_workspace
+        .as_deref()
+        .map(sync_drive::SyncDriveHandle::open)
+        .transpose()?;
+    let sync_drive_router = sync_drive.as_ref().map(|ws| {
+        sync_drive::api::router(sync_drive::api::SyncDriveApiState::new(
+            ws.clone(),
+            basic.clone(),
+            sessions.clone(),
+        ))
+    });
     let app = App {
         db,
         dav,
         s3: builder.build(),
         basic,
-        sessions: Default::default(),
+        sessions,
         shares,
         source_kind,
         backend_name,
@@ -380,20 +398,57 @@ pub fn run(a: Args) -> Result<()> {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
+        let sync_enabled = sync_drive.is_some();
         eprintln!(
-            "CloudSync http://{}/ (public read access) | WebDAV /dav/ | S3 /{}/",
+            "CloudSync http://{}/ (public read access) | WebDAV /dav/ | S3 /{}/{}",
             address,
-            a.bucket
+            a.bucket,
+            if sync_enabled {
+                " | SyncDrive /_cloudsync/sync/v1/"
+            } else {
+                ""
+            }
         );
-        let result = axum::serve(tcp, Router::new().fallback(dispatch).with_state(app))
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-            })
+        // Merge Sync Drive routes ahead of fallback(dispatch) so control/SSE
+        // requests never contend with the HTTP transfer concurrency semaphore.
+        let mut router = Router::new().fallback(dispatch).with_state(app);
+        if let Some(sync_router) = sync_drive_router {
+            router = sync_router.merge(router);
+        }
+        let result = axum::serve(tcp, router)
+            .with_graceful_shutdown(shutdown_signal())
             .await;
+        if let Some(ws) = sync_drive {
+            if let Err(err) = ws.shutdown_drain() {
+                eprintln!("Sync Drive shutdown drain warning: {err:#}");
+            }
+        }
         maintenance.shutdown().await;
         result?;
         Ok(())
     })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[derive(serde::Deserialize)]
