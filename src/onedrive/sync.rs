@@ -38,6 +38,7 @@ pub struct Sync {
     transforms: Option<crate::storage_transforms::WorkspaceTransforms>,
     reloader: crate::storage_transforms::TransformReloader,
     badges: crate::storage_transforms::ExplorerBadgeCache,
+    badges_dirty: bool,
     active_reconcile_paths: BTreeSet<String>,
     active_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
     delete_local: bool,
@@ -341,6 +342,7 @@ impl Sync {
             local,
             reloader,
             badges: crate::storage_transforms::ExplorerBadgeCache::default(),
+            badges_dirty: true,
             active_reconcile_paths: BTreeSet::new(),
             active_reconcile_jobs: Vec::new(),
             transforms,
@@ -362,12 +364,14 @@ impl Sync {
             &config.credentials,
         )?;
         self.badges.clear();
+        self.badges_dirty = true;
         Ok(())
     }
 
     pub fn set_transforms(&mut self, transforms: Option<crate::storage_transforms::WorkspaceTransforms>) {
         self.transforms = transforms;
         self.badges.clear();
+        self.badges_dirty = true;
     }
 
     fn reload_transforms_if_changed(&mut self) -> Result<()> {
@@ -391,6 +395,7 @@ impl Sync {
         }
         self.transforms = next;
         self.badges.clear();
+        self.badges_dirty = true;
         eprintln!("OneDrive transparent preprocessor policy hot-reloaded.");
         Ok(())
     }
@@ -424,29 +429,35 @@ impl Sync {
     }
 
     fn publish_preprocessor_badges(&mut self, rules: &crate::exclusions::Rules, baseline: &Files) {
+        if !self.badges_dirty {
+            return;
+        }
         #[cfg(windows)]
         if !crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
             return;
         }
         #[cfg(not(windows))]
-        { let _ = (rules, baseline); return; }
+        { let _ = (rules, baseline); self.badges_dirty = false; return; }
         #[cfg(windows)]
-        for (path, entry) in baseline {
-            if rules.excludes(path) {
-                continue;
+        {
+            for (path, entry) in baseline {
+                if rules.excludes(path) {
+                    continue;
+                }
+                if let Ok(full) = self.state.workspace.path(path) {
+                    let mask = if entry.folder {
+                        self.transforms
+                            .as_ref()
+                            .and_then(|t| t.policy().resolve_directory(path).ok())
+                            .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                            .unwrap_or(0)
+                    } else {
+                        crate::storage_transforms::mask_from_codec(entry.stored_codec.as_deref(), false, false, false)
+                    };
+                    self.badges.update(&full, mask);
+                }
             }
-            if let Ok(full) = self.state.workspace.path(path) {
-                let mask = if entry.folder {
-                    self.transforms
-                        .as_ref()
-                        .and_then(|t| t.policy().resolve_directory(path).ok())
-                        .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
-                        .unwrap_or(0)
-                } else {
-                    crate::storage_transforms::mask_from_codec(entry.stored_codec.as_deref(), false, false, false)
-                };
-                self.badges.update(&full, mask);
-            }
+            self.badges_dirty = false;
         }
     }
     pub fn set_deletions(&mut self, local: bool, remote: bool) {
@@ -573,6 +584,7 @@ impl Sync {
                                 }
                                 crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
                                     self.badges.clear();
+                                    self.badges_dirty = true;
                                 }
                                 _ => {}
                             }
@@ -954,6 +966,10 @@ impl Sync {
         let mut workers=crate::transfer::FileBatches::default();
         let mut remaining=paths.iter().peekable();
         let file_limit=crate::transfer::limits().files;
+        let mut pass_mutated = false;
+        let mut first_isolated_err: Option<anyhow::Error> = None;
+        let mut isolated_count = 0usize;
+        const MAX_ISOLATED: usize = 64;
         while let Some(path)=remaining.next(){
             // Reconciliation and directory effects are barriers. Only plain
             // uploads/downloads can run together, each on a distinct leaf.
@@ -990,28 +1006,55 @@ impl Sync {
                 let drive=&self.drive;
                 let work=&self.state.workspace.work;
                 let transforms=self.transforms.as_ref();
-                let results=workers.run(batch,|(p,send)|{
-                    if send{
+                let results=workers.run(batch,|(p,send)| -> Result<(&str, Result<(Entry, Option<Item>)>)> {
+                    let outcome = if send{
                         let mut entry=local[p].clone();
-                        let (item,codec,wire_size)=upload_file(disk,drive,&remote,work,transforms,p,&entry)?;
-                        entry.stored_codec=codec;
-                        entry.stored_size=wire_size;
-                        Ok((p,entry,Some(item)))
+                        match upload_file(disk,drive,&remote,work,transforms,p,&entry) {
+                            Ok((item,codec,wire_size)) => {
+                                entry.stored_codec=codec;
+                                entry.stored_size=wire_size;
+                                Ok((entry,Some(item)))
+                            }
+                            Err(e) => Err(e),
+                        }
                     }else{
                         let item=&remote[p];
                         let recorded_codec=baseline.get(p).and_then(|b|b.stored_codec.as_deref());
-                        let entry=receive_file(disk,drive,work,transforms,recorded_codec,p,local.get(p),item)?;
-                        Ok((p,entry,None))
-                    }
+                        receive_file(disk,drive,work,transforms,recorded_codec,p,local.get(p),item)
+                            .map(|entry| (entry, None))
+                    };
+                    Ok((p, outcome))
                 })?;
                 for result in results{
-                    let (p,entry,uploaded)=result?;
-                    let action=if let Some(item)=uploaded{
-                        remote.insert(p.clone(),item);
-                        "upload"
-                    }else{"download"};
-                    sync_protocol::emit_activity(p,action,ItemKind::File,entry.size,now_unix_secs());
-                    next.insert(p.clone(),entry);
+                    let (p, outcome) = result?;
+                    match outcome {
+                        Ok((entry,uploaded)) => {
+                            let action=if let Some(item)=uploaded{
+                                remote.insert(p.to_owned(),item);
+                                "upload"
+                            }else{"download"};
+                            pass_mutated = true;
+                            sync_protocol::emit_activity(p,action,ItemKind::File,entry.size,now_unix_secs());
+                            next.insert(p.to_owned(),entry);
+                        }
+                        Err(e) if isolated_count < MAX_ISOLATED && crate::sync_autorepair::is_isolatable_local_file_error(&e) => {
+                            isolated_count += 1;
+                            if first_isolated_err.is_none() {
+                                first_isolated_err = Some(e);
+                            }
+                            // Preserve prior baseline (and prior review_base if remote changed)
+                            // so `state::validate()` stays 100% consistent and next pass retries `p`.
+                            if let Some(prev) = baseline.get(p) {
+                                next.insert(p.to_owned(), prev.clone());
+                                if let Some(prior_item) = old.get(p) {
+                                    if remote.get(p).is_some_and(|r| r.size != prev.stored_size.unwrap_or(prev.size)) {
+                                        snapshot.review_base.insert(p.to_owned(), prior_item.clone());
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 continue;
             }
@@ -1045,6 +1088,7 @@ impl Sync {
                     Some(d) => d.clone(),
                     None => {
                         let d = self.local.mkdir(path)?;
+                        pass_mutated = true;
                         sync_protocol::emit_activity(
                             path,
                             "create",
@@ -1062,6 +1106,7 @@ impl Sync {
                         "OneDrive folder parent changed"
                     );
                     remote.insert(path.clone(), folder);
+                    pass_mutated = true;
                     sync_protocol::emit_activity(
                         path,
                         "create",
@@ -1127,6 +1172,7 @@ impl Sync {
                         entry,
                     )?;
                     remote.insert(path.clone(), item);
+                    pass_mutated = true;
                     sync_protocol::emit_activity(
                         path,
                         "upload",
@@ -1142,6 +1188,7 @@ impl Sync {
                 (Some(entry), Some(item)) if Some(entry) != previous && choice!=Some(Choice::Remote) => {
                     let recorded_codec = previous.and_then(|b| b.stored_codec.as_deref());
                     let merged = self.merge(path, entry, item, recorded_codec)?;
+                    pass_mutated = true;
                     sync_protocol::emit_activity(
                         path,
                         "download",
@@ -1163,6 +1210,7 @@ impl Sync {
                         l,
                         item,
                     )?;
+                    pass_mutated = true;
                     sync_protocol::emit_activity(
                         path,
                         "download",
@@ -1249,6 +1297,16 @@ impl Sync {
             .values()
             .filter(|e| !e.folder)
             .fold((0u64, 0u64), |(f, b), e| (f + 1, b.saturating_add(e.size)));
+        if let Some(err) = first_isolated_err {
+            if pass_mutated {
+                self.badges_dirty = true;
+            }
+            self.state.commit(snapshot, next)?;
+            return Err(err);
+        }
+        if pass_mutated || !self.active_reconcile_jobs.is_empty() {
+            self.badges_dirty = true;
+        }
         self.state.commit(snapshot, next.clone())?;
         self.publish_preprocessor_badges(&rules, &next);
         if !self.active_reconcile_jobs.is_empty() {

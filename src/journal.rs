@@ -13,7 +13,7 @@ mod records{
     use crate::model::{valid_path,WORK};
     use anyhow::{ensure,Context};
     use std::collections::{BTreeMap,HashMap};
-    pub const MAX_PATHS:usize=8192;
+    pub const MAX_PATHS:usize=262_144;
     const STRUCTURAL:u32=0x100|0x200|0x1000|0x2000|0x10000|0x100000;
     const DIRECTORY:u32=0x10;
     #[derive(Debug)]
@@ -150,7 +150,7 @@ mod records{
 #[cfg(windows)]
 mod native{
     use super::*;
-    use anyhow::{ensure,Context};
+    use anyhow::ensure;
     use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path};
     extern "C"{
         fn cs_usn_open(root:*const u16,handle:*mut *mut c_void,volume:*mut u64,root_id:*mut u64)->i32;

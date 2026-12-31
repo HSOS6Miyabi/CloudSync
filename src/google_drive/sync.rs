@@ -732,12 +732,12 @@ impl Pass<'_> {
     }
 
     fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut crate::transfer::FileBatches)->Result<()>{
-        let base=self.index.load()?;
         let mut jobs=Vec::with_capacity(batch.len());
         for (path,upload) in batch{
             let id=if upload{Some(self.reserve_id(&path,self.remote.get(&path))?)}else{None};
             let local=self.local.get(&path).cloned().unwrap_or_default();
-            let codec=base.get(&path).and_then(|r|r.stored_codec.clone());
+            // O(1) point lookup per batch item instead of loading all 10M rows!
+            let codec=self.index.get(&path)?.and_then(|r|r.stored_codec);
             jobs.push((path,local,id,codec));
         }
         let view=self.view();

@@ -1,3 +1,8 @@
+//! Derived content lookup catalog, not the authoritative live-tree index.
+//! Path references select candidate local chunk sources; file bytes/hash must
+//! still be verified when reused. Manifests can outlive their path references
+//! until pruning, and removing an unreferenced manifest removes its chunk rows
+//! through the foreign key rather than any user file.
 use crate::{index::Index,model::*};
 use anyhow::{ensure,Result};
 use rusqlite::{params,Connection,OptionalExtension};
@@ -6,6 +11,7 @@ fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().a
 pub fn init(db:&Connection)->Result<()>{
     db.execute_batch("PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS content_manifests(hash TEXT PRIMARY KEY,manifest TEXT NOT NULL,created INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS content_manifests_created ON content_manifests(created);
         CREATE TABLE IF NOT EXISTS content_chunks(hash TEXT NOT NULL,file_hash TEXT NOT NULL REFERENCES content_manifests(hash) ON DELETE CASCADE,offset INTEGER NOT NULL,len INTEGER NOT NULL,PRIMARY KEY(hash,file_hash,offset)) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS content_chunk_file ON content_chunks(file_hash);
         CREATE TABLE IF NOT EXISTS content_paths(path TEXT PRIMARY KEY,file_hash TEXT NOT NULL);

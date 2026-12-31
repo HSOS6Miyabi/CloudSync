@@ -310,22 +310,22 @@ fn parse_rfc3339(raw: &str) -> Option<f64> {
     let h: i64 = raw.get(11..13)?.parse().ok()?;
     let mi: i64 = raw.get(14..16)?.parse().ok()?;
     let s: f64 = raw.get(17..19)?.parse().ok()?;
-    let mut rest = &raw[19..];
+    let mut rest = raw.get(19..)?;
     let mut frac = 0.0;
     if let Some(stripped) = rest.strip_prefix('.') {
         let digits = stripped.bytes().take_while(|c| c.is_ascii_digit()).count();
         if digits > 0 {
-            frac = stripped[..digits].parse::<f64>().ok()? / 10f64.powi(digits as i32);
-            rest = &stripped[digits..];
+            frac = stripped.get(..digits)?.parse::<f64>().ok()? / 10f64.powi(digits as i32);
+            rest = stripped.get(digits..)?;
         }
     }
     let mut offset: i64 = 0;
     if rest.starts_with('+') || rest.starts_with('-') {
         let sign = if rest.starts_with('-') { -1 } else { 1 };
-        let digits: String = rest[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        let digits: String = rest.get(1..)?.bytes().filter(|c| c.is_ascii_digit()).map(|b| b as char).collect();
         if digits.len() >= 4 {
-            let oh: i64 = digits[0..2].parse().ok()?;
-            let om: i64 = digits[2..4].parse().ok()?;
+            let oh: i64 = digits.get(0..2)?.parse().ok()?;
+            let om: i64 = digits.get(2..4)?.parse().ok()?;
             offset = sign * (oh * 3600 + om * 60);
         }
     }
@@ -810,7 +810,7 @@ async fn close_handler(State(core): State<AppState>, headers: HeaderMap, _body: 
 /// CloudSync direct storage. Creates the tree when missing on a writable
 /// mount; a read-only mount requires it to exist.
 pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bool) -> Result<BridgeHandle> {
-    let mut config = Config::read(config_path).context("read storage configuration for bridge")?;
+    let mut config = Config::read_or_recover(config_path, None).context("read storage configuration for bridge")?;
     let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, None, &mut config);
     let store = crate::sync_autorepair::open_with_repair_retry(
         &config.backend,

@@ -1581,7 +1581,7 @@ fn run()->Result<()>{
             ensure!(a.desktop_profile.is_none()||!(sign_in||initialize||delete_local||delete_remote),
                 "Desktop OneDrive requires configured credentials and non-deleting sync");
             cloudsync::workspaces::check_onedrive_storage(&root,&state,&storage)?;
-            let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state))?;
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             let config_cell=std::cell::RefCell::new(config);
             let mut sync=cloudsync::sync_autorepair::open_with_repair_retry(
@@ -1623,12 +1623,13 @@ fn run()->Result<()>{
                 },
             )?;
             let config=config_cell.into_inner();
+            cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             sync.set_deletions(delete_local,delete_remote);
             sync.load_transforms_from_storage(&storage,&config)?;
             sync.run(once,interval)
         }
         Command::StorageTest{storage,write,saved_card_mode}=>{
-            let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,None)?;
             let _=cloudsync::sync_autorepair::auto_repair_storage_config_inner(&storage,None,&mut config,false);
             let saved_readonly=saved_card_test_guard(&config.backend,write,saved_card_mode.as_deref())?;
             if config.backend=="onedrive"{return cloudsync::onedrive::Drive::open(&config)?.connection_test(write)}
@@ -1730,7 +1731,7 @@ fn run()->Result<()>{
                 if let Some(profile)=&a.desktop_profile{Direct::preflight_desktop_index(&root,&state,initialize,profile)}
                 else{Direct::preflight_index(&root,&state,initialize)},StartupIssue::IndexUnverified,desktop)?;
             let preflight_us=cli_at.map(|start|start.elapsed().as_micros());
-            let mut config=StartupIssue::report(cloudsync::remote_store::Config::read(&storage),StartupIssue::ConfigUnreadable,desktop)?;
+            let mut config=StartupIssue::report(cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state)),StartupIssue::ConfigUnreadable,desktop)?;
             if recover_local_update{return Direct::recover_local_update(&root,&state,&config,preflight)}
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             let config_us=cli_at.map(|start|start.elapsed().as_micros());
@@ -1775,6 +1776,7 @@ fn run()->Result<()>{
                 ),
                 StartupIssue::DestinationUnverified,desktop)?;
             let config=config_cell.into_inner();
+            cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             d.load_transforms_from_storage(&storage,&config)?;
             if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
             if let Some(env_name)=s3_route_master_key_env{
@@ -1841,7 +1843,7 @@ fn run()->Result<()>{
         Command::DirectS3Route(args)=>cloudsync::direct_s3_route_cli::run(args),
         Command::GoogleDrive{root,state,storage,once,interval,delete_local,delete_remote}=>{
             cloudsync::workspaces::check_google_drive_storage(&root,&storage)?;
-            let mut config=cloudsync::remote_store::Config::read(&storage)?;
+            let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state))?;
             ensure!(config.backend=="google-drive","google-drive requires a Google Drive storage configuration");
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
             let config_cell=std::cell::RefCell::new(config);
@@ -1870,6 +1872,7 @@ fn run()->Result<()>{
                 },
             )?;
             register(&root,&state,"google-drive",false)?;
+            cloudsync::sync_autorepair::save_last_known_good_config(&state,&config_cell.borrow());
             drive.run_with_storage(&root,&state,Some(&storage),once,interval,delete_local,delete_remote)
         }
         #[cfg(windows)]
@@ -1896,7 +1899,7 @@ fn run()->Result<()>{
                 }
                 startup::step(Stage::Options,||{ensure!(interval>=10,"WPS polling interval must be at least 10 seconds");ensure!(!once||pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");Ok(())})?;
                 let mut config=startup::step(Stage::Configuration,||{
-                    let config=cloudsync::remote_store::Config::read(&storage)?;
+                    let config=cloudsync::remote_store::Config::read_or_recover(&storage,(!seed_only_ephemeral).then_some(state.as_path()))?;
                     ensure!(config.backend=="wps","WPS sync requires a storage configuration with backend 'wps'");
                     Ok(config)
                 })?;
@@ -1955,6 +1958,7 @@ fn run()->Result<()>{
                         },
                     )?;
                     s.set_storage_config_path(storage.clone());
+                    cloudsync::sync_autorepair::save_last_known_good_config(&state,&config_cell.borrow());
                     s
                 };
                 startup::desktop_stop_checkpoint()?;

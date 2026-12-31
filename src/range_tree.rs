@@ -27,7 +27,8 @@ pub fn leaf(path:&str)->u16{
 }
 pub fn branch(key:u16)->u8{(key>>8) as u8}
 pub fn register(db:&Connection)->Result<()>{
-    db.create_scalar_function("cloudsync_leaf",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,|ctx|{
+    // Pure input-only BLAKE3 mapping used by persistent indexes and triggers.
+    db.create_scalar_function("cloudsync_leaf",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS,|ctx|{
         Ok(i64::from(leaf(&ctx.get::<String>(0)?)))
     })?;
     Ok(())
@@ -254,6 +255,25 @@ pub fn server_entries(db:&Index,q:&LeafRequest)->Result<Entries>{
 mod tests{
     use super::*;
     #[test]
+    fn trusted_schema_off_allows_only_pure_index_functions()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let db=Index::open(&t.path().join("index.db"),t.path())?;
+        assert_eq!(db.db.query_row("PRAGMA trusted_schema",[],|r|r.get::<_,i64>(0))?,0);
+        let path="Fixture/Entry";
+        db.db.execute("INSERT INTO entries(path,entry,bucket) VALUES(?1,?2,?3)",
+            params![path,serde_json::to_string(&Entry::directory())?,0i64])?;
+        let folded:String=db.db.query_row("SELECT path FROM entries INDEXED BY entries_folded_path WHERE cloudsync_fold(path)=?1",[path.to_lowercase()],|r|r.get(0))?;
+        assert_eq!(folded,path);
+        let key=i64::from(leaf(path));
+        let indexed:String=db.db.query_row("SELECT path FROM entries INDEXED BY entries_range_leaf WHERE cloudsync_leaf(path)=?1",[key],|r|r.get(0))?;
+        assert_eq!(indexed,path);
+        let dirty:i64=db.db.query_row("SELECT count(*) FROM range_dirty WHERE scope=0 AND leaf=?1",[key],|r|r.get(0))?;
+        assert_eq!(dirty,1);
+        // Stateful path policy callbacks are deliberately not schema-trusted.
+        assert!(db.db.execute_batch("CREATE INDEX forbidden_policy_index ON entries(cloudsync_excluded(path))").is_err());
+        Ok(())
+    }
+    #[test]
     fn range_queries_search_the_expression_index(){
         let temp=tempfile::tempdir().unwrap();
         let db=Index::open(&temp.path().join("index.db"),temp.path()).unwrap();
@@ -294,6 +314,34 @@ mod tests{
         let reopened=Index::open(&t.path().join("server.db"),t.path()).unwrap();
         assert_eq!(summarize(&reopened.db,SERVER).unwrap(),expected);
         assert_eq!(reopened.db.query_row("SELECT COUNT(*) FROM range_dirty WHERE scope=0",[],|r|r.get::<_,u64>(0)).unwrap(),0);
+    }
+    #[test]
+    fn removing_last_server_leaf_preserves_remote_scope_and_clears_empty_branch(){
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().join("index.sqlite");
+        let root=temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let mut db=Index::open(&path,&root).unwrap();
+        let entry=Entry::directory();
+        db.observe_scan(Entries::from([("single".into(),entry.clone())])).unwrap();
+        let remote=db.snapshot().unwrap();
+        db.save_remote(&Entries::new(),&remote.entries,&remote.epoch,remote.seq).unwrap();
+        let server_before=summarize(&db.db,SERVER).unwrap();
+        let remote_before=summarize(&db.db,REMOTE).unwrap();
+        assert_eq!(server_before,remote_before);
+        assert_eq!(server_before.len(),1);
+        db.observe_scan(Entries::new()).unwrap();
+        let tx=db.db.unchecked_transaction().unwrap();
+        assert_eq!(refresh(&tx,SERVER).unwrap(),1);
+        assert!(groups(&tx,SERVER).unwrap().is_empty());
+        assert!(leaves(&tx,SERVER,&[branch(leaf("single"))]).unwrap().is_empty());
+        assert_eq!(groups(&tx,REMOTE).unwrap(),remote_before);
+        assert_eq!(refresh(&tx,REMOTE).unwrap(),0);
+        tx.commit().unwrap();
+        drop(db);
+        let db=Index::open(&path,&root).unwrap();
+        assert!(summarize(&db.db,SERVER).unwrap().is_empty());
+        assert_eq!(summarize(&db.db,REMOTE).unwrap(),remote_before);
     }
     #[test]
     fn dense_refresh_matches_individual_leaf_queries(){

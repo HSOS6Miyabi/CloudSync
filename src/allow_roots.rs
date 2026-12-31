@@ -51,10 +51,15 @@ impl Selection{
   Ok(Self::Overrides{default_include,prefix:reduced})
  }}}
  pub fn classify(&self,path:&str,existing_rule_excludes:bool)->Result<Scope>{
-  let p=normalize(path)?;if existing_rule_excludes{return Ok(Scope::Exclude)}
+  if existing_rule_excludes{return Ok(Scope::Exclude)}
+  if matches!(self,Self::All){return if path.is_empty(){Ok(Scope::Include)}else{let _=normalize(path)?;Ok(Scope::Include)};}
+  let p=normalize(path)?;
   if let Self::Only(roots)=self{
-   if roots.iter().any(|r|covers(r,&p)){Ok(Scope::Include)}
-   else if roots.iter().any(|r|covers(&p,r)){Ok(Scope::TraverseOnly)}else{Ok(Scope::Exclude)}
+   // `roots` is sorted and disjoint. Use binary search instead of O(R) linear scan.
+   let idx=roots.partition_point(|r|r.as_str()<=p.as_str());
+   if idx>0&&covers(&roots[idx-1],&p){Ok(Scope::Include)}
+   else if idx<roots.len()&&covers(&p,&roots[idx]){Ok(Scope::TraverseOnly)}
+   else{Ok(Scope::Exclude)}
   }else if let Self::Overrides{default_include,prefix}=self{
    let effective=prefix.iter().filter(|(r,_)|covers(r,&p)).max_by_key(|(r,_)|r.len()).map_or(*default_include,|(_,v)|*v);
    if effective{Ok(Scope::Include)}else if prefix.iter().any(|(r,v)|*v&&covers(&p,r)){Ok(Scope::TraverseOnly)}else{Ok(Scope::Exclude)}

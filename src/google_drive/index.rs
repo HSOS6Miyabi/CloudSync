@@ -96,23 +96,23 @@ impl Index {
         for suffix in ["", "-journal", "-wal", "-shm"] {
             ordinary(&w.state.join(format!("{DB}{suffix}")), false)?;
         }
-        let mut db = Connection::open_with_flags(
-            w.state.join(DB),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        let db_path = w.state.join(DB);
+        let recovered = crate::db_recovery::open_or_recover_sqlite(
+            &db_path,
+            &w.state,
+            "google-drive",
+            true,
+            || {
+                let has_work = w.state.join("work").read_dir().ok().is_some_and(|mut d| d.next().is_some());
+                if has_work {
+                    crate::db_recovery::RebuildSafety::HoldFailClosed("pending staged work exists in state/work")
+                } else {
+                    crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
+                }
+            },
         )?;
-        db.busy_timeout(Duration::from_secs(10))?;
-        db.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;",
-        )?;
-        let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-        ensure!(
-            mode.eq_ignore_ascii_case("wal") || mode.eq_ignore_ascii_case("delete"),
-            "unsafe Drive index journal mode"
-        );
-        let integrity: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-        ensure!(integrity == "ok", "Google Drive index failed integrity check");
+        let mut db = recovered.conn;
+        db.execute_batch("PRAGMA foreign_keys=ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
             r.get::<_, i64>(0)
@@ -250,20 +250,57 @@ impl Index {
         check_token(token)?;
         let passes = i64::try_from(incremental_passes).context("invalid incremental pass count")?;
         let tx = self.0.unchecked_transaction()?;
-        tx.execute("DELETE FROM remote_cache", [])?;
+        // Diff-update remote_cache instead of DELETE-all + re-INSERT-all to avoid
+        // massive WAL write amplification on 10M-file workspaces.
+        // Delete removed/replaced paths BEFORE upserting so moving an item with
+        // the same `id` to a new path never hits `UNIQUE constraint failed: remote_cache.id`.
+        let mut existing: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
         {
-            let mut stmt =
-                tx.prepare("INSERT INTO remote_cache(path, id, item) VALUES(?1, ?2, ?3)")?;
-            for (path, item) in remote {
-                ensure!(
-                    valid_path(path)
-                        && path.rsplit('/').next() == Some(item.name.as_str())
-                        && !item.trashed
-                        && item.parents.len() == 1,
-                    "invalid Google Drive remote cache entry"
-                );
-                validate_metadata(item)?;
-                stmt.execute(params![path, &item.id, serde_json::to_string(item)?])?;
+            let mut q = tx.prepare("SELECT path, id, item FROM remote_cache")?;
+            let mut rows = q.query([])?;
+            while let Some(row) = rows.next()? {
+                existing.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+            }
+        }
+        let mut to_upsert: Vec<(&String, &String, String)> = Vec::new();
+        for (path, item) in remote {
+            ensure!(
+                valid_path(path)
+                    && path.rsplit('/').next() == Some(item.name.as_str())
+                    && !item.trashed
+                    && item.parents.len() == 1,
+                "invalid Google Drive remote cache entry"
+            );
+            validate_metadata(item)?;
+            let json = serde_json::to_string(item)?;
+            let unchanged = existing
+                .get(path)
+                .is_some_and(|(old_id, old_json)| old_id == &item.id && old_json == &json);
+            if !unchanged {
+                to_upsert.push((path, &item.id, json));
+            }
+        }
+        let to_delete: Vec<String> = existing
+            .iter()
+            .filter(|(path, (old_id, _))| {
+                !remote.get(*path).is_some_and(|item| &item.id == old_id)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if !to_delete.is_empty() {
+            let mut del = tx.prepare("DELETE FROM remote_cache WHERE path=?1")?;
+            for path in to_delete {
+                del.execute(params![path])?;
+            }
+        }
+        if !to_upsert.is_empty() {
+            let mut upsert = tx.prepare(
+                "INSERT INTO remote_cache(path, id, item) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(path) DO UPDATE SET id=excluded.id, item=excluded.item",
+            )?;
+            for (path, id, json) in to_upsert {
+                upsert.execute(params![path, id, json])?;
             }
         }
         tx.execute(
@@ -327,6 +364,28 @@ impl Index {
         Ok(())
     }
 
+    pub(super) fn get(&self, path: &str) -> Result<Option<Record>> {
+        let raw: Option<String> = self
+            .0
+            .query_row(
+                "SELECT record FROM baseline WHERE path=?1",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(s) => match serde_json::from_str::<Record>(&s) {
+                Ok(r) => Ok(Some(r)),
+                Err(_) => {
+                    let _ = self.0.execute("DELETE FROM baseline WHERE path=?1", [path]);
+                    crate::sync_protocol::emit_auto_repair("google-drive-index", "dropped-corrupt-row", true, "baseline");
+                    Ok(None)
+                }
+            },
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn remove(&self, path: &str) -> Result<()> {
         ensure!(valid_path(path), "invalid Drive removal path");
         self.0
@@ -353,13 +412,17 @@ impl Index {
             params![old, new, serde_json::to_string(&row)?],
         )?;
         if remote.folder() {
+            // Indexed range scan (`path >= prefix AND path < upper`) replaces
+            // unindexed `substr(path, ...)` full-table scan on 10M-row DBs.
+            let prefix = format!("{old}/");
+            let upper = format!("{old}0");
             for table in ["baseline", "creates"] {
                 tx.execute(
                     &format!(
                         "UPDATE {table} SET path=?2 || substr(path,length(?1)+1)
-                    WHERE substr(path,1,length(?1)+1)=?1 || '/'"
+                    WHERE path >= ?3 AND path < ?4 AND substr(path,1,length(?1)+1)=?3"
                     ),
-                    params![old, new],
+                    params![old, new, prefix, upper],
                 )?;
             }
         }

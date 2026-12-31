@@ -129,13 +129,13 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
         "unsupported Desktop profile mode"
     );
     let storage_path = setting("StorageConfig")?;
-    let mut cfg = Config::read(Path::new(&storage_path))?;
     let root_dir = setting_opt("Root")?.map(PathBuf::from);
     let state_dir = setting_opt("State")?.map(PathBuf::from).or_else(|| {
         root_dir
             .as_ref()
             .map(|r| r.join(".cloudsync-work").join("index"))
     });
+    let mut cfg = Config::read_or_recover(Path::new(&storage_path), state_dir.as_deref())?;
     let _ = crate::sync_autorepair::auto_repair_storage_config(
         Path::new(&storage_path),
         state_dir.as_deref(),

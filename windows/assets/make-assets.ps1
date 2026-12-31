@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$OutputDirectory)
+param([Parameter(Mandatory=$true)][string]$OutputDirectory,[switch]$InstallerOnly)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
@@ -562,6 +562,7 @@ function Write-IconSet([string]$Name,[string]$Kind) {
     }finally{$writer.Dispose();$stream.Dispose()}
 }
 Write-IconSet 'cloudsync.ico' 'app'
+if (-not $InstallerOnly) {
 foreach($kind in @('exclude','include','history','mount','unmount','open','pin','preprocessor')){
     foreach($theme in @('light','dark')){
         Write-IconSet "verb-$kind-$theme.ico" "$($kind):$theme"
@@ -585,6 +586,8 @@ foreach($processor in @('crypt','compress','pack','preview')){
 
 # Only reserve resource 245; actual split layout publication is not implemented.
 & (Join-Path $PSScriptRoot 'make-large-file-split-icon.ps1') -OutputPath (Join-Path $OutputDirectory 'processor-large-file-split.ico')
+}
+
 
 function New-WizardImage([int]$Width,[int]$Height,[string]$Name,[bool]$Large) {
     $scale = 2
@@ -759,10 +762,12 @@ function New-WizardImage([int]$Width,[int]$Height,[string]$Name,[bool]$Large) {
 New-WizardImage 164 314 'wizard.bmp' $true
 New-WizardImage 55 55 'wizard-small.bmp' $false
 
+if (-not $InstallerOnly) {
 foreach ($size in 44,50,150) {
     $bitmap = New-CloudIcon $size
     try { $bitmap.Save((Join-Path $OutputDirectory "Logo$size.png"),[Drawing.Imaging.ImageFormat]::Png) }
     finally { $bitmap.Dispose() }
+}
 }
 
 foreach ($v in $script:CloudIconBitmapCache.Values) { if ($null -ne $v) { $v.Dispose() } }

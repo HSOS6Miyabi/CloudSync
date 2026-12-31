@@ -66,16 +66,21 @@ function Initialize-NormalPackageStage([string]$Build,[string]$Stage,[string]$Ou
     [void](New-NormalPackageDirectory $stage)
     [void](New-NormalPackageDirectory (Join-Path $stage 'crt'))
 }
-function Copy-NormalPackageFile([string]$Source,[string]$Destination,[ValidateRange(0,17179869184)][long]$MaxBytes=17179869184) {
-    $src=Assert-NormalPackageOrdinary $Source $false
+function Copy-NormalPackageFile([string]$Source,[string]$Destination,[ValidateRange(0,17179869184)][long]$MaxBytes=17179869184,[switch]$NoFsync,[switch]$SkipSourceAncestorCheck) {
+    $src=if($SkipSourceAncestorCheck){Get-Item -LiteralPath $Source -Force -ErrorAction Stop}else{Assert-NormalPackageOrdinary $Source $false}
+    if($src.PSIsContainer -or ($src.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Normal package source invalid'}
     Assert-NormalPackageAbsent $Destination
     $input=[IO.File]::Open($src.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try {
         if($input.Length -gt $MaxBytes){throw 'Normal package held source exceeds byte bound'}
         $out=[IO.File]::Open($Destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-        try{$input.CopyTo($out);if($input.Length -ne $out.Length){throw 'Normal package copy length mismatch'};$out.Flush($true)}finally{$out.Dispose()}
+        try{$input.CopyTo($out);if($input.Length -ne $out.Length){throw 'Normal package copy length mismatch'};if(-not $NoFsync){$out.Flush($true)}}finally{$out.Dispose()}
     } finally{$input.Dispose()}
-    [void](Assert-NormalPackageOrdinary $Destination $false)
+    if(-not $NoFsync){[void](Assert-NormalPackageOrdinary $Destination $false)}
+    else{
+        $destItem=Get-Item -LiteralPath $Destination -Force -ErrorAction Stop
+        if($destItem.PSIsContainer -or ($destItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Normal package destination invalid'}
+    }
 }
 function Copy-NormalPackageTree(
     [string]$Source,[string]$Destination,[string[]]$Exclude=@(),
@@ -85,13 +90,12 @@ function Copy-NormalPackageTree(
 ) {
     # Exclusions are exact path prefixes relative to Source, compared only
     # case-insensitively on Windows, never wildcard/substring. No deletion.
-    [void](Assert-NormalPackageOrdinary $Source $true)
+    $srcRoot=(Assert-NormalPackageOrdinary $Source $true).FullName
     foreach($k in $Exclude){if($k -notmatch '^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$' -or $k.Split('/') -contains '.' -or $k.Split('/') -contains '..'){throw 'Invalid exact exclusion'}}
     [void](New-NormalPackageDirectory $Destination)
     $budget=@{entries=0;bytes=[long]0}
     function Copy-Children([string]$From,[string]$To,[string]$Relative,[int]$Depth) {
         if($Depth -gt $DepthLimit){throw 'Normal package tree depth bound exceeded'}
-        [void](Assert-NormalPackageOrdinary $From $true)
         $iterator=[IO.Directory]::EnumerateFileSystemEntries($From).GetEnumerator()
         try { while($iterator.MoveNext()){
             $budget.entries++
@@ -105,15 +109,14 @@ function Copy-NormalPackageTree(
             $target=Join-Path $To $i.Name
             if($i.PSIsContainer){
                 if($Depth -ge $DepthLimit){throw 'Normal package tree depth bound exceeded'}
-                [void](Assert-NormalPackageOrdinary $i.FullName $true)
-                [void](New-NormalPackageDirectory $target)
+                [void](New-Item -ItemType Directory -Path $target -ErrorAction Stop)
                 Copy-Children $i.FullName $target $rel ($Depth+1)
             }else{
                 if($i.Length -lt 0 -or $i.Length -gt $ByteLimit-$budget.bytes){throw 'Normal package tree byte bound exceeded'}
-                Copy-NormalPackageFile $i.FullName $target ($ByteLimit-$budget.bytes)
-                $budget.bytes+=(Assert-NormalPackageOrdinary $target $false).Length
+                Copy-NormalPackageFile $i.FullName $target ($ByteLimit-$budget.bytes) -NoFsync -SkipSourceAncestorCheck
+                $budget.bytes+=$i.Length
             }
         }} finally{$iterator.Dispose()}
     }
-    Copy-Children $Source $Destination '' 0
+    Copy-Children $srcRoot $Destination '' 0
 }

@@ -374,6 +374,7 @@ struct HydrationReportScope {
     const uint64_t trace_scope_id;
     std::mutex mutex;
     int64_t reported=0,acknowledged=0;
+    // Seed the first watchdog deadline at scope creation, before any API success.
     ULONGLONG last_success_tick=GetTickCount64(),last_attempt_tick=0;
     uint64_t epoch=1;
     bool attempted=false,legacy=false;
@@ -385,6 +386,7 @@ struct HydrationReportScope {
         if(!owner->retired||participant->retired)return false;
         owner=participant;
         total=required; session=session_id;
+        // First positive progress in the new epoch may bypass the old attempt throttle.
         reported=0; acknowledged=0; attempted=false; legacy=false;
         ++epoch;
         return true;
@@ -404,7 +406,7 @@ struct DeferredFetch {
     std::atomic<bool> cancelled{false};
     std::shared_ptr<HydrationParticipant> native_participant=std::make_shared<HydrationParticipant>();
     std::shared_ptr<HydrationReportScope> native_scope;
-    bool initial_native_leader=false;
+    bool initial_native_leader=false; // Construction-time trace marker, not current ownership.
     DeferredFetch* next=nullptr;
     DWORD session=MAXDWORD;
     uint64_t activity=0,trace_id=0;
@@ -438,6 +440,10 @@ struct DeferredFetch {
             trace_id=++sequence;
         }
         native_participant->trace_id=trace_id;
+        // Context is one connected CF root, so TransferKey sharing here
+        // cannot cross a connection/workspace. The intrusive list protects
+        // only membership; the advisory scope has its own publication lock.
+        // A sibling retains the shared_ptr even if its predecessor is freed.
         std::lock_guard<std::mutex> lock(ctx.mutex);
         for(auto* sibling=ctx.fetches;sibling;sibling=sibling->next){
             if(sibling->info.TransferKey.QuadPart==info.TransferKey.QuadPart){
@@ -530,11 +536,16 @@ struct DeferredFetch {
             if(api&&scope.session!=MAXDWORD&&!scope.legacy){
                 // CfReportProviderProgress itself invokes Progress2 with a zero
                 // RequestKey. A nonzero key selects an operation other than
-                // hydration. Preserve the original callback key for CfExecute.
+                // hydration. Keep this zero key local to the advisory API:
+                // CfExecute and CANCEL_FETCH_DATA still use the original
+                // callback RequestKey and actual requested byte range.
                 const CF_REQUEST_KEY hydration_key{};
                 called=true;
                 hr=api(info.ConnectionKey,info.TransferKey,hydration_key,denominator,numerator,scope.session);
                 trace(native_leader?"progress2":"progress2-shared-heartbeat",value,scope.total,hr);
+                // Only compatibility failures select the legacy API for this
+                // epoch. A different error remains a retryable advisory
+                // failure; never substitute transport progress for data ACKs.
                 if(hr==E_INVALIDARG||hr==E_NOTIMPL||hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))scope.legacy=true;
             }
             if(!cancelled&&!scope.owner->retired&&(!api||scope.session==MAXDWORD||scope.legacy)){
@@ -647,6 +658,8 @@ CF_FS_METADATA metadata(int64_t size){
 }
 }
 extern "C" {
+// Legacy ABI: completed is an absolute file cursor within the borrowed read;
+// total_hint is ignored because the original required FETCH_DATA range owns the denominator.
 void cs_report_hydration_progress(const void* request,uint64_t completed,uint64_t /*total_hint*/){
     if(!request)return;
     auto* job=static_cast<DeferredFetch*>(const_cast<void*>(request));
@@ -1062,12 +1075,10 @@ int32_t cs_provider_search_maintenance(void* ptr,int32_t* advice) noexcept {
         const auto state=cs_shell_search_scope_maintain(&c->search_ticket,c->search_repair_allowed);
         // Once inclusion or a deliberate/ambiguous boundary was observed,
         // never automatically recreate a missing scope in this connection.
-        if(state==SearchReadiness::scope_included||state==SearchReadiness::scope_excluded||
-           state==SearchReadiness::not_content_indexed||state==SearchReadiness::receipt_ambiguous||
-           state==SearchReadiness::scope_missing_manual||state==SearchReadiness::root_unqualified)
-            c->search_repair_allowed=false;
-        const bool deferred=state==SearchReadiness::deferred_service||state==SearchReadiness::service_unavailable||state==SearchReadiness::query_unavailable;
-        c->next_search_retry=GetTickCount64()+(deferred?30'000:300'000);
+        if(search_readiness_blocks_repair(state))c->search_repair_allowed=false;
+        c->next_search_retry=GetTickCount64()+search_readiness_retry_ms(state);
+        // Schedule from completion, not entry: querying the OS can take
+        // time. Suppress duplicate advisories without suppressing the retry.
         const auto value=static_cast<int32_t>(state);
         if(c->last_search_advice==value)return S_FALSE;
         c->last_search_advice=value;*advice=value;return S_OK;
@@ -1549,17 +1560,33 @@ int32_t cs_mark_conflict_fresh_exact(const wchar_t* path,const uint8_t* id,uint3
 }
 int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified,uint64_t volume,uint64_t file_id){
     ShellRefresh refresh(path);
+    struct ReadonlyRestore {
+        const wchar_t* path=nullptr; DWORD saved_attrs=0; bool active=false;
+        ~ReadonlyRestore(){ if(active&&path) SetFileAttributesW(path,saved_attrs); }
+    } ro_restore;
     // Shell icon extraction, preview and scanners can hold read handles.
     // Continue to deny writers and replacement through verification + mark.
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ);
     if(!h){
-        const auto error=GetLastError();
-        if(error!=ERROR_SHARING_VIOLATION)return HRESULT_FROM_WIN32(error);
-        // An Explorer preview or scanner may hold a read-only share. CFAPI
-        // permits WRITE_DAC instead of WRITE_DATA for Convert/Update. This
-        // request does not change any ACL, relax sharing or permit a writer.
-        h=open(path,GENERIC_READ|WRITE_DAC,FILE_SHARE_READ);
-        if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        auto error=GetLastError();
+        if(error==ERROR_ACCESS_DENIED){
+            const DWORD attrs=GetFileAttributesW(path);
+            if(attrs!=INVALID_FILE_ATTRIBUTES&&(attrs&FILE_ATTRIBUTE_READONLY)&&!(attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){
+                if(SetFileAttributesW(path,attrs&~FILE_ATTRIBUTE_READONLY)){
+                    ro_restore.path=path;ro_restore.saved_attrs=attrs;ro_restore.active=true;
+                    h=open(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ);
+                    if(!h)error=GetLastError();
+                }
+            }
+        }
+        if(!h){
+            if(error!=ERROR_SHARING_VIOLATION)return HRESULT_FROM_WIN32(error);
+            // An Explorer preview or scanner may hold a read-only share. CFAPI
+            // permits WRITE_DAC instead of WRITE_DATA for Convert/Update. This
+            // request does not change any ACL, relax sharing or permit a writer.
+            h=open(path,GENERIC_READ|WRITE_DAC,FILE_SHARE_READ);
+            if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        }
     }
     BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
     uint64_t currentSize=(uint64_t(i.nFileSizeHigh)<<32)|i.nFileSizeLow;

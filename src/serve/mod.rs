@@ -216,7 +216,7 @@ pub fn run(a: Args) -> Result<()> {
     } else if let Some(p) = a.storage {
         quota_storage = Some(p.clone());
         source_kind = "storage".into();
-        let mut c = Config::read(&p)?;
+        let mut c = Config::read_or_recover(&p, None)?;
         let _ = crate::sync_autorepair::auto_repair_storage_config(&p, None, &mut c);
         c
     } else {

@@ -14,7 +14,7 @@ use std::{
 const INDEX: &str = "onedrive-v1.json";
 pub(super) const TOKEN_CACHE: &str = "onedrive-token.json";
 const TEMP: &str = ".onedrive-v1-stage-";
-const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 type Baseline = BTreeMap<String, Entry>;
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +133,13 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
         let child = child?;
         let name = child.file_name();
         let name = name.to_str().context("unexpected OneDrive state entry")?;
-        let m = ordinary(&child.path(), false)?;
+        let m = match child.file_name().to_str() {
+            Some("work") => ordinary(&child.path(), true)?,
+            Some(n) if n.starts_with("corrupt-quarantine-") => {
+                if let Ok(dm) = ordinary(&child.path(), true) { dm } else { ordinary(&child.path(), false)? }
+            }
+            _ => ordinary(&child.path(), false)?,
+        };
         match name {
             INDEX => present = true,
             TOKEN_CACHE => (),
@@ -147,8 +153,20 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
             | "exclusions.lock"
             | "explorer-processor-policy.json"
             | "explorer-split-policy-v2.json"
-            | "preprocessor-reconcile-queue.json" => (),
+            | "preprocessor-reconcile-queue.json"
+            | "preprocessor-reconcile.json"
+            | "preprocessor-reconcile.lock"
+            | "policy.reload"
+            | "onedrive-v1.last-good.json"
+            | "last-known-good-config.json"
+            | "last-known-good-meta.json" => (),
             n if n.starts_with("repaired-config-backup-") && n.ends_with(".json") => (),
+            n if n.starts_with("onedrive-v1.corrupt-") => (),
+            n if n.starts_with(".cloudsync-allowroots-") => (),
+            n if n.starts_with("preprocessor-reconcile.corrupt-") => (),
+            n if n.ends_with(".bak") || n.contains(".bak-") => (),
+            n if n.starts_with("corrupt-quarantine-") => { continue; }
+            "work" if m.is_dir() => { continue; }
             // A process may have crashed before publishing its new cursor.
             // Never adopt, open or remove unpublished generations.
             n if n.starts_with(TEMP) => (),
@@ -271,20 +289,48 @@ impl State {
             // Establish ownership even if the first network pass is interrupted.
             owner.publish(None, &owner.baseline, true)?;
         } else {
-            let file = open_state_file(&state.join(INDEX))?;
             type Saved = (String, (Binding, Option<Snapshot>, Baseline));
-            let (digest, data): Saved =
-                serde_json::from_reader(BufReader::new(file)).context("invalid OneDrive index")?;
-            ensure!(checksum(&data)? == digest, "damaged OneDrive index");
-            let (saved, snapshot, baseline) = data;
-            ensure!(
-                saved == owner.binding,
-                "OneDrive drive, remote folder or local root changed"
-            );
-            match &snapshot {
-                Some(s) => validate(root_id, s, &baseline)?,
-                None => ensure!(baseline.is_empty(), "OneDrive baseline lacks a cursor"),
-            }
+            let load_and_verify = |p: &Path| -> Result<(Binding, Option<Snapshot>, Baseline)> {
+                let file = open_state_file(p)?;
+                let (digest, data): Saved =
+                    serde_json::from_reader(BufReader::new(file)).context("invalid OneDrive index")?;
+                ensure!(checksum(&data)? == digest, "damaged OneDrive index");
+                let (saved, snapshot, baseline) = data;
+                ensure!(
+                    saved == owner.binding,
+                    "OneDrive drive, remote folder or local root changed"
+                );
+                match &snapshot {
+                    Some(s) => validate(root_id, s, &baseline)?,
+                    None => ensure!(baseline.is_empty(), "OneDrive baseline lacks a cursor"),
+                }
+                Ok((saved, snapshot, baseline))
+            };
+            let primary = state.join(INDEX);
+            let backup = state.join("onedrive-v1.last-good.json");
+            let (_saved, snapshot, baseline) = match load_and_verify(&primary) {
+                Ok(ok) => ok,
+                Err(primary_err) => {
+                    let _ = crate::db_recovery::quarantine_file(&state, &primary, false);
+                    if backup.is_file() {
+                        match load_and_verify(&backup) {
+                            Ok(recovered) => {
+                                crate::sync_protocol::emit_auto_repair(
+                                    "onedrive-index",
+                                    "restored-last-good-backup",
+                                    true,
+                                    "restored onedrive-v1.last-good.json",
+                                );
+                                let _ = fs::copy(&backup, &primary);
+                                recovered
+                            }
+                            Err(_) => return Err(primary_err),
+                        }
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            };
             owner.snapshot = snapshot;
             owner.baseline = baseline;
         }
@@ -306,15 +352,27 @@ impl State {
         check_layout(state, initialize)?;
         let mut stage = tempfile::Builder::new().prefix(TEMP).tempfile_in(state)?;
         let data = (&self.binding, snapshot, baseline);
+        // Single-pass JSON serialization: serialize once, hash the exact wire
+        // bytes, then write the identical `(digest, data)` JSON array tuple.
+        let payload = serde_json::to_vec(&data)?;
+        let digest = crate::model::digest(&payload);
         let mut out = BufWriter::new(stage.as_file_mut());
-        serde_json::to_writer(&mut out, &(checksum(&data)?, data))?;
+        out.write_all(b"[")?;
+        serde_json::to_writer(&mut out, &digest)?;
+        out.write_all(b",")?;
+        out.write_all(&payload)?;
+        out.write_all(b"]")?;
         out.flush()?;
         drop(out);
         stage.as_file().sync_all()?;
+        let dest = state.join(INDEX);
+        if !initialize && self.snapshot.is_some() && dest.is_file() {
+            let _ = fs::copy(&dest, state.join("onedrive-v1.last-good.json"));
+        }
         if initialize {
-            stage.persist_noclobber(state.join(INDEX))
+            stage.persist_noclobber(dest)
         } else {
-            stage.persist(state.join(INDEX))
+            stage.persist(dest)
         }
         .map_err(|e| e.error)?;
         sync_dir(state)
@@ -431,6 +489,44 @@ mod tests {
         let file = state.join(INDEX);
         fs::write(&file, fs::read_to_string(&file)?.replace("old", "new"))?;
         assert!(open(false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn check_layout_allows_recovery_files_and_restores_last_good_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("files");
+        let state = dir.path().join("state");
+        fs::create_dir(&root)?;
+        let mut owner = State::bind(&root, &state, "drive-1", "root-1", true)?;
+        let snap = Snapshot {
+            cursor: "cursor-lkg".into(),
+            items: BTreeMap::new(),
+            logical_names: BTreeMap::new(),
+            review_base: BTreeMap::new(),
+            resync_upload: false,
+            retained_remote_missing: std::collections::BTreeSet::new(),
+        };
+        owner.commit(snap.clone(), Baseline::new())?;
+        // Write a second commit so `onedrive-v1.last-good.json` is populated.
+        let mut snap2 = snap;
+        snap2.cursor = "cursor-lkg-2".into();
+        owner.commit(snap2, Baseline::new())?;
+        drop(owner);
+
+        // Allowed recovery & preprocessor files must pass check_layout.
+        fs::write(state.join("preprocessor-reconcile.json"), b"[]")?;
+        fs::write(state.join("policy.reload"), b"1")?;
+        fs::write(state.join("last-known-good-meta.json"), b"{}")?;
+        fs::write(state.join("last-known-good-config.json"), b"{}")?;
+        fs::create_dir(state.join("corrupt-quarantine-1"))?;
+        fs::create_dir_all(state.join("work"))?;
+        check_layout(&state, false)?;
+
+        // Truncate primary index -> must auto-restore from `onedrive-v1.last-good.json`.
+        fs::write(state.join(INDEX), b"{truncated")?;
+        let recovered = State::bind(&root, &state, "drive-1", "root-1", false)?;
+        assert_eq!(recovered.snapshot.unwrap().cursor, "cursor-lkg");
         Ok(())
     }
 

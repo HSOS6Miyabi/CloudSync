@@ -43,6 +43,84 @@ impl Config{
         let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
         Ok(serde_json::from_slice(bytes)?)
     }
+    /// Read a storage config with military-grade recovery:
+    /// 1) Try normal BOM-tolerant `Config::read`.
+    /// 2) On JSON syntax / unknown-field / type error, quarantine raw bytes.
+    /// 3) If raw JSON is an object with valid string `backend`, salvage known
+    ///    `options` (coercing bool/number to string) and untouched string
+    ///    `credentials` (fail closed if `credentials` is corrupt non-object!).
+    /// 4) Otherwise restore newest valid `last-known-good-config.json` or
+    ///    `repaired-config-backup-*.json` from `state_dir` if present.
+    pub fn read_or_recover(p:&Path,state_dir:Option<&Path>)->Result<Self>{
+        match Self::read(p){
+            Ok(cfg)=>return Ok(cfg),
+            Err(orig_err)=>{
+                let raw=File::open(p).ok().and_then(|f|{
+                    let mut buf=Vec::new();
+                    f.take(1024*1024+1).read_to_end(&mut buf).ok()?;
+                    (buf.len()<=1024*1024).then_some(buf)
+                });
+                if let (Some(dir),Some(_))=(state_dir,raw.as_ref()){
+                    let _=crate::db_recovery::quarantine_file(dir,p,false);
+                }
+                if let Some(bytes)=raw.as_deref(){
+                    let trimmed=bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+                    if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(trimmed){
+                        if let Some(backend)=map.get("backend").and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()){
+                            let mut options=BTreeMap::new();
+                            if let Some(opts)=map.get("options").and_then(|v|v.as_object()){
+                                for (k,v) in opts{
+                                    match v{
+                                        serde_json::Value::String(s)=>{options.insert(k.clone(),s.clone());}
+                                        serde_json::Value::Bool(b)=>{options.insert(k.clone(),b.to_string());}
+                                        serde_json::Value::Number(n)=>{options.insert(k.clone(),n.to_string());}
+                                        _=>{}
+                                    }
+                                }
+                            }
+                            let mut credentials=BTreeMap::new();
+                            let creds_ok=match map.get("credentials"){
+                                None|Some(serde_json::Value::Null)=>true,
+                                Some(serde_json::Value::Object(cs))=>{
+                                    let mut all_str=true;
+                                    for (k,v) in cs{
+                                        if let Some(s)=v.as_str(){credentials.insert(k.clone(),s.to_owned());}
+                                        else{all_str=false;break;}
+                                    }
+                                    all_str
+                                }
+                                Some(_)=>false,
+                            };
+                            if creds_ok{
+                                let mut cfg=Config{backend:backend.to_owned(),options,credentials};
+                                let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
+                                crate::sync_protocol::emit_auto_repair("config-recovery","salvaged-config-json",true,&cfg.backend);
+                                return Ok(cfg);
+                            }
+                        }
+                    }
+                }
+                if let Some(dir)=state_dir{
+                    let mut candidates=vec![dir.join("last-known-good-config.json")];
+                    if let Ok(rd)=fs::read_dir(dir){
+                        let mut baks:Vec<PathBuf>=rd.flatten().map(|e|e.path()).filter(|q|{
+                            q.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("repaired-config-backup-")&&n.ends_with(".json"))
+                        }).collect();
+                        baks.sort();
+                        baks.reverse();
+                        candidates.extend(baks);
+                    }
+                    for cand in candidates{
+                        if let Ok(cfg)=Self::read(&cand){
+                            crate::sync_protocol::emit_auto_repair("config-recovery","restored-lkg-config",true,&cfg.backend);
+                            return Ok(cfg);
+                        }
+                    }
+                }
+                Err(orig_err)
+            }
+        }
+    }
     pub fn fingerprint(&self)->Result<String>{
         let mut identity=self.clone();
         identity.options.retain(|k,_|!k.starts_with("transform_"));

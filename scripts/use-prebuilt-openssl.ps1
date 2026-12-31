@@ -10,6 +10,14 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $candidates = [System.Collections.Generic.List[string]]::new()
 
+$preferredFast = Join-Path $repoRoot 'target\release-fast'
+if (Test-Path -LiteralPath $preferredFast) {
+    $candidates.Add($preferredFast)
+}
+$preferredRelease = Join-Path $repoRoot 'target\release'
+if (Test-Path -LiteralPath $preferredRelease) {
+    $candidates.Add($preferredRelease)
+}
 $preferred = Join-Path $repoRoot 'target\p0-20261230\rust-release-fast'
 if (Test-Path -LiteralPath $preferred) {
     $candidates.Add($preferred)

@@ -53,6 +53,32 @@ pub struct ConfigRepair {
     pub action: String,
 }
 
+// This is the existing bounded ASCII-marker heuristic, not a JSON parser or
+// proof that an unmatched state is unencrypted. Keep overlap in bytes: a read
+// boundary and the retained suffix need not be UTF-8 character boundaries.
+fn onedrive_json_crypt_marker(mut reader: impl std::io::Read) -> std::io::Result<bool> {
+    const CHUNK: usize = 64 * 1024;
+    const OVERLAP: usize = 64;
+    let mut buf = [0u8; CHUNK + OVERLAP];
+    let mut tail = 0;
+    loop {
+        let n = reader.read(&mut buf[tail..tail + CHUNK])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let window = &buf[..tail + n];
+        let contains = |needle: &[u8]| window.windows(needle.len()).any(|bytes| bytes == needle);
+        if (contains(b"\"stored_codec\":\"") || contains(b"\"stored_codec\": \""))
+            && (contains(b"crypt\"") || contains(b"+crypt"))
+        {
+            return Ok(true);
+        }
+        let end = tail + n;
+        tail = end.min(OVERLAP);
+        buf.copy_within(end - tail..end, 0);
+    }
+}
+
 /// Read-only check across known workspace SQLite indexes in `state_dir` for
 /// evidence of encrypted files or active legacy encryption bindings.
 ///
@@ -65,6 +91,24 @@ pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
     };
     if !dir.is_dir() {
         return false;
+    }
+    // Bug A: Inspect OneDrive's JSON state (`onedrive-v1.json`) and LKG meta
+    // since OneDrive does NOT use `onedrive.db`.
+    if let Some(lkg) = crate::db_recovery::load_lkg_meta(dir) {
+        if lkg.has_encrypted_files {
+            return true;
+        }
+    }
+    let od_state = dir.join("onedrive-v1.json");
+    if od_state.is_file() {
+        match fs::File::open(&od_state) {
+            Ok(file) => {
+                if onedrive_json_crypt_marker(file).unwrap_or(true) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
     }
     let candidates = [
         ("wps-sync.db", "wps_base", "wps_meta"),
@@ -93,7 +137,23 @@ pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
                 |r| r.get(0),
             )
             .unwrap_or(false);
+        // O(1) fast path: check maintained `has_encrypted_files_v1` flag first.
         if has_meta && matches!(meta_table, "wps_meta" | "meta") {
+            let cached_flag: Option<String> = db
+                .query_row(
+                    &format!("SELECT value FROM {meta_table} WHERE key='has_encrypted_files_v1'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(flag) = cached_flag {
+                if flag == "1" {
+                    return true;
+                }
+                if flag == "0" {
+                    continue;
+                }
+            }
             let fp_hit: bool = db
                 .query_row(
                     &format!(
@@ -135,28 +195,87 @@ pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
                 return true;
             }
         }
-        // Check Direct one-way transform ledger if present.
-        let has_direct_tx: bool = db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='direct_oneway_transform_v1')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        if has_direct_tx {
-            let found: bool = db
+        // Check Direct one-way AND bidirectional transform ledgers if present.
+        for tx_table in ["direct_oneway_transform_v1", "direct_bidirectional_transform_v1"] {
+            let has_tx: bool = db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM direct_oneway_transform_v1 WHERE codec LIKE '%crypt%')",
-                    [],
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [tx_table],
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-            if found {
-                return true;
+            if has_tx {
+                let found: bool = db
+                    .query_row(
+                        &format!("SELECT EXISTS(SELECT 1 FROM {tx_table} WHERE codec LIKE '%crypt%')"),
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if found {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+/// Returns true when a single-file sync error can safely be isolated (skipping
+/// only that item while committing healthy items in the same pass), never
+/// masking auth, network, rate-limit, disk-full, or structural failures.
+pub fn is_isolatable_local_file_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::WouldBlock
+            ) || matches!(io.raw_os_error(), Some(5 | 32 | 33))
+            {
+                return true;
+            }
+        }
+        let lower = cause.to_string().to_ascii_lowercase();
+        if lower.contains("sharing violation")
+            || lower.contains("used by another process")
+            || lower.contains("file changed while reading")
+            || lower.contains("changed during scan")
+            || lower.contains("changed since scan")
+            || lower.contains("changed while staging")
+            || lower.contains("os error 32")
+            || lower.contains("os error 33")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Persist a non-secret last-known-good copy of the storage config in
+/// `state_dir/last-known-good-config.json` only when its content changed.
+pub fn save_last_known_good_config(state_dir: &Path, config: &Config) {
+    if !state_dir.is_dir() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(config) else {
+        return;
+    };
+    let dest = state_dir.join("last-known-good-config.json");
+    if fs::read(&dest).ok().as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    let Ok(mut tmp) = tempfile::Builder::new()
+        .prefix(".lkg-cfg-")
+        .suffix(".tmp")
+        .tempfile_in(state_dir)
+    else {
+        return;
+    };
+    if tmp.as_file_mut().write_all(&bytes).is_ok() && tmp.as_file().sync_all().is_ok() {
+        let _ = tmp.persist(&dest);
+    }
 }
 
 fn backup_storage_config(storage_path: &Path, state_dir: Option<&Path>, raw_bytes: &[u8]) {
@@ -242,8 +361,9 @@ pub fn auto_repair_storage_config_inner(
     let mut repairs = Vec::new();
     let has_encrypted = workspace_has_encrypted_files(state_dir);
 
-    // 1. `transform_rules`: remove empty/whitespace/`[]`; repair malformed JSON
-    //    only when no encrypted files exist in the workspace index.
+    // 1. `transform_rules`: remove empty/whitespace/`[]`; when malformed JSON
+    //    and NO encrypted files exist, try partial salvage of valid array
+    //    elements first before dropping the whole field (original is backed up).
     if let Some(raw) = config.options.get("transform_rules").cloned() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "[]" {
@@ -254,11 +374,42 @@ pub fn auto_repair_storage_config_inner(
             });
         } else if wps365_sdk::TransformPolicyV2::parse_rules_json(Some(trimmed)).is_err() {
             if !has_encrypted {
-                config.options.remove("transform_rules");
-                repairs.push(ConfigRepair {
-                    field: "transform_rules".into(),
-                    action: "removed-corrupt-rules-with-backup".into(),
-                });
+                let salvaged = serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .map(|arr| {
+                        let mut kept = Vec::new();
+                        for elem in arr {
+                            let one = serde_json::json!([elem]).to_string();
+                            if wps365_sdk::TransformPolicyV2::parse_rules_json(Some(&one)).is_ok() {
+                                kept.push(elem);
+                            }
+                        }
+                        kept
+                    })
+                    .unwrap_or_default();
+                if !salvaged.is_empty() {
+                    let fixed = serde_json::to_string(&salvaged).unwrap_or_default();
+                    if wps365_sdk::TransformPolicyV2::parse_rules_json(Some(&fixed)).is_ok() {
+                        config.options.insert("transform_rules".into(), fixed);
+                        repairs.push(ConfigRepair {
+                            field: "transform_rules".into(),
+                            action: "salvaged-valid-rules-with-backup".into(),
+                        });
+                    } else {
+                        config.options.remove("transform_rules");
+                        repairs.push(ConfigRepair {
+                            field: "transform_rules".into(),
+                            action: "removed-corrupt-rules-with-backup".into(),
+                        });
+                    }
+                } else {
+                    config.options.remove("transform_rules");
+                    repairs.push(ConfigRepair {
+                        field: "transform_rules".into(),
+                        action: "removed-corrupt-rules-with-backup".into(),
+                    });
+                }
             }
         }
     }
@@ -684,7 +835,7 @@ pub fn auto_repair_storage_config_inner(
                 if key == "root" {
                     trimmed = trimmed.trim_matches('/');
                 }
-                if trimmed.is_empty() && key != "client_id" {
+                if trimmed.is_empty() && key != "client_id" && key != "tenant" {
                     config.options.remove(key);
                     repairs.push(ConfigRepair {
                         field: key.into(),
@@ -797,8 +948,11 @@ pub fn auto_repair_storage_config_inner(
             }
         }
         if config.backend == "s3" {
+            // Bug C fix: clamp `multipart_part_mib` to 5..=512 (matching
+            // `remote_store::Multipart::from_options`) and enforce
+            // `part_mib * concurrency <= 1024`.
             for (key, min_v, max_v) in [
-                ("multipart_part_mib", 5u64, 5120u64),
+                ("multipart_part_mib", 5u64, 512u64),
                 ("multipart_concurrency", 1u64, 16u64),
             ] {
                 if let Some(raw) = config.options.get(key).cloned() {
@@ -820,6 +974,23 @@ pub fn auto_repair_storage_config_inner(
                                 action: "removed-invalid-integer".into(),
                             });
                         }
+                    }
+                }
+            }
+            if let (Some(part_s), Some(conc_s)) = (
+                config.options.get("multipart_part_mib").cloned(),
+                config.options.get("multipart_concurrency").cloned(),
+            ) {
+                if let (Ok(part), Ok(conc)) = (part_s.parse::<u64>(), conc_s.parse::<u64>()) {
+                    if part > 0 && part.saturating_mul(conc) > 1024 {
+                        let max_conc = (1024 / part).max(1);
+                        config
+                            .options
+                            .insert("multipart_concurrency".into(), max_conc.to_string());
+                        repairs.push(ConfigRepair {
+                            field: "multipart_concurrency".into(),
+                            action: "clamped-memory-budget".into(),
+                        });
                     }
                 }
             }
@@ -1616,6 +1787,28 @@ where
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn onedrive_marker_handles_non_ascii_overlap_and_split_marker() {
+        use std::io::Cursor;
+        const CHUNK: usize = 64 * 1024;
+        // Old string slicing began at CHUNK - 64, inside this CJK codepoint.
+        let mut bytes = vec![b'a'; CHUNK - 65];
+        bytes.extend_from_slice("\u{4e2d}".as_bytes());
+        bytes.resize(CHUNK, b'a');
+        assert!(!onedrive_json_crypt_marker(Cursor::new(bytes)).unwrap());
+
+        // Retain an ASCII marker split across the boundary and find either
+        // supported spelling without depending on UTF-8 decoding.
+        for marker in [b"\"stored_codec\":\"zstd+crypt\"".as_slice(),
+                       b"\"stored_codec\": \"crypt\"".as_slice()] {
+            let mut bytes = vec![b'a'; CHUNK - 5];
+            bytes.extend_from_slice(marker);
+            assert!(onedrive_json_crypt_marker(Cursor::new(bytes)).unwrap());
+        }
+        let plain = Cursor::new(b"\"stored_codec\":\"zstd\"");
+        assert!(!onedrive_json_crypt_marker(plain).unwrap());
+    }
 
     fn cfg(backend: &str, opts: &[(&str, &str)]) -> Config {
         Config {

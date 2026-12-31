@@ -1288,11 +1288,11 @@ bool update_primary_issue(IShellItem2* item,int state,UINT32 flags) noexcept {
             check_hresult(store->SetValue(key,next.value));
             changed=true;
         };
-        if(state==6||state==8){
+        if(state==6||state==8||state==10||state==12){
             update(PKEY_LastSyncError,0,true);
             update(provider_error_key,0,true);
         }
-        if(state==6||state==9)update(PKEY_LastSyncWarning,0,false);
+        if(state==6||state==9||state==10||state==12)update(PKEY_LastSyncWarning,0,false);
         if(!(flags&STS_EXCLUDED)){
             if(state==2){
                 update(PKEY_LastSyncError,issue_error,true);
@@ -1441,7 +1441,7 @@ bool read_cloudsync_badges(IShellItem2* item,CloudSyncBadges& out){
         if(value.vt==VT_EMPTY)return 0;
         if(value.vt==VT_LPWSTR&&value.pwszVal&&*value.pwszVal)return 1;
         if(value.vt!=(VT_VECTOR|VT_LPWSTR)||!value.calpwstr.pElems||
-            value.calpwstr.cElems==0||value.calpwstr.cElems>8)return -1;
+            value.calpwstr.cElems==0||value.calpwstr.cElems>64)return -1;
         for(ULONG i=0;i<value.calpwstr.cElems;++i)
             if(!value.calpwstr.pElems[i]||!*value.calpwstr.pElems[i])return -1;
         return static_cast<int>(value.calpwstr.cElems);
@@ -1485,7 +1485,11 @@ bool read_cloudsync_badges(IShellItem2* item,CloudSyncBadges& out){
                     break;
                 }
             }
-            if(!matched)return false;
+            if(!matched){
+                // Preserve unknown/non-CloudSync custom-state entries verbatim
+                // so stale 9002/2 badges can still be cleared safely.
+                continue;
+            }
         }
     }
     out.has_badges=n!=0;
@@ -1754,8 +1758,10 @@ extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        if(state==10||state==0)
-            upload_meter(item.get(),path,0,after,{},state==10);
+        if(state==10||state==0||state==12)
+            upload_meter(item.get(),path,0,after,{},state==10||state==12);
+        if(state==10||state==12)
+            (void)update_primary_issue(item.get(),state,after);
         if(state>=1&&state!=10&&state!=12){
             const DWORD attrs=GetFileAttributesW(path);
             const bool is_link=shell_link_name(path)&&attrs!=INVALID_FILE_ATTRIBUTES&&!(attrs&FILE_ATTRIBUTE_DIRECTORY);

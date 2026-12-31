@@ -21,10 +21,12 @@ param(
     [string]$OfficialEmailModulesManifestPath,
     [string]$OfficialEmailModulesManifestSHA,
     [string]$OfficialEmailModulesRestoreReceiptPath,
-    [string]$OfficialEmailModulesRestoreReceiptSHA
+    [string]$OfficialEmailModulesRestoreReceiptSHA,
+    [string]$CaptchaHelperPath
 )
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
 if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
+if ($CaptchaHelperPath -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $SelectionSettingsReceiptPath)) { throw 'CaptchaHelperPath is only available for ordinary machine packaging' }
 if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextSHA)) { throw 'Unexpected identity context without explicit opt-in' }
 if($StageDirectory -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $ResidentWorkerReceiptSHA)){throw 'StageDirectory is only available for ordinary machine packaging'}
 if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptSHA) { throw 'Selection settings receipt and exact external SHA are required together' }
@@ -143,6 +145,19 @@ try {
     # cloudsync package, so build it on demand when it is not beside the agent.
     $agentDirectory = Split-Path $agent
     $captchaHelper = Join-Path $agentDirectory 'nwafu-captcha.exe'
+    $isFastProfile = (Split-Path $agentDirectory -Leaf) -eq 'release-fast'
+    if ($CaptchaHelperPath) {
+        $captchaHelper = (Resolve-Path -LiteralPath $CaptchaHelperPath).Path
+    } elseif (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf) -and -not $residentWorker -and -not $selectionReceipt -and -not $AgentIdentityTest) {
+        $guiCaptcha = Join-Path $gui 'nwafu-captcha.exe'
+        $relCaptcha = Join-Path $root 'target/release/nwafu-captcha.exe'
+        $sdkLatest = (Get-ChildItem -LiteralPath (Join-Path $root 'sdk/rust/src') -Recurse -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).LastWriteTimeUtc
+        if ((Test-Path -LiteralPath $guiCaptcha -PathType Leaf) -and ($null -eq $sdkLatest -or (Get-Item -LiteralPath $guiCaptcha).LastWriteTimeUtc -ge $sdkLatest)) {
+            $captchaHelper = $guiCaptcha
+        } elseif ((Test-Path -LiteralPath $relCaptcha -PathType Leaf) -and ($null -eq $sdkLatest -or (Get-Item -LiteralPath $relCaptcha).LastWriteTimeUtc -ge $sdkLatest)) {
+            $captchaHelper = $relCaptcha
+        }
+    }
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) {
         if($residentWorker){throw 'Worker normal pair captcha missing; no fallback build'}
         if($selectionReceipt){throw 'Qualified selection settings normal pair captcha missing; no fallback build'}
@@ -155,11 +170,21 @@ try {
         $cargo = Get-Command cargo -ErrorAction SilentlyContinue
         if (-not $cargo) { throw "nwafu-captcha.exe is missing beside the agent and cargo was not found to build it" }
         Write-Host 'Building nwafu-captcha.exe for the installer'
-        $cargoArguments = @('build','--release','-p','wps365-sdk','--bin','nwafu-captcha')
+        $cargoArguments = if ($isFastProfile) {
+            @('build','--profile','release-fast','-p','wps365-sdk','--bin','nwafu-captcha')
+        } else {
+            @('build','--release','-p','wps365-sdk','--bin','nwafu-captcha')
+        }
         if ($triple) { $cargoArguments += @('--target',$triple) }
         & $cargo.Source @cargoArguments
         if ($LASTEXITCODE -ne 0) { throw "nwafu-captcha.exe build failed: $LASTEXITCODE" }
-        $captchaHelper = if ($triple) { Join-Path $root "target/$triple/release/nwafu-captcha.exe" } else { Join-Path $root 'target/release/nwafu-captcha.exe' }
+        $captchaHelper = if ($isFastProfile) {
+            Join-Path $root 'target/release-fast/nwafu-captcha.exe'
+        } elseif ($triple) {
+            Join-Path $root "target/$triple/release/nwafu-captcha.exe"
+        } else {
+            Join-Path $root 'target/release/nwafu-captcha.exe'
+        }
     }
     if (-not (Test-Path -LiteralPath $captchaHelper -PathType Leaf)) { throw "nwafu-captcha.exe is missing: $captchaHelper" }
     $captchaAvailable = $true
@@ -252,7 +277,11 @@ try {
         if($normalMachinePackaging){Copy-NormalPackageFile (Join-Path $PSScriptRoot $name) (Join-Path $stage $name)}
         else{Copy-Item (Join-Path $PSScriptRoot $name) $stage}
     }
-    & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
+    if ($IsolatedPackageStage) {
+        & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage
+    } else {
+        & "$root/windows/assets/make-assets.ps1" -OutputDirectory $stage -InstallerOnly
+    }
 
     # Embed the Microsoft redistributable for offline installation.
     $runtime = Join-Path $stage "WindowsAppRuntimeInstall-$Architecture.exe"
@@ -512,30 +541,51 @@ try {
             # and refresh the PE OptionalHeader checksum so Windows always requests UAC elevation immediately.
             $oldSlot = [Text.Encoding]::ASCII.GetBytes('level="asInvoker"           ')
             $newSlot = [Text.Encoding]::ASCII.GetBytes('level="requireAdministrator"')
-            $exeBytes = [IO.File]::ReadAllBytes($setup)
-            $scanLimit = [Math]::Min($exeBytes.Length - $oldSlot.Length, 2097152)
-            $slotOffset = -1
-            for ($idx = 0; $idx -lt $scanLimit; $idx++) {
-                if ($exeBytes[$idx] -eq $oldSlot[0]) {
+            $fs = [IO.File]::Open($setup, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            try {
+                $scanLimit = [int][Math]::Min($fs.Length, 2097152)
+                $head = [byte[]]::new($scanLimit)
+                $readTotal = 0
+                while ($readTotal -lt $scanLimit) {
+                    $n = $fs.Read($head, $readTotal, $scanLimit - $readTotal)
+                    if ($n -le 0) { break }
+                    $readTotal += $n
+                }
+                $slotOffset = -1
+                $searchEnd = $readTotal - $oldSlot.Length
+                $cursor = 0
+                while ($cursor -le $searchEnd) {
+                    $pos = [Array]::IndexOf($head, $oldSlot[0], $cursor, $searchEnd - $cursor + 1)
+                    if ($pos -lt 0) { break }
                     $matched = $true
                     for ($j = 1; $j -lt $oldSlot.Length; $j++) {
-                        if ($exeBytes[$idx + $j] -ne $oldSlot[$j]) { $matched = $false; break }
+                        if ($head[$pos + $j] -ne $oldSlot[$j]) { $matched = $false; break }
                     }
-                    if ($matched) { $slotOffset = $idx; break }
+                    if ($matched) { $slotOffset = $pos; break }
+                    $cursor = $pos + 1
                 }
+                if ($slotOffset -lt 0) { throw 'Failed to locate outer SetupLdr requestedExecutionLevel manifest slot' }
+                $fs.Position = $slotOffset
+                $fs.Write($newSlot, 0, $newSlot.Length)
+                $fs.Flush()
+                $peOffset = [BitConverter]::ToInt32($head, 0x3C)
+            } finally {
+                $fs.Dispose()
             }
-            if ($slotOffset -lt 0) { throw 'Failed to locate outer SetupLdr requestedExecutionLevel manifest slot' }
-            [Array]::Copy($newSlot, 0, $exeBytes, $slotOffset, $newSlot.Length)
-            [IO.File]::WriteAllBytes($setup, $exeBytes)
             if (-not ('CloudSyncPeChecksum' -as [type])) {
                 Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class CloudSyncPeChecksum { [DllImport("imagehlp.dll", CharSet=CharSet.Unicode)] public static extern uint MapFileAndCheckSumW(string f, out uint h, out uint c); }'
             }
             [uint32]$hdrSum = 0; [uint32]$calcSum = 0
             if ([CloudSyncPeChecksum]::MapFileAndCheckSumW($setup, [ref]$hdrSum, [ref]$calcSum) -eq 0 -and $hdrSum -ne $calcSum) {
-                $peOffset = [BitConverter]::ToInt32($exeBytes, 0x3C)
-                $chkBytes = [BitConverter]::GetBytes($calcSum)
-                [Array]::Copy($chkBytes, 0, $exeBytes, $peOffset + 88, 4)
-                [IO.File]::WriteAllBytes($setup, $exeBytes)
+                $fsChk = [IO.File]::Open($setup, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try {
+                    $fsChk.Position = $peOffset + 88
+                    $chkBytes = [BitConverter]::GetBytes($calcSum)
+                    $fsChk.Write($chkBytes, 0, 4)
+                    $fsChk.Flush()
+                } finally {
+                    $fsChk.Dispose()
+                }
             }
             if ($cert) {
                 $null = & $tool @signingArgs $setup

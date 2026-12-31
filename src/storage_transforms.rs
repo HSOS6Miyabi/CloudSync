@@ -277,16 +277,17 @@ impl WorkspaceTransforms {
         src: &Path,
         work: &Path,
     ) -> Result<Option<(tempfile::NamedTempFile, u64, &'static str)>> {
-        let eff = self.policy.resolve(relative_path)?;
-        if !eff.active() {
+        let Some(tx) = self.policy.transform_for_path(relative_path)? else {
             return Ok(None);
+        };
+        let cfg = tx.config();
+        let codec = TransformEffectiveV2 {
+            encrypt: cfg.encrypt,
+            compress: cfg.compress,
         }
-        let tx = self
-            .policy
-            .transform_for_path(relative_path)?
-            .context("active transform encoder missing")?;
+        .codec_tag();
         let (staged, size) = tx.encode_to_temp(src, work)?;
-        Ok(Some((staged, size, eff.codec_tag())))
+        Ok(Some((staged, size, codec)))
     }
 
     /// Decode `src` into `dst` using the recorded codec tag when known, or
@@ -357,15 +358,11 @@ impl TransformReloader {
     /// Consume `policy.reload` if present and return `Ok(Some(config))` when the
     /// storage JSON changed since the last observed stamp.
     pub(crate) fn reload_if_changed(&mut self) -> Result<Option<crate::remote_store::Config>> {
-        let marker = self.state_dir.join(POLICY_RELOAD_FILE);
-        let signaled = match fs::remove_file(&marker) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => false,
-        };
         let Some(path) = self.storage_path.clone() else {
             return Ok(None);
         };
+        let marker = self.state_dir.join(POLICY_RELOAD_FILE);
+        let signaled = marker.is_file();
         let Some(next_stamp) = Self::read_stamp(&path) else {
             return Ok(None);
         };
@@ -374,11 +371,17 @@ impl TransformReloader {
         }
         let changed = self.last_stamp.as_ref().is_none_or(|old| old.2 != next_stamp.2);
         if !changed {
+            if signaled {
+                let _ = fs::remove_file(&marker);
+            }
             return Ok(None);
         }
-        let cfg = crate::remote_store::Config::read(&path)
+        let cfg = crate::remote_store::Config::read_or_recover(&path, Some(&self.state_dir))
             .with_context(|| format!("reload storage config {}", path.display()))?;
         self.last_stamp = Some(next_stamp);
+        if signaled {
+            let _ = fs::remove_file(&marker);
+        }
         Ok(Some(cfg))
     }
 }
@@ -445,17 +448,37 @@ pub(crate) struct ExplorerBadgeCache {
 }
 
 impl ExplorerBadgeCache {
+    pub(crate) const MAX_ENTRIES: usize = 262_144;
+
     pub(crate) fn update(&mut self, path: &Path, mask: u32) {
         let mask = mask & 31;
         if self.last.get(path).copied() == Some(mask) {
             return;
         }
         if crate::cloud::shell_processor_badges(path, mask).is_ok() {
-            if self.last.len() >= 16_384 {
-                self.last.clear();
-            }
-            self.last.insert(path.to_path_buf(), mask);
+            self.insert_cached(path.to_path_buf(), mask);
         }
+    }
+
+    pub(crate) fn insert_cached(&mut self, path: PathBuf, mask: u32) {
+        if self.last.len() >= Self::MAX_ENTRIES {
+            // Partial eviction (~10%) avoids catastrophic full-cache thrashing
+            // when a workspace has > 262k files.
+            let drop_count = Self::MAX_ENTRIES / 10;
+            let keys: Vec<PathBuf> = self.last.keys().take(drop_count).cloned().collect();
+            for k in keys {
+                self.last.remove(&k);
+            }
+        }
+        self.last.insert(path, mask & 31);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.last.len()
+    }
+
+    pub(crate) fn get_cached(&self, path: &Path) -> Option<u32> {
+        self.last.get(path).copied()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -522,17 +545,50 @@ impl PreprocessorReconcileQueue {
             .as_millis() as u64
     }
 
+    fn with_lock<T>(state_dir: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let lock_path = state_dir.join("preprocessor-reconcile.lock");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        let _ = fs2::FileExt::lock_exclusive(&lock);
+        let res = f();
+        let _ = fs2::FileExt::unlock(&lock);
+        res
+    }
+
     fn load_all(state_dir: &Path) -> Result<Vec<ReconcileJob>> {
         let path = Self::queue_path(state_dir);
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
+        let bytes = match fs::File::open(&path) {
+            Ok(f) => {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                f.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+                buf
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
         };
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
-        serde_json::from_slice(&bytes).context("parse preprocessor reconcile queue")
+        let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        match serde_json::from_slice::<Vec<ReconcileJob>>(trimmed) {
+            Ok(jobs) => Ok(jobs),
+            Err(_) => {
+                let _ = crate::db_recovery::quarantine_file(state_dir, &path, false);
+                let _ = fs::remove_file(&path);
+                crate::sync_protocol::emit_auto_repair(
+                    "reconcile-queue",
+                    "quarantined-corrupt-queue",
+                    true,
+                    "preprocessor-reconcile.json",
+                );
+                Ok(Vec::new())
+            }
+        }
     }
 
     fn save_all(state_dir: &Path, jobs: &[ReconcileJob]) -> Result<()> {
@@ -563,16 +619,19 @@ impl PreprocessorReconcileQueue {
         if norm.is_empty() {
             return Ok(());
         }
-        let mut jobs = Self::load_all(state_dir).unwrap_or_default();
-        jobs.retain(|j| !(j.kind == ReconcileKind::File && j.path.eq_ignore_ascii_case(&norm)));
-        let now = Self::now_secs();
-        jobs.push(ReconcileJob {
-            path: norm,
-            kind: ReconcileKind::File,
-            not_before_unix: now.saturating_add(delay_secs),
-            requested_at_unix: Self::now_nanos_tag(),
-        });
-        Self::save_all(state_dir, &jobs)?;
+        Self::with_lock(state_dir, || {
+            let mut jobs = Self::load_all(state_dir).unwrap_or_default();
+            jobs.retain(|j| !(j.kind == ReconcileKind::File && j.path.eq_ignore_ascii_case(&norm)));
+            let now = Self::now_secs();
+            jobs.push(ReconcileJob {
+                path: norm,
+                kind: ReconcileKind::File,
+                not_before_unix: now.saturating_add(delay_secs),
+                requested_at_unix: Self::now_nanos_tag(),
+            });
+            Self::save_all(state_dir, &jobs)?;
+            Ok(())
+        })?;
         touch_policy_reload(state_dir);
         Ok(())
     }
@@ -582,15 +641,18 @@ impl PreprocessorReconcileQueue {
     /// current effective policy.
     pub(crate) fn enqueue_directory_now(state_dir: &Path, rel_dir: &str) -> Result<()> {
         let norm = rel_dir.replace('\\', "/").trim_matches('/').to_owned();
-        let mut jobs = Self::load_all(state_dir).unwrap_or_default();
-        jobs.retain(|j| !(j.kind == ReconcileKind::Directory && j.path.eq_ignore_ascii_case(&norm)));
-        jobs.push(ReconcileJob {
-            path: norm,
-            kind: ReconcileKind::Directory,
-            not_before_unix: 0,
-            requested_at_unix: Self::now_nanos_tag(),
-        });
-        Self::save_all(state_dir, &jobs)?;
+        Self::with_lock(state_dir, || {
+            let mut jobs = Self::load_all(state_dir).unwrap_or_default();
+            jobs.retain(|j| !(j.kind == ReconcileKind::Directory && j.path.eq_ignore_ascii_case(&norm)));
+            jobs.push(ReconcileJob {
+                path: norm,
+                kind: ReconcileKind::Directory,
+                not_before_unix: 0,
+                requested_at_unix: Self::now_nanos_tag(),
+            });
+            Self::save_all(state_dir, &jobs)?;
+            Ok(())
+        })?;
         touch_policy_reload(state_dir);
         let _ = fs::write(state_dir.join("sync.request"), b"reconcile");
         Ok(())
@@ -612,10 +674,12 @@ impl PreprocessorReconcileQueue {
 
     pub(crate) fn due_jobs(state_dir: &Path) -> Result<Vec<ReconcileJob>> {
         let now = Self::now_secs();
-        Ok(Self::load_all(state_dir)?
-            .into_iter()
-            .filter(|j| j.not_before_unix <= now)
-            .collect())
+        Self::with_lock(state_dir, || {
+            Ok(Self::load_all(state_dir)?
+                .into_iter()
+                .filter(|j| j.not_before_unix <= now)
+                .collect())
+        })
     }
 
     /// Remove only jobs whose `requested_at_unix` matches the completed snapshot
@@ -624,15 +688,17 @@ impl PreprocessorReconcileQueue {
         if completed.is_empty() {
             return Ok(());
         }
-        let mut jobs = Self::load_all(state_dir)?;
-        jobs.retain(|j| {
-            !completed.iter().any(|c| {
-                c.kind == j.kind
-                    && c.requested_at_unix == j.requested_at_unix
-                    && c.path.eq_ignore_ascii_case(&j.path)
-            })
-        });
-        Self::save_all(state_dir, &jobs)
+        Self::with_lock(state_dir, || {
+            let mut jobs = Self::load_all(state_dir)?;
+            jobs.retain(|j| {
+                !completed.iter().any(|c| {
+                    c.kind == j.kind
+                        && c.requested_at_unix == j.requested_at_unix
+                        && c.path.eq_ignore_ascii_case(&j.path)
+                })
+            });
+            Self::save_all(state_dir, &jobs)
+        })
     }
 }
 
@@ -679,6 +745,41 @@ mod tests {
         let (_, got_plain) = tx_on.decode_to_file("docs/legacy.txt", None, &plain_src, &dec_plain)?;
         assert_eq!(got_plain, "plain");
         assert_eq!(fs::read(&dec_plain)?, fs::read(&plain_src)?);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_reconcile_queue_quarantines_and_badge_cache_evicts_partially() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let qpath = dir.path().join(RECONCILE_QUEUE_FILE);
+        fs::write(&qpath, b"{not valid json!!!")?;
+        let jobs = PreprocessorReconcileQueue::due_jobs(dir.path())?;
+        assert!(jobs.is_empty(), "corrupt reconcile queue should recover to empty");
+        assert!(!qpath.exists(), "corrupt reconcile queue file should be cleared");
+        let has_quarantine = fs::read_dir(dir.path())?
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("corrupt-quarantine-"));
+        assert!(has_quarantine, "corrupt reconcile queue should be quarantined");
+
+        // Enqueue works cleanly after recovery (under file lock).
+        PreprocessorReconcileQueue::enqueue_file_debounced(dir.path(), "docs/ok.txt", 0)?;
+        let reloaded = PreprocessorReconcileQueue::due_jobs(dir.path())?;
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].path, "docs/ok.txt");
+        PreprocessorReconcileQueue::complete_jobs(dir.path(), &reloaded)?;
+        assert!(PreprocessorReconcileQueue::due_jobs(dir.path())?.is_empty());
+
+        // ExplorerBadgeCache partial eviction keeps cache bounded without thrashing to 0.
+        let mut cache = ExplorerBadgeCache::default();
+        for i in 0..(ExplorerBadgeCache::MAX_ENTRIES + 50_000) {
+            cache.insert_cached(PathBuf::from(format!("p/{i}")), (i as u32) & 31);
+        }
+        assert!(cache.len() <= ExplorerBadgeCache::MAX_ENTRIES);
+        assert!(
+            cache.len() >= ExplorerBadgeCache::MAX_ENTRIES / 2,
+            "partial eviction should not wipe cache: len={}",
+            cache.len()
+        );
         Ok(())
     }
 

@@ -95,6 +95,8 @@ WizardSmallImageFile={#StageDir}\wizard-small.bmp
 WizardStyle=modern
 Compression=lzma2/fast
 SolidCompression=yes
+LZMAUseSeparateProcess=yes
+LZMANumBlockThreads=12
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription=CloudSync Desktop Setup
 VersionInfoCompany=CloudSync
@@ -638,6 +640,8 @@ begin
       KillablePids := KillablePids + PidStr;
     end else
       HasNonKill := True;
+    { The 15-row cap is display-only: +N denotes omitted rows, while
+      KillablePids still includes every killable entry from the scan. }
     if Shown < 15 then
     begin
       Shown := Shown + 1;

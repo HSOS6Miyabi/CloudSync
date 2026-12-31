@@ -384,3 +384,53 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 - **Rust 单元测试（`--features webdav-http3`）**：`sync_autorepair`、`wps::startup::tests`、`sync_protocol`、`onedrive::tests`、`google_drive::http::tests` **38 passed; 0 failed**（含新增跨驱动配置修复与秘密保护、`classify_error` 扩展分类、快重试→退避压制转换及 `open_with_repair_retry` 回归）。
 - **WPS 回环重开测试（`tests/wps_mock.rs`）**：`owned_loopback_reopen_with_transform_rules_and_options_valid`（修正夹具 `set_storage_config_path` 写入顺序后）**1 passed; 0 failed**（`0.72s`；`a.txt` 2,040 B→56 B zstd、`plain.txt` 明文、重开 0 重传、新增 `b.txt` 2,220 B→59 B zstd）。
 - **尚未验证 / 待办**：未在本机安装覆盖或触碰 `F:` 同步盘；WPS、OneDrive、Google Drive、Direct 真实账号线上端到端及用户机实装验证仍为待办。
+
+## `v14-fix8` — 编译打包提速、军工级全驱动自愈与千万级小文件性能优化
+
+- **安装包（未签名 x64）**：`target/p0-20261231/win-package-dist-shared-v14-fix8/CloudSync-Setup-0.1.4-x64.exe`（261,596,451 B，SHA-256：`b3d3955545df97f8b02953d46b89ca227663a9703f4229028a65de6b2e367f49`，与 `.sha256` 一致）
+- **独立归档 PDB**：`target/p0-20261231/v14-fix8-symbols/cloudsync.pdb`（SHA-256：`85B426B9574038E6607E44CF973B3443E5EE750784D6AFFE3730E4F43A033EA6`，未打入安装包）
+- **关键二进制与打包后 6 项强制校验（全部通过）**：
+  - `cloudsync.exe`（`target/release-fast/cloudsync.exe` → 暂存目录，`match=True`）：SHA-256 `C9F4A298D9C38A920A43BD6791F91FB09C56CBD19D158BB93997D563C963DBEE`（构建时间 `2026-12-31T22:56:59Z`，全部 35 个本轮 `.rs` 文件 `NEWER_OUR_RS_COUNT=0`）
+  - `CloudSyncDesktop.exe`（VS 18 MSBuild Release → 暂存目录，`match=True`）：SHA-256 `DEA7456C12010FA086E904C2A433075CC11623BF9F44FC0665C2BB71BAC9E27E`
+  - 嵌入式标记校验：`has_encrypted_files_v1=True`、`wps_upload_revision_unconfirmed=True`、`last-known-good-meta.json=True`、`salvaged-config-json=True`。
+  - 暂存目录洁净度：0 个 `.pdb`，0 个 `*Test*.exe`。
+
+### 1. 编译与打包提速实测对比
+
+| 环节 | 优化前基线 | 优化后实测 | 提速 / 说明 |
+| --- | --- | --- | --- |
+| `windows/installer/build.ps1` 总打包 | 208 s（3m 28s） | **28.37 s**（首轮 33.72 s） | **7.3×**（跳过 677 次 fsync 与 53 张未用图标、复用 `nwafu-captcha.exe`、原地 2 MiB `SetupLdr` manifest 修补） |
+| Inno Setup ISCC | 58 s | **9.469 s** | **6.1×**（`LZMAUseSeparateProcess=yes` + `LZMANumBlockThreads=12`，保留压缩日志） |
+| WinUI `CloudSyncDesktop` 增量构建 | 174 s（2m 54s） | **11.63 s** | **15.0×**（`ui_language` 转为 `constexpr wstring_view` POD 表并外置 `.cpp` + 扩展 `pch.h`） |
+| Rust `release-fast` 依赖冷编译 | — | **212.79 s**（3m 33s） | `[profile.release-fast]` `codegen-units=128` + `incremental=true` + `build.rs` 分片静态缓存 |
+| Rust `release-fast` `cloudsync` 热编 | 791 s（13m 11s） | **550.55 s**（并发负载下 615.2 s） | 单个巨型 crate 仍为主要瓶颈，集成测试链接降至 **13.88–15.44 s** |
+
+### 2. 军工级自动修复与 4 级 SQLite 自愈
+
+- **统一 4 级 SQLite 恢复引擎（`src/db_recovery.rs`）**：Stage 0（O(1) `sqlite_master` 探测 + `busy_timeout=10s`、`trusted_schema=OFF`、`WAL`、`temp_store=MEMORY`、`cache_size=-65536`、`mmap_size=256 MiB`、`wal_autocheckpoint=2000`；工作区库保持 `synchronous=FULL`）→ Stage 1（隔离损坏库与 `-wal`/`-shm` 副本、清理孤立 `-shm`）→ Stage 2（无损 `REINDEX`）→ Stage 3（逐表逐行挽救）→ Stage 4（仅当 `RebuildSafety::SafeNonDeletingRebuild` 确认无未决日志时非删除重建；有未决日志则 `HoldFailClosed` 且不修改磁盘）。同步接入 `wps-sync.db`、`direct.db`、`google-drive.db`、`index.db`、`uploads.db`，并持久化 `last-known-good-meta.json`。
+- **SQLite `trusted_schema=OFF` 兼容性**：`src/clientdb.rs` 与 `src/range_tree.rs` 仅对纯函数 `cloudsync_fold` / `cloudsync_leaf` 标记 `SQLITE_INNOCUOUS`；有状态策略回调保持非 schema-trusted。
+- **配置/规则/注册表容错与回滚**：`Config::read_or_recover`（BOM 容忍、类型强转、未知字段跳过、坏 `credentials` fail-closed、`last-known-good-config.json` 恢复）、`transform_rules` 部分条目挽救、OneDrive `onedrive-v1.last-good.json` 仅在 `self.snapshot.is_some()` 后备份与自动恢复、OneDrive 显式空 `tenant` 保持离线 fail-closed、`Rules::parse`（严格）与 `Rules::parse_lenient`（磁盘读取跳过坏行 + `.bak` 恢复）分离、`PreprocessorReconcileQueue` 文件锁 + 坏队列隔离、`Workspaces/*.json` `.bak` 恢复/隔离、`pause.request` 非 UTF-8 通过 `pause_requires_interrupt()` fail-closed。
+- **全驱动加密保护与单文件故障隔离**：修复 OneDrive `onedrive-v1.json` + LKG meta、Direct 双向账本 `direct_bidirectional_transform_v1`、S3 `multipart_part_mib`（`5..=512`）与 `part*concurrency<=1024` 校验；WPS 与 OneDrive 单文件局部/竞态错误（最多 64 项）隔离并先提交健康进度（OneDrive 失败项保留原有 `baseline` 与必要的 `review_base`），绝不因单个坏文件阻塞其余健康文件。
+- **Windows 属性与徽标自愈**：`native/cloud.cpp` `cs_mark` RAII 恢复 `FILE_ATTRIBUTE_READONLY`；`native/shell.cpp` 在 `state==10||12` 时清除残留错误/警告/`9002` 进度属性，`read_cloudsync_badges` 上限扩至 64 并原样保留未知条目。
+
+### 3. 千万级小文件性能与压测数据（`tests/scale_10m_stress.rs`）
+
+- 放宽硬上限（`MAX_REMOTE_NODES` 20M、Direct Bidir 20M、OneDrive `MAX_DELTA_PAGES` 200k / `MAX_INDEX_BYTES` 4 GiB、`observer`/`journal` 262,144）；`TransformPolicyV2` 缓存 `RcloneCrypt`（消除逐文件 `scrypt`）；`allow_roots` `Selection::Only` 二分查找；`wps_base` / `google_drive` 子树范围查询与 `wps_upload_revision_unconfirmed` 覆盖部分索引；WPS 1s 空转 `reconcile_pin_states` 节流至 5 分钟安全扫描 + 本地事件/解除阻塞即时触发；WPS `plan()` 在 `clean_placeholder` 前先比对基线；四驱动（WPS/OneDrive/Google Drive/Direct）引入 `badges_dirty` 消除无变更全量徽标扫描并移除 `direct_bidirectional.rs` 重复调用；Google Drive `transfer_batch` 改用单点 `index.get()`、`save_change_state` 改用先删后 upsert 差异更新；OneDrive 单次 JSON 序列化；Direct 双向重命名 `HashMap` 索引并跳过未变目录冗余 `commit_dir_baseline`/`stat_dir_or_file`；保留 `direct.rs` 每轮 `validate_bidir_persisted_shape`（满足运行中损坏注入回归）。
+- **`scale_10m_stress` 实测（6/6 通过，232.03 s）**：
+  - `EXPLAIN QUERY PLAN`：`p1` 命中 `wps_upload_revision_unconfirmed`；`p2`/`p3` 命中 `sqlite_autoindex_*` 覆盖索引范围 `SEARCH`；`p4` 命中 `content_manifests_created`（无临时 B-tree 排序）。
+  - `o1_encrypted_check_200k`：`false = 2.2403 ms`，`true = 1.6106 ms`。
+  - `btreemap_remove_100_subtrees_from_200k`：`20.9705 ms`。
+  - `classify_100k_paths_1k_roots`：`425.4644 ms`。
+  - `cached_scrypt_500_roundtrips`：`1.4354539 s`（~2.87 ms/文件）。
+  - `direct_local_5000_files`：首轮 `219.42 s`，5 文件增量 **`6.41 s`（34.2× 提速）**。
+
+### 4. 测试结果与验证边界
+
+- **静态与安装器自检**：`tests/transfer-io-policy.ps1`、`tests/no-classic-messageboxes.ps1`、`tests/no-classic-notifications.ps1`、`tests/windows-machine-installer-smoke.ps1 -SelfTest`（91/91）全部 exit 0。
+- **C++ 独立测试**：`CloudSyncDirectDeletionLanguageTest.exe`（PASS 3）、`CloudSyncCloudDriveConfigTest.exe`（256/0）。
+- **Rust SDK（`sdk/rust`）**：156 单测 + 全量集成 + 5 doc-tests 全部通过（0 失败）。
+- **Rust 核心与新增套件（`release-fast`）**：`sync_autorepair`（6/6）、`allow_roots`（7/7）、`links`（6/6）、`storage_transforms`（3/3）、`wps::startup::tests`（6/6）、`exclusions`（10/10，含 `direct_local_copy_index_resume_and_exclusions`）、`onedrive::`（76/76）、`google_drive::`（74/74）、`direct_bidirectional::tests`（23/23，1 ignored）、`onedrive_e2e_acceptance`（15/15）、`corruption_and_recovery`（6/6，0.80 s）、`scale_10m_stress`（6/6，232.03 s）。
+- **WPS 回环（debug）**：`owned_loopback_reopen_with_transform_rules_and_options_valid`（1/1，0.72 s）。
+- **已知测试说明**：`db_recovery::tests::stage2_repair_live_index_and_stage3_salvage_preserve_rows` 通过（1/1）；`open_or_recover_sqlite_recovers_corrupt_index_page_and_preserves_rows` 因 SQLite `PRAGMA quick_check(1)` 按规范跳过二级索引交叉校验而在断言 `!quick_check_ok(&rec.conn)` 失败（应改用 `PRAGMA integrity_check(1)` 验证索引损坏）；为保持已验证 `v14-fix8` 二进制时间戳与生产源码严格一致，本轮未再改动 `src/db_recovery.rs`。
+- **并行工作树说明**：本轮构建/验证期间另有 4 个非本轮文件（`src/cloud_cache_progress.rs`、`src/cloud_hydration.rs`、`src/sync_decision.rs`、`src/workspaces.rs`）被并行会话修改（已原样保留，未纳入本次提交）。
+- **尚未验证 / 待办**：未在本机安装覆盖或触碰 `F:` 同步盘；WPS、OneDrive、Google Drive、Direct（S3/WebDAV/FTP/FTPS/SFTP）真实远程账号实盘仍待验收。

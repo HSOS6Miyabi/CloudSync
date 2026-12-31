@@ -42,24 +42,103 @@ pub struct Part {
 fn now() -> u64 {
     crate::storage::now()
 }
+// Inspect the specific journal entries without following a symlink/reparse
+// leaf. Missing is distinct from an unqualified metadata error.
+fn journal_metadata(path: &Path, directory: bool) -> Result<Option<std::fs::Metadata>> {
+    let m = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        !m.file_type().is_symlink() && if directory { m.is_dir() } else { m.is_file() },
+        "unsafe multipart journal entry"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(m.file_attributes() & 0x400 == 0, "unsafe multipart journal reparse entry");
+    }
+    Ok(Some(m))
+}
+
+// A missing/empty database is fresh only without an earlier lock or local
+// recovery artifacts. A previous lock can represent remote-only pending
+// sessions even when no staged part exists. A first-start crash just after
+// creating the lock can also produce this ambiguity; preserve it for review.
+fn journal_history_present(root: &Path) -> Result<bool> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("serve-part-")
+            || matches!(name.as_ref(), "uploads.db-wal" | "uploads.db-shm" | "uploads.db-journal")
+            || name.starts_with("corrupt-quarantine-")
+            || name.starts_with(".salvage-")
+        {
+            // The name is enough to HOLD; never open/follow this entry.
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Journal {
     pub fn open(root: PathBuf, memory: u32, quota: u64) -> Result<Self> {
         std::fs::create_dir_all(&root)?;
+        ensure!(journal_metadata(&root, true)?.is_some(), "multipart journal directory unavailable");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         }
+        let lock_path = root.join("serve.lock");
+        let previous_lock = journal_metadata(&lock_path, false)?.is_some();
         let lock = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(root.join("serve.lock"))?;
+            .open(&lock_path)?;
         fs2::FileExt::try_lock_exclusive(&lock)
             .context("another serve instance owns the multipart journal")?;
-        let mut db = Connection::open(root.join("uploads.db"))?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
+        let db_path = root.join("uploads.db");
+        let has_history = previous_lock || journal_history_present(&root)?;
+        let db_meta = journal_metadata(&db_path, false)?;
+        let empty_or_missing = db_meta.as_ref().is_none_or(|m| m.len() == 0);
+        ensure!(
+            !empty_or_missing || !has_history,
+            "multipart journal recovery requires preserving pending uploads"
+        );
+        let recovered = crate::db_recovery::open_or_recover_sqlite(
+            &db_path,
+            &root,
+            "serve-uploads",
+            true,
+            // Lost multipart metadata does not prove the staged bytes or
+            // remote sessions are orphaned. The ordinary startup reconciliation
+            // is safe only when the original journal has been retained.
+            || crate::db_recovery::RebuildSafety::HoldFailClosed(
+                "multipart journal recovery requires preserving pending uploads",
+            ),
+        )?;
+        ensure!(
+            !recovered.rebuilt_from_scratch
+                && recovered.recovery_action != Some("row-salvage")
+                && recovered.skipped_corrupt_rows == 0,
+            "multipart journal recovery requires preserving pending uploads"
+        );
+        let mut db = recovered.conn;
+        // Missing journal tables cannot prove old staged or remote-only
+        // work is absent. Hold before bootstrap/reconciliation.
+        if has_history || !empty_or_missing {
+            let journal_tables: i64 = db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('pending','uploads','parts')",
+                [], |r| r.get(0),
+            )?;
+            ensure!(journal_tables == 3, "multipart journal recovery requires preserving pending uploads");
+        }
+        db.execute_batch("PRAGMA foreign_keys=ON;
  CREATE TABLE IF NOT EXISTS pending(key TEXT,remote TEXT,PRIMARY KEY(key,remote));
  CREATE TABLE IF NOT EXISTS uploads(id TEXT PRIMARY KEY,key TEXT NOT NULL,created INTEGER NOT NULL,touched INTEGER NOT NULL,remote TEXT);
  CREATE TABLE IF NOT EXISTS parts(id TEXT REFERENCES uploads(id) ON DELETE CASCADE,n INTEGER,tag TEXT,len INTEGER,file TEXT,PRIMARY KEY(id,n));
@@ -76,11 +155,14 @@ impl Journal {
             for entry in std::fs::read_dir(&root)? {
                 let entry = entry?;
                 let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                if !name.starts_with("serve-part-") || !entry.file_type()?.is_file() {
+                if !name.to_string_lossy().starts_with("serve-part-") {
                     continue;
                 }
-                let length = entry.metadata()?.len();
+                let name = name.to_str().context("invalid staged multipart name")?;
+                let path = entry.path();
+                let meta = journal_metadata(&path, false)?
+                    .context("staged multipart file disappeared")?;
+                let length = meta.len();
                 let saved = expected.query_row([name], |row| row.get::<_, u64>(0)).optional()?;
                 if saved == Some(length) {
                     present.execute([name])?;
@@ -112,11 +194,11 @@ impl Journal {
         } else {
             "DELETE FROM pending WHERE key=? AND remote=?"
         };
-        self.conn.lock().unwrap().execute(sql, params![key, id])?;
+        self.conn.lock().unwrap_or_else(|e| e.into_inner()).execute(sql, params![key, id])?;
         Ok(())
     }
     pub fn unfinished(&self) -> Result<Vec<(String, String)>> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut q = c.prepare("SELECT key,remote FROM pending")?;
         let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -125,7 +207,7 @@ impl Journal {
         &self.gates[blake3::hash(id.as_bytes()).as_bytes()[0] as usize]
     }
     pub fn sessions(&self, expired: bool) -> Result<Vec<Session>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut q = conn.prepare(
             "SELECT id,key,created,remote FROM uploads WHERE touched<=? ORDER BY key,id",
         )?;
@@ -147,7 +229,7 @@ impl Journal {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
     pub fn get(&self, id: &str, key: &str) -> Result<Session> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let (u, touched) = c.query_row(
             "SELECT created,remote,touched FROM uploads WHERE id=? AND key=?",
             params![id, key],
@@ -169,7 +251,7 @@ impl Journal {
         Ok(u)
     }
     pub fn parts(&self, id: &str) -> Result<BTreeMap<i32, Part>> {
-        let c = self.conn.lock().unwrap();
+        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut q = c.prepare("SELECT n,tag,len,file FROM parts WHERE id=? ORDER BY n")?;
         let rows = q.query_map([id], |r| {
             Ok((
@@ -204,7 +286,7 @@ impl Journal {
                 && !tag.chars().any(char::is_control),
             "invalid part"
         );
-        let mut c = self.conn.lock().unwrap();
+        let mut c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = c.transaction()?;
         let old = tx
             .query_row(
@@ -289,7 +371,7 @@ impl Journal {
         );
         file.finish()?;
         let tag = format!("{digest:x}");
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = path.file_name().context("part staging path missing file name")?.to_string_lossy().into_owned();
         let persisted = path.keep()?;
         if let Err(e) = self.record(id, n, &tag, reservation.1, Some(&name)) {
             let _ = std::fs::remove_file(persisted);
@@ -316,7 +398,7 @@ impl Backend {
         } else {
             None
         };
-        let result = journal.conn.lock().unwrap().execute(
+        let result = journal.conn.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "INSERT INTO uploads SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM uploads)<1024",
             params![id, key, now(), now(), remote],
         );
@@ -469,6 +551,78 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_multipart_db_preserves_staged_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staged = dir.path().join("serve-part-generated");
+        std::fs::write(&staged, b"staged bytes")?;
+        assert!(Journal::open(dir.path().to_path_buf(), 8, 12).is_err());
+        assert_eq!(std::fs::read(&staged)?, b"staged bytes");
+        assert!(!dir.path().join("uploads.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_multipart_db_with_prior_lock_holds_unknown_remote_work() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        File::create(dir.path().join("serve.lock"))?;
+        assert!(Journal::open(dir.path().to_path_buf(), 8, 12).is_err());
+        assert!(!dir.path().join("uploads.db").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_multipart_db_preserves_primary_and_staged_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("uploads.db");
+        let staged = dir.path().join("serve-part-generated");
+        std::fs::write(&db, b"not a sqlite database")?;
+        std::fs::write(&staged, b"staged bytes")?;
+        assert!(Journal::open(dir.path().to_path_buf(), 8, 12).is_err());
+        assert_eq!(std::fs::read(&db)?, b"not a sqlite database");
+        assert_eq!(std::fs::read(&staged)?, b"staged bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_multipart_schema_preserves_staged_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Connection::open(dir.path().join("uploads.db"))?;
+        db.execute_batch("CREATE TABLE unrelated(dummy INTEGER)")?;
+        drop(db);
+        let staged = dir.path().join("serve-part-generated");
+        std::fs::write(&staged, b"staged bytes")?;
+        assert!(Journal::open(dir.path().to_path_buf(), 8, 12).is_err());
+        assert_eq!(std::fs::read(&staged)?, b"staged bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn existing_incomplete_schema_without_prior_history_holds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("uploads.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE unrelated(dummy INTEGER)")?;
+        drop(db);
+        assert!(!dir.path().join("serve.lock").exists());
+        assert!(Journal::open(dir.path().to_path_buf(), 8, 12).is_err());
+        let db = Connection::open(path)?;
+        let parts_count: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='parts'", [], |r| r.get(0),
+        )?;
+        assert_eq!(parts_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_multipart_journal_then_normal_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_path_buf();
+        drop(Journal::open(root.clone(), 8, 12)?);
+        drop(Journal::open(root, 8, 12)?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn restart_reconciles_partial_files_and_releases_exact_quota() -> Result<()> {

@@ -57,13 +57,13 @@ pub fn strm_logical_name(name: &str) -> Option<&str> {
 }
 
 fn strip_extended_prefix(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.to_owned()
-    }
+    // Use the same verbatim spelling rules as workspace/state comparison.
+    // A mixed-case UNC prefix must retain both leading separators; simply
+    // removing the four-character extended prefix would turn it into a
+    // relative path, changing the target exported in a .strm file.
+    crate::workspace_paths::strip_verbatim_prefix(Path::new(raw))
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn to_forward_slashes(path: &Path) -> String {
@@ -424,7 +424,7 @@ pub fn entity_id_for_path(path: &Path) -> Result<String> {
     Ok(key)
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct FallbackRegistry {
     // key = entity_id
     entries: BTreeMap<String, FallbackEntry>,
@@ -455,10 +455,32 @@ fn load_fallback_registry() -> FallbackRegistry {
     let Some(p) = fallback_registry_path() else {
         return FallbackRegistry::default();
     };
-    let Ok(data) = fs::read(&p) else {
+    let Ok(meta) = fs::metadata(&p) else {
         return FallbackRegistry::default();
     };
-    serde_json::from_slice(&data).unwrap_or_default()
+    let stamp = (meta.modified().ok(), meta.len());
+    static CACHE: std::sync::Mutex<Option<((Option<std::time::SystemTime>, u64), FallbackRegistry)>> =
+        std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((cached_stamp, reg)) = guard.as_ref() {
+            if *cached_stamp == stamp {
+                return reg.clone();
+            }
+        }
+    }
+    let Ok(data) = fs::File::open(&p).and_then(|f| {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        f.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf)?;
+        Ok(buf)
+    }) else {
+        return FallbackRegistry::default();
+    };
+    let reg: FallbackRegistry = serde_json::from_slice(&data).unwrap_or_default();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((stamp, reg.clone()));
+    }
+    reg
 }
 
 fn save_fallback_registry(reg: &FallbackRegistry) -> Result<()> {
@@ -895,6 +917,15 @@ pub fn check_existing_entity_link(target: &Path) -> Result<Option<ExistingLink>>
 pub fn is_approved_junction(path: &Path, workspace_root: &Path) -> bool {
     #[cfg(windows)]
     {
+        use std::os::windows::fs::MetadataExt;
+        // Fast-path: ordinary non-reparse files/dirs avoid FindFirstFileW +
+        // canonicalize + NtQueryEaFile completely (huge win at 10M files).
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.file_attributes() & 0x400 == 0 {
+            return false;
+        }
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA0000003;
         if win_ea::reparse_tag(path) != Some(IO_REPARSE_TAG_MOUNT_POINT) {
             return false;
@@ -931,6 +962,28 @@ pub fn is_approved_hardlink(path: &Path, workspace_root: &Path) -> bool {
     };
     if !meta.is_file() || meta.file_type().is_symlink() {
         return false;
+    }
+    // Fast-path: single-link ordinary files cannot be approved hardlinks.
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        if let Ok(f) = fs::File::open(path) {
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+            if ok != 0 && info.nNumberOfLinks <= 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() <= 1 {
+            return false;
+        }
     }
     let Ok(ws_id) = workspace_id_for_root(workspace_root) else {
         return false;
@@ -1083,6 +1136,24 @@ pub fn materialize_strm_as_symlink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strm_lexical_prefix_uses_shared_verbatim_spelling() {
+        for spelling in ["UNC", "unc", "UnC"] {
+            let raw = format!(r"\\?\{spelling}\server\share\目录");
+            assert_eq!(strip_extended_prefix(&raw), r"\\server\share\目录");
+            assert_eq!(
+                to_forward_slashes(Path::new(&raw)),
+                "//server/share/目录"
+            );
+        }
+        assert_eq!(
+            strip_extended_prefix(r"\\?\D:\目录"),
+            r"D:\目录"
+        );
+        assert_eq!(strip_extended_prefix(r"目录\文件"), r"目录\文件");
+        assert_eq!(strip_extended_prefix(r"\\?\卷名\目录"), r"卷名\目录");
+    }
 
     #[test]
     fn strm_format_and_parse_cover_all_three_examples_and_url() -> Result<()> {

@@ -3,7 +3,7 @@
 //! a partially-read object or overwrites a local destination.
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
 use anyhow::{bail,ensure,Context,Result};
-#[derive(Debug,Clone,PartialEq,Eq)]
+#[derive(Debug,Clone,PartialEq,Eq,Hash)]
 pub struct Identity{pub size:u64,pub digest:String}
 fn fingerprint(f:&File)->Result<(u64,std::time::SystemTime)>{
     let m=f.metadata()?; ensure!(m.is_file(),"ordinary files only"); Ok((m.len(),m.modified()?))

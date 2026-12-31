@@ -464,7 +464,7 @@ fn classify_sftp_delete_recovery(
 }
 
 fn conflict_copy_sibling(path: &str, remote_digest: &str) -> Result<String> {
-    let short = &remote_digest[..remote_digest.len().min(8)];
+    let short: String = remote_digest.chars().take(8).collect();
     let (dir, leaf) = match path.rsplit_once('/') {
         Some((d, l)) => (Some(d), l),
         None => (None, path),
@@ -1329,7 +1329,7 @@ impl Direct {
                     "ambiguous case-colliding remote path: {p}"
                 );
                 ensure!(
-                    seen_folded.len() <= 200_000,
+                    seen_folded.len() <= 20_000_000,
                     "Direct bidirectional remote discovery limit exceeded"
                 );
                 let scope = rules.scope(p);
@@ -2258,8 +2258,6 @@ impl Direct {
                 } else if in_l && in_r {
                     self.commit_dir_baseline(dir)?;
                 }
-            } else if in_l && in_r {
-                self.commit_dir_baseline(dir)?;
             }
         }
 
@@ -2280,6 +2278,15 @@ impl Direct {
             .map(|(p, obs)| (p.clone(), obs.identity.clone()))
             .collect();
 
+        let mut local_new_index: std::collections::HashMap<&Identity, Option<&str>> =
+            std::collections::HashMap::with_capacity(local_new_candidates.len());
+        for (p, id) in &local_new_candidates {
+            local_new_index
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(p.as_str()));
+        }
+
         let mut claimed_new_local = BTreeSet::<String>::new();
         for (old_p, base) in &base_files {
             if rules.excludes(old_p)
@@ -2294,8 +2301,7 @@ impl Direct {
                     .get(old_p)
                     .is_some_and(|r| r.identity == base.identity())
             {
-                if let Some(new_p) =
-                    ordinary_reconcile::unique_new_path(&base.identity(), &local_new_candidates)
+                if let Some(new_p) = local_new_index.get(&base.identity()).copied().flatten()
                 {
                     // Equal bytes at a different name do not prove a local move.
                     if self.review.active() && (base.local_file_id.is_none()
@@ -2348,6 +2354,15 @@ impl Direct {
             .map(|(p, obs)| (p.clone(), obs.identity.clone()))
             .collect();
 
+        let mut remote_new_index: std::collections::HashMap<&Identity, Option<&str>> =
+            std::collections::HashMap::with_capacity(remote_new_candidates.len());
+        for (p, id) in &remote_new_candidates {
+            remote_new_index
+                .entry(id)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(p.as_str()));
+        }
+
         let mut claimed_new_remote = BTreeSet::<String>::new();
         for (old_p, base) in &base_files {
             if handled_files.contains(old_p)
@@ -2363,8 +2378,7 @@ impl Direct {
                     .get(old_p)
                     .is_some_and(|l| l.identity == base.identity())
             {
-                if let Some(new_p) =
-                    ordinary_reconcile::unique_new_path(&base.identity(), &remote_new_candidates)
+                if let Some(new_p) = remote_new_index.get(&base.identity()).copied().flatten()
                 {
                     if claimed_new_remote.insert(new_p.to_owned()) {
                         let remote_new_obs = &remote_scan.files[new_p];
@@ -2738,6 +2752,9 @@ impl Direct {
             let local_dir_path = self.w.path(&dir)?;
             let remote_dir_key = Self::remote_path(&dir);
             let l_exists = local_dir_path.is_dir();
+            if l_exists && remote_scan.dirs.contains(&dir) {
+                continue;
+            }
             let r_exists = self
                 .store
                 .stat_dir_or_file(&remote_dir_key)?
@@ -2802,8 +2819,6 @@ impl Direct {
         }
 
         self.publish_indexes("post-shards", timing)?;
-        #[cfg(windows)]
-        self.publish_preprocessor_badges();
         Ok((
             applied,
             conflict_paths.len(),

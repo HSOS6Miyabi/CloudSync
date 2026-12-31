@@ -186,6 +186,19 @@ fn prune_changes(t:&Transaction)->Result<()>{
     if floor>0{t.execute("DELETE FROM changes WHERE seq<=?1",[floor as i64])?;set(t,"floor",&floor.to_string())?;}
     Ok(())
 }
+// The range digest is wire compatibility, not an implementation detail.
+// Both dirty-bucket persistence and read-only shared-owner snapshots must
+// hash the same byte stream. Keep the path length in UTF-8 bytes, little
+// endian, and retain wire revisions/object IDs while excluding local mtime
+// and file_key. The client counterpart is clientdb::digest_rows.
+fn hash_range_entry(h:&mut blake3::Hasher,path:&str,entry:&Entry)->Result<()> {
+    let mut entry=entry.wire();
+    entry.modified=0;
+    h.update(&(path.len() as u64).to_le_bytes());
+    h.update(path.as_bytes());
+    serde_json::to_writer(h,&entry)?;
+    Ok(())
+}
 fn flush_groups(t:&Transaction)->Result<()>{
     let groups:Vec<i64>={let mut s=t.prepare_cached("SELECT bucket FROM dirty_groups")?;let v=s.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;v};
     if groups.is_empty(){return Ok(());}
@@ -196,8 +209,7 @@ fn flush_groups(t:&Transaction)->Result<()>{
         let mut rows=sel.query([g])?;let mut h=blake3::Hasher::new();let mut any=false;
         while let Some(r)=rows.next()?{
             let p:String=r.get(0)?;let x:String=r.get(1)?;let e:Entry=serde_json::from_str(&x)?;
-            let mut e=e.wire();e.modified=0;
-            h.update(&(p.len() as u64).to_le_bytes());h.update(p.as_bytes());serde_json::to_writer(&mut h,&e)?;any=true;
+            hash_range_entry(&mut h,&p,&e)?;any=true;
         }
         if any{put.execute(params![g,h.finalize().to_hex().to_string()])?;}
         else {del.execute([g])?;}
@@ -206,7 +218,22 @@ fn flush_groups(t:&Transaction)->Result<()>{
 }
 impl Index{
     pub fn open(path:&Path,root:&Path)->Result<Self>{
-        Self::initialize(Connection::open(path)?,root,false)
+        let state_dir=path.parent().unwrap_or_else(||Path::new("."));
+        let recovered=crate::db_recovery::open_or_recover_sqlite(
+            path,
+            state_dir,
+            "index",
+            true,
+            ||{
+                let has_pending_work=state_dir.join("work").read_dir().ok().is_some_and(|mut d|d.next().is_some());
+                if has_pending_work{
+                    crate::db_recovery::RebuildSafety::HoldFailClosed("pending staged work exists in state/work")
+                }else{
+                    crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
+                }
+            },
+        )?;
+        Self::initialize(recovered.conn,root,false)
     }
     pub(crate) fn memory_observation(root:&Path)->Result<Self>{
         Self::initialize(Connection::open_in_memory()?,root,true)
@@ -218,8 +245,8 @@ impl Index{
         let initially_empty_schema:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0))?;
         crate::clientdb::register(&db)?;
         crate::range_tree::register(&db)?;
-        db.execute_batch(if memory{"PRAGMA temp_store=MEMORY;"}else{"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=FILE;"})?;
-        db.execute_batch(" PRAGMA cache_size=-32768; PRAGMA temp.cache_size=-8192; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
+        db.execute_batch(if memory{"PRAGMA temp_store=MEMORY;"}else{"PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;"})?;
+        db.execute_batch(" PRAGMA cache_size=-65536; PRAGMA temp.cache_size=-32768; CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE IF NOT EXISTS entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);CREATE INDEX IF NOT EXISTS bucket_index ON entries(bucket,path);CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY,path TEXT,entry TEXT);CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY,mutation TEXT NOT NULL,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS groups(bucket INTEGER PRIMARY KEY,hash TEXT);CREATE TABLE IF NOT EXISTS dirty_groups(bucket INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS client_entries(scope INTEGER NOT NULL,path TEXT NOT NULL,entry TEXT NOT NULL,PRIMARY KEY(scope,path)) WITHOUT ROWID;CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY,entry TEXT NOT NULL);CREATE TABLE IF NOT EXISTS client_operations(path TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,mutation TEXT NOT NULL);CREATE TABLE IF NOT EXISTS move_receipts(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);")?;
         let name=root.to_string_lossy();
         let metadata=std::fs::metadata(root).context("read workspace root identity")?;
         ensure!(metadata.is_dir(),"workspace root is not a directory");
@@ -312,9 +339,9 @@ impl Index{
         while let Some(row)=rows.next()?{
             let bucket:u8=row.get::<_,i64>(0)?.try_into()?;
             let path:String=row.get(1)?;let raw:String=row.get(2)?;
-            let mut e=serde_json::from_str::<Entry>(&raw)?.wire();e.modified=0;
+            let e:Entry=serde_json::from_str(&raw)?;
             let h=groups.entry(bucket).or_insert_with(blake3::Hasher::new);
-            h.update(&(path.len() as u64).to_le_bytes());h.update(path.as_bytes());h.update(&serde_json::to_vec(&e)?);
+            hash_range_entry(h,&path,&e)?;
         }
         let seq=self.seq()?;
         Ok(Ranges{epoch:self.epoch()?,seq,groups:groups.into_iter().map(|(k,h)|(k,h.finalize().to_hex().to_string())).collect(),
@@ -974,6 +1001,25 @@ impl Index{
 #[cfg(test)]
 mod indexed_observation_tests{
     use super::*;
+    #[test]
+    fn shared_range_digest_preserves_original_wire_bytes()->Result<()> {
+        let records=[
+            ("a",Entry{modified:42,file_key:"local-dir".into(),revision:7,object_id:"dir-id".into(),..Entry::directory()}),
+            ("a/file",Entry{kind:"file".into(),hash:digest(b"synthetic file"),size:14,revision:8,modified:99,object_id:"file-id".into(),file_key:"local-file".into()}),
+            ("research/科研-_%",Entry{revision:9,..Entry::default()}),
+        ];
+        let mut actual=blake3::Hasher::new();
+        let mut original=blake3::Hasher::new();
+        for (path,entry) in records {
+            let mut wire=entry.wire();wire.modified=0;
+            original.update(&(path.len() as u64).to_le_bytes());
+            original.update(path.as_bytes());
+            original.update(&serde_json::to_vec(&wire)?);
+            hash_range_entry(&mut actual,path,&entry)?;
+            assert_eq!(actual.finalize(),original.finalize());
+        }
+        Ok(())
+    }
     #[test]
     fn move_finish_preserves_only_proven_child_identity(){
         let t=tempfile::tempdir().unwrap();

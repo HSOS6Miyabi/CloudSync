@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-const MAX_DELTA_PAGES: usize = 10_000;
+const MAX_DELTA_PAGES: usize = 200_000;
 
 /// Only the chosen subtree is persisted. The cursor and item table form a unit.
 #[derive(Clone, Serialize, Deserialize)]

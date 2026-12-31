@@ -186,6 +186,7 @@ pub struct TransformPolicyV2 {
     rules: Vec<TransformPathRuleV2>,
     levels: Option<std::sync::Arc<WriteLevels>>,
     slots: std::sync::Arc<[Option<TransformV2>]>,
+    shared_crypt: Option<RcloneCrypt>,
 }
 
 impl fmt::Debug for TransformPolicyV2 {
@@ -286,6 +287,7 @@ impl TransformPolicyV2 {
             base: std::sync::Arc::new(base),
             rules: normalized,
             slots: slots.into(),
+            shared_crypt,
         };
         if let Some(settings) = &policy.levels {
             ensure!(u32::from(settings.default) <= max_compression_level(policy.base.compress),
@@ -408,6 +410,12 @@ impl TransformPolicyV2 {
     }
 
     fn resolve_inner(&self, relative_path: &str, is_directory: bool) -> Result<TransformEffectiveV2> {
+        // Fast path: when there are no per-path override rules, skip
+        // allocating a lowercased path and scanning `/` ancestors.
+        if self.rules.is_empty() {
+            let _ = is_directory;
+            return Ok(TransformEffectiveV2 { encrypt: self.base.encrypt, compress: self.base.compress });
+        }
         let target = canonicalize_transform_target_path(relative_path)?;
         let mut out = TransformEffectiveV2 { encrypt: self.base.encrypt, compress: self.base.compress };
         // Sorted exact ancestor lookups avoid a full rule scan for each file.
@@ -483,10 +491,15 @@ impl TransformPolicyV2 {
                 !self.base.crypt_password.is_empty(),
                 "encrypted file requires the configured crypt key (codec {codec})"
             );
-            Some(RcloneCrypt::new(
-                &self.base.crypt_password,
-                self.base.crypt_password2.as_deref(),
-            )?)
+            // Reuse the pre-derived scrypt cipher cached on TransformPolicyV2
+            // instead of re-running scrypt(N=16384, r=8, p=1) per file!
+            Some(match self.shared_crypt.as_ref() {
+                Some(cached) => cached.clone(),
+                None => RcloneCrypt::new(
+                    &self.base.crypt_password,
+                    self.base.crypt_password2.as_deref(),
+                )?,
+            })
         } else {
             None
         };
@@ -577,10 +590,13 @@ impl TransformPolicyV2 {
                 !self.base.crypt_password.is_empty(),
                 "encrypted object detected but no crypt key is configured"
             );
-            let crypt = RcloneCrypt::new(
-                &self.base.crypt_password,
-                self.base.crypt_password2.as_deref(),
-            )?;
+            let crypt = match self.shared_crypt.as_ref() {
+                Some(cached) => cached.clone(),
+                None => RcloneCrypt::new(
+                    &self.base.crypt_password,
+                    self.base.crypt_password2.as_deref(),
+                )?,
+            };
             let work = dst.parent().unwrap_or_else(|| Path::new("."));
             let spill = PrivateStage::new_in(work).context("create auto-decrypt spill")?;
             let input = File::open(src)?;

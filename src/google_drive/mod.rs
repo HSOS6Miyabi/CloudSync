@@ -398,6 +398,7 @@ impl Drive {
         let mut paused = false;
         let mut token = None;
         let mut last_error = false;
+        let mut badges_dirty = true;
         loop {
             w.verify()?;
             if controls.take_stop()? {
@@ -435,7 +436,7 @@ impl Drive {
                                 let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
                                 old_fp.is_none() || new_fp == old_fp
                             })();
-                            if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
+                            if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); badges_dirty = true; eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
                             else { eprintln!("Google Drive transform reload skipped: cannot change encryption key while encrypted files exist."); }
                         }
                         Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
@@ -484,12 +485,14 @@ impl Drive {
                                             if ok {
                                                 transforms = next.map(std::sync::Arc::new);
                                                 badges.clear();
+                                                badges_dirty = true;
                                             }
                                         }
                                     }
                                 }
                                 crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
                                     badges.clear();
+                                    badges_dirty = true;
                                 }
                                 _ => {}
                             }
@@ -514,7 +517,7 @@ impl Drive {
                         last_error = false;
                         backoff.record_ok();
                         auto_repair.record_ok();
-                        if cfg!(windows) && crate::cloud::owned_root(&w.root).unwrap_or(false) {
+                        if cfg!(windows) && badges_dirty && crate::cloud::owned_root(&w.root).unwrap_or(false) {
                             if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
                                 if let Ok(base) = idx.load() {
                                     for (p, rec) in &base {
@@ -528,6 +531,7 @@ impl Drive {
                                             badges.update(&full, mask);
                                         }
                                     }
+                                    badges_dirty = false;
                                 }
                             }
                         }
@@ -621,21 +625,25 @@ fn drive_has_local_change(
         Scan::Paths(paths) => {
             let Ok(rules) = crate::exclusions::Rules::read(&w.state) else { return true; };
             let Ok(index) = index::Index::open(w, scope, account) else { return true; };
-            let Ok(base) = index.load() else { return true; };
             for (path, _) in paths {
                 if rules.excludes(&path) {
                     continue;
                 }
                 let Ok(full) = w.path(&path) else { return true; };
+                // O(1) point lookup instead of loading all 10M baseline rows per event.
+                let base_row = match index.get(&path) {
+                    Ok(r) => r,
+                    Err(_) => return true,
+                };
                 match std::fs::symlink_metadata(&full) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if base.contains_key(&path) {
+                        if base_row.is_some() {
                             return true;
                         }
                     }
                     Err(_) => return true,
                     Ok(meta) => {
-                        let Some(record) = base.get(&path) else { return true; };
+                        let Some(record) = base_row.as_ref() else { return true; };
                         let is_dir = meta.is_dir();
                         if is_dir != (record.local.kind == "dir") {
                             return true;

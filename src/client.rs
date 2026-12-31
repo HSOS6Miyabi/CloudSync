@@ -967,7 +967,7 @@ impl Client{
             }
         }
         if !found{return Ok(());}
-        let cp=format!("CloudSync-conflict-{}-{}",&self.id[..8],&h.finalize().to_hex().as_str()[..20]);
+        let cp=format!("CloudSync-conflict-{}-{}",&self.id.chars().take(8).collect::<String>(),&h.finalize().to_hex().as_str()[..20]);
         let state=ClientState{epoch:epoch.into(),..ClientState::default()};
         let ensure_dir=|name:&str|->Result<()>{
             ensure!(valid_path(name),"conflict directory exceeds supported path length");
@@ -1136,7 +1136,7 @@ impl Client{
             let mut conflict_commit=None;
             if l.kind=="file"{
                 let (parent,name)=p.rsplit_once('/').map_or(("",p),|(a,b)|(a,b));
-                let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id[..8],&l.hash[..12]);
+                let cp=format!("{}{}.conflict-{}-{}",if parent.is_empty(){String::new()}else{format!("{parent}/")},if name.len()<80{name.to_string()}else{digest(name.as_bytes())[..16].to_string()},&self.id.chars().take(8).collect::<String>(),&l.hash.chars().take(12).collect::<String>());
                 let prior=crate::clientdb::entry(&self.db.db,1,&cp)?;
                 ensure!(!prior.exists()||prior.same(&l),"conflict destination occupied");
                 let committed=if !prior.same(&l){self.push(s,&cp,p,&l,&prior,None,interrupt)?}else{prior};
@@ -1602,7 +1602,7 @@ impl Client{
                                 }
                             }
                         }
-                        if let Some(o)=observer{o.invalidate();}errors.push((p.clone(),e));
+                        errors.push((p.clone(),e));
                     }
                     Ok(pushed)=>{
                         #[cfg(windows)]
@@ -1621,9 +1621,8 @@ impl Client{
                     }
                 }
                 d::done(&self.db,&p)?;
-                if errors.len()>=32{break;}
-            }
-            if interrupted||errors.len()>=32{break;}
+                }
+            if interrupted{break;}
         }
         drop(_batch_reset);
         drop(advisory_pass);

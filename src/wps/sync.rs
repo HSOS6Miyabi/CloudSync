@@ -74,7 +74,7 @@ mod probe_pair;
 #[cfg(debug_assertions)]
 pub use probe_pair::{probe_sync_large,probe_sync_pair,probe_sync_revision};
 
-const MAX_REMOTE_NODES: usize = 500_000;
+const MAX_REMOTE_NODES: usize = 20_000_000;
 const MAX_DEPTH: usize = 96;
 
 // A missing workspace fingerprint cannot establish the transform provenance
@@ -1421,6 +1421,7 @@ pub struct WpsSync {
     extension_rules: crate::extension_rules::SuffixRules,
     reloader: crate::storage_transforms::TransformReloader,
     badges: crate::storage_transforms::ExplorerBadgeCache,
+    badges_dirty: bool,
     active_reconcile_paths: BTreeSet<String>,
     active_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
     // Physical names include excluded children. Zero marks ambiguity or a
@@ -2940,13 +2941,33 @@ impl WpsSync {
                 Err(e)=>return Err(e.into()),
             }
         }else{None};
-        let mut db=if original_restore_only{Connection::open_with_flags(w.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)}else{Connection::open(w.state.join("wps-sync.db"))}.context("open WPS sync state")?;
+        let mut db=if original_restore_only{
+            let d=Connection::open_with_flags(w.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE).context("open WPS sync state")?;
+            let _=crate::db_recovery::apply_standard_pragmas(&d,true);
+            d
+        }else{
+            let db_path=w.state.join("wps-sync.db");
+            let recovered=crate::db_recovery::open_or_recover_sqlite(
+                &db_path,
+                &w.state,
+                "wps",
+                true,
+                ||{
+                    let has_rev_hist=w.state.join("wps-upload-history-v1").read_dir().ok().is_some_and(|mut d|d.next().is_some());
+                    let has_block_cache=w.state.join("wps-block-cache.json").is_file();
+                    if has_rev_hist||has_block_cache{
+                        crate::db_recovery::RebuildSafety::HoldFailClosed("pending WPS upload/block journal files exist")
+                    }else{
+                        crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
+                    }
+                },
+            ).context("open WPS sync state")?;
+            recovered.conn
+        };
         ensure!(!original_restore_only||LocalRecycleShield::load(&db)?.active()||remote_original_receipt::has_terminal(&db)?,"existing WPS original restore index changed before open");
         super::local_replace_guard::require_sync_clear(&db)?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;",
         )?;
         let tx=db.transaction()?;
@@ -3082,17 +3103,49 @@ impl WpsSync {
         }
         w.verify()?;
         tx.commit()?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER); CREATE INDEX IF NOT EXISTS wps_upload_revision_pending ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) WHERE confirmed_id IS NULL; CREATE INDEX IF NOT EXISTS wps_upload_revision_unconfirmed ON wps_upload_revision(path,group_id,parent_id,remote_name,expected_id,id) WHERE confirmed_id IS NULL OR confirmed_ver IS NULL OR typeof(confirmed_id)<>'integer' OR typeof(confirmed_ver)<>'integer' OR confirmed_id<=0 OR confirmed_ver<=0; CREATE INDEX IF NOT EXISTS wps_upload_revision_adopt ON wps_upload_revision(path,group_id,parent_id,remote_name,hash,size,confirmed_ver DESC,id);")?;
         let mut baseline = BTreeMap::new();
+        let mut corrupt_rows: Vec<String> = Vec::new();
+        let mut has_encrypted_any = false;
         {
             let mut query = db.prepare("SELECT path,data FROM wps_base ORDER BY path")?;
             let rows = query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (path, data) = row?;
-                let item: Baseline = serde_json::from_str(&data).with_context(|| format!("decode WPS baseline {path}"))?;
-                baseline.insert(path, item);
+                match serde_json::from_str::<Baseline>(&data) {
+                    Ok(item) => {
+                        if item.kind == "file" && item.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
+                            has_encrypted_any = true;
+                        }
+                        baseline.insert(path, item);
+                    }
+                    Err(_) => {
+                        corrupt_rows.push(path);
+                    }
+                }
             }
         }
+        if !corrupt_rows.is_empty() {
+            let n = corrupt_rows.len();
+            for p in &corrupt_rows {
+                let _ = db.execute("DELETE FROM wps_base WHERE path=?1", [p]);
+            }
+            crate::sync_protocol::emit_auto_repair("wps-index", "dropped-corrupt-baseline-rows", true, &format!("count={n}"));
+        }
+        let _ = db.execute(
+            "INSERT INTO wps_meta VALUES('has_encrypted_files_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [if has_encrypted_any { "1" } else { "0" }],
+        );
+        crate::db_recovery::save_lkg_meta(
+            &w.state,
+            &crate::db_recovery::LkgMeta {
+                backend: "wps".into(),
+                binding_digest: Some(binding.clone()),
+                has_encrypted_files: has_encrypted_any,
+                crypt_key_fingerprint: crypt_key_fp.clone().or(previous_key_fp.clone()),
+                updated_at_unix: 0,
+            },
+        );
         enter(Stage::CloudProvider)?;
         let mut provider = None;
         if options.cloud_files && transforms_active {
@@ -3143,6 +3196,7 @@ impl WpsSync {
             extension_rules: crate::extension_rules::worker().clone(),
             reloader,
             badges: crate::storage_transforms::ExplorerBadgeCache::default(),
+            badges_dirty: true,
             active_reconcile_paths: BTreeSet::new(),
             active_reconcile_jobs: Vec::new(),
             wire_names: Default::default(),
@@ -3460,6 +3514,7 @@ impl WpsSync {
         })?;
         if changed {
             self.badges.clear();
+            self.badges_dirty = true;
             if let Some(fp) = new_key_fp.as_deref() {
                 let _ = self.db.execute(
                     "INSERT INTO wps_meta(key,value) VALUES('crypt_key_fingerprint_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -3509,6 +3564,9 @@ impl WpsSync {
 
     #[cfg(windows)]
     fn publish_preprocessor_badges(&mut self, rules: &Rules, local: &Entries) {
+        if !self.badges_dirty {
+            return;
+        }
         if !cloud::owned_root(&self.w.root).unwrap_or(false) {
             return;
         }
@@ -3548,6 +3606,7 @@ impl WpsSync {
                 self.badges.update(&path, mask);
             }
         }
+        self.badges_dirty = false;
     }
 
     #[cfg(windows)]
@@ -4237,7 +4296,11 @@ impl WpsSync {
                             self.baseline.insert(path.clone(),prior.clone());
                         }
                     }
-                    if let Some(identity) = self.clean_placeholder(&path, le) {
+                    let already_synced_match = base.as_ref().is_some_and(|b| {
+                        b.kind == "file" && b.local_matches(le) && matches_base_remote(b, re)
+                    });
+                    if !already_synced_match {
+                        if let Some(identity) = self.clean_placeholder(&path, le) {
                         if identity.group_id == re.group_id && identity.file_id == re.id && identity.fver == re.fver && identity.size == re.size && identity.fsha == re.fsha {
                             // The local clean placeholder already represents the
                             // current remote version (for example after a crash
@@ -4260,6 +4323,7 @@ impl WpsSync {
                             }
                             continue;
                         }
+                    }
                     }
                 }
             }
@@ -4338,7 +4402,7 @@ impl WpsSync {
                         (None, None) => {
                             protect_bookkeeping!(&path,true,true);
                             baseline_ops.push(PlanBaselineOp::RemoveTree(path.clone()));
-                            self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                            remove_baseline_subtree(&mut self.baseline, &path);
                         }
                         _ => {
                             actions.push(Action::Conflict { path: path.clone() });
@@ -5258,7 +5322,7 @@ impl WpsSync {
             }
         }
         self.remove_baseline_tree(path)?;
-        self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+        remove_baseline_subtree(&mut self.baseline, path);
         Self::activity(path, "removed", crate::sync_protocol::ItemKind::File, base.size);
         Ok(())
     }
@@ -5500,7 +5564,7 @@ impl WpsSync {
             Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
             super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);
             self.remove_baseline_tree(path)?;
-            self.baseline.retain(|key, _| key != path && !is_descendant(key, path));
+            remove_baseline_subtree(&mut self.baseline, path);
             if re.kind == "dir" {
                 fs::create_dir(&original)?;
                 let base = Baseline::dir(re.group_id, re.id, re.parent_id, &re.remote_name, re.mtime, re.fver);
@@ -5758,7 +5822,7 @@ impl WpsSync {
                     self.remove_verified_ordinary_local(&path,&base,&le)?;
                 }
                 self.remove_baseline_tree(&path)?;
-                self.baseline.retain(|key, _| key != &path && !is_descendant(key, &path));
+                remove_baseline_subtree(&mut self.baseline, &path);
                 let removed_kind = if local_directory_delete || base.kind == "dir" { crate::sync_protocol::ItemKind::Dir } else { crate::sync_protocol::ItemKind::File };
                 let removed_size = if removed_kind == crate::sync_protocol::ItemKind::Dir { 0 } else { base.size };
                 Self::activity(&path, "removed", removed_kind, removed_size);
@@ -6237,6 +6301,8 @@ impl WpsSync {
             }
         }
         let mut failed: Option<anyhow::Error> = None;
+        let mut isolated_file_errors = 0usize;
+        const MAX_ISOLATED_FILE_ERRORS: usize = 64;
         // File transport is independent. Namespace, reviewed decisions and
         // journal mutations remain on the pass owner. Drain before barriers.
         let parallel=self.file_parallelism>1 && self.seed_only_scope.is_none()
@@ -6246,6 +6312,7 @@ impl WpsSync {
         let mut window=transfers::Window::new(self.file_parallelism)?;
         let mut queue=actions.into_iter().peekable();
         let mut stopped=false;
+        let mut pass_mutated=false;
         loop {
             let mut rejected=None;
             while parallel && !stopped {
@@ -6289,6 +6356,7 @@ impl WpsSync {
             // original physical key so the successful retry can release them.
             let planned_file_key=planned_local.filter(|e|!e.file_key.is_empty()).map(|e|e.file_key.clone());
             let unchanged_upload_path=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}).then(||action_path.clone());
+            let is_file_transfer_action=matches!(&action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}|Action::UpdatePlaceholder{..}|Action::CreatePlaceholder{..});
             let namespace_removal=action.namespace_removal();
             let created_remote_dir=matches!(&action,Action::CreateRemoteDir{..});
             let created_local_dir=matches!(&action,Action::CreateLocalDir{..});
@@ -6416,27 +6484,41 @@ impl WpsSync {
                 }
             }
             match result {
-                Ok(()) => {}
+                Ok(()) => {
+                    pass_mutated = true;
+                }
                 Err(error) => {
+                    let is_permanent = super::explorer_progress::failure_state(&error)=="permanent-error";
                     if self.provider.is_some(){
-                        if held_upload || super::explorer_progress::failure_state(&error)=="permanent-error"{
+                        if held_upload || is_permanent {
                             report.blocking_paths.insert(action_path.clone());
                         }else{
                             report.retry_paths.insert(action_path.clone());
                         }
                         super::explorer_progress::action_failure_feedback(&self.db,&target,
                             failure_witness.as_ref(),planned_file_key.as_deref(),
-                            held_upload || super::explorer_progress::failure_state(&error)=="permanent-error");
+                            held_upload || is_permanent);
                     }
                     let file_failure=unchanged_upload_path.is_some() && self.seed_only_scope.is_none()
                         && (held_upload || wps365_sdk::client::is_unpublished_upload_error(&error))
                         && !wps365_sdk::client::is_auth_error(&error);
-                    if held_upload || !file_failure || failed.is_none() {
+                    let isolatable_item_error=is_file_transfer_action && self.seed_only_scope.is_none()
+                        && !held_upload
+                        && !wps365_sdk::client::is_auth_error(&error)
+                        && (is_permanent || is_transient_local_race(&error))
+                        && isolated_file_errors < MAX_ISOLATED_FILE_ERRORS;
+                    if isolatable_item_error {
+                        isolated_file_errors += 1;
+                    }
+                    if held_upload || (!file_failure && !isolatable_item_error) || failed.is_none() {
                         failed=Some(error.context(format!("WPS sync action {label}")));
                     }
-                    if !file_failure {stopped=true;}
+                    if !file_failure && !isolatable_item_error {stopped=true;}
                 }
             }
+        }
+        if pass_mutated || !self.active_reconcile_jobs.is_empty() {
+            self.badges_dirty = true;
         }
         if let Some(error) = failed {
             #[cfg(windows)]
@@ -6712,6 +6794,7 @@ impl WpsSync {
                                 }
                                 crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
                                     self.badges.clear();
+                                    self.badges_dirty = true;
                                     #[cfg(windows)]
                                     { self.startup_refresh = None; }
                                 }
@@ -6811,7 +6894,15 @@ impl WpsSync {
             let deadline = wait_started + wait;
             let error_local_cooldown = Duration::from_secs(2);
             let mut next_event_poll = Instant::now() + event_poll;
-            let mut next_pin_reconcile = Instant::now() + Duration::from_secs(1);
+            let mut next_pin_check = Instant::now() + Duration::from_secs(1);
+            let pin_sweep_interval = std::env::var("CLOUDSYNC_PIN_RECONCILE_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s >= 1)
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(300));
+            let mut next_pin_sweep = Instant::now() + pin_sweep_interval;
+            let mut prev_reject_new_fetch = hydration.refresh(&self.w.state,self.provider.is_some(),|_|Ok(())).map(|o|o.reject_new_fetch).unwrap_or(false);
             while Instant::now() < deadline
                 && !super::startup::desktop_stop_requested()?
                 && !controls.stop_path().exists()
@@ -6819,15 +6910,22 @@ impl WpsSync {
                 && !controls.detach_path().exists()
             {
                 // Explorer "Always keep on this device" / "Free up space" only
-                // changes pin state; reconcile while sync is paused only when
-                // new hydration is allowed. Durable pin intent remains pending.
-                if Instant::now() >= next_pin_reconcile {
+                // changes pin state. Keep the O(1) pause/hydration control
+                // refresh at 1s, but throttle full-tree pin reconciliation to
+                // local change events, reject->allow transitions, or the 5-min
+                // safety sweep (never walk 10M files every 1s while idle!).
+                if Instant::now() >= next_pin_check {
                     if super::startup::desktop_stop_requested()?{return Ok(())}
-                    next_pin_reconcile = Instant::now() + Duration::from_secs(1);
+                    next_pin_check = Instant::now() + Duration::from_secs(1);
                     let pin_observation=hydration.refresh(&self.w.state,self.provider.is_some(),|reject|match &self.provider{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
                     if pin_observation.paused != paused { break; }
                     if super::startup::desktop_stop_requested()?{return Ok(())}
-                    if !pin_observation.reject_new_fetch { self.reconcile_pin_states(); }
+                    let unblocked = prev_reject_new_fetch && !pin_observation.reject_new_fetch;
+                    prev_reject_new_fetch = pin_observation.reject_new_fetch;
+                    if !pin_observation.reject_new_fetch && (unblocked || Instant::now() >= next_pin_sweep) {
+                        next_pin_sweep = Instant::now() + pin_sweep_interval;
+                        self.reconcile_pin_states();
+                    }
                 }
                 if let Some(cursor) = event_cursor.as_mut() {
                     if Instant::now() >= next_event_poll && matches!(controls.pause_active(), Ok(false)) {
@@ -6870,6 +6968,9 @@ impl WpsSync {
                             .as_ref()
                             .map(|obs| obs.take(false))
                             .unwrap_or(crate::observer::Scan::Unchanged);
+                        if !prev_reject_new_fetch {
+                            self.reconcile_pin_states();
+                        }
                         if self.has_local_change_for_scan(scan) {
                             break;
                         }
@@ -8365,7 +8466,7 @@ fn settle_resolved_conflict_baseline(db:&mut Connection,baseline:&mut BTreeMap<S
     delete_baseline_tree_exact(&tx,path)?;
     tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)",params![path,data])?;
     tx.commit()?;
-    baseline.retain(|key,_|key!=path&&!is_descendant(key,path));
+    remove_baseline_subtree(baseline, path);
     baseline.insert(path.to_owned(),value);
     Ok(())
 }
@@ -8570,7 +8671,7 @@ fn replace_baseline_tree_atomic(db:&mut Connection,baseline:&mut BTreeMap<String
     delete_baseline_tree_exact(&tx,path)?;
     tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![path,data])?;
     tx.commit()?;
-    baseline.retain(|key,_| key!=path&&!is_descendant(key,path));
+    remove_baseline_subtree(baseline, path);
     baseline.insert(path.to_owned(),value);
     Ok(())
 }
@@ -8610,6 +8711,23 @@ fn paired_baseline_replace_rolls_back_raw_and_memory_on_insert_failure()->Result
     assert_eq!(raw_rows(&db)?,expected);
     assert_eq!(memory_rows(&baseline)?,expected);
     Ok(())
+}
+
+/// O(log N + K_children) replacement for `baseline.retain(|k, _| k != path && !is_descendant(k, path))`.
+fn remove_baseline_subtree<V>(baseline: &mut BTreeMap<String, V>, path: &str) {
+    baseline.remove(path);
+    let prefix = format!("{path}/");
+    let to_remove: Vec<String> = baseline
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in to_remove {
+        baseline.remove(&k);
+    }
 }
 
 fn is_descendant(path: &str, prefix: &str) -> bool {

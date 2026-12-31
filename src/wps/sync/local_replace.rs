@@ -126,8 +126,10 @@ fn meta(db:&Connection,key:&str)->Result<String>{
     db.query_row("SELECT value FROM main.wps_meta WHERE key=?1 COLLATE BINARY",[key],|r|r.get(0)).context("replacement binding unavailable")
 }
 fn prior(db:&Connection,path:&str)->Result<Option<String>>{
-    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM main.wps_base WHERE path COLLATE BINARY!=?1 AND substr(path,1,length(?2)) COLLATE BINARY=?2)",
-        params![path,format!("{path}/")],|r|r.get::<_,bool>(0))?,"replacement file baseline has descendants");
+    let prefix=format!("{path}/");
+    let upper=format!("{path}0");
+    ensure!(!db.query_row("SELECT EXISTS(SELECT 1 FROM main.wps_base WHERE path >= ?1 AND path < ?2 AND path COLLATE BINARY!=?3 AND substr(path,1,length(?1)) COLLATE BINARY=?1)",
+        params![prefix,upper,path],|r|r.get::<_,bool>(0))?,"replacement file baseline has descendants");
     Ok(db.query_row("SELECT data FROM main.wps_base WHERE path=?1 COLLATE BINARY",[path],|r|r.get(0)).optional()?)
 }
 fn record_bytes(r:&Record)->Result<Vec<u8>>{let b=serde_json::to_vec(r)?;ensure!(b.len()<=MAX_RECORD,"replacement record bound");Ok(b)}

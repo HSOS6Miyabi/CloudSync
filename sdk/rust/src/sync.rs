@@ -60,7 +60,7 @@ mod baseline_tests;
 #[cfg(all(test, feature = "owned-wps-loopback-fixture"))]
 mod safety_tests;
 
-const MAX_REMOTE_NODES: usize = 500_000;
+const MAX_REMOTE_NODES: usize = 20_000_000;
 const MAX_REMOTE_DEPTH: usize = 64;
 const MAX_PLAN_ROUNDS: usize = 16;
 

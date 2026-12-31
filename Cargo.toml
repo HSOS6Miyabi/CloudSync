@@ -100,7 +100,7 @@ opt-level = 1
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 
 # Fast local optimized profile for rapid iteration without touching [profile.release].
 # Usage: cargo build --profile release-fast --features webdav-http3
@@ -108,11 +108,12 @@ codegen-units = 1
 inherits = "release"
 opt-level = 2
 lto = false
-codegen-units = 64
+codegen-units = 128
 incremental = true
 debug = false
 
-# Keep matching Windows crash symbols for our application and native CFAPI
-# shim. Dependency graphs stay optimized and the installer omits the PDB.
+# Keep dependencies at -O2 (crypto/zstd/blake3/sqlite/reqwest) while compiling
+# the main cloudsync crate at -O1 with line-table PDB symbols for fast iteration.
 [profile.release-fast.package.cloudsync]
+opt-level = 1
 debug = "line-tables-only"

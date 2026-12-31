@@ -48,10 +48,27 @@ string(REPLACE "." "," CLOUDSYNC_VERSION_COMMAS "${CLOUDSYNC_VERSION}.0")
 set(ASSET_DIR "${CMAKE_CURRENT_BINARY_DIR}/assets")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-large-file-split-icon.ps1")
-execute_process(COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1" -OutputDirectory "${ASSET_DIR}"
-    COMMAND_ERROR_IS_FATAL ANY)
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-large-file-split-icon.ps1"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-master.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-small.png")
+set(CLOUDSYNC_ASSETS_NEEDED TRUE)
+if(EXISTS "${ASSET_DIR}/cloudsync.ico" AND EXISTS "${ASSET_DIR}/wizard.bmp")
+    set(CLOUDSYNC_ASSETS_NEEDED FALSE)
+    foreach(ASSET_DEP
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-large-file-split-icon.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-master.png"
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-small.png")
+        if(EXISTS "${ASSET_DEP}" AND "${ASSET_DEP}" IS_NEWER_THAN "${ASSET_DIR}/cloudsync.ico")
+            set(CLOUDSYNC_ASSETS_NEEDED TRUE)
+        endif()
+    endforeach()
+endif()
+if(CLOUDSYNC_ASSETS_NEEDED)
+    execute_process(COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1" -OutputDirectory "${ASSET_DIR}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
 set(CLOUDSYNC_ICON "${ASSET_DIR}/cloudsync.ico")
 configure_file(assets/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
 # Track every embedded ICO, including menu verbs and processor commands.
@@ -62,8 +79,8 @@ foreach(row IN LISTS CLOUDSYNC_ICON_ROWS)
     list(APPEND CLOUDSYNC_RESOURCE_ICONS "${icon_path}")
 endforeach()
 set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES OBJECT_DEPENDS "${CLOUDSYNC_RESOURCE_ICONS}")
-add_executable(CloudSyncDesktop WIN32 main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
-target_compile_definitions(CloudSyncDesktop PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN CLOUDSYNC_VERSION=L\"${CLOUDSYNC_VERSION}\")
+add_executable(CloudSyncDesktop WIN32 main.cpp ui_language.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+target_compile_definitions(CloudSyncDesktop PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN CLOUDSYNC_UI_LANGUAGE_EXTERNAL_IMPL CLOUDSYNC_VERSION=L\"${CLOUDSYNC_VERSION}\")
 if(NOT "${CLOUDSYNC_LOCAL_BUILD_ID}" STREQUAL "")
     target_compile_definitions(CloudSyncDesktop PRIVATE CLOUDSYNC_LOCAL_BUILD_ID=L\"${CLOUDSYNC_LOCAL_BUILD_ID}\")
 endif()
@@ -77,7 +94,7 @@ option(CLOUDSYNC_USE_PCH "Use precompiled headers for CloudSyncDesktop (Debug & 
 option(CLOUDSYNC_FAST_DEBUG "Deprecated alias for CLOUDSYNC_USE_PCH" OFF)
 if(MSVC AND (CLOUDSYNC_USE_PCH OR CLOUDSYNC_FAST_DEBUG))
     target_precompile_headers(CloudSyncDesktop PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/pch.h")
-    set_source_files_properties(../native/signature.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    set_source_files_properties(../native/signature.cpp ui_language.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif()
 # Consume the explicitly supplied test pin for this configure only.
 # Never add the definition to the normal or FirstUseTest targets. Automatic
@@ -226,7 +243,7 @@ target_compile_features(CloudSyncManagedActiveContractTest PRIVATE cxx_std_20)
 target_compile_options(CloudSyncManagedActiveContractTest PRIVATE /utf-8 /W4 /UNDEBUG)
 target_link_libraries(CloudSyncManagedActiveContractTest PRIVATE WindowsApp ole32 bcrypt)
 
-add_executable(CloudSyncDesktopFirstUseTest WIN32 EXCLUDE_FROM_ALL main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+add_executable(CloudSyncDesktopFirstUseTest WIN32 EXCLUDE_FROM_ALL main.cpp ui_language.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 set_target_properties(CloudSyncDesktopFirstUseTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-first-use/$<CONFIG>")
 get_target_property(FIRST_USE_DEFS CloudSyncDesktop COMPILE_DEFINITIONS)
 get_target_property(FIRST_USE_OPTIONS CloudSyncDesktop COMPILE_OPTIONS)
@@ -236,7 +253,7 @@ get_target_property(FIRST_USE_LIBRARIES CloudSyncDesktop LINK_LIBRARIES)
 
 # Developer-only WinUI recovery fixture. No worker, user profile, toast or
 # provider is opened. The package contains only the ordinary desktop target.
-add_executable(CloudSyncRecoveryUiTest WIN32 EXCLUDE_FROM_ALL main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+add_executable(CloudSyncRecoveryUiTest WIN32 EXCLUDE_FROM_ALL main.cpp ui_language.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 set_target_properties(CloudSyncRecoveryUiTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-recovery/$<CONFIG>")
 target_compile_definitions(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_DEFS} CLOUDSYNC_RECOVERY_UI_TEST=1)
 target_compile_options(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_OPTIONS} /Od)
@@ -268,7 +285,7 @@ if(NOT SEED_ONLY_EXPLICIT_CLI_SHA STREQUAL "")
     if(NOT APP_ARCH STREQUAL "x64" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
         message(FATAL_ERROR "Dedicated WPS test requires x64")
     endif()
-    add_executable(CloudSyncDesktopSeedOnlyTest WIN32 EXCLUDE_FROM_ALL main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+    add_executable(CloudSyncDesktopSeedOnlyTest WIN32 EXCLUDE_FROM_ALL main.cpp ui_language.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
     set_target_properties(CloudSyncDesktopSeedOnlyTest PROPERTIES OUTPUT_NAME "CloudSyncDesktop"
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-wps-seed-only/$<CONFIG>")
     target_compile_definitions(CloudSyncDesktopSeedOnlyTest PRIVATE ${FIRST_USE_DEFS}
@@ -318,7 +335,7 @@ foreach(target CloudSyncShell CloudSyncShellHost)
 endforeach()
 
 target_link_libraries(CloudSyncShell PRIVATE windowsapp)
-add_executable(CloudSyncShellTest shell_test.cpp)
+add_executable(CloudSyncShellTest EXCLUDE_FROM_ALL shell_test.cpp)
 target_compile_definitions(CloudSyncShellTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(CloudSyncShellTest PRIVATE /utf-8)
 target_link_libraries(CloudSyncShellTest PRIVATE ole32 shell32 advapi32 uuid)
@@ -329,7 +346,7 @@ target_compile_definitions(CloudSyncManagedMasterBindingTest PRIVATE UNICODE _UN
 target_link_libraries(CloudSyncManagedMasterBindingTest PRIVATE Crypt32)
 
 add_library(CloudSyncThumbnail SHARED ../native/shell_thumbnail.cpp shell_thumbnail.def)
-add_executable(CloudSyncThumbnailTest thumbnail_test.cpp)
+add_executable(CloudSyncThumbnailTest EXCLUDE_FROM_ALL thumbnail_test.cpp)
 add_executable(CloudSyncThumbnailDocVideoFixture EXCLUDE_FROM_ALL thumbnail_doc_video_fixture.cpp)
 add_executable(CloudSyncThumbnailLocalPriorityContractTest EXCLUDE_FROM_ALL ../tests/thumbnail_local_priority_contract.cpp)
 add_executable(CloudSyncDesktopCloudMediaHttpTest EXCLUDE_FROM_ALL desktop_cloud_media_http_test.cpp)
@@ -345,7 +362,7 @@ endforeach()
 target_link_libraries(CloudSyncThumbnail PRIVATE CldApi)
 target_link_libraries(CloudSyncThumbnailDocVideoFixture PRIVATE mfplat mfreadwrite mfuuid bcrypt)
 
-add_executable(CloudSyncIpcTest ipc_smoke.cpp)
+add_executable(CloudSyncIpcTest EXCLUDE_FROM_ALL ipc_smoke.cpp)
 target_compile_definitions(CloudSyncIpcTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(CloudSyncIpcTest PRIVATE /utf-8 /W4)
 target_link_libraries(CloudSyncIpcTest PRIVATE advapi32 bcrypt)
@@ -375,6 +392,10 @@ target_compile_options(CloudSyncTransferAdvisoryV2ReceiverTest PRIVATE /utf-8 /W
 add_executable(CloudSyncNativeAdvisoryLaunchAdmissionTest EXCLUDE_FROM_ALL native_advisory_launch_admission_test.cpp)
 target_compile_features(CloudSyncNativeAdvisoryLaunchAdmissionTest PRIVATE cxx_std_20)
 target_compile_options(CloudSyncNativeAdvisoryLaunchAdmissionTest PRIVATE /utf-8 /W4)
+# Pure Windows Search readiness policy; no COM, service, registry or CFAPI.
+add_executable(CloudSyncSearchScopeReadinessTest EXCLUDE_FROM_ALL ../native/search_scope_readiness_test.cpp)
+target_compile_features(CloudSyncSearchScopeReadinessTest PRIVATE cxx_std_17)
+target_compile_options(CloudSyncSearchScopeReadinessTest PRIVATE /utf-8 /W4 /WX)
 
 # Opt-in only. LiveTest requires --live or --click and is never packaged.
 foreach(case Routing Live)

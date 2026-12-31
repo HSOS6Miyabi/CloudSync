@@ -1,4 +1,10 @@
 //! SQLite-backed client observations, journal state and reconciliation plans.
+//!
+//! `Index::open` owns the durable schema. Scope values are persisted: 0 is
+//! the common baseline, 1 the remote observation, and 2 the local observation.
+//! `client_pending` is durable work, while the comparison view and sync plan
+//! are per-connection TEMP objects rebuilt from that work. Removing a plan row
+//! alone does not prove convergence or permit forgetting a durable operation.
 use crate::{catalog,index::{Index,ClientState},model::*,observer::Scan,reconcile::Side};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension,functions::FunctionFlags};
@@ -7,7 +13,9 @@ use std::collections::{BTreeMap,BTreeSet};
 pub const PAGE:usize=512;
 
 pub fn register(db:&Connection)->Result<()>{
-    db.create_scalar_function("cloudsync_fold",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,|ctx|{
+    // Pure input-only mapping used by persistent expression indexes even
+    // with trusted_schema=OFF; captured exclusion rules below are not innocuous.
+    db.create_scalar_function("cloudsync_fold",1,FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS,|ctx|{
         Ok(ctx.get::<String>(0)?.to_lowercase())
     })?;
     register_rules(db,&crate::exclusions::Rules::default())
@@ -170,6 +178,10 @@ pub fn summary(db:&Index)->Result<(u64,u64)>{
     let (n,bytes):(u64,u64)=db.db.query_row("SELECT files,bytes FROM client_totals WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok((n,bytes))
 }
+// BINARY lexical interval for descendants only: '/' immediately precedes '0'.
+// Include the root separately when needed; fold the root first only for a
+// query using cloudsync_fold(path). Do not substitute a raw string prefix or
+// LIKE (whose '%' and '_' are wildcards in valid file names).
 fn prefix_bounds(root:&str)->(String,String){(format!("{root}/"),format!("{root}0"))}
 fn visit_scope(db:&Connection,scope:i64,mut visit:impl FnMut(String,Entry)->Result<()>)->Result<()>{
     let mut q=db.prepare_cached("SELECT path,entry FROM client_entries WHERE scope=?1 ORDER BY path")?;
@@ -217,13 +229,18 @@ pub fn replace_remote_checked(db:&Index,epoch:&str,seq:u64,expected:Option<&BTre
             INSERT OR IGNORE INTO client_pending SELECT path FROM client_entries;
             INSERT OR REPLACE INTO meta VALUES('recovery_scan','1');")?;
     }
-    set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;
+    set_remote_position(&t,epoch,seq,checkpoint)?;
     crate::range_tree::refresh(&t,crate::range_tree::REMOTE)?;
     t.commit()?;Ok(())
 }
-fn set_cursor(db:&Connection,epoch:&str,seq:u64)->Result<()>{
+// Keep all three remote-position fields together inside the caller's
+// snapshot transaction. A missing checkpoint deliberately removes the old
+// checkpoint. Invalid checkpoints fail the full transaction, including the
+// staged observations and range-tree refresh; this helper never commits.
+fn set_remote_position(db:&Connection,epoch:&str,seq:u64,checkpoint:Option<&str>)->Result<()>{
     db.execute("INSERT INTO meta VALUES('remote_epoch',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[epoch])?;
-    db.execute("INSERT INTO meta VALUES('remote_seq',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[seq.to_string()])?;Ok(())
+    db.execute("INSERT INTO meta VALUES('remote_seq',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[seq.to_string()])?;
+    set_checkpoint(db,checkpoint)
 }
 pub fn apply_sketch(db:&Index,epoch:&str,seq:u64,removed:&[String],received:&Entries,expected:&BTreeMap<u8,String>)->Result<()>{
     apply_sketch_checked(db,epoch,seq,removed,received,expected,None)
@@ -240,7 +257,7 @@ pub fn apply_sketch_checked(db:&Index,epoch:&str,seq:u64,removed:&[String],recei
         }
     }
     ensure!(&digest_rows(&t,"SELECT path,entry FROM client_entries WHERE scope=1 ORDER BY path")?==expected,"sketch snapshot verification failed");
-    set_cursor(&t,epoch,seq)?;set_checkpoint(&t,checkpoint)?;
+    set_remote_position(&t,epoch,seq,checkpoint)?;
     crate::range_tree::refresh(&t,crate::range_tree::REMOTE)?;
     t.commit()?;Ok(())
 }
@@ -257,7 +274,7 @@ pub fn replace_range_leaves(db:&Index,summary:&crate::range_tree::TreeSummary,se
     }
     tree::refresh(&t,tree::REMOTE)?;
     ensure!(tree::groups(&t,tree::REMOTE)?==summary.branches,"range snapshot verification failed");
-    set_cursor(&t,&summary.epoch,summary.seq)?;set_checkpoint(&t,summary.checkpoint.as_deref())?;
+    set_remote_position(&t,&summary.epoch,summary.seq,summary.checkpoint.as_deref())?;
     t.commit()?;Ok(())
 }
 pub fn observe(w:&Workspace,db:&Index,mode:Scan)->Result<()>{
@@ -537,6 +554,51 @@ pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entr
 mod move_query_tests {
     use super::*;
     use rusqlite::StatementStatus;
+
+    #[test]
+    fn descendant_lexical_bounds_preserve_component_identity() {
+        for root in ["folder", "nested/child", "a_%", "科研"] {
+            let (lo, hi) = prefix_bounds(root);
+            for (suffix, expected) in [("", false), ("/child", true), ("/子/文件", true), ("0", false), ("00/child", false), ("._/child", false), ("-child", false)] {
+                let path = format!("{root}{suffix}");
+                assert_eq!(path >= lo && path < hi, expected, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_position_commit_remove_checkpoint_and_rollback() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
+        let checkpoint = "a".repeat(64);
+        let read = |key:&str| -> Result<Option<String>> {
+            Ok(db.query_row("SELECT value FROM meta WHERE key=?1",[key],|r|r.get(0)).optional()?)
+        };
+        {
+            let t = db.unchecked_transaction()?;
+            set_remote_position(&t,"epoch1",11,Some(&checkpoint))?;
+            t.commit()?;
+        }
+        assert_eq!(read("remote_epoch")?.as_deref(),Some("epoch1"));
+        assert_eq!(read("remote_seq")?.as_deref(),Some("11"));
+        assert_eq!(read("remote_checkpoint")?,Some(checkpoint.clone()));
+        {
+            let t = db.unchecked_transaction()?;
+            assert!(set_remote_position(&t,"invalid",12,Some("invalid hash")).is_err());
+        }
+        assert_eq!(read("remote_epoch")?.as_deref(),Some("epoch1"));
+        assert_eq!(read("remote_seq")?.as_deref(),Some("11"));
+        assert_eq!(read("remote_checkpoint")?,Some(checkpoint));
+        {
+            let t = db.unchecked_transaction()?;
+            set_remote_position(&t,"epoch2",0,None)?;
+            t.commit()?;
+        }
+        assert_eq!(read("remote_epoch")?.as_deref(),Some("epoch2"));
+        assert_eq!(read("remote_seq")?.as_deref(),Some("0"));
+        assert_eq!(read("remote_checkpoint")?,None);
+        Ok(())
+    }
 
     #[test]
     fn path_state_preserves_sparse_scopes_and_reads_fresh_values() -> Result<()> {

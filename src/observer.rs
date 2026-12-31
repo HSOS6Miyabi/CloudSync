@@ -4,7 +4,7 @@ use notify::{event::ModifyKind,Event,EventKind,RecommendedWatcher,RecursiveMode,
 use std::sync::{atomic::{AtomicBool,Ordering},mpsc::RecvTimeoutError};
 use std::{collections::{BTreeMap,BTreeSet,HashSet},fs,path::Path,sync::{mpsc::Receiver,Arc,Mutex},time::{Duration,Instant}};
 
-const MAX_PENDING:usize=8192;
+const MAX_PENDING:usize=262_144;
 pub const LOCAL_DEBOUNCE:Duration=Duration::from_millis(350);
 pub const LOCAL_DEBOUNCE_MAX:Duration=Duration::from_millis(1500);
 
@@ -196,15 +196,12 @@ fn strip_root_prefix<'a>(root:&Path,p:&'a Path)->Option<String>{
     #[cfg(windows)]
     {
         fn normalize_win(path:&Path)->Option<String>{
-            let raw=path.to_str()?;
-            let stripped=if let Some(rest)=raw.strip_prefix(r"\\?\UNC\"){
-                format!(r"\\{rest}")
-            }else if let Some(rest)=raw.strip_prefix(r"\\?\"){
-                rest.to_owned()
-            }else{
-                raw.to_owned()
-            };
-            let mut normalized=stripped.replace('/',"\\");
+            // Normalize spelling only; a filesystem event still requires the
+            // driver's identity/deletion checks. Use the common UNC verbatim
+            // parser so alternate casing does not turn a normal event into a
+            // full-scan gap. Non-Unicode event names still fail closed.
+            let stripped=crate::workspace_paths::strip_verbatim_prefix(path);
+            let mut normalized=stripped.to_str()?.replace('/',"\\");
             let bytes=normalized.as_bytes();
             if bytes.len()>=2&&bytes[1]==b':'&&bytes[0].is_ascii_lowercase(){
                 normalized.replace_range(0..1,&(bytes[0].to_ascii_uppercase() as char).to_string());
@@ -346,6 +343,31 @@ mod tests{
             assert!(progress.try_recv().is_ok());
         });
         tokio::join!(biased; job, async move { ready.send(()).unwrap(); });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn watcher_uses_shared_unc_verbatim_spelling_without_prefix_alias() {
+        let root=Path::new(r"\\?\UNC\server\share\工作区");
+        for spelling in ["UNC", "unc", "UnC"] {
+            let child=format!(r"\\?\{spelling}\server\share\工作区\目录\文件");
+            assert_eq!(
+                strip_root_prefix(root,Path::new(&child)),
+                Some("目录/文件".into())
+            );
+        }
+        assert_eq!(
+            strip_root_prefix(root,Path::new(r"\\server\share\工作区")),
+            Some(String::new())
+        );
+        assert_eq!(
+            strip_root_prefix(root,Path::new(r"\\?\unc\server\share\工作区2\文件")),
+            None
+        );
+        assert_eq!(
+            strip_root_prefix(root,Path::new(r"\\?\unc\server\other\工作区\文件")),
+            None
+        );
     }
 
     #[test]

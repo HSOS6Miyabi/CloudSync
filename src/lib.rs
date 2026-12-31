@@ -83,6 +83,7 @@ mod key_backup;
 pub mod range_tree;
 
 pub mod remote_store;
+pub mod db_recovery;
 mod ssh_io;
 pub mod onedrive;
 pub mod google_drive;

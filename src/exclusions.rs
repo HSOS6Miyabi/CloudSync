@@ -2,7 +2,8 @@
 //! against the same case-folded namespace used by the synchronization index.
 use anyhow::{ensure,Context,Result};
 use globset::{GlobBuilder,GlobSet,GlobSetBuilder};
-use std::{collections::BTreeSet,fs::{self,File,OpenOptions},io::{Read,Write},path::Path,sync::Arc};
+use std::{collections::BTreeSet,fs::{File,OpenOptions},io::{Read,Write},path::Path,sync::Arc};
+#[cfg(test)] use std::fs;
 
 #[path="shell_observations.rs"]
 pub(crate) mod observed;
@@ -39,38 +40,91 @@ fn read_text(path:&Path)->Result<String>{
 }
 impl Rules{
     pub fn parse(text:&str)->Result<Self>{
+        Self::parse_inner(text,false)
+    }
+    /// Lenient parser for on-disk exclusion files: skips malformed glob/path
+    /// lines, caps glob count, and skips invalid glob regexes while emitting
+    /// `AUTO REPAIR` telemetry and keeping `@no-defaults` and all valid rules.
+    pub fn parse_lenient(text:&str)->Result<Self>{
+        Self::parse_inner(text,true)
+    }
+    fn parse_inner(text:&str,lenient:bool)->Result<Self>{
         let mut paths=BTreeSet::new();
         let mut patterns=BTreeSet::new();
         let mut defaults=true;
         for line in text.trim_start_matches('\u{feff}').lines(){
-            if line.is_empty()||line.starts_with('#'){continue;}
+            let line=line.trim_end_matches('\r');
+            if line.is_empty()||(lenient&&line.trim().is_empty())||line.starts_with('#'){continue;}
             if line=="@no-defaults"{defaults=false;continue;}
             if let Some(pattern)=line.strip_prefix("glob:"){
                 let p=pattern.replace('\\',"/").to_lowercase();
-                ensure!(!p.is_empty()&&p.len()<=8192&&!p.starts_with('/')&&!p.contains([':', '\0'])&&
-                    p.split('/').all(|c|!c.is_empty()&&c!="."&&c!=".."&&!c.eq_ignore_ascii_case(crate::model::WORK)),
-                    "invalid excluded glob: {line}");
+                let valid=!p.is_empty()&&p.len()<=8192&&!p.starts_with('/')&&!p.contains([':', '\0'])&&
+                    p.split('/').all(|c|!c.is_empty()&&c!="."&&c!=".."&&!c.eq_ignore_ascii_case(crate::model::WORK));
+                if !valid{
+                    if lenient{
+                        crate::sync_protocol::emit_auto_repair("exclusions","skipped-malformed-glob",true,"exclusions.txt");
+                        continue;
+                    }
+                    ensure!(valid,"invalid exclusion glob");
+                }
+                if patterns.len()>=MAX_GLOBS{
+                    if lenient{
+                        crate::sync_protocol::emit_auto_repair("exclusions","capped-glob-count",true,"exclusions.txt");
+                        continue;
+                    }
+                    ensure!(patterns.len()<MAX_GLOBS,"too many exclusion globs");
+                }
                 patterns.insert(p);
             }else{
                 let p=line.strip_prefix("path:").unwrap_or(line).replace('\\',"/");
-                ensure!(crate::model::valid_path(&p),"invalid excluded path: {line}");
+                if !crate::model::valid_path(&p){
+                    if lenient{
+                        crate::sync_protocol::emit_auto_repair("exclusions","skipped-malformed-path",true,"exclusions.txt");
+                        continue;
+                    }
+                    ensure!(crate::model::valid_path(&p),"invalid exclusion path");
+                }
                 paths.insert(p.to_lowercase());
             }
         }
-        ensure!(patterns.len()<=MAX_GLOBS,"too many exclusion globs");
         let mut basename=GlobSetBuilder::new();
         let mut path=GlobSetBuilder::new();
         for p in patterns.iter().map(String::as_str).chain(DEFAULT_GLOBS.iter().copied().filter(|_|defaults)){
-            let g=GlobBuilder::new(p).literal_separator(true).backslash_escape(false).build()?;
-            if p.contains('/'){path.add(g);}else{basename.add(g);}
+            match GlobBuilder::new(p).literal_separator(true).backslash_escape(false).build(){
+                Ok(g)=>{if p.contains('/'){path.add(g);}else{basename.add(g);}}
+                Err(e)=>{
+                    if lenient{
+                        crate::sync_protocol::emit_auto_repair("exclusions","skipped-invalid-glob-regex",true,"exclusions.txt");
+                    }else{
+                        return Err(e.into());
+                    }
+                }
+            }
         }
         Ok(Self{defaults,paths,patterns,allow_scope:None,matcher:Arc::new(Matcher{basename:basename.build()?,path:path.build()?})})
     }
     pub fn read(state:&Path)->Result<Self>{
-        let custom=read_text(&state.join("exclusions.txt"))?;
-        let manual=read_text(&state.join("exclusions.manual.txt"))?;
+        let read_with_bak=|name:&str|->Result<String>{
+            let p=state.join(name);
+            match read_text(&p){
+                Ok(t)=>Ok(t),
+                Err(e)=>{
+                    let bak=state.join(format!("{name}.bak"));
+                    if bak.is_file(){
+                        if let Ok(t)=read_text(&bak){
+                            let _=crate::db_recovery::quarantine_file(state,&p,false);
+                            crate::sync_protocol::emit_auto_repair("exclusions","restored-backup",true,name);
+                            return Ok(t);
+                        }
+                    }
+                    Err(e)
+                }
+            }
+        };
+        let custom=read_with_bak("exclusions.txt")?;
+        let manual=read_with_bak("exclusions.manual.txt")?;
         let integration=if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_CLIENT").as_deref()==Some(std::ffi::OsStr::new("1")){"\nglob:.document-indexer-*"}else{""};
-        Self::parse(&format!("{custom}\n{manual}{integration}"))
+        Self::parse_lenient(&format!("{custom}\n{manual}{integration}"))
     }
     /// Only a backend that has verified its configured binding may attach
     /// this previously validated client-local policy. Old unconfigured
@@ -178,14 +232,20 @@ pub fn set_manual(state:&Path,relative:&str,exclude:bool)->Result<()>{
     let lock=OpenOptions::new().create(true).truncate(false).read(true).write(true).open(state.join("exclusions.lock"))?;
     fs2::FileExt::lock_exclusive(&lock)?;
     let destination=state.join("exclusions.manual.txt");
-    let old=read_text(&destination)?;
+    let old=read_text(&destination).unwrap_or_default();
     let mut paths=BTreeSet::new();
     for line in old.lines(){
-        let p=line.strip_prefix("path:").context("invalid manual exclusion record")?;
-        ensure!(crate::model::valid_path(p),"invalid manual exclusion record");
+        let trimmed=line.trim();
+        if trimmed.is_empty()||trimmed.starts_with('#'){continue;}
+        let Some(p)=trimmed.strip_prefix("path:") else{
+            crate::sync_protocol::emit_auto_repair("exclusions","skipped-malformed-manual-entry",true,"exclusions.manual.txt");
+            continue;
+        };
+        if !crate::model::valid_path(p){continue;}
         paths.insert(p.to_lowercase());
     }
     if exclude{paths.insert(name.to_lowercase());}else{paths.remove(&name.to_lowercase());}
+    if destination.is_file(){let _=std::fs::copy(&destination,state.join("exclusions.manual.txt.bak"));}
     let mut tmp=tempfile::NamedTempFile::new_in(state)?;
     for p in paths{writeln!(tmp,"path:{p}")?;}
     ensure!(tmp.as_file().metadata()?.len()<=MAX_BYTES as u64,"manual exclusion list exceeds 1 MiB");

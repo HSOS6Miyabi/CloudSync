@@ -235,9 +235,34 @@ impl ShareStore {
     pub fn open(state_dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_dir)?;
         let file = state_dir.join("shares.json");
+        let bak = state_dir.join("shares.json.bak");
         let loaded = if file.exists() {
-            let bytes = std::fs::read(&file).context("read shares.json")?;
-            serde_json::from_slice::<ShareFile>(&bytes).unwrap_or_default()
+            let parsed = std::fs::File::open(&file).ok().and_then(|f| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                f.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+                let trimmed = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+                serde_json::from_slice::<ShareFile>(trimmed).ok()
+            });
+            if let Some(sf) = parsed {
+                sf
+            } else {
+                let _ = crate::db_recovery::quarantine_file(state_dir, &file, false);
+                let restored = std::fs::File::open(&bak).ok().and_then(|f| {
+                    use std::io::Read;
+                    let mut bytes = Vec::new();
+                    f.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+                    serde_json::from_slice::<ShareFile>(&bytes).ok()
+                });
+                if let Some(sf) = restored {
+                    let _ = std::fs::copy(&bak, &file);
+                    crate::sync_protocol::emit_auto_repair("serve-shares", "restored-backup", true, "shares.json");
+                    sf
+                } else {
+                    crate::sync_protocol::emit_auto_repair("serve-shares", "quarantined-corrupt-reset", true, "shares.json");
+                    ShareFile::default()
+                }
+            }
         } else {
             ShareFile::default()
         };
@@ -257,6 +282,9 @@ impl ShareStore {
         use std::io::Write;
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
+        if self.file.is_file() {
+            let _ = std::fs::copy(&self.file, self.file.with_extension("json.bak"));
+        }
         tmp.persist(&self.file).map_err(|e| e.error)?;
         Ok(())
     }

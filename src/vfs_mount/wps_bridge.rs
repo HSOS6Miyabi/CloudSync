@@ -1479,7 +1479,7 @@ fn build_router(core: Arc<WpsBridgeCore>) -> Router {
 /// inline (`options.cookie`) or through an environment variable
 /// (`credentials.cookie`), exactly like `cloudsync wps`.
 pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, read_only: bool) -> Result<WpsBridgeHandle> {
-    let mut config = Config::read(config_path).with_context(|| format!("read WPS storage configuration {} for remote mount", config_path.display()))?;
+    let mut config = Config::read_or_recover(config_path, state_dir).with_context(|| format!("read WPS storage configuration {} for remote mount", config_path.display()))?;
     ensure!(config.backend == "wps", "direct WPS tree mounting requires a storage configuration with backend 'wps'");
     let _ = crate::sync_autorepair::auto_repair_storage_config(config_path, state_dir, &mut config);
     let mut client_config = config.clone();
