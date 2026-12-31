@@ -91,9 +91,10 @@ Windows 桌面端接收事件与子进程标准管道的所有权和取消约定
 
 ### 仍需单独迁移和验收的部分
 
-1. 外部索引程序必须同时支持 [PIPE=2 命名管道](desktop-ipc.md)。Windows 旧版 `PIPE=1` 继承的匿名管道不能转换成重叠句柄。兼容入口保留单读者及定时器，带同步句柄的 `PeekNamedPipe` 仍可能等待。不要把旧父进程列为已通过 IOCP 联调。
-2. `rustic_core 0.13.0` 内部的归档、包写入、索引和树遍历仍使用同步接口及库内工作线程。仅将 CloudSync 所有的读写换成共享传输层不能消除库内等待。`CLOUDSYNC_RESTIC_NO_CACHE=1` 可以关闭上游的数据缓存，不能改变其调度方式。需要覆盖完整归档、树遍历、发布与清理的异步接口或可由调用方驱动的实现，保留发布顺序和仓库锁语义后单独联调。
-3. Windows 文件身份和安全描述符查询、SQLite 事务、落盘屏障、Shell/COM 及系统名称解析需要单独衡量。这里的检查约束应用实现的传输工作，不承诺整个进程完全没有同步系统调用。其他存储驱动和 Linux 部署的传输、冲突、删除、移动、范围规则、按需读取和线程采样均为待办。
+1. 外部索引程序（`src/indexer_pipe.rs`、`src/document_indexer.rs`）：**2026-12-31 已加固 `PIPE=2` 环境变量 fail-closed（`select_pipe_env`）并补齐 4 项 Windows IOCP `PIPE=2` 集成测试**（`tests/document_indexer.rs` 5 passed，lib 21 passed）。旧版 `PIPE=1` 仍隔离在 `legacy` 模块中，与外部真实 DocumentIndexer 父进程联调仍待办。
+2. Linux `io_uring`（`sdk/transfer-io/src/linux_file.rs`）：**2026-12-31 已修复初始化静默失败（改为同步握手 fail-closed 并保留真实 errno）、新增 `validate_range` 边界校验、取消跳过与异步 `close().await`**；Windows `cloudsync-transfer-io` 14 passed，`cargo check --target x86_64-unknown-linux-gnu -p cloudsync-transfer-io` 零错误通过，Linux 实机运行待验收。
+3. `rustic_core 0.13.0`：CloudSync 自有读写/锁/导出/校验路径已确认全部经由 `sdk/transfer-io` 与共享 Tokio（`CLOUDSYNC_RESTIC_NO_CACHE=1` 可关闭上游缓存），但上游 `rustic_core` 内部无 `async fn`/`tokio`，`archiver.rs`、`blob/{packer,tree}.rs`、`backend/{cache,decrypt,ignore,local_destination}.rs`、`commands/{check,copy,prune,repair,restore}.rs`、`index/binarysorted.rs`、`repository/warm_up.rs` 仍使用 `std::thread::spawn`/`rayon`/同步 `std::fs`。
+4. Windows 文件身份和安全描述符查询、SQLite 事务、落盘屏障、Shell/COM 及系统名称解析需要单独衡量。这里的检查约束应用实现的传输工作，不承诺整个进程完全没有同步系统调用。真实云账号与 Linux 部署的端到端验收仍为待办。
 
 ## 2026-12-31 的增量验收
 

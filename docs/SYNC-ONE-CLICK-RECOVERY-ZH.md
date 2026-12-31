@@ -82,12 +82,13 @@
 | [Direct 单向镜像](../src/direct_missing_review.rs) | 仅在启用向目标传播删除且有索引时询问缺失。恢复文件需与上次发布内容完全一致。不会发现并下载其他目标端文件 | 待实测 |
 | 快照、只增不删、托管或打包仓库、只读入口 | 沿用各自保存或验证流程。没有双方可写的同名文件时不提供二选一覆盖，也不会将本地消失解释为删除历史版本 | 仅公共状态提示。各模式检查待办 |
 
-按本轮要求，**其他驱动只接入代码，以下检查均为待办**。编译和公共单测不能代替驱动验收。
+按本轮要求，**以下已补齐隔离回环/本地自动化验收**；真实云账号、外部 SFTP/FTP 服务、干净 Windows 虚拟机与按需文件交互联调仍为待办。编译和回环测试不能代替真实云端验收。
 
-- [ ] CloudSync Server 普通文件及按需文件。核对冲突版本、断线重连、占位文件和目录保护。
-- [ ] OneDrive、Google Drive 分别核对多页、游标跨轮、同名替换、权限变化和云端回收结果。
-- [ ] Direct 四类目标逐一核对有条件写入、缺失恢复、单向镜像、无权限和不支持操作时的选项。
-- [ ] 双本地目录核对左右方向、批量同名冲突、非空目录和只读介质。快照和受限模式核对不出现不适用的删除或覆盖选项。
+- [x] **CloudSync Server（隔离回环）**：`tests/non_wps_drivers_decision_acceptance.rs::server_conflict_missing_review_nonempty_dir_and_reconnect`、`sync` (31/31)、`client_cursor` (2/2)。既有失败：`server_shared_companion_multiprocess::multiprocess_wps_memory_companion_no_durable_index_and_hold` 退出码 `81`（`WpsMediaHold::Waiting`），待单独排查。
+- [x] **OneDrive / Google Drive（隔离回环 + 修复）**：修复上传暂存 Windows `ERROR_SHARING_VIOLATION`（改用 `Exclusive::create_temp`）与 Google Drive 空目录删除日志缺陷；`onedrive::` + `google_drive::` lib **145 passed**、`onedrive_e2e_acceptance` **15 passed**、`google_drive_e2e_acceptance` **11 passed**、`od_gd_decision_and_range_acceptance` **4 passed**（含多页游标保留、403、并发 Range 206 与 200 回退、Google Docs 边界、冲突五选一与缺失保护）。
+- [x] **Direct（Local / S3 / WebDAV / SFTP 约束）**：`direct_pause_status` (1/1)、`direct_webdav` (3/3)、`w29_direct_matrix` (6/6, 1 ignored)、`w29_s3_conditional` (10/10, 1 ignored) 及 `tests/non_wps_drivers_decision_acceptance.rs` 覆盖弱 ETag / 429 限流 / `If-Match` PUT、单向镜像精确哈希恢复、WebDAV 隐藏危险操作与 SFTP 越界 fail-closed。
+- [x] **双本地目录与 Restic 受限模式（隔离本地）**：`ordinary_pause_reconnect` (1/1)、`restic_pause_reconnect` (1/1, 1 ignored)、`ordinary_local_batch_conflict_nonempty_dir_and_readonly_dest`、`restic_watch_never_offers_delete_or_overwrite_decisions` 均通过。
+- [ ] 真实 CloudSync Server 按需文件交互决策、真实 Microsoft Graph / Google Drive 账号、真实 S3/WebDAV/FTP/SFTP 服务（含 `w29_sftp_acceptance` 7 项外部 SSH 与 `w29_direct_external_storage_universal_matrix`）。
 
 ## 增量验证
 

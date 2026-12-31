@@ -55,6 +55,13 @@ enum Command{
     },
     /// Report the transport protocols implemented by this binary, with no connections or profile access.
     TransportCapabilities,
+    /// Elevated one-shot ACL repair for this application's own SyncRootManager key.
+    #[cfg(windows)]
+    #[command(hide=true)]
+    RepairSyncRootAcl{
+        #[arg(long)]root:PathBuf,
+        #[arg(long)]sid:String,
+    },
     /// Report the additive processor-rule capability without opening a profile.
     #[command(hide=true)]
     ProcessorPolicyCapabilities,
@@ -1186,6 +1193,12 @@ fn run()->Result<()>{
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":"retired","local_files_preserved":true,"remote_mutations":false}));
         return Ok(())
     }
+    #[cfg(windows)]
+    if let Command::RepairSyncRootAcl{root,sid}=&a.command{
+        ensure!(sid.starts_with("S-1-5-21-"),"refusing to repair ACL for non-user SID");
+        cloudsync::cloud::repair_sync_root_acl(root,sid)?;
+        return Ok(());
+    }
     if matches!(&a.command,Command::ProcessorPolicyCapabilities){
         println!("{{\"processor_policy_rules_v1\":{}}}",cfg!(windows));return Ok(());
     }
@@ -1496,6 +1509,8 @@ fn run()->Result<()>{
     };
     match a.command{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
+        #[cfg(windows)]
+        Command::RepairSyncRootAcl{..}=>unreachable!("handled before backend initialization"),
         Command::ProcessorPolicyCapabilities=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::DirectS3CatalogEnroll{..}=>unreachable!("handled before machine/profile initialization"),

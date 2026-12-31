@@ -52,6 +52,7 @@ extern "C"{
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
+    fn cs_shell_repair_sync_root_acl(root:*const u16,sid:*const u16)->i32;
     fn cs_shell_notification_stats(item_updates:*mut u64,dir_refreshes:*mut u64,reset:i32)->i32;
     fn cs_shell_query_sync_root(root:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
     fn cs_shell_explorer_schema_status(root:*const u16,status:*mut u32)->i32;
@@ -169,6 +170,11 @@ pub fn local_thumbnail_available(p:&Path)->Result<bool>{
 }
 pub fn placeholder_is_pinned(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==1))}
 pub fn explorer_registered(p:&Path)->Result<bool>{Ok(hr(unsafe{cs_shell_registered(wide(p).as_ptr())})?==0)}
+pub fn repair_sync_root_acl(root:&Path,sid:&str)->Result<()>{
+    let sid_w:Vec<u16>=sid.encode_utf16().chain(Some(0)).collect();
+    hr(unsafe{cs_shell_repair_sync_root_acl(wide(root).as_ptr(),sid_w.as_ptr())})?;
+    Ok(())
+}
 pub fn placeholder_is_excluded(p:&Path)->Result<Option<bool>>{Ok(details(p)?.map(|d|d.pin==3))}
 // ID1 requires both the pin and the original exclusion marker to be gone.
 // A non-placeholder result must identify an ordinary non-reparse item, not

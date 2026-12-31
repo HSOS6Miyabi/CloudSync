@@ -134,6 +134,7 @@
 - **重复错误通知**。每个工作区用 `NotificationThrottle` 记录连续失败期间已经提醒的 `SyncIssue`。相同错误只提醒一次，新类别可立即提醒。仅在收到 `SYNC OK` 或切换工作区后重置。请勿依据本地化标题、重试次数、`SYNC START` 或同根重连重新通知。Windows 只使用现代交互式应用通知，绝对禁止任何经典气泡或气泡降级。清单、冲突选择和核对必须能在通知上直接完成，系统关闭通知时保留应用内同一处理窗口。用 `tests/no-classic-notifications.ps1` 避免复发。活动日志仍要更新。
 
 - **主题与深色模式**：只使用 WinUI `ThemeResource` 画刷（禁止硬编码微软蓝与亮色固定色）；`settings.Content(...)` 和 `panel.Content(...)` 挂载后**立即**刷新一次主题并监听 `ActualThemeChanged`；标题栏用 `PreferredTheme` + `DWMWA_USE_IMMERSIVE_DARK_MODE`，托盘原生 `HMENU` 加载 `uxtheme.dll` 序号 `135`/`136` 跟随深色。
+- **WebView2 统一用户数据目录**：当前及未来所有 WebView2 实例必须共享 `%LOCALAPPDATA%\CloudSync\WpsLogin`（其下 `EBWebView`，为兼容现有登录态保留目录名 `WpsLogin`）。桌面端启动时在 `wWinMain` 中统一调用 `configure_shared_webview2_user_data_folder()` 设置 `WEBVIEW2_USER_DATA_FOLDER`，禁止为单个 WebView2 实例或新功能另建独立数据目录。
 - **DPI 与滚动布局**：窗口按客户区（`AdjustWindowRectExForDpi`）并钳制到 `MONITORINFO::rcWork` 设置尺寸，在 `Activate()` 后与 `XamlRoot.Changed` 时复核；所有纵向滚动容器统一使用 `make_vertical_scroll`（同时禁用 `HorizontalScrollBarVisibility` 与 `HorizontalScrollMode`）。
 - **生命周期与崩溃防护**：
   - `quit()` 置位后，`timer.Tick` 在 `self->child != nullptr` 时**必须继续执行 `poll()`**，否则 `finish_quit()` 永不触发造成僵尸进程。

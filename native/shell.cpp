@@ -5,6 +5,7 @@
 #include <combaseapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <propkey.h>
 #include <propvarutil.h>
 #include <propsys.h>
@@ -30,6 +31,7 @@
 #include <atomic>
 #include <string_view>
 #include <map>
+#include <set>
 
 extern "C" int32_t cs_root_owned(const wchar_t*);
 extern "C" int32_t cs_sync_root_definitely_absent(const wchar_t*);
@@ -372,6 +374,327 @@ bool registry_root(const std::wstring& id,const wchar_t* root){
     auto a=folder_id(value.data()),b=folder_id(root);
     if(a.dwVolumeSerialNumber!=b.dwVolumeSerialNumber||a.nFileIndexHigh!=b.nFileIndexHigh||a.nFileIndexLow!=b.nFileIndexLow)
         throw_hresult(E_ACCESSDENIED);
+    return true;
+}
+std::wstring normalize_sync_root_lexical(std::wstring p){
+    for(auto& ch:p){if(ch==L'/')ch=L'\\';}
+    if(p.size()>=8&&CompareStringOrdinal(p.c_str(),8,L"\\\\?\\UNC\\",8,TRUE)==CSTR_EQUAL){
+        p=L"\\\\"+p.substr(8);
+    }else if(p.size()>=4&&CompareStringOrdinal(p.c_str(),4,L"\\\\?\\",4,TRUE)==CSTR_EQUAL){
+        p.erase(0,4);
+    }
+    while(p.size()>1&&p.back()==L'\\'&&!(p.size()==3&&p[1]==L':')){
+        p.pop_back();
+    }
+    return p;
+}
+bool sync_root_paths_overlap_lexical(std::wstring const& raw_a,std::wstring const& raw_b){
+    const auto a=normalize_sync_root_lexical(raw_a);
+    const auto b=normalize_sync_root_lexical(raw_b);
+    if(a.empty()||b.empty()||a.size()>32767||b.size()>32767)return false;
+    if(a.size()==b.size()){
+        return CompareStringOrdinal(a.c_str(),static_cast<int>(a.size()),b.c_str(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;
+    }
+    const auto& short_p=a.size()<b.size()?a:b;
+    const auto& long_p=a.size()<b.size()?b:a;
+    if(CompareStringOrdinal(long_p.c_str(),static_cast<int>(short_p.size()),short_p.c_str(),static_cast<int>(short_p.size()),TRUE)!=CSTR_EQUAL){
+        return false;
+    }
+    return short_p.back()==L'\\'||long_p[short_p.size()]==L'\\';
+}
+bool try_sync_root_final_info(const wchar_t* path,std::wstring& final_out,BY_HANDLE_FILE_INFORMATION& info_out){
+    final_out.clear();
+    info_out={};
+    if(!path||!*path)return false;
+    Handle h{CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+    if(h.h==INVALID_HANDLE_VALUE)return false;
+    if(!GetFileInformationByHandle(h.h,&info_out))return false;
+    DWORD needed=GetFinalPathNameByHandleW(h.h,nullptr,0,FILE_NAME_NORMALIZED);
+    if(!needed||needed>32768)return false;
+    std::vector<wchar_t> buf(needed+1);
+    DWORD written=GetFinalPathNameByHandleW(h.h,buf.data(),needed+1,FILE_NAME_NORMALIZED);
+    if(!written||written>needed)return false;
+    final_out.assign(buf.data(),written);
+    return true;
+}
+bool sync_root_paths_overlap(const wchar_t* existing_raw,const wchar_t* candidate_raw){
+    if(!existing_raw||!*existing_raw||!candidate_raw||!*candidate_raw)return false;
+    if(sync_root_paths_overlap_lexical(existing_raw,candidate_raw))return true;
+    std::wstring existing_final,candidate_final;
+    BY_HANDLE_FILE_INFORMATION existing_info{},candidate_info{};
+    if(try_sync_root_final_info(existing_raw,existing_final,existing_info)&&
+       try_sync_root_final_info(candidate_raw,candidate_final,candidate_info)){
+        if(existing_info.dwVolumeSerialNumber==candidate_info.dwVolumeSerialNumber&&
+           existing_info.nFileIndexHigh==candidate_info.nFileIndexHigh&&
+           existing_info.nFileIndexLow==candidate_info.nFileIndexLow){
+            return true;
+        }
+        if(sync_root_paths_overlap_lexical(existing_final,candidate_final))return true;
+    }
+    return false;
+}
+bool registry_tree_writable_and_deletable(HKEY parent,const wchar_t* subkey,int depth){
+    if(depth>4||!subkey||!*subkey)return false;
+    HKEY key=nullptr;
+    const auto rc=RegOpenKeyExW(parent,subkey,0,KEY_READ|KEY_WRITE|DELETE|KEY_ENUMERATE_SUB_KEYS|KEY_WOW64_64KEY,&key);
+    if(rc!=ERROR_SUCCESS)return false;
+    struct CloseKey{HKEY h;~CloseKey(){if(h)RegCloseKey(h);}} close{key};
+    for(DWORD i=0;;++i){
+        wchar_t child[512]{};
+        DWORD child_len=512;
+        const auto er=RegEnumKeyExW(key,i,child,&child_len,nullptr,nullptr,nullptr,nullptr);
+        if(er==ERROR_NO_MORE_ITEMS)return true;
+        if(er!=ERROR_SUCCESS||i>=64)return false;
+        if(!registry_tree_writable_and_deletable(key,child,depth+1))return false;
+    }
+}
+enum class PreflightOutcome { Ok, ParentAccessDenied, ExistingKeyLocked, OverlapOwnStale, OverlapForeign, Error };
+// Windows 11 windows.storage.dll!CSyncRootManagerStatics::Register arms a
+// wil::ScopeExit calling RemoveStorageProviderInfo(id) with THROW_IF_FAILED.
+// If SetUserSyncRoot(id, path) throws 0x80070005 (overlap or denied ACL) and
+// the rollback RemoveStorageProviderInfo also returns 0x80070005, C++ unwind
+// hits std::terminate() -> 0xC0000409 (FAST_FAIL_FATAL_APP_EXIT), which no
+// try/catch here can intercept. Preflight those failure modes before Register.
+PreflightOutcome sync_root_register_preflight(const std::wstring& id,const wchar_t* root,HRESULT& hr_out){
+    hr_out=S_OK;
+    const auto first_bang=id.find(L'!');
+    const auto last_bang=id.rfind(L'!');
+    if(first_bang==std::wstring::npos||last_bang==std::wstring::npos||last_bang<=first_bang+1||!root||!*root){
+        hr_out=E_INVALIDARG;
+        return PreflightOutcome::Error;
+    }
+    const auto sid=id.substr(first_bang+1,last_bang-first_bang-1);
+    const wchar_t base_key[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager";
+    HKEY parent=nullptr;
+    auto rc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,base_key,0,KEY_READ|KEY_ENUMERATE_SUB_KEYS|KEY_WOW64_64KEY,&parent);
+    if(rc!=ERROR_SUCCESS){
+        hr_out=HRESULT_FROM_WIN32(rc);
+        std::fprintf(stderr,"CloudSync Explorer preflight: SyncRootManager key unavailable (0x%08lx); skipping WinRT Register\n",
+            static_cast<unsigned long>(hr_out));
+        return rc==ERROR_ACCESS_DENIED?PreflightOutcome::ParentAccessDenied:PreflightOutcome::Error;
+    }
+    struct CloseKey{HKEY h;~CloseKey(){if(h)RegCloseKey(h);}} close_parent{parent};
+    HKEY existing_key=nullptr;
+    rc=RegOpenKeyExW(parent,id.c_str(),0,KEY_READ|KEY_WOW64_64KEY,&existing_key);
+    if(rc==ERROR_SUCCESS){
+        RegCloseKey(existing_key);
+        if(!registry_tree_writable_and_deletable(parent,id.c_str(),0)){
+            hr_out=E_ACCESSDENIED;
+            std::fprintf(stderr,"CloudSync Explorer preflight: existing SyncRootManager key lacks current-user write/delete permission (likely created elevated); skipping WinRT Register\n");
+            return PreflightOutcome::ExistingKeyLocked;
+        }
+    }else if(rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND){
+        HKEY create_probe=nullptr;
+        const auto crc=RegOpenKeyExW(HKEY_LOCAL_MACHINE,base_key,0,KEY_CREATE_SUB_KEY|KEY_WOW64_64KEY,&create_probe);
+        if(crc==ERROR_SUCCESS){
+            RegCloseKey(create_probe);
+        }else{
+            hr_out=HRESULT_FROM_WIN32(crc);
+            std::fprintf(stderr,"CloudSync Explorer preflight: SyncRootManager lacks CreateSubKey permission (0x%08lx); skipping WinRT Register\n",
+                static_cast<unsigned long>(hr_out));
+            return crc==ERROR_ACCESS_DENIED?PreflightOutcome::ParentAccessDenied:PreflightOutcome::Error;
+        }
+    }else{
+        hr_out=HRESULT_FROM_WIN32(rc);
+        std::fprintf(stderr,"CloudSync Explorer preflight: existing SyncRootManager key probe failed (0x%08lx); skipping WinRT Register\n",
+            static_cast<unsigned long>(hr_out));
+        return rc==ERROR_ACCESS_DENIED?PreflightOutcome::ExistingKeyLocked:PreflightOutcome::Error;
+    }
+    const std::wstring own_prefix=L"CloudSync!"+sid+L"!";
+    for(DWORD i=0;i<8192;++i){
+        wchar_t other_id[512]{};
+        DWORD name_len=512;
+        const auto er=RegEnumKeyExW(parent,i,other_id,&name_len,nullptr,nullptr,nullptr,nullptr);
+        if(er==ERROR_NO_MORE_ITEMS)break;
+        if(er!=ERROR_SUCCESS)break;
+        if(name_len==id.size()&&CompareStringOrdinal(other_id,static_cast<int>(name_len),id.c_str(),static_cast<int>(id.size()),TRUE)==CSTR_EQUAL){
+            continue;
+        }
+        const std::wstring other(other_id,name_len);
+        const std::wstring subkeys[]={
+            other+L"\\UserSyncRoots",
+            other+L"\\PendingRedirectionUserSyncRoots"
+        };
+        for(const auto& sub:subkeys){
+            DWORD bytes=0;
+            auto status=RegGetValueW(parent,sub.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,nullptr,&bytes);
+            if(status!=ERROR_SUCCESS||bytes<sizeof(wchar_t)||bytes>65536||bytes%sizeof(wchar_t))continue;
+            std::vector<wchar_t> val(bytes/sizeof(wchar_t)+1);
+            status=RegGetValueW(parent,sub.c_str(),sid.c_str(),RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,val.data(),&bytes);
+            if(status!=ERROR_SUCCESS)continue;
+            if(sync_root_paths_overlap(val.data(),root)){
+                const bool is_own_stale=other.size()>=own_prefix.size()&&
+                    CompareStringOrdinal(other.c_str(),static_cast<int>(own_prefix.size()),own_prefix.c_str(),static_cast<int>(own_prefix.size()),TRUE)==CSTR_EQUAL;
+                hr_out=E_ACCESSDENIED;
+                std::fprintf(stderr,"CloudSync Explorer preflight: path overlaps existing SyncRootManager entry (%s); skipping WinRT Register\n",
+                    is_own_stale?"stale-cloudsync":"foreign");
+                return is_own_stale?PreflightOutcome::OverlapOwnStale:PreflightOutcome::OverlapForeign;
+            }
+        }
+    }
+    return PreflightOutcome::Ok;
+}
+bool is_process_elevated(){
+    Handle token{};
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token.h))return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD returned=0;
+    if(!GetTokenInformation(token.h,TokenElevation,&elevation,sizeof(elevation),&returned))return false;
+    return elevation.TokenIsElevated!=0;
+}
+bool is_interactive_session(){
+    HWINSTA station=GetProcessWindowStation();
+    if(!station)return false;
+    USEROBJECTFLAGS flags{};
+    DWORD needed=0;
+    if(!GetUserObjectInformationW(station,UOI_FLAGS,&flags,sizeof(flags),&needed))return false;
+    return (flags.dwFlags&WSF_VISIBLE)!=0;
+}
+std::wstring quote_win32_arg(std::wstring const& arg){
+    if(!arg.empty()&&arg.find_first_of(L" \t\n\v\"")==std::wstring::npos)return arg;
+    std::wstring out=L"\"";
+    size_t backslashes=0;
+    for(wchar_t ch:arg){
+        if(ch==L'\\'){++backslashes;}
+        else if(ch==L'"'){out.append(backslashes*2+1,L'\\');out.push_back(L'"');backslashes=0;}
+        else{out.append(backslashes,L'\\');out.push_back(ch);backslashes=0;}
+    }
+    out.append(backslashes*2,L'\\');
+    out.push_back(L'"');
+    return out;
+}
+HRESULT grant_sid_full_registry_tree(HKEY key,PSID sid,int depth){
+    if(depth>4)return E_ACCESSDENIED;
+    PACL old_dacl=nullptr;
+    PSECURITY_DESCRIPTOR sd=nullptr;
+    auto sec_rc=GetSecurityInfo(key,SE_REGISTRY_KEY,DACL_SECURITY_INFORMATION,nullptr,nullptr,&old_dacl,nullptr,&sd);
+    struct FreeSd{PSECURITY_DESCRIPTOR p;~FreeSd(){if(p)LocalFree(p);}} free_sd{sd};
+    if(sec_rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(sec_rc);
+    EXPLICIT_ACCESSW ea{};
+    ea.grfAccessPermissions=KEY_ALL_ACCESS;
+    ea.grfAccessMode=GRANT_ACCESS;
+    ea.grfInheritance=CONTAINER_INHERIT_ACE|OBJECT_INHERIT_ACE;
+    ea.Trustee.TrusteeForm=TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType=TRUSTEE_IS_USER;
+    ea.Trustee.ptstrName=reinterpret_cast<LPWSTR>(sid);
+    PACL new_dacl=nullptr;
+    auto acl_rc=SetEntriesInAclW(1,&ea,old_dacl,&new_dacl);
+    if(acl_rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(acl_rc);
+    struct FreeAcl{PACL p;~FreeAcl(){if(p)LocalFree(p);}} free_acl{new_dacl};
+    sec_rc=SetSecurityInfo(key,SE_REGISTRY_KEY,DACL_SECURITY_INFORMATION,nullptr,nullptr,new_dacl,nullptr);
+    if(sec_rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(sec_rc);
+    for(DWORD i=0;;++i){
+        wchar_t child_name[512]{};
+        DWORD child_len=512;
+        const auto er=RegEnumKeyExW(key,i,child_name,&child_len,nullptr,nullptr,nullptr,nullptr);
+        if(er==ERROR_NO_MORE_ITEMS)break;
+        if(er!=ERROR_SUCCESS||i>=64)return er==ERROR_SUCCESS?E_ACCESSDENIED:HRESULT_FROM_WIN32(er);
+        HKEY child=nullptr;
+        const auto oc=RegOpenKeyExW(key,child_name,0,
+            KEY_READ|KEY_WRITE|READ_CONTROL|WRITE_DAC|KEY_ENUMERATE_SUB_KEYS|KEY_WOW64_64KEY,&child);
+        if(oc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(oc);
+        struct CloseChild{HKEY h;~CloseChild(){if(h)RegCloseKey(h);}} close_child{child};
+        const auto hr=grant_sid_full_registry_tree(child,sid,depth+1);
+        if(FAILED(hr))return hr;
+    }
+    return S_OK;
+}
+extern "C" int32_t cs_shell_repair_sync_root_acl(const wchar_t* root,const wchar_t* sid_text){
+    try{
+        if(!root||!*root||!sid_text||!*sid_text)return E_INVALIDARG;
+        if(!is_process_elevated())return E_ACCESSDENIED;
+        PSID sid=nullptr;
+        if(!ConvertStringSidToSidW(sid_text,&sid)||!sid)return E_INVALIDARG;
+        struct FreeSid{PSID p;~FreeSid(){if(p)LocalFree(p);}} free_sid{sid};
+        if(!IsValidSid(sid))return E_INVALIDARG;
+        const WELL_KNOWN_SID_TYPE denied_types[]={
+            WinLocalSystemSid,WinLocalServiceSid,WinNetworkServiceSid,
+            WinBuiltinAdministratorsSid,WinWorldSid,WinAuthenticatedUserSid,WinBuiltinUsersSid
+        };
+        for(auto wk:denied_types){
+            if(IsWellKnownSid(sid,wk))return E_INVALIDARG;
+        }
+        Handle h{CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(h.h==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION info{};
+        if(!GetFileInformationByHandle(h.h,&info))return HRESULT_FROM_WIN32(GetLastError());
+        if(!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return E_INVALIDARG;
+        if(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT){
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            if(!GetFileInformationByHandleEx(h.h,FileAttributeTagInfo,&tag,sizeof(tag)))
+                return HRESULT_FROM_WIN32(GetLastError());
+            const bool is_cf_tag=(tag.ReparseTag&0xFFFF0FFFUL)==0x9000001AUL;
+            if(!is_cf_tag&&!(IsReparseTagMicrosoft(tag.ReparseTag)&&cs_root_owned(root)==S_OK)){
+                return E_ACCESSDENIED;
+            }
+        }
+        wchar_t suffix[64]{};
+        swprintf_s(suffix,L"!%08lx-%08lx%08lx",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow);
+        const std::wstring target_key=std::wstring(L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager\\CloudSync!")+sid_text+suffix;
+        HKEY key=nullptr;
+        const auto rc=RegCreateKeyExW(HKEY_LOCAL_MACHINE,target_key.c_str(),0,nullptr,REG_OPTION_NON_VOLATILE,
+            KEY_READ|KEY_WRITE|READ_CONTROL|WRITE_DAC|KEY_ENUMERATE_SUB_KEYS|KEY_WOW64_64KEY,nullptr,&key,nullptr);
+        if(rc!=ERROR_SUCCESS)return HRESULT_FROM_WIN32(rc);
+        struct CloseKey{HKEY h;~CloseKey(){if(h)RegCloseKey(h);}} close_key{key};
+        return grant_sid_full_registry_tree(key,sid,0);
+    }catch(...){return shell_exception_code();}
+}
+bool env_flag_present(const wchar_t* name){
+    return GetEnvironmentVariableW(name,nullptr,0)>0;
+}
+bool try_auto_elevated_sync_root_acl_repair(const std::wstring& id,const wchar_t* root){
+    if(is_process_elevated()||!is_interactive_session())return false;
+    if(env_flag_present(L"CLOUDSYNC_NO_AUTO_ELEVATE")||
+       env_flag_present(L"CLOUDSYNC_CFAPI_TEST")||
+       env_flag_present(L"CI")||
+       env_flag_present(L"GITHUB_ACTIONS")){
+        return false;
+    }
+    wchar_t module[32768]{};
+    const auto n=GetModuleFileNameW(nullptr,module,32768);
+    if(!n||n>=32768)return false;
+    const std::wstring exe(module,n);
+    const auto base=std::filesystem::path(exe).filename().wstring();
+    if(base.size()!=13||CompareStringOrdinal(base.c_str(),13,L"cloudsync.exe",13,TRUE)!=CSTR_EQUAL){
+        return false;
+    }
+    const auto first_bang=id.find(L'!');
+    const auto last_bang=id.rfind(L'!');
+    if(first_bang==std::wstring::npos||last_bang==std::wstring::npos||last_bang<=first_bang+1)return false;
+    const auto sid=id.substr(first_bang+1,last_bang-first_bang-1);
+    {
+        static std::mutex repair_mutex;
+        static std::set<std::wstring> attempted;
+        std::lock_guard<std::mutex> lock(repair_mutex);
+        if(!attempted.insert(id).second)return false;
+    }
+    const auto params=L"repair-sync-root-acl --root "+quote_win32_arg(shell_path(root))+L" --sid "+quote_win32_arg(sid);
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize=sizeof(sei);
+    sei.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC;
+    sei.lpVerb=L"runas";
+    sei.lpFile=exe.c_str();
+    sei.lpParameters=params.c_str();
+    sei.nShow=SW_HIDE;
+    std::fprintf(stderr,"CloudSync Explorer preflight: requesting one-time UAC elevation to repair SyncRootManager key ACL\n");
+    if(!ShellExecuteExW(&sei)||!sei.hProcess){
+        std::fprintf(stderr,"CloudSync Explorer preflight: UAC elevation declined or unavailable (%lu)\n",GetLastError());
+        return false;
+    }
+    Handle proc{sei.hProcess};
+    const auto wait=WaitForSingleObject(proc.h,60000);
+    if(wait!=WAIT_OBJECT_0){
+        std::fprintf(stderr,"CloudSync Explorer preflight: elevated ACL repair timed out or failed (wait=%lu)\n",wait);
+        return false;
+    }
+    DWORD exit_code=1;
+    if(!GetExitCodeProcess(proc.h,&exit_code)||exit_code!=0){
+        std::fprintf(stderr,"CloudSync Explorer preflight: elevated ACL repair exited with code %lu\n",exit_code);
+        return false;
+    }
+    std::fprintf(stderr,"CloudSync Explorer preflight: elevated SyncRootManager ACL repair succeeded\n");
     return true;
 }
 void shell_error(const char* operation,hresult_error const& e){
@@ -1399,6 +1722,18 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
             std::fprintf(stderr,"CloudSync Explorer sync root under AppData is unsupported by Windows StorageProviderSyncRootManager\n");
             *fallback_safe=cs_registration::fresh_scope_fallback_allowed(new_scope_registration)?1:0;
             return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+        }
+        HRESULT preflight_hr=S_OK;
+        auto preflight=sync_root_register_preflight(id,root,preflight_hr);
+        if((preflight==PreflightOutcome::ExistingKeyLocked||preflight==PreflightOutcome::ParentAccessDenied)&&
+           try_auto_elevated_sync_root_acl_repair(id,root)){
+            preflight=sync_root_register_preflight(id,root,preflight_hr);
+        }
+        if(preflight!=PreflightOutcome::Ok){
+            *retry_safe=0;
+            *fallback_safe=(preflight!=PreflightOutcome::OverlapForeign&&
+                cs_registration::fresh_scope_fallback_allowed(new_scope_registration))?1:0;
+            return FAILED(preflight_hr)?preflight_hr:E_ACCESSDENIED;
         }
         // Only an established absent mapping and a failure before Register may
         // justify the caller's second attempt after the Cloud Filter attaches.

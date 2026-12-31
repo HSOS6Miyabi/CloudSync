@@ -2692,13 +2692,14 @@
       let restoreCount = 0
       let protectedCount = 0
       const normalized = items.map((item) => {
+        const id = item.id ?? item.item_id
         const isProtected = Boolean(item.protected || item.protection_reason)
         const canDelete = !isProtected && item.can_delete !== false
         const canRestore = item.can_restore !== false
         if (isProtected) protectedCount += 1
         if (canDelete) deleteCount += 1
         if (canRestore) restoreCount += 1
-        return { ...item, protected: isProtected, can_delete: canDelete, can_restore: canRestore }
+        return { ...item, id, protected: isProtected, can_delete: canDelete, can_restore: canRestore }
       })
       return {
         items: normalized,
@@ -2966,7 +2967,10 @@
     function syncHeaders(mutating = false, extra = {}) {
       const h = { ...extra }
       if (auth) h.Authorization = auth
-      if (mutating && syncState.csrfToken) h['X-CloudSync-CSRF'] = syncState.csrfToken
+      if (mutating) {
+        if (!syncState.csrfToken) syncState.csrfToken = newRequestId('csrf')
+        h['X-CloudSync-CSRF'] = syncState.csrfToken
+      }
       return h
     }
 
@@ -3047,11 +3051,31 @@
         : 'border'
     }
 
+    function normalizeCapabilities(raw) {
+      if (!raw || typeof raw !== 'object') return {}
+      const flag = (v) => (v && typeof v === 'object' ? Boolean(v.supported) : v)
+      const out = { ...raw }
+      if ('history' in raw) out.history = Boolean(flag(raw.history))
+      if ('preprocessors' in raw || 'preprocessor' in raw) out.preprocessors = Boolean(flag(raw.preprocessors ?? raw.preprocessor))
+      if ('on_demand_cache' in raw) out.on_demand_cache = Boolean(flag(raw.on_demand_cache))
+      if ('conflict_resolution' in raw && typeof raw.conflict_resolution === 'object') {
+        const cr = Boolean(raw.conflict_resolution.supported)
+        if (!('allow_replace_local' in raw)) out.allow_replace_local = cr
+        if (!('allow_replace_remote' in raw)) out.allow_replace_remote = cr
+        if (!('conflict_keep_remote' in raw)) out.conflict_keep_remote = cr
+        if (!('conflict_keep_local' in raw)) out.conflict_keep_local = cr
+      }
+      if ('delete' in raw && typeof raw.delete === 'object' && !('allow_delete' in raw)) {
+        out.allow_delete = Boolean(raw.delete.supported)
+      }
+      return out
+    }
+
     function applySnapshot(snap) {
       if (!snap || typeof snap !== 'object') return
       syncState.enabled = true
       if (snap.workspace_id) syncState.workspaceId = snap.workspace_id
-      if (snap.name) syncState.name = snap.name
+      if (snap.name || snap.display_name) syncState.name = snap.name || snap.display_name
       if (snap.state) syncState.state = snap.state
       if (snap.generation != null) syncState.generation = String(snap.generation)
       if (snap.sequence != null) syncState.sequence = Number(snap.sequence) || 0
@@ -3061,13 +3085,34 @@
       if (snap.csrf_token) syncState.csrfToken = String(snap.csrf_token)
       if (snap.quota) syncState.quota = snap.quota
       if (snap.limits) syncState.limits = clampTransferLimits(snap.limits)
-      if (snap.capabilities) syncState.capabilities = snap.capabilities
+      if (snap.capabilities) syncState.capabilities = normalizeCapabilities(snap.capabilities)
       if (snap.preprocess) syncState.preprocess = snap.preprocess
       if (snap.exclusions) syncState.exclusions = snap.exclusions
-      if (Array.isArray(snap.activities)) syncState.activities = snap.activities
+      if (Array.isArray(snap.activities)) {
+        syncState.activities = snap.activities
+      } else if (Array.isArray(snap.active_transfers)) {
+        syncState.activities = snap.active_transfers.map((t) => ({
+          id: t.transfer_id || t.id,
+          title: t.path || t.transfer_id,
+          path: t.path,
+          kind: t.direction || 'transfer',
+          stage: t.phase || 'active',
+          stage_label: t.phase || '传输中',
+          detail: t.error || (t.bytes_total ? format(Number(t.bytes_done || 0)) + ' / ' + format(Number(t.bytes_total)) : ''),
+          retry_in_secs: t.retry_at || 0,
+        }))
+      }
       if (Array.isArray(snap.problems)) {
-        syncState.problems = snap.problems
-        syncState.rolledProblems = rollupProblems(snap.problems)
+        const normalizedProblems = snap.problems.map((p) => ({
+          ...p,
+          workspace_id: p.workspace_id || syncState.workspaceId,
+          category: p.category || p.kind || 'general',
+          stage: p.stage || p.kind || '',
+          title: p.title || p.message || '同步问题',
+          paths: Array.isArray(p.paths) ? p.paths : (p.path ? [p.path] : []),
+        }))
+        syncState.problems = normalizedProblems
+        syncState.rolledProblems = rollupProblems(normalizedProblems)
       }
       if (Array.isArray(snap.decision_batches)) {
         syncState.decisionBatches.clear()
@@ -3418,7 +3463,7 @@
             batch_id: batch.batch_id,
             expected_revision: Number(batch.revision ?? 0),
             item_ids: ids,
-            action: 'delete',
+            choice: 'sync_delete',
           })
           modal.close()
         },
@@ -3435,7 +3480,7 @@
             batch_id: batch.batch_id,
             expected_revision: Number(batch.revision ?? 0),
             item_ids: ids,
-            action: 'restore',
+            choice: 'restore',
           })
           modal.close()
         },
@@ -3445,7 +3490,7 @@
     }
 
     function openConflictModal(batch) {
-      const items = Array.isArray(batch.items) ? batch.items : []
+      const items = (Array.isArray(batch.items) ? batch.items : []).map((it) => ({ ...it, id: it.id ?? it.item_id }))
       const choices = filterConflictChoices(syncState.capabilities)
       const sel = el('select', { id: 'conflictChoice', 'aria-label': '冲突处理方式' },
         ...choices.map((c) => el('option', { value: c.value, selected: c.value === 'details' }, c.label))

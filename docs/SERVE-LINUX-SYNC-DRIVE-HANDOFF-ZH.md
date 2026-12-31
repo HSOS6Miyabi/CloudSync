@@ -1,6 +1,6 @@
 # Linux 上的 CloudSync Serve 同步盘 WebUI 交接与待办
 
-**状态为需求设计，尚未实现或验收。** 接手者先阅读[现有 Serve 使用说明](serve.md)、[共享调度与能力表](TRANSFER-AND-EXPLORER-V9-ZH.md)、[同步问题处理流程](SYNC-ONE-CLICK-RECOVERY-ZH.md)和[新增存储后端](ADDING_A_STORAGE_BACKEND.md)。本文的页面、路由名、字段和交付顺序是建议设计，禁止把它们直接列为现版本已支持的选项。
+**2026-12-31 进度更新**：已在 Windows 开发环境完成 P0-A/B/C、P1-A/B 的代码实现与隔离验证（`src/serve/sync_drive/`、`src/serve/index.html`、`deploy/systemd/cloudsync-serve.service`、`tests/serve_sync_drive_api.rs`、`tests/serve_sync_drive.cjs`），并完成前后端 `/_cloudsync/sync/v1` JSON 字段对齐；**真实 Linux 主机运行、`systemd` 实装、Linux `io_uring` 实盘执行及 `SIGTERM` 排空仍待在 Linux 环境验收**。接手者先阅读[现有 Serve 使用说明](serve.md)、[共享调度与能力表](TRANSFER-AND-EXPLORER-V9-ZH.md)、[同步问题处理流程](SYNC-ONE-CLICK-RECOVERY-ZH.md)和[新增存储后端](ADDING_A_STORAGE_BACKEND.md)。
 
 ## 目标和第一版边界
 

@@ -1,5 +1,7 @@
 # CloudSync 交接手册（2026-12-26）
 
+**2026-12-31 并行收口更新（基线 `f238e83` 之上）**：已完成 OneDrive/Google Drive（含修复 Windows IOCP 临时上传 `os error 32` 与 Google Drive 空目录删除日志）、CloudSync Server/Direct/双本地/Restic 决策回环验收、Linux `cloudsync serve` 同步盘 WebUI + `/_cloudsync/sync/v1` API + `systemd` 示例、`PIPE=2` 与 Linux `io_uring` 加固以及 Windows 安装器/契约自检。仍待外部物理环境的项目：本机普通权限崩溃 `0xC0000409` 转储分析、干净 Windows 虚拟机全局安装/升级/卸载/降权启动、真实云账号与外部 SSH/FTP 服务、Linux 实机 `io_uring` / `systemd` 运行、签名 Resident Worker 打包及最终代码签名发行，另记录既有失败 `server_shared_companion_multiprocess::multiprocess_wps_memory_companion_no_durable_index_and_hold`（退出码 `81` `WpsMediaHold::Waiting`）。
+
 最新 WPS 分块、真实 EXE 样本与公共上传进度见[故障复盘和接口说明](WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md)。分块的明确拒绝、未收到响应和提交待核对必须分别处理。
 
 后续变更见[传输并行度、按需进度、父目录警告与按状态显示的菜单](TRANSFER-AND-EXPLORER-V9-ZH.md)。涉及并发、能力和验收范围时以后续记录为准。

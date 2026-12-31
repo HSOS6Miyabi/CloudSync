@@ -101,7 +101,7 @@
 - **哈希钉死脚本**：`windows/installer/Validate-ShellGeneration.ps1`、`register-shell-machine.ps1`、`Initialize-MachineRegistration.ps1` 按 SHA-256 锁定，以防止管理员安装器执行期间发生脚本篡改或 TOCTOU 提权；修改它们或向 `CloudSyncMachine.iss` 加 `[Files]` 时，必须同步更新哈希钉死值并通过 `windows-machine-stream-hash.ps1` 与 `windows-machine-installer-smoke.ps1`。
 - **严禁提权强杀/重启 `explorer.exe`**；重装必须保留 `MachineRegistrationV1\S-*\*.pending` 见证；外层 `SetupLdr` 必须保持 `requireAdministrator`。
 - **CFAPI 铁律**：本地监听（`Observer`）必不可少；新建目录及选定根目录必须在 Pass-1 标记 `InSync`（`FILE_SHARE_DELETE`）；父目录用 `!rules.excludes(p)`；`<root>\.cloudsync-work\index` 走 `workspace_paths.rs`。
-- **WinUI 铁律**：仅用 `ThemeResource` 画刷；每个 `ContentDialog::ShowAsync()` 必须持 `ModalDialogGuard`/`BoolScopeGuard`；单一顶部 `InfoBar` 报错且不露原始 `[stage/code]`；不得出现没有“强制移除”兜底的死胡同窗口；`ui_language.h` 零重复键；保留图标资源 `#101`、`#201–#245`、`#250–#260` 及 `Assert-ExplorerBounds`；修改 `.ico` 依赖须保持 `app.rc` 的 `OBJECT_DEPENDS`。
+- **WinUI 铁律**：仅用 `ThemeResource` 画刷；每个 `ContentDialog::ShowAsync()` 必须持 `ModalDialogGuard`/`BoolScopeGuard`；单一顶部 `InfoBar` 报错且不露原始 `[stage/code]`；不得出现没有“强制移除”兜底的死胡同窗口；`ui_language.h` 零重复键；保留图标资源 `#101`、`#201–#245`、`#250–#260` 及 `Assert-ExplorerBounds`；修改 `.ico` 依赖须保持 `app.rc` 的 `OBJECT_DEPENDS`；**所有 WebView2 实例（当前及以后新增）必须统一复用共享数据目录 `%LOCALAPPDATA%\CloudSync\WpsLogin`（其下 `EBWebView`，为兼容性保留目录名 `WpsLogin`），启动时统一调用 `configure_shared_webview2_user_data_folder()`，禁止为单个实例或功能另建数据目录**。
 - **大文件分块（V2 Split）自定义大小**：分片大小必须为 `4 MiB` 的正整数倍（`4 MiB ..= 4 GiB`），且触发阈值 `>=` 分片大小。
 
 ## 常用构建与验证命令

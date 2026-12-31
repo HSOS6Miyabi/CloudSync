@@ -3546,6 +3546,9 @@ mod windows_cloud {
     include!("support/wps_desktop_reconnect.rs");
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    include!("support/wps_shell_overlap_preflight.rs");
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
     #[test]
     fn wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move() -> anyhow::Result<()> {
         if !live(){return Ok(());}

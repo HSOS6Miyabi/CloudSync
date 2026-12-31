@@ -78,3 +78,30 @@
 | 范围外 `.lnk` 实窗图标 | 非视觉：`cfapi-evidence-v12/v12-scope-shortcut-link-badge-novisual.log`（`TEST_EXIT=0`）。实窗：`explorer-early/scope-f424bab9d321433b90983be83109a23e/manifest.json`（`OBS_EXIT=0`，`1 passed; 0 failed`），`Snow Shot`、`compare.txt`、`outside-folder` 均可见排除图标（⊖），`Team` 显示云朵，`shortcut_opened=false`。测试二进制：`rust-opt-tests/debug/build/cloudsync/0a2f8ebf212d902f/out/wps_cloud_files-0a2f8ebf212d902f.exe`。 |
 | 988 MiB 无 F5 上传进度 | `explorer-early/upload-ed756818-4dbb-4f16-887d-bc2e7ab620ab/manifest.json`（使用预编优化测试二进制 `95a82b898e1267ed`，耗时 136 秒，`1 passed; 0 failed`）。同一未选中窗口、无 F5 下，`sample-01`（1.41% / 14.6 MB）即出现蓝色进度条，`sample-08`（8.10%）、`sample-50`（50.87%）持续推进，`sample-100` 切为绿勾并清除进度。父目录 `Team` 独立读回 `progress_u32=50,100`、`sync_status=1540`（`team-parent-transfer-50.txt`）。 |
 | 在线 ZIP 外部复制（`IFileOperation` 与 `CopyFileExW` 边界） | `IFileOperation` 复测通过：`cfapi-evidence-v12/v12-zip-shell-copy-post-link-fix.log`（二进制 `0a2f8ebf212d902f`，`TEST_EXIT=0`，`sink=true`，进度 1024..2050/2050）。在 Windows Server 2025 24H2（Build 26100.33650）上，`CopyFileExW` 仅在「预读 160 KiB 尾段 + 文件尾未 4 KiB 对齐（`32 MiB + 118 B`）+ `CF_HYDRATION_POLICY_PROGRESSIVE`」组合下于 `33,554,432 / 33,554,550` 处返回 `os error 379`（所有 `cf-fetch` 均返回 `hr=00000000`，报错后文件属性已转为 `0x20`，同文件再次 `CopyFileExW`、`fs::copy` 与尾段直读均立即成功）；无尾段预读的全在线 `32 MiB + 118 B` 文件和精确 4 KiB 对齐的 `32 MiB` 预读尾段文件下，`CopyFileExW` 均直接通过。 |
+
+## 0.1.4 `cloudsync.exe.53412.dmp` 崩溃根因与修复
+
+通过匹配 `v14-linkfix-symbols/cloudsync.pdb`（PE 时间戳 `6B363738`）分析 `cloudsync.exe.53412.dmp`（PID `53412`，检查点 `shell`，退出码 `0xC0000409`）：
+
+1. `cloudsync!cs_connect`（`native/cloud.cpp`）调用 `cs_shell_register_with_outcome`（`native/shell.cpp`）进入 WinRT `StorageProviderSyncRootManager::Register(info)`。
+2. `windows.storage.dll!CSyncRootManagerStatics::Register`（`onecoreuap\shell\windows.storage\storageproviderregistration.cpp`）在 `0x30d` 行挂起 `wil::ScopeExit` 回滚 lambda（调用 `RemoveStorageProviderInfo(id)` 并带 `THROW_IF_FAILED`）。
+3. `0x311` 行调用 `CSyncRootManagerCache::SetUserSyncRoot(id, path)` 返回 `0x80070005`（`E_ACCESSDENIED`，可能源于当前用户 SID 下存在重叠 `UserSyncRoots` / `PendingRedirectionUserSyncRoots` 项，或此前提权注册留下的键对普通用户无写/删权限）。
+4. 栈展开期间 `~ScopeExitFn` 调用 `RemoveStorageProviderInfo(id)` 再次返回 `0x80070005` 并抛异常，触发 `std::terminate()` → `ucrtbase!abort()` → `int 29h`（`0xC0000409`）。C++ `try/catch` 无法捕获析构期的 `std::terminate()`。
+
+修复措施：
+
+- 在 `native/shell.cpp` 新增 `sync_root_register_preflight`，并接入 `cs_shell_register_with_outcome` 与 `native/shell_joint_v3_production.inc` 的 fresh/rejoin `Register()` 之前：
+  - 先检查 `HKLM\Software\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager` 的建子键权限及已有同名键整棵子树的写/删权限；
+  - 仅读取当前用户 SID 在其他子键 `UserSyncRoots` / `PendingRedirectionUserSyncRoots` 下的值（不枚举或读取其他用户 SID），以路径边界安全的词法与最终路径/文件 ID 校验重叠同步根；
+  - 检测到重叠时跳过 WinRT `Register()` 并返回 `E_ACCESSDENIED`（避免 `0xC0000409`；自身旧键重叠时保留现有 CFAPI 回退，外部重叠与显式 V2 严格拒绝）。
+- 检测到 `ExistingKeyLocked` 或 `ParentAccessDenied` 时，`try_auto_elevated_sync_root_acl_repair` 在非提权、交互会话、正式 `cloudsync.exe`（排除测试/CI 环境及 `CLOUDSYNC_NO_AUTO_ELEVATE`）下每键仅发起一次 UAC，运行隐藏子命令 `repair-sync-root-acl --root ... --sid ...`（`cs_shell_repair_sync_root_acl`），仅给 `CloudSync!<SID>!<vol>-<fileId>` 键补授当前用户 SID 权限，不改写父键 DACL，不让桌面端或同步代理长期提权。
+- 同步将桌面端所有 WebView2 实例统一配置为共享 `%LOCALAPPDATA%\CloudSync\WpsLogin`（`EBWebView`，为兼容保留原目录名），在 `windows/main.cpp` 的 `wWinMain` 启动时统一调用 `configure_shared_webview2_user_data_folder()`，并已写入 `AGENTS.md` 与 `docs/MAINTENANCE_AND_GOTCHAS.md`。
+
+验证回执：
+
+- `windows_cloud::wps_shell_register_overlap_preflight_returns_access_denied_without_crash`：通过（0.93 s，确认重叠子目录在 V1/V2 下均返回 `0x80070005` 且无崩溃、无残留键，前缀相似兄弟目录 `workspace2` 正常注册并注销，非提权下 `repair_sync_root_acl` 拒绝系统 SID 与普通调用且不弹 UAC）。
+- `windows_cloud::wps_desktop_reconnect_existing_placeholders`：通过（3.57 s，普通权限首次连接 + 3 次重连并正常断开）。
+- `tests/serve.cjs` 与 `tests/serve_stream.cjs`：均返回 0。
+- `tests/transfer-io-policy.ps1`、`tests/no-classic-notifications.ps1`、`tests/windows-machine-installer-smoke.ps1 -SelfTest`（91 项）：均返回 0。
+- `CloudSyncDesktop.exe` Release（含统一 WebView2 数据目录）：VS18 CMake 增量重编通过（`GUI_BUILD_EXIT=0`，9,685,504 字节）。
+- 边界说明：本机隔离环境不弹 UAC，实际提权修复流程及用户原机 `SyncRootManager` 残留键仍需在用户机上用新安装包验证。

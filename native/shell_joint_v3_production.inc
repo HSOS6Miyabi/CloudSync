@@ -350,6 +350,11 @@ extern "C" int32_t cs_shell_register_fresh_joint_v3(const wchar_t* root,const ui
            !joint_v3_directory_empty_verified(root,held.h,expected_volume,expected_file)||
            !joint_v3_registry_key_absent(id))return E_ACCESSDENIED;
 
+        HRESULT preflight_hr=S_OK;
+        if(sync_root_register_preflight(id,root,preflight_hr)!=PreflightOutcome::Ok){
+            return FAILED(preflight_hr)?preflight_hr:E_ACCESSDENIED;
+        }
+
         *pre_register_failure=0;
         operation="register fresh V3 sync root";
         if(cold_cf_volume){
@@ -923,6 +928,11 @@ extern "C" int32_t cs_shell_rejoin_retired_joint_v3(
            !identity(held.h,expected_volume,expected_file)||
            !joint_v3_plain_tree_verified(std::filesystem::path(root),0)||
            !joint_v3_registry_key_absent(id))return E_ACCESSDENIED;
+
+        HRESULT preflight_hr=S_OK;
+        if(sync_root_register_preflight(id,root,preflight_hr)!=PreflightOutcome::Ok){
+            return FAILED(preflight_hr)?preflight_hr:E_ACCESSDENIED;
+        }
 
         *pre_register_failure=0;
         operation="rejoin retired V3 sync root";

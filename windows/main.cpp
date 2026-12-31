@@ -163,6 +163,19 @@ std::wstring local_app_data(){
     if(!n||n>=32768)throw std::runtime_error("LOCALAPPDATA unavailable");
     return std::wstring(buffer,n);
 }
+// All WebView2 instances share the existing WpsLogin directory (EBWebView) for
+// compatibility so CloudSync never spawns per-instance WebView2 data folders.
+inline fs::path shared_webview2_user_data_folder(){
+    return fs::path(local_app_data())/L"CloudSync"/L"WpsLogin";
+}
+inline void configure_shared_webview2_user_data_folder(){
+    try{
+        auto folder=shared_webview2_user_data_folder();
+        std::error_code ec;
+        fs::create_directories(folder,ec);
+        SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER",folder.c_str());
+    }catch(...){}
+}
 fs::path executable_dir(){
     wchar_t buffer[32768];auto n=GetModuleFileNameW(nullptr,buffer,32768);
     if(!n||n>=32768)throw std::runtime_error("executable path unavailable");
@@ -9937,9 +9950,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!s||s->closed||wps_busy(s)||wpsLoginOpen)co_return;
         auto lifetime=get_strong();
         try{
-            auto folder=(fs::path(local_app_data())/L"CloudSync"/L"WpsLogin");
-            fs::create_directories(folder);
-            SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER",folder.c_str());
+            configure_shared_webview2_user_data_folder();
             wpsLoginWindow=Window();wpsLoginWindow.Title(ui::htr(L"Sign in to WPS 365"));
             wpsLoginWindow.SystemBackdrop(MicaBackdrop());
             auto rootGrid=Grid();row_def(rootGrid,GridUnitType::Auto);row_def(rootGrid,GridUnitType::Star);row_def(rootGrid,GridUnitType::Auto);
@@ -16863,6 +16874,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     if((freshWorkspaceSetupRequested||newWorkspaceNameRequested)&&(!strictly_absent_workspace_name(profileId)||query_workspace_retirement(profileId)!=WorkspaceRetireStatus::unregistered)){CloseHandle(instance);if(presence)CloseHandle(presence);MessageBoxW(nullptr,ui::chinese()?L"新工作区名称已变化，未开始设置。请选择其他名称。":L"The new workspace name changed; setup did not start. Choose a different name.",L"CloudSync",MB_ICONWARNING);return 1;}
     int result=0;
     try{
+        configure_shared_webview2_user_data_folder();
         trace("main: initialize apartment");
         PACKAGE_VERSION minVersion{};
         check_hresult(MddBootstrapInitialize2(0x00010008,L"",minVersion,0x0010));
