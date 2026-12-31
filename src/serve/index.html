@@ -13,13 +13,101 @@
       --teal: #117662;
       --light: #edf6f2;
       --warn: #b86a18;
+      --warn-bg: #fff8ee;
+      --warn-border: #ecd2b0;
       --bad: #b93e36;
+      --bad-bg: #fdf1f0;
+      --bad-border: #ecc1bd;
+      --ok: #137352;
+      --ok-bg: #ebf7f1;
+      --ok-border: #bfe0cf;
+      --info: #2d6699;
+      --info-bg: #eef5fc;
+      --info-border: #c5dcf0;
+      --bg: #f6f8f7;
+      --surface: #ffffff;
+      --surface-alt: #f7f9f8;
+      --surface-hover: #f9fbfa;
+      --input-border: #dfe7e4;
+      --hero-bg: linear-gradient(104deg, #deeee7, #e9f2e6 52%, #fcf0d9);
+      --hero-sub: #486c61;
       color: var(--ink);
-      background: #f6f8f7;
+      background: var(--bg);
       font:
         14px/1.55 'Segoe UI',
         'Microsoft YaHei',
         sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #e4eeea;
+        --soft: #9bb3ab;
+        --line: #293c36;
+        --teal: #34b494;
+        --light: #1e3730;
+        --warn: #f0ab58;
+        --warn-bg: #3a2b18;
+        --warn-border: #6c4d24;
+        --bad: #f07b72;
+        --bad-bg: #3c1f1d;
+        --bad-border: #70332f;
+        --ok: #4dd09e;
+        --ok-bg: #173329;
+        --ok-border: #265947;
+        --info: #78b3ec;
+        --info-bg: #192b3d;
+        --info-border: #2b4a69;
+        --bg: #101916;
+        --surface: #17231f;
+        --surface-alt: #1c2b26;
+        --surface-hover: #21322c;
+        --input-border: #314740;
+        --hero-bg: linear-gradient(104deg, #1b3830, #1f3329 52%, #352b1b);
+        --hero-sub: #a8c7bc;
+      }
+      header,
+      section,
+      dialog {
+        background: var(--surface);
+      }
+      input,
+      textarea,
+      select,
+      .border {
+        background: var(--surface-alt);
+        border-color: var(--input-border);
+      }
+      .row {
+        border-top-color: var(--line);
+      }
+      .row:hover,
+      .row:focus-within {
+        background: var(--surface-hover);
+      }
+      .row.selected {
+        background: #1d3930;
+      }
+      .labels,
+      .preview-body,
+      #searchBanner {
+        background: var(--surface-alt);
+      }
+      #batchBar {
+        background: #1b352d;
+        border-top-color: #2c5246;
+      }
+      .badge,
+      .quota {
+        background: rgba(23, 35, 31, 0.85);
+        border-color: var(--line);
+        color: var(--ink);
+      }
+      .share-item {
+        background: var(--surface-alt);
+      }
+      #drop {
+        background: #173329ee;
+      }
     }
     body,
     h1,
@@ -130,7 +218,7 @@
     #hero {
       position: relative;
       isolation: isolate;
-      background: linear-gradient(104deg, #deeee7, #e9f2e6 52%, #fcf0d9);
+      background: var(--hero-bg);
       border-radius: 21px;
       overflow: hidden;
       padding: 30px 36px;
@@ -149,7 +237,7 @@
       font-weight: 650;
     }
     #sub {
-      color: #486c61;
+      color: var(--hero-sub);
       margin-top: 6px;
       font-size: 13px;
     }
@@ -837,6 +925,243 @@
         transition: none;
       }
     }
+    /* Sync-drive & concurrent upload panel styles */
+    #syncBar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 18px;
+      margin-bottom: 16px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      box-shadow: 0 3px 14px #193e3305;
+    }
+    .sync-meta,
+    .sync-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .sync-ws-name {
+      font-weight: 650;
+      font-size: 14px;
+    }
+    .sync-detail {
+      font-size: 12px;
+      color: var(--soft);
+    }
+    .sync-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--line);
+      background: var(--surface-alt);
+      color: var(--soft);
+      white-space: nowrap;
+      flex: none;
+    }
+    .sync-chip.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok);
+    }
+    .sync-chip.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-border);
+      color: var(--warn);
+    }
+    .sync-chip.bad {
+      background: var(--bad-bg);
+      border-color: var(--bad-border);
+      color: var(--bad);
+    }
+    .sync-chip.syncing {
+      background: var(--info-bg);
+      border-color: var(--info-border);
+      color: var(--info);
+    }
+    .sync-chip.excluded,
+    .sync-chip.out-of-scope,
+    .sync-chip.paused {
+      background: var(--surface-alt);
+      border-color: var(--line);
+      color: var(--soft);
+    }
+    button.sync-chip {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+    }
+    .panel-drawer {
+      margin-bottom: 16px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 14px 18px;
+      box-shadow: 0 3px 14px #193e3305;
+    }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .panel-head h3 {
+      font-size: 15px;
+      font-weight: 650;
+    }
+    .panel-list {
+      display: grid;
+      gap: 8px;
+      max-height: 280px;
+      overflow: auto;
+    }
+    .task-card,
+    .problem-card {
+      display: grid;
+      gap: 6px;
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface-alt);
+      font-size: 13px;
+    }
+    .problem-card.bad {
+      border-color: var(--bad-border);
+      background: var(--bad-bg);
+    }
+    .problem-card.warn {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+    .task-top,
+    .problem-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .task-name {
+      font-weight: 600;
+      overflow-wrap: anywhere;
+      min-width: 0;
+      flex: 1;
+    }
+    .task-btns,
+    .problem-btns {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .task-btns button,
+    .problem-btns button,
+    .sync-actions button {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 8px;
+    }
+    .curve-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .curve-cell {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+    }
+    .decision-list {
+      display: grid;
+      gap: 8px;
+      max-height: 40vh;
+      overflow: auto;
+    }
+    .decision-item {
+      display: grid;
+      gap: 4px;
+      padding: 9px 11px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface-alt);
+      font-size: 12px;
+    }
+    .decision-item.protected {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
+    .decision-item-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .decision-preview {
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: var(--info-bg);
+      border: 1px solid var(--info-border);
+      color: var(--info);
+      font-size: 12px;
+    }
+    .pp-grid {
+      display: grid;
+      gap: 10px;
+    }
+    .pp-row {
+      display: grid;
+      gap: 4px;
+    }
+    .pp-note {
+      font-size: 12px;
+      color: var(--soft);
+    }
+    .pp-note.warn {
+      color: var(--warn);
+    }
+    .name-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .row-sync-badges {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+    .row-sync-badges:empty {
+      display: none;
+    }
+    @media (max-width: 760px) {
+      #syncBar,
+      .panel-drawer {
+        padding: 10px 12px;
+      }
+      .sync-actions {
+        width: 100%;
+      }
+    }
   </style>
   <header>
     <nav>
@@ -915,6 +1240,51 @@
       <h1>共享空间</h1>
       <p id="sub" role="status">正在读取目录…</p>
       <div id="statusBar" hidden></div>
+    </div>
+    <div id="syncBar" hidden role="region" aria-label="同步工作区状态">
+      <div class="sync-meta">
+        <span class="sync-ws-name" id="syncWsName"></span>
+        <span class="sync-chip" id="syncStateBadge"></span>
+        <span class="sync-detail" id="syncLastOk"></span>
+        <span class="sync-detail" id="syncQuota"></span>
+      </div>
+      <div class="sync-actions">
+        <button type="button" id="syncPauseBtn" class="border">暂停</button>
+        <button type="button" id="syncNowBtn" class="border">立即同步</button>
+        <button type="button" id="syncProblemsBtn" class="border">问题中心 <span id="syncProblemCount"></span></button>
+        <button type="button" id="syncActivityBtn" class="border">活动</button>
+        <button type="button" id="syncSettingsBtn" class="border">同步设置</button>
+      </div>
+    </div>
+    <div id="problemPanel" class="panel-drawer" hidden role="region" aria-label="统一问题中心">
+      <div class="panel-head">
+        <h3 id="problemTitle">问题与通知中心</h3>
+        <div class="group">
+          <button type="button" id="problemClearFilter" class="border" hidden>显示全部</button>
+          <button type="button" id="problemClose" class="border">收起</button>
+        </div>
+      </div>
+      <div id="problemList" class="panel-list"></div>
+    </div>
+    <div id="activityPanel" class="panel-drawer" hidden role="region" aria-label="同步活动">
+      <div class="panel-head">
+        <h3>活动与传输队列</h3>
+        <button type="button" id="activityClose" class="border">收起</button>
+      </div>
+      <div id="activityMeta" class="sync-detail" style="margin-bottom:8px"></div>
+      <div id="activityList" class="panel-list"></div>
+    </div>
+    <div id="uploadPanel" class="panel-drawer" hidden role="region" aria-label="上传队列">
+      <div class="panel-head">
+        <h3 id="uploadTitle">上传队列</h3>
+        <div class="group">
+          <span id="uploadBudget" class="sync-detail"></span>
+          <button type="button" id="uploadClearDone" class="border">清除已完成</button>
+          <button type="button" id="uploadClose" class="border">收起</button>
+        </div>
+      </div>
+      <div id="uploadCurve" class="curve-grid" hidden></div>
+      <div id="uploadList" class="panel-list" style="margin-top:8px"></div>
     </div>
     <section>
       <div class="tools">
@@ -1354,6 +1724,9 @@
         const parentDir = fullPath.includes('/') ? fullPath.slice(0, fullPath.lastIndexOf('/')) : ''
         nameText.append(el('small', {}, '/' + parentDir))
       }
+      const syncBadges = el('span', { class: 'row-sync-badges' })
+      if (syncState.enabled) renderRowSyncBadges(syncBadges, f, fullPath)
+      nameText.append(syncBadges)
       if (!f.dir) {
         a.onclick = (e) => {
           if (e.metaKey || e.ctrlKey || e.shiftKey) return
@@ -1612,6 +1985,10 @@
           account()
           render()
           loadInfo()
+          stopSyncEvents()
+          syncState.enabled = false
+          updateSyncBar()
+          discoverSyncWorkspace()
           return
         }
         const login = dialogVersion + 1
@@ -1648,6 +2025,7 @@
             account()
             render()
             loadInfo()
+            discoverSyncWorkspace()
             toast('已进入管理模式')
           }
         )
@@ -1667,6 +2045,7 @@
           account()
           render()
           loadInfo()
+          discoverSyncWorkspace()
         }
       } catch {
         toast('暂时无法确认登录状态')
@@ -1807,6 +2186,35 @@
       if (!f.dir && canPreview(f)) nodes.push(button('预览', 'eye', () => { modal.close(); openPreview(f, fullPath) }))
       if (f.dir) nodes.push(button('打包下载 ZIP', 'zip', () => downloadZip([fullPath])))
       if (searchMode) nodes.push(button('打开所在目录', 'move', () => { modal.close(); go(parent) }))
+      if (syncState.enabled) {
+        const meta = getSyncItemMeta(fullPath)
+        const exclActions = exclusionActionsFor(meta)
+        if (exclActions.includes('exclude')) {
+          nodes.push(button('排除同步', 'more', async () => { await sendSyncCommand({ kind: 'set_exclusion', path: fullPath }); modal.close() }))
+        } else if (exclActions.includes('unexclude')) {
+          nodes.push(button('移除手工同步排除', 'refresh', async () => { await sendSyncCommand({ kind: 'remove_exclusion', path: fullPath }); modal.close() }))
+        }
+        if (meta && meta.exclusion_reason) {
+          nodes.push(el('div', { class: 'pp-note' }, '范围说明：' + meta.exclusion_reason))
+        }
+        if (syncState.capabilities.history && !f.dir) {
+          nodes.push(button('版本历史', 'refresh', () => openHistoryModal(f, fullPath)))
+        }
+        if (syncState.capabilities.preprocessors) {
+          nodes.push(button('前处理设置', 'edit', () => openSettingsModal(fullPath)))
+        }
+        if (syncState.capabilities.on_demand_cache && !f.dir) {
+          if (meta?.cache_state === 'hydrated' && meta?.confirmed !== false) {
+            nodes.push(button('释放本地空间', 'trash', async () => { await sendSyncCommand({ kind: 'release_cache', path: fullPath }); modal.close() }))
+          } else if (meta?.cache_state === 'cloud_only') {
+            nodes.push(button('按需取回本地', 'download', async () => { await sendSyncCommand({ kind: 'hydrate_cache', path: fullPath }); modal.close() }))
+          }
+        }
+        const rollup = syncState.rolledProblems.byPath.get(fullPath)
+        if (rollup && rollup.count > 0) {
+          nodes.push(button('查看关联问题 (' + rollup.count + ')', 'eye', () => { modal.close(); openProblemCenter(fullPath) }))
+        }
+      }
       if (auth) {
         nodes.push(
           button('创建分享链接', 'link', () => openCreateShare(fullPath, f.dir)),
@@ -1957,74 +2365,1354 @@
       })
     }
 
-    async function upload(items) {
-      if (!auth || !loaded || !items.length || modal.open) return
-      const target = path
-      const currentEl = el('div', { id: 'current' })
-      const bar = el('progress', { max: 100, value: 0 })
-      const progressText = el('small', { id: 'progressText' })
-      const pauseBtn = el('button', { type: 'button', id: 'pause', hidden: true }, '暂停并保留进度')
-      dialog('上传文件', [currentEl, bar, progressText, pauseBtn])
-      const version = dialogVersion
-      $('cancel').textContent = '取消上传'
-      let xhr, stopped = false, committing = false, session, current, cache
-      const createdDirs = new Set()
-      const control = new AbortController()
+    // =========================================================================
+    // Shared Sync-Drive Core Helpers & Concurrent Upload Coordinator
+    // (Exposed on globalThis.__CLOUDSYNC_SYNC__ for automated verification.)
+    // =========================================================================
+    const UPLOAD_STAGE_LABELS = {
+      queued: '排队中',
+      uploading: '上传中',
+      received: '已接收',
+      persisted: '本地落盘',
+      verifying: '核对中',
+      confirmed: '远端已确认',
+      paused: '已暂停',
+      cancelled: '已取消',
+      failed: '失败',
+    }
+    const DEFAULT_TRANSFER_LIMITS = { files: 4, threads_per_file: 8, threshold_mib: 32, growth: 4 }
+    const CURVE_PREVIEW_MIB = [1, 100, 1000, 10000]
+
+    function clampTransferLimits(raw = {}) {
+      const n = (v, lo, hi, def) => {
+        const x = Math.trunc(Number(v))
+        return Number.isFinite(x) ? Math.max(lo, Math.min(hi, x)) : def
+      }
+      return {
+        files: n(raw.files, 1, 8, DEFAULT_TRANSFER_LIMITS.files),
+        threads_per_file: n(raw.threads_per_file, 1, 16, DEFAULT_TRANSFER_LIMITS.threads_per_file),
+        threshold_mib: n(raw.threshold_mib, 1, 4096, DEFAULT_TRANSFER_LIMITS.threshold_mib),
+        growth: n(raw.growth, 2, 16, DEFAULT_TRANSFER_LIMITS.growth),
+        upload_cap_reason: raw.upload_cap_reason || '',
+        download_cap_reason: raw.download_cap_reason || '',
+      }
+    }
+
+    // Exact match to src/transfer/limits.rs using BigInt integer division.
+    // Equivalent to: size < B ? 1 : min(T, 2 + floor(log_G(floor(size / B))))
+    function computeThreadsFor(sizeBytes, limits = {}) {
+      const cfg = clampTransferLimits(limits)
+      let size
+      try {
+        if (typeof sizeBytes === 'bigint') size = sizeBytes < 0n ? 0n : sizeBytes
+        else size = BigInt(Math.max(0, Math.floor(Number(sizeBytes) || 0)))
+      } catch {
+        size = 0n
+      }
+      const base = BigInt(cfg.threshold_mib) << 20n
+      const growth = BigInt(cfg.growth)
+      let ratio = size / base
+      let threads = 1
+      while (ratio !== 0n && threads < cfg.threads_per_file) {
+        threads += 1
+        ratio = ratio / growth
+      }
+      return threads
+    }
+
+    function previewThreadCurve(limits = {}) {
+      const cfg = clampTransferLimits(limits)
+      return CURVE_PREVIEW_MIB.map((mib) => ({
+        mib,
+        bytes: BigInt(mib) << 20n,
+        threads: computeThreadsFor(BigInt(mib) << 20n, cfg),
+      }))
+    }
+
+    function newRequestId(prefix = 'cmd') {
+      try {
+        if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+          return prefix + '-' + globalThis.crypto.randomUUID()
+        }
+      } catch {}
+      return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+    }
+
+    function createUploadCoordinator(options = {}) {
+      const getLimits = options.getLimits || (() => DEFAULT_TRANSFER_LIMITS)
+      const ensureDir = options.ensureDir || (async () => {})
+      const uploadFile = options.uploadFile || (async () => {})
+      const onAbort = options.onAbort || (async () => {})
+      const onChange = options.onChange || (() => {})
+      const onCompleteBatch = options.onCompleteBatch || (() => {})
+      const tasks = []
+      const activeTargets = new Set()
+      const dirPromises = new Map()
+      let activeCount = 0
+      let nextSeq = 1
+      let scheduled = false
+
+      function notify() {
+        onChange(tasks.slice())
+      }
+
+      async function ensureDirDedup(relDir, signal) {
+        const clean = String(relDir || '').replace(/^\/+|\/+$/g, '')
+        if (!clean) return
+        const parts = clean.split('/').filter(Boolean)
+        let acc = ''
+        for (const seg of parts) {
+          acc = acc ? acc + '/' + seg : seg
+          if (!dirPromises.has(acc)) {
+            const targetDir = acc
+            const p = Promise.resolve()
+              .then(() => ensureDir(targetDir, signal))
+              .catch((err) => {
+                dirPromises.delete(targetDir)
+                throw err
+              })
+            dirPromises.set(targetDir, p)
+          }
+          await dirPromises.get(acc)
+        }
+      }
+
+      function enqueue(items, baseTarget = '') {
+        const limits = clampTransferLimits(getLimits())
+        const added = []
+        for (const entry of items || []) {
+          const file = entry.file || entry
+          const relPath = String(entry.relPath || file?.webkitRelativePath || file?.name || '').replace(/^\/+/, '')
+          if (!relPath) continue
+          const relDir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : ''
+          const targetPath = baseTarget ? baseTarget + '/' + relPath : relPath
+          const size = Number(file?.size || 0)
+          const task = {
+            id: 'up-' + nextSeq++,
+            relPath,
+            relDir,
+            targetPath,
+            baseTarget,
+            file,
+            size,
+            lastModified: Number(file?.lastModified || 0),
+            session: null,
+            cacheKey: null,
+            abortController: null,
+            completedParts: new Map(),
+            progress: 0,
+            uploadedBytes: 0,
+            totalBytes: size,
+            stage: 'queued',
+            stageLabel: UPLOAD_STAGE_LABELS.queued,
+            status: 'queued',
+            error: '',
+            attempts: 0,
+            threadBudget: computeThreadsFor(size, limits),
+            paused: false,
+            cancelled: false,
+            createdAt: Date.now(),
+          }
+          tasks.push(task)
+          added.push(task)
+        }
+        notify()
+        pump()
+        return added
+      }
+
+      function setStage(task, stage, note = '') {
+        task.stage = stage
+        task.stageLabel = note || UPLOAD_STAGE_LABELS[stage] || stage
+        if (stage === 'confirmed') {
+          task.status = 'confirmed'
+          task.progress = 100
+          task.uploadedBytes = task.totalBytes
+        } else if (stage === 'paused') {
+          task.status = 'paused'
+        } else if (stage === 'cancelled') {
+          task.status = 'cancelled'
+        } else if (stage === 'failed') {
+          task.status = 'failed'
+        } else if (stage === 'queued') {
+          task.status = 'queued'
+        } else {
+          task.status = 'active'
+        }
+        notify()
+      }
+
+      function updateProgress(task, loadedBytes, stage) {
+        task.uploadedBytes = Math.max(0, Math.min(task.totalBytes || loadedBytes, loadedBytes))
+        // Never report 100% green before remote confirmation.
+        if (task.totalBytes > 0) {
+          const pct = (task.uploadedBytes * 100) / task.totalBytes
+          task.progress = stage === 'confirmed' ? 100 : Math.min(99, pct)
+        } else {
+          task.progress = stage === 'confirmed' ? 100 : 0
+        }
+        if (stage) setStage(task, stage)
+        else notify()
+      }
+
+      function pump() {
+        if (scheduled) return
+        scheduled = true
+        queueMicrotask(() => {
+          scheduled = false
+          const limits = clampTransferLimits(getLimits())
+          while (activeCount < limits.files) {
+            const next = tasks.find(
+              (t) => t.status === 'queued' && !t.paused && !t.cancelled && !activeTargets.has(t.targetPath)
+            )
+            if (!next) break
+            runTask(next, limits)
+          }
+          if (activeCount === 0 && !tasks.some((t) => t.status === 'queued' && !t.paused && !t.cancelled)) {
+            onCompleteBatch(tasks.slice())
+          }
+        })
+      }
+
+      async function runTask(task, limits) {
+        activeCount += 1
+        activeTargets.add(task.targetPath)
+        task.abortController = new AbortController()
+        task.error = ''
+        task.attempts += 1
+        task.threadBudget = computeThreadsFor(task.size, limits)
+        setStage(task, 'uploading')
+        try {
+          if (task.relDir) {
+            const fullDir = task.baseTarget ? task.baseTarget + '/' + task.relDir : task.relDir
+            await ensureDirDedup(fullDir, task.abortController.signal)
+          }
+          if (task.abortController.signal.aborted) return
+          await uploadFile(task, task.abortController.signal, {
+            setStage: (stage, note) => setStage(task, stage, note),
+            setProgress: (loaded, stage) => updateProgress(task, loaded, stage),
+            ensureDir: (d) => ensureDirDedup(d, task.abortController.signal),
+          })
+          if (task.cancelled) return
+          if (task.paused) {
+            setStage(task, 'paused')
+            return
+          }
+          if (task.stage !== 'confirmed') setStage(task, 'confirmed')
+        } catch (err) {
+          if (task.cancelled) {
+            setStage(task, 'cancelled')
+          } else if (task.paused) {
+            setStage(task, 'paused')
+          } else {
+            task.error = err?.message || String(err)
+            setStage(task, 'failed')
+          }
+        } finally {
+          task.abortController = null
+          activeTargets.delete(task.targetPath)
+          activeCount = Math.max(0, activeCount - 1)
+          notify()
+          pump()
+        }
+      }
+
+      function pause(taskId) {
+        const task = tasks.find((t) => t.id === taskId)
+        if (!task || task.status === 'confirmed' || task.status === 'cancelled') return false
+        if (task.stage === 'verifying') return false
+        task.paused = true
+        if (task.abortController) task.abortController.abort()
+        else setStage(task, 'paused')
+        return true
+      }
+
+      function resume(taskId) {
+        const task = tasks.find((t) => t.id === taskId)
+        if (!task || task.status === 'confirmed' || task.status === 'cancelled') return false
+        task.paused = false
+        task.error = ''
+        if (task.status !== 'active') setStage(task, 'queued')
+        pump()
+        return true
+      }
+
+      function retry(taskId) {
+        const task = tasks.find((t) => t.id === taskId)
+        if (!task || (task.status !== 'failed' && task.status !== 'cancelled' && task.status !== 'paused')) return false
+        task.paused = false
+        task.cancelled = false
+        task.error = ''
+        setStage(task, 'queued')
+        pump()
+        return true
+      }
+
+      async function cancel(taskId) {
+        const task = tasks.find((t) => t.id === taskId)
+        if (!task || task.status === 'confirmed' || task.status === 'cancelled') return false
+        if (task.stage === 'verifying') return false
+        task.cancelled = true
+        task.paused = false
+        const ctrl = task.abortController
+        if (ctrl) ctrl.abort()
+        setStage(task, 'cancelled')
+        try {
+          await onAbort(task)
+        } catch {}
+        pump()
+        return true
+      }
+
+      function clearFinished() {
+        for (let i = tasks.length - 1; i >= 0; i--) {
+          if (tasks[i].status === 'confirmed' || tasks[i].status === 'cancelled') {
+            tasks.splice(i, 1)
+          }
+        }
+        notify()
+      }
+
+      return {
+        enqueue,
+        pause,
+        resume,
+        retry,
+        cancel,
+        clearFinished,
+        getTasks: () => tasks.slice(),
+        getActiveCount: () => activeCount,
+        getDirCacheSize: () => dirPromises.size,
+      }
+    }
+
+    function normalizeMissingBatch(batch) {
+      const items = Array.isArray(batch?.items) ? batch.items : []
+      let deleteCount = 0
+      let restoreCount = 0
+      let protectedCount = 0
+      const normalized = items.map((item) => {
+        const isProtected = Boolean(item.protected || item.protection_reason)
+        const canDelete = !isProtected && item.can_delete !== false
+        const canRestore = item.can_restore !== false
+        if (isProtected) protectedCount += 1
+        if (canDelete) deleteCount += 1
+        if (canRestore) restoreCount += 1
+        return { ...item, protected: isProtected, can_delete: canDelete, can_restore: canRestore }
+      })
+      return {
+        items: normalized,
+        total: normalized.length,
+        deleteCount,
+        restoreCount,
+        protectedCount,
+        needsCheckbox: normalized.length > 1,
+        deleteLabel: '同步删除 ' + deleteCount + ' 项',
+        restoreLabel: '恢复 ' + restoreCount + ' 项',
+      }
+    }
+
+    function filterConflictChoices(capabilities = {}) {
+      const readonly = capabilities.readonly === true
+      const allowReplaceLocal = !readonly && capabilities.allow_replace_local !== false && capabilities.conflict_keep_remote !== false
+      const allowReplaceRemote = !readonly && capabilities.allow_replace_remote !== false && capabilities.conflict_keep_local !== false
+      const choices = [
+        { value: 'details', label: '查看详情' },
+        { value: 'keep_both', label: '都保留' },
+      ]
+      if (allowReplaceLocal && allowReplaceRemote) {
+        choices.push({ value: 'keep_latest', label: '保留最新的' })
+      }
+      if (allowReplaceLocal) {
+        choices.push({ value: 'keep_remote', label: '只保留远端' })
+      }
+      if (allowReplaceRemote) {
+        choices.push({ value: 'keep_local', label: '只保留本地' })
+      }
+      return choices
+    }
+
+    // Matches src/sync_decision.rs Item::decide:
+    // Whole-second ties or unknown timestamps MUST keep both versions.
+    function resolveConflictChoice(item, choice) {
+      if (choice !== 'keep_latest') return choice
+      const localRaw = Number(item?.local_time ?? item?.local_mtime ?? 0)
+      const remoteRaw = Number(item?.remote_time ?? item?.remote_mtime ?? 0)
+      if (!Number.isFinite(localRaw) || !Number.isFinite(remoteRaw) || localRaw <= 0 || remoteRaw <= 0) {
+        return 'keep_both'
+      }
+      const localSec = Math.trunc(localRaw)
+      const remoteSec = Math.trunc(remoteRaw)
+      if (localSec === remoteSec) return 'keep_both'
+      return localSec > remoteSec ? 'keep_local' : 'keep_remote'
+    }
+
+    function previewConflictBatch(items, choice) {
+      let keepLocal = 0
+      let keepRemote = 0
+      let keepBoth = 0
+      const perItem = (items || []).map((item) => {
+        const effective = resolveConflictChoice(item, choice)
+        if (effective === 'keep_local') keepLocal += 1
+        else if (effective === 'keep_remote') keepRemote += 1
+        else if (effective === 'keep_both') keepBoth += 1
+        return { id: item.id, path: item.path, effective }
+      })
+      return { keepLocal, keepRemote, keepBoth, perItem }
+    }
+
+    function buildConflictPayload({ generation, batchId, expectedRevision, itemIds, choice, requestId }) {
+      return {
+        kind: 'resolve_conflicts',
+        request_id: requestId || newRequestId('conflict'),
+        generation: generation || '',
+        batch_id: batchId || '',
+        expected_revision: Number(expectedRevision ?? 0),
+        item_ids: Array.isArray(itemIds) ? itemIds.slice() : [],
+        choice,
+      }
+    }
+
+    function ancestorPathsOf(relPath) {
+      const clean = String(relPath || '').replace(/^\/+|\/+$/g, '')
+      const out = ['']
+      if (!clean) return out
+      const segs = clean.split('/').filter(Boolean)
+      let acc = ''
+      for (const seg of segs) {
+        acc = acc ? acc + '/' + seg : seg
+        out.push(acc)
+      }
+      return out
+    }
+
+    function severityRank(sev) {
+      if (sev === 'error' || sev === 'bad' || sev === 'critical') return 2
+      if (sev === 'warning' || sev === 'warn' || sev === 'conflict' || sev === 'missing') return 1
+      return 0
+    }
+
+    function canonicalSeverity(sev) {
+      const r = severityRank(sev)
+      return r === 2 ? 'error' : r === 1 ? 'warning' : 'info'
+    }
+
+    function rollupProblems(problems) {
+      const dedup = new Map()
+      for (const p of Array.isArray(problems) ? problems : []) {
+        if (!p || p.resolved) continue
+        const ws = p.workspace_id || ''
+        const cat = p.category || p.kind || 'unknown'
+        const bid = p.batch_id || ''
+        const stage = p.stage || ''
+        const key = ws + '|' + cat + '|' + bid + '|' + stage
+        const sev = canonicalSeverity(p.severity || (cat === 'conflict' || cat === 'missing' ? 'warning' : 'error'))
+        const prev = dedup.get(key)
+        if (!prev || severityRank(sev) > severityRank(prev.severity) || Number(p.revision || 0) >= Number(prev.revision || 0)) {
+          dedup.set(key, { ...p, _key: key, category: cat, severity: sev })
+        }
+      }
+      const items = Array.from(dedup.values())
+      const byPath = new Map()
+      for (const item of items) {
+        const paths = Array.isArray(item.paths) && item.paths.length
+          ? item.paths
+          : [item.path || '']
+        const touched = new Set()
+        for (const p of paths) {
+          for (const anc of ancestorPathsOf(p)) touched.add(anc)
+        }
+        for (const anc of touched) {
+          let slot = byPath.get(anc)
+          if (!slot) {
+            slot = { severity: 'info', count: 0, errorCount: 0, warningCount: 0, keys: [] }
+            byPath.set(anc, slot)
+          }
+          slot.count += 1
+          slot.keys.push(item._key)
+          if (item.severity === 'error') slot.errorCount += 1
+          else if (item.severity === 'warning') slot.warningCount += 1
+          slot.severity = slot.errorCount > 0 ? 'error' : slot.warningCount > 0 ? 'warning' : 'info'
+        }
+      }
+      return { items, byPath }
+    }
+
+    function errorActionsFor(codeOrCategory) {
+      const c = String(codeOrCategory || '').toLowerCase()
+      if (c.includes('upload_unconfirmed') || c.includes('commit_unknown') || c.includes('verify')) {
+        return [{ action: 'verify_upload', label: '核对上传并继续' }]
+      }
+      if (c.includes('auth') || c.includes('unauth') || c.includes('401') || c.includes('login')) {
+        return [{ action: 'relogin', label: '重新登录' }]
+      }
+      if (c.includes('quota') || c.includes('space') || c.includes('enospc') || c.includes('507')) {
+        return [{ action: 'check_space', label: '检查可用空间' }]
+      }
+      if (c.includes('preprocess') || c.includes('rule') || c.includes('config') || c.includes('policy')) {
+        return [{ action: 'check_preprocess', label: '检查前处理设置' }]
+      }
+      if (c.includes('conflict') || c.includes('missing')) {
+        return [{ action: 'open_decision', label: '查看详情' }]
+      }
+      return [{ action: 'retry', label: '立即重试' }]
+    }
+
+    function validateChunkConfig(chunkMiB, thresholdMiB) {
+      const chunk = Number(chunkMiB)
+      const thresh = Number(thresholdMiB)
+      if (!Number.isInteger(chunk) || chunk < 4 || chunk > 4096 || chunk % 4 !== 0) {
+        return '分块大小必须是 4 MiB 的正整数倍（4 MiB – 4 GiB）'
+      }
+      if (!Number.isInteger(thresh) || thresh < chunk) {
+        return '分块触发阈值必须大于或等于分块大小'
+      }
+      return ''
+    }
+
+    function exclusionActionsFor(meta) {
+      if (!meta) return []
+      const scope = String(meta.scope || 'in_scope')
+      const excl = String(meta.exclusion || 'none')
+      if (scope === 'out_of_scope' || excl === 'inherited' || excl === 'rule') return []
+      if (excl === 'manual') return ['unexclude']
+      return ['exclude']
+    }
+
+    function parseSseChunks(buffer) {
+      const events = []
+      let rest = buffer.replace(/\r\n/g, '\n')
+      let idx
+      while ((idx = rest.indexOf('\n\n')) !== -1) {
+        const raw = rest.slice(0, idx)
+        rest = rest.slice(idx + 2)
+        let event = 'message', id = '', dataLines = []
+        for (const line of raw.split('\n')) {
+          if (!line || line.startsWith(':')) continue
+          const colon = line.indexOf(':')
+          const field = colon === -1 ? line : line.slice(0, colon)
+          const value = colon === -1 ? '' : line.slice(colon + 1).replace(/^ /, '')
+          if (field === 'event') event = value
+          else if (field === 'id') id = value
+          else if (field === 'data') dataLines.push(value)
+        }
+        if (dataLines.length) events.push({ event, id, data: dataLines.join('\n') })
+      }
+      return { events, rest }
+    }
+
+    // Export pure helpers for automated verification without modifying DOM.
+    globalThis.__CLOUDSYNC_SYNC__ = {
+      UPLOAD_STAGE_LABELS,
+      DEFAULT_TRANSFER_LIMITS,
+      CURVE_PREVIEW_MIB,
+      clampTransferLimits,
+      computeThreadsFor,
+      previewThreadCurve,
+      createUploadCoordinator,
+      normalizeMissingBatch,
+      filterConflictChoices,
+      resolveConflictChoice,
+      previewConflictBatch,
+      buildConflictPayload,
+      rollupProblems,
+      errorActionsFor,
+      validateChunkConfig,
+      exclusionActionsFor,
+      parseSseChunks,
+    }
+
+    // =========================================================================
+    // Sync-Drive Runtime State, API Client, SSE Reader & Unified Panels
+    // =========================================================================
+    const syncState = {
+      enabled: false,
+      workspaceId: '',
+      name: '',
+      state: 'idle',
+      generation: '',
+      sequence: 0,
+      observedAt: 0,
+      lastSuccessAt: 0,
+      stale: false,
+      csrfToken: '',
+      quota: null,
+      limits: { ...DEFAULT_TRANSFER_LIMITS },
+      capabilities: {},
+      preprocess: {},
+      exclusions: {},
+      activities: [],
+      problems: [],
+      rolledProblems: { items: [], byPath: new Map() },
+      itemsByPath: new Map(),
+      decisionBatches: new Map(),
+      problemFilterPath: null,
+      sseAbort: null,
+      sseBackoffMs: 1000,
+    }
+
+    const SYNC_STATE_LABELS = {
+      connecting: ['连接中', 'syncing'],
+      checking: ['清点中', 'syncing'],
+      syncing: ['同步中', 'syncing'],
+      idle: ['已同步', 'ok'],
+      paused: ['已暂停', 'paused'],
+      retrying: ['重试中', 'warn'],
+      waiting_decision: ['等待选择', 'warn'],
+      error: ['异常', 'bad'],
+      stopped: ['已停止', 'paused'],
+    }
+
+    function syncHeaders(mutating = false, extra = {}) {
+      const h = { ...extra }
+      if (auth) h.Authorization = auth
+      if (mutating && syncState.csrfToken) h['X-CloudSync-CSRF'] = syncState.csrfToken
+      return h
+    }
+
+    function getSyncItemMeta(fullPath) {
+      return syncState.itemsByPath.get(fullPath) || null
+    }
+
+    function renderRowSyncBadges(container, f, fullPath) {
+      container.replaceChildren()
+      const meta = getSyncItemMeta(fullPath)
+      if (meta) {
+        const excl = String(meta.exclusion || 'none')
+        if (meta.scope === 'out_of_scope') {
+          container.append(el('span', { class: 'sync-chip out-of-scope', title: meta.exclusion_reason || '不在选定同步范围内' }, '范围外'))
+        } else if (excl === 'manual') {
+          container.append(el('span', { class: 'sync-chip excluded', title: meta.exclusion_reason || '已手动排除同步' }, '已排除'))
+        } else if (excl === 'inherited' || excl === 'rule') {
+          container.append(el('span', { class: 'sync-chip excluded', title: meta.exclusion_reason || '继承排除或规则排除' }, excl === 'inherited' ? '继承排除' : '规则排除'))
+        } else if (meta.status_label) {
+          const cls = meta.status === 'synced' ? 'ok' : meta.status === 'syncing' ? 'syncing' : meta.status === 'error' ? 'bad' : meta.status === 'conflict' || meta.status === 'missing' ? 'warn' : ''
+          container.append(el('span', { class: 'sync-chip ' + cls, title: meta.reason || meta.status_label }, meta.status_label))
+        }
+        if (meta.selected_root) {
+          container.append(el('span', { class: 'sync-chip ok' }, '同步根'))
+        }
+      }
+      const rollup = syncState.rolledProblems.byPath.get(fullPath)
+      if (rollup && rollup.count > 0) {
+        const isErr = rollup.severity === 'error'
+        const chip = el('button', {
+          type: 'button',
+          class: 'sync-chip ' + (isErr ? 'bad' : 'warn'),
+          title: (isErr ? '存在严重错误 ' + rollup.errorCount + ' 项' : '存在警告 ' + rollup.warningCount + ' 项') + '，点击查看',
+          'aria-label': (isErr ? '错误 ' : '警告 ') + f.name + ' ' + rollup.count + ' 项',
+          onclick: (e) => {
+            e.preventDefault()
+            e.stopPropagation()
+            openProblemCenter(fullPath)
+          },
+        }, (isErr ? '✕ 错误 ' : '⚠ 警告 ') + rollup.count)
+        container.append(chip)
+      }
+    }
+
+    function updateSyncBar() {
+      const bar = $('syncBar')
+      if (!syncState.enabled) {
+        bar.hidden = true
+        $('problemPanel').hidden = true
+        $('activityPanel').hidden = true
+        return
+      }
+      bar.hidden = false
+      $('syncWsName').textContent = syncState.name || syncState.workspaceId || '同步盘'
+      const [label, cls] = SYNC_STATE_LABELS[syncState.state] || [syncState.state || '未知', '']
+      const badge = $('syncStateBadge')
+      badge.className = 'sync-chip ' + cls
+      badge.textContent = label + (syncState.stale ? ' (陈旧)' : '')
+      if (syncState.lastSuccessAt) {
+        const d = new Date(Number(syncState.lastSuccessAt) * (Number(syncState.lastSuccessAt) > 1e12 ? 1 : 1000))
+        $('syncLastOk').textContent = '上次成功 ' + (Number.isFinite(d.getTime()) ? dateFormat.format(d) : '—')
+      } else {
+        $('syncLastOk').textContent = '尚无成功记录'
+      }
+      const q = syncState.quota
+      if (q && q.total_bytes > 0) {
+        $('syncQuota').textContent = format(Number(q.used_bytes || 0)) + ' / ' + format(Number(q.total_bytes))
+      } else if (q && q.workspace_bytes != null) {
+        $('syncQuota').textContent = '已用 ' + format(Number(q.workspace_bytes))
+      } else {
+        $('syncQuota').textContent = ''
+      }
+      $('syncPauseBtn').textContent = syncState.state === 'paused' ? '继续同步' : '暂停'
+      const cnt = syncState.rolledProblems.items.length
+      $('syncProblemCount').textContent = cnt > 0 ? '(' + cnt + ')' : ''
+      $('syncProblemsBtn').className = cnt > 0
+        ? (syncState.rolledProblems.items.some((p) => p.severity === 'error') ? 'danger' : 'border')
+        : 'border'
+    }
+
+    function applySnapshot(snap) {
+      if (!snap || typeof snap !== 'object') return
+      syncState.enabled = true
+      if (snap.workspace_id) syncState.workspaceId = snap.workspace_id
+      if (snap.name) syncState.name = snap.name
+      if (snap.state) syncState.state = snap.state
+      if (snap.generation != null) syncState.generation = String(snap.generation)
+      if (snap.sequence != null) syncState.sequence = Number(snap.sequence) || 0
+      syncState.observedAt = Number(snap.observed_at || 0)
+      syncState.lastSuccessAt = Number(snap.last_success_at || 0)
+      syncState.stale = Boolean(snap.stale)
+      if (snap.csrf_token) syncState.csrfToken = String(snap.csrf_token)
+      if (snap.quota) syncState.quota = snap.quota
+      if (snap.limits) syncState.limits = clampTransferLimits(snap.limits)
+      if (snap.capabilities) syncState.capabilities = snap.capabilities
+      if (snap.preprocess) syncState.preprocess = snap.preprocess
+      if (snap.exclusions) syncState.exclusions = snap.exclusions
+      if (Array.isArray(snap.activities)) syncState.activities = snap.activities
+      if (Array.isArray(snap.problems)) {
+        syncState.problems = snap.problems
+        syncState.rolledProblems = rollupProblems(snap.problems)
+      }
+      if (Array.isArray(snap.decision_batches)) {
+        syncState.decisionBatches.clear()
+        for (const b of snap.decision_batches) {
+          if (b && b.batch_id) syncState.decisionBatches.set(b.batch_id, b)
+        }
+      }
+      updateSyncBar()
+      renderProblemPanel()
+      renderActivityPanel()
+      if (loaded) render()
+    }
+
+    async function discoverSyncWorkspace() {
+      try {
+        const r = await fetch('/_cloudsync/sync/v1/workspaces', {
+          headers: syncHeaders(false),
+          credentials: 'same-origin',
+        })
+        if (!r.ok) {
+          syncState.enabled = false
+          stopSyncEvents()
+          updateSyncBar()
+          return
+        }
+        const data = await r.json()
+        const list = Array.isArray(data) ? data : (Array.isArray(data?.workspaces) ? data.workspaces : [])
+        if (!list.length) {
+          syncState.enabled = false
+          stopSyncEvents()
+          updateSyncBar()
+          return
+        }
+        const ws = list[0]
+        syncState.workspaceId = ws.workspace_id || ws.id || ''
+        syncState.name = ws.name || ws.display_name || syncState.workspaceId
+        if (!syncState.workspaceId) return
+        await refreshSyncSnapshot()
+        startSyncEvents()
+      } catch {
+        syncState.enabled = false
+        stopSyncEvents()
+        updateSyncBar()
+      }
+    }
+
+    async function refreshSyncSnapshot() {
+      if (!syncState.workspaceId) return
+      const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/snapshot', {
+        headers: syncHeaders(false),
+        credentials: 'same-origin',
+      })
+      if (!r.ok) {
+        if (r.status === 404) {
+          syncState.enabled = false
+          stopSyncEvents()
+          updateSyncBar()
+        }
+        return
+      }
+      const snap = await r.json()
+      applySnapshot(snap)
+      await refreshSyncItems(path)
+    }
+
+    async function refreshSyncItems(parentPath) {
+      if (!syncState.enabled || !syncState.workspaceId) return
+      try {
+        const qs = new URLSearchParams({ parent: parentPath || '' })
+        const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/items?' + qs, {
+          headers: syncHeaders(false),
+          credentials: 'same-origin',
+        })
+        if (!r.ok) return
+        const data = await r.json()
+        const list = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : [])
+        for (const item of list) {
+          const p = item.path || (parentPath ? parentPath + '/' + item.name : item.name)
+          if (p) syncState.itemsByPath.set(p, item)
+        }
+        if (loaded) render()
+      } catch {}
+    }
+
+    function stopSyncEvents() {
+      if (syncState.sseAbort) {
+        syncState.sseAbort.abort()
+        syncState.sseAbort = null
+      }
+    }
+
+    // SSE over fetch streaming reader so auth stays in headers/cookies (never in URL query).
+    async function startSyncEvents() {
+      stopSyncEvents()
+      if (!syncState.enabled || !syncState.workspaceId) return
+      const ctrl = new AbortController()
+      syncState.sseAbort = ctrl
+      try {
+        const qs = new URLSearchParams({ after: String(syncState.sequence || 0) })
+        const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/events?' + qs, {
+          headers: syncHeaders(false, { Accept: 'text/event-stream' }),
+          credentials: 'same-origin',
+          signal: ctrl.signal,
+        })
+        if (!r.ok || !r.body || typeof r.body.getReader !== 'function') return
+        syncState.sseBackoffMs = 1000
+        const reader = r.body.getReader()
+        const dec = new TextDecoder()
+        let buf = ''
+        while (!ctrl.signal.aborted) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += dec.decode(value, { stream: true })
+          const parsed = parseSseChunks(buf)
+          buf = parsed.rest
+          for (const ev of parsed.events) {
+            try {
+              const payload = JSON.parse(ev.data)
+              await handleSyncEvent(payload)
+            } catch {}
+          }
+        }
+      } catch {}
+      if (!ctrl.signal.aborted && syncState.enabled) {
+        const delay = syncState.sseBackoffMs
+        syncState.sseBackoffMs = Math.min(30000, syncState.sseBackoffMs * 2)
+        setTimeout(() => { if (syncState.enabled && syncState.sseAbort === ctrl) startSyncEvents() }, delay)
+      }
+    }
+
+    async function handleSyncEvent(ev) {
+      if (!ev || typeof ev !== 'object') return
+      if (ev.generation != null && String(ev.generation) !== syncState.generation) {
+        await refreshSyncSnapshot()
+        return
+      }
+      if (ev.sequence != null) {
+        const seqNum = Number(ev.sequence)
+        if (seqNum > syncState.sequence + 1) {
+          await refreshSyncSnapshot()
+          return
+        }
+        if (seqNum <= syncState.sequence) return
+        syncState.sequence = seqNum
+      }
+      if (ev.state) syncState.state = ev.state
+      if (ev.last_success_at) syncState.lastSuccessAt = Number(ev.last_success_at)
+      if (ev.problems && Array.isArray(ev.problems)) {
+        syncState.problems = ev.problems
+        syncState.rolledProblems = rollupProblems(ev.problems)
+      } else if (ev.problem) {
+        const list = syncState.problems.filter((p) =>
+          !(p.category === ev.problem.category && p.batch_id === ev.problem.batch_id && p.stage === ev.problem.stage)
+        )
+        if (!ev.problem.resolved) list.push(ev.problem)
+        syncState.problems = list
+        syncState.rolledProblems = rollupProblems(list)
+      }
+      if (ev.activity) {
+        syncState.activities = [ev.activity, ...syncState.activities.filter((a) => a.id !== ev.activity.id)].slice(0, 50)
+      }
+      if (ev.item && ev.item.path) {
+        syncState.itemsByPath.set(ev.item.path, ev.item)
+      }
+      updateSyncBar()
+      renderProblemPanel()
+      renderActivityPanel()
+      if (loaded && (ev.item || ev.problem || ev.problems)) render()
+    }
+
+    async function sendSyncCommand(body) {
+      if (!syncState.enabled || !syncState.workspaceId) return null
+      const payload = {
+        ...body,
+        request_id: body.request_id || newRequestId(body.kind || 'cmd'),
+        generation: body.generation ?? syncState.generation,
+      }
+      const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/commands', {
+        method: 'POST',
+        headers: syncHeaders(true, { 'Content-Type': 'application/json' }),
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+      })
+      if (r.status === 401) {
+        toast('登录已失效，请重新登录')
+        return null
+      }
+      if (r.status === 409) {
+        toast('清单已变更，正在刷新…')
+        await refreshSyncSnapshot()
+        return null
+      }
+      if (!r.ok) {
+        toast('指令失败 (' + r.status + ')')
+        return null
+      }
+      const res = await r.json().catch(() => ({}))
+      toast(body.kind === 'pause' ? '已请求暂停同步' : body.kind === 'resume' ? '已恢复同步' : body.kind === 'sync_now' ? '已触发立即同步' : '已提交指令')
+      if (r.status === 202 || res.command_id) {
+        setTimeout(() => refreshSyncSnapshot(), 600)
+      }
+      return res
+    }
+
+    function openProblemCenter(filterPath = null) {
+      syncState.problemFilterPath = filterPath
+      $('problemPanel').hidden = false
+      renderProblemPanel()
+    }
+
+    function renderProblemPanel() {
+      const panel = $('problemPanel')
+      if (!syncState.enabled) {
+        panel.hidden = true
+        return
+      }
+      const list = $('problemList')
+      const filterPath = syncState.problemFilterPath
+      $('problemClearFilter').hidden = filterPath === null
+      $('problemTitle').textContent = filterPath === null ? '问题与通知中心' : '问题筛选：/' + (filterPath || '根目录')
+      const items = filterPath === null
+        ? syncState.rolledProblems.items
+        : syncState.rolledProblems.items.filter((p) => {
+            const paths = Array.isArray(p.paths) && p.paths.length ? p.paths : [p.path || '']
+            return paths.some((x) => !filterPath || x === filterPath || String(x).startsWith(filterPath + '/'))
+          })
+      list.replaceChildren()
+      if (!items.length) {
+        list.append(el('div', { class: 'sync-detail' }, '当前没有待处理问题'))
+        return
+      }
+      for (const p of items) {
+        const isErr = p.severity === 'error'
+        const btns = el('div', { class: 'problem-btns' })
+        const actions = errorActionsFor(p.category || p.code)
+        for (const a of actions) {
+          btns.append(button(a.label, a.action === 'open_decision' ? 'eye' : 'refresh', async () => {
+            if (a.action === 'open_decision' && p.batch_id) {
+              await openDecisionModal(p.batch_id)
+            } else if (a.action === 'relogin') {
+              $('account').click()
+            } else if (a.action === 'check_space') {
+              toast('请在活动面板查看占用与可释放缓存')
+              $('activityPanel').hidden = false
+            } else if (a.action === 'check_preprocess') {
+              openSettingsModal('')
+            } else if (a.action === 'verify_upload') {
+              await sendSyncCommand({ kind: 'verify_upload', batch_id: p.batch_id, path: p.path })
+            } else {
+              await sendSyncCommand({ kind: 'retry', batch_id: p.batch_id, path: p.path })
+            }
+          }))
+        }
+        list.append(el('div', { class: 'problem-card ' + (isErr ? 'bad' : 'warn') },
+          el('div', { class: 'problem-top' },
+            el('span', { class: 'task-name' }, (isErr ? '✕ ' : '⚠ ') + (p.title || p.category || '同步问题')),
+            el('span', { class: 'sync-chip ' + (isErr ? 'bad' : 'warn') }, isErr ? '错误' : '警告')
+          ),
+          p.message ? el('div', { class: 'sync-detail' }, p.message) : null,
+          p.path ? el('div', { class: 'sync-detail' }, '路径：/' + p.path) : null,
+          btns
+        ))
+      }
+    }
+
+    function renderActivityPanel() {
+      const panel = $('activityPanel')
+      if (!syncState.enabled) {
+        panel.hidden = true
+        return
+      }
+      const list = $('activityList')
+      $('activityMeta').textContent = '并发上限：F=' + syncState.limits.files + ' 个文件 · T=' + syncState.limits.threads_per_file + ' 路/文件' +
+        (syncState.limits.upload_cap_reason ? ' · 上传限制：' + syncState.limits.upload_cap_reason : '') +
+        (syncState.limits.download_cap_reason ? ' · 下载限制：' + syncState.limits.download_cap_reason : '')
+      list.replaceChildren()
+      if (!syncState.activities.length) {
+        list.append(el('div', { class: 'sync-detail' }, '暂无近期活动'))
+        return
+      }
+      for (const a of syncState.activities) {
+        const stageText = a.stage_label || UPLOAD_STAGE_LABELS[a.stage] || a.stage || a.kind || '活动'
+        const retryText = a.retry_in_secs ? ' · ' + a.retry_in_secs + 's 后重试' : ''
+        list.append(el('div', { class: 'task-card' },
+          el('div', { class: 'task-top' },
+            el('span', { class: 'task-name' }, a.title || a.path || a.id || '任务'),
+            el('span', { class: 'sync-chip ' + (a.stage === 'confirmed' ? 'ok' : a.stage === 'failed' ? 'bad' : 'syncing') }, stageText + retryText)
+          ),
+          a.detail ? el('div', { class: 'sync-detail' }, a.detail) : null
+        ))
+      }
+    }
+
+    async function openDecisionModal(batchId) {
+      if (!syncState.workspaceId || !batchId) return
+      let batch = syncState.decisionBatches.get(batchId)
+      try {
+        const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/decisions/' + encodeURIComponent(batchId), {
+          headers: syncHeaders(false),
+          credentials: 'same-origin',
+        })
+        if (r.ok) {
+          batch = await r.json()
+          syncState.decisionBatches.set(batchId, batch)
+        }
+      } catch {}
+      if (!batch) {
+        toast('无法获取批次详情')
+        return
+      }
+      if (batch.kind === 'missing') openMissingModal(batch)
+      else openConflictModal(batch)
+    }
+
+    function openMissingModal(batch) {
+      const info = normalizeMissingBatch(batch)
+      const listEl = el('div', { class: 'decision-list' })
+      const checked = new Set(info.items.map((it) => it.id))
+      for (const it of info.items) {
+        const rowChildren = []
+        if (info.needsCheckbox) {
+          const cb = el('input', {
+            type: 'checkbox',
+            checked: true,
+            onchange: () => {
+              if (cb.checked) checked.add(it.id)
+              else checked.delete(it.id)
+            },
+          })
+          rowChildren.push(cb)
+        }
+        rowChildren.push(el('span', {}, (it.is_dir ? '📁 ' : '📄 ') + (it.path || it.name || it.id)))
+        listEl.append(el('div', { class: 'decision-item' + (it.protected ? ' protected' : '') },
+          el('div', { class: 'decision-item-head' }, ...rowChildren),
+          it.protected ? el('div', { class: 'pp-note warn' }, '受保护：' + (it.protection_reason || '不可自动删除')) : null
+        ))
+      }
+      const promptText = el('p', {}, '你删除了这 ' + info.total + ' 个文件或文件夹吗？' + (info.protectedCount > 0 ? '（其中 ' + info.protectedCount + ' 项受保护）' : ''))
+      const delBtn = el('button', {
+        type: 'button',
+        class: 'danger',
+        disabled: info.deleteCount === 0,
+        onclick: async () => {
+          const ids = info.items.filter((it) => checked.has(it.id) && it.can_delete).map((it) => it.id)
+          if (!ids.length) return
+          await sendSyncCommand({
+            kind: 'resolve_missing',
+            batch_id: batch.batch_id,
+            expected_revision: Number(batch.revision ?? 0),
+            item_ids: ids,
+            action: 'delete',
+          })
+          modal.close()
+        },
+      }, info.deleteLabel)
+      const restoreBtn = el('button', {
+        type: 'button',
+        class: 'primary',
+        disabled: info.restoreCount === 0,
+        onclick: async () => {
+          const ids = info.items.filter((it) => checked.has(it.id) && it.can_restore).map((it) => it.id)
+          if (!ids.length) return
+          await sendSyncCommand({
+            kind: 'resolve_missing',
+            batch_id: batch.batch_id,
+            expected_revision: Number(batch.revision ?? 0),
+            item_ids: ids,
+            action: 'restore',
+          })
+          modal.close()
+        },
+      }, info.restoreLabel)
+      const btnBar = el('div', { class: 'task-btns' }, delBtn, restoreBtn)
+      dialog('缺失项目确认', [promptText, listEl, btnBar])
+    }
+
+    function openConflictModal(batch) {
+      const items = Array.isArray(batch.items) ? batch.items : []
+      const choices = filterConflictChoices(syncState.capabilities)
+      const sel = el('select', { id: 'conflictChoice', 'aria-label': '冲突处理方式' },
+        ...choices.map((c) => el('option', { value: c.value, selected: c.value === 'details' }, c.label))
+      )
+      const preview = el('div', { class: 'decision-preview' })
+      const listEl = el('div', { class: 'decision-list' })
+      for (const it of items) {
+        listEl.append(el('div', { class: 'decision-item' },
+          el('div', { class: 'decision-item-head' }, it.path || it.name || it.id),
+          el('div', { class: 'sync-detail' },
+            '本地 ' + format(Number(it.local_size || 0)) + ' · 远端 ' + format(Number(it.remote_size || 0))
+          )
+        ))
+      }
+      function updatePreview() {
+        const v = sel.value
+        if (v === 'details') {
+          preview.textContent = '请选择处理方式。时间相同或不可信时，「保留最新的」会自动保留两份。'
+          $('ok').disabled = true
+          return
+        }
+        const p = previewConflictBatch(items, v)
+        preview.textContent = '预览结果：保留本地 ' + p.keepLocal + ' 项 · 保留远端 ' + p.keepRemote + ' 项 · 都保留 ' + p.keepBoth + ' 项'
+        $('ok').disabled = false
+      }
+      sel.onchange = updatePreview
+      dialog('文件冲突处理（' + items.length + ' 项）', [el('label', {}, '处理方式', sel), preview, listEl], '确定', async () => {
+        if (sel.value === 'details') return
+        const payload = buildConflictPayload({
+          generation: batch.generation || syncState.generation,
+          batchId: batch.batch_id,
+          expectedRevision: batch.revision ?? 0,
+          itemIds: items.map((it) => it.id),
+          choice: sel.value,
+        })
+        await sendSyncCommand(payload)
+      })
+      updatePreview()
+    }
+
+    async function openHistoryModal(f, fullPath) {
+      dialog('版本历史 · ' + f.name, [el('div', { class: 'sync-detail' }, '正在加载…')])
+      try {
+        const qs = new URLSearchParams({ path: fullPath })
+        const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/history?' + qs, {
+          headers: syncHeaders(false),
+          credentials: 'same-origin',
+        })
+        if (!r.ok) throw Error('无法获取版本历史 (' + r.status + ')')
+        const data = await r.json()
+        const versions = Array.isArray(data?.versions) ? data.versions : []
+        const list = el('div', { class: 'decision-list' })
+        if (!versions.length) {
+          list.append(el('div', { class: 'sync-detail' }, '暂无历史版本'))
+        }
+        for (const v of versions) {
+          const btn = v.can_restore !== false
+            ? button('恢复此版本', 'refresh', async () => {
+                await sendSyncCommand({ kind: 'restore_version', path: fullPath, version_id: v.version_id })
+                modal.close()
+              })
+            : null
+          list.append(el('div', { class: 'decision-item' },
+            el('div', { class: 'task-top' },
+              el('span', { class: 'task-name' }, v.label || v.version_id),
+              btn
+            ),
+            el('div', { class: 'sync-detail' },
+              format(Number(v.size || 0)) + (v.mtime ? ' · ' + dateFormat.format(new Date(v.mtime * 1000)) : '')
+            )
+          ))
+        }
+        $('fields').replaceChildren(list)
+      } catch (e) {
+        $('error').textContent = e.message
+      }
+    }
+
+    function openSettingsModal(scopePath = '') {
+      const pp = syncState.preprocess || {}
+      const caps = syncState.capabilities || {}
+      const locked = Boolean(pp.locked)
+      const compSel = el('select', { id: 'ppComp', disabled: locked || !caps.preprocessors },
+        el('option', { value: 'off', selected: !pp.compression || pp.compression === 'off' }, '关闭'),
+        el('option', { value: 'gzip', selected: pp.compression === 'gzip' }, 'Gzip (1–9)'),
+        el('option', { value: 'zstd', selected: pp.compression === 'zstd' }, 'Zstd (1–22)')
+      )
+      const levelInput = el('input', {
+        id: 'ppLevel',
+        type: 'range',
+        min: '1',
+        max: pp.compression === 'zstd' ? '22' : '9',
+        value: String(pp.compression_level || (pp.compression === 'zstd' ? 3 : 6)),
+        disabled: locked || !caps.preprocessors,
+      })
+      const levelNote = el('div', { class: 'pp-note' })
+      function updateLevelUi() {
+        if (compSel.value === 'zstd') {
+          levelInput.max = '22'
+          if (Number(levelInput.value) > 22) levelInput.value = '22'
+          const lv = Number(levelInput.value)
+          levelNote.className = lv >= 20 ? 'pp-note warn' : 'pp-note'
+          levelNote.textContent = 'Zstd 等级：' + lv + (lv >= 20 ? '（20–22 级内存占用显著增加）' : '')
+        } else if (compSel.value === 'gzip') {
+          levelInput.max = '9'
+          if (Number(levelInput.value) > 9) levelInput.value = '9'
+          levelNote.className = 'pp-note'
+          levelNote.textContent = 'Gzip 等级：' + levelInput.value + '（1–9）'
+        } else {
+          levelNote.className = 'pp-note'
+          levelNote.textContent = '未启用压缩'
+        }
+        levelInput.disabled = locked || !caps.preprocessors || compSel.value === 'off'
+      }
+      compSel.onchange = updateLevelUi
+      levelInput.oninput = updateLevelUi
+      const encCb = el('input', { type: 'checkbox', checked: Boolean(pp.encrypt), disabled: locked || !caps.preprocessors })
+      const packCb = el('input', { type: 'checkbox', checked: Boolean(pp.pack), disabled: locked || !caps.preprocessors })
+      const previewCb = el('input', { type: 'checkbox', checked: pp.preview !== false, disabled: locked || !caps.preprocessors })
+      const chunkInput = el('input', { type: 'number', min: '4', max: '4096', step: '4', value: String(pp.split_chunk_mib || 64), disabled: locked || !caps.preprocessors })
+      const threshInput = el('input', { type: 'number', min: '4', max: '4096', step: '4', value: String(pp.split_threshold_mib || 128), disabled: locked || !caps.preprocessors })
+      const curveGrid = el('div', { class: 'curve-grid' },
+        ...previewThreadCurve(syncState.limits).map((pt) =>
+          el('div', { class: 'curve-cell' }, pt.mib + ' MiB → ' + pt.threads + ' 路')
+        )
+      )
+      const grid = el('div', { class: 'pp-grid' },
+        scopePath ? el('div', { class: 'pp-note' }, '作用路径：/' + scopePath) : null,
+        locked ? el('div', { class: 'pp-note warn' }, '当前格式已锁定：' + (pp.lock_reason || '需经迁移后更改')) : null,
+        el('div', { class: 'pp-row' }, el('label', {}, '压缩算法', compSel), levelInput, levelNote),
+        el('label', { class: 'group' }, encCb, '启用内容加密'),
+        el('label', { class: 'group' }, packCb, '启用打包（整包占 1 个并发名额）'),
+        el('label', { class: 'group' }, previewCb, '启用在线预览'),
+        el('label', {}, '分块大小 (MiB，须为 4 的倍数)', chunkInput),
+        el('label', {}, '分块触发阈值 (MiB)', threshInput),
+        el('div', { class: 'pp-note' }, '并发阶梯预览（F=' + syncState.limits.files + ', T=' + syncState.limits.threads_per_file + ', B=' + syncState.limits.threshold_mib + ' MiB, G=' + syncState.limits.growth + '）'),
+        curveGrid
+      )
+      dialog('同步与前处理设置', [grid], caps.preprocessors && !locked ? '保存' : '', async () => {
+        const chunkErr = validateChunkConfig(chunkInput.value, threshInput.value)
+        if (chunkErr) throw Error(chunkErr)
+        const r = await fetch('/_cloudsync/sync/v1/workspaces/' + encodeURIComponent(syncState.workspaceId) + '/settings', {
+          method: 'PATCH',
+          headers: syncHeaders(true, { 'Content-Type': 'application/json' }),
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            expected_revision: Number(pp.revision ?? 0),
+            scope_path: scopePath || '',
+            compression: compSel.value,
+            compression_level: Number(levelInput.value),
+            encrypt: encCb.checked,
+            pack: packCb.checked,
+            preview: previewCb.checked,
+            split_chunk_mib: Number(chunkInput.value),
+            split_threshold_mib: Number(threshInput.value),
+          }),
+        })
+        if (!r.ok) throw Error('保存设置失败 (' + r.status + ')')
+        toast('设置已更新')
+        await refreshSyncSnapshot()
+      })
+      updateLevelUi()
+    }
+
+    $('syncPauseBtn').onclick = () => sendSyncCommand({ kind: syncState.state === 'paused' ? 'resume' : 'pause' })
+    $('syncNowBtn').onclick = () => sendSyncCommand({ kind: 'sync_now' })
+    $('syncProblemsBtn').onclick = () => {
+      const panel = $('problemPanel')
+      if (!panel.hidden && syncState.problemFilterPath === null) panel.hidden = true
+      else openProblemCenter(null)
+    }
+    $('syncActivityBtn').onclick = () => {
+      const panel = $('activityPanel')
+      panel.hidden = !panel.hidden
+      if (!panel.hidden) renderActivityPanel()
+    }
+    $('syncSettingsBtn').onclick = () => openSettingsModal('')
+    $('problemClose').onclick = () => { $('problemPanel').hidden = true }
+    $('problemClearFilter').onclick = () => openProblemCenter(null)
+    $('activityClose').onclick = () => { $('activityPanel').hidden = true }
+    $('uploadClose').onclick = () => { $('uploadPanel').hidden = true }
+    $('uploadClearDone').onclick = () => uploadCoordinator.clearFinished()
+
+    function renderUploadPanel(tasks) {
+      const panel = $('uploadPanel')
+      if (!tasks.length) {
+        panel.hidden = true
+        return
+      }
+      panel.hidden = false
+      const limits = clampTransferLimits(syncState.limits)
+      const active = tasks.filter((t) => t.status === 'active').length
+      const done = tasks.filter((t) => t.status === 'confirmed').length
+      $('uploadTitle').textContent = '上传队列（' + done + ' / ' + tasks.length + ' 已确认）'
+      $('uploadBudget').textContent = '并发 ' + active + ' / F=' + limits.files + ' · T=' + limits.threads_per_file
+      const curveEl = $('uploadCurve')
+      curveEl.hidden = false
+      curveEl.replaceChildren(
+        ...previewThreadCurve(limits).map((pt) =>
+          el('div', { class: 'curve-cell' }, pt.mib + ' MiB → ' + pt.threads + ' 路')
+        )
+      )
+      const list = $('uploadList')
+      list.replaceChildren()
+      for (const t of tasks) {
+        const chipCls = t.status === 'confirmed' ? 'ok' : t.status === 'failed' ? 'bad' : t.status === 'paused' || t.status === 'cancelled' ? 'paused' : 'syncing'
+        const btns = el('div', { class: 'task-btns' })
+        if (t.status === 'active' && t.stage !== 'verifying') {
+          btns.append(button('暂停', 'more', () => uploadCoordinator.pause(t.id)))
+        } else if (t.status === 'paused') {
+          btns.append(button('继续', 'upload', () => uploadCoordinator.resume(t.id)))
+        } else if (t.status === 'failed' || t.status === 'cancelled') {
+          btns.append(button('重试', 'refresh', () => uploadCoordinator.retry(t.id)))
+        }
+        if (t.status !== 'confirmed' && t.status !== 'cancelled' && t.stage !== 'verifying') {
+          btns.append(button('取消', 'trash', () => uploadCoordinator.cancel(t.id)))
+        }
+        list.append(el('div', { class: 'task-card' },
+          el('div', { class: 'task-top' },
+            el('span', { class: 'task-name' }, t.relPath + ' (' + format(t.size) + ' · ' + t.threadBudget + ' 路)'),
+            el('span', { class: 'sync-chip ' + chipCls }, t.stageLabel)
+          ),
+          el('progress', { max: 100, value: Math.round(t.progress) }),
+          el('div', { class: 'task-top' },
+            el('span', { class: 'sync-detail' }, format(t.uploadedBytes) + ' / ' + format(t.totalBytes) + (t.error ? ' · ' + t.error : '')),
+            btns
+          )
+        ))
+      }
+    }
+
+    async function runSingleFileUpload(task, signal, helpers) {
+      const f = task.file
+      const current = task.targetPath
       const endpoint = (op, params = {}) =>
-        '/api/parts?' + new URLSearchParams({ op, path: current, id: session || '', ...params })
+        '/api/parts?' + new URLSearchParams({ op, path: current, id: task.session || '', ...params })
       async function api(op, params = {}, body) {
         const r = await fetch(endpoint(op, params), {
           method: 'POST',
           headers: { Authorization: auth },
-          signal: control.signal,
+          signal,
           body,
         })
         if (op === 'status' && r.status === 404) return null
         check(r.status)
         return r.json()
       }
-      function stop(keep) {
-        if (stopped || committing) return
-        stopped = true
-        control.abort()
-        xhr?.abort()
-        if (!keep && session) {
-          local.remove(cache)
-          fetch(endpoint('abort'), { method: 'POST', headers: { Authorization: auth } }).catch(() => {})
-        }
-        modal.close()
-      }
-      modal.oncancel = $('cancel').onclick = (event) => { event.preventDefault(); stop(false) }
-      pauseBtn.onclick = () => { stop(true); toast('已暂停，重新选择同一文件可续传') }
-      const send = (method, to, data, headers, progress) =>
+      const send = (method, to, data, headers, onProgress) =>
         new Promise((resolve, reject) => {
-          if (stopped) return reject(Error('已停止'))
-          xhr = new XMLHttpRequest()
+          if (signal.aborted) return reject(Error('已取消'))
+          const xhr = new XMLHttpRequest()
+          const abortHandler = () => xhr.abort()
+          signal.addEventListener('abort', abortHandler, { once: true })
           xhr.open(method, to)
           for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
-          xhr.upload.onprogress = (e) => { if (!stopped) progress(e.loaded) }
-          xhr.onerror = () => reject(Error('网络错误'))
-          xhr.onabort = () => reject(Error('已取消'))
-          xhr.onload = () => resolve(xhr)
+          xhr.upload.onprogress = (e) => { if (!signal.aborted) onProgress(e.loaded) }
+          xhr.onerror = () => { signal.removeEventListener('abort', abortHandler); reject(Error('网络错误')) }
+          xhr.onabort = () => { signal.removeEventListener('abort', abortHandler); reject(Error('已取消')) }
+          xhr.onload = () => { signal.removeEventListener('abort', abortHandler); resolve(xhr) }
           xhr.send(data)
         })
-      async function ensureDir(relDir) {
-        if (!relDir || createdDirs.has(relDir)) return
-        const segs = relDir.split('/')
-        let acc = target
-        for (const seg of segs) {
-          acc = join(acc, seg)
-          if (createdDirs.has(acc)) continue
-          const r = await fetch(url(acc), { method: 'MKCOL', headers: { Authorization: auth }, signal: control.signal })
-          if (r.status === 201 || r.status === 405 || r.status === 412) createdDirs.add(acc)
-        }
-      }
       async function fingerprint(piece) {
         if (!canPersist) return null
         const block = 4 * 1024 * 1024
         let previous = new Uint8Array(32)
         for (let off = 0; off < piece.size; off += block) {
-          if (stopped) throw Error('已停止')
+          if (signal.aborted) throw Error('已取消')
           const bytes = await piece.slice(off, off + block).arrayBuffer()
           const windowBytes = new Uint8Array(32 + bytes.byteLength)
           windowBytes.set(previous)
@@ -2033,119 +3721,147 @@
         }
         return btoa(String.fromCharCode(...previous))
       }
-      try {
-        let index = 0
-        for (const entry of items) {
-          if (stopped) return
-          const f = entry.file || entry
-          const relPath = (entry.relPath || f.webkitRelativePath || f.name).replace(/^\/+/, '')
-          const relDir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : ''
-          if (relDir) await ensureDir(relDir)
-          current = join(target, relPath)
-          session = null
-          pauseBtn.hidden = true
-          currentEl.textContent = ++index + ' / ' + items.length + '　' + relPath
-          const show = (n, mode) => {
-            bar.value = f.size ? (100 * n) / f.size : 100
-            progressText.textContent = mode + ' · ' + format(n) + ' / ' + format(f.size)
-          }
-          show(0, '准备中')
-          const step = Math.max(16 * 1024 * 1024, Math.ceil(f.size / 10000))
-          const count = Math.max(1, Math.ceil(f.size / step))
-          cache = 'serve-parts-v2:' + JSON.stringify([current, f.size, f.lastModified, step])
-          let saved
-          try { if (canPersist) saved = JSON.parse(local.get(cache)) } catch { local.remove(cache) }
-          session = typeof saved?.id === 'string' ? saved.id : null
-          const resume = session ? await api('status') : null
-          if (!resume) { session = null; local.remove(cache) }
-          const plan = resume || await api('begin', { size: f.size, resumable: $('resume').checked })
-          if (!resume) session = plan.id
-          if (stopped) return
-          if (plan.requireDirect && (!session || !plan.direct)) throw Error('当前上传无法直传，请重新开始')
-          if (!session) {
-            const result = await send('PUT', url(current), f, { Authorization: auth, 'If-None-Match': '*' }, (n) => show(n, '代理上传'))
-            check(result.status)
-            continue
-          }
-          const hashes = resume && saved.hashes && typeof saved.hashes === 'object' ? saved.hashes : {}
-          const tags = resume && saved.tags && typeof saved.tags === 'object' ? saved.tags : {}
-          const save = () => {
-            if (!canPersist) return
-            const stored = local.set(cache, JSON.stringify({ id: session, hashes, tags }))
-            pauseBtn.hidden = !stored
-          }
-          save()
-          let relay = !plan.direct
-          for (let n = 1; n <= count; n++) {
-            const start = (n - 1) * step
-            const piece = f.slice(start, start + step)
-            const meta = { n, len: piece.size }
-            const digest = await fingerprint(piece)
-            if (stopped) return
-            if (digest && digest === hashes[n] && resume?.parts[n] === piece.size && tags[n] && resume.tags?.[n] === tags[n]) {
-              show(start + piece.size, '已续传')
-              continue
-            }
-            if (!relay) {
-              try {
-                const { url: dest } = await api('sign', meta)
-                const result = await send('PUT', dest, piece, {}, (size) => show(start + size, '直传存储'))
-                const tag = result.getResponseHeader('ETag')
-                if (result.status < 200 || result.status >= 300 || !tag) throw Error('直传不可用')
-                tags[n] = (await api('receipt', { ...meta, tag })).tag
-                hashes[n] = digest
-                save()
-                continue
-              } catch (e) {
-                if (stopped || !auth) throw e
-                if (plan.requireDirect) throw Error('直传失败，请检查存储地址和 CORS 设置。已禁止代理回退')
-                relay = true
-              }
-            }
-            for (let attempt = 0; ; attempt++) {
-              try {
-                const result = await send('POST', endpoint('relay', meta), piece, { Authorization: auth }, (size) => show(start + size, '代理分片上传'))
-                check(result.status)
-                tags[n] = JSON.parse(result.responseText).tag
-                hashes[n] = digest
-                save()
-                break
-              } catch (e) {
-                if (stopped || attempt >= 2 || !auth) throw e
-                await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt))
-              }
-            }
-          }
-          show(f.size, '正在提交')
-          committing = true
-          pauseBtn.hidden = true
-          $('cancel').disabled = true
-          try {
-            const expected = Array.from({ length: count }, (_, i) => tags[i + 1])
-            await api('finish', { n: count, len: f.size, verify_tags: true }, JSON.stringify(expected))
-          } finally {
-            committing = false
-            $('cancel').disabled = false
-          }
-          local.remove(cache)
-          session = null
-          pauseBtn.hidden = true
-        }
-        if (!stopped) {
-          modal.close()
-          toast('上传完成')
-        }
-      } catch (e) {
-        if (!stopped) {
-          const canResume = session && canPersist && local.get(cache)
-          pauseBtn.hidden = !canResume
-          $('cancel').textContent = session ? '放弃上传' : '关闭'
-          $('error').textContent = e.message + (canResume ? '。可暂停并重新选择文件续传' : '')
-        }
-      } finally {
-        if (dialogVersion === version && !modal.open) modal.oncancel = null
-        if (target === path && dialogVersion === version) load()
+
+      const step = Math.max(16 * 1024 * 1024, Math.ceil(f.size / 10000))
+      const count = Math.max(1, Math.ceil(f.size / step))
+      task.cacheKey = 'serve-parts-v2:' + JSON.stringify([current, f.size, f.lastModified, step])
+      let saved
+      try { if (canPersist) saved = JSON.parse(local.get(task.cacheKey)) } catch { local.remove(task.cacheKey) }
+      task.session = typeof saved?.id === 'string' ? saved.id : null
+      const resume = task.session ? await api('status') : null
+      if (!resume) { task.session = null; local.remove(task.cacheKey) }
+      const plan = resume || await api('begin', { size: f.size, resumable: $('resume').checked })
+      if (!resume) task.session = plan.id
+      if (signal.aborted) return
+      if (plan.requireDirect && (!task.session || !plan.direct)) throw Error('当前上传无法直传，请重新开始')
+
+      if (!task.session) {
+        helpers.setStage('uploading')
+        const result = await send('PUT', url(current), f, { Authorization: auth, 'If-None-Match': '*' }, (n) => helpers.setProgress(n, 'uploading'))
+        helpers.setStage('received')
+        check(result.status)
+        helpers.setStage('confirmed')
+        return
       }
+
+      const hashes = resume && saved?.hashes && typeof saved.hashes === 'object' ? saved.hashes : {}
+      const tags = resume && saved?.tags && typeof saved.tags === 'object' ? saved.tags : {}
+      const save = () => {
+        if (!canPersist) return
+        local.set(task.cacheKey, JSON.stringify({ id: task.session, hashes, tags }))
+      }
+      save()
+      let relay = !plan.direct
+      const partLoaded = new Map()
+      const totalLoaded = () => {
+        let sum = 0
+        for (const v of partLoaded.values()) sum += v
+        return Math.min(f.size, sum)
+      }
+      let nextPart = 1
+      const partWorkers = Math.min(count, Math.max(1, task.threadBudget))
+      async function runPart(n) {
+        const start = (n - 1) * step
+        const piece = f.slice(start, start + step)
+        const meta = { n, len: piece.size }
+        const digest = await fingerprint(piece)
+        if (signal.aborted) return
+        if (digest && digest === hashes[n] && resume?.parts?.[n] === piece.size && tags[n] && resume.tags?.[n] === tags[n]) {
+          partLoaded.set(n, piece.size)
+          task.completedParts.set(n, tags[n])
+          helpers.setProgress(totalLoaded(), 'persisted')
+          return
+        }
+        if (!relay) {
+          try {
+            const { url: dest } = await api('sign', meta)
+            const result = await send('PUT', dest, piece, {}, (sz) => {
+              partLoaded.set(n, sz)
+              helpers.setProgress(totalLoaded(), 'uploading')
+            })
+            const tag = result.getResponseHeader('ETag')
+            if (result.status < 200 || result.status >= 300 || !tag) throw Error('直传不可用')
+            tags[n] = (await api('receipt', { ...meta, tag })).tag
+            hashes[n] = digest
+            partLoaded.set(n, piece.size)
+            task.completedParts.set(n, tags[n])
+            save()
+            helpers.setProgress(totalLoaded(), 'persisted')
+            return
+          } catch (e) {
+            if (signal.aborted || !auth) throw e
+            if (plan.requireDirect) throw Error('直传失败，请检查存储地址和 CORS 设置。已禁止代理回退')
+            relay = true
+          }
+        }
+        for (let attempt = 0; ; attempt++) {
+          try {
+            const result = await send('POST', endpoint('relay', meta), piece, { Authorization: auth }, (sz) => {
+              partLoaded.set(n, sz)
+              helpers.setProgress(totalLoaded(), 'uploading')
+            })
+            check(result.status)
+            tags[n] = JSON.parse(result.responseText).tag
+            hashes[n] = digest
+            partLoaded.set(n, piece.size)
+            task.completedParts.set(n, tags[n])
+            save()
+            helpers.setProgress(totalLoaded(), 'persisted')
+            return
+          } catch (e) {
+            if (signal.aborted || attempt >= 2 || !auth) throw e
+            await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt))
+          }
+        }
+      }
+      const runners = Array.from({ length: partWorkers }, async () => {
+        while (!signal.aborted) {
+          const n = nextPart++
+          if (n > count) break
+          await runPart(n)
+        }
+      })
+      await Promise.all(runners)
+      if (signal.aborted) return
+      helpers.setStage('verifying')
+      const expected = Array.from({ length: count }, (_, i) => tags[i + 1])
+      await api('finish', { n: count, len: f.size, verify_tags: true }, JSON.stringify(expected))
+      if (task.cacheKey) local.remove(task.cacheKey)
+      task.session = null
+      helpers.setStage('confirmed')
+    }
+
+    const uploadCoordinator = createUploadCoordinator({
+      getLimits: () => syncState.limits,
+      ensureDir: async (fullDir, signal) => {
+        const r = await fetch(url(fullDir), {
+          method: 'MKCOL',
+          headers: { Authorization: auth },
+          signal,
+        })
+        if (r.status !== 201 && r.status !== 405 && r.status !== 412) {
+          throw Error('无法创建目录 ' + fullDir + ' (' + r.status + ')')
+        }
+      },
+      uploadFile: runSingleFileUpload,
+      onAbort: async (task) => {
+        if (task.cacheKey) local.remove(task.cacheKey)
+        if (task.session && auth) {
+          const ep = '/api/parts?' + new URLSearchParams({ op: 'abort', path: task.targetPath, id: task.session })
+          await fetch(ep, { method: 'POST', headers: { Authorization: auth } }).catch(() => {})
+          task.session = null
+        }
+      },
+      onChange: renderUploadPanel,
+      onCompleteBatch: () => {
+        if (loaded) load()
+      },
+    })
+
+    function upload(items) {
+      if (!auth || !loaded || !items.length) return
+      uploadCoordinator.enqueue(items, path)
+      $('uploadPanel').hidden = false
     }
     async function collectDropped(dataTransfer) {
       const out = []
@@ -2228,12 +3944,13 @@
     window.onhashchange = () => {
       page = 1
       $('search').value = ''
-      load()
+      load().then(() => { if (syncState.enabled) refreshSyncItems(path) })
     }
     account()
     render()
     load()
     loadInfo()
     restoreLogin()
+    discoverSyncWorkspace()
   </script>
 </html>
