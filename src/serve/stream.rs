@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     sync::{oneshot, Semaphore},
 };
-use tokio_util::io::{ReaderStream, SyncIoBridge};
+use tokio_util::io::ReaderStream;
 
 const BLOCK: usize = 256 * 1024;
 pub struct Transfers {
@@ -134,6 +134,39 @@ impl Pipe {
     }
 }
 
+// A disconnected HTTP handler can drop the result of acquisition before
+// polling it, or drop it during commit. Keep the writer until the remote
+// release finishes and run provider I/O only inside a dispatch visitor.
+struct PublicationLease {
+    remote: Option<crate::remote_store::StorageLock>,
+    writer: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl PublicationLease {
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<Result<()>>> {
+        let lock = self.remote.take()?;
+        let writer = self.writer.take();
+        Some(crate::transfer::dispatch::spawn(move || {
+            let _writer = writer;
+            lock.release()
+        }))
+    }
+}
+
+impl Drop for PublicationLease {
+    fn drop(&mut self) {
+        if self.remote.is_some() {
+            let lock = self.remote.take();
+            let writer = self.writer.take();
+            // StorageLock::drop reports a failed release on this path.
+            crate::transfer::dispatch::spawn(move || {
+                let _writer = writer;
+                drop(lock);
+            });
+        }
+    }
+}
+
 impl Backend {
     pub async fn location(&self, p: &str) -> Result<Option<String>> {
         if self.3.mode == DownloadMode::Proxy
@@ -216,17 +249,17 @@ impl Backend {
         rule: Publication,
         op: impl std::future::Future<Output = Result<T>>,
     ) -> Result<(T, Stat)> {
-        let _writer = self.3.writer.lock().await;
+        let writer = self.3.writer.clone().lock_owned().await;
         let target = p.clone();
         let direct = self.2;
         let pp = self.3.preprocess.clone();
-        let lease = self
+        let mut lease = self
             .call(move |s| {
                 let guard = direct
                     .then(|| s.lock(".cloudsync-direct/write.lock"))
                     .transpose()?;
                 rule.check_with_preprocess(s, &target, &pp)?;
-                Ok(guard)
+                Ok(PublicationLease { remote: guard, writer: Some(writer) })
             })
             .await?;
         let pp_after = self.3.preprocess.clone();
@@ -243,8 +276,8 @@ impl Backend {
                 .await?;
             Ok((value, rev))
         }.await;
-        if let Some(lock) = lease {
-            let released = tokio::task::spawn_blocking(move || lock.release()).await;
+        if let Some(release) = lease.release() {
+            let released = release.await;
             if result.is_ok() {
                 released??;
             }
@@ -264,7 +297,7 @@ async fn write(
     db.verify_target(p.clone(), new).await?;
     if db.3.preprocess.active() {
         let (std_file, tmp_path) = tempfile::NamedTempFile::new()?.into_parts();
-        let mut file = tokio::fs::File::from_std(std_file);
+        let mut file = cloudsync_transfer_io::file::StageWriter::new(std_file)?;
         let mut buf = vec![0u8; BLOCK];
         let mut received = 0u64;
         loop {
@@ -279,10 +312,8 @@ async fn write(
             file.write_all(&buf[..n]).await?;
         }
         ensure!(len.is_none_or(|v| received == v), "incomplete upload");
-        file.flush().await?;
         commit.await?;
-        file.sync_all().await?;
-        drop(file);
+        file.finish()?;
         let pp = db.3.preprocess.clone();
         return db
             .write(move |s| {
@@ -304,7 +335,7 @@ async fn write(
                 .prefix(".cloudsync-serve-")
                 .tempfile_in(target.parent().context("missing parent")?)?
                 .into_parts();
-            let mut file = tokio::fs::File::from_std(file);
+            let mut file = cloudsync_transfer_io::file::StageWriter::new(file)?;
             let mut buf = vec![0u8; BLOCK];
             loop {
                 let n = rx.read(&mut buf).await?;
@@ -313,10 +344,8 @@ async fn write(
                 }
                 file.write_all(&buf[..n]).await?;
             }
-            file.flush().await?;
             commit.await?;
-            file.sync_all().await?;
-            drop(file);
+            file.finish()?;
             return db
                 .write(move |s| {
                     let target = local_path(&root, &p)?;
@@ -425,8 +454,8 @@ async fn write(
                     _ => {
                         let dst = tmp.clone();
                         let s = other.clone();
-                        let input = SyncIoBridge::new(rx);
-                        tokio::task::spawn_blocking(move || s.serve_write_stream(&dst, input))
+                        let input = crate::transfer::dispatch::Input(rx);
+                        crate::transfer::dispatch::spawn(move || s.serve_write_stream(&dst, input))
                             .await??;
                     }
                 }

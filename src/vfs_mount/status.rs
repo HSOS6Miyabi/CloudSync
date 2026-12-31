@@ -238,21 +238,26 @@ pub fn mountpoint_accessible(mountpoint: &str) -> bool {
 /// Minimal authenticated health probe against the helper's loopback control
 /// endpoint. Uses a short deadline so status never hangs on a dead helper.
 pub fn helper_healthy(port: u16, token: &str) -> bool {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    let addr = format!("127.0.0.1:{port}");
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr.parse().unwrap_or_else(|_| ([127, 0, 0, 1], port).into()), Duration::from_millis(400)) else {
+    let Ok(runtime) = cloudsync_transfer_io::runtime() else { return false; };
+    cloudsync_transfer_io::wait_on(runtime, probe_helper(port, token))
+}
+
+async fn probe_helper(port: u16, token: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::time::timeout;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let short = Duration::from_millis(400);
+    let Ok(Ok(mut stream)) = timeout(short, TcpStream::connect(addr)).await else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
     let request = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-CloudSync-Control: {token}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
+    if !matches!(timeout(short, stream.write_all(request.as_bytes())).await, Ok(Ok(()))) {
         return false;
     }
     let mut buf = [0u8; 256];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
+    match timeout(Duration::from_millis(700), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
             let text = String::from_utf8_lossy(&buf[..n]);
             text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")
         }

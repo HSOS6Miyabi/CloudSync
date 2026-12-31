@@ -1,10 +1,10 @@
 // Pure Win32 + STL child process runner with CommandLineToArgvW-compliant
 // quoting, allowlisted/wiped environment blocks, separated/merged/nul stderr,
 // concurrent non-blocking stdout/stderr draining, cancellation/timeout
-// termination, and guaranteed post-exit full pipe drain.
+// termination, and bounded post-exit pipe drain.
 //
 // Zero WinUI / WinRT dependencies.
-// Required Win32 libraries: kernel32.lib (standard).
+// Required Win32 libraries: kernel32.lib, advapi32.lib, bcrypt.lib.
 #pragma once
 
 #ifndef CLOUDSYNC_PROCESS_RUNNER_H
@@ -31,9 +31,10 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
+#include "child_pipe_iocp.h"
+#include "managed_picker_inheritance_window.h"
 
 namespace process_runner {
 
@@ -454,6 +455,21 @@ struct RunOptions {
     std::filesystem::path working_directory{};
     DWORD creation_flags{CREATE_NO_WINDOW};
     std::chrono::milliseconds post_exit_drain_limit{std::chrono::seconds(2)};
+    // Optional separate deadline for the process after both output streams close.
+    std::chrono::milliseconds after_eof_timeout{0};
+    bool null_stdin{false};
+    // A possibly committed mutation must not be killed or replayed.
+    // Callers opting out must report an interrupted result as uncertain.
+    bool terminate_on_interrupt{true};
+    bool allow_stderr_truncation{false};
+    // A borrowed event can fence mutations until the actual child exits.
+    // Duplicate it under the inheritance gate with only SYNCHRONIZE access.
+    HANDLE lifetime_event{nullptr};
+    DWORD termination_wait_ms{2000};
+    // Positive values preserve a fixed wall-clock budget for output and
+    // a separate grace period for natural exit. Late output is never proof.
+    std::chrono::milliseconds natural_exit_grace{0};
+    bool abandon_on_interrupt{false};
 };
 
 struct RunResult {
@@ -465,9 +481,14 @@ struct RunResult {
     bool truncated{false};
     bool launch_failed{false};
     DWORD win32_error{0};
+    bool pipe_setup_failed{false};
+    bool input_setup_failed{false};
+    bool handle_restriction_failed{false};
+    bool exit_observed{false};
+    bool stdout_eof{false};
 
     [[nodiscard]] bool ok() const noexcept {
-        return !launch_failed && !timed_out && !cancelled && !truncated && exit_code == 0;
+        return !launch_failed && !timed_out && !cancelled && !truncated && !win32_error && exit_code == 0;
     }
 };
 
@@ -514,70 +535,74 @@ struct ProcThreadAttrListGuard {
     }
 };
 
-enum class PipeDrainStep {
-    ReadData,
-    EmptyOpen,
-    BrokenPipe,
-};
-
-inline PipeDrainStep drain_pipe_once(
-    HANDLE pipe,
-    std::string& sink,
-    std::size_t max_bytes,
-    bool& truncated) {
-    DWORD available = 0;
-    if (!::PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
-        return PipeDrainStep::BrokenPipe;
-    }
-    if (available == 0) {
-        return PipeDrainStep::EmptyOpen;
-    }
-
-    char buffer[8192];
-    const DWORD to_read = (std::min)(available, static_cast<DWORD>(sizeof(buffer)));
-    DWORD got = 0;
-    if (!::ReadFile(pipe, buffer, to_read, &got, nullptr) || got == 0) {
-        return PipeDrainStep::BrokenPipe;
-    }
-
-    if (sink.size() < max_bytes) {
-        const std::size_t room = max_bytes - sink.size();
-        const std::size_t keep = (std::min)(room, static_cast<std::size_t>(got));
-        sink.append(buffer, keep);
-        if (keep < static_cast<std::size_t>(got)) {
-            truncated = true;
-        }
-    } else {
-        truncated = true;
-    }
-    return PipeDrainStep::ReadData;
-}
-
-inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
-    std::size_t offset = 0;
-    while (offset < data.size()) {
-        const std::size_t remaining = data.size() - offset;
-        const DWORD chunk = static_cast<DWORD>((std::min)(remaining, std::size_t{65536}));
-        DWORD written = 0;
-        if (!::WriteFile(pipe, data.data() + offset, chunk, &written, nullptr) || written == 0) {
-            break;
-        }
-        offset += written;
-    }
-}
-
 } // namespace detail
 
-// Runs a child process with explicit sanitized environment, concurrent
-// non-blocking PeekNamedPipe + ReadFile on stdout and stderr, cancel/timeout
-// enforcement via TerminateProcess, and guaranteed full post-exit drain until
-// ERROR_BROKEN_PIPE.
+// Long-lived companion with one merged byte stream. The caller owns the
+// deadline, polls output on one coordinator, and retains the actual process
+// handle until exit. Neither a PID nor a pipe name is used to reopen it.
+struct MergedChild final {
+    UniqueHandle process;
+    child_pipe_iocp::Pump output;
+    DWORD pid{};
+    enum class Launch { Started, Busy, Failed };
+
+    [[nodiscard]] Launch launch(std::filesystem::path const& exe,
+                                std::wstring& command, std::vector<wchar_t>& env,
+                                HANDLE job) {
+        struct Wipe {
+            std::vector<wchar_t>& block;
+            ~Wipe() { detail::secure_wipe_buffer(block); }
+        } wipe{env};
+        if (process || !exe.is_absolute() || command.empty() || env.size() < 2 ||
+            env.back() || env[env.size() - 2]) return Launch::Failed;
+        auto directory = exe.parent_path();
+        std::unique_lock gate(managed_picker_inheritance::process_window(), std::try_to_lock);
+        if (!gate.owns_lock()) return Launch::Busy;
+        // Both inheritable ends must close before the gate on every path.
+        UniqueHandle writer;
+        if (!output.open(child_pipe_iocp::Stream::Out, writer.put())) return Launch::Failed;
+        SECURITY_ATTRIBUTES attrs{sizeof attrs, nullptr, TRUE};
+        UniqueHandle input(::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        &attrs, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!input) return Launch::Failed;
+        std::array<HANDLE, 2> inherited{input.get(), writer.get()};
+        detail::ProcThreadAttrListGuard list;
+        if (!list.init_handle_list(std::span<HANDLE>(inherited))) return Launch::Failed;
+        STARTUPINFOEXW info{};
+        info.StartupInfo.cb = sizeof info;
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
+        info.StartupInfo.hStdInput = input.get();
+        info.StartupInfo.hStdOutput = info.StartupInfo.hStdError = writer.get();
+        info.lpAttributeList = list.list;
+        PROCESS_INFORMATION pi{};
+        if (!::CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                env.data(), directory.c_str(), &info.StartupInfo, &pi)) return Launch::Failed;
+        process.reset(pi.hProcess);
+        pid = pi.dwProcessId;
+        ::CloseHandle(pi.hThread);
+        if (job) (void)::AssignProcessToJobObject(job, process.get());
+        return Launch::Started;
+    }
+};
+
+// Consumes a materialized child environment. Never fall back to the parent's
+// environment if a caller passes an empty or unterminated block.
 [[nodiscard]] inline RunResult run_process(
     std::filesystem::path const& exe,
     std::wstring_view args,
-    SanitizedEnvBlock& env,
+    std::vector<wchar_t>& env_copy,
     RunOptions const& opts = {}) {
+    struct WipeEnvironment {
+        std::vector<wchar_t>& block;
+        ~WipeEnvironment() { detail::secure_wipe_buffer(block); }
+    } wipe{env_copy};
     RunResult result{};
+    if (env_copy.size() < 2 || env_copy.back() || env_copy[env_copy.size() - 2]) {
+        result.launch_failed = true;
+        result.win32_error = ERROR_BAD_ENVIRONMENT;
+        return result;
+    }
 
     if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
         result.cancelled = true;
@@ -595,27 +620,26 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     inheritable_sa.lpSecurityDescriptor = nullptr;
     inheritable_sa.bInheritHandle = TRUE;
 
-    UniqueHandle stdout_read;
+    using child_pipe_iocp::Stream;
+    child_pipe_iocp::Pump pump;
+    auto inheritance = managed_picker_inheritance::enter();
     UniqueHandle stdout_write;
-    if (!::CreatePipe(stdout_read.put(), stdout_write.put(), &inheritable_sa, 0)) {
-        result.launch_failed = true;
+    if (!pump.open(Stream::Out, stdout_write.put())) {
+        result.pipe_setup_failed = result.launch_failed = true;
         result.win32_error = ::GetLastError();
         return result;
     }
-    ::SetHandleInformation(stdout_read.get(), HANDLE_FLAG_INHERIT, 0);
 
-    UniqueHandle stderr_read;
     UniqueHandle stderr_write;
     UniqueHandle nul_err;
     HANDLE child_stderr = stdout_write.get();
 
     if (opts.stderr_mode == StderrMode::SeparatePipe) {
-        if (!::CreatePipe(stderr_read.put(), stderr_write.put(), &inheritable_sa, 0)) {
-            result.launch_failed = true;
+        if (!pump.open(Stream::Err, stderr_write.put())) {
+            result.pipe_setup_failed = result.launch_failed = true;
             result.win32_error = ::GetLastError();
             return result;
         }
-        ::SetHandleInformation(stderr_read.get(), HANDLE_FLAG_INHERIT, 0);
         child_stderr = stderr_write.get();
     } else if (opts.stderr_mode == StderrMode::SinkToNul) {
         nul_err.reset(::CreateFileW(
@@ -627,7 +651,7 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
             0,
             nullptr));
         if (!nul_err) {
-            result.launch_failed = true;
+            result.pipe_setup_failed = result.launch_failed = true;
             result.win32_error = ::GetLastError();
             return result;
         }
@@ -635,21 +659,19 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     }
 
     UniqueHandle stdin_read;
-    UniqueHandle stdin_write;
     UniqueHandle nul_in;
     HANDLE child_stdin = nullptr;
 
     if (!opts.stdin_utf8.empty()) {
         const DWORD pipe_hint = static_cast<DWORD>(
             (std::clamp)(opts.stdin_utf8.size() + 64, std::size_t{4096}, std::size_t{65536}));
-        if (!::CreatePipe(stdin_read.put(), stdin_write.put(), &inheritable_sa, pipe_hint)) {
-            result.launch_failed = true;
+        if (!pump.open(Stream::In, stdin_read.put(), pipe_hint)) {
+            result.pipe_setup_failed = result.launch_failed = true;
             result.win32_error = ::GetLastError();
             return result;
         }
-        ::SetHandleInformation(stdin_write.get(), HANDLE_FLAG_INHERIT, 0);
         child_stdin = stdin_read.get();
-    } else {
+    } else if (!opts.null_stdin) {
         nul_in.reset(::CreateFileW(
             L"NUL",
             GENERIC_READ,
@@ -659,7 +681,8 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
             0,
             nullptr));
         if (!nul_in) {
-            result.launch_failed = true;
+            result.input_setup_failed = true;
+            result.pipe_setup_failed = result.launch_failed = true;
             result.win32_error = ::GetLastError();
             return result;
         }
@@ -667,7 +690,21 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     }
 
     // Build deduplicated handle list for PROC_THREAD_ATTRIBUTE_HANDLE_LIST.
-    std::array<HANDLE, 3> inherit_handles{};
+    UniqueHandle lifetime;
+    if (opts.lifetime_event) {
+        if (!opts.use_proc_thread_attr_handle_list || !UniqueHandle::is_valid(opts.lifetime_event)) {
+            result.launch_failed = result.handle_restriction_failed = true;
+            result.win32_error = ERROR_INVALID_PARAMETER;
+            return result;
+        }
+        if (!::DuplicateHandle(::GetCurrentProcess(), opts.lifetime_event,
+                               ::GetCurrentProcess(), lifetime.put(), SYNCHRONIZE, TRUE, 0)) {
+            result.win32_error = ::GetLastError();
+            result.launch_failed = result.handle_restriction_failed = true;
+            return result;
+        }
+    }
+    std::array<HANDLE, 4> inherit_handles{};
     std::size_t inherit_count = 0;
     auto add_unique_handle = [&](HANDLE h) {
         if (!UniqueHandle::is_valid(h)) return;
@@ -679,10 +716,11 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     add_unique_handle(child_stdin);
     add_unique_handle(stdout_write.get());
     add_unique_handle(child_stderr);
+    add_unique_handle(lifetime.get());
 
     STARTUPINFOEXW siex{};
     siex.StartupInfo.cb = sizeof(STARTUPINFOW);
-    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
     siex.StartupInfo.hStdInput = child_stdin;
     siex.StartupInfo.hStdOutput = stdout_write.get();
     siex.StartupInfo.hStdError = child_stderr;
@@ -690,18 +728,23 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     DWORD creation_flags = opts.creation_flags | CREATE_UNICODE_ENVIRONMENT;
     detail::ProcThreadAttrListGuard attr_guard;
     if (opts.use_proc_thread_attr_handle_list && inherit_count > 0) {
-        if (attr_guard.init_handle_list(std::span<HANDLE>(inherit_handles.data(), inherit_count))) {
-            siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
-            siex.lpAttributeList = attr_guard.list;
-            creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+        if (!attr_guard.init_handle_list(std::span<HANDLE>(inherit_handles.data(), inherit_count))) {
+            result.win32_error = ::GetLastError();
+            result.handle_restriction_failed = result.launch_failed = true;
+            return result;
         }
+        siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+        siex.lpAttributeList = attr_guard.list;
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
     }
 
-    // Use a temporary materialized copy for CreateProcessW and zero it right after spawn.
-    std::vector<wchar_t> env_copy = env.materialize();
     wchar_t const* cwd = opts.working_directory.empty() ? nullptr : opts.working_directory.c_str();
 
     PROCESS_INFORMATION pi{};
+    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
+        result.cancelled = true;
+        return result;
+    }
     const BOOL created = ::CreateProcessW(
         exe.c_str(),
         cmd.data(),
@@ -723,6 +766,8 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     nul_err.reset();
     stdin_read.reset();
     nul_in.reset();
+    lifetime.reset();
+    inheritance.unlock();
 
     if (!created) {
         result.launch_failed = true;
@@ -734,112 +779,126 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
     UniqueHandle thread_handle(pi.hThread);
     thread_handle.reset();
 
-    // Feed stdin asynchronously if large to avoid pipe deadlocks; small inputs
-    // fit directly in the pre-sized kernel pipe buffer.
-    std::thread stdin_thread;
-    if (stdin_write) {
-        if (opts.stdin_utf8.size() <= 4096) {
-            detail::write_all_pipe(stdin_write.get(), opts.stdin_utf8);
-            stdin_write.reset();
-        } else {
-            HANDLE raw_stdin = stdin_write.release();
-            std::string stdin_payload(opts.stdin_utf8);
-            stdin_thread = std::thread([raw_stdin, payload = std::move(stdin_payload)]() mutable {
-                detail::write_all_pipe(raw_stdin, payload);
-                ::CloseHandle(raw_stdin);
-            });
-        }
-    }
-
-    const auto start_time = std::chrono::steady_clock::now();
-    const bool has_timeout = opts.timeout.count() > 0;
-    const auto deadline = start_time + opts.timeout;
-
+    // One operation per active stream. Borrow stdin only while this invocation
+    // owns the pump, including cancellation and completion reaping.
+    using Clock = std::chrono::steady_clock;
+    auto deadline = opts.timeout.count() > 0
+        ? Clock::now() + opts.timeout : Clock::time_point::max();
+    const auto output_deadline = deadline;
     bool child_exited = false;
-    std::chrono::steady_clock::time_point exit_observed_at{};
-    bool stdout_closed = false;
-    bool stderr_closed = !static_cast<bool>(stderr_read);
-
-    while (!child_exited || !stdout_closed || !stderr_closed) {
-        bool progressed = false;
-
-        if (!stdout_closed) {
-            const auto step = detail::drain_pipe_once(
-                stdout_read.get(), result.stdout_bytes, opts.max_stdout_bytes, result.truncated);
-            if (step == detail::PipeDrainStep::ReadData) {
-                progressed = true;
-            } else if (step == detail::PipeDrainStep::BrokenPipe) {
-                stdout_closed = true;
-                progressed = true;
-            }
+    bool output_closed = false;
+    auto consume = [&](Stream lane, std::string_view bytes) {
+        if (lane == Stream::In) return;
+        auto& sink = lane == Stream::Out ? result.stdout_bytes : result.stderr_bytes;
+        auto limit = lane == Stream::Out ? opts.max_stdout_bytes : opts.max_stderr_bytes;
+        auto keep = (std::min)(bytes.size(), limit - sink.size());
+        sink.append(bytes.data(), keep);
+        if (keep != bytes.size() && (lane != Stream::Err || !opts.allow_stderr_truncation))
+            result.truncated = true;
+    };
+    bool leave_running = false;
+    auto stop = [&](DWORD reason) {
+        if (!child_exited && !opts.terminate_on_interrupt) {
+            leave_running = true;
+            return;
         }
-
-        if (!stderr_closed) {
-            const auto step = detail::drain_pipe_once(
-                stderr_read.get(), result.stderr_bytes, opts.max_stderr_bytes, result.truncated);
-            if (step == detail::PipeDrainStep::ReadData) {
-                progressed = true;
-            } else if (step == detail::PipeDrainStep::BrokenPipe) {
-                stderr_closed = true;
-                progressed = true;
-            }
-        }
-
-        if (progressed) {
-            continue;
-        }
-
-        if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
-            result.cancelled = true;
-            if (!child_exited) {
-                ::TerminateProcess(proc_handle.get(), ERROR_CANCELLED);
-                ::WaitForSingleObject(proc_handle.get(), 2000);
-                child_exited = true;
-            }
-            break;
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (has_timeout && now >= deadline) {
-            if (!child_exited) {
-                result.timed_out = true;
-                ::TerminateProcess(proc_handle.get(), ERROR_TIMEOUT);
-                ::WaitForSingleObject(proc_handle.get(), 2000);
-                child_exited = true;
-            }
-            break;
-        }
-
         if (!child_exited) {
-            DWORD wait_ms = 10;
-            if (has_timeout) {
-                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                if (rem_ms <= 0) {
-                    continue;
-                }
-                wait_ms = static_cast<DWORD>((std::min<long long>)(rem_ms, 10));
-            }
-            const DWORD wait_rc = ::WaitForSingleObject(proc_handle.get(), wait_ms);
-            if (wait_rc == WAIT_OBJECT_0) {
-                child_exited = true;
-                exit_observed_at = std::chrono::steady_clock::now();
-                // Immediately loop to drain all remaining buffered pipe bytes until ERROR_BROKEN_PIPE.
-                continue;
-            }
-        } else {
-            // Child has exited and pipes currently report 0 bytes available without
-            // ERROR_BROKEN_PIPE yet (e.g. brief kernel teardown or an orphaned grandchild).
-            if (now - exit_observed_at >= opts.post_exit_drain_limit) {
+            ::TerminateProcess(proc_handle.get(), reason);
+            ::WaitForSingleObject(proc_handle.get(), opts.termination_wait_ms);
+            child_exited = true;
+        }
+        deadline = Clock::now() + opts.post_exit_drain_limit;
+    };
+    if (!pump.start(opts.stdin_utf8)) {
+        for (auto lane : {Stream::In, Stream::Out, Stream::Err}) {
+            if (auto error = pump.status(lane).error) {
+                result.win32_error = error;
                 break;
             }
-            ::Sleep(5);
+        }
+        if (!result.win32_error) result.win32_error = ERROR_READ_FAULT;
+        stop(result.win32_error);
+    }
+    while (!leave_running) {
+        if (opts.abandon_on_interrupt && !opts.terminate_on_interrupt && result.truncated) {
+            pump.cancel_and_drain();
+            return result;
+        }
+        const auto now = Clock::now();
+        if (!child_exited) {
+            DWORD state = ::WaitForSingleObject(proc_handle.get(), 0);
+            if (state == WAIT_OBJECT_0) {
+                child_exited = true;
+                deadline = now + opts.post_exit_drain_limit;
+            } else if (state == WAIT_FAILED) {
+                result.win32_error = ::GetLastError();
+                stop(result.win32_error);
+            }
+        }
+        for (auto stream : {Stream::In, Stream::Out, Stream::Err}) {
+            const DWORD error = pump.status(stream).error;
+            if (error && !result.win32_error) {
+                result.win32_error = error;
+                if (!child_exited) stop(error);
+            }
+        }
+        if (leave_running || (child_exited && pump.done())) break;
+        if (!child_exited && !output_closed && opts.after_eof_timeout.count() > 0 &&
+            pump.status(Stream::Out).eof &&
+            (opts.stderr_mode != StderrMode::SeparatePipe || pump.status(Stream::Err).eof)) {
+            output_closed = true;
+            deadline = now + opts.after_eof_timeout;
+        }
+        // Check the deadline even under continuous stdout/stderr traffic.
+        if (!result.cancelled && !result.timed_out && opts.cancel_flag &&
+            opts.cancel_flag->load(std::memory_order_acquire)) {
+            result.cancelled = true;
+            if (!child_exited) stop(ERROR_CANCELLED);
+        } else if (now >= deadline) {
+            if (child_exited) {
+                result.truncated = true;
+                if (!result.win32_error) result.win32_error = ERROR_TIMEOUT;
+                break;
+            }
+            result.timed_out = true;
+            stop(ERROR_TIMEOUT);
+        }
+        if (leave_running) break;
+        auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
+        DWORD ms = static_cast<DWORD>((std::clamp<long long>)(remaining.count(), 0, 10));
+        if (!pump.done()) {
+            (void)pump.poll(ms, consume);
+        } else if (!child_exited) {
+            ::WaitForSingleObject(proc_handle.get(), ms);
         }
     }
-
-    if (stdin_thread.joinable()) {
-        stdin_thread.join();
+    if (leave_running) {
+        // Continue draining for a bounded grace period. Never accept late bytes
+        // as proof of success or assume that the writer exited.
+        if (opts.abandon_on_interrupt) {
+            pump.cancel_and_drain();
+            return result;
+        }
+        const auto until = opts.natural_exit_grace.count() > 0 && output_deadline != Clock::time_point::max()
+            ? output_deadline + opts.natural_exit_grace : Clock::now() + std::chrono::seconds{2};
+        while (Clock::now() < until && ::WaitForSingleObject(proc_handle.get(), 0) == WAIT_TIMEOUT) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - Clock::now());
+            if (left.count() <= 0) break;
+            const auto slice = static_cast<DWORD>((std::min<long long>)(left.count(), 10));
+            if (pump.done()) ::WaitForSingleObject(proc_handle.get(), slice);
+            else (void)pump.poll(slice, [](Stream, std::string_view) noexcept {});
+        }
+        pump.cancel_and_drain();
+        result.exit_observed = ::WaitForSingleObject(proc_handle.get(), 0) == WAIT_OBJECT_0;
+        if (!::GetExitCodeProcess(proc_handle.get(), &result.exit_code)) result.exit_code = 1;
+        return result;
     }
+    pump.cancel_and_drain();
 
+    result.exit_observed = ::WaitForSingleObject(proc_handle.get(), 0) == WAIT_OBJECT_0;
+    result.stdout_eof = pump.status(Stream::Out).eof;
+    if ((opts.abandon_on_interrupt || opts.natural_exit_grace.count() > 0) && Clock::now() >= output_deadline)
+        result.timed_out = true;
     DWORD code = 1;
     if (::GetExitCodeProcess(proc_handle.get(), &code)) {
         result.exit_code = code;
@@ -847,6 +906,20 @@ inline void write_all_pipe(HANDLE pipe, std::string_view data) noexcept {
         result.win32_error = ::GetLastError();
     }
     return result;
+}
+
+[[nodiscard]] inline RunResult run_process(
+    std::filesystem::path const& exe,
+    std::wstring_view args,
+    SanitizedEnvBlock& env,
+    RunOptions const& opts = {}) {
+    if (opts.cancel_flag && opts.cancel_flag->load(std::memory_order_acquire)) {
+        RunResult result{};
+        result.cancelled = true;
+        return result;
+    }
+    auto block = env.materialize();
+    return run_process(exe, args, block, opts);
 }
 
 } // namespace process_runner

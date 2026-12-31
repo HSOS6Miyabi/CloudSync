@@ -51,6 +51,8 @@ struct ProviderDescriptor {
     // Recycle-bin capability labels
     std::wstring_view recycle_bin_en;
     std::wstring_view recycle_bin_zh;
+    // The backend persists a stable ID and a separate physical leaf.
+    bool supports_extension_map = false;
 };
 
 inline constexpr std::array<ProviderDescriptor, 6> kProviders = {{
@@ -145,6 +147,7 @@ inline constexpr std::array<ProviderDescriptor, 6> kProviders = {{
         /*deletion_propagation_opt_in=*/false,
         /*recycle_bin_en=*/L"WPS 365 cloud Recycle Bin (original-object restore not verified)",
         /*recycle_bin_zh=*/L"WPS 365 云回收站（原对象恢复尚未验证）",
+        /*supports_extension_map=*/true,
     },
     ProviderDescriptor{
         WorkspaceMode::GoogleDrive,
@@ -168,6 +171,7 @@ inline constexpr std::array<ProviderDescriptor, 6> kProviders = {{
         /*deletion_propagation_opt_in=*/false,
         /*recycle_bin_en=*/L"Google Drive Trash (remote deletion off; local archive in .cloudsync-work)",
         /*recycle_bin_zh=*/L"Google Drive 回收站（远端删除关闭；本地归档在 .cloudsync-work）",
+        /*supports_extension_map=*/true,
     },
     ProviderDescriptor{
         WorkspaceMode::OneDrive,
@@ -191,6 +195,7 @@ inline constexpr std::array<ProviderDescriptor, 6> kProviders = {{
         /*deletion_propagation_opt_in=*/false,
         /*recycle_bin_en=*/L"OneDrive Recycle Bin (remote deletion off; local archive in .cloudsync-work/onedrive-previous-*)",
         /*recycle_bin_zh=*/L"OneDrive 回收站（远端删除关闭；本地归档在 .cloudsync-work/onedrive-previous-*）",
+        /*supports_extension_map=*/true,
     },
 }};
 

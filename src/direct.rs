@@ -54,9 +54,11 @@ impl SftpReconnectState{
 }
 
 #[path="direct_history.rs"] mod direct_history;
+#[path="direct_transfer_window.rs"] mod direct_transfer_window;
 #[path="direct_additions.rs"] mod direct_additions;
 #[cfg(windows)] #[path="direct_local_updates.rs"] mod direct_local_updates;
 #[path="direct_bidirectional.rs"] mod direct_bidirectional;
+#[path="direct_missing_review.rs"] mod direct_missing_review;
 pub use direct_bidirectional::BidirectionalOptions;
 #[path="direct_index_preflight.rs"] mod direct_index_preflight;
 #[path="direct_webdav_move.rs"] mod direct_webdav_move;
@@ -295,7 +297,7 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
     ensure!(after==before,"Direct FTP published target changed during read: {p}");
     Ok(after)
 }
-pub struct Direct{w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
@@ -428,7 +430,7 @@ impl Direct{
         }else{None};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
-            let d=Self{w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{review:Default::default(),w,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -454,7 +456,7 @@ impl Direct{
             ensure!(mode==DirectMode::OneWay,"Direct S3 Pack/Split route requires ordinary Direct OneWay workspace mode");
             crate::direct_s3_processor_route::DirectS3RouteAttachment::load_default_if_enabled(&store,&w.state,None)?
         }else{None};
-        Ok(Self{w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{review:Default::default(),w,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn selection_binding(&self)->&crate::allow_roots::Binding{&self.selection_binding}
@@ -550,7 +552,8 @@ impl Direct{
         let store=crate::allow_roots::LocalPolicyStore::open(self.w.state.clone(),self.selection_binding.clone())
             .map_err(|e|anyhow::anyhow!("Direct selection state: {e:?}"))?;
         let policy=store.load().map_err(|e|anyhow::anyhow!("Direct selection policy: {e:?}"))?;
-        Ok(Rules::read(&self.w.state)?.with_selection_policy(&policy))
+        let rules=Rules::read(&self.w.state)?.with_selection_policy(&policy);
+        Ok(rules)
     }
     fn remote_path(p:&str)->String{format!("files/{p}")}
     fn direct_publish_timing(phase:&str,done:usize,planned:usize,started:std::time::Instant,build:u128,publish:u128,ack:u128){
@@ -609,13 +612,15 @@ impl Direct{
         Ok(())
     }
     fn verified_source(&self,p:&str,e:&Entry)->Result<tempfile::NamedTempFile>{
-        let mut f=File::open(self.w.path(p)?)?;
-        let mut tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
+        let source=File::open(self.w.path(p)?)?;
+        let mut f=cloudsync_transfer_io::file::Reader::new(&source,0)?;
+        let tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
+        let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
         let mut h=blake3::Hasher::new();let mut size=0u64;
         let mut b=vec![0;verified_source_buffer_len(e.size)];
-        loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);tmp.write_all(&b[..n])?;size+=n as u64;}
+        loop{let n=f.read(&mut b)?;if n==0{break}h.update(&b[..n]);output.write_all(&b[..n])?;size+=n as u64;}
         ensure!(size==e.size&&h.finalize().to_hex().as_str()==e.hash,"local file changed during copy: {p}");
-        tmp.flush()?;Ok(tmp)
+        output.flush()?;Ok(tmp)
     }
 
     fn protected_missing(&self,path:&str)->Result<bool>{
@@ -714,6 +719,7 @@ impl Direct{
         let mut webdav_attempt=None;
         let mut s3_attempt=None;
         let mut webdav_published=None;
+        let mut progress=None;
         let stamp=if e.kind=="file"{
             if type_changed&&old.kind=="file"{self.delete_owned_file(&dest,old)?;}
             if !old.same(e){
@@ -761,6 +767,7 @@ impl Direct{
                     ensure!(self.remove_selected_directory(p,old,rules)?,"remote directory contains retained or unverified data; resolve type change explicitly: {p}");
                     at=gap.is_some().then(std::time::Instant::now);
                 }
+                progress=Some(crate::transfer::FileProgress::start(&self.w.root,p,true,e.size,Some(&e.file_key)));
                 if self.store.is_webdav(){
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
                     let expected=crate::ordinary_file::Identity{size:e.size,digest:e.hash.clone()};
@@ -777,7 +784,7 @@ impl Direct{
                     if self.mode.discovers()&&self.store.is_s3(){
                         self.store.create_s3_addition(&dest,src.path(),e.size)?;
                     }else{
-                        publication=self.publish_owned_file(&dest,src.path(),old,e,&Default::default())?;
+                        publication=self.publish_owned_file(&dest,src.path(),old,e,&Default::default(),progress.as_mut())?;
                     }
                 }
                 if let Some(gap)=gap.as_deref_mut(){gap.publish_us+=gap_lap(&mut at);gap.verified_files+=1;}
@@ -837,6 +844,16 @@ impl Direct{
             }
             Stat{file:false,size:0,modified:None}
         };
+        self.commit_publication(p,e,old,stamp,publication,webdav_published,webdav_attempt,s3_attempt,gap)?;
+        if let Some(progress)=progress {progress.complete();}
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn commit_publication(&self,p:&str,e:&Entry,old:&Entry,stamp:Stat,
+        publication:Option<crate::remote_store::DirectPublishedLease>,
+        webdav_published:Option<crate::remote_store::DirectWebdavPublished>,
+        webdav_attempt:Option<direct_webdav_move::Attempt>,
+        s3_attempt:Option<direct_s3_publication::Attempt>,mut gap:Option<&mut ApplyGap>)->Result<()>{
         // Keep the actual publication lease, including its ancestor handles,
         // through the exact baseline transaction. No path stat after release.
         // Existing unqualified update publication keeps no deletion token.
@@ -913,6 +930,8 @@ impl Direct{
         let summary_start=summary_read_stamp(&self.db.db);
         let mut summary_may_have_applied=false;
         sync_protocol::emit_sync_start();
+        let caps=self.file_capabilities();
+        caps.publish();
         let phase_gap=matches!(&self.store,Store::Local(_))&&direct_gap_timing_requested();
         let mut at=phase_gap.then(std::time::Instant::now);
         self.w.verify()?;
@@ -934,6 +953,7 @@ impl Direct{
         self.publish_indexes("pre-shards",timing)?;
         let pre_shards_us=gap_lap(&mut at); // Inclusive boundary only, not another shard profiler.
         let rules=self.read_rules()?;
+        let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         let changed=clientdb::configure_rules(&self.db,&rules)?;
         if self.s3_processor_route.is_some(){
             let (scan_mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed),!force&&!changed)?;
@@ -987,7 +1007,7 @@ impl Direct{
                 "SELECT COUNT(*),COALESCE(SUM(size),0) FROM direct_bidirectional_baseline_v1 WHERE kind='file'",
                 [],|r|Ok((r.get(0)?,r.get(1)?)))?;
             writer.release().context("Direct bidirectional pass committed; writer release not confirmed")?;
-            sync_protocol::emit_sync_summary(
+            self.review.summary(
                 files,
                 bytes,
                 Some(&serde_json::json!({
@@ -1043,6 +1063,9 @@ impl Direct{
         let queue_setup_us=gap_lap(&mut at);
         let mut apply_gap=phase_gap.then(ApplyGap::default);
         let mut apply_calls=0u64;
+        let file_limit=if caps.files&&!phase_gap{crate::transfer::limits().files}else{1};
+        let mut pool=crate::transfer::FileBatches::default();
+        let mut files=Vec::<(String,Entry,Entry)>::new();
         loop{
             let mut q=self.db.db.prepare_cached("SELECT p.path,l.entry,r.entry FROM client_pending p LEFT JOIN client_entries l ON l.scope=2 AND l.path=p.path LEFT JOIN direct_files r ON r.path=p.path ORDER BY p.path LIMIT ?1")?;
             let rows=q.query_map([PAGE],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1064,11 +1087,29 @@ impl Direct{
                 if l.same(&r){
                     self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;continue;
                 }
+                if file_limit>1 && l.kind=="file" && (!r.exists()||r.kind=="file") {
+                    let key=p.to_lowercase();
+                    if files.iter().any(|(prev,_,_)|{
+                        let prev=prev.to_lowercase();
+                        prev==key || prev.starts_with(&format!("{key}/")) || key.starts_with(&format!("{prev}/"))
+                    }){ self.flush_files(&mut pool,&mut files,&rules)?; }
+                    summary_may_have_applied=true;
+                    files.push((p,l,r));
+                    if files.len()==file_limit{self.flush_files(&mut pool,&mut files,&rules)?;}
+                    continue;
+                }
+                self.flush_files(&mut pool,&mut files,&rules)?;
+                if self.review.active()&&self.mode==DirectMode::OneWay&&!l.exists()&&r.exists()
+                    && !self.review_mirror_missing(&p,&r)? {
+                    self.db.db.execute("DELETE FROM client_pending WHERE path=?1",[&p])?;
+                    continue;
+                }
                 summary_may_have_applied=true;
                 self.apply_measured(&p,&l,&r,&rules,apply_gap.as_mut())?;
                 subtree_may_have_changed|=self.delete_remote&&r.kind=="dir"&&l.kind!="dir";
                 if phase_gap{apply_calls+=1;}
             }
+            self.flush_files(&mut pool,&mut files,&rules)?;
         }
         let pending_loop_us=gap_lap(&mut at);
         self.publish_indexes("post-shards",timing)?;
@@ -1107,7 +1148,7 @@ impl Direct{
             }
         }
         #[cfg(test)] {self.last_summary_reused=cached.is_some()&&final_stamp.is_some()&&final_stamp==summary_before_read;}
-        sync_protocol::emit_sync_summary(
+        self.review.summary(
             files,
             bytes,
             Some(&serde_json::json!({
@@ -1187,7 +1228,7 @@ impl Direct{
     }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
-        let (local_tx,local_rx)=std::sync::mpsc::sync_channel(1);
+        let (local_tx, mut local_rx) = crate::observer::wake_channel();
         let observer=match crate::observer::Observer::start(&self.w.root,move ||{
             let _=local_tx.try_send(());
         }){
@@ -1210,7 +1251,7 @@ impl Direct{
             // Only the typed host identity rejection below enters this in-process HOLD.
             // Do not poll, reconnect, touch index/remote data, or consume sync requests.
             // The ordinary stop marker above still lets the user disconnect.
-            if sftp_identity_hold||webdav_move_hold||s3_publication_hold{std::thread::sleep(Duration::from_millis(250));continue;}
+            if sftp_identity_hold||webdav_move_hold||s3_publication_hold{cloudsync_transfer_io::sleep(Duration::from_millis(250));continue;}
             if controls.observe_pause(&mut paused)?{
                 if !paused{verify_boundary=true;}
                 sync_protocol::emit_sync_paused(paused);
@@ -1230,8 +1271,11 @@ impl Direct{
                     fs::symlink_metadata(&sync).ok().filter(|m|m.file_type().is_file()).map(|m|(m.len(),m.modified().ok(),model::file_key(&sync,&m)))
                 }else{None};
                 if !self.store.is_webdav()&&!self.store.is_s3()&&direct_manual_ready(paused,controls.sync_pending()?){let _=controls.take_sync(false);}
-                while local_rx.try_recv().is_ok(){}
+                local_rx.clear();
                 if let Some(obs)=&observer{let _=obs.take(false);}
+                if self.mode==DirectMode::Bidirectional||(self.mode==DirectMode::OneWay&&self.delete_remote&&self.s3_processor_route.is_none()){
+                    self.review.begin(&self.w.root,&self.w.state,observer.as_ref());
+                }
                 let force=last.elapsed()>=Duration::from_secs(900);
                 // Existing lock-parent STAT follows w.verify() before mkdir
                 // or lock claims; no extra healthy round trip. A prior possibly
@@ -1297,12 +1341,11 @@ impl Direct{
             while std::time::Instant::now()<deadline{
                 let stopping=controls.stop_pending()?;
                 let observed_pause=if stopping{paused}else{controls.pause_active()?};
-                if direct_wait_wake(paused,observed_pause,stopping,controls.sync_pending()?){break;}
-                let signaled=local_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                if direct_wait_wake(paused,observed_pause,stopping,controls.sync_pending()?||self.review.requested()){break;}
+                let signaled=local_rx.wait(Duration::from_millis(250));
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
-                    while local_rx.try_recv().is_ok(){}
-                    crate::observer::debounce_wakeup(
-                        &local_rx,
+                    local_rx.clear();
+                    local_rx.debounce(
                         crate::observer::LOCAL_DEBOUNCE,
                         crate::observer::LOCAL_DEBOUNCE_MAX,
                         ||{
@@ -2778,7 +2821,8 @@ impl direct_history::OwnedTransfer for SftpDirectTransfer<'_>{
  }
 }
 impl Direct{
- fn publish_owned_file(&self,target:&str,source:&Path,old:&Entry,new:&Entry,dispatch:&crate::remote_store::DirectDispatch)->Result<Option<crate::remote_store::DirectPublishedLease>>{
+ fn publish_owned_file(&self,target:&str,source:&Path,old:&Entry,new:&Entry,dispatch:&crate::remote_store::DirectDispatch,
+    progress:Option<&mut crate::transfer::FileProgress>)->Result<Option<crate::remote_store::DirectPublishedLease>>{
    let new=crate::ordinary_file::Identity{size:new.size,digest:new.hash.clone()};
    if !self.store.is_sftp(){
       if old.kind!="file"{
@@ -2786,7 +2830,7 @@ impl Direct{
       }
       // Keep the legacy normal upload route, but its replacement has no
       // verified retained stage token. It cannot authorize a later deletion.
-      self.store.publish_tracked(target,source,dispatch)?;
+      self.store.publish_tracked_observed(target,source,dispatch,progress)?;
       return Ok(None)
    }
    let prior=if old.kind=="file"{Some(crate::ordinary_file::Identity{size:old.size,digest:old.hash.clone()})}else{None};
@@ -2795,7 +2839,8 @@ impl Direct{
  }
  fn publish_owned_index(&self,target:&str,source:&Path)->Result<()>{
    if !self.store.is_sftp(){return self.store.publish(target,source)}
-   let mut file=File::open(source)?;let limit=file.metadata()?.len();let new=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),limit)?;
+   let file=File::open(source)?;let limit=file.metadata()?.len();
+   let new=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),limit)?;
    self.db.db.execute_batch("CREATE TABLE IF NOT EXISTS direct_remote_index_identity(path TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL)")?;
    let recorded:Option<(String,i64)>=self.db.db.query_row("SELECT digest,size FROM direct_remote_index_identity WHERE path=?1",[target],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
    let prior=if let Some(p)=direct_history::pending_for(&self.db.db,target)?{Some(p.old)}
@@ -2806,10 +2851,12 @@ impl Direct{
          let remote=self.store.sftp_owned_observe(target,128*1024*1024)?;
          if let Some(old)=&remote{
            if old!=&new{
-             let mut tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
+             let tmp=tempfile::NamedTempFile::new_in(&self.w.work)?;
+             let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
              let mut offset=0u64;let mut hash=blake3::Hasher::new();
-             while offset<old.size{let n=(old.size-offset).min(1024*1024);let bytes=self.store.read(target,offset,n)?;tmp.write_all(&bytes)?;hash.update(&bytes);offset+=n;}
-             tmp.flush()?;
+             while offset<old.size{let n=(old.size-offset).min(1024*1024);let bytes=self.store.read(target,offset,n)?;output.write_all(&bytes)?;hash.update(&bytes);offset+=n;}
+             output.flush()?;
+             drop(output);
              ensure!(offset==old.size&&hash.finalize().to_hex().as_str()==old.digest&&self.store.sftp_owned_observe(target,old.size)?.as_ref()==Some(old),"legacy index changed while reading");
              let db=Connection::open_with_flags(tmp.path(),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
              db.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA query_only=ON")?;

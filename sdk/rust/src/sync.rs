@@ -674,7 +674,8 @@ impl Syncer {
             if entry.file_type().is_dir() {
                 out.insert(relative, LocalNode { kind: "dir".into(), hash: String::new(), size: 0, modified: 0 });
             } else if entry.file_type().is_file() {
-                let mut file = fs::File::open(entry.path()).with_context(|| format!("open local file {relative}"))?;
+                let file = fs::File::open(entry.path()).with_context(|| format!("open local file {relative}"))?;
+                let mut file = cloudsync_transfer_io::file::Reader::new(&file, 0)?;
                 let mut hasher = blake3::Hasher::new();
                 let mut buffer = vec![0u8; 1024 * 1024];
                 loop {
@@ -768,7 +769,7 @@ impl Syncer {
 
     // Snapshot only planned uploads. The client verifies the held stage against
     // both digests before sending it (or transforming its plaintext).
-    fn stage_upload(&self, path: &str, expected: &LocalNode) -> Result<Option<(fs::File, String)>> {
+    fn stage_upload(&self, path: &str, expected: &LocalNode) -> Result<Option<(crate::transform::PrivateStage, String)>> {
         use sha1::{Digest, Sha1};
         use std::io::Write;
 
@@ -781,8 +782,10 @@ impl Syncer {
         if !metadata.is_file() || metadata.len() != expected.size || source.canonicalize()? != source {
             return Ok(None);
         }
-        let mut input = fs::File::open(source)?.take(expected.size.saturating_add(1));
-        let mut stage = tempfile::tempfile_in(&self.work)?;
+        let file = fs::File::open(source)?;
+        let mut input = cloudsync_transfer_io::file::Reader::new(&file, 0)?.take(expected.size.saturating_add(1));
+        let stage = crate::transform::PrivateStage::new_in(&self.work)?;
+        let mut output = stage.writer()?;
         let mut hash = blake3::Hasher::new();
         let mut sha1 = Sha1::new();
         let mut buffer = vec![0u8; 1024 * 1024];
@@ -793,9 +796,10 @@ impl Syncer {
             }
             hash.update(&buffer[..count]);
             sha1.update(&buffer[..count]);
-            stage.write_all(&buffer[..count])?;
+            output.write_all(&buffer[..count])?;
         }
-        if stage.metadata()?.len() != expected.size || hash.finalize().to_hex().as_str() != expected.hash {
+        drop(output);
+        if stage.file().metadata()?.len() != expected.size || hash.finalize().to_hex().as_str() != expected.hash {
             return Ok(None);
         }
         Ok(Some((stage, format!("{:x}", sha1.finalize()))))
@@ -853,8 +857,8 @@ impl Syncer {
                     let (group_id, parent_id) = self.remote_parent_id(&path, remote, &created_dirs)?;
                     let name = path.rsplit('/').next().unwrap_or(&path);
                     let existing = remote.get(&path).map(RemoteNode::as_file);
-                    let outcome = self.client.upload_ordinary_held_stage_for_path_observed_with_stats_progress(
-                        group_id, parent_id, &path, name, &stage, local_node.size, &local_node.hash, &sha1, existing.as_ref(), None,
+                    let outcome = self.client.upload_ordinary_held_stage_observed_mode(
+                        group_id, parent_id, Some(&path), name, &stage, local_node.size, &local_node.hash, &sha1, existing.as_ref(), None, false,
                     ).with_context(|| format!("upload {path} to WPS"))?;
                     let stored_size = outcome.stored_size;
                     let stored_sha1 = outcome.stored_sha1;
@@ -900,10 +904,10 @@ impl Syncer {
                         report.conflicts += 1;
                         continue;
                     }
-                    let mut target = tempfile::Builder::new().prefix(".wps-sdk-download-").suffix(".tmp")
+                    let target = tempfile::Builder::new().prefix(".wps-sdk-download-").suffix(".tmp")
                         .make_in(parent, |path| fs::File::create_new(path))?;
-                    let mut source = fs::File::open(download.file.path())?;
-                    std::io::copy(&mut source, &mut target).with_context(|| format!("stage downloaded file {path}"))?;
+                    let mut source = cloudsync_transfer_io::file::input(download.file.as_file())?;
+                    std::io::copy(&mut source, &mut cloudsync_transfer_io::file::Writer::new(target.as_file(), 0)?).with_context(|| format!("stage downloaded file {path}"))?;
                     target.as_file().sync_all().with_context(|| format!("sync downloaded file {path}"))?;
                     let expected = local.get(&path);
                     if !local_unchanged(&destination, expected)? {
@@ -994,7 +998,7 @@ fn local_unchanged(path: &Path, expected: Option<&LocalNode>) -> Result<bool> {
         }
         let file = fs::File::open(path)?;
         let mut hash = blake3::Hasher::new();
-        hash.update_reader((&file).take(expected.size.saturating_add(1)))?;
+        hash.update_reader(cloudsync_transfer_io::file::Reader::new(&file, 0)?.take(expected.size.saturating_add(1)))?;
         let current = fs::symlink_metadata(path)?;
         #[cfg(unix)]
         {

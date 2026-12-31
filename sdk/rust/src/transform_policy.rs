@@ -6,6 +6,65 @@ use std::collections::{BTreeMap, BTreeSet};
 const TRANSFORM_POLICY_MAX_RULES: usize = 4096;
 const TRANSFORM_POLICY_MAX_JSON_BYTES: usize = 1024 * 1024;
 
+/// Encoder preferences only. They never change the decoder, key binding or
+/// the legacy format fingerprint used by existing WPS workspaces.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WriteLevels {
+    pub default: u8,
+    pub directories: BTreeMap<String, u8>,
+    pub files: BTreeMap<String, u8>,
+}
+
+impl WriteLevels {
+    pub fn is_empty(&self) -> bool {
+        self.default == 0 && self.files.is_empty() && self.directories.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.directories.len() + self.files.len() <= TRANSFORM_POLICY_MAX_RULES,
+            "too many compression level overrides");
+        let max = max_compression_level(CompressModeV2::Zstd) as u8;
+        ensure!(self.default <= max, "compression level must be 0..={max}");
+        for (path, level) in self.directories.iter().chain(&self.files) {
+            ensure!(*level <= max && canonicalize_transform_target_path(path)? == *path,
+                "invalid compression level override");
+        }
+        Ok(())
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self> {
+        ensure!(raw.len() <= TRANSFORM_POLICY_MAX_JSON_BYTES, "compression levels exceed 1 MiB");
+        let levels: Self = serde_json::from_str(raw)?;
+        levels.validate()?;
+        Ok(levels)
+    }
+
+    /// Caller supplies a normalized lowercase relative path.
+    pub fn resolve(&self, path: &str, directory: bool) -> u8 {
+        let mut level = self.default;
+        for (end, _) in path.match_indices('/') {
+            if let Some(&value) = self.directories.get(&path[..end]) { level = value; }
+        }
+        let exact = if directory { &self.directories } else { &self.files };
+        exact.get(path).copied().unwrap_or(level)
+    }
+
+    /// Preserve the ancestor preference if a descendant switches back to Zstd.
+    pub fn resolve_for_mode(&self, path: &str, directory: bool, mode: CompressModeV2) -> u8 {
+        let level = self.resolve(path, directory);
+        if u32::from(level) > max_compression_level(mode) { 0 } else { level }
+    }
+
+    pub fn encoder(level: u8, mode: CompressModeV2) -> u32 {
+        match (level, mode) {
+            (0, CompressModeV2::Zstd) => 3,
+            (0, _) => 6,
+            (n, _) => u32::from(n),
+        }
+    }
+}
+
 /// Target kind for a relative path rule inside a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,7 +165,8 @@ fn canonicalize_transform_target_path(raw: &str) -> Result<String> {
 pub struct TransformPolicyV2 {
     base: std::sync::Arc<TransformConfigV2>,
     rules: Vec<TransformPathRuleV2>,
-    slots: std::sync::Arc<[Option<TransformV2>; 6]>,
+    levels: Option<std::sync::Arc<WriteLevels>>,
+    slots: std::sync::Arc<[Option<TransformV2>]>,
 }
 
 impl fmt::Debug for TransformPolicyV2 {
@@ -120,14 +180,19 @@ impl fmt::Debug for TransformPolicyV2 {
 
 impl PartialEq for TransformPolicyV2 {
     fn eq(&self, other: &Self) -> bool {
-        self.base == other.base && self.rules == other.rules
+        self.base == other.base && self.rules == other.rules && self.levels == other.levels
     }
 }
 impl Eq for TransformPolicyV2 {}
 
 impl TransformPolicyV2 {
     pub fn new(base: TransformConfigV2, rules: Vec<TransformPathRuleV2>) -> Result<Self> {
-        ensure!((1..=9).contains(&base.gzip_level), "compression level must be between 1 and 9");
+        Self::with_levels(base, rules, None)
+    }
+
+    pub fn with_levels(base: TransformConfigV2, rules: Vec<TransformPathRuleV2>, levels: Option<WriteLevels>) -> Result<Self> {
+        if let Some(levels) = &levels { levels.validate()?; }
+        ensure!(valid_compression_level(base.compress,base.gzip_level), "invalid base compression level");
         ensure!(rules.len() <= TRANSFORM_POLICY_MAX_RULES, "transform rule count exceeds limit");
 
         let mut seen = BTreeSet::new();
@@ -160,37 +225,61 @@ impl TransformPolicyV2 {
             None
         };
 
-        let mut slots: [Option<TransformV2>; 6] = [None, None, None, None, None, None];
-        for encrypt in [false, true] {
-            if encrypt && shared_crypt.is_none() {
-                continue;
-            }
-            for compress in [CompressModeV2::Off, CompressModeV2::Gzip, CompressModeV2::Zstd] {
-                let eff = TransformEffectiveV2 { encrypt, compress };
-                if !eff.active() {
-                    continue;
+        // Cache only requested strengths, sharing one key derivation.
+        let mut used = BTreeSet::from([base.gzip_level, WriteLevels::encoder(0, CompressModeV2::Gzip)]);
+        if let Some(settings) = &levels {
+            for &level in std::iter::once(&settings.default).chain(settings.directories.values()).chain(settings.files.values()) {
+                for mode in [CompressModeV2::Gzip, CompressModeV2::Zstd] {
+                    used.insert(WriteLevels::encoder(level, mode));
                 }
-                let cfg = TransformConfigV2 {
-                    encrypt,
-                    compress,
-                    crypt_password: if encrypt { base.crypt_password.clone() } else { String::new() },
-                    crypt_password2: if encrypt { base.crypt_password2.clone() } else { None },
-                    gzip_level: base.gzip_level,
-                };
-                let engine = TransformEngine {
-                    compress,
-                    level: base.gzip_level,
-                    crypt: if encrypt { shared_crypt.clone() } else { None },
-                };
-                slots[eff.slot_index()] = Some(TransformV2 { config: cfg, engine });
             }
         }
-
-        Ok(Self {
+        let slot_count = 6 * max_compression_level(CompressModeV2::Zstd) as usize;
+        let mut slots: Vec<Option<TransformV2>> = (0..slot_count).map(|_| None).collect();
+        for level in used {
+            for encrypt in [false, true] {
+                if encrypt && shared_crypt.is_none() {
+                    continue;
+                }
+                for compress in [CompressModeV2::Off, CompressModeV2::Gzip, CompressModeV2::Zstd] {
+                    let eff = TransformEffectiveV2 { encrypt, compress };
+                    if !eff.active() || !valid_compression_level(compress,level) {
+                        continue;
+                    }
+                    let cfg = TransformConfigV2 {
+                        encrypt,
+                        compress,
+                        crypt_password: if encrypt { base.crypt_password.clone() } else { String::new() },
+                        crypt_password2: if encrypt { base.crypt_password2.clone() } else { None },
+                        gzip_level: level,
+                    };
+                    let engine = TransformEngine {
+                        compress,
+                        level,
+                        crypt: if encrypt { shared_crypt.clone() } else { None },
+                    };
+                    slots[Self::index(eff, level)] = Some(TransformV2 { config: cfg, engine });
+                }
+            }
+        }
+        let policy = Self {
+            levels: levels.map(std::sync::Arc::new),
             base: std::sync::Arc::new(base),
             rules: normalized,
-            slots: std::sync::Arc::new(slots),
-        })
+            slots: slots.into(),
+        };
+        if let Some(settings) = &policy.levels {
+            ensure!(u32::from(settings.default) <= max_compression_level(policy.base.compress),
+                "invalid default compression level for {:?}", policy.base.compress);
+            for (directory, entries) in [(true, &settings.directories), (false, &settings.files)] {
+                for (path, &level) in entries {
+                    let mode = policy.resolve_inner(path, directory)?.compress;
+                    ensure!(u32::from(level) <= max_compression_level(mode),
+                        "invalid explicit compression level for {mode:?}");
+                }
+            }
+        }
+        Ok(policy)
     }
 
     pub fn parse_rules_json(raw: Option<&str>) -> Result<Vec<TransformPathRuleV2>> {
@@ -206,8 +295,9 @@ impl TransformPolicyV2 {
         credential: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let rules = Self::parse_rules_json(option("transform_rules").as_deref())?;
+        let levels = option("transform_write_levels").as_deref().map(WriteLevels::from_json).transpose()?;
         let base = TransformConfigV2::from_sources(option, credential)?;
-        Self::new(base, rules)
+        Self::with_levels(base, rules, levels)
     }
 
     pub fn from_options(options: &BTreeMap<String, String>, credentials: &BTreeMap<String, String>) -> Result<Self> {
@@ -216,6 +306,9 @@ impl TransformPolicyV2 {
 
     pub fn to_options(&self) -> Result<BTreeMap<String, String>> {
         let mut out = self.base.to_options();
+        if let Some(settings) = &self.levels {
+            out.insert("transform_write_levels".into(), serde_json::to_string(&**settings)?);
+        }
         if !self.rules.is_empty() {
             out.insert("transform_rules".into(), serde_json::to_string(&self.rules)?);
         }
@@ -247,8 +340,18 @@ impl TransformPolicyV2 {
     /// When `rules` is empty, returns the exact legacy `TransformConfigV2::fingerprint()`
     /// (`Some(...)` when active, `None` when completely off) for 100% compatibility.
     pub fn fingerprint(&self) -> Option<String> {
+        self.fingerprint_for(&self.base.crypt_password, self.base.crypt_password2.as_deref().unwrap_or(""))
+    }
+
+    /// Compare a recovery candidate without retaining it in cached encoders.
+    #[doc(hidden)]
+    pub fn matches_recovery_key(&self, password: &str, salt: &str, expected: &str) -> bool {
+        self.fingerprint_for(password, salt).as_deref().unwrap_or("off") == expected
+    }
+
+    fn fingerprint_for(&self, password: &str, salt: &str) -> Option<String> {
         if self.rules.is_empty() {
-            return self.base.active().then(|| self.base.fingerprint());
+            return self.base.active().then(|| self.base.fingerprint_for(password, salt));
         }
         if !self.any_active() {
             return None;
@@ -262,11 +365,11 @@ impl TransformPolicyV2 {
             CompressModeV2::Zstd => 2u8,
         }]);
         hasher.update(&self.base.gzip_level.to_le_bytes());
-        if self.slots[TransformEffectiveV2 { encrypt: true, compress: CompressModeV2::Off }.slot_index()].is_some()
-            || !self.base.crypt_password.is_empty()
+        if self.slots[Self::index(TransformEffectiveV2 { encrypt: true, compress: CompressModeV2::Off }, WriteLevels::encoder(0, CompressModeV2::Off))].is_some()
+            || !password.is_empty()
         {
-            hasher.update(blake3::hash(self.base.crypt_password.as_bytes()).as_bytes());
-            hasher.update(blake3::hash(self.base.crypt_password2.as_deref().unwrap_or("").as_bytes()).as_bytes());
+            hasher.update(blake3::hash(password.as_bytes()).as_bytes());
+            hasher.update(blake3::hash(salt.as_bytes()).as_bytes());
         }
         let canonical = serde_json::to_vec(&self.rules).expect("serialize canonical transform rules");
         hasher.update(&(canonical.len() as u64).to_le_bytes());
@@ -306,23 +409,117 @@ impl TransformPolicyV2 {
         self.resolve_inner(relative_dir_path, true)
     }
 
+    fn index(eff: TransformEffectiveV2, level: u32) -> usize {
+        (level as usize - 1) * 6 + eff.slot_index()
+    }
+
+    pub(crate) fn default_encoder(&self) -> Option<TransformV2> {
+        let eff = TransformEffectiveV2 { encrypt: self.base.encrypt, compress: self.base.compress };
+        let level = self.levels.as_ref().map_or(self.base.gzip_level, |l| WriteLevels::encoder(l.default, eff.compress));
+        self.slots[Self::index(eff, level)].as_ref().map(|t| TransformV2 {
+            config: t.config.clone(),
+            engine: TransformEngine { compress: eff.compress, level, crypt: t.engine.crypt.clone() },
+        })
+    }
+
     /// Return the pre-initialized [`TransformV2`] for `relative_path`, or `None` when raw/off.
     pub fn transform_for_path(&self, relative_path: &str) -> Result<Option<&TransformV2>> {
         let eff = self.resolve(relative_path)?;
         if !eff.active() {
             return Ok(None);
         }
-        Ok(Some(
-            self.slots[eff.slot_index()]
-                .as_ref()
-                .expect("active transform slot pre-initialized in TransformPolicyV2::new"),
-        ))
+        let level = match &self.levels {
+            Some(l) => WriteLevels::encoder(l.resolve_for_mode(&relative_path.to_lowercase(), false, eff.compress), eff.compress),
+            None if valid_compression_level(eff.compress, self.base.gzip_level) => self.base.gzip_level,
+            None => WriteLevels::encoder(0, eff.compress),
+        };
+        self.slots[Self::index(eff, level)].as_ref().map(Some)
+            .context("active transform encoder missing")
     }
 }
 
 #[cfg(test)]
 mod transform_policy_tests {
     use super::*;
+
+    #[test]
+    fn write_levels_zstd_21_22_roundtrip_and_cross_algorithm_inheritance() -> Result<()> {
+        let mut options = BTreeMap::from([
+            ("transform_compress".into(), "zstd".into()),
+            ("transform_compress_level".into(), "-1".into()),
+            ("transform_rules".into(), r#"[
+                {"kind":"directory","path":"docs/gzip","patch":{"compress":"gzip"}},
+                {"kind":"file","path":"docs/gzip/back","patch":{"compress":"zstd"}}
+            ]"#.into()),
+        ]);
+        let creds = BTreeMap::new();
+        let old = TransformPolicyV2::from_options(&options, &creds)?;
+        assert_eq!(old.base().gzip_level, 3);
+        options.insert("transform_write_levels".into(), r#"{
+            "default":21,"directories":{"docs":22},"files":{"docs/reset":0}
+        }"#.into());
+        let policy = TransformPolicyV2::from_options(&options, &creds)?;
+        assert_eq!(policy.fingerprint(),old.fingerprint());
+        let reopened = TransformPolicyV2::from_options(&policy.to_options()?, &creds)?;
+        for (path,level) in [("a",21),("DOCS/a",22),("docs/reset",3),("docs/gzip/a",6),("docs/gzip/back",22)] {
+            assert_eq!(reopened.transform_for_path(path)?.unwrap().config().gzip_level,level);
+        }
+        let data = b"small repeated zstd test data".repeat(2048);
+        for (path,level) in [("a",21),("docs/b",22)] {
+            let new = reopened.transform_for_path(path)?.unwrap();
+            let legacy = old.transform_for_path(path)?.unwrap();
+            let encoded = new.encode_bytes(&data)?;
+            assert_eq!(legacy.decode_bytes(&encoded)?,data);
+            assert_eq!(new.decode_bytes(&legacy.encode_bytes(&data)?)?,data);
+            let pair = compress_rclone_zstd_parts("fixture.bin",&data,level)?;
+            assert_eq!(pair.metadata_struct.mode,RCLONE_COMPRESS_MODE_ZSTD);
+            assert_eq!(decompress_rclone_parts(&pair.data_name,&pair.data,&pair.metadata)?,data);
+        }
+        options.insert("transform_write_levels".into(), r#"{"files":{"docs/gzip/a":10}}"#.into());
+        assert!(TransformPolicyV2::from_options(&options, &creds).is_err());
+        options.remove("transform_write_levels");
+        options.insert("transform_compress_level".into(), "22".into());
+        let high = TransformPolicyV2::from_options(&options,&creds)?;
+        assert_eq!(high.transform_for_path("a")?.unwrap().config().gzip_level,22);
+        assert_eq!(high.transform_for_path("docs/gzip/a")?.unwrap().config().gzip_level,6);
+        options.insert("transform_compress_level".into(), "23".into());
+        assert!(TransformPolicyV2::from_options(&options,&creds).is_err());
+        options.insert("transform_compress".into(),"gzip".into());
+        options.insert("transform_compress_level".into(), "10".into());
+        assert!(TransformPolicyV2::from_options(&options,&creds).is_err());
+        assert!(zstd_compress(&data[..],std::io::sink(),23).is_err());
+        assert!(gzip_compress(&data[..],std::io::sink(),10).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn write_levels_inherit_without_rebinding_or_changing_old_decoders() -> Result<()> {
+        for (compress, default_level) in [(CompressModeV2::Gzip,6),(CompressModeV2::Zstd,3)] {
+            let base = TransformConfigV2 { compress, gzip_level:4, ..Default::default() };
+            let old = TransformPolicyV2::new(base.clone(), vec![])?;
+            let mut levels = WriteLevels { default: 1, ..Default::default() };
+            levels.directories.insert("docs".into(), 9);
+            levels.files.insert("docs/reset.bin".into(), 0);
+            let new = TransformPolicyV2::with_levels(base, vec![], Some(levels))?;
+            assert_eq!(old.fingerprint(), new.fingerprint());
+            let reopened = TransformPolicyV2::from_options(&new.to_options()?, &BTreeMap::new())?;
+            assert_eq!(new, reopened);
+            let payload = b"managed compression level regression".repeat(4096);
+            for (path, level) in [("Docs2/a",1),("docs/sub/a",9),("DOCS/Reset.bin",default_level)] {
+                let encoder = reopened.transform_for_path(path)?.unwrap();
+                assert_eq!(encoder.config().gzip_level,level);
+                let legacy = old.transform_for_path(path)?.unwrap();
+                assert_eq!(encoder.decode_bytes(&legacy.encode_bytes(&payload)?)?,payload);
+                let actual = encoder.encode_bytes(&payload)?;
+                assert_eq!(legacy.decode_bytes(&actual)?,payload);
+                let reference = TransformV2::new(TransformConfigV2 { compress, gzip_level:level, ..Default::default() })?;
+                assert_eq!(actual,reference.encode_bytes(&payload)?);
+            }
+        }
+        assert!(WriteLevels::from_json(r#"{"default":23}"#).is_err());
+        assert!(WriteLevels::from_json(r#"{"files":{"../a":5}}"#).is_err());
+        Ok(())
+    }
 
     #[test]
     fn per_subfolder_and_file_transform_policy_inheritance_and_override() {

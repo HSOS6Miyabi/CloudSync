@@ -3,7 +3,7 @@
  //! file data, or a logical identity. No production provider/renderer is wired.
  use anyhow::{ensure,Context,Result};
  use crate::{desktop_preview::{self,ProfileBinding,Version,Preview,Source},immutable_pack::{self,Domain,Format,Manifest,PackBuilder,PackClass,PackInfo,PackStore,Placement,RecordCodec,GroupMode}};
- use std::{collections::BTreeMap,fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::Path};
+ use std::{collections::BTreeMap,fs::{self,File},io::{Read,Write},path::Path};
  #[derive(Clone,Debug,PartialEq,Eq)]
  pub struct CurrentPreview{
   pub profile:ProfileBinding,pub relative_path:String,pub binding_id:String,pub directory_id:String,pub parent_id:String,pub logical_id:String,
@@ -366,7 +366,8 @@ pub fn render_verified(index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,
  let suffix=format!(".{ext}");let mut input=private.create_input(&suffix)?;
  let (n,h)={
   let copy=input.file_mut();private.verify_input_permissions(copy)?;
-  let (n,h)=read_source_digest(source.open_complete_local(ticket)?,copy.as_file_mut(),c.source.size)?;
+  let (n,h)=read_source_digest(source.open_complete_local(ticket)?,
+      cloudsync_transfer_io::file::Writer::new(copy.as_file(),0)?,c.source.size)?;
   ensure!(n==c.source.size&&h.to_hex().as_str().eq_ignore_ascii_case(&c.source.hash),"private source does not match authenticated version");
   copy.as_file().sync_all()?;recheck(index,ticket)?;private.verify_input_permissions(copy)?;
   (n,h)
@@ -391,8 +392,7 @@ pub fn render_verified(index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,
  private.verify_input_permissions(&copy)?;
  let m=fs::symlink_metadata(copy.path())?;ensure!(m.is_file()&&!m.file_type().is_symlink(),"renderer replaced private source with an unsafe path");
  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"renderer replaced private source with reparse point");}
- copy.as_file_mut().seek(SeekFrom::Start(0))?;
- let after=read_source_digest(copy.as_file_mut(),std::io::sink(),c.source.size)?;
+ let after=read_source_digest(cloudsync_transfer_io::file::input(copy.as_file())?,std::io::sink(),c.source.size)?;
  ensure!(after==(n,h),"renderer changed the verified private input");
  let(width,height)=image_size(&output.bytes,&output.mime,c.max_edge)?;
  recheck(index,ticket)?;

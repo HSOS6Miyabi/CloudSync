@@ -43,7 +43,7 @@ fn check_record(path: &str, row: &Record) -> Result<()> {
     validate_metadata(item)?;
     ensure!(
         valid_path(path)
-            && path.rsplit('/').next() == Some(item.name.as_str())
+            && crate::extension_rules::bound_leaf(path.rsplit('/').next().unwrap_or(""),&item.name,item.folder())
             && !item.trashed
             && !item.unsupported()
             && item.parents.len() == 1

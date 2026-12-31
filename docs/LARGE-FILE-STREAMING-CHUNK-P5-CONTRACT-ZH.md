@@ -1,5 +1,7 @@
 # P5 超 1 GiB 大文件流式透明切块、可恢复暂存与组合变换接口契约（2026-12-28）
 
+**v9 传输补充**　见[按物理成员调度与格式约束](TRANSFER-AND-EXPLORER-V9-ZH.md#分块打包与约束)。分块的每个独立对象按其大小配置分片并发，整包只占一个对象名额。有序压缩、解密和清单最终提交保留原次序。禁止依据传输并发自行改动已有格式。
+
 ## 1. 适用范围与明确非声明边界
 - **显式独立模块**：`cloudsync::large_file_streaming_chunk`（`src/large_file_streaming_chunk.rs`，仅 Windows 编译导出）与 `wps365_sdk::transform` 流式扩展（`sdk/rust/src/transform_streaming_large.rs`）。
 - **旧契约零破坏**：

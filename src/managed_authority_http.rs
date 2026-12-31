@@ -32,7 +32,7 @@ impl Authority{
 }
 type Api=std::result::Result<Response,StatusCode>;
 async fn run<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->std::result::Result<T,StatusCode>{
-    tokio::task::spawn_blocking(f).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?.map_err(|_|StatusCode::CONFLICT)
+    crate::transfer::dispatch::indexed(f).await.map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?.map_err(|_|StatusCode::CONFLICT)
 }
 fn session(s:&Authority,h:&HeaderMap)->std::result::Result<&'static str,StatusCode>{s.authenticate(h).ok_or(StatusCode::UNAUTHORIZED)}
 fn result(o:Outcome)->Response{

@@ -43,13 +43,22 @@ if(NOT CLOUDSYNC_VERSION)
 endif()
 string(REPLACE "." "," CLOUDSYNC_VERSION_COMMAS "${CLOUDSYNC_VERSION}.0")
 set(ASSET_DIR "${CMAKE_CURRENT_BINARY_DIR}/assets")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-large-file-split-icon.ps1")
 execute_process(COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1" -OutputDirectory "${ASSET_DIR}"
     COMMAND_ERROR_IS_FATAL ANY)
 set(CLOUDSYNC_ICON "${ASSET_DIR}/cloudsync.ico")
 configure_file(assets/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
-set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES OBJECT_DEPENDS
-    "${CLOUDSYNC_ICON};${ASSET_DIR}/state-synced.ico;${ASSET_DIR}/state-syncing.ico;${ASSET_DIR}/state-paused.ico;${ASSET_DIR}/state-conflict.ico;${ASSET_DIR}/state-retry.ico;${ASSET_DIR}/state-permanent-error.ico;${ASSET_DIR}/state-excluded.ico;${ASSET_DIR}/state-offline.ico")
+# Track every embedded ICO, including menu verbs and processor commands.
+file(STRINGS "${CMAKE_CURRENT_BINARY_DIR}/app.rc" CLOUDSYNC_ICON_ROWS REGEX "^[0-9]+ ICON ")
+set(CLOUDSYNC_RESOURCE_ICONS "")
+foreach(row IN LISTS CLOUDSYNC_ICON_ROWS)
+    string(REGEX REPLACE "^[0-9]+ ICON \"([^\"]+)\".*" "\\1" icon_path "${row}")
+    list(APPEND CLOUDSYNC_RESOURCE_ICONS "${icon_path}")
+endforeach()
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/app.rc" PROPERTIES OBJECT_DEPENDS "${CLOUDSYNC_RESOURCE_ICONS}")
 add_executable(CloudSyncDesktop WIN32 main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
 target_compile_definitions(CloudSyncDesktop PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN CLOUDSYNC_VERSION=L\"${CLOUDSYNC_VERSION}\")
 if(NOT "${CLOUDSYNC_LOCAL_BUILD_ID}" STREQUAL "")
@@ -221,6 +230,18 @@ get_target_property(FIRST_USE_OPTIONS CloudSyncDesktop COMPILE_OPTIONS)
 get_target_property(FIRST_USE_INCLUDES CloudSyncDesktop INCLUDE_DIRECTORIES)
 get_target_property(FIRST_USE_LINK_DIRS CloudSyncDesktop LINK_DIRECTORIES)
 get_target_property(FIRST_USE_LIBRARIES CloudSyncDesktop LINK_LIBRARIES)
+
+# Developer-only WinUI recovery fixture. No worker, user profile, toast or
+# provider is opened. The package contains only the ordinary desktop target.
+add_executable(CloudSyncRecoveryUiTest WIN32 EXCLUDE_FROM_ALL main.cpp ../native/signature.cpp app.manifest "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+set_target_properties(CloudSyncRecoveryUiTest PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/developer-recovery/$<CONFIG>")
+target_compile_definitions(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_DEFS} CLOUDSYNC_RECOVERY_UI_TEST=1)
+target_compile_options(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_OPTIONS} /Od)
+target_include_directories(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_INCLUDES})
+target_link_directories(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_LINK_DIRS})
+target_link_libraries(CloudSyncRecoveryUiTest PRIVATE ${FIRST_USE_LIBRARIES})
+add_custom_command(TARGET CloudSyncRecoveryUiTest POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${BOOTSTRAP_DLL}" "$<TARGET_FILE_DIR:CloudSyncRecoveryUiTest>")
+
 target_compile_definitions(CloudSyncDesktopFirstUseTest PRIVATE ${FIRST_USE_DEFS} CLOUDSYNC_FIRST_USE_TESTS=1 CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER=1 CLOUDSYNC_TEST_DISPOSABLE_SID=L\"${CLOUDSYNC_TEST_DISPOSABLE_SID}\")
 target_compile_options(CloudSyncDesktopFirstUseTest PRIVATE ${FIRST_USE_OPTIONS})
 target_include_directories(CloudSyncDesktopFirstUseTest PRIVATE ${FIRST_USE_INCLUDES})
@@ -334,6 +355,8 @@ add_executable(CloudSyncAgentLineFramerContractTest EXCLUDE_FROM_ALL agent_line_
 target_compile_options(CloudSyncAgentLineFramerContractTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncNotificationPayloadTest EXCLUDE_FROM_ALL ../tests/notification_payload.cpp)
 target_compile_options(CloudSyncNotificationPayloadTest PRIVATE /utf-8 /W4)
+add_executable(CloudSyncRecoveryGuidanceTest EXCLUDE_FROM_ALL ../tests/sync_recovery_guidance.cpp)
+target_compile_options(CloudSyncRecoveryGuidanceTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncAgentExitDrainContractTest EXCLUDE_FROM_ALL agent_exit_drain_contract_test.cpp)
 target_compile_options(CloudSyncAgentExitDrainContractTest PRIVATE /utf-8 /W4)
 add_executable(CloudSyncAgentPipeReplayContractTest EXCLUDE_FROM_ALL agent_pipe_replay_contract_test.cpp)

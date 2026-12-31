@@ -316,55 +316,18 @@ PackedM2ExecOutput packed_m2_invoke_cli(
         out.diag = L"companion-cloudsync-missing";
         return out;
     }
-    std::wstring cmd = quote(exe.wstring()) + L" managed-packed-data --state " +
-                       quote(stateDir.wstring()) + L" " + subcommandArgs;
-
-    auto ordinary = child_environment(L"");
-    managed_local_manual::BlockWipe ordinaryWipe{ordinary};
-    constexpr wchar_t const* allowed[] = {
-        L"SystemRoot=", L"WINDIR=", L"PATH=", L"TEMP=", L"TMP=",
-        L"USERPROFILE=", L"LOCALAPPDATA=", L"APPDATA=", L"PROGRAMDATA=",
-        L"SystemDrive=", L"HOMEDRIVE=", L"HOMEPATH="
-    };
-    std::vector<std::wstring> entries;
-    struct EntriesWipe {
-        std::vector<std::wstring>& v;
-        ~EntriesWipe() {
-            for (auto& s : v) {
-                if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
-            }
-        }
-    } entriesWipe{entries};
-
-    for (auto p = ordinary.data(); *p; p += wcslen(p) + 1) {
-        if (std::any_of(std::begin(allowed), std::end(allowed), [&](auto pfx) {
-                return _wcsnicmp(p, pfx, wcslen(pfx)) == 0;
-            })) {
-            entries.emplace_back(p);
-        }
+    const auto args = L"managed-packed-data --state " + quote(stateDir.wstring()) + L" " + subcommandArgs;
+    decision_process::Environment env(child_environment(L""), {}, masterSecret);
+    if (env.block.empty() || args.find(L'\0') != std::wstring::npos) {
+        out.diag = L"invalid-child-environment";
+        return out;
     }
-    std::wstring masterVar;
-    if (!masterSecret.empty()) {
-        masterVar = L"CLOUDSYNC_MANAGED_MASTER=";
-        masterVar.append(masterSecret.data(), masterSecret.size());
-        entries.push_back(masterVar);
-    }
-    managed_master_cache::Wipe varWipe{masterVar};
-    std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) {
-        return _wcsicmp(a.c_str(), b.c_str()) < 0;
-    });
-    std::vector<wchar_t> env;
-    managed_local_manual::BlockWipe envWipe{env};
-    for (auto const& item : entries) {
-        env.insert(env.end(), item.begin(), item.end());
-        env.push_back(0);
-    }
-    env.push_back(0);
-
     if (detachedBackgroundDaemon) {
+        auto cmd = quote(exe.wstring()) + L" " + args;
         PROCESS_INFORMATION pi{};
         STARTUPINFOW si{};
         si.cb = sizeof(si);
+        si.dwFlags = STARTF_FORCEOFFFEEDBACK;
         BOOL started = CreateProcessW(
             exe.c_str(),
             cmd.data(),
@@ -372,7 +335,7 @@ PackedM2ExecOutput packed_m2_invoke_cli(
             nullptr,
             FALSE,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-            env.data(),
+            env.block.data(),
             exe.parent_path().c_str(),
             &si,
             &pi);
@@ -388,158 +351,22 @@ PackedM2ExecOutput packed_m2_invoke_cli(
         return out;
     }
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    managed_local_manual::Handle reader, writer, input;
-    if (!CreatePipe(&reader.value, &writer.value, &sa, 0) ||
-        !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0)) {
-        out.diag = L"pipe-failed";
-        return out;
-    }
-    input.value = CreateFileW(
-        L"NUL",
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &sa,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (input.value == INVALID_HANDLE_VALUE) {
-        out.diag = L"nul-input-failed";
-        return out;
-    }
-    STARTUPINFOEXW sx{};
-    sx.StartupInfo.cb = sizeof(sx);
-    sx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    sx.StartupInfo.hStdInput = input.value;
-    sx.StartupInfo.hStdOutput = writer.value;
-    sx.StartupInfo.hStdError = writer.value;
-    SIZE_T reqSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &reqSize);
-    if (!reqSize) {
-        out.diag = L"attr-size-failed";
-        return out;
-    }
-    std::vector<unsigned char> attrBuf(reqSize);
-    sx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-    if (!InitializeProcThreadAttributeList(sx.lpAttributeList, 1, 0, &reqSize)) {
-        out.diag = L"attr-init-failed";
-        return out;
-    }
-    struct AttrGuard {
-        LPPROC_THREAD_ATTRIBUTE_LIST p;
-        ~AttrGuard() { DeleteProcThreadAttributeList(p); }
-    } attrGuard{sx.lpAttributeList};
-    HANDLE inherited[] = {input.value, writer.value};
-    if (!UpdateProcThreadAttribute(
-            sx.lpAttributeList,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited,
-            sizeof(inherited),
-            nullptr,
-            nullptr)) {
-        out.diag = L"attr-update-failed";
-        return out;
-    }
-
-    PROCESS_INFORMATION pi{};
-    managed_local_manual::Handle child, thread;
-    BOOL started = CreateProcessW(
-        exe.c_str(),
-        cmd.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        env.data(),
-        exe.parent_path().c_str(),
-        &sx.StartupInfo,
-        &pi);
-    DWORD spawnErr = started ? 0 : GetLastError();
-    if (!started) {
-        out.diag = L"child-spawn-" + std::to_wstring(spawnErr);
-        return out;
-    }
-    child.value = pi.hProcess;
-    thread.value = pi.hThread;
-    CloseHandle(writer.value);
-    writer.value = nullptr;
-
-    auto deadline = GetTickCount64() + timeoutMs;
-    bool timedOut = false, readFailed = false, tooLarge = false;
-    auto drain_available = [&]() {
-        for (;;) {
-            DWORD avail = 0;
-            if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr)) {
-                if (GetLastError() != ERROR_BROKEN_PIPE) {
-                    readFailed = true;
-                }
-                return;
-            }
-            if (!avail) {
-                return;
-            }
-            char chunk[4096]{};
-            DWORD n = 0;
-            if (!ReadFile(reader.value, chunk, std::min<DWORD>(avail, sizeof(chunk)), &n, nullptr)) {
-                if (GetLastError() != ERROR_BROKEN_PIPE) {
-                    readFailed = true;
-                }
-                return;
-            }
-            if (!n) {
-                return;
-            }
-            if (out.rawJson.size() + n <= 4u * 1024u * 1024u && !tooLarge) {
-                out.rawJson.append(chunk, n);
-            } else {
-                tooLarge = true;
-            }
-            SecureZeroMemory(chunk, sizeof(chunk));
-        }
-    };
-    for (;;) {
-        if (GetTickCount64() >= deadline) {
-            timedOut = true;
-            break;
-        }
-        drain_available();
-        if (readFailed) {
-            break;
-        }
-        if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) {
-            drain_available();
-            break;
-        }
-        if (GetTickCount64() >= deadline) {
-            timedOut = true;
-            break;
-        }
-        Sleep(15);
-    }
-    if (timedOut || readFailed) {
-        TerminateProcess(child.value, 1);
-        WaitForSingleObject(child.value, 3000);
-    }
-    DWORD code = 1;
-    if (!GetExitCodeProcess(child.value, &code)) {
-        readFailed = true;
-    }
-    out.exitCode = code;
-    if (timedOut) {
-        out.diag = L"child-timeout";
-        return out;
-    }
-    if (readFailed || tooLarge) {
-        out.diag = tooLarge ? L"output-too-large" : L"pipe-read-failed";
-        return out;
-    }
-    out.ok = (code == 0);
-    if (!out.ok) {
-        out.diag = widen_text(out.rawJson);
-        if (out.diag.size() > 360) {
-            out.diag = out.diag.substr(0, 360) + L"…";
-        }
+    // Keep the daemon launch separate. Short commands use the same admitted
+    // IOCP runner as the other desktop calls. Never retry an interrupted write.
+    const bool readOnly = subcommandArgs == L"desktop-capabilities" ||
+        subcommandArgs == L"desktop-status" || subcommandArgs == L"ordinary-status" ||
+        subcommandArgs == L"enrollment-review";
+    decision_process::Capture capture(exe, args, env, timeoutMs, 4u * 1024u * 1024u, readOnly, nullptr);
+    auto& result = capture.result;
+    out.diag = capture.transport_error();
+    if (!out.diag.empty()) return out;
+    out.exitCode = result.exit_code;
+    out.ok = result.exit_code == 0;
+    if (out.ok) {
+        out.rawJson = std::move(result.stdout_bytes);
+    } else {
+        out.diag = widen_text(result.stderr_bytes.empty() ? result.stdout_bytes : result.stderr_bytes);
+        if (out.diag.size() > 360) out.diag = out.diag.substr(0, 360) + L"…";
     }
     return out;
 }

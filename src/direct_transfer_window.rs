@@ -1,0 +1,180 @@
+//! Bounded independent ordinary publications. SQLite, MOVE and baseline
+//! settlement stay on the workspace owner. Never reorder a folder or delete.
+use super::*;
+use crate::remote_store::{DirectPublishedLease, DirectWebdavStage};
+use crate::transfer::FileBatches;
+
+type Job = (String, Entry, Entry);
+enum Receipt {
+    Move(Box<DirectWebdavStage>),
+    Ready(Stat, Option<DirectPublishedLease>),
+}
+
+impl Direct {
+    pub(super) fn file_capabilities(&self) -> crate::transfer::Capabilities {
+        let mut c = self.store.direct_capabilities();
+        if matches!(
+            self.mode,
+            DirectMode::Bidirectional | DirectMode::LocalRecovery
+        ) {
+            c.files = false;
+        }
+        c
+    }
+
+    pub(super) fn flush_files(
+        &self,
+        pool: &mut FileBatches,
+        queue: &mut Vec<Job>,
+        rules: &Rules,
+    ) -> Result<()> {
+        if queue.is_empty() {
+            return Ok(());
+        }
+        if queue.len() == 1 {
+            let (path, new, old) = queue.remove(0);
+            return self.apply_measured(&path, &new, &old, rules, None);
+        }
+        let jobs = std::mem::take(queue);
+        let additions = self.mode.discovers();
+        let mut sources = Vec::with_capacity(jobs.len());
+        let mut witnesses = Vec::new();
+        let targets: Vec<_> = jobs.iter().map(|(p, _, _)| Self::remote_path(p)).collect();
+        for ((p, e, old), dest) in jobs.iter().zip(&targets) {
+            ensure!(
+                e.kind == "file"
+                    && e.valid()
+                    && !old.same(e)
+                    && (!old.exists() || old.kind == "file"),
+                "unexpected Direct transfer"
+            );
+            if additions {
+                ensure!(
+                    !old.exists()
+                        && !p.split('/').any(|part| part
+                            .to_ascii_lowercase()
+                            .starts_with(".cloudsync-upload-")),
+                    "Direct additions conflict: {p}"
+                );
+                ensure!(
+                    self.store.stat_dir_or_file(dest)?.is_none(),
+                    "Direct additions destination occupied: {p}"
+                );
+            }
+            let source = self.verified_source(p, e)?;
+            if self.store.is_s3() {
+                if additions {
+                    self.store.qualify_s3_addition(e.size)?;
+                }
+                witnesses.push((p.as_str(), dest.as_str(), old, e));
+            }
+            sources.push((self.store.file_worker(), source, p, dest, e, old));
+        }
+        // Verify all predecessors before arming a journal or writing remote bytes.
+        // As on the serial route this is not a conditional replacement.
+        let ready = pool
+            .run(sources, |(store, source, p, dest, e, old)| {
+                if matches!(store, Store::Ftp(_)) {
+                    verify_ftp_file_predecessor(&store, dest, old, p)?;
+                } else if old.exists() {
+                    ensure!(old.valid(), "invalid Direct file baseline: {p}");
+                    let current = store.copy_full_checked(dest, old.size, &mut std::io::sink())?;
+                    ensure!(
+                        current.digest == old.hash,
+                        "Direct remote content conflict: {p}"
+                    );
+                } else if !matches!(store, Store::Local(_)) {
+                    ensure!(
+                        store.stat(dest)?.is_none(),
+                        "Direct remote create conflict: {p}"
+                    );
+                }
+                Ok((store, source, p, dest, e, old))
+            })?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let mut attempts = if witnesses.is_empty() {
+            Vec::new()
+        } else {
+            direct_s3_publication::begin_batch(&self.db.db, &witnesses, &self.owner)?
+        }
+        .into_iter();
+        self.mutated_in_pass.store(true, Ordering::Relaxed);
+        let mut progress: Vec<_> = jobs.iter().map(|(p, e, _)|
+            crate::transfer::FileProgress::start(&self.w.root, p, true, e.size, Some(&e.file_key))
+        ).collect();
+        let ready = ready.into_iter().zip(progress.iter_mut()).collect();
+        let outcomes = pool.run(ready, |((store, source, p, dest, e, old), meter)| {
+            let expected = crate::ordinary_file::Identity {
+                size: e.size,
+                digest: e.hash.clone(),
+            };
+            if store.is_webdav() {
+                return Ok(Receipt::Move(Box::new(store.direct_webdav_stage(
+                    dest,
+                    source.path(),
+                    &expected,
+                    !additions,
+                )?)));
+            }
+            if store.is_s3() && additions {
+                store.create_s3_addition(dest, source.path(), e.size)?;
+            } else {
+                let dispatch = Default::default();
+                if !old.exists() {
+                    if let Some(lease) =
+                        store.direct_publish_local_new(dest, source.path(), &expected, &dispatch)?
+                    {
+                        return Ok(Receipt::Ready(
+                            lease.baseline_stamp(&expected)?,
+                            Some(lease),
+                        ));
+                    }
+                }
+                store.publish_tracked_observed(dest, source.path(), &dispatch, Some(meter))?;
+            }
+            let stamp = if store.is_s3() {
+                store.direct_s3_published_stamp(dest, &expected)?
+            } else if matches!(store, Store::Ftp(_)) {
+                verified_ftp_published_stamp(&store, dest, e, p)?
+            } else {
+                store.stat(dest)?.context("uploaded file missing")?
+            };
+            Ok(Receipt::Ready(stamp, None))
+        })?;
+        // Drain successful peers even if another transfer has failed. Failed
+        // S3 rows retain their individual witness and the batch marker.
+        let mut failure = None;
+        for (((p, e, old), receipt), meter) in jobs.iter().zip(outcomes).zip(progress) {
+            let s3 = attempts.next();
+            let result = (|| -> Result<()> {
+                let (stamp, lease, moved, attempt) = match receipt? {
+                    Receipt::Move(stage) => {
+                        let (attempt, published) =
+                            self.store.direct_webdav_finish(*stage, |w| {
+                                direct_webdav_move::begin(&self.db.db, p, old, e, w)
+                            })?;
+                        (
+                            published.stamp.clone(),
+                            None,
+                            Some(published),
+                            Some(attempt),
+                        )
+                    }
+                    Receipt::Ready(stamp, lease) => (stamp, lease, None, None),
+                };
+                ensure!(
+                    stamp.file && stamp.size == e.size,
+                    "uploaded file length mismatch"
+                );
+                self.commit_publication(p, e, old, stamp, lease, moved, attempt, s3, None)
+            })();
+            if let Err(error) = result {
+                failure.get_or_insert(error);
+            } else {
+                meter.complete();
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}

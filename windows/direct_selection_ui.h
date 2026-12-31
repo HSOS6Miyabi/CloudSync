@@ -5,9 +5,10 @@
 #include "selection_dialog.h"
 #include "paired_cli_system_environment.h"
 #include <winrt/Windows.Data.Json.h>
-#include <thread>
+#include "child_pipe_iocp.h"
+#include "managed_picker_inheritance_window.h"
+#include <chrono>
 #include <mutex>
-#include <atomic>
 #include <filesystem>
 namespace direct_selection_ui {
 namespace json=winrt::Windows::Data::Json;
@@ -21,20 +22,24 @@ inline std::vector<wchar_t> environment(){
     std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});std::vector<wchar_t> out;for(auto const& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);}out.push_back(0);if(out.size()==1)out.push_back(0);return out;
 }
 struct Pipe{
-    Handle input,output,process;
+    using Stream=child_pipe_iocp::Stream;
+    Handle process;
+    child_pipe_iocp::Pump pump;
+    bool started=false;
     std::mutex lock;std::string buffer;bool failed=false;
     Pipe(fs::path const& exe,std::wstring const& profile){
         if(!valid_profile(profile)||exe.filename()!=L"cloudsync.exe"||!fs::is_regular_file(exe))throw std::runtime_error("Direct selector unavailable");
+        auto inheritance=managed_picker_inheritance::enter();
         SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};Handle childRead,childWrite,stderrNull,thread;
-        if(!CreatePipe(&childRead.value,&input.value,&sa,0)||!CreatePipe(&output.value,&childWrite.value,&sa,0)||!SetHandleInformation(input.value,HANDLE_FLAG_INHERIT,0)||!SetHandleInformation(output.value,HANDLE_FLAG_INHERIT,0))winrt::throw_last_error();
+        if(!pump.open(Stream::In,&childRead.value)||!pump.open(Stream::Out,&childWrite.value))winrt::throw_last_error();
         stderrNull.value=CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(stderrNull.value==INVALID_HANDLE_VALUE)winrt::throw_last_error();
-        STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;startup.StartupInfo.hStdInput=childRead.value;startup.StartupInfo.hStdOutput=childWrite.value;startup.StartupInfo.hStdError=stderrNull.value;
+        STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;startup.StartupInfo.hStdInput=childRead.value;startup.StartupInfo.hStdOutput=childWrite.value;startup.StartupInfo.hStdError=stderrNull.value;
         SIZE_T required=0;InitializeProcThreadAttributeList(nullptr,1,0,&required);if(!required)winrt::throw_last_error();std::vector<unsigned char> attributes(required);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&required))winrt::throw_last_error();
         struct Attr{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attr(){DeleteProcThreadAttributeList(value);}} attr{startup.lpAttributeList};HANDLE inherited[]={childRead.value,childWrite.value,stderrNull.value};if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),nullptr,nullptr))winrt::throw_last_error();
         auto env=environment();auto command=L"\""+exe.wstring()+L"\" direct-selection --profile "+profile;PROCESS_INFORMATION info{};
         if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info))winrt::throw_last_error();process.value=info.hProcess;thread.value=info.hThread;
     }
-    ~Pipe(){input.close();output.close();if(process.value&&WaitForSingleObject(process.value,500)!=WAIT_OBJECT_0){TerminateProcess(process.value,1);WaitForSingleObject(process.value,500);}}
+    ~Pipe(){pump.cancel_and_drain();if(process.value&&WaitForSingleObject(process.value,500)!=WAIT_OBJECT_0){TerminateProcess(process.value,1);WaitForSingleObject(process.value,500);}}
     Pipe(Pipe const&)=delete;Pipe& operator=(Pipe const&)=delete;
     struct CallResult{bool ok=false;json::JsonObject value{nullptr};std::wstring code;};
     static std::wstring extract_code(json::JsonObject const& response){
@@ -48,22 +53,49 @@ struct Pipe{
     }
     CallResult call_detailed(json::JsonObject const& request){
         std::lock_guard guard(lock);if(failed)throw std::runtime_error("Selector is closed; reopen to verify policy");
-        auto wire=winrt::to_string(request.Stringify())+"\n";if(wire.size()>1024*1024+1024)throw std::runtime_error("Selection request too large");
-        Handle done;done.value=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!done.value)winrt::throw_last_error();std::atomic<bool> timedOut=false;
-        // Only this isolated editor helper is terminated on timeout. If a
-        // commit acknowledgement was lost, never claim the old policy survived.
-        std::thread watchdog([&]{if(WaitForSingleObject(done.value,15000)!=WAIT_OBJECT_0){timedOut=true;TerminateProcess(process.value,1);}});
-        struct Watch{Handle& done;std::thread& thread;~Watch(){SetEvent(done.value);if(thread.joinable())thread.join();}} watch{done,watchdog};
+        auto wire=winrt::to_string(request.Stringify())+"\n";
+        struct WipeWire{std::string& s;~WipeWire(){if(!s.empty())SecureZeroMemory(s.data(),s.size());}} wipeWire{wire};
+        if(wire.size()>1024*1024+1024)throw std::runtime_error("Selection request too large");
+        using Clock=std::chrono::steady_clock;
+        const auto deadline=Clock::now()+std::chrono::seconds(15);
         try{
-            struct WipeWire{std::string& s;~WipeWire(){if(!s.empty())SecureZeroMemory(s.data(),s.size());}} wipeWire{wire};
-            for(size_t offset=0;offset<wire.size();){DWORD n=0,sz=static_cast<DWORD>(std::min<size_t>(wire.size()-offset,65536));if(!WriteFile(input.value,wire.data()+offset,sz,&n,nullptr)||!n)throw std::runtime_error("Selector request failed");offset+=n;}
-            auto delim=buffer.find('\n');while(delim==std::string::npos){char chunk[8192];DWORD got=0;if(!ReadFile(output.value,chunk,sizeof(chunk),&got,nullptr)||!got)throw std::runtime_error("Selector response failed");buffer.append(chunk,got);if(buffer.size()>8*1024*1024)throw std::runtime_error("Selector response too large");delim=buffer.find('\n');}
-            auto line=buffer.substr(0,delim);buffer.erase(0,delim+1);auto response=json::JsonObject::Parse(winrt::to_hstring(line));if(timedOut)throw std::runtime_error("Selector timed out");
+            if(!started){
+                if(!pump.start({},true))throw std::runtime_error("Selector response failed");
+                started=true;
+            }
+            if(!pump.write(wire))throw std::runtime_error("Selector request failed");
+            auto delim=buffer.find('\n');
+            bool tooLarge=false;
+            while(!pump.write_idle()||delim==std::string::npos){
+                if(pump.status(Stream::In).error)throw std::runtime_error("Selector request failed");
+                if(pump.status(Stream::Out).error||(pump.status(Stream::Out).done&&delim==std::string::npos))
+                    throw std::runtime_error("Selector response failed");
+                auto left=std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now());
+                if(left.count()<=0)throw std::runtime_error("Selector timed out");
+                (void)pump.poll(static_cast<DWORD>(left.count()),[&](Stream,std::string_view chunk){
+                    auto offset=buffer.size();
+                    if(chunk.size()>8*1024*1024-offset){tooLarge=true;return;}
+                    buffer.append(chunk);
+                    if(delim==std::string::npos)delim=buffer.find('\n',offset);
+                });
+                if(tooLarge)throw std::runtime_error("Selector response too large");
+            }
+            if(pump.status(Stream::Out).error)throw std::runtime_error("Selector response failed");
+            auto line=buffer.substr(0,delim);buffer.erase(0,delim+1);
+            auto response=json::JsonObject::Parse(winrt::to_hstring(line));
+            if(Clock::now()>=deadline)throw std::runtime_error("Selector timed out");
             // A typed negative application reply does not itself corrupt the
             // transport. No raw helper error prose is passed to the user.
             if(!response.GetNamedBoolean(L"ok"))return {false,json::JsonObject{nullptr},extract_code(response)};
             return {true,response.GetNamedObject(L"value"),{}};
-        }catch(...){failed=true;input.close();output.close();if(process.value)TerminateProcess(process.value,1);throw;}
+        }catch(...){
+            // A lost commit acknowledgement is uncertain. Reap all completions
+            // before wiping the borrowed request or releasing the call lock.
+            failed=true;
+            if(process.value)TerminateProcess(process.value,1);
+            pump.cancel_and_drain();
+            throw;
+        }
     }
     json::JsonObject call(json::JsonObject const& request){
         auto res=call_detailed(request);

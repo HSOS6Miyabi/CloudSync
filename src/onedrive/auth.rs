@@ -1,7 +1,9 @@
 //! Microsoft delegated grants. Tokens are opaque, including on personal drives.
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use cloudsync_transfer_io::http::{Response,RequestIo};
+use tokio::sync::Mutex;
 use reqwest::{
-    blocking::{Client, Response},
+    Client,
     header::RETRY_AFTER,
     StatusCode,
 };
@@ -11,7 +13,6 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -288,9 +289,7 @@ impl Auth {
     /// Attach a workspace-scoped token cache file for persisting Entra/OneDrive
     /// rotated refresh tokens atomically across daemon restarts.
     pub(super) fn attach_token_cache(&self, path: PathBuf) {
-        let Ok(mut tokens) = self.tokens.lock() else {
-            return;
-        };
+        let mut tokens = cloudsync_transfer_io::wait(self.tokens.lock());
         tokens.token_cache = Some(path.clone());
         let (Some(client_id), Some(src_hash)) = (
             self.client_id.as_deref(),
@@ -327,10 +326,7 @@ impl Auth {
         stale_generation: Option<u64>,
     ) -> Result<(Zeroizing<String>, u64)> {
         // Serialize exchanges so a concurrent request cannot lose a rotated grant.
-        let mut tokens = self
-            .tokens
-            .lock()
-            .map_err(|_| anyhow!("OneDrive token cache unavailable"))?;
+        let mut tokens = cloudsync_transfer_io::wait(self.tokens.lock());
         let now = Instant::now();
         let force_refresh = stale_generation == Some(tokens.generation);
         if !force_refresh && tokens.refresh_at.is_none_or(|at| now < at) {
@@ -417,7 +413,7 @@ impl Auth {
                 .post(&self.endpoint)
                 .timeout(Duration::from_secs(30))
                 .form(&form)
-                .send()
+                .send_io()
             {
                 Ok(response) => {
                     let status = response.status();
@@ -441,7 +437,7 @@ impl Auth {
                             cap_delay,
                         );
                         drop(response);
-                        std::thread::sleep(delay);
+                        cloudsync_transfer_io::sleep(delay);
                         attempt += 1;
                         continue;
                     }
@@ -459,7 +455,7 @@ impl Auth {
                             None,
                             cap_delay,
                         );
-                        std::thread::sleep(delay);
+                        cloudsync_transfer_io::sleep(delay);
                         attempt += 1;
                         continue;
                     }
@@ -488,7 +484,7 @@ impl Auth {
                 ("client_id", id),
                 ("scope", "offline_access Files.ReadWrite"),
             ])
-            .send()
+            .send_io()
             .map_err(|_| anyhow!("cannot start OneDrive sign-in"))?;
         ensure!(
             response.status().is_success(),
@@ -514,7 +510,7 @@ impl Auth {
                 lifetime > start.elapsed().saturating_add(interval),
                 "OneDrive sign-in expired"
             );
-            std::thread::sleep(interval);
+            cloudsync_transfer_io::sleep(interval);
             let issued = Instant::now();
             let remaining = lifetime.saturating_sub(issued.duration_since(start));
             ensure!(!remaining.is_zero(), "OneDrive sign-in expired");
@@ -526,7 +522,7 @@ impl Auth {
                     ("client_id", id),
                     ("device_code", device.as_str()),
                 ])
-                .send();
+                .send_io();
             let response = match response {
                 Ok(response) => response,
                 Err(err) if err.is_timeout() => {
@@ -623,7 +619,7 @@ mod tests {
     fn device_login_is_lazy_and_transitions_to_refresh() {
         let mut auth =
             Auth::new(&options(&[("client_id", "app"), ("device_login", "true")])).unwrap();
-        assert!(auth.tokens.lock().unwrap().pending_device);
+        assert!(cloudsync_transfer_io::wait(auth.tokens.lock()).pending_device);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         auth.endpoint = format!("http://{}/token", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -746,7 +742,7 @@ mod tests {
         let (t2_dedup, g2_dedup) = auth.token(&client, Some(g1)).unwrap();
         assert_eq!(t2_dedup.as_str(), "a2");
         assert_eq!(g2, g2_dedup);
-        auth.tokens.lock().unwrap().refresh_at = Some(Instant::now());
+        cloudsync_transfer_io::wait(auth.tokens.lock()).refresh_at = Some(Instant::now());
         for _ in 0..2 {
             let err = auth.token(&client, None).unwrap_err();
             assert!(!format!("{err:#}").contains("sensitive"));

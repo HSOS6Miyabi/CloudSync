@@ -329,9 +329,7 @@ impl<A: S3DirectReadOwner + 'static> S3DirectReader<A> {
             self.op.as_ref().clone().with_context(
                 OperationContext::new().with_http_transport(HttpTransporter::new(gate)),
             );
-        let b = self
-            .rt
-            .block_on(async {
+        let b = cloudsync_transfer_io::wait_on(&self.rt, async {
                 bounded
                     .read_with(&e.path)
                     .if_match(&e.etag)

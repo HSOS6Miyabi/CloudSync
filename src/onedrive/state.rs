@@ -165,6 +165,12 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
 fn validate(root_id: &str, snapshot: &Snapshot, baseline: &Baseline) -> Result<()> {
     ensure!(!snapshot.cursor.is_empty(), "missing OneDrive delta cursor");
     let paths = snapshot.paths(root_id)?;
+    for (path, prior) in &snapshot.review_base {
+        ensure!(valid_path(path) && !prior.id.is_empty() && !prior.etag.is_empty()
+            && crate::extension_rules::bound_leaf(path.rsplit('/').next().unwrap_or(""),&prior.name,prior.folder)
+            && baseline.contains_key(path) && paths.get(path).is_some_and(|r|r.folder==prior.folder),
+            "inconsistent OneDrive review baseline");
+    }
     for path in &snapshot.retained_remote_missing {
         ensure!(
             valid_path(path) && baseline.contains_key(path) && !paths.contains_key(path),
@@ -174,7 +180,7 @@ fn validate(root_id: &str, snapshot: &Snapshot, baseline: &Baseline) -> Result<(
     // Graph may send only the parent in a future delta. Keep excluded
     // metadata in the tree but never treat it as synchronized content.
     for (path, entry) in baseline {
-        let Some(item) = paths.get(path) else {
+        let Some(item) = snapshot.review_base.get(path).or_else(||paths.get(path)) else {
             ensure!(
                 snapshot.retained_remote_missing.contains(path)
                     && valid_path(path)
@@ -349,6 +355,8 @@ mod tests {
             items: BTreeMap::new(),
             resync_upload: false,
             retained_remote_missing: std::collections::BTreeSet::new(),
+            review_base: std::collections::BTreeMap::new(),
+            logical_names: std::collections::BTreeMap::new(),
         };
         owner.commit(snap("old"), Baseline::new())?;
         let mut bad = Baseline::new();

@@ -88,6 +88,10 @@ pub(super) struct Intent {
     baseline: Baseline,
     binding: String,
     transform: String,
+    // Present only for a directory explicitly confirmed by the desktop user.
+    // Old single-file intents retain byte-for-byte serialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reviewed_tree: Option<String>,
 }
 
 fn meta(db: &Connection, key: &str) -> Result<String> {
@@ -101,10 +105,12 @@ impl Intent {
         ensure!(
             model::valid_path(&self.path)
                 && self.path.contains('/')
-                && b.kind == "file"
+                && match &self.reviewed_tree {
+                    Some(digest) => b.kind == "dir" && b.fver >= 0 && crate::ordinary_file::valid_digest(digest),
+                    None => b.kind == "file" && b.fver > 0,
+                }
                 && b.remote_id > 0
                 && b.group_id > 0
-                && b.fver > 0
                 && b.parent_id >= 0
                 && !b.remote_name.is_empty(),
             "invalid WPS delete intent"
@@ -160,6 +166,7 @@ impl Intent {
             baseline: b.clone(),
             binding: meta(&tx, "binding")?,
             transform: meta(&tx, "transform_fingerprint")?,
+            reviewed_tree: None,
         };
         intent.check(&tx)?;
         super::remote_original_receipt::arm_if_witnessed(&tx,path,b,tracking_required)?;
@@ -181,6 +188,42 @@ impl Intent {
         Ok(intent)
     }
 
+    fn tree_digest(db: &Connection, baseline: &BTreeMap<String, Baseline>, path: &str) -> Result<String> {
+        let rows = observe_conflict_baseline_tree(db, baseline, path)?;
+        ensure!(rows.contains_key(path), "WPS reviewed directory baseline missing");
+        Ok(blake3::hash(&serde_json::to_vec(&rows)?).to_hex().to_string())
+    }
+
+    /// Exactly one reviewed top-level target. A crash after arming must
+    /// reconcile by observing absence, never by repeating the provider POST.
+    pub(super) fn arm_reviewed(sync: &mut WpsSync, path: &str, base: &Baseline) -> Result<Self> {
+        ensure!(!sync.track_original_recovery && !super::remote_original_receipt::has_receipts(&sync.db)?,
+            "WPS tracked originals require separate deletion review");
+        if base.kind == "file" {
+            #[cfg(feature = "owned-wps-loopback-fixture")]
+            return Self::arm(&mut sync.db, path, base, false);
+            #[cfg(not(feature = "owned-wps-loopback-fixture"))]
+            return Self::arm(&mut sync.db, path, base);
+        }
+        let tx = sync.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        qualified_mutation(&tx)?;
+        require_no_intent(&tx)?;
+        let intent = Self {
+            path: path.to_owned(),
+            baseline: base.clone(),
+            binding: meta(&tx, "binding")?,
+            transform: meta(&tx, "transform_fingerprint")?,
+            reviewed_tree: Some(Self::tree_digest(&tx, &sync.baseline, path)?),
+        };
+        intent.check(&tx)?;
+        let raw = serde_json::to_string(&intent)?;
+        ensure!(tx.execute("INSERT OR ABORT INTO main.wps_meta(key,value) VALUES(?1,?2)",
+            params![KEY, raw])? == 1 && pending(&tx)?.as_deref() == Some(raw.as_str()),
+            "cannot arm WPS reviewed directory deletion");
+        tx.commit()?;
+        Ok(intent)
+    }
+
     pub(super) fn settle(&self, sync: &mut WpsSync) -> Result<()> {
         sync.w.verify()?;
         #[cfg(windows)]
@@ -198,7 +241,12 @@ impl Intent {
         let tx = sync.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         qualified_mutation(&tx)?;
         self.check(&tx)?;
-        super::remote_original_receipt::settle_if_armed(&tx,&self.path,&self.baseline)?;
+        if let Some(reviewed) = &self.reviewed_tree {
+            ensure!(Self::tree_digest(&tx, &sync.baseline, &self.path)? == *reviewed,
+                "WPS reviewed directory baseline changed");
+        } else {
+            super::remote_original_receipt::settle_if_armed(&tx,&self.path,&self.baseline)?;
+        }
         let raw=serde_json::to_string(self)?;
         ensure!(pending(&tx)?.as_deref()==Some(raw.as_str()), "pending WPS deletion changed");
         ensure!(
@@ -208,14 +256,20 @@ impl Intent {
             )? == 1,
             "pending WPS deletion changed"
         );
-        ensure!(
-            tx.execute("DELETE FROM main.wps_base WHERE path=?1", [&self.path])? == 1,
-            "missing WPS deletion baseline"
-        );
+        if self.reviewed_tree.is_some() {
+            delete_baseline_tree_exact(&tx, &self.path)?;
+        } else {
+            ensure!(tx.execute("DELETE FROM main.wps_base WHERE path=?1", [&self.path])? == 1,
+                "missing WPS deletion baseline");
+        }
         #[cfg(feature = "owned-wps-loopback-fixture")]
         ensure!(!fail_before_commit, "fixture settlement interrupted");
         tx.commit()?;
-        sync.baseline.remove(&self.path);
+        if self.reviewed_tree.is_some() {
+            sync.baseline.retain(|p, _| p != &self.path && !is_descendant(p, &self.path));
+        } else {
+            sync.baseline.remove(&self.path);
+        }
         Ok(())
     }
 

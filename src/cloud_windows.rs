@@ -3,7 +3,21 @@ use crate::wps::{WpsClient,WpsIdentity};
 use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
 use std::{ffi::c_void,os::windows::ffi::OsStrExt,path::Path,sync::Arc, time::{Duration,UNIX_EPOCH}};
-use reqwest::blocking::Client;
+use reqwest::Client;
+use cloudsync_transfer_io::http::RequestIo;
+#[path="cloud_directory_feedback.rs"]
+mod directory_feedback;
+pub(crate) use directory_feedback::DirectoryActivity;
+use directory_feedback::DirectoryFeedback;
+#[path="cloud_issue_tree.rs"]
+mod issue_tree;
+pub(crate) use issue_tree::IssueTree;
+#[path="cloud_scope_feedback.rs"]
+mod scope_feedback;
+#[path="cloud_cache_progress.rs"]
+mod cache_progress;
+#[path="cloud_hydration.rs"]
+mod hydration;
 #[path="cloud_selection_scope.rs"]
 mod selection_scope;
 #[path="cloud_joint_publisher.rs"]
@@ -12,7 +26,9 @@ pub use joint_publisher::*;
 #[path="machine_registration_witness.rs"]
 mod machine_witness;
 use machine_witness::MachineWitness;
-type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32)->i32;
+#[path="cloud_async_io.rs"]
+mod async_io;
+type ReadRange=extern "C" fn(*mut c_void,*const u8,u32,i64,*mut u8,u32,*const c_void)->i32;
 extern "C"{
     fn cs_expose_placeholders()->i32;
     fn cs_cloud_volume(root:*const u16)->i32;
@@ -23,15 +39,16 @@ extern "C"{
     fn cs_file_id(p:*const u16,volume:*mut u64,id:*mut u64)->i32;
     fn cs_is_cloud(p:*const u16)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
-    fn cs_keep_local(p:*const u16)->i32;
     fn cs_local_data_available(p:*const u16)->i32;
     fn cs_cache_policy(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
+    fn cs_mark_local_outside(root:*const u16,p:*const u16,volume:u64,file:u64)->i32;
     fn cs_exclusion_pin(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
     fn cs_provider_status(p:*mut c_void,status:i32)->i32;
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
-    fn cs_report_hydration_progress(completed:u64,total_hint:u64);
+    fn cs_report_hydration_progress(request:*const c_void,completed:u64,total_hint:u64);
     fn cs_shell_sync_status(p:*const u16,state:i32)->i32;
+    fn cs_shell_outside_badge(p:*const u16)->i32;
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
@@ -55,7 +72,7 @@ extern "C"{
     fn cs_shell_publish_selection_scope(root:*const u16,path:*const u16,root_volume:u64,root_file:u64,volume:u64,file:u64,
         identity:*const u8,len:u32,exclude:i32,current:extern "C" fn(*mut c_void)->i32,context:*mut c_void)->i32;
     fn cs_reidentify(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:u64)->i32;
-    fn cs_connect(p:*const u16,read:ReadRange,user:*mut c_void,reject_initial:i32,wps_scope_capability:i32,out:*mut *mut c_void)->i32;
+    fn cs_connect(p:*const u16,read:ReadRange,submit:async_io::Submit,progress:Option<cache_progress::Callback>,user:*mut c_void,reject_initial:i32,wps_scope_capability:i32,checkpoint:extern "C" fn(u32),out:*mut *mut c_void)->i32;
     fn cs_set_pause_hydration_reject(p:*mut c_void,reject:i32)->i32;
     fn cs_begin_disconnect(p:*mut c_void)->i32;
     fn cs_disconnect(p:*mut c_void,terminal:i32)->i32;
@@ -72,7 +89,7 @@ extern "C"{
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
     fn cs_begin_directory_read(path:*const u16,stamp:*mut i64)->*mut c_void;
     fn cs_end_directory_read(handle:*mut c_void,stamp:i64);
-    fn cs_mark_synced_directory(p:*const u16,volume:u64,file_id:u64)->i32;
+    fn cs_mark_synced_directory(p:*const u16,volume:u64,file_id:u64,verified:*mut i32)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
     fn cs_mark_conflict_fresh_exact(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
@@ -84,7 +101,17 @@ pub fn expose_placeholders()->Result<()>{hr(unsafe{cs_expose_placeholders()})?;O
 pub(crate) fn hide_local_directory(p:&Path)->Result<()>{
     hr(unsafe{cs_hide_local_directory(wide(p).as_ptr())})?;Ok(())
 }
+use crate::sync_protocol::connection_checkpoint;
+extern "C" fn native_checkpoint(step:u32) {
+    let _=std::panic::catch_unwind(||match step {
+        1=>connection_checkpoint("root"),
+        2=>connection_checkpoint("shell"),
+        3=>connection_checkpoint("filter"),
+        _=>(),
+    });
+}
 fn validate_cloud_volume(root:&Path)->Result<()>{
+    connection_checkpoint("volume");
     ensure!(hr(unsafe{cs_cloud_volume(wide(root).as_ptr())})?==0,"Files On-Demand requires an NTFS volume; choose an NTFS folder or disable Files On-Demand");
     Ok(())
 }
@@ -132,6 +159,9 @@ fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
     Ok(details(p)?.map(|d|(d.identity,d.state==1&&d.pin!=3)))
 }
 pub fn placeholder_on_disk_bytes(p:&Path)->Result<Option<u64>>{Ok(details(p)?.map(|d|d.on_disk))}
+pub(crate) fn synced_directory_marker(p:&Path)->Result<bool>{
+    Ok(is_placeholder(p) && details(p)?.is_some_and(|d|d.pin!=3 && directory_marker(&d.identity)))
+}
 /// Local thumbnail generation is allowed only when opening data cannot fetch
 /// cloud content. Metadata and Cloud Filter info are read without hydration.
 pub fn local_thumbnail_available(p:&Path)->Result<bool>{
@@ -194,13 +224,17 @@ fn publish_inclusion(path:&Path,exclude:bool){
     shell_feedback_status(path,if exclude{ShellFeedbackState::Legacy(ShellSyncState::Excluded)}else{ShellFeedbackState::Included});
 }
 pub fn shell_transfer_progress(p:&Path,completed:u64,total:u64,active:bool)->Result<()>{
+    shell_display_transfer(p,completed,total,active,false)
+}
+pub(crate) fn shell_display_transfer(p:&Path,completed:u64,total:u64,active:bool,upload:bool)->Result<()>{
     // Explorer can aggregate a child's exclusion onto an included parent.
     if active && completed==0 && total>0 && p.is_dir()
         && matches!(shell_read_sync_flags(p),Ok(Some(flags)) if flags&0x100!=0)
         && matches!(placeholder_is_excluded(p),Ok(None|Some(false))){
         publish_inclusion(p,false);
     }
-    hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,i32::from(active))})?;Ok(())
+    let phase=if !active{0}else if upload{2}else{1};
+    hr(unsafe{cs_shell_transfer_progress(wide(p).as_ptr(),completed,total,phase)})?;Ok(())
 }
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
     shell_feedback_status(p,crate::cloud::ShellFeedbackState::Legacy(state));
@@ -212,6 +246,17 @@ pub(super) fn shell_feedback_status(p:&Path,state:crate::cloud::ShellFeedbackSta
         let _=writeln!(std::io::stderr().lock(),"Explorer status update failed; display feedback only.");
     }
 }
+/// Call only after a backend has verified the current version and physical
+/// identity. The volatile tuple can outlive the process even if Explorer no
+/// longer returns the transfer flags. Refresh that view in both cases.
+pub(crate) fn refresh_verified_item(p:&Path)->bool{
+    let status=unsafe{cs_shell_sync_status(wide(p).as_ptr(),crate::cloud::ShellFeedbackState::VerifiedCurrent.native_code())};
+    // The native property writer already invalidates the exact shell
+    // item. Only a failed write needs the independent refresh fallback.
+    if status<0 { notify_sync_result(p); }
+    status>=0
+}
+
 pub fn shell_read_sync_flags(p:&Path)->Result<Option<u32>>{
     let mut value=0;let code=hr(unsafe{cs_shell_read_sync_flags(wide(p).as_ptr(),&mut value)})?;
     Ok((code==0).then_some(value))
@@ -496,7 +541,39 @@ pub fn reconcile_pin_states(root:&Path)->Result<PinReconcileStats>{
         else if attrs&0x100000!=0{Some(PIN_UNPINNED)}
         else{incoming}
     }
-    fn walk(dir:&Path,incoming:Option<i32>,stats:&mut PinReconcileStats){
+    type PinWindow=crate::transfer::FileWindow<std::path::PathBuf,PinAction>;
+    fn collect(window:&mut PinWindow,stats:&mut PinReconcileStats)->Result<()>{
+        let (path,result)=window.receive()?;
+        match result{
+            Ok(PinAction::Hydrate)=>stats.hydrated=stats.hydrated.saturating_add(1),
+            Ok(PinAction::Dehydrate)=>stats.dehydrated=stats.dehydrated.saturating_add(1),
+            Ok(_)=>{},
+            Err(error)=>stats.note_error(format!("change availability {}: {error:#}",path.display())),
+        }
+        Ok(())
+    }
+    fn schedule(window:&mut PinWindow,stats:&mut PinReconcileStats,p:std::path::PathBuf,d:Details,
+        inherited:Option<i32>,action:PinAction)->Result<()>{
+        if !window.accepts(|path|path!=&p){collect(window,stats)?;}
+        window.submit_local(p.clone(),move||{
+            validate_identity(&d.identity)?;
+            let Some(current)=details(&p)? else{return Ok(PinAction::None)};
+            // Pin state, version or local edits may have changed in the queue.
+            if current.identity!=d.identity || current.pin!=d.pin ||
+                pin_action(current.pin,current.state,current.size,current.on_disk,inherited)!=action{
+                return Ok(PinAction::None);
+            }
+            match action{
+                PinAction::Hydrate=>keep_local(&p)?,
+                PinAction::Dehydrate=>{
+                    if cache_progress::release(&p,&current.identity)?!=0{return Ok(PinAction::None);}
+                }
+                _=>return Ok(PinAction::None),
+            }
+            Ok(action)
+        })
+    }
+    fn walk(dir:&Path,incoming:Option<i32>,stats:&mut PinReconcileStats,window:&mut PinWindow){
         let entries=match std::fs::read_dir(dir){
             Ok(entries)=>entries,
             Err(error)=>{stats.note_error(format!("list {}: {error}",dir.display()));return;}
@@ -521,7 +598,7 @@ pub fn reconcile_pin_states(root:&Path)->Result<PinReconcileStats>{
                         Err(error)=>{stats.note_error(format!("query directory {}: {error:#}",p.display()));inherited}
                     }
                 }else{inherited};
-                walk(&p,next,stats);
+                walk(&p,next,stats,window);
                 continue;
             }
             if !is_placeholder(&p){continue;}
@@ -537,18 +614,8 @@ pub fn reconcile_pin_states(root:&Path)->Result<PinReconcileStats>{
                 PinAction::SkipDirty=>stats.skipped_dirty=stats.skipped_dirty.saturating_add(1),
                 PinAction::SkipNotSynced=>stats.skipped_not_synced=stats.skipped_not_synced.saturating_add(1),
                 PinAction::SkipExcluded=>stats.skipped_excluded=stats.skipped_excluded.saturating_add(1),
-                PinAction::Hydrate=>{
-                    if let Err(error)=validate_identity(&d.identity).and_then(|_|keep_local(&p)){
-                        stats.note_error(format!("hydrate pinned {}: {error:#}",p.display()));
-                    }else{stats.hydrated=stats.hydrated.saturating_add(1);}
-                }
-                PinAction::Dehydrate=>{
-                    let result=validate_identity(&d.identity).and_then(|_|{
-                        let status=hr(unsafe{cs_cache_policy(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,2)});
-                        status.map(|_|())
-                    });
-                    if let Err(error)=result{stats.note_error(format!("dehydrate unpinned {}: {error:#}",p.display()));}
-                    else{stats.dehydrated=stats.dehydrated.saturating_add(1);}
+                action @ (PinAction::Hydrate|PinAction::Dehydrate)=>{
+                    if let Err(error)=schedule(window,stats,p,d,incoming,action){stats.note_error(format!("availability worker: {error:#}"));}
                 }
             }
         }
@@ -556,14 +623,16 @@ pub fn reconcile_pin_states(root:&Path)->Result<PinReconcileStats>{
     let root_meta=std::fs::symlink_metadata(root)?;
     if !root_meta.is_dir(){anyhow::bail!("Cloud Filter sync root is not a directory: {}",root.display());}
     let inherited=dir_intent(root_meta.file_attributes(),None);
-    walk(root,inherited,&mut stats);
+    let mut window=PinWindow::new(crate::transfer::limits().files)?;
+    walk(root,inherited,&mut stats,&mut window);
+    while !window.is_idle(){collect(&mut window,&mut stats)?;}
     Ok(stats)
 }
 /// Pin a CloudSync file and make its complete data available locally.
 pub fn keep_local(p:&Path)->Result<()>{
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("not a Cloud Filter file"))?;
     validate_identity(&d.identity)?;
-    ensure!(hr(unsafe{cs_keep_local(wide(p).as_ptr())})?==0,"placeholder changed");
+    ensure!(async_io::change(p,&d.identity,async_io::CacheMode::Pin)?==0,"placeholder changed");
     Ok(())
 }
 #[derive(Serialize,Deserialize)]
@@ -646,10 +715,9 @@ fn ordinary_long_file_id(p:&Path)->Result<String>{
     if unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}==0{return Err(std::io::Error::last_os_error().into())}
     Ok(format!("{:x}:{:x}",info.dwVolumeSerialNumber,((info.nFileIndexHigh as u64)<<32)|info.nFileIndexLow as u64))
 }
-pub(crate) fn mark_synced_directory(path:&Path,key:&str)->Result<()>{
-    let (volume,id)=key.split_once(':').context("missing directory identity")?;
-    hr(unsafe{cs_mark_synced_directory(wide(path).as_ptr(),u64::from_str_radix(volume,16)?,u64::from_str_radix(id,16)?)})?;
-    Ok(())
+#[cfg(test)]
+fn mark_synced_directory(path:&Path,key:&str)->Result<()>{
+    DirectoryFeedback::default().settle("test",path,key)
 }
 fn conflict_fid(s:&str)->Result<(u64,u64)>{let (v,f)=s.split_once(':').context("missing conflict physical identity")?;let x=(u64::from_str_radix(v,16)?,u64::from_str_radix(f,16)?);ensure!(x.0!=0&&x.1!=0,"zero conflict physical identity");Ok(x)}
 pub fn file_id(p:&Path)->Result<String>{
@@ -1030,7 +1098,7 @@ fn begin_machine_terminal(root:&Path,registration_present:bool)->Result<Option<M
     };
     Ok(Some(witness))
 }
-pub struct Provider{ptr:*mut c_void,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
+pub struct Provider{ptr:*mut c_void,pub(crate) directories:DirectoryFeedback,startup_feedback:std::cell::Cell<bool>,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
         Self::start_with_pause_hydration(root,endpoint,token,false)
@@ -1043,13 +1111,16 @@ impl Provider{
         expose_placeholders().context("CF provider stage: native expose placeholders")?;
         let mut net=Box::new(Network{root:root.to_path_buf(),endpoint,token,http:Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::none()).build()?});
         let mut ptr=std::ptr::null_mut();
+        connection_checkpoint("owner");
         let (machine_witness,was_owned)=arm_machine_witness(root)?;
+        connection_checkpoint("events");
         let cap=if joint_schema{2}else{0};
-        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,&mut ptr)}).context("CF provider stage: native connect"){
+        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),read_range,async_io::submit,cache_progress::callback(),(&mut *net as *mut Network).cast(),i32::from(reject_initial),cap,native_checkpoint,&mut ptr)}).context("CF provider stage: native connect"){
             clear_failed_fresh_machine_witness(root,machine_witness,was_owned);
             return Err(err);
         }
-        Ok(Self{ptr,_net:Some(net),_machine_witness:machine_witness})
+        connection_checkpoint("ready");
+        Ok(Self{ptr,directories:Default::default(),startup_feedback:std::cell::Cell::new(true),_net:Some(net),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
@@ -1066,12 +1137,29 @@ impl Provider{
             if !valid_path(&name){return Ok(());}
             let m=match std::fs::symlink_metadata(path){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
             if m.file_type().is_symlink(){return Ok(());}
-            let Some(exclude)=provider_scan_disposition(rules.scope(&name),m.is_dir()).apply_exclusion else{return Ok(());};
             let attrs=m.file_attributes();
+            let disposition=provider_scan_disposition(rules.scope(&name),m.is_dir());
+            if rules.outside_selection(&name) {
+                crate::exclusions::observed::outside(&name);
+                if attrs&SPECIAL_ATTRS==0 || is_placeholder(path) {
+                    if let Ok(id)=file_id(path){scope_feedback::show(&w.root,path,&id);}
+                }
+                return Ok(())
+            }
+            if attrs&SPECIAL_ATTRS==0 && disposition.apply_exclusion!=Some(true) {
+                scope_feedback::clear_after_move(path);
+            }
+            let Some(exclude)=disposition.apply_exclusion else{return Ok(());};
             if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
             let identity=if is_placeholder(path){
                 let d=details(path)?.context("placeholder changed")?;
-                if d.identity!=EXCLUDED_ID && !(m.is_dir() && directory_marker(&d.identity)){parse(&d.identity)?;}
+                if d.identity!=EXCLUDED_ID && !(m.is_dir() && directory_marker(&d.identity)){
+                    let id=parse(&d.identity)?;
+                    if self.startup_feedback.get()&&!exclude&&d.pin!=PIN_EXCLUDED&&d.state==1&&id.path==name&&id.entry.size==d.size{
+                        let remote=crate::clientdb::entry(&db.db,1,&name)?;
+                        if remote.same(&id.entry)&&remote.object_id==id.entry.object_id{refresh_verified_item(path);}
+                    }
+                }
                 if !exclude&&(d.pin==3||d.identity==EXCLUDED_ID)&&!m.is_dir(){crate::clientdb::queue_remark(db,&name)?;}
                 if !exclude&&d.pin==2&&!m.is_dir()&&d.identity!=EXCLUDED_ID&&d.on_disk>0{crate::clientdb::queue_cache(db,&name)?;}
                 if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{return Ok(());}
@@ -1080,7 +1168,7 @@ impl Provider{
                 if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
                 Vec::new()
             };
-            let result=hr(unsafe{cs_cache_policy(wide(path).as_ptr(),identity.as_ptr(),identity.len() as u32,i32::from(exclude))})
+            let result=async_io::apply_policy(path,&identity,i32::from(exclude))
                 .with_context(||format!("apply file availability policy to {name}"));
             // A browser or editor may still hold an ordinary temporary file.
             // Its exclusion is enforced independently of the optional icon.
@@ -1116,7 +1204,7 @@ impl Provider{
             }Ok(())
         };
         match scan{
-            Scan::Full(_)=>walk(&w.root,1)?,
+            Scan::Full(_)=>{walk(&w.root,1)?;self.startup_feedback.set(false);},
             Scan::Paths(paths)=>for (name,_) in paths{
                 let p=w.path(name)?;
                 if p.is_dir(){walk(&p,0)?;}else{apply(&p)?;}
@@ -1145,7 +1233,7 @@ impl Provider{
                     // The last local copy may be newer than the server's restored history.
                     continue;
                 }
-                hr(unsafe{cs_cache_policy(wide(&p).as_ptr(),local.identity.as_ptr(),local.identity.len() as u32,2)})?;
+                cache_progress::release(&p,&local.identity)?;
                 d::finish_cache(db,&name)?;
             }
         }
@@ -1241,7 +1329,7 @@ impl Provider{
             if let Some((old_id,true))=query(&target)?{
                 ensure!(parse(&old_id)?.entry.same(old),"placeholder changed");
                 let b=if e.exists(){identity(p,e)?}else{Vec::new()};
-                let r=hr(unsafe{cs_replace(wide(&target).as_ptr(),old_id.as_ptr(),old_id.len() as u32,b.as_ptr(),b.len() as u32,i64::try_from(e.size)?,i32::from(!e.exists()))})?;
+                let r=async_io::finish_replace(&target,&b,unsafe{cs_replace(wide(&target).as_ptr(),old_id.as_ptr(),old_id.len() as u32,b.as_ptr(),b.len() as u32,i64::try_from(e.size)?,i32::from(!e.exists()))})?;
                 return Ok(r==0);
             }
         }
@@ -1253,7 +1341,7 @@ impl Provider{
             if let Some(d)=details(&target)?{
                 let existing=parse(&d.identity)?;
                 if d.size==e.size&&existing.entry.same(e)&&d.state!=0{
-                    if d.state==1&&d.identity==b{return Ok(());}
+                    if d.state==1&&d.identity==b{refresh_verified_item(&target);return Ok(());}
                     if d.state==1||existing.path!=p{
                         ensure!(hr(unsafe{cs_reidentify(wide(&target).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,b.as_ptr(),b.len() as u32,e.size)})?==0,"placeholder changed before identity update");
                         return Ok(());
@@ -1326,21 +1414,31 @@ fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
                 walk(&p,hydrate,revert)?;
             }
             if cloud{
-                if !m.is_dir(){
-                    let (identity,_)=query(&p)?.context("placeholder disappeared")?;
-                    validate_identity(&identity).context("foreign placeholder identity")?;
-                    // Complete hydration before attempting to acquire the
-                    // exclusive handle used for reverting the placeholder.
-                    if hydrate{keep_local(&p).with_context(||format!("hydrate {}",p.display()))?;}
+                let mut check_local = !hydrate && !revert;
+                if !m.is_dir() {
+                    let item = details(&p)?.context("placeholder disappeared")?;
+                    validate_identity(&item.identity).context("foreign placeholder identity")?;
+                    if hydrate && (item.pin == 3 || item.identity == EXCLUDED_ID) {
+                        // Exclusion is local-only. A pin request is forbidden
+                        // and a synthetic exclusion identity has no download
+                        // source. Require complete local data and exclusive
+                        // access instead. cs_revert rechecks before conversion.
+                        check_local = true;
+                    } else if hydrate {
+                        let status = async_io::change(&p, &item.identity, async_io::CacheMode::Pin)
+                            .with_context(|| format!("hydrate {}", p.display()))?;
+                        ensure!(status == 0, "placeholder changed before hydration: {}", p.display());
+                    }
                 }
-                if !hydrate&&!revert{
+                if check_local {
                     let status=hr(unsafe{cs_check_local_revert(wide(&p).as_ptr())})
                         .with_context(||format!("cannot revert locally: {}. Download all files, close open files and check write access before uninstalling",p.display()))?;
                     ensure!(status==0,"placeholder changed during preflight: {}",p.display());
                 }
                 if revert{
-                    hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
+                    let status = hr(unsafe{cs_revert(wide(&p).as_ptr(),0)})
                         .with_context(||format!("could not keep {} locally; keep CloudSync installed and reconnect to the server",p.display()))?;
+                    ensure!(status == 0, "placeholder changed before local conversion: {}", p.display());
                 }
             }
         }
@@ -1420,7 +1518,7 @@ fn ancestor_dirs_to_root(target:&Path,root:&Path)->Vec<std::path::PathBuf>{
     }
     out
 }
-extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32,request:*const c_void)->i32{
     let r=std::panic::catch_unwind(||->Result<()>{
         ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid Cloud Filter request");
         let net=unsafe{&*(ctx as *const Network)};
@@ -1430,6 +1528,7 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let total=id.entry.size;
         ensure!(end<=total,"range out of bounds");
         let target=id.path.split('/').filter(|s|!s.is_empty()).fold(net.root.clone(),|acc,seg|acc.join(seg));
+        let _active=DirectoryActivity::begin(&id.path);
         let ancestors=ancestor_dirs_to_root(&target,&net.root);
         struct DirectoryRead(*mut c_void,i64);
         impl Drop for DirectoryRead{
@@ -1440,43 +1539,30 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
             let h=unsafe{cs_begin_directory_read(wide(path).as_ptr(),&mut stamp)};
             (!h.is_null()).then(||DirectoryRead(h,stamp))
         }).collect();
-        struct HydrationProgressClear<'a>{target:&'a Path,ancestors:&'a [std::path::PathBuf],total:u64,armed:bool}
-        impl Drop for HydrationProgressClear<'_>{
-            fn drop(&mut self){
-                if self.armed&&self.total>0{
-                    let _=shell_transfer_progress(self.target,self.total,self.total,false);
-                    for dir in self.ancestors{let _=shell_transfer_progress(dir,self.total,self.total,false);}
-                }
+        hydration::run(request,start,len,|progress|{
+            let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send_io()?.error_for_status()?.json()?;
+            ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
+            let workers=crate::transfer::threads_for(total);
+            let first=m.chunks.partition_point(|c|c.offset+c.len as u64<=start);
+            let last=m.chunks.partition_point(|c|c.offset<end);
+            let out=std::sync::Mutex::new(out);
+            for window in m.chunks[first..last].chunks(workers){
+                crate::transfer::parallel(window.len(),workers,|index|{
+                    let c=&window[index];
+                    let response=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("object_id",id.entry.object_id.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send_io()?.error_for_status()?;
+                    let bytes=crate::client::bounded_chunk(response,c)?;
+                    let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
+                    out.lock().map_err(|_|anyhow::anyhow!("hydration buffer unavailable"))?[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
+                    Ok(())
+                })?;
+                // A compressed or unverified chunk is not a plaintext range.
+                // Only count the contiguous window after all digests match.
+                let c=window.last().context("empty hydration window")?;
+                let z=end.min(c.offset+c.len as u64);
+                progress.received(start,(z-start) as usize);
             }
-        }
-        let mut clear_guard=HydrationProgressClear{target:&target,ancestors:&ancestors,total,armed:total>0&&start==0};
-        if total>0&&start==0{
-            unsafe{cs_report_hydration_progress(0,total);}
-            let _=shell_transfer_progress(&target,0,total,true);
-            for dir in &ancestors{let _=shell_transfer_progress(dir,0,total,true);}
-            clear_guard.armed=true;
-        }
-        let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send()?.error_for_status()?.json()?;
-        ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");
-        for c in m.chunks.iter().skip_while(|c|c.offset+c.len as u64<=start).take_while(|c|c.offset<end){
-            let response=net.http.get(format!("{}/v1/chunk",net.endpoint)).bearer_auth(&net.token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",id.path.clone()),("hash",id.entry.hash.clone()),("object_id",id.entry.object_id.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
-            let bytes=crate::client::bounded_chunk(response,c)?;
-            let a=start.max(c.offset);let z=end.min(c.offset+c.len as u64);
-            out[(a-start) as usize..(z-start) as usize].copy_from_slice(&bytes[(a-c.offset) as usize..(z-c.offset) as usize]);
-            if total>0{
-                clear_guard.armed=true;
-                unsafe{cs_report_hydration_progress(z,total);}
-                if z<total{
-                    let _=shell_transfer_progress(&target,z,total,true);
-                    for dir in &ancestors{let _=shell_transfer_progress(dir,z,total,true);}
-                }
-            }
-        }
-        if total>0&&end<total{
-            // Keep active across multi-call >4 MiB fetch slices until final range or error.
-            clear_guard.armed=false;
-        }
-        Ok(())
+            Ok(())
+        })
     });
     match r{Ok(Ok(()))=>0,_=>1}
 }
@@ -1484,7 +1570,7 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
 
 /// Repository-backed Cloud Filter connection. The callback owns only a shared
 /// read session and never requires the synchronization database lock.
-pub struct ResticCloud{ptr:*mut c_void,_session:Option<Box<crate::restic::SharedSession>>,_machine_witness:Option<MachineWitness>}
+pub struct ResticCloud{ptr:*mut c_void,pub(crate) directories:DirectoryFeedback,_session:Option<Box<crate::restic::SharedSession>>,_machine_witness:Option<MachineWitness>}
 impl ResticCloud{
     pub fn start(root:&Path,session:crate::restic::SharedSession)->Result<Self>{
         Self::start_with_pause_hydration(root,session,false)
@@ -1493,12 +1579,15 @@ impl ResticCloud{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(session);let mut ptr=std::ptr::null_mut();
+        connection_checkpoint("owner");
         let (machine_witness,was_owned)=arm_machine_witness(root)?;
-        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,(&mut *context as *mut crate::restic::SharedSession).cast(),i32::from(reject_initial),0,&mut ptr)}){
+        connection_checkpoint("events");
+        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),restic_read_range,async_io::submit,cache_progress::callback(),(&mut *context as *mut crate::restic::SharedSession).cast(),i32::from(reject_initial),0,native_checkpoint,&mut ptr)}){
             clear_failed_fresh_machine_witness(root,machine_witness,was_owned);
             return Err(err);
         }
-        Ok(Self{ptr,_session:Some(context),_machine_witness:machine_witness})
+        connection_checkpoint("ready");
+        Ok(Self{ptr,directories:Default::default(),_session:Some(context),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
@@ -1515,14 +1604,17 @@ impl ResticCloud{
         let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
         ensure!(d.state!=0&&d.pin!=3&&parse_restic(&d.identity)?==*old&&d.size==old.size,"local file changed");
         let next=restic_identity(new)?;
-        if next==d.identity{return Ok(())}
+        if next==d.identity{
+            if d.state==1{refresh_verified_item(p);}
+            return Ok(())
+        }
         let status=if old.content_id==new.content_id&&old.size==new.size{
             unsafe{cs_reidentify(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,new.size)}
         }else{
             ensure!(d.state==1,"locally modified file");
             unsafe{cs_replace(wide(p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,next.as_ptr(),next.len() as u32,i64::try_from(new.size)?,0)}
         };
-        ensure!(hr(status)?==0,"placeholder changed");Ok(())
+        ensure!(async_io::finish_replace(p,&next,status)?==0,"placeholder changed");Ok(())
     }
     pub fn remove(&self,p:&Path,old:&crate::restic::Reference)->Result<()>{
         let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
@@ -1562,7 +1654,8 @@ impl ResticCloud{
         if let Some(d)=&d{if !(m.is_dir()&&directory_marker(&d.identity)){validate_identity(&d.identity)?;}}
         if d.is_none()&&m.file_attributes()&SPECIAL_ATTRS!=0{return Ok(())}
         let id=d.as_ref().map_or(&[][..],|d|d.identity.as_slice());
-        let result=hr(unsafe{cs_cache_policy(wide(p).as_ptr(),id.as_ptr(),id.len() as u32,action)});
+        let result=if action==2 {cache_progress::release(p,id)}
+            else{async_io::apply_policy(p,id,action)};
         if result.is_ok() && (exclude || d.as_ref().is_some_and(|prior|prior.pin==PIN_EXCLUDED||prior.identity==EXCLUDED_ID)){
             publish_inclusion(p,exclude);
         }
@@ -1586,15 +1679,28 @@ impl Drop for ResticCloud{
         }
     }
 }
-extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+extern "C" fn restic_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32,request:*const c_void)->i32{
     let result=std::panic::catch_unwind(||->Result<()>{
         ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid repository read request");
         let r=parse_restic(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
+        let _active=DirectoryActivity::begin(&r.path);
         let session=unsafe{&*(ctx as *const crate::restic::SharedSession)};
-        let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
-        let bytes=session.read_reference(&r,offset as u64,len as usize)?;
-        unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
-        Ok(())
+        // The repository exposes one authenticated plaintext buffer, not
+        // transport offsets. Native delivery advances it after read returns.
+        hydration::run(request,offset as u64,len,|_|{
+            // Another request may hold the session while suspended on this
+            // same executor. Keep the native lease and yield on contention.
+            let session=loop{
+                match session.try_lock(){
+                    Ok(guard)=>break guard,
+                    Err(std::sync::TryLockError::WouldBlock)=>cloudsync_transfer_io::sleep(Duration::from_millis(2)),
+                    Err(std::sync::TryLockError::Poisoned(_))=>anyhow::bail!("repository session unavailable"),
+                }
+            };
+            let bytes=session.read_reference(&r,offset as u64,len as usize)?;
+            unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
+            Ok(())
+        })
     });
     match result{Ok(Ok(()))=>0,_=>1}
 }
@@ -1626,10 +1732,12 @@ fn wps_exclusion_reserved_transaction_only_preserves_hidden_policy(){
 /// the existing index once when the first missing range is requested.
 pub struct WpsReadContext {
     open: Box<dyn Fn()->Result<Arc<WpsClient>> + Send + Sync>,
-    client: std::sync::OnceLock<Option<Arc<WpsClient>>>,
+    client: tokio::sync::OnceCell<Option<Arc<WpsClient>>>,
 }
 /// Online-only Cloud Filter projection of WPS cloud files.
-pub struct WpsCloud{ptr:*mut c_void,_context:Option<Box<WpsReadContext>>,
+pub struct WpsCloud{ptr:*mut c_void,pub(crate) directories:DirectoryFeedback,_context:Option<Box<WpsReadContext>>,
+    refresh_exclusions:std::cell::Cell<bool>,
+    outside_scope:std::cell::RefCell<scope_feedback::OutsideScope>,
     scope:Option<selection_scope::ScopeQueue>,scope_root:Option<(u64,u64)>,_machine_witness:Option<Arc<MachineWitness>>}
 fn split_file_identity(p:&Path)->Option<(u64,u64)>{
     let identity=file_id(p).ok()?;let (v,i)=identity.split_once(':')?;
@@ -1670,22 +1778,41 @@ impl WpsCloud{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
         let mut context=Box::new(WpsReadContext{open:Box::new(open),client:Default::default()});let mut ptr=std::ptr::null_mut();
+        connection_checkpoint("owner");
         let (machine_witness,was_owned)=arm_machine_witness(root)?;
-        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,&mut ptr)}){
+        connection_checkpoint("events");
+        if let Err(err)=hr(unsafe{cs_connect(wide(root).as_ptr(),wps_read_range,async_io::submit,cache_progress::callback(),(&mut *context as *mut WpsReadContext).cast(),i32::from(reject_initial),1,native_checkpoint,&mut ptr)}){
             clear_failed_fresh_machine_witness(root,machine_witness,was_owned);
             return Err(err);
         }
-        let machine_witness=machine_witness.map(Arc::new);
-        // The scope publisher may remain inside SetAsync after a bounded
-        // close. Keep the same qualified machine admission/marker handles
-        // alive in both owners until their actual lifetimes end.
-        let (scope,scope_root)=start_selection_scope(root,machine_witness.clone());
-        Ok(Self{ptr,_context:Some(context),scope,scope_root,_machine_witness:machine_witness})
+        // The driver already borrows context. Install the disconnect guard
+        // before optional scope registration can fail or unwind.
+        let mut provider=Self{ptr,directories:Default::default(),_context:Some(context),
+            refresh_exclusions:std::cell::Cell::new(true),outside_scope:Default::default(),
+            scope:None,scope_root:None,_machine_witness:machine_witness.map(Arc::new)};
+        connection_checkpoint("connected");
+        // Keep machine admission alive if a bounded close outlives the owner.
+        connection_checkpoint("scope");
+        (provider.scope,provider.scope_root)=start_selection_scope(root,provider._machine_witness.clone());
+        connection_checkpoint("ready");
+        Ok(provider)
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
+    }
+    pub(crate) fn refresh_outside_scope(&self,w:&crate::model::Workspace,prefixes:&[String],changes:Option<&std::collections::BTreeMap<String,bool>>){
+        if w.verify().is_err(){return;}
+        let mut outside=self.outside_scope.borrow_mut();
+        if let Some(paths)=changes {
+            outside.changed(&w.root,prefixes,paths);
+        }else{
+            outside.refresh(&w.root,prefixes);
+        }
+    }
+    pub(crate) fn finish_scope_moves(&self,w:&crate::model::Workspace,entries:&crate::model::Entries){
+        self.outside_scope.borrow_mut().finish_moves(w,entries);
     }
     /// Apply WPS rule presentation without fetching the contents of excluded
     /// placeholders. Ordinary excluded items use the existing local marker;
@@ -1694,6 +1821,14 @@ impl WpsCloud{
     pub fn reconcile_exclusions(&self,w:&crate::model::Workspace,prefixes:&[String],rules:&crate::exclusions::Rules)->Result<()>{
         use std::os::windows::fs::MetadataExt;
         w.verify()?;
+        // Already checked before the network pass. Reuse the result for
+        // the menu's per-pass cache without another directory enumeration.
+        self.outside_scope.borrow().publish_cached();
+        // A persisted pin proves exclusion, not that the current icon was
+        // published. Upgrade legacy badges once per provider attachment.
+        let refresh_badge=|path:&Path,excluded:bool|{
+            if excluded && self.refresh_exclusions.get(){publish_inclusion(path,true);}
+        };
         let epoch=self.scope.as_ref().and_then(|q|{
             match serde_json::to_vec(rules){
                 Ok(v) if v.len()<=1024*1024=>q.snapshot(*blake3::hash(&v).as_bytes()),
@@ -1731,21 +1866,25 @@ impl WpsCloud{
                     continue;
                 }
                 let exclude=rules.excludes(&name);
+                if !exclude && self.refresh_exclusions.get() && (!marked || meta.is_dir()){
+                    scope_feedback::clear_after_move(path);
+                }
                 let result=if marked{
                     let Some(d)=details(path)? else{continue;};
                     if d.identity==EXCLUDED_ID{
-                        if exclude&&d.pin==PIN_EXCLUDED{continue;}
-                        hr(unsafe{cs_cache_policy(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                        if exclude&&d.pin==PIN_EXCLUDED{refresh_badge(path,true);continue;}
+                        async_io::apply_policy(path,&d.identity,i32::from(exclude))
                     }else if meta.is_dir() && directory_marker(&d.identity) {
                         // Our fully enumerated directory has no WPS file token.
                         // Continue traversal so descendant pin changes still run.
-                        if (d.pin==PIN_EXCLUDED)==exclude{continue;}
+                        if (d.pin==PIN_EXCLUDED)==exclude{refresh_badge(path,exclude);continue;}
                         hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
                     }else if parse_wps(&d.identity).is_ok(){
                         let before=if epoch.is_some()&&selection_scope::scope_path_valid(&w.root,path)&&!meta.is_dir(){
                             split_file_identity(path)
                         }else{None};
                         if (d.pin==PIN_EXCLUDED)==exclude{
+                            refresh_badge(path,exclude);
                             enqueue_scope(path,&d.identity,exclude,before);
                             continue;
                         }
@@ -1758,7 +1897,7 @@ impl WpsCloud{
                     }
                 }else{
                     if !exclude||meta.file_attributes()&SPECIAL_ATTRS!=0{continue;}
-                    hr(unsafe{cs_cache_policy(wide(path).as_ptr(),std::ptr::null(),0,1)})
+                    async_io::apply_policy(path,&[],1)
                 };
                 if let Err(error)=result{
                     // The inclusion must not be scanned until a local marker
@@ -1770,6 +1909,7 @@ impl WpsCloud{
                 }
             }
         }
+        self.refresh_exclusions.set(false);
         drop(enqueue_scope);
         if let (Some(q),Some(scan))=(&self.scope,scope_scan){
             if !q.admit_scan(scan){eprintln!("Explorer selection scope scan deferred; synchronization unaffected.");}
@@ -1825,7 +1965,7 @@ impl WpsCloud{
             ensure!(hr(unsafe{cs_reidentify(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,settled_bytes.as_ptr(),settled_bytes.len() as u32,settled.size)})?==0,"placeholder changed before update");
             previous=settled_bytes;
         }
-        ensure!(hr(unsafe{cs_replace(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,next.as_ptr(),next.len() as u32,i64::try_from(new.size)?,0)})?==0,"placeholder changed before update");
+        ensure!(async_io::finish_replace(p,&next,unsafe{cs_replace(wide(p).as_ptr(),previous.as_ptr(),previous.len() as u32,next.as_ptr(),next.len() as u32,i64::try_from(new.size)?,0)})?==0,"placeholder changed before update");
         Ok(())
     }
     /// Remove a clean placeholder without hydrating or touching unrelated data.
@@ -1895,7 +2035,7 @@ impl Drop for WpsCloud{
         }
     }
 }
-extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32)->i32{
+extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut u8,len:u32,request:*const c_void)->i32{
     let result=std::panic::catch_unwind(||->Result<()>{
         ensure!(!ctx.is_null()&&!id.is_null()&&!data.is_null()&&n<=4096&&offset>=0&&len<=4*1024*1024,"invalid WPS Cloud Filter read request");
         let identity=parse_wps(unsafe{std::slice::from_raw_parts(id,n as usize)})?;
@@ -1903,26 +2043,44 @@ extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:
         let end=start.checked_add(len as u64).ok_or_else(||anyhow::anyhow!("range overflow"))?;
         ensure!(end<=identity.size,"WPS range out of bounds");
         if len==0{return Ok(());}
+        let _active=DirectoryActivity::begin(&identity.path);
         let context=unsafe{&*(ctx as *const WpsReadContext)};
-        let client=context.client.get_or_init(||(context.open)().ok()).as_ref()
-            .context("WPS account or synchronization scope unavailable")?;
-        // Storage tickets target the current object, including same-size replacements.
-        let verify_revision=||->Result<()>{
-            let file=client.metadata(identity.file_id)?;
-            ensure!(!file.deleted && file.ftype.eq_ignore_ascii_case("file")
-                && file.groupid==identity.group_id && file.id==identity.file_id
-                && file.fver>0 && file.fver==identity.fver
-                && u64::try_from(file.fsize).ok()==Some(identity.size)
-                && (identity.fsha.is_empty()||file.fsha.eq_ignore_ascii_case(&identity.fsha)),
-                "WPS placeholder revision changed");
+        hydration::run(request,start,len,|progress|{
+            let client=cloudsync_transfer_io::wait(context.client.get_or_init(||async{(context.open)().ok()})).as_ref()
+                .context("WPS account or synchronization scope unavailable")?;
+            // Storage tickets target the current object, including same-size replacements.
+            let verify_revision=||->Result<()>{
+                let file=client.metadata(identity.file_id)?;
+                ensure!(!file.deleted && file.ftype.eq_ignore_ascii_case("file")
+                    && file.groupid==identity.group_id && file.id==identity.file_id
+                    && file.fver>0 && file.fver==identity.fver
+                    && u64::try_from(file.fsize).ok()==Some(identity.size)
+                    && (identity.fsha.is_empty()||file.fsha.eq_ignore_ascii_case(&identity.fsha)),
+                    "WPS placeholder revision changed");
+                Ok(())
+            };
+            verify_revision()?;
+            // The callback owns at most 4 MiB. Divide only a substantial read and
+            // verify the placeholder revision on both sides of the whole window.
+            let workers=client.transfer_threads(identity.size);
+            let ordinary=||client.read_range_observed(identity.group_id,identity.file_id,start,len as usize,
+                Some(identity.size),|received|progress.received(start,received));
+            let bytes=if workers>1 && len>=512*1024 {
+                let mut output=Vec::with_capacity(len as usize);
+                let session=client.range_session(identity.group_id,identity.file_id,identity.size)?;
+                match crate::transfer::ordered_async_ranges(start,u64::from(len),workers,
+                    |at,n| crate::wps::sync::range_part(&session,at,n,move |received|progress.received(at,received)),
+                    |part|{output.extend_from_slice(part);Ok(())}){
+                    Ok(())=>output,
+                    Err(e) if e.is::<wps365_sdk::client::RangeIgnored>()=>ordinary()?,
+                    Err(e)=>return Err(e),
+                }
+            }else{ordinary()?};
+            verify_revision()?;
+            ensure!(bytes.len()==len as usize,"WPS range length mismatch");
+            unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
             Ok(())
-        };
-        verify_revision()?;
-        let bytes=client.read_range_with_size(identity.group_id,identity.file_id,start,len as usize,Some(identity.size))?;
-        verify_revision()?;
-        ensure!(bytes.len()==len as usize,"WPS range length mismatch");
-        unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
-        Ok(())
+        })
     });
     match result{Ok(Ok(()))=>0,_=>1}
 }

@@ -128,6 +128,21 @@ impl LocalPolicyStore{
   #[cfg(unix)]{let _=f;use std::os::unix::fs::MetadataExt;return Ok(format!("{}:{}",m.dev(),m.ino()));}
   #[cfg(not(any(windows,unix)))]{let _=(f,m);Err(Error::Invalid)}
  }
+ // Editor-side veto only. Never use this to bind a synchronization engine.
+ pub(crate) fn permits_rule(directory:&std::path::Path,path:&str)->Result<bool>{
+  let initial=directory.join(".cloudsync-allowroots-00000000000000000001");
+  if !initial.try_exists()?{
+   for entry in fs::read_dir(directory)?{
+    if entry?.file_name().to_string_lossy().starts_with(".cloudsync-allowroots-"){return Err(Error::Invalid)}
+   }
+   return Ok(true);
+  }
+  let mut raw=Vec::new();
+  Self::open_generation(&initial)?.take(1024*1024+1).read_to_end(&mut raw)?;
+  let original=Policy::decode(&raw)?;
+  let policy=Self::open(directory.to_owned(),original.binding)?.load()?;
+  Ok(policy.selection.classify(path,false)?==Scope::Include)
+ }
  pub fn load(&self)->Result<Policy>{
   self.verify_directory()?;
   let initial_dir=fs::symlink_metadata(&self.directory)?;let directory_id=crate::model::file_key(&self.directory,&initial_dir);if directory_id.is_empty(){return Err(Error::Invalid)}

@@ -1,14 +1,17 @@
 use crate::{cloud::Provider,index::*,model::*,server::{Missing,Upload},observer::{Observer,Scan},transfer};
 use anyhow::{ensure,Context,Result};
-use reqwest::blocking::{Client as Http,Response};
+use crate::transfer::explorer::{display as display_transfer, DisplayPhase};
+use reqwest::Client as Http;
+use cloudsync_transfer_io::http::{Response, RequestIo};
 use serde::de::DeserializeOwned;
-use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},io::{BufRead,BufReader},path::{Path,PathBuf},sync::mpsc,time::Duration};
+use std::{collections::{BTreeSet,HashMap},fs::{self,File,OpenOptions},path::{Path,PathBuf},time::Duration};
 
 // Private transfer advisory accounting and CSAP V2 transport model.
 #[allow(dead_code)]
 #[path="transfer_advisory_v2_model.rs"] mod transfer_advisory_v2_model;
 #[allow(dead_code)]
 #[path="client_native_progress.rs"] mod client_native_progress;
+#[path="client_transfers.rs"] mod client_transfers;
 #[cfg(windows)]
 #[path="client_conflict_repin.rs"] mod conflict_repin;
 
@@ -79,6 +82,87 @@ fn is_watch_interrupted(error:&anyhow::Error)->bool{
 pub struct DesktopAdvisoryPipe{
     generation:transfer_advisory_v2_model::Generation,
     file:File,
+    overlapped:bool,
+}
+impl DesktopAdvisoryPipe {
+    #[doc(hidden)]
+    pub fn overlapped(&self)->bool{self.overlapped}
+}
+
+#[cfg(windows)]
+mod advisory_endpoint {
+    use super::*;
+    use std::{io,os::windows::io::{AsRawHandle,IntoRawHandle},pin::Pin,task::{Context as PollContext,Poll},future::Future};
+    use tokio::{io::AsyncWrite,net::windows::named_pipe::NamedPipeClient};
+    use windows_sys::Win32::{
+        Storage::FileSystem::WriteFile,
+        System::{IO::CancelIoEx, Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState}},
+    };
+
+    pub(super) enum Sink {
+        Iocp(NamedPipeClient),
+        // Old parent only. Never write until the kernel has accepted NOWAIT.
+        Legacy(File,Option<Pin<Box<tokio::time::Sleep>>>),
+    }
+    impl Sink {
+        pub(super) fn open(pipe:DesktopAdvisoryPipe)->io::Result<Self>{
+            if pipe.overlapped {
+                let _entered=cloudsync_transfer_io::runtime()?.enter();
+                // The prequalified inherited client is uniquely owned, opened
+                // overlapped by the paired parent and not registered elsewhere.
+                let stream=unsafe{NamedPipeClient::from_raw_handle(pipe.file.into_raw_handle())}?;
+                Ok(Self::Iocp(stream))
+            }else{
+                let mode=PIPE_NOWAIT;
+                if unsafe{SetNamedPipeHandleState(pipe.file.as_raw_handle(),&mode,std::ptr::null(),std::ptr::null())}==0{
+                    return Err(io::Error::last_os_error())
+                }
+                Ok(Self::Legacy(pipe.file,None))
+            }
+        }
+    }
+    impl Drop for Sink {
+        fn drop(&mut self){
+            // Mio normally drains pending writes even on drop. The client is
+            // exclusive, and Mio owns its buffer through the IOCP completion.
+            if let Self::Iocp(client)=self{
+                unsafe{CancelIoEx(client.as_raw_handle(),std::ptr::null());}
+            }
+        }
+    }
+    impl AsyncWrite for Sink{
+        fn poll_write(self:Pin<&mut Self>,cx:&mut PollContext<'_>,bytes:&[u8])->Poll<io::Result<usize>>{
+            match self.get_mut(){
+                Self::Iocp(client)=>Pin::new(client).poll_write(cx,bytes),
+                Self::Legacy(file,delay)=>{
+                    if let Some(timer)=delay.as_mut(){
+                        std::task::ready!(timer.as_mut().poll(cx));
+                        *delay=None;
+                    }
+                    if bytes.is_empty(){return Poll::Ready(Ok(0))}
+                    let mut count=0;
+                    // Byte-mode NOWAIT allows partial writes. write_all resumes
+                    // at that exact offset. A full pipe yields to a Tokio timer.
+                    let ok=unsafe{WriteFile(file.as_raw_handle(),bytes.as_ptr(),bytes.len().min(u32::MAX as usize) as u32,&mut count,std::ptr::null_mut())};
+                    if ok==0{return Poll::Ready(Err(io::Error::last_os_error()))}
+                    if count!=0{return Poll::Ready(Ok(count as usize))}
+                    let mut timer=Box::pin(tokio::time::sleep(Duration::from_millis(10)));
+                    if timer.as_mut().poll(cx).is_ready(){cx.waker().wake_by_ref();}
+                    *delay=Some(timer);
+                    Poll::Pending
+                }
+            }
+        }
+        fn poll_flush(self:Pin<&mut Self>,cx:&mut PollContext<'_>)->Poll<io::Result<()>>{
+            match self.get_mut(){
+                Self::Iocp(client)=>Pin::new(client).poll_flush(cx),
+                Self::Legacy(..)=>Poll::Ready(Ok(())),
+            }
+        }
+        fn poll_shutdown(self:Pin<&mut Self>,cx:&mut PollContext<'_>)->Poll<io::Result<()>>{
+            self.poll_flush(cx)
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -88,10 +172,8 @@ pub fn qualify_desktop_advisory_v2(raw:usize,generation_hex:&str)->Result<Deskto
     #[cfg(windows)]
     {
         use std::os::windows::io::{AsRawHandle,FromRawHandle};
-        use windows_sys::Win32::{
-            Foundation::{GetHandleInformation,SetHandleInformation,HANDLE,HANDLE_FLAG_INHERIT,INVALID_HANDLE_VALUE},
-            Storage::FileSystem::{GetFileType,FILE_TYPE_PIPE},
-            System::Pipes::{GetNamedPipeInfo,PeekNamedPipe,PIPE_SERVER_END},
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation,SetHandleInformation,HANDLE,HANDLE_FLAG_INHERIT,INVALID_HANDLE_VALUE,
         };
         ensure!(raw!=0&&raw!=usize::MAX,"invalid native desktop advisory pipe handle");
         let handle=raw as HANDLE;
@@ -104,19 +186,12 @@ pub fn qualify_desktop_advisory_v2(raw:usize,generation_hex:&str)->Result<Deskto
             ensure!(handle!=std_handle,"native desktop advisory pipe cannot alias stdio");
         }
         let mut flags=0u32;
-        ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0
-            &&unsafe{GetFileType(handle)}==FILE_TYPE_PIPE,
+        ensure!(unsafe{GetHandleInformation(handle,&mut flags)}!=0&&flags&HANDLE_FLAG_INHERIT!=0,
             "native desktop advisory channel is not an inherited pipe");
-        let mut mode=0u32;
-        ensure!(unsafe{GetNamedPipeInfo(handle,&mut mode,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut())}!=0
-            &&mode&PIPE_SERVER_END==0,
-            "native desktop advisory channel must be a write-only pipe client endpoint");
-        let mut ready=0u32;
-        ensure!(unsafe{PeekNamedPipe(handle,std::ptr::null_mut(),0,std::ptr::null_mut(),&mut ready,std::ptr::null_mut())}==0,
-            "native desktop advisory channel must not grant pipe read access");
-        let _=unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)};
+        let overlapped=crate::windows_pipe::is_overlapped(handle,true)?;
+        ensure!(unsafe{SetHandleInformation(handle,HANDLE_FLAG_INHERIT,0)}!=0,"cannot disarm advisory inheritance");
         let file=unsafe{File::from_raw_handle(handle as std::os::windows::io::RawHandle)};
-        Ok(DesktopAdvisoryPipe{generation,file})
+        Ok(DesktopAdvisoryPipe{generation,file,overlapped})
     }
     #[cfg(not(windows))]
     {
@@ -460,7 +535,7 @@ impl CloudTransferBatch{
         })).collect();
         Some(std::sync::Arc::new(Self{files,folders}))
     }
-    fn begin_file(&self,fp:&Path,reused:u64){
+    fn begin_file(&self,fp:&Path,reused:u64,upload:bool){
         use std::sync::atomic::Ordering::SeqCst;
         let Some(f)=self.files.get(fp) else{return};
         if f.total==0{return;}
@@ -468,25 +543,25 @@ impl CloudTransferBatch{
         let prev=f.done.swap(bounded,SeqCst);
         let delta=bounded.saturating_sub(prev);
         f.active.store(true,SeqCst);
-        let _=crate::cloud::shell_transfer_progress(fp,bounded,f.total,true);
+        display_transfer(fp,bounded,f.total,DisplayPhase::for_file(upload));
         for dir in &f.ancestors{
             if let Some(fd)=self.folders.get(dir){
                 let fdone=if delta>0{fd.done.fetch_add(delta,SeqCst).saturating_add(delta)}else{fd.done.load(SeqCst)};
                 fd.active.store(true,SeqCst);
-                let _=crate::cloud::shell_transfer_progress(dir,fdone.min(fd.total),fd.total,true);
+                display_transfer(dir,fdone.min(fd.total),fd.total,DisplayPhase::Transfer);
             }
         }
     }
-    fn advance_file(&self,fp:&Path,chunk_bytes:u64){
+    fn advance_file(&self,fp:&Path,chunk_bytes:u64,upload:bool){
         use std::sync::atomic::Ordering::SeqCst;
         if chunk_bytes==0{return;}
         let Some(f)=self.files.get(fp) else{return};
         let fdone=f.done.fetch_add(chunk_bytes,SeqCst).saturating_add(chunk_bytes).min(f.total);
-        let _=crate::cloud::shell_transfer_progress(fp,fdone,f.total,true);
+        display_transfer(fp,fdone,f.total,DisplayPhase::for_file(upload));
         for dir in &f.ancestors{
             if let Some(fd)=self.folders.get(dir){
                 let ddone=fd.done.fetch_add(chunk_bytes,SeqCst).saturating_add(chunk_bytes).min(fd.total);
-                let _=crate::cloud::shell_transfer_progress(dir,ddone,fd.total,true);
+                display_transfer(dir,ddone,fd.total,DisplayPhase::Transfer);
             }
         }
     }
@@ -494,12 +569,12 @@ impl CloudTransferBatch{
         use std::sync::atomic::Ordering::SeqCst;
         let Some(f)=self.files.get(fp) else{return};
         if f.active.swap(false,SeqCst){
-            let _=crate::cloud::shell_transfer_progress(fp,f.total,f.total,false);
+            display_transfer(fp,f.total,f.total,DisplayPhase::Clear);
             for dir in &f.ancestors{
                 if let Some(fd)=self.folders.get(dir){
                     let prev=fd.remaining_files.fetch_sub(1,SeqCst);
                     if prev<=1&&fd.active.swap(false,SeqCst){
-                        let _=crate::cloud::shell_transfer_progress(dir,fd.total,fd.total,false);
+                        display_transfer(dir,fd.total,fd.total,DisplayPhase::Clear);
                     }
                 }
             }
@@ -508,10 +583,10 @@ impl CloudTransferBatch{
     fn clear_all(&self){
         use std::sync::atomic::Ordering::SeqCst;
         for (fp,f) in &self.files{
-            if f.active.swap(false,SeqCst){let _=crate::cloud::shell_transfer_progress(fp,f.total,f.total,false);}
+            if f.active.swap(false,SeqCst){display_transfer(fp,f.total,f.total,DisplayPhase::Clear);}
         }
         for (dp,fd) in &self.folders{
-            if fd.active.swap(false,SeqCst){let _=crate::cloud::shell_transfer_progress(dp,fd.total,fd.total,false);}
+            if fd.active.swap(false,SeqCst){display_transfer(dp,fd.total,fd.total,DisplayPhase::Clear);}
         }
     }
 }
@@ -533,6 +608,7 @@ fn is_permanent_sync_error(err:&anyhow::Error)->bool{
 }
 
 pub struct Client{
+    review:crate::sync_decision::Review,
     pub w:Workspace,
     pub db:Index,
     http:Http,
@@ -620,6 +696,7 @@ impl Client{
         let http=Http::builder().pool_max_idle_per_host(32).connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(120)).redirect(reqwest::redirect::Policy::none()).build()?;
         #[allow(unused_mut)]
         let mut client=Self{
+            review:Default::default(),
             w,db,http,endpoint,token,id,cloud:provider,parallelism:transfer::DEFAULT_PARALLELISM,
             idle:None,exclusions:crate::exclusions::Rules::default(),pause_hydration,advisory:None,
             cloud_progress:std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -634,18 +711,33 @@ impl Client{
     pub fn set_parallelism(&mut self,n:usize)->Result<()>{ensure!((1..=transfer::MAX_PARALLELISM).contains(&n),"parallelism must be 1 to 32");self.parallelism=n;Ok(())}
     #[doc(hidden)]
     pub fn install_desktop_advisory_v2(&mut self,pipe:DesktopAdvisoryPipe)->bool{
-        self.inject_native_advisory(pipe.generation,pipe.file)
+        #[cfg(windows)]
+        {
+            let generation=pipe.generation;
+            let overlapped=pipe.overlapped;
+            let sink=match advisory_endpoint::Sink::open(pipe){
+                Ok(sink)=>sink,
+                Err(error)=>{eprintln!("Cannot start CSAP v2 writer: {error}");return false}
+            };
+            let started=self.inject_native_advisory(generation,sink);
+            if started&&overlapped{
+                self.advisory.as_mut().unwrap().use_event_anchor();
+            }
+            started
+        }
+        #[cfg(not(windows))]
+        {let _=pipe;false}
     }
     #[doc(hidden)]
-    pub fn inject_native_advisory<W:std::io::Write+Send+'static>(&mut self,generation:[u8;16],sink:W)->bool{
+    pub fn inject_native_advisory<W:tokio::io::AsyncWrite+Unpin+Send+'static>(&mut self,generation:[u8;16],sink:W)->bool{
         if self.advisory.is_some(){return false}
         let session=client_native_progress::Session::new(generation,sink);
         let started=session.writer_started();
         if started{self.advisory=Some(session);}
         started
     }
-    fn req(&self,method:reqwest::Method,route:&str)->reqwest::blocking::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
-    fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send()?.error_for_status()?.json()?)}
+    fn req(&self,method:reqwest::Method,route:&str)->reqwest::RequestBuilder{self.http.request(method,format!("{}{route}",self.endpoint)).bearer_auth(&self.token)}
+    fn get<T:DeserializeOwned>(&self,route:&str,q:&[(&str,String)])->Result<T>{Ok(self.req(reqwest::Method::GET,route).query(q).send_io()?.error_for_status()?.json()?)}
     // Owner-only Native indexed metadata observation. Bind to the already
     // verified client cursor; no full snapshot, original read, or hydration.
     pub(crate) fn native_preview_indexed_observation(&self,path:&str)->Result<NativeIndexedPreview>{
@@ -662,7 +754,7 @@ impl Client{
         let q=NativePreviewQuery{epoch,seq,checkpoint,path:path.to_owned(),object_id:item.object_id.clone(),
             directory_id:directory.object_id.clone(),parent_id:parent_entry.object_id.clone(),revision:item.revision,hash:item.hash.clone(),size:item.size,modified:item.modified};
         let expected=NativeIndexedPreview{query:q.clone(),item,directory,parent:parent_entry};expected.check(&q)?;
-        let response=self.req(reqwest::Method::GET,"/v1/preview/item").query(&q).send()?.error_for_status()?;
+        let response=self.req(reqwest::Method::GET,"/v1/preview/item").query(&q).send_io()?.error_for_status()?;
         // An advertised length can reject early but cannot authorize more reads.
         ensure!(response.content_length().is_none_or(|n|n<=NATIVE_PREVIEW_METADATA_MAX),"Native preview metadata response exceeds advertised limit");
         let response=read_native_preview_metadata(response)?;
@@ -674,7 +766,7 @@ impl Client{
             "Native preview owner observation changed");
         Ok(response)
     }
-    fn mutation_request(&self,request:reqwest::blocking::RequestBuilder)->Result<reqwest::blocking::RequestBuilder>{
+    fn mutation_request(&self,request:reqwest::RequestBuilder)->Result<reqwest::RequestBuilder>{
         if let Some(checkpoint)=crate::clientdb::checkpoint(&self.db)?{
             let (epoch,seq)=crate::clientdb::cursor(&self.db)?;
             return Ok(request.header("x-cloudsync-history",format!("{epoch}:{seq}:{checkpoint}")));
@@ -684,7 +776,7 @@ impl Client{
     fn post<T:DeserializeOwned>(&self,route:&str,b:&impl serde::Serialize)->Result<T>{
         let request=self.req(reqwest::Method::POST,route).json(b);
         let request=if matches!(route,"/v1/upload"|"/v1/commit"|"/v1/move"){self.mutation_request(request)?}else{request};
-        Ok(request.send()?.error_for_status()?.json()?)
+        Ok(request.send_io()?.error_for_status()?.json()?)
     }
     pub fn fetch(&self,s:&mut ClientState)->Result<()>{
         ensure!(crate::clientdb::cursor(&self.db)?==(s.epoch.clone(),s.seq),"remote cursor changed");
@@ -704,7 +796,7 @@ impl Client{
     fn stream_snapshot(&self,epoch:&str,seq:u64,visit:&mut dyn FnMut(String,Entry)->Result<()>)->Result<()>{
         let mut after=String::new();
         loop{
-            let response=self.req(reqwest::Method::GET,"/v1/snapshot/page").query(&[("epoch",epoch.into()),("seq",seq.to_string()),("after",after.clone()),("limit","1024".into())]).send()?;
+            let response=self.req(reqwest::Method::GET,"/v1/snapshot/page").query(&[("epoch",epoch.into()),("seq",seq.to_string()),("after",after.clone()),("limit","1024".into())]).send_io()?;
             if after.is_empty()&&response.status()==reqwest::StatusCode::NOT_FOUND{
                 let v:Snapshot=self.get("/v1/snapshot",&[])?;
                 ensure!(v.epoch==epoch&&v.seq==seq,"snapshot changed");
@@ -791,7 +883,7 @@ impl Client{
     }
     fn try_range_recovery(&self,epoch:&str,seq:u64)->Result<Option<(String,u64)>>{
         use crate::range_tree as tree;
-        let response=self.req(reqwest::Method::GET,"/v1/tree").send()?;
+        let response=self.req(reqwest::Method::GET,"/v1/tree").send_io()?;
         if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(None);}
         let summary:tree::TreeSummary=response.error_for_status()?.json()?;
         ensure!(summary.epoch==epoch&&summary.seq>=seq&&summary.branches.values().all(|h|valid_hash(h)),"invalid range summary");
@@ -822,7 +914,7 @@ impl Client{
         let mut start=0usize;let mut count=64usize;
         while start<MAX_CELLS{
             count=count.min(MAX_CELLS-start);
-            let r=self.req(reqwest::Method::GET,"/v1/sketch").query(&[("epoch",summary.epoch.clone()),("seq",summary.seq.to_string()),("start",start.to_string()),("count",count.to_string())]).send()?.error_for_status()?;
+            let r=self.req(reqwest::Method::GET,"/v1/sketch").query(&[("epoch",summary.epoch.clone()),("seq",summary.seq.to_string()),("start",start.to_string()),("count",count.to_string())]).send_io()?.error_for_status()?;
             let mut bytes=Vec::with_capacity(count*CELL_BYTES);
             r.take((count*CELL_BYTES+1) as u64).read_to_end(&mut bytes)?;
             start+=count;
@@ -841,147 +933,27 @@ impl Client{
         let m:Manifest=self.get("/v1/manifest",&[("path",p.into()),("hash",e.hash.clone())])?;
         ensure!(m.valid()&&m.entry().same(e),"invalid manifest");Ok(m)
     }
-    fn push(&self,s:&ClientState,p:&str,source:&str,e:&Entry,r:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<Entry>{
-        ensure!(!self.exclusions.excludes(p)&&!self.exclusions.excludes(source),"excluded path");
-        check_watch_interrupt(interrupt)?;
-        let m=self.db.operation(&s.epoch,p,r.revision,e)?;
-        let cloud_batch=if p==source&&self.cloud.is_some()&&e.kind=="file"&&e.size>0{
-            self.cloud_progress.lock().ok().and_then(|g|g.clone())
-        }else{None};
-        struct FileProgressGuard{batch:Option<std::sync::Arc<CloudTransferBatch>>,path:PathBuf}
-        impl Drop for FileProgressGuard{
-            fn drop(&mut self){if let Some(b)=&self.batch{b.finish_file(&self.path);}}
-        }
-        let mut _file_guard=None;
-        if e.kind=="file"{
-            let progress=if p==source{progress}else{None};let source=self.w.path(source)?;
-            check_watch_interrupt(interrupt)?;
-            let mf=match crate::catalog::manifest_for(&self.db.db,&e.hash)?{Some(m)=>m,None=>manifest(File::open(&source)?)?};
-            ensure!(mf.entry().same(e),"local file changed");
-            crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;
-            check_watch_interrupt(interrupt)?;
-            let missing:Missing=self.post("/v1/upload",&Upload{mutation:m.clone(),manifest:mf.clone()})?;
-            // A server-qualified already committed result must still be
-            // reconciled if STOP arrived during the admitted prepare RPC.
-            if let Some(v)=missing.committed{ensure!(v.same(e),"commit mismatch");return Ok(v);}
-            check_watch_interrupt(interrupt)?;
-            transfer::validate_missing_plan(mf.chunks.len(),&missing.missing)?;
-            if let Some(b)=&cloud_batch{
-                let missing_bytes:u64=missing.missing.iter().filter_map(|&idx|mf.chunks.get(idx)).map(|c|c.len as u64).sum();
-                b.begin_file(&source,e.size.saturating_sub(missing_bytes));
-                _file_guard=Some(FileProgressGuard{batch:Some(b.clone()),path:source.clone()});
-            }
-            let ledger=client_native_progress::begin(progress,&mf,&missing.missing);
-            let http=&self.http;let url=format!("{}/v1/upload/chunk",self.endpoint);let token=&self.token;
-            let completed=transfer::parallel_until(missing.missing.len(),self.parallelism,||interrupt.is_some_and(|f|f()),|n|{
-                let i=missing.missing[n];
-                let c=mf.chunks.get(i).context("invalid missing chunk")?;
-                let b=read_chunk(&mut File::open(&source)?,c)?;
-                let compressed=zstd::bulk::compress(&b,1)?;
-                let req=http.put(&url).bearer_auth(token).query(&[("id",m.id.clone()),("index",i.to_string())]);
-                let res=if compressed.len()+64<b.len(){req.header("x-cloudsync-encoding","zstd").body(compressed)}else{req.body(b)};
-                res.send()?.error_for_status()?;
-                client_native_progress::acknowledge(progress,&ledger,i);
-                if let Some(cb)=&cloud_batch{cb.advance_file(&source,c.len as u64);}
-                Ok(())
-            })?;
-            if !completed{return Err(WatchInterrupted.into());}
-        }
-        // Admission only; never turn a known successful commit into an error
-        // when STOP arrives during the admitted RPC.
-        check_watch_interrupt(interrupt)?;
-        let out:Entry=self.post("/v1/commit",&m)?;ensure!(out.same(e),"commit mismatch");Ok(out)
-    }
-    fn download(&self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<String>{
-        check_watch_interrupt(interrupt)?;
-        let mf=self.manifest(p,e)?;
-        check_watch_interrupt(interrupt)?;
-        let stage=format!("download-{}",digest(format!("{p}\0{}",e.hash).as_bytes()));
-        #[cfg(windows)]
-        let mut out=crate::managed_local_security::open_native_download_stage(&self.w,&self.w.work.join(&stage))?;
-        #[cfg(not(windows))]
-        let mut out=open_download_stage(&self.w.work.join(&stage))?;
-        let mut reuse=HashMap::new();
-        check_watch_interrupt(interrupt)?;
-        let mut local=if l.kind=="file"{
-            let path=self.w.path(p)?;
-            let m=match crate::catalog::manifest_for(&self.db.db,&l.hash)?{Some(m)=>m,None=>manifest(File::open(&path)?)?};
-            if m.hash==l.hash{for c in m.chunks{reuse.insert(c.hash.clone(),c);}Some(File::open(path)?)}else{None}
-        }else{None};
-        let mut missing=Vec::new();
-        visit_download_chunks_until(&mf.chunks,interrupt,|i,c|{
-            if read_chunk(&mut out,c).is_ok(){return Ok(())}
-            if let (Some(f),Some(src))=(&mut local,reuse.get(&c.hash)){if let Ok(b)=read_chunk(f,src){write_chunk(&mut out,c,&b)?;return Ok(())}}
-            let sources=crate::catalog::candidates(&self.db.db,c)?;
-            if let Some(data)=crate::catalog::reuse(&self.w,c,sources){write_chunk(&mut out,c,&data)?;return Ok(())}
-            missing.push(i);Ok(())
-        })?;
-        out.set_len(e.size)?;drop(local);
-        check_watch_interrupt(interrupt)?;
-        let target_path=self.w.path(p).ok();
-        let cloud_batch=if self.cloud.is_some()&&e.size>0&&target_path.as_ref().is_some_and(|tp|tp.exists()){
-            self.cloud_progress.lock().ok().and_then(|g|g.clone())
-        }else{None};
-        struct DownloadProgressGuard{batch:Option<std::sync::Arc<CloudTransferBatch>>,path:PathBuf}
-        impl Drop for DownloadProgressGuard{
-            fn drop(&mut self){if let Some(b)=&self.batch{b.finish_file(&self.path);}}
-        }
-        let mut _dl_guard=None;
-        if let (Some(cb),Some(tp))=(&cloud_batch,&target_path){
-            let missing_bytes:u64=missing.iter().filter_map(|&idx|mf.chunks.get(idx)).map(|c|c.len as u64).sum();
-            cb.begin_file(tp,e.size.saturating_sub(missing_bytes));
-            _dl_guard=Some(DownloadProgressGuard{batch:Some(cb.clone()),path:tp.clone()});
-        }
-        let ledger=client_native_progress::begin(progress,&mf,&missing);let stage_path=self.w.work.join(&stage);
-        let http=&self.http;let url=format!("{}/v1/chunk",self.endpoint);let token=&self.token;
-        let completed=transfer::parallel_until(missing.len(),self.parallelism,||interrupt.is_some_and(|f|f()),|n|{
-            let c=&mf.chunks[missing[n]];
-            let response=http.get(&url).bearer_auth(token).header("x-cloudsync-accept-encoding","zstd").query(&[("path",p.to_string()),("hash",e.hash.clone()),("offset",c.offset.to_string()),("len",c.len.to_string()),("chunk_hash",c.hash.clone())]).send()?.error_for_status()?;
-            let b=bounded_chunk(response,c)?;
-            // Keep writes on the checked inode without sharing a seek cursor.
-            #[cfg(unix)] {use std::os::unix::fs::FileExt;out.write_all_at(&b,c.offset)?;}
-            #[cfg(not(unix))]
-            write_chunk(&mut OpenOptions::new().write(true).open(&stage_path)?,c,&b)?;
-            client_native_progress::acknowledge(progress,&ledger,missing[n]);
-            if let (Some(cb),Some(tp))=(&cloud_batch,&target_path){cb.advance_file(tp,c.len as u64);}
-            Ok(())
-        })?;
-        // Retain the checked Unix handle or Windows no-delete handle across all writes.
-        out.sync_all()?;drop(out);
-        if !completed||interrupt.is_some_and(|f|f()){return Err(WatchInterrupted.into());}
-        verify_manifest(&stage_path,&mf)?;crate::catalog::store(&self.db.db,std::slice::from_ref(&mf))?;sync_dir(&self.w.work)?;
-        check_watch_interrupt(interrupt)?;Ok(stage)
-    }
-    fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<()>{
+    fn pull(&mut self,p:&str,e:&Entry,l:&Entry,progress:Option<&client_native_progress::Attempt<'_>>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<&'static str>{
         ensure!(!self.exclusions.excludes(p),"excluded path");
         ensure!(self.w.inspect(p,None,true)?.same(l),"local file changed");
-        if l.same(e){return Ok(());}
+        if l.same(e){return Ok("");}
+        let action=if e.exists(){"downloaded"}else{"removed"};
         if let Some(c)=&self.cloud{
             if l.kind=="file"&&e.kind=="dir"&&c.install(&self.w.root,p,l,&Entry::default())?{
-                fs::create_dir(self.w.path(p)?)?;return Ok(());
+                fs::create_dir(self.w.path(p)?)?;return Ok(action);
             }
             if l.kind=="dir"&&e.kind=="file"{
                 fs::remove_dir(self.w.path(p)?)?;
                 ensure!(c.install(&self.w.root,p,&Entry::default(),e)?,"could not create placeholder");
-                return Ok(());
+                return Ok(crate::sync_protocol::CLOUD_ENTRY_SYNCED);
             }
-            if c.install(&self.w.root,p,l,e)?{return Ok(());}
+            if c.install(&self.w.root,p,l,e)?{
+                return Ok(if e.kind=="file"{crate::sync_protocol::CLOUD_ENTRY_SYNCED}else{action});
+            }
         }
         let stage=if e.kind=="file"{self.download(p,e,l,progress,interrupt)?}else{String::new()};
-        check_watch_interrupt(interrupt)?;
-        let op=Pending{apply:Apply{path:p.into(),old:l.clone(),new:e.clone(),stage:stage.clone(),backup:format!("retired-{}",new_id())},mutation:None};
-        // A file moved away during download would leave recovery waiting for the missing original.
-        ensure!(self.w.inspect(p,Some(l),false)?.same(l),"local file changed");
-        self.db.prepare(&op)?;
-        #[cfg(windows)]
-        if l.kind=="file"&&e.kind=="file"{self.w.apply_fresh_client_download(&op.apply)?;}
-        else{self.w.apply(&op.apply)?;}
-        #[cfg(not(windows))]
-        self.w.apply(&op.apply)?;
-        self.db.finish(&op,e.clone(),&self.w)?;
-        if !stage.is_empty(){let _=fs::remove_file(self.w.work.join(stage));}
-        if let Some(c)=&self.cloud{if e.kind=="file"{c.mark(&self.w.root,p,e)?;}}
-        Ok(())
+        self.apply_download(p,e,l,stage,interrupt)?;
+        Ok(action)
     }
     fn preserve_tree_indexed(&self,epoch:&str,root:&str)->Result<()>{
         use crate::clientdb as d;
@@ -1070,8 +1042,16 @@ impl Client{
             (r,"")
         }
         else if side==Side::Remote{
-            self.pull(p,&r,&l,None,interrupt)?;
-            let action=if r.exists(){"downloaded"}else{"removed"};(r,action)
+            #[cfg(windows)]
+            let repin=if let Some(provider)=self.cloud.as_ref().filter(|_|self.review.active()&&l.kind=="file"
+                &&r.kind=="file"&&!l.same(&b)&&!r.same(&b)){
+                ensure!(self.w.inspect(p,None,true)?==l,"reviewed file changed before replacement");
+                provider.prepare_preserved_conflict(&self.w.root,p,&l,false)?
+            }else{false};
+            let action=self.pull(p,&r,&l,None,interrupt)?;
+            #[cfg(windows)]
+            if repin{crate::cloud::keep_local(&self.w.path(p)?)?;}
+            (r,action)
         }else{
             let e=self.push(s,p,p,&l,&r,None,interrupt)?;
             pushed=true;
@@ -1079,9 +1059,14 @@ impl Client{
             let action=if l.exists(){"uploaded"}else{"removed"};(e,action)
         };
         self.finish_reconcile(s,p,&l,&b,result,action)?;
+        if self.review.active()&&self.cloud.is_some()&&l.kind=="file"&&b.kind!="dir"{
+            let fp=self.w.path(p)?;
+            crate::cloud::shell_clear_warning(&fp);
+            crate::cloud::notify_sync_result(&fp);
+        }
         Ok(pushed)
     }
-    fn explorer_shell_sink(&self,target:&Path)->Option<client_native_progress::ShellCallback>{
+    fn explorer_shell_sink(&self,target:&Path,upload:bool)->Option<client_native_progress::ShellCallback>{
         #[cfg(windows)]
         {
             if self.cloud.is_none()||!crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){return None}
@@ -1098,12 +1083,12 @@ impl Client{
                     invalidated.store(true,std::sync::atomic::Ordering::Release);
                     return;
                 }
-                let _=crate::cloud::shell_transfer_progress(&target_path,done,total,active);
+                display_transfer(&target_path,done,total,if active{DisplayPhase::for_file(upload)}else{DisplayPhase::Clear});
             }))
         }
         #[cfg(not(windows))]
         {
-            let _=target;
+            let _=(target,upload);
             None
         }
     }
@@ -1125,7 +1110,7 @@ impl Client{
             }
         }
         if file_key(&path,&meta)!=l.file_key{return None}
-        let shell=self.explorer_shell_sink(&path);
+        let shell=self.explorer_shell_sink(&path,direction==client_native_progress::Direction::Upload);
         Some(client_native_progress::Attempt::new_with(p,direction,advisory_pass,shell))
     }
     fn reconcile(&mut self,s:&mut ClientState,p:&str,l:Entry,advisory_pass:Option<&client_native_progress::PassGuard>,interrupt:Option<&(dyn Fn()->bool+Sync)>)->Result<bool>{
@@ -1134,9 +1119,9 @@ impl Client{
         let result=if l.same(&r){
             if let Some(c)=&self.cloud{if r.kind=="file"{c.mark(&self.w.root,p,&r)?;}}
             r
-        }else if l.same(&b){action=if r.exists(){"downloaded"}else{"removed"};
+        }else if l.same(&b){
             if r.kind=="file"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Download,advisory_pass);}
-            self.pull(p,&r,&l,progress.as_ref(),interrupt)?;r}
+            action=self.pull(p,&r,&l,progress.as_ref(),interrupt)?;r}
         else if r.same(&b){
             action=if l.exists(){"uploaded"}else{"removed"};
             if r.kind!="dir"{progress=self.ordinary_progress(p,&l,client_native_progress::Direction::Upload,advisory_pass);}
@@ -1171,13 +1156,14 @@ impl Client{
             }else{false};
             #[cfg(not(windows))]
             let repaired=false;
-            action=if r.exists(){"downloaded"}else{"removed"};
-            if !repaired {
+            if repaired {
+                action="downloaded";
+            }else{
                 #[cfg(windows)]
                 let repin=if let Some(provider)=self.cloud.as_ref().filter(|_|l.kind=="file"){
                     provider.prepare_preserved_conflict(&self.w.root,p,&l,r.kind=="file")?
                 }else{false};
-                self.pull(p,&r,&l,None,interrupt)?;
+                action=self.pull(p,&r,&l,None,interrupt)?;
                 #[cfg(windows)]
                 if repin&&r.kind=="file"{crate::cloud::keep_local(&self.w.path(p)?)?;}
             }
@@ -1202,8 +1188,8 @@ impl Client{
             let verified=s.base.get(p).zip(s.observed.get(p)).is_some_and(|(base,actual)|base.same(actual));
             attempt.finish(verified);
             #[cfg(windows)]
-            if verified&&action=="downloaded"&&self.cloud.is_some()&&crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){
-                if let Ok(tp)=self.w.path(p){let _=crate::cloud::shell_transfer_progress(&tp,0,0,false);}
+            if verified&&matches!(action,"downloaded"|crate::sync_protocol::CLOUD_ENTRY_SYNCED)&&self.cloud.is_some()&&crate::cloud::explorer_registered(&self.w.root).unwrap_or(false){
+                if let Ok(tp)=self.w.path(p){display_transfer(&tp,0,0,DisplayPhase::Clear);}
             }
         }
         Ok(pushed)
@@ -1261,7 +1247,7 @@ impl Client{
             let path=self.w.path(name)?;
             // The native helper checks the indexed NTFS ID on its open
             // handle, including after renames or replacement by another item.
-            crate::cloud::mark_synced_directory(&path,&local.file_key)
+            self.cloud.as_ref().context("missing directory provider")?.directories.settle(name,&path,&local.file_key)
         };
         if let Some(names)=changed{
             for name in names.iter().rev(){let _=mark(name);}
@@ -1389,7 +1375,7 @@ impl Client{
                 if !d::verify_tree(&self.w,&self.db,&to)?{continue;}
                 let id=digest(&serde_json::to_vec(&(&self.id,&epoch,&from,&to,&basis.1))?);
                 let request=MoveRequest{id,epoch:epoch.clone(),source:from.clone(),destination:to,basis:basis.1};
-                let response=self.mutation_request(self.req(reqwest::Method::POST,"/v1/move").json(&request))?.send()?;
+                let response=self.mutation_request(self.req(reqwest::Method::POST,"/v1/move").json(&request))?.send_io()?;
                 if matches!(response.status(),reqwest::StatusCode::NOT_FOUND|reqwest::StatusCode::NOT_IMPLEMENTED){return Ok((epoch,seq));}
                 let _:MoveReceipt=response.error_for_status()?.json()?;
                 pushed=true;d::mark_move_handled(&self.db,&from)?;
@@ -1414,6 +1400,66 @@ impl Client{
         }
         Ok((epoch,seq))
     }
+    /// Change only the temporary execution plan. An unanswered row stays in
+    /// client_pending and retains its common baseline across watcher restarts.
+    fn review_native_plan(&mut self,epoch:&str)->Result<()> {
+        use crate::clientdb as d;
+        use crate::sync_decision::{Choice,Item,MissingChoice};
+        let rows={
+            let mut q=self.db.db.prepare("SELECT path,lk='' FROM sync_plan WHERE
+                (lk='' AND bk<>'' AND rk<>'') OR
+                (side=0 AND lk='file' AND rk='file' AND bk<>'dir' AND NOT lr AND NOT lb AND NOT rb)
+                ORDER BY path")?;
+            let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (path,missing) in rows {
+            if self.review.ancestor(&path).is_some(){continue;}
+            let b=d::entry(&self.db.db,0,&path)?;
+            let r=d::entry(&self.db.db,1,&path)?;
+            if missing {
+                let tree=d::tree_digest(&self.db,1,&path,true)?;
+                let children=usize::try_from(tree.0.saturating_sub(1))?;
+                let blocked=if b.kind!=r.kind||d::tree_digest(&self.db,0,&path,true)?!=tree {"changed"}
+                    else if children!=0 {"nonempty"} else {""};
+                let decision=self.review.missing(&path,&(epoch,&b,&r,tree),r.kind=="file",children,blocked,true)?;
+                let sub=rusqlite::params![path,format!("{path}/"),format!("{path}0")];
+                self.db.db.execute("DELETE FROM sync_dirs WHERE path=?1 OR (path>=?2 AND path<?3)",sub)?;
+                match decision {
+                    MissingChoice::Hold=>{
+                        self.db.db.execute("DELETE FROM sync_plan WHERE path=?1 OR (path>=?2 AND path<?3)",sub)?;
+                    }
+                    MissingChoice::Restore=>{
+                        self.db.db.execute("UPDATE sync_plan SET side=2,phase=CASE WHEN rk='dir' THEN 0 ELSE 1 END,
+                            depth=length(path)-length(replace(path,'/',''))
+                            WHERE (path=?1 OR (path>=?2 AND path<?3)) AND lk=''",sub)?;
+                    }
+                    MissingChoice::Remove=>{
+                        self.db.db.execute("UPDATE sync_plan SET side=1 WHERE path=?1",[&path])?;
+                    }
+                }
+            }else{
+                let l=d::entry(&self.db.db,2,&path)?;
+                let fp=self.w.path(&path)?;
+                let item=Item::capture(&(epoch,&l,&r,&b),l.modified/1_000_000_000,
+                    (r.modified/1_000_000_000) as i64,l.size,r.size)?;
+                let Some(choice)=self.review.file(&path,item)? else {
+                    d::done(&self.db,&path)?;
+                    if self.cloud.is_some() {
+                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
+                        crate::cloud::notify_sync_result(&fp);
+                    }
+                    continue;
+                };
+                ensure!(self.w.inspect(&path,None,true)?==l,"local conflict changed");
+                // Side zero keeps the ordinary conflict-copy transaction,
+                // including CF placeholder handling and pinned-file recovery.
+                let side=match choice {Choice::Local=>1,Choice::Remote=>2,Choice::Both=>0,Choice::Latest=>unreachable!()};
+                self.db.db.execute("UPDATE sync_plan SET side=?2 WHERE path=?1",rusqlite::params![path,side])?;
+            }
+        }
+        Ok(())
+    }
     fn sync_scan(&mut self,mode:Scan,observer:Option<&Observer>,resume:bool)->Result<()>{
         let _=self.sync_scan_with_interrupt(mode,observer,resume,None)?;
         Ok(())
@@ -1423,6 +1469,7 @@ impl Client{
         #[cfg(windows)]
         let mode=if self.recover_conflict_repin()? {Scan::Full(true)} else {mode};
         self.exclusions=crate::exclusions::Rules::read(&self.w.state)?;
+        let _shell_results=self.exclusions.publish_shell_scope(&self.w.state,None);
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};
         let resume=resume&&!scope_changed;
@@ -1436,7 +1483,7 @@ impl Client{
                     self.recover_joint_readbacks_on_idle(&idle_epoch);
                     #[cfg(not(windows))]
                     let _=idle_epoch;
-                    crate::sync_protocol::emit_sync_summary(idle_count,idle_bytes,None);return Ok(true);
+                    self.review.summary(idle_count,idle_bytes,None);return Ok(true);
                 }
             }
         }
@@ -1467,6 +1514,10 @@ impl Client{
             Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}
         };
         d::prepare(&self.db)?;
+        if self.review.active(){
+            crate::sync_protocol::emit_sync_start();
+            self.review_native_plan(&epoch)?;
+        }
         let mut after=String::new();
         while let Some(root)=d::next_preserve(&self.db,&after)?{
             self.preserve_tree_indexed(&epoch,&root)?;after=root;
@@ -1481,6 +1532,7 @@ impl Client{
             }
         }
         let _batch_reset=BatchProgressReset{slot:self.cloud_progress.clone()};
+        let mut files=transfer::FileBatches::default();
         let mut errors=Vec::new();let mut started=false;let mut advisory_pass=None;let mut interrupted=false;
         #[cfg(windows)]
         let mut pushed_paths=BTreeSet::<String>::new();
@@ -1511,19 +1563,30 @@ impl Client{
                     *slot=CloudTransferBatch::plan(&self.w.root,&planned);
                 }
             }
-            for(p,side)in work{
-                if interrupt.is_some_and(|f|f()){interrupted=true;break;}
-                let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
-                if !started{
-                    crate::sync_protocol::emit_sync_start();started=true;
-                    if let Some(session)=self.advisory.as_mut(){
-                        advisory_pass=session.open_pass(&mut std::io::stdout().lock());
+            let mut completed=std::collections::VecDeque::new();
+            let mut cursor=0;
+            while cursor<work.len()||!completed.is_empty(){
+                if completed.is_empty(){
+                    if interrupt.is_some_and(|f|f()){interrupted=true;break;}
+                    if !started{
+                        if !self.review.active(){crate::sync_protocol::emit_sync_start();}started=true;
+                        if let Some(session)=self.advisory.as_mut(){
+                            advisory_pass=session.open_pass();
+                        }
                     }
+                    completed=self.transfer_window(&work[cursor..],&epoch,seq,advisory_pass.as_ref(),interrupt,&mut files)?;
+                    cursor+=completed.len();
                 }
-                let observed_file_key=local.file_key.clone();
-                let outcome=match side{
-                    Some(side)=>self.reconcile_forced(&mut state,&p,local,side,advisory_pass.as_ref(),interrupt),
-                    None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
+                let (p,observed_file_key,outcome)=if let Some(done)=completed.pop_front(){done}else{
+                    let (p,side)=work[cursor].clone();
+                    cursor+=1;
+                    let (mut state,local)=d::path_state(&self.db,&epoch,seq,&p)?;
+                    let observed_file_key=local.file_key.clone();
+                    let outcome=match side{
+                        Some(side)=>self.reconcile_forced(&mut state,&p,local,side,advisory_pass.as_ref(),interrupt),
+                        None=>self.reconcile(&mut state,&p,local,advisory_pass.as_ref(),interrupt),
+                    };
+                    (p,observed_file_key,outcome)
                 };
                 match outcome{
                     Err(e)=>{
@@ -1593,38 +1656,50 @@ impl Client{
             }
         }
         if let Some(c)=&self.cloud{c.status(0);}
-        crate::sync_protocol::emit_sync_summary(count,bytes,None);Ok(true)
+        self.review.summary(count,bytes,None);Ok(true)
     }
     pub fn run(&mut self,interval:Duration,mode:&str)->Result<()>{
-        let (tx,rx)=mpsc::sync_channel(1);
+        let (tx,mut rx)=tokio::sync::mpsc::channel(1);
         let signal=tx.clone();
         let observer=match Observer::start(&self.w.root,move||{let _=signal.try_send(());}){
             Ok(o)=>Some(o),Err(e)=>{eprintln!("Filesystem notifications unavailable: {e:#}");None}
         };
-        if mode!="poll"{
+        struct EventTask(tokio::task::JoinHandle<()>);
+        impl Drop for EventTask {
+            fn drop(&mut self) { self.0.abort(); }
+        }
+        let _events=if mode!="poll"{
             let endpoint=self.endpoint.clone();let token=self.token.clone();let mode=mode.to_string();
-            std::thread::spawn(move||loop{
-                if mode=="websocket"{
-                    let rt=tokio::runtime::Runtime::new().unwrap();
-                    rt.block_on(async{
-                        use futures_util::StreamExt;
-                        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+            let events=tx.clone();
+            Some(EventTask(cloudsync_transfer_io::runtime()?.spawn(async move {
+                use futures_util::{StreamExt, TryStreamExt};
+                use tokio::io::AsyncBufReadExt;
+                use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+                let http=Http::builder().connect_timeout(Duration::from_secs(10)).build();
+                loop {
+                    if events.is_closed() { break; }
+                    if mode=="websocket"{
                         let url=if let Some(x)=endpoint.strip_prefix("https://"){format!("wss://{x}/v1/ws")}else{format!("ws://{}/v1/ws",endpoint.trim_start_matches("http://"))};
                         if let Ok(mut req)=url.into_client_request(){
                             if let Ok(value)=format!("Bearer {token}").parse(){req.headers_mut().insert("authorization",value);}
-                            if let Ok((mut socket,_))=tokio_tungstenite::connect_async(req).await{while let Some(Ok(msg))=socket.next().await{if msg.is_text(){let _=tx.try_send(());}}}
+                            if let Ok((mut socket,_))=tokio_tungstenite::connect_async(req).await{
+                                while let Some(Ok(msg))=socket.next().await{if msg.is_text(){let _=events.try_send(());}}
+                            }
                         }
-                    });
-                }else{
-                    if let Ok(h)=Http::builder().connect_timeout(Duration::from_secs(10)).build(){
-                        if let Ok(response)=h.get(format!("{endpoint}/v1/events")).bearer_auth(&token).send().and_then(Response::error_for_status){
-                            for line in BufReader::new(response).lines().map_while(Result::ok){if line.starts_with("data: "){let _=tx.try_send(());}}
+                    } else if let Ok(h)=&http {
+                        if let Ok(response)=h.get(format!("{endpoint}/v1/events")).bearer_auth(&token).send().await.and_then(reqwest::Response::error_for_status) {
+                            let bytes=response.bytes_stream().map_err(std::io::Error::other);
+                            let mut lines=tokio_util::io::StreamReader::new(bytes).lines();
+                            while let Ok(Some(line))=lines.next_line().await {
+                                if line.starts_with("data: "){let _=events.try_send(());}
+                            }
                         }
                     }
+                    tokio::time::sleep(Duration::from_secs(3)).await;
                 }
-                std::thread::sleep(Duration::from_secs(3));
-            });
-        }
+            })))
+        } else { None };
+        let wait_event=|rx:&mut tokio::sync::mpsc::Receiver<()>| crate::observer::wait_event(rx,Duration::from_millis(250));
         let mut last=std::time::Instant::now();let mut first=true;
         let controls=crate::sync_runtime::ControlFiles::new(&self.w.state);
         for a in self.db.recent_activity()?{
@@ -1656,11 +1731,14 @@ impl Client{
             }
             if observation.paused{
                 if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
-                let _=rx.recv_timeout(Duration::from_millis(250));continue;
+                let _=wait_event(&mut rx);continue;
             }
             if observation.paused!=paused{crate::sync_protocol::emit_sync_paused(observation.paused);paused=observation.paused;}
             let manual=controls.take_sync(observation.paused)?;
-            let force=manual||last.elapsed()>Duration::from_secs(900);
+            let force=manual||self.review.requested()||last.elapsed()>Duration::from_secs(900);
+            if self.review.pending(){self.idle=None;}
+            self.review.begin(&self.w.root,&self.w.state,observer.as_ref());
+            self.review.online=self.cloud.is_some();
             let mode=observer.as_ref().map(|o|o.take(force||first)).unwrap_or(Scan::Full(force||first));
             let resume=!force;
             first=false;if force{last=std::time::Instant::now();}
@@ -1671,8 +1749,8 @@ impl Client{
                 Err(e)=>{if let Some(c)=&self.cloud{c.status(2);}crate::sync_protocol::emit_sync_error(&format!("{e:#}"));},
             }
             let deadline=std::time::Instant::now()+interval;
-            while std::time::Instant::now()<deadline&&!controls.stop_path().exists()&&!controls.sync_path().exists()&&matches!(pause_active(controls.pause_path()),Ok(false))&&!controls.detach_path().exists(){if rx.recv_timeout(Duration::from_millis(250)).is_ok(){break;}}
-            std::thread::sleep(Duration::from_millis(150));while rx.try_recv().is_ok(){}
+            while std::time::Instant::now()<deadline&&!self.review.requested()&&!controls.stop_path().exists()&&!controls.sync_path().exists()&&matches!(pause_active(controls.pause_path()),Ok(false))&&!controls.detach_path().exists(){if wait_event(&mut rx){break;}}
+            cloudsync_transfer_io::sleep(Duration::from_millis(150));let _=rx.try_recv();
         }
     }
 }
@@ -1721,7 +1799,7 @@ fn consume_request(path:&Path)->Result<bool>{
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(false),
             Err(e) if cfg!(windows)&&e.raw_os_error()==Some(32)&&attempts<10=>{
                 attempts+=1;
-                std::thread::sleep(Duration::from_millis(25));
+                cloudsync_transfer_io::sleep(Duration::from_millis(25));
             }
             Err(e)=>return Err(e.into()),
         }
@@ -1761,6 +1839,34 @@ pub fn pause_active(path:&Path)->Result<bool>{
 
 #[cfg(all(windows,test))]
 mod desktop_advisory_pipe_tests{
+    #[tokio::test]
+    async fn inherited_overlapped_client_writes_on_shared_reactor()->Result<()>{
+        use std::os::windows::{fs::OpenOptionsExt,io::{IntoRawHandle,AsRawHandle}};
+        use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::ServerOptions};
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_WRITE,SetHandleInformation,HANDLE_FLAG_INHERIT},
+            Storage::FileSystem::{FILE_FLAG_OVERLAPPED,FILE_READ_ATTRIBUTES},
+        };
+        let name=format!(r"\\.\pipe\cloudsync-advisory-test-{}",std::process::id());
+        let mut server=ServerOptions::new().access_outbound(false).first_pipe_instance(true)
+            .max_instances(1).reject_remote_clients(true).create(&name)?;
+        let file=OpenOptions::new().write(true).access_mode(GENERIC_WRITE|FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OVERLAPPED).open(&name)?;
+        ensure!(unsafe{SetHandleInformation(file.as_raw_handle(),HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)}!=0,"inherit test pipe");
+        let qualified=qualify_desktop_advisory_v2(file.into_raw_handle() as usize,"123456789abcdef0123456789abcdef0")?;
+        assert!(qualified.overlapped());
+        let mut sink=advisory_endpoint::Sink::open(qualified)?;
+        tokio::time::timeout(Duration::from_secs(3),async{
+            server.connect().await?;
+            sink.write_all(b"CSAP").await?;
+            let mut bytes=[0;4];
+            server.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes,b"CSAP");
+            Ok::<(),std::io::Error>(())
+        }).await??;
+        Ok(())
+    }
+
     use super::*;
     #[test]
     fn desktop_advisory_pipe_requires_inherited_write_only_pipe_and_valid_generation()->Result<()>{
@@ -1788,7 +1894,8 @@ mod desktop_advisory_pipe_tests{
         write.0=std::ptr::null_mut();
         let qualified=qualify_desktop_advisory_v2(raw,valid_gen)?;
         assert_eq!(qualified.generation,[0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0,0x12,0x34,0x56,0x78,0x9a,0xbc,0xde,0xf0]);
-        drop(qualified);
+        assert!(!qualified.overlapped());
+        drop(advisory_endpoint::Sink::open(qualified)?);
         Ok(())
     }
 }
@@ -1817,7 +1924,7 @@ mod pause_expiry_tests{
         let path=state.path().join("sync.request");
         let writer=fs::OpenOptions::new().create_new(true).write(true).share_mode(3).open(&path).unwrap();
         let close=std::thread::spawn(move||{
-            std::thread::sleep(Duration::from_millis(50));
+            cloudsync_transfer_io::sleep(Duration::from_millis(50));
             drop(writer);
         });
         assert!(take_sync_request(&path,false).unwrap());

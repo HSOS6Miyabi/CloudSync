@@ -22,7 +22,7 @@ impl WorkspaceFs{
     async fn check(&self,p:&DavPath,allow_root:bool)->FsResult<()>{
         let workspace=self.workspace.clone();
         let raw=p.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move||Self::check_sync(&workspace,&raw,allow_root))
+        crate::transfer::dispatch::indexed(move||Self::check_sync(&workspace,&raw,allow_root))
             .await
             .map_err(|_|FsError::GeneralFailure)?
     }

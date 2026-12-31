@@ -72,6 +72,7 @@ constexpr uint8_t OP_STORAGE_USAGE_V2=5;
 constexpr uint8_t OP_PROCESSOR_POLICY=6;
 constexpr uint8_t OP_WPS_INSPECT=7;
 constexpr uint8_t OP_CLI_JSON_RPC=8;
+constexpr uint8_t OP_PROCESSOR_KEY_BACKUP=9;
 
 constexpr uint8_t STATUS_OK=0,STATUS_ERROR=1,STATUS_UNKNOWN_OP=2,STATUS_BAD_REQUEST=3;
 
@@ -360,7 +361,7 @@ inline bool ensure_server_started_locked(std::wstring& pipeNameOut,uint64_t& gen
         }
         std::wstring cmd=L"\""+exe+L"\" ipc-server --pipe \""+g_pipe_name+L"\"";
         auto env=sanitized_environment();
-        STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION pi{};
         BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.empty()?nullptr:env.data(),nullptr,&si,&pi);
         if(!env.empty())SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));
         if(!ok){
@@ -420,10 +421,11 @@ inline Rpc rpc_on_handle(HANDLE pipe,HANDLE event,uint8_t op,const std::vector<u
     if(memcmp(header,"CSRP",4)!=0||header[4]!=PROTOCOL_VERSION||header[7]!=0){error=L"IPC response header is invalid";return Rpc::Transport;}
     uint8_t status=header[5];if(header[6]!=op){error=L"IPC response operation mismatch";return Rpc::Transport;}
     uint32_t response_length=0;for(int i=0;i<4;++i)response_length|=static_cast<uint32_t>(header[8+i])<<(8*i);
-    if(response_length>MAX_RESPONSE_PAYLOAD){error=L"IPC response is too large";return Rpc::Transport;}
+    if(response_length>MAX_RESPONSE_PAYLOAD||(op==OP_PROCESSOR_KEY_BACKUP&&response_length>16384)){error=L"IPC response is too large";return Rpc::Transport;}
     response.resize(response_length);
     if(response_length&&!read_exact_handle(pipe,event,response.data(),response_length,timeout_ms)){error=L"IPC response payload was truncated";return Rpc::Transport;}
     if(status!=STATUS_OK){
+        if(op==OP_PROCESSOR_KEY_BACKUP)return Rpc::ServerError;
         std::wstring message;
         if(!utf8_to_wide(std::string(reinterpret_cast<const char*>(response.data()),response.size()),message)||message.empty())message=L"CloudSync command failed";
         error=message;
@@ -531,7 +533,26 @@ inline bool call_concurrent(uint8_t op,const std::vector<uint8_t>& payload,std::
             g_stats.concurrent_channels_opened++;
         }
 
+        if(op==OP_PROCESSOR_KEY_BACKUP){
+            ULONG pid=0;
+            std::wstring expected(32768,0),image(32768,0);
+            DWORD n=GetModuleFileNameW(nullptr,expected.data(),32768),length=32768;
+            expected.resize(n<32768?n:0);
+            auto slash=expected.find_last_of(L"\\/");
+            expected.resize(slash==std::wstring::npos?0:slash+1);
+            expected+=L"cloudsync.exe";
+            std::lock_guard<std::mutex> guard(g_mutex);
+            if(!g_process||gen!=g_server_gen||slash==std::wstring::npos||
+               !GetNamedPipeServerProcessId(ch.pipe,&pid)||!pid||pid!=GetProcessId(g_process)||
+               WaitForSingleObject(g_process,0)!=WAIT_TIMEOUT||
+               !QueryFullProcessImageNameW(g_process,0,image.data(),&length)||_wcsicmp(image.c_str(),expected.c_str())){
+                ch.close();return false;
+            }
+        }
         Rpc result=rpc_on_handle(ch.pipe,ch.event,op,payload,response,error,timeout_ms);
+        if(op==OP_PROCESSOR_KEY_BACKUP&&result!=Rpc::Ok){
+            wipe_bytes(response);ch.close();return false;
+        }
         if(result==Rpc::Ok||result==Rpc::ServerError||result==Rpc::BadRequest){
             {
                 std::lock_guard<std::mutex> guard(g_mutex);

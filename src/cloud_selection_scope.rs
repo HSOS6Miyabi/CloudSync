@@ -1,4 +1,4 @@
-use std::{collections::{BTreeMap,BTreeSet},path::PathBuf,sync::{Arc,Condvar,Mutex,OnceLock},time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet},path::PathBuf,sync::{Arc,Mutex,OnceLock},time::{Duration,Instant}};
 const MAX_PENDING:usize=256;
 const MAX_PATH_UNITS:usize=1024;
 const MAX_DEPTH:usize=32;
@@ -121,13 +121,13 @@ impl State{
         !self.pending.contains_key(&j.witness.path)
     }
 }
-type Shared=Arc<(Mutex<State>,Condvar)>;
+type Shared=Arc<(Mutex<State>,tokio::sync::Notify,tokio::sync::watch::Sender<bool>)>;
 static ROOTS:OnceLock<Mutex<BTreeSet<String>>>=OnceLock::new();
 fn roots()->&'static Mutex<BTreeSet<String>>{ROOTS.get_or_init(||Mutex::new(BTreeSet::new()))}
 struct RootLease(String);
 impl Drop for RootLease{fn drop(&mut self){if let Ok(mut r)=roots().lock(){r.remove(&self.0);}}}
 struct Finish(Shared);
-impl Drop for Finish{fn drop(&mut self){if let Ok(mut s)=self.0.0.lock(){s.finished=true;s.running=None;self.0.1.notify_all();}}}
+impl Drop for Finish{fn drop(&mut self){if let Ok(mut s)=self.0.0.lock(){s.finished=true;s.running=None;self.0.2.send_replace(true);}}}
 #[derive(Debug,PartialEq,Eq)]
 pub(super) enum Drain{Completed,CancelledOrUncertain,StillRunningUnknown}
 pub(super) struct ScopeQueue{shared:Shared}
@@ -143,9 +143,9 @@ impl ScopeQueue{
     pub(super) fn start_with_guard(root_key:String,guard:impl Send+'static,publish:impl Fn(&Witness,&dyn Fn()->bool)->bool+Send+'static)->Option<Self>{
         {let mut roots=roots().lock().ok()?;if !roots.insert(root_key.clone()){return None}}
         let lease=RootLease(root_key);
-        let shared=Arc::new((Mutex::new(State::new()),Condvar::new()));
+        let shared=Arc::new((Mutex::new(State::new()),tokio::sync::Notify::new(),tokio::sync::watch::channel(false).0));
         let child=shared.clone();
-        std::thread::Builder::new().name("cloudsync-selection-scope".into()).spawn(move||{
+        drop(crate::transfer::dispatch::service(move||async move{
             // Locals drop in reverse declaration order: release the held
             // root gate before Finish publishes the terminal acknowledgement.
             // A clean close can therefore immediately start its successor.
@@ -158,18 +158,22 @@ impl ScopeQueue{
             loop{
                 let job={
                     let mut s=match child.0.lock(){Ok(s)=>s,Err(_)=>return};
-                    while s.pending.is_empty()&&!s.closing{s=match child.1.wait(s){Ok(s)=>s,Err(_)=>return};}
                     if s.closing{return}
-                    let Some(job)=s.dequeue() else{continue};job
+                    s.dequeue()
+                };
+                let Some(job)=job else{
+                    child.1.notified().await;
+                    continue;
                 };
                 let current=||child.0.lock().map(|s|s.current(&job)).unwrap_or(false);
                 let applied=current()&&std::panic::catch_unwind(std::panic::AssertUnwindSafe(||publish(&job.witness,&current))).unwrap_or(false);
                 if let Ok(mut s)=child.0.lock(){
                     if !applied||!s.current(&job){s.uncertain=true;}
-                    s.running=None;child.1.notify_all();
+                    s.running=None;
                 }else{return}
+                tokio::task::yield_now().await;
             }
-        }).ok()?;
+        }));
         Some(Self{shared})
     }
     pub(super) fn snapshot(&self,rules:[u8;32])->Option<u64>{self.shared.0.lock().ok()?.snapshot(rules)}
@@ -183,13 +187,20 @@ impl ScopeQueue{
         if ok{self.shared.1.notify_one();}ok
     }
     pub(super) fn close(&self,limit:Duration)->Drain{
-        let deadline=Instant::now()+limit;
+        let mut finished=self.shared.2.subscribe();
         let Ok(mut s)=self.shared.0.lock() else{return Drain::StillRunningUnknown};
         s.closing=true;if !s.pending.is_empty()||s.running.is_some(){s.uncertain=true;}
-        s.pending.clear();self.shared.1.notify_all();
-        while !s.finished{
-            let now=Instant::now();if now>=deadline{return Drain::StillRunningUnknown}
-            s=match self.shared.1.wait_timeout(s,deadline-now){Ok((s,_))=>s,Err(_)=>return Drain::StillRunningUnknown};
+        s.pending.clear();self.shared.1.notify_one();
+        if !s.finished {
+            drop(s);
+            if limit.is_zero() || (!cloudsync_transfer_io::in_task() && tokio::runtime::Handle::try_current().is_ok()){
+                return Drain::StillRunningUnknown
+            }
+            let done=cloudsync_transfer_io::wait(async{
+                matches!(tokio::time::timeout(limit,finished.wait_for(|v|*v)).await,Ok(Ok(_)))
+            });
+            if !done{return Drain::StillRunningUnknown}
+            s=match self.shared.0.lock(){Ok(s)=>s,Err(_)=>return Drain::StillRunningUnknown};
         }
         if s.uncertain{Drain::CancelledOrUncertain}else{Drain::Completed}
     }

@@ -1,16 +1,87 @@
 use crate::model::{valid_path,Entries,Workspace,WORK};
 use anyhow::{ensure,Context,Result};
 use notify::{event::ModifyKind,Event,EventKind,RecommendedWatcher,RecursiveMode,Watcher};
+use std::sync::{atomic::{AtomicBool,Ordering},mpsc::RecvTimeoutError};
 use std::{collections::{BTreeMap,BTreeSet,HashSet},fs,path::Path,sync::{mpsc::Receiver,Arc,Mutex},time::{Duration,Instant}};
 
 const MAX_PENDING:usize=8192;
 pub const LOCAL_DEBOUNCE:Duration=Duration::from_millis(350);
 pub const LOCAL_DEBOUNCE_MAX:Duration=Duration::from_millis(1500);
 
+/// Only the wake bit is coalesced. Pending owns the observed paths and
+/// removal evidence independently of the capacity-one notification queue.
+pub(crate) struct Wake(tokio::sync::mpsc::Receiver<()>);
+
+pub(crate) fn wake_channel() -> (tokio::sync::mpsc::Sender<()>, Wake) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    (tx, Wake(rx))
+}
+
+impl Wake {
+    pub(crate) fn clear(&mut self) {
+        // Never chase a producer that refills the slot while we drain it.
+        let _ = self.0.try_recv();
+    }
+
+    pub(crate) fn wait(&mut self, budget: Duration) -> bool {
+        wait_event(&mut self.0, budget)
+    }
+
+    pub(crate) fn debounce(&mut self, quiet: Duration, max: Duration, interrupt: impl FnMut() -> bool) {
+        debounce_loop(quiet, max, interrupt, |slice| {
+            if self.wait(slice) { Ok(()) } else { Err(RecvTimeoutError::Timeout) }
+        });
+    }
+}
+
+pub(crate) fn wait_event(rx: &mut tokio::sync::mpsc::Receiver<()>, budget: Duration) -> bool {
+    cloudsync_transfer_io::wait(async {
+        let until = tokio::time::Instant::now() + budget;
+        match tokio::time::timeout_at(until, rx.recv()).await {
+            Ok(Some(())) => true,
+            Err(_) => false,
+            Ok(None) => {
+                // A failed watcher drops its sender. Keep interval polling
+                // paced even when the disconnect happens partway through.
+                tokio::time::sleep_until(until).await;
+                false
+            }
+        }
+    })
+}
+
+// Preserve the public std-channel API for synchronous callers. A legacy
+// receiver has no async waker; yield in short slices inside a visitor.
+pub(crate) fn legacy_wait(rx: &Receiver<()>, budget: Duration) -> Result<(), RecvTimeoutError> {
+    if !cloudsync_transfer_io::in_task() {
+        // Only synchronous compatibility callers may park their own thread.
+        return rx.recv_timeout(budget);
+    }
+    let until = Instant::now() + budget;
+    loop {
+        match rx.try_recv() {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(RecvTimeoutError::Timeout); }
+        cloudsync_transfer_io::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
 /// Coalesce a burst of local filesystem watcher notifications before starting
 /// a synchronization pass. Returns early if `interrupt` becomes true (for
 /// example on stop, detach, pause transition, or explicit manual sync request).
-pub fn debounce_wakeup(rx:&Receiver<()>,debounce:Duration,max_wait:Duration,mut interrupt:impl FnMut()->bool){
+pub fn debounce_wakeup(rx:&Receiver<()>,debounce:Duration,max_wait:Duration,interrupt:impl FnMut()->bool){
+    // A plain Tokio task cannot suspend a synchronous compatibility call.
+    // Skip this optional delay there; dispatched visitors can yield normally.
+    if !cloudsync_transfer_io::in_task() && tokio::runtime::Handle::try_current().is_ok() { return; }
+    debounce_loop(debounce, max_wait, interrupt, |slice| legacy_wait(rx, slice));
+}
+
+fn debounce_loop(debounce:Duration,max_wait:Duration,mut interrupt:impl FnMut()->bool,
+                 mut receive:impl FnMut(Duration)->Result<(),RecvTimeoutError>){
     let start=Instant::now();
     let max_deadline=start+max_wait;
     let mut quiet_deadline=(start+debounce).min(max_deadline);
@@ -19,10 +90,9 @@ pub fn debounce_wakeup(rx:&Receiver<()>,debounce:Duration,max_wait:Duration,mut 
         let now=Instant::now();
         if now>=quiet_deadline||now>=max_deadline{return;}
         let remaining=quiet_deadline.saturating_duration_since(now).min(Duration::from_millis(50));
-        match rx.recv_timeout(remaining){
+        match receive(remaining){
             Ok(())=>{
                 quiet_deadline=(Instant::now()+debounce).min(max_deadline);
-                while rx.try_recv().is_ok(){}
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>return,
@@ -36,28 +106,85 @@ pub enum Scan{
     Paths(BTreeMap<String,bool>),
 }
 #[derive(Default)]
-struct Pending{full:bool,paths:BTreeMap<String,bool>}
-pub struct Observer{pending:Arc<Mutex<Pending>>,_watcher:RecommendedWatcher}
+struct Pending {
+    full: bool,
+    paths: BTreeMap<String, bool>,
+    // The wake-up queue can be consumed during debounce. Preserve exact
+    // events separately, only between live passes and never across a gap.
+    removals: Option<BTreeMap<String, bool>>,
+}
+impl Pending {
+    fn gap(&mut self) {
+        self.full = true;
+        self.paths.clear();
+        self.removals = None;
+    }
+
+    fn observe_name(&mut self, name: &str, kind: EventKind) {
+        let Some(events) = self.removals.as_mut() else { return };
+        let removed = match kind {
+            EventKind::Remove(_) => true,
+            // A name may have been reused or moved within the root.
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) => false,
+            _ => return,
+        };
+        events.entry(name.to_owned()).and_modify(|prior| *prior &= removed).or_insert(removed);
+        if events.len() > MAX_PENDING { self.removals = None; }
+    }
+
+    fn take_removals(&mut self) -> BTreeSet<String> {
+        self.removals.replace(BTreeMap::new()).unwrap_or_default()
+            .into_iter().filter_map(|(name,removed)| removed.then_some(name)).collect()
+    }
+}
+pub struct Observer{pending:Arc<Mutex<Pending>>,missed:Arc<AtomicBool>,_watcher:RecommendedWatcher}
 impl Observer{
     pub fn start(root:&Path,wake:impl Fn()+Send+'static)->Result<Self>{
         let root=root.to_path_buf();
-        let pending=Arc::new(Mutex::new(Pending{full:true,paths:BTreeMap::new()}));
+        let pending=Arc::new(Mutex::new(Pending{full:true,..Pending::default()}));
+        let missed=Arc::new(AtomicBool::new(false));
+        let gap=missed.clone();
         let events=pending.clone();let watched=root.clone();
         let mut watcher=notify::recommended_watcher(move|event:notify::Result<Event>|{
-            let mut p=events.lock().unwrap_or_else(|e|e.into_inner());
+            if matches!(&event,Ok(e) if !e.need_rescan() && matches!(e.kind,EventKind::Access(_))){return;}
+            let Ok(mut p)=events.try_lock() else {
+                // Never park notify behind a scan. Treat contention as an
+                // observation gap; no removal across it can authorize deletion.
+                gap.store(true,Ordering::Release);
+                wake();
+                return;
+            };
             let changed=match event{
                 Ok(event) if !event.need_rescan()=>record(&watched,&mut p,event),
-                _=>{p.full=true;p.paths.clear();true}
+                _=>{p.gap();true}
             };
             drop(p);
             if changed{wake();}
         })?;
         watcher.watch(&root,RecursiveMode::Recursive)?;
-        Ok(Self{pending,_watcher:watcher})
+        Ok(Self{pending,missed,_watcher:watcher})
     }
-    pub fn invalidate(&self){let mut p=self.pending.lock().unwrap_or_else(|e|e.into_inner());p.full=true;p.paths.clear();}
+    pub fn invalidate(&self){self.pending.lock().unwrap_or_else(|e|e.into_inner()).gap();}
+    /// Arm on first use. Each exact removal is consumed at most once.
+    /// The driver still checks identity, scope and deletion policy.
+    pub(crate) fn take_removals(&self) -> BTreeSet<String> {
+        let mut p=self.pending.lock().unwrap_or_else(|e|e.into_inner());
+        if self.missed.swap(false,Ordering::AcqRel){p.gap();}
+        let removals=p.take_removals();
+        if self.missed.swap(false,Ordering::AcqRel){p.gap();return BTreeSet::new();}
+        removals
+    }
+    /// A just-published placeholder is now a known local item. Its own
+    /// creation must not mask a later user removal in the same interval.
+    pub(crate) fn confirm_present(&self, name: &str) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(events) = pending.removals.as_mut() {
+            if events.get(name) == Some(&false) { events.remove(name); }
+        }
+    }
     pub fn take(&self,force:bool)->Scan{
         let mut p=self.pending.lock().unwrap_or_else(|e|e.into_inner());
+        if self.missed.swap(false,Ordering::AcqRel){p.gap();}
         if force||p.full{p.full=false;p.paths.clear();return Scan::Full(true);}
         if p.paths.is_empty(){Scan::Unchanged}else{Scan::Paths(std::mem::take(&mut p.paths))}
     }
@@ -107,24 +234,28 @@ fn relative(root:&Path,p:&Path)->Result<Option<String>>{
 }
 fn record(root:&Path,p:&mut Pending,event:Event)->bool{
     if matches!(event.kind,EventKind::Access(_)){return false;}
+    if event.need_rescan() || matches!(event.kind,EventKind::Any|EventKind::Other) {
+        p.gap();
+        return true;
+    }
     let structural=matches!(event.kind,EventKind::Create(_)|EventKind::Remove(_)|EventKind::Modify(ModifyKind::Name(_))|EventKind::Any|EventKind::Other);
     let mut changed=false;
     for path in event.paths{
         match relative(root,&path){
             Ok(Some(name))=>{
                 changed=true;
+                p.observe_name(&name, event.kind);
                 if !p.full{
                     let entry=p.paths.entry(name).or_default();*entry|=structural;
-                    if p.paths.len()>MAX_PENDING{p.full=true;p.paths.clear();}
+                    if p.paths.len()>MAX_PENDING{p.gap();}
                 }
             }
             Ok(None)=>{
-                if path==root&&structural{p.full=true;p.paths.clear();changed=true;}
+                if path==root&&structural{p.gap();changed=true;}
             }
-            Err(_)=>{p.full=true;p.paths.clear();changed=true;}
+            Err(_)=>{p.gap();changed=true;}
         }
     }
-    if matches!(event.kind,EventKind::Any|EventKind::Other)&&!changed{p.full=true;p.paths.clear();changed=true;}
     changed
 }
 fn remove_tree(out:&mut Entries,name:&str){
@@ -178,6 +309,74 @@ pub fn scan_content(w:&Workspace,old:&Entries,mode:Scan,catalog:bool,record:&mut
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn watcher_burst_coalesces_and_obeys_stop_and_hard_limit() {
+        let (tx,mut rx)=wake_channel();
+        tx.try_send(()).unwrap();
+        assert!(matches!(tx.try_send(()),Err(tokio::sync::mpsc::error::TrySendError::Full(()))));
+        rx.clear();
+        assert!(rx.0.try_recv().is_err());
+        let mut checks=0;
+        rx.debounce(Duration::from_secs(1),Duration::from_secs(2),||{
+            checks+=1;
+            let _=tx.try_send(());
+            checks==4
+        });
+        assert_eq!(checks,4);
+        let start=Instant::now();
+        rx.debounce(Duration::from_secs(1),Duration::from_millis(40),||{
+            assert!(start.elapsed()<Duration::from_secs(2), "debounce deadline ignored");
+            let _=tx.try_send(());
+            false
+        });
+        assert!(start.elapsed()>=Duration::from_millis(40));
+        assert!(start.elapsed()<Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor="current_thread")]
+    async fn disconnected_watcher_waits_and_yields_to_peer() {
+        let (tx,mut rx)=wake_channel();
+        drop(tx);
+        let (ready,progress)=tokio::sync::oneshot::channel();
+        let job=cloudsync_transfer_io::task(move || {
+            let start=Instant::now();
+            assert!(!rx.wait(Duration::from_millis(80)));
+            assert!(start.elapsed()>=Duration::from_millis(75));
+            let mut progress=progress;
+            assert!(progress.try_recv().is_ok());
+        });
+        tokio::join!(biased; job, async move { ready.send(()).unwrap(); });
+    }
+
+    #[test]
+    fn only_unambiguous_live_removals_survive_scan_drains() {
+        use notify::event::{CreateKind, RemoveKind, RenameMode};
+        let root = Path::new("work");
+        let mut p = Pending::default();
+        let emit = |p: &mut Pending, name: &str, kind| {
+            record(root, p, Event::new(kind).add_path(root.join(name)));
+        };
+        let remove = EventKind::Remove(RemoveKind::Any);
+        let create = EventKind::Create(CreateKind::Any);
+        emit(&mut p, "before", remove);
+        assert!(p.take_removals().is_empty());
+        emit(&mut p, "file", remove);
+        emit(&mut p, "dir", EventKind::Remove(RemoveKind::Folder));
+        emit(&mut p, "moved", EventKind::Modify(ModifyKind::Name(RenameMode::From)));
+        emit(&mut p, "replaced", remove);
+        emit(&mut p, "replaced", create);
+        emit(&mut p, "scratch", create);
+        emit(&mut p, "scratch", remove);
+        emit(&mut p, ".cloudsync-work/internal", remove);
+        p.paths.clear();
+        assert_eq!(p.take_removals(), BTreeSet::from(["file".into(), "dir".into()]));
+        assert!(p.take_removals().is_empty());
+        emit(&mut p, "gap", remove);
+        emit(&mut p, "unknown", EventKind::Any);
+        emit(&mut p, "later", remove);
+        assert!(p.take_removals().is_empty());
+    }
+
     #[test]
     fn bounded_events_and_subtree_changes(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("data");

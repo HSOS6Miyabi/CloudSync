@@ -16,18 +16,20 @@ fn resident_ancestors(path:&Path)->Result<()>{
     }
     Ok(())
 }
-fn read_only(path:&Path)->Result<fs::File>{
+fn read_only(path:&Path)->Result<ExclusiveStage>{
     let named=security::ordinary(path,false)?;
     ensure!(resident_attrs(named.file_attributes()),"WPS replacement leaf is not ordinary resident");
     let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL|
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED).open(path)?;
     let held=f.metadata()?;
     ensure!(held.is_file()&&resident_attrs(held.file_attributes()),"WPS replacement held leaf is not ordinary resident");
     seed_only_source_identity(&f)?;
     seed_only_held_path_matches(&f,path)?;
     let named=security::ordinary(path,false)?;
     ensure!(resident_attrs(named.file_attributes()),"WPS replacement named leaf changed residency");
-    Ok(f)
+    // SAFETY: never reopen this no-recall handle for the content check.
+    Ok(unsafe{ExclusiveStage::from_overlapped(f)}?)
 }
 struct StoppedLocks(Vec<(PathBuf,fs::File,(String,String))>);
 impl StoppedLocks{
@@ -106,7 +108,7 @@ fn uri(path:&Path)->Result<reqwest::Url>{
     let mut url=reqwest::Url::from_file_path(Path::new(drive)).map_err(|_|anyhow!("WPS index URI unavailable"))?;
     url.set_query(Some("mode=ro&immutable=1"));Ok(url)
 }
-struct Observed{status:&'static str,held:Option<(fs::File,Fact)>}
+struct Observed{status:&'static str,held:Option<(ExclusiveStage,Fact)>}
 fn observe(path:&Path,known:&[(&Fact,&'static str)],remaining:&mut u64)->Result<Observed>{
     if absent(path){return Ok(Observed{status:"absent",held:None})}
     // Unknown names and substituted identities may be legitimate user data.
@@ -139,7 +141,7 @@ impl Observed{
 pub(super) const UPLOAD_DDL:&str="CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL CHECK(size>=0),confirmed_id INTEGER,confirmed_ver INTEGER)";
 struct Proposed{
     value:Baseline,source:&'static str,
-    archive:Option<(PathBuf,HeldDirs,fs::File,Fact)>,
+    archive:Option<(PathBuf,HeldDirs,ExclusiveStage,Fact)>,
 }
 impl Proposed{
     fn verify(&mut self)->Result<()>{

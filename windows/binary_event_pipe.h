@@ -24,6 +24,7 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include "pipe_input_iocp.h"
 #include <sddl.h>
 
 #include <algorithm>
@@ -346,8 +347,6 @@ public:
         protocol_error_ = ProtocolErrorCode::None;
         last_win32_error_ = ERROR_SUCCESS;
         eof_ = false;
-        connected_ = false;
-        connect_pending_ = false;
 
         PSECURITY_DESCRIPTOR sd = nullptr;
         DWORD sd_err = ERROR_SUCCESS;
@@ -371,15 +370,7 @@ public:
             ? detail::make_random_event_pipe_name()
             : std::wstring(explicit_name);
 
-        connect_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        read_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!connect_event_ || !read_event_) {
-            last_win32_error_ = ::GetLastError();
-            close();
-            return false;
-        }
-
-        pipe_ = ::CreateNamedPipeW(
+        auto pipe = ::CreateNamedPipeW(
             pipe_name_.c_str(),
             PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
@@ -388,64 +379,21 @@ public:
             65536,
             0,
             &sa);
-        if (pipe_ == INVALID_HANDLE_VALUE) {
+        if (pipe == INVALID_HANDLE_VALUE) {
             last_win32_error_ = ::GetLastError();
-            close();
             return false;
         }
-
-        std::memset(&connect_ov_, 0, sizeof(connect_ov_));
-        connect_ov_.hEvent = connect_event_;
-
-        const BOOL connected_now = ::ConnectNamedPipe(pipe_, &connect_ov_);
-        if (connected_now) {
-            connected_ = true;
-            return true;
-        }
-
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_PIPE_CONNECTED) {
-            connected_ = true;
-            return true;
-        }
-        if (err == ERROR_IO_PENDING) {
-            connect_pending_ = true;
-            return true;
-        }
-
-        last_win32_error_ = err;
-        close();
-        return false;
+        last_win32_error_ = input_.adopt(pipe, true);
+        return last_win32_error_ == ERROR_SUCCESS;
     }
 
     void close() noexcept {
-        if (pipe_ != INVALID_HANDLE_VALUE) {
-            if (connect_pending_) {
-                ::CancelIoEx(pipe_, &connect_ov_);
-                DWORD ignored = 0;
-                (void)::GetOverlappedResult(pipe_, &connect_ov_, &ignored, TRUE);
-                connect_pending_ = false;
-            }
-            if (connected_) {
-                ::DisconnectNamedPipe(pipe_);
-                connected_ = false;
-            }
-            ::CloseHandle(pipe_);
-            pipe_ = INVALID_HANDLE_VALUE;
-        }
-        if (connect_event_) {
-            ::CloseHandle(connect_event_);
-            connect_event_ = nullptr;
-        }
-        if (read_event_) {
-            ::CloseHandle(read_event_);
-            read_event_ = nullptr;
-        }
+        input_.close();
         eof_ = false;
     }
 
-    [[nodiscard]] bool is_open() const noexcept { return pipe_ != INVALID_HANDLE_VALUE; }
-    [[nodiscard]] bool is_connected() const noexcept { return connected_; }
+    [[nodiscard]] bool is_open() const noexcept { return static_cast<bool>(input_); }
+    [[nodiscard]] bool is_connected() const noexcept { return input_.connected(); }
     [[nodiscard]] std::wstring const& pipe_name() const noexcept { return pipe_name_; }
     [[nodiscard]] DWORD last_win32_error() const noexcept { return last_win32_error_; }
     [[nodiscard]] ProtocolErrorCode protocol_error() const noexcept {
@@ -454,37 +402,23 @@ public:
 
     // Non-blocking check for pending client connection completion.
     [[nodiscard]] bool poll_connect() noexcept {
-        if (connected_) {
-            return true;
-        }
-        if (!connect_pending_ || pipe_ == INVALID_HANDLE_VALUE || !connect_event_) {
-            return false;
-        }
-        if (::WaitForSingleObject(connect_event_, 0) != WAIT_OBJECT_0) {
-            return false;
-        }
-        DWORD ignored = 0;
-        if (::GetOverlappedResult(pipe_, &connect_ov_, &ignored, FALSE)) {
-            connect_pending_ = false;
-            connected_ = true;
-            return true;
-        }
-        last_win32_error_ = ::GetLastError();
-        connect_pending_ = false;
-        return false;
+        if (last_win32_error_ != ERROR_SUCCESS || !input_) return false;
+        const auto status = input_.poll_connect();
+        if (status != ERROR_IO_PENDING) last_win32_error_ = status;
+        return status == ERROR_SUCCESS;
     }
 
     // Non-blocking frame read. Pulls available bytes from the pipe into the
     // incremental decoder and returns at most one decoded CSAE v1 frame.
     [[nodiscard]] ReadStatus try_read_frame(EventFrame& out) {
-        if (pipe_ == INVALID_HANDLE_VALUE) {
+        if (!input_ || last_win32_error_ != ERROR_SUCCESS) {
             return ReadStatus::IoError;
         }
         if (protocol_error() != ProtocolErrorCode::None) {
             return ReadStatus::ProtocolError;
         }
-        if (!connected_ && !poll_connect()) {
-            return ReadStatus::WaitingForClient;
+        if (!is_connected() && !poll_connect()) {
+            return last_win32_error_ == ERROR_SUCCESS ? ReadStatus::WaitingForClient : ReadStatus::IoError;
         }
 
         // First deliver any complete frame already buffered.
@@ -493,58 +427,22 @@ public:
             return status;
         }
 
-        // Pump available kernel pipe bytes without blocking.
+        // Only dequeue ready packets. A partial frame and its pending read
+        // stay alive across ticks, including a pause in the middle of a header.
         while (!eof_) {
-            DWORD available = 0;
-            if (!::PeekNamedPipe(pipe_, nullptr, 0, nullptr, &available, nullptr)) {
-                const DWORD err = ::GetLastError();
-                if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
-                    eof_ = true;
-                    break;
-                }
-                last_win32_error_ = err;
-                return ReadStatus::IoError;
-            }
-            if (available == 0) {
-                break;
-            }
-
-            std::uint8_t chunk[16384];
-            const DWORD to_read = (std::min)(available, static_cast<DWORD>(sizeof(chunk)));
-            OVERLAPPED read_ov{};
-            read_ov.hEvent = read_event_;
-            ::ResetEvent(read_event_);
-
-            DWORD got = 0;
-            BOOL ok = ::ReadFile(pipe_, chunk, to_read, &got, &read_ov);
-            if (!ok) {
-                const DWORD err = ::GetLastError();
-                if (err == ERROR_IO_PENDING) {
-                    if (!::GetOverlappedResult(pipe_, &read_ov, &got, TRUE)) {
-                        const DWORD ov_err = ::GetLastError();
-                        if (ov_err == ERROR_BROKEN_PIPE || ov_err == ERROR_PIPE_NOT_CONNECTED) {
-                            eof_ = true;
-                            break;
-                        }
-                        last_win32_error_ = ov_err;
-                        return ReadStatus::IoError;
-                    }
-                    ok = TRUE;
-                } else if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED) {
-                    eof_ = true;
-                    break;
-                } else {
-                    last_win32_error_ = err;
-                    return ReadStatus::IoError;
-                }
-            }
-
-            if (got == 0) {
+            DWORD got{};
+            const DWORD error = input_.poll(got);
+            if (error == ERROR_IO_PENDING) break;
+            if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) {
                 eof_ = true;
                 break;
             }
-
-            decoder_.push_bytes(std::span<std::uint8_t const>(chunk, got));
+            if (error != ERROR_SUCCESS) {
+                last_win32_error_ = error;
+                return ReadStatus::IoError;
+            }
+            decoder_.push_bytes(std::span<std::uint8_t const>(
+                reinterpret_cast<std::uint8_t const*>(input_.bytes), got));
             status = decoder_.try_pop(out);
             if (status == ReadStatus::FrameReady || status == ReadStatus::ProtocolError) {
                 return status;
@@ -597,12 +495,7 @@ public:
 
 private:
     std::wstring pipe_name_;
-    HANDLE pipe_{INVALID_HANDLE_VALUE};
-    HANDLE connect_event_{nullptr};
-    HANDLE read_event_{nullptr};
-    OVERLAPPED connect_ov_{};
-    bool connected_{false};
-    bool connect_pending_{false};
+    pipe_input_iocp::Receiver<16384> input_;
     bool eof_{false};
     DWORD last_win32_error_{ERROR_SUCCESS};
     ProtocolErrorCode protocol_error_{ProtocolErrorCode::None};

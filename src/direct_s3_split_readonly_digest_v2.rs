@@ -168,8 +168,7 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     }else{ensure!(sidecar.is_none(),"v2 cold unexpected sidecar");None};
     source.verify()?;let local=source.digests()?;
     let range_receipts=Arc::new(Mutex::new(Vec::new()));
-    let mut remote=S3SplitRangeStreamReader{op:op.clone(),runtime:runtime.clone(),parts:parts.clone(),part_idx:0,offset_in_part:0,
-        part_b3:blake3::Hasher::new(),part_sha256:Sha256::new(),current_buf:Vec::new(),buf_pos:0,receipts:range_receipts.clone()};
+    let mut remote=split_stream::Reader::new(op.clone(),runtime.clone(),parts.clone(),range_receipts.clone());
     let mut wire=DigestRead{inner:&mut remote,acc:DigestAccumulator::new(wire_bytes)};
     let mut plain=DigestSink{acc:DigestAccumulator::new(source.size())};
     if let Some(key)=key{
@@ -183,7 +182,7 @@ fn verify_split_readonly_digest(op:&Operator,runtime:&Arc<tokio::runtime::Runtim
     }else{ensure!(io::copy(&mut wire,&mut plain)?==source.size(),"v2 raw cold logical extent");}
     let mut extra=[0u8;1];ensure!(wire.read(&mut extra)?==0,"v2 cold trailing transformed wire bytes");
     let DigestRead{inner:_,acc:wire_acc}=wire;let wire_digests=wire_acc.finish()?;let digests=plain.acc.finish()?;
-    ensure!(remote.part_idx==parts.len(),"v2 cold primary stream EOF/member census");
+    ensure!(remote.finished(),"v2 cold primary stream EOF/member census");
     ensure!(digests==local&&wire_digests.blake3==data.wire_blake3&&wire_digests.sha256==data.wire_sha256&&wire_digests.md5==data.wire_md5&&wire_digests.sha1==data.wire_sha1,
         "v2 cold conditional primary wire/plaintext digest/source mismatch");
     // Existing reader enforces strong conditional 206 and whole-part hashes;

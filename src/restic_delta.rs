@@ -115,7 +115,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     let health=be.health.clone();
     let repo=repository(be,Some(&w.state.join("restic-cache")))?.open(&authentication.0)?;
     ensure!(repo.config().id.to_hex().as_str()==repository_id,"repository replaced");
-    let native=restic_lock::Lock::acquire(store.clone(),repo.key(),false,health)?;
+    let native=restic_lock::Lock::acquire_with(store.clone(),repo.key(),false,health,_access,Some(writer_lock))?;
     let repo=repo.to_indexed()?;
     let original=repo.get_snapshot_from_str(base,|_|true)?;
     let verify_head=||->Result<()>{
@@ -157,7 +157,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     refreshed.save_snapshots(vec![partial.clone()])?;
     let (path,bytes)=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take().context("missing incremental snapshot publication")?;
     partial.id=path.strip_prefix("snapshots/").context("invalid snapshot object path")?.parse()?;
-    w.verify()?;verify_head()?;writer_lock.verify()?;native.verify()?;
+    w.verify()?;verify_head()?;native.verify()?;
     let mut snapshot=snapshot(&partial);snapshot.changed_paths=Some(selected.keys().cloned().collect());
     publication::publish(w,&store,&repository_id,label,&path,&bytes,&snapshot,Some(Some(base)))?;
     Ok(Some(snapshot))

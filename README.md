@@ -15,6 +15,12 @@ Native file synchronization for ordinary filesystem directories.
 - NWAFU login with TOTP, distributable pure-Rust/Go/Java slider solvers and an offline YOLO11n image-captcha (captchaSwitch=1) recognizer with native ONNX Runtime (CPU/DirectML/CUDA, session unloaded after each one-shot inference).
 - WPS native account email/password login (plus auto re-login) through the bundled Node/Playwright helper; WPS's GeeTest v4 slider uses a trained SlotNet candidate verifier with CV fallback.
 
+See the [0.1.3–0.1.4 desktop guide](docs/DESKTOP-RECOVERY-V13-ZH.md) for folder status, compression levels, file history and preview startup. See the [0.1.2 transfer and recovery guide](docs/TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md) (Chinese) for per-workspace concurrency limits, temporary reductions under load, optional extension mapping and startup checks for older files.
+
+For Windows desktop, see the [transfer settings and backend support matrix](docs/TRANSFER-AND-EXPLORER-V9-ZH.md), [batch decisions in Windows notifications](docs/SYNC-ONE-CLICK-RECOVERY-ZH.md), and [WPS large uploads and shared Explorer progress](docs/WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md) (Chinese). See [build verification](docs/build-verification.md) for dated Windows build records and installer checksums. Match the build directory and checksum before using a package.
+
+See [Serve usage and protocol limits](docs/serve.md) and the [proposed Linux sync-drive Web UI work plan (Chinese)](docs/SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md). The Linux sync-drive management endpoints are planned work.
+
 ## Build and run
 
 Install a current stable Rust toolchain. On Windows install the Visual Studio C++ Desktop workload and Windows SDK.

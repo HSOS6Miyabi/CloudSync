@@ -2,7 +2,8 @@
 //! relative key as a path from the drive root or follow shortcuts as folders.
 use super::{http, parse_item, segment, validate_name, Drive, Item};
 use anyhow::{ensure, Context, Result};
-use reqwest::{blocking::Response, header::IF_MATCH, Method, StatusCode};
+use cloudsync_transfer_io::http::Response;
+use reqwest::{header::IF_MATCH, Method, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 

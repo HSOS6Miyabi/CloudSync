@@ -348,7 +348,7 @@ impl FreshCodecReadOnlyOwnerV2{
         let timeout=authority.remaining_at(Instant::now())?.min(Duration::from_secs(45));
         let response=self.http.get(url).header(COOKIE,self.cookie.clone())
             .header(ACCEPT,"application/json").header(ACCEPT_ENCODING,"identity")
-            .query(&query).timeout(timeout).send().map_err(|_|anyhow!("WPS raw readonly control unavailable"))?;
+            .query(&query).timeout(timeout).send_io().map_err(|_|anyhow!("WPS raw readonly control unavailable"))?;
         ensure!(response.status().is_success(),"WPS raw readonly control not accepted");
         let advertised=WpsClient::parse_single_content_length(response.headers(),"WPS raw control")
             .map_err(|_|anyhow!("WPS raw control length unqualified"))?;
@@ -366,7 +366,7 @@ impl FreshCodecReadOnlyOwnerV2{
             let response=authority.storage_client.get(url).timeout(timeout)
                 .header(RANGE,format!("bytes={}-{}",grant.offset,grant.end()-1))
                 .header(ACCEPT,"application/octet-stream").header(ACCEPT_ENCODING,"identity")
-                .send().map_err(|_|anyhow!("WPS raw storage read failed"))?;
+                .send_io().map_err(|_|anyhow!("WPS raw storage read failed"))?;
             let status=response.status();let headers=response.headers().clone();
             verify_range(grant,status,&headers,response)
         })?;
@@ -407,7 +407,7 @@ impl FreshCodecReadOnlyOwnerV2{
         let response=authority.storage_client.get(url).timeout(timeout)
             .header(RANGE,format!("bytes=0-{}",len-1))
             .header(ACCEPT,"application/octet-stream").header(ACCEPT_ENCODING,"identity")
-            .send().map_err(|_|anyhow!("WPS head storage read failed"))?;
+            .send_io().map_err(|_|anyhow!("WPS head storage read failed"))?;
         ensure!(response.status()==reqwest::StatusCode::PARTIAL_CONTENT,"WPS head read requires exact 206");
         let headers=response.headers().clone();
         let content_range=format!("bytes 0-{}/{}",len-1,expected.stored_bytes);

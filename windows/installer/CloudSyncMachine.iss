@@ -1,5 +1,5 @@
 #ifndef AppVersion
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.4"
 #endif
 #ifndef StageDir
 #error StageDir is required
@@ -242,7 +242,7 @@ Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: onlyifdoesntexist igno
 Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
 [Run]
-Filename: "{app}\CloudSyncDesktop.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall runasoriginaluser skipifsilent
+Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--installer-launch"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 
 [Code]
 type
@@ -1389,6 +1389,8 @@ begin
   end;
 end;
 
+#include "AgentCrashDumps.iss.inc"
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   { Inno generates the uninstall log for this particular installation.
@@ -1421,6 +1423,7 @@ begin
       ShellRegistrationFailed := True;
       RaiseException(CustomMessage('AdmissionProvisionFailed'));
     end;
+    ConfigureCloudSyncDumpPolicy();
     if (not WizardSilent) and FileExists(ExpandConstant('{tmp}\cs-witness-backup.txt')) then
       RestoreWitnessBackupInteractive();
   end;
@@ -1581,6 +1584,7 @@ begin
   end;
   if (CurUninstallStep = usPostUninstall) and MachineRemovalStarted then
   begin
+    RemoveCloudSyncDumpPolicy();
     ReleaseAdmission();
     if not ConfigureMachineAdmission('FinishRemove') then
     begin

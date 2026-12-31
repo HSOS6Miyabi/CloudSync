@@ -24,6 +24,7 @@ inline constexpr uint64_t kMaxSplitPartMiB = 4096ULL;
 
 struct EffectiveView {
     std::wstring compression = L"off";
+    int compressionLevel = 0;
     bool contentCrypt = false;
     bool pack = false;
     bool selfPreview = false;
@@ -37,6 +38,7 @@ struct RuleItem {
     std::wstring kind = L"directory";
     std::wstring path;
     std::wstring compression = L"inherit";
+    int compressionLevel = -1;
     std::wstring contentCrypt = L"inherit";
     std::wstring pack = L"inherit";
     std::wstring selfPreview = L"inherit";
@@ -60,11 +62,17 @@ struct PolicySnapshot {
     std::wstring failure = L"not-run";
     std::wstring surface;
     std::wstring executionScope;
+    unsigned processorMask = 0;
+    bool formatBound = false;
+    bool formatEditable = true;
+    bool compressionLevelEditable = true;
+    std::wstring formatLimitReason;
     bool configurationSaved = false;
     bool activated = false;
     bool processorWriteActive = false;
     bool splitExecutionActive = false;
     bool keyReady = false;
+    processor_keys::State keyState = processor_keys::State::Unsupported;
     bool previewKeyAssumed = false;
     uint64_t policyRevision = 0;
     uint64_t controlGeneration = 0;
@@ -88,6 +96,7 @@ struct CliRequest {
     std::wstring kind = L"directory";
     std::wstring path;
     std::wstring compression = L"inherit";
+    std::optional<int> compressionLevel;
     std::wstring contentCrypt = L"inherit";
     std::wstring pack = L"inherit";
     std::wstring selfPreview = L"inherit";
@@ -162,6 +171,8 @@ inline bool is_native_server_mode_label(std::wstring const& modeLabel) {
 }
 
 inline std::wstring safe_cli_error(std::string const& raw, DWORD exitCode) {
+    if (raw.find("WPS workspace format already bound") != std::string::npos) return L"wps-format-bound";
+    if (raw.find("outside the synchronization scope") != std::string::npos) return L"outside-sync-scope";
     if (raw.find("managed profile shared master required") != std::string::npos) return L"master-required";
     if (raw.find("transform_crypt_password") != std::string::npos) return L"wps-crypt-password-required";
     if (raw.find("configuration-preview only") != std::string::npos) return L"ordinary-preview-only";
@@ -180,6 +191,12 @@ inline std::wstring safe_cli_error(std::string const& raw, DWORD exitCode) {
 }
 
 inline std::wstring friendly_error(std::wstring const& code) {
+    if (code == L"wps-format-bound")
+        return tr_text(L"This workspace uses a fixed storage format. Set up compression and encryption before syncing a new workspace.",
+                       L"这个工作区的存储格式已固定。请在新工作区首次同步前设置压缩或加密。");
+    if (code == L"outside-sync-scope")
+        return tr_text(L"Include this item in your sync selection before applying a preprocessor.",
+                       L"请先将该项目加入同步范围，再设置前处理器。");
     if (code == L"wps-crypt-password-required")
         return tr_text(L"Content encryption on WPS 365 requires an encryption password (transform_crypt_password) in the WPS storage configuration first.",
                        L"在 WPS 365 上开启内容加密前，请先在 WPS 存储配置中设置加密密码（transform_crypt_password）。");
@@ -250,9 +267,24 @@ inline std::wstring friendly_error(std::wstring const& code) {
                    L"透明预处理策略操作未能完成，请点击“刷新策略”重试。");
 }
 
+inline constexpr int compression_maximum(std::wstring_view algorithm) noexcept {
+    return algorithm == L"zstd" ? 22 : 9;
+}
+
+inline int compression_level(JsonObj const& obj, int fallback, std::wstring_view algorithm) {
+    if (!obj.HasKey(L"compression_level")) return fallback;
+    double level = obj.GetNamedNumber(L"compression_level");
+    // A rule may specify a level while inheriting its algorithm from a parent.
+    const int maximum = algorithm == L"gzip" ? 9 : 22;
+    if (!(level >= fallback && level <= maximum) || level != static_cast<int>(level))
+        throw std::runtime_error("Invalid compression level");
+    return static_cast<int>(level);
+}
+
 inline EffectiveView parse_effective(JsonObj const& eff) {
     EffectiveView out;
     out.compression = json_str(eff, L"compression", L"off");
+    out.compressionLevel = compression_level(eff, 0, out.compression);
     out.contentCrypt = json_bool(eff, L"content_crypt", false);
     out.pack = json_bool(eff, L"pack", false);
     out.selfPreview = json_bool(eff, L"self_preview", false);
@@ -270,6 +302,7 @@ inline EffectiveView parse_effective(JsonObj const& eff) {
 inline JsonObj effective_to_json(EffectiveView const& eff) {
     JsonObj obj;
     obj.Insert(L"compression", JsonVal::CreateStringValue(hstring(eff.compression)));
+    obj.Insert(L"compression_level", JsonVal::CreateNumberValue(eff.compressionLevel));
     obj.Insert(L"content_crypt", JsonVal::CreateBooleanValue(eff.contentCrypt));
     obj.Insert(L"pack", JsonVal::CreateBooleanValue(eff.pack));
     obj.Insert(L"self_preview", JsonVal::CreateBooleanValue(eff.selfPreview));
@@ -285,6 +318,7 @@ inline RuleItem parse_rule(JsonObj const& r) {
     item.kind = json_str(r, L"kind", L"directory");
     item.path = json_str(r, L"path", L"");
     item.compression = json_str(r, L"compression", L"inherit");
+    item.compressionLevel = compression_level(r, -1, item.compression);
     item.contentCrypt = json_str(r, L"content_crypt", L"inherit");
     item.pack = json_str(r, L"pack", L"inherit");
     item.selfPreview = json_str(r, L"self_preview", L"inherit");
@@ -299,6 +333,7 @@ inline JsonObj rule_to_json(RuleItem const& item) {
     obj.Insert(L"kind", JsonVal::CreateStringValue(hstring(item.kind)));
     obj.Insert(L"path", JsonVal::CreateStringValue(hstring(item.path)));
     obj.Insert(L"compression", JsonVal::CreateStringValue(hstring(item.compression)));
+    obj.Insert(L"compression_level", JsonVal::CreateNumberValue(item.compressionLevel));
     obj.Insert(L"content_crypt", JsonVal::CreateStringValue(hstring(item.contentCrypt)));
     obj.Insert(L"pack", JsonVal::CreateStringValue(hstring(item.pack)));
     obj.Insert(L"self_preview", JsonVal::CreateStringValue(hstring(item.selfPreview)));
@@ -323,10 +358,10 @@ inline bool valid_cli_token(std::wstring const& token) {
     return true;
 }
 
-inline std::wstring build_cli_command(fs::path const& executable, CliRequest const& req) {
-    std::wstring command = quote(executable.wstring());
+inline std::wstring build_cli_arguments(CliRequest const& req) {
+    std::wstring command;
     if (req.surface == Surface::ManagedLocal) {
-        command += L" managed-local --state " + quote(req.state.wstring());
+        command += L"managed-local --state " + quote(req.state.wstring());
         switch (req.verb) {
             case CliVerb::Get: command += L" processor-policy-get"; break;
             case CliVerb::SetDefault: command += L" processor-policy-set-default"; break;
@@ -334,7 +369,7 @@ inline std::wstring build_cli_command(fs::path const& executable, CliRequest con
             case CliVerb::RemoveRule: command += L" processor-policy-remove-rule"; break;
         }
     } else {
-        command += L" processor-policy --root " + quote(req.workspace.wstring()) + L" --state " + quote(req.state.wstring());
+        command += L"processor-policy --root " + quote(req.workspace.wstring()) + L" --state " + quote(req.state.wstring());
         if (!req.storageConfig.empty()) {
             command += L" --storage " + quote(req.storageConfig);
         }
@@ -379,6 +414,8 @@ inline std::wstring build_cli_command(fs::path const& executable, CliRequest con
     } else if (req.verb == CliVerb::RemoveRule) {
         command += L" --kind " + req.kind + L" --path " + quote(req.path);
     }
+    if ((req.verb == CliVerb::SetDefault || req.verb == CliVerb::SetRule) && req.compressionLevel)
+        command += L" --compression-level=" + std::to_wstring(*req.compressionLevel);
     if (!req.target.empty() && req.target.find(L'\0') == std::wstring::npos) {
         command += L" --target " + quote(req.target);
     }
@@ -419,9 +456,10 @@ inline IpcFailureKind classify_ipc_failure(std::wstring const& error) {
 }
 
 // OP_PROCESSOR_POLICY request body (field names match `ProcessorPolicyRequest`
-// in src/desktop_ipc.rs).  Mirrors build_cli_command() for the ordinary surface.
-inline std::string build_ipc_policy_request(CliRequest const& req) {
+// in src/desktop_ipc.rs).  Mirrors build_cli_arguments() for the ordinary surface.
+inline std::string build_ipc_policy_request(CliRequest const& req, std::optional<bool> wpsKeyReady = {}) {
     JsonObj obj;
+    if (wpsKeyReady.has_value()) obj.Insert(L"wps_key_ready", JsonVal::CreateBooleanValue(*wpsKeyReady));
     auto str = [&](wchar_t const* key, std::wstring const& value) {
         obj.Insert(key, JsonVal::CreateStringValue(hstring(value)));
     };
@@ -464,6 +502,8 @@ inline std::string build_ipc_policy_request(CliRequest const& req) {
         str(L"kind", req.kind);
         str(L"path", req.path);
     }
+    if ((req.verb == CliVerb::SetDefault || req.verb == CliVerb::SetRule) && req.compressionLevel)
+        obj.Insert(L"compression_level", JsonVal::CreateNumberValue(*req.compressionLevel));
     if (!req.target.empty() && req.target.find(L'\0') == std::wstring::npos) str(L"target", req.target);
     return winrt::to_string(obj.Stringify());
 }
@@ -474,7 +514,13 @@ inline std::string build_ipc_policy_request(CliRequest const& req) {
 inline PolicySnapshot run_ipc(CliRequest const& req) {
     std::string request;
     try {
-        request = build_ipc_policy_request(req);
+        std::optional<bool> keyReady;
+        if (!req.storageConfig.empty() && req.verb != CliVerb::Get) {
+            auto state = processor_keys::query(req.storageConfig);
+            if (state != processor_keys::State::Unsupported && state != processor_keys::State::External)
+                keyReady = state == processor_keys::State::Ready;
+        }
+        request = build_ipc_policy_request(req, keyReady);
     } catch (...) {
         return fail_snapshot(L"ipc-unavailable");
     }
@@ -483,7 +529,13 @@ inline PolicySnapshot run_ipc(CliRequest const& req) {
     const bool ok = desktop_ipc::processor_policy_json(request, response, error, 60000);
     if (!request.empty()) SecureZeroMemory(request.data(), request.size());
     if (ok) {
-        return parse_policy_receipt(response);
+        auto snap = parse_policy_receipt(response);
+        if (snap.success && snap.executionScope == L"wps_storage_transforms" && !req.storageConfig.empty()) {
+            snap.keyState = processor_keys::query(req.storageConfig);
+            if (snap.keyState != processor_keys::State::Unsupported && snap.keyState != processor_keys::State::External)
+                snap.keyReady = snap.keyState == processor_keys::State::Ready;
+        }
+        return snap;
     }
     switch (classify_ipc_failure(error)) {
         case IpcFailureKind::Transport:
@@ -539,175 +591,41 @@ inline PolicySnapshot run_cli(CliRequest const& req, std::wstring master = L"") 
     auto executable = executable_dir() / L"cloudsync.exe";
     if (!fs::is_regular_file(executable)) return fail_snapshot(L"companion-unavailable");
 
-    std::wstring command = build_cli_command(executable, req);
+    auto arguments = build_cli_arguments(req);
 
-    auto ordinary = child_environment(L"");
-    managed_local_manual::BlockWipe ordinaryWipe{ordinary};
-    constexpr wchar_t const* allowed[] = {
-        L"SystemRoot=", L"WINDIR=", L"PATH=", L"TEMP=", L"TMP=", L"USERPROFILE=",
-        L"LOCALAPPDATA=", L"APPDATA=", L"PROGRAMDATA=", L"SystemDrive=", L"HOMEDRIVE=", L"HOMEPATH="
-    };
-    std::vector<wchar_t> env;
-    managed_local_manual::BlockWipe envWipe{env};
-    std::vector<std::wstring> entries;
-    struct EntriesWipe {
-        std::vector<std::wstring>& items;
-        ~EntriesWipe() {
-            for (auto& entry : items)
-                if (!entry.empty()) SecureZeroMemory(entry.data(), entry.size() * sizeof(wchar_t));
-        }
-    } entriesWipe{entries};
-
-    for (auto p = ordinary.data(); *p; p += wcslen(p) + 1) {
-        if (std::any_of(std::begin(allowed), std::end(allowed), [&](auto prefix) {
-                return _wcsnicmp(p, prefix, wcslen(prefix)) == 0;
-            })) {
-            entries.emplace_back(p);
-        }
-    }
-    std::wstring variable;
-    managed_master_cache::Wipe variableWipe{variable};
-    if (req.surface == Surface::ManagedLocal) {
-        variable = std::wstring(L"CLOUDSYNC_MANAGED_MASTER=") + master;
-        entries.push_back(variable);
-    }
-    std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) {
-        return _wcsicmp(a.c_str(), b.c_str()) < 0;
-    });
-    for (auto const& item : entries) {
-        env.insert(env.end(), item.begin(), item.end());
-        env.push_back(0);
-    }
-    env.push_back(0);
-
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    managed_local_manual::Handle outReader, outWriter, errReader, errWriter, input;
-    if (!CreatePipe(&outReader.value, &outWriter.value, &sa, 0) || !SetHandleInformation(outReader.value, HANDLE_FLAG_INHERIT, 0))
-        return fail_snapshot(L"child-pipe-failed");
-    if (!CreatePipe(&errReader.value, &errWriter.value, &sa, 0) || !SetHandleInformation(errReader.value, HANDLE_FLAG_INHERIT, 0))
-        return fail_snapshot(L"child-pipe-failed");
-    input.value = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    if (input.value == INVALID_HANDLE_VALUE) return fail_snapshot(L"child-input-failed");
-
-    STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = input.value;
-    startup.StartupInfo.hStdOutput = outWriter.value;
-    startup.StartupInfo.hStdError = errWriter.value;
-    SIZE_T required = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &required);
-    if (!required) return fail_snapshot(L"child-handle-restriction-failed");
-    std::vector<unsigned char> buffer(required);
-    startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-    if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &required))
-        return fail_snapshot(L"child-handle-restriction-failed");
-    struct Attributes {
-        LPPROC_THREAD_ATTRIBUTE_LIST value;
-        ~Attributes() { DeleteProcThreadAttributeList(value); }
-    } attributes{startup.lpAttributeList};
-    HANDLE inherited[] = {input.value, outWriter.value, errWriter.value};
-    if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), nullptr, nullptr))
-        return fail_snapshot(L"child-handle-restriction-failed");
-
-    PROCESS_INFORMATION pi{};
-    managed_local_manual::Handle child, thread;
-    BOOL started = CreateProcessW(
-        executable.c_str(), command.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        env.data(), executable.parent_path().c_str(), &startup.StartupInfo, &pi);
-    DWORD spawnError = started ? 0 : GetLastError();
-    SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
-    if (!variable.empty()) SecureZeroMemory(variable.data(), variable.size() * sizeof(wchar_t));
-    for (auto& entry : entries)
-        if (!entry.empty()) SecureZeroMemory(entry.data(), entry.size() * sizeof(wchar_t));
+    decision_process::Environment environment(child_environment(L""), {}, master);
+    auto& env = environment.block;
     if (!master.empty()) SecureZeroMemory(master.data(), master.size() * sizeof(wchar_t));
-    if (!started) return fail_snapshot(L"child-start-" + std::to_wstring(spawnError));
 
-    child.value = pi.hProcess;
-    thread.value = pi.hThread;
-    CloseHandle(outWriter.value);
-    outWriter.value = nullptr;
-    CloseHandle(errWriter.value);
-    errWriter.value = nullptr;
-
-    auto deadline = GetTickCount64() + 60000ULL;
-    std::string rawOut, rawErr;
-    bool readFailed = false, tooLarge = false, timedOut = false;
-
-    auto drain_pipe = [&](HANDLE pipe, std::string& dest, size_t maxBytes, bool trackTooLarge) -> bool {
-        for (;;) {
-            DWORD available = 0;
-            if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
-                DWORD err = GetLastError();
-                if (err != ERROR_BROKEN_PIPE && err != ERROR_PIPE_NOT_CONNECTED) {
-                    readFailed = true;
-                }
-                return false;
-            }
-            if (available == 0) return true;
-            char chunk[4096]{};
-            DWORD n = 0;
-            if (!ReadFile(pipe, chunk, std::min<DWORD>(available, sizeof(chunk)), &n, nullptr)) {
-                DWORD err = GetLastError();
-                if (err != ERROR_BROKEN_PIPE) readFailed = true;
-                return false;
-            }
-            if (n == 0) return true;
-            if (dest.size() + n <= maxBytes && (!trackTooLarge || !tooLarge)) {
-                dest.append(chunk, n);
-            } else if (trackTooLarge) {
-                tooLarge = true;
-            } else if (dest.size() < maxBytes) {
-                dest.append(chunk, maxBytes - dest.size());
-            }
-            SecureZeroMemory(chunk, sizeof(chunk));
-        }
-    };
-
-    auto drain_available = [&]() -> bool {
-        bool okOut = drain_pipe(outReader.value, rawOut, 2u * 1024u * 1024u, true);
-        bool okErr = drain_pipe(errReader.value, rawErr, 256u * 1024u, false);
-        return okOut && okErr;
-    };
-
-    for (;;) {
-        if (GetTickCount64() >= deadline) {
-            timedOut = true;
-            break;
-        }
-        if (!drain_available() && readFailed) break;
-        if (WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0) {
-            // Fast-exit pipe-drain fix: child may have written and closed its pipes
-            // between the previous PeekNamedPipe and WaitForSingleObject. Drain every
-            // remaining readable byte from both stdout and stderr.
-            drain_available();
-            break;
-        }
-        Sleep(12);
-    }
-    bool mutationUncertain = false;
-    if (readFailed || timedOut) {
-        if (req.verb == CliVerb::Get) {
-            TerminateProcess(child.value, 1);
-            WaitForSingleObject(child.value, 2000);
-        } else {
-            WaitForSingleObject(child.value, 2000);
-            mutationUncertain = true;
-        }
-    }
-    DWORD exitCode = 1;
-    if (!mutationUncertain && !GetExitCodeProcess(child.value, &exitCode)) readFailed = true;
+    process_runner::RunOptions opts;
+    opts.working_directory = executable.parent_path();
+    opts.timeout = std::chrono::seconds{60};
+    opts.stderr_mode = process_runner::StderrMode::SeparatePipe;
+    opts.max_stdout_bytes = 2u * 1024u * 1024u;
+    opts.max_stderr_bytes = 256u * 1024u;
+    opts.allow_stderr_truncation = true;
+    opts.terminate_on_interrupt = req.verb == CliVerb::Get;
+    auto result = process_runner::run_process(executable, arguments, env, opts);
+    auto& rawOut = result.stdout_bytes;
+    auto& rawErr = result.stderr_bytes;
     struct RawWipe {
         std::string& value;
         ~RawWipe() { if (!value.empty()) SecureZeroMemory(value.data(), value.size()); }
     } rawOutWipe{rawOut}, rawErrWipe{rawErr};
 
-    if (mutationUncertain) return fail_snapshot(L"mutation-uncertain");
-    if (timedOut) return fail_snapshot(L"operation-interrupted");
-    if (readFailed) return fail_snapshot(L"child-read-failed");
-    if (tooLarge) return fail_snapshot(L"result-too-large");
-    if (exitCode != 0) return fail_snapshot(safe_cli_error(!rawErr.empty() ? rawErr : rawOut, exitCode));
+    if (result.launch_failed) {
+        if (result.input_setup_failed) return fail_snapshot(L"child-input-failed");
+        if (result.pipe_setup_failed) return fail_snapshot(L"child-pipe-failed");
+        if (result.handle_restriction_failed) return fail_snapshot(L"child-handle-restriction-failed");
+        return fail_snapshot(L"child-start-" + std::to_wstring(result.win32_error));
+    }
+    if (result.timed_out || result.cancelled || result.win32_error) {
+        if (req.verb != CliVerb::Get) return fail_snapshot(L"mutation-uncertain");
+        if (result.timed_out || result.cancelled) return fail_snapshot(L"operation-interrupted");
+        return fail_snapshot(L"child-read-failed");
+    }
+    if (result.truncated) return fail_snapshot(L"result-too-large");
+    if (result.exit_code != 0) return fail_snapshot(safe_cli_error(!rawErr.empty() ? rawErr : rawOut, result.exit_code));
     return parse_policy_receipt(rawOut);
 }
 
@@ -724,6 +642,11 @@ inline PolicySnapshot parse_policy_receipt(std::string const& rawOut) {
         snap.failure.clear();
         snap.surface = json_str(json, L"surface");
         snap.executionScope = json_str(json, L"execution_scope");
+        snap.processorMask = static_cast<unsigned>(json_u64(json, L"processor_mask")) & 31u;
+        snap.formatBound = json_bool(json, L"format_bound", false);
+        snap.formatEditable = json_bool(json, L"format_editable", !snap.formatBound);
+        snap.compressionLevelEditable = json_bool(json, L"compression_level_editable", !snap.formatBound);
+        snap.formatLimitReason = json_str(json, L"format_limit_reason", L"");
         snap.configurationSaved = json_bool(json, L"configuration_saved", false);
         snap.activated = json_bool(json, L"activated", false);
         snap.processorWriteActive = json_bool(json, L"processor_write_active", snap.activated);
@@ -955,12 +878,156 @@ inline std::wstring format_split_label(std::wstring const& mode) {
     if (mode == L"inherit") return tr_text(L"inherit", L"继承");
     return tr_text(L"off", L"关闭");
 }
-inline std::wstring format_comp_label(std::wstring const& comp) {
-    if (comp == L"gzip") return L"Gzip";
-    if (comp == L"zstd") return L"Zstd";
-    if (comp == L"inherit") return tr_text(L"inherit", L"继承");
+inline int recommended_level(std::wstring_view comp) {
+    return comp == L"gzip" ? 6 : 3;
+}
+inline std::wstring format_comp_label(std::wstring const& comp, int level) {
+    if (comp == L"gzip" || comp == L"zstd") {
+        std::wstring label = comp == L"gzip" ? L"Gzip" : L"Zstd";
+        if (level < 0) return label + tr_text(L" (inherited level)", L"（继承等级）");
+        return label + L" " + std::to_wstring(level ? level : recommended_level(comp));
+    }
+    if (comp == L"inherit") {
+        if (level > 0) return tr_text(L"inherit algorithm, level ", L"继承算法，等级 ") + std::to_wstring(level);
+        if (level == 0) return tr_text(L"inherit algorithm, default level", L"继承算法，默认等级");
+        return tr_text(L"inherit", L"继承");
+    }
     return tr_text(L"off (raw)", L"关闭（原始）");
 }
+
+struct CompressionParent {
+    std::wstring algorithm = L"off";
+    int level = 0;
+};
+
+// Resolve the saved parent, excluding the exact rule being edited. Algorithm
+// and strength can be supplied by different ancestors in any snapshot order.
+inline CompressionParent compression_parent(PolicySnapshot const& snapshot, std::wstring path) {
+    CompressionParent parent{snapshot.defaults.compression, snapshot.defaults.compressionLevel};
+    std::replace(path.begin(), path.end(), L'\\', L'/');
+    auto first = path.find_first_not_of(L" \t\r\n/");
+    if (first == std::wstring::npos) return parent;
+    path = path.substr(first, path.find_last_not_of(L" \t\r\n/") - first + 1);
+    size_t algorithmDepth = 0, levelDepth = 0;
+    for (auto const& rule : snapshot.rules) {
+        auto depth = rule.path.size();
+        if (rule.kind != L"directory" || !depth || depth >= path.size() || path[depth] != L'/') continue;
+        auto n = static_cast<int>(depth);
+        if (CompareStringOrdinal(rule.path.data(), n, path.data(), n, TRUE) != CSTR_EQUAL) continue;
+        if (depth > algorithmDepth && rule.compression != L"inherit") {
+            parent.algorithm = rule.compression;
+            algorithmDepth = depth;
+        }
+        if (depth > levelDepth && rule.compressionLevel >= 0) {
+            parent.level = rule.compressionLevel;
+            levelDepth = depth;
+        }
+    }
+    return parent;
+}
+
+// The wire distinguishes an inherited level (-1) from the algorithm default
+// (0). Keep those sentinels out of the slider's keyboard and tooltip range.
+struct CompressionLevelEditor {
+    StackPanel body;
+    TextBlock caption;
+    Slider slider;
+    Button recommended;
+    Button inherit{nullptr};
+    std::wstring algorithm;
+    CompressionParent parent;
+    int level = 0;
+    bool updating = false;
+
+    void set_enabled(bool enabled) {
+        slider.IsEnabled(enabled);
+        recommended.IsEnabled(enabled);
+        if (inherit) inherit.IsEnabled(enabled);
+    }
+
+    void set_parent(CompressionParent value) {
+        if (parent.algorithm == value.algorithm && parent.level == value.level) return;
+        parent = std::move(value);
+        if (algorithm == L"inherit" || level < 0) load(algorithm, level);
+    }
+
+    void load(std::wstring const& comp, int value) {
+        algorithm = comp;
+        auto const& effective = comp == L"inherit" ? parent.algorithm : comp;
+        int maximum = compression_maximum(effective);
+        bool enabled = effective == L"gzip" || effective == L"zstd";
+        if (enabled && value > maximum) value = comp == L"inherit" ? -1 : 0;
+        level = value;
+        body.Visibility(enabled ? Visibility::Visible : Visibility::Collapsed);
+        if (!enabled) return;
+        auto suggested = recommended_level(effective);
+        auto resolved = value < 0 ? parent.level : value;
+        auto displayed = resolved > 0 && resolved <= maximum ? resolved : suggested;
+        // Maximum can synchronously change Value when switching to Gzip.
+        updating = true;
+        slider.Maximum(maximum);
+        slider.Value(displayed);
+        updating = false;
+        auto label = format_comp_label(effective, displayed);
+        if (value < 0) label += tr_text(L" · inherited level", L" · 继承等级");
+        if (displayed >= 20) label += tr_text(L" · Uses more memory", L" · 占用更多内存");
+        caption.Text(hstring(label));
+        recommended.Content(box_value(hstring(tr_text(L"Default ", L"推荐 ")+std::to_wstring(suggested))));
+        Automation::AutomationProperties::SetName(slider, hstring(
+            label+tr_text(L", compression level", L"，压缩等级")));
+    }
+    static std::shared_ptr<CompressionLevelEditor> create(
+        ComboBox const& box, wchar_t const* id, bool rule, bool quick = false) {
+        auto editor = std::make_shared<CompressionLevelEditor>();
+        std::weak_ptr<CompressionLevelEditor> weak = editor;
+        auto& e = *editor;
+        e.body.Spacing(4);
+        e.caption.TextWrapping(TextWrapping::Wrap);
+        e.caption.FontSize(13);
+        e.caption.LineHeight(20);
+        e.body.Children().Append(e.caption);
+        e.slider.Minimum(1);
+        e.slider.Maximum(compression_maximum(L"gzip"));
+        e.slider.StepFrequency(1);
+        e.slider.SmallChange(1);
+        e.slider.LargeChange(1);
+        e.slider.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(e.slider, id);
+        e.slider.ValueChanged([weak](auto&&, auto const& args) {
+            if (auto live=weak.lock(); live && !live->updating)
+                live->load(live->algorithm, static_cast<int>(args.NewValue()+0.5));
+        });
+        e.body.Children().Append(e.slider);
+        StackPanel actions;
+        actions.Orientation(Orientation::Horizontal);
+        actions.Spacing(8);
+        e.recommended.Padding({10,5,10,5});
+        e.recommended.Click([weak](auto&&,auto&&) {
+            if (auto live=weak.lock()) live->load(live->algorithm,0);
+        });
+        actions.Children().Append(e.recommended);
+        if (rule) {
+            e.inherit=Button();
+            e.inherit.Padding({10,5,10,5});
+            e.inherit.Content(box_value(hstring(tr_text(L"Inherit",L"继承等级"))));
+            e.inherit.Click([weak](auto&&,auto&&) {
+                if (auto live=weak.lock()) live->load(live->algorithm,-1);
+            });
+            actions.Children().Append(e.inherit);
+        }
+        e.body.Children().Append(actions);
+        box.SelectionChanged([weak,rule,quick](auto const& sender,auto&&) {
+            if (auto live=weak.lock()) {
+                int idx=sender.template as<ComboBox>().SelectedIndex();
+                if (quick && (idx==2 || idx==3)) idx=5-idx;
+                auto token=rule?compression_rule_token(idx):compression_default_token(idx);
+                live->load(token,token==L"inherit"?-1:0);
+            }
+        });
+        e.load(rule?L"inherit":L"off",rule?-1:0);
+        return editor;
+    }
+};
 inline std::wstring format_tri_label(std::wstring const& v) {
     if (v == L"on") return tr_text(L"on", L"开启");
     if (v == L"off") return tr_text(L"off", L"关闭");
@@ -1069,7 +1136,7 @@ inline std::wstring format_defaults_summary(EffectiveView const& e) {
     if (is_split_configured_mode(e.splitMode)) {
         splitDesc += L" (" + format_split_sizing_summary(e.splitThresholdBytes, e.splitPartBytes) + L")";
     }
-    return tr_text(L"Compression: ", L"默认压缩：") + format_comp_label(e.compression) +
+    return tr_text(L"Compression: ", L"默认压缩：") + format_comp_label(e.compression,e.compressionLevel) +
         tr_text(L" · Encryption: ", L" · 内容加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" · Data Pack: ", L" · 小文件打包：") + (e.pack ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" · Preview: ", L" · 缩略图路由：") + format_preview_route(e.previewRoute) +
@@ -1091,7 +1158,7 @@ inline std::wstring format_effective_summary(TargetView const& t) {
         splitDesc += L" (" + format_split_sizing_summary(e.splitThresholdBytes, e.splitPartBytes) + L")";
     }
     return subject +
-        tr_text(L"Compression: ", L"压缩：") + format_comp_label(e.compression) +
+        tr_text(L"Compression: ", L"压缩：") + format_comp_label(e.compression,e.compressionLevel) +
         tr_text(L" → Encryption: ", L" → 加密：") + (e.contentCrypt ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" → Pack: ", L" → 打包：") + (e.pack ? tr_text(L"on", L"开启") : tr_text(L"off", L"关闭")) +
         tr_text(L" · Split: ", L" · 分块：") + splitDesc +
@@ -1109,7 +1176,7 @@ inline std::wstring format_rule_detail(RuleItem const& r) {
     if (is_split_configured_mode(r.splitMode)) {
         splitDesc += L" (" + format_split_sizing_summary(r.splitThresholdBytes, r.splitPartBytes) + L")";
     }
-    return tr_text(L"Compression: ", L"压缩：") + format_comp_label(r.compression) +
+    return tr_text(L"Compression: ", L"压缩：") + format_comp_label(r.compression,r.compressionLevel) +
         tr_text(L" · Crypt: ", L" · 加密：") + format_tri_label(r.contentCrypt) +
         tr_text(L" · Pack: ", L" · 打包：") + format_tri_label(r.pack) +
         tr_text(L" · Preview: ", L" · 缩略图：") + format_tri_label(r.selfPreview) +
@@ -1307,6 +1374,8 @@ inline StackPanel make_toggle_tile(
     return tile;
 }
 
+#include "processor_key_ui.h"
+
 struct EditorState : std::enable_shared_from_this<EditorState> {
     bool embedded = false;
     Surface surface = Surface::OrdinaryWorkspace;
@@ -1356,7 +1425,11 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
 
     // Card 1: Workspace default preprocessors
     ComboBox defaultCompression{nullptr};
+    std::shared_ptr<CompressionLevelEditor> defaultLevel;
     ToggleSwitch defaultCrypt{nullptr};
+    std::shared_ptr<ContentKeyPanel> keyPanel;
+    bool focusKeyPending = false;
+    bool loadingCrypt = false;
     ToggleSwitch defaultPack{nullptr};
     ToggleSwitch defaultPreview{nullptr};
     ComboBox defaultSplit{nullptr};
@@ -1372,6 +1445,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     Button browseFolderBtn{nullptr};
     Button browseFileBtn{nullptr};
     ComboBox ruleCompression{nullptr};
+    std::shared_ptr<CompressionLevelEditor> ruleLevel;
     ComboBox ruleCrypt{nullptr};
     ComboBox rulePack{nullptr};
     ComboBox rulePreview{nullptr};
@@ -1427,7 +1501,10 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         statusText = nullptr;
         readonlyDefaultsSummary = nullptr;
         defaultCompression = nullptr;
+        defaultLevel.reset();
         defaultCrypt = nullptr;
+        if (keyPanel) keyPanel->clear_inputs();
+        keyPanel.reset();
         defaultPack = nullptr;
         defaultPreview = nullptr;
         defaultSplit = nullptr;
@@ -1441,6 +1518,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         browseFolderBtn = nullptr;
         browseFileBtn = nullptr;
         ruleCompression = nullptr;
+        ruleLevel.reset();
         ruleCrypt = nullptr;
         rulePack = nullptr;
         rulePreview = nullptr;
@@ -1532,7 +1610,20 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         }
 
         if (scopeText) {
-            scopeText.Text(hstring(format_execution_scope_message(surface, modeLabel, storageConfig, execScope)));
+            auto description = format_execution_scope_message(surface, modeLabel, storageConfig, execScope);
+            if (snap && snap->formatLimitReason == L"wps-format-bound")
+                description = snap->compressionLevelEditable
+                    ? tr_text(L"The storage format is fixed. You can change the level of existing compression for future writes.",
+                              L"存储格式已固定。可以调整已有压缩算法的等级，供后续写入使用。")
+                    : tr_text(L"The storage format is fixed. This workspace has no adjustable compression level.",
+                              L"存储格式已固定。此工作区没有可调整的压缩等级。");
+            else if (snap && snap->formatLimitReason == L"wps-original-recovery")
+                description = tr_text(L"Original file recovery requires unmodified file contents. Compression and encryption are unavailable.",
+                                      L"原始文件恢复需要保持文件内容不变，无法开启压缩和加密。");
+            else if (snap && snap->formatLimitReason == L"configuration-only")
+                description = tr_text(L"This storage supports policy preview only. Changes are unavailable.",
+                                      L"此存储仅支持预览策略，无法更改设置。");
+            scopeText.Text(hstring(description));
         }
         if (scopeBar) {
             scopeBar.Severity(InfoBarSeverity::Informational);
@@ -1595,27 +1686,35 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             if (btn) btn.IsEnabled(!value && configured);
         }
         bool canMutate = !value && configured && qualifiedSnapshot;
-        for (auto const& btn : {saveDefaultBtn, saveRuleBtn, resetRuleBtn}) {
-            if (btn) btn.IsEnabled(canMutate);
-        }
-        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(canMutate && ruleList && ruleList.SelectedIndex() >= 0);
-        if (defaultCompression) defaultCompression.IsEnabled(canMutate);
-        if (defaultCrypt) defaultCrypt.IsEnabled(canMutate);
-        if (defaultPack) defaultPack.IsEnabled(canMutate);
-        if (defaultPreview) defaultPreview.IsEnabled(canMutate);
-        if (defaultSplit) defaultSplit.IsEnabled(canMutate);
-        if (defaultSplitPartMib) defaultSplitPartMib.IsEnabled(canMutate);
-        if (defaultSplitThresholdMib) defaultSplitThresholdMib.IsEnabled(canMutate);
+        bool canFormat = canMutate && lastSnapshot.formatEditable;
+        bool canLevel = canMutate && lastSnapshot.compressionLevelEditable;
+        bool supportsExtra = canFormat && lastSnapshot.executionScope != L"wps_storage_transforms";
+        if (saveDefaultBtn) saveDefaultBtn.IsEnabled(canFormat || (canLevel &&
+            (lastSnapshot.defaults.compression == L"gzip" || lastSnapshot.defaults.compression == L"zstd")));
+        if (saveRuleBtn) saveRuleBtn.IsEnabled(canFormat || canLevel);
+        if (resetRuleBtn) resetRuleBtn.IsEnabled(canFormat);
+        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(canFormat && ruleList && ruleList.SelectedIndex() >= 0);
+        if (defaultCompression) defaultCompression.IsEnabled(canMutate && lastSnapshot.formatEditable);
+        if (defaultLevel) defaultLevel->set_enabled(canMutate && lastSnapshot.compressionLevelEditable);
+        if (defaultCrypt) defaultCrypt.IsEnabled(canMutate && lastSnapshot.formatEditable);
+        if (keyPanel) keyPanel->set_enabled(!value && configured);
+        if (!value && configured && focusKeyPending && !pendingRefresh) focus_content_key();
+        if (defaultPack) defaultPack.IsEnabled(supportsExtra);
+        if (defaultPreview) defaultPreview.IsEnabled(supportsExtra);
+        if (defaultSplit) defaultSplit.IsEnabled(supportsExtra);
+        if (defaultSplitPartMib) defaultSplitPartMib.IsEnabled(supportsExtra);
+        if (defaultSplitThresholdMib) defaultSplitThresholdMib.IsEnabled(supportsExtra);
         if (ruleKind) ruleKind.IsEnabled(!value && configured);
         if (rulePath) rulePath.IsEnabled(!value && configured);
         if (previewPathInput) previewPathInput.IsEnabled(!value && configured);
-        if (ruleCompression) ruleCompression.IsEnabled(canMutate);
-        if (ruleCrypt) ruleCrypt.IsEnabled(canMutate);
-        if (rulePack) rulePack.IsEnabled(canMutate);
-        if (rulePreview) rulePreview.IsEnabled(canMutate);
-        if (ruleSplit) ruleSplit.IsEnabled(canMutate);
-        if (ruleSplitPartMib) ruleSplitPartMib.IsEnabled(canMutate);
-        if (ruleSplitThresholdMib) ruleSplitThresholdMib.IsEnabled(canMutate);
+        if (ruleCompression) ruleCompression.IsEnabled(canMutate && lastSnapshot.formatEditable);
+        if (ruleLevel) ruleLevel->set_enabled(canMutate && lastSnapshot.compressionLevelEditable);
+        if (ruleCrypt) ruleCrypt.IsEnabled(canMutate && lastSnapshot.formatEditable);
+        if (rulePack) rulePack.IsEnabled(supportsExtra);
+        if (rulePreview) rulePreview.IsEnabled(supportsExtra);
+        if (ruleSplit) ruleSplit.IsEnabled(supportsExtra);
+        if (ruleSplitPartMib) ruleSplitPartMib.IsEnabled(supportsExtra);
+        if (ruleSplitThresholdMib) ruleSplitThresholdMib.IsEnabled(supportsExtra);
         if (ruleList) ruleList.IsEnabled(!value && configured);
     }
 
@@ -1648,8 +1747,41 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     void load_rule_into_form(RuleItem const& item) {
         if (ruleKind) ruleKind.SelectedIndex(item.kind == L"file" ? 1 : 0);
         if (rulePath) rulePath.Text(hstring(item.path));
+        load_rule_options(item);
+    }
+
+    void update_rule_parent() {
+        if (!rulePath || !ruleLevel) return;
+        auto typed = std::wstring(rulePath.Text());
+        if (!lastSnapshot.formatEditable && lastSnapshot.compressionLevelEditable) {
+            // A fixed format still allows a level-only override. Never copy
+            // disabled algorithm/encryption choices from the previous path.
+            std::replace(typed.begin(), typed.end(), L'\\', L'/');
+            auto first = typed.find_first_not_of(L" \t\r\n/");
+            if (first != std::wstring::npos)
+                typed = typed.substr(first, typed.find_last_not_of(L" \t\r\n/") - first + 1);
+            RuleItem inherited;
+            inherited.path = typed;
+            auto found = std::find_if(lastSnapshot.rules.begin(), lastSnapshot.rules.end(), [&](auto const& item) {
+                return CompareStringOrdinal(item.path.c_str(), -1, typed.c_str(), -1, TRUE) == CSTR_EQUAL;
+            });
+            if (found != lastSnapshot.rules.end() && ruleKind)
+                ruleKind.SelectedIndex(found->kind == L"file" ? 1 : 0);
+            load_rule_options(found != lastSnapshot.rules.end() ? *found : inherited);
+            if (saveRuleBtn) saveRuleBtn.IsEnabled(!busy && qualifiedSnapshot && !typed.empty() &&
+                ruleLevel->body.Visibility()==Visibility::Visible);
+        } else ruleLevel->set_parent(compression_parent(lastSnapshot, typed));
+    }
+
+    void load_rule_options(RuleItem const& item) {
+        if (ruleLevel) ruleLevel->set_parent(compression_parent(lastSnapshot, item.path));
         if (ruleCompression) ruleCompression.SelectedIndex(compression_rule_index(item.compression));
-        if (ruleCrypt) ruleCrypt.SelectedIndex(tri_bool_index(item.contentCrypt));
+        if (ruleLevel) ruleLevel->load(item.compression, item.compressionLevel);
+        if (ruleCrypt) {
+            loadingCrypt = true;
+            ruleCrypt.SelectedIndex(tri_bool_index(item.contentCrypt));
+            loadingCrypt = false;
+        }
         if (rulePack) rulePack.SelectedIndex(tri_bool_index(item.pack));
         if (rulePreview) rulePreview.SelectedIndex(tri_bool_index(item.selfPreview));
         if (ruleSplit) ruleSplit.SelectedIndex(split_rule_index(item.splitMode));
@@ -1745,7 +1877,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         }
         if (matchIdx >= 0) ruleList.SelectedIndex(matchIdx);
         suppressRuleSelection = false;
-        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!busy && qualifiedSnapshot && ruleList.SelectedIndex() >= 0);
+        if (removeSelectedBtn) removeSelectedBtn.IsEnabled(!busy && qualifiedSnapshot && lastSnapshot.formatEditable && ruleList.SelectedIndex() >= 0);
     }
 
     void render_target_preview(TargetView const& t) {
@@ -1835,7 +1967,12 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (readonlyDefaultsSummary) readonlyDefaultsSummary.Text(hstring(format_defaults_summary(snap.defaults)));
 
         if (defaultCompression) defaultCompression.SelectedIndex(compression_default_index(snap.defaults.compression));
-        if (defaultCrypt) defaultCrypt.IsOn(snap.defaults.contentCrypt);
+        if (defaultLevel) defaultLevel->load(snap.defaults.compression, snap.defaults.compressionLevel);
+        if (defaultCrypt) {
+            loadingCrypt = true;
+            defaultCrypt.IsOn(snap.defaults.contentCrypt);
+            loadingCrypt = false;
+        }
         if (defaultPack) defaultPack.IsOn(snap.defaults.pack);
         if (defaultPreview) defaultPreview.IsOn(snap.defaults.selfPreview);
         if (defaultSplit) defaultSplit.SelectedIndex(split_default_index(snap.defaults.splitMode));
@@ -1850,6 +1987,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         update_split_sizing_visibility();
 
         currentRules = snap.rules;
+        update_rule_parent();
         render_rule_list(currentRules);
 
         if (snap.target.present && syncFormToTarget) {
@@ -1880,6 +2018,100 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             }
         }
         render_target_preview(snap.target);
+    }
+
+    void focus_content_key() {
+        if (!keyPanel) return;
+        focusKeyPending = busy;
+        if (busy) return;
+        if (keyPanel->state == processor_keys::State::Ready) {
+            keyPanel->backup.Focus(FocusState::Programmatic);
+            keyPanel->backup.StartBringIntoView();
+        } else if (keyPanel->state == processor_keys::State::External) {
+            keyPanel->status.StartBringIntoView();
+        } else if (keyPanel->state == processor_keys::State::Unsupported) {
+            if (defaultCrypt) defaultCrypt.StartBringIntoView();
+        } else keyPanel->ready_or_guide();
+    }
+
+    winrt::fire_and_forget key_action(KeyAction action, std::shared_ptr<KeyInput> input) {
+        auto self = shared_from_this();
+        winrt::apartment_context uiThread;
+        if (closed || busy || !is_configured() || !keyPanel || !keyPanel->can(action) ||
+            storageConfig.empty() || surface != Surface::OrdinaryWorkspace) co_return;
+        auto epoch = requestEpoch;
+        auto storage = storageConfig;
+        auto root = workspace.wstring(), index = stateDir.wstring();
+        auto expected = keyPanel->state;
+        const bool boundFormat = qualifiedSnapshot && lastSnapshot.formatBound;
+        const bool localOnly = keyPanel->localOnly;
+        mutating = true;
+        set_busy(true);
+        std::wstring file;
+        if (action != KeyAction::Setup) file = processor_keys::picker(ownerHwnd, action == KeyAction::Export);
+        // The picker can dispatch messages. Check the binding again afterwards.
+        bool cancelled = action != KeyAction::Setup && file.empty();
+        if (closed) co_return;
+        if (storage != storageConfig || root != workspace.native() || index != stateDir.native() ||
+            requestEpoch != epoch || !keyPanel || !keyPanel->can(action)) cancelled = true;
+        bool success = false;
+        bool localAfter = false;
+        auto observed = expected;
+        if (!cancelled) {
+            co_await winrt::resume_background();
+            if (processor_keys::query(storage) == expected &&
+                (!localOnly || expected != processor_keys::State::Empty || processor_keys::preparable(storage))) {
+                if (action == KeyAction::Setup)
+                    success = processor_keys::set(storage, input->password, input->salt, index, root);
+                else if (action == KeyAction::Export)
+                    success = processor_keys::backup(storage, input->password, file, root);
+                else
+                    success = processor_keys::restore(storage, input->password, file, root, index);
+            }
+            input->clear();
+            observed = processor_keys::query(storage);
+            localAfter = boundFormat && (observed == processor_keys::State::Empty ||
+                observed == processor_keys::State::Ready) && processor_keys::preparable(storage);
+            co_await uiThread;
+        }
+        input->clear();
+        if (closed) co_return;
+        set_busy(false);
+        if (!cancelled && epoch == requestEpoch && storage == storageConfig && keyPanel) {
+            keyPanel->update(observed, lastSnapshot.formatBound || !qualifiedSnapshot, localAfter);
+            if (qualifiedSnapshot && observed != processor_keys::State::Unsupported && observed != processor_keys::State::External) {
+                lastSnapshot.keyState = observed;
+                lastSnapshot.keyReady = observed == processor_keys::State::Ready;
+                update_header_badges(&lastSnapshot, HeaderLoadState::Loaded);
+            }
+            if (success && observed == processor_keys::State::Ready) {
+                auto message = action == KeyAction::Export
+                    ? tr_text(L"Encrypted key backup saved. Keep the backup password separately.", L"已导出加密备份。请将备份密码分开保管。")
+                    : localAfter && expected == processor_keys::State::Empty
+                    ? ContentKeyPanel::local_key_saved()
+                    : action == KeyAction::Restore
+                    ? tr_text(L"Key restored. Reconnect to use it for sync.", L"密钥已恢复。重新连接后，同步将使用此密钥。")
+                    : tr_text(L"Key saved. Export a backup before enabling encryption. Reconnect to use the key for sync.",
+                              L"密钥已设置。请先导出备份，再开启加密。重新连接后，同步将使用此密钥。");
+                set_status(message, InfoBarSeverity::Success);
+            } else {
+                set_status(action == KeyAction::Restore
+                    ? tr_text(L"Could not restore the key. Check the password, backup file and version. Refresh before trying again.",
+                              L"未能恢复密钥。请检查密码、备份文件是否完整以及版本是否受支持，刷新后再试。")
+                    : action == KeyAction::Export
+                    ? tr_text(L"Could not confirm export. Choose a new file outside the sync folder.", L"未能确认导出。请在同步目录外选择一个新文件。")
+                    : tr_text(L"Could not confirm key setup. Refresh the policy to check the key before retrying.",
+                              L"未能确认密钥设置结果。请刷新策略，核对密钥状态后再试。"), InfoBarSeverity::Warning);
+            }
+            if (statusBar) statusBar.StartBringIntoView();
+        }
+        if (pendingRefresh && is_configured()) {
+            pendingRefresh = false;
+            CliRequest refresh;
+            refresh.target = std::exchange(pendingTarget, std::wstring{});
+            bool hasTarget = !refresh.target.empty();
+            execute_async(std::move(refresh), hasTarget, tr_text(L"Policy refreshed.", L"已刷新策略。"));
+        }
     }
 
     winrt::fire_and_forget execute_async(CliRequest req, bool syncFormToTarget, std::wstring okMessage) {
@@ -1916,12 +2148,21 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
                 : tr_text(L"Saving preprocessor policy changes…", L"正在保存透明预处理策略…"),
             InfoBarSeverity::Informational);
         PolicySnapshot snap;
+        bool wps = classify_backend(self->surface, self->modeLabel, L"") == BackendKind::Wps365;
         co_await winrt::resume_background();
         try {
             snap = run_cli(req, std::move(masterCopy));
         } catch (...) {
             snap = fail_snapshot(L"unexpected-ui-failure");
         }
+        if (wps && snap.executionScope != L"wps_storage_transforms" && !req.storageConfig.empty())
+            snap.keyState = processor_keys::query(req.storageConfig);
+        // Preparing a local key does not grant permission to edit a bound
+        // sync format. The storage writer independently rechecks eligibility.
+        const bool localOnly = snap.success && snap.formatBound && !snap.defaults.contentCrypt &&
+            snap.executionScope == L"wps_storage_transforms" &&
+            (snap.keyState == processor_keys::State::Empty || snap.keyState == processor_keys::State::Ready) &&
+            processor_keys::preparable(req.storageConfig);
         co_await ui_thread;
         if (self->closed) co_return;
         if (self->requestEpoch != epoch) {
@@ -1941,6 +2182,13 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             co_return;
         }
 
+        if (self->keyPanel) {
+            auto keyState = snap.keyState;
+            if (keyState == processor_keys::State::Unsupported && req.storageConfig.empty() &&
+                classify_backend(self->surface,self->modeLabel,snap.executionScope)==BackendKind::Wps365)
+                keyState = processor_keys::State::Error;
+            self->keyPanel->update(keyState, !snap.success || snap.formatBound, localOnly);
+        }
         bool benignTargetError = (req.verb == CliVerb::Get) &&
             (snap.failure == L"outside-workspace" || snap.failure == L"invalid-path-or-rule" ||
              snap.failure == L"kind-mismatch" || snap.failure == L"reparse-point");
@@ -1968,6 +2216,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         }
         if (!workspace_roots_match(snap.workspaceRoot, self->workspace)) {
             self->qualifiedSnapshot = false;
+            if (self->keyPanel) self->keyPanel->update(processor_keys::State::Error);
             self->update_header_badges(nullptr, HeaderLoadState::Failed);
             self->update_surface_summary_root(self->workspace.wstring());
             self->set_busy(false);
@@ -2271,6 +2520,8 @@ inline void populate_editor_cards(
             state->defaultCompression.Items().Append(box_value(hstring(item)));
         state->defaultCompression.SelectedIndex(0);
         compTile.Children().Append(state->defaultCompression);
+        state->defaultLevel = CompressionLevelEditor::create(state->defaultCompression, L"DefaultCompressionLevel", false);
+        compTile.Children().Append(state->defaultLevel->body);
 
         // Tile 2: Large-File Split V2
         StackPanel splitTile;
@@ -2332,6 +2583,16 @@ inline void populate_editor_cards(
             tr_text(L"Content encryption", L"内容加密"),
             tr_text(L"rclone / OpenList transparent crypt", L"rclone / OpenList 透明加密"),
             L"DefaultContentCrypt");
+        state->keyPanel = ContentKeyPanel::create();
+        cryptTile.Children().Append(state->keyPanel->root);
+        state->keyPanel->send = [weak=weakState](KeyAction action, std::shared_ptr<KeyInput> input) {
+            if (auto live=weak.lock(); live && !live->closed) live->key_action(action, std::move(input));
+        };
+        state->defaultCrypt.Toggled([weak=weakState](auto&&,auto&&) {
+            if (auto live=weak.lock(); live && !live->loadingCrypt && live->defaultCrypt &&
+                live->defaultCrypt.IsOn() && live->keyPanel && !live->keyPanel->ready_or_guide())
+                live->defaultCrypt.IsOn(false);
+        });
 
         // Tile 4: Small-File Data Pack
         auto packTile = make_toggle_tile(
@@ -2366,7 +2627,9 @@ inline void populate_editor_cards(
             if (auto live = weak.lock(); live && !live->closed) {
                 CliRequest req;
                 req.verb = CliVerb::SetDefault;
+                if (live->defaultCrypt.IsOn() && live->keyPanel && !live->keyPanel->ready_or_guide()) return;
                 req.compression = compression_default_token(live->defaultCompression.SelectedIndex());
+                req.compressionLevel = live->defaultLevel->level;
                 req.contentCrypt = live->defaultCrypt.IsOn() ? L"on" : L"off";
                 bool packOn = live->defaultPack && live->defaultPack.IsOn();
                 if (live->surface == Surface::OrdinaryWorkspace || packOn || live->lastDefaultPack) {
@@ -2511,6 +2774,11 @@ inline void populate_editor_cards(
                  tr_text(L"Off (plaintext)", L"关闭 (明文)")})
             state->ruleCrypt.Items().Append(box_value(hstring(item)));
         state->ruleCrypt.SelectedIndex(0);
+        state->ruleCrypt.SelectionChanged([weak=weakState](auto&&,auto&&) {
+            if (auto live=weak.lock(); live && !live->loadingCrypt && live->ruleCrypt &&
+                live->ruleCrypt.SelectedIndex()==1 && live->keyPanel && !live->keyPanel->ready_or_guide())
+                live->ruleCrypt.SelectedIndex(0);
+        });
 
         auto rulePackHeader = tr_text(L"Data pack override", L"小文件打包覆写");
         state->rulePack = ComboBox();
@@ -2578,12 +2846,20 @@ inline void populate_editor_cards(
         ruleSplitTile.Children().Append(state->ruleSplitSizingRow);
         state->update_split_sizing_visibility();
 
-        stageGrid.Children().Append(state->ruleCompression);
+        StackPanel ruleCompTile;
+        ruleCompTile.Spacing(4);
+        ruleCompTile.Children().Append(state->ruleCompression);
+        state->ruleLevel = CompressionLevelEditor::create(state->ruleCompression, L"RuleCompressionLevel", true);
+        state->rulePath.TextChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock()) live->update_rule_parent();
+        });
+        ruleCompTile.Children().Append(state->ruleLevel->body);
+        stageGrid.Children().Append(ruleCompTile);
         stageGrid.Children().Append(state->ruleCrypt);
         stageGrid.Children().Append(state->rulePack);
         stageGrid.Children().Append(state->rulePreview);
         stageGrid.Children().Append(ruleSplitTile);
-        bind_responsive_two_column(stageGrid, {state->ruleCompression, state->ruleCrypt, state->rulePack, state->rulePreview, ruleSplitTile}, 380.0);
+        bind_responsive_two_column(stageGrid, {ruleCompTile, state->ruleCrypt, state->rulePack, state->rulePreview, ruleSplitTile}, 420.0);
         ruleSection.Children().Append(stageGrid);
 
         // Save / Reset rule buttons
@@ -2610,7 +2886,10 @@ inline void populate_editor_cards(
                 req.kind = live->ruleKind.SelectedIndex() == 1 ? L"file" : L"directory";
                 req.path = typed;
                 req.compression = compression_rule_token(live->ruleCompression.SelectedIndex());
+                live->ruleLevel->set_parent(compression_parent(live->lastSnapshot, typed));
+                req.compressionLevel = live->ruleLevel->level;
                 req.contentCrypt = tri_bool_token(live->ruleCrypt.SelectedIndex());
+                if (req.contentCrypt == L"on" && live->keyPanel && !live->keyPanel->ready_or_guide()) return;
                 req.pack = tri_bool_token(live->rulePack.SelectedIndex());
                 req.selfPreview = tri_bool_token(live->rulePreview.SelectedIndex());
                 req.splitMode = split_rule_token(live->ruleSplit.SelectedIndex());
@@ -2701,7 +2980,7 @@ inline void populate_editor_cards(
                 if (live->suppressRuleSelection || live->busy) return;
                 int idx = live->ruleList.SelectedIndex();
                 if (live->removeSelectedBtn) {
-                    live->removeSelectedBtn.IsEnabled(live->qualifiedSnapshot && idx >= 0);
+                    live->removeSelectedBtn.IsEnabled(live->qualifiedSnapshot && live->lastSnapshot.formatEditable && idx >= 0);
                 }
                 if (idx >= 0 && static_cast<size_t>(idx) < live->currentRules.size()) {
                     auto const& chosen = live->currentRules[static_cast<size_t>(idx)];
@@ -2878,6 +3157,11 @@ struct EmbeddedPageHost {
         state->storageConfig = std::move(storageConfig);
         state->modeLabel = std::move(modeLabel);
         state->isConnected = isConnected;
+        if (bindingChanged && state->keyPanel) {
+            state->keyPanel->dismiss();
+            state->keyPanel->update(processor_keys::State::Unsupported);
+            state->focusKeyPending = false;
+        }
 
         state->update_configured_visibility();
         if (!state->is_configured()) {
@@ -2902,6 +3186,7 @@ struct EmbeddedPageHost {
             state->lastDefaultPack = false;
             state->currentRules.clear();
             if (state->defaultCompression) state->defaultCompression.SelectedIndex(0);
+            if (state->defaultLevel) state->defaultLevel->load(L"off", 0);
             if (state->defaultCrypt) state->defaultCrypt.IsOn(false);
             if (state->defaultPack) state->defaultPack.IsOn(false);
             if (state->defaultPreview) state->defaultPreview.IsOn(false);
@@ -2911,6 +3196,10 @@ struct EmbeddedPageHost {
             if (state->ruleKind) state->ruleKind.SelectedIndex(0);
             if (state->rulePath) state->rulePath.Text(L"");
             if (state->ruleCompression) state->ruleCompression.SelectedIndex(0);
+            if (state->ruleLevel) {
+                state->ruleLevel->set_parent({});
+                state->ruleLevel->load(L"inherit", -1);
+            }
             if (state->ruleCrypt) state->ruleCrypt.SelectedIndex(0);
             if (state->rulePack) state->rulePack.SelectedIndex(0);
             if (state->rulePreview) state->rulePreview.SelectedIndex(0);
@@ -2960,6 +3249,10 @@ struct EmbeddedPageHost {
             true,
             tr_text(L"Focused path received from File Explorer.",
                     L"已定位到资源管理器传入的目标路径。"));
+    }
+
+    void focus_content_key() {
+        if (state && !state->closed) state->focus_content_key();
     }
 
     void set_owner(Window ownerWindow) {

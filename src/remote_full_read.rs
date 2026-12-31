@@ -15,6 +15,41 @@ pub(super) fn strong_etag(value: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(b) && !matches!(*b, b'"' | b',' | b'*'))
 }
 
+/// Reuse the same strong version on every read. Consume completions in
+/// offset order. Keep the last range open-ended to detect surplus bytes.
+pub(super) async fn copy_version_ranges(
+    op: &Operator, path: &str, size: u64, tag: &str, out: &mut impl Write,
+) -> Result<blake3::Hasher> {
+    const PART: u64 = 4 << 20;
+    ensure!(strong_etag(tag) && op.info().capability().read_with_if_match, "read needs an unchanged strong version");
+    let count = size.div_ceil(PART);
+    let threads = crate::transfer::threads_for(size).min(count as usize).max(1);
+    let reads = futures_util::stream::iter(0..count).map(|i| async move {
+        let start = i * PART;
+        let end = start + PART.min(size - start);
+        let reader = op.reader_with(path).if_match(tag).await?;
+        let stream = if end == size { reader.into_stream(start..).await? }
+            else { reader.into_stream(start..end).await? };
+        futures_util::pin_mut!(stream);
+        let mut bytes = Vec::with_capacity((end - start) as usize);
+        while let Some(piece) = stream.next().await {
+            let piece = piece?;
+            ensure!(piece.len() <= (end-start) as usize - bytes.len(), "storage ignored range or exceeded declared length");
+            for buffer in piece { bytes.extend_from_slice(&buffer); }
+        }
+        ensure!(bytes.len() as u64 == end-start, "short versioned storage range");
+        Ok::<_, anyhow::Error>(bytes)
+    }).buffered(threads);
+    futures_util::pin_mut!(reads);
+    let mut digest = blake3::Hasher::new();
+    while let Some(bytes) = reads.next().await {
+        let bytes = bytes?;
+        out.write_all(&bytes)?;
+        digest.update(&bytes);
+    }
+    Ok(digest)
+}
+
 /// A caller owns the unpublished destination: discard it on any error.
 /// Do not collect the response into a Vec or retry a partial response.
 /// This is not a provider generation CAS or a stronger write/delete guarantee;
@@ -51,34 +86,41 @@ pub(super) async fn copy_observed_bound(
         "storage file length changed"
     );
     let etag = before.etag();
-    let request = op.reader_with(path);
-    // A missing or weak ETag is not a version binding. Retain compatibility
-    // with those endpoints and rely on the same metadata/content checks as
-    // before; no conditional request with a fabricated or wildcard tag.
-    let reader = match etag.filter(|tag| strong_etag(tag)) {
-        Some(tag) if op.info().capability().read_with_if_match => request.if_match(tag).await?,
-        _ => request.await?,
-    };
+    let hash = if let Some(tag) = etag.filter(|tag| strong_etag(tag)
+        && op.info().capability().read_with_if_match && size > 4 << 20
+        && crate::transfer::threads_for(size) > 1) {
+        copy_version_ranges(op, path, size, tag, out).await?
+    } else {
+        let request = op.reader_with(path);
+        // A missing or weak ETag is not a version binding. Retain compatibility
+        // with those endpoints and rely on the same metadata/content checks as
+        // before; no conditional request with a fabricated or wildcard tag.
+        let reader = match etag.filter(|tag| strong_etag(tag)) {
+            Some(tag) if op.info().capability().read_with_if_match => request.if_match(tag).await?,
+            _ => request.await?,
+        };
 
-    // No chunk() or concurrent() here: OpenDAL's unchunked StreamingReader
-    // opens a single whole-object read and passes provider buffers through.
-    // The unbounded range lets us distinguish actual EOF from a longer object.
-    let stream = reader.into_stream(..).await?;
-    futures_util::pin_mut!(stream);
-    let mut total = 0u64;
-    let mut hash = blake3::Hasher::new();
-    while let Some(item) = stream.next().await {
-        let buffer = item?;
-        total = total
-            .checked_add(buffer.len() as u64)
-            .context("storage read size overflow")?;
-        ensure!(total <= size, "storage object read exceeds declared length");
-        for chunk in buffer {
-            out.write_all(&chunk)?;
-            hash.update(&chunk);
+        // No chunk() or concurrent() here: OpenDAL's unchunked StreamingReader
+        // opens a single whole-object read and passes provider buffers through.
+        // The unbounded range lets us distinguish actual EOF from a longer object.
+        let stream = reader.into_stream(..).await?;
+        futures_util::pin_mut!(stream);
+        let mut total = 0u64;
+        let mut hash = blake3::Hasher::new();
+        while let Some(item) = stream.next().await {
+            let buffer = item?;
+            total = total
+                .checked_add(buffer.len() as u64)
+                .context("storage read size overflow")?;
+            ensure!(total <= size, "storage object read exceeds declared length");
+            for chunk in buffer {
+                out.write_all(&chunk)?;
+                hash.update(&chunk);
+            }
         }
-    }
-    ensure!(total == size, "short storage object read");
+        ensure!(total == size, "short storage object read");
+        hash
+    };
     let after = op.stat(path).await?;
     ensure!(
         after.is_file()

@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
 $OutputPath=[IO.Path]::GetFullPath($OutputPath)
 if((Split-Path -Leaf $OutputPath) -cne 'processor-large-file-split.ico'){throw 'Unexpected split icon resource name'}
-$sizes=@(16,20,24,32,48,64,128,256)
+$sizes=@(16,20,24,28,32,40,48,64,128,256)
 function New-SplitGlyph([int]$Size){
     $scale=$Size*6
     $big=$graphics=$pen=$upper=$lower=$target=$image=$null

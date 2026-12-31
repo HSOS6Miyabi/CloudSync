@@ -436,7 +436,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(r.recipe.is_some(),"legacy pending upload has no frozen recipe or exact candidate; retain outbox");
    if !pending_source_matches(r,upload_observation(&self.authority,&r.path),||upload_identity(self,&r.path))?{return Ok(None)}
    let source=workspace_target(&self.authority,&r.path,false)?;
-   let prep=streaming_object::prepare_stream(p.public.binding.clone(),&r.path,security::open_regular_read(&source)?,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
+   let prep=streaming_object::prepare_stream_at_level(p.public.binding.clone(),&r.path,security::open_regular_read(&source)?,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
    if let Some(check)=fence{check()?;}
    Ok(Some(object.put_catalog(r.expected,&r.logical_id,&r.path,&r.proposal,&prep,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?))
   }
@@ -1488,7 +1488,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let logical_id=cat.file_by_path(path).map(|f|f.id).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(path,&logical_id)?;let r=Upload{path:path.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,path,false)?),recipe:Some(recipe.clone())};db.save_upload(&r)?;
    let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let source=workspace_target(&self.authority,path,false)?;let stage=stage_dir(&self.state)?;
    let expected=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
-   let prepared=streaming_object::prepare_stream(p.public.binding.clone(),path,security::open_regular_read(&source)?,expected,recipe.requested,recipe.naming,recipe.content_crypt,self.keys.write_content(&p.public),recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
+   let prepared=streaming_object::prepare_stream_at_level(p.public.binding.clone(),path,security::open_regular_read(&source)?,expected,recipe.requested,recipe.naming,recipe.content_crypt,self.keys.write_content(&p.public),recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
    object.fixture_candidate_only(&r.logical_id,path,&r.proposal,&prepared,self.keys.write_content(&p.public),&self.keys.manifest,limits(),stage.path())
   }
  }

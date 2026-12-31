@@ -9,7 +9,7 @@ use super::{
     Scope,
 };
 use anyhow::{bail, ensure, Result};
-use reqwest::{blocking::RequestBuilder, Method};
+use reqwest::{RequestBuilder, Method};
 use serde::{de::IgnoredAny, Deserialize};
 use serde_json::Value;
 use std::collections::HashSet;

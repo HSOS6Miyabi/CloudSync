@@ -131,8 +131,7 @@ impl Config{
         if matches!(self.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&self.backend)?)));}
         // OpenDAL shares its HTTP transport across operators. Keep its executor
         // alive when one of several simultaneous storage sessions is closed.
-        static STORAGE_RUNTIME:std::sync::OnceLock<Result<Arc<tokio::runtime::Runtime>,String>>=std::sync::OnceLock::new();
-        let runtime=STORAGE_RUNTIME.get_or_init(||tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().map(Arc::new).map_err(|e|e.to_string())).as_ref().map_err(|e|anyhow::anyhow!("initialize storage runtime: {e}"))?.clone();
+        let runtime=cloudsync_transfer_io::runtime()?.clone();
         let guard=runtime.enter();
         if self.backend!="webdav"{ensure!(!options.contains_key("tls_ca_file"),"tls_ca_file is a WebDAV or FTPS certificate option");}
         let webdav_plan=if self.backend=="webdav"{
@@ -155,7 +154,8 @@ impl Config{
                     .with_timeout(Duration::from_secs(60))
                     .with_io_timeout(Duration::from_secs(120)),
             );
-        Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust,s3_condition_qualification:Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()))})
+        drop(guard);
+        Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust,s3_condition_qualification:Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()))})
     }
 }
 
@@ -164,7 +164,7 @@ pub(crate) fn webdav_capacity(config:&Config)->Result<Option<(u64,u64)>>{
     ensure!(config.backend=="webdav","quota-config-invalid");
     let store=config.open().map_err(|_|anyhow::anyhow!("quota-config-invalid"))?;
     let Store::Remote{runtime,webdav_empty:Some(control),..}=store else{bail!("quota-config-invalid")};
-    runtime.block_on(control.quota())
+    cloudsync_transfer_io::wait_on(&runtime, control.quota())
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -208,7 +208,7 @@ pub(crate) fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout
         .map_err(|_|anyhow::anyhow!("quota-config-invalid"))?;
     let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
     let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
-    runtime.block_on(async move{
+    cloudsync_transfer_io::wait_on(&runtime, async move{
         use futures_util::StreamExt;
         let result=tokio::time::timeout(total_timeout,async{
             let mut listing=isolated
@@ -265,6 +265,9 @@ pub(crate) struct DirectWebdavMoveWitness{
     pub stage:String,pub target:String,pub size:u64,pub digest:String,
     pub stage_strong_etag:Option<String>,pub prior_observation:String,
 }
+pub(crate) struct DirectWebdavStage{
+    verified:DirectWebdavMoveWitness,prepared:webdav_empty::PreparedDirectMove,
+}
 pub(crate) struct DirectWebdavPublished{
     pub stamp:Stat,target:String,digest:String,strong_etag:Option<String>,
 }
@@ -284,6 +287,28 @@ pub struct S3MultipartWirePlan{
     /// Modeled payload-buffer allowance, not a measured process RSS or hard cap.
     /// Excludes HTTP/TLS, allocator, metadata and other simultaneous uploads.
     pub estimated_payload_buffer_bytes:u64,
+}
+// Keep the payload on a completion-backed handle. Read right through EOF so
+// the one-byte growth probes below are meaningful even when size was zero.
+fn payload_read(file:&File) -> Result<impl tokio::io::AsyncRead + Unpin + Send + 'static> {
+    let reader=cloudsync_transfer_io::file::Reader::new(file,0)?;
+    let chunks=futures_util::stream::try_unfold((reader,0u64),|(reader,at)| async move {
+        let data=reader.read_at(at,128*1024).await?;
+        if data.is_empty() { return Ok::<_,std::io::Error>(None); }
+        let next=at+data.len() as u64;
+        Ok(Some((bytes::Bytes::from(data),(reader,next))))
+    });
+    Ok(tokio_util::io::StreamReader::new(Box::pin(chunks)))
+}
+
+async fn write_probe(path:&Path,data:&[u8])->Result<()>{
+    let file=File::create(path)?;
+    let sink=cloudsync_transfer_io::file::Writer::new(&file,0)?;
+    let mut at=0;
+    while at<data.len(){
+        at+=sink.write_at(at as u64,data[at..(at+128*1024).min(data.len())].to_vec()).await?;
+    }
+    Ok(())
 }
 // Small writes must read the same handle that supplied the threshold size.
 // Never reopen its path or allocate/read through an unbounded EOF scan.
@@ -320,7 +345,8 @@ fn s3_multipart_abort_notice(s3:bool,abort_confirmed:bool)->Option<&'static str>
 impl Multipart{
     fn from_options(options:&mut HashMap<String,String>)->Result<Self>{
         let part=options.remove("multipart_part_mib").map(|v|v.parse::<usize>()).transpose().context("S3 multipart part size must be an integer in MiB")?.unwrap_or(16);
-        let concurrency=options.remove("multipart_concurrency").map(|v|v.parse::<usize>()).transpose().context("S3 multipart concurrency must be an integer")?.unwrap_or(4);
+        let concurrency=options.remove("multipart_concurrency").map(|v|v.parse::<usize>()).transpose().context("S3 multipart concurrency must be an integer")?
+            .unwrap_or_else(||crate::transfer::configured_limits().map_or(4,|_|16.min(1024/part.max(1))));
         ensure!((5..=512).contains(&part),"S3 multipart part size must be 5–512 MiB");
         ensure!((1..=16).contains(&concurrency),"S3 multipart concurrency must be 1–16");
         ensure!(part*concurrency<=1024,"S3 multipart buffers must not exceed 1024 MiB");
@@ -331,7 +357,15 @@ impl Multipart{
         let required=size.div_ceil(10000).div_ceil(MIB)*MIB;
         let part=self.part.max(usize::try_from(required)?);
         ensure!(part<=1024*1024*1024,"S3 object is too large for the 1024 MiB multipart buffer limit");
-        Ok(Self{part,concurrency:self.concurrency.min((1024*1024*1024/part).max(1))})
+        // An explicitly configured backend limit is a ceiling. Account for the
+        // aggregate buffers of a full file window as well as part geometry.
+        let mut concurrency=self.concurrency.min((1024*1024*1024/part).max(1));
+        if let Some(policy)=crate::transfer::configured_limits(){
+            concurrency=concurrency.min(policy.threads_for(size))
+                .min(size.div_ceil(part as u64).max(1) as usize)
+                .min((1024*1024*1024/part/policy.files).max(1));
+        }
+        Ok(Self{part,concurrency})
     }
     fn wire_plan(self,size:u64)->Result<S3MultipartWirePlan>{
         // Preserve the existing adaptive calculation and route threshold exactly.
@@ -427,8 +461,9 @@ async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
     let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(transport));
     let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
     let result=async{
-        let mut source=tokio::fs::File::open(source).await?;
-        ensure!(source.metadata().await?.len()==desired.size,"S3 source size changed");
+        let held=File::open(source)?;
+        ensure!(held.metadata()?.len()==desired.size,"S3 source size changed");
+        let mut source=payload_read(&held)?;
         let plan=multipart.for_size(desired.size)?;
         let metadata=if desired.size<=plan.part as u64 {
             let data=read_small_publish_source(&mut source,desired.size).await?;
@@ -498,14 +533,14 @@ async fn qualify_s3_session_conditions(op:&Operator,multipart:bool)->Result<bool
         ensure!(o.digest==want.digest,"S3 probe bytes changed");
         o.strong_etag.context("S3 probe did not return a strong validator")
     }
-    tokio::fs::write(&source,a).await?;
+    write_probe(&source,a).await?;
     let receipt=conditional_direct_s3_publish(op,&key,&source,&id(a),None,plan,true).await?.context("S3 probe create refused")?;
     let tag_a=read_tag(op,&key,&id(a),Some(&receipt)).await?;
-    tokio::fs::write(&source,b).await?;
+    write_probe(&source,b).await?;
     let receipt=conditional_direct_s3_publish(op,&key,&source,&id(b),Some(&tag_a),plan,true).await?.context("S3 exact small condition refused")?;
     let tag_b=read_tag(op,&key,&id(b),Some(&receipt)).await?;
     ensure!(tag_a!=tag_b,"S3 probe different content returned identical tag");
-    tokio::fs::write(&source,&alternate).await?;
+    write_probe(&source,&alternate).await?;
     ensure!(conditional_direct_s3_publish(op,&key,&source,&id(&alternate),None,plan,true).await?.is_none(),"S3 occupied conditional creation not enforced");
     ensure!(read_tag(op,&key,&id(b),Some(&tag_b)).await?==tag_b,"S3 occupied probe predecessor changed");
     ensure!(conditional_direct_s3_publish(op,&key,&source,&id(&alternate),Some(&tag_a),plan,true).await?.is_none(),"S3 stale conditional replacement not enforced");
@@ -533,7 +568,7 @@ async fn qualify_s3_session_conditions(op:&Operator,multipart:bool)->Result<bool
 #[derive(Clone)]
 pub enum Store{
     Local(PathBuf),
-    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>,s3_condition_qualification:Arc<std::sync::Mutex<S3ConditionQualification>>},
+    Remote{op:Operator,runtime:Arc<tokio::runtime::Runtime>,multipart:Option<Multipart>,webdav_empty:Option<Arc<webdav_empty::EmptyCollection>>,webdav_trust:Option<(String,bool)>,s3_condition_qualification:Arc<tokio::sync::Mutex<S3ConditionQualification>>},
     Sftp(Arc<Sftp>),
     GoogleDrive(Arc<crate::google_drive::Drive>),
     OneDrive(Arc<crate::onedrive::Drive>),
@@ -544,7 +579,7 @@ pub enum Store{
 // Empty/unsupported backends never receive a pathname-only unlink fallback.
 pub(crate) enum DirectDeleteLease {
     #[cfg(windows)]
-    Local { file:File, path:PathBuf, _parents:Vec<File>, physical:String },
+    Local { file:cloudsync_transfer_io::file::Exclusive, path:PathBuf, _parents:Vec<File>, physical:String },
 }
 impl DirectDeleteLease {
     pub(crate) fn held_handles(&self)->usize {
@@ -622,10 +657,10 @@ fn direct_local_delete_lease(root:&Path,p:&str,expected:&crate::ordinary_file::I
         Err(e)=>return Err(e.into()),
         Ok(_)=>{}
     }
-    let mut file=crate::managed_local_security::open_move_locked(&path,false)?;
+    let file=crate::managed_local_security::open_move_io(&path,false)?;
     let id=direct_local_file_id(&file)?;
     ensure!(physical==id,"Direct physical generation changed; preserve current object");
-    let actual=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),expected.size)?;
+    let actual=crate::ordinary_file::copy_checked(&mut file.reader(),&mut std::io::sink(),expected.size)?;
     ensure!(&actual==expected&&direct_local_file_id(&file)?==id,
         "Direct content identity changed; preserve current object");
     Ok(Some(DirectDeleteLease::Local{file,path,_parents:parents,physical:id}))
@@ -634,10 +669,10 @@ fn direct_local_delete_lease(root:&Path,p:&str,expected:&crate::ordinary_file::I
 // caller's baseline transaction. No pathname stat or reopened object can
 // manufacture a successful new-generation acknowledgement.
 pub(crate) struct DirectPublishedLease {
-    #[cfg(windows)] file:File,
+    #[cfg(windows)] file:cloudsync_transfer_io::file::Exclusive,
     #[cfg(windows)] _parents:Vec<File>,
     #[cfg(windows)] physical:String,
-    #[cfg(windows)] _retained_predecessor:Option<File>,
+    #[cfg(windows)] _retained_predecessor:Option<cloudsync_transfer_io::file::Exclusive>,
     #[cfg(windows)] expected:crate::ordinary_file::Identity,
 }
 impl DirectPublishedLease {
@@ -670,13 +705,13 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
     let stage_path=parent.join(format!(".cloudsync-upload-{}",crate::model::new_id()));
     // create_new, regular single-link, non-reparse, read/write/DELETE
     // handle with share_mode(0); no reopening of a path to adopt identity.
-    let mut stage=crate::managed_local_security::open_move_locked(&stage_path,true)?;
+    let stage=crate::managed_local_security::open_move_io(&stage_path,true)?;
     let prepare=(||->Result<String>{
         let id=direct_local_file_id(&stage)?;
-        let actual=crate::ordinary_file::copy_checked(&mut File::open(source)?,&mut stage,expected.size)?;
+        let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&File::open(source)?)?,&mut stage.writer(),expected.size)?;
         ensure!(&actual==expected,"Direct source differs from staged identity");
-        stage.sync_all()?;stage.seek(SeekFrom::Start(0))?;
-        let readback=crate::ordinary_file::copy_checked(&mut stage,&mut std::io::sink(),expected.size)?;
+        stage.sync_all()?;
+        let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),expected.size)?;
         ensure!(&readback==expected&&direct_local_file_id(&stage)?==id,"Direct publication stage changed");
         Ok(id)
     })();
@@ -726,20 +761,20 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
         "Local peer archive occupied or unknown; preserve it");
     let parent=dest.parent().context("missing Local peer target parent")?;
     let candidate=parent.join(format!(".cloudsync-upload-{op_id}-candidate"));
-    let mut stage=crate::managed_local_security::open_move_locked(&candidate,true)?;
+    let stage=crate::managed_local_security::open_move_io(&candidate,true)?;
     let physical=direct_local_file_id(&stage)?;
-    let actual=crate::ordinary_file::copy_checked(&mut File::open(source)?,&mut stage,desired.size)?;
+    let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&File::open(source)?)?,&mut stage.writer(),desired.size)?;
     ensure!(&actual==desired,"Local peer staged source changed");
-    stage.sync_all()?;stage.seek(SeekFrom::Start(0))?;
-    let readback=crate::ordinary_file::copy_checked(&mut stage,&mut std::io::sink(),desired.size)?;
+    stage.sync_all()?;
+    let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),desired.size)?;
     ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
-    let mut old=crate::managed_local_security::open_move_locked(&dest,false)?;
+    let old=crate::managed_local_security::open_move_io(&dest,false)?;
     if direct_local_file_id(&old)?!=prior_physical||old.metadata()?.len()!=prior.identity.size{
         // This exact candidate is still exclusively held and was never published.
         crate::managed_local_security::delete_locked(&stage)?;
         return Ok(None)
     }
-    let actual_old=crate::ordinary_file::copy_checked(&mut old,&mut std::io::sink(),prior.identity.size)?;
+    let actual_old=crate::ordinary_file::copy_checked(&mut old.reader(),&mut std::io::sink(),prior.identity.size)?;
     if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{
         crate::managed_local_security::delete_locked(&stage)?;
         return Ok(None)
@@ -754,7 +789,7 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     Ok(Some(DirectPublishedLease{file:stage,_parents:parents,physical,expected:desired.clone(),_retained_predecessor:Some(old)}))
 }
 #[cfg(windows)]
-pub(crate) struct DirectPeerArchiveLease{_file:File,_parents:Vec<File>}
+pub(crate) struct DirectPeerArchiveLease{_file:cloudsync_transfer_io::file::Exclusive,_parents:Vec<File>}
 #[cfg(windows)]
 fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPeerArchiveLease>>{
     checked_relative(p)?;
@@ -776,9 +811,9 @@ fn direct_local_peer_delete(root:&Path,p:&str,prior:&DirectRemoteObservation,op_
     parents.extend(archive_parents);
     ensure!(fs::symlink_metadata(&archive).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "Local peer archive occupied or unknown; preserve it");
-    let mut held=crate::managed_local_security::open_move_locked(&target,false)?;
+    let held=crate::managed_local_security::open_move_io(&target,false)?;
     if direct_local_file_id(&held)?!=prior_physical||held.metadata()?.len()!=prior.identity.size{return Ok(None)}
-    let actual=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),prior.identity.size)?;
+    let actual=crate::ordinary_file::copy_checked(&mut held.reader(),&mut std::io::sink(),prior.identity.size)?;
     if actual!=prior.identity||direct_local_file_id(&held)?!=prior_physical{return Ok(None)}
     dispatch.begin();
     crate::managed_local_security::rename_locked(&held,&archive)?;
@@ -1028,14 +1063,14 @@ pub(crate) fn sftp_capacity(config:&Config)->anyhow::Result<Option<(u64,u64)>>{
             bail!("SFTP capacity requires a verified SFTP session")
         };
         let native=s.native.as_ref().context("native SFTP session unavailable")?;
-        let client=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+        let client=cloudsync_transfer_io::wait(native.lock());
         if !client.caps.statvfs{return Ok(None)}
         let sample=client.capacity_root()?.context("SFTP filesystem capacity could not be verified")?;
         Ok(Some(sample))
     }
 }
 
-pub struct Sftp{session:ssh2::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,no_replace_rename:std::sync::OnceLock<bool>,#[cfg(windows)] native:Option<Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
+pub struct Sftp{session:crate::ssh_io::Sftp,root:String,canonical_root:PathBuf,host_binding:String,mapping:Option<sftp_path_mapping::LexicalMapping>,no_replace_rename:std::sync::OnceLock<bool>,#[cfg(windows)] native:Option<tokio::sync::Mutex<crate::sftp_native::NativeSftp>>,#[cfg(windows)] native_binding:Option<(String,crate::sftp_native::Caps)>}
 impl Sftp{
     // URL serialization brackets IPv6 literals; OpenSSH known_hosts owns
     // its own port brackets. Keep the canonical bare address for both
@@ -1122,17 +1157,18 @@ impl Sftp{
         }
         Err(last_error.unwrap_or_else(||Error::new(ErrorKind::TimedOut,format!("{protocol} TCP connection budget exhausted"))))
     }
-    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,std::net::TcpStream)>{
+    fn connect_verified_session(opts:&HashMap<String,String>,expected_host:Option<&str>)->Result<(ssh2::Session,crate::ssh_io::Socket)>{
         let endpoint=reqwest::Url::parse(required(opts,"endpoint")?)?;
         ensure!(endpoint.scheme()=="sftp"&&endpoint.username().is_empty()&&endpoint.password().is_none()&&endpoint.query().is_none()&&endpoint.fragment().is_none()&&matches!(endpoint.path(),""|"/"),"invalid SFTP endpoint");
         let host=Self::endpoint_host(&endpoint)?;
         let port=endpoint.port().unwrap_or(22);
-        use std::net::ToSocketAddrs;
-        let addresses=Self::ordered_tcp_addresses((host,port).to_socket_addrs()?);
+        let addresses=Self::ordered_tcp_addresses(cloudsync_transfer_io::wait(tokio::net::lookup_host((host,port)))?);
         let start=std::time::Instant::now();
-        let tcp=Self::connect_tcp_with_budget(&addresses,Duration::from_secs(15),||start.elapsed(),std::net::TcpStream::connect_timeout)?;
+        let tcp=Self::connect_tcp_with_budget(&addresses,Duration::from_secs(15),||start.elapsed(),cloudsync_transfer_io::dial)?.into_std()?;
         let control=tcp.try_clone()?;let mut session=ssh2::Session::new()?;
-        session.set_tcp_stream(tcp);session.set_timeout(120000);session.handshake()?;
+        session.set_tcp_stream(tcp);session.set_timeout(120000);
+        let control=crate::ssh_io::Socket::new(&session,control)?;
+        control.call(||session.handshake())?;
         let mut known=session.known_hosts()?;
         known.read_file(Path::new(required(opts,"known_hosts")?),ssh2::KnownHostFileKind::OpenSSH)?;
         let (key,_)=session.host_key().context("missing SSH host key")?;
@@ -1143,17 +1179,17 @@ impl Sftp{
         Self::require_reconnect_host_key(key,expected_host)?;
         let user=required(opts,"user")?;
         if let Some(key)=opts.get("private_key"){
-            session.userauth_pubkey_file(user,None,Path::new(key),opts.get("passphrase").map(String::as_str))?;
-        }else{session.userauth_password(user,required(opts,"password")?)?;}
+            control.call(||session.userauth_pubkey_file(user,None,Path::new(key),opts.get("passphrase").map(String::as_str)))?;
+        }else{let password=required(opts,"password")?;control.call(||session.userauth_password(user,password))?;}
         ensure!(session.authenticated(),"SFTP authentication failed");
         drop(known);Ok((session,control))
     }
     fn connect(opts:&HashMap<String,String>,direct:bool,report:bool,previous:Option<&Self>,mapping:Option<sftp_path_mapping::LexicalMapping>)->Result<Self>{
         // A private alternate caller must not bypass Direct admission.
         ensure!(!direct,"{DIRECT_SFTP_CONFINEMENT_HOLD}");
-        let (session,_control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()))?;
+        let (session,control)=Self::connect_verified_session(opts,previous.map(|old|old.host_binding.as_str()))?;
         let host_binding=crate::model::digest(session.host_key().context("missing verified SSH host key")?.0);
-        let sftp=session.sftp()?;
+        let sftp=crate::ssh_io::Sftp::open_session(&session,control)?;
         let root=required(opts,"root")?.to_owned();
         ensure!(root.starts_with('/')&&!root.contains('\\')&&!root.chars().any(char::is_control),"SFTP root must be absolute");
         let root=if root.is_empty(){"/".to_owned()}else{root};
@@ -1196,7 +1232,7 @@ impl Sftp{
                         }
                         println!("SYNC SFTP CAPABILITIES {info}");
                     }
-                    (Some(Mutex::new(client)),Some((binding,caps)))
+                    (Some(tokio::sync::Mutex::new(client)),Some((binding,caps)))
                 },
                 Err(error) if previous.is_some()=>return Err(error.context("native SFTP reconnect failed")),
                 Err(_)=>{if report{println!("SYNC SFTP CAPABILITIES {}",serde_json::json!({"native_session":false,"copy_data":false,"fsync":false,"statvfs":false,"posix_rename":false}));eprintln!("SYNC SFTP NATIVE UNAVAILABLE; existing-file replacements require verified native support");}(None,None)}
@@ -1280,7 +1316,7 @@ fn publish_verified_ftp_stage(expected:&crate::ordinary_file::Identity,observed:
     // before publication, without claiming protection against later writers.
     publish()
 }
-pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:Mutex<Option<suppaftp::NativeTlsFtpStream>>}
+pub struct Ftp{port:u16,host:String,root:String,user:String,password:String,tls:bool,ca:Vec<suppaftp::native_tls::Certificate>,trust:Option<(String,bool)>,connection:tokio::sync::Mutex<Option<NativeControl>>}
 impl Ftp{
     fn endpoint_parts(endpoint:&str,scheme:&str)->Result<(String,u16)>{
         let u=reqwest::Url::parse(endpoint)?;
@@ -1328,50 +1364,13 @@ impl Ftp{
         }else{ensure!(!opts.contains_key("tls_ca_file"),"tls_ca_file is only valid for FTPS");None};
         let ca=trust.as_ref().map(|t|t.certificates().iter().map(|der|suppaftp::native_tls::Certificate::from_der(der).context("invalid FTPS CA DER")).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
         let trust=trust.map(|t|(t.identity(),t.has_explicit_roots()));
-        Ok(Self{port,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",ca,trust,connection:Mutex::new(None)})
+        Ok(Self{port,host,root,user:required(opts,"user")?.into(),password:required(opts,"password")?.into(),tls:scheme=="ftps",ca,trust,connection:tokio::sync::Mutex::new(None)})
     }
-    fn connect(&self)->Result<suppaftp::NativeTlsFtpStream>{
-        use suppaftp::{NativeTlsFtpStream,NativeTlsConnector,native_tls::TlsConnector};
-        use std::net::ToSocketAddrs;
-        let addresses=(self.host.as_str(),self.port).to_socket_addrs()?;
-        let start=std::time::Instant::now();
-        let tcp=Self::connect_tcp_with_budget(addresses,Duration::from_secs(15),||start.elapsed(),std::net::TcpStream::connect_timeout)?;
-        let mode=Self::passive_mode(tcp.peer_addr()?);
-        // Greeting, TLS validation and login happen once, after TCP selection.
-        // Failure at those stages never tries a different resolved address.
-        tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
-        tcp.set_write_timeout(Some(Duration::from_secs(120)))?;
-        let mut c=NativeTlsFtpStream::connect_with_stream(tcp)?;
-        if self.tls{
-            // FTPS uploads against OpenSSL-based servers (pyftpdlib/OpenSSL)
-            // stall or reset mid-transfer under TLS 1.3: the server writes
-            // post-handshake session tickets on the upload data channel,
-            // where the client is not expected to read any server data
-            // (proftpd#959 / pyftpdlib#602). Our suppaftp session does both
-            // STOR uploads and reads/renames, so negotiate TLS 1.2 for it;
-            // TLS 1.2 uploads and downloads are stable. (OpenDAL's separate
-            // rustls connection is only used for control/LIST/stat/delete.)
-            let mut builder=TlsConnector::builder();
-            for ca in &self.ca{builder.add_root_certificate(ca.clone());}
-            builder.max_protocol_version(Some(suppaftp::native_tls::Protocol::Tlsv12));
-            c=c.into_secure(NativeTlsConnector::from(builder.build()?),&self.host)?;
-        }
-        c.login(&self.user,&self.password)?;c.cwd(&self.root)?;
-        c.set_mode(mode);
-        c.transfer_type(suppaftp::types::FileType::Binary)?;
-        c.set_passive_nat_workaround(true);
-        Ok(c.passive_stream_builder(|addr|{
-            use suppaftp::FtpError;
-            let stream=std::net::TcpStream::connect_timeout(&addr,Duration::from_secs(15)).map_err(FtpError::ConnectionError)?;
-            stream.set_read_timeout(Some(Duration::from_secs(120))).map_err(FtpError::ConnectionError)?;
-            stream.set_write_timeout(Some(Duration::from_secs(120))).map_err(FtpError::ConnectionError)?;
-            Ok(stream)
-        }))
-    }
+    fn connect(&self)->Result<NativeControl>{NativeControl::connect(self)}
     fn read(&self,path:&str,offset:u64,len:u64)->Result<Vec<u8>>{
         // Serialize range reads and reuse a control connection only after a
         // completed transfer. REST cannot limit the number of returned bytes.
-        let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+        let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
         let end=offset.checked_add(len).context("invalid FTP range")?;
         for attempt in 0..3{
             let result=(||->Result<Vec<u8>>{
@@ -1403,17 +1402,17 @@ impl Ftp{
                         matches!(cause.downcast_ref::<suppaftp::FtpError>(),Some(suppaftp::FtpError::ConnectionError(_)))
                     });
                     if !transient||attempt==2{return Err(e).with_context(||format!("read FTP range {path} at {offset}"));}
-                    std::thread::sleep(Duration::from_millis(100*(attempt+1) as u64));
+                    cloudsync_transfer_io::sleep(Duration::from_millis(100*(attempt+1) as u64));
                 }
             }
         }
         unreachable!()
     }
     fn rename(&self,from:&str,to:&str)->Result<()>{
-        let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
-        if guard.is_none(){*guard=Some(self.connect()?);}
+        let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
+        let mut c=match guard.take(){Some(c)=>c,None=>self.connect()?};
+        let mut reusable=true;
         let result=(||->Result<()>{
-            let c=guard.as_mut().unwrap();
             match c.rename(from,to){
                 Ok(())=>Ok(()),
                 // Windows-hosted FTP servers (pyftpdlib's RNTO uses os.rename)
@@ -1434,7 +1433,12 @@ impl Ftp{
                     let backup=format!("{to}.cloudsync-old-{}",crate::model::new_id());
                     c.rename(to,&backup).map_err(|e|anyhow::anyhow!("FTP rename {from} -> {to}: destination exists but could not be staged at {backup}: {e}"))?;
                     match c.rename(from,to){
-                        Ok(())=>{if c.rm(&backup).is_err(){let _=writeln!(std::io::stderr().lock(),"FTP/FTPS replacement was acknowledged; cleanup of the previous destination copy could not be confirmed.");}Ok(())}
+                        Ok(())=>{if c.rm(&backup).is_err(){reusable=false;let _=writeln!(std::io::stderr().lock(),"FTP/FTPS replacement was acknowledged; cleanup of the previous destination copy could not be confirmed.");}Ok(())}
+                        Err(e2) if !matches!(&e2,suppaftp::FtpError::UnexpectedResponse(r) if (400..600).contains(&(r.status as u16)))=>{
+                            // A late RNTO reply could otherwise be mistaken for
+                            // the restore command and overwrite a successful upload.
+                            bail!("FTP rename outcome unknown for {to}; previous destination retained at {backup}: {e2}")
+                        }
                         Err(e2)=>{
                             match c.rename(&backup,&to.to_owned()){
                                 Ok(())=>Err(anyhow::anyhow!("FTP rename {from} -> {to} failed after staging destination; old destination restored: {e2}")),
@@ -1446,7 +1450,7 @@ impl Ftp{
                 Err(e)=>Err(anyhow::anyhow!("FTP rename {from} -> {to}: {e}")),
             }
         })();
-        if result.is_err(){*guard=None;}
+        if result.is_ok()&&reusable{*guard=Some(c);}
         result
     }
     /// Upload a local file to a staging path on the serialized suppaftp
@@ -1464,17 +1468,18 @@ impl Ftp{
     /// drops the possibly desynchronized control connection and retries once
     /// with a fresh session (STOR truncates the staging object, so a retry
     /// is safe before it is renamed into place).
-    fn upload(&self,path:&str,source:&Path)->Result<crate::ordinary_file::Identity>{
+    fn upload(&self,path:&str,source:&Path,mut progress:Option<&mut crate::transfer::FileProgress>)->Result<crate::ordinary_file::Identity>{
         let size=fs::metadata(source)?.len();
-        let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+        let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
         for attempt in 0..2{
             let result=(||->Result<crate::ordinary_file::Identity>{
-                if guard.is_none(){*guard=Some(self.connect()?);}
-                let c=guard.as_mut().unwrap();
+                let mut c=match guard.take(){Some(c)=>c,None=>self.connect()?};
                 let file=File::open(source)?;
-                let mut reader=FtpUploadReader::new(file,size);
-                let sent=c.put_file(path,&mut reader)?;
-                reader.finish(sent)
+                let mut reader=FtpUploadReader::new(cloudsync_transfer_io::file::Reader::new(&file,0)?,size);
+                let sent=c.put_file(path,&mut reader,progress.as_deref_mut())?;
+                let identity=reader.finish(sent)?;
+                *guard=Some(c);
+                Ok(identity)
             })();
             match result{
                 Ok(identity)=>return Ok(identity),
@@ -1528,7 +1533,7 @@ impl Store{
             Self::OneDrive(d)=>d.store_stat(p),
             Self::Ftp(ftp)=>ftp.stat_native(p),
             Self::Remote{op,runtime,..}=>{
-                match runtime.block_on(op.stat(p)){
+                match cloudsync_transfer_io::wait_on(&runtime, op.stat(p)){
                     Ok(m)=>Ok(Some(Stat{file:m.is_file(),size:m.content_length(),modified:m.last_modified().map(|v|v.to_string())})),
                     Err(e) if e.kind()==ErrorKind::NotFound=>Ok(None),
                     Err(e)=>Err(e.into()),
@@ -1547,7 +1552,7 @@ impl Store{
         if let Some(stat)=self.stat(p)?{return Ok(Some(stat));}
         if !matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3"){return Ok(None);}
         if let Self::Remote{op,runtime,..}=self{
-            match runtime.block_on(op.stat(&format!("{p}/"))){
+            match cloudsync_transfer_io::wait_on(&runtime, op.stat(&format!("{p}/"))){
                 Ok(m) if m.is_dir()=>return Ok(Some(Stat{file:false,size:0,modified:m.last_modified().map(|v|v.to_string())})),
                 Ok(_)=>{},
                 Err(e) if e.kind()==ErrorKind::NotFound=>{},
@@ -1562,7 +1567,7 @@ impl Store{
         if let Self::Remote{op,runtime,..}=self{
             let (parent,_)=p.rsplit_once('/').unwrap_or(("",p));
             let prefix=if parent.is_empty(){String::new()}else{format!("{parent}/")};
-            if let Ok(entries)=runtime.block_on(op.list(&prefix)){
+            if let Ok(entries)=cloudsync_transfer_io::wait_on(&runtime, op.list(&prefix)){
                 if entries.into_iter().any(|e|e.path().trim_end_matches('/')==p&&e.metadata().is_dir()){
                     return Ok(Some(Stat{file:false,size:0,modified:None}));
                 }
@@ -1583,18 +1588,18 @@ impl Store{
                     let path=format!("{p}/");
                     let webdav=op.info().scheme()=="webdav";
                     for attempt in 0..8 {
-                        match runtime.block_on(op.create_dir(&path)) {
+                        match cloudsync_transfer_io::wait_on(&runtime, op.create_dir(&path)) {
                             Ok(())=>return Ok(()),
                             Err(error)=>{
                                 // Concurrent MKCOL requests can receive HTTP 423 until
                                 // the other request finishes creating this directory.
-                                if runtime.block_on(op.stat(&path)).is_ok_and(|entry|entry.is_dir()){
+                                if cloudsync_transfer_io::wait_on(&runtime, op.stat(&path)).is_ok_and(|entry|entry.is_dir()){
                                     return Ok(());
                                 }
                                 if !webdav || !error.is_temporary() || attempt==7 {
                                     return Err(error.into());
                                 }
-                                std::thread::sleep(Duration::from_millis((40u64<<attempt).min(1000)));
+                                cloudsync_transfer_io::sleep(Duration::from_millis((40u64<<attempt).min(1000)));
                             }
                         }
                     }
@@ -1605,13 +1610,13 @@ impl Store{
                     // `dir/` marker so empty directories survive remounts and
                     // `stat_dir_or_file` can find them.
                     let marker=format!("{p}/");
-                    match runtime.block_on(op.stat(&marker)){
+                    match cloudsync_transfer_io::wait_on(&runtime, op.stat(&marker)){
                         Ok(m) if m.is_dir()=>return Ok(()),
                         Ok(_)=>{},
                         Err(e) if e.kind()==ErrorKind::NotFound=>{},
                         Err(e)=>return Err(e.into()),
                     }
-                    runtime.block_on(op.write(&marker,Vec::<u8>::new()))?;
+                    cloudsync_transfer_io::wait_on(&runtime, op.write(&marker,Vec::<u8>::new()))?;
                 }
                 Ok(())
             }
@@ -1639,7 +1644,7 @@ impl Store{
             Self::Ftp(ftp)=>Ok(ftp.list_native(p)?.into_iter().map(|(path,_)|path).collect()),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
-                match runtime.block_on(op.list(&path)){
+                match cloudsync_transfer_io::wait_on(&runtime, op.list(&path)){
                     Ok(v)=>Ok(v.into_iter().map(|e|e.path().trim_end_matches('/').to_owned()).filter(|n|!n.is_empty()&&n!=p).collect()),
                     Err(e) if e.kind()==ErrorKind::NotFound=>Ok(Vec::new()),
                     Err(e)=>Err(e.into()),
@@ -1654,19 +1659,18 @@ impl Store{
         let end=offset.checked_add(len).context("invalid read range")?;
         let v=match self{
             Self::Local(root)=>{
-                let mut f=File::open(local_path(root,p)?)?;
-                f.seek(SeekFrom::Start(offset))?;
-                let mut b=vec![0;len as usize];f.read_exact(&mut b)?;b
+                let f=cloudsync_transfer_io::file::Reader::new(&File::open(local_path(root,p)?)?,0)?;
+                cloudsync_transfer_io::wait(f.read_exact_at(offset,len as usize))?
             }
             Self::Sftp(s)=>{
                 let mut f=s.session.open(&s.path(p))?;
                 f.seek(SeekFrom::Start(offset))?;
-                let mut b=vec![0;len as usize];f.read_exact(&mut b)?;b
+                let mut b=vec![0;len as usize];f.read_exact(&mut b)?;f.close()?;b
             }
             Self::GoogleDrive(d)=>d.store_read(p,offset,len)?,
             Self::OneDrive(d)=>d.store_read(p,offset,len)?,
             Self::Ftp(ftp)=>ftp.read(p,offset,len)?,
-            Self::Remote{op,runtime,..}=>runtime.block_on(async{op.read_with(p).range(offset..end).await})?.to_vec(),
+            Self::Remote{op,runtime,..}=>cloudsync_transfer_io::wait_on(&runtime, async{op.read_with(p).range(offset..end).await})?.to_vec(),
         };
         ensure!(v.len() as u64==len,"short storage read");
         Ok(v)
@@ -1691,7 +1695,7 @@ impl Store{
                 }
                 Ok(())
             },
-            Self::Remote{op,runtime,..}=>{runtime.block_on(op.delete(p))?;Ok(())}
+            Self::Remote{op,runtime,..}=>{cloudsync_transfer_io::wait_on(&runtime, op.delete(p))?;Ok(())}
         }
     }
     /// Recursively delete a directory and everything below it, or a regular
@@ -1761,7 +1765,7 @@ impl Store{
                 // FTP needs the trailing slash to choose RMD rather than DELE.
                 // WebDAV accepts it for collections, and object stores treat
                 // deleting an absent directory marker as a no-op.
-                match runtime.block_on(op.delete(&format!("{p}/"))){
+                match cloudsync_transfer_io::wait_on(&runtime, op.delete(&format!("{p}/"))){
                     Ok(())=>Ok(()),
                     Err(e) if e.kind()==ErrorKind::NotFound=>Ok(()),
                     Err(e)=>Err(e.into()),
@@ -1829,7 +1833,7 @@ impl Store{
             Self::Ftp(ftp)=>ftp.list_detailed_native(p),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
-                let entries=match runtime.block_on(op.list(&path)){Ok(v)=>v,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
+                let entries=match cloudsync_transfer_io::wait_on(&runtime, op.list(&path)){Ok(v)=>v,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(Vec::new()),Err(e)=>return Err(e.into())};
                 let mut out=Vec::with_capacity(entries.len());
                 for entry in entries{
                     let name=entry.path().trim_end_matches('/');
@@ -1874,8 +1878,8 @@ impl Store{
             Self::Ftp(ftp)=>ftp.list_native(p),
             Self::Remote{op,runtime,..}=>{
                 let path=if p.is_empty(){String::new()}else{format!("{p}/")};
-                let listing=if self.is_webdav(){runtime.block_on(webdav_transport::list_existing(op,&path))}
-                    else{runtime.block_on(op.list(&path))};
+                let listing=if self.is_webdav(){cloudsync_transfer_io::wait_on(&runtime, webdav_transport::list_existing(op,&path))}
+                    else{cloudsync_transfer_io::wait_on(&runtime, op.list(&path))};
                 let entries=match listing{
                     Ok(v)=>v,
                     // S3 has prefixes, not real directories. Keep its empty-prefix semantics.
@@ -1906,11 +1910,35 @@ impl Store{
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"invalid Direct S3 creation target");
         let Self::Remote{op,runtime,..}=self else{bail!("S3 unavailable")};
-        runtime.block_on(async{
-            let data=read_small_publish_source(tokio::fs::File::open(source).await?,size).await?;
+        cloudsync_transfer_io::wait_on(&runtime, async{
+            let data=read_small_publish_source(payload_read(&File::open(source)?)?,size).await?;
             op.write_with(p,data).if_not_exists(true).await?;
             Ok::<_,anyhow::Error>(())
         })
+    }
+    /// A control connection cannot interleave FTP data commands. Give each
+    /// worker a separate TLS/session state while retaining the same trust plan.
+    pub(crate) fn file_worker(&self)->Self{
+        match self {
+            Self::Ftp(f)=>Self::Ftp(Arc::new(Ftp{port:f.port,host:f.host.clone(),root:f.root.clone(),
+                user:f.user.clone(),password:f.password.clone(),tls:f.tls,ca:f.ca.clone(),trust:f.trust.clone(),
+                connection:tokio::sync::Mutex::new(None)})),
+            _=>self.clone(),
+        }
+    }
+    pub(crate) fn direct_capabilities(&self)->crate::transfer::Capabilities{
+        use crate::transfer::{Capabilities,Method::*};
+        match self {
+            Self::Remote{op,multipart,..}=>Capabilities{
+                files:self.is_s3()||self.direct_webdav_supported(),
+                upload:if multipart.is_some_and(|m|m.concurrency>1){Multipart}else{WholeObject},
+                download:if op.info().capability().read_with_if_match{ConditionalRanges}else{WholeObject},
+            },
+            Self::Local(_)=>Capabilities{files:true,upload:ObjectCopy,download:ObjectCopy},
+            Self::Ftp(_)=>Capabilities{files:true,upload:WholeObject,download:WholeObject},
+            Self::Sftp(_)=>Capabilities{files:false,upload:ExclusiveSession,download:ExclusiveSession},
+            _=>Capabilities{files:false,upload:WholeObject,download:WholeObject},
+        }
     }
     pub(crate) fn is_s3(&self)->bool{matches!(self,Self::Remote{op,..} if op.info().scheme()=="s3")}
     pub(crate) fn serve_write_stream(&self,path:&str,mut input:impl Read)->Result<()>{
@@ -1948,7 +1976,7 @@ impl Store{
                 s.direct_path(to,true)?;
                 s.session.rename(&s.path(from),&s.path(to),None)?;
             }
-            Self::Remote{op,runtime,..} if op.info().capability().rename=>runtime.block_on(op.rename(from,to))?,
+            Self::Remote{op,runtime,..} if op.info().capability().rename=>cloudsync_transfer_io::wait_on(&runtime, op.rename(from,to))?,
             _=>return Ok(false),
         }
         Ok(true)
@@ -1964,9 +1992,9 @@ impl Store{
             Some(tag)=>caps.write_with_if_match&&remote_full_read::strong_etag(tag),None=>caps.write_with_if_not_exists}){return false}
         let Ok(plan)=plan.for_size(size) else{return false};
         let large=size>plan.part as u64;
-        let Ok(mut qualification)=s3_condition_qualification.lock() else{return false};
+        let mut qualification=cloudsync_transfer_io::wait(s3_condition_qualification.lock());
         if qualification.small.is_none(){
-            match runtime.block_on(qualify_s3_session_conditions(op,false)){
+            match cloudsync_transfer_io::wait_on(&runtime, qualify_s3_session_conditions(op,false)){
                 Ok(delete)=>{qualification.small=Some(true);qualification.delete=Some(delete);}
                 Err(_)=>{qualification.small=Some(false);qualification.delete=Some(false);}
             }
@@ -1974,7 +2002,7 @@ impl Store{
         if qualification.small!=Some(true){return false}
         if !large{return true}
         if qualification.multipart.is_none(){
-            match runtime.block_on(qualify_s3_session_conditions(op,true)){
+            match cloudsync_transfer_io::wait_on(&runtime, qualify_s3_session_conditions(op,true)){
                 Ok(delete)=>{qualification.multipart=Some(true);if !delete{qualification.delete=Some(false);}}
                 Err(_)=>{qualification.multipart=Some(false);}
             }
@@ -1984,18 +2012,18 @@ impl Store{
     pub(crate) fn supports_direct_s3_conditional_delete(&self)->bool{
         if !self.supports_direct_s3_conditional_publish(None,0){return false}
         let Self::Remote{s3_condition_qualification,..}=self else{return false};
-        s3_condition_qualification.lock().is_ok_and(|q|q.delete==Some(true))
+        cloudsync_transfer_io::wait(s3_condition_qualification.lock()).delete==Some(true)
     }
     pub(crate) fn direct_s3_conditional_publish(&self,p:&str,source:&Path,
         desired:&crate::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch)->Result<Option<String>>{
         ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
         let Self::Remote{op,runtime,multipart:Some(multipart),..}=self else{bail!("S3 conditional publication unavailable")};
-        runtime.block_on(conditional_direct_s3_publish_tracked(op,p,source,desired,prior,*multipart,false,dispatch))
+        cloudsync_transfer_io::wait_on(&runtime, conditional_direct_s3_publish_tracked(op,p,source,desired,prior,*multipart,false,dispatch))
     }
     pub(crate) fn verify_direct_s3_receipt(&self,p:&str,desired:&crate::ordinary_file::Identity,tag:&str)->Result<DirectRemoteObservation>{
         let Self::Remote{op,runtime,..}=self else{bail!("S3 receipt verification unavailable")};
         ensure!(op.info().scheme()=="s3"&&remote_full_read::strong_etag(tag),"S3 actual strong publication receipt required");
-        let observed=runtime.block_on(s3_copy_conditional_observed(op,p,desired.size,Some(tag),&mut std::io::sink()))?;
+        let observed=cloudsync_transfer_io::wait_on(&runtime, s3_copy_conditional_observed(op,p,desired.size,Some(tag),&mut std::io::sink()))?;
         ensure!(observed.digest==desired.digest&&observed.strong_etag.as_deref()==Some(tag),"S3 publication receipt no longer matches exact bytes");
         Ok(DirectRemoteObservation{identity:desired.clone(),strong_etag:observed.strong_etag,modified:observed.modified,local_file_id:None})
     }
@@ -2003,7 +2031,7 @@ impl Store{
         let Self::Remote{op,runtime,..}=self else{bail!("Direct S3 readback unavailable")};
         ensure!(op.info().scheme()=="s3"&&p.strip_prefix("files/").is_some_and(|v|!v.is_empty()),"Direct S3 readback scope unavailable");
         checked_relative(p)?;
-        runtime.block_on(async{
+        cloudsync_transfer_io::wait_on(&runtime, async{
             let observed=remote_full_read::copy_observed(op,p,expected.size,&mut std::io::sink()).await?;
             ensure!(observed.digest==expected.digest,"Direct S3 published target differs");
             Ok::<_,anyhow::Error>(Stat{file:true,size:expected.size,modified:observed.modified})
@@ -2017,21 +2045,25 @@ impl Store{
     /// failure invokes it. Once invoked, unknown outcome survives restart.
     pub(crate) fn direct_webdav_publish<T>(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool,
         before_move:impl FnOnce(&DirectWebdavMoveWitness)->Result<T>)->Result<(T,DirectWebdavPublished)>{
+        let stage=self.direct_webdav_stage(p,source,expected,overwrite)?;
+        self.direct_webdav_finish(stage,before_move)
+    }
+    pub(crate) fn direct_webdav_stage(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
         let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
         ensure!(op.info().scheme()=="webdav"&&op.info().capability().rename,"Direct WebDAV MOVE unavailable");
         checked_relative(p)?;let (parent,_)=p.rsplit_once('/').context("Direct WebDAV target parent missing")?;
         self.mkdir(parent)?;
         let stage=format!("{parent}/.cloudsync-upload-{}",crate::model::new_id());
-        let (verified,prepared)=runtime.block_on(async{
+        let (verified,prepared)=cloudsync_transfer_io::wait_on(&runtime, async{
             match op.stat(&stage).await{
                 Err(e) if e.kind()==ErrorKind::NotFound=>{},
                 Ok(_)=>bail!("Direct WebDAV stage already exists; preserve stage"),
                 Err(e)=>return Err(e.into()),
             }
-            let f=tokio::fs::File::open(source).await?;
-            let size=f.metadata().await?.len();ensure!(size==expected.size,"Direct WebDAV stage source changed");
+            let f=File::open(source)?;
+            let size=f.metadata()?.len();ensure!(size==expected.size,"Direct WebDAV stage source changed");
             if size<=8*1024*1024{
-                let data=tokio::fs::read(source).await?;ensure!(data.len() as u64==size,"Direct WebDAV stage source changed");
+                let data=read_small_publish_source(payload_read(&f)?,size).await?;ensure!(data.len() as u64==size,"Direct WebDAV stage source changed");
                 op.write(&stage,data).await?;
             }else{
                 let digest=session.stage_large_put(&stage,f,size).await?;
@@ -2049,11 +2081,19 @@ impl Store{
             let prepared=session.prepare_direct_move(&stage,p,overwrite).await?;
             Ok::<_,anyhow::Error>((DirectWebdavMoveWitness{stage,target:p.to_owned(),size,digest:observed.digest,stage_strong_etag:observed.strong_etag,prior_observation:serde_json::to_string(&prior)?},prepared))
         })?;
+        Ok(DirectWebdavStage{verified,prepared})
+    }
+    pub(crate) fn direct_webdav_finish<T>(&self,stage:DirectWebdavStage,
+        before_move:impl FnOnce(&DirectWebdavMoveWitness)->Result<T>)->Result<(T,DirectWebdavPublished)>{
+        let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
+        let DirectWebdavStage{verified,prepared}=stage;
+        let p=verified.target.as_str();
+        let expected=crate::ordinary_file::Identity{size:verified.size,digest:verified.digest.clone()};
         // No await or request-building work between committing the intent
         // and executing the prepared request. A process crash in this
         // tiny window remains conservatively unknown, never auto-retired.
         let attempt=before_move(&verified)?;
-        let published=runtime.block_on(async{
+        let published=cloudsync_transfer_io::wait_on(&runtime, async{
             session.dispatch_direct_move(prepared).await?;
             // No cleanup DELETE: a successful MOVE must consume its source.
             // A leftover/unknown stage retains the durable attempt instead of
@@ -2074,7 +2114,7 @@ impl Store{
     pub(crate) fn verify_direct_webdav_published(&self,published:&DirectWebdavPublished)->Result<()>{
         let Self::Remote{op,runtime,..}=self else{bail!("Direct WebDAV verification unavailable")};
         ensure!(op.info().scheme()=="webdav","Direct WebDAV verification unavailable");
-        runtime.block_on(async{
+        cloudsync_transfer_io::wait_on(&runtime, async{
             // A quoted tag and an advertised conditional-read capability do
             // not establish peer-specific strong representation semantics.
             // Until a separately qualified authority exists, every Direct
@@ -2093,6 +2133,10 @@ impl Store{
         self.publish_tracked(p,source,&DirectDispatch::default())
     }
     pub(crate) fn publish_tracked(&self,p:&str,source:&Path,dispatch:&DirectDispatch)->Result<()>{
+        self.publish_tracked_observed(p,source,dispatch,None)
+    }
+    pub(crate) fn publish_tracked_observed(&self,p:&str,source:&Path,dispatch:&DirectDispatch,
+        mut progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
         checked_relative(p)?;
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
         let name=match p.rsplit_once('/'){Some((d,_))=>format!("{d}/.cloudsync-upload-{}",crate::model::new_id()),None=>format!(".cloudsync-upload-{}",crate::model::new_id())};
@@ -2100,8 +2144,15 @@ impl Store{
             Self::Local(root)=>{
                 let dest=local_path(root,p)?;
                 let parent=dest.parent().context("storage path has no parent")?;
-                let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
-                std::io::copy(&mut File::open(source)?,&mut tmp)?;
+                let tmp=tempfile::NamedTempFile::new_in(parent)?;
+                let mut reader=cloudsync_transfer_io::file::input(&File::open(source)?)?;
+                let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
+                if let Some(meter)=progress.as_deref_mut(){
+                    std::io::copy(&mut reader,&mut meter.writer(&mut output))?;
+                }else{
+                    std::io::copy(&mut reader,&mut output)?;
+                }
+                drop((reader,output));
                 tmp.as_file().sync_all()?;
                 dispatch.begin();
                 tmp.persist(&dest).map_err(|e|e.error)?;
@@ -2111,7 +2162,12 @@ impl Store{
             Self::Sftp(s)=>{
                 let result=(||->Result<()>{
                     let mut f=s.session.create(&s.path(&name))?;
-                    std::io::copy(&mut File::open(source)?,&mut f)?;f.flush()?;f.close()?;
+                    let mut reader=cloudsync_transfer_io::file::input(&File::open(source)?)?;
+                    if let Some(meter)=progress.as_deref_mut(){
+                        std::io::copy(&mut reader,&mut meter.writer(&mut f))?;
+                    }else{std::io::copy(&mut reader,&mut f)?;}
+                    f.flush()?;f.close()?;
+                    dispatch.begin();
                     s.session.rename(&s.path(&name),&s.path(p),Some(ssh2::RenameFlags::OVERWRITE|ssh2::RenameFlags::ATOMIC|ssh2::RenameFlags::NATIVE))?;
                     Ok(())
                 })();
@@ -2119,7 +2175,7 @@ impl Store{
                 result
             }
             Self::Ftp(ftp)=>{
-                let expected=ftp.upload(&name,source)?;
+                let expected=ftp.upload(&name,source,progress.as_deref_mut())?;
                 let observed=ftp.copy_full_checked(&name,expected.size,&mut std::io::sink());
                 publish_verified_ftp_stage(&expected,observed,||{dispatch.begin();ftp.rename(&name,p)})
             }
@@ -2130,9 +2186,10 @@ impl Store{
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
                 let dest=if !cap.rename{ensure!(cap.copy,"storage cannot publish safely");p}else{&name};
-                let result=runtime.block_on(async{
-                    let mut f=tokio::fs::File::open(source).await?;
-                    let size=f.metadata().await?.len();
+                let result=cloudsync_transfer_io::wait_on(&runtime, async{
+                    let held=File::open(source)?;
+                    let size=held.metadata()?.len();
+                    let mut f=payload_read(&held)?;
                     let upload=multipart.map(|v|v.for_size(size)).transpose()?;
                     let threshold=upload.map_or(8*1024*1024,|v|v.part) as u64;
                     if size<=threshold{
@@ -2146,7 +2203,7 @@ impl Store{
                             Ok(_)=>bail!("WebDAV staging path already exists; preserve existing object: {name}"),
                             Err(error)=>return Err(anyhow::Error::from(error).context("WebDAV stage absence not confirmed"))
                         }
-                        let digest=session.stage_large_put(&name,f,size).await.with_context(||format!("WebDAV large staging PUT: {name}"))?;
+                        let digest=session.stage_large_put(&name,held,size).await.with_context(||format!("WebDAV large staging PUT: {name}"))?;
                         let mut sink=std::io::sink();
                         let received=remote_full_read::copy(op,&name,size,&mut sink).await.with_context(||format!("WebDAV large staging readback: {name}"))?;
                         ensure!(received==digest,"WebDAV staged file readback differs; preserve stage and old target: {name}");
@@ -2161,6 +2218,7 @@ impl Store{
                                 let mut remaining=size;
                                 while let Some(n)=read_s3_publish_chunk(&mut f,&mut buf,&mut remaining).await?{
                                     w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;
+                                    if let Some(meter)=progress.as_deref_mut(){meter.position(size-remaining);}
                                 }
                             }else{
                                 loop{let n=f.read(&mut buf).await?;if n==0{break}w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;}
@@ -2178,19 +2236,19 @@ impl Store{
                     }
                     Ok::<(),anyhow::Error>(())
                 }).and_then(|_|{
-                    if cap.rename{runtime.block_on(op.rename(&name,p))?;Ok(())}
+                    if cap.rename{cloudsync_transfer_io::wait_on(&runtime, op.rename(&name,p))?;Ok(())}
                     else{Ok(())}
                 });
                 // Only remove the staging object once publish succeeded. On a
                 // failed rename it is the only surviving copy of the new data.
-                if dest==name&&result.is_ok(){let _=runtime.block_on(op.delete(&name));}
+                if dest==name&&result.is_ok(){let _=cloudsync_transfer_io::wait_on(&runtime, op.delete(&name));}
                 result
             }
         }
     }
     pub fn put_bytes(&self,p:&str,data:&[u8])->Result<()>{
-        let mut f=tempfile::NamedTempFile::new()?;
-        f.write_all(data)?;f.flush()?;
+        let f=tempfile::NamedTempFile::new()?;
+        cloudsync_transfer_io::file::Writer::new(f.as_file(),0)?.write_all(data)?;
         self.publish(p,f.path())
     }
 }
@@ -2562,7 +2620,7 @@ mod webdav_empty;
 // control session; any failure returns error, never replays a partial output.
 impl Ftp{
  fn copy_full_checked(&self,path:&str,size:u64,out:&mut impl Write)->Result<crate::ordinary_file::Identity>{
-    let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+    let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
     let mut connection=match guard.take(){Some(c)=>c,None=>self.connect()?};
     let result=(||->Result<crate::ordinary_file::Identity>{
        ensure!(connection.size(path)? as u64==size,"FTP object length changed before full read");
@@ -2577,7 +2635,7 @@ impl Ftp{
     result
  }
  fn remove_file_checked(&self,path:&str)->Result<()>{
-    let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+    let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
     let mut connection=match guard.take(){Some(c)=>c,None=>self.connect()?};
     // FTP 550 is ambiguous (not found or permission denied). Do not classify
     // all such failures as successful deletion, or silently retry mutation.
@@ -2594,19 +2652,21 @@ impl Store{
     // HTTP object reads have their own exact metadata/stream verification to
     // avoid one separate GET per MiB and preserve an available ETag witness.
     if let Self::Remote{op,runtime,..}=self{
-        let digest=runtime.block_on(remote_full_read::copy(op,p,size,out))?;
+        let digest=cloudsync_transfer_io::wait_on(&runtime, remote_full_read::copy(op,p,size,out))?;
         return Ok(crate::ordinary_file::Identity{size,digest})
     }
     let before=self.stat(p)?.context("storage file missing")?;
     ensure!(before.file&&before.size==size,"storage file length changed");
     let identity=match self{
       Self::Local(root)=>{
-         let mut f=File::open(local_path(root,p)?)?;
+         let mut f=cloudsync_transfer_io::file::input(&File::open(local_path(root,p)?)?)?;
          crate::ordinary_file::copy_checked(&mut f,out,size)?
       },
       Self::Sftp(s)=>{
          let mut f=s.session.open(&s.path(p))?;
-         crate::ordinary_file::copy_checked(&mut f,out,size)?
+         let identity=crate::ordinary_file::copy_checked(&mut f,out,size)?;
+         f.close()?;
+         identity
       },
       Self::GoogleDrive(d)=>d.store_copy(p,size,out)?,
       Self::OneDrive(d)=>d.store_copy(p,size,out)?,
@@ -2657,6 +2717,7 @@ impl Sftp {
         ensure!(stat.is_file()&&size<=limit,"SFTP existing object not regular or exceeds bound");
         let mut file=self.session.open(&path)?;
         let identity=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),limit)?;
+        file.close()?;
         let after=self.session.lstat(&path)?;
         ensure!(identity.size==size&&after.is_file()&&after.size==stat.size&&after.mtime==stat.mtime&&self.direct_path(p,false)?.is_some(),"SFTP object changed during verified read");
         Ok(Some(identity))
@@ -2671,7 +2732,7 @@ impl Sftp {
         let (parent,_)=p.rsplit_once('/').context("owned staged path requires parent")?;
         ensure!(self.direct_path(parent,false)?.is_some(),"SFTP stage parent missing");
         let stage=self.path(p);
-        let mut reader=File::open(source)?;
+        let mut reader=cloudsync_transfer_io::file::input(&File::open(source)?)?;
         let mut remote=self.session.open_mode(&stage,ssh2::OpenFlags::CREATE|ssh2::OpenFlags::EXCLUSIVE|ssh2::OpenFlags::WRITE,0o600,ssh2::OpenType::File)?;
         let actual=crate::ordinary_file::copy_checked(&mut reader,&mut remote,expected.size)?;
         remote.flush()?;remote.close()?;
@@ -2790,7 +2851,7 @@ impl Store{
         // failed native scope check defaulting to missing.
         let Some(known_path)=s.direct_path(p,true)? else{return Ok(None)};let meta=s.session.lstat(&known_path)?;ensure!(meta.is_file()&&meta.size.is_some_and(|v|v<=limit),"SFTP existing object differs from the expected regular file or size; preserve both versions");
         #[cfg(windows)]if let Some(native)=&s.native{
-            let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+            let native=cloudsync_transfer_io::wait(native.lock());
             return Ok(native.observe_exact(p,limit)?.map(|v|crate::ordinary_file::Identity{size:v.size,digest:v.blake3}));
         }
         s.direct_observe_legacy(p,limit)
@@ -2799,7 +2860,7 @@ impl Store{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         #[cfg(windows)]if let Some(native)=&s.native{
             use crate::sftp_native::{Exact,StageCopy};
-            let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+            let native=cloudsync_transfer_io::wait(native.lock());
             return match native.stage_from_local_fresh(p,work,source,&Exact{size:expected.size,blake3:expected.digest.clone()})?{
                 StageCopy::Verified{..}=>Ok(()),
                 _=>Err(anyhow::anyhow!("native SFTP candidate unconfirmed; preserve stage"))
@@ -2819,7 +2880,7 @@ impl Store{
         let Self::Sftp(s)=self else{bail!("not an SFTP repository")};
         #[cfg(windows)]if let Some(native)=&s.native{
             use crate::sftp_native::{Exact,Publish};
-            let native=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+            let native=cloudsync_transfer_io::wait(native.lock());
             let exact=|v:&crate::ordinary_file::Identity|Exact{size:v.size,blake3:v.digest.clone()};
             // The native operation combines history and replacement; Pending can mean either.
             dispatch.begin();
@@ -2852,7 +2913,7 @@ impl Store{
             };
             let exact=Exact{size:expected.size,blake3:expected.digest.clone()};
             let copied={
-                let guard=native.lock().map_err(|_|anyhow::anyhow!("native SFTP session unavailable"))?;
+                let guard=cloudsync_transfer_io::wait(native.lock());
                 if !guard.caps.copy_data||expected.size==0{return Ok(false)}
                 let part=RangePart{source:src_rel.to_owned(),source_exact:exact.clone(),offset:0,range:exact.clone()};
                 guard.copy_ranges_to_fresh(&[part],&stage,&exact)?
@@ -2932,8 +2993,11 @@ async fn s3_copy_conditional_observed(
     let isolated = op
         .clone()
         .with_context(opendal::OperationContext::new().with_http_transport(transport));
-    let mut offset = 0u64;
-    let mut hash = blake3::Hasher::new();
+    let parallel = size > S3_CONDITIONAL_RANGE_CHUNK && crate::transfer::threads_for(size)>1;
+    let mut offset = if parallel {size} else {0};
+    let mut hash = if parallel {
+        remote_full_read::copy_version_ranges(&isolated,path,size,tag,out).await?
+    } else { blake3::Hasher::new() };
     while offset < size {
         let end = offset + (size - offset).min(S3_CONDITIONAL_RANGE_CHUNK);
         let buf = isolated
@@ -2999,7 +3063,7 @@ impl Store{
         let _=self.sftp_validate_mapped_relative(p)?;
         if let Self::Remote{op,runtime,..}=self{
             let is_s3 = op.info().scheme() == "s3";
-            return runtime.block_on(async{
+            return cloudsync_transfer_io::wait_on(&runtime, async{
                 let meta=match op.stat(p).await{
                     Ok(m)=>m,
                     Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(None),
@@ -3044,12 +3108,12 @@ impl Store{
             ensure!(!meta.file_type().is_symlink(),"symbolic link in Local storage");
             if meta.is_dir(){return Ok(None)}
             ensure!(meta.is_file()&&meta.len()<=limit,"invalid or oversized Local storage file");
-            let mut f=File::open(&path)?;
+            let f=File::open(&path)?;
             #[cfg(windows)]
             let fid=Some(direct_local_file_id(&f)?);
             #[cfg(not(windows))]
             let fid=None;
-            let identity=crate::ordinary_file::copy_checked(&mut f,&mut std::io::sink(),meta.len())?;
+            let identity=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&f)?,&mut std::io::sink(),meta.len())?;
             ensure!(identity.size==meta.len(),"Local storage file length changed while reading");
             let modified=f.metadata()?.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
             return Ok(Some(DirectRemoteObservation{identity,strong_etag:None,modified,local_file_id:fid}));
@@ -3061,9 +3125,9 @@ impl Store{
         let _=self.sftp_validate_mapped_relative(p)?;
         if let Self::Remote{op,runtime,..}=self{
             let obs=if op.info().scheme()=="s3"{
-                runtime.block_on(s3_copy_conditional_observed(op,p,expected.identity.size,expected.strong_etag.as_deref(),out))?
+                cloudsync_transfer_io::wait_on(&runtime, s3_copy_conditional_observed(op,p,expected.identity.size,expected.strong_etag.as_deref(),out))?
             }else{
-                runtime.block_on(remote_full_read::copy_observed(op,p,expected.identity.size,out))?
+                cloudsync_transfer_io::wait_on(&runtime, remote_full_read::copy_observed(op,p,expected.identity.size,out))?
             };
             ensure!(obs.digest==expected.identity.digest,"remote content changed during download: {p}");
             if let Some(tag)=&expected.strong_etag{
@@ -3136,7 +3200,7 @@ impl Store{
                 ensure!(scheme=="s3","Direct WebDAV delete requires provider-qualified strong version semantics; preserve remote object");
                 ensure!(self.supports_direct_s3_conditional_delete(),"Direct S3 deletion provider not qualified");
                 let original=original_tag.context("original S3 scan tag missing; preserve object")?;
-                runtime.block_on(async{
+                cloudsync_transfer_io::wait_on(&runtime, async{
                     // Keep latest external W29 bounded conditional range read, bound to original scan tag.
                     let obs=s3_copy_conditional_observed(op,p,expected.size,Some(original),&mut std::io::sink()).await
                         .with_context(||format!("verify S3 object before delete: {p}"))?;
@@ -3161,7 +3225,7 @@ impl Store{
 #[test]
 fn generic_webdav_direct_delete_refuses_before_any_request(){
     let runtime=Arc::new(tokio::runtime::Runtime::new().unwrap());
-    let listener=runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let listener=cloudsync_transfer_io::wait_on(&runtime, tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr=listener.local_addr().unwrap();
     let seen=Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let captured=seen.clone();
@@ -3184,7 +3248,7 @@ fn generic_webdav_direct_delete_refuses_before_any_request(){
     let error=store.delete_direct_bidirectional_file("files/item",&expected,"0123456789abcdef0123456789abcdef",None,&Default::default()).unwrap_err();
     assert!(error.to_string().contains("provider-qualified strong version semantics"));
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst),0);
-    stop.send(()).unwrap();runtime.block_on(server).unwrap();
+    stop.send(()).unwrap();cloudsync_transfer_io::wait_on(&runtime, server).unwrap();
 }
 
 // Native FTP metadata uses the same authenticated per-profile control session
@@ -3214,7 +3278,9 @@ fn ftp_machine_entry(line:&str)->Result<Option<FtpMetaEntry>>{
     let modified=fields.get("modify").and_then(|v|parse_ftp_mlsd_modify(v));
     Ok(Some(FtpMetaEntry{name:name.into(),file,size,modified}))
 }
-type NativeControl=suppaftp::NativeTlsFtpStream;
+#[path="ftp_tokio.rs"]
+mod ftp_tokio;
+use ftp_tokio::NativeControl;
 fn ftp_exact_child<'a>(entries:&'a [FtpMetaEntry],name:&str)->Result<Option<&'a FtpMetaEntry>>{
     let exact=entries.iter().find(|v|v.name==name);
     ensure!(!entries.iter().any(|v|v.name!=name&&v.name.eq_ignore_ascii_case(name)),"ambiguous FTP filename case");
@@ -3248,7 +3314,7 @@ fn ftp_entry(c:&mut NativeControl,path:&str)->Result<Option<FtpMetaEntry>>{
 }
 impl Ftp{
  fn with_metadata<T>(&self,f:impl FnOnce(&mut NativeControl)->Result<T>)->Result<T>{
-    let mut guard=self.connection.lock().map_err(|_|anyhow::anyhow!("FTP session unavailable"))?;
+    let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
     let mut control=match guard.take(){Some(c)=>c,None=>self.connect()?};
     let result=f(&mut control);
     if result.is_ok(){*guard=Some(control);}
@@ -3614,10 +3680,10 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
     fn verify_object(&self,path:&str,len:u64,digest:&str,expected_etag:Option<&str>)->Result<()>{
         self.check()?;
         ensure!(len>0&&len<=S3_PREVIEW_PACK_MAX&&s3_preview_opaque(digest),"invalid S3 preview object witness");
-        let before=self.runtime.block_on(self.op.stat(path))?;
+        let before=cloudsync_transfer_io::wait_on(&self.runtime, self.op.stat(path))?;
         let etag=before.etag().context("missing S3 preview object ETag")?.to_owned();
         ensure!(before.is_file()&&before.content_length()==len&&s3_preview_strong_etag(&etag)&&expected_etag.is_none_or(|e|e==etag),"S3 preview object observation changed");
-        let (n,actual)=self.runtime.block_on(async{
+        let (n,actual)=cloudsync_transfer_io::wait_on(&self.runtime, async{
             use futures_util::StreamExt;
             let reader=self.op.reader_with(path).if_match(&etag).chunk(64*1024).await?;
             let stream=reader.into_stream(0..len).await?;
@@ -3632,7 +3698,7 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
             Ok::<_,anyhow::Error>((n,h.finalize().to_hex().to_string()))
         })?;
         ensure!(n==len&&actual==digest,"S3 preview object content differs");
-        let after=self.runtime.block_on(self.op.stat(path))?;
+        let after=cloudsync_transfer_io::wait_on(&self.runtime, self.op.stat(path))?;
         ensure!(after.is_file()&&after.content_length()==len&&after.etag()==Some(etag.as_str()),"S3 preview object replaced");
         self.check()
     }
@@ -3674,7 +3740,7 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
         }
         self.check()?;
         let body=sealed.to_vec();
-        let result=self.runtime.block_on(async{
+        let result=cloudsync_transfer_io::wait_on(&self.runtime, async{
             match &self.scope.head{
                 Some(h)=>self.op.write_with(&path,body).if_match(&h.etag).await,
                 None=>self.op.write_with(&path,body).if_not_exists(true).await,
@@ -3689,7 +3755,7 @@ impl<'a,A:S3PreviewOwner>S3PreviewCas<'a,A>{
     pub(crate) fn create_pack(&self,id:&str,bytes:&[u8])->Result<()>{
         self.check()?;ensure!(s3_preview_opaque(id)&&!bytes.is_empty()&&bytes.len() as u64<=S3_PREVIEW_PACK_MAX&&blake3::hash(bytes).to_hex().as_str()==id,"invalid immutable S3 preview pack");
         let path=self.pack_path(id);
-        let result=self.runtime.block_on(async{self.op.write_with(&path,bytes.to_vec()).if_not_exists(true).await});
+        let result=cloudsync_transfer_io::wait_on(&self.runtime, async{self.op.write_with(&path,bytes.to_vec()).if_not_exists(true).await});
         match result{Ok(_)=>{},Err(e) if e.kind()==ErrorKind::ConditionNotMatch=>{},Err(e)=>return Err(e.into())}
         self.check()?;
         // Fresh or already-existing object is accepted only after same-ETag,
@@ -4023,7 +4089,7 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
  };
  let guard=rt.enter();let a=open();let b=open();drop(guard);
  let plan=Multipart{part:5*1024*1024,concurrency:2};
- let qualification=Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()));
+ let qualification=Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()));
  let store=Store::Remote{op:a.clone(),runtime:rt.clone(),multipart:Some(plan),webdav_empty:None,
     webdav_trust:None,s3_condition_qualification:qualification.clone()};
  let object="files/conditional-publication/object";
@@ -4051,7 +4117,7 @@ fn standard_s3_unqualified_multipart_preserves_ordinary_objects_and_small_receip
  assert!(rt.block_on(b.stat(fresh)).is_err_and(|e|e.kind()==ErrorKind::NotFound));
  store.verify_direct_s3_receipt(neighbor,&id(nearby),&neighbor_tag).unwrap();
  // Small write/delete qualification remains independent of multipart refusal.
- let q=qualification.lock().unwrap();
+ let q=cloudsync_transfer_io::wait(qualification.lock());
  assert_eq!(q.small,Some(true));assert_eq!(q.multipart,Some(false));assert_eq!(q.delete,Some(true));drop(q);
  let updated=write(object,next,Some(&tag)).unwrap().expect("small update after multipart refusal");
  assert_ne!(updated,tag);

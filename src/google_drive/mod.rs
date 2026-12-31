@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub use store::Drive;
+#[cfg(test)]
 use sync::sync_once;
 
 mod changes;
@@ -347,7 +348,7 @@ impl Drive {
             account,
         } = self;
         let w = Workspace::open(root, state)?;
-        let (local_tx, local_rx) = std::sync::mpsc::sync_channel(1);
+        let (local_tx, mut local_rx) = crate::observer::wake_channel();
         let observer = if once {
             None
         } else {
@@ -362,6 +363,7 @@ impl Drive {
             }
         };
         let controls = ControlFiles::new(&w.state);
+        let mut review = crate::sync_decision::Review::default();
         let mut paused = false;
         let mut token = None;
         let mut last_error = false;
@@ -380,7 +382,7 @@ impl Drive {
             if !paused {
                 if !once {
                     controls.take_sync(false)?;
-                    while local_rx.try_recv().is_ok() {}
+                    local_rx.clear();
                     if let Some(obs) = &observer {
                         let _ = obs.take(false);
                     }
@@ -389,7 +391,8 @@ impl Drive {
                     }
                 }
                 sync_protocol::emit_sync_start();
-                let result = sync_once(&client, &w, &scope, &account, delete_local, delete_remote);
+                if !once { review.begin(&w.root,&w.state,observer.as_ref()); }
+                let result = sync::sync_with_review(&client, &w, &scope, &account, delete_local, delete_remote, &mut review);
                 match result {
                     Ok(()) => {
                         last_error = false;
@@ -410,7 +413,7 @@ impl Drive {
             let mut poll = wait_started + Duration::from_secs(5);
             while Instant::now() < until
                 && !controls.stop_pending()?
-                && (paused || !controls.sync_pending()?)
+                && (paused || (!review.requested() && !controls.sync_pending()?))
             {
                 if controls.pause_active()? != paused {
                     break;
@@ -431,14 +434,13 @@ impl Drive {
                     }
                     poll = Instant::now() + Duration::from_secs(5);
                 }
-                let signaled = local_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                let signaled = local_rx.wait(Duration::from_millis(250));
                 if signaled
                     && !paused
                     && (!last_error || wait_started.elapsed() >= Duration::from_secs(2))
                 {
-                    while local_rx.try_recv().is_ok() {}
-                    crate::observer::debounce_wakeup(
-                        &local_rx,
+                    local_rx.clear();
+                    local_rx.debounce(
                         crate::observer::LOCAL_DEBOUNCE,
                         crate::observer::LOCAL_DEBOUNCE_MAX,
                         || {

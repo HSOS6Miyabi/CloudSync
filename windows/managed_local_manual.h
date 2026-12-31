@@ -35,9 +35,8 @@ inline std::wstring safe_failure(std::string const& raw,DWORD code){
     if(raw.find("reparse point")!=std::string::npos||raw.find("local NTFS")!=std::string::npos||raw.find("private directory")!=std::string::npos)return L"filesystem-not-supported";
     return L"agent-exit-"+std::to_wstring(code);
 }
-struct Handle{HANDLE value{};Handle()=default;Handle(Handle const&)=delete;Handle& operator=(Handle const&)=delete;~Handle(){if(value&&value!=INVALID_HANDLE_VALUE)CloseHandle(value);}};
-struct BlockWipe{std::vector<wchar_t>& value;~BlockWipe(){if(!value.empty())SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}};
-inline Result run(Action action,Record const& requested,std::wstring master){
+inline Result run(Action action,Record const& requested,std::wstring master,
+                  std::atomic<bool> const* cancel=nullptr){
     managed_master_cache::Wipe masterWipe{master};
     if(master.empty()||master.size()>1024||master.find(L'\0')!=std::wstring::npos)return failure(L"master-required");
     if(!valid_path_text(requested.state)||!valid_path_text(requested.workspace)||!valid_path_text(requested.repository))return failure(L"invalid-local-path");
@@ -52,64 +51,33 @@ inline Result run(Action action,Record const& requested,std::wstring master){
            setup_ui::path_within(requested.state.wstring(),requested.repository.wstring())||setup_ui::path_within(requested.repository.wstring(),requested.state.wstring()))return failure(L"paths-overlap");
     }
     auto executable=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(executable))return failure(L"companion-unavailable");
-    auto command=quote(executable.wstring())+L" managed-local --state "+quote(requested.state.wstring());
+    auto command=L"managed-local --state "+quote(requested.state.wstring());
     if(action==Action::Init){command+=L" init --workspace "+quote(requested.workspace.wstring())+L" --repository "+quote(requested.repository.wstring())+L" --compression "+requested.compression;if(requested.contentCrypt)command+=L" --content-crypt";}
     else if(action==Action::Attach)command+=L" attach --workspace "+quote(requested.workspace.wstring())+L" --repository "+quote(requested.repository.wstring());
     else if(action==Action::List)command+=L" list";else if(action==Action::NativePreviewStatus)command+=L" native-preview-deployment-status";else {command+=L" sync-once";if(action==Action::SyncOnceWithPreviews)command+=L" --publish-previews";}
-    auto ordinary=child_environment(L"");BlockWipe ordinaryWipe{ordinary};
-    constexpr wchar_t const* allowed[]={L"SystemRoot=",L"WINDIR=",L"PATH=",L"TEMP=",L"TMP=",L"USERPROFILE=",L"LOCALAPPDATA=",L"APPDATA=",L"PROGRAMDATA=",L"SystemDrive=",L"HOMEDRIVE=",L"HOMEPATH="};
-    std::vector<wchar_t> env;BlockWipe envWipe{env};std::vector<std::wstring> entries;
-    struct EntriesWipe{std::vector<std::wstring>& items;~EntriesWipe(){for(auto& entry:items)if(!entry.empty())SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));}} entriesWipe{entries};
-    for(auto p=ordinary.data();*p;p+=wcslen(p)+1)if(std::any_of(std::begin(allowed),std::end(allowed),[&](auto prefix){return _wcsnicmp(p,prefix,wcslen(prefix))==0;}))entries.emplace_back(p);
-    auto variable=std::wstring(L"CLOUDSYNC_MANAGED_MASTER=")+master;managed_master_cache::Wipe variableWipe{variable};entries.push_back(variable);
-    std::sort(entries.begin(),entries.end(),[](auto const& a,auto const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
-    for(auto const& item:entries){env.insert(env.end(),item.begin(),item.end());env.push_back(0);}env.push_back(0);
-    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};Handle reader,writer,input;
-    if(!CreatePipe(&reader.value,&writer.value,&sa,0)||!SetHandleInformation(reader.value,HANDLE_FLAG_INHERIT,0))return failure(L"child-pipe-failed");
-    input.value=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);if(input.value==INVALID_HANDLE_VALUE)return failure(L"child-input-failed");
-    STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;startup.StartupInfo.hStdInput=input.value;startup.StartupInfo.hStdOutput=writer.value;startup.StartupInfo.hStdError=writer.value;
-    SIZE_T required=0;InitializeProcThreadAttributeList(nullptr,1,0,&required);if(!required)return failure(L"child-handle-restriction-failed");
-    std::vector<unsigned char> buffer(required);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&required))return failure(L"child-handle-restriction-failed");
-    struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};HANDLE inherited[]={input.value,writer.value};
-    if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),nullptr,nullptr))return failure(L"child-handle-restriction-failed");
-    PROCESS_INFORMATION pi{};Handle child,thread;
-    BOOL started=CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),executable.parent_path().c_str(),&startup.StartupInfo,&pi);
-    DWORD spawnError=started?0:GetLastError();SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(variable.data(),variable.size()*sizeof(wchar_t));for(auto& entry:entries)if(!entry.empty())SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));SecureZeroMemory(master.data(),master.size()*sizeof(wchar_t));
-    if(!started)return failure(L"child-start-"+std::to_wstring(spawnError));child.value=pi.hProcess;thread.value=pi.hThread;CloseHandle(writer.value);writer.value=nullptr;
-    auto deadline=GetTickCount64()+(is_sync_action(action)?1800000:120000);std::string raw;bool readFailed=false,tooLarge=false,timedOut=false;
-    auto drain_available=[&](){
-        for(;;){
-            DWORD available=0;
-            if(!PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)){
-                if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
-                return;
-            }
-            if(!available)return;
-            char chunk[4096]{};DWORD n=0;
-            if(!ReadFile(reader.value,chunk,std::min<DWORD>(available,sizeof(chunk)),&n,nullptr)){
-                if(GetLastError()!=ERROR_BROKEN_PIPE)readFailed=true;
-                return;
-            }
-            if(!n)return;
-            if(raw.size()+n<=4u*1024u*1024u&&!tooLarge)raw.append(chunk,n);else tooLarge=true;
-            SecureZeroMemory(chunk,sizeof(chunk));
-        }
-    };
-    for(;;){
-        if(GetTickCount64()>=deadline){timedOut=true;break;}
-        drain_available();
-        if(readFailed)break;
-        if(WaitForSingleObject(child.value,0)==WAIT_OBJECT_0){
-            drain_available();
-            break;
-        }
-        if(GetTickCount64()>=deadline){timedOut=true;break;}
-        Sleep(15);
+    decision_process::Environment env(child_environment(L""), {}, master);
+    SecureZeroMemory(master.data(), master.size() * sizeof(wchar_t));
+    const bool readOnly = action == Action::List || action == Action::NativePreviewStatus;
+    decision_process::Capture capture(executable, command, env,
+        is_sync_action(action) ? 1800000u : 120000u, 4u * 1024u * 1024u, readOnly, cancel);
+    auto const& child = capture.result;
+    if (child.launch_failed) {
+        if (child.input_setup_failed) return failure(L"child-input-failed");
+        if (child.handle_restriction_failed) return failure(L"child-handle-restriction-failed");
+        if (child.pipe_setup_failed) return failure(L"child-pipe-failed");
+        return failure(L"child-start-" + std::to_wstring(child.win32_error));
     }
-    if(readFailed||timedOut){TerminateProcess(child.value,1);WaitForSingleObject(child.value,5000);}
-    DWORD exitCode=1;if(!GetExitCodeProcess(child.value,&exitCode))readFailed=true;
-    struct RawWipe{std::string& value;~RawWipe(){if(!value.empty())SecureZeroMemory(value.data(),value.size());}} rawWipe{raw};
-    if(timedOut)return failure(L"operation-interrupted");if(readFailed)return failure(L"child-read-failed");if(tooLarge)return failure(L"result-too-large");if(exitCode)return failure(safe_failure(raw,exitCode));
+    if (!readOnly && (child.cancelled || child.timed_out || child.win32_error || child.truncated))
+        return failure(L"mutation-uncertain");
+    if (child.cancelled || child.timed_out) return failure(L"operation-interrupted");
+    if (child.win32_error) return failure(L"child-read-failed");
+    if (child.truncated) return failure(L"result-too-large");
+    auto const& raw = child.stdout_bytes;
+    if (child.exit_code) {
+        auto code = safe_failure(child.stderr_bytes, child.exit_code);
+        if (code.starts_with(L"agent-exit-")) code = safe_failure(raw, child.exit_code);
+        return failure(std::move(code));
+    }
     try{
         auto json=Json::Parse(winrt::to_hstring(raw));Result result;result.record=requested;result.success=true;result.failure.clear();
         if(is_sync_action(action)){result.uploaded=count(json,L"uploaded");result.downloaded=count(json,L"downloaded");result.localUpdates=count(json,L"local_updates");result.adopted=count(json,L"adopted");result.localDirectories=count(json,L"local_directories");result.remoteDirectories=count(json,L"remote_directories");result.conflicts=json.GetNamedArray(L"conflicts").Size();result.deferred=json.GetNamedArray(L"deferred").Size();(void)json.GetNamedObject(L"conflict_proposals");if(action==Action::SyncOnceWithPreviews){try{auto preview=json.GetNamedObject(L"previews");result.previewsPublished=count(preview,L"published");result.previewsHits=count(preview,L"hits");result.previewsDeferred=count(preview,L"deferred");result.previewScanComplete=preview.GetNamedBoolean(L"scan_complete");result.previewReceiptAvailable=true;}catch(...){/* Content sync has already committed. Do not report its failure for a missing preview receipt. */}}return result;}

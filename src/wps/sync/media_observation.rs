@@ -5,6 +5,7 @@
 //! retains the same existing baseline DB physical lease and an in-memory
 //! disposable index only. Ambiguous scope or a pending owner operation HOLD.
 use super::*;
+use crate::server::WpsMediaHold;
 use std::{fs::File,io::Read};
 const MAX_MEDIA_ROWS:usize=8192;
 const MAX_ROW_BYTES:usize=64*1024;
@@ -23,19 +24,26 @@ impl WpsMediaObservation{
 fn ready(db:&Connection)->Result<()>{
     ensure!(db.query_row("PRAGMA query_only",[],|r|r.get::<_,i64>(0))?==1,
         "WPS media baseline must be query-only");
-    require_resolved_journals(db)?;
-    ensure!(!remote_original_receipt::has_deleted(db)?,"WPS original recovery pending");
+    require_resolved_journals(db).context(WpsMediaHold::Recovery)?;
+    ensure!(!remote_original_receipt::has_deleted(db)?,WpsMediaHold::Recovery);
     ensure!(db.query_row("SELECT count(*) FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL",[],|r|r.get::<_,i64>(0))?==0,
-        "WPS upload acknowledgement pending");
+        WpsMediaHold::Recovery);
     Ok(())
 }
 
-fn baseline_rows(db:&Connection)->Result<(String,Vec<(String,Baseline)>)>{
+fn baseline_rows(w:&Workspace,db:&Connection,scope:&std::sync::OnceLock<String>)->Result<(String,Vec<(String,Baseline)>)>{
+    // Only the owner creates the schema and binds a local root. A saved
+    // display path can change on rename; the physical identity must match.
+    ensure!(db.query_row("SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name IN ('wps_meta','wps_base','wps_upload_revision')",[],|r|r.get::<_,i64>(0))?==3,
+        WpsMediaHold::Waiting);
+    let binding:String=db.query_row("SELECT value FROM main.wps_meta WHERE key='binding' AND typeof(value)='text' AND length(CAST(value AS BLOB))=64",[],|r|r.get(0)).optional()?.context(WpsMediaHold::Waiting)?;
+    ensure!(model::valid_hash(&binding),WpsMediaHold::Identity);
+    let local:String=db.query_row("SELECT value FROM main.wps_meta WHERE key='local_root_v1' AND typeof(value)='text' AND length(CAST(value AS BLOB)) BETWEEN 1 AND 262144",[],|r|r.get(0)).optional()?.context(WpsMediaHold::Waiting)?;
+    let owner:LocalRootBinding=serde_json::from_str(&local).context(WpsMediaHold::Identity)?;
+    ensure!(owner.identity==w.root_identity()&&scope.get_or_init(||binding.clone())==&binding,WpsMediaHold::Identity);
     ready(db)?;
-    let binding:String=db.query_row("SELECT value FROM main.wps_meta WHERE key='binding' AND typeof(value)='text' AND length(CAST(value AS BLOB))=64",[],|r|r.get(0))?;
-    ensure!(model::valid_hash(&binding),"WPS media baseline binding missing");
     let count:usize=db.query_row("SELECT count(*) FROM wps_base",[],|r|r.get::<_,i64>(0))?.try_into()?;
-    ensure!(count<=MAX_MEDIA_ROWS,"WPS media memory view row bound");
+    ensure!(count<=MAX_MEDIA_ROWS,WpsMediaHold::Limit);
     let mut q=db.prepare("SELECT path,data FROM wps_base WHERE typeof(path)='text' AND length(CAST(path AS BLOB)) BETWEEN 1 AND 2048
         AND typeof(data)='text' AND length(CAST(data AS BLOB)) BETWEEN 1 AND 65536 ORDER BY path LIMIT 8193")?;
     let mut rows=q.query([])?;let mut output=Vec::new();let mut used=0usize;let mut folded=BTreeSet::new();
@@ -60,7 +68,7 @@ fn baseline_rows(db:&Connection)->Result<(String,Vec<(String,Baseline)>)>{
 // is the sole root-level reparse exception; unproven child reparse ancestors
 // are never traversed. On Unix this is a current held inode observation,
 // not an atomic path guarantee.
-struct MediaParent{path:PathBuf,id:String,file:File}
+pub(super) struct MediaParent{path:PathBuf,id:String,file:File}
 #[cfg(windows)]
 fn held_identity(file:&File,directory:bool,allow_reparse:bool)->Result<String>{
     use std::os::windows::io::AsRawHandle;
@@ -120,7 +128,7 @@ fn parent_name(w:&Workspace,p:&Path)->Result<(String,bool)>{
     let id=model::file_key(p,&m);ensure!(!id.is_empty(),"WPS media parent identity unavailable");
     Ok((id,allow_reparse))
 }
-fn ordinary_parents(w:&Workspace,path:&Path)->Result<Vec<MediaParent>>{
+pub(super) fn ordinary_parents(w:&Workspace,path:&Path)->Result<Vec<MediaParent>>{
     let parent=path.parent().context("WPS media item parent")?;
     ensure!(parent.starts_with(&w.root),"WPS media path escaped root");
     let rel=parent.strip_prefix(&w.root)?;
@@ -138,7 +146,7 @@ fn ordinary_parents(w:&Workspace,path:&Path)->Result<Vec<MediaParent>>{
     }
     Ok(out)
 }
-fn verify_parents(w:&Workspace,path:&Path,prior:&[MediaParent])->Result<()>{
+pub(super) fn verify_parents(w:&Workspace,path:&Path,prior:&[MediaParent])->Result<()>{
     w.verify()?;ensure!(prior.first().is_some_and(|p|p.path==w.root)
         &&prior.last().is_some_and(|p|Some(p.path.as_path())==path.parent()),"WPS media parent scope changed");
     for p in prior{
@@ -190,14 +198,15 @@ fn observe_item(w:&Workspace,name:&str,base:&Baseline,total:&mut u64)->Result<En
         ensure!(named.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"WPS media resident file unavailable or recall-required");
     }
     *total=total.checked_add(base.size).context("WPS media resident byte budget")?;
-    ensure!(*total<=MAX_RESIDENT_BYTES,"WPS media resident verification exceeds bounded view; HOLD");
+    ensure!(*total<=MAX_RESIDENT_BYTES,WpsMediaHold::Limit);
     let mut options=fs::OpenOptions::new();options.read(true);
     #[cfg(windows)]{
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
         options.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|0x00100000);
     }
-    let mut held=options.open(&path)?;let hm=held.metadata()?;
+    let held=options.open(&path)?;let hm=held.metadata()?;
+    let mut reader=cloudsync_transfer_io::file::input(&held)?;
     #[cfg(windows)]{
         use std::os::windows::fs::MetadataExt;
         ensure!(hm.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"WPS media held file not resident");
@@ -205,9 +214,9 @@ fn observe_item(w:&Workspace,name:&str,base:&Baseline,total:&mut u64)->Result<En
     }
     ensure!(hm.is_file()&&hm.len()==base.size&&held_identity(&held,false,false)?==id,"WPS media held file identity changed");
     let mut hash=blake3::Hasher::new();let mut left=base.size;let mut buf=[0u8;64*1024];
-    while left>0{let n=left.min(buf.len() as u64) as usize;held.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n as u64;}
+    while left>0{let n=left.min(buf.len() as u64) as usize;reader.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n as u64;}
     let after=fs::symlink_metadata(&path)?;
-    ensure!(held.read(&mut buf[..1])?==0&&hash.finalize().to_hex().as_str()==base.hash
+    ensure!(reader.read(&mut buf[..1])?==0&&hash.finalize().to_hex().as_str()==base.hash
         &&held.metadata()?.len()==base.size&&held_identity(&held,false,false)?==id
         &&after.len()==base.size&&model::file_key(&path,&after)==id
         &&hm.modified()?==held.metadata()?.modified()?&&hm.modified()?==after.modified()?,
@@ -220,13 +229,15 @@ fn observe_item(w:&Workspace,name:&str,base:&Baseline,total:&mut u64)->Result<En
 /// Caller supplies a verified physical existing WPS baseline read-only
 /// connection. No durable owner DB or workspace changes. Any incomplete
 /// row/physical observation holds the whole memory view (never infer deletes).
-pub(crate) fn observe_shared_wps_media(w:&Workspace,db:&Connection)->Result<WpsMediaObservation>{
+pub(crate) fn observe_shared_wps_media(w:&Workspace,db:&Connection,scope:&std::sync::OnceLock<String>)->Result<WpsMediaObservation>{
     w.verify()?;
     let tx=db.unchecked_transaction()?;
-    let (baseline_digest,rows)=baseline_rows(db)?;
+    let (baseline_digest,rows)=baseline_rows(w,db,scope)?;
     let mut entries=Entries::new();let mut total=0u64;
     for (name,base) in rows{
-        let e=observe_item(w,&name,&base,&mut total)?;
+        let e=observe_item(w,&name,&base,&mut total).map_err(|e|{
+            if e.is::<WpsMediaHold>(){e}else{e.context(WpsMediaHold::Changed)}
+        })?;
         ensure!(entries.insert(name,e).is_none(),"WPS media duplicate baseline path");
     }
     ready(db)?;w.verify()?;tx.rollback()?;
@@ -234,8 +245,8 @@ pub(crate) fn observe_shared_wps_media(w:&Workspace,db:&Connection)->Result<WpsM
 }
 /// Recheck journal status and exact committed baseline bytes in a fresh
 /// read-only transaction before exposing a previously built in-memory view.
-pub(crate) fn current_shared_wps_media_digest(db:&Connection)->Result<String>{
+pub(crate) fn current_shared_wps_media_digest(w:&Workspace,db:&Connection,scope:&std::sync::OnceLock<String>)->Result<String>{
     let tx=db.unchecked_transaction()?;
-    let (digest,_)=baseline_rows(db)?;
+    let (digest,_)=baseline_rows(w,db,scope)?;
     tx.rollback()?;Ok(digest)
 }

@@ -137,7 +137,7 @@ fn complete_census(store:&Store,expected:&[&str])->Result<()>{
         .timeout(std::time::Duration::from_secs(15)).build()?;
     let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(
         opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
-    let found=rt.block_on(async{tokio::time::timeout(std::time::Duration::from_secs(20),async{
+    let found=cloudsync_transfer_io::wait_on(rt, async{tokio::time::timeout(std::time::Duration::from_secs(20),async{
         let mut listing=isolated.lister_with("").recursive(true).await?;
         let mut found=Vec::new();
         while let Some(entry)=listing.next().await{

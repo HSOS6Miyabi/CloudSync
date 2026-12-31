@@ -2,6 +2,12 @@
 
 `cloudsync serve` shares one storage tree on a single HTTP listener. Anyone who can reach the listener can browse file names and download files. Select a dedicated directory or subtree. Keep configurations, credentials, indexes, staging space and private files outside it.
 
+## Linux sync-drive Web UI roadmap
+
+The [Linux maintainer handoff and task list (Chinese)](SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md) covers the proposed persistent workspace, transfer queue and review UI. Its routes and service configuration are proposals. Current Serve exposes a storage tree. Browser uploads, multipart resumption, share links, and a continuously running two-way synchronization workspace have different lifetimes and guarantees.
+
+On Linux, use `--root` or `--storage`. A configured storage source alone does not start a sync agent. The current browser uploader processes its file and part loops in order. Increasing `--transfers` changes HTTP admission. It does not set the number of files each browser sends at once. The desktop [size-based scheduling policy](TRANSFER-AND-EXPLORER-V9-ZH.md) has separate limits, and its Web UI controls are still to be implemented.
+
 ## Start a share
 
 Set `CLOUDSYNC_SERVE_PASSWORD` in the service environment. Use a strong, unique password. For an interactive PowerShell 7 session, read it without recording it in the command history.
@@ -134,6 +140,14 @@ The SQLite journal maps client upload IDs to keys and upstream IDs. On a non-nat
 - The gateway uses native rename and server-side copy where supported. A file COPY without native support can still require a temporary file on the Serve host. Disable reverse-proxy request buffering for end-to-end streaming.
 - Keep the export root under trusted local control. CloudSync internal names are filtered. Avoid local writers changing links, mount points or file contents during transfers.
 - To run the isolated protocol checks, build with `cargo build --bin cloudsync` and run `node tests/serve.cjs` with Node 20+ and a curl build supporting `--aws-sigv4`.
+
+## Maintainer TODO for Linux
+
+- [ ] Bind a private workspace to one coordinator. Keep the existing public share and private management API separate. Route every authorized write for the workspace through its version and scope checks.
+- [ ] Supply a paged status snapshot, resumable change stream and idempotent commands. Reuse the sync engine's capability model, exclusion results, conflict batches and recovery operations. Keep the active browse path free of per-item remote status requests.
+- [ ] Add the activity queue, one place to review missing items and conflicts, processor controls and conditional actions. Explain unsupported operations. Distinguish server work that survives a tab closing from unfinished browser uploads.
+- [ ] Implement independent per-file sessions and size-aware part scheduling under the existing HTTP, memory and disk budgets. Keep ordered-only protocols ordered. Measure concurrent requests, receipt integrity, crash recovery and peak resources on Linux.
+- [ ] Add Linux service lifecycle and Web UI coverage. Publish deployment and rollback instructions with the tested features. The detailed handoff defines dependencies and acceptance cases for these tasks.
 
 ## Reproduce the streaming tests
 

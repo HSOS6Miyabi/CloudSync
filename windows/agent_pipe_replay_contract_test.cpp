@@ -1,5 +1,6 @@
 #include "agent_line_framer.h"
 #include "agent_exit_drain_contract.h"
+#include "agent_exit_diagnostic.h"
 #include "pause_marker_contract.h"
 #include <algorithm>
 #include <chrono>
@@ -173,7 +174,33 @@ static void pause_expiry_error_replay(){
     require(!clear_unacknowledged_on_error(false,true,false,false),"stale/transitioning child cleared pause");
     std::cout<<"AGENT_PIPE_PAUSE_EXPIRY_ERROR_REPLAY_PASS\n";
 }
+static void connection_exit_replay(){
+    agent_exit::Evidence evidence;
+    AgentLineFramer framer;
+    auto consume=[&](std::string const& line){require(evidence.consume(line),"checkpoint leaked into activity");};
+    auto dropped=[](){throw std::runtime_error("unexpected dropped marker");};
+    for(auto key:{"volume","owner","events","root","shell","filter","connected","scope","ready","restore","capabilities","watch"}){
+        require(framer.feed("CloudSync connection check",consume,dropped),"partial checkpoint");
+        require(framer.feed(std::string("point: ")+key+"\r\n",consume,dropped),"completed checkpoint");
+        require(evidence.checkpoint==key&&!evidence.capabilities,"checkpoint inferred a capabilities event");
+    }
+    require(!evidence.consume("ordinary error"),"other diagnostics swallowed");
+    require(evidence.consume("CloudSync connection checkpoint: root private")&&evidence.checkpoint=="watch","unknown checkpoint retained");
+    evidence.lastStage=L"cloud-provider";
+    evidence.code=3221226505u;evidence.pid=97531;
+    auto detail=evidence.technical();
+    for(auto expected:{L"0xC0000409",L"PID: 97531",L"checkpoint: watch",L"stage: cloud-provider",L"observed: no"})
+        require(detail.find(expected)!=std::wstring::npos,"lost abnormal exit evidence");
+    require(detail.find(L"private")==std::wstring::npos,"untrusted detail retained");
+    evidence.capabilities=true;
+    require(evidence.technical().find(L"observed: yes")!=std::wstring::npos,"observed capabilities lost");
+    evidence={};
+    require(evidence.technical().empty()&&evidence.checkpoint.empty()&&evidence.lastStage.empty()&&
+        !evidence.capabilities&&!evidence.pid,"previous child leaked into reconnect");
+    require(!agent_exit::abnormal(1)&&!agent_exit::abnormal(0x7fffffffu)&&agent_exit::abnormal(0x80000000u),"exit boundary");
+    std::cout<<"AGENT_CONNECTION_EXIT_REPLAY_PASS\n";
+}
 int main(){
-    ordered_burst();uncertain_terminal();pause_expiry_error_replay();
+    ordered_burst();uncertain_terminal();pause_expiry_error_replay();connection_exit_replay();
     std::cout<<"AGENT_PIPE_REPLAY_CONTRACT_PASS\n";
 }

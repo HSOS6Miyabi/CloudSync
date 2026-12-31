@@ -18,7 +18,7 @@ pub(crate) struct Reader {
     address: NonNull<u8>,
 }
 
-// Only the pipe reader thread accesses the mapping. The writer publishes with
+// Only one pipe reader accesses the mapping. The writer publishes with
 // release ordering and waits for the slot to be released before reusing it.
 unsafe impl Send for Reader {}
 

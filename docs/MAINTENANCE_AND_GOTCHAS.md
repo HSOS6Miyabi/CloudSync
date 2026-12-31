@@ -62,6 +62,7 @@
 - **`CSAE` v1**（`src/sync_protocol.rs` <-> `windows/binary_event_pipe.h`，环境变量 `CLOUDSYNC_EVENT_PIPE`）：
   - 12B 小端头：`CSAE` + `version=1` + `kind` (`1=SyncLifecycle`, `2=SyncError`, `3=SyncSummary`, `4=Activity`, `5=Transfer`, `6=ProviderNotice`) + `flags=0 (u16)` + `length (u32, <=4 MiB)` + UTF-8 JSON。
   - `Activity` **必须**携带显式 `"kind": "file" | "dir"` 以及删除前的真实文件大小（`l.size.max(b.size)`），否则桌面端会把无扩展名已删文件误渲染成文件夹、把带点目录误渲染成文件。
+  - WPS 的 `wps-pending-upload` 记录本轮失败后仍有未确认上传的路径，`wps-upload-verified` 表示该路径已通过独立核对。后者仅撤销同路径的旧待确认提示。完整同步通过后才能发 `SYNC OK`。不要把活动记录中的最后一个路径套到另一个错误上。
   - **`stderr` 只做人类可读诊断日志**；**全面禁止回退 `stdout`**——只要设置了 `CLOUDSYNC_EVENT_PIPE`，管道连接或写入失败必须 fail-closed 直接报错（记录诊断日志至 `stderr` 并保持断开失败态），严禁静默降级打印协议行到 `stdout`。仅未设置 `CLOUDSYNC_EVENT_PIPE` 的独立终端 CLI 才打印人类可读 `stdout`。禁止把 `SYNC STATUS` / `SYNC ERROR` 分开写到 `stdout` 和 `stderr`。
 - **`CSAP` v2**：独立传输进度建议管道（`src/transfer_advisory_v2_writer.rs` <-> `windows/transfer_advisory_v2/`），不阻塞 `CSAE` 控制事件。
 
@@ -75,7 +76,7 @@
 
 ### 2.4 Explorer Shell 与缩略图命名管道
 
-- **资源管理器状态列与冲突警告图标**：Windows 内核 `cldflt.sys` 直读 NTFS CFAPI 占位符属性（零 IPC）。`native/shell.cpp::cs_shell_sync_status` 在 `state=2/3/4`（错误/冲突/待核对）时同时写入 `PKEY_SyncTransferStatus` 与 `StorageProviderItemProperties`（`Id=2`，`explorer-state-conflict.ico` / `explorer-state-permanent-error.ico` 或 `imageres.dll,-84/-98` 兜底），并在 `state=6`（`ClearWarning` / CLI `cloudsync shell-clear-warning --path <p>`）时清除警告标记（保留排除标记 `Id=9001`）并触发父目录刷新。
+- **资源管理器状态列**。失败终态需结束字节进度并写 `PKEY_SyncTransferStatus`。资源管理器主图标另由 `PKEY_LastSyncError` 和 `PKEY_LastSyncWarning` 等属性决定。不要把 `StorageProviderState` 当成可写的传输位。严重错误用 `STS_HASERROR` 红叉，冲突、表示待核对及暂时中断用 `STS_HASWARNING` 黄色警告。私有状态码 `7` 为重试警告，`8/9` 分别解除已核对的错误或重试警告。普通成功使用的 `0` 只清传输位。不要用 `6` 清掉其他发布者的诊断。系统汇总状态 `8` 在真实 Explorer 中仍可能只画绿勾。再次发布安全可写的空诊断属性组可刷新主警告。主图标不能呈现故障时才追加 ID 2 红叉或黄色警告，避免双图标。必须保留同一对象的其他徽标。详见 [Explorer 验收边界](windows-explorer-status-acceptance-zh.md)。
 - **Explorer 右键冲突/待处理决策**：`CloudSyncShell.dll` 提供子命令 `解决同步冲突 / 待处理项…`（`--shell-conflict-decision`，`WM_COPYDATA 0x43534836`），在桌面端弹出独立 WinUI 3 窗口（`windows/quick_conflict_decision_window.h`）直接完成保留副本/归档、复制核对与 WPS 待确认记录清理恢复。
 - **安装完成启动 `admission.lock` 竞态**：`windows/installer/CloudSyncMachine.iss` 在 `CurStep = ssDone` 立即调用 `ReleaseAdmission()`（避免 `[Run]` 启动 `CloudSyncDesktop.exe` 时仍被锁住），同时 `windows/machine_install_admission.h::lease::acquire()` 在 `ERROR_SHARING_VIOLATION`/`ERROR_LOCK_VIOLATION` 上执行 25 × 200 ms 有界重试。
 - **`CloudSyncShell.dll::GetState`**：直读 `HKCU\Software\CloudSync\Desktop` 与本地状态文件（~0.2 ms，零 Desktop/Agent 往返）；本地路径使用零 I/O 规范化。
@@ -104,8 +105,12 @@
      - 线上 `PUT /api/v3/groups/{group}/files/{id}`（重命名）直接返回 HTTP 200 及更新后的文件/目录对象，**不包含** `"result": "ok"`；`rename_node_once` 走 `validate_rename_ack`（仅在缺失 `result` 且 `id`/`groupid`/`fname` 精确匹配且 `deleted != true` 时放行，保留 `failed*`/重复键校验），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
      - 空目录删除/重命名需通过 `observe_folder_empty()` 证明远端为空后执行单次删除；非空目录递归删除必须继续 hold。
      - `src/wps/startup.rs` 必须保留安全脱敏后的真实错误分类（如 `StorageTicketHeaderFault` → `RequestFailed`），避免被 `synchronization-failed` 吞没；`windows/wps_watch_diagnostic.h::parse_cycle_error` 与 `windows/main.cpp` 需保留安全的 `detail=WPS upload ...` 与 `detail=WPS sync ...`（限定 ASCII 白名单与长度上限 160，总长 384）以便在活动记录与 `技术详情` 中直接定位阶段、存储与原因。
-     - **上传提交确认防误报（v8）**：`confirm_ordinary_stable_upload` 对 `observe_commit_metadata_exact` + `current_upload_metadata_matches` 执行最多 8 次有界退避重试（`200ms * attempt.min(4)`），且在 Files On-Demand（`cloud_files=true`）模式下回读比对私有暂存归档（`wps-upload-history-v1/<id>.revision`）而不水化占位符；`sdk/rust/src/client.rs::corroborate_commit_live` 在 `meta.sha1` 缺失/为空时允许采纳父目录列表中合法 40 位 hex `row.fsha`，或双方均为空时放行进入 `needs_readback=true` 逐字节回读核对。
-     - **卡住待确认记录检查与显式清理**：`cloudsync wps-pending-inspect --root ... --state ... --json`（只读，运行时可用）列出 `wps_upload_revision` 未确认行、`remote_namespace_intent_v1` 与 `wps_local_replace_*`；`cloudsync wps-pending-clear --root ... --state ... --kind all-unconfirmed --confirm-user-decision`（需工作区停止并持独占锁）仅清理未确认上传/重命名记录并清除对应资源管理器警告标记，绝不修改 `wps_base` 或用户文件。
+     - **提交后检查**。请读 [WPS 待核对处理](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)。元数据缺字段时可由同一版本的完整目录证据补齐。普通提交确认的 8 次 GET 尝试共用 30 秒预算。仅凭进度、同名文件或内容相同不得给旧记录补写提交身份。跨重启恢复应复核目录、回执、原件和私有归档。
+     - **通知里的冲突选择**　使用[公共决策协议](desktop-ipc.md#shared-desktop-decisions)。正文、无效的下拉值和「查看详情」只能打开详情。只以仍在运行的工作区及当前完整清单为准。删除和文件冲突的通知标识分开保存，不能串批。用户手选「保留最新的」时，同秒和未知时间要都保留。其他后端验收见[待办](SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办)。
+     - **按需目录中的同名替换**　Windows 会将同步根和已同步目录标为重解析点。普通文件的替换保护必须继续拒绝未知重解析点。已连接的 WPS 走专用路径，核对当前根、祖先、源文件和版本，保留旧内容，发布前再检查，禁止覆盖刚出现的文件。资源管理器的状态可能沿用旧路径，清理时需有新文件身份和原告警归属。
+     - **收到删除提问**。桌面先完整扫描，再按顶层缺失项合并。收齐全部页、校验计数和身份、接收本轮终态，最后静默 5 秒才发通知。禁止按活动列表的前 20 项拼接一批删除。关闭提醒不会清理记录。参见[一键处理与批量确认](SYNC-ONE-CLICK-RECOVERY-ZH.md)。
+     - **判断恢复与删除**。恢复只补缺失内容，先落恢复意图。明确选择删除时必须重查包括隐藏项在内的完整目录，校验目标和子树身份后才允许单次提交。结果不确定时停止，不得自动重发。删除许可不能保存在文件或重启后沿用。
+     - **待确认清理**。只读入口为 `wps-pending-inspect`。显式清理须独占该工作区并经用户确认，作用于指定类别的全部未确认记录，并尝试清理相关归档。禁止把 `wps-pending-clear` 用作自动恢复。严格区分上传、远端移动与本地替换。
    - **OneDrive**：默认禁删模式下禁止“僵尸复活”（走 `classify_missing_side`）；轮换后的 `refresh_token` 必须原子持久化；令牌刷新与幂等 GET/HEAD 需支持 429/503/瞬断退避重试。
    - **Google Drive**：双端均已删除的目录必须清理基线（否则重建同名文件夹永久报 `"synchronized folder was replaced"`）；读请求需启用 `allow_401_refresh=true`，且任何 HTTP 401（含续传分片）必须使缓存 token 失效。
    - **Direct S3 / WebDAV / SFTP**：`Direct::run_internal` 需挂载 `Observer`；SFTP 在轮次边界遇到传输断连错误时应允许重连而非永久锁死 `sftp_reconnect_safe=false`；单向 `--delete-remote` 遇到暂不支持的远端删除时不能卡死 `client_pending` 队列阻塞后续文件。
@@ -125,6 +130,8 @@
 ---
 
 ## 5. WinUI 3 Fluent 桌面端注意事项
+
+- **重复错误通知**。每个工作区用 `NotificationThrottle` 记录连续失败期间已经提醒的 `SyncIssue`。相同错误只提醒一次，新类别可立即提醒。仅在收到 `SYNC OK` 或切换工作区后重置。请勿依据本地化标题、重试次数、`SYNC START` 或同根重连重新通知。Windows 只使用现代交互式应用通知，绝对禁止任何经典气泡或气泡降级。清单、冲突选择和核对必须能在通知上直接完成，系统关闭通知时保留应用内同一处理窗口。用 `tests/no-classic-notifications.ps1` 避免复发。活动日志仍要更新。
 
 - **主题与深色模式**：只使用 WinUI `ThemeResource` 画刷（禁止硬编码微软蓝与亮色固定色）；`settings.Content(...)` 和 `panel.Content(...)` 挂载后**立即**刷新一次主题并监听 `ActualThemeChanged`；标题栏用 `PreferredTheme` + `DWMWA_USE_IMMERSIVE_DARK_MODE`，托盘原生 `HMENU` 加载 `uxtheme.dll` 序号 `135`/`136` 跟随深色。
 - **DPI 与滚动布局**：窗口按客户区（`AdjustWindowRectExForDpi`）并钳制到 `MONITORINFO::rcWork` 设置尺寸，在 `Activate()` 后与 `XamlRoot.Changed` 时复核；所有纵向滚动容器统一使用 `make_vertical_scroll`（同时禁用 `HorizontalScrollBarVisibility` 与 `HorizontalScrollMode`）。
@@ -157,11 +164,14 @@
 ## 6. 安装程序、安全红线与构建/CI 注意事项
 
 ### 6.1 安装程序红线
+
+- **区分两个安装器测试**。`windows-machine-installer-smoke.ps1 -SelfTest` 可在当前工作树运行。[流式哈希测试](../tests/windows-machine-stream-hash.ps1) 要求 Windows PowerShell 5.1、专用 `-RootGo` 值和固定父路径下的全新空 `-Scope`。脚本当前绑定历史工作区，未传参数直接运行会等待输入或拒绝执行。只获授权使用当前工作树、没有可用的专用范围时，请记录未运行及原因，不要改写路径检查或将安装器自测当成这项验证。
 - **哈希钉死脚本（防提权篡改 / TOCTOU）**：`windows/installer/Validate-ShellGeneration.ps1`、`register-shell-machine.ps1`、`Initialize-MachineRegistration.ps1` 由 `CloudSyncMachine.iss` 与 `tests/windows-machine-stream-hash.ps1` 按 SHA-256 锁定，原因是在高权（Administrator）安装器执行期间，若无字节级校验，脚本或被替换的 `[Files]` 可能被篡改并导致本地提权或 TOCTOU 竞态。如需修改上述脚本或向 `CloudSyncMachine.iss` 新增 `[Files]` 条目，必须同步更新哈希钉死值并通过 `tests/windows-machine-stream-hash.ps1` 与 `tests/windows-machine-installer-smoke.ps1 -SelfTest`。
 - 管理员安装器**绝对禁止**杀掉/重启 `explorer.exe`；Restart Manager 扫描必须排除 `shell-generations\`；外层 `SetupLdr` 必须保留 `requireAdministrator` manifest 与 PE 校验和；内嵌 PowerShell 辅助脚本必须兼容 **Windows PowerShell 5.1**。
 - **绝不提交**任何个人凭据、Cookie、Token、私钥或个人机器路径。
 
 ### 6.2 构建与测试环境坑
+- **WPS 复现入口**见[上传与 Explorer 排障](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)。同一 Cargo 目标目录务必保持 MSVC 环境一致，避免切换 `vcvars64` 触发 OpenSSL 重编。WinUI 提示页脚本使用 PowerShell 的 `System.Drawing` 类型截图。在 PowerShell 7 中把这些类型内联到 `Add-Type` 的 C# 源码里，可能因引用转发缺少 `System.Drawing.Common` 而在启动应用前失败。
 - **WebDAV HTTP/3**：`Cargo.toml` 启用 `webdav-http3` 时必须设置 `$env:RUSTFLAGS = '--cfg reqwest_unstable'`。
 - **Release 编译速度**：正式 `Cargo.toml` 使用 `lto = "thin"` + `codegen-units = 1`（单核优化极慢），且 Cargo 默认关闭 Release 增量编译。本地快速优化迭代直接使用新增的 `[profile.release-fast]`（`opt-level = 2`、`lto = false`、`codegen-units = 64`、`incremental = true`、`debug = false`，不改动正式 `[profile.release]`）：
   ```powershell

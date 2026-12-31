@@ -54,10 +54,12 @@ struct WpsPendingSummaryItem {
 };
 
 bool conflictDecisionWpsPendingChecked = false;
+bool conflictDecisionWpsPendingReadable = false;
 bool conflictDecisionWpsPendingBusy = false;
 bool conflictDecisionWpsPendingHasClearable = false;
 bool conflictDecisionWpsPendingHasLocalReplace = false;
 std::vector<WpsPendingSummaryItem> conflictDecisionWpsPendingItems;
+std::wstring conflictDecisionWpsReviewDigest;
 fs::path conflictDecisionWpsPendingRoot;
 fs::path conflictDecisionWpsPendingState;
 
@@ -137,45 +139,85 @@ void conflict_decision_reset_wps_inspection_state() {
     conflictDecisionInspectedRoot.clear();
     conflictDecisionInspectedState.clear();
     conflictDecisionWpsPendingChecked = false;
+    conflictDecisionWpsPendingReadable = false;
     conflictDecisionWpsPendingHasClearable = false;
     conflictDecisionWpsPendingHasLocalReplace = false;
     conflictDecisionWpsPendingItems.clear();
+    conflictDecisionWpsReviewDigest.clear();
     conflictDecisionWpsPendingRoot.clear();
     conflictDecisionWpsPendingState.clear();
+}
+
+// The settings page and Explorer must inspect and clear exactly the same
+// batch. A missing review always selects inspection, never a clear.
+static ConflictDecisionExecOutput conflict_decision_pending_command(
+    fs::path const& root, fs::path const& state,
+    std::optional<std::wstring> const& review = {}) noexcept {
+    try {
+        if (root.empty() || state.empty()) return {};
+        auto paths = L" --root " + quote(root.wstring()) + L" --state " + quote(state.wstring());
+        if (!review)
+            return conflict_decision_invoke_isolated_cli(L"wps-pending-inspect" + paths + L" --json", 30000);
+        if (review->size() != 64 || review->find_first_not_of(L"0123456789abcdef") != std::wstring::npos)
+            return {};
+        return conflict_decision_invoke_isolated_cli(
+            L"wps-pending-clear" + paths + L" --kind all-unconfirmed --confirm-user-decision --review-digest " +
+            *review, 30000);
+    } catch (...) {
+        return {};
+    }
 }
 
 static bool conflict_decision_parse_wps_pending_json(
     std::string const& raw,
     std::vector<WpsPendingSummaryItem>& outItems,
     bool& hasClearable,
-    bool& hasLocalReplace) {
+    bool& hasLocalReplace,
+    std::wstring& reviewDigest) {
+    reviewDigest.clear();
     outItems.clear();
     hasClearable = false;
     hasLocalReplace = false;
     try {
         auto obj = Windows::Data::Json::JsonObject::Parse(to_hstring(raw));
-        hasClearable = obj.GetNamedBoolean(L"has_clearable", false);
-        hasLocalReplace = obj.GetNamedBoolean(L"has_local_replace", false);
         auto arr = obj.GetNamedArray(L"items");
+        if (obj.GetNamedString(L"status") != L"ok" || obj.GetNamedNumber(L"count") != arr.Size())
+            return false;
+        auto digest = std::wstring(obj.GetNamedString(L"review_digest", L""));
+        if (digest.size() == 64 && digest.find_first_not_of(L"0123456789abcdef") == std::wstring::npos)
+            reviewDigest = std::move(digest);
+        hasClearable = !reviewDigest.empty() && obj.GetNamedBoolean(L"has_clearable", false);
+        hasLocalReplace = obj.GetNamedBoolean(L"has_local_replace", false);
         for (uint32_t i = 0; i < arr.Size(); ++i) {
             auto item = arr.GetObjectAt(i);
             WpsPendingSummaryItem row{};
-            row.kind = std::wstring(item.GetNamedString(L"kind", L""));
-            row.id = std::wstring(item.GetNamedString(L"id", L""));
-            row.path = std::wstring(item.GetNamedString(L"path", L""));
+            row.kind = std::wstring(item.GetNamedString(L"kind"));
+            row.id = std::wstring(item.GetNamedString(L"id"));
+            row.path = std::wstring(item.GetNamedString(L"path"));
+            if (row.id.empty() || row.path.empty() || (row.kind != L"upload-revision" &&
+                row.kind != L"remote-namespace" && row.kind != L"local-replace"))
+                throw winrt::hresult_invalid_argument();
             row.size = static_cast<std::uint64_t>(item.GetNamedNumber(L"size", 0.0));
             row.isUpdate = item.GetNamedBoolean(L"is_update", false);
             outItems.push_back(std::move(row));
         }
         return true;
     } catch (...) {
+        reviewDigest.clear();
+        outItems.clear();
+        hasClearable = false;
+        hasLocalReplace = false;
         return false;
     }
 }
 
 void conflict_decision_render_wps_pending_summary_rows() {
     std::vector<std::wstring> rows;
-    if (conflictDecisionWpsPendingItems.empty()) {
+    if (!conflictDecisionWpsPendingReadable) {
+        rows.push_back(conflict_decision_tr(
+            L"Could not read the pending records. Check the workspace and index before retrying.",
+            L"暂时无法读取待确认记录，请检查工作区和索引后重试。"));
+    } else if (conflictDecisionWpsPendingItems.empty()) {
         rows.push_back(conflict_decision_tr(
             L"No stuck upload-revision or rename/move records found in wps-sync.db.",
             L"wps-sync.db 中未发现卡住的未确认上传或重命名/移动记录。"));
@@ -199,7 +241,7 @@ void conflict_decision_render_wps_pending_summary_rows() {
     conflict_decision_populate_result_rows(rows);
 }
 
-winrt::fire_and_forget conflict_decision_refresh_wps_pending_async() {
+winrt::fire_and_forget conflict_decision_refresh_wps_pending_async(bool fromExplorer=false) {
     if (conflictDecisionWpsPendingBusy || quitting || rebuilding) co_return;
     auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
     if (resolvedRoot.empty() || resolvedState.empty()) co_return;
@@ -208,27 +250,43 @@ winrt::fire_and_forget conflict_decision_refresh_wps_pending_async() {
     winrt::apartment_context uiCtx;
     ConflictDecisionExecOutput exec{};
     co_await winrt::resume_background();
-    try {
-        exec = conflict_decision_invoke_isolated_cli(
-            L"wps-pending-inspect --root " + quote(resolvedRoot.wstring()) +
-            L" --state " + quote(resolvedState.wstring()) + L" --json",
-            30000);
-    } catch (...) {
-        exec.ok = false;
-    }
+    exec = conflict_decision_pending_command(resolvedRoot, resolvedState);
     co_await uiCtx;
     auto self = weak.get();
     if (!self || self->quitting || self->rebuilding) co_return;
     self->conflictDecisionWpsPendingBusy = false;
+    if (self->conflict_decision_resolve_workspace_paths() != std::make_pair(resolvedRoot, resolvedState)) {
+        self->conflict_decision_sync_from_app();
+        co_return;
+    }
     self->conflictDecisionWpsPendingChecked = true;
     self->conflictDecisionWpsPendingRoot = resolvedRoot;
     self->conflictDecisionWpsPendingState = resolvedState;
-    if (exec.ok) {
+    self->conflictDecisionWpsPendingItems.clear();
+    self->conflictDecisionWpsReviewDigest.clear();
+    self->conflictDecisionWpsPendingHasClearable = false;
+    self->conflictDecisionWpsPendingHasLocalReplace = false;
+    self->conflictDecisionWpsPendingReadable = exec.ok &&
         conflict_decision_parse_wps_pending_json(
             exec.rawStdout,
             self->conflictDecisionWpsPendingItems,
             self->conflictDecisionWpsPendingHasClearable,
-            self->conflictDecisionWpsPendingHasLocalReplace);
+            self->conflictDecisionWpsPendingHasLocalReplace,
+            self->conflictDecisionWpsReviewDigest);
+    if(fromExplorer){
+        if(self->can_decide_missing()||self->can_review_files()||self->has_sync_attention()){
+            self->show_sync_diagnostics_dialog();
+            co_return;
+        }
+        if(!self->conflictDecisionWpsPendingReadable||self->conflictDecisionWpsPendingItems.empty()){
+            self->settings_message(self->conflictDecisionWpsPendingReadable?
+                (ui::chinese()?L"没有待处理的冲突或上传。":L"No conflicts or uploads are pending."):
+                (ui::chinese()?L"暂时无法读取待处理项，请重试。":L"Pending items are unavailable. Try again."),
+                self->conflictDecisionWpsPendingReadable?1:2);
+            co_return;
+        }
+        self->conflict_decision_sync_from_app();
+        if(self->conflictDecisionCard)self->conflictDecisionCard.StartBringIntoView();
     }
     if (self->conflictDecisionRoute.situation ==
             conflict_pending_decision_route::SituationKind::wps_reconcile_pending &&
@@ -240,27 +298,21 @@ winrt::fire_and_forget conflict_decision_refresh_wps_pending_async() {
     self->conflict_decision_apply_button_visibility_and_state();
 }
 
-winrt::fire_and_forget conflict_decision_clear_wps_pending_async() {
-    if (conflictDecisionBusy || modalDialogOpen || quitting || rebuilding) co_return;
-    if (!conflictDecisionWpsPendingHasClearable) co_return;
-    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
-    if (resolvedRoot.empty() || resolvedState.empty()) co_return;
-    auto owner = settings;
-    if (!owner || !owner.Content()) co_return;
-    auto contentRoot = owner.Content().try_as<FrameworkElement>();
-    if (!contentRoot || !contentRoot.XamlRoot()) co_return;
-
-    auto weak = get_weak();
-    ContentDialogResult choice = ContentDialogResult::None;
-    {
+winrt::Windows::Foundation::IAsyncOperation<bool> conflict_decision_confirm_pending_clear(
+    Window owner, std::vector<WpsPendingSummaryItem> items) {
+    auto lifetime = get_strong();
+    try {
+        if (!owner || !owner.Content() || items.empty()) co_return false;
+        auto contentRoot = owner.Content().try_as<FrameworkElement>();
+        if (!contentRoot || !contentRoot.XamlRoot()) co_return false;
         ModalDialogGuard modal{modalDialogOpen};
-        if (!modal) co_return;
+        if (!modal) co_return false;
         ContentDialog dialog;
         dialog.XamlRoot(contentRoot.XamlRoot());
         dialog.RequestedTheme(contentRoot.ActualTheme());
         dialog.Title(box_value(hstring(conflict_decision_tr(
-            L"Clear stuck pending records & resume sync?",
-            L"清理卡住的待确认记录并继续同步？"))));
+            L"Clear pending records for the entire workspace?",
+            L"清理整个工作区的待确认记录？"))));
         dialog.PrimaryButtonText(hstring(conflict_decision_tr(
             L"Clear & resume sync",
             L"确认清理并继续同步")));
@@ -269,21 +321,35 @@ winrt::fire_and_forget conflict_decision_clear_wps_pending_async() {
         StackPanel body;
         body.Spacing(8);
         auto intro = raw_text(hstring(conflict_decision_tr(
-            L"This clears ONLY unconfirmed WPS upload-revision / rename-move hold records so synchronization can continue.\n• Local files, cloud files, and confirmed wps_base index rows are NOT modified or deleted.",
-            L"此操作仅清理卡住的未确认 WPS 上传记录与未完成重命名/移动意图，使工作区恢复正常同步。\n• 本地文件、云端文件及已确认的 wps_base 索引基线均不会被修改或删除。")), 12);
+            L"This clears all unconfirmed uploads and rename/move records in this workspace and attempts to delete the corresponding private upload archives. Local files, cloud files, confirmed baselines and pending local replacements are kept. Sync will recheck the files and may upload again.",
+            L"将清除此工作区全部未确认的上传、重命名和移动记录，并尝试删除对应的私有上传归档。保留本地文件、云端文件、已确认的索引基线和待结算的本地替换记录。恢复同步后会重新核对文件，可能再次上传。")), 12);
         intro.TextWrapping(TextWrapping::Wrap);
         body.Children().Append(intro);
-        for (auto const& it : conflictDecisionWpsPendingItems) {
+        for (auto const& it : items) {
             if (it.kind == L"local-replace") continue;
             auto row = raw_text(hstring(L"• [" + it.kind + L"] " + it.path), 12);
             row.TextWrapping(TextWrapping::Wrap);
             body.Children().Append(row);
         }
         dialog.Content(dialog_scroll(body, contentRoot, 360.0));
-        choice = co_await dialog.ShowAsync();
+        co_return (co_await dialog.ShowAsync()) == ContentDialogResult::Primary;
+    } catch (...) {
+        co_return false;
     }
+}
+
+winrt::fire_and_forget conflict_decision_clear_wps_pending_async() {
+    if (conflictDecisionBusy || modalDialogOpen || quitting || rebuilding) co_return;
+    if (!conflictDecisionWpsPendingHasClearable || conflictDecisionWpsReviewDigest.empty()) co_return;
+    auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
+    if (resolvedRoot.empty() || resolvedState.empty() ||
+        resolvedRoot != conflictDecisionWpsPendingRoot || resolvedState != conflictDecisionWpsPendingState) co_return;
+    auto weak = get_weak();
+    auto reviewDigest = conflictDecisionWpsReviewDigest;
+    if (!(co_await conflict_decision_confirm_pending_clear(settings, conflictDecisionWpsPendingItems))) co_return;
     auto selfAfter = weak.get();
-    if (!selfAfter || selfAfter->quitting || selfAfter->rebuilding || choice != ContentDialogResult::Primary) co_return;
+    if (!selfAfter || selfAfter->quitting || selfAfter->rebuilding || selfAfter->conflictDecisionBusy ||
+        selfAfter->conflict_decision_resolve_workspace_paths() != std::make_pair(resolvedRoot, resolvedState)) co_return;
 
     selfAfter->conflictDecisionBusy = true;
     selfAfter->conflict_decision_apply_button_visibility_and_state();
@@ -297,32 +363,51 @@ winrt::fire_and_forget conflict_decision_clear_wps_pending_async() {
             if (selfAfter->quitting || selfAfter->rebuilding) co_return;
         }
     }
+    // Stopping the daemon can yield to a profile switch or a fresh inspection.
+    // Reject any stale confirmation before dispatch and consume this review once.
+    if (selfAfter->child != nullptr || selfAfter->conflictDecisionWpsPendingBusy ||
+        !selfAfter->conflictDecisionWpsPendingReadable ||
+        !selfAfter->conflictDecisionWpsPendingHasClearable ||
+        selfAfter->conflictDecisionWpsReviewDigest != reviewDigest ||
+        selfAfter->conflictDecisionWpsPendingRoot != resolvedRoot ||
+        selfAfter->conflictDecisionWpsPendingState != resolvedState ||
+        selfAfter->conflict_decision_resolve_workspace_paths() != std::make_pair(resolvedRoot, resolvedState)) {
+        selfAfter->conflictDecisionBusy = false;
+        selfAfter->conflict_decision_sync_from_app();
+        selfAfter->settings_message(selfAfter->conflict_decision_tr(
+            L"Disconnect sync and review the current records before clearing.",
+            L"请断开同步并重新核对当前记录后再清理。"), 2);
+        co_return;
+    }
+    selfAfter->conflictDecisionWpsReviewDigest.clear();
+    selfAfter->conflictDecisionWpsPendingHasClearable = false;
     ConflictDecisionExecOutput exec{};
     co_await winrt::resume_background();
-    exec = conflict_decision_invoke_isolated_cli(
-        L"wps-pending-clear --root " + quote(resolvedRoot.wstring()) +
-        L" --state " + quote(resolvedState.wstring()) +
-        L" --kind all-unconfirmed --confirm-user-decision",
-        30000);
+    exec = conflict_decision_pending_command(resolvedRoot, resolvedState, reviewDigest);
     co_await uiCtx;
     auto self = weak.get();
     if (!self || self->quitting || self->rebuilding) co_return;
     self->conflictDecisionBusy = false;
+    if (self->conflict_decision_resolve_workspace_paths() != std::make_pair(resolvedRoot, resolvedState)) {
+        self->conflict_decision_sync_from_app();
+        co_return;
+    }
     if (exec.ok) {
         self->conflictDecisionWpsAttention = wps_watch_ui::Attention::None;
         self->conflict_decision_reset_wps_inspection_state();
         self->wpsStartup = {};
         self->add_log(self->conflict_decision_tr(
-            L"Cleared stuck WPS pending records and resumed synchronization.",
-            L"已清理卡住的 WPS 待确认记录并重新启动同步。"));
+            L"Cleared unconfirmed WPS records. Requesting synchronization.",
+            L"已清理 WPS 未确认记录，正在请求恢复同步。"));
         self->settings_message(self->conflict_decision_tr(
             L"Cleared stuck pending records; resuming synchronization.",
             L"已清理卡住的待确认记录，正在恢复同步。"), 0);
         self->safe([self] { self->launch(); }, true);
     } else {
         self->settings_message(self->conflict_decision_tr(
-            L"Could not clear pending records. Disconnect sync and try again.",
-            L"未能清理待确认记录，请确认工作区已断开同步后重试。"), 2);
+            L"Could not clear this batch. Disconnect sync and review the current records again.",
+            L"清理未完成，请断开同步后重新核对当前记录。"), 2);
+        self->conflict_decision_refresh_wps_pending_async();
     }
     self->conflict_decision_sync_from_app();
 }
@@ -881,6 +966,9 @@ conflict_pending_decision_route::WorkspaceFacts conflict_decision_collect_facts(
     f.wps_reconcile_attention =
         (conflictDecisionWpsAttention == wps_watch_ui::Attention::Reconcile) ||
         startupReconcile ||
+        (conflictDecisionWpsPendingChecked && conflictDecisionWpsPendingReadable &&
+         !conflictDecisionWpsPendingItems.empty() && conflictDecisionWpsPendingRoot == resolvedRoot &&
+         conflictDecisionWpsPendingState == resolvedState) ||
         titleMatchesReconcile;
     f.wps_sign_in_attention =
         !f.wps_reconcile_attention &&
@@ -902,7 +990,8 @@ conflict_pending_decision_route::WorkspaceFacts conflict_decision_collect_facts(
 
 static ConflictDecisionExecOutput conflict_decision_invoke_isolated_cli(
     std::wstring const& subcommandArgs,
-    DWORD timeoutMs = 120000) {
+    DWORD timeoutMs = 120000,
+    std::atomic<bool> const* cancel = nullptr) {
     ConflictDecisionExecOutput out{};
     auto exe = executable_dir() / L"cloudsync.exe";
     std::error_code ec;
@@ -911,224 +1000,17 @@ static ConflictDecisionExecOutput conflict_decision_invoke_isolated_cli(
         return out;
     }
 
-    std::wstring cmd = quote(exe.wstring()) + L" " + subcommandArgs;
-
-    struct VecWipe {
-        std::vector<wchar_t>& v;
-        ~VecWipe() {
-            if (!v.empty()) SecureZeroMemory(v.data(), v.size() * sizeof(wchar_t));
-        }
-    };
-    struct EntriesWipe {
-        std::vector<std::wstring>& v;
-        ~EntriesWipe() {
-            for (auto& s : v) {
-                if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
-            }
-        }
-    };
-    struct HandleGuard {
-        HANDLE value = nullptr;
-        HandleGuard() = default;
-        HandleGuard(HandleGuard const&) = delete;
-        HandleGuard& operator=(HandleGuard const&) = delete;
-        ~HandleGuard() {
-            if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
-        }
-    };
-
-    // Strict OS-only allowlist: NEVER forwards CLOUDSYNC_DESKTOP_PROFILE,
-    // CLOUDSYNC_TOKEN, or any workspace credential (also enforced by Rust CLI).
-    auto baseEnv = child_environment(L"");
-    VecWipe baseEnvWipe{baseEnv};
-    constexpr wchar_t const* allowed[] = {
-        L"SystemRoot=", L"WINDIR=", L"PATH=", L"TEMP=", L"TMP=",
-        L"USERPROFILE=", L"LOCALAPPDATA=", L"APPDATA=", L"PROGRAMDATA=",
-        L"SystemDrive=", L"HOMEDRIVE=", L"HOMEPATH="
-    };
-    std::vector<std::wstring> entries;
-    EntriesWipe entriesWipe{entries};
-
-    for (auto p = baseEnv.data(); *p; p += wcslen(p) + 1) {
-        if (std::any_of(std::begin(allowed), std::end(allowed), [&](wchar_t const* pfx) {
-                return _wcsnicmp(p, pfx, wcslen(pfx)) == 0;
-            })) {
-            entries.emplace_back(p);
-        }
-    }
-    std::sort(entries.begin(), entries.end(), [](std::wstring const& a, std::wstring const& b) {
-        return _wcsicmp(a.c_str(), b.c_str()) < 0;
-    });
-
-    std::vector<wchar_t> env;
-    VecWipe envWipe{env};
-    for (auto const& item : entries) {
-        env.insert(env.end(), item.begin(), item.end());
-        env.push_back(0);
-    }
-    env.push_back(0);
-
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HandleGuard reader, writer, input;
-    if (!CreatePipe(&reader.value, &writer.value, &sa, 0) ||
-        !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0)) {
-        out.diag = L"pipe-failed";
-        return out;
-    }
-    input.value = CreateFileW(
-        L"NUL",
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &sa,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (input.value == INVALID_HANDLE_VALUE) {
-        out.diag = L"nul-input-failed";
-        return out;
-    }
-
-    STARTUPINFOEXW sx{};
-    sx.StartupInfo.cb = sizeof(sx);
-    sx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    sx.StartupInfo.hStdInput = input.value;
-    sx.StartupInfo.hStdOutput = writer.value;
-    sx.StartupInfo.hStdError = writer.value;
-
-    SIZE_T reqSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &reqSize);
-    if (!reqSize) {
-        out.diag = L"attr-size-failed";
-        return out;
-    }
-    std::vector<unsigned char> attrBuf(reqSize);
-    sx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-    if (!InitializeProcThreadAttributeList(sx.lpAttributeList, 1, 0, &reqSize)) {
-        out.diag = L"attr-init-failed";
-        return out;
-    }
-    struct AttrGuard {
-        LPPROC_THREAD_ATTRIBUTE_LIST p;
-        ~AttrGuard() { DeleteProcThreadAttributeList(p); }
-    } attrGuard{sx.lpAttributeList};
-
-    HANDLE inherited[] = {input.value, writer.value};
-    if (!UpdateProcThreadAttribute(
-            sx.lpAttributeList,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited,
-            sizeof(inherited),
-            nullptr,
-            nullptr)) {
-        out.diag = L"attr-update-failed";
-        return out;
-    }
-
-    PROCESS_INFORMATION pi{};
-    HandleGuard proc, thread;
-    BOOL started = CreateProcessW(
-        exe.c_str(),
-        cmd.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        env.data(),
-        exe.parent_path().c_str(),
-        &sx.StartupInfo,
-        &pi);
-    DWORD spawnErr = started ? 0 : GetLastError();
-    if (!env.empty()) SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
-    for (auto& s : entries) {
-        if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
-    }
-
-    if (!started) {
-        out.diag = L"child-spawn-" + std::to_wstring(spawnErr);
-        return out;
-    }
-    proc.value = pi.hProcess;
-    thread.value = pi.hThread;
-    CloseHandle(writer.value);
-    writer.value = nullptr;
-
-    const auto deadline = GetTickCount64() + timeoutMs;
-    bool timedOut = false;
-    bool readFailed = false;
-    bool tooLarge = false;
-    auto drain_available = [&]() -> bool {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr)) {
-            if (GetLastError() != ERROR_BROKEN_PIPE) {
-                readFailed = true;
-            }
-            return false;
-        }
-        if (!avail) return false;
-        char chunk[4096]{};
-        DWORD n = 0;
-        if (!ReadFile(reader.value, chunk, std::min<DWORD>(avail, sizeof(chunk)), &n, nullptr)) {
-            if (GetLastError() != ERROR_BROKEN_PIPE) {
-                readFailed = true;
-            }
-            return false;
-        }
-        if (out.rawStdout.size() + n <= conflict_pending_decision_route::max_cli_json_bytes && !tooLarge) {
-            out.rawStdout.append(chunk, n);
-        } else {
-            tooLarge = true;
-        }
-        SecureZeroMemory(chunk, sizeof(chunk));
-        return n > 0;
-    };
-
-    for (;;) {
-        if (GetTickCount64() >= deadline) {
-            timedOut = true;
-            break;
-        }
-        if (drain_available()) {
-            continue;
-        }
-        if (readFailed) {
-            break;
-        }
-        const DWORD waitRc = WaitForSingleObject(proc.value, 5);
-        if (waitRc == WAIT_OBJECT_0) {
-            while (!readFailed && drain_available()) {}
-            break;
-        }
-        if (waitRc == WAIT_FAILED) {
-            readFailed = true;
-            break;
-        }
-    }
-
-    if (timedOut || readFailed) {
-        TerminateProcess(proc.value, 1);
-        WaitForSingleObject(proc.value, 3000);
-    }
-    DWORD code = 1;
-    if (!GetExitCodeProcess(proc.value, &code)) {
-        readFailed = true;
-    }
-    out.exitCode = code;
-    if (timedOut) {
-        out.diag = L"child-timeout";
-        return out;
-    }
-    if (readFailed || tooLarge) {
-        out.diag = tooLarge ? L"output-too-large" : L"pipe-read-failed";
-        return out;
-    }
-    out.ok = (code == 0);
-    if (!out.ok) {
-        out.diag = widen_text(out.rawStdout);
-        if (out.diag.size() > 360) {
-            out.diag = out.diag.substr(0, 360) + L"…";
-        }
-    }
+    const bool readOnly = subcommandArgs.starts_with(L"wps-pending-inspect ") ||
+                          subcommandArgs.starts_with(L"wps-local-replace-inspect ");
+    decision_process::Environment env(child_environment(L""));
+    decision_process::Capture capture(exe, subcommandArgs, env, timeoutMs,
+        conflict_pending_decision_route::max_cli_json_bytes, readOnly, cancel);
+    out.diag = capture.transport_error();
+    if (!out.diag.empty()) return out;
+    out.exitCode = capture.result.exit_code;
+    out.ok = capture.result.ok();
+    if (out.ok) out.rawStdout.swap(capture.result.stdout_bytes);
+    else out.diag = L"non_zero_exit";
     return out;
 }
 
@@ -1294,6 +1176,9 @@ std::wstring conflict_decision_localize_diag_code(std::wstring_view code) const 
     }
     if (code == L"companion-cloudsync-missing") {
         return conflict_decision_tr(L"cloudsync.exe was not found", L"未找到配套程序 cloudsync.exe");
+    }
+    if (code == L"mutation-uncertain" || code == L"child-cancelled") {
+        return conflict_decision_tr(L"Result unconfirmed. Check the current records before another action.", L"结果未确认，请先核对当前记录再操作。");
     }
     if (code == L"child-timeout") {
         return conflict_decision_tr(L"command timed out", L"命令执行超时");
@@ -1555,7 +1440,12 @@ void conflict_decision_apply_button_visibility_and_state() {
     const bool idle = !conflictDecisionBusy;
     const bool cloudIdle = !anyBusy;
 
-    conflictDecisionCard.Visibility(r.panel_visible ? Visibility::Visible : Visibility::Collapsed);
+    // Live worker offers have one decision surface. Never show the offline
+    // replacement inspector for a pending upload or an active file review.
+    const bool liveUpload=child&&current_wps_diagnostic_child()&&
+        (currentSyncIssue==sync_recovery::Issue::Upload||currentSyncIssue==sync_recovery::Issue::UploadMetadata);
+    const bool liveReview=child&&(can_review_files()||can_decide_missing());
+    conflictDecisionCard.Visibility(r.panel_visible&&!liveUpload&&!liveReview ? Visibility::Visible : Visibility::Collapsed);
     if (conflictDecisionProgress) {
         conflictDecisionProgress.IsActive(anyBusy);
         conflictDecisionProgress.Visibility(anyBusy ? Visibility::Visible : Visibility::Collapsed);
@@ -1617,8 +1507,8 @@ void conflict_decision_apply_button_visibility_and_state() {
 
     // Single Accent button invariant across all visible situations.
     setAccent(conflictDecisionKeepLocalBtn, isCloudDecision);
-    setAccent(conflictDecisionWpsClearPendingBtn, isWpsReconcile && conflictDecisionWpsPendingHasClearable);
-    setAccent(conflictDecisionWpsInspectBtn, isWpsReconcile && !conflictDecisionWpsPendingHasClearable);
+    setAccent(conflictDecisionWpsClearPendingBtn, false);
+    setAccent(conflictDecisionWpsInspectBtn, isWpsReconcile && r.allow_wps_inspect);
     setAccent(conflictDecisionOpenFolderBtn, !isCloudDecision && !isWpsReconcile && r.allow_open_local_folder);
 
     if (conflictDecisionOnlineRecycleBtn && isCloudDecision) {
@@ -1722,6 +1612,13 @@ void conflict_decision_apply_button_visibility_and_state() {
 }
 
 void conflict_decision_sync_from_app(bool forceCloudRescan = false) {
+    // The current worker is awaiting a decision before it creates any copies.
+    // Historical recovery tools stay available for independent pending work.
+    if (panelStatusState == state_conflict && !conflictDecisionBusy &&
+        (can_review_files() || can_decide_missing())) {
+        if (conflictDecisionCard) conflictDecisionCard.Visibility(Visibility::Collapsed);
+        return;
+    }
     auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
     const int currentMode = child ? connectedWorkspaceMode : mode();
     conflict_decision_refresh_cloud_items_if_needed(resolvedRoot, currentMode, forceCloudRescan);
@@ -2565,6 +2462,18 @@ winrt::fire_and_forget conflict_decision_confirm_and_settle_wps_async() {
         co_return;
     }
 
+    const auto currentArgs = conflict_pending_decision_route::build_wps_settle_args(
+        curRoot.wstring(), curState.wstring(), selfAfterDialog->conflictDecisionLastInspect);
+    if (selfAfterDialog->conflictDecisionInspectedRoot != curRoot ||
+        selfAfterDialog->conflictDecisionInspectedState != curState ||
+        selfAfterDialog->conflictDecisionLastSettle.outcome !=
+            conflict_pending_decision_route::WpsSettleOutcome::not_attempted ||
+        !currentArgs || *currentArgs != settleArgs) {
+        selfAfterDialog->conflict_decision_sync_from_app();
+        co_return;
+    }
+    selfAfterDialog->conflictDecisionLastSettle.outcome =
+        conflict_pending_decision_route::WpsSettleOutcome::failed_or_uncertain;
     selfAfterDialog->conflictDecisionBusy = true;
     selfAfterDialog->conflict_decision_apply_button_visibility_and_state();
 
@@ -2706,7 +2615,7 @@ UIElement conflict_decision_build_card() {
     primaryActionsRow.Children().Append(conflictDecisionWpsInspectBtn);
 
     conflictDecisionWpsClearPendingBtn = button(hstring(conflict_decision_tr(
-        L"Clear stuck pending records & resume sync…", L"清理未确认记录并继续同步…")));
+        L"Review and clear workspace records…", L"核对并清理工作区未确认记录…")));
     conflictDecisionWpsClearPendingBtn.Visibility(Visibility::Collapsed);
     Automation::AutomationProperties::SetAutomationId(
         conflictDecisionWpsClearPendingBtn, L"ConflictDecisionWpsClearPendingBtn");

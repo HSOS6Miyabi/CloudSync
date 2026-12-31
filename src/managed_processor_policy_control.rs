@@ -152,6 +152,7 @@ pub fn parse_rule_kind(raw: &str) -> Result<Kind> {
 
 #[derive(Clone, Debug)]
 pub struct ProcessorRuleEditInput {
+    pub compression_level: Option<i8>,
     pub expected_revision: u64,
     pub expected_split_revision: u64,
     pub kind: Kind,
@@ -164,6 +165,7 @@ pub struct ProcessorRuleEditInput {
 
 #[derive(Clone, Debug)]
 pub struct ProcessorDefaultEditInput {
+    pub compression_level: Option<i8>,
     pub expected_revision: u64,
     pub expected_split_revision: u64,
     pub compression: PCompression,
@@ -493,6 +495,7 @@ fn build_snapshot_json(
             "kind": match kind { Kind::Directory => "directory", Kind::File => "file" },
             "path": k,
             "compression": comp_str,
+            "compression_level": policy.levels.directories.get(&k).or_else(|| policy.levels.files.get(&k)).copied().map(i16::from).unwrap_or(-1),
             "content_crypt": crypt_str,
             "pack": TriBoolChoice::from_option(r1.and_then(|r| r.patch.pack)),
             "self_preview": preview_str_choice,
@@ -522,6 +525,7 @@ fn build_snapshot_json(
                 "exists_locally": true,
                 "effective": {
                     "compression": compression_str(def.compress),
+                    "compression_level": policy.levels.default,
                     "content_crypt": def.content_crypt,
                     "pack": def.pack,
                     "self_preview": def.self_preview,
@@ -556,6 +560,7 @@ fn build_snapshot_json(
                 "exists_locally": exists_locally,
                 "effective": {
                     "compression": compression_str(eff.compress),
+                    "compression_level": policy.compression_level(&folded, kind == Kind::Directory),
                     "content_crypt": eff.content_crypt,
                     "pack": eff.pack,
                     "self_preview": eff.self_preview,
@@ -574,6 +579,13 @@ fn build_snapshot_json(
         "schema": 1,
         "surface": surface,
         "execution_scope": execution_scope,
+        // Explorer mask: compression, content encryption, split, pack, self-preview.
+        // Configuration-only backends must not offer an active switch.
+        "processor_mask": if is_direct_s3 {31} else if is_wps {3} else if is_managed {27} else {0},
+        "format_bound": false,
+        "format_editable": is_managed || is_direct_s3 || is_wps,
+        "compression_level_editable": is_managed || is_direct_s3 || is_wps,
+        "format_limit_reason": if is_managed || is_direct_s3 || is_wps { "" } else { "configuration-only" },
         "configuration_saved": activated,
         "activated": (is_managed && control_generation > 0) || (is_wps && activated) || is_direct_s3,
         "processor_write_active": (is_managed && control_generation > 0) || (is_wps && activated) || is_direct_s3,
@@ -590,6 +602,7 @@ fn build_snapshot_json(
         "workspace_root": display_workspace_root(workspace_root),
         "default": {
             "compression": compression_str(def.compress),
+            "compression_level": policy.levels.default,
             "content_crypt": def.content_crypt,
             "pack": def.pack,
             "self_preview": def.self_preview,
@@ -659,11 +672,27 @@ fn upsert_rules_with_pack_options(
         pack: pack.into_option(),
         self_preview: edit.self_preview.into_option(),
     };
-    if patch.content_crypt.is_some() || patch.compress.is_some() || patch.pack.is_some() || patch.self_preview.is_some() {
+    let mut levels = current_v1.levels.clone();
+    let old_file = levels.files.remove(&folded);
+    let old_dir = levels.directories.remove(&folded);
+    let (entries, old) = match edit.kind {
+        Kind::File => (&mut levels.files, old_file),
+        Kind::Directory => (&mut levels.directories, old_dir),
+    };
+    let level = match edit.compression_level {
+        None => old,
+        Some(-1) => None,
+        // with_levels checks against the full draft, including parent rules.
+        Some(n) if n >= 0 => Some(n as u8),
+        _ => anyhow::bail!("invalid compression level override"),
+    };
+    if let Some(level) = level { entries.insert(folded.clone(), level); }
+    if level.is_some() || patch.content_crypt.is_some() || patch.compress.is_some() || patch.pack.is_some() || patch.self_preview.is_some() {
         next_v1_rules.push(Rule { kind: edit.kind, path: folded.clone(), patch });
     }
     let next_v1 = Policy::new(binding.clone(), current_v1.default_effective(), next_v1_rules)
         .map_err(|e| anyhow::anyhow!("invalid processor policy rule: {e}"))?;
+    let next_v1 = with_levels(next_v1, levels)?;
 
     let mut next_v2_rules: Vec<SplitRuleV2> = current_v2
         .rules()
@@ -705,6 +734,12 @@ pub(crate) fn default_rules_with_pack(
         content_crypt: input.content_crypt, name: NameMode::Plain,
         compress: input.compression, pack, self_preview: input.self_preview,
     }, current_v1.rules().to_vec()).map_err(|e| anyhow::anyhow!("invalid default processor policy: {e}"))?;
+    let mut levels = current_v1.levels.clone();
+    if let Some(level) = input.compression_level {
+        ensure!(level >= 0, "invalid default compression level");
+        levels.default = level as u8;
+    }
+    let next_v1 = with_levels(next_v1, levels)?;
     let split_revision = if current_v2.default_setting() == input.split {
         current_v2.revision()
     } else {
@@ -767,6 +802,10 @@ fn remove_rule_pair_options(
     let next_v1_rules: Vec<Rule> = current_v1.rules().iter().filter(|r| r.path != folded).cloned().collect();
     let next_v1 = Policy::new(binding.clone(), current_v1.default_effective(), next_v1_rules)
         .map_err(|e| anyhow::anyhow!("invalid processor policy after rule removal: {e}"))?;
+    let mut levels = current_v1.levels.clone();
+    levels.files.remove(&folded);
+    levels.directories.remove(&folded);
+    let next_v1 = with_levels(next_v1, levels)?;
     let next_v2_rules: Vec<SplitRuleV2> = current_v2.rules().iter().filter(|r| r.path != folded).cloned().collect();
     let next_v2_rev = if current_v2.rules() == next_v2_rules.as_slice() {
         current_v2.revision()
@@ -1014,12 +1053,9 @@ impl ManagedSession {
             ensure!(security::identity(&control_dir, true)? == control_id, "processor control directory changed");
             Ok(())
         })?;
-        crate::cloud::write_verified_explorer_processor_policy(
+        crate::cloud::write_verified_processor_snapshot(
             &self.state,
-            p.public.binding.clone(),
-            policy.revision(),
-            policy.default_effective(),
-            policy.rules().to_vec(),
+            policy.clone(),
             next_ctrl,
             self.keys.read_content().is_some(),
         )?;
@@ -1150,12 +1186,9 @@ impl ManagedSession {
                     ensure!(security::identity(&control_dir, true)? == control_id, "processor control directory changed");
                     Ok(())
                 })?;
-                crate::cloud::write_verified_explorer_processor_policy(
+                crate::cloud::write_verified_processor_snapshot(
                     &self.state,
-                    p.public.binding.clone(),
-                    saved_v1.revision(),
-                    saved_v1.default_effective(),
-                    saved_v1.rules().to_vec(),
+                    saved_v1.clone(),
                     next_ctrl,
                     key_ready,
                 )?;
@@ -1310,12 +1343,18 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
 }
 
+fn with_levels(mut policy: Policy, levels: wps365_sdk::transform::WriteLevels) -> Result<Policy> {
+    policy.levels = levels;
+    policy.checked().map_err(|e| anyhow::anyhow!("invalid compression levels: {e}"))
+}
+
 fn policy_with_revision(policy: &Policy, revision: u64) -> Result<Policy> {
     let wire = serde_json::json!({
         "binding": policy.binding(),
         "revision": revision,
         "default": policy.default_effective(),
         "rules": policy.rules(),
+        "levels": &policy.levels,
     });
     serde_json::from_value(wire).context("materialize processor policy revision")
 }
@@ -1362,14 +1401,16 @@ fn inspect_storage_binding(
         "wps" => {
             let options = extract_string_map(doc.get("options"));
             let credentials = extract_string_map(doc.get("credentials"));
-            let key_ready = credentials
-                .get("transform_crypt_password")
-                .map(|v| v.trim())
-                .filter(|v| !v.is_empty())
-                .is_some_and(|env_name| std::env::var(env_name).ok().is_some_and(|v| !v.is_empty()))
-                || options
-                    .get("transform_crypt_password")
-                    .is_some_and(|v| !v.is_empty());
+            // Match the SDK's credential precedence, including a referenced salt.
+            // A missing reference cannot fall back to a stale inline password.
+            let available = |key: &str, optional: bool| {
+                match credentials.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    Some(name) => !name.starts_with("CLOUDSYNC_UI_STORAGE_")
+                        && std::env::var_os(name).is_some_and(|value| !value.is_empty()),
+                    None => optional || options.get(key).is_some_and(|value| !value.is_empty()),
+                }
+            };
+            let key_ready = available("transform_crypt_password", false) && available("transform_crypt_password2", true);
             Ok(StorageBinding::Wps {
                 path: storage_path.to_path_buf(),
                 doc,
@@ -1393,6 +1434,19 @@ fn inspect_storage_binding(
         }
         _ => Ok(StorageBinding::Other),
     }
+}
+
+fn wps_write_levels(options:&BTreeMap<String,String>, compression:PCompression) -> Result<wps365_sdk::transform::WriteLevels> {
+    use wps365_sdk::transform::WriteLevels;
+    let mut levels = WriteLevels::default();
+    if let Some(value) = options.get("transform_compress_level").map(|v|v.trim()).filter(|v| !v.is_empty() && *v != "-1") {
+        levels.default = value.parse()?;
+        ensure!(wps365_sdk::transform::valid_compression_level(compression.mode(), levels.default.into()), "invalid WPS compression level");
+    }
+    if let Some(raw) = options.get("transform_write_levels") {
+        return WriteLevels::from_json(raw);
+    }
+    Ok(levels)
 }
 
 fn seed_policy_from_wps_options(
@@ -1425,7 +1479,7 @@ fn seed_policy_from_wps_options(
     };
     let wps_rules =
         TransformPolicyV2::parse_rules_json(options.get("transform_rules").map(String::as_str))?;
-    let rules: Vec<Rule> = wps_rules
+    let mut rules: Vec<Rule> = wps_rules
         .into_iter()
         .map(|r| Rule {
             kind: match r.kind {
@@ -1446,7 +1500,16 @@ fn seed_policy_from_wps_options(
             },
         })
         .collect();
-    let has_saved = options.contains_key("transform_encrypt")
+    let levels = wps_write_levels(options, compress)?;
+    let mut known: BTreeSet<_> = rules.iter().map(|r| (r.kind, r.path.to_lowercase())).collect();
+    for (kind, entries) in [(Kind::File, &levels.files), (Kind::Directory, &levels.directories)] {
+        for path in entries.keys() {
+            if known.insert((kind, path.clone())) {
+                rules.push(Rule { kind, path:path.clone(), patch:Patch::default() });
+            }
+        }
+    }
+    let has_saved = !levels.is_empty() || options.contains_key("transform_encrypt")
         || options.contains_key("transform_compress")
         || !rules.is_empty();
     let default = Effective {
@@ -1458,10 +1521,11 @@ fn seed_policy_from_wps_options(
     };
     let policy = Policy::new(binding, default, rules)
         .map_err(|e| anyhow::anyhow!("seed WPS processor policy: {e}"))?;
-    Ok((policy, has_saved))
+    Ok((with_levels(policy, levels)?, has_saved))
 }
 
 fn save_wps_storage_transforms(
+    state: &Path,
     storage_path: &Path,
     original_doc: &serde_json::Value,
     options: &BTreeMap<String, String>,
@@ -1495,7 +1559,19 @@ fn save_wps_storage_transforms(
         }
     }
 
+    // Preserve the original strength in the legacy workspace fingerprint.
+    // Only an unbound Zstd workspace can switch to a narrower algorithm.
+    let encoded_levels = serde_json::to_string(&policy.levels)?;
     let mut updated_options = options.clone();
+    let reset_legacy = options.get("transform_compress").is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"))
+        && options.get("transform_compress_level").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|level|
+            wps365_sdk::transform::valid_compression_level(CompressModeV2::Zstd, level)
+            && !wps365_sdk::transform::valid_compression_level(def.compress.mode(), level));
+    if reset_legacy {
+        ensure!(!state.join("wps-sync.db").try_exists()?, "WPS workspace format already bound");
+        updated_options.remove("transform_compress_level");
+    }
+    updated_options.insert("transform_write_levels".into(), encoded_levels.clone());
     updated_options.insert(
         "transform_encrypt".into(),
         if def.content_crypt { "true" } else { "false" }.into(),
@@ -1529,7 +1605,22 @@ fn save_wps_storage_transforms(
             }
         }
     }
-    TransformPolicyV2::from_options(&validate_opts, &validate_creds)?;
+    let next = TransformPolicyV2::from_options(&validate_opts, &validate_creds)?;
+    ensure!(!wps_original_tracking(options) || !next.any_active(), "WPS original recovery requires untransformed content");
+    // Enforce this at the write boundary as well as in the shell. A stale
+    // pre-first-sync menu must not strand the existing workspace on restart.
+    if state.join("wps-sync.db").try_exists()? {
+        let mut prior_opts = options.clone();
+        if let Some(value) = validate_opts.get("transform_crypt_password") {
+            prior_opts.insert("transform_crypt_password".into(),value.clone());
+        }
+        let prior = TransformPolicyV2::from_options(&prior_opts,&validate_creds)?;
+        // Two inactive policies both have no fingerprint. Do not silently add
+        // format overrides to a bound plain workspace even in that case.
+        ensure!(prior.base().compress == next.base().compress && prior.base().encrypt == next.base().encrypt
+            && prior.rules() == next.rules() && prior.fingerprint() == next.fingerprint(),
+            "WPS workspace format already bound");
+    }
 
     // Preserve all other keys and credentials in the storage JSON untouched.
     let mut doc = original_doc.clone();
@@ -1542,6 +1633,10 @@ fn save_wps_storage_transforms(
     let opts_obj = root_obj["options"]
         .as_object_mut()
         .context("WPS storage configuration options must be a JSON object")?;
+    opts_obj.insert("transform_write_levels".into(), serde_json::Value::String(encoded_levels));
+    if reset_legacy {
+        opts_obj.remove("transform_compress_level");
+    }
     opts_obj.insert(
         "transform_encrypt".into(),
         serde_json::Value::String(if def.content_crypt { "true" } else { "false" }.into()),
@@ -1604,7 +1699,17 @@ fn load_workspace_explorer_state_with_storage(
         None
     };
     let (binding, policy, ctrl_gen) = match existing_explorer {
-        Some(cfg) => (cfg.policy.binding().clone(), cfg.policy, cfg.control_generation),
+        Some(mut cfg) => {
+            // Older Explorer snapshots had no strength field. Import a custom
+            // legacy level before the first desktop edit to avoid resetting it.
+            if let StorageBinding::Wps { options, .. } = &storage_binding {
+                if cfg.policy.levels.is_empty() && !options.contains_key("transform_write_levels") {
+                    let levels = wps_write_levels(options, cfg.policy.default_effective().compress)?;
+                    cfg.policy = with_levels(cfg.policy, levels)?;
+                }
+            }
+            (cfg.policy.binding().clone(), cfg.policy, cfg.control_generation)
+        },
         None => match &storage_binding {
             StorageBinding::Wps { options, .. } => {
                 let (p, has_saved) = seed_policy_from_wps_options(default_binding.clone(), options)?;
@@ -1650,7 +1755,103 @@ fn load_workspace_explorer_state_with_storage(
     ))
 }
 
+fn wps_original_tracking(options: &BTreeMap<String,String>) -> bool {
+    ["track_original_recovery", "restore_returned_original"].iter()
+        .any(|key| options.get(*key).is_some_and(|value| value != "false"))
+}
+
+// Apply the same restrictions to inspection and successful edit responses.
+// Strength overrides live outside the legacy decoder fingerprint.
+fn workspace_capabilities(mut snapshot: serde_json::Value, state: &Path, tracking: bool) -> Result<serde_json::Value> {
+    if snapshot["execution_scope"] == "wps_storage_transforms" {
+        let bound = state.join("wps-sync.db").try_exists()?;
+        let compressed = matches!(snapshot.pointer("/target/effective/compression")
+            .unwrap_or(&snapshot["default"]["compression"]).as_str(), Some("gzip" | "zstd"));
+        snapshot["format_bound"] = bound.into();
+        snapshot["format_editable"] = (!bound && !tracking).into();
+        snapshot["compression_level_editable"] = (!tracking &&
+            (!bound || compressed)).into();
+        snapshot["format_limit_reason"] = (if tracking { "wps-original-recovery" }
+            else if bound { "wps-format-bound" } else { "" }).into();
+    }
+    Ok(snapshot)
+}
+
+// The storage-independent API also supports offline drafts. Desktop IPC
+// offers only changes an attached execution route can actually apply.
+#[derive(Clone, Copy)]
+pub(crate) struct DesktopEdit {
+    pub wps_key_ready: Option<bool>,
+}
+
+fn unsupported_wps_rules(policy: &Policy) -> Vec<(&str, Kind, Option<bool>, Option<bool>)> {
+    policy.rules().iter().filter(|r| r.patch.pack.is_some() || r.patch.self_preview.is_some())
+        .map(|r| (r.path.as_str(), r.kind, r.patch.pack, r.patch.self_preview)).collect()
+}
+
+fn validate_desktop_edit(
+    desktop: DesktopEdit, storage: &StorageBinding, current: &Policy, next: &Policy,
+    split: &LargeFileSplitPolicyV2, next_split: &LargeFileSplitPolicyV2,
+) -> Result<()> {
+    let old = current.default_effective();
+    let new = next.default_effective();
+    let needs_key = new.content_crypt || next.rules().iter().any(|rule| rule.patch.content_crypt == Some(true));
+    match storage {
+        StorageBinding::None | StorageBinding::Other => anyhow::bail!("processor configuration-only backend"),
+        StorageBinding::DirectS3Route { key_ready, .. } => {
+            ensure!(*key_ready || !(needs_key || new.self_preview ||
+                next.rules().iter().any(|rule| rule.patch.self_preview == Some(true))), "processor key unavailable");
+        }
+        StorageBinding::Wps { credentials, options, key_ready, .. } => {
+            ensure!(!wps_original_tracking(options), "WPS original recovery requires untransformed content");
+            ensure!(old.pack == new.pack && old.self_preview == new.self_preview &&
+                unsupported_wps_rules(current) == unsupported_wps_rules(next) &&
+                split.default_setting() == next_split.default_setting() && split.rules() == next_split.rules(),
+                "unsupported WPS processor change");
+            if needs_key {
+                // A DPAPI key is resolved by the desktop, never by the
+                // resident IPC environment. A hint cannot supply a missing
+                // credential source or override a malformed/aliased binding.
+                let mut managed = false;
+                for key in ["transform_crypt_password", "transform_crypt_password2"] {
+                    let Some(name) = credentials.get(key).filter(|s| !s.is_empty()) else {continue};
+                    ensure!(!name.contains(['=', '\0']) && name.trim() == name &&
+                        !credentials.iter().any(|(other, reference)| other != key && reference.eq_ignore_ascii_case(name)),
+                        "invalid transform_crypt_password reference");
+                    if let Some(suffix) = name.strip_prefix("CLOUDSYNC_UI_STORAGE_") {
+                        ensure!(suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit()),
+                            "invalid transform_crypt_password reference");
+                        managed = true;
+                    } else {
+                        ensure!(std::env::var_os(name).is_some_and(|value| !value.is_empty()),
+                            "WPS transform_crypt_password unavailable");
+                    }
+                }
+                let has_source = credentials.get("transform_crypt_password").is_some_and(|s| !s.is_empty())
+                    || options.get("transform_crypt_password").is_some_and(|s| !s.is_empty());
+                ensure!(has_source && desktop.wps_key_ready.unwrap_or(*key_ready) && (*key_ready || managed),
+                    "WPS transform_crypt_password unavailable");
+            }
+            if old.compress == PCompression::Off && new.compress == PCompression::Off {
+                ensure!(current.levels.default == next.levels.default, "compression level requires active compression");
+            }
+            for (entries, prior) in [(&next.levels.files, &current.levels.files),
+                                     (&next.levels.directories, &current.levels.directories)] {
+                for (path, level) in entries {
+                    if prior.get(path) != Some(level) {
+                        let effective = next.resolve(next.binding(),path,true,true)
+                            .map_err(|_| anyhow::anyhow!("cannot resolve compression level"))?;
+                        ensure!(effective.compress != PCompression::Off, "compression level requires active compression");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn save_workspace_explorer_state(
+    desktop: Option<DesktopEdit>,
     root_canon: &Path,
     state_canon: &Path,
     storage_binding: StorageBinding,
@@ -1674,8 +1875,12 @@ fn save_workspace_explorer_state(
         "processor policy binding conflict"
     );
 
+    if let Some(request) = desktop {
+        validate_desktop_edit(request, &storage_binding, cur_v1, &next_v1, cur_v2, &next_v2)?;
+    }
     let policy_changed = cur_v1.default_effective() != next_v1.default_effective()
-        || cur_v1.rules() != next_v1.rules();
+        || cur_v1.rules() != next_v1.rules()
+        || cur_v1.levels != next_v1.levels;
     let next_v1_rev = if cur_v1.revision() == 0 || policy_changed {
         cur_v1
             .revision()
@@ -1684,13 +1889,27 @@ fn save_workspace_explorer_state(
     } else {
         cur_v1.revision()
     };
-    let saved_v1 = policy_with_revision(&next_v1, next_v1_rev)?;
+    let mut saved_v1 = policy_with_revision(&next_v1, next_v1_rev)?;
+    if matches!(&storage_binding, StorageBinding::DirectS3Route { .. }) && cur_v1.revision() > 0 {
+        // An empty patch only supplies a level override. Keep content, scope,
+        // split and every other processor decision subject to existing checks.
+        let active = |r: &&Rule| r.patch != Patch::default();
+        if !policy_changed {
+            saved_v1.level_only_since = cur_v1.level_only_since;
+        } else if cur_v1.levels != saved_v1.levels
+            && cur_v1.default_effective() == saved_v1.default_effective()
+            && cur_v1.rules().iter().filter(active).eq(saved_v1.rules().iter().filter(active))
+        {
+            saved_v1.level_only_since = Some(cur_v1.level_only_since.unwrap_or(cur_v1.revision()));
+        }
+    }
     let next_ctrl_gen = cur_ctrl_gen
         .checked_add(1)
         .context("control generation overflow")?;
     let policy_digest = ManagedWriteRecipe::policy_digest(&saved_v1)
         .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
 
+    let tracking = matches!(&storage_binding, StorageBinding::Wps { options, .. } if wps_original_tracking(options));
     let (execution_scope, key_ready) = match storage_binding {
         StorageBinding::Wps {
             path,
@@ -1699,13 +1918,16 @@ fn save_workspace_explorer_state(
             credentials,
             key_ready,
         } => {
-            save_wps_storage_transforms(&path, &doc, &options, &credentials, &saved_v1)?;
-            crate::cloud::write_verified_explorer_processor_policy(
+            // The checked desktop observation is advisory. Do not persist a
+            // false missing-key hint merely because IPC stripped the secret.
+            let active_key = saved_v1.default_effective().content_crypt
+                || saved_v1.rules().iter().any(|r| r.patch.content_crypt == Some(true));
+            let key_ready = key_ready || (active_key &&
+                desktop.and_then(|request| request.wps_key_ready) == Some(true));
+            save_wps_storage_transforms(state_canon,&path, &doc, &options, &credentials, &saved_v1)?;
+            crate::cloud::write_verified_processor_snapshot(
                 state_canon,
-                saved_v1.binding().clone(),
-                saved_v1.revision(),
-                saved_v1.default_effective(),
-                saved_v1.rules().to_vec(),
+                saved_v1.clone(),
                 next_ctrl_gen,
                 key_ready,
             )?;
@@ -1723,12 +1945,9 @@ fn save_workspace_explorer_state(
             route.split = next_v2.clone();
             route.expected_split_revision = next_v2.revision();
             route.save_atomic(state_canon)?;
-            crate::cloud::write_verified_explorer_processor_policy(
+            crate::cloud::write_verified_processor_snapshot(
                 state_canon,
-                saved_v1.binding().clone(),
-                saved_v1.revision(),
-                saved_v1.default_effective(),
-                saved_v1.rules().to_vec(),
+                saved_v1.clone(),
                 next_ctrl_gen,
                 key_ready,
             )?;
@@ -1736,12 +1955,9 @@ fn save_workspace_explorer_state(
             ("direct_s3_pack_split_route", key_ready)
         }
         StorageBinding::None | StorageBinding::Other => {
-            crate::cloud::write_verified_explorer_processor_policy(
+            crate::cloud::write_verified_processor_snapshot(
                 state_canon,
-                saved_v1.binding().clone(),
-                saved_v1.revision(),
-                saved_v1.default_effective(),
-                saved_v1.rules().to_vec(),
+                saved_v1.clone(),
                 next_ctrl_gen,
                 false,
             )?;
@@ -1750,7 +1966,7 @@ fn save_workspace_explorer_state(
         }
     };
 
-    build_snapshot_json(
+    let snapshot = build_snapshot_json(
         "workspace_explorer",
         execution_scope,
         true,
@@ -1762,7 +1978,8 @@ fn save_workspace_explorer_state(
         0,
         root_canon,
         target,
-    )
+    )?;
+    workspace_capabilities(snapshot, state_canon, tracking)
 }
 
 pub fn workspace_explorer_policy_get(
@@ -1779,10 +1996,11 @@ pub fn workspace_explorer_policy_get_with_storage(
     storage: Option<&Path>,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let (root_canon, _, storage_binding, _, policy, ctrl_gen, split, wps_seeded_saved) =
+    let (root_canon, state_canon, storage_binding, _, policy, ctrl_gen, split, wps_seeded_saved) =
         load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, false)?;
     let digest = ManagedWriteRecipe::policy_digest(&policy)
         .map_err(|e| anyhow::anyhow!("compute policy digest: {e}"))?;
+    let tracking = matches!(&storage_binding, StorageBinding::Wps { options, .. } if wps_original_tracking(options));
     let (execution_scope, saved, key_ready) = match storage_binding {
         StorageBinding::Wps { key_ready, .. } => (
             "wps_storage_transforms",
@@ -1805,7 +2023,7 @@ pub fn workspace_explorer_policy_get_with_storage(
             )
         }
     };
-    build_snapshot_json(
+    let snapshot = build_snapshot_json(
         "workspace_explorer",
         execution_scope,
         saved,
@@ -1817,7 +2035,8 @@ pub fn workspace_explorer_policy_get_with_storage(
         0,
         &root_canon,
         target,
-    )
+    )?;
+    workspace_capabilities(snapshot, &state_canon, tracking)
 }
 
 pub fn workspace_explorer_policy_set_rule(
@@ -1844,8 +2063,27 @@ pub fn workspace_explorer_policy_set_rule_with_storage(
     pack: TriBoolChoice,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    desktop_set_rule(workspace_root, state_dir, storage, edit, pack, target, None)
+}
+
+pub(crate) fn desktop_set_rule(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    edit: ProcessorRuleEditInput,
+    pack: TriBoolChoice,
+    target: Option<&str>,
+    desktop: Option<DesktopEdit>,
+) -> Result<serde_json::Value> {
     let (root_canon, state_canon, storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
         load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, true)?;
+    let (relative, _) = canonical_relative_rule_path_with_options(&root_canon, &edit.path, true)?;
+    ensure!(!relative.is_empty() && !crate::exclusions::Rules::read(&state_canon)?.excludes(&relative)
+        && crate::allow_roots::LocalPolicyStore::permits_rule(&state_canon, &relative)
+            .map_err(|_| anyhow::anyhow!("cannot verify selective sync scope"))?
+        && (!matches!(&storage_binding, StorageBinding::Wps { .. })
+            || crate::wps::sync::permits_processor_rule(&state_canon, &relative)?),
+        "processor target is excluded or outside the synchronization scope");
     let (next_v1, next_v2) = upsert_rules_with_pack_options(
         &binding,
         &cur_v1,
@@ -1856,6 +2094,7 @@ pub fn workspace_explorer_policy_set_rule_with_storage(
         true,
     )?;
     save_workspace_explorer_state(
+        desktop,
         &root_canon,
         &state_canon,
         storage_binding,
@@ -1901,6 +2140,20 @@ pub fn workspace_explorer_policy_remove_rule_with_storage(
     path: &str,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    desktop_remove_rule(workspace_root, state_dir, storage, expected_revision, expected_split_revision, kind, path, target, None)
+}
+
+pub(crate) fn desktop_remove_rule(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    expected_revision: u64,
+    expected_split_revision: u64,
+    kind: Kind,
+    path: &str,
+    target: Option<&str>,
+    desktop: Option<DesktopEdit>,
+) -> Result<serde_json::Value> {
     let (root_canon, state_canon, storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
         load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, true)?;
     let (next_v1, next_v2) = remove_rule_pair_options(
@@ -1915,6 +2168,7 @@ pub fn workspace_explorer_policy_remove_rule_with_storage(
         true,
     )?;
     save_workspace_explorer_state(
+        desktop,
         &root_canon,
         &state_canon,
         storage_binding,
@@ -1953,12 +2207,25 @@ pub fn workspace_explorer_policy_set_default_with_storage(
     pack: TriBoolChoice,
     target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    desktop_set_default(workspace_root, state_dir, storage, input, pack, target, None)
+}
+
+pub(crate) fn desktop_set_default(
+    workspace_root: &Path,
+    state_dir: &Path,
+    storage: Option<&Path>,
+    input: ProcessorDefaultEditInput,
+    pack: TriBoolChoice,
+    target: Option<&str>,
+    desktop: Option<DesktopEdit>,
+) -> Result<serde_json::Value> {
     let (root_canon, state_canon, storage_binding, binding, cur_v1, cur_ctrl_gen, cur_v2, _) =
         load_workspace_explorer_state_with_storage(workspace_root, state_dir, storage, true)?;
     let next_pack = pack.into_option().unwrap_or(cur_v1.default_effective().pack);
     let (next_v1, next_v2) =
         default_rules_with_pack(&binding, &cur_v1, &cur_v2, &input, next_pack)?;
     save_workspace_explorer_state(
+        desktop,
         &root_canon,
         &state_canon,
         storage_binding,
@@ -1978,6 +2245,195 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compression_levels_follow_effective_algorithm_and_reject_bad_edits() -> Result<()> {
+        let binding = Binding::new("native", "strength", "owned").unwrap();
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        fs::create_dir(root.join("Docs"))?;
+        fs::write(root.join("Docs/a.bin"), b"owned")?;
+        let mut options = BTreeMap::from([
+            ("transform_compress".into(), "zstd".into()),
+            ("transform_compress_level".into(), "21".into()),
+        ]);
+        let (base, _) = seed_policy_from_wps_options(binding.clone(), &options)?;
+        assert_eq!(base.compression_level("other.bin", false), 21);
+        let split = LargeFileSplitPolicyV2::off(binding.clone());
+        let mut edit = ProcessorRuleEditInput {
+            compression_level: Some(-1), expected_revision:0, expected_split_revision:0,
+            kind:Kind::Directory, path:"Docs".into(), compression:CompressionChoice::Set(PCompression::Gzip),
+            content_crypt:TriBoolChoice::Inherit, self_preview:TriBoolChoice::Inherit, split:SplitChoice::Inherit,
+        };
+        let (dir, _) = upsert_rules(&binding, &base, &split, &root, &edit)?;
+        assert_eq!(dir.compression_level("Docs", true), 0);
+        assert_eq!(dir.compression_level("Docs/a.bin", false), 0);
+        edit.kind = Kind::File;
+        edit.path = "Docs/a.bin".into();
+        edit.compression = CompressionChoice::Set(PCompression::Zstd);
+        let (child, _) = upsert_rules(&binding, &dir, &split, &root, &edit)?;
+        assert_eq!(child.compression_level("Docs/a.bin", false), 21);
+        edit.compression_level = Some(22);
+        let (child, _) = upsert_rules(&binding, &dir, &split, &root, &edit)?;
+        assert_eq!(child.compression_level("Docs/a.bin", false), 22);
+        let mut serialized = serde_json::to_value(&child)?;
+        assert_eq!(serde_json::from_value::<Policy>(serialized.clone())?, child);
+        serialized["levels"]["files"]["docs/a.bin"] = serde_json::json!(23);
+        assert!(serde_json::from_value::<Policy>(serialized).is_err());
+        edit.compression = CompressionChoice::Inherit;
+        assert!(upsert_rules(&binding, &dir, &split, &root, &edit).is_err());
+        options.insert("transform_compress".into(), "gzip".into());
+        assert!(seed_policy_from_wps_options(binding, &options).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_bound_wps_allows_only_encoder_strength_and_preserves_old_drafts() -> Result<()> {
+        const MIB: u64 = 1024 * 1024;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        let state = temp.path().join("index");
+        let storage = temp.path().join("wps.json");
+        fs::create_dir_all(root.join("Team"))?;
+        fs::create_dir(&state)?;
+        fs::write(&storage, br#"{"backend":"wps","options":{"transform_compress":"zstd","transform_compress_level":"21"}}"#)?;
+        let split = match SplitChoice::parse("rclone", Some(256 * MIB), Some(16 * MIB))? {
+            SplitChoice::Set(value) => value,
+            _ => unreachable!(),
+        };
+        let mut input = ProcessorDefaultEditInput {
+            expected_revision:0, expected_split_revision:0, compression:PCompression::Zstd,
+            compression_level:None, content_crypt:false, self_preview:false, split,
+        };
+        let draft = workspace_explorer_policy_set_default_with_storage(
+            &root,&state,Some(&storage),input.clone(),TriBoolChoice::Inherit,None)?;
+        assert_eq!(draft["format_bound"],false);
+        assert_eq!(draft["default"]["compression_level"],21);
+        input.expected_revision = draft["policy_revision"].as_u64().unwrap();
+        input.expected_split_revision = draft["split_revision"].as_u64().unwrap();
+        let db=rusqlite::Connection::open(state.join("wps-sync.db"))?;
+        db.execute_batch(r#"CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO wps_meta VALUES ('display_roots_v1','["Team"]');"#)?;
+        drop(db);
+        let inspect = || workspace_explorer_policy_get_with_storage(&root,&state,Some(&storage),Some("Team"));
+        let before = inspect()?;
+        assert_eq!(before["format_bound"],true);
+        assert_eq!(before["format_editable"],false);
+        assert_eq!(before["compression_level_editable"],true);
+        assert_eq!(before["format_limit_reason"],"wps-format-bound");
+        let desktop=Some(DesktopEdit{wps_key_ready:None});
+        let save=|edit|desktop_set_default(&root,&state,Some(&storage),edit,TriBoolChoice::Inherit,Some("Team"),desktop);
+        let original=fs::read(&storage)?;
+        let mut wrong=input.clone();
+        wrong.split=SplitSettingV2::Off;
+        assert!(save(wrong).is_err());
+        let mut wrong=input.clone();
+        wrong.compression=PCompression::Gzip;
+        wrong.compression_level=Some(7);
+        assert!(save(wrong).is_err());
+        assert_eq!(fs::read(&storage)?,original);
+        input.compression_level=Some(22);
+        let saved=save(input.clone())?;
+        assert_eq!(saved["default"]["compression_level"],22);
+        assert_eq!(saved["default"]["split_part_bytes"],16*MIB);
+        let mut rule=ProcessorRuleEditInput{
+            expected_revision:saved["policy_revision"].as_u64().unwrap(),
+            expected_split_revision:input.expected_split_revision,
+            compression:CompressionChoice::Set(PCompression::Zstd),compression_level:Some(18),
+            kind:Kind::Directory,path:"Team".into(),content_crypt:TriBoolChoice::Inherit,
+            self_preview:TriBoolChoice::Inherit,split:SplitChoice::Inherit,
+        };
+        let set_rule=|edit|desktop_set_rule(&root,&state,Some(&storage),edit,TriBoolChoice::Inherit,Some("Team"),desktop);
+        assert!(set_rule(rule.clone()).is_err(), "a new decoder rule changes the binding even for the same codec");
+        rule.compression=CompressionChoice::Inherit;
+        let changed=set_rule(rule)?;
+        assert_eq!(changed["target"]["effective"]["compression_level"],18);
+        let reread=inspect()?;
+        for field in ["format_bound","format_editable","compression_level_editable","format_limit_reason"] {
+            assert_eq!(saved[field],before[field]);
+            assert_eq!(changed[field],reread[field]);
+        }
+        let json:serde_json::Value=serde_json::from_slice(&fs::read(&storage)?)?;
+        assert_eq!(json["options"]["transform_compress_level"],"21");
+        assert!(json["options"].get("transform_rules").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_bound_plain_wps_refuses_inert_rules_and_strength() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().join("workspace");
+        let state=temp.path().join("index");
+        let storage=temp.path().join("wps.json");
+        fs::create_dir_all(root.join("Team"))?;
+        fs::create_dir(&state)?;
+        let original=br#"{"backend":"wps","options":{}}"#;
+        fs::write(&storage,original)?;
+        let db=rusqlite::Connection::open(state.join("wps-sync.db"))?;
+        db.execute_batch(r#"CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO wps_meta VALUES ('display_roots_v1','["Team"]');"#)?;
+        drop(db);
+        let info=workspace_explorer_policy_get_with_storage(&root,&state,Some(&storage),Some("Team"))?;
+        assert_eq!(info["compression_level_editable"],false);
+        for (mode,level) in [(CompressionChoice::Set(PCompression::Off),None),
+            (CompressionChoice::Inherit,Some(4)),(CompressionChoice::Set(PCompression::Gzip),Some(5))]{
+            let edit=ProcessorRuleEditInput{
+                expected_revision:0,expected_split_revision:0,compression:mode,compression_level:level,
+                kind:Kind::Directory,path:"Team".into(),content_crypt:TriBoolChoice::Inherit,
+                self_preview:TriBoolChoice::Inherit,split:SplitChoice::Inherit,
+            };
+            assert!(desktop_set_rule(&root,&state,Some(&storage),edit,TriBoolChoice::Inherit,Some("Team"),
+                Some(DesktopEdit{wps_key_ready:None})).is_err());
+        }
+        assert_eq!(fs::read(storage)?.as_slice(),original);
+        Ok(())
+    }
+
+    #[test]
+    fn compression_levels_roundtrip_without_wps_format_migration() -> Result<()> {
+        use wps365_sdk::transform::TransformPolicyV2;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        fs::create_dir(root.join("Docs"))?;
+        fs::write(root.join("Docs/a.bin"), b"owned")?;
+        fs::write(root.join("wps-sync.db"), b"bound")?;
+        let binding = Binding::new("native", "levels", "owned").unwrap();
+        let options = BTreeMap::from([
+            ("transform_compress".into(), "gzip".into()),
+            ("transform_compress_level".into(), "4".into()),
+        ]);
+        let credentials = BTreeMap::new();
+        let before = TransformPolicyV2::from_options(&options, &credentials)?;
+        let (old, _) = seed_policy_from_wps_options(binding.clone(), &options)?;
+        assert_eq!(old.levels.default, 4);
+        let split = LargeFileSplitPolicyV2::off(binding.clone());
+        let mut edit = ProcessorRuleEditInput {
+            compression_level: Some(9), expected_revision:0, expected_split_revision:0,
+            kind:Kind::Directory, path:"Docs".into(), compression:CompressionChoice::Inherit,
+            content_crypt:TriBoolChoice::Inherit, self_preview:TriBoolChoice::Inherit, split:SplitChoice::Inherit,
+        };
+        let (dir, _) = upsert_rules(&binding, &old, &split, &root, &edit)?;
+        edit.path = "Docs/a.bin".into();
+        edit.kind = Kind::File;
+        edit.compression_level = Some(0);
+        let (file, _) = upsert_rules(&binding, &dir, &split, &root, &edit)?;
+        let storage = root.join("config.json");
+        save_wps_storage_transforms(&root, &storage, &serde_json::json!({"options":options}), &options, &credentials, &file)?;
+        let saved:serde_json::Value = serde_json::from_slice(&fs::read(storage)?)?;
+        let updated = extract_string_map(saved.get("options"));
+        let after = TransformPolicyV2::from_options(&updated, &credentials)?;
+        assert_eq!(before.fingerprint(), after.fingerprint());
+        assert_eq!(after.transform_for_path("Docs/a.bin")?.unwrap().config().gzip_level,6);
+        assert_eq!(after.transform_for_path("Docs/b.bin")?.unwrap().config().gzip_level,9);
+        assert_eq!(after.transform_for_path("Other/b.bin")?.unwrap().config().gzip_level,4);
+        assert_eq!(seed_policy_from_wps_options(binding.clone(), &updated)?.0, file);
+        edit.compression_level = Some(-1);
+        let (inherit, _) = upsert_rules(&binding, &file, &split, &root, &edit)?;
+        assert_eq!(inherit,dir);
+        edit.compression_level = Some(10);
+        assert!(upsert_rules(&binding, &file, &split, &root, &edit).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn opt_in_pack_policy_drafts_preserve_rules_and_do_not_activate() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -1986,7 +2442,7 @@ mod tests {
         let binding = Binding::new("native", "pack-draft", "owned").unwrap();
         let policy = Policy::new(binding.clone(), Effective::default(), vec![]).unwrap();
         let split = LargeFileSplitPolicyV2::off(binding.clone());
-        let mut edit = ProcessorRuleEditInput {
+        let mut edit = ProcessorRuleEditInput { compression_level: None,
             expected_revision: 0, expected_split_revision: 0, kind: Kind::Directory,
             path: "Docs".into(), compression: CompressionChoice::Inherit,
             content_crypt: TriBoolChoice::Inherit, self_preview: TriBoolChoice::Inherit,
@@ -2010,7 +2466,7 @@ mod tests {
         assert_eq!(snapshot["configuration_saved"], false);
         let (inherit, split) = upsert_rules_with_pack(&binding, &off, &split, &root, &edit, TriBoolChoice::Inherit)?;
         assert!(inherit.resolve(&binding, "Docs/a.bin", true, true).unwrap().pack);
-        let default = ProcessorDefaultEditInput { expected_revision: 0, expected_split_revision: 0,
+        let default = ProcessorDefaultEditInput { compression_level: None, expected_revision: 0, expected_split_revision: 0,
             compression: PCompression::Off, content_crypt: false, self_preview: false, split: SplitSettingV2::Off };
         let (all, _) = default_rules_with_pack(&binding, &inherit, &split, &default, true)?;
         assert!(all.resolve(&binding, "Other/a.bin", true, true).unwrap().pack);
@@ -2046,7 +2502,7 @@ mod tests {
             &workspace,
             &state,
             None,
-            ProcessorDefaultEditInput {
+            ProcessorDefaultEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 compression: PCompression::Gzip,
@@ -2070,7 +2526,7 @@ mod tests {
             &workspace,
             &state,
             None,
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 kind: Kind::Directory,
@@ -2090,7 +2546,7 @@ mod tests {
             &workspace,
             &state,
             None,
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 0,
                 kind: Kind::Directory,
@@ -2181,7 +2637,7 @@ mod tests {
             &workspace,
             &state,
             Some(&storage_path),
-            ProcessorDefaultEditInput {
+            ProcessorDefaultEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 compression: PCompression::Zstd,
@@ -2296,7 +2752,7 @@ mod tests {
             &workspace,
             &state,
             Some(&storage_path),
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 0,
                 kind: Kind::Directory,
@@ -2359,7 +2815,7 @@ mod tests {
 
         // User edits processor policy while upload is still queued in outbox!
         let edited = session.processor_policy_set_default(
-            ProcessorDefaultEditInput {
+            ProcessorDefaultEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 compression: PCompression::Zstd,
@@ -2416,7 +2872,7 @@ mod tests {
         object.initialize_catalog(&key.catalog)?;write_new(&public_path(&repository),&public)?;drop(object);
         new_profile_state(&state,workspace,repository,public)?;
         let session=ManagedSession::open_owned_master(&state,master)?;
-        let applied=session.processor_policy_set_default(ProcessorDefaultEditInput{expected_revision:0,
+        let applied=session.processor_policy_set_default(ProcessorDefaultEditInput{ compression_level: None,expected_revision:0,
             expected_split_revision:0,compression:PCompression::Gzip,content_crypt:false,self_preview:false,
             split:SplitSettingV2::Off},None)?;
         assert_eq!(applied["policy_revision"],1);
@@ -2462,7 +2918,7 @@ mod tests {
         new_profile_state(&state,workspace.clone(),repository.clone(),public)?;
         let session=ManagedSession::open_owned_master(&state,master)?;
         session.ensure_selected_processor_legacy()?; // ordinary legacy selected semantics retained.
-        session.processor_policy_set_default(ProcessorDefaultEditInput{expected_revision:0,expected_split_revision:0,
+        session.processor_policy_set_default(ProcessorDefaultEditInput{ compression_level: None,expected_revision:0,expected_split_revision:0,
             compression:PCompression::Gzip,content_crypt:true,self_preview:false,split:SplitSettingV2::Off},None)?;
         fs::create_dir(workspace.join("Docs"))?;let raw=b"owned synthetic selected plaintext must not publish raw";
         fs::write(workspace.join("Docs/item.bin"),raw)?;
@@ -2497,7 +2953,7 @@ mod tests {
         object.initialize_catalog(&key.catalog)?;write_new(&public_path(&repository),&public)?;drop(object);
         new_profile_state(&state,workspace.clone(),repository.clone(),public)?;
         let session=ManagedSession::open_owned_master(&state,master.clone())?;
-        session.processor_policy_set_default(ProcessorDefaultEditInput{expected_revision:0,expected_split_revision:0,
+        session.processor_policy_set_default(ProcessorDefaultEditInput{ compression_level: None,expected_revision:0,expected_split_revision:0,
             compression:PCompression::Gzip,content_crypt:false,self_preview:false,split:SplitSettingV2::Off},None)?;
         let (_,pointer,split)=session.load_managed_policy_state()?;let pointer=pointer.context("fixture rev1 floor")?;
         assert_eq!(split.revision(),0);let prior_control=read_control_generation(&session.control_dir(),pointer.control_generation())?;
@@ -2523,7 +2979,7 @@ mod tests {
         assert!(reopened.selected_sync_fresh_batch(1,g).is_err());
         assert!(reopened.execute(Action::Put{path:"pending.bin".into(),expected:g}).is_err());
         assert!(reopened.execute(Action::MakeDirectory{path:"pending-dir".into(),expected:g}).is_err());
-        assert!(reopened.processor_policy_set_default(ProcessorDefaultEditInput{expected_revision:1,expected_split_revision:0,
+        assert!(reopened.processor_policy_set_default(ProcessorDefaultEditInput{ compression_level: None,expected_revision:1,expected_split_revision:0,
             compression:PCompression::Off,content_crypt:false,self_preview:false,split:SplitSettingV2::Off},None).is_err());
         assert_eq!(names(&workspace)?,before_names);assert_eq!(names(&state)?,state_names);
         assert_eq!(fs::read(workspace.join("pending.bin"))?,b"synthetic pending source");
@@ -2594,7 +3050,7 @@ mod tests {
 
         // Configure rules via CAS revisions 0 -> 1 -> 2 -> 3:
         let s1 = session_a.processor_policy_set_rule(
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: Some(8),
                 expected_revision: 0,
                 expected_split_revision: 0,
                 kind: Kind::Directory,
@@ -2613,6 +3069,7 @@ mod tests {
         assert_eq!(s1["policy_revision"], 1);
         assert_eq!(s1["split_revision"], 1);
         assert_eq!(s1["target"]["effective"]["compression"], "gzip");
+        assert_eq!(s1["target"]["effective"]["compression_level"], 8);
         assert_eq!(s1["target"]["effective"]["content_crypt"], true);
         assert_eq!(s1["target"]["effective"]["split_mode"], "rclone_simple_json");
         assert_eq!(s1["processor_write_active"], true);
@@ -2623,7 +3080,7 @@ mod tests {
         // Stale CAS revision 0 must fail closed!
         assert!(session_a
             .processor_policy_set_rule(
-                ProcessorRuleEditInput {
+                ProcessorRuleEditInput { compression_level: None,
                     expected_revision: 0,
                     expected_split_revision: 1,
                     kind: Kind::Directory,
@@ -2638,7 +3095,7 @@ mod tests {
             .is_err());
 
         let s2 = session_a.processor_policy_set_rule(
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 1,
                 kind: Kind::Directory,
@@ -2654,7 +3111,7 @@ mod tests {
         assert_eq!(s2["split_revision"], 2);
 
         let s3 = session_a.processor_policy_set_rule(
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 2,
                 expected_split_revision: 2,
                 kind: Kind::File,
@@ -2797,7 +3254,7 @@ mod tests {
             &wps_root,
             &wps_internal_state,
             Some(&wps_storage),
-            ProcessorDefaultEditInput {
+            ProcessorDefaultEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 compression: PCompression::Zstd,
@@ -2818,7 +3275,7 @@ mod tests {
             &wps_root,
             &wps_internal_state,
             Some(&wps_storage),
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 0,
                 kind: Kind::Directory,
@@ -2880,7 +3337,7 @@ mod tests {
                 &ws,
                 &st,
                 storage_path.as_deref(),
-                ProcessorDefaultEditInput {
+                ProcessorDefaultEditInput { compression_level: None,
                     expected_revision: 0,
                     expected_split_revision: 0,
                     compression: PCompression::Gzip,
@@ -3012,7 +3469,7 @@ mod tests {
             &ws,
             &st,
             None,
-            ProcessorDefaultEditInput {
+            ProcessorDefaultEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 compression: PCompression::Off,
@@ -3031,7 +3488,7 @@ mod tests {
             &ws,
             &st,
             None,
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 1,
                 kind: Kind::Directory,
@@ -3055,7 +3512,7 @@ mod tests {
             &ws,
             &st,
             None,
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 2,
                 kind: Kind::Directory,
@@ -3096,7 +3553,7 @@ mod tests {
             &wps_ws,
             &wps_st,
             Some(&wps_cfg),
-            ProcessorDefaultEditInput {
+            ProcessorDefaultEditInput { compression_level: None,
                 expected_revision: 0,
                 expected_split_revision: 0,
                 compression: PCompression::Zstd,
@@ -3155,7 +3612,7 @@ mod tests {
             &s3_ws,
             &s3_st,
             Some(&s3_cfg),
-            ProcessorRuleEditInput {
+            ProcessorRuleEditInput { compression_level: None,
                 expected_revision: 1,
                 expected_split_revision: 0,
                 kind: Kind::Directory,

@@ -113,10 +113,15 @@
   }
  }
  pub fn prepare_stream<R:Read+Seek>(binding:Binding,logical_path:&str,source:R,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path)->Result<PreparedStream>{
+  prepare_stream_at_level(binding,logical_path,source,expected,requested,naming,encrypted,key,key_version,policy_revision,limits,dir,0)
+ }
+ pub(crate) fn prepare_stream_at_level<R:Read+Seek>(binding:Binding,logical_path:&str,source:R,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path,compression_level:u8)->Result<PreparedStream>{
   let limits=limits.checked()?;ensure!(valid_path(logical_path)&&naming!=PlainNaming::LegacyOriginal,"invalid path or legacy write mode");
   let name=logical_path.rsplit('/').next().context("logical file name")?;leaf(name)?;
   ensure!(if encrypted{key.is_some()&&key_version.is_some_and(|v|v>0)}else{key_version.is_none()&&naming==PlainNaming::RcloneNoSuffix},"invalid key or naming mode");
-  let (compression,level)=match requested{StreamMode::Raw=>(CompressModeV2::Off,3),StreamMode::Gzip=>(CompressModeV2::Gzip,6),StreamMode::Zstd=>(CompressModeV2::Zstd,3)};
+  let compression=match requested{StreamMode::Raw=>CompressModeV2::Off,StreamMode::Gzip=>CompressModeV2::Gzip,StreamMode::Zstd=>CompressModeV2::Zstd};
+  ensure!(compression_level==0||transform::valid_compression_level(compression,compression_level.into()),"invalid compression level for {compression:?}");
+  let level=transform::WriteLevels::encoder(compression_level,compression);
   let pair=transform::encode_rclone_pair_to_private_stage_v2(name,source,expected,compression,level,limits.sdk(),dir)?;
   let data_name=if requested==StreamMode::Raw{wire(name,naming)}else{wire(&pair.data_name,naming)};
   let encrypted_data=if encrypted{let(size,hash)=digest_path(pair.data_path(),limits.max_stored)?;ensure!(size==pair.data_len&&hash.as_bytes()==&pair.data_blake3,"prepared source changed");Some(stage_crypt(File::open(pair.data_path())?,key,true,limits.max_stored,dir)?)}else{None};

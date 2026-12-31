@@ -1,8 +1,9 @@
 //! Keep Graph's bearer token and preauthenticated content URLs in separate requests.
 use super::auth::Auth;
 use anyhow::{anyhow, ensure, Context, Result};
+use cloudsync_transfer_io::http::Response;
 use reqwest::{
-    blocking::{Client, RequestBuilder, Response},
+    Client, RequestBuilder,
     header::{AUTHORIZATION, RETRY_AFTER},
     Method, StatusCode, Url,
 };
@@ -241,7 +242,7 @@ impl Http {
                 request.headers_mut().remove(AUTHORIZATION);
             }
             let idempotent = method == Method::GET || method == Method::HEAD;
-            let response = match self.client.execute(request) {
+            let response = match cloudsync_transfer_io::http::execute(&self.client,request) {
                 Ok(resp) => resp,
                 Err(err) => {
                     let transient =
@@ -259,7 +260,7 @@ impl Http {
                             None,
                             cap_delay,
                         );
-                        std::thread::sleep(delay);
+                        cloudsync_transfer_io::sleep(delay);
                         retries += 1;
                         continue;
                     }
@@ -286,7 +287,7 @@ impl Http {
                 return Ok(response);
             };
             drain_for_reuse(response);
-            std::thread::sleep(delay);
+            cloudsync_transfer_io::sleep(delay);
             retries += 1;
         }
     }

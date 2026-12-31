@@ -1,6 +1,14 @@
 # WPS 365 双向同步
 
+**0.1.2 启动核对**　按[旧文件恢复和扩展名规则](TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md)核对已绑定的对象与真实远端名。旧回执缺少尝试标记时，比对锁定的本地内容、私有归档、同版本完整读回和再次观察的元数据。一致时记录观察结果，不补发提交或虚报新上传。独立文件后续失败不应阻断这一步。
+
+**v11 分块并发冲突**　大文件失败先查[EXE 实测与存储 409 处理](WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md)。仅在同批冲突均为明确的分块拒绝时，允许单独补发对应编号一次。不得重放合并与最终提交。
+
+**v9 并发与状态**　见[线程曲线、驱动矩阵与验收](TRANSFER-AND-EXPLORER-V9-ZH.md)。新建文件达到分块门槛才可并发 PUT。先写 `parts-armed` 再发送，按序收齐回执后合并。覆盖已有版本继续按序传输。范围读取需核对响应和内容。启动时对原有文件补做状态核验，禁止依据蓝箭头或 100% 字节数直接认定上传成功。已绑定的前处理规则不可直接更改格式。
+
 CloudSync 的第四种连接方式是 **WPS 365**。它不是把 WPS 当作普通网盘做单向镜像，而是使用 WPS 原生客户端的文件标识、版本与 Cookie 续期语义，完成本地目录与 WPS 云盘之间的双向同步。
+
+分块传输在最终提交前失败、已发送但响应丢失和确实存在版本矛盾时，处理不同。先看[分块上传与后续文件](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md#分块上传与后续文件)。上传核对和本地缺失确认使用独立事件。
 
 ## 用户流程
 
@@ -14,7 +22,7 @@ Windows 设置 → Account → Synchronization mode → **WPS 365** → **Set up
 2. **选择范围**：
    - **Entire WPS drive**：同步该账号可访问的全部空间，包括「我的企业文档」「自动备份」以及所有团队/共享团队空间；当前账号实测发现 4 个根。
    - **Selected folders**：列出可访问团队与嵌套文件夹供勾选。可勾选整个团队根，也可只勾选任意几个具体文件夹。若同时勾选父目录和子目录，只保留父目录选择。
-3. **本地目录与选项**：选本地文件夹和独立索引目录；新建桌面配置默认关闭双向删除传播，轮询间隔默认 60 秒（最小 10 秒）。在支持 Cloud Filter 的 NTFS 卷上，向导默认勾选 **Files On-Demand**（配置项 `cloud_files`），也可关闭“保留冲突副本”让较新修改胜出。可选配 `exclusions.txt` 保留排除项。
+3. **本地目录与选项**：选本地文件夹和独立索引目录；新建桌面配置默认关闭双向删除传播，轮询间隔默认 60 秒（最小 10 秒）。在支持 Cloud Filter 的 NTFS 卷上，向导默认勾选 **Files On-Demand**（配置项 `cloud_files`），“文件冲突时询问我”默认开启。关闭后自动采用较新版本。可选配 `exclusions.txt` 保留排除项。
 4. **Review & connect**：审查账号、范围、本地目录和删除设置。首次设置向导的 **Test access** 和已保存 WPS 账户卡的连接测试均只验证登录和列表，不上传、删除文件，也不启动同步。专门的 **Set up WPS…** 页面中，可使用 **Verify & load WPS folders** 只读验证；该页面的独立 **Test access** 写入测试仅在用户明确选中一个已验证的普通文件夹（不是整个账号或团队根、不是多个文件夹）后才实际执行写入，创建一个名称唯一的临时文件、读回校验并尝试删除；若清理未确认，应保留提示的临时文件名并核对，勿直接重复测试。连接后以真正首次同步完成为准。保存后 Cookie 通过 Windows DPAPI 加密，启动时由桌面注入子进程环境。
 
 WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷默认启用；非 NTFS、无 `cldflt`/`cldapi` 的系统会明确提示并自动回退普通本地文件同步。离线时无法读取尚未水合的占位符，需要常驻 CloudSync WPS agent（仅 `--once` 结束后进程退出，无法水合，直到下次启动）。
@@ -40,15 +48,16 @@ WPS 的 Files On-Demand 使用 Windows Cloud Filter，在支持它的 NTFS 卷�
 
 - `scope:"drive"` 忽略 `folders`，使用账号当前可访问的全部根。根集合在首次同步时绑定进状态库；以后账号新增团队不会悄悄进入旧工作区，应新建工作区或明确重绑。
 - `scope:"folders"` 的 `folders` 是逗号分隔 `group_id:file_id`；`file_id=0` 表示整个团队根，非零表示选中的文件夹。只允许数字 ID，不使用显示名称作为身份。WPS v5 `GET /api/v5/files/{id}/metadata?include=group` 对部分个人/共享空间子目录可能返回 `ftype="sharefolder"`，而父目录列表 `GET /api/v5/groups/{gid}/files?parentid={pid}` 对同一 `id` 返回 `ftype="folder"`：`resolve_folder` 强制执行空间与父目录列表交叉校验（仅当 `parent_known && parentid >= 0` 且父目录列举命中同一 `id/groupid/parentid/!deleted/is_folder()/fname` 时放行 `"sharefolder"`；`"sharefile"`、未知类型、组不匹配或父列表缺失/矛盾一律 fail-closed 停止写入）。
-- `delete_remote` 控制本地文件消失时是否删除云端对应文件，`delete_local` 控制相反方向。新建桌面配置默认把两项都写成 `false`（完成全量可靠性矩阵复评后仍维持**新建配置默认关闭双向删除**：WPS v5 远端删除缺乏 `expected_fver` 原子条件 CAS，且 `/api/v5/recycles` 尚无按 `file_id + expected_fver + target_parent_id` 原子条件恢复原对象的服务端契约，默认保留两端数据最安全）。为兼容旧配置，未使用新版模式且省略布尔字段时，引擎对每个缺失字段按 `true` 处理。上面的示例主动开启双向删除。关闭某方向时，未修改的缺失文件可能由另一端恢复。
-- 云端删除仅限已核对身份和版本的单个文件。同步引擎在提交前写入待核实记录，结果不明时即使重开也不自动重发。原文件仍可见、同名替换或本地恢复时保留记录。旧接口不支持条件删除，无法保证文件进入回收站或可以原件还原。本地副本也可能被永久移除。
+- `delete_remote` 控制本地文件消失时是否删除云端对应文件，`delete_local` 控制相反方向。新建桌面配置默认把两项都写成 `false`（完成全量可靠性矩阵复评后仍维持**新建配置默认关闭双向删除**：WPS v5 远端删除缺乏 `expected_fver` 原子条件 CAS，且 `/api/v5/recycles` 尚无按 `file_id + expected_fver + target_parent_id` 原子条件恢复原对象的服务端契约，默认保留两端数据最安全）。为兼容旧配置，未使用新版模式且省略布尔字段时，引擎对每个缺失字段按 `true` 处理。上面的示例主动开启双向删除。独立命令行关闭某方向时，未修改的缺失文件可能由另一端恢复。Windows 配套桌面遇到原因未确认的本地消失时，先收集清单并询问用户。
+- 监听器连续工作、上轮看到同一物理对象且 `delete_remote` 已开启时，真实删除事件结合当前缺失、完整未过滤子树和基线复核后直接执行。不把文件夹中任一子项的事件扩展成删除父目录的权限。重命名、同名重建、观察器缺口和离线变更不授权自动删除。已关闭自动删除时仍保护另一端。
+- 桌面端及现代 Windows 通知中的「同步删除 N 项」只针对本轮可删除的对象，即使关闭自动传播也可以明确选择，选择不会修改配置。同步引擎在提交前写入待核实记录，结果不明时即使重开也不自动重发。原文件仍可见、同名替换或本地恢复时保留记录。旧接口不支持条件删除，无法保证文件进入回收站或可以原件还原。本地副本也可能被永久移除。
 - 命令行与桌面端都接受 `delete_remote_mode` 和 `delete_local_mode` 的精确值 `off`。使用模式字段时，另一方向也必须明确指定，可用 `off` 或旧布尔字段。同一方向不能同时填两种字段。桌面端保留未改动的原始字段；主动更改双向删除开关后保存为两个旧布尔字段。未支持的模式、重复定义或缺少另一方向时拒绝保存。
 - `cloud_files`（Files On-Demand）：配置缺失时默认 `false`；Windows 向导在支持 Cloud Filter 时默认写入 `true`。开启后，远端新文件（除服务端导出可能改变长度的 `.pof`）创建为离线占位符，不立即下载；打开时由 Cloud Filter range 回调按需请求 WPS 签名 URL 的 HTTP Range（实测 206）。远端更新/删除/重命名会原地更新身份或移除占位符；本地编辑过的占位符在水合后走正常上传。**普通本地新建/上传文件在 FOD 模式下上传成功后也转换为 in-sync 占位符（绿色对勾），不再停留在“普通文件/灰色同步中”状态；升级前已同步的普通文件会在下一轮同步自动补做占位符转换（retrofit，不重传、不下载）；转换失败保留普通文件与原内容哈希基线，下一轮安全重试。** 详见下文「同步图标、保留在本机与释放空间」。
 - `conflict_policy`：
-  - `copy`（默认）：两边同时修改同一普通文件且内容不同时，保留 WPS 原路径版本，并把本地编辑重命名为 `name (conflict copy <unix>).ext` 保留；下一轮上传副本，不丢任何一边。
-  - `latest`：关闭冲突副本，按修改时间较新的一方胜出；时间相同本地胜出。本地胜出时上传覆盖远端，远端胜出时下载覆盖本地。
+  - `copy` 为默认值。Windows 桌面常驻进程汇总所有待处理的文件冲突，提供[下拉选择和详情](SYNC-ONE-CLICK-RECOVERY-ZH.md#冲突选择)。选择「都保留」或使用独立命令行时，WPS 版本保留原名，本地编辑另存为 `name (conflict copy <unix>).ext`，下一轮上传副本。
+  - `latest` 表示预设自动采用较新的修改，同秒采用本地。此处沿用旧版配置语义。用户从通知中临时选择「保留最新的」只影响当批，逐个文件比较，时间相同或未知时都保留。
   - `local` / `remote`：明确让本地或远端覆盖另一方，不生成冲突副本。
-  - 文件↔目录类型变化仍始终先保留本地原内容副本再应用远端类型，避免目录子树被静默替换。
+  - 文件和目录的类型冲突单独保护。无法安全移动的本地目录保留并等待处理。
 - `thumbnail_policy`：仅影响 CloudSync HTTP 服务 `/v1/thumbnail` 的缩略图来源，默认 `local`（保持旧行为）；`cloud`/`cloud_first` 优先原生 WPS 云缩略图、失败自动回退本地；`local_first` 先本地、本地不可用再尝试云端。也可用 `cloud_thumbnail_preferred=true|false` 简写。详见下文「原生云缩略图与云属性」。
 - `check_seconds` 可作为向导元数据，同步进程实际轮询周期由命令行 `--interval`（桌面自动取所选值并限制 ≥10 秒）决定。
 - 命令行/手工配置可使用 `credentials.cookie` 指向环境变量（`CLOUDSYNC_WPS_COOKIE`），或在仅本地临时文件里用 `options.cookie`。**不要把真实 Cookie 提交到版本库。**
@@ -96,7 +105,8 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 | `transform_encrypt` | `false` | `true` 时启用 rclone/OpenList `crypt` 内容加密；缺少密码直接报错，不会静默写明文。 |
 | `transform_crypt_password` | — | rclone `password` / OpenList crypt `password`。建议用 `credentials.transform_crypt_password` 指向环境变量。 |
 | `transform_crypt_password2` | 空 | 可选 rclone `password2` / OpenList crypt `salt`；为空时使用 rclone 内置默认 salt。 |
-| `transform_compress_level` | `6` | gzip 1–9；`-1` 等价默认（6）。 |
+| `transform_compress_level` | 随算法 | Gzip 1–9，默认 6。Zstd 1–22，默认 3。`-1` 使用当前算法的默认等级。 |
+| `transform_write_levels` | 可选 | 桌面保存的后续写入等级，含默认和路径覆盖。只调整等级不会重传未变化的文件，也不会改变旧数据的解码规则。 |
 
 组合启用时唯一顺序为 **compress → encrypt**，读取逆序 **decrypt → decompress**。组合对象不是嵌套容器：外层是标准 rclone crypt 密文，rclone/OpenList 用相同 `password`/`password2` 配置（`filename_encryption=off`、`directory_name_encryption=false`）即可解开；解开后是 gzip 流，再 gzip 解压得到明文。
 
@@ -118,14 +128,14 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 - 基线、本地、云端三者。
 - **只本地变化**：上传新文件或对同一 WPS ID 提交新版本。
 - **只云端变化**：下载到临时文件、校验 BLAKE3、原子替换本地文件并更新基线。
-- **两边同时变化且内容不同**：远端版本保留原路径（canonical），本地内容先改名为 `name (conflict copy <unix seconds>).ext` 保留；下一轮本地冲突副本作为新文件上传到云端。两边内容实际相同（例如上传后提交响应丢失）则只修复基线，不制造无意义冲突。
-- 若配置 `conflict_policy=latest|local|remote`，文件-文件冲突不再生成副本，按对应策略直接覆盖；默认 `copy` 保持上述双保留。
+- **两边同时变化且内容不同**　桌面默认等待本轮选择，其余独立文件继续同步。完整清单中的任何版本或对象变化都会使原批次选择失效。内容相同时核对并修复基线，未确认的提交仍按回执规则结算。
+- 显式配置 `conflict_policy=latest|local|remote` 时仍执行原有自动策略。写入前必须复核版本和对象。
 - 类型变化（文件↔目录）同样走冲突保留，不静默覆盖。
-- 同步根始终保留。当前拒绝递归删除云端目录，即使目录列表完整也不会据此提交整目录删除。
+- 同步根始终保留。自动同步不能据目录列表递归删除。用户可在桌面明确确认一项文件夹删除，须再次核实身份、完整子树及选择范围。
 - 本地与远端共用同一过滤规则：选中根之外、排除规则（默认含 `*.tmp/*.temp/*.crdownload`）以及任一段以 `.` 开头的隐藏项都不进入基线，也不会被下载或因“本地缺失”被删除；WPS 上已有这些名称的文件保持原样，移出排除后重新纳入对账。分页必须看到终止标记，否则本轮报错而不是把部分列表当删除。
 - 文件重命名/移动：
   - 远端按稳定 `(group_id,file_id)` 找到新路径时直接移动本地文件，不重新下载。
-  - 本地重命名仅在“恰好一个缺失基线的旧文件与一个新本地文件同 BLAKE3”时用 WPS rename/move，不重新上传。
+  - Windows 桌面仅对唯一、内容一致且物理文件身份相同的候选采用 WPS rename/move。单凭 BLAKE3 相同无法区分复制和改名。独立命令行沿用原来的唯一内容匹配逻辑。
   - 移动目标有歧义、新父目录尚未建立或目录整体改名时，可能需要重新上传。旧对象受删除策略和版本校验约束，旧目录可能保留，目录改名不保证保留 WPS 对象 ID。
 
 ### 原生同步事件与完整列表
@@ -137,7 +147,7 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 - 若事件接口失败、范围包含不报告事件状态的私有/自动备份空间，或事件数据不完整，则自动退回固定间隔校准；任何事件只作为“可能变化”的触发器，最终的增删改、删除确认、冲突和幂等仍以完整 WPS v5 列表、对象 ID 与 `fver/fsha/fsize` 比较为准，避免把通知丢失或未知事件类型误当作完成状态。
 - 完整列表仍分页 `GET /api/v5/groups/{gid}/files?...`，看到 `next_offset=-1` 才形成快照；空页/无进展/错误均不当作删除。普通文件上传走原生同款 `create_update` 票据和 commit，同父同名更新同一 file ID并递增 `fver`，不使用本地目录镜像或简单覆盖复制。
 
-远程删除只在之前的基线对象已不在完整快照中时发生；首次连接时云端已有文件与本地已有文件按无基线冲突保留两边。此路径不依赖本机安装或运行 WPS 客户端（`wpscloudsvr.exe`）。
+完整快照显示云端原对象消失时，按反向删除设置和本地修改状态处理。首次连接发现同名的不同内容时，按无基线冲突处理。此路径不依赖本机安装或运行 WPS 客户端（`wpscloudsvr.exe`）。
 
 ### 上传与版本
 
@@ -145,11 +155,11 @@ Desktop 的 WPS 向导对每个空间/文件夹行提供展开按钮（`WpsFolde
 
 新建文件在普通上传前增加了官方 **rapid upload** 尝试（由 `options.enable_rapid_upload` 控制，缺省为 `"true"`；设为 `"false"` 时跳过 `GET /api/v5/files/rapidupload` 强制走普通单请求直传或 `>= 20 MiB` 原生 multipart 分片上传，除精确 `"true"`/`"false"` 外的取值均直接拒绝）：计算 MD5/SHA-1/SHA-256 后 `GET /api/v5/files/rapidupload`，命中（`result=ok` 且 `store/etag/key` 非空）则按原生语义带 `with_rapid:true` 的 `create_update` 上下文直接 commit（不再 PUT 正文）；服务端明确返回 403 和 `fileNotExists` 时回退普通票据上传。网络错误、矛盾响应或提交结果不明时停止本轮，避免重复提交。已在真实 WPS 上用已有 4.5MB 文件哈希命中（`etag=MD5,key=SHA1,store=obscn`），并在企业空间 `bigks3`/`ks3` 实盘完成同一内容 `< 20 MiB`（`2,097,289` B）与 `>= 20 MiB`（`22,020,133` B，3 分片）`enable_rapid_upload=false -> true -> false` 对照上传与完整字节回读核验。更新已有版本目前仍走普通更新上传，待条件版本预检进一步验证后再启用 rapid 更新。
 
-更新已有文件时加入乐观版本预检：上传前与 commit 前各读取一次目标 metadata，核对 `fver/fsize/fsha` 仍等于本轮调和的基线；若云端已被其他写者修改，本轮返回版本冲突而不提交（下轮默认策略会转为冲突副本；`conflict_policy=local/latest` 则按策略重试覆盖）。这不是服务端原子条件提交，WPS `checkConflictBeforeCommit2Server` RPC 的完整参数/原子语义仍未复现，极窄的检查→commit 间隙仍存在。
+更新已有文件时加入乐观版本预检：上传前与 commit 前各读取一次目标 metadata，核对 `fver/fsize/fsha` 仍等于本轮调和的基线；若云端已被其他写者修改，本轮返回版本冲突而不提交（下轮桌面默认询问用户，独立命令行默认保留冲突副本，`conflict_policy=local/latest` 按对应策略处理）。这不是服务端原子条件提交，WPS `checkConflictBeforeCommit2Server` RPC 的完整参数/原子语义仍未复现，极窄的检查→commit 间隙仍存在。
 
 新建普通文件达到 WPS 当前分块门槛 20 MiB 且 rapid 未命中（或 `enable_rapid_upload=false`）时，走原生 multipart block 上传：`POST /api/v5/files/upload/block` 创建会话（企业空间实测返回 `store="bigks3"`）→ 每片 `PUT /upload/block` 取票 → 按票 `request.headers` 直接 PUT 分片（校验响应 ETag）→ `POST /upload/block/merge` 提交 `part_infos`（线上 `bigks3` 合并票据不重复顶层 `store`，且在 `KSS` 签名头中携带空串 `"Content-MD5": ""` 表示空 MD5 签名槽位，SDK 自动继承会话 `store` 并仅在 `block-merge` 阶段放行空串 `Content-MD5`，分片与直传阶段仍严格核对字节 MD5）→ 按票 POST `CompleteMultipartUpload` XML → 带合并 ETag/upload_id/storekey 调 v5 commit。实测 20 MiB 与 21 MiB+37B 文件通过 CloudSync 上传成功，远端 fsize/SHA-1/SHA-256/BLAKE3 逐字节回读匹配。分片大小按服务端 `limit`（当前 min 5 MiB、max 5 GiB、最多 10000 片）自适应，当前默认 10 MiB；已有文件更新仍走单请求普通票据。
 
-当前 SDK 将分片会话、分片回执和提交身份逐项追加到私有状态目录的 `wps-block-session-<摘要>.json`，每行一条 JSON 记录。成功或失败都会保留证据。若相同目标和内容已有记录，或存在旧版 `wps-block-cache.json`，SDK 会停止自动重试。应先核对远端状态，不能据此假设自动续传或直接清理记录。
+当前 SDK 将分片会话、分片回执和提交身份逐项追加到私有状态目录的 `wps-block-session-<摘要>.json`，每行一条 JSON 记录。成功或失败都会保留证据。能证明没有发送最终提交的失败可以另存本次日志，随后使用新会话处理。若相同目标和内容仍有活动记录，或存在旧版 `wps-block-cache.json`，SDK 会停止自动重试。应先核对远端状态，不能据此假设自动续传或直接清理记录。
 
 **大文件验收分两项进行。**
 
@@ -166,11 +176,19 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 
 重命名应答说明：线上 `PUT /api/v3/groups/{group}/files/{id}` 返回 HTTP 200 与更新后的对象 JSON，不包含 `"result":"ok"`；SDK `rename_node_once` 通过 `validate_rename_ack` 严格校验 `id`/`groupid`/`fname` 一致且 `deleted != true`（若存在 `result` 仍须为 `"ok"`），而 `move_node_once`（`batch/move` 返回 `{"result":"ok","fileids":[...]}`）仍严格要求 `"result":"ok"`。
 
-上传提交确认与待处理清理（v8）：`confirm_ordinary_stable_upload` 对提交后元数据查询执行最多 8 次有界重试（缓解 WPS 最终一致性延迟），且在 Files On-Demand 模式下允许针对私有暂存归档执行字节回读核验而不触发占位符水化；`corroborate_commit_live` 在元数据暂缺 `fsha` 时可采纳父列表中的合法 40 位 hex `fsha`，或双方均为空时进入回读校验。若仍出现卡住的未确认记录，可通过只读命令 `cloudsync wps-pending-inspect --root <dir> --state <dir> --json` 列出具体条目，并在停止工作区后经 `cloudsync wps-pending-clear --root <dir> --state <dir> --kind all-unconfirmed --confirm-user-decision`（或在桌面端「待处理项」卡片/Explorer 右键「解决同步冲突 / 待处理项…」中）显式清理并恢复同步；清理过程不触碰 `wps_base` 基线与用户文件。
+#### 上传传完后仍在等待，或启动时提示有未确认操作
+
+正文传输完成后还要核对提交身份。普通上传最多进行 8 次只读元数据查询，分页与退避共用 30 秒预算。即使 WPS 已返回 `deleted=false`，其余字段仍可能不完整。此时从完整父目录核对同组、同父、同 ID 和版本的唯一有效文件行。更新必须保持原 ID 且版本前进。缺少可用摘要时，按已知大小、可用空间和独立期限回读，核对读前读后元数据与私有归档。真实矛盾继续保留待处理记录。
+
+新版本会在下次完整扫描时优先复核有有效回执的待确认上传。旧版普通文件没有可用回执时，Windows 仅在原件、归档和同一云端版本完整回读均通过核对后才记录为「已核对云端文件」，保留原始证据。缺少原件、身份变化、读回失败等情况仍需人工检查。受影响目标不会重复提交，其他独立文件可以继续同步。
+
+桌面提示上传待核对时先用「核对上传并继续」。缺少有效回执的新尝试经明确点击后才可完整下载并核对，匹配后保留原始证据。仍不匹配时查看活动记录的 `reason` 和 `field`，再用 `cloudsync wps-pending-inspect --root <dir> --state <dir> --json` 只读检查。显式清理作用于选定类别的全部记录，并尝试移除对应私有归档。请先查看[核对流程与清理范围](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)，不要反复清理或删除索引。
 
 ### 删除与冲突恢复
 
-- 本地删除→云端：仅在旧版删除方向已开启且核对远端单个文件的身份和版本后，写入持久化待核实记录，再进行一次普通删除。需核实结果后才能结算记录；结果不明时即使重开也不自动重发。这不证明该对象进入 WPS 回收站，也不证明可以恢复原对象或版本。当前拒绝递归删除远端目录。下述一般重试机制不适用于已提交而结果不明的删除。
+- **本地项目消失**。Windows 常驻桌面完整清点有基线且云端仍在的项目，排除已确认的改名和已有操作后，以最上层缺失项合并。清点完成后静默 5 秒，发送一次「你删除了这些文件或文件夹吗？」。无答复保留云端副本和原索引，其他独立项继续同步。可「全部恢复」或「查看清单并选择…」。详见[批量确认及其保护范围](SYNC-ONE-CLICK-RECOVERY-ZH.md)。
+- **明确选择删除**。用户确认后逐项复查。目录包含未选内容、云端新版本或不确定的对象时，禁止整夹删除。身份和整棵子树均匹配后，只发送一次目标 ID 的删除请求。结果不明时停止余下操作，重启只观察，不能从一般重试路径重发。未承诺可从回收站还原。
+- **独立命令行**。继续遵守原来的自动删除方向和身份验证。检查过的空目录可以按已有策略删除，非空目录保留并返回保护结果。
 - 云端删除→本地：仅在旧版删除方向已开启且核实未修改的单个本地文件后，才可能移除该文件；当前拒绝递归删除本地目录。本机 Windows Shell 回收站原对象往返已具备 128-bit NTFS `(volume, file_id)` 物理身份核验与持久化 `wps_local_recycle_intent_v1` / `wps_local_restore_verified_v1` 审计账本（`tests/wps-local-recycle-round-trip.ps1` 实测通过，严禁触发器/影子表旁路）。针对显式受控的 WPS 远端回收站原对象恢复，`src/wps/recycle.rs` 与 CLI 子命令 `cloudsync wps-recycle list|qualify|restore` 已按 `docs/wps-recycle-sdk-contract-g.md` 接入三步安全门禁（全量分页扫描 + 精确 `(group_id, file_id, parent_id, name, ftype, version, size, sha1)` 唯一匹配与终态父目录同名冲突预检拒绝 → 持久化单次无重放意图日志后提交 `POST /api/v3/recycles/batch/recover` `{"fileids":[...],"groupids":[]}` → 独立读取活动 `metadata` 与父目录列表校验原 `id/fver/fname` 未被服务端静默改名为 `<name>(1)`）；而通用后台远端恢复能力描述符 `wps_recycle_capabilities_v1` 仍保持 fail-closed（`explicit_off: true`），不能据此推断任意远端对象自动恢复，因为 WPS 服务端不提供像 OneDrive `POST /drive/items/{item-id}/restore`（支持 `409 nameAlreadyExists` 原子冲突报错或显式目标名/父引用）那样的服务端原子条件恢复契约，绝不用历史版本复制或重新上传冒充原对象恢复。
 - 另有独立的本地已观察原对象恢复路径（现有 `src/wps/sync/recycle_restore.rs` 与 `src/wps/sync/remote_original_receipt.rs`）：普通 Windows 常驻、未转换工作区可显式设置 `track_original_recovery=true`，再单独选择 `restore_returned_original=true`（两项默认关闭）。它依赖原先持久化的精确对象/删除终态、本地返回文件的同一物理身份与内容、当前选择范围及工作区锁，先保存单次尝试，再调用 SDK，最后独立观察远端原 ID/版本/名称和元数据；未知结果保留待核实记录，不自动重发或重新上传。此路径不是通用服务端 CAS 或独立 CLI 的代替品；远端 CLI 的实测结果不等于该本地跟踪恢复路线的实际验收。
 - 云端 `fileTaskDuplicated`、`apiRateLimitExceede`、`serviceUnavailable`、`tryLate`、HTTP 429 有有界指数退避重试（最长约 8 次），不会像旧 OpenList WPS 驱动那样无限 500ms 重试。普通网络错误本轮失败后整轮稍后重试，不更新未确认的基线。
@@ -225,10 +243,10 @@ API 响应 `args_etag`/`args_key` 可能是 `header.ETag`、`header.newfilename`
 
 ## 已知边界
 
-- WPS 禁止直接上传以 `.` 开头的名称；同步扫描会跳过任何路径段以 `.` 开头的本地项（工作目录 `.cloudsync-work` 本来也排除），UI/文档明确提示。若用户将普通文件改名为隐藏名，它会被当作本地删除传播，改名回可见名后再出现；不会把 `_name` 偷偷当成原名。
+- WPS 禁止直接上传以 `.` 开头的名称；同步扫描会跳过任何路径段以 `.` 开头的本地项（工作目录 `.cloudsync-work` 本来也排除），UI/文档明确提示。若用户将普通文件改为隐藏名，Windows 配套桌面会询问原可见文件的去向，改名回可见名后重新核对。不会把 `_name` 偷偷当成原名。
 - 完整目录列表保证删除不漏，但目录特别大时请求量随条目增长；默认 60 秒、最小 10 秒。原生事件游标只作提前触发提示，不单独决定增删改；事件接口失败的私有/自动备份空间退回固定轮询。
 - 支持普通文件及 WPS 可下载导出的文件。ProcessOn `.pof` 等服务端导出内容可能与 `fsize` 不同（导出 PNG），基线分离保存云端原 `remote_size` 与实际本地内容 `size`/hash，不把长度不同误报为下载损坏；某些原生在线文档若下载 URL 为空/格式无法往返，会按文件错误报告，不会生成空文件。未逐个验证所有在线文档类型。
-- 目录级 rename 尚无 ID 保持优化，回退会删除旧远端目录并上传/重建新目录；文件级 rename/move 已优化（同目录）、跨目录已实现 rename+move。
+- 目录改名尚无 ID 保持优化，可能上传或重建新目录。Windows 配套桌面保留旧云端目录，等待用户确认。文件级改名及跨目录移动优先使用已核实的原对象。
 - 原生逆向补充：WPS 12.1 上传器确有 `fileVerConflict` 检查、`checkConflictBeforeCommit2Server` RPC 以及 `.CONFLICTBK`/`.QINGBACKUP` 冲突备份痕迹（`qingbangong.dll`/`ksyncengine.dll`）；但常见 v5 `create_update`/普通 `commit` JSON 字段列表中没有发现可用的期望 `fver` 条件字段，`checkConflictBeforeCommit2Server` 的线上契约与原子性尚未验证。CloudSync 因此不假称使用了原子条件提交，而是上传前后比对 `fver/fsha/size`、校验 commit 返回 fileinfo 与后续列表，并默认保留冲突副本；极窄的并发覆盖窗口仍依赖 WPS 服务端同名更新行为与下一轮校验。
 - 普通上传走 v5 的 create_update 票据路径；新文件命中服务器已有内容时使用 rapid 秒传；新文件 ≥20 MiB 走 multipart block 上传并保留私有分片回执，未决会话需显式核对；暂不含保证零重传的原生 `.cache` 续传、fcsync 差异上传、WPS 在线编辑回调或原文恢复历史。单文件失败则本轮报错下一轮重试。
 - 单目录列表超过 500 页（每页 200 项）会按“不完整快照”报错并留待下一轮，不会删除本地文件；删除/重命名在更新基线前会在有限次列表/元数据轮询内确认结果，确认不了则下轮重试。上传后校验提交返回的 fileinfo 与后续列表的 fver/size/SHA-1，下载要求完整 HTTP 200 并核对大小/SHA-1（`.pof` 等服务端转换文件除外），减少并发写入或截断响应造成的错误基线。

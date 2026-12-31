@@ -192,6 +192,9 @@ pub(super) struct Local {
 }
 
 impl Local {
+    pub(super) fn root_path(&self) -> &Path {
+        &self.root.path
+    }
     pub(super) fn open(root: &Path) -> Result<Self> {
         let root_key = directory_key(root)?;
         let mut root = Target::new(root.canonicalize()?);

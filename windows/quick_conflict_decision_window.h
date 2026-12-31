@@ -10,11 +10,10 @@
 //     * 保留云端/原文件（冲突副本安全归档到 .cloudsync-work）
 //     * 复制出独立核对副本…（复制到同步目录之外并定位）
 //     * 查看历史版本（Restic / WPS 365）
-// - For WPS 365 workspaces, runs read-only `wps-pending-inspect --json` to show stuck
-//   unconfirmed `wps_upload_revision` / `remote_namespace_intent_v1` / `local_replace_pending`
-//   records and offers one-click cleanup & resume sync (`wps-pending-clear`).
-// - Calls `shell-clear-warning` (best-effort) after resolving a conflict or clearing
-//   pending records so Explorer immediately removes the warning icon.
+// - Live reviews and WPS pending actions always use the regular recovery UI.
+//   This legacy tool is only for conflict copies already created on disk.
+// - Resolving a conflict can clear its warning. Blocking errors are
+//   owned and cleared separately by the synchronization engine.
 
 static std::wstring quick_conflict_file_meta_line(fs::path const& p) {
     std::error_code ec;
@@ -125,6 +124,31 @@ static void quick_conflict_clear_warning_best_effort(fs::path const& filePath) {
     } catch (...) {}
 }
 
+// The shell supplies a path only to choose a view. Never use it to issue
+// a decision, preselect a destructive action or touch an offline file.
+bool live_review_contains(fs::path const& path, auto const& items) const {
+    if (activeRoot.empty() || !path.is_absolute() || items.empty()) return false;
+    auto normalized = [](fs::path p) {
+        p = p.lexically_normal().make_preferred();
+        if (!p.has_filename() && p.has_relative_path()) p = p.parent_path();
+        auto text = p.wstring();
+        if (text.starts_with(L"\\\\?\\UNC\\")) text = L"\\\\" + text.substr(8);
+        else if (text.starts_with(L"\\\\?\\")) text.erase(0, 4);
+        return text;
+    };
+    auto contains = [](std::wstring const& base, std::wstring const& candidate) {
+        return !base.empty() && candidate.size() >= base.size() &&
+            (base.back() == L'\\' || candidate.size() == base.size() || candidate[base.size()] == L'\\') &&
+            CompareStringOrdinal(base.data(), static_cast<int>(base.size()), candidate.data(),
+                static_cast<int>(base.size()), TRUE) == CSTR_EQUAL;
+    };
+    const auto target = normalized(path);
+    if (!contains(normalized(activeRoot), target)) return false;
+    return std::any_of(items.begin(), items.end(), [&](auto const& item) {
+        return contains(target, normalized(activeRoot / fs::path(item.path)));
+    });
+}
+
 winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPath) {
     if (quitting || rebuilding) co_return;
     auto lifetime = get_strong();
@@ -135,13 +159,46 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     }
     using Windows::UI::Color;
 
+    const bool files = can_review_files() && live_review_contains(targetPath, fileOffer.items);
+    const bool missing = can_decide_missing() && live_review_contains(targetPath, restoreOffer.items);
+    if (files || missing) {
+        if (navigation) show_settings(0);
+        else if (settings) settings.Activate();
+        else co_return;
+        // For a parent containing both types the page offers both actions.
+        if (files && !missing) review_file_conflicts();
+        else if (missing && !files) review_missing_decision();
+        co_return;
+    }
+    if (current_recovery_fix() == sync_recovery::Fix::Verify) {
+        show_settings(0);
+        show_sync_diagnostics_dialog();
+        co_return;
+    }
     auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
     const int currentMode = child ? connectedWorkspaceMode : mode();
+    const auto profile = profileId;
+    co_await winrt::resume_background();
+    auto pairs = quick_conflict_find_pairs_for_target(resolvedRoot, fs::path(targetPath));
+    co_await ui;
+    if (quitting || rebuilding || profile != profileId ||
+        conflict_decision_resolve_workspace_paths() != std::make_pair(resolvedRoot,resolvedState)) co_return;
+    if (pairs.empty()) {
+        show_settings(0);
+        if (can_decide_missing() || can_review_files() || has_sync_attention()) {
+            show_sync_diagnostics_dialog();
+        } else if (currentMode == 3) {
+            conflict_decision_refresh_wps_pending_async(true);
+        } else {
+            open_activity();
+        }
+        co_return;
+    }
     auto itemName = fs::path(targetPath).filename().wstring();
     if (itemName.empty()) itemName = targetPath;
 
     Window win;
-    win.Title(hstring((ui::chinese() ? L"解决同步冲突 / 待处理项 — " : L"Resolve sync conflict / pending — ") + itemName));
+    win.Title(hstring((ui::chinese() ? L"比较已有的冲突副本 — " : L"Compare conflict copies — ") + itemName));
     try { win.SystemBackdrop(MicaBackdrop()); } catch (...) {}
     center_standalone_window(win, 580, 520);
     apply_window_icon(win);
@@ -164,7 +221,7 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     iconBox.Width(42);
     iconBox.Height(42);
     iconBox.CornerRadius({10, 10, 10, 10});
-    iconBox.Background(SolidColorBrush(Color{35, 227, 148, 0}));
+    iconBox.Background(caution_bg_brush(rootTheme));
     auto glyph = Controls::FontIcon();
     glyph.Glyph(L"\uE7BA");
     glyph.FontSize(20);
@@ -182,7 +239,9 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
     auto pathTxt = raw_subdued(hstring(targetPath), 12);
     pathTxt.TextTrimming(TextTrimming::CharacterEllipsis);
-    auto summaryTxt = raw_subdued(hstring(ui::chinese() ? L"正在检查冲突副本与待处理记录…" : L"Inspecting conflict copies and pending items…"), 12);
+    auto summaryTxt = raw_subdued(hstring(ui::chinese()
+        ? L"发现 " + std::to_wstring(pairs.size()) + L" 组已保存的冲突副本。"
+        : L"Found " + std::to_wstring(pairs.size()) + L" saved conflict pair(s)."), 12);
     meta.Children().Append(titleTxt);
     meta.Children().Append(pathTxt);
     meta.Children().Append(summaryTxt);
@@ -244,32 +303,6 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
     win.Activate();
     SetForegroundWindow(hwnd(win));
 
-    std::vector<QuickConflictPair> pairs;
-    std::vector<WpsPendingSummaryItem> pendingItems;
-    bool pendingHasClearable = false;
-    bool pendingHasLocalReplace = false;
-    std::string pendingInspectRaw;
-    bool pendingInspectOk = false;
-
-    co_await winrt::resume_background();
-    pairs = quick_conflict_find_pairs_for_target(resolvedRoot, fs::path(targetPath));
-    if (currentMode == 3 && !resolvedRoot.empty() && !resolvedState.empty()) {
-        auto argsOpt = conflict_pending_decision_route::build_wps_inspect_args(L"", L"");
-        (void)argsOpt;
-        auto exec = conflict_decision_invoke_isolated_cli(
-            L"wps-pending-inspect --root " + quote(resolvedRoot.wstring()) +
-            L" --state " + quote(resolvedState.wstring()) + L" --json",
-            30000);
-        pendingInspectOk = exec.ok;
-        pendingInspectRaw = std::move(exec.rawStdout);
-    }
-    co_await ui;
-
-    if (quitting || quickConflictWindow != win) co_return;
-    if (pendingInspectOk && !pendingInspectRaw.empty()) {
-        conflict_decision_parse_wps_pending_json(
-            pendingInspectRaw, pendingItems, pendingHasClearable, pendingHasLocalReplace);
-    }
 
     auto makeSectionCard = [&](StackPanel const& content) {
         auto b = Border();
@@ -281,34 +314,6 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
         b.Child(content);
         return b;
     };
-
-    if (pairs.empty() && pendingItems.empty()) {
-        summaryTxt.Text(hstring(ui::chinese() ? L"未发现冲突副本或待确认记录" : L"No conflict copies or pending items found"));
-        auto emptyPanel = StackPanel();
-        emptyPanel.Spacing(8);
-        emptyPanel.Children().Append(raw_text(hstring(ui::chinese()
-            ? L"该文件当前没有检测到冲突副本，也没有卡住的 WPS 待确认记录。"
-            : L"No conflict copies or stuck WPS pending records were detected for this item."), 13));
-        auto clearBtn = Button();
-        clearBtn.Content(box_value(hstring(ui::chinese() ? L"清除资源管理器警告标记" : L"Clear Explorer warning icon")));
-        clearBtn.Click([lifetime, ui, win, targetPath, noticeBar](auto&&, auto&&) mutable -> winrt::fire_and_forget {
-            co_await winrt::resume_background();
-            quick_conflict_clear_warning_best_effort(fs::path(targetPath));
-            co_await ui;
-            if (lifetime->quitting || lifetime->quickConflictWindow != win) co_return;
-            noticeBar.Severity(InfoBarSeverity::Success);
-            noticeBar.Message(hstring(ui::chinese() ? L"已请求清除资源管理器警告标记。" : L"Requested clearing Explorer warning icon."));
-            noticeBar.IsOpen(true);
-        });
-        emptyPanel.Children().Append(clearBtn);
-        bodyPanel.Children().Append(makeSectionCard(emptyPanel));
-        co_return;
-    }
-
-    std::wstring sum = ui::chinese()
-        ? (L"发现 " + std::to_wstring(pairs.size()) + L" 组文件冲突，" + std::to_wstring(pendingItems.size()) + L" 条 WPS 待确认记录。")
-        : (L"Found " + std::to_wstring(pairs.size()) + L" conflict pair(s), " + std::to_wstring(pendingItems.size()) + L" pending record(s).");
-    summaryTxt.Text(hstring(sum));
 
     for (auto const& pair : pairs) {
         auto cardBody = StackPanel();
@@ -472,86 +477,4 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
         });
     }
 
-    if (!pendingItems.empty()) {
-        auto pendBody = StackPanel();
-        pendBody.Spacing(8);
-        pendBody.Children().Append(raw_text(hstring(ui::chinese()
-            ? L"WPS 365 待确认记录"
-            : L"WPS 365 pending reconciliation records"), 14, true));
-        for (auto const& it : pendingItems) {
-            std::wstring label = (it.kind == L"upload-revision")
-                ? (ui::chinese() ? L"[未确认上传] " : L"[Unconfirmed upload] ")
-                : (it.kind == L"remote-namespace")
-                    ? (ui::chinese() ? L"[未确认重命名/移动] " : L"[Unconfirmed rename/move] ")
-                    : (ui::chinese() ? L"[本地替换待结算] " : L"[Local replacement pending] ");
-            auto row = raw_text(hstring(label + it.path + (it.size > 0 ? L" (" + conflict_decision_format_bytes(it.size) + L")" : L"")), 12);
-            row.TextWrapping(TextWrapping::Wrap);
-            row.IsTextSelectionEnabled(true);
-            pendBody.Children().Append(row);
-        }
-
-        auto pendActions = StackPanel();
-        pendActions.Orientation(Orientation::Horizontal);
-        pendActions.Spacing(8);
-        if (pendingHasClearable) {
-            auto clearBtn = Button();
-            clearBtn.Content(box_value(hstring(ui::chinese() ? L"清理未确认记录并继续同步" : L"Clear unconfirmed records & resume")));
-            apply_danger_button(clearBtn, rootTheme);
-            clearBtn.Click([lifetime, ui, win, resolvedRoot, resolvedState, clearBtn, noticeBar](auto&&, auto&&) mutable -> winrt::fire_and_forget {
-                clearBtn.IsEnabled(false);
-                if (lifetime->child != nullptr) {
-                    lifetime->hold_automatic_connection();
-                    lifetime->stop_agent(false);
-                    for (int i = 0; i < 30 && lifetime->child != nullptr; ++i) {
-                        co_await winrt::resume_after(std::chrono::milliseconds(100));
-                        co_await ui;
-                        if (lifetime->quitting || lifetime->quickConflictWindow != win) co_return;
-                    }
-                }
-                ConflictDecisionExecOutput exec{};
-                co_await winrt::resume_background();
-                exec = conflict_decision_invoke_isolated_cli(
-                    L"wps-pending-clear --root " + quote(resolvedRoot.wstring()) +
-                    L" --state " + quote(resolvedState.wstring()) +
-                    L" --kind all-unconfirmed --confirm-user-decision",
-                    30000);
-                co_await ui;
-                if (lifetime->quitting || lifetime->quickConflictWindow != win) co_return;
-                if (exec.ok) {
-                    lifetime->conflictDecisionWpsAttention = wps_watch_ui::Attention::None;
-                    lifetime->conflictDecisionWpsPendingChecked = false;
-                    lifetime->conflictDecisionWpsPendingItems.clear();
-                    lifetime->conflictDecisionWpsPendingHasClearable = false;
-                    lifetime->conflictDecisionWpsPendingHasLocalReplace = false;
-                    lifetime->wpsStartup = {};
-                    noticeBar.Severity(InfoBarSeverity::Success);
-                    noticeBar.Message(hstring(ui::chinese()
-                        ? L"已清理卡住的未确认记录并恢复同步（本地与云端文件未改动）。"
-                        : L"Cleared stuck unconfirmed records and resumed sync."));
-                    noticeBar.IsOpen(true);
-                    lifetime->safe([lifetime] { lifetime->launch(); }, true);
-                    lifetime->conflict_decision_sync_from_app();
-                } else {
-                    noticeBar.Severity(InfoBarSeverity::Error);
-                    noticeBar.Message(hstring(ui::chinese()
-                        ? L"清理失败，请先断开同步后重试。"
-                        : L"Failed to clear pending records. Disconnect sync and retry."));
-                    noticeBar.IsOpen(true);
-                    clearBtn.IsEnabled(true);
-                }
-            });
-            pendActions.Children().Append(clearBtn);
-        }
-        if (pendingHasLocalReplace) {
-            auto openSettleBtn = Button();
-            openSettleBtn.Content(box_value(hstring(ui::chinese() ? L"打开完整结算面板" : L"Open settlement panel")));
-            openSettleBtn.Click([lifetime, win](auto&&, auto&&) {
-                try { win.Close(); } catch (...) {}
-                lifetime->show_settings(0);
-            });
-            pendActions.Children().Append(openSettleBtn);
-        }
-        pendBody.Children().Append(pendActions);
-        bodyPanel.Children().Append(makeSectionCard(pendBody));
-    }
 }

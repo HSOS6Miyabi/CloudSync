@@ -126,7 +126,7 @@ impl Backend {
         f: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let s = self.0.clone();
-        tokio::task::spawn_blocking(move || f(&s)).await?
+        crate::transfer::dispatch::spawn(move || f(&s)).await?
     }
     pub async fn write<T: Send + 'static>(
         &self,
@@ -135,9 +135,9 @@ impl Backend {
         let direct = self.2;
         let store = self.0.clone();
         // Wait asynchronously for other publications. Keep the guard in the
-        // blocking job even if its HTTP client disconnects mid-operation.
+        // owned job even if its HTTP client disconnects mid-operation.
         let writer = self.3.writer.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
+        crate::transfer::dispatch::spawn(move || {
             let _writer = writer;
             let s = store.as_ref();
             let lease = direct
@@ -223,11 +223,12 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         let source = crate::remote_store::local_path(root, a)?;
         let target = crate::remote_store::local_path(root, b)?;
         let parent = target.parent().context("missing parent")?;
-        let mut tmp = tempfile::Builder::new()
+        let tmp = tempfile::Builder::new()
             .prefix(".cloudsync-serve-")
             .tempfile_in(parent)?;
-        let mut input = std::fs::File::open(source)?;
-        let bytes = std::io::copy(&mut input, tmp.as_file_mut())?;
+        let mut input = cloudsync_transfer_io::file::input(&std::fs::File::open(source)?)?;
+        let bytes = std::io::copy(&mut input, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?)?;
+        drop(input);
         tmp.as_file().sync_all()?;
         ensure!(bytes == src.size && stat(s, a)?.as_ref() == Some(&src), "source changed");
         tmp.persist(&target)?;
@@ -247,21 +248,22 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         let cap = op.info().capability();
 
         if cap.copy {
-            runtime.block_on(op.copy(a, b))?;
+            cloudsync_transfer_io::wait_on(&runtime, op.copy(a, b))?;
             copied = true
         }
     }
     if !copied {
-        let mut tmp = tempfile::NamedTempFile::new()?;
+        let tmp = tempfile::NamedTempFile::new()?;
+        let mut output = cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?;
         let mut pos = 0;
         while pos < src.size {
             let n = (src.size - pos).min(4 << 20);
             let bytes = s.read(a, pos, n)?;
             ensure!(bytes.len() as u64 == n, "short read");
-            tmp.write_all(&bytes)?;
+            output.write_all(&bytes)?;
             pos += n;
         }
-        tmp.flush()?;
+        drop(output);
         ensure!(s.stat(a)?.as_ref() == Some(&src), "source changed");
         s.publish(b, tmp.path())?;
     }

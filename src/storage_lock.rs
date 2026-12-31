@@ -26,7 +26,7 @@ fn verify_remote_owner_with_http_budget(store:&Store,record:&str,owner:&[u8],htt
         // Tiny HTTP owner observations need a whole-operation deadline,
         // including metadata, body EOF and final stat. Cancelling this read
         // cannot acknowledge ownership or authorize deletion. No retry here.
-        runtime.block_on(async{
+        cloudsync_transfer_io::wait_on(runtime, async{
             tokio::time::timeout(http_budget,remote_full_read::copy(op,record,owner.len() as u64,&mut actual)).await
                 .context("storage lock owner observation deadline")?
         })?;
@@ -82,7 +82,7 @@ impl Store {
         checked_relative(record)?;
         let size=expected.len() as u64;
         if let Store::Remote{op,runtime,..}=self{
-            return runtime.block_on(async{
+            return cloudsync_transfer_io::wait_on(runtime, async{
                 tokio::time::timeout(Duration::from_secs(30),async{
                     let initial=match op.stat(record).await{
                         Ok(m)=>m,
@@ -122,7 +122,7 @@ impl Store {
             let names=self.claim_names(dir)?;
             if names.iter().any(|n| n==own){return Ok(names)}
             ensure!(Instant::now()<deadline,"storage did not list its claim: {dir}/{own}");
-            std::thread::sleep(Duration::from_millis(40));
+            cloudsync_transfer_io::sleep(Duration::from_millis(40));
         }
     }
     // Each contender writes only its own records. On a coherent directory listing,
@@ -148,7 +148,7 @@ impl Store {
                 ensure!(!names.iter().filter_map(|n|ticket(n)).any(|key|key < (number,id)), "storage is locked: {dir}");
                 if !names.iter().any(|n|choosing(n)) { return Ok(record); }
                 ensure!(Instant::now() < deadline, "another client is selecting a storage ticket: {dir}");
-                std::thread::sleep(Duration::from_millis(40));
+                cloudsync_transfer_io::sleep(Duration::from_millis(40));
             }
         })();
         if result.is_err() {
@@ -170,7 +170,7 @@ impl Store {
             }
             Self::Remote{op,runtime,..} if self.object_mutex() => {
                 ensure!(op.info().capability().write_with_if_not_exists,"storage lacks conditional object creation");
-                runtime.block_on(async{op.write_with(path,owner.clone()).if_not_exists(true).await})
+                cloudsync_transfer_io::wait_on(runtime, async{op.write_with(path,owner.clone()).if_not_exists(true).await})
                     .with_context(||format!("storage lock exists or cannot be created: {path}"))?;
                 (path.to_owned(),None)
             }
@@ -235,7 +235,7 @@ mod tests {
         let op=Operator::from_iter::<opendal::services::Webdav>([("endpoint".to_owned(),endpoint)]).unwrap();
         let client=reqwest013::Client::builder().http1_only().no_proxy().redirect(reqwest013::redirect::Policy::none()).retry(reqwest013::retry::never()).timeout(Duration::from_secs(10)).build().unwrap();
         let op=op.with_context(opendal::OperationContext::new().with_http_transport(opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client))));
-        let store=Store::Remote{op,runtime:Arc::new(tokio::runtime::Runtime::new().unwrap()),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Arc::new(std::sync::Mutex::new(S3ConditionQualification::default()))};
+        let store=Store::Remote{op,runtime:Arc::new(tokio::runtime::Runtime::new().unwrap()),multipart:None,webdav_empty:None,webdav_trust:None,s3_condition_qualification:Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()))};
         let positive=verify_remote_owner(&store,"fixture.lock",OWNER);
         changed.store(true,Ordering::SeqCst);
         // The earlier ranged observation can see just the expected prefix.

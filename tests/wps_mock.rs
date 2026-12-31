@@ -13,6 +13,13 @@
 //! `fileinfo.fileid`, listings use `files[].id`, and an upload is three steps
 //! (create_update ticket -> PUT object bytes with ETag -> commit).
 
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[path = "support/wps_repair_pipe.rs"]
+mod wps_repair_pipe;
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[path = "support/wps_conflict_review.rs"]
+mod wps_conflict_review;
+
 use cloudsync::remote_store::Config;
 #[cfg(feature="owned-wps-loopback-fixture")]
 use cloudsync::wps::sync::OwnedSyncFixture;
@@ -131,6 +138,234 @@ struct RecordedRequest {
     path: String,
     query: Vec<(String, String)>,
     cookie: Option<String>,
+    range: Option<String>,
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferRoute { Upload, Download, BlockPart, DownloadRange, MixedUpload, UploadTicketBatch }
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[derive(Default)]
+struct TransferProbeState {
+    entered: usize,
+    completed: usize,
+    names: Vec<String>,
+    batch_index: usize,
+    batch_count: usize,
+    distinct_upload_names: BTreeSet<String>,
+    barrier_names: Vec<String>,
+    released_batches: BTreeSet<usize>,
+    peak_batch: usize,
+    after_409: bool,
+    active_after_409: usize,
+    peak_after_409: usize,
+    timed_out: bool,
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+struct TransferProbe {
+    route: TransferRoute,
+    batch_limit: usize,
+    total_expected: usize,
+    timeout: Duration,
+    fail_name: Option<String>,
+    required_names: Option<BTreeSet<String>>,
+    state: Mutex<TransferProbeState>,
+    changed: Condvar,
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[derive(Debug)]
+struct TransferProbeSnapshot {
+    entered: usize,
+    completed: usize,
+    names: Vec<String>,
+    barrier_names: Vec<String>,
+    peak_batch: usize,
+    peak_after_409: usize,
+    timed_out: bool,
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+struct TransferProbeLease {
+    probe: Arc<TransferProbe>,
+    fail_response: bool,
+    after_409: bool,
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+impl TransferProbe {
+    fn new(route: TransferRoute, batch_limit: usize, total_expected: usize, fail_name: Option<&str>) -> Arc<Self> {
+        assert!(batch_limit > 0 && total_expected > 0);
+        Arc::new(Self {
+            route,
+            batch_limit,
+            total_expected,
+            timeout: Duration::from_secs(3),
+            fail_name: fail_name.map(str::to_owned),
+            required_names: None,
+            state: Mutex::new(TransferProbeState::default()),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn mixed_upload_batch(names: &[&str]) -> Arc<Self> {
+        let required_names = names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        assert!(!required_names.is_empty());
+        Arc::new(Self {
+            route: TransferRoute::MixedUpload,
+            batch_limit: required_names.len(),
+            total_expected: required_names.len(),
+            timeout: Duration::from_secs(90),
+            fail_name: None,
+            required_names: Some(required_names),
+            state: Mutex::new(TransferProbeState::default()),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn upload_ticket_batch(names: &[&str]) -> Arc<Self> {
+        let required_names = names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        assert!(!required_names.is_empty());
+        Arc::new(Self {
+            route: TransferRoute::UploadTicketBatch,
+            batch_limit: required_names.len(),
+            total_expected: required_names.len(),
+            timeout: Duration::from_secs(90),
+            fail_name: None,
+            required_names: Some(required_names),
+            state: Mutex::new(TransferProbeState::default()),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn matches(&self, method: &str, path: &str, has_range: bool) -> bool {
+        match self.route {
+            TransferRoute::Upload => method == "PUT" && path.starts_with("/upload/"),
+            TransferRoute::Download => method == "GET" && path.starts_with("/blob/"),
+            TransferRoute::BlockPart => method == "PUT" && path.starts_with("/block-storage/") && path.contains("/part/"),
+            TransferRoute::DownloadRange => method == "GET" && path.starts_with("/blob/") && has_range,
+            TransferRoute::MixedUpload => method == "PUT" && (path.starts_with("/upload/") ||
+                (path.starts_with("/block-storage/") && path.contains("/part/"))),
+            TransferRoute::UploadTicketBatch => method == "PUT" &&
+                matches!(path, "/api/v5/files/upload/create_update" | "/api/v5/files/upload/block"),
+        }
+    }
+
+    fn enter(self: &Arc<Self>, name: &str) -> TransferProbeLease {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entered += 1;
+        state.names.push(name.to_owned());
+        let after_409 = state.after_409;
+        if after_409 {
+            state.active_after_409 += 1;
+            state.peak_after_409 = state.peak_after_409.max(state.active_after_409);
+        }
+        if let Some(required_names) = &self.required_names {
+            if !state.released_batches.contains(&0) {
+                state.batch_count += 1;
+                state.peak_batch = state.peak_batch.max(state.batch_count);
+                let base = if self.route == TransferRoute::UploadTicketBatch { name.to_owned() }
+                    else { name.split_once(" part ").map_or(name, |(file, _)| file).to_owned() };
+                state.distinct_upload_names.insert(base);
+                if required_names.is_subset(&state.distinct_upload_names) {
+                    state.barrier_names = state.names.clone();
+                    state.released_batches.insert(0);
+                    self.changed.notify_all();
+                } else {
+                    let deadline = Instant::now() + self.timeout;
+                    while !state.released_batches.contains(&0) {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            state.timed_out = true;
+                            state.released_batches.insert(0);
+                            self.changed.notify_all();
+                            break;
+                        }
+                        let (next, wait) = self.changed.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+                        state = next;
+                        if wait.timed_out() && !state.released_batches.contains(&0) {
+                            state.timed_out = true;
+                            state.released_batches.insert(0);
+                            self.changed.notify_all();
+                            break;
+                        }
+                    }
+                }
+            }
+            return TransferProbeLease { probe: Arc::clone(self), fail_response: false, after_409 };
+        }
+        let batch = state.batch_index;
+        let expected = self.total_expected.saturating_sub(batch * self.batch_limit).min(self.batch_limit);
+        state.batch_count += 1;
+        let batch_count = state.batch_count;
+        state.peak_batch = state.peak_batch.max(batch_count);
+        if batch_count >= expected {
+            state.released_batches.insert(batch);
+            state.batch_index += 1;
+            state.batch_count = 0;
+            self.changed.notify_all();
+        } else if !state.released_batches.contains(&batch) {
+            let deadline = Instant::now() + self.timeout;
+            while !state.released_batches.contains(&batch) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    state.timed_out = true;
+                    state.released_batches.insert(batch);
+                    if state.batch_index == batch {
+                        state.batch_index += 1;
+                        state.batch_count = 0;
+                    }
+                    self.changed.notify_all();
+                    break;
+                }
+                let (next, wait) = self.changed.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if wait.timed_out() && !state.released_batches.contains(&batch) {
+                    state.timed_out = true;
+                    state.released_batches.insert(batch);
+                    if state.batch_index == batch {
+                        state.batch_index += 1;
+                        state.batch_count = 0;
+                    }
+                    self.changed.notify_all();
+                    break;
+                }
+            }
+        }
+        TransferProbeLease {
+            probe: Arc::clone(self),
+            fail_response: self.fail_name.as_deref() == Some(name),
+            after_409,
+        }
+    }
+
+    fn mark_after_409(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).after_409 = true;
+    }
+
+    fn snapshot(&self) -> TransferProbeSnapshot {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        TransferProbeSnapshot {
+            entered: state.entered,
+            completed: state.completed,
+            names: state.names.clone(),
+            barrier_names: state.barrier_names.clone(),
+            peak_batch: state.peak_batch,
+            peak_after_409: state.peak_after_409,
+            timed_out: state.timed_out,
+        }
+    }
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+impl Drop for TransferProbeLease {
+    fn drop(&mut self) {
+        let mut state = self.probe.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.completed += 1;
+        if self.after_409 { state.active_after_409 = state.active_after_409.saturating_sub(1); }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +382,31 @@ struct PendingUpload {
     etag: String,
     store: String,
     uploaded: Option<Vec<u8>>,
+    block_key: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct BlockSession {
+    upload_id: String,
+    key: String,
+    store: String,
+    group_id: i64,
+    parent_id: i64,
+    name: String,
+    size: usize,
+    max_parts: u64,
+    sha1: String,
+    parts: BTreeMap<u64, Vec<u8>>,
+    part_md5: BTreeMap<u64, String>,
+    part_etags: BTreeMap<u64, String>,
+    merge_body: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PrecomputedBlockSample {
+    bytes: Arc<Vec<u8>>,
+    sha1: String,
+    sha256: String,
 }
 
 #[derive(Clone, Debug)]
@@ -213,7 +473,13 @@ struct MockState {
     commit_503_after_apply_once:Option<String>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     commit_disconnect_after_apply_once:Option<String>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    commit_disconnect_before_apply_once:Option<String>,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    transfer_probe:Option<Arc<TransferProbe>>,
+    partial_blob_downloads: Vec<(i64, u64, u64, u64)>,
     empty_checksum_target:Option<String>,
+    committed_metadata_patch:Option<(String,Value)>,
     alias_folder_metadata:bool,
     multiple_sessions:bool,
     issued_kso:BTreeSet<String>,
@@ -224,6 +490,23 @@ struct MockState {
     clock: i64,
     pending: BTreeMap<String, PendingUpload>,
     next_token: u64,
+    block_sessions: BTreeMap<String, BlockSession>,
+    block_precomputed_samples: BTreeMap<String, Arc<PrecomputedBlockSample>>,
+    next_block_session: u64,
+    block_create_bodies: Vec<Value>,
+    block_part_ticket_bodies: Vec<Value>,
+    block_merge_bodies: Vec<Value>,
+    block_part_uploads: Vec<(String, u64, usize)>,
+    block_merge_uploads: Vec<String>,
+    block_merge_in_flight: BTreeSet<String>,
+    block_fail_part_ticket_once: Option<(String, u64)>,
+    block_disconnect_part_ticket_once: Option<(String, u64)>,
+    block_disconnect_part_storage_once: Option<(String, u64)>,
+    block_part_409_once: Option<(String, u64)>,
+    block_part_409_always: Option<(String, u64)>,
+    block_part_409_rejections: Vec<(String, u64)>,
+    block_max_parts: u64,
+    range_not_supported: bool,
     userid: i64,
     companyid: i64,
     userid_after_grant: Option<i64>,
@@ -244,6 +527,8 @@ struct MockState {
     delete_requests: Vec<Value>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     defer_single_leaf_delete_ack: bool,
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    lose_folder_delete_ack: bool,
     #[cfg(feature="owned-wps-loopback-fixture")]
     synthetic_fresh_scope_arm: Option<&'static str>,
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -313,7 +598,13 @@ impl MockState {
             commit_503_after_apply_once:None,
             #[cfg(feature="owned-wps-loopback-fixture")]
             commit_disconnect_after_apply_once:None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            commit_disconnect_before_apply_once:None,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            transfer_probe:None,
+            partial_blob_downloads:Vec::new(),
             empty_checksum_target:None,
+            committed_metadata_patch:None,
             alias_folder_metadata:false,
             multiple_sessions:false,
             issued_kso:BTreeSet::new(),
@@ -323,6 +614,23 @@ impl MockState {
             clock: 1_700_001_000,
             pending: BTreeMap::new(),
             next_token: 0,
+            block_sessions: BTreeMap::new(),
+            block_precomputed_samples: BTreeMap::new(),
+            next_block_session: 0,
+            block_create_bodies: Vec::new(),
+            block_part_ticket_bodies: Vec::new(),
+            block_merge_bodies: Vec::new(),
+            block_part_uploads: Vec::new(),
+            block_merge_uploads: Vec::new(),
+            block_merge_in_flight: BTreeSet::new(),
+            block_fail_part_ticket_once: None,
+            block_disconnect_part_ticket_once: None,
+            block_disconnect_part_storage_once: None,
+            block_part_409_once: None,
+            block_part_409_always: None,
+            block_part_409_rejections: Vec::new(),
+            block_max_parts: BLOCK_TEST_MAX_PARTS,
+            range_not_supported: false,
             userid: USER_ID,
             companyid: COMPANY_ID,
             userid_after_grant: None,
@@ -343,6 +651,8 @@ impl MockState {
             delete_requests: Vec::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
             defer_single_leaf_delete_ack: false,
+            #[cfg(feature="owned-wps-loopback-fixture")]
+            lose_folder_delete_ack: false,
             #[cfg(feature="owned-wps-loopback-fixture")]
             synthetic_fresh_scope_arm: None,
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -383,6 +693,18 @@ impl MockWps {
 
     fn start_empty() -> Self {
         Self::start_with(true)
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn start_empty_concurrent() -> Self { Self::start_mode(true, true) }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn start_empty_transfer_concurrent() -> Self {
+        let server = Self::start_mode(true, true);
+        // The owned fixture supplies one fixed, test-only KSO. Keep connection
+        // workers concurrent without requiring the multi-session grant flow.
+        state_lock(&server.state).multiple_sessions = false;
+        server
     }
 
     fn start_with(empty: bool) -> Self {Self::start_mode(empty,false)}
@@ -778,6 +1100,7 @@ fn write_response(stream: &mut TcpStream, response: HttpResponse) -> std::io::Re
     }
     let reason = match response.status {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
@@ -824,6 +1147,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
             path: request.path.clone(),
             query: request.query.clone(),
             cookie: request.cookie().map(str::to_owned),
+            range: request.header("range").map(str::to_owned),
         });
         (st.addr, ())
     };
@@ -834,7 +1158,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
             if !gate.late_commit(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"synthetic late commit gate timed out"));}
         }
     }
-    let response = handle_request(&state, addr, &request);
+    let mut response = handle_request(&state, addr, &request);
     if let Some(gate)=&race{
         let target=format!("/api/v5/files/{}/metadata",gate.file_id);
         let requester=cookie_value(request.cookie().unwrap_or(""),"kso_sid");
@@ -846,7 +1170,53 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
             if !gate.precheck(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"synthetic paired metadata gate timed out"));}
         }
     }
-    write_response(&mut stream, response)
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let transfer_lease = {
+        let (probe, name) = {
+            let st = state_lock(&state);
+            let name = if request.method == "PUT" && request.path.starts_with("/upload/") {
+                request.path.strip_prefix("/upload/").and_then(|token| st.pending.get(token)).map(|p| p.name.clone())
+            } else if request.method == "PUT" && request.path == "/api/v5/files/upload/create_update" {
+                serde_json::from_slice::<Value>(&request.body).ok().and_then(|body| body.get("name").and_then(Value::as_str).map(str::to_owned))
+            } else if request.method == "PUT" && request.path == "/api/v5/files/upload/block" {
+                serde_json::from_slice::<Value>(&request.body).ok().and_then(|body| {
+                    let upload_id = body.get("upload_id")?.as_str()?;
+                    let part = body.get("part_number")?.as_u64()?;
+                    st.block_sessions.get(upload_id).map(|session| format!("{} part {part}", session.name))
+                })
+            } else if request.method == "PUT" && request.path.starts_with("/block-storage/") {
+                let parts: Vec<_> = request.path.split('/').collect();
+                parts.get(2).and_then(|upload_id| st.block_sessions.get(*upload_id)).map(|s| {
+                    format!("{} part {}", s.name, parts.get(4).copied().unwrap_or("?"))
+                })
+            } else if request.method == "GET" {
+                request.path.strip_prefix("/blob/").and_then(|id| id.parse::<i64>().ok()).and_then(|id| st.nodes.get(&id)).map(|n| n.name.clone())
+            } else { None };
+            let label = if request.method == "GET" {
+                request.header("range").map(|range| format!("{} {range}", name.as_deref().unwrap_or(&request.path))).or(name)
+            } else { name };
+            (st.transfer_probe.clone(), label)
+        };
+        probe.and_then(|probe| {
+            if probe.matches(&request.method, &request.path, request.header("range").is_some()) {
+                Some(probe.enter(name.as_deref().unwrap_or(&request.path)))
+            } else { None }
+        })
+    };
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if response.status == 409 {
+        if let Some(lease) = transfer_lease.as_ref() { lease.probe.mark_after_409(); }
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if transfer_lease.as_ref().is_some_and(|lease| lease.fail_response) {
+        response.status = 400;
+        response.headers = vec![("Content-Type".into(), "application/json".into())];
+        response.body = json!({"result":"badRequest","fixture":"one in-flight transfer failed"}).to_string().into_bytes();
+    }
+    let result = write_response(&mut stream, response);
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    drop(transfer_lease);
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -897,8 +1267,20 @@ fn check_auth(st: &mut MockState, req: &HttpRequest, kind: AuthKind) -> Option<H
 }
 
 fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRequest) -> HttpResponse {
+    if req.method == "POST" {
+        let parts: Vec<_> = req.path.trim_start_matches('/').split('/').collect();
+        if let ["block-storage", upload_id, "merge"] = parts.as_slice() {
+            return match handle_block_merge_storage_concurrent(state, req, upload_id) {
+                Ok(response) => response,
+                Err(message) => {
+                    state_lock(state).protocol_errors.push(format!("{} {}: {}", req.method, req.path, message));
+                    HttpResponse::json(400, json!({"result":"InvalidArgument","msg":message}))
+                }
+            };
+        }
+    }
     let mut st = state_lock(state);
-    let auth_kind = if req.path.starts_with("/blob/") || req.path.starts_with("/upload/") {
+    let auth_kind = if req.path.starts_with("/blob/") || req.path.starts_with("/upload/") || req.path.starts_with("/block-storage/") {
         AuthKind::None
     } else if req.path == "/api/v3/islogin" || req.path == "/passport/secure/api/grant_token" {
         AuthKind::Account
@@ -936,10 +1318,16 @@ fn handle_request(state: &Arc<Mutex<MockState>>, _addr: SocketAddr, req: &HttpRe
                 (Err(error), _) | (_, Err(error)) => Err(error),
             }
         }
-        ("GET", ["blob", file_id]) => parse_id(file_id).and_then(|file_id| handle_blob(&mut st, file_id)),
+        ("GET", ["blob", file_id]) => parse_id(file_id).and_then(|file_id| handle_blob(&mut st, req, file_id)),
         ("GET", ["api", "v5", "files", "rapidupload"]) => handle_rapid_lookup(&mut st, req),
         ("PUT", ["api", "v5", "files", "upload", "create_update"]) => handle_create_update(&mut st, req),
+        ("POST", ["api", "v5", "files", "upload", "block"]) => handle_block_create(&mut st, req),
+        ("PUT", ["api", "v5", "files", "upload", "block"]) => handle_block_part_ticket(&mut st, req),
+        ("POST", ["api", "v5", "files", "upload", "block", "merge"]) => handle_block_merge_ticket(&mut st, req),
         ("PUT", ["upload", token]) => handle_upload(&mut st, req, token),
+        ("PUT", ["block-storage", upload_id, "part", part_number]) => {
+            parse_id(part_number).and_then(|part| handle_block_part_storage(&mut st, req, upload_id, part as u64))
+        }
         ("POST", ["api", "v5", "files", "file"]) => handle_commit(&mut st, req),
         ("POST", ["api", "v5", "files", "folder"]) => handle_create_folder(&mut st, req),
         ("PUT", ["api", "v3", "groups", group, "files", file_id]) => match (parse_id(group), parse_id(file_id)) {
@@ -1069,6 +1457,14 @@ fn handle_metadata(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Resul
     }
     let node = st.nodes.get(&file_id).ok_or_else(|| format!("metadata for unknown file {file_id}"))?;
     let mut info = node.metadata_json();
+    if let Some((name,patch))=&st.committed_metadata_patch {
+        if &node.name==name && st.commits.iter().any(|commit|commit.id==file_id) {
+            for (key,value) in patch.as_object().unwrap() {
+                if value.is_null() { info.as_object_mut().unwrap().remove(key); }
+                else { info[key]=value.clone(); }
+            }
+        }
+    }
     if !node.is_folder&&st.empty_checksum_target.as_deref()==Some(node.name.as_str()){info["fsha"]=json!("");}
     if st.alias_folder_metadata&&node.is_folder{
         let object=info.as_object_mut().unwrap();
@@ -1134,7 +1530,7 @@ fn handle_download_url(st: &mut MockState, req: &HttpRequest, group: i64, file_i
     Ok(HttpResponse::json(200, json!({"result": "ok", "url": format!("http://{}/blob/{file_id}", st.addr)})))
 }
 
-fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String> {
+fn handle_blob(st: &mut MockState, req: &HttpRequest, file_id: i64) -> Result<HttpResponse, String> {
     if st.verification_blob_unavailable{return Ok(HttpResponse::json(503,json!({"result":"temporarily unavailable"})))}
     let node = st.nodes.get(&file_id).ok_or_else(|| format!("blob for unknown file {file_id}"))?;
     if node.is_folder {
@@ -1144,6 +1540,38 @@ fn handle_blob(st: &mut MockState, file_id: i64) -> Result<HttpResponse, String>
     st.blob_downloads.push(file_id);
     let fixture=st.chunked_blob_fixture.filter(|(id,_)|*id==file_id);
     let mut body=node.content.clone();
+    if let Some(range) = req.header("range") {
+        if st.range_not_supported {
+            return Ok(HttpResponse {
+                disconnect_before_response:false,
+                chunked:false,
+                interrupt_chunked:false,
+                status:200,
+                headers:vec![("Content-Type".into(), "application/octet-stream".into())],
+                body,
+            });
+        }
+        let spec = range.strip_prefix("bytes=").ok_or_else(|| format!("unsupported byte range {range:?}"))?;
+        let (first, last) = spec.split_once('-').ok_or_else(|| format!("invalid byte range {range:?}"))?;
+        let start = first.parse::<u64>().map_err(|_| format!("invalid byte-range start {first:?}"))?;
+        let end = last.parse::<u64>().map_err(|_| format!("invalid byte-range end {last:?}"))?;
+        let total = body.len() as u64;
+        if start > end || end >= total { return Err(format!("byte range {start}-{end} exceeds object size {total}")); }
+        let sliced = body[start as usize..=end as usize].to_vec();
+        st.partial_blob_downloads.push((file_id, start, end, total));
+        return Ok(HttpResponse {
+            disconnect_before_response:false,
+            chunked:false,
+            interrupt_chunked:false,
+            status:206,
+            headers:vec![
+                ("Content-Type".into(), "application/octet-stream".into()),
+                ("Content-Range".into(), format!("bytes {start}-{end}/{total}")),
+                ("Accept-Ranges".into(), "bytes".into()),
+            ],
+            body:sliced,
+        });
+    }
     if fixture.is_some_and(|(_,short)|short){body.pop();}
     if st.corrupt_blob_once == Some(file_id) {
         st.corrupt_blob_once = None;
@@ -1266,6 +1694,7 @@ fn handle_create_update(st: &mut MockState, req: &HttpRequest) -> Result<HttpRes
             etag: etag.clone(),
             store: if rapid{"obscn".into()}else{"ks3".into()},
             uploaded: if rapid{Some(rapid_bytes.to_vec())}else{None},
+            block_key: None,
         },
     );
     if rapid{return Ok(HttpResponse::json(200,json!({"result":"ok"})));}
@@ -1315,6 +1744,271 @@ fn handle_upload(st: &mut MockState, req: &HttpRequest, token: &str) -> Result<H
     }
 }
 
+const BLOCK_TEST_MIN_PART: u64 = 5 * 1024 * 1024;
+const BLOCK_TEST_MAX_PART: u64 = 16 * 1024 * 1024;
+const BLOCK_TEST_MAX_PARTS: u64 = 2;
+
+fn block_test_geometry(size: u64) -> Result<(u64, u64), String> {
+    block_test_geometry_with_max_parts(size, BLOCK_TEST_MAX_PARTS)
+}
+
+fn block_test_geometry_with_max_parts(size: u64, max_parts: u64) -> Result<(u64, u64), String> {
+    if size == 0 { return Err("block object size must be positive".into()); }
+    if max_parts == 0 { return Err("block session must permit at least one part".into()); }
+    let part_size = BLOCK_TEST_MIN_PART.max(10 * 1024 * 1024).max(size.div_ceil(max_parts));
+    if part_size > BLOCK_TEST_MAX_PART { return Err("block object exceeds synthetic part limit".into()); }
+    Ok((part_size, size.div_ceil(part_size)))
+}
+
+fn md5_hex(bytes: &[u8]) -> String {
+    format!("{:x}", md5::Md5::digest(bytes))
+}
+
+fn md5_base64(bytes: &[u8]) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    STANDARD.encode(md5::Md5::digest(bytes))
+}
+
+fn handle_block_create(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.block_create_bodies.push(body.clone());
+    if req_json_str(&body, "file_id")? != "0" { return Err("block create must be a new file".into()); }
+    let group_id = req_str_int(&body, "group_id")?;
+    let parent_id = req_str_int(&body, "parent_id")?;
+    let name = req_json_str(&body, "name")?;
+    let sha1 = req_json_str(&body, "hash")?;
+    let size = req_str_int(&body, "size")?;
+    if group_id != GROUP_ID || parent_id != ROOT_ID || size <= 20 * 1024 * 1024 {
+        return Err("block create scope or threshold differs from owned fixture".into());
+    }
+    if sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("block create SHA1 is malformed".into());
+    }
+    validate_file_name(&name)?;
+    if body.get("tried_store").and_then(Value::as_array).is_none_or(|v| !v.is_empty()) {
+        return Err("block create tried_store must be an empty array".into());
+    }
+    if st.nodes.values().any(|n| !n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name) {
+        return Err("block create fixture only accepts a new object".into());
+    }
+    let size = usize::try_from(size).map_err(|_| "block size does not fit this host")?;
+    let max_parts = st.block_max_parts;
+    let _ = block_test_geometry_with_max_parts(size as u64, max_parts)?;
+    st.next_block_session += 1;
+    let upload_id = format!("block-session-{}", st.next_block_session);
+    let key = format!("block-object-{}", st.next_block_session);
+    let store = "ks3".to_owned();
+    st.block_sessions.insert(upload_id.clone(), BlockSession {
+        upload_id: upload_id.clone(), key: key.clone(), store: store.clone(), group_id, parent_id,
+        name, size, max_parts, sha1, parts: BTreeMap::new(), part_md5: BTreeMap::new(), part_etags: BTreeMap::new(), merge_body: None,
+    });
+    Ok(HttpResponse::json(200, json!({
+        "result":"ok", "key":key, "store":store, "upload_id":upload_id,
+        "min_part_size":BLOCK_TEST_MIN_PART, "max_part_size":BLOCK_TEST_MAX_PART,
+        "max_parts":max_parts,
+    })))
+}
+
+fn handle_block_part_ticket(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.block_part_ticket_bodies.push(body.clone());
+    let key = req_json_str(&body, "key")?;
+    let store = req_json_str(&body, "store")?;
+    let upload_id = req_json_str(&body, "upload_id")?;
+    let part = req_json_i64(&body, "part_number")?;
+    let part = u64::try_from(part).map_err(|_| "negative block part number")?;
+    let size = req_json_i64(&body, "part_size")?;
+    let size = u64::try_from(size).map_err(|_| "negative block part size")?;
+    let md5 = req_json_str(&body, "md5")?;
+    if md5.len() != 32 || !md5.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("block part MD5 is malformed".into()); }
+    let session = st.block_sessions.get(&upload_id).cloned().ok_or("unknown block session")?;
+    if key != session.key || store != session.store { return Err("block part ticket session identity differs".into()); }
+    let (part_size, count) = block_test_geometry_with_max_parts(session.size as u64, session.max_parts)?;
+    if part == 0 || part > count { return Err("block part number outside session".into()); }
+    let offset = (part - 1).checked_mul(part_size).ok_or("block part offset overflow")?;
+    let expected = (session.size as u64 - offset).min(part_size);
+    if size != expected { return Err("block part ticket size differs from session geometry".into()); }
+    if st.block_fail_part_ticket_once.as_ref().is_some_and(|(name, n)| name == &session.name && *n == part) {
+        st.block_fail_part_ticket_once.take();
+        return Ok(HttpResponse::json(503, json!({"result":"serviceUnavailable"})));
+    }
+    if st.block_disconnect_part_ticket_once.as_ref().is_some_and(|(name, n)| name == &session.name && *n == part) {
+        st.block_disconnect_part_ticket_once.take();
+        let mut response = HttpResponse::ok();
+        response.disconnect_before_response = true;
+        return Ok(response);
+    }
+    let url = format!("http://{}/block-storage/{}/part/{}", st.addr, upload_id, part);
+    let md5_raw = (0..16).map(|i| u8::from_str_radix(&md5[i*2..i*2+2], 16).map_err(|e| e.to_string())).collect::<Result<Vec<_>,_>>()?;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let md5_b64 = STANDARD.encode(md5_raw);
+    Ok(HttpResponse::json(200, json!({
+        "result":"ok", "url":url, "method":"PUT", "store":store,
+        "request":{"body_type":"file","headers":{"Content-Type":"application/octet-stream","Content-Length":size.to_string(),"Content-MD5":md5_b64}},
+        "response":{"expect_code":[200],"arg_etag":"header.ETag"},
+    })))
+}
+
+fn handle_block_part_storage(st: &mut MockState, req: &HttpRequest, upload_id: &str, part: u64) -> Result<HttpResponse, String> {
+    let session = st.block_sessions.get(upload_id).cloned().ok_or("unknown block storage session")?;
+    let (part_size, count) = block_test_geometry_with_max_parts(session.size as u64, session.max_parts)?;
+    if part == 0 || part > count { return Err("block storage part number outside session".into()); }
+    let offset = (part - 1).checked_mul(part_size).ok_or("block storage part offset overflow")?;
+    let expected_size = (session.size as u64 - offset).min(part_size) as usize;
+    if req.body.len() != expected_size { return Err("block storage part body size differs from ticket".into()); }
+    if req.header("content-type") != Some("application/octet-stream") { return Err("block storage part content type differs".into()); }
+    if req.header("content-length").and_then(|v| v.parse::<usize>().ok()) != Some(expected_size) { return Err("block storage part content length differs".into()); }
+    let got_md5 = md5_hex(&req.body);
+    let got_md5_b64 = md5_base64(&req.body);
+    if req.header("content-md5") != Some(got_md5_b64.as_str()) { return Err("block storage part Content-MD5 differs".into()); }
+    let always_409 = st.block_part_409_always.as_ref().is_some_and(|(name, n)| name == &session.name && *n == part);
+    let once_409 = st.block_part_409_once.as_ref().is_some_and(|(name, n)| name == &session.name && *n == part);
+    if always_409 || once_409 {
+        if once_409 { st.block_part_409_once.take(); }
+        st.block_part_409_rejections.push((session.name.clone(), part));
+        return Ok(HttpResponse::json(409, json!({"result":"conflict","fixture":"synthetic part conflict"})));
+    }
+    if session.parts.contains_key(&part) { return Err("block storage part was uploaded twice".into()); }
+    let etag = format!("part-{part}-{got_md5}");
+    let saved = st.block_sessions.get_mut(upload_id).ok_or("block storage session disappeared")?;
+    saved.parts.insert(part, req.body.clone());
+    saved.part_md5.insert(part, got_md5);
+    saved.part_etags.insert(part, etag.clone());
+    st.block_part_uploads.push((upload_id.to_owned(), part, req.body.len()));
+    let mut response = HttpResponse::ok().with_header("ETag", format!("\"{etag}\""));
+    if st.block_disconnect_part_storage_once.as_ref().is_some_and(|(name, n)| name == &session.name && *n == part) {
+        st.block_disconnect_part_storage_once.take();
+        response.disconnect_before_response = true;
+    }
+    Ok(response)
+}
+
+fn handle_block_merge_ticket(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
+    let body = json_object(req)?;
+    st.block_merge_bodies.push(body.clone());
+    let group_id = req_str_int(&body, "group_id")?;
+    let parent_id = req_str_int(&body, "parent_id")?;
+    let upload_id = req_json_str(&body, "upload_id")?;
+    let key = req_json_str(&body, "key")?;
+    let store = req_json_str(&body, "store")?;
+    let count = body.get("part_number").and_then(Value::as_u64).ok_or("merge part_number missing")?;
+    let last_size = body.get("part_size").and_then(Value::as_u64).ok_or("merge part_size missing")?;
+    let parts = body.get("part_infos").and_then(Value::as_array).ok_or("merge part_infos missing")?;
+    let session = st.block_sessions.get(&upload_id).cloned().ok_or("unknown merge block session")?;
+    let (part_size, expected_count) = block_test_geometry_with_max_parts(session.size as u64, session.max_parts)?;
+    let expected_last = session.size as u64 - part_size * (expected_count - 1);
+    if group_id != session.group_id || parent_id != session.parent_id || key != session.key || store != session.store ||
+        count != expected_count || last_size != expected_last || parts.len() as u64 != expected_count {
+        return Err("merge request identity or geometry differs from session".into());
+    }
+    if session.parts.len() as u64 != expected_count { return Err("merge requested before all storage parts arrived".into()); }
+    let mut xml = String::from("<CompleteMultipartUpload>");
+    for (index, part) in parts.iter().enumerate() {
+        let number = index as u64 + 1;
+        let part_number = part.get("part_number").and_then(Value::as_u64).ok_or("part_info number missing")?;
+        let etag = part.get("etag").and_then(Value::as_str).ok_or("part_info etag missing")?;
+        let md5 = part.get("md5").and_then(Value::as_str).ok_or("part_info md5 missing")?;
+        if part_number != number || session.part_etags.get(&number).map(String::as_str) != Some(etag) ||
+            session.part_md5.get(&number).map(String::as_str) != Some(md5) {
+            return Err("merge part metadata differs from uploaded storage bytes".into());
+        }
+        xml.push_str(&format!("<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>"));
+    }
+    xml.push_str("</CompleteMultipartUpload>");
+    st.block_sessions.get_mut(&upload_id).ok_or("merge session disappeared")?.merge_body = Some(xml.clone());
+    let url = format!("http://{}/block-storage/{upload_id}/merge", st.addr);
+    let md5_b64 = md5_base64(xml.as_bytes());
+    Ok(HttpResponse::json(200, json!({
+        "result":"ok", "url":url, "method":"POST", "store":store,
+        "request":{"body_type":"data","body_data":xml,"headers":{"Content-Type":"application/xml","Content-Length":xml.len().to_string(),"Content-MD5":md5_b64}},
+        "response":{"expect_code":[200],"arg_etag":"body.CompleteMultipartUploadResult.ETag"},
+    })))
+}
+
+fn handle_block_merge_storage_concurrent(state: &Arc<Mutex<MockState>>, req: &HttpRequest, upload_id: &str) -> Result<HttpResponse, String> {
+    let (group_id, parent_id, name, size, sha1, store, key, parts, precomputed) = {
+        let mut st = state_lock(state);
+        let session = st.block_sessions.get(upload_id).ok_or("unknown block merge storage session")?;
+        let xml = session.merge_body.as_deref().ok_or("merge storage request had no issued ticket")?;
+        if req.body != xml.as_bytes() { return Err("merge storage body differs from issued ticket".into()); }
+        if req.header("content-type") != Some("application/xml") || req.header("content-length").and_then(|v| v.parse::<usize>().ok()) != Some(xml.len()) ||
+            req.header("content-md5") != Some(md5_base64(xml.as_bytes()).as_str()) {
+            return Err("merge storage headers differ from issued ticket".into());
+        }
+        if st.block_merge_uploads.iter().any(|seen| seen == upload_id) || st.block_merge_in_flight.contains(upload_id) {
+            return Err("block merge was submitted twice".into());
+        }
+        let session_name = session.name.clone();
+        let metadata = (session.group_id, session.parent_id, session.name.clone(), session.size,
+            session.sha1.clone(), session.store.clone(), session.key.clone());
+        let precomputed = st.block_precomputed_samples.get(&session_name).cloned();
+        let session = st.block_sessions.get_mut(upload_id).ok_or("merge session disappeared")?;
+        let parts = std::mem::take(&mut session.parts);
+        st.block_merge_in_flight.insert(upload_id.to_owned());
+        (metadata.0, metadata.1, metadata.2, metadata.3, metadata.4, metadata.5, metadata.6, parts, precomputed)
+    };
+
+    // Move the part buffers out before full-object assembly and hashing so
+    // other fixture workers do not wait on the shared state mutex.
+    let checked = (|| -> Result<(Vec<u8>, String, String), String> {
+        let mut bytes = Vec::with_capacity(size);
+        for part in 1..=parts.len() as u64 {
+            bytes.extend_from_slice(parts.get(&part).ok_or("block merge part gap")?);
+        }
+        if bytes.len() != size {
+            return Err("merged object differs from block create identity".into());
+        }
+        if let Some(sample) = &precomputed {
+            if bytes.as_slice() != sample.bytes.as_slice() || sample.sha1 != sha1 {
+                return Err("merged object differs from precomputed synthetic identity".into());
+            }
+            Ok((bytes, sample.sha1.clone(), sample.sha256.clone()))
+        } else {
+            if sha1_hex(&bytes) != sha1 {
+                return Err("merged object differs from block create identity".into());
+            }
+            let sha256 = sha256_hex(&bytes);
+            Ok((bytes, sha1.clone(), sha256))
+        }
+    })();
+    let (bytes, sha1, sha256) = match checked {
+        Ok(checked) => checked,
+        Err(message) => {
+            let mut st = state_lock(state);
+            if let Some(session) = st.block_sessions.get_mut(upload_id) { session.parts = parts; }
+            st.block_merge_in_flight.remove(upload_id);
+            return Err(message);
+        }
+    };
+
+    let mut st = state_lock(state);
+    let session = st.block_sessions.get_mut(upload_id).ok_or("merge session disappeared")?;
+    session.parts = parts;
+    st.block_merge_in_flight.remove(upload_id);
+    if st.block_merge_uploads.iter().any(|seen| seen == upload_id) {
+        return Err("block merge was submitted twice".into());
+    }
+    let etag = format!("merged-{upload_id}");
+    st.pending.insert(upload_id.to_owned(), PendingUpload {
+        requester_kso: None,
+        token: upload_id.to_owned(),
+        group_id,
+        parent_id,
+        name,
+        size,
+        sha1,
+        sha256,
+        existing_id: None,
+        etag: etag.clone(),
+        store,
+        uploaded: Some(bytes),
+        block_key: Some(key),
+    });
+    st.block_merge_uploads.push(upload_id.to_owned());
+    let body = format!("<CompleteMultipartUploadResult><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>");
+    Ok(HttpResponse { status: 200, headers: vec![("Content-Type".into(), "application/xml".into())], body: body.into_bytes(), chunked: false, interrupt_chunked: false, disconnect_before_response: false })
+}
+
 fn handle_commit(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
     let body = json_object(req)?;
     st.commit_bodies.push(body.clone());
@@ -1348,10 +2042,21 @@ fn handle_commit(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, 
     if store != pending.store {
         return Err("commit store differs from exact ticket store".into());
     }
-    if key != pending.sha1 || storekey != pending.sha1 {
+    if let Some(block_key)=pending.block_key.as_deref(){
+        if key!=pending.token||storekey!=block_key{
+            return Err("block commit key or storekey differs from merged session".into());
+        }
+    }else if key != pending.sha1 || storekey != pending.sha1 {
         return Err(format!("commit key/storekey ({key:?}, {storekey:?}) should both be ticket sha1 {}", pending.sha1));
     }
     let bytes = pending.uploaded.clone().ok_or("uploaded bytes missing from completed ticket")?;
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if st.commit_disconnect_before_apply_once.as_deref()==Some(name.as_str()){
+        st.commit_disconnect_before_apply_once.take();
+        let mut response=HttpResponse::ok();
+        response.disconnect_before_response=true;
+        return Ok(response);
+    }
     let existing = st.nodes.values().find(|n| !n.is_folder && n.group_id == group_id && n.parent_id == parent_id && n.name == name).cloned();
     let (id, fver, updated) = match (&existing, pending.existing_id) {
         (Some(file), Some(expected)) if file.id == expected => (file.id, file.fver + 1, true),
@@ -1587,6 +2292,10 @@ fn handle_delete(st: &mut MockState, req: &HttpRequest, group: i64) -> Result<Ht
         st.nodes.remove(&id);
         st.mutations.push(format!("delete:{id}"));
     }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if std::mem::take(&mut st.lose_folder_delete_ack) {
+        return Ok(HttpResponse::json(503, json!({"result":"serviceUnavailable"})));
+    }
     Ok(HttpResponse::ok())
 }
 
@@ -1643,6 +2352,13 @@ impl Harness {
 
     fn open(&self) -> WpsSync {
         WpsSync::open(&self.root, &self.state, &self.config).expect("WpsSync::open with local mock server")
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn open_parallel_no_rapid(&self) -> WpsSync {
+        state_lock(&self.server.state).current_kso = Some("fixture-fixed".into());
+        WpsSync::open_owned_sync_fixture(&self.temp, &self.server.fixture_listener, OwnedSyncFixture::OrdinaryNoRapid)
+            .expect("open owned parallel-transfer WPS fixture without rapid lookup")
     }
 
     fn open_upload(&self)->WpsSync{
@@ -3709,6 +4425,256 @@ fn owned_sdk_baseline_raw(h:&Harness,path:&str)->String{
 }
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
 #[test]
+fn owned_loopback_partial_upload_metadata_completes_large_image_and_siblings_once() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    sync_ok(&h,&mut sync);
+    let bytes:Vec<u8>=(0..11_518*1024).map(|i|(i%251) as u8).collect();
+    let path="Root/a-image.jpg";
+    state_lock(&h.server.state).committed_metadata_patch=Some(("a-image.jpg".into(),
+        json!({"ftype":"ShareFile","parentid":null,"mtime":null,"fsize":null})));
+    h.write_local(path,&bytes);
+    h.write_local("Root/b.exe",b"second");
+    h.write_local("Root/c.exe",b"third");
+    sync_ok(&h,&mut sync);
+    let rows=baseline_rows(&h.state);
+    assert_eq!(rows.len(),3);
+    let id=rows[path]["remote_id"].as_i64().unwrap();
+    assert_eq!(h.server.node(id).unwrap().content,bytes);
+    assert!(rows[path]["upload_revision"]["id"].is_string());
+    assert!(h.server.blob_downloads().is_empty());
+    assert_eq!(h.server.commits().len(),3);
+    drop(sync);
+    let mut reopened=h.open_upload();
+    sync_ok(&h,&mut reopened);
+    assert_eq!(h.server.commits().len(),3);
+    assert_eq!(baseline_rows(&h.state),rows);
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_delayed_commit_metadata_does_not_starve_siblings_or_replay() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    sync_ok(&h,&mut sync);
+    let path="Root/a-late.bin";
+    state_lock(&h.server.state).committed_metadata_patch=Some(("a-late.bin".into(),json!({"fver":99})));
+    h.write_local(path,b"original");
+    h.write_local("Root/b-independent.bin",b"peer");
+    let error=sync.sync(false).expect_err("a conflicting version must not be confirmed");
+    assert!(format!("{error:#}").contains("reconciliation-required"),"{error:#}");
+    assert!(format!("{error:#}").contains("metadata not exact (version)"),"{error:#}");
+    let rows=baseline_rows(&h.state);
+    assert!(!rows.contains_key(path));
+    assert!(rows.contains_key("Root/b-independent.bin"));
+    assert_eq!(h.server.commits().len(),2);
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let pending:String=db.query_row("SELECT id FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get(0)).unwrap();
+    drop(sync);
+    let before=h.server.requests().len();
+    let mut reopened=h.open_upload();
+    reopened.sync(false).expect_err("contradiction still present");
+    state_lock(&h.server.state).committed_metadata_patch=None;
+    // A now-consistent receipt must not settle a same-length local edit,
+    // nor a new file with the exact original bytes under the old name.
+    h.write_local(path,b"modified");
+    reopened.sync(false).expect_err("local edit must retain the original pending revision");
+    assert_eq!(h.read_local(path),b"modified");
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    let original=h.root.join(path);
+    let parked=h.state.join("parked-original.bin");
+    fs::rename(&original,&parked).unwrap();
+    h.write_local(path,b"original");
+    reopened.sync(false).expect_err("replacement must not inherit the original receipt");
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    assert_eq!(h.read_local(path),b"original");
+    fs::remove_file(&original).unwrap();
+    fs::rename(&parked,&original).unwrap();
+    h.write_local(path,b"original");
+    sync_ok(&h,&mut reopened);
+    sync_ok(&h,&mut reopened);
+    assert_eq!(baseline_rows(&h.state)[path]["upload_revision"]["id"],json!(pending));
+    assert_eq!(h.server.commits().len(),2);
+    assert!(!h.server.requests()[before..].iter().any(|r|r.method=="PUT" || r.method=="POST"));
+    assert_eq!(db.query_row("SELECT count(*) FROM wps_meta WHERE key GLOB 'upload_attempt_v1_*'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(h.read_local(path),b"original");
+}
+
+// Exercise the actual watcher after a failed startup, including its retry
+// loop and success-only event cursor. No sync.request or manual clear.
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_watch_rechecks_pending_without_user_intervention() {
+    let h = Harness::empty();
+    let mut initial = h.open_upload();
+    sync_ok(&h, &mut initial);
+    let path = "Root/watch.jpg";
+    state_lock(&h.server.state).committed_metadata_patch =
+        Some(("watch.jpg".into(), json!({"fver":99})));
+    h.write_local(path, b"pending image");
+    let held = initial.sync(true).expect_err("first upload must be held");
+    assert!(format!("{held:#}").contains("metadata not exact (version)"), "{held:#}");
+    drop(initial);
+
+    let id = h.server.commits()[0].id;
+    let metadata = format!("/files/{id}/metadata");
+    h.write_local("Root/peer.exe", b"independent");
+    let mut watch = h.open_upload();
+    let start = h.server.requests().len();
+    let server = h.server.state.clone();
+    let stop = h.state.join("stop.request");
+    let supervisor = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut released = false;
+        let success = loop {
+            {
+                let mut st = state_lock(&server);
+                let requests = &st.requests[start..];
+                if requests.iter().any(|r| r.path == "/api/v3/events/status_info") {
+                    // Seeding a cursor on a held pass would be false success.
+                    break released;
+                }
+                if !released && st.commits.iter().any(|c| c.name == "peer.exe")
+                    && requests.iter().filter(|r| r.path.ends_with(&metadata)).count() >= 3
+                {
+                    st.committed_metadata_patch = None;
+                    released = true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        fs::write(stop, b"stop").expect("stop the owned watcher");
+        success
+    });
+    let result = watch.run(Duration::from_secs(1));
+    let verified = supervisor.join().expect("watch supervisor");
+    result.expect("watch stopped normally");
+    drop(watch);
+    assert!(verified, "success before recheck or watcher did not recover");
+    let commits = h.server.commits();
+    assert_eq!(h.server.create_updates().len(), 2, "never issue a third upload ticket");
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].name, "watch.jpg");
+    assert_eq!(commits[1].name, "peer.exe");
+    let base = baseline_rows(&h.state);
+    assert_eq!(base[path]["remote_id"], json!(id));
+    assert!(base.contains_key("Root/peer.exe"));
+    assert_eq!(h.read_local(path), b"pending image");
+    assert_eq!(h.server.node(id).unwrap().content, b"pending image");
+    assert!(!h.state.join("stop.request").exists());
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_legacy_pending_requires_full_bytes_and_archives_unknown_receipt() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    sync_ok(&h,&mut sync);
+    let path="Root/legacy.bin";
+    let data=b"legacy upload archive, absent response";
+    state_lock(&h.server.state).omit_commit_identity_once=Some("legacy.bin".into());
+    h.write_local(path,data);
+    sync.sync(false).expect_err("absent receipt must hold");
+    drop(sync);
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let pending:String=db.query_row("SELECT id FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get(0)).unwrap();
+    // Recreate the pre-fix journal shape in this isolated fixture only.
+    assert_eq!(db.execute("DELETE FROM wps_meta WHERE key=?1",[format!("upload_attempt_v1_{pending}")]).unwrap(),1);
+    let archive=h.state.join("wps-upload-history-v1").join(format!("{pending}.revision"));
+    let before=h.server.requests().len();
+    let mut reopened=h.open_upload();
+    state_lock(&h.server.state).verification_blob_unavailable=true;
+    reopened.sync(false).expect_err("a matching list and metadata alone are insufficient");
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    assert_eq!(fs::read(&archive).unwrap(),data);
+    state_lock(&h.server.state).verification_blob_unavailable=false;
+    // Fail after evidence is written but before the baseline. The original
+    // pending record and its private archive must remain intact.
+    // Baseline/meta triggers are rejected before scanning. Abort at the
+    // journal row deletion so this test actually exercises the transaction.
+    db.execute_batch("CREATE TRIGGER stop_legacy_settlement AFTER DELETE ON wps_upload_revision
+        WHEN OLD.path='Root/legacy.bin' BEGIN SELECT RAISE(ABORT,'fixture settlement interrupted'); END;").unwrap();
+    let interrupted=reopened.sync(false).expect_err("incomplete settlement must roll back");
+    assert!(format!("{interrupted:#}").contains("fixture settlement interrupted"),"{interrupted:#}");
+    assert_eq!(h.server.blob_downloads().len(),1,"rollback must follow a full verified GET");
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    assert_eq!(db.query_row("SELECT count(*) FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NULL",
+        [&pending],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(db.query_row("SELECT count(*) FROM wps_meta WHERE key=?1",
+        [format!("observed_upload_v1_{pending}")],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(fs::read(&archive).unwrap(),data);
+    db.execute_batch("DROP TRIGGER stop_legacy_settlement").unwrap();
+    sync_ok(&h,&mut reopened);
+    assert_eq!(h.server.blob_downloads().len(),2);
+    assert_eq!(h.server.commits().len(),1);
+    assert!(baseline_rows(&h.state)[path]["upload_revision"].is_null());
+    let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",
+        [format!("observed_upload_v1_{pending}")],|r|r.get(0)).unwrap();
+    let evidence:Value=serde_json::from_str(&raw).unwrap();
+    assert_eq!(evidence["provenance"],"observed_content_verified");
+    assert!(evidence["confirmed_id"].is_null() && evidence["confirmed_ver"].is_null());
+    assert_eq!(evidence["original"]["revision"]["id"],pending);
+    assert_eq!(fs::read(archive).unwrap(),data);
+    drop(reopened);
+    sync_ok(&h,&mut h.open_upload());
+    assert_eq!(h.server.blob_downloads().len(),2);
+    assert!(!h.server.requests()[before..].iter().any(|r|r.method=="PUT" || r.method=="POST"));
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_late_checksum_must_match_verified_upload_before_local_edit() {
+    for changed in [false, true] {
+        let h = Harness::empty();
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        let name = "late-sha.bin";
+        let path = "Root/late-sha.bin";
+        state_lock(&h.server.state).empty_checksum_target = Some(name.into());
+        h.write_local(path, b"original");
+        sync_ok(&h, &mut sync);
+        drop(sync);
+        let id = h.server.child(ROOT_ID, name).unwrap().id;
+        assert_eq!(baseline_rows(&h.state)[path]["fsha"], "");
+        assert_eq!(h.server.commits().len(), 1);
+        {
+            let mut st = state_lock(&h.server.state);
+            st.empty_checksum_target = None;
+            if changed {
+                // All other metadata still agrees. A different digest must win.
+                st.nodes.get_mut(&id).unwrap().content = b"contrary".to_vec();
+            }
+        }
+        h.write_local(path, b"modified");
+        let mut reopened = h.open_upload();
+        sync_ok(&h, &mut reopened);
+        let tree = local_files(&h.root);
+        let copies: Vec<_> = tree.iter()
+            .filter(|(p, _)| p.starts_with("Root/late-sha (conflict copy "))
+            .collect();
+        if changed {
+            assert_eq!(h.server.commits().len(), 1);
+            assert_eq!(h.server.node(id).unwrap().content, b"contrary");
+            assert_eq!(h.read_local(path), b"contrary");
+            assert_eq!(copies.len(), 1);
+            assert_eq!(copies[0].1, b"modified");
+        } else {
+            assert!(copies.is_empty(), "a late matching digest is not a remote edit");
+            sync_ok(&h, &mut reopened);
+            assert_eq!(h.read_local(path), b"modified");
+            assert_eq!(h.server.node(id).unwrap().content, b"modified");
+            assert_eq!(h.server.commits().len(), 2);
+            assert_eq!(h.server.commits()[1].id, id);
+        }
+        assert!(h.server.protocol_errors().is_empty());
+    }
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
 fn owned_loopback_empty_checksum_with_positive_commit_requires_same_id_readback(){
     let h=Harness::new();let mut sync=open_fixed_owned_deletion_fixture(&h);sync_ok(&h,&mut sync);
     let name="empty-sha-confirmation.bin";let path="Root/empty-sha-confirmation.bin";
@@ -3872,6 +4838,557 @@ fn owned_loopback_recursive_remote_directory_delete_holds_without_request(){
     let rows=baseline_rows(&h.state);
     assert!(rows.contains_key("Root/docs")&&rows.contains_key("Root/docs/nested.txt"));
 }
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_directory_retention_keeps_hidden_children_but_allows_verified_empty() {
+    let h = Harness::new();
+    add_mock_folder(&h.server.state, 270, ROOT_ID, "z-hidden");
+    add_mock_folder(&h.server.state, 271, ROOT_ID, "a-empty");
+    let hidden = h.server.fixture_add_file(270, ".hidden", b"keep these bytes");
+    let mut sync = h.open_upload();
+    sync_ok(&h, &mut sync);
+    assert!(!baseline_rows(&h.state).contains_key("Root/z-hidden/.hidden"));
+    for name in ["docs", "z-hidden", "a-empty"] {
+        fs::rename(h.root.join("Root").join(name), h.temp.path().join(name)).unwrap();
+    }
+    for _ in 0..2 {
+        let err = sync.sync(false).expect_err("one-shot must report retained directories");
+        assert!(format!("{err:#}").contains("recursive remote directory deletion"), "{err:#}");
+        let requests = h.server.delete_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["fileids"], json!([271]));
+        assert!(h.server.node(271).is_none());
+        assert_eq!(h.server.node(hidden).unwrap().content, b"keep these bytes");
+        assert!(h.server.node(203).is_some());
+        let rows = baseline_rows(&h.state);
+        assert!(rows.contains_key("Root/docs/nested.txt") && rows.contains_key("Root/z-hidden"));
+        assert!(!rows.contains_key("Root/a-empty"));
+    }
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_missing_intent_batch_spans_pages_keeps_unselected_rows() {
+    use cloudsync::sync_protocol::EventKind;
+    if !wps_repair_pipe::child("owned_loopback_missing_intent_batch_spans_pages_keeps_unselected_rows") { return; }
+    let h = Harness::empty();
+    for i in 0..66 {
+        add_mock_folder(&h.server.state, 270+i, ROOT_ID, &format!("album-{i:02}"));
+    }
+    let mut watcher = h.open_upload();
+    sync_ok(&h, &mut watcher);
+    for i in 0..66 {
+        fs::remove_dir(h.root.join(format!("Root/album-{i:02}"))).unwrap();
+    }
+    let mut rows = Vec::new();
+    let mut offer = Value::Null;
+    let mut step = 0;
+    let state = h.server.state.clone();
+    wps_repair_pipe::watch(&mut watcher, &h.state, move |kind, v| {
+        match kind {
+            EventKind::SyncError => panic!("unexpected error {v}"),
+            EventKind::SyncLifecycle if v["event"] == "sync_start" => rows.clear(),
+            EventKind::ProviderNotice if v["code"] == "repair-items-v1" || v["code"] == "repair-held-v1" => {
+                let payload = &v["payload"];
+                assert_eq!(payload["offset"], rows.len());
+                rows.extend(payload["items"].as_array().unwrap().iter().cloned());
+                if v["code"] == "repair-held-v1" {
+                    assert_eq!(payload["count"], rows.len());
+                    offer = payload.clone();
+                }
+            }
+            EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
+                match step {
+                    0 | 1 => {
+                        assert_eq!(rows.len(), 66);
+                        assert_eq!(rows[0]["path"], "Root/album-00");
+                        assert_eq!(rows[65]["path"], "Root/album-65");
+                        assert!(state_lock(&state).delete_requests.is_empty());
+                        let mut mask = vec![0; 66];
+                        mask[0] = 2;
+                        mask[65] = if step == 0 { 1 } else { 2 };
+                        // Reject mixed ops before applying even the first row.
+                        wps_repair_pipe::apply(&offer, &mask);
+                    }
+                    2 => {
+                        assert_eq!(rows.len(), 64);
+                        assert_eq!(rows[0]["path"], "Root/album-01");
+                        assert_eq!(rows[63]["path"], "Root/album-64");
+                        wps_repair_pipe::signal("Restore", offer["signal"].as_str().unwrap());
+                    }
+                    _ => { assert!(rows.is_empty()); return true; }
+                }
+                step += 1;
+            }
+            _ => {}
+        }
+        false
+    });
+    assert_eq!(h.server.delete_requests(), vec![json!({"fileids":[270]}), json!({"fileids":[335]})]);
+    for i in 0..66 {
+        let keep = (1..=64).contains(&i);
+        assert_eq!(h.root.join(format!("Root/album-{i:02}")).is_dir(), keep);
+        assert_eq!(h.server.node(270+i).is_some(), keep);
+    }
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+// All cases use a fresh process for the global CSAE sink. Their listener
+// has no connection to an account, a desktop profile or a user sync root.
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_missing_intent_dismiss_restore_one_then_delete_one() {
+    if !wps_repair_pipe::child("owned_loopback_missing_intent_dismiss_restore_one_then_delete_one") { return; }
+    use cloudsync::sync_protocol::EventKind;
+    let h = Harness::new();
+    let mut watcher = h.open_upload();
+    sync_ok(&h, &mut watcher);
+    drop(watcher);
+    let original = h.read_local("Root/hello.txt");
+    fs::rename(h.root.join("Root/docs"), h.temp.path().join("park-docs")).unwrap();
+    fs::rename(h.root.join("Root/hello.txt"), h.temp.path().join("park-hello")).unwrap();
+    let mut watcher = h.open_upload();
+    let state = h.server.state.clone();
+    let sync_request = h.state.join("sync.request");
+    let root = h.root.clone();
+    let mut step = 0;
+    let mut offer = Value::Null;
+    let mut prior = Value::Null;
+    let mut counts = (0, 0);
+    wps_repair_pipe::watch(&mut watcher, &h.state, move |kind, v| {
+        match kind {
+            EventKind::SyncError => panic!("unexpected error {v}"),
+            EventKind::ProviderNotice if v["code"] == "repair-held-v1" => offer = v["payload"].clone(),
+            EventKind::SyncSummary => counts = (v["retained_remote_directories"].as_u64().unwrap(),
+                v["retained_remote_files"].as_u64().unwrap()),
+            EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
+                let items = &offer["items"];
+                if step < 2 {
+                    assert_eq!(counts, (1, 1));
+                    assert!(!root.join("Root/docs").exists() && !root.join("Root/hello.txt").exists());
+                    assert!(state_lock(&state).delete_requests.is_empty());
+                    assert_eq!(items[0]["path"], "Root/docs");
+                    assert_eq!(items[0]["children"], 1);
+                    assert_eq!(items[1]["path"], "Root/hello.txt");
+                    assert_eq!(items[1]["file"], true);
+                }
+                match step {
+                    0 => {
+                        // Close the question. A manual sync cannot infer an answer.
+                        prior = offer.clone();
+                        fs::write(&sync_request, b"1").unwrap();
+                    }
+                    1 => {
+                        assert_eq!(offer, prior);
+                        wps_repair_pipe::apply(&offer, &[0, 1]);
+                    }
+                    2 => {
+                        assert_eq!(counts, (1, 0));
+                        assert!(root.join("Root/hello.txt").is_file());
+                        assert!(state_lock(&state).delete_requests.is_empty());
+                        assert_ne!(offer["signal"], prior["signal"]);
+                        assert_ne!(offer["apply"], prior["apply"]);
+                        assert_eq!(items[0]["blocked"], "");
+                        wps_repair_pipe::apply(&offer, &[2]);
+                    }
+                    _ => {
+                        assert_eq!(counts, (0, 0));
+                        return true;
+                    }
+                }
+                step += 1;
+            }
+            _ => {}
+        }
+        false
+    });
+    assert_eq!(h.read_local("Root/hello.txt"), original);
+    assert_eq!(h.server.node(201).unwrap().content, original);
+    assert_eq!(h.server.delete_requests(), vec![json!({"fileids":[202]})]);
+    assert!(h.server.node(202).is_none() && h.server.node(203).is_none());
+    assert!(h.server.node(211).is_some());
+    let rows = baseline_rows(&h.state);
+    assert!(!rows.keys().any(|k| k.starts_with("Root/docs")));
+    assert!(rows.contains_key("Root/hello.txt"));
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_missing_intent_changed_folder_is_not_deleted() {
+    if !wps_repair_pipe::child("owned_loopback_missing_intent_changed_folder_is_not_deleted") { return; }
+    use cloudsync::sync_protocol::EventKind;
+    let h = Harness::new();
+    let mut watcher = h.open_upload();
+    sync_ok(&h, &mut watcher);
+    fs::rename(h.root.join("Root/docs"), h.temp.path().join("park-docs")).unwrap();
+    let state = h.server.state.clone();
+    let mut clicked = false;
+    let mut offer = Value::Null;
+    wps_repair_pipe::watch(&mut watcher, &h.state, move |kind, v| {
+        match kind {
+            EventKind::SyncError => panic!("unexpected error {v}"),
+            EventKind::ProviderNotice if v["code"] == "repair-held-v1" => offer = v["payload"].clone(),
+            EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
+                if clicked {
+                    assert_eq!(offer["items"][0]["blocked"], "outside-scope");
+                    return true;
+                }
+                add_mock_folder(&state, 270, 202, ".hidden");
+                wps_repair_pipe::apply(&offer, &[2]);
+                clicked = true;
+            }
+            _ => {}
+        }
+        false
+    });
+    assert!(h.server.delete_requests().is_empty() && h.server.node(270).is_some());
+    assert!(h.server.node(202).is_some() && h.server.node(203).is_some());
+    assert!(!h.root.join("Root/docs").exists());
+    assert!(baseline_rows(&h.state).contains_key("Root/docs/nested.txt"));
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_missing_intent_file_delete_is_single_use() {
+    if !wps_repair_pipe::child("owned_loopback_missing_intent_file_delete_is_single_use") { return; }
+    exercise_explicit_deletion(false, false);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_missing_intent_deferred_delete_is_not_replayed() {
+    if !wps_repair_pipe::child("owned_loopback_missing_intent_deferred_delete_is_not_replayed") { return; }
+    exercise_explicit_deletion(false, true);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_missing_intent_folder_lost_ack_only_settles_observed_absence() {
+    if !wps_repair_pipe::child("owned_loopback_missing_intent_folder_lost_ack_only_settles_observed_absence") { return; }
+    exercise_explicit_deletion(true, true);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+fn exercise_explicit_deletion(folder: bool, failure: bool) {
+    use cloudsync::sync_protocol::EventKind;
+    let h = Harness::new();
+    let mut watcher = h.open_upload();
+    sync_ok(&h, &mut watcher);
+    let path = if folder { "Root/docs" } else { "Root/hello.txt" };
+    let id = if folder { 202 } else { 201 };
+    fs::rename(h.root.join(path), h.temp.path().join("parked")).unwrap();
+    if failure {
+        let mut st = state_lock(&h.server.state);
+        if folder { st.lose_folder_delete_ack = true; }
+        else { st.defer_single_leaf_delete_ack = true; st.sdk_delete_503_once = true; }
+    }
+    let mut clicked = false;
+    let mut offer = Value::Null;
+    wps_repair_pipe::watch(&mut watcher, &h.state, move |kind, v| {
+        match kind {
+            EventKind::ProviderNotice if v["code"] == "repair-held-v1" => offer = v["payload"].clone(),
+            EventKind::SyncError => {
+                assert!(clicked && failure, "{v}");
+                assert_eq!(v["category"], "delete-confirm-timeout");
+                return true;
+            }
+            EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
+                if clicked { assert!(!failure); return true; }
+                assert_eq!(offer["items"][0]["path"], path);
+                assert_eq!(offer["items"][0]["file"], !folder);
+                wps_repair_pipe::apply(&offer, &[2]);
+                clicked = true;
+            }
+            _ => {}
+        }
+        false
+    });
+    drop(watcher);
+    let unresolved = failure && !folder;
+    assert_eq!(baseline_rows(&h.state).contains_key(path), failure);
+    let mut reopened = h.open_upload();
+    for _ in 0..2 {
+        let pass = reopened.sync(false);
+        assert_eq!(pass.is_err(), unresolved, "{pass:?}");
+        assert_eq!(baseline_rows(&h.state).contains_key(path), unresolved);
+    }
+    if folder { assert!(!baseline_rows(&h.state).contains_key("Root/docs/nested.txt")); }
+    assert_eq!(h.server.delete_requests(), vec![json!({"fileids":[id]})]);
+    assert_eq!(h.server.node(id).is_some(), unresolved);
+    assert!(!h.root.join(path).exists());
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+// Run the real watcher and the desktop side of its CSAE handshake in an
+// isolated process. The global event sink must not escape into other tests.
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_one_click_restores_only_missing_items_without_remote_writes() {
+    run_one_click_fixture("owned_loopback_one_click_restores_only_missing_items_without_remote_writes", true, false, false);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_one_click_recovers_folder_and_unconfirmed_upload() {
+    run_one_click_fixture("owned_loopback_one_click_recovers_folder_and_unconfirmed_upload", true, true, false);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_one_click_verifies_without_original_receipt() {
+    run_one_click_fixture("owned_loopback_one_click_verifies_without_original_receipt", false, true, false);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_one_click_rejects_changed_bytes() {
+    run_one_click_fixture("owned_loopback_one_click_rejects_changed_bytes", false, true, true);
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+fn run_one_click_fixture(test: &str, folder: bool, upload: bool, changed: bool) {
+    if !wps_repair_pipe::child(test) { return; }
+    use cloudsync::sync_protocol::EventKind;
+    let h = Harness::new();
+    add_mock_folder(&h.server.state, 270, 202, "more");
+    let nested = h.server.fixture_add_file(270, "二.txt", b"more bytes");
+    let hidden = h.server.fixture_add_file(202, ".hidden", b"unselected");
+    let mut watcher = h.open_upload();
+    sync_ok(&h, &mut watcher);
+    let path = "Root/receipt-interrupted.txt";
+    let data = b"preserve original while verifying a lost reply";
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let pending = if upload {
+        {
+            let mut st = state_lock(&h.server.state);
+            st.empty_checksum_target = Some("receipt-interrupted.txt".into());
+            st.omit_commit_identity_once = Some("receipt-interrupted.txt".into());
+        }
+        h.write_local(path, data);
+        watcher.sync(false).expect_err("response without commit identity must hold");
+        let id = h.server.commits().last().unwrap().id;
+        let revision: String = db.query_row(
+            "SELECT id FROM wps_upload_revision WHERE path=?1 AND confirmed_id IS NULL AND confirmed_ver IS NULL",
+            [path], |r| r.get(0)).unwrap();
+        let mut current = data.to_vec();
+        if changed {
+            current[0] ^= 1;
+            state_lock(&h.server.state).nodes.get_mut(&id).unwrap().content = current.clone();
+        }
+        drop(watcher);
+        watcher = h.open_upload();
+        Some((revision, id, current))
+    } else { None };
+    let parked = h.temp.path().join("preserved-docs");
+    if folder { fs::rename(h.root.join("Root/docs"), &parked).unwrap(); }
+    let downloads = h.server.blob_downloads().len();
+    let start = h.server.requests().len();
+    let mut retained = None;
+    let mut offered = None;
+    let mut observed = false;
+    let mut clicked = false;
+    wps_repair_pipe::watch(&mut watcher, &h.state, move |kind, value| {
+        match kind {
+            EventKind::Activity if value["action"] == "wps-retained-remote-dir" => {
+                assert_eq!(value["path"], "Root/docs");
+                observed = true;
+            }
+            EventKind::SyncSummary => retained = value["retained_remote_directories"].as_u64(),
+            EventKind::ProviderNotice if value["code"] == "repair-held-v1" => {
+                assert_eq!(value["provider"], "wps");
+                assert_eq!(value["payload"]["count"], u32::from(folder));
+                assert_eq!(value["payload"]["uploads"], u32::from(upload));
+                if folder {
+                    let item = &value["payload"]["items"][0];
+                    assert_eq!(item["path"], "Root/docs");
+                    assert_eq!(item["blocked"], "outside-scope");
+                    assert_eq!(item["children"], 3);
+                }
+                offered = Some(value["payload"]["signal"].as_str().unwrap().to_owned());
+            }
+            EventKind::SyncError | EventKind::SyncLifecycle
+                if kind == EventKind::SyncError || value["event"] == "sync_ok" => {
+                let failed = kind == EventKind::SyncError;
+                if failed { assert_eq!(value["category"], "upload-commit-pending", "{value}"); }
+                if clicked {
+                    assert_eq!(failed, changed, "wrong repair outcome: {value}");
+                    if !failed { assert_eq!(retained, Some(0)); }
+                    return true;
+                }
+                assert_eq!(failed, upload, "unconfirmed upload must not auto-settle");
+                assert_eq!(observed, folder);
+                if !failed { assert_eq!(retained, Some(1)); }
+                wps_repair_pipe::signal("Restore", &offered.take().unwrap());
+                clicked = true;
+            }
+            _ => {}
+        }
+        false
+    });
+    if folder {
+        assert_eq!(h.read_local("Root/docs/nested.txt"), fs::read(parked.join("nested.txt")).unwrap());
+    }
+    assert_eq!(h.read_local("Root/docs/more/二.txt"), h.server.node(nested).unwrap().content);
+    assert_eq!(h.server.node(hidden).unwrap().content, b"unselected");
+    assert!(!h.root.join("Root/docs/.hidden").exists());
+    assert!(!h.server.requests()[start..].iter().any(|req| req.method != "GET"));
+    assert!(h.server.delete_requests().is_empty() && h.server.protocol_errors().is_empty());
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_meta WHERE key='restore_missing_directories_v1'",
+        [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    if let Some((revision, id, current)) = pending {
+        assert_eq!(h.server.blob_downloads()[downloads..].iter().filter(|&&v| v==id).count(), 1);
+        assert_eq!(h.read_local(path), data);
+        assert_eq!(h.server.node(id).unwrap().content, current);
+        assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{revision}.revision"))).unwrap(), data);
+        assert_eq!(db.query_row("SELECT count(*) FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NULL",
+            [&revision], |r| r.get::<_, i64>(0)).unwrap(), i64::from(changed));
+        assert_eq!(db.query_row("SELECT count(*) FROM wps_meta WHERE key=?1",
+            [format!("upload_attempt_v1_{revision}")], |r| r.get::<_, i64>(0)).unwrap(), i64::from(changed));
+        let observed = format!("observed_upload_v1_{revision}");
+        if changed {
+            assert!(!baseline_rows(&h.state).contains_key(path));
+            assert_eq!(db.query_row("SELECT count(*) FROM wps_meta WHERE key=?1",
+                [observed], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        } else {
+            let base = baseline_rows(&h.state);
+            assert_eq!(base[path]["remote_id"], id);
+            assert!(base[path]["upload_revision"].is_null());
+            let raw: String = db.query_row("SELECT value FROM wps_meta WHERE key=?1", [observed], |r| r.get(0)).unwrap();
+            let evidence: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(evidence["provenance"], "observed_content_verified");
+            assert!(evidence["confirmed_id"].is_null() && evidence["confirmed_ver"].is_null());
+            assert_eq!(evidence["original"]["revision"]["id"], revision);
+            assert!(evidence["original"]["attempt"].is_string());
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_mid_restore_restart_preserves_existing_local_and_missing_remote_children() {
+    let h = Harness::new();
+    let mut initial = h.open_upload();
+    let second = h.server.fixture_add_file(202, "sibling.txt", b"keep this sibling");
+    sync_ok(&h, &mut initial);
+    drop(initial);
+    let before = h.server.requests().len();
+    let retained = h.root.join("Root/docs/nested.txt");
+    let parked = h.temp.path().join("nested-preserved");
+    fs::rename(&retained, &parked).unwrap();
+    let sibling_path = h.root.join("Root/docs/sibling.txt");
+    let sibling_key = cloudsync::cloud::file_id(&sibling_path).unwrap();
+    assert!(!sibling_key.is_empty());
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    // Simulate agent termination after restoring the parent and one child.
+    let intent = json!({"Root/docs":{"group":GROUP_ID,"id":202,"parent":ROOT_ID,"name":"docs"}});
+    db.execute("INSERT INTO wps_meta(key,value) VALUES('restore_missing_directories_v1',?1)",
+        [intent.to_string()]).unwrap();
+    let mut next = h.open_upload();
+    sync_ok(&h, &mut next);
+    assert_eq!(fs::read(&retained).unwrap(), fs::read(&parked).unwrap());
+    assert_eq!(cloudsync::cloud::file_id(&sibling_path).unwrap(), sibling_key);
+    assert_eq!(h.server.node(second).unwrap().content, b"keep this sibling");
+    assert!(h.server.node(203).is_some());
+    assert!(!h.server.requests()[before..].iter().any(|r| r.method != "GET"));
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM wps_meta WHERE key='restore_missing_directories_v1'",
+        [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+// Keep the strict one-shot test above. A desktop watcher must instead
+// complete the rest of the pass, publish the held folder, seed its cursor,
+// and release the warning after the original local directory returns.
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_watch_retains_directory_and_settles_unrelated_files() {
+    let h = Harness::new();
+    let mut sync = h.open_upload();
+    sync_ok(&h, &mut sync);
+    let before = baseline_rows(&h.state);
+    let source = h.root.join("Root/docs");
+    let parked = h.temp.path().join("own-docs-preserved");
+    fs::rename(&source, &parked).unwrap();
+    h.write_local("Root/peer.exe", b"independent bytes");
+    let start = h.server.requests().len();
+    let state = h.server.state.clone();
+    let stop = h.state.join("stop.request");
+    let supervisor = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        let seeded = loop {
+            if state_lock(&state).requests[start..].iter()
+                .any(|r| r.path == "/api/v3/events/status_info") {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        fs::write(stop, b"stop").unwrap();
+        seeded
+    });
+    let result = sync.run(Duration::from_secs(1));
+    let seeded = supervisor.join().unwrap();
+    result.expect("watcher stopped normally");
+    assert!(seeded, "retention must not put the watcher into error backoff");
+    assert!(!source.exists());
+    let held = baseline_rows(&h.state);
+    assert_eq!(held["Root/docs"], before["Root/docs"]);
+    assert_eq!(held["Root/docs/nested.txt"], before["Root/docs/nested.txt"]);
+    assert!(held.contains_key("Root/peer.exe"));
+    assert_eq!(h.server.child(ROOT_ID, "peer.exe").unwrap().content, b"independent bytes");
+    assert_eq!(h.server.node(203).unwrap().content, fs::read(parked.join("nested.txt")).unwrap());
+    assert!(h.server.delete_requests().is_empty());
+    drop(sync);
+    fs::rename(&parked, &source).unwrap();
+    let mut restarted = h.open_upload();
+    sync_ok(&h, &mut restarted);
+    assert_eq!(h.server.commits().len(), 1);
+    assert!(h.server.delete_requests().is_empty());
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_directory_retention_never_masks_pending_upload_or_replays_it() {
+    let h = Harness::new();
+    let mut sync = h.open_upload();
+    sync_ok(&h, &mut sync);
+    let path = "Root/pending.jpg";
+    state_lock(&h.server.state).committed_metadata_patch =
+        Some(("pending.jpg".into(), json!({"fver":99})));
+    h.write_local(path, b"original image");
+    let error = sync.sync(false).expect_err("hold the mismatched receipt");
+    assert!(format!("{error:#}").contains("metadata not exact (version)"), "{error:#}");
+    drop(sync);
+    let source = h.root.join("Root/docs");
+    let parked = h.temp.path().join("own-docs-preserved");
+    fs::rename(&source, &parked).unwrap();
+    h.write_local("Root/peer.exe", b"independent");
+    let mut restarted = h.open_upload();
+    let error = restarted.sync(false).expect_err("upload still unconfirmed");
+    let detail = format!("{error:#}");
+    assert!(detail.contains("reconciliation-required") && detail.contains("metadata not exact (version)"), "{detail}");
+    assert!(!detail.contains("recursive remote directory deletion"));
+    let rows = baseline_rows(&h.state);
+    assert!(!rows.contains_key(path));
+    assert!(rows.contains_key("Root/peer.exe") && rows.contains_key("Root/docs/nested.txt"));
+    state_lock(&h.server.state).committed_metadata_patch = None;
+    let start = h.server.requests().len();
+    let held = restarted.sync(false).expect_err("one-shot still reports the protected directory");
+    assert!(format!("{held:#}").contains("recursive remote directory deletion"));
+    assert!(baseline_rows(&h.state).contains_key(path));
+    fs::rename(parked, source).unwrap();
+    sync_ok(&h, &mut restarted);
+    assert_eq!(h.server.commits().len(), 2);
+    assert!(!h.server.requests()[start..].iter().any(|r| r.method == "PUT" || r.method == "POST"));
+    assert_eq!(h.read_local(path), b"original image");
+    assert!(h.server.delete_requests().is_empty());
+    assert!(h.server.protocol_errors().is_empty());
+}
+
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_recursive_local_directory_delete_retains_hidden_and_visible_fixture(){
@@ -4215,7 +5732,7 @@ fn owned_loopback_leaf_delete_ack_still_listed_retains_exact_baseline_once(){
     let pass=&recorded[old_requests..];
     let post=pass.iter().position(|r|r.method=="POST"&&r.path=="/api/v3/groups/100/files/batch/delete").expect("own fixture delete request");
     let polling=&pass[post+1..];
-    assert_eq!(polling.len(),6,"one own terminal page for each bounded confirmation poll");
+    assert_eq!(polling.len(),8,"one own terminal page for each bounded confirmation poll");
     assert!(polling.iter().all(|r|r.method=="GET"&&r.path=="/api/v5/groups/100/files"&&
         r.query.iter().any(|(k,v)|k=="parentid"&&v=="200")));
     assert_eq!(owned_fixture_baseline_raw(&h,"Root/hello.txt"),prior_raw);
@@ -5249,4 +6766,1231 @@ fn owned_loopback_batch_offline_restart_and_changed_version_delete_preservation(
         h.server.move_requests(), h.server.rename_requests(), h.server.create_updates(), h.server.commit_bodies()), request_logs,
         "steady-state object-reopen pass must not issue a mutation request");
     assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_block_sync(h: &Harness) -> WpsSync {
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    WpsSync::open_owned_loopback_fixture(&h.temp, &h.server.fixture_listener)
+        .expect("open owned multipart WPS loopback fixture")
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn synthetic_block_bytes(size: usize, salt: u8) -> Vec<u8> {
+    (0..size).map(|i| ((i.wrapping_mul(37) + i / 97 + salt as usize) % 251) as u8).collect()
+}
+
+#[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
+fn truncate_owned_block_journal_at_ticket_arm(state: &Path) -> (PathBuf, Vec<u8>) {
+    let path = fs::read_dir(state).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .find(|path| path.file_name().and_then(|v| v.to_str()).is_some_and(|name|
+            name.starts_with("wps-block-session-") && name.ends_with(".json")))
+        .expect("active block journal from interrupted fixture upload");
+    let bytes = fs::read(&path).unwrap();
+    let mut end = 0usize;
+    let mut ticket_arm_end = None;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let record: Value = serde_json::from_slice(line).expect("complete append-only block journal row");
+        let phase = record["phase"].as_str().unwrap();
+        end += line.len();
+        if phase == "part-ticket-armed" && record["next_part"].as_u64() == Some(2) { ticket_arm_end = Some(end); }
+    }
+    let cut = ticket_arm_end.expect("second part-ticket-armed journal row");
+    fs::write(&path, &bytes[..cut]).expect("restore the exact pre-ticket interruption prefix");
+    (path, bytes[..cut].to_vec())
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_large_block_upload_splits_merges_and_commits_siblings() {
+    let h = Harness::empty();
+    let large = synthetic_block_bytes(21_309 * 1024, 17);
+    let medium = synthetic_block_bytes(11_518 * 1024, 41);
+    let small = synthetic_block_bytes(5_888 * 1024, 83);
+    h.write_local("Root/a-large.exe", &large);
+    h.write_local("Root/b-medium.jpg", &medium);
+    h.write_local("Root/c-small.exe", &small);
+
+    let mut sync = owned_block_sync(&h);
+    sync_ok(&h, &mut sync);
+
+    let state = state_lock(&h.server.state);
+    assert_eq!(state.block_create_bodies.len(), 1, "only the >20 MiB new file uses block create");
+    assert_eq!(state.block_create_bodies[0]["name"], "a-large.exe");
+    assert_eq!(state.block_create_bodies[0]["size"], json!(large.len().to_string()));
+    assert_eq!(state.block_part_ticket_bodies.len(), 2, "large sample must require at least two parts");
+    assert_eq!(state.block_part_uploads.len(), 2, "every issued part ticket reaches the local storage fixture");
+    assert_eq!(state.block_merge_bodies.len(), 1);
+    assert_eq!(state.block_merge_uploads.len(), 1);
+    assert_eq!(state.create_update_bodies.len(), 2, "both below-threshold siblings retain the direct upload path");
+    assert_eq!(state.commits.len(), 3, "large block object and both siblings commit exactly once");
+    drop(state);
+
+    assert_eq!(h.server.child(ROOT_ID, "a-large.exe").unwrap().content, large);
+    assert_eq!(h.server.child(ROOT_ID, "b-medium.jpg").unwrap().content, medium);
+    assert_eq!(h.server.child(ROOT_ID, "c-small.exe").unwrap().content, small);
+    assert!(h.server.protocol_errors().is_empty(), "block storage must accept only the exact issued ticket body/headers");
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_block_part_ticket_failure_allows_retry_and_small_sibling() {
+    let h = Harness::empty();
+    let large = synthetic_block_bytes(21_309 * 1024, 29);
+    let small = synthetic_block_bytes(5_888 * 1024, 113);
+    h.write_local("Root/a-large.exe", &large);
+    h.write_local("Root/z-small.exe", &small);
+    {
+        let mut st = state_lock(&h.server.state);
+        st.block_fail_part_ticket_once = Some(("a-large.exe".into(), 2));
+    }
+    let mut sync = owned_block_sync(&h);
+    assert!(sync.sync(false).is_err(), "one part-ticket failure must be visible to the caller");
+    assert!(h.server.child(ROOT_ID, "a-large.exe").is_none(), "pre-commit failure cannot create a remote object");
+    assert_eq!(h.server.child(ROOT_ID, "z-small.exe").unwrap().content, small, "a later small sibling can independently commit after the large upload holds");
+    assert_eq!(h.server.commits().iter().filter(|c| c.name == "a-large.exe").count(), 0);
+    assert_eq!(h.server.commits().iter().filter(|c| c.name == "z-small.exe").count(), 1);
+    assert_eq!(state_lock(&h.server.state).block_part_uploads.len(), 1, "only part one was sent before part two's ticket failed");
+
+    drop(sync);
+    let mut restarted = owned_block_sync(&h);
+    sync_ok(&h, &mut restarted);
+    assert_eq!(h.server.child(ROOT_ID, "a-large.exe").unwrap().content, large, "a safe pre-commit failure can retry from a new multipart session");
+    assert_eq!(h.server.child(ROOT_ID, "z-small.exe").unwrap().content, small);
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.block_create_bodies.len(), 2, "retry starts a fresh block session rather than reusing the incomplete session");
+    assert_eq!(st.block_merge_uploads.len(), 1, "only the complete retry is merged");
+    assert_eq!(st.commits.iter().filter(|c| c.name == "a-large.exe").count(), 1);
+    assert_eq!(st.commits.iter().filter(|c| c.name == "z-small.exe").count(), 1, "the sibling is not uploaded again");
+    assert!(st.pending.is_empty(), "successful retry leaves no outstanding commit ticket");
+    assert!(st.protocol_errors.is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_block_commit_response_loss_verifies_without_replay() {
+    let h = Harness::empty();
+    let large = synthetic_block_bytes(21_309 * 1024, 71);
+    h.write_local("Root/lost-response-large.exe", &large);
+    {
+        let mut st = state_lock(&h.server.state);
+        st.commit_disconnect_after_apply_once = Some("lost-response-large.exe".into());
+    }
+    let mut sync = owned_block_sync(&h);
+    assert!(sync.sync(false).is_err(), "server applies the commit but drops its one response");
+    assert_eq!(h.server.commits().len(), 1);
+    assert_eq!(h.server.child(ROOT_ID, "lost-response-large.exe").unwrap().content, large);
+    assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 1);
+
+    drop(sync);
+    let mut restarted = owned_block_sync(&h);
+    sync_ok(&h, &mut restarted);
+    assert_eq!(h.server.commits().len(), 1, "complete remote identity and byte verification settles the receipt without replaying commit");
+    assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 1);
+    {
+        let st = state_lock(&h.server.state);
+        assert_eq!(st.block_create_bodies.len(), 1, "recovery must not create another block session");
+        assert_eq!(st.block_part_uploads.len(), 2, "recovery must not retransmit parts");
+        assert_eq!(st.block_merge_uploads.len(), 1, "recovery must not issue another merge");
+    }
+    assert_eq!(h.server.child(ROOT_ID, "lost-response-large.exe").unwrap().content, large);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_emit_progress() {
+    const TEST: &str = "owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_emit_progress";
+    const CHILD_ENV: &str = "CLOUDSYNC_WPS_VERIFY_APPLIED_COMMIT_CHILD";
+    const PATH: &str = "Root/verify-committed-large.exe";
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 applied-commit Verify output");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "applied-commit Verify child failed: {stderr}\n{stdout}");
+        let events = |text: &str| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("TRANSFER "))
+                .map(|line| serde_json::from_str::<Value>(line).expect("typed transfer event"))
+                .collect::<Vec<_>>()
+        };
+        let first = events(marked_output_section(&stdout, "BEGIN_APPLIED_COMMIT_FIRST", "END_APPLIED_COMMIT_FIRST"));
+        let verify_output = marked_output_section(&stdout, "BEGIN_APPLIED_COMMIT_VERIFY", "END_APPLIED_COMMIT_VERIFY");
+        for line in verify_output.lines().filter(|line| line.starts_with("VERIFY EVENT ")) {
+            eprintln!("{line}");
+        }
+        let verify = events(verify_output);
+        let first_path = first.iter().filter(|event| event["path"].as_str().is_some_and(|value| value.replace('\\', "/") == PATH)).collect::<Vec<_>>();
+        assert!(first_path.iter().any(|event| event["phase"] == "start"), "missing initial upload progress: {first_path:?}");
+        assert!(first_path.iter().any(|event| event["phase"] == "error"),
+            "lost commit response must end as an error until Verify settles it: {first_path:?}");
+        assert!(!first_path.iter().any(|event| event["phase"] == "complete"),
+            "the unconfirmed first attempt must not publish complete: {first_path:?}");
+        assert!(verify.is_empty(), "upload confirmation Verify must not report a new transfer: {verify:?}\n{stdout}");
+        return;
+    }
+
+    use cloudsync::sync_protocol::EventKind;
+    let h = Harness::empty();
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let large = synthetic_block_bytes(21_309 * 1024, 193);
+    h.write_local(PATH, &large);
+    {
+        let mut state = state_lock(&h.server.state);
+        state.commit_disconnect_after_apply_once = Some("verify-committed-large.exe".into());
+    }
+
+    println!("BEGIN_APPLIED_COMMIT_FIRST");
+    let mut interrupted = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("open owned reported WPS fixture");
+    assert!(interrupted.sync(false).is_err(), "applied commit with lost response must remain pending until verified");
+    println!("END_APPLIED_COMMIT_FIRST");
+    drop(interrupted);
+    assert_eq!(h.server.child(ROOT_ID, "verify-committed-large.exe").unwrap().content, large);
+    assert_eq!(h.server.commits().iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1);
+    let mut watcher = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("open reported watcher for applied-commit Verify");
+    let state = h.server.state.clone();
+    let expected = large.clone();
+    let mut verify_id = None;
+    let mut saw_offer = false;
+    let mut clicked = false;
+    let auto_verified = Arc::new(AtomicBool::new(false));
+    let auto_verified_event = auto_verified.clone();
+    let verify_clicked = Arc::new(AtomicBool::new(false));
+    let verify_clicked_event = verify_clicked.clone();
+    println!("BEGIN_APPLIED_COMMIT_VERIFY");
+    wps_repair_pipe::watch_with_timeout(&mut watcher, &h.state, Duration::from_secs(180), move |kind, value| {
+        println!("VERIFY EVENT kind={kind:?} code={} category={} event={} state={}",
+            value["code"].as_str().unwrap_or(""), value["category"].as_str().unwrap_or(""),
+            value["event"].as_str().unwrap_or(""), value["state"].as_str().unwrap_or(""));
+        match kind {
+            EventKind::ProviderNotice if value["code"] == "repair-held-v1" && !clicked => {
+                assert_eq!(value["provider"], "wps");
+                assert_eq!(value["payload"]["count"], 0, "no missing-item rows are required for upload-only Verify");
+                assert_eq!(value["payload"]["uploads"], 1);
+                assert!(value["payload"]["items"].as_array().is_some_and(|items| items.is_empty()));
+                verify_id = Some(value["payload"]["verify"].as_str().expect("dedicated Verify signal").to_owned());
+                saw_offer = true;
+            }
+            EventKind::SyncError if saw_offer && !clicked => {
+                assert!(matches!(value["category"].as_str(), Some("upload-commit-pending" | "upload-metadata-mismatch")),
+                    "unexpected applied-commit diagnostic: {value}");
+                assert_eq!(value["state"], "permanent-error", "unconfirmed upload must remain visible before Verify: {value}");
+                let state = state_lock(&state);
+                assert_eq!(state.commits.iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1);
+                assert_eq!(state.block_create_bodies.len(), 1);
+                assert_eq!(state.block_part_uploads.len(), 2);
+                assert_eq!(state.block_merge_uploads.len(), 1);
+                drop(state);
+                wps_repair_pipe::signal("Verify", verify_id.as_deref().unwrap());
+                clicked = true;
+                verify_clicked_event.store(true, Ordering::SeqCst);
+            }
+            EventKind::SyncLifecycle if value["event"] == "sync_ok" => {
+                let state = state_lock(&state);
+                assert_eq!(state.commits.iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1,
+                    "Verify must not replay the already applied business commit");
+                assert_eq!(state.block_create_bodies.len(), 1, "Verify must not create a new block session");
+                assert_eq!(state.block_part_uploads.len(), 2, "Verify must not retransmit block parts");
+                assert_eq!(state.block_merge_uploads.len(), 1, "Verify must not merge again");
+                assert_eq!(state.create_update_bodies.len(), 0, "Verify must not send a direct upload ticket");
+                assert_eq!(state.nodes.values().find(|node| node.name == "verify-committed-large.exe").unwrap().content, expected);
+                assert!(state.delete_requests.is_empty(), "Verify must not choose a missing-item deletion");
+                auto_verified_event.store(!clicked, Ordering::SeqCst);
+                return true;
+            }
+            _ => {}
+        }
+        false
+    });
+    println!("END_APPLIED_COMMIT_VERIFY");
+
+    assert!(verify_clicked.load(Ordering::SeqCst) || auto_verified.load(Ordering::SeqCst),
+        "pending upload must settle through an explicit Verify signal or automatic receipt reconciliation");
+    assert_eq!(h.server.child(ROOT_ID, "verify-committed-large.exe").unwrap().content, large);
+    assert_eq!(h.server.commits().iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1);
+    assert!(baseline_rows(&h.state).contains_key(PATH), "Verify must settle the existing remote bytes into baseline");
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item() {
+    use cloudsync::sync_protocol::EventKind;
+    const TEST: &str = "owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item";
+    if !wps_repair_pipe::child(TEST) { return; }
+    let h = Harness::empty();
+    let missing_id = h.server.fixture_add_file(ROOT_ID, "missing-by-verify.txt", b"remote item waits for a decision");
+    let mut initial = owned_block_sync(&h);
+    sync_ok(&h, &mut initial);
+    drop(initial);
+    let large = synthetic_block_bytes(21_309 * 1024, 97);
+    h.write_local("Root/a-large.exe", &large);
+    state_lock(&h.server.state).commit_disconnect_before_apply_once = Some("a-large.exe".into());
+
+    let mut interrupted = owned_block_sync(&h);
+    assert!(interrupted.sync(false).is_err(), "final commit request must disconnect before apply");
+    assert!(h.server.child(ROOT_ID, "a-large.exe").is_none());
+    assert!(h.server.commits().is_empty());
+    {
+        let st = state_lock(&h.server.state);
+        assert_eq!(st.block_part_uploads.len(), 2);
+        assert_eq!(st.block_merge_uploads.len(), 1);
+        assert_eq!(st.commit_bodies.len(), 1);
+    }
+    drop(interrupted);
+    let (journal, prefix) = truncate_owned_block_journal_at_ticket_arm(&h.state);
+    assert!(journal.exists());
+    let last = prefix.split(|b| *b == b'\n').filter(|line| !line.is_empty()).last().unwrap();
+    let last: Value = serde_json::from_slice(last).unwrap();
+    assert_eq!(last["phase"], "part-ticket-armed");
+    assert_eq!(last["next_part"], 2);
+    fs::remove_file(h.root.join("Root/missing-by-verify.txt")).unwrap();
+
+    let mut watcher = owned_block_sync(&h);
+    let state = h.server.state.clone();
+    let root = h.root.clone();
+    let expected_large_size = large.len();
+    let mut verify_id = None;
+    let mut saw_offer = false;
+    let mut clicked = false;
+    wps_repair_pipe::watch_with_timeout(&mut watcher, &h.state, Duration::from_secs(180), move |kind, value| {
+        match kind {
+            EventKind::ProviderNotice if value["code"] == "repair-held-v1" && !clicked => {
+                let offer = &value["payload"];
+                assert_eq!(offer["count"], 1);
+                assert_eq!(offer["uploads"], 1);
+                assert_eq!(offer["items"][0]["path"], "Root/missing-by-verify.txt");
+                assert_eq!(offer["items"][0]["file"], true);
+                verify_id = Some(offer["verify"].as_str().expect("dedicated upload Verify event").to_owned());
+                assert_eq!(verify_id.as_deref().unwrap().len(), 32);
+                saw_offer = true;
+            }
+            EventKind::SyncError if saw_offer && !clicked => {
+                assert!(matches!(value["category"].as_str(), Some("upload-commit-pending" | "upload-metadata-mismatch")), "unexpected recovery event {value}");
+                assert_eq!(value["state"], "permanent-error", "upload recovery must be visibly held {value}");
+                let st = state_lock(&state);
+                assert!(st.nodes.values().all(|n| n.name != "a-large.exe"), "uncommitted large object must be absent before Verify");
+                assert!(st.commits.is_empty(), "no business commit may precede Verify");
+                assert_eq!(st.block_part_uploads.len(), 2, "the historical attempt completed both parts before its commit disconnect");
+                drop(st);
+                wps_repair_pipe::signal("Verify", verify_id.as_deref().unwrap());
+                clicked = true;
+            }
+            EventKind::SyncLifecycle if value["event"] == "sync_ok" && clicked => {
+                assert!(!root.join("Root/missing-by-verify.txt").exists(), "Verify must not restore the separate missing item");
+                let st = state_lock(&state);
+                assert!(st.nodes.values().any(|n| n.name == "missing-by-verify.txt"), "Verify must leave the remote missing-item target intact");
+                assert_eq!(st.nodes.values().find(|n| n.name == "a-large.exe").map(|n| n.content.len()), Some(expected_large_size));
+                assert!(st.delete_requests.is_empty(), "Verify must not delete missing items");
+                return true;
+            }
+            _ => {}
+        }
+        false
+    });
+    assert!(!h.root.join("Root/missing-by-verify.txt").exists());
+    assert_eq!(h.server.child(ROOT_ID, "missing-by-verify.txt").unwrap().id, missing_id);
+    assert_eq!(h.server.child(ROOT_ID, "a-large.exe").unwrap().content, large);
+    assert_eq!(h.server.commits().iter().filter(|c| c.name == "a-large.exe").count(), 1);
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.block_create_bodies.len(), 2, "Verify allows re-upload only after exact pre-commit evidence and target absence");
+    assert_eq!(st.block_part_uploads.len(), 4);
+    assert_eq!(st.block_merge_uploads.len(), 2);
+    assert_eq!(st.commits.len(), 1);
+    assert!(st.delete_requests.is_empty() && st.protocol_errors.is_empty());
+}
+
+#[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_legacy_precommit_block_journal_verify_retries_from_original_pending() {
+    use cloudsync::sync_protocol::EventKind;
+    const TEST: &str = "owned_loopback_legacy_precommit_block_journal_verify_retries_from_original_pending";
+    if !wps_repair_pipe::child(TEST) { return; }
+    let h = Harness::empty();
+    let large = synthetic_block_bytes(21_309 * 1024, 131);
+    let large_sha1 = sha1_hex(&large);
+    let expected_size = large.len();
+    h.write_local("Root/a-large.exe", &large);
+    state_lock(&h.server.state).commit_disconnect_before_apply_once = Some("a-large.exe".into());
+    let mut interrupted = owned_block_sync(&h);
+    assert!(interrupted.sync(false).is_err(), "final commit request must disconnect before apply");
+    assert!(h.server.child(ROOT_ID, "a-large.exe").is_none());
+    assert!(h.server.commits().is_empty());
+    drop(interrupted);
+    let (journal, prefix) = truncate_owned_block_journal_at_ticket_arm(&h.state);
+    let last = prefix.split(|b| *b == b'\n').filter(|line| !line.is_empty()).last().unwrap();
+    let last: Value = serde_json::from_slice(last).unwrap();
+    assert_eq!(last["phase"], "part-ticket-armed");
+    assert_eq!(last["next_part"], 2);
+    assert!(journal.exists());
+    let mut watcher = owned_block_sync(&h);
+    let state = h.server.state.clone();
+    let state_path = h.state.clone();
+    let root = h.root.clone();
+    let mut verify_id = None;
+    let mut saw_offer = false;
+    let mut clicked = false;
+    wps_repair_pipe::watch_with_timeout(&mut watcher, &h.state, Duration::from_secs(180), move |kind, value| {
+        match kind {
+            EventKind::ProviderNotice if value["code"] == "repair-held-v1" && !clicked => {
+                let offer = &value["payload"];
+                assert_eq!(offer["count"], 0);
+                assert_eq!(offer["uploads"], 1);
+                verify_id = Some(offer["verify"].as_str().expect("dedicated upload Verify event").to_owned());
+                saw_offer = true;
+            }
+            EventKind::SyncError if saw_offer && !clicked => {
+                assert!(matches!(value["category"].as_str(), Some("upload-commit-pending" | "upload-metadata-mismatch")), "unexpected recovery event {value}");
+                assert_eq!(value["state"], "permanent-error", "upload recovery must be visibly held {value}");
+                let st = state_lock(&state);
+                assert!(st.nodes.values().all(|n| n.name != "a-large.exe"));
+                assert!(st.commits.is_empty());
+                assert_eq!(st.block_create_bodies.len(), 1);
+                assert_eq!(st.block_part_uploads.len(), 2);
+                assert_eq!(st.block_merge_uploads.len(), 1);
+                drop(st);
+
+                let db = rusqlite::Connection::open(state_path.join("wps-sync.db")).unwrap();
+                let row: (String, String, i64, i64, String, i64) = db.query_row(
+                    "SELECT id,path,expected_id,expected_ver,hash,size FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",
+                    [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap();
+                assert_eq!(row.1, "Root/a-large.exe");
+                assert_eq!((row.2,row.3),(0,0), "the pre-commit journal retains the original new-file pending revision");
+                assert_eq!(row.5 as usize, expected_size);
+                let archived = fs::read(state_path.join("wps-upload-history-v1").join(format!("{}.revision", row.0))).unwrap();
+                assert_eq!(sha1_hex(&archived), large_sha1, "the original private archive is intact");
+                let attempt: Value = serde_json::from_str(&db.query_row::<String,_,_>(
+                    "SELECT value FROM wps_meta WHERE key=?1", [format!("upload_attempt_v1_{}", row.0)], |r| r.get(0)).unwrap()).unwrap();
+                assert!(attempt["receipt"].is_null(), "there is no positive commit receipt to trust");
+                wps_repair_pipe::signal("Verify", verify_id.as_deref().unwrap());
+                clicked = true;
+            }
+            EventKind::SyncLifecycle if value["event"] == "sync_ok" && clicked => {
+                assert!(root.join("Root/a-large.exe").is_file());
+                let st = state_lock(&state);
+                assert_eq!(st.nodes.values().find(|n| n.name == "a-large.exe").map(|n| n.content.len()), Some(expected_size));
+                return true;
+            }
+            _ => {}
+        }
+        false
+    });
+    assert_eq!(h.server.child(ROOT_ID, "a-large.exe").unwrap().content, large);
+    assert_eq!(h.server.commits().iter().filter(|c| c.name == "a-large.exe").count(), 1);
+    assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 2, "one failed pre-apply request plus one verified retry");
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let pending: i64 = db.query_row("SELECT count(*) FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL", [], |r| r.get(0)).unwrap();
+    assert_eq!(pending, 0, "Verify settles the old pre-commit pending after a fresh successful block upload");
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.block_create_bodies.len(), 2);
+    assert_eq!(st.block_part_uploads.len(), 4);
+    assert_eq!(st.block_merge_uploads.len(), 2);
+    assert!(st.protocol_errors.is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn install_transfer_probe(h: &Harness, route: TransferRoute, batch_limit: usize, total_expected: usize,
+    fail_name: Option<&str>) -> Arc<TransferProbe> {
+    let probe = TransferProbe::new(route, batch_limit, total_expected, fail_name);
+    state_lock(&h.server.state).transfer_probe = Some(probe.clone());
+    probe
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn assert_three_transfer_names(snapshot: &TransferProbeSnapshot, want: &[&str]) {
+    assert_eq!(snapshot.entered, 3, "unexpected HTTP transfer route count: {snapshot:?}");
+    assert_eq!(snapshot.completed, 3, "a request remained in flight after sync returned: {snapshot:?}");
+    let got: BTreeSet<_> = snapshot.names.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = want.iter().copied().collect();
+    assert_eq!(got, expected, "the gate must observe three distinct file requests");
+    assert!(!snapshot.timed_out, "requests did not meet at the in-flight barrier: {snapshot:?}");
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn assert_transfer_names(snapshot: &TransferProbeSnapshot, want: &[&str]) {
+    assert_eq!(snapshot.entered, want.len(), "unexpected HTTP transfer route count: {snapshot:?}");
+    assert_eq!(snapshot.completed, want.len(), "a request remained in flight after sync returned: {snapshot:?}");
+    let got: BTreeSet<_> = snapshot.names.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = want.iter().copied().collect();
+    assert_eq!(got, expected, "the in-flight barrier saw unexpected routes");
+    assert!(!snapshot.timed_out, "requests did not meet at the in-flight barrier: {snapshot:?}");
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn marked_output_section<'a>(stdout: &'a str, begin: &str, end: &str) -> &'a str {
+    stdout.split_once(begin)
+        .and_then(|(_, after)| after.split_once(end).map(|(body, _)| body))
+        .unwrap_or_else(|| panic!("missing child output markers {begin:?}/{end:?}: {stdout}"))
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_block_part_409_retries_one_then_serializes_remaining_parts() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let large = synthetic_block_bytes(21_309 * 1024, 227);
+    h.write_local("Root/part-409-once.exe", &large);
+    {
+        let mut st = state_lock(&h.server.state);
+        st.block_max_parts = 3;
+        st.block_part_409_once = Some(("part-409-once.exe".into(), 1));
+    }
+    let (_, part_count) = block_test_geometry_with_max_parts(large.len() as u64, 3).unwrap();
+    assert_eq!(part_count, 3);
+    let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, 2, None);
+
+    let mut sync = owned_block_sync(&h);
+    sync.set_transfer_limits(cloudsync::transfer::Limits { files: 1, threads_per_file: 2, threshold_mib: 4, growth: 2 }).unwrap();
+    sync.sync(false).expect("one 409 part response retries once and then continues serially");
+
+    let snapshot = probe.snapshot();
+    assert_eq!(snapshot.entered, 4, "three parts plus exactly one retry: {snapshot:?}");
+    assert_eq!(snapshot.completed, 4);
+    assert_eq!(snapshot.peak_batch, 2, "the first two part PUTs must overlap before the 409 response");
+    assert_eq!(snapshot.peak_after_409, 1, "only one part request may be in flight after recovering the 409");
+    assert!(!snapshot.timed_out, "the initial parallel batch must reach the barrier: {snapshot:?}");
+    let mut names = snapshot.names.clone();
+    names.sort();
+    assert_eq!(names, vec![
+        "part-409-once.exe part 1".to_owned(), "part-409-once.exe part 1".to_owned(),
+        "part-409-once.exe part 2".to_owned(), "part-409-once.exe part 3".to_owned(),
+    ]);
+
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.block_part_409_rejections, vec![("part-409-once.exe".into(), 1)]);
+    assert_eq!(st.block_part_ticket_bodies.iter().filter(|body| body["part_number"] == 1).count(), 2,
+        "only the rejected part receives a fresh ticket");
+    for part in [2, 3] {
+        assert_eq!(st.block_part_ticket_bodies.iter().filter(|body| body["part_number"] == part).count(), 1,
+            "part {part} is not retried");
+    }
+    assert_eq!(st.block_part_uploads.len(), 3, "the 409 body is not accepted as a part");
+    assert_eq!(st.block_merge_uploads.len(), 1);
+    assert_eq!(st.commits.iter().filter(|commit| commit.name == "part-409-once.exe").count(), 1);
+    assert!(st.protocol_errors.is_empty());
+    drop(st);
+    assert_eq!(h.server.child(ROOT_ID, "part-409-once.exe").unwrap().content, large,
+        "the merged and committed bytes must remain exact after the retry");
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_block_409_reports_partial_bytes_and_commits_once() {
+    const TEST: &str = "owned_loopback_parallel_block_409_reports_partial_bytes_and_commits_once";
+    const CHILD_ENV: &str = "CLOUDSYNC_WPS_BLOCK_PROGRESS_409_CHILD";
+    const PATH: &str = "Root/block-progress-retry.exe";
+    const NAME: &str = "block-progress-retry.exe";
+    let size = 21_309usize * 1024;
+    let (first_part_len, part_count) = block_test_geometry_with_max_parts(size as u64, 3).unwrap();
+    assert_eq!(part_count, 3);
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 multipart progress output");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "multipart progress child failed: {stderr}\n{stdout}");
+        let section = marked_output_section(&stdout, "BEGIN_BLOCK_PROGRESS_409", "END_BLOCK_PROGRESS_409");
+        let events = section.lines().filter_map(|line| line.strip_prefix("TRANSFER "))
+            .map(|line| serde_json::from_str::<Value>(line).expect("typed multipart transfer event"))
+            .filter(|event| event["path"].as_str().is_some_and(|path| path.replace('\\', "/") == PATH))
+            .collect::<Vec<_>>();
+        assert!(!events.is_empty(), "missing multipart transfer events: {section}");
+        assert_eq!(events[0]["phase"], "start");
+        assert_eq!(events[0]["direction"], "upload");
+        assert_eq!(events[0]["completed_bytes"], 0);
+        assert_eq!(events[0]["total_bytes"], json!(size as u64));
+        let mut previous = 0u64;
+        let mut partial_before_first_part_end = false;
+        let mut partial_after_first_part = false;
+        for event in events.iter().filter(|event| event["phase"] == "progress") {
+            let done = event["completed_bytes"].as_u64().expect("observed WPS bytes");
+            let total = event["total_bytes"].as_u64().expect("observed WPS total");
+            assert_eq!(total, size as u64);
+            assert!(done > previous, "retry must not regress or double count byte progress: {events:?}");
+            assert!(done <= total, "multipart retry must never count more than the complete source: {events:?}");
+            if done > 0 && done < first_part_len { partial_before_first_part_end = true; }
+            if done > first_part_len && done < total { partial_after_first_part = true; }
+            previous = done;
+        }
+        assert!(partial_before_first_part_end,
+            "expected a real intermediate callback before first part length {first_part_len}: {events:?}");
+        assert!(partial_after_first_part,
+            "retry/window progress must stay visible at an intermediate position after part one: {events:?}");
+        let terminal = events.iter().find(|event| event["phase"] == "complete")
+            .expect("verified upload completion event");
+        assert_eq!(terminal["completed_bytes"], json!(size as u64));
+        assert_eq!(terminal["total_bytes"], json!(size as u64));
+        assert!(!events.iter().any(|event| event["phase"] == "error"));
+        return;
+    }
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let large = synthetic_block_bytes(size, 211);
+    h.write_local(PATH, &large);
+    {
+        let mut state = state_lock(&h.server.state);
+        state.block_max_parts = 3;
+        state.block_part_409_once = Some((NAME.into(), 1));
+        state.upload_read_delay_ms = 1;
+    }
+    let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, 2, None);
+
+    println!("BEGIN_BLOCK_PROGRESS_409");
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("open owned reported multipart progress fixture");
+    sync.set_transfer_limits(cloudsync::transfer::Limits {
+        files: 1,
+        threads_per_file: 2,
+        threshold_mib: 4,
+        growth: 2,
+    }).unwrap();
+    sync.sync(false).expect("one 409 part is retried without replaying its progress count");
+    println!("END_BLOCK_PROGRESS_409");
+
+    let snapshot = probe.snapshot();
+    assert_eq!(snapshot.entered, 4, "three logical parts plus exactly one retry: {snapshot:?}");
+    assert_eq!(snapshot.completed, 4);
+    assert_eq!(snapshot.peak_batch, 2, "the first two PUTs must overlap: {snapshot:?}");
+    assert_eq!(snapshot.peak_after_409, 1, "fresh retry and remaining window stay serial: {snapshot:?}");
+    assert!(!snapshot.timed_out, "the multipart PUT barrier must be reached: {snapshot:?}");
+    assert_eq!(h.server.child(ROOT_ID, NAME).unwrap().content, large);
+    let state = state_lock(&h.server.state);
+    assert_eq!(state.block_part_409_rejections, vec![(NAME.into(), 1)]);
+    assert_eq!(state.block_part_ticket_bodies.iter().filter(|body| body["part_number"] == 1).count(), 2,
+        "only rejected part one receives a fresh ticket");
+    for part in [2, 3] {
+        assert_eq!(state.block_part_ticket_bodies.iter().filter(|body| body["part_number"] == part).count(), 1);
+    }
+    assert_eq!(state.block_part_uploads.len(), 3, "one rejected body plus three acknowledged part bodies");
+    assert_eq!(state.block_merge_uploads.len(), 1);
+    assert_eq!(state.commits.iter().filter(|commit| commit.name == NAME).count(), 1,
+        "the retry publishes one final business commit");
+    assert!(state.protocol_errors.is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_single_file_multipart_puts_overlap_and_merge_exact_bytes() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let large = synthetic_block_bytes(21_309 * 1024, 151);
+    h.write_local("Root/parallel-block.exe", &large);
+    state_lock(&h.server.state).block_max_parts = 3;
+    let (_, part_count) = block_test_geometry_with_max_parts(large.len() as u64, 3).unwrap();
+    let expected_names: Vec<String> = (1..=part_count).map(|part| format!("parallel-block.exe part {part}")).collect();
+    let expected_name_refs: Vec<&str> = expected_names.iter().map(String::as_str).collect();
+    let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, part_count as usize, None);
+
+    let mut sync = owned_block_sync(&h);
+    sync.set_transfer_limits(cloudsync::transfer::Limits { files: 2, threads_per_file: 2, threshold_mib: 4, growth: 2 }).unwrap();
+    sync.sync(false).unwrap();
+
+    let snapshot = probe.snapshot();
+    assert_transfer_names(&snapshot, &expected_name_refs);
+    assert_eq!(snapshot.peak_batch, 2, "both multipart storage PUTs must be in flight at once");
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.block_part_uploads.len(), part_count as usize, "every issued multipart part reaches storage");
+    assert_eq!(st.block_merge_uploads.len(), 1);
+    assert_eq!(st.commits.iter().filter(|commit| commit.name == "parallel-block.exe").count(), 1);
+    drop(st);
+    assert_eq!(h.server.child(ROOT_ID, "parallel-block.exe").unwrap().content, large,
+        "the server's independently validated part merge must equal the original source bytes");
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_206_ranges_overlap_and_reassemble_exact_bytes() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let large = synthetic_block_bytes(11_518 * 1024, 173);
+    let file_id = h.server.fixture_add_file(ROOT_ID, "parallel-range.jpg", &large);
+    let probe = install_transfer_probe(&h, TransferRoute::DownloadRange, 3, 3, None);
+
+    let mut sync = h.open();
+    sync.set_transfer_limits(cloudsync::transfer::Limits { files: 2, threads_per_file: 3, threshold_mib: 4, growth: 2 }).unwrap();
+    sync.sync(false).unwrap();
+
+    let snapshot = probe.snapshot();
+    assert_eq!(snapshot.entered, 3, "the 11.5 MiB object must use three <=4 MiB range reads: {snapshot:?}");
+    assert_eq!(snapshot.completed, 3);
+    assert!(!snapshot.timed_out, "multiple 206 responses did not overlap: {snapshot:?}");
+    assert_eq!(snapshot.peak_batch, 3, "all three partial GET requests must be in flight together");
+    let got: BTreeSet<_> = snapshot.names.iter().cloned().collect();
+    assert_eq!(got.len(), 3, "each range request must cover a distinct byte range");
+    assert!(got.iter().all(|name| name.starts_with("parallel-range.jpg bytes=")), "unexpected range labels: {got:?}");
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.partial_blob_downloads.len(), 3);
+    assert!(st.partial_blob_downloads.iter().all(|(id, _, _, total)| *id == file_id && *total == large.len() as u64));
+    let mut ranges = st.partial_blob_downloads.iter().map(|(_, start, end, _)| (*start, *end)).collect::<Vec<_>>();
+    ranges.sort_unstable();
+    assert_eq!(ranges.first().map(|range| range.0), Some(0));
+    assert_eq!(ranges.last().map(|range| range.1), Some(large.len() as u64 - 1));
+    assert!(ranges.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0), "partial responses must cover the object once without gaps or overlaps: {ranges:?}");
+    drop(st);
+    assert_eq!(h.read_local("Root/parallel-range.jpg"), large, "reassembled local bytes must exactly match the mock object");
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_range_rejection_falls_back_to_one_complete_stream() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let large = synthetic_block_bytes(11_518 * 1024, 181);
+    h.server.fixture_add_file(ROOT_ID, "range-fallback.jpg", &large);
+    state_lock(&h.server.state).range_not_supported = true;
+
+    let mut sync = h.open();
+    sync.set_transfer_limits(cloudsync::transfer::Limits { files: 2, threads_per_file: 3, threshold_mib: 4, growth: 2 }).unwrap();
+    sync.sync(false).unwrap();
+
+    assert_eq!(h.read_local("Root/range-fallback.jpg"), large, "a server that ignores Range must still deliver the complete object exactly");
+    let st = state_lock(&h.server.state);
+    assert!(st.partial_blob_downloads.is_empty(), "the fixture did not send a valid 206 response");
+    let blob_requests: Vec<_> = st.requests.iter().filter(|request| request.path.starts_with("/blob/")).collect();
+    assert!(blob_requests.iter().any(|request| request.range.is_some()), "the test must encounter a server that ignores Range");
+    assert_eq!(blob_requests.iter().filter(|request| request.range.is_none()).count(), 1,
+        "after the 200 response rejects segmentation, exactly one full-object stream must be used");
+    assert!(st.protocol_errors.is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_block_part_persistent_409_stops_before_merge() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let large = synthetic_block_bytes(21_309 * 1024, 239);
+    h.write_local("Root/part-409-always.exe", &large);
+    {
+        let mut st = state_lock(&h.server.state);
+        st.block_max_parts = 3;
+        st.block_part_409_always = Some(("part-409-always.exe".into(), 1));
+    }
+    let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, 2, None);
+
+    let mut sync = owned_block_sync(&h);
+    sync.set_transfer_limits(cloudsync::transfer::Limits { files: 1, threads_per_file: 2, threshold_mib: 4, growth: 2 }).unwrap();
+    assert!(sync.sync(false).is_err(), "a repeated 409 must stop the block upload");
+
+    let snapshot = probe.snapshot();
+    assert_eq!(snapshot.entered, 3, "the initial pair plus one retry must be the only requests: {snapshot:?}");
+    assert_eq!(snapshot.completed, 3);
+    assert_eq!(snapshot.peak_batch, 2);
+    assert_eq!(snapshot.peak_after_409, 1);
+    assert!(!snapshot.timed_out);
+    let st = state_lock(&h.server.state);
+    assert_eq!(st.block_part_409_rejections, vec![
+        ("part-409-always.exe".into(), 1), ("part-409-always.exe".into(), 1),
+    ]);
+    assert_eq!(st.block_part_ticket_bodies.iter().filter(|body| body["part_number"] == 1).count(), 2,
+        "persistent 409 gets one refreshed ticket, not an unbounded retry loop");
+    assert_eq!(st.block_part_ticket_bodies.iter().filter(|body| body["part_number"] == 2).count(), 1);
+    assert_eq!(st.block_part_uploads.len(), 1, "only the other first-batch part can be accepted");
+    assert!(st.block_merge_bodies.is_empty(), "a persistent 409 cannot request merge");
+    assert!(st.block_merge_uploads.is_empty());
+    assert!(st.commits.is_empty());
+    assert!(st.pending.is_empty());
+    assert!(st.nodes.values().all(|node| node.name != "part-409-always.exe"));
+    assert!(st.protocol_errors.is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_block_part_disconnect_never_merges_or_commits() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let large = synthetic_block_bytes(21_309 * 1024, 191);
+    h.write_local("Root/interrupted-block.exe", &large);
+    state_lock(&h.server.state).block_max_parts = 3;
+    let (_, part_count) = block_test_geometry_with_max_parts(large.len() as u64, 3).unwrap();
+    assert!(part_count >= 2, "fixture needs at least two parts to overlap");
+    state_lock(&h.server.state).block_disconnect_part_storage_once = Some(("interrupted-block.exe".into(), 2));
+    let probe = install_transfer_probe(&h, TransferRoute::BlockPart, 2, 2, None);
+
+    let mut sync = owned_block_sync(&h);
+    sync.set_transfer_limits(cloudsync::transfer::Limits { files: 2, threads_per_file: 2, threshold_mib: 4, growth: 2 }).unwrap();
+    assert!(sync.sync(false).is_err(), "one part storage disconnect must stop multipart publication");
+
+    let snapshot = probe.snapshot();
+    assert_eq!(snapshot.entered, 2, "two part PUTs should have been sent together before the interruption: {snapshot:?}");
+    assert_eq!(snapshot.completed, 2);
+    assert!(!snapshot.timed_out);
+    assert_eq!(snapshot.peak_batch, 2);
+    let st = state_lock(&h.server.state);
+    assert!(st.block_merge_bodies.is_empty(), "interrupted parts must never request merge");
+    assert!(st.block_merge_uploads.is_empty(), "interrupted parts must never publish merged storage");
+    assert!(st.commits.is_empty(), "an incomplete block object must never reach commit");
+    assert!(st.nodes.values().all(|node| node.name != "interrupted-block.exe"));
+    assert!(st.protocol_errors.is_empty());
+    drop(st);
+
+    let journal_path = fs::read_dir(&h.state).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .find(|path| path.file_name().and_then(|value| value.to_str()).is_some_and(|name|
+            name.starts_with("wps-block-session-") && name.ends_with(".json")))
+        .expect("interrupted multipart upload retains its private evidence journal");
+    let journal = fs::read(&journal_path).unwrap();
+    let mut records = Vec::new();
+    for line in journal.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+        records.push(serde_json::from_slice::<Value>(line).expect("complete durable block journal record"));
+    }
+    assert!(!records.is_empty());
+    assert!(records.iter().any(|record| record["phase"] == "parts-armed"
+        || record["phase"] == "part-send-armed" || record["phase"] == "part-observed"),
+        "the journal must preserve the interrupted pre-merge attempt");
+    assert!(records.iter().all(|record| record["phase"] != "merge-ticket-armed" && record["phase"] != "merge-send-armed"),
+        "an interrupted part journal cannot claim merge started");
+    assert!(records.iter().any(|record| record["phase"] == "created"
+        && record["session"]["upload_id"].as_str().is_some_and(|value| !value.is_empty())),
+        "the retained receipt must identify its local block session");
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_small_file_upload_stays_single_direct_put() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let small = synthetic_block_bytes(32 * 1024, 197);
+    h.write_local("Root/small-direct.txt", &small);
+    let probe = install_transfer_probe(&h, TransferRoute::Upload, 1, 1, None);
+
+    let mut sync = owned_block_sync(&h);
+    sync.set_parallelism(4).unwrap();
+    sync.sync(false).unwrap();
+
+    let snapshot = probe.snapshot();
+    assert_transfer_names(&snapshot, &["small-direct.txt"]);
+    assert_eq!(snapshot.peak_batch, 1, "a small file must remain one direct PUT, not fan out into parts");
+    let st = state_lock(&h.server.state);
+    assert!(st.block_create_bodies.is_empty());
+    assert!(st.block_part_uploads.is_empty());
+    assert_eq!(st.create_update_bodies.len(), 1);
+    assert_eq!(st.commits.iter().filter(|commit| commit.name == "small-direct.txt").count(), 1);
+    drop(st);
+    assert_eq!(h.server.child(ROOT_ID, "small-direct.txt").unwrap().content, small);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_uploads_are_in_flight_and_one_failure_does_not_starve_siblings() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let files = [
+        ("Root/parallel-a.txt", b"parallel upload alpha".to_vec()),
+        ("Root/parallel-b-fails.txt", b"parallel upload bravo".to_vec()),
+        ("Root/parallel-c.txt", b"parallel upload charlie".to_vec()),
+    ];
+    for (path, bytes) in &files { h.write_local(path, bytes); }
+    let probe = install_transfer_probe(&h, TransferRoute::Upload, 3, 3, Some("parallel-b-fails.txt"));
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_parallelism(3).unwrap();
+    let result = sync.sync(false);
+    assert!(result.is_err(), "one explicit upload HTTP 400 must remain visible after sibling work finishes");
+    let snapshot = probe.snapshot();
+    assert_three_transfer_names(&snapshot, &["parallel-a.txt", "parallel-b-fails.txt", "parallel-c.txt"]);
+    assert_eq!(snapshot.peak_batch, 3, "all three PUT /upload requests must be open together");
+    assert!(h.server.child(ROOT_ID, "parallel-a.txt").is_some());
+    assert!(h.server.child(ROOT_ID, "parallel-b-fails.txt").is_none(), "the rejected file must not commit");
+    assert!(h.server.child(ROOT_ID, "parallel-c.txt").is_some());
+    assert_eq!(h.server.commits().len(), 2, "the two successful siblings commit despite one file error");
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_equal_size_parallel_partial_failure_reopens_only_unsettled_file() {
+    const TEST: &str = "owned_loopback_equal_size_parallel_partial_failure_reopens_only_unsettled_file";
+    const CHILD_ENV: &str = "CLOUDSYNC_EQUAL_SIZE_PARTIAL_FAILURE_CHILD";
+    let paths = [
+        "Root/equal-a.bin",
+        "Root/equal-b-fails.bin",
+        "Root/equal-c.bin",
+    ];
+    let failed_path = paths[1];
+    let size = 2 * 1024 * 1024 + 137;
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 equal-size partial failure output");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "equal-size partial failure child failed: {stderr}\n{stdout}");
+        let parse_events = |text: &str| {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("TRANSFER "))
+                .map(|line| serde_json::from_str::<Value>(line).expect("typed transfer event"))
+                .collect::<Vec<_>>()
+        };
+        let first = parse_events(marked_output_section(&stdout, "BEGIN_EQUAL_SIZE_PARTIAL_FIRST", "END_EQUAL_SIZE_PARTIAL_FIRST"));
+        let reopened = parse_events(marked_output_section(&stdout, "BEGIN_EQUAL_SIZE_PARTIAL_REOPEN", "END_EQUAL_SIZE_PARTIAL_REOPEN"));
+        for path in paths {
+            let events = first.iter().filter(|event| event["path"].as_str().is_some_and(|value| value.replace('\\', "/") == path)).collect::<Vec<_>>();
+            assert!(!events.is_empty(), "missing first-pass transfer for {path}: {first:?}");
+            assert_eq!(events[0]["phase"], "start", "missing start for {path}: {events:?}");
+            assert_eq!(events[0]["direction"], "upload");
+            assert_eq!(events[0]["total_bytes"], json!(size as u64), "equal-size request plan drifted for {path}");
+            assert!(events.iter().any(|event| event["phase"] == "progress"
+                && event["completed_bytes"].as_u64().is_some_and(|done| done > 0)),
+                "missing real byte progress for {path}: {events:?}");
+            if path == failed_path {
+                assert!(events.iter().any(|event| event["phase"] == "error"), "failed file was not reported as an error: {events:?}");
+                assert!(!events.iter().any(|event| event["phase"] == "complete"), "failed file must not be reported as complete: {events:?}");
+            } else {
+                let complete = events.iter().find(|event| event["phase"] == "complete")
+                    .unwrap_or_else(|| panic!("successful sibling did not settle: {events:?}"));
+                assert_eq!(complete["completed_bytes"], json!(size as u64));
+                assert_eq!(complete["total_bytes"], json!(size as u64));
+            }
+        }
+        let retried = reopened.iter().filter(|event| event["path"].as_str().is_some_and(|value| value.replace('\\', "/") == failed_path)).collect::<Vec<_>>();
+        assert!(!retried.is_empty(), "the unresolved file did not retry after reopen: {reopened:?}");
+        assert!(retried.iter().any(|event| event["phase"] == "complete"
+            && event["completed_bytes"] == json!(size as u64)
+            && event["total_bytes"] == json!(size as u64)), "retry did not complete with exact byte totals: {retried:?}");
+        for path in [paths[0], paths[2]] {
+            assert!(!reopened.iter().any(|event| event["path"].as_str().is_some_and(|value| value.replace('\\', "/") == path)),
+                "settled sibling was falsely reported as a new upload after reopen: {reopened:?}");
+        }
+        return;
+    }
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let contents = [
+        synthetic_block_bytes(size, 17),
+        synthetic_block_bytes(size, 43),
+        synthetic_block_bytes(size, 89),
+    ];
+    assert!(contents.iter().all(|bytes| bytes.len() == size));
+    for (path, bytes) in paths.iter().zip(&contents) { h.write_local(path, bytes); }
+    let probe = install_transfer_probe(&h, TransferRoute::Upload, 3, 3, Some("equal-b-fails.bin"));
+
+    println!("BEGIN_EQUAL_SIZE_PARTIAL_FIRST");
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("open owned reported equal-size WPS fixture");
+    sync.set_parallelism(3).unwrap();
+    assert!(sync.sync(false).is_err(), "the explicit HTTP 400 must remain visible after all siblings drain");
+    println!("END_EQUAL_SIZE_PARTIAL_FIRST");
+
+    let snapshot = probe.snapshot();
+    assert_eq!(snapshot.entered, 3, "all same-size files must issue one upload request: {snapshot:?}");
+    assert_eq!(snapshot.completed, 3);
+    assert_eq!(snapshot.peak_batch, 3, "all three equal-size uploads must overlap: {snapshot:?}");
+    assert!(!snapshot.timed_out, "equal-size uploads missed the in-flight barrier: {snapshot:?}");
+    assert_eq!(snapshot.names.iter().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([
+        "equal-a.bin".to_owned(), "equal-b-fails.bin".to_owned(), "equal-c.bin".to_owned(),
+    ]));
+    for index in [0usize, 2] {
+        let name = paths[index].rsplit('/').next().unwrap();
+        assert_eq!(h.server.child(ROOT_ID, name).unwrap().content, contents[index], "successful equal-size sibling content drifted: {name}");
+    }
+    assert!(h.server.child(ROOT_ID, "equal-b-fails.bin").is_none(), "failed equal-size item must not commit");
+    let initial_rows = baseline_rows(&h.state);
+    assert!(initial_rows.contains_key(paths[0]) && initial_rows.contains_key(paths[2]));
+    assert!(!initial_rows.contains_key(failed_path), "failed item must not acquire a settled baseline");
+    assert_eq!(h.server.commits().iter().map(|commit| commit.name.as_str()).collect::<BTreeSet<_>>(),
+        BTreeSet::from(["equal-a.bin", "equal-c.bin"]));
+
+    drop(sync);
+    state_lock(&h.server.state).transfer_probe = None;
+    println!("BEGIN_EQUAL_SIZE_PARTIAL_REOPEN");
+    let mut reopened = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("reopen owned reported equal-size WPS fixture");
+    reopened.set_parallelism(3).unwrap();
+    reopened.sync(false).expect("retry only the unresolved equal-size file");
+    println!("END_EQUAL_SIZE_PARTIAL_REOPEN");
+
+    for (path, bytes) in paths.iter().zip(&contents) {
+        assert_eq!(h.server.child(ROOT_ID, path.rsplit('/').next().unwrap()).unwrap().content, *bytes,
+            "reopened equal-size batch content mismatch for {path}");
+    }
+    let rows = baseline_rows(&h.state);
+    assert!(paths.iter().all(|path| rows.contains_key(*path)), "all files must have settled baselines after the retry");
+    let state = state_lock(&h.server.state);
+    assert_eq!(state.create_update_bodies.iter().filter(|body| body["name"] == "equal-a.bin").count(), 1,
+        "successful first-pass sibling must not be ticketed again");
+    assert_eq!(state.create_update_bodies.iter().filter(|body| body["name"] == "equal-c.bin").count(), 1,
+        "successful first-pass sibling must not be ticketed again");
+    assert_eq!(state.create_update_bodies.iter().filter(|body| body["name"] == "equal-b-fails.bin").count(), 2,
+        "only the unresolved item receives a fresh retry ticket");
+    assert_eq!(state.commits.iter().filter(|commit| commit.name == "equal-a.bin").count(), 1);
+    assert_eq!(state.commits.iter().filter(|commit| commit.name == "equal-c.bin").count(), 1);
+    assert_eq!(state.commits.iter().filter(|commit| commit.name == "equal-b-fails.bin").count(), 1);
+    assert!(state.protocol_errors.is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_downloads_are_in_flight_for_three_remote_siblings() {
+    let h = Harness::with_server(MockWps::start_empty_concurrent());
+    let files = [
+        ("parallel-a.txt", b"parallel download alpha".to_vec()),
+        ("parallel-b.txt", b"parallel download bravo".to_vec()),
+        ("parallel-c.txt", b"parallel download charlie".to_vec()),
+    ];
+    for (name, bytes) in &files { h.server.fixture_add_file(ROOT_ID, name, bytes); }
+    let probe = install_transfer_probe(&h, TransferRoute::Download, 3, 3, None);
+    let mut sync = h.open();
+    sync.set_parallelism(3).unwrap();
+    sync.sync(false).unwrap();
+    let snapshot = probe.snapshot();
+    assert_three_transfer_names(&snapshot, &["parallel-a.txt", "parallel-b.txt", "parallel-c.txt"]);
+    assert_eq!(snapshot.peak_batch, 3, "all three GET /blob requests must remain in flight together");
+    for (name, bytes) in files { assert_eq!(h.read_local(&format!("Root/{name}")), bytes); }
+    assert_eq!(h.server.blob_downloads().len(), 3);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_parallel_transfer_limit_two_caps_in_flight_http_batches() {
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let files = [
+        ("Root/limit-a.txt", b"parallel cap alpha".to_vec()),
+        ("Root/limit-b.txt", b"parallel cap bravo".to_vec()),
+        ("Root/limit-c.txt", b"parallel cap charlie".to_vec()),
+    ];
+    for (path, bytes) in &files { h.write_local(path, bytes); }
+    let probe = install_transfer_probe(&h, TransferRoute::Upload, 2, 3, None);
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_parallelism(2).unwrap();
+    sync.sync(false).unwrap();
+    let snapshot = probe.snapshot();
+    assert_three_transfer_names(&snapshot, &["limit-a.txt", "limit-b.txt", "limit-c.txt"]);
+    assert_eq!(snapshot.peak_batch, 2, "the configured two-worker limit must cap HTTP requests in flight");
+    assert_eq!(h.server.commits().len(), 3);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_three_synthetic_exe_batch_parallel_progress_reopens_quietly() {
+    const TEST: &str = "owned_loopback_three_synthetic_exe_batch_parallel_progress_reopens_quietly";
+    const CHILD_ENV: &str = "CLOUDSYNC_SYNTHETIC_EXE_BATCH_CHILD";
+    let sizes = [21_309usize * 1024, 5_888usize * 1024, 60_231usize * 1024];
+    let paths = [
+        "Root/arke-0.15.1-setup.exe",
+        "Root/VisualStudioSetup.exe",
+        "Root/webmux-0.24.1-dev.46-setup-windows.exe",
+    ];
+
+    if std::env::var_os(CHILD_ENV).is_none() {
+        use std::process::Command;
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 synthetic EXE test output");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "owned synthetic EXE child failed: {stderr}\n{stdout}");
+        let events = |text: &str| text.lines().filter_map(|line| line.strip_prefix("TRANSFER "))
+            .map(|line| serde_json::from_str::<Value>(line).expect("typed transfer progress event"))
+            .collect::<Vec<_>>();
+        let first = events(marked_output_section(&stdout, "BEGIN_SYNTHETIC_EXE_FIRST", "END_SYNTHETIC_EXE_FIRST"));
+        let reopened_output = marked_output_section(&stdout, "BEGIN_SYNTHETIC_EXE_REOPEN", "END_SYNTHETIC_EXE_REOPEN");
+        let reopen = events(reopened_output);
+        for (path, size) in paths.iter().zip(sizes) {
+            let own = first.iter().filter(|event| event["path"].as_str().is_some_and(|value|
+                value.replace('\\', "/") == *path)).collect::<Vec<_>>();
+            assert!(!own.is_empty(), "missing upload progress for {path}: {first:?}");
+            assert_eq!(own[0]["phase"], "start", "missing start event for {path}: {own:?}");
+            assert_eq!(own[0]["direction"], "upload");
+            assert_eq!(own[0]["completed_bytes"], 0);
+            assert_eq!(own[0]["total_bytes"], json!(size as u64));
+            assert!(own.iter().any(|event| event["phase"] == "progress"
+                && event["completed_bytes"].as_u64().is_some_and(|done| done > 0)
+                && event["total_bytes"] == json!(size as u64)),
+                "missing positive actual byte progress for {path}: {own:?}");
+            let complete = own.iter().find(|event| event["phase"] == "complete")
+                .unwrap_or_else(|| panic!("upload did not settle for {path}: {own:?}"));
+            assert_eq!(complete["completed_bytes"], json!(size as u64));
+            assert_eq!(complete["total_bytes"], json!(size as u64));
+        }
+        assert!(reopen.is_empty(), "unchanged reopen must not emit upload progress: {reopen:?}");
+        assert!(reopened_output.contains("SYNC OK") || reopened_output.contains("SYNC SUMMARY"),
+            "unchanged reopen did not settle cleanly: {stdout}");
+        return;
+    }
+
+    // These are inert, deterministic byte arrays with .exe filenames only;
+    // nothing is downloaded, parsed, or executed as a Windows program.
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    let contents = [
+        synthetic_block_bytes(sizes[0], 31),
+        synthetic_block_bytes(sizes[1], 47),
+        synthetic_block_bytes(sizes[2], 59),
+    ];
+    for (path, bytes) in paths.iter().zip(&contents) { h.write_local(path, bytes); }
+    {
+        let mut state = state_lock(&h.server.state);
+        state.block_max_parts = 4;
+        state.current_kso = Some("fixture-fixed".into());
+        for index in [0usize, 2] {
+            let name = paths[index].rsplit('/').next().unwrap().to_owned();
+            let bytes = Arc::new(contents[index].clone());
+            state.block_precomputed_samples.insert(name, Arc::new(PrecomputedBlockSample {
+                sha1: sha1_hex(bytes.as_slice()),
+                sha256: sha256_hex(bytes.as_slice()),
+                bytes,
+            }));
+        }
+    }
+    let (_, arke_parts) = block_test_geometry_with_max_parts(sizes[0] as u64, 4).unwrap();
+    let (_, webmux_parts) = block_test_geometry_with_max_parts(sizes[2] as u64, 4).unwrap();
+    assert_eq!(arke_parts, 3);
+    assert_eq!(webmux_parts, 4);
+    let probe = TransferProbe::upload_ticket_batch(&[
+        "arke-0.15.1-setup.exe part 1",
+        "VisualStudioSetup.exe",
+        "webmux-0.24.1-dev.46-setup-windows.exe part 1",
+        "webmux-0.24.1-dev.46-setup-windows.exe part 2",
+    ]);
+    state_lock(&h.server.state).transfer_probe = Some(probe.clone());
+    let defaults = cloudsync::transfer::limits();
+    assert_eq!(defaults.files, 4, "the test intentionally exercises default file parallelism");
+    assert_eq!(defaults.threads_for(sizes[0] as u64), 1);
+    assert_eq!(defaults.threads_for(sizes[2] as u64), 2,
+        "60,231 KiB uses the unmodified default per-file worker schedule");
+
+    println!("BEGIN_SYNTHETIC_EXE_FIRST");
+    let mut sync = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("open owned reported WPS loopback fixture");
+    sync.sync(false).expect("first synthetic EXE batch upload");
+    println!("END_SYNTHETIC_EXE_FIRST");
+
+    let snapshot = probe.snapshot();
+    let expected_names = [
+        "arke-0.15.1-setup.exe part 1", "arke-0.15.1-setup.exe part 2", "arke-0.15.1-setup.exe part 3",
+        "VisualStudioSetup.exe",
+        "webmux-0.24.1-dev.46-setup-windows.exe part 1", "webmux-0.24.1-dev.46-setup-windows.exe part 2",
+        "webmux-0.24.1-dev.46-setup-windows.exe part 3", "webmux-0.24.1-dev.46-setup-windows.exe part 4",
+    ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
+    assert_eq!(snapshot.entered, expected_names.len(), "every direct/multipart request was observed: {snapshot:?}");
+    assert_eq!(snapshot.completed, expected_names.len(), "all in-flight uploads drained: {snapshot:?}");
+    assert_eq!(snapshot.names.iter().cloned().collect::<BTreeSet<_>>(), expected_names,
+        "the request paths must map to all three exact EXE names and expected part numbers");
+    assert!(!snapshot.timed_out, "upload ticket requests did not overlap in one batch: {snapshot:?}");
+    assert_eq!(snapshot.peak_batch, 4, "three file tickets plus two webmux part tickets must overlap: {snapshot:?}");
+    let barrier_names = snapshot.barrier_names.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    assert_eq!(barrier_names, BTreeSet::from([
+        "arke-0.15.1-setup.exe part 1", "VisualStudioSetup.exe",
+        "webmux-0.24.1-dev.46-setup-windows.exe part 1", "webmux-0.24.1-dev.46-setup-windows.exe part 2",
+    ]), "the first simultaneous control-plane batch must include both webmux parts and both sibling files");
+
+    for (path, bytes) in paths.iter().zip(&contents) {
+        assert_eq!(h.server.child(ROOT_ID, path.rsplit('/').next().unwrap()).unwrap().content, *bytes,
+            "remote content must equal the deterministic local bytes for {path}");
+        assert_eq!(h.read_local(path), *bytes);
+    }
+    {
+        let state = state_lock(&h.server.state);
+        assert_eq!(state.block_create_bodies.len(), 2);
+        let created = state.block_create_bodies.iter().map(|body| body["name"].as_str().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(created, BTreeSet::from(["arke-0.15.1-setup.exe", "webmux-0.24.1-dev.46-setup-windows.exe"]));
+        for name in ["arke-0.15.1-setup.exe", "webmux-0.24.1-dev.46-setup-windows.exe"] {
+            let body = state.block_create_bodies.iter().find(|body| body["name"] == name).unwrap();
+            let expected = state.block_precomputed_samples.get(name).unwrap();
+            assert_eq!(body["hash"], expected.sha1, "block create source digest must match the precomputed synthetic bytes for {name}");
+        }
+        assert_eq!(state.block_part_uploads.len(), arke_parts as usize + webmux_parts as usize);
+        assert_eq!(state.block_merge_uploads.len(), 2);
+        assert_eq!(state.create_update_bodies.len(), 1, "5,888 KiB VisualStudioSetup.exe stays on direct upload");
+        assert_eq!(state.commits.len(), 3);
+        for (path, bytes) in paths.iter().zip(&contents) {
+            assert_eq!(state.commits.iter().filter(|commit| commit.name == path.rsplit('/').next().unwrap()).count(), 1);
+            assert!(baseline_rows(&h.state).get(*path).is_some_and(|row| row["size"] == json!(bytes.len() as u64)),
+                "verified baseline must settle the exact byte count for {path}");
+        }
+        assert!(state.protocol_errors.is_empty(), "synthetic upload protocol errors: {:?}", state.protocol_errors);
+    }
+    let prior = {
+        let state = state_lock(&h.server.state);
+        (state.block_create_bodies.len(), state.block_part_uploads.len(), state.block_merge_uploads.len(),
+            state.create_update_bodies.len(), state.commits.len())
+    };
+    drop(sync);
+    println!("BEGIN_SYNTHETIC_EXE_REOPEN");
+    let mut reopened = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
+        .expect("reopen owned reported WPS loopback fixture");
+    reopened.sync(false).expect("unchanged synthetic EXE batch reopen");
+    println!("END_SYNTHETIC_EXE_REOPEN");
+    let state = state_lock(&h.server.state);
+    assert_eq!((state.block_create_bodies.len(), state.block_part_uploads.len(), state.block_merge_uploads.len(),
+        state.create_update_bodies.len(), state.commits.len()), prior,
+        "reopen must not re-ticket, re-upload, merge, or commit unchanged EXEs");
+    assert_eq!(probe.snapshot().entered, expected_names.len(), "reopen must issue no further upload requests");
+    assert!(state.protocol_errors.is_empty());
+}
+
+#[cfg(feature = "owned-wps-loopback-fixture")]
+#[test]
+fn owned_loopback_extension_rules_map_file_names_only_and_survive_rename_reopen() {
+    use cloudsync::extension_rules::SuffixRules;
+
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    h.write_local("Root/Package.EXE/inside.txt", b"folder stays literal");
+    h.write_local("Root/x.EXE", b"extension mapped content");
+    h.write_local("Root/setup.MSI", b"second mapped extension");
+
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_extension_rules(SuffixRules::parse("exe=csy,msi=csy").unwrap()).unwrap();
+    sync.sync(false).expect("upload through extension mapping");
+
+    let folder = h.server.child(ROOT_ID, "Package.EXE").expect("folder name must stay literal");
+    assert!(folder.is_folder);
+    assert_eq!(h.server.child(folder.id, "inside.txt").unwrap().content, b"folder stays literal");
+    assert_eq!(h.server.child(ROOT_ID, "x.EXE.csy").unwrap().content, b"extension mapped content");
+    assert_eq!(h.server.child(ROOT_ID, "setup.MSI.csy").unwrap().content, b"second mapped extension");
+    assert!(h.server.child(ROOT_ID, "x.EXE").is_none());
+
+    std::fs::rename(h.root.join("Root/x.EXE"), h.root.join("Root/y.EXE")).unwrap();
+    sync.sync(false).expect("renamed mapped file should settle");
+    assert!(h.server.child(ROOT_ID, "x.EXE.csy").is_none(), "old mapped name should be removed after a local rename");
+    assert_eq!(h.server.child(ROOT_ID, "y.EXE.csy").unwrap().content, b"extension mapped content");
+    let creates_before_reopen = state_lock(&h.server.state).create_update_bodies.len();
+    drop(sync);
+
+    let mut reopened = h.open_parallel_no_rapid();
+    reopened.set_extension_rules(SuffixRules::parse("exe=csy,msi=csy").unwrap()).unwrap();
+    reopened.sync(false).expect("unchanged mapped name should settle on reopen");
+    assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_before_reopen,
+        "reopen must not issue another upload ticket for the mapped file");
+
+    let escaped = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&escaped.server.state).current_kso = Some("fixture-fixed".into());
+    escaped.write_local("Root/x.EXE", b"mapped file");
+    escaped.write_local("Root/x.EXE.csy", b"literal extension-like name");
+    let mut mapped = escaped.open_parallel_no_rapid();
+    mapped.set_extension_rules(SuffixRules::parse("exe=csy").unwrap()).unwrap();
+    mapped.sync(false).expect("literal extension-like names should escape reversibly");
+    assert_eq!(escaped.server.child(ROOT_ID, "x.EXE.csy").unwrap().content, b"mapped file");
+    assert_eq!(escaped.server.child(ROOT_ID, "x.EXE.csy.csy").unwrap().content, b"literal extension-like name");
+    let escaped_tickets = state_lock(&escaped.server.state).create_update_bodies.len();
+    drop(mapped);
+    let mut escaped_reopen = escaped.open_parallel_no_rapid();
+    escaped_reopen.set_extension_rules(SuffixRules::parse("exe=csy").unwrap()).unwrap();
+    escaped_reopen.sync(false).expect("both escaped names should remain stable on reopen");
+    assert_eq!(state_lock(&escaped.server.state).create_update_bodies.len(), escaped_tickets,
+        "reopen must not resubmit either escaped file");
+
+    let conflicting_remote = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&conflicting_remote.server.state).current_kso = Some("fixture-fixed".into());
+    conflicting_remote.server.fixture_add_file(ROOT_ID, "x.EXE", b"unmapped remote name");
+    conflicting_remote.server.fixture_add_file(ROOT_ID, "x.EXE.csy", b"mapped remote name");
+    let mut blocked = conflicting_remote.open_parallel_no_rapid();
+    blocked.set_extension_rules(SuffixRules::parse("exe=csy").unwrap()).unwrap();
+    assert!(blocked.sync(false).is_err(), "remote names that project to one logical path must be rejected");
+    assert_eq!(conflicting_remote.server.child(ROOT_ID, "x.EXE").unwrap().content, b"unmapped remote name");
+    assert_eq!(conflicting_remote.server.child(ROOT_ID, "x.EXE.csy").unwrap().content, b"mapped remote name");
+    assert!(conflicting_remote.server.commits().is_empty(), "remote projection conflict must not publish a write");
 }

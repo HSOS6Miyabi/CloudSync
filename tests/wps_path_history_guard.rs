@@ -25,8 +25,8 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
     // HKCU or the user application's real LOCALAPPDATA registry.
     let prior = std::env::var_os("LOCALAPPDATA");
     std::env::set_var("LOCALAPPDATA", &appdata);
-    cloudsync::workspaces::Registry::user().unwrap()
-        .register("fixture", &root, &state, "wps", false).unwrap();
+    let registry=cloudsync::workspaces::Registry::user().unwrap();
+    registry.register("fixture", &root, &state, "wps", false).unwrap();
     match prior {
         Some(value) => std::env::set_var("LOCALAPPDATA", value),
         None => std::env::remove_var("LOCALAPPDATA"),
@@ -39,7 +39,7 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
         })).unwrap(),
     ).unwrap();
 
-    let invoke = |profile: &str, path: &Path| {
+    let isolated = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
         command.env_clear().env("LOCALAPPDATA", &appdata);
         // The test child must not inherit a user's authenticated session.
@@ -48,7 +48,10 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
                 command.env(key, value);
             }
         }
-        let output = command.args(["wps-path-history", "--profile", profile,"--path"])
+        command
+    };
+    let invoke = |profile: &str, path: &Path| {
+        let output = isolated().args(["wps-path-history", "--profile", profile,"--path"])
             .arg(path).arg("--storage").arg(&config).arg("list")
             .output().unwrap();
         assert!(!output.status.success(), "unproven path was accepted");
@@ -70,7 +73,20 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
 
     // A path that is genuinely contained in the registered workspace still
     // may not be used unless its synced baseline identity is proven.
-    let missing=invoke("fixture",&file);assert!(missing.contains("No synchronized WPS version is available"), "{missing}");let connection=rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
+    let missing=invoke("fixture",&file);assert!(missing.contains("No synchronized WPS version is available"), "{missing}");
+    // Keep both instance locks, the active desktop lease and a WAL writer
+    // alive across the actual CLI calls. No real WPS credentials or network.
+    let _lease=registry.admit_desktop_profile("fixture").unwrap();
+    let _owner=cloudsync::model::Workspace::open(&root,&state).unwrap();
+    let lookup=isolated().args(["shell-lookup","--path"]).arg(&file).output().unwrap();
+    assert!(lookup.status.success(),"{}",String::from_utf8_lossy(&lookup.stderr));
+    let selected:serde_json::Value=serde_json::from_slice(&lookup.stdout).unwrap();
+    assert_eq!(selected["workspace"]["profile"],"fixture");
+    assert_eq!(selected["relative"],"new.txt");
+    let connection=rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
+    connection.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+    let empty=invoke("fixture",&file);
+    assert!(empty.contains("No synchronized WPS version is available"),"{empty}");
     connection.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL);").unwrap();
     let row=serde_json::json!({
         "kind":"file","hash":"0000000000000000000000000000000000000000000000000000000000000000",
@@ -79,9 +95,20 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
         "fver":1,"remote_mtime":0,"remote_size":10,"fsha":"0000000000000000000000000000000000000000"
     });
     connection.execute("INSERT INTO wps_base VALUES(?1,?2)",rusqlite::params!["new.txt",row.to_string()]).unwrap();
-    drop(connection);
     let changed = invoke("fixture", &file);
     assert!(changed.contains("No synchronized WPS version is available"), "{changed}");
+    let mut current=row.clone();
+    current["hash"]=cloudsync::model::digest(b"local-only").into();
+    connection.execute("UPDATE wps_base SET data=?1",[current.to_string()]).unwrap();
+    connection.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        INSERT INTO wps_meta VALUES('binding','synthetic');
+        BEGIN IMMEDIATE; DELETE FROM wps_base;").unwrap();
+    // Stop at config validation, after checking the last committed snapshot.
+    fs::write(&config,br#"{"backend":"wps","options":{"scope":"invalid-fixture"},"credentials":{}}"#).unwrap();
+    let live = invoke("fixture",&file);
+    assert!(live.contains("WPS option scope"),"{live}");
+    connection.execute_batch("ROLLBACK").unwrap();
+    drop(connection);
 
     let alias=root.join("link.txt");let inside_alias=root.join("inside-alias.txt");
     #[cfg(unix)]

@@ -186,56 +186,66 @@ fn sanitize_single_line(text: &str) -> String {
     out.trim_end().to_owned()
 }
 
-/// Connect to an existing Windows named event pipe as a write-only client.
+/// The desktop owns one write-only IOCP pipe. Only its writer task touches the
+/// connection. Control and terminal frames wait only after releasing the
+/// mode mutex. Intermediate samples never suspend under an attempt's lock.
 #[cfg(windows)]
-fn open_event_pipe(pipe_path: &str) -> Result<std::fs::File> {
-    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+struct DesktopPipe {
+    tx: tokio::sync::mpsc::Sender<(Vec<u8>, tokio::sync::oneshot::Sender<()>)>,
+    failure: std::sync::Arc<OnceLock<String>>,
+}
+
+#[cfg(windows)]
+fn open_event_pipe(pipe_path: &str) -> Result<DesktopPipe> {
+    use std::os::windows::io::AsRawHandle;
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE},
-        System::Pipes::WaitNamedPipeW,
-    };
-
-    const ERROR_PIPE_BUSY: i32 = 231;
-
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    use tokio::{io::AsyncWriteExt, net::windows::named_pipe::ClientOptions};
     validate_event_pipe_name(pipe_path)?;
-    let wide: Vec<u16> = std::ffi::OsStr::new(pipe_path)
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    let runtime = cloudsync_transfer_io::runtime()?;
     let deadline = Instant::now() + Duration::from_secs(2);
-
-    let file = loop {
-        match std::fs::OpenOptions::new().write(true).open(pipe_path) {
-            Ok(file) => break file,
-            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => {
-                let remaining_ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .clamp(10, 250) as u32;
-                let waited = unsafe { WaitNamedPipeW(wide.as_ptr(), remaining_ms) };
-                if waited == 0 {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+    let mut client = loop {
+        let result = {
+            let _entered = runtime.enter();
+            ClientOptions::new().read(false).write(true).open(pipe_path)
+        };
+        match result {
+            Ok(pipe) => break pipe,
+            Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline
+                && (cloudsync_transfer_io::in_task() || tokio::runtime::Handle::try_current().is_err()) => {
+                cloudsync_transfer_io::sleep(Duration::from_millis(15));
             }
-            Err(err) => {
-                return Err(err).with_context(|| format!("connect to event pipe {pipe_path}"));
-            }
+            Err(e) => return Err(e).context("connect to desktop event pipe"),
         }
     };
-
-    let file_type = unsafe { GetFileType(file.as_raw_handle() as HANDLE) };
-    ensure!(
-        file_type == FILE_TYPE_PIPE,
-        "target path is not a Windows named pipe: {pipe_path}"
-    );
-    Ok(file)
+    ensure!(unsafe { GetFileType(client.as_raw_handle()) } == FILE_TYPE_PIPE, "invalid event pipe");
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>,tokio::sync::oneshot::Sender<()>)>(128);
+    let failure = std::sync::Arc::new(OnceLock::new());
+    let failed = failure.clone();
+    runtime.spawn(async move {
+        while let Some((frame, ack)) = rx.recv().await {
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                client.write_all(&frame).await?;
+                client.flush().await
+            }).await;
+            let reason = match result {
+                Ok(Ok(())) => { let _ = ack.send(()); continue; },
+                Ok(Err(e)) => format!("write desktop event frame: {e}"),
+                Err(_) => "desktop event pipe stalled".to_string(),
+            };
+            eprintln!("Binary event pipe IPC failed ({reason}); stdout fallback forbidden");
+            let _ = failed.set(reason);
+            break;
+        }
+    });
+    Ok(DesktopPipe { tx, failure })
 }
 
 enum SinkMode {
     Stdout,
     BinaryPipe(Box<dyn Write + Send>),
+    #[cfg(windows)]
+    Desktop(DesktopPipe),
     /// Fail-closed terminal state entered when `CLOUDSYNC_EVENT_PIPE` fails to
     /// connect or disconnects mid-run. Subsequent protocol writes are dropped
     /// instead of ever falling back to `stdout`.
@@ -277,9 +287,24 @@ impl EventSink {
     }
 
     #[cfg(windows)]
-    fn set_binary_writer<W: Write + Send + 'static>(&self, writer: W) {
+    fn set_desktop_pipe(&self, pipe: DesktopPipe) {
         let mut guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = SinkMode::BinaryPipe(Box::new(writer));
+        *guard = SinkMode::Desktop(pipe);
+    }
+
+    fn mode(&self) -> std::sync::MutexGuard<'_, SinkMode> {
+        let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(windows)]
+        let guard = {
+            let mut guard = guard;
+            if let SinkMode::Desktop(pipe) = &*guard {
+                if let Some(reason) = pipe.failure.get() {
+                    *guard = SinkMode::Failed(reason.clone());
+                }
+            }
+            guard
+        };
+        guard
     }
 
     fn set_failed(&self, reason: String) {
@@ -289,19 +314,20 @@ impl EventSink {
 
     /// Return `true` when connected to a binary `CSAE` v1 event pipe sink.
     pub fn is_binary_connected(&self) -> bool {
-        let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.mode();
+        #[cfg(windows)]
+        if matches!(*guard, SinkMode::Desktop(_)) { return true; }
         matches!(*guard, SinkMode::BinaryPipe(_))
     }
 
     /// Return `true` when binary pipe IPC failed or disconnected (fail-closed).
     pub fn is_failed(&self) -> bool {
-        let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(*guard, SinkMode::Failed(_))
+        matches!(*self.mode(), SinkMode::Failed(_))
     }
 
     /// Return the last binary pipe IPC failure reason, if in `Failed` state.
     pub fn failure_reason(&self) -> Option<String> {
-        let guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.mode();
         match &*guard {
             SinkMode::Failed(reason) => Some(reason.clone()),
             _ => None,
@@ -309,8 +335,36 @@ impl EventSink {
     }
 
     fn emit(&self, kind: EventKind, binary_payload: &Value, text_lines: &[String]) {
-        let mut guard = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.mode();
         match &mut *guard {
+            #[cfg(windows)]
+            SinkMode::Desktop(pipe) => {
+                // Progress callbacks can run inside the attempt's ordering fence.
+                // Never yield with that fence held, including while the UI is busy.
+                // Leave 32 of the 128 slots available to starts, results and controls.
+                let sample = kind == EventKind::Transfer
+                    && binary_payload.get("phase").and_then(Value::as_str) == Some("progress");
+                if sample && !pipe.tx.is_closed() && pipe.tx.capacity() <= 32 {
+                    return;
+                }
+                let (ack, done) = tokio::sync::oneshot::channel();
+                let queued = serde_json::to_vec(binary_payload)
+                    .context("serialize CSAE event payload")
+                    .and_then(|bytes| encode_frame(kind, &bytes))
+                    .and_then(|frame| pipe.tx.try_send((frame, ack))
+                        .map_err(|_| anyhow::anyhow!("desktop event queue unavailable")));
+                if let Err(error) = queued {
+                    eprintln!("Binary event pipe IPC failed ({error}); stdout fallback forbidden");
+                    *guard = SinkMode::Failed(error.to_string());
+                    return;
+                }
+                drop(guard);
+                // A native callback or async producer need not re-enter its
+                // reactor. A synchronous or stackful visitor can await delivery.
+                if !sample && (cloudsync_transfer_io::in_task() || tokio::runtime::Handle::try_current().is_err()) {
+                    let _ = cloudsync_transfer_io::wait(done);
+                }
+            }
             SinkMode::BinaryPipe(writer) => {
                 let write_result = serde_json::to_vec(binary_payload)
                     .context("serialize CSAE event payload")
@@ -407,6 +461,12 @@ impl EventSink {
     }
 
     pub fn emit_sync_status_error(&self, state: &str, reason: Option<&str>, msg: &str) {
+        self.emit_classified_status_error(state, reason, msg, None);
+    }
+
+    // Optional fixed category travels in the same binary frame as the error.
+    // Keep reason and the CLI spelling unchanged for existing consumers.
+    fn emit_classified_status_error(&self, state: &str, reason: Option<&str>, msg: &str, category: Option<&'static str>) {
         let clean = sanitize_single_line(msg);
         let reason_clean = reason
             .map(sanitize_single_line)
@@ -419,6 +479,9 @@ impl EventSink {
         }
 
         let mut binary_obj = status_obj.clone();
+        if let Some(category) = category {
+            binary_obj.insert("category".into(), Value::String(category.to_owned()));
+        }
         binary_obj.insert("event".into(), Value::String("sync_status_error".into()));
         binary_obj.insert("message".into(), Value::String(clean.clone()));
 
@@ -601,7 +664,7 @@ fn connect_global_event_pipe(sink: &EventSink, pipe_path: &str) -> Result<()> {
     #[cfg(windows)]
     {
         let file = open_event_pipe(pipe_path)?;
-        sink.set_binary_writer(file);
+        sink.set_desktop_pipe(file);
         Ok(())
     }
     #[cfg(not(windows))]
@@ -648,6 +711,16 @@ pub fn is_event_pipe_connected() -> bool {
     global_sink().is_binary_connected()
 }
 
+/// A fixed, non-secret last milestone for the desktop if the worker exits
+/// before it can send a terminal CSAE frame. Never forward arbitrary errors.
+pub fn connection_checkpoint(key: &'static str) {
+    if is_event_pipe_connected() && matches!(key, "volume" | "owner" | "events" | "root" |
+        "shell" | "filter" | "connected" | "scope" | "ready" | "restore" | "capabilities" | "watch") {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "CloudSync connection checkpoint: {key}");
+    }
+}
+
 /// Return `true` if the global emitter failed to connect or disconnected and is
 /// currently in fail-closed mode (dropping events instead of writing to stdout).
 pub fn is_event_pipe_failed() -> bool {
@@ -674,9 +747,18 @@ pub fn emit_sync_status_error(state: &str, reason: Option<&str>, msg: &str) {
     global_sink().emit_sync_status_error(state, reason, msg);
 }
 
+pub(crate) fn emit_classified_sync_error(state: &str, category: &'static str, msg: &str) {
+    global_sink().emit_classified_status_error(state, None, msg, Some(category));
+}
+
 pub fn emit_sync_summary(files: u64, bytes: u64, extra: Option<&Value>) {
     global_sink().emit_sync_summary(files, bytes, extra);
 }
+
+/// Activity for a catalog/placeholder change. The logical size does not
+/// establish a content transfer. Actual cache reads report their own events.
+pub(crate) const CLOUD_ENTRY_SYNCED: &str = "cloud-entry-synced";
+pub(crate) const ENTRY_MOVED: &str = "entry-moved";
 
 pub fn emit_activity(path: &str, action: &str, kind: ItemKind, size: u64, time: u64) {
     global_sink().emit_activity(path, action, kind, size, time);
@@ -691,6 +773,15 @@ pub fn emit_transfer(
     reused: Option<u64>,
 ) {
     global_sink().emit_transfer(path, phase, direction, completed, total, reused);
+}
+
+/// Cloud Files operations have an independent lifetime from the sync pass.
+/// A range request can overlap another range or an upload of the same path.
+#[cfg(windows)]
+pub(crate) fn emit_cache_transfer(path:&str,id:u64,phase:&str,direction:&str,done:u64,total:Option<u64>) {
+    let payload=serde_json::json!({"path":path,"operation_id":id,"phase":phase,
+        "direction":direction,"completed_bytes":done,"total_bytes":total});
+    global_sink().emit(EventKind::Transfer,&payload,&[]);
 }
 
 pub fn emit_detach_start() {
@@ -791,6 +882,33 @@ mod tests {
         oversize[5] = EventKind::Activity as u8;
         oversize[8..12].copy_from_slice(&((MAX_EVENT_PAYLOAD as u32) + 1).to_le_bytes());
         assert!(decode_header(&oversize).is_err());
+    }
+
+    #[test]
+    fn classified_error_and_retained_paths_stay_in_order_and_keep_public_message() {
+        let buf = SharedBuf::default();
+        let sink = EventSink::binary_writer(buf.clone());
+        let message = "WPS watch stage synchronization (reconciliation-required)";
+        sink.emit_activity("Root/docs", "wps-retained-remote-dir", ItemKind::Dir, 0, 42);
+        sink.emit_classified_status_error("permanent-error", None, message, Some("upload-metadata-mismatch"));
+        sink.emit_sync_summary(2, 30, Some(&json!({"retained_remote_directories": 1})));
+        sink.emit_sync_summary(3, 31, Some(&json!({"retained_remote_directories": 0})));
+        let frames = parse_all_frames(&buf.snapshot());
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0].1["path"], "Root/docs");
+        assert_eq!(frames[0].1["action"], "wps-retained-remote-dir");
+        assert_eq!(frames[1], (EventKind::SyncError, json!({
+            "event": "sync_status_error", "state": "permanent-error",
+            "category": "upload-metadata-mismatch", "message": message
+        })));
+        assert_eq!(frames[2].1["retained_remote_directories"], 1);
+        assert_eq!(frames[3].1["retained_remote_directories"], 0);
+
+        let buf = SharedBuf::default();
+        let sink = EventSink::text_writer(buf.clone());
+        sink.emit_classified_status_error("error", None, message, Some("local-io"));
+        assert_eq!(String::from_utf8(buf.snapshot()).unwrap(),
+            format!("SYNC STATUS {{\"state\":\"error\"}}\nSYNC ERROR: {message}\n"));
     }
 
     #[test]
@@ -963,6 +1081,32 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[tokio::test]
+    async fn stalled_desktop_does_not_pin_progress_callbacks_or_starve_the_result() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+        let sink = Arc::new(EventSink::stdout());
+        sink.set_desktop_pipe(DesktopPipe { tx, failure: Default::default() });
+        let producer = sink.clone();
+        // No consumer or acknowledgement until all progress callbacks returned.
+        tokio::time::timeout(std::time::Duration::from_secs(3), cloudsync_transfer_io::task(move || {
+            for n in 1..=200 {
+                producer.emit_transfer("a.exe", "progress", Some("upload"), n, Some(200), None);
+            }
+        })).await.expect("progress callback waited on the UI");
+        assert_eq!(rx.len(), 96);
+        sink.emit_transfer("a.exe", "complete", Some("upload"), 200, Some(200), None);
+        for i in 0..97 {
+            let (frame, _) = rx.try_recv().unwrap();
+            let payload: Value = serde_json::from_slice(&frame[EVENT_HEADER_LEN..]).unwrap();
+            assert_eq!(payload["phase"], if i == 96 { "complete" } else { "progress" });
+        }
+        assert!(sink.is_binary_connected());
+        drop(rx);
+        sink.emit_transfer("a.exe", "progress", Some("upload"), 1, Some(2), None);
+        assert!(!sink.is_binary_connected(), "closed pipe must still fail closed");
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_named_pipe_client_roundtrips_csae_frames() {
         use tokio::io::AsyncReadExt;
@@ -996,7 +1140,8 @@ mod tests {
 
         ready_rx.recv().unwrap();
         let file = open_event_pipe(&pipe_name).unwrap();
-        let sink = EventSink::binary_writer(file);
+        let sink = EventSink::stdout();
+        sink.set_desktop_pipe(file);
         sink.emit_sync_start();
         sink.emit_activity("hello.txt", "upload", ItemKind::File, 7, 42);
         sink.emit_sync_ok();

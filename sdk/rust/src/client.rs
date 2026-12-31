@@ -14,7 +14,9 @@ use crate::config::WpsConfig;
 use crate::model::{valid_path, Entry};
 use crate::transform::{BoundedDecodeBudget, Transform, TransformV2, TransformConfigV2, TransformEngine, TransformEffectiveV2, TransformPolicyV2};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use reqwest::blocking::Client;
+use reqwest::Client;
+use cloudsync_transfer_io::file as payload;
+use cloudsync_transfer_io::http::RequestIo;
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKIE, ORIGIN, RANGE, REFERER, SET_COOKIE, USER_AGENT};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,12 @@ impl HistoryDownloadBudget {
 /// No default grant, arbitrary path, or internally chosen spill directory.
 pub trait HistoryPrivateStage {
     fn checkpoint(&self,output:&Path,remaining_peak:u64)->Result<()>;
+    /// Return a tighter cap for simultaneous decoded and intermediate bytes
+    /// after allocating the stored file. Fixed-budget owners keep their checks.
+    fn decode_capacity(&self,output:&Path,limit:u64)->Result<u64>{
+        self.checkpoint(output,limit)?;
+        Ok(limit)
+    }
     fn create(&self)->Result<tempfile::NamedTempFile>;
     fn verify(&self,file:&tempfile::NamedTempFile)->Result<()>;
     fn discard(&self,file:&tempfile::NamedTempFile)->Result<()>;
@@ -147,21 +155,24 @@ fn publish_history_copy_from_declared_stream_engine<S:HistoryPrivateStage>(
         let mut stored=OwnedHistoryStage::create(stage)?;
         {
             let f=stored.file_mut()?.as_file_mut();
-            copy_history_stored(source,&mut *f,length,digest,budget)?;
-            f.sync_all()?;f.seek(SeekFrom::Start(0))?;
-            copy_history_stored(&mut *f,std::io::sink(),length,digest,budget)?;
-            f.seek(SeekFrom::Start(0))?;
+            copy_history_stored(source,payload::Writer::new(f,0)?,length,digest,budget)?;
+            f.sync_all()?;
+            copy_history_stored(payload::Reader::new(f,0)?,std::io::sink(),length,digest,budget)?;
         }
         stored.verify()?;
         if let Some(transform)=transform{
             let remain=budget.max_peak_bytes.checked_sub(length).context("historical-copy aggregate budget exhausted")?;
             let decode_peak=budget.max_logical_bytes.saturating_add(budget.max_intermediate_bytes).min(remain);
-            stage.checkpoint(output,decode_peak)?;
             let mut spill=OwnedHistoryStage::create(stage)?;
             let mut decoded=OwnedHistoryStage::create(stage)?;
+            // The stored file may occupy more than its logical length on disk.
+            // Never require that the initial free-space ceiling still be free.
+            let capacity=stage.decode_capacity(output,decode_peak)?.min(decode_peak);
+            let mut decode_budget=budget.transform_budget();
+            decode_budget.max_peak_bytes=length+capacity; // capacity <= max_peak_bytes - length
             let count=transform.decode_reader_bounded(
-                stored.file_mut()?.as_file_mut(),length,decoded.file_mut()?.as_file_mut(),
-                Some(spill.file_mut()?.as_file_mut()),budget.transform_budget())?;
+                payload::input(stored.file_mut()?.as_file())?,length,payload::Writer::new(decoded.file_mut()?.as_file(),0)?,
+                Some(spill.file_mut()?.as_file_mut()),decode_budget)?;
             let f=decoded.file_mut()?.as_file_mut();f.sync_all()?;
             ensure!(f.metadata()?.len()==count,"bounded historical decoded stage length changed");
             stored.verify()?;spill.verify()?;decoded.verify()?;
@@ -180,8 +191,8 @@ fn publish_history_copy_from_declared_stream_engine<S:HistoryPrivateStage>(
 fn publish_history_copy(output: &Path, data: &[u8]) -> Result<()> {
     let parent=output.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut staged=tempfile::NamedTempFile::new_in(parent).context("create historical copy staging file")?;
-    staged.write_all(data)?;
+    let staged=tempfile::NamedTempFile::new_in(parent).context("create historical copy staging file")?;
+    payload::Writer::new(staged.as_file(),0)?.write_all(data)?;
     staged.as_file().sync_all()?;
     staged.persist_noclobber(output).map_err(|e|e.error).context("save a new historical copy without replacing an existing file")?;
     Ok(())
@@ -222,8 +233,9 @@ fn progress_due(n:usize,completed:u64,total:u64,elapsed:impl FnOnce()->Duration)
 impl<R:Read> Read for ProgressReader<R>{
     fn read(&mut self,buffer:&mut[u8])->std::io::Result<usize>{
         let n=self.file.read(buffer)?;
+        let first = self.completed == 0 && n != 0;
         self.completed=self.completed.saturating_add(n as u64);
-        if progress_due(n,self.completed,self.total,||self.last.elapsed()){
+        if first || progress_due(n,self.completed,self.total,||self.last.elapsed()){
             if let Some(cb)=&self.callback{cb(self.completed.min(self.total),self.total);}
             self.last=Instant::now();
         }
@@ -256,7 +268,7 @@ fn seed_only_safe_api_error(status:u16,result:&str)->ApiError{
     ApiError{status,result:safe,message:String::new()}
 }
 // A provider-signed history URL contains authorization in its query. The
-// blocking reqwest transport attaches the full URL to failures. Keep the
+// reqwest transport attaches the full URL to failures. Keep the
 // original typed error, cause/status and useful scheme/host/path; only
 // remove the query and fragment from the error-owned URL, not the request.
 fn history_signed_transport_error(mut error:reqwest::Error)->reqwest::Error{
@@ -410,10 +422,10 @@ fn seed_only_provider_public_addresses(input:&[std::net::SocketAddr])->Result<Ve
     let mut exact=input.to_vec();exact.sort();exact.dedup();Ok(exact)
 }
 fn seed_only_provider_storage_client(raw:&str)->Result<Client>{
-    use std::net::ToSocketAddrs;
+
     seed_only_dynamic_check(!raw.is_empty()&&raw.len()<=16384,SeedOnlyStorageFault::UrlUnqualified)?;
     let host=seed_only_storage_host(raw).map_err(|_|SeedOnlyStorageFault::UrlUnqualified)?;
-    let observed=(host.as_str(),443).to_socket_addrs()
+    let observed=cloudsync_transfer_io::wait(tokio::net::lookup_host((host.as_str(),443)))
         .map_err(|_|SeedOnlyStorageFault::AddressUnqualified)?.take(33).collect::<Vec<_>>();
     let exact=seed_only_provider_public_addresses(&observed)?;
     // Dedicated client has no session Cookie/Authorization/default headers,
@@ -449,7 +461,7 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-fn is_auth_error(error: &anyhow::Error) -> bool {
+pub fn is_auth_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ApiError>().is_some_and(|e| {
         matches!(
             e.result.as_str(),
@@ -788,7 +800,7 @@ impl FreshCodecReadOnlyOwnerV2 {
         let (url,query)=request.fixed_request();
         let response=self.http.get(url).header(COOKIE,self.cookie.clone())
             .header(ACCEPT,"application/json").header(reqwest::header::ACCEPT_ENCODING,"identity")
-            .query(&query).send().map_err(|_|anyhow!("fresh codec readonly request failed"))?;
+            .query(&query).send_io().map_err(|_|anyhow!("fresh codec readonly request failed"))?;
         ensure!(response.status().is_success(),"fresh codec readonly request not accepted");
         let advertised=WpsClient::parse_single_content_length(response.headers(),"fresh codec response")
             .map_err(|_|anyhow!("fresh codec response length unqualified"))?;
@@ -836,12 +848,12 @@ impl FreshCodecReadOnlyOwnerV2 {
     /// Resolve and pin the signed HTTPS public storage authority for an object
     /// using the read-only control plane (`DownloadTicket` + public DNS filter).
     pub fn resolve_approved_storage_v2(&self,group_id:i64,file_id:i64,valid_for:Duration)->Result<ApprovedRawStorageV2>{
-        use std::net::ToSocketAddrs;
+
         ensure!(group_id>0&&file_id>0,"invalid WPS raw storage target identity");
         let ticket=self.get(FreshCodecRead::DownloadTicket{group:group_id,file:file_id})?;
         let url=ticket.get("url").and_then(Value::as_str).context("WPS raw storage ticket URL absent")?;
         let host=seed_only_storage_host(url)?;
-        let addrs:Vec< std::net::SocketAddr >=(host.as_str(),443u16).to_socket_addrs()
+        let addrs:Vec< std::net::SocketAddr >=cloudsync_transfer_io::wait(tokio::net::lookup_host((host.as_str(),443u16)))
             .map_err(|_|anyhow!("WPS raw storage DNS resolution unavailable"))?
             .filter(|addr|addr.port()==443&&seed_only_public_address(addr.ip()))
             .take(32)
@@ -1452,20 +1464,29 @@ fn decode_commit_metadata_exact(value:&Value,group:i64,file:i64)->Result<CommitM
     Ok(CommitMetadataObservation{file_id,version,group_id,parent_id:num(&["parentid","parentId","ParentId","parent_id"])?,
         name:text(&["fname","name","Name","file_name"])?,
         size,sha1:text(&["fsha","sha1","hex_sha1","HexSha1","file_sha1"])?,
-        mtime:num(&["mtime","MTime","modified_at"])?,kind:text(&["ftype","filetype","type","Type"])?,deleted})
+        mtime:num(&["mtime","MTime","modified_at"])?,
+        kind:text(&["ftype","filetype","type","Type"])?.map(|v|v.trim().to_ascii_lowercase()),deleted})
 }
-// V5 metadata can omit deleted. In that case require an explicit live row
-// from a complete, strictly scoped listing of the same directory and version.
+// V5 file metadata can be partial even when deleted=false is explicit.
+// Only a complete parent listing can supply missing fields. A sharefile must
+// independently appear as an ordinary file in that exact directory.
+fn needs_commit_listing(meta:&CommitMetadataObservation)->bool {
+    meta.deleted!=Some(true) && (meta.deleted.is_none() || meta.parent_id.is_none() ||
+        meta.name.is_none() || meta.size.is_none() || meta.mtime.is_none() ||
+        matches!(meta.kind.as_deref(),None|Some("sharefile")))
+}
 fn corroborate_commit_live(meta:&mut CommitMetadataObservation, listing:&StrictDirectoryObservation)->Result<()> {
     let is_sha1=|v:&str|v.len()==40 && v.bytes().all(|b|b.is_ascii_hexdigit());
-    let mut rows=listing.files.iter().filter(|r|r.id==meta.file_id || Some(&r.fname)==meta.name.as_ref());
-    let row=rows.next().context("WPS committed item missing from live listing")?;
-    ensure!(listing.group_id==meta.group_id && Some(listing.parent_id)==meta.parent_id &&
-        meta.deleted.is_none() && rows.next().is_none() && !row.deleted &&
-        row.id==meta.file_id && row.fver==meta.version && row.groupid==meta.group_id &&
-        Some(row.parentid)==meta.parent_id && Some(&row.fname)==meta.name.as_ref() &&
-        row.ftype=="file" && meta.kind.as_deref()==Some("file") &&
-        meta.size.is_some() && u64::try_from(row.fsize).ok()==meta.size,
+    let row=listing.files.iter().find(|r|r.id==meta.file_id)
+        .context("WPS committed item missing from live listing")?;
+    let size=u64::try_from(row.fsize).context("WPS committed item size invalid")?;
+    ensure!(needs_commit_listing(meta) && listing.group_id==meta.group_id &&
+        listing.parent_id==row.parentid && meta.parent_id.is_none_or(|p|p==row.parentid) &&
+        listing.files.iter().filter(|r|r.id==meta.file_id || r.fname==row.fname).count()==1 &&
+        !row.deleted && row.fver==meta.version && row.groupid==meta.group_id &&
+        !row.fname.is_empty() && meta.name.as_ref().is_none_or(|n|n==&row.fname) &&
+        row.ftype=="file" && matches!(meta.kind.as_deref(),None|Some("file"|"sharefile")) &&
+        meta.size.is_none_or(|s|s==size) && (meta.mtime.is_some() || row.mtime>0),
         "WPS committed item live listing differs");
     let meta_sha=meta.sha1.as_deref().unwrap_or("");
     let row_sha=row.fsha.as_str();
@@ -1478,6 +1499,11 @@ fn corroborate_commit_live(meta:&mut CommitMetadataObservation, listing:&StrictD
         ensure!(is_sha1(row_sha),"WPS committed item live listing differs");
         meta.sha1=Some(row_sha.to_owned());
     }
+    meta.parent_id=Some(row.parentid);
+    meta.name=Some(row.fname.clone());
+    meta.size=Some(size);
+    meta.kind=Some(row.ftype.clone());
+    meta.mtime.get_or_insert(row.mtime);
     meta.deleted=Some(false);
     Ok(())
 }
@@ -1517,7 +1543,12 @@ fn ordinary_download_retry_error(error:anyhow::Error)->Result<anyhow::Error> {
     if error.is::<LocalDownloadWriteFailure>() { return Err(error); }
     Ok(error.context("WPS download was truncated or interrupted"))
 }
-fn read_commit_exact_bytes(mut reader:impl Read,mut output:impl Write,size:u64,expected_sha1:&str,expected_sha256:&str,deadline:Instant)->Result<(String,String,String)>{
+fn read_commit_exact_bytes(reader:impl Read,output:impl Write,size:u64,expected_sha1:&str,expected_sha256:&str,deadline:Instant)->Result<(String,String,String)>{
+    let (blake,sha,sha256)=hash_exact_version_bytes(reader,output,size,deadline)?;
+    ensure!(sha.eq_ignore_ascii_case(expected_sha1)&&sha256.eq_ignore_ascii_case(expected_sha256),"WPS readback exact content differs");
+    Ok((blake,sha,sha256))
+}
+fn hash_exact_version_bytes(mut reader:impl Read,mut output:impl Write,size:u64,deadline:Instant)->Result<(String,String,String)>{
     ensure!(size<=i64::MAX as u64,"WPS readback size out of range");
     let mut remaining=size;let mut buffer=vec![0u8;download_scratch_len(Some(size))];let mut sha=sha1::Sha1::new();let mut sha256=sha2::Sha256::new();let mut blake=blake3::Hasher::new();
     loop{
@@ -1532,7 +1563,7 @@ fn read_commit_exact_bytes(mut reader:impl Read,mut output:impl Write,size:u64,e
         remaining-=count as u64;
     }
     let sha=hex(&sha.finalize());let sha256=hex(&sha256.finalize());let blake=blake.finalize().to_hex().to_string();
-    ensure!(remaining==0&&sha.eq_ignore_ascii_case(expected_sha1)&&sha256.eq_ignore_ascii_case(expected_sha256),"WPS readback exact content differs");
+    ensure!(remaining==0,"WPS readback exact content differs");
     Ok((blake,sha,sha256))
 }
 fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool)> {
@@ -1897,7 +1928,22 @@ struct UploadTicket {
     response: TicketResponse,
 }
 
-enum UploadSource<'a>{File(&'a Path),HeldStage(&'a File),QualifiedHeldStage(&'a File,&'a str,&'a str),SeedOnly(Vec<u8>)}
+// A private SDK snapshot is already bound to its original completion port.
+// The file and reader always come from the same owner.
+pub(crate) trait HeldInput {
+    fn held_file(&self) -> &File;
+    fn open_reader(&self) -> std::io::Result<payload::Reader>;
+}
+impl HeldInput for File {
+    fn held_file(&self) -> &File { self }
+    fn open_reader(&self) -> std::io::Result<payload::Reader> { payload::Reader::new(self, 0) }
+}
+impl HeldInput for crate::transform::PrivateStage {
+    fn held_file(&self) -> &File { self.file() }
+    fn open_reader(&self) -> std::io::Result<payload::Reader> { self.reader() }
+}
+
+enum UploadSource<'a>{File(&'a Path),HeldStage(&'a File),QualifiedHeldStage(&'a dyn HeldInput,&'a str,&'a str),SeedOnly(Vec<u8>)}
 struct UploadBodyProof{bytes:u64,sha1:sha1::Sha1,sha256:sha2::Sha256,failed:bool}
 impl UploadBodyProof{
     fn new()->Self{Self{bytes:0,sha1:sha1::Sha1::new(),sha256:sha2::Sha256::new(),failed:false}}
@@ -1971,20 +2017,23 @@ fn held_direct_prehash_scratch_len(size:u64)->usize{
     size.saturating_add(1).min(64*1024) as usize
 }
 fn hash_held_direct_file_exact(file:&mut File,size:u64,expected:Option<(&str,&str)>)->Result<(String,String,String)>{
+    file.seek(SeekFrom::Start(0))?;
+    hash_held_reader_exact(file,payload::Reader::new(file,0)?,size,expected)
+}
+fn hash_held_reader_exact(file:&File,mut source:payload::Reader,size:u64,expected:Option<(&str,&str)>)->Result<(String,String,String)>{
     if let Some((hash,sha1))=expected{ordinary_expected_plain_identity(hash,sha1)?;}
     let mut b3=expected.map(|_|blake3::Hasher::new());
-    file.seek(SeekFrom::Start(0))?;
     let mut sha1=sha1::Sha1::new();let mut sha256=sha2::Sha256::new();let mut md5=md5::Md5::new();
     let mut left=size;let mut buffer=vec![0u8;held_direct_prehash_scratch_len(size)];
     loop{
         let want=left.saturating_add(1).min(buffer.len() as u64) as usize;
-        let n=file.read(&mut buffer[..want])?;
+        let n=source.read(&mut buffer[..want])?;
         if n==0{break}ensure!(n as u64<=left,"WPS direct source exceeds size");
         sha1.update(&buffer[..n]);sha256.update(&buffer[..n]);md5.update(&buffer[..n]);
         if let Some(b3)=b3.as_mut(){b3.update(&buffer[..n]);}
         left-=n as u64;
     }
-    ensure!(left==0&&file.metadata()?.len()==size,"WPS direct source length changed");file.seek(SeekFrom::Start(0))?;
+    ensure!(left==0&&file.metadata()?.len()==size,"WPS direct source length changed");
     let actual_sha1=hex(&sha1.finalize());
     if let Some((expected_hash,expected_sha1))=expected{
         ensure!(actual_sha1.eq_ignore_ascii_case(expected_sha1)&&b3.context("WPS held plaintext hash unavailable")?.finalize().to_hex().as_str().eq_ignore_ascii_case(expected_hash),"WPS held plaintext identity differs");
@@ -1994,10 +2043,10 @@ fn hash_held_direct_file_exact(file:&mut File,size:u64,expected:Option<(&str,&st
 // Hash the actual plaintext consumed by the transform, while bounding reads
 // to the expected length plus one. The owned output stage is not published
 // to an upload until its complete input observation agrees with the host.
-struct QualifiedPlainReader<'a>{
-    file:&'a mut File,expected:u64,bytes:u64,sha1:sha1::Sha1,b3:blake3::Hasher,
+struct QualifiedPlainReader{
+    file:payload::Reader,expected:u64,bytes:u64,sha1:sha1::Sha1,b3:blake3::Hasher,
 }
-impl Read for QualifiedPlainReader<'_>{
+impl Read for QualifiedPlainReader{
     fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{
         if buf.is_empty(){return Ok(0)}
         let remaining=self.expected.checked_sub(self.bytes).ok_or_else(||std::io::Error::other("WPS held plaintext count invalid"))?;
@@ -2007,12 +2056,12 @@ impl Read for QualifiedPlainReader<'_>{
         self.bytes+=n as u64;self.sha1.update(&buf[..n]);self.b3.update(&buf[..n]);Ok(n)
     }
 }
-fn stage_qualified_held_transform(transform:&TransformV2,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,work:&Path)->Result<(tempfile::NamedTempFile,u64)>{
+fn stage_qualified_held_transform(transform:&TransformV2,source:&dyn HeldInput,expected_size:u64,expected_hash:&str,expected_sha1:&str,work:&Path)->Result<(tempfile::NamedTempFile,u64)>{
     ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
-    let mut held=ordinary_held_upload_source(source,expected_size)?;held.seek(SeekFrom::Start(0))?;
+    let held=ordinary_held_upload_source(source.held_file(),expected_size)?;
     let mut stage=tempfile::NamedTempFile::new_in(work)?;
-    let mut reader=QualifiedPlainReader{file:&mut held,expected:expected_size,bytes:0,sha1:sha1::Sha1::new(),b3:blake3::Hasher::new()};
-    let stored_size=transform.encode_reader(&mut reader,&mut stage)?;
+    let mut reader=QualifiedPlainReader{file:source.open_reader()?,expected:expected_size,bytes:0,sha1:sha1::Sha1::new(),b3:blake3::Hasher::new()};
+    let stored_size=transform.encode_reader(&mut reader,payload::Writer::new(stage.as_file(),0)?)?;
     ensure!(reader.bytes==expected_size,"WPS held transform input incomplete");
     let mut eof=[0u8;1];ensure!(reader.read(&mut eof)?==0,"WPS held transform input exceeds size");
     ensure!(hex(&reader.sha1.finalize()).eq_ignore_ascii_case(expected_sha1)&&reader.b3.finalize().to_hex().as_str().eq_ignore_ascii_case(expected_hash),"WPS held transform plaintext identity differs");
@@ -2036,6 +2085,14 @@ fn block_journal_record(sequence:u64,phase:&str,scope:&Value,session:&Value,part
         "create-armed"=>{ensure!(sequence==0&&parts.is_empty()&&part_len.is_none(),"WPS block initial journal invalid");value["scope"]=scope.clone();}
         "created"=>{ensure!(sequence>0&&parts.is_empty()&&part_len.is_none(),"WPS block session journal invalid");value["session"]=session.clone();}
         "part-ticket-armed"|"part-send-armed"=>{ensure!(part_len.is_none()&&parts.len()<10_000,"WPS block next part journal invalid");value["next_part"]=json!(parts.len()+1);}
+        "parts-armed"=>{
+            // This durable record authorizes ticket requests and body sends
+            // for exactly this contiguous window. ACKs are logged in order.
+            let count=part_len.filter(|n|(1..=16).contains(n)).context("WPS block window count invalid")?;
+            ensure!(parts.len()+count as usize<=10_000,"WPS block window exceeds part limit");
+            value["next_part"]=json!(parts.len()+1);
+            value["count"]=json!(count);
+        }
         "part-observed"=>{
             let part=parts.last().context("WPS block observed part absent")?;
             let len=part_len.filter(|n|*n>0).context("WPS block observed size absent")?;
@@ -2059,6 +2116,84 @@ fn block_journal_identity_record(sequence:u64,observed_parts:usize,file_id:i64,v
         "observed_parts":observed_parts,"file_id":file_id,"version":version}))?;
     ensure!(bytes.len()<64*1024,"WPS block receipt record exceeds bound");bytes.push(b'\n');Ok(bytes)
 }
+/// A complete prefix of the schema-2 block journal. This alone is never
+/// proof that a file exists or its contents match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockPublication {
+    BeforeCommit,
+    CommitAttempted,
+    ResponseIdentity(i64, i64),
+}
+
+pub fn block_journal_name(group:i64,parent:i64,name:&str,size:u64,sha1:&str,sha256:&str)->Result<String>{
+    let scope=serde_json::to_vec(&json!([group,parent,name,size,sha1,sha256]))?;
+    Ok(format!("wps-block-session-{}.json",blake3::hash(&scope).to_hex()))
+}
+
+/// Only accept complete records in the order written by upload_block_new.
+/// Truncation, unknown phases and inconsistent scope cannot authorize retry.
+pub fn inspect_block_journal(bytes:&[u8],group:i64,parent:i64,name:&str,size:u64,sha1:&str,sha256:&str)->Result<BlockPublication>{
+    use BlockPublication::*;
+    ensure!(!bytes.is_empty()&&bytes.len()<=16*1024*1024&&bytes.ends_with(b"\n"),"WPS block receipt incomplete");
+    let scope=json!({"group_id":group,"parent_id":parent,"name":name,"size":size,"sha1":sha1,"sha256":sha256});
+    let mut last=String::new();
+    let mut parts=Vec::new();
+    let mut observed=0u64;
+    let mut publication=BeforeCommit;
+    let mut window_remaining=0u64;
+    for (index,line) in bytes.split_inclusive(|&b|b==b'\n').enumerate(){
+        ensure!(index<=30006&&line.len()<=65536,"WPS block journal bounds");
+        let row:Value=serde_json::from_slice(line)?;
+        let phase=row["phase"].as_str().context("WPS block phase missing")?;
+        let mut length=None;
+        let mut session=Value::Null;
+        match (last.as_str(),phase) {
+            ("","create-armed")=>{}
+            ("create-armed","created")=>{
+                let field=|k:&str|row["session"][k].as_str().filter(|s|!s.is_empty()&&s.len()<=8192)
+                    .context("WPS block session value invalid");
+                session=block_journal_session_for_phase("created",field("key")?,field("store")?,field("upload_id")?);
+            }
+            ("created"|"part-observed","part-ticket-armed") if observed<size && window_remaining==0=>{}
+            ("part-ticket-armed","part-send-armed")=>{}
+            ("created"|"part-observed","parts-armed") if observed<size && window_remaining==0=>{
+                let count=row["count"].as_u64().context("WPS block window missing")?;
+                ensure!(count<=size-observed,"WPS block window exceeds remaining byte count");
+                length=Some(count);
+                window_remaining=count;
+            }
+            ("part-send-armed"|"parts-armed"|"part-observed","part-observed")
+                if last=="part-send-armed" || window_remaining>0=>{
+                window_remaining=window_remaining.saturating_sub(1);
+                let n=row["part_size"].as_u64().context("WPS block part size missing")?;
+                observed=observed.checked_add(n).filter(|&v|v<=size).context("WPS block part size invalid")?;
+                length=Some(n);
+                let part=&row["part"];
+                ensure!(part["md5"].as_str().is_some_and(|m|m.len()==32&&m.bytes().all(|b|b.is_ascii_hexdigit()))
+                    &&part["etag"].as_str().is_some_and(|e|!e.is_empty()&&e.len()<=8192),"WPS block part evidence invalid");
+                parts.push(json!({"part_number":parts.len()+1,"md5":part["md5"],"etag":part["etag"]}));
+            }
+            ("part-observed","merge-ticket-armed") if observed==size && window_remaining==0=>{}
+            ("merge-ticket-armed","merge-send-armed")=>{}
+            ("merge-send-armed","commit-armed")=>publication=CommitAttempted,
+            ("commit-armed","commit-response-seen")=>{}
+            ("commit-response-seen","commit-identity-observed")=>{
+                let id=row["file_id"].as_i64().context("WPS block file id absent")?;
+                let version=row["version"].as_i64().context("WPS block version absent")?;
+                publication=ResponseIdentity(id,version);
+            }
+            _=>bail!("WPS block journal phase differs"),
+        }
+        let expected=match publication {
+            ResponseIdentity(id,version)=>block_journal_identity_record(index as u64,parts.len(),id,version)?,
+            _=>block_journal_record(index as u64,phase,&scope,&session,&parts,length)?,
+        };
+        ensure!(line==expected,"WPS block journal content differs");
+        last=phase.to_owned();
+    }
+    Ok(publication)
+}
+
 // Limit the exact compact serialized part array (not content bytes). A
 // received part is first journaled, then this budget can stop all next writes.
 const WPS_BLOCK_PART_METADATA_BUDGET:usize=4*1024*1024;
@@ -2206,6 +2341,35 @@ pub(crate) fn connection_test_upload_fault(error:&anyhow::Error)->Option<String>
 /// Safe, closed diagnostic for upload ticket or response selector rejections.
 pub fn upload_ticket_fault_diagnostic(error:&anyhow::Error)->Option<String>{
     connection_test_upload_fault(error)
+}
+// Namespace publication happens only at the final file POST. A successful
+// object PUT/merge is not a committed file. Once armed, never infer failure
+// from a timeout, response decoding error or a later missing listing.
+enum Publication {
+    NotStarted,
+    StagingBlock(PathBuf),
+    Armed,
+}
+#[derive(Debug)]
+struct UnpublishedUpload;
+impl std::fmt::Display for UnpublishedUpload {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.write_str("WPS upload stopped before file commit")
+    }
+}
+pub fn is_unpublished_upload_error(error:&anyhow::Error)->bool {
+    error.is::<UnpublishedUpload>()
+}
+
+fn retain_unpublished_block(path:&Path)->Result<()> {
+    let mut nonce=[0u8;16];
+    getrandom::fill(&mut nonce).map_err(|_|anyhow!("WPS block archive name unavailable"))?;
+    // Preserve every phase receipt and release the canonical slot for a
+    // fresh session. No reuse of storage credentials, parts or merge tokens.
+    let dest=path.with_extension(format!("unpublished-{}.json",hex(&nonce)));
+    ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "WPS block archive already exists");
+    fs::rename(path,dest).context("retain unpublished WPS block session")
 }
 /// True only when direct PUT ticket header validation failed strictly before
 /// any storage PUT request was transmitted.
@@ -2399,7 +2563,7 @@ fn block_ticket_shape(ticket:&Value,method:&str,merge:bool)->Result<()>{
     }
     Ok(())
 }
-fn block_storage_request(ticket:&Value,session_store:Option<&str>,method:&str,size:u64,md5_b64:&str,merge:bool)->Result<reqwest::blocking::RequestBuilder>{
+fn block_storage_ticket<'a>(owner:&WpsClient,upload_id:&str,part:Option<u64>,ticket:&'a Value,session_store:Option<&str>,method:&str,size:u64,md5_b64:&str,merge:bool)->Result<(&'a str,Vec<(String,String)>)>{
     if let (Some(ts),Some(ss))=(
         ticket.get("store").and_then(Value::as_str).filter(|s|!s.is_empty()),
         session_store.filter(|s|!s.is_empty()),
@@ -2409,8 +2573,30 @@ fn block_storage_request(ticket:&Value,session_store:Option<&str>,method:&str,si
     block_ticket_shape(ticket,method,merge)?;
     let headers=block_ticket_headers_with_store(ticket,session_store,size,md5_b64,merge,!merge)?;
     let raw=ticket.get("url").and_then(Value::as_str).context("WPS block signed address unavailable")?;
-    let client=seed_only_provider_storage_client(raw)?;
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if owner.is_owned_loopback_fixture(){
+        owner.enforce_owned_fixture_url(raw)?;
+        ensure!(upload_id.starts_with("block-session-")&&upload_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'),
+            "WPS fixture block id invalid");
+        let suffix=match (part,merge){
+            (Some(n),false) if n>0=>format!("part/{n}"),
+            (None,true)=>"merge".to_owned(),
+            _=>bail!("WPS fixture block operation invalid"),
+        };
+        ensure!(raw==format!("{}/block-storage/{upload_id}/{suffix}",owner.drive_base),
+            "WPS fixture block destination differs");
+    }
+    let _=(owner,upload_id,part);
+    Ok((raw,headers))
+}
+
+fn block_storage_request(owner:&WpsClient,upload_id:&str,part:Option<u64>,ticket:&Value,session_store:Option<&str>,method:&str,size:u64,md5_b64:&str,merge:bool)->Result<reqwest::RequestBuilder>{
+    let (raw,headers)=block_storage_ticket(owner,upload_id,part,ticket,session_store,method,size,md5_b64,merge)?;
+    let client=if owner.is_owned_loopback_fixture(){owner.http.clone()}else{seed_only_provider_storage_client(raw)?};
     let mut req=client.request(if merge{Method::POST}else{Method::PUT},raw);
+    if !headers.iter().any(|(name,_)|name.eq_ignore_ascii_case("content-length")){
+        req=req.header(reqwest::header::CONTENT_LENGTH,size);
+    }
     for (name,value) in headers{req=req.header(name,value);}
     Ok(req)
 }
@@ -2510,7 +2696,7 @@ fn check_seed_only_provider_signed_ticket(ticket:&UploadTicket,method:&str,expec
     }
     Ok(include_md5)
 }
-fn read_seed_only_storage_response(response:reqwest::blocking::Response)->Result<Vec<u8>>{
+fn read_seed_only_storage_response(response:cloudsync_transfer_io::http::Response)->Result<Vec<u8>>{
     let advertised={
         let all=response.headers().get_all(CONTENT_LENGTH);
         let mut lengths=all.iter();
@@ -2530,9 +2716,30 @@ fn parse_enable_rapid_upload(value:Option<&str>)->Result<bool>{
     }
 }
 
+/// Server ignored a Range request. Only this answer may cause an ordinary
+/// whole-object fallback. A malformed or inconsistent 206 remains an error.
+#[derive(Debug)]
+pub struct RangeIgnored;
+impl std::fmt::Display for RangeIgnored {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str("WPS storage does not support byte ranges") }
+}
+impl std::error::Error for RangeIgnored {}
+
+#[path="upload_fault.rs"]
+mod upload_fault;
+pub use upload_fault::UploadFault;
+#[path="parallel_ranges.rs"]
+mod parallel_ranges;
+pub use parallel_ranges::{RangePressure,RangeSession};
+#[path="parallel_parts.rs"]
+mod parallel_parts;
+
 pub struct WpsClient {
     http: Client,
     strict_control_http: std::sync::OnceLock<Client>,
+    transfer_threads: std::sync::RwLock<Arc<dyn Fn(u64) -> usize + Send + Sync>>,
+    block_contention: Mutex<Option<Instant>>,
+    rejected_parallel_parts: AtomicU32,
     media_http: std::sync::OnceLock<Client>,
     #[cfg(feature="owned-wps-loopback-fixture")]
     owned_fixture_listener:Option<std::net::TcpListener>,
@@ -2551,7 +2758,7 @@ pub struct WpsClient {
     seed_only_provider_signed_storage:bool,
     next_refresh: Mutex<SystemTime>,
     retry_delay: Mutex<Duration>,
-    refresh_lock: Mutex<()>,
+    refresh_lock: tokio::sync::Mutex<()>,
     failures: AtomicU32,
     nwafu: Option<NwafuLoginRequest>,
     /// Native WPS email/password login (browser helper). Preferred over NWAFU
@@ -2578,6 +2785,32 @@ pub struct WpsClient {
 }
 
 impl WpsClient {
+    /// An explicit bound per file. SDK users that do not opt in stay serial.
+    pub fn set_transfer_schedule(&self, schedule: impl Fn(u64) -> usize + Send + Sync + 'static) {
+        *self.transfer_threads.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(schedule);
+    }
+
+    // Scoped to this client. Keep sibling files and downloads independent.
+    /// Only explicit rejections of concurrently submitted storage parts.
+    /// Transport uncertainty, file conflicts and control failures do not count.
+    pub fn take_part_rejections(&self) -> u32 {
+        self.rejected_parallel_parts.swap(0, Ordering::AcqRel)
+    }
+
+    fn note_block_contention(&self, count: usize) {
+        self.rejected_parallel_parts.fetch_add(count as u32, Ordering::AcqRel);
+        *self.block_contention.lock().unwrap_or_else(|e|e.into_inner()) = Some(Instant::now());
+    }
+
+    pub fn serial_block_uploads(&self) -> bool {
+        self.block_contention.lock().unwrap_or_else(|e|e.into_inner())
+            .is_some_and(|stamp|stamp.elapsed() < Duration::from_secs(15 * 60))
+    }
+
+    pub fn transfer_threads(&self, size: u64) -> usize {
+        let schedule = self.transfer_threads.read().unwrap_or_else(|e| e.into_inner()).clone();
+        schedule(size).clamp(1, 16)
+    }
     // Debug-only integration fixture constructor. No config, environment,
     // account login, state cache, real cookie, DNS or caller URL is accepted.
     // A cloned already-bound listener retains the exact owned local port.
@@ -2589,25 +2822,38 @@ impl WpsClient {
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[doc(hidden)]
     pub fn from_owned_loopback_fixture_with_rapid(listener:&std::net::TcpListener,enable_rapid_upload:bool)->Result<Self>{
-        Self::owned_fixture_session(listener,enable_rapid_upload,false)
+        Self::owned_fixture_session(listener,enable_rapid_upload,false,false)
     }
     #[cfg(feature="owned-wps-loopback-fixture")]
     #[doc(hidden)]
     pub fn from_owned_second_fixture(listener:&std::net::TcpListener)->Result<Self>{
-        Self::owned_fixture_session(listener,true,true)
+        Self::owned_fixture_session(listener,true,true,false)
     }
     #[cfg(feature="owned-wps-loopback-fixture")]
-    fn owned_fixture_session(listener:&std::net::TcpListener,enable_rapid_upload:bool,second:bool)->Result<Self>{
+    #[doc(hidden)]
+    pub fn from_owned_visual_transfer_fixture(listener:&std::net::TcpListener)->Result<Self>{
+        // Hashing a GiB in a debug build and pausing for every live Shell
+        // sample can outlast the ordinary one-minute synthetic identity.
+        // Still fixed, local-only, never refreshed and unavailable in releases.
+        Self::owned_fixture_session(listener,false,false,true)
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    fn owned_fixture_session(listener:&std::net::TcpListener,enable_rapid_upload:bool,second:bool,visual:bool)->Result<Self>{
         let addr=listener.local_addr()?;
         ensure!(addr.ip()==std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)&&addr.port()>0,
             "WPS fixture requires an owned IPv4 loopback listener");
         let origin=format!("http://{addr}");
-        let cookie=if second{"wps_sid=test; kso_sid=fixture-second; exp=60; nexp=60"}else{"wps_sid=test; kso_sid=fixture-fixed; exp=60; nexp=60"};
+        let cookie=if visual{"wps_sid=test; kso_sid=fixture-fixed; exp=600; nexp=600"}
+            else if second{"wps_sid=test; kso_sid=fixture-second; exp=60; nexp=60"}
+            else{"wps_sid=test; kso_sid=fixture-fixed; exp=60; nexp=60"};
         let http=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(10)).user_agent(DEFAULT_UA).build()?;
         Ok(Self{
             http,
+            transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
+            block_contention:Mutex::new(None),
+            rejected_parallel_parts:AtomicU32::new(0),
             strict_control_http:std::sync::OnceLock::new(),
             media_http:std::sync::OnceLock::new(),
             owned_fixture_listener:Some(listener.try_clone()?),
@@ -2616,7 +2862,7 @@ impl WpsClient {
             source_hash:blake3::hash(cookie.as_bytes()).to_hex().to_string(),state_path:None,
             seed_only_ephemeral:false,enable_rapid_upload,seed_only_storage_hosts:Vec::new(),seed_only_provider_signed_storage:false,
             next_refresh:Mutex::new(SystemTime::now()+ttl_or_default(cookie)),
-            retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
+            retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock: tokio::sync::Mutex::new(()),failures:AtomicU32::new(0),
             nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
             sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
@@ -2634,6 +2880,13 @@ impl WpsClient {
         {self.owned_fixture_listener.is_some()}
         #[cfg(not(feature="owned-wps-loopback-fixture"))]
         {false}
+    }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[doc(hidden)]
+    pub fn with_owned_block_state(mut self,state:&Path)->Result<Self>{
+        ensure!(self.is_owned_loopback_fixture()&&self.state_path.is_none(),"fixture state unavailable");
+        self.state_path=Some(state.join("fixture-no-session"));
+        Ok(self)
     }
     fn enforce_owned_fixture_url(&self,raw:&str)->Result<()>{
         #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2698,14 +2951,14 @@ impl WpsClient {
     /// independent exact service verification. Pin ordinary public DNS
     /// addresses for the lifetime of this no-proxy/no-redirect client.
     pub fn from_config_seed_only_ephemeral_with_authorities<C:WpsConfig+?Sized>(config:&C,state_dir:&Path,input:&[String])->Result<Self>{
-        use std::net::ToSocketAddrs;
+
         let exact=seed_only_approved_authorities(input)?;
         let mut client=Self::from_config_seed_only_ephemeral(config,state_dir)?;
         if !exact.is_empty(){
             let mut builder=Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(300)).user_agent(DEFAULT_UA);
             for host in &exact{
-                let mut addrs=(host.as_str(),443).to_socket_addrs().map_err(|_|anyhow!("saved-seed approved authority DNS unavailable"))?.collect::<Vec<_>>();
+                let mut addrs=cloudsync_transfer_io::wait(tokio::net::lookup_host((host.as_str(),443))).map_err(|_|anyhow!("saved-seed approved authority DNS unavailable"))?.collect::<Vec<_>>();
                 addrs.sort();addrs.dedup();
                 ensure!(!addrs.is_empty()&&addrs.len()<=32&&addrs.iter().all(|a|a.port()==443&&seed_only_public_address(a.ip())),
                     "saved-seed approved authority public addresses unavailable");
@@ -2821,6 +3074,9 @@ impl WpsClient {
         };
         let mut client = Self {
             http,
+            transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
+            block_contention:Mutex::new(None),
+            rejected_parallel_parts:AtomicU32::new(0),
             strict_control_http: std::sync::OnceLock::new(),
             media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -2838,7 +3094,7 @@ impl WpsClient {
             seed_only_provider_signed_storage:false,
             next_refresh: Mutex::new(next_refresh),
             retry_delay: Mutex::new(DEFAULT_RETRY),
-            refresh_lock: Mutex::new(()),
+            refresh_lock: tokio::sync::Mutex::new(()),
             failures: AtomicU32::new(0),
             nwafu,
             wps_email,
@@ -2950,7 +3206,7 @@ impl WpsClient {
     }
 
     fn save_session(&self, cookie: &str) -> Result<()> {
-        if self.seed_only_ephemeral{return Ok(())}
+        if self.seed_only_ephemeral||self.is_owned_loopback_fixture(){return Ok(())}
         let Some(path) = &self.state_path else { return Ok(()) };
         let dir = path.parent().context("WPS session path has no parent")?;
         fs::create_dir_all(dir)?;
@@ -3053,7 +3309,7 @@ impl WpsClient {
         // client. Serialize renewals so a rotated refresh token/cookie jar is
         // never applied concurrently and so stale waiters can skip after the
         // winner updates the cookie generation.
-        let _refresh = self.refresh_lock.lock().map_err(|_| anyhow!("WPS refresh lock is poisoned"))?;
+        let _refresh = cloudsync_transfer_io::wait(self.refresh_lock.lock());
         ensure!(!self.sync_account_unverified.load(Ordering::Acquire),
             "WPS sync session account no longer verified; stop and reopen the original workspace");
         if self.refresh_serial.load(Ordering::Acquire) != observed {
@@ -3137,7 +3393,7 @@ impl WpsClient {
             .header(USER_AGENT, &self.user_agent)
             .timeout(Duration::from_secs(15))
             .body(r#"{"grant_type":"refresh_token"}"#)
-            .send()
+            .send_io()
             .context("request WPS session renewal")?;
         let status = response.status().as_u16();
         let set_cookies: Vec<String> = response
@@ -3182,7 +3438,7 @@ impl WpsClient {
         let http = self.strict_control_client().map_err(|_| anyhow!("WPS sync account request unavailable"))?;
         let response = http.get(url).timeout(Duration::from_secs(15)).header(COOKIE,candidate).header(ACCEPT,"application/json")
             .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn")
-            .header(REFERER,"https://365.kdocs.cn/").send().map_err(|_| anyhow!("WPS sync account request failed"))?;
+            .header(REFERER,"https://365.kdocs.cn/").send_io().map_err(|_| anyhow!("WPS sync account request failed"))?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS sync account observation unverified");
         let headers=response.headers().get_all(CONTENT_LENGTH);
         let mut lengths=headers.iter();
@@ -3213,7 +3469,7 @@ impl WpsClient {
         // bound. Verify the effective cookie under the same renewal lock.
         let info=self.login_info()?;
         {
-            let _refresh=self.refresh_lock.lock().map_err(|_|anyhow!("WPS refresh lock is poisoned"))?;
+            let _refresh=cloudsync_transfer_io::wait(self.refresh_lock.lock());
             ensure!(!self.sync_account_unverified.load(Ordering::Acquire),"WPS sync account already unverified");
             let identity=self.observe_sync_account(&self.cookie_header())?;
             ensure!(identity.matches(&info),"WPS sync account changed before workspace binding");
@@ -3298,9 +3554,9 @@ impl WpsClient {
                     .json(body);
             }
             let response = if self.seed_only_ephemeral{
-                request.send().map_err(seed_only_safe_transport_error)?
+                request.send_io().map_err(seed_only_safe_transport_error)?
             }else{
-                request.send().with_context(|| format!("WPS request {method} {url}"))?
+                request.send_io().with_context(|| format!("WPS request {method} {url}"))?
             };
             let status = response.status().as_u16();
             let content_type = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
@@ -3381,7 +3637,7 @@ impl WpsClient {
             if !self.is_owned_loopback_fixture() && transient && transient_retries < 8 && (!self.seed_only_ephemeral||method==Method::GET&&!self.seed_only_provider_signed_storage) {
                 transient_retries += 1;
                 let delay = 400u64.saturating_mul(1u64 << transient_retries.min(5));
-                std::thread::sleep(Duration::from_millis(delay.min(10_000)));
+                cloudsync_transfer_io::sleep(Duration::from_millis(delay.min(10_000)));
                 continue;
             }
             return Err(error.into());
@@ -3418,7 +3674,7 @@ impl WpsClient {
             .header("client-type", "wps-pc")
             .header("client-chan", "wps-pc")
             .header("client-ver", "12.1.0.20784")
-            .timeout(Duration::from_secs(30)).send().context("request WPS cloudpush connectors")?;
+            .timeout(Duration::from_secs(30)).send_io().context("request WPS cloudpush connectors")?;
         let status = response.status().as_u16();
         let value: Value = response.json().unwrap_or(Value::Null);
         ensure!((200..300).contains(&status) && value.get("Token").and_then(Value::as_str).is_some_and(|t| !t.is_empty()),
@@ -3613,7 +3869,7 @@ impl WpsClient {
         let client=self.strict_control_client().map_err(|_|anyhow!("WPS readback metadata client unavailable"))?;
         let response=client.get(format!("{}{path}",self.ordinary_control_origin()?)).query(query).timeout(timeout)
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
-            .send().map_err(seed_only_dynamic_transport_error)?;
+            .send_io().map_err(seed_only_dynamic_transport_error)?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS readback metadata request unverified");
         let all_lengths=response.headers().get_all(CONTENT_LENGTH);
         let mut lengths=all_lengths.iter();
@@ -3624,13 +3880,16 @@ impl WpsClient {
         ensure!(value.is_object()&&value.get("result").is_none_or(|v|v.as_str()==Some("ok")),"WPS readback metadata result unverified");
         Ok(value)
     }
-    fn observe_commit_metadata_with_timeout(&self,group_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{
-        ensure!(group_id>0&&file_id>0,"WPS stable identity unavailable");
-        let deadline=Instant::now()+timeout;
+    fn observe_commit_metadata_with_timeout(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration)->Result<CommitMetadataObservation>{
+        ensure!(group_id>0&&file_id>0&&scope_parent.is_none_or(|p|p>=0)&&!timeout.is_zero(),"WPS stable identity unavailable");
+        let deadline=Instant::now().checked_add(timeout).context("WPS metadata deadline unavailable")?;
         let raw=self.commit_readonly_json(&format!("/api/v5/files/{file_id}/metadata"),&[("include".into(),"group".into())],timeout)?;
         let mut meta=decode_commit_metadata_exact(&raw,group_id,file_id)?;
-        if meta.deleted.is_none() {
-            let parent=meta.parent_id.context("WPS commit parent unavailable")?;
+        if needs_commit_listing(&meta) {
+            // The requested parent selects a GET only. A missing parent must
+            // be proved by the listing itself, including for a team root (0).
+            let parent=scope_parent.or(meta.parent_id).context("WPS commit parent unavailable")?;
+            ensure!(meta.parent_id.is_none_or(|p|p==parent),"WPS committed item live listing differs");
             let mut collector=StrictDirectoryCollector::new(group_id,parent)?;
             let mut offset=0;
             loop {
@@ -3647,7 +3906,12 @@ impl WpsClient {
         Ok(meta)
     }
     pub fn observe_commit_metadata_exact(&self,group_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
-        self.observe_commit_metadata_with_timeout(group_id,file_id,Duration::from_secs(90))
+        self.observe_commit_metadata_with_timeout(group_id,file_id,None,Duration::from_secs(90))
+    }
+    /// Read a positive upload identity inside a known parent with one budget
+    /// for the metadata request and all corroborating directory pages.
+    pub fn observe_upload_metadata_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{
+        self.observe_commit_metadata_with_timeout(group_id,file_id,Some(parent_id),timeout)
     }
     pub fn readback_commit_exact(&self,expected:&CommitMetadataObservation,work:&Path,expected_sha1:&str,expected_sha256:&str,budget:CommitReadbackBudget)->Result<CommitReadback>{
         let size=commit_metadata_readback_size(expected)?;
@@ -3656,7 +3920,30 @@ impl WpsClient {
             expected_sha256.len()==64&&expected_sha256.bytes().all(|b|b.is_ascii_hexdigit())&&
             commit_metadata_sha1_compatible(expected.sha1.as_deref(),expected_sha1),
             "WPS readback expected local digest unavailable or differs from provider metadata");
-        ensure!(self.observe_commit_metadata_with_timeout(expected.group_id,expected.file_id,commit_readback_remaining(deadline)?)?==*expected,"WPS readback metadata changed");
+        let response=self.open_version_readback(expected,size,deadline)?;
+        let mut temporary=tempfile::NamedTempFile::new_in(work)?;
+        let (hash,sha1,sha256)=read_commit_exact_bytes(response,payload::Writer::new(temporary.as_file(),0)?,size,expected_sha1,expected_sha256,deadline)?;
+        commit_readback_remaining(deadline)?;temporary.flush()?;temporary.as_file().sync_all()?;
+        let metadata=self.finish_version_readback(expected,deadline)?;
+        Ok(CommitReadback{metadata,sha256,download:Download{file:temporary,size,hash,sha1:sha1.clone(),stored_size:size,stored_sha1:sha1}})
+    }
+
+    /// Compare current bytes before requesting another upload ticket. This
+    /// bounded comparison cannot establish a previous commit response.
+    pub fn current_version_matches_bytes(&self,expected:&CommitMetadataObservation,size:u64,blake3:&str,sha1:&str)->Result<bool>{
+        ensure!(commit_metadata_readback_size(expected)?==size && blake3.len()==64 && sha1.len()==40 &&
+            blake3.bytes().chain(sha1.bytes()).all(|b|b.is_ascii_hexdigit()),"WPS comparison identity unavailable");
+        let timeout=Duration::from_secs(90u64.saturating_add(size.div_ceil(256*1024)).min(86400));
+        let deadline=Instant::now().checked_add(timeout).context("WPS comparison deadline unavailable")?;
+        let response=self.open_version_readback(expected,size,deadline)?;
+        let (hash,stored,_)=hash_exact_version_bytes(response,std::io::sink(),size,deadline)?;
+        self.finish_version_readback(expected,deadline)?;
+        ensure!(commit_metadata_sha1_compatible(expected.sha1.as_deref(),&stored),"WPS comparison metadata checksum differs");
+        Ok(hash.eq_ignore_ascii_case(blake3)&&stored.eq_ignore_ascii_case(sha1))
+    }
+
+    fn open_version_readback(&self,expected:&CommitMetadataObservation,size:u64,deadline:Instant)->Result<cloudsync_transfer_io::http::Response>{
+        ensure!(self.observe_commit_metadata_with_timeout(expected.group_id,expected.file_id,expected.parent_id,commit_readback_remaining(deadline)?)?==*expected,"WPS readback metadata changed");
         let ticket=self.commit_readonly_json(&format!("/api/v5/groups/{}/files/{}/download",expected.group_id,expected.file_id),
             &[("support_checksums".into(),"sha1".into())],commit_readback_remaining(deadline)?)?;
         for (field,expected_value) in [("fver",expected.version),("fsize",i64::try_from(size)?)]{
@@ -3667,19 +3954,20 @@ impl WpsClient {
         let storage=self.ordinary_storage_client(raw)?;
         // OS DNS resolution is synchronous; the caller's supervised deadline
         // remains necessary. Never send if that resolution exhausted the budget.
-        let response=storage.get(raw).header(USER_AGENT,&self.user_agent).timeout(commit_readback_remaining(deadline)?).send().map_err(seed_only_dynamic_transport_error)?;
+        let response=storage.get(raw).header(USER_AGENT,&self.user_agent).timeout(commit_readback_remaining(deadline)?).send_io().map_err(seed_only_dynamic_transport_error)?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS readback storage status unverified");
         let all_lengths=response.headers().get_all(CONTENT_LENGTH);
         let mut lengths=all_lengths.iter();
         if let Some(length)=lengths.next(){ensure!(length.to_str().ok().and_then(|s|s.parse::<u64>().ok())==Some(size),"WPS readback advertised size differs");}
         ensure!(lengths.next().is_none(),"WPS readback size ambiguous");
-        let mut temporary=tempfile::NamedTempFile::new_in(work)?;
-        let (hash,sha1,sha256)=read_commit_exact_bytes(response,&mut temporary,size,expected_sha1,expected_sha256,deadline)?;
-        commit_readback_remaining(deadline)?;temporary.flush()?;temporary.as_file().sync_all()?;
-        let metadata=self.observe_commit_metadata_with_timeout(expected.group_id,expected.file_id,commit_readback_remaining(deadline)?)?;
+        Ok(response)
+    }
+
+    fn finish_version_readback(&self,expected:&CommitMetadataObservation,deadline:Instant)->Result<CommitMetadataObservation>{
+        let metadata=self.observe_commit_metadata_with_timeout(expected.group_id,expected.file_id,expected.parent_id,commit_readback_remaining(deadline)?)?;
         commit_readback_remaining(deadline)?;
         ensure!(metadata==*expected,"WPS readback final metadata changed");
-        Ok(CommitReadback{metadata,sha256,download:Download{file:temporary,size,hash,sha1:sha1.clone(),stored_size:size,stored_sha1:sha1}})
+        Ok(metadata)
     }
 
     /// Query WPS's native change-status cursor: the newest event id per group.
@@ -3757,14 +4045,14 @@ impl WpsClient {
         let Some(transform) = transform else { return Ok(stored) };
         let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
         {
-            let input = File::open(stored.file.path()).context("open stored download for decoding")?;
+            let input = payload::input(stored.file.as_file()).context("open stored download for decoding")?;
             transform
-                .decode_reader(input, &mut plain)
+                .decode_reader(input, payload::Writer::new(plain.as_file(), 0)?)
                 .with_context(|| format!("decode WPS file {group_id}/{file_id} (decrypt then decompress)"))?;
         }
         plain.flush().context("flush decoded download")?;
         plain.as_file().sync_all().context("sync decoded download")?;
-        let (size, hash, sha1) = hash_file_blake3(plain.path()).context("verify decoded download")?;
+        let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
         Ok(Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 })
     }
 
@@ -3831,13 +4119,13 @@ impl WpsClient {
             let storage=dynamic_storage.as_ref().unwrap_or(&self.http);
             let request=storage.get(&url).header(USER_AGENT,&self.user_agent).timeout(Duration::from_secs(300));
             let request=if self.seed_only_provider_signed_storage{request}else{request.header(REFERER,"https://drive.wps.cn/")};
-            let response=match request.send(){
+            let response=match request.send_io(){
                 Ok(r) => r,
                 Err(e) => {
                     if self.seed_only_provider_signed_storage{return Err(seed_only_dynamic_transport_error(e))}
                     last_error = Some(anyhow!(e));
                     if attempt + 1 < max_attempts {
-                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                        cloudsync_transfer_io::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                         continue;
                     }
                     break;
@@ -3847,7 +4135,7 @@ impl WpsClient {
                 if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::HttpRejected.into())}
                 last_error = Some(anyhow!("WPS download HTTP {} (expected a complete 200 response)", response.status()));
                 if attempt + 1 < max_attempts {
-                    std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                    cloudsync_transfer_io::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                     continue;
                 }
                 break;
@@ -3859,7 +4147,7 @@ impl WpsClient {
                     if self.seed_only_ephemeral{return Err(anyhow!("saved-seed download advertised length mismatch"))}
                     last_error = Some(err);
                     if attempt + 1 < max_attempts {
-                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                        cloudsync_transfer_io::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                         continue;
                     }
                     break;
@@ -3875,6 +4163,7 @@ impl WpsClient {
             // header is already rejected above.
             let display_total=expected_len.or_else(||if response.headers().contains_key(CONTENT_LENGTH){None}else{listing_progress_size});
             let mut tmp = tempfile::NamedTempFile::new_in(work)?;
+            let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
             let mut response = response;
             let mut blake = blake3::Hasher::new();
             let mut sha1 = sha1::Sha1::new();
@@ -3896,7 +4185,7 @@ impl WpsClient {
                     ensure!(seed_expected.is_none_or(|expected|next<=expected),"saved-seed download exceeded exact length");
                     blake.update(&buffer[..count]);
                     sha1.update(&buffer[..count]);
-                    write_download_chunk(&mut tmp,&buffer[..count])?;
+                    write_download_chunk(&mut output,&buffer[..count])?;
                     size=next;
                     if let (Some(cb),Some(total))=(progress,display_total){
                         if size>=total||last.elapsed()>=Duration::from_millis(250){
@@ -3929,11 +4218,12 @@ impl WpsClient {
                 if size != expected {
                     last_error = Some(anyhow!("WPS download was truncated: expected {expected} bytes, got {size}"));
                     if attempt + 1 < max_attempts {
-                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                        cloudsync_transfer_io::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
                     }
                     continue;
                 }
             }
+            drop(output);
             tmp.flush()?;
             tmp.as_file().sync_all()?;
             let sha1_hex = hex(&sha1.finalize());
@@ -3960,6 +4250,14 @@ impl WpsClient {
     /// fallback must have exactly that length; a truncated or unexpected object
     /// is never copied into the placeholder cache.
     pub fn read_range_with_size(&self, group_id: i64, file_id: i64, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
+        self.read_range_observed(group_id,file_id,offset,len,expected_size,|_|{})
+    }
+
+    /// Cumulative bytes received within the requested interval, excluding
+    /// skipped and drained bytes of an HTTP 200 fallback. A retry cannot
+    /// advance the watermark twice. Only the returned result confirms success.
+    pub fn read_range_observed(&self, group_id:i64, file_id:i64, offset:u64, len:usize,
+        expected_size:Option<u64>, mut report:impl FnMut(usize)) -> Result<Vec<u8>> {
         self.select_transform_for_path(None)?;
         ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
         let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
@@ -3981,8 +4279,7 @@ impl WpsClient {
                 );
             }
             ensure!(end <= decoded.size, "WPS range {offset}..{end} exceeds the decoded file size {}", decoded.size);
-            let mut file = File::open(decoded.file.path()).context("open decoded file for range read")?;
-            file.seek(SeekFrom::Start(offset))?;
+            let mut file = payload::Reader::new(decoded.file.as_file(), offset).context("open decoded file for range read")?;
             let mut body = vec![0u8; len];
             file.read_exact(&mut body)?;
             return Ok(body);
@@ -3991,13 +4288,15 @@ impl WpsClient {
             ensure!(end <= total, "WPS range {offset}..{end} exceeds the expected file size {total}");
         }
         let mut last_error = None;
+        let mut high=0;
+        let mut observe=|n|if n>high { high=n; report(n); };
         for attempt in 0..3u64 {
-            match self.read_range_once(group_id, file_id, offset, end, expected_size) {
+            match self.read_range_once(group_id, file_id, offset, end, expected_size, false,&mut observe) {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) => {
                     last_error = Some(error);
                     if attempt < 2 {
-                        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+                        cloudsync_transfer_io::sleep(Duration::from_millis(250 * (attempt + 1)));
                     }
                 }
             }
@@ -4006,7 +4305,15 @@ impl WpsClient {
             .with_context(|| format!("read WPS file {group_id}/{file_id} range {offset}..{end}"))
     }
 
-    fn read_range_once(&self, group_id: i64, file_id: i64, offset: u64, end: u64, expected_size: Option<u64>) -> Result<Vec<u8>> {
+    pub fn read_strict_range(&self, group_id:i64, file_id:i64, offset:u64, len:usize, size:u64) -> Result<Vec<u8>> {
+        require_group_file(group_id, file_id)?;
+        ensure!(!self.seed_only_ephemeral && !self.transform_active() && (1..=4*1024*1024).contains(&len),
+            "invalid ordinary WPS range");
+        let end=offset.checked_add(len as u64).filter(|&n|n<=size).context("WPS range outside expected object")?;
+        self.read_range_once(group_id, file_id, offset, end, Some(size), true,&mut |_|{})
+    }
+
+    fn read_range_once(&self, group_id: i64, file_id: i64, offset: u64, end: u64, expected_size: Option<u64>, strict: bool,observe:&mut dyn FnMut(usize)) -> Result<Vec<u8>> {
         let len = usize::try_from(end - offset).context("WPS range length is too large")?;
         let url = self.get_download_url(group_id, file_id)?;
         self.enforce_owned_fixture_url(&url)?;
@@ -4018,7 +4325,7 @@ impl WpsClient {
             .header(ACCEPT, "application/octet-stream")
             .header(RANGE, format!("bytes={offset}-{}", end - 1))
             .timeout(Duration::from_secs(120))
-            .send()
+            .send_io()
             .context("request WPS storage range")?;
         let status = response.status();
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -4028,7 +4335,8 @@ impl WpsClient {
                 .and_then(|v| v.to_str().ok())
                 .context("WPS 206 range response is missing Content-Range")?;
             let (start, stop, total) = parse_content_range(value).with_context(|| format!("invalid WPS Content-Range: {value}"))?;
-            ensure!(start == offset && stop + 1 == end, "WPS returned a different range: {value}");
+            ensure!(start == offset && stop.checked_add(1) == Some(end) &&
+                response.headers().get_all(CONTENT_RANGE).iter().count()==1, "WPS returned a different range: {value}");
             let total = total.context("WPS 206 Content-Range is missing the complete object size")?;
             ensure!(end <= total, "WPS range ends beyond the file size");
             if let Some(expected) = expected_size {
@@ -4038,10 +4346,11 @@ impl WpsClient {
                 ensure!(length == len as u64, "WPS range Content-Length mismatch: expected {len}, got {length}");
             }
             let mut body = vec![0u8; len];
-            read_response_exact(&mut response, &mut body)?;
+            read_response_exact(&mut response, &mut body,observe)?;
             return Ok(body);
         }
         if status == reqwest::StatusCode::OK {
+            if strict { return Err(RangeIgnored.into()); }
             // Storage ignored Range and sent the complete object. Skip to the
             // requested offset without buffering the prefix.
             if let Some(length) = Self::parse_single_content_length(response.headers(), "WPS 200 range fallback response")? {
@@ -4051,7 +4360,7 @@ impl WpsClient {
                 }
             }
             let mut body = vec![0u8; len];
-            read_response_at(response, offset, &mut body, expected_size)?;
+            read_response_at(response, offset, &mut body, expected_size,observe)?;
             return Ok(body);
         }
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
@@ -4067,7 +4376,7 @@ impl WpsClient {
         let url=self.drive(path);self.enforce_owned_fixture_url(&url)?;
         let mut request=self.http.request(method,&url).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").query(query);
         if let Some(v)=body{request=request.json(v);}
-        let response=request.send().map_err(|_|anyhow!("WPS fresh scope fixture request outcome unverified"))?;
+        let response=request.send_io().map_err(|_|anyhow!("WPS fresh scope fixture request outcome unverified"))?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS fresh scope fixture response unverified");
         let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS fresh scope fixture length invalid")).transpose()?;
@@ -4332,7 +4641,7 @@ impl WpsClient {
             .header(ORIGIN, "https://365.kdocs.cn")
             .header(REFERER, "https://365.kdocs.cn/")
             .json(&body)
-            .send()
+            .send_io()
             .map_err(|e| anyhow!("WPS recycle recovery submission outcome unverified: {e}"))?;
         let status = response.status();
         let advertised = Self::parse_single_content_length(response.headers(), "WPS recycle recovery acknowledgement")?;
@@ -4605,7 +4914,7 @@ impl WpsClient {
         matches!(status.as_u16(),401|403|408|429|500|502|503|504)
     }
 
-    fn history_download_response(&self,group_id:i64,file_id:i64,history_id:i64)->Result<reqwest::blocking::Response> {
+    fn history_download_response(&self,group_id:i64,file_id:i64,history_id:i64)->Result<cloudsync_transfer_io::http::Response> {
         self.history_transfer(group_id,file_id,history_id,|response,_| Ok(Some(response)))
     }
 
@@ -4614,7 +4923,7 @@ impl WpsClient {
     // take the response immediately and never replay writes.
     fn history_transfer<T>(
         &self, group_id:i64, file_id:i64, history_id:i64,
-        receive: impl Fn(reqwest::blocking::Response, bool) -> Result<Option<T>>,
+        receive: impl Fn(cloudsync_transfer_io::http::Response, bool) -> Result<Option<T>>,
     ) -> Result<T> {
         let attempts=Self::history_response_attempts(self.seed_only_ephemeral||self.seed_only_provider_signed_storage,self.is_owned_loopback_fixture());
         for attempt in 0..attempts {
@@ -4624,7 +4933,7 @@ impl WpsClient {
             let url=info.get("url").and_then(Value::as_str).context("WPS history download response has no URL")?;
             self.enforce_owned_fixture_url(url)?;
             let response=self.http.get(url).header(USER_AGENT,&self.user_agent)
-                .timeout(Duration::from_secs(300)).send().map_err(history_signed_transport_error).context("download WPS historical revision")?;
+                .timeout(Duration::from_secs(300)).send_io().map_err(history_signed_transport_error).context("download WPS historical revision")?;
             let status=response.status();
             let can_retry = attempt + 1 < attempts;
             if status == reqwest::StatusCode::OK {
@@ -4636,7 +4945,7 @@ impl WpsClient {
                     "WPS historical revision download returned HTTP {}", status);
                 drop(response);
             }
-            std::thread::sleep(Duration::from_millis(400*(attempt as u64+1)));
+            cloudsync_transfer_io::sleep(Duration::from_millis(400*(attempt as u64+1)));
         }
         unreachable!("historical response attempts are nonzero")
     }
@@ -4717,8 +5026,8 @@ impl WpsClient {
         let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
         ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
         validate_parent(parent,length)?;
-        let mut staged=tempfile::NamedTempFile::new_in(parent).context("create bounded historical-copy stage")?;
-        copy_history_stored(response,staged.as_file_mut(),length,&entry.fsha,budget)?;
+        let staged=tempfile::NamedTempFile::new_in(parent).context("create bounded historical-copy stage")?;
+        copy_history_stored(response,payload::Writer::new(staged.as_file(),0)?,length,&entry.fsha,budget)?;
         staged.as_file().sync_all()?;
         validate_parent(parent,0)?;
         staged.persist_noclobber(output).map_err(|e|e.error).context("save a new verified historical copy without replacing an existing file")?;
@@ -4732,8 +5041,25 @@ impl WpsClient {
     pub fn download_history_to_bounded_owned<S:HistoryPrivateStage>(
         &self,group_id:i64,file_id:i64,history_id:i64,output:&Path,budget:HistoryDownloadBudget,stage:&S,
     )->Result<WpsHistoryEntry>{
+        self.download_history_owned_inner(group_id,file_id,history_id,None,output,budget,stage)
+    }
+
+    /// Resolve the codec against the verified workspace path, never the
+    /// historical name or the caller's unrelated destination filename.
+    pub fn download_history_to_bounded_owned_for_path<S:HistoryPrivateStage>(
+        &self,group_id:i64,file_id:i64,history_id:i64,relative_path:&str,
+        output:&Path,budget:HistoryDownloadBudget,stage:&S,
+    )->Result<WpsHistoryEntry>{
+        ensure!(valid_path(relative_path),"invalid WPS historical workspace path");
+        self.download_history_owned_inner(group_id,file_id,history_id,Some(relative_path),output,budget,stage)
+    }
+
+    fn download_history_owned_inner<S:HistoryPrivateStage>(
+        &self,group_id:i64,file_id:i64,history_id:i64,relative_path:Option<&str>,
+        output:&Path,budget:HistoryDownloadBudget,stage:&S,
+    )->Result<WpsHistoryEntry>{
         ensure!(group_id>0&&file_id>0&&history_id>0,"invalid WPS historical revision identity");
-        self.select_transform_for_path(None)?;
+        let transform=self.select_transform_for_path(relative_path)?;
         stage.checkpoint(output,0)?;
         match fs::symlink_metadata(output){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
@@ -4743,14 +5069,14 @@ impl WpsClient {
         let entry=matching.next().context("WPS historical revision was not found in the first 50 history entries")?;
         ensure!(matching.next().is_none()&&(entry.fileid==0||entry.fileid==file_id)&&
             (entry.groupid==0||entry.groupid==group_id),"WPS historical revision identity mismatch");
-        let length=if self.transform.is_some(){budget.stored_len(entry.fsize,&entry.fsha)?}
+        let length=if transform.is_some(){budget.stored_len(entry.fsize,&entry.fsha)?}
             else{budget.clear_len(entry.fsize,&entry.fsha)?};
-        if self.transform.is_some(){ensure!((10..=27).contains(&budget.max_zstd_window_log),"invalid bounded zstd window");}
+        if transform.is_some(){ensure!((10..=27).contains(&budget.max_zstd_window_log),"invalid bounded zstd window");}
         stage.checkpoint(output,length)?;
         let response=self.history_download_response(group_id,file_id,history_id)?;
         let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
         ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
-        publish_history_copy_from_declared_stream_v2(response,entry.fsize,&entry.fsha,self.transform.as_ref(),output,budget,stage)?;
+        publish_history_copy_from_declared_stream_v2(response,entry.fsize,&entry.fsha,transform,output,budget,stage)?;
         Ok(entry)
     }
 
@@ -4863,7 +5189,7 @@ impl WpsClient {
         let response=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
             .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
-            .json(&body).send().map_err(|_|anyhow!("WPS namespace submission outcome unverified"))?;
+            .json(&body).send_io().map_err(|_|anyhow!("WPS namespace submission outcome unverified"))?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS namespace acknowledgement unverified");
         let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS namespace acknowledgement length invalid")).transpose()?;
@@ -4892,6 +5218,17 @@ impl WpsClient {
         Ok(target)
     }
 
+    /// Read every physical child, including names filtered from the sync view.
+    /// Callers must check the exact reviewed snapshot and parent separately.
+    pub fn observe_reviewed_children(&self, group: i64, folder_id: i64) -> Result<Vec<WpsFile>> {
+        ensure!(group > 0 && folder_id > 0, "invalid WPS folder review scope");
+        self.ordinary_control_origin()?;
+        let listing = self.observe_directory_readonly(group, folder_id)?;
+        ensure!(listing.group_id == group && listing.parent_id == folder_id,
+            "WPS folder review parent differs");
+        Ok(listing.files)
+    }
+
     /// Observe via an unfiltered, terminal listing whether a remote folder has
     /// zero children (including hidden or excluded items).
     pub fn observe_folder_empty(&self, group: i64, folder_id: i64) -> Result<bool> {
@@ -4916,7 +5253,7 @@ impl WpsClient {
         let response=client.post(format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90))
             .header(COOKIE,cookie).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
             .header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/")
-            .json(&json!({"fileids":[file_id]})).send().map_err(|_|anyhow!("WPS delete submission outcome unverified"))?;
+            .json(&json!({"fileids":[file_id]})).send_io().map_err(|_|anyhow!("WPS delete submission outcome unverified"))?;
         ensure!(response.status()==reqwest::StatusCode::OK,"WPS delete acknowledgement unverified");
         let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS delete acknowledgement length invalid")).transpose()?;
@@ -5119,7 +5456,7 @@ impl WpsClient {
         let client=self.strict_control_client().map_err(|_|anyhow!("WPS rapid control client unavailable"))?;
         let response=client.get(format!("{origin}/api/v5/files/rapidupload")).query(&query).timeout(Duration::from_secs(90))
             .header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json").header(USER_AGENT,&self.user_agent)
-            .send().map_err(seed_only_dynamic_transport_error)?;
+            .send_io().map_err(seed_only_dynamic_transport_error)?;
         let status=response.status().as_u16();let lengths=response.headers().get_all(CONTENT_LENGTH);let mut lens=lengths.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|s|s.parse::<u64>().ok()).context("WPS rapid response length invalid")).transpose()?;
         ensure!(lens.next().is_none(),"WPS rapid response length ambiguous");
@@ -5172,9 +5509,26 @@ impl WpsClient {
         let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::File(source),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,false)?;
         Ok((file,hint,stored_sha1))
     }
-    fn upload_data_inner(&self, group_id:i64,parent_id:i64,name:&str,source:UploadSource<'_>,expected_size:u64,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,stored_sha1:&mut String,mut test_transfer:Option<&mut Option<ConnectionTestTransfer>>,block_transport_display:bool)->Result<Option<WpsFile>>{
+    fn upload_data_inner(&self, group_id:i64,parent_id:i64,name:&str,source:UploadSource<'_>,expected_size:u64,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,stored_sha1:&mut String,test_transfer:Option<&mut Option<ConnectionTestTransfer>>,block_transport_display:bool)->Result<Option<WpsFile>>{
+        let mut publication=Publication::NotStarted;
+        let result=self.upload_data_attempt(group_id,parent_id,name,source,expected_size,existing,progress,
+            commit_hint,stored_sha1,test_transfer,block_transport_display,&mut publication);
+        result.map_err(|error| {
+            if self.seed_only_ephemeral{return error;}
+            match publication {
+                Publication::Armed=>error,
+                Publication::StagingBlock(path) if retain_unpublished_block(&path).is_err()=>error,
+                _=>error.context(UnpublishedUpload),
+            }
+        })
+    }
+
+    fn upload_data_attempt(&self, group_id:i64,parent_id:i64,name:&str,source:UploadSource<'_>,expected_size:u64,
+        existing:Option<&WpsFile>,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,
+        stored_sha1:&mut String,mut test_transfer:Option<&mut Option<ConnectionTestTransfer>>,
+        block_transport_display:bool,publication:&mut Publication)->Result<Option<WpsFile>>{
         require_upload_identity(group_id,parent_id,existing)?;
-        ensure!(!self.is_owned_loopback_fixture()||expected_size<20*1024*1024,"WPS fixture only permits small ordinary uploads");
+        ensure!(!self.is_owned_loopback_fixture()||expected_size<20*1024*1024||self.state_path.is_some(),"WPS fixture block state missing");
         if self.seed_only_ephemeral{
             ensure!(existing.is_none()&&expected_size<SEED_ONLY_MAX_UPLOAD_BYTES&&matches!(&source,UploadSource::SeedOnly(bytes) if bytes.len() as u64==expected_size),
                 "saved-seed initial upload requires small new verified held bytes");
@@ -5182,12 +5536,17 @@ impl WpsClient {
         if let Some(cb)=progress{cb(0,expected_size);}
         let mut direct_file=match &source{
             UploadSource::File(path)=>Some(ordinary_direct_source(path,expected_size)?),
-            UploadSource::HeldStage(file)|UploadSource::QualifiedHeldStage(file,_,_)=>Some(ordinary_held_upload_source(file,expected_size)?),
+            UploadSource::HeldStage(file)=>Some(ordinary_held_upload_source(file,expected_size)?),
+            UploadSource::QualifiedHeldStage(file,_,_)=>Some(ordinary_held_upload_source(file.held_file(),expected_size)?),
             UploadSource::SeedOnly(_)=>None,
+        };
+        let qualified_reader=match &source {
+            UploadSource::QualifiedHeldStage(file,_,_)=>Some(file.open_reader()?),
+            _=>None,
         };
         let (sha1_hex,sha256_hex,md5_hex)=match &source{
             UploadSource::File(_)|UploadSource::HeldStage(_)=>hash_held_direct_file(direct_file.as_mut().context("WPS held source unavailable")?,expected_size)?,
-            UploadSource::QualifiedHeldStage(_,hash,sha1)=>hash_held_direct_file_exact(direct_file.as_mut().context("WPS held source unavailable")?,expected_size,Some((hash,sha1)))?,
+            UploadSource::QualifiedHeldStage(_,hash,sha1)=>hash_held_reader_exact(direct_file.as_ref().context("WPS held source unavailable")?,qualified_reader.as_ref().context("WPS held reader unavailable")?.clone(),expected_size,Some((hash,sha1)))?,
             UploadSource::SeedOnly(bytes)=>(hex(&sha1::Sha1::digest(bytes)),hex(&sha2::Sha256::digest(bytes)),hex(&md5::Md5::digest(bytes))),
         };
         // Return the exact stored digest from the already-held body prehash
@@ -5213,6 +5572,7 @@ impl WpsClient {
                 // ticket may be unused when the server already has the object.
                 let context=self.create_upload_response(group_id,parent_id,name,expected_size,&sha1_hex,&sha256_hex,None,Some(&md5_hex))?;
                 ensure!(rapid_create_context_accepted(&context),"WPS rapid create context unverified");
+                *publication=Publication::Armed;
                 if let Some(file) = self.commit_upload(group_id, parent_id, name, expected_size, &sha1_hex, &etag, &key, &store,commit_hint)? {
                     if let Some(observed)=test_transfer.as_deref_mut(){*observed=Some(ConnectionTestTransfer::RapidHit);}
                     return Ok(Some(file));
@@ -5223,7 +5583,7 @@ impl WpsClient {
             }
             if expected_size >= 20 * 1024 * 1024 {
                 ensure!(!matches!(&source,UploadSource::SeedOnly(_)),"saved-seed block upload unavailable");
-                return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,expected_size,&sha1_hex,&sha256_hex,progress,commit_hint,block_transport_display);
+                return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,qualified_reader,expected_size,&sha1_hex,&sha256_hex,progress,commit_hint,block_transport_display,publication);
             }
         }
         let ticket_result=self.create_upload(group_id,parent_id,name,expected_size,&sha1_hex,&sha256_hex,existing,rapid_context);
@@ -5235,12 +5595,14 @@ impl WpsClient {
         else{ensure!(!upload_url.is_empty(), "WPS upload ticket is missing a direct upload URL");}
         // Validate the actual authenticated provider ticket before constructing
         // the storage request. Never add the WPS session to the storage client.
-        ensure!(!self.is_owned_loopback_fixture()||
-            (ticket.request.headers.is_empty()&&ticket.request.form_data.is_empty()&&method=="PUT"),
-            "WPS fixture storage accepts only its own simple synthetic PUT ticket");
         let ordinary_headers=if !self.seed_only_ephemeral{
             Some(direct_ticket_headers(&ticket,&method,expected_size,&md5_hex_to_b64(&md5_hex)?)?)
         }else{None};
+        // Exercise the same typed pre-PUT rejection in owned tests. No
+        // fixture may forward headers, including ordinarily valid ones.
+        ensure!(!self.is_owned_loopback_fixture()||
+            (ticket.request.headers.is_empty()&&ticket.request.form_data.is_empty()&&method=="PUT"),
+            "WPS fixture storage accepts only its own simple synthetic PUT ticket");
         let ordinary_content_type=ordinary_headers.as_ref().map(|headers|direct_ticket_content_type(headers).to_owned());
         let mut dynamic_content_md5=None;
         let dynamic_storage=if self.seed_only_ephemeral{
@@ -5263,7 +5625,7 @@ impl WpsClient {
         let mut request = storage.request(Method::from_bytes(method.as_bytes()).map_err(|_|anyhow!("WPS upload method invalid"))?, &upload_url);
         if self.seed_only_provider_signed_storage{
             // All content facts are generated locally; no raw ticket header
-            // is forwarded. Body::sized and the fixed MIME set length/type.
+            // is forwarded. Exact byte length and MIME are set locally.
             if let Some(md5)=dynamic_content_md5{request=request.header("Content-MD5",md5);}
         }else if let Some(headers)=ordinary_headers{
             for (key,value) in headers{
@@ -5282,27 +5644,43 @@ impl WpsClient {
         request = request.header(USER_AGENT, &self.user_agent).timeout(Duration::from_secs(600));
         let body_proof=Arc::new(Mutex::new(UploadBodyProof::new()));
         let held_probe=direct_file.as_ref().map(File::try_clone).transpose()?;
-        let response = if multipart {
-            let mut form = reqwest::blocking::multipart::Form::new();
+        let input=match source {
+            UploadSource::SeedOnly(bytes)=>cloudsync_transfer_io::file::Source::bytes(bytes),
+            UploadSource::QualifiedHeldStage(..)=>payload::Source::Held(qualified_reader.context("WPS held reader unavailable")?,direct_file.take().context("WPS direct held file unavailable")?),
+            _=>cloudsync_transfer_io::file::Source::file(direct_file.take().context("WPS direct held file unavailable")?,0)?,
+        };
+        let meter=cloudsync_transfer_io::PartProgress::new(1);
+        let proof=body_proof.clone();
+        let events=meter.clone();
+        let body=reqwest::Body::wrap_stream(input.stream(expected_size,move|bytes,end|{
+            let mut record=proof.lock().map_err(|_|std::io::Error::other("WPS body proof unavailable"))?;
+            record.bytes=end;
+            record.sha1.update(bytes);
+            record.sha256.update(bytes);
+            events.advance(0,end);
+            Ok(())
+        }));
+        if multipart {
+            let mut form = reqwest::multipart::Form::new();
             for (key, value) in &ticket.request.form_data {
                 form = form.text(key.clone(), value.clone());
             }
-            let part=match source{
-                UploadSource::File(_)|UploadSource::HeldStage(_)|UploadSource::QualifiedHeldStage(..)=>reqwest::blocking::multipart::Part::reader_with_length(ProgressReader::new(VerifiedUploadReader{reader:direct_file.take().context("WPS direct held file unavailable")?,expected:expected_size,proof:body_proof.clone()},expected_size,progress),expected_size),
-                UploadSource::SeedOnly(bytes)=>reqwest::blocking::multipart::Part::reader_with_length(ProgressReader::new(VerifiedUploadReader{reader:std::io::Cursor::new(bytes),expected:expected_size,proof:body_proof.clone()},expected_size,progress),expected_size),
-            }.file_name(name.to_owned());
-            form = form.part("file", part);
-            let result=request.multipart(form).send();
-            if self.seed_only_ephemeral{result.map_err(seed_only_safe_transport_error)?}else{result.context("upload WPS multipart object")?}
+            let part=reqwest::multipart::Part::stream_with_length(body,expected_size).file_name(name.to_owned());
+            request=request.multipart(form.part("file",part));
         } else {
-            let body=match source{
-                UploadSource::File(_)|UploadSource::HeldStage(_)|UploadSource::QualifiedHeldStage(..)=>reqwest::blocking::Body::sized(ProgressReader::new(VerifiedUploadReader{reader:direct_file.take().context("WPS direct held file unavailable")?,expected:expected_size,proof:body_proof.clone()},expected_size,progress),expected_size),
-                UploadSource::SeedOnly(bytes)=>reqwest::blocking::Body::sized(ProgressReader::new(VerifiedUploadReader{reader:std::io::Cursor::new(bytes),expected:expected_size,proof:body_proof.clone()},expected_size,progress),expected_size),
-            };
-            let result=request.header(CONTENT_TYPE,ordinary_content_type.as_deref().unwrap_or("application/octet-stream")).body(body).send();
-            if self.seed_only_provider_signed_storage{result.map_err(seed_only_dynamic_transport_error)?}
-            else if self.seed_only_ephemeral{result.map_err(seed_only_safe_transport_error)?}else{result.map_err(seed_only_dynamic_transport_error)?}
-        };
+            request=request.header(CONTENT_TYPE,ordinary_content_type.as_deref().unwrap_or("application/octet-stream"))
+                .header(reqwest::header::CONTENT_LENGTH,expected_size).body(body);
+        }
+        let result=cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,meter.observe(async move { request.send().await },|done|{
+            if let Some(cb)=progress { cb(done,expected_size); }
+        })).map(cloudsync_transfer_io::http::Response::from);
+        let response = if self.seed_only_provider_signed_storage{result.map_err(seed_only_dynamic_transport_error)?}
+            else if self.seed_only_ephemeral{result.map_err(seed_only_safe_transport_error)?}
+            else if multipart {result.context("upload WPS multipart object")?}
+            else{result.map_err(seed_only_dynamic_transport_error)?};
+        if !self.seed_only_ephemeral && !response.status().is_success() {
+            return Err(UploadFault::storage("upload-send",response).into());
+        }
         let body_matches=body_proof.try_lock().map(|proof|proof.matches(expected_size,&sha1_hex,&sha256_hex)).unwrap_or(false)
             &&held_probe.as_ref().is_none_or(|f|f.metadata().is_ok_and(|m|m.is_file()&&m.len()==expected_size));
         if self.seed_only_provider_signed_storage{seed_only_dynamic_check(body_matches,SeedOnlyStorageFault::LocalSourceUnverified)?;}
@@ -5369,6 +5747,7 @@ impl WpsClient {
                 existing.fver, current.fver
             );
         }
+        *publication=Publication::Armed;
         let committed_result=if self.seed_only_ephemeral{
             self.request_json(Method::POST,&self.drive("/api/v5/files/file"),&[],Some(&body))
         }else{self.upload_control_once(Method::POST,"/api/v5/files/file",&body,None)};
@@ -5410,30 +5789,35 @@ impl WpsClient {
     /// ETags in a private append-only scoped session receipt. Evidence is
     /// retained on success or failure; a restarted sync cannot automatically
     /// resume, replay or discard an unresolved session.
-    fn upload_block_new(&self, group_id:i64,parent_id:i64,name:&str,mut file:File,size:u64,sha1:&str,sha256:&str,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,block_transport_display:bool)->Result<Option<WpsFile>>{
+    fn upload_block_new(&self, group_id:i64,parent_id:i64,name:&str,file:File,qualified_reader:Option<payload::Reader>,size:u64,sha1:&str,sha256:&str,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,block_transport_display:bool,publication:&mut Publication)->Result<Option<WpsFile>>{
         // An unverified existing session is not an automatic retry permit.
         // This private, per-scoped-content session receipt remains even on
         // success; only an explicit owner reconciliation may remove it.
         // Drive roots use parent ID zero, including ordinary multipart creates.
         require_group_parent(group_id,parent_id)?;
-        ensure!(self.drive_base==DEFAULT_DRIVE&&!self.seed_only_ephemeral,
-            "WPS block owner or endpoint unavailable");
+        self.ordinary_control_origin().context("WPS block owner or endpoint unavailable")?;
         let state=self.state_path.as_ref().and_then(|p|p.parent()).context("WPS block requires private state")?;
         let legacy=state.join("wps-block-cache.json");
         ensure!(fs::symlink_metadata(&legacy).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"WPS previous block session requires explicit recovery");
-        let scope=serde_json::to_vec(&json!([group_id,parent_id,name,size,sha1,sha256]))?;
-        let cache_path=state.join(format!("wps-block-session-{}.json",blake3::hash(&scope).to_hex()));
-        let mut receipt=fs::OpenOptions::new().append(true).create_new(true).open(cache_path)
+        let reader=match qualified_reader {
+            Some(reader)=>reader,
+            None=>payload::Reader::new(&file,0)?,
+        };
+        let cache_path=state.join(block_journal_name(group_id,parent_id,name,size,sha1,sha256)?);
+        // Do not mark an older, unidentified journal as safe to retry.
+        *publication=Publication::Armed;
+        let mut receipt=payload::AppendJournal::create_new(&cache_path)
             .context("WPS block session evidence exists or cannot be created; no automatic retry")?;
+        *publication=Publication::StagingBlock(cache_path);
         let mut key=String::new();let mut store=String::new();let mut upload_id=String::new();
         let mut part_infos=Vec::<Value>::new();
         let mut part_metadata_bytes=2usize; // compact empty array: []
         let mut sequence=0u64;
         let scope_record=json!({"group_id":group_id,"parent_id":parent_id,"name":name,"size":size,"sha1":sha1,"sha256":sha256});
-        let mut save=|receipt:&mut File,phase:&str,key:&str,store:&str,upload_id:&str,parts:&[Value],part_len:Option<u64>|->Result<()>{
+        let mut save=|receipt:&mut payload::AppendJournal,phase:&str,key:&str,store:&str,upload_id:&str,parts:&[Value],part_len:Option<u64>|->Result<()>{
             let session=block_journal_session_for_phase(phase,key,store,upload_id);
             let line=block_journal_record(sequence,phase,&scope_record,&session,parts,part_len)?;
-            receipt.write_all(&line)?;receipt.flush()?;receipt.sync_all()?;
+            receipt.append_synced(&line)?;
             sequence=sequence.checked_add(1).context("WPS block journal sequence exhausted")?;Ok(())
         };
         save(&mut receipt,"create-armed",&key,&store,&upload_id,&part_infos,None)?;
@@ -5450,45 +5834,67 @@ impl WpsClient {
         let limit=|k:&str|limits.get(k).and_then(json_u64).context("WPS block limit missing");
         let (part_size,count)=wps_block_geometry(size,limit("min_part_size")?,limit("max_part_size")?,limit("max_parts")?)?;
         let mut whole_sha1=sha1::Sha1::new();let mut whole_sha256=sha2::Sha256::new();
-        let mut buf=vec![0u8;1024*1024];let mut last_len=0u64;
-        for part in 1..=count{
-            let offset=(part-1).checked_mul(part_size).context("WPS block offset overflow")?;
-            let len=size.checked_sub(offset).context("WPS block offset invalid")?.min(part_size);last_len=len;
-            file.seek(SeekFrom::Start(offset))?;
-            let mut remaining=len;let mut md5=md5::Md5::new();
-            while remaining>0{
-                let max=remaining.min(buf.len() as u64) as usize;let n=file.read(&mut buf[..max])?;
-                ensure!(n>0,"WPS block source truncated");md5.update(&buf[..n]);whole_sha1.update(&buf[..n]);whole_sha256.update(&buf[..n]);remaining-=n as u64;
+        let session = parallel_parts::Session{owner:self,key:&key,store:&store,upload_id:&upload_id};
+        // A window owns immutable part data. Never share a seek cursor across
+        // PUTs or reserve a server-supplied part size without a hard limit.
+        let mut width = if self.serial_block_uploads() { 1 } else {
+            self.transfer_threads(size).min((64 * 1024 * 1024 / part_size) as usize).max(1)
+        };
+        let mut last_len = 0;
+        let display = progress.filter(|_|block_transport_display);
+        if width == 1 || count == 1 {
+            let mut buf=vec![0u8;1024*1024];
+            for part in 1..=count{
+                let offset=(part-1).checked_mul(part_size).context("WPS block offset overflow")?;
+                let len=size.checked_sub(offset).context("WPS block offset invalid")?.min(part_size);last_len=len;
+                let mut source=reader.at_offset(offset);
+                let mut remaining=len;let mut md5=md5::Md5::new();
+                while remaining>0{
+                    let max=remaining.min(buf.len() as u64) as usize;let n=source.read(&mut buf[..max])?;
+                    ensure!(n>0,"WPS block source truncated");md5.update(&buf[..n]);whole_sha1.update(&buf[..n]);whole_sha256.update(&buf[..n]);remaining-=n as u64;
+                }
+                save(&mut receipt,"part-ticket-armed",&key,&store,&upload_id,&part_infos,None)?;
+                let part_info=session.put(part,len,parallel_parts::Source{
+                    input:payload::Source::Held(reader.at_offset(offset),file.try_clone()?),md5:md5.finalize().into()},
+                    display.map(|cb|(size,offset,cb)),
+                    ||save(&mut receipt,"part-send-armed",&key,&store,&upload_id,&part_infos,None))?;
+                let metadata_next=block_next_metadata_bytes(part_metadata_bytes,part_infos.len(),&part_info);
+                part_infos.push(part_info);
+                save(&mut receipt,"part-observed",&key,&store,&upload_id,&part_infos,Some(len))?;
+                part_metadata_bytes=metadata_next?; // no next ticket, merge or commit on budget exhaustion
+                report_verified_block_part(progress,offset,len,size);
             }
-            let digest=md5.finalize();let md5_hex=hex(&digest);
-            use base64::{engine::general_purpose::STANDARD,Engine as _};
-            let md5_b64=STANDARD.encode(digest);
-            save(&mut receipt,"part-ticket-armed",&key,&store,&upload_id,&part_infos,None)?;
-            let ticket=self.upload_control_once(Method::PUT,"/api/v5/files/upload/block",&json!({
-                "key":key,"store":store,"upload_id":upload_id,"part_number":part,"md5":md5_hex,"part_size":len}),Some(&md5_hex))?;
-            let ticket=block_payload(&ticket,&["url","method","request","response"])?;
-            let request=block_storage_request(ticket,Some(&store),"PUT",len,&md5_b64,false)?;
-            file.seek(SeekFrom::Start(offset))?;
-            let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}));
-            let reader=BlockPartReader{inner:file.try_clone()?.take(len),proof:proof.clone()};
-            save(&mut receipt,"part-send-armed",&key,&store,&upload_id,&part_infos,None)?;
-            let body=if block_transport_display&&progress.is_some(){
-                // Only the new host presentation path counts consumed bytes;
-                // BlockPartReader releases its proof lock before the callback.
-                reqwest::blocking::Body::sized(ProgressReader::with_offset(reader,size,offset,progress),len)
-            }else{reqwest::blocking::Body::sized(reader,len)};
-            let response=request.body(body).send().map_err(seed_only_dynamic_transport_error)?;
-            ensure!(proof.try_lock().is_ok_and(|p|!p.failed&&p.bytes==len&&hex(&p.md5.clone().finalize())==md5_hex),"WPS block actual part bytes differ");
-            block_response_status(ticket,response.status().as_u16())?;
-            let etag=response.headers().get("etag").and_then(|v|v.to_str().ok()).map(normalize_etag).context("WPS block part ETag absent")?;
-            ensure!(!etag.is_empty()&&etag.len()<=8192,"WPS block ETag invalid");
-            let _=read_seed_only_storage_response(response).map_err(|_|anyhow!("WPS block response unverified"))?;
-            let part_info=json!({"part_number":part,"etag":etag,"md5":md5_hex});
-            let metadata_next=block_next_metadata_bytes(part_metadata_bytes,part_infos.len(),&part_info);
-            part_infos.push(part_info);
-            save(&mut receipt,"part-observed",&key,&store,&upload_id,&part_infos,Some(len))?;
-            part_metadata_bytes=metadata_next?; // no next ticket, merge or commit on budget exhaustion
-            report_verified_block_part(progress,offset,len,size);
+        } else {
+            let mut source=reader;
+            let mut offset=0;
+            while part_infos.len() < count as usize {
+                if self.serial_block_uploads() { width=1; }
+                let first=part_infos.len() as u64+1;
+                let n=width.min(count as usize-part_infos.len());
+                let mut bodies=Vec::with_capacity(n);
+                for i in 0..n {
+                    let start=offset+i as u64*part_size;
+                    let mut bytes=vec![0;part_size.min(size-start) as usize];
+                    source.read_exact(&mut bytes).context("WPS block source truncated")?;
+                    whole_sha1.update(&bytes);
+                    whole_sha256.update(&bytes);
+                    bodies.push(bytes);
+                }
+                save(&mut receipt,"parts-armed",&key,&store,&upload_id,&part_infos,Some(n as u64))?;
+                let acknowledged=session.send_window(first,offset,size,bodies,display)?;
+                for (len,info) in acknowledged {
+                    let next=block_next_metadata_bytes(part_metadata_bytes,part_infos.len(),&info);
+                    part_infos.push(info);
+                    save(&mut receipt,"part-observed",&key,&store,&upload_id,&part_infos,Some(len))?;
+                    part_metadata_bytes=next?;
+                    if !block_transport_display {
+                        report_verified_block_part(progress,offset,len,size);
+                    }
+                    offset+=len;
+                    last_len=len;
+                }
+            }
+            ensure!(offset==size,"WPS block acknowledged length mismatch");
         }
         ensure!(file.metadata()?.len()==size&&hex(&whole_sha1.finalize()).eq_ignore_ascii_case(sha1)&&hex(&whole_sha256.finalize()).eq_ignore_ascii_case(sha256),
             "WPS complete block source identity changed; merge refused");
@@ -5500,13 +5906,16 @@ impl WpsClient {
         let body=merge.pointer("/request/body_data").and_then(Value::as_str).context("WPS block merge body absent")?;
         ensure!(!body.is_empty()&&body.len()<=4*1024*1024,"WPS block merge body unavailable");
         let md5=base64::Engine::encode(&base64::engine::general_purpose::STANDARD,md5::Md5::digest(body.as_bytes()));
-        let request=block_storage_request(merge,Some(&store),"POST",body.len() as u64,&md5,true)?;
+        let request=block_storage_request(self,&upload_id,None,merge,Some(&store),"POST",body.len() as u64,&md5,true)
+            .map_err(|e|UploadFault::upstream("merge-ticket",e))?;
         save(&mut receipt,"merge-send-armed",&key,&store,&upload_id,&part_infos,None)?;
-        let response=request.body(body.to_owned()).send().map_err(seed_only_dynamic_transport_error)?;
+        let response=request.body(body.to_owned()).send_io().map_err(|e|UploadFault::transport("merge-send",e))?;
+        if !response.status().is_success(){return Err(UploadFault::storage("merge-send",response).into());}
         block_response_status(merge,response.status().as_u16())?;
         let xml=read_seed_only_storage_response(response).map_err(|_|anyhow!("WPS block merge response unverified"))?;
         let etag=xml_tag(&String::from_utf8_lossy(&xml),"ETag").trim_matches('"').to_owned();
         ensure!(!etag.is_empty()&&etag.len()<=8192,"WPS block merge response ETag unavailable");
+        *publication=Publication::Armed;
         save(&mut receipt,"commit-armed",&key,&store,&upload_id,&part_infos,None)?;
         let committed=self.upload_control_once(Method::POST,"/api/v5/files/file",&json!({
             "etag":etag,"groupid":group_id,"key":upload_id,"name":name,"parentid":parent_id,
@@ -5515,7 +5924,7 @@ impl WpsClient {
         drop(save); // release the captured sequence before writing the typed record
         let (mut remote,hint)=ordinary_rapid_block_commit_result(&committed)?.context("WPS block commit response identity unavailable")?;
         let identity_record=block_journal_identity_record(sequence,part_infos.len(),hint.file_id,hint.version)?;
-        receipt.write_all(&identity_record)?;receipt.flush()?;receipt.sync_all()?;
+        receipt.append_synced(&identity_record)?;
         *commit_hint=Some(hint);
         if remote.groupid==0{remote.groupid=group_id;}if remote.parentid==0{remote.parentid=parent_id;}
         if remote.fname.is_empty(){remote.fname=name.to_owned();}if remote.ftype.is_empty(){remote.ftype="file".into();}
@@ -5527,17 +5936,31 @@ impl WpsClient {
              (method==Method::POST&&matches!(path,"/api/v5/files/upload/block"|"/api/v5/files/upload/block/merge"|"/api/v5/files/file"))),
             "WPS upload control endpoint unavailable");
         let client=self.strict_control_client().map_err(|_|anyhow!("WPS upload control client unavailable"))?;
-        let mut request=client.request(method,format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90)).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json")
+        let mut request=client.request(method.clone(),format!("{}{path}",self.ordinary_control_origin()?)).timeout(Duration::from_secs(90)).header(COOKIE,self.cookie_header()).header(ACCEPT,"application/json")
             .header(USER_AGENT,&self.user_agent).header(ORIGIN,"https://365.kdocs.cn").header(REFERER,"https://365.kdocs.cn/").json(body);
         if let Some(md5)=md5{request=request.header("X-Content-MD5",md5);}
-        let response=request.send().map_err(seed_only_dynamic_transport_error)?;
-        ensure!(response.status()==reqwest::StatusCode::OK,"WPS block control outcome unverified");
+        let stage=match path {
+            "/api/v5/files/upload/block" if method==Method::PUT=>"part-ticket",
+            "/api/v5/files/upload/block"=>"block-init",
+            "/api/v5/files/upload/block/merge"=>"merge-ticket",
+            "/api/v5/files/file"=>"upload-commit",
+            _=>"upload-ticket",
+        };
+        let response=request.send_io().map_err(|e|UploadFault::transport(stage,e))?;
+        let http=response.status().as_u16();
+        if http!=200 {
+            let value=read_seed_only_storage_response(response).ok()
+                .and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+            return Err(UploadFault::control(stage,http,&value).into());
+        }
         let bounds=response.headers().get_all(CONTENT_LENGTH);let mut lens=bounds.iter();
         let size=lens.next().map(|v|v.to_str().ok().and_then(|v|v.parse::<u64>().ok()).context("WPS block control length invalid")).transpose()?;
         ensure!(lens.next().is_none(),"WPS block control length ambiguous");
         let bytes=read_seed_only_metadata_body(response,size)?;
         let value:Value=serde_json::from_slice(&bytes).map_err(|_|anyhow!("WPS block control response invalid"))?;
-        ensure!(value.is_object()&&value.get("result").is_none_or(|v|v.is_object()||v.as_str()==Some("ok")),"WPS block control result unverified");
+        if !value.is_object()||!value.get("result").is_none_or(|v|v.is_object()||v.as_str()==Some("ok")){
+            return Err(UploadFault::control(stage,http,&value).into());
+        }
         Ok(value)
     }
 
@@ -5569,8 +5992,7 @@ impl WpsClient {
     pub fn upload_seed_only_observed_exact(&self,group_id:i64,parent_id:i64,name:&str,source:&mut File,expected_size:u64,expected_hash:&str,progress:Option<&TransferProgress>)->Result<ObservedUploadOutcome>{
         ensure!(self.seed_only_ephemeral&&!self.transform_active()&&group_id>0&&parent_id>0&&!name.is_empty()&&!name.starts_with('.'),"saved-seed held upload unavailable");
         let meta=source.metadata()?;ensure!(meta.is_file()&&meta.len()==expected_size,"saved-seed held upload metadata differs");
-        source.seek(SeekFrom::Start(0))?;
-        let payload=read_seed_only_upload_payload(source,expected_size,expected_hash)?;
+        let payload=read_seed_only_upload_payload(payload::Reader::new(source,0)?,expected_size,expected_hash)?;
         let mut hint=None;let mut stored_sha1=String::new();
         let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::SeedOnly(payload),expected_size,None,progress,&mut hint,&mut stored_sha1,None,false)?;
         Ok(upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,true))
@@ -5627,7 +6049,7 @@ impl WpsClient {
         ensure!(!self.seed_only_ephemeral&&!self.transform_active()&&expected_size>=20*1024*1024,"WPS host block display requires a new untransformed block upload");
         self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,None,name,source,expected_size,expected_hash,expected_sha1,None,progress,true)
     }
-    fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
+    pub(crate) fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&dyn HeldInput,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!name.starts_with('.'),"WPS ordinary held stage unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
@@ -5654,7 +6076,7 @@ impl WpsClient {
         let stored_size=stored.len() as u64;
         ensure!(stored_size>0&&stored_size<20*1024*1024,"WPS connection test content outside ordinary upload scope");
         let mut staged=tempfile::NamedTempFile::new()?;
-        staged.write_all(stored)?;
+        payload::Writer::new(staged.as_file(),0)?.write_all(stored)?;
         staged.flush()?;
         let mut hint=None;let mut stored_sha1=String::new();let mut transfer=None;
         let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::HeldStage(staged.as_file()),stored_size,None,None,&mut hint,&mut stored_sha1,Some(&mut transfer),false)?.context("WPS connection test commit response incomplete")?;
@@ -5674,12 +6096,12 @@ impl WpsClient {
         if let Some(transform) = self.select_transform_for_path(None)? {
             let stored = transform.encode_bytes(bytes).context("transform WPS connection-test content")?;
             let mut staged = tempfile::NamedTempFile::new()?;
-            staged.write_all(&stored)?;
+            payload::Writer::new(staged.as_file(),0)?.write_all(&stored)?;
             staged.flush()?;
             return self.upload_held_data_with_hint(group_id, parent_id, name, staged.as_file(), stored.len() as u64, None,None).map(|_| ());
         }
         let mut input = tempfile::NamedTempFile::new()?;
-        input.write_all(bytes)?;
+        payload::Writer::new(input.as_file(),0)?.write_all(bytes)?;
         input.flush()?;
         self.upload_held_data_with_hint(group_id, parent_id, name, input.as_file(), bytes.len() as u64, None,None).map(|_| ())
     }
@@ -5699,12 +6121,12 @@ fn parse_content_range(value: &str) -> Result<(u64, u64, Option<u64>)> {
     Ok((start, end, total))
 }
 
-fn read_response_exact(response: &mut reqwest::blocking::Response, body: &mut [u8]) -> Result<()> {
+fn read_response_exact(response: &mut impl Read, body: &mut [u8],observe:&mut dyn FnMut(usize)) -> Result<()> {
     let mut at = 0;
     while at < body.len() {
         match response.read(&mut body[at..]) {
             Ok(0) => break,
-            Ok(n) => at += n,
+            Ok(n) => { at += n; observe(at); },
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error.into()),
         }
@@ -5713,10 +6135,10 @@ fn read_response_exact(response: &mut reqwest::blocking::Response, body: &mut [u
     Ok(())
 }
 
-fn read_response_at(mut response: reqwest::blocking::Response, offset: u64, body: &mut [u8], expected_size: Option<u64>) -> Result<()> {
+fn read_response_at(mut response: impl Read, offset: u64, body: &mut [u8], expected_size: Option<u64>,observe:&mut dyn FnMut(usize)) -> Result<()> {
     let skipped = std::io::copy(&mut response.by_ref().take(offset), &mut std::io::sink())?;
     ensure!(skipped == offset, "WPS storage response ended before offset {offset}");
-    read_response_exact(&mut response, body)?;
+    read_response_exact(&mut response, body,observe)?;
     if let Some(total) = expected_size {
         let end = offset + body.len() as u64;
         let remaining = total.saturating_sub(end);
@@ -5842,6 +6264,12 @@ fn resolve_transform_and_policy<C: WpsConfig + ?Sized>(config: &C) -> Result<(Op
         |key| config.option(key).map(str::to_owned),
         |key| config.credential(key).map(str::to_owned),
     )?;
+    if let Some(raw) = config.option("transform_write_levels") {
+        let levels = crate::transform::WriteLevels::from_json(raw)?;
+        let policy = TransformPolicyV2::with_levels(base, rules, Some(levels))?;
+        let global = if policy.has_rules() { None } else { policy.default_encoder() };
+        return Ok((global, policy.any_active().then_some(policy)));
+    }
     if rules.is_empty() {
         return Ok((if base.active() { Some(TransformV2::new(base)?) } else { None }, None));
     }
@@ -5855,6 +6283,7 @@ fn select_path_transform<'a>(
     relative_path: Option<&str>,
 ) -> Result<Option<&'a TransformV2>> {
     if let Some(policy) = policy {
+        if relative_path.is_none() && !policy.has_rules() { return Ok(legacy); }
         let path = relative_path.context("active transform_rules requires an explicit workspace-relative file path")?;
         return policy.transform_for_path(path);
     }
@@ -5862,8 +6291,8 @@ fn select_path_transform<'a>(
 }
 
 /// Stream a file once to compute `(size, BLAKE3 hex, SHA-1 hex)`.
-fn hash_file_blake3(path: &Path) -> Result<(u64, String, String)> {
-    let mut file = File::open(path)?;
+fn hash_file_blake3(file: &File) -> Result<(u64, String, String)> {
+    let mut file = payload::Reader::new(file, 0)?;
     let mut blake = blake3::Hasher::new();
     let mut sha1 = sha1::Sha1::new();
     let mut buffer = vec![0u8; 256 * 1024];
@@ -5986,9 +6415,12 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let cookie = "wps_sid=test-auto-policy-fixture";
         let client = super::WpsClient {
-            http: reqwest::blocking::Client::builder().no_proxy()
+            http: reqwest::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(std::time::Duration::from_secs(2)).build().unwrap(),
+            transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
+            block_contention:Mutex::new(None),
+            rejected_parallel_parts:AtomicU32::new(0),
             strict_control_http: std::sync::OnceLock::new(),
             media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -6000,7 +6432,7 @@ mod tests {
             seed_only_storage_hosts:Vec::new(), seed_only_provider_signed_storage:false,
             next_refresh:std::sync::Mutex::new(std::time::SystemTime::now()+std::time::Duration::from_secs(120)),
             retry_delay:std::sync::Mutex::new(super::DEFAULT_RETRY),
-            refresh_lock:std::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
             nwafu:None, wps_email:None, transform, transform_policy,
             just_logged_in:std::sync::atomic::AtomicBool::new(false),
             last_refresh_failed:std::sync::atomic::AtomicBool::new(false),
@@ -6052,9 +6484,12 @@ mod tests {
         let cookie = "wps_sid=test-policy-fixture";
         let (transform, transform_policy) = super::resolve_transform_and_policy(&config).unwrap();
         let client = super::WpsClient {
-            http: reqwest::blocking::Client::builder().no_proxy()
+            http: reqwest::Client::builder().no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).build().unwrap(),
+            transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
+            block_contention:Mutex::new(None),
+            rejected_parallel_parts:AtomicU32::new(0),
             strict_control_http: std::sync::OnceLock::new(),
             media_http: std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -6066,7 +6501,7 @@ mod tests {
             seed_only_storage_hosts:Vec::new(), seed_only_provider_signed_storage:false,
             next_refresh:std::sync::Mutex::new(std::time::SystemTime::now()+std::time::Duration::from_secs(120)),
             retry_delay:std::sync::Mutex::new(super::DEFAULT_RETRY),
-            refresh_lock:std::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()), failures:std::sync::atomic::AtomicU32::new(0),
             nwafu:None, wps_email:None, transform, transform_policy,
             just_logged_in:std::sync::atomic::AtomicBool::new(false),
             last_refresh_failed:std::sync::atomic::AtomicBool::new(false),
@@ -6100,7 +6535,7 @@ mod tests {
         let client=Client::builder().no_proxy().https_only(true)
             .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .timeout(Duration::from_secs(1)).build()?;
-        let error=match client.get("http://fixture.invalid/history/exact?sig=synthetic-history-only#synthetic-fragment").send(){
+        let error=match client.get("http://fixture.invalid/history/exact?sig=synthetic-history-only#synthetic-fragment").send_io(){
             Err(e)=>e,Ok(_)=>panic!("HTTPS-only synthetic fixture accepted HTTP")
         };
         ensure!(error.is_builder()&&error.url().and_then(|u|u.query())==Some("sig=synthetic-history-only"),
@@ -6129,6 +6564,9 @@ mod tests {
         let client=WpsClient{
             http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never()).timeout(Duration::from_secs(1)).build().unwrap(),
+            transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
+            block_contention:Mutex::new(None),
+            rejected_parallel_parts:AtomicU32::new(0),
             strict_control_http:std::sync::OnceLock::new(),
             media_http:std::sync::OnceLock::new(),
             #[cfg(feature="owned-wps-loopback-fixture")]
@@ -6138,7 +6576,7 @@ mod tests {
             seed_only_ephemeral:false,enable_rapid_upload:false,seed_only_storage_hosts:Vec::new(),
             seed_only_provider_signed_storage:false,
             next_refresh:Mutex::new(SystemTime::now()-Duration::from_secs(1)),
-            retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
+            retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock: tokio::sync::Mutex::new(()),failures:AtomicU32::new(0),
             nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
             last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
             sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
@@ -6232,7 +6670,10 @@ mod tests {
                 http:Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
                     .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(2))
                     .timeout(Duration::from_secs(5)).build().unwrap(),
-                strict_control_http:std::sync::OnceLock::new(),
+                transfer_threads:std::sync::RwLock::new(Arc::new(|_| 1)),
+            block_contention:Mutex::new(None),
+            rejected_parallel_parts:AtomicU32::new(0),
+            strict_control_http:std::sync::OnceLock::new(),
                 media_http:std::sync::OnceLock::new(),
                 #[cfg(feature="owned-wps-loopback-fixture")]
                 owned_fixture_listener:None,
@@ -6242,7 +6683,7 @@ mod tests {
                 seed_only_ephemeral:false,enable_rapid_upload:false,seed_only_storage_hosts:Vec::new(),
                 seed_only_provider_signed_storage:false,
                 next_refresh:Mutex::new(SystemTime::now()+Duration::from_secs(120)),
-                retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock:Mutex::new(()),failures:AtomicU32::new(0),
+                retry_delay:Mutex::new(DEFAULT_RETRY),refresh_lock: tokio::sync::Mutex::new(()),failures:AtomicU32::new(0),
                 nwafu:None,wps_email:None,transform:None,transform_policy:None,just_logged_in:AtomicBool::new(false),
                 last_refresh_failed:AtomicBool::new(false),refresh_serial:AtomicU64::new(0),
                 sync_account:Mutex::new(None),sync_account_unverified:AtomicBool::new(false),
@@ -6788,6 +7229,23 @@ mod tests {
     }
 
     #[test]
+    fn hydration_range_reports_only_requested_bytes_and_rejects_short_bodies() {
+        let mut bytes=[0u8;4];
+        let mut visits=Vec::new();
+        // A 200 that ignores Range includes both an unrelated prefix and suffix.
+        read_response_at(&b"skipDATAend"[..],4,&mut bytes,Some(11),&mut |n|visits.push(n)).unwrap();
+        assert_eq!(&bytes,b"DATA");
+        assert_eq!(visits,[4]);
+        visits.clear();
+        let mut short=(&b"DA"[..]).chain(&b"T"[..]);
+        assert!(read_response_exact(&mut short,&mut bytes,&mut |n|visits.push(n)).is_err());
+        assert_eq!(visits,[2,3]);
+        visits.clear();
+        assert!(read_response_at(&b"ski"[..],4,&mut bytes,Some(11),&mut |n|visits.push(n)).is_err());
+        assert!(visits.is_empty());
+    }
+
+    #[test]
     fn content_range_parser_accepts_bounded_and_open_ranges() {
         assert_eq!(parse_content_range("bytes 0-99/1000").unwrap(), (0, 99, Some(1000)));
         assert_eq!(parse_content_range("bytes 100-299/*").unwrap(), (100, 299, None));
@@ -7043,6 +7501,40 @@ mod tests {
         assert!(corroborate_commit_live(&mut meta.clone(),&listing).is_err());
         listing.files.clear();
         assert!(corroborate_commit_live(&mut meta.clone(),&listing).is_err());
+    }
+    #[test]
+    fn partial_commit_requires_exact_live_directory_even_with_deleted_false() {
+        let raw=json!({"id":71,"fver":3,"groupid":7,"parentid":0,"fname":"file.jpg",
+            "fsize":3,"mtime":123,"ftype":"file","deleted":false});
+        let mut collector=StrictDirectoryCollector::new(7,0).unwrap();
+        collector.ingest(0,&json!({"next_offset":-1,"files":[raw.clone()]})).unwrap();
+        let mut listing=collector.finish().unwrap();
+        let complete=decode_commit_metadata_exact(&raw,7,71).unwrap();
+        for kind in [None,Some(" ShareFile "),Some("FILE")] {
+            let mut partial=json!({"fileid":"71","fver":"3","groupid":7,"deleted":false});
+            if let Some(k)=kind {partial["ftype"]=json!(k);}
+            let mut observed=decode_commit_metadata_exact(&partial,7,71).unwrap();
+            assert!(needs_commit_listing(&observed));
+            corroborate_commit_live(&mut observed,&listing).unwrap();
+            assert_eq!(observed,complete);
+            assert!(!needs_commit_listing(&observed));
+        }
+        for (key,wrong) in [("fname",json!("other")),("fsize",json!(0)),("ftype",json!("folder")),
+            ("ftype",json!("unknown")),("parentid",json!(1)),("deleted",json!(true)),("fver",json!(4))] {
+            let mut partial=raw.clone();
+            partial.as_object_mut().unwrap().remove("mtime");
+            partial[key]=wrong;
+            let mut observed=decode_commit_metadata_exact(&partial,7,71).unwrap();
+            assert!(corroborate_commit_live(&mut observed,&listing).is_err(),"{key}");
+        }
+        let mut missing=complete.clone();
+        missing.name=None;
+        missing.mtime=None;
+        listing.files[0].mtime=0;
+        assert!(corroborate_commit_live(&mut missing,&listing).is_err());
+        listing.files[0].mtime=123;
+        listing.files.push(WpsFile{id:72,..listing.files[0].clone()});
+        assert!(corroborate_commit_live(&mut missing,&listing).is_err());
     }
     #[test]
     fn documented_stable_metadata_presence_and_bounded_readback_are_exact(){
@@ -7687,7 +8179,9 @@ mod tests {
         assert_eq!(held_direct_prehash_scratch_len(u64::MAX),65536);
         for n in [0usize,1,4096,65535,65536,65537,131073]{
             let bytes:Vec<u8>=(0..n).map(|i|((i*31+i/251)%256) as u8).collect();
-            let mut stage=tempfile::tempfile().unwrap();stage.write_all(&bytes).unwrap();stage.sync_all().unwrap();
+            let mut held=tempfile::NamedTempFile::new().unwrap();
+            let mut stage=held.as_file_mut();
+            stage.write_all(&bytes).unwrap();stage.sync_all().unwrap();
             let b3=blake3::hash(&bytes).to_hex().to_string();
             let sha1=hex(&sha1::Sha1::digest(&bytes));let sha256=hex(&sha2::Sha256::digest(&bytes));let md5=hex(&md5::Md5::digest(&bytes));
             assert_eq!(hash_held_direct_file_exact(&mut stage,n as u64,Some((&b3,&sha1))).unwrap(),(sha1.clone(),sha256,md5));
@@ -7763,18 +8257,19 @@ mod tests {
         let empty:&[Value]=&[];
         for (sequence,phase,observed,len) in [
             (0,"create-armed",empty,None),(1,"created",empty,None),
-            (2,"part-ticket-armed",empty,None),(3,"part-send-armed",empty,None),
-            (4,"part-observed",&parts[..],Some(17)),
-            (5,"part-ticket-armed",&parts[..],None),(6,"part-send-armed",&parts[..],None),
-            (7,"merge-ticket-armed",&parts[..],None),(8,"merge-send-armed",&parts[..],None),
-            (9,"commit-armed",&parts[..],None),(10,"commit-response-seen",&parts[..],None),
+            (2,"parts-armed",empty,Some(2)),
+            (3,"part-ticket-armed",empty,None),(4,"part-send-armed",empty,None),
+            (5,"part-observed",&parts[..],Some(17)),
+            (6,"part-ticket-armed",&parts[..],None),(7,"part-send-armed",&parts[..],None),
+            (8,"merge-ticket-armed",&parts[..],None),(9,"merge-send-armed",&parts[..],None),
+            (10,"commit-armed",&parts[..],None),(11,"commit-response-seen",&parts[..],None),
         ]{
             let current=block_journal_session_for_phase(phase,&key,&store,&upload_id);
             if phase=="created"{assert_eq!(current,old);}else{assert!(current.is_null());}
             assert_eq!(block_journal_record(sequence,phase,&scope,&current,observed,len).unwrap(),
                 block_journal_record(sequence,phase,&scope,&old,observed,len).unwrap());
         }
-        assert!(block_journal_record(11,"unknown",&scope,&block_journal_session_for_phase("unknown",&key,&store,&upload_id),&parts,None).is_err());
+        assert!(block_journal_record(12,"unknown",&scope,&block_journal_session_for_phase("unknown",&key,&store,&upload_id),&parts,None).is_err());
     }
     #[test]
     fn block_journal_typed_commit_and_part_metadata_budget_are_exact(){

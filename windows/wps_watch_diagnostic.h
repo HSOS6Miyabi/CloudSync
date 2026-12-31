@@ -45,18 +45,18 @@ struct AttentionCopy{Copy title,detail;};
 constexpr AttentionCopy attention_copy(Attention value){
     if(value==Attention::Reconcile)return {
         {L"WPS 有未确认的操作",L"WPS operation needs reconciliation"},
-        {L"此工作区同步暂停，同步尚未完成。原文件、暂存文件、新文件与索引已保留，不会自动替换或重复提交。请查看活动记录并按只读检查或显式结算核对；不要删除索引，无待处理或未知状态不代表全局同步成功。",L"Synchronization for this workspace is paused. Synchronization is incomplete. Original, staged, and new files and the index are retained without automatic replacement or resubmission. Review Activity and check via read-only inspection or explicit settlement; do not delete the index. No-pending or unknown status is not global sync success."}};
+        {L"受影响的操作已暂停，工作区同步尚未完成。原文件、暂存文件、新文件与索引已保留。请查看活动记录和待处理项。核对前不会自动替换文件或重复提交。请勿删除索引。无待处理或未知状态不代表全局同步成功。",L"Affected operations are paused. Synchronization is incomplete. Original, staged, and new files and the index are retained without automatic replacement or resubmission. Review Activity and Pending items. Keep the index. No-pending or unknown status is not global sync success."}};
     if(value==Attention::SignIn)return {
         {L"WPS 登录需要续期",L"WPS sign-in needs renewal"},
         {L"请通过正常 WPS 登录设置续期会话。当前同步未完成。",L"Renew the session through the normal WPS sign-in setup. Synchronization is incomplete."}};
     return {{L"",L""},{L"",L""}};
 }
 // The typed category can describe namespace/local-replace/upload holds.
-// Its copy must distinguish workspace pause and retention of original, staged,
+// Its copy must distinguish a hold on affected operations and retention of original, staged,
 // and new files plus index from inspection/settlement, must never identify an
 // unrelated historical upload or promise a retry, and must never imply that
 // no_pending or UNKNOWN equals global sync success.
-static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Synchronization for this workspace is paused")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Affected operations are paused")!=std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Synchronization is incomplete")!=std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Original, staged, and new files and the index are retained")!=std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"No-pending or unknown status is not global sync success")!=std::wstring_view::npos);
@@ -64,7 +64,7 @@ static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"Other checks
 static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"upload")==std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.en.find(L"retry")==std::wstring_view::npos);
 static_assert(attention_copy(Attention::SignIn).detail.en.find(L"retry")==std::wstring_view::npos);
-static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"此工作区同步暂停")!=std::wstring_view::npos);
+static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"受影响的操作已暂停")!=std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"同步尚未完成")!=std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"原文件、暂存文件、新文件与索引已保留")!=std::wstring_view::npos);
 static_assert(attention_copy(Attention::Reconcile).detail.zh.find(L"无待处理或未知状态不代表全局同步成功")!=std::wstring_view::npos);
@@ -127,6 +127,10 @@ inline std::optional<Copy> auxiliary(std::string_view line){
         return Copy{L"WPS 原生变更通知不可用，继续定时轮询。",L"WPS native change notifications are unavailable; interval polling continues."};
     if(line.starts_with("WPS reserved local metadata name excluded;"))
         return Copy{L"WPS 保留的本地元数据名称已排除。",L"A WPS item with a reserved local metadata name was excluded."};
+    if(line.starts_with("IN-SYNC RETROFITTED "))
+        return Copy{L"已更新本机已有文件的同步图标。",L"Updated sync icons for existing local files."};
+    if(line.starts_with("WPS observed content verified but placeholder update failed:"))
+        return Copy{L"文件内容已核对，本机图标尚未更新。关闭占用文件的程序后可点「立即同步」。",L"File contents verified. Close apps using the file and select Sync now to refresh its icon."};
     if(line.starts_with("WPS availability reconciliation failed"))
         return Copy{L"WPS 文件可用性核对失败。",L"WPS file availability reconciliation failed."};
     if(line.starts_with("WPS Files On-Demand placeholder creation failed")||line.starts_with("WPS placeholder update failed"))
@@ -137,6 +141,8 @@ inline std::optional<Copy> auxiliary(std::string_view line){
         return Copy{L"WPS 目录同步图标状态刷新已延后（不影响文件同步）。",L"WPS directory sync icon refresh was deferred (file sync unaffected)."};
     if(line=="WPS upload committed; Explorer representation pending.")
         return Copy{L"WPS 上传已提交，资源管理器状态仍待更新。",L"WPS upload committed; Explorer representation pending."};
+    if(line.starts_with("WPS availability reconciliation:")&&line.find(" errors=0")==std::string_view::npos)
+        return Copy{L"部分文件的本机可用状态未能更新。关闭占用文件的程序后可点「立即同步」。",L"Some files could not change availability. Close apps using them and select Sync now."};
     if(line.starts_with("WPS availability reconciliation:"))
         return Copy{L"WPS 按需文件可用性同步完成。",L"WPS Files On-Demand availability reconciled."};
     if(line.starts_with("WPS session renewal failed")||line.starts_with("WPS proactive session renewal failed"))

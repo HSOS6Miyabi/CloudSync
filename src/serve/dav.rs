@@ -4,7 +4,6 @@ use crate::remote_store::Stat;
 use bytes::{Buf, Bytes};
 use dav_server::{davpath::DavPath, fs::*};
 use std::{io::SeekFrom, time::SystemTime};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 #[derive(Clone, Debug)]
 struct Entry(String, Stat);
@@ -159,7 +158,7 @@ impl DavFileSystem for Backend {
                 match self.0.as_ref() {
                     crate::remote_store::Store::Local(root) => {
                         let path = crate::remote_store::local_path(root, &name).map_err(fail)?;
-                        Some(tokio::fs::File::open(path).await?)
+                        Some(cloudsync_transfer_io::file::Reader::new(&std::fs::File::open(path)?,0)?)
                     }
                     _ => None,
                 }
@@ -186,7 +185,7 @@ impl DavFileSystem for Backend {
 }
 struct File {
     entry: Entry,
-    local: Option<tokio::fs::File>,
+    local: Option<cloudsync_transfer_io::file::Reader>,
     db: Backend,
     stage: Option<Pipe>,
     pos: u64,
@@ -207,8 +206,7 @@ impl DavFile for File {
                 return Ok(Bytes::new());
             }
             if let Some(file) = self.local.as_mut() {
-                let mut data = vec![0u8; n as usize];
-                file.read_exact(&mut data).await?;
+                let data = file.read_exact_at(self.pos,n as usize).await?;
                 self.pos += n;
                 return Ok(Bytes::from(data));
             }
@@ -232,9 +230,6 @@ impl DavFile for File {
                 SeekFrom::End(n) => self.entry.1.size.checked_add_signed(n),
             }
             .ok_or(FsError::Forbidden)?;
-            if let Some(file) = self.local.as_mut() {
-                file.seek(SeekFrom::Start(self.pos)).await?;
-            }
             Ok(self.pos)
         })
     }

@@ -3,8 +3,14 @@
 //! The persisted policy controls future processing; existing remote objects retain their actual format.
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read,Write},path::PathBuf};
 use serde::{Serialize,Deserialize};
+use wps365_sdk::transform::{CompressModeV2,WriteLevels,valid_compression_level};
 use crate::{allow_roots::Binding,model::{valid_path,sync_dir}};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]pub enum Compression{Off,Gzip,Zstd}
+impl Compression {
+ pub(crate) fn mode(self)->CompressModeV2 {
+  match self{Self::Off=>CompressModeV2::Off,Self::Gzip=>CompressModeV2::Gzip,Self::Zstd=>CompressModeV2::Zstd}
+ }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]pub enum NameMode{Plain,StandardBase32,StandardBase64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,11 +26,17 @@ impl Patch{fn apply(self,e:&mut Effective){if let Some(v)=self.content_crypt{e.c
 pub struct Rule{pub kind:Kind,pub path:String,pub patch:Patch}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(try_from="PolicyWire")]
-pub struct Policy{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>}
+pub struct Policy{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>,
+ #[serde(default, skip_serializing_if="WriteLevels::is_empty")]
+ pub(crate) levels:WriteLevels,
+ // Direct route revisions since this one have changed encoder strength only.
+ #[serde(default, skip_serializing_if="Option::is_none")]
+ pub(crate) level_only_since:Option<u64>,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyWire{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>}
-impl TryFrom<PolicyWire> for Policy{type Error=Error;fn try_from(v:PolicyWire)->Result<Self>{Self{binding:v.binding,revision:v.revision,default:v.default,rules:v.rules}.checked()}}
+struct PolicyWire{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>,#[serde(default)]levels:WriteLevels,#[serde(default)]level_only_since:Option<u64>}
+impl TryFrom<PolicyWire> for Policy{type Error=Error;fn try_from(v:PolicyWire)->Result<Self>{Self{binding:v.binding,revision:v.revision,default:v.default,rules:v.rules,levels:v.levels,level_only_since:v.level_only_since}.checked()}}
 #[derive(Debug,PartialEq,Eq)]pub enum Error{Invalid,WrongRoot,Conflict,MissingKey,Unsupported,Corrupt,Io(io::ErrorKind)}
 impl From<io::Error> for Error {fn from(e:io::Error)->Self{if e.kind()==io::ErrorKind::AlreadyExists{Self::Conflict}else{Self::Io(e.kind())}}}
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"{self:?}")}}
@@ -37,17 +49,58 @@ impl Policy{
  pub fn binding(&self)->&Binding{&self.binding}
  pub fn default_effective(&self)->Effective{self.default}
  pub fn rules(&self)->&[Rule]{&self.rules}
- pub fn new(binding:Binding,default:Effective,rules:Vec<Rule>)->Result<Self>{Self{binding,revision:0,default,rules}.checked()}
+ pub fn new(binding:Binding,default:Effective,rules:Vec<Rule>)->Result<Self>{Self{binding,revision:0,default,rules,levels:WriteLevels::default(),level_only_since:None}.checked()}
  // Only an explicitly enrolled fresh Direct catalog may persist this initial
  // revision in its independent durable policy pair. It is not a write grant.
  pub(crate) fn for_initial_direct_processor_catalog(mut self)->Result<Self>{if self.revision!=0{return Err(Error::Conflict)}self.revision=1;self.checked()}
+ pub fn compression_level(&self, path:&str, directory:bool)->u8 {
+  let path=path.to_lowercase();
+  let mode=self.rules.iter().rev().find_map(|r|match r.kind {
+   Kind::Directory if below(&r.path,&path)=>r.patch.compress,
+   Kind::File if !directory&&r.path==path=>r.patch.compress,
+   _=>None,
+  }).unwrap_or(self.default.compress);
+  self.levels.resolve_for_mode(&path,directory,mode.mode())
+ }
+ pub(crate) fn compatible_write_revision(&self, recorded:u64)->u64 {
+  if self.level_only_since.is_some_and(|first| (first..=self.revision).contains(&recorded)) {
+   recorded
+  } else { self.revision }
+ }
  pub fn checked(mut self)->Result<Self>{
+  if self.level_only_since.is_some_and(|first|first==0 || first>=self.revision){return Err(Error::Invalid)}
+  self.levels.validate().map_err(|_|Error::Invalid)?;
   if self.rules.len()>4096{return Err(Error::Invalid)}
   let mut seen=BTreeSet::new();
   for r in &mut self.rules {r.path=normalize(&r.path)?;if !seen.insert((r.path.clone(),r.kind)){return Err(Error::Conflict)}}
+  for (kind,entries) in [(Kind::Directory,&self.levels.directories),(Kind::File,&self.levels.files)] {
+   for path in entries.keys() {
+    if !seen.contains(&(path.clone(),kind)){return Err(Error::Invalid)}
+   }
+  }
   // Multiple distinct kinds for one exact logical path are not trusted metadata.
   let mut paths=BTreeSet::new();for r in &self.rules{if !paths.insert(r.path.clone()){return Err(Error::Conflict)}}
-  self.rules.sort_by_key(|r|(r.path.len(),r.path.clone(),r.kind));Ok(self)
+  self.rules.sort_by_key(|r|(r.path.len(),r.path.clone(),r.kind));
+  if self.levels.default!=0&&!valid_compression_level(self.default.compress.mode(),self.levels.default.into()){return Err(Error::Invalid)}
+  // Check explicit strengths against the nearest algorithm override, including
+  // ancestors changed by a later edit. Inherited strengths are resolved at use.
+  let mut directories=BTreeMap::new();
+  for rule in &self.rules {
+   let entries=match rule.kind{Kind::Directory=>&self.levels.directories,Kind::File=>&self.levels.files};
+   if let Some(&level)=entries.get(&rule.path).filter(|&&level|level!=0) {
+    let mode=rule.patch.compress.unwrap_or_else(||{
+     let mut path=rule.path.as_str();
+     while let Some((parent,_))=path.rsplit_once('/') {
+      if let Some(&mode)=directories.get(parent){return mode}
+      path=parent;
+     }
+     self.default.compress
+    });
+    if !valid_compression_level(mode.mode(),level.into()){return Err(Error::Invalid)}
+   }
+   if let (Kind::Directory,Some(mode))=(rule.kind,rule.patch.compress){directories.insert(rule.path.as_str(),mode);}
+  }
+  Ok(self)
  }
  pub fn resolve(&self,b:&Binding,p:&str,authorized:bool,key_ready:bool)->Result<Effective>{
   if b!=&self.binding||!authorized{return Err(Error::WrongRoot)}
@@ -73,9 +126,12 @@ pub enum ManagedPreviewRoute{Provider,EncryptedSelfHosted,UnavailableMissingKey}
 #[serde(deny_unknown_fields)]
 pub struct ManagedWriteRecipe{
  pub(crate) binding:Binding,pub(crate) path:String,pub(crate) policy_revision:u64,pub(crate) policy_digest:String,
+ #[serde(default,skip_serializing_if="default_compression_level")]
+ pub(crate) compression_level:u8,
  pub(crate) requested:crate::logical_object::StreamMode,pub(crate) naming:crate::logical_object::PlainNaming,
  pub(crate) content_crypt:bool,pub(crate) key_version:Option<u32>,pub(crate) preview:ManagedPreviewRoute,
 }
+fn default_compression_level(level:&u8)->bool{*level==0}
 impl ManagedWriteRecipe{
  pub(crate) fn policy_digest(policy:&Policy)->Result<String>{
   let policy=policy.clone().checked()?;
@@ -90,7 +146,7 @@ impl ManagedWriteRecipe{
   if e.content_crypt&&key_version!=1{return Err(Error::Unsupported)}
   let requested=match e.compress{Compression::Off=>StreamMode::Raw,Compression::Gzip=>StreamMode::Gzip,Compression::Zstd=>StreamMode::Zstd};
   let preview=match preview(e,key_ready){Preview::Provider=>ManagedPreviewRoute::Provider,Preview::EncryptedSelfHosted=>ManagedPreviewRoute::EncryptedSelfHosted,Preview::UnavailableMissingKey=>ManagedPreviewRoute::UnavailableMissingKey};
-  Ok(Self{binding:b.clone(),path:path.to_owned(),policy_revision:trusted_revision.checked_add(1).ok_or(Error::Invalid)?,policy_digest:trusted_digest.to_owned(),requested,naming:if e.content_crypt{PlainNaming::RcloneBinSuffix}else{PlainNaming::RcloneNoSuffix},content_crypt:e.content_crypt,key_version:e.content_crypt.then_some(key_version),preview})
+  Ok(Self{binding:b.clone(),path:path.to_owned(),policy_revision:trusted_revision.checked_add(1).ok_or(Error::Invalid)?,policy_digest:trusted_digest.to_owned(),compression_level:policy.compression_level(path,false),requested,naming:if e.content_crypt{PlainNaming::RcloneBinSuffix}else{PlainNaming::RcloneNoSuffix},content_crypt:e.content_crypt,key_version:e.content_crypt.then_some(key_version),preview})
  }
  pub(crate) fn matches_record(&self,r:&crate::logical_object::Record)->bool{
   use crate::logical_object::{Layout,StreamMode};
@@ -209,7 +265,7 @@ impl LocalProcessorPolicyStore{
       return Err(Error::MissingKey)
   }
   let current=self.load()?;if current.revision!=expected{return Err(Error::Conflict)}
-  if current.default==next.default&&current.rules==next.rules{return Ok(Some(current))}
+  if current.default==next.default&&current.rules==next.rules&&current.levels==next.levels{return Ok(Some(current))}
   next.revision=expected.checked_add(1).ok_or(Error::Invalid)?;
   let bytes=serde_json::to_vec(&next).map_err(|_|Error::Invalid)?;if bytes.len()>1024*1024{return Err(Error::Invalid)}
   self.verify_directory()?;
@@ -227,7 +283,7 @@ use super::*;
 fn fixture(label:&str)->PathBuf{let d=std::env::temp_dir().join(format!("dot-processor-scope-{}-{label}",std::process::id()));assert!(!d.exists());fs::create_dir(&d).unwrap();d}
 fn binding()->Binding{Binding::new("test","synthetic-instance","authorized-root").unwrap()}
 fn policy()->Policy{
- Policy{binding:binding(),revision:0,default:Effective::default(),rules:vec![
+ Policy{binding:binding(),revision:0,levels:WriteLevels::default(),level_only_since:None,default:Effective::default(),rules:vec![
  Rule{kind:Kind::Directory,path:"Data".into(),patch:Patch{content_crypt:Some(true),compress:Some(Compression::Zstd),pack:Some(true),..Patch::default()}},
  Rule{kind:Kind::Directory,path:"Data/Public".into(),patch:Patch{content_crypt:Some(false),..Patch::default()}},
  Rule{kind:Kind::File,path:"Data/Public/secret.txt".into(),patch:Patch{name:Some(NameMode::StandardBase64),pack:Some(false),..Patch::default()}}

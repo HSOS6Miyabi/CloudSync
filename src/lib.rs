@@ -23,6 +23,7 @@ pub mod selection_tree;
 pub mod direct_selection;
 pub mod direct_remote_selection;
 pub mod processor_policy;
+pub mod extension_rules;
 pub(crate) mod explorer_processor_policy_vector;
 pub(crate) mod explorer_joint_policy_owner;
 #[cfg(test)]
@@ -74,10 +75,13 @@ pub mod repository_key_codec;
 pub mod sync_coordinator;
 pub mod workspaces;
 pub mod desktop_ipc;
+#[cfg(any(windows, test))]
+mod key_backup;
 
 pub mod range_tree;
 
 pub mod remote_store;
+mod ssh_io;
 pub mod onedrive;
 pub mod google_drive;
 pub mod direct;
@@ -94,6 +98,8 @@ pub mod document_indexer;
 pub mod desktop_preview;
 pub mod preview_pack;
 pub mod vfs_mount;
+#[cfg(windows)]
+mod windows_pipe;
 mod indexer_pipe;
 mod indexer_shared_memory;
 pub mod ordinary_file;
@@ -147,5 +153,6 @@ mod direct_s3_qualification_model;
 
 pub mod workspace_paths;
 pub mod sync_protocol;
+mod sync_decision;
 pub mod sync_runtime;
 pub mod serve;

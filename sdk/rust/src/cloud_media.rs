@@ -40,7 +40,8 @@
 use crate::client::WpsClient;
 use crate::config::WpsConfig;
 use anyhow::{bail, ensure, Context, Result};
-use reqwest::blocking::Client;
+use reqwest::Client;
+use cloudsync_transfer_io::http::RequestIo;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -450,7 +451,7 @@ impl<'a> CloudMedia<'a> {
             .get(url)
             .header(USER_AGENT, self.client.media_user_agent())
             .header(ACCEPT, "image/*")
-            .send()
+            .send_io()
             .with_context(|| format!("fetch WPS signed cloud thumbnail for file {file_id}"))?;
         let status = response.status();
         ensure!(status.is_success(), "WPS signed cloud thumbnail URL returned HTTP {status}");

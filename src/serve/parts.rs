@@ -16,10 +16,7 @@ use std::{
         Mutex,
     },
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::RwLock,
-};
+use tokio::sync::RwLock;
 pub const MAX_PART: u64 = 5 << 30;
 pub struct Journal {
     root: PathBuf,
@@ -254,12 +251,13 @@ impl Journal {
         expected: Option<u64>,
         md5: Option<&str>,
     ) -> Result<String> {
+        ensure!(expected.is_none_or(|n| n <= MAX_PART), "part too large");
         let mut reservation = Reservation(self, 0);
         let (file, path) = tempfile::Builder::new()
             .prefix("serve-part-")
             .tempfile_in(&self.root)?
             .into_parts();
-        let mut file = tokio::fs::File::from_std(file);
+        let mut file = cloudsync_transfer_io::file::StageWriter::new(file)?;
         let mut hash = Md5::new();
         if let Some(mut stream) = body {
             while let Some(data) = stream.next().await {
@@ -269,7 +267,7 @@ impl Journal {
                     reservation
                         .1
                         .checked_add(size)
-                        .is_some_and(|v| v <= MAX_PART),
+                        .is_some_and(|v| v <= MAX_PART && expected.is_none_or(|n| v <= n)),
                     "part too large"
                 );
                 self.used
@@ -289,9 +287,7 @@ impl Journal {
                     .is_none_or(|m| m == base64::engine::general_purpose::STANDARD.encode(digest)),
             "invalid upload"
         );
-        file.flush().await?;
-        file.sync_all().await?;
-        drop(file);
+        file.finish()?;
         let tag = format!("{digest:x}");
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let persisted = path.keep()?;
@@ -434,7 +430,6 @@ impl Backend {
         } else {
             let mut pipe = Pipe::start(self.clone(), p, Some(total), rule);
             let mut combined = Md5::new();
-            let mut buf = vec![0; 256 * 1024];
             for (n, _) in selected {
                 let part = &parts[n];
                 let name = part.file.as_deref().context("missing file")?;
@@ -442,14 +437,16 @@ impl Backend {
                     Path::new(name).components().count() == 1 && name.starts_with("serve-part-"),
                     "invalid part path"
                 );
-                let mut file = tokio::fs::File::open(j.root.join(name)).await?;
+                let file = cloudsync_transfer_io::file::Reader::new(&File::open(j.root.join(name))?,0)?;
                 let mut hash = Md5::new();
                 let mut length = 0;
                 loop {
-                    let n = file.read(&mut buf).await?;
+                    let buf = file.read_at(length,128*1024).await?;
+                    let n = buf.len();
                     if n == 0 {
                         break;
                     }
+                    ensure!(n as u64 <= part.len - length, "damaged part");
                     hash.update(&buf[..n]);
                     length += n as u64;
                     pipe.push(&buf[..n]).await?;

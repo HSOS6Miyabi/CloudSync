@@ -18,7 +18,7 @@ inline Summary describe(bool supported,bool remote,bool local,bool chinese){
     text+=chinese?L"；WPS 删除 → 本地删除：":L"; WPS deletion → local deletion: ";
     text+=local?(chinese?L"开启":L"On"):(chinese?L"关闭":L"Off");
     if(local)text+=chinese?L"。未修改的本地副本可能被永久删除。":L". Unchanged local copies may be permanently removed.";
-    if(!remote&&!local)text+=chinese?L"。另一端的文件将保留；已删除项目可能重新出现。":L". Counterparts are kept; deleted items may reappear.";
+    if(!remote&&!local)text+=chinese?L"。不会自动删除另一端的副本。本机找不到文件时，会询问你是否删除了它。":L". Deletions do not propagate automatically. If a local item is missing, CloudSync asks whether you deleted it.";
     return {std::move(text),remote||local};
 }
 // Review shows the actual proposed direction pair, not an implied recycle policy.

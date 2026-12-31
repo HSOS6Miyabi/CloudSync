@@ -10,7 +10,6 @@ use super::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{
-    blocking::Body,
     header::{HeaderMap, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_MATCH, LOCATION, RANGE},
     Method, StatusCode,
 };
@@ -18,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     fs::File,
-    io::{self, Cursor, Read, Seek, SeekFrom},
+    io::{self, Read},
 };
 
 const WRITE_QUERY: [(&str, &str); 2] = [("supportsAllDrives", "true"), ("fields", FIELDS)];
@@ -107,7 +106,7 @@ fn file_contains_bytes(source: &mut File, size: u64, needle: &[u8]) -> Result<bo
     if needle.is_empty() || size < needle.len() as u64 {
         return Ok(false);
     }
-    source.rewind()?;
+    let mut source=cloudsync_transfer_io::file::Reader::new(source,0)?;
     let overlap = needle.len() - 1;
     let mut buf = vec![0u8; overlap + BOUNDARY_SCAN_CHUNK];
     let mut carried = 0usize;
@@ -185,6 +184,23 @@ fn parse_committed_range(headers: &HeaderMap, total: u64) -> Result<u64> {
 
 // reqwest's form helper writes multipart/form-data. Drive instead needs
 // multipart/related with JSON first, followed by the unencoded file bytes.
+struct Body {
+    length:u64,
+    stream:futures_util::stream::BoxStream<'static,io::Result<bytes::Bytes>>,
+}
+#[cfg(test)]
+impl Body {
+    fn as_bytes(&self) -> Option<&[u8]> { None }
+    fn buffer(&mut self)->io::Result<Vec<u8>> {
+        use futures_util::TryStreamExt;
+        cloudsync_transfer_io::wait(async {
+            let mut bytes=Vec::new();
+            while let Some(next)=self.stream.try_next().await? { bytes.extend_from_slice(&next); }
+            Ok(bytes)
+        })
+    }
+}
+
 fn multipart_with(
     mut source: File,
     size: u64,
@@ -199,7 +215,6 @@ fn multipart_with(
     );
     let metadata_json = serde_json::to_string(metadata)?;
     let boundary = choose_boundary(&mut source, size, metadata_json.as_bytes(), next_boundary)?;
-    source.rewind()?;
     let prefix = format!(
         "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{metadata_json}\r\n\
          --{boundary}\r\nContent-Type: {mime}\r\n\r\n"
@@ -208,12 +223,14 @@ fn multipart_with(
     let length = size
         .checked_add((prefix.len() + suffix.len()) as u64)
         .context("Google Drive upload too large")?;
-    let reader = Cursor::new(prefix)
-        .chain(source.take(size))
-        .chain(Cursor::new(suffix));
+    use futures_util::{stream, StreamExt};
+    let file=cloudsync_transfer_io::file::Source::file(source,0)?;
+    let stream=stream::once(async move { Ok(bytes::Bytes::from(prefix)) })
+        .chain(file.stream(size,|_,_|Ok(())))
+        .chain(stream::once(async move { Ok(bytes::Bytes::from(suffix)) })).boxed();
     Ok((
         format!("multipart/related; boundary={boundary}"),
-        Body::sized(reader, length),
+        Body {length,stream},
     ))
 }
 
@@ -344,6 +361,7 @@ impl Client {
         mime: &str,
         mut source: File,
         size: u64,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
         check_mime(mime)?;
         ensure!(
@@ -384,7 +402,7 @@ impl Client {
             .to_owned();
         self.validate_session_uri(&session_uri)?;
 
-        let result = self.stream_resumable_chunks(&session_uri, mime, &mut source, size);
+        let result = self.stream_resumable_chunks(&session_uri, mime, &mut source, size, progress);
         if result.is_err() {
             self.cancel_resumable(&session_uri);
         }
@@ -397,6 +415,7 @@ impl Client {
         mime: &str,
         source: &mut File,
         size: u64,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
         let chunk_size = self.resumable_chunk_size().max(1);
         let max_retries = self.max_retries();
@@ -425,10 +444,12 @@ impl Client {
         }
 
         while offset < size {
+            // Report only the prefix acknowledged by Drive, including a
+            // successful status probe after an interrupted request.
+            progress(offset);
             let len = (chunk_size as u64).min(size - offset) as usize;
             let end = offset + len as u64 - 1;
-            source.seek(SeekFrom::Start(offset))?;
-            source.read_exact(&mut buf[..len])?;
+            cloudsync_transfer_io::file::Reader::new(source,offset)?.read_exact(&mut buf[..len])?;
             let req = self
                 .session_request(Method::PUT, session_uri)?
                 .header(CONTENT_TYPE, mime)
@@ -461,7 +482,7 @@ impl Client {
                             retries <= max_retries,
                             "Google Drive resumable upload made no progress"
                         );
-                        std::thread::sleep(self.backoff_delay(retries - 1, None));
+                        cloudsync_transfer_io::sleep(self.backoff_delay(retries - 1, None));
                         offset = next;
                         continue;
                     }
@@ -490,7 +511,7 @@ impl Client {
                 retries <= max_retries,
                 "Google Drive resumable upload retries exhausted"
             );
-            std::thread::sleep(self.backoff_delay(retries - 1, retry_after));
+            cloudsync_transfer_io::sleep(self.backoff_delay(retries - 1, retry_after));
             loop {
                 match self.probe_resumable_status(session_uri, size)? {
                     ProbeResult::Complete(item) => return Ok(item),
@@ -514,7 +535,7 @@ impl Client {
                             retries <= max_retries,
                             "Google Drive resumable status retries exhausted"
                         );
-                        std::thread::sleep(self.backoff_delay(retries - 1, ra));
+                        cloudsync_transfer_io::sleep(self.backoff_delay(retries - 1, ra));
                     }
                 }
             }
@@ -531,6 +552,20 @@ impl Client {
         source: File,
         size: u64,
         modified_time: Option<&str>,
+    ) -> Result<Item> {
+        self.upload_observed(id, parent, name, existing, source, size, modified_time, &mut |_| {})
+    }
+
+    pub(super) fn upload_observed(
+        &self,
+        id: &str,
+        parent: &str,
+        name: &str,
+        existing: Option<&Item>,
+        source: File,
+        size: u64,
+        modified_time: Option<&str>,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
         check_target(id, parent, name)?;
         if let Some(mt) = modified_time {
@@ -560,7 +595,7 @@ impl Client {
             None => None,
         };
         let uploaded: Item = if size > self.resumable_threshold() {
-            self.upload_resumable(existing, etag.as_deref(), &metadata, mime, source, size)?
+            self.upload_resumable(existing, etag.as_deref(), &metadata, mime, source, size, progress)?
         } else {
             let route = match existing {
                 Some(item) => format!("/upload/drive/v3/files/{}", item.id),
@@ -579,7 +614,8 @@ impl Client {
                     .query(&WRITE_QUERY)
                     .query(&[("uploadType", "multipart")])
                     .header(CONTENT_TYPE, content_type)
-                    .body(body);
+                    .header(CONTENT_LENGTH,body.length)
+                    .body(reqwest::Body::wrap_stream(body.stream));
                 if let Some(tag) = etag.as_deref() {
                     req = req.header(IF_MATCH, tag);
                 }

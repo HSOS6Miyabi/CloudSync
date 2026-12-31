@@ -83,10 +83,12 @@ impl Server {
         Ok(self)
     }
     pub fn with_document_indexer_from_env(mut self) -> Result<Self> {
-        if std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_PIPE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let mode = std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_PIPE");
+        let iocp = mode.as_deref() == Some(std::ffi::OsStr::new("2"));
+        if iocp || mode.as_deref() == Some(std::ffi::OsStr::new("1")) {
             ensure!(std::env::var_os("CLOUDSYNC_DOCUMENT_INDEXER_URL").is_none(),
-                "choose either inherited pipes or a DocumentIndexer URL");
-            self.document_indexer = Some(Arc::new(DocumentIndexer::Pipe(Pipe::new()?)));
+                "choose either pipes or a DocumentIndexer URL");
+            self.document_indexer = Some(Arc::new(DocumentIndexer::Pipe(Pipe::new(iocp)?)));
             return Ok(self);
         }
         match std::env::var("CLOUDSYNC_DOCUMENT_INDEXER_URL") {
@@ -192,7 +194,7 @@ fn in_scope(path: &str, directory: Option<&str>, recursive: bool) -> bool {
 async fn entry(server: &Server, v: &Version) -> Option<Entry> {
     let server = server.clone();
     let v = v.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::transfer::dispatch::indexed(move || {
         let e = server.read_index(|db|db.entry(&v.path)).ok()?;
         v.matches(&e).then_some(e)
     }).await.ok().flatten()
@@ -205,7 +207,7 @@ async fn entry(server: &Server, v: &Version) -> Option<Entry> {
 async fn resolve(server: &Server, version: Version, hash: Option<String>) -> Option<(Version, Entry)> {
     if !version.valid() || hash.as_ref().is_some_and(|h| !valid_hash(h)) { return None; }
     let server = server.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::transfer::dispatch::indexed(move || {
         let e = server.read_index(|db|db.entry(&version.path)).ok()?;
         if e.kind != "file" || e.size != version.size ||
             !hash.as_ref().map_or_else(|| version.matches(&e), |h| h == &e.hash) {
@@ -228,7 +230,7 @@ pub(crate) async fn search(State(server): State<Server>, Json(q): Json<Search>) 
     let Ok(response) = response else { return unavailable() };
     if !response.status.is_success() { return unavailable() }
     let Ok(mut hits) = serde_json::from_slice::<Hits>(&response.bytes) else { return unavailable() };
-    let result = tokio::task::spawn_blocking(move || -> Result<Hits> {
+    let result = crate::transfer::dispatch::indexed(move || -> Result<Hits> {
         server.read_index(|db|{
         hits.hits.retain(|h| h.version.valid() && valid_hash(&h.hash)
             && in_scope(&h.version.path, q.directory.as_deref(), q.recursive)
@@ -289,7 +291,7 @@ pub(crate) struct ThumbnailVersionQuery { path: String }
 
 pub(crate) async fn thumbnail_version(State(server): State<Server>, Query(q): Query<ThumbnailVersionQuery>) -> Response {
     if !valid_path(&q.path) { return document_no_store(invalid()); }
-    let result=tokio::task::spawn_blocking(move || -> Result<Entry> {
+    let result=crate::transfer::dispatch::indexed(move || -> Result<Entry> {
         server.read_index(|db|db.entry(&q.path))
     }).await;
     let response=match result {
@@ -444,7 +446,7 @@ fn recheck_thumbnail_observation(initial:&LocalThumbnailObservation,current:Resu
 }
 async fn thumbnail_blocking<T:Send+'static>(permit:&Arc<tokio::sync::OwnedSemaphorePermit>,work:impl FnOnce()->T+Send+'static)->Result<T,tokio::task::JoinError>{
     let permit=permit.clone();
-    tokio::task::spawn_blocking(move||{let _permit=permit;work()}).await
+    crate::transfer::dispatch::indexed(move||{let _permit=permit;work()}).await
 }
 async fn local_preview_metadata(server:&Server,v:&Version,before:&Entry,permit:&Arc<tokio::sync::OwnedSemaphorePermit>)->Result<LocalThumbnailObservation,LocalPreviewMetadata>{
     let w=server.w.clone();let v=v.clone();let before=before.clone();
@@ -457,7 +459,7 @@ fn thumbnail_observation_error(error:LocalPreviewMetadata)->Response{
 
 async fn local_document_metadata(server:&Server,v:&Version,before:&Entry)->LocalPreviewMetadata{
     let w=server.w.clone();let v=v.clone();let before=before.clone();
-    tokio::task::spawn_blocking(move||local_version_metadata(&w,&v,&before,false))
+    crate::transfer::dispatch::indexed(move||local_version_metadata(&w,&v,&before,false))
         .await.unwrap_or(LocalPreviewMetadata::Unverified)
 }
 
@@ -580,7 +582,7 @@ mod tests {
         let caller=tokio::spawn(async move{
             thumbnail_blocking(&permit,move||{
                 started_tx.send(()).unwrap();
-                let _=release_rx.blocking_recv();
+                let _=cloudsync_transfer_io::wait(release_rx);
                 finished_tx.send(()).unwrap();
             }).await
         });

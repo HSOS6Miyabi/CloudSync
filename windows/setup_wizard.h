@@ -11,6 +11,7 @@
 #include "wizard_close_gate.h"
 #include "direct_deletion_notice.h"
 #include "cloud_drive_config_ui.h"
+#include <atomic>
 #include <cstddef>
 #include <cwctype>
 #include <filesystem>
@@ -469,26 +470,26 @@ inline std::wstring conflict_effect(Mode mode,bool keep_both){
     if(mode==Mode::Direct)return L"One-way mirror — one workspace owns the destination. Other workspaces cannot take it over. Local edits may replace destination copies; destination-only changes are not downloaded or merged. Remote-change checks do not guarantee conflict detection.";
     if(mode==Mode::Restic)return L"Snapshots preserve earlier versions. Local edits become a new snapshot, not a two-way merge.";
     if(mode!=Mode::Wps)
-        return L"Keep both copies — when a file changed on both sides, the local version is saved as a separate conflict copy; nothing is overwritten.";
+        return L"CloudSync groups file conflicts for review. Choose Keep both copies or select a version to keep.";
     return keep_both
-        ?L"Keep both copies — the WPS original stays canonical and your local edit is saved as a separate conflict copy, then uploaded."
+        ?L"CloudSync groups file conflicts for review. If you keep both, the WPS version keeps its name and your local edit is saved separately."
         :L"Newest edit wins — the older edit is replaced (ties go to local); file and folder type changes still keep a copy.";
 }
 inline std::wstring deletion_effect(Mode mode,bool propagate){
     switch(mode){
         case Mode::Server:
-            return L"On (fixed for CloudSync Server) — deleting a tracked file on one side propagates to an unchanged counterpart. If the other side changed, CloudSync reconciles the conflict and may preserve a conflicting file copy instead. Windows Recycle Bin recovery is not guaranteed; keep backups before the first sync.";
+            return L"On (fixed for CloudSync Server) — a server deletion can remove an unchanged local copy. If a local item goes missing between scans, CloudSync asks before deleting it on the server. Windows Recycle Bin recovery is not guaranteed. Back up your files first.";
         case Mode::Direct:
             return direct_deletion_ui::wizard(propagate);
         case Mode::Wps:
             return propagate
-                ?L"On — local deletion may remove the WPS 365 copy. Remote deletion may permanently remove the unchanged local copy without using the Windows Recycle Bin."
-                :L"Off — counterpart copies are retained. Deleted items may reappear on the side where they were deleted during the next sync.";
+                ?L"On — WPS deletions may permanently remove unchanged files from this PC. If a local item goes missing between scans, CloudSync asks before deleting it from WPS."
+                :L"Off — no automatic deletion on the other side. When a local item is missing, CloudSync asks whether you deleted it.";
         case Mode::Restic:
             return L"Off — snapshots are never overwritten. Deleting a local file only omits it from future snapshots; earlier snapshots still contain it.";
         case Mode::GoogleDrive:
         case Mode::OneDrive:
-            return L"Off (fixed) — two-way ordinary-file sync retains counterpart copies and does not propagate deletions.";
+            return L"Off (fixed) — deletions do not propagate automatically. CloudSync asks about missing local files and folders.";
     }
     return {};
 }
@@ -1312,7 +1313,7 @@ private:
                     name+=std::to_wstring(count)+ui::tr(count==1?L" selected folder":L" selected folders");
                 }else name+=ui::tr(L"Entire WPS drive");
                 if(wps_cloud_config(options).value_or(false))name+=ui::tr(L" · Files On-Demand");
-                name+=ui::tr(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest"?L" · Conflicts: latest":L" · Conflicts: copies");
+                name+=ui::tr(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest"?L" · Conflicts: latest":L" · Ask about conflicts");
                 storageCache_.description=std::move(name);
             }else if(backend==L"onedrive"){
                 std::wstring name=ui::tr(L"Microsoft OneDrive");
@@ -2403,9 +2404,9 @@ private:
 
         auto conflictCard=StackPanel();conflictCard.Spacing(8);
         conflictCard.Children().Append(text(mode_==Mode::Direct?L"Direction and destination changes":mode_==Mode::Restic?L"Snapshot versions":L"When the same file changed in both places",15,true));
-        conflictKeepBtn_=RadioButton();conflictKeepBtn_.GroupName(L"WizardConflictPolicy");conflictKeepBtn_.Content(box_value(ui::tr(L"Keep both copies (recommended)")));
+        conflictKeepBtn_=RadioButton();conflictKeepBtn_.GroupName(L"WizardConflictPolicy");conflictKeepBtn_.Content(box_value(ui::tr(L"Ask me when files conflict (recommended)")));
         Automation::AutomationProperties::SetAutomationId(conflictKeepBtn_,hstring(L"WizardConflictKeepBoth"));
-        Automation::AutomationProperties::SetName(conflictKeepBtn_,ui::htr(L"Keep both copies (recommended)"));
+        Automation::AutomationProperties::SetName(conflictKeepBtn_,ui::htr(L"Ask me when files conflict (recommended)"));
         conflictKeepBtn_.IsChecked(conflict_keep_both_);conflictKeepBtn_.IsEnabled(mode_==Mode::Wps);
         conflictKeepBtn_.Checked([weak=weak_from_this(),rendered](auto&&,auto&&){
             auto self=weak.lock();
@@ -2852,27 +2853,9 @@ private:
         status_=ui::tr(result==ConnectResult::Reconnecting?L"Applying settings and reconnecting…":L"Connecting and completing the first synchronization…");status_kind_=0;render();
     }
     struct ActiveTestCancel{
-        std::mutex mu;
-        bool canceled=false;
-        HANDLE process=nullptr;
-        void request_cancel() noexcept {
-            std::lock_guard<std::mutex> lock(mu);
-            canceled=true;
-            if(process&&process!=INVALID_HANDLE_VALUE)TerminateProcess(process,ERROR_CANCELLED);
-        }
-        bool is_canceled() noexcept {
-            std::lock_guard<std::mutex> lock(mu);
-            return canceled;
-        }
-        void set_process(HANDLE h) noexcept {
-            std::lock_guard<std::mutex> lock(mu);
-            process=h;
-            if(canceled&&process&&process!=INVALID_HANDLE_VALUE)TerminateProcess(process,ERROR_CANCELLED);
-        }
-        void clear_process() noexcept {
-            std::lock_guard<std::mutex> lock(mu);
-            process=nullptr;
-        }
+        std::atomic<bool> canceled{false};
+        void request_cancel() noexcept { canceled.store(true,std::memory_order_release); }
+        bool is_canceled() const noexcept { return canceled.load(std::memory_order_acquire); }
     };
     void cancel_active_test_handle() noexcept {
         if(active_test_){
@@ -2891,64 +2874,22 @@ private:
         desktop_ipc::external_command_gate commandAdmission;
         if(!commandAdmission)throw std::runtime_error("Workspace retirement has paused desktop commands");
         auto exe=executable_dir()/L"cloudsync.exe";
-        auto cmd=quote(exe.wstring())+L" "+arguments;
         auto env=child_environment(L"",password,storage);
         if(!password.empty()){SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));password.clear();}
         struct EnvWipe{std::vector<wchar_t>& e;~EnvWipe(){if(!e.empty())SecureZeroMemory(e.data(),e.size()*sizeof(wchar_t));}} envWipe{env};
-        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
-        HANDLE reader=nullptr,writer=nullptr;
-        if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create command output pipe");
-        SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
-        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
-        PROCESS_INFORMATION pi{};
-        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
-        CloseHandle(writer);
-        if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start CloudSync command");}
-        CloseHandle(pi.hThread);
-        if(cancelToken)cancelToken->set_process(pi.hProcess);
-        struct ProcessGuard{
-            HANDLE proc;
-            HANDLE pipe;
-            std::shared_ptr<ActiveTestCancel> token;
-            ~ProcessGuard(){
-                if(token)token->clear_process();
-                if(pipe)CloseHandle(pipe);
-                if(proc)CloseHandle(proc);
-            }
-        } guard{pi.hProcess,reader,cancelToken};
-        std::string out;char b[8192];DWORD n=0;bool truncated=false;
-        const auto deadline=GetTickCount64()+timeoutMs;
-        for(;;){
-            if(cancelToken&&cancelToken->is_canceled()){
-                TerminateProcess(pi.hProcess,ERROR_CANCELLED);
-                WaitForSingleObject(pi.hProcess,3000);
-                throw std::runtime_error("Access test canceled");
-            }
-            if(GetTickCount64()>=deadline){
-                TerminateProcess(pi.hProcess,ERROR_TIMEOUT);
-                WaitForSingleObject(pi.hProcess,3000);
-                throw std::runtime_error("Access test timed out after 45 seconds");
-            }
-            DWORD available=0;
-            if(!PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr))break;
-            if(!available){
-                if(WaitForSingleObject(pi.hProcess,40)==WAIT_TIMEOUT)continue;
-                if(!PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr)||!available)break;
-            }
-            DWORD amount=std::min<DWORD>(available,sizeof b);
-            if(!ReadFile(reader,b,amount,&n,nullptr)||!n)break;
-            if(out.size()+n<=16*1024*1024)out.append(b,n);else truncated=true;
-        }
-        if(WaitForSingleObject(pi.hProcess,3000)==WAIT_TIMEOUT){
-            TerminateProcess(pi.hProcess,ERROR_TIMEOUT);
-            WaitForSingleObject(pi.hProcess,3000);
-            throw std::runtime_error("Access test timed out after 45 seconds");
-        }
-        if(cancelToken&&cancelToken->is_canceled())throw std::runtime_error("Access test canceled");
-        DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);
-        if(code)throw std::runtime_error(out.empty()?"CloudSync command failed":out);
-        if(truncated)throw std::runtime_error("Command result exceeds the display limit");
-        return out;
+        auto opts=companion_command_options(exe,16u*1024u*1024u);
+        opts.timeout=std::chrono::milliseconds{timeoutMs};
+        opts.after_eof_timeout=std::chrono::seconds{3};
+        opts.termination_wait_ms=3000;
+        opts.cancel_flag=cancelToken?&cancelToken->canceled:nullptr;
+        auto result=process_runner::run_process(exe,arguments,env,opts);
+        if(result.cancelled||(cancelToken&&cancelToken->is_canceled()))throw std::runtime_error("Access test canceled");
+        if(result.launch_failed)throw std::runtime_error(result.pipe_setup_failed?"Cannot create command output pipe":"Cannot start CloudSync command");
+        if(result.timed_out)throw std::runtime_error("Access test timed out after 45 seconds");
+        if(result.win32_error||!result.exit_observed||!result.stdout_eof)throw std::runtime_error("CloudSync command failed");
+        if(result.exit_code)throw std::runtime_error(result.stdout_bytes.empty()?"CloudSync command failed":result.stdout_bytes);
+        if(result.truncated)throw std::runtime_error("Command result exceeds the display limit");
+        return std::move(result.stdout_bytes);
     }
     void test_access_async(){
         cancel_active_test_handle();

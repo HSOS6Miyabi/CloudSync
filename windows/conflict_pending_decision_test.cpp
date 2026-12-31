@@ -1095,6 +1095,7 @@ void test_safe_local_resolution_planners_and_guards() {
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 
 #include "wps_watch_diagnostic.h"
+#include "decision_process.h"
 #include "s3_publication_notice.h"
 #include "webdav_move_notice.h"
 #include "sftp_identity_notice.h"

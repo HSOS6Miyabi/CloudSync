@@ -54,7 +54,8 @@ impl Encoded {pub fn with_placement(mut self,placement:Placement)->Result<Self>{
 fn hash(b:&[u8])->String{blake3::hash(b).to_hex().to_string()}
 fn opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
 fn stream_mode(f:Format)->CompressModeV2{match f{Format::Raw=>CompressModeV2::Off,Format::Gzip=>CompressModeV2::Gzip,Format::Zstd=>CompressModeV2::Zstd}}
-fn processor(f:Format)->Result<TransformV2>{TransformV2::new(TransformConfigV2{encrypt:false,compress:stream_mode(f),crypt_password:String::new(),crypt_password2:None,gzip_level:6})}
+fn processor(f:Format)->Result<TransformV2>{processor_at_level(f,6)}
+fn processor_at_level(f:Format,level:u32)->Result<TransformV2>{TransformV2::new(TransformConfigV2{encrypt:false,compress:stream_mode(f),crypt_password:String::new(),crypt_password2:None,gzip_level:level})}
 pub trait RecordCodec{
  // Must reject wrong/missing keys and authenticate the complete identity context.
  fn seal(&self,identity:&Identity,bytes:&[u8])->Result<Vec<u8>>;
@@ -101,14 +102,18 @@ fn prepare(id:String,source_version:String,logical_revision:u64,revision:u64,dom
  prepare_scoped(id,source_version,logical_revision,revision,hash(b"binding"),hash(b"directory"),Placement{parent_id:hash(b"parent"),temperature:1},domain,desired,encrypted,key_version,plain,codec)
 }
 pub fn prepare_scoped(id:String,source_version:String,logical_revision:u64,revision:u64,binding_id:String,directory_id:String,placement:Placement,domain:Domain,desired:Format,encrypted:bool,key_version:Option<u32>,plain:&[u8],codec:&impl RecordCodec)->Result<Encoded>{
+ prepare_scoped_at_level(id,source_version,logical_revision,revision,binding_id,directory_id,placement,domain,desired,encrypted,key_version,plain,codec,6)
+}
+pub(crate) fn prepare_scoped_at_level(id:String,source_version:String,logical_revision:u64,revision:u64,binding_id:String,directory_id:String,placement:Placement,domain:Domain,desired:Format,encrypted:bool,key_version:Option<u32>,plain:&[u8],codec:&impl RecordCodec,level:u32)->Result<Encoded>{
  ensure!(opaque(&id)&&opaque(&source_version)&&opaque(&binding_id)&&opaque(&directory_id)&&opaque(&placement.parent_id)&&logical_revision>0&&plain.len()<=MAX_RECORD,"invalid record identity/size");
  ensure!(domain!=Domain::Preview||encrypted,"preview must be encrypted");
  ensure!(if encrypted{key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v))}else{key_version.is_none()},"missing domain key/version");
  // Previews arrive encoded by the renderer; no unnecessary recompression.
  let requested=if domain==Domain::Preview{Format::Raw}else{desired};
+ ensure!(wps365_sdk::transform::valid_compression_level(stream_mode(desired),level),"invalid compression level for pack format");
  // Raw would only copy the already encoded bytes into an unused Vec.
  // Keep the original borrowed slice; the seal and all identity checks are unchanged.
- let compressed=if requested==Format::Raw{None}else{Some(processor(requested)?.encode_bytes(plain)?)};
+ let compressed=if requested==Format::Raw{None}else{Some(processor_at_level(requested,level)?.encode_bytes(plain)?)};
  let(format,actual)=match compressed.as_deref(){
   Some(data) if (data.len() as u128)*10<(plain.len() as u128)*9=>(requested,data),
   _=>(Format::Raw,plain),

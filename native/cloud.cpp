@@ -83,14 +83,22 @@ HRESULT query_usn(UsnVolume& volume,USN_JOURNAL_DATA_V0& data){
 bool no_sync_root(HRESULT hr){
     return hr==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||hr==HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION)||hr==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE);
 }
-using ReadRange=int(*)(void*,const uint8_t*,uint32_t,int64_t,uint8_t*,uint32_t);
+using ReadRange=int(*)(void*,const uint8_t*,uint32_t,int64_t,uint8_t*,uint32_t,const void*);
+using SubmitFetch=void(*)(void(*)(void*,int32_t),void*);
+// Advisory only. This callback enqueues into a bounded in-process mailbox.
+using CacheProgress=uint64_t(*)(const uint8_t*,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t);
+enum CachePhase:uint32_t{FetchStart,FetchProgress,FetchComplete,FetchError,ReleaseStart,ReleaseComplete,ReleaseError};
+struct DeferredFetch;
 struct Context{
     CF_CONNECTION_KEY key{};
+    CacheProgress progress=nullptr;
     ReadRange read=nullptr;
+    SubmitFetch submit=nullptr;
     void* user=nullptr;
     std::mutex mutex;
     std::condition_variable drained;
     size_t active=0;
+    DeferredFetch* fetches=nullptr; // intrusive list under mutex; no allocation on cancel
     // The provider's ordinary loop publishes its acknowledged pause policy.
     // New hydrate requests never wait on the loop, filesystem or read session.
     HydrationAdmission hydration_admission;
@@ -252,30 +260,258 @@ HRESULT acknowledge_dehydrate(const CF_CALLBACK_INFO* ci,NTSTATUS status){
 // that the placeholder is eligible, so acknowledge success.
 void CALLBACK notify_dehydrate(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS*) noexcept{
     if(!ci)return;
-    acknowledge_dehydrate(ci,static_cast<NTSTATUS>(0)); // STATUS_SUCCESS
+    auto* ctx=static_cast<Context*>(ci->CallbackContext);
+    if(ctx&&ctx->progress)ctx->progress(static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,ReleaseStart,0,0,0);
+    const auto hr=acknowledge_dehydrate(ci,static_cast<NTSTATUS>(0)); // STATUS_SUCCESS
+    if(FAILED(hr)&&ctx&&ctx->progress)ctx->progress(static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,ReleaseError,0,0,0);
 }
 // Informational only: dehydration is already complete, no response is expected.
-void CALLBACK notify_dehydrate_completion(const CF_CALLBACK_INFO*,const CF_CALLBACK_PARAMETERS*) noexcept{}
-struct ActiveHydrationContext {
-    CF_CONNECTION_KEY connection{};
-    CF_TRANSFER_KEY transfer{};
-    int64_t file_size=0;
-    bool active=false;
+void CALLBACK notify_dehydrate_completion(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS*) noexcept{
+    auto* ctx=ci?static_cast<Context*>(ci->CallbackContext):nullptr;
+    if(ctx&&ctx->progress)ctx->progress(static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,ReleaseComplete,0,0,0);
+}
+// Pin/evict on an overlapped handle. A Windows pool wait observes the
+// completion event, so no worker blocks inside CfHydratePlaceholder.
+using CacheDone = void(*)(void*,int32_t);
+struct CacheRequest {
+    Handle file{INVALID_HANDLE_VALUE};
+    OVERLAPPED operation{};
+    PTP_WAIT wait=nullptr;
+    CacheDone complete=nullptr;
+    void* user=nullptr;
+    bool release=false;
+    std::wstring path;
+    ~CacheRequest(){
+        if(wait)CloseThreadpoolWait(wait);
+        if(operation.hEvent)CloseHandle(operation.hEvent);
+    }
+    HRESULT finish(HRESULT status) noexcept {
+        if(release && SUCCEEDED(status)){
+            // Do not clear a later explicit pin.
+            try{
+                std::vector<uint8_t> buf;
+                CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
+                status=standard_info(file,buf,i);
+                if(SUCCEEDED(status)&&i->PinState==CF_PIN_STATE_UNPINNED)
+                    status=CfSetPinState(file,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+            }catch(...){status=E_OUTOFMEMORY;}
+        }
+        file=Handle(INVALID_HANDLE_VALUE);
+        try{notify_shell(path.c_str(),false);}catch(...){}
+        return status;
+    }
 };
-thread_local ActiveHydrationContext g_hydration_tls{};
-void set_active_hydration(CF_CONNECTION_KEY c,CF_TRANSFER_KEY t,int64_t s,bool a) noexcept{
-    g_hydration_tls={c,t,s,a};
+void CALLBACK cache_ready(PTP_CALLBACK_INSTANCE,void* ctx,PTP_WAIT,TP_WAIT_RESULT) noexcept{
+    std::unique_ptr<CacheRequest> job(static_cast<CacheRequest*>(ctx));
+    DWORD received=0;
+    const HRESULT result=GetOverlappedResult(job->file,&job->operation,&received,FALSE)?
+        S_OK:HRESULT_FROM_WIN32(GetLastError());
+    const auto done=job->complete;
+    auto* user=job->user;
+    const auto status=job->finish(result);
+    job.reset();
+    done(user,status);
+}
+// Only required bytes count. An aligned prefix, an already cached prefix or
+// a seek into a ZIP central directory is not work performed by this fetch.
+struct FetchRange {
+    int64_t first,last;
+    constexpr int64_t completed(int64_t cursor) const noexcept {
+        return std::clamp(cursor,first,last)-first;
+    }
+    constexpr int64_t aligned_end(int64_t size) const noexcept {
+        return last+std::min<int64_t>(size-last,(4096-last%4096)%4096);
+    }
+    constexpr bool cancelled_by(int64_t start,int64_t length,int64_t delivered) const noexcept {
+        return start>=0&&start<=std::max(delivered,first)&&start<last&&
+            (length==-1||length>=last-start);
+    }
+};
+constexpr uint32_t fetch_chunk(int64_t remaining,bool first) noexcept {
+    return static_cast<uint32_t>(std::min<int64_t>(remaining,first?256*1024:4*1024*1024));
+}
+static_assert(FetchRange{8193,16385}.completed(8192)==0);
+static_assert(FetchRange{8193,16385}.completed(12288)==4095);
+static_assert(FetchRange{8193,16385}.completed(20480)==8192);
+static_assert(FetchRange{8193,16385}.aligned_end(16500)==16500);
+static_assert(FetchRange{0,INT64_MAX-1}.aligned_end(INT64_MAX)==INT64_MAX);
+static_assert(!FetchRange{8192,16384}.cancelled_by(12288,4096,8192));
+static_assert(FetchRange{8192,16384}.cancelled_by(12288,4096,12288));
+static_assert(fetch_chunk(160*1024,true)==160*1024);
+static_assert(fetch_chunk(8*1024*1024,true)==256*1024);
+static_assert(fetch_chunk(8*1024*1024,false)==4*1024*1024);
+
+using Progress2=HRESULT(WINAPI*)(CF_CONNECTION_KEY,CF_TRANSFER_KEY,CF_REQUEST_KEY,
+    LARGE_INTEGER,LARGE_INTEGER,DWORD);
+Progress2 progress_api() noexcept {
+    static const auto api=[]{
+        auto address=GetProcAddress(GetModuleHandleW(L"cldapi.dll"),"CfReportProviderProgress2");
+        Progress2 fn=nullptr;
+        static_assert(sizeof(fn)==sizeof(address));
+        std::memcpy(&fn,&address,sizeof(fn));
+        return fn;
+    }();
+    return api;
+}
+// CF_CALLBACK_INFO and its pointers expire when the platform callback
+// returns. Own exactly the fields needed by CfExecute and pin Context until
+// the last range has either completed or been rejected.
+struct DeferredFetch {
+    CallbackActivity lease;
+    CF_CALLBACK_INFO info{};
+    CORRELATION_VECTOR correlation{};
+    std::vector<uint8_t> identity;
+    const FetchRange range;
+    const int64_t off,end;
+    std::atomic<int64_t> delivered;
+    std::atomic<bool> cancelled{false};
+    DeferredFetch* next=nullptr;
+    DWORD session=MAXDWORD;
+    uint64_t activity=0,trace_id=0;
+    // A new range must not reset a sibling's visible progress to zero.
+    // The first positive sample is immediate; zero is only a watchdog pulse.
+    int64_t reported=0,read_end=0;
+    ULONGLONG last_tick=GetTickCount64();
+    bool legacy=false;
+    DeferredFetch(Context& ctx,const CF_CALLBACK_INFO& ci,FetchRange required,int64_t from,int64_t to)
+        :lease(ctx),range(required),off(from),end(to),delivered(from){
+        if(ci.ProcessInfo&&ci.ProcessInfo->StructSize>=offsetof(CF_PROCESS_INFO,SessionId)+sizeof(DWORD))
+            session=ci.ProcessInfo->SessionId;
+        info.ConnectionKey=ci.ConnectionKey;
+        info.TransferKey=ci.TransferKey;
+        info.RequestKey=ci.RequestKey;
+        info.FileSize=ci.FileSize;
+        info.CallbackContext=&ctx;
+        if(ci.CorrelationVector){correlation=*ci.CorrelationVector;info.CorrelationVector=&correlation;}
+        if(ci.FileIdentityLength){
+            const auto* data=static_cast<const uint8_t*>(ci.FileIdentity);
+            identity.assign(data,data+ci.FileIdentityLength);
+        }
+        info.FileIdentity=identity.data();
+        info.FileIdentityLength=ci.FileIdentityLength;
+        static const bool tracing=[]{
+            wchar_t flag[2]{};
+            return GetEnvironmentVariableW(L"CLOUDSYNC_CFAPI_FETCH_TRACE",flag,2)==1&&flag[0]==L'1';
+        }();
+        if(tracing){
+            static std::atomic<uint64_t> sequence{0};
+            trace_id=++sequence;
+        }
+        std::lock_guard<std::mutex> lock(ctx.mutex);
+        next=ctx.fetches;
+        ctx.fetches=this;
+    }
+    ~DeferredFetch(){
+        auto& ctx=lease.context;
+        {
+            std::lock_guard<std::mutex> lock(ctx.mutex);
+            auto** slot=&ctx.fetches;
+            while(*slot!=this)slot=&(*slot)->next;
+            *slot=next;
+        }
+        const auto done=range.completed(delivered.load());
+        const auto total=range.last-range.first;
+        trace(cancelled?"cancel":done==total?"complete":"error",done,total,S_OK);
+        if(activity)ctx.progress(nullptr,0,done==total?FetchComplete:FetchError,activity,done,total);
+    }
+    void trace(const char* event,int64_t a,int64_t b,HRESULT hr) const noexcept {
+        if(trace_id)std::fprintf(stderr,"cf-fetch id=%llu tick=%llu event=%s a=%lld b=%lld hr=%08lx\n",
+            trace_id,GetTickCount64(),event,a,b,static_cast<unsigned long>(hr));
+    }
+    // Serialized within this job: Rust borrows the request only for read().
+    // Never use a file offset as a progress numerator. The filter itself owns
+    // cross-request range accounting and completion after TRANSFER_DATA.
+    void report(int64_t cursor,bool acknowledged=false) noexcept {
+        if(cancelled)return;
+        const auto done=std::max(reported,range.completed(cursor)),total=range.last-range.first;
+        const auto now=GetTickCount64();
+        if(done==total||(done==reported&&now-last_tick<9500))return;
+        if(!acknowledged&&reported>0&&done>reported&&now-last_tick<100)return;
+        LARGE_INTEGER denominator{},numerator{};
+        denominator.QuadPart=total;
+        numerator.QuadPart=done;
+        const auto api=progress_api();
+        HRESULT hr=E_NOTIMPL;
+        if(api&&session!=MAXDWORD&&!legacy){
+            hr=api(info.ConnectionKey,info.TransferKey,info.RequestKey,denominator,numerator,session);
+            trace("progress2",done,total,hr);
+            if(hr==E_INVALIDARG||hr==E_NOTIMPL||hr==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED))legacy=true;
+        }
+        if(cancelled)return;
+        if(!api||session==MAXDWORD||legacy){
+            hr=CfReportProviderProgress(info.ConnectionKey,info.TransferKey,denominator,numerator);
+            trace("progress",done,total,hr);
+        }
+        if(FAILED(hr)){
+            static std::atomic_flag warned=ATOMIC_FLAG_INIT;
+            if(!warned.test_and_set())std::fprintf(stderr,"CloudSync: hydration progress unavailable (0x%08lx).\n",static_cast<unsigned long>(hr));
+        }
+        if(activity&&done>reported&&done>0&&!cancelled)
+            lease.context.progress(nullptr,0,FetchProgress,activity,done,total);
+        reported=done;
+        last_tick=now;
+    }
+};
+void CALLBACK cancel_fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
+    auto& ctx=*static_cast<Context*>(ci->CallbackContext);
+    CallbackActivity activity(ctx);
+    const auto& part=p->Cancel.FetchData;
+    std::lock_guard<std::mutex> lock(ctx.mutex);
+    for(auto* job=ctx.fetches;job;job=job->next){
+        // A cancellation may cover just part of a merged request. Leave
+        // partial overlaps to the filter; never discard an unrelated suffix.
+        if(job->info.TransferKey.QuadPart==ci->TransferKey.QuadPart&&
+           job->info.RequestKey.QuadPart==ci->RequestKey.QuadPart&&
+           job->range.cancelled_by(part.FileOffset.QuadPart,part.Length.QuadPart,job->delivered.load()))
+            job->cancelled=true;
+    }
+}
+void run_fetch(void* request,int32_t cancelled) noexcept {
+    std::unique_ptr<DeferredFetch> job(static_cast<DeferredFetch*>(request));
+    if(job->cancelled)return;
+    if(cancelled){
+        transfer(&job->info,job->off,job->end-job->off,nullptr,static_cast<NTSTATUS>(0xC000CF16L));
+        return;
+    }
+    auto* ctx=&job->lease.context;
+    auto* ci=&job->info;
+    auto off=job->off;
+    const auto end=job->end;
+    if(ctx->progress)job->activity=ctx->progress(static_cast<const uint8_t*>(ci->FileIdentity),
+        ci->FileIdentityLength,FetchStart,0,0,job->range.last-job->range.first);
+    try{
+        std::vector<uint8_t> data;
+        while(off<end&&!job->cancelled){
+            const auto n=fetch_chunk(end-off,off==job->off);
+            job->read_end=off+n;
+            data.resize(n);
+            job->trace("read",off,n,S_OK);
+            if(ctx->read(ctx->user,static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,off,data.data(),n,job.get())!=0){
+                if(!job->cancelled)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));
+                return;
+            }
+            if(job->cancelled)return;
+            const auto hr=transfer(ci,off,n,data.data(),0);
+            job->trace("transfer",off,n,hr);
+            if(FAILED(hr))return;
+            off+=n;
+            job->delivered=off;
+            job->report(off,true);
+        }
+    }catch(...){if(off<end&&!job->cancelled)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
 }
 void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) noexcept{
     auto* ctx=static_cast<Context*>(ci->CallbackContext);
     const int64_t start=p->FetchData.RequiredFileOffset.QuadPart;
     int64_t length=p->FetchData.RequiredLength.QuadPart;
     const int64_t size=ci->FileSize.QuadPart;
-    if(length<0)length=size-start;
-    if(start<0||start>size||length<0||length>size-start||!ctx||!ctx->read)return;
+    if(start<0||start>=size||!ctx||!ctx->read)return;
+    if(length==-1)length=size-start;
+    if(length<=0||length>size-start)return;
     CallbackActivity activity(*ctx);
     int64_t off=start&~int64_t(4095);
-    const int64_t end=std::min(size,(start+length+4095)&~int64_t(4095));
+    const FetchRange range{start,start+length};
+    const int64_t end=range.aligned_end(size);
     // Reject only new requests after the policy is applied. An already accepted
     // request may complete; this is not cancellation of in-flight I/O.
     if(off<end&&ctx->hydration_admission.reject_new()){
@@ -284,40 +520,27 @@ void CALLBACK fetch(const CF_CALLBACK_INFO* ci,const CF_CALLBACK_PARAMETERS* p) 
         if(FAILED(hr))std::fprintf(stderr,"CloudSync: paused hydration rejection could not be reported (0x%08lx).\n",static_cast<unsigned long>(hr));
         return;
     }
-    struct HydrationTlsGuard {
-        HydrationTlsGuard(CF_CONNECTION_KEY c,CF_TRANSFER_KEY t,int64_t s){set_active_hydration(c,t,s,true);}
-        ~HydrationTlsGuard(){set_active_hydration({},{},0,false);}
-    } tlsGuard{ci->ConnectionKey,ci->TransferKey,size};
-    try{
-        std::vector<uint8_t> data;
-        while(off<end){
-            LARGE_INTEGER total{},completed{};total.QuadPart=size;completed.QuadPart=std::clamp<int64_t>(off,0,size);
-            CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
-            const auto n=static_cast<uint32_t>(std::min<int64_t>(end-off,4*1024*1024));
-            data.resize(n);
-            if(ctx->read(ctx->user,static_cast<const uint8_t*>(ci->FileIdentity),ci->FileIdentityLength,off,data.data(),n)!=0){
-                transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));return;
-            }
-            if(FAILED(transfer(ci,off,n,data.data(),0)))return;
-            off+=n;
-            completed.QuadPart=std::clamp<int64_t>(off,0,size);
-            CfReportProviderProgress(ci->ConnectionKey,ci->TransferKey,total,completed);
-        }
-    }catch(...){if(off<end)transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC0000001));}
+    if(off>=end)return;
+    if(ctx->submit&&ci->FileIdentityLength<=4096&&(!ci->FileIdentityLength||ci->FileIdentity)){
+        try {
+            auto* job=new DeferredFetch(*ctx,*ci,range,off,end);
+            job->trace("request",start,length,S_OK);
+            // Submission consumes the lease even on queue rejection.
+            ctx->submit(run_fetch,job);
+            return;
+        }catch(...){}
+    }
+    transfer(ci,off,end-off,nullptr,static_cast<NTSTATUS>(0xC000CF16L));
 }
 CF_FS_METADATA metadata(int64_t size){
     CF_FS_METADATA m{};m.BasicInfo.FileAttributes=FILE_ATTRIBUTE_NORMAL;m.FileSize.QuadPart=size;return m;
 }
 }
 extern "C" {
-void cs_report_hydration_progress(uint64_t completed,uint64_t total_hint){
-    if(!g_hydration_tls.active)return;
-    const int64_t denom=g_hydration_tls.file_size>0?g_hydration_tls.file_size:static_cast<int64_t>(total_hint);
-    if(denom<=0)return;
-    LARGE_INTEGER tot{},comp{};
-    tot.QuadPart=denom;
-    comp.QuadPart=std::clamp<int64_t>(static_cast<int64_t>(std::min<uint64_t>(completed,static_cast<uint64_t>(INT64_MAX))),0,denom);
-    CfReportProviderProgress(g_hydration_tls.connection,g_hydration_tls.transfer,tot,comp);
+void cs_report_hydration_progress(const void* request,uint64_t completed,uint64_t /*total_hint*/){
+    if(!request)return;
+    auto* job=static_cast<DeferredFetch*>(const_cast<void*>(request));
+    if(completed<=static_cast<uint64_t>(job->read_end))job->report(static_cast<int64_t>(completed));
 }
 int32_t cs_usn_open(const wchar_t* root,void** handle,uint64_t* volume,uint64_t* root_id){
     *handle=nullptr;
@@ -509,32 +732,115 @@ int32_t cs_local_data_available(const wchar_t* path){
     }
     return S_OK;
 }
-int32_t cs_keep_local(const wchar_t* path){
-    ShellRefresh refresh(path);
-    auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
-    if(!placeholder(h))return S_FALSE;
-    std::vector<uint8_t> buffer;CF_PLACEHOLDER_STANDARD_INFO* details=nullptr;
-    auto hr=standard_info(h,buffer,details);if(FAILED(hr))return hr;
-    if(details->PinState!=CF_PIN_STATE_PINNED){
-        hr=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
+int32_t cs_cache_async(const wchar_t* path,const uint8_t* identity,uint32_t len,int32_t mode,
+                       CacheDone complete,void* user) noexcept {
+    // 0 = pin, 1 = release, 2 = hydrate without changing pin, 3 = hydrate if still pinned.
+    if(mode<0||mode>3)return E_INVALIDARG;
+    const bool release=mode==1;
+    if(!path||!complete||!user||len>4096||(!identity&&len))return E_INVALIDARG;
+    try {
+        auto job=std::make_unique<CacheRequest>();
+        job->path=path;job->user=user;job->complete=complete;job->release=release;
+        job->file=Handle(CreateFileW(path,release?GENERIC_READ|GENERIC_WRITE:FILE_READ_ATTRIBUTES,
+            release?0:sharing,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OVERLAPPED,nullptr));
+        if(!job->file)return HRESULT_FROM_WIN32(GetLastError());
+        if(!placeholder(job->file))return S_FALSE;
+        std::vector<uint8_t> buf;
+        CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
+        auto hr=standard_info(job->file,buf,i);
         if(FAILED(hr))return hr;
-        refresh.changed=true;
-    }
-    FILE_ATTRIBUTE_TAG_INFO tag{};
-    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
-    const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
-    if(state==CF_PLACEHOLDER_STATE_INVALID)return E_INVALIDARG;
-    if(!(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))return S_OK;
-    LARGE_INTEGER offset{},length{};length.QuadPart=-1;
-    hr=CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
-    if(SUCCEEDED(hr))refresh.changed=true;
-    return hr;
+        if(i->FileIdentityLength!=len||(len&&memcmp(i->FileIdentity,identity,len)))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        FILE_ATTRIBUTE_TAG_INFO tag{};
+        if(!GetFileInformationByHandleEx(job->file,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
+        auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+        if(state==CF_PLACEHOLDER_STATE_INVALID||(state&CF_PLACEHOLDER_STATE_SYNC_ROOT)||
+            (tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||i->PinState==CF_PIN_STATE_EXCLUDED)return S_FALSE;
+        if(release){
+            if(i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
+                i->ModifiedDataSize.QuadPart!=0||i->OnDiskDataSize.QuadPart==0)return S_FALSE;
+        }else{
+            if(mode==3&&i->PinState!=CF_PIN_STATE_PINNED)return S_FALSE;
+            if(mode==0&&i->PinState!=CF_PIN_STATE_PINNED){
+                hr=CfSetPinState(job->file,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
+                if(FAILED(hr))return hr;
+            }
+            if(!(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK)))return job->finish(S_OK);
+        }
+        job->operation.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        if(!job->operation.hEvent)return HRESULT_FROM_WIN32(GetLastError());
+        job->wait=CreateThreadpoolWait(cache_ready,job.get(),nullptr);
+        if(!job->wait)return HRESULT_FROM_WIN32(GetLastError());
+        LARGE_INTEGER start{},length{};length.QuadPart=-1;
+        hr=release?CfDehydratePlaceholder(job->file,start,length,CF_DEHYDRATE_FLAG_NONE,&job->operation):
+                   CfHydratePlaceholder(job->file,start,length,CF_HYDRATE_FLAG_NONE,&job->operation);
+        if(hr!=HRESULT_FROM_WIN32(ERROR_IO_PENDING))return job->finish(hr);
+        // The event is manual-reset. Completion between issue and arm is safe.
+        auto* pending=job.release();
+        SetThreadpoolWait(pending->wait,pending->operation.hEvent,nullptr);
+        return 2; // completion owns 'user'
+    }catch(...){return E_OUTOFMEMORY;}
+}
+static constexpr char local_exclusion_marker[]="CloudSync.Excluded";
+static HRESULT mark_local_excluded(HANDLE held,bool directory,ShellRefresh& refresh){
+    auto hr=CfConvertToPlaceholder(held,local_exclusion_marker,sizeof(local_exclusion_marker)-1,
+        directory?CF_CONVERT_FLAG_NONE:CF_CONVERT_FLAG_ALWAYS_FULL,nullptr,nullptr);
+    if(FAILED(hr))return hr;
+    refresh.changed=true;
+    return CfSetPinState(held,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+}
+
+// A volatile STS_EXCLUDED alone still projects NEEDSUPLOAD for an ordinary
+// file in a sync root. Give it the same *local-only* physical marker as a
+// manually excluded item. Do not touch a remote placeholder, link target,
+// additional hard link, alternate root or an item replaced since the scan.
+int32_t cs_mark_local_outside(const wchar_t* root,const wchar_t* path,uint64_t volume,uint64_t file){
+    if(!root||!path||!file)return E_INVALIDARG;
+    try{
+        ShellRefresh refresh(path);
+        auto rootHandle=open(root,FILE_READ_ATTRIBUTES,sharing);
+        if(!rootHandle)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION parent{};
+        if(!GetFileInformationByHandle(rootHandle,&parent))return HRESULT_FROM_WIN32(GetLastError());
+        const auto rootId=(uint64_t(parent.nFileIndexHigh)<<32)|parent.nFileIndexLow;
+        if(!(parent.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||parent.dwVolumeSerialNumber!=volume||rootId==file)return S_FALSE;
+        Handle h(CreateFileW(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,FILE_SHARE_READ|FILE_SHARE_WRITE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr));
+        if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION item{};
+        if(!GetFileInformationByHandle(h,&item))return HRESULT_FROM_WIN32(GetLastError());
+        if(item.dwVolumeSerialNumber!=volume||((uint64_t(item.nFileIndexHigh)<<32)|item.nFileIndexLow)!=file||
+            item.nNumberOfLinks!=1||(item.dwFileAttributes&(FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_ENCRYPTED)))return S_FALSE;
+        std::vector<uint8_t> data(8192);DWORD used=0;
+        auto hr=CfGetSyncRootInfoByHandle(h,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
+        if(FAILED(hr))return hr;
+        if(used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)||used>data.size())return S_FALSE;
+        auto info=reinterpret_cast<const CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
+        cs_registration::Identity joint{};
+        if(uint64_t(info->SyncRootFileId.QuadPart)!=rootId||
+            info->SyncRootIdentityLength>used-offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)||
+            (!cs_registration::is_legacy(info->SyncRootIdentity,info->SyncRootIdentityLength)&&
+            !cs_registration::decode(info->SyncRootIdentity,info->SyncRootIdentityLength,parent,joint)))return S_FALSE;
+        if(!(item.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+            return mark_local_excluded(h,(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0,refresh);
+        if(!placeholder(h))return S_FALSE;
+        // Pinning may have failed after conversion on an earlier notification.
+        std::vector<uint8_t> buffer;CF_PLACEHOLDER_STANDARD_INFO* prior=nullptr;
+        hr=standard_info(h,buffer,prior);if(FAILED(hr))return hr;
+        if(prior->FileIdentityLength!=sizeof(local_exclusion_marker)-1||
+           memcmp(prior->FileIdentity,local_exclusion_marker,sizeof(local_exclusion_marker)-1))return S_FALSE;
+        if(prior->PinState==CF_PIN_STATE_EXCLUDED)return S_OK;
+        hr=CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(SUCCEEDED(hr))refresh.changed=true;
+        return hr;
+    }catch(...){return E_OUTOFMEMORY;}
 }
 // Operate on the identity observed by the agent. Never remove locally modified data.
 int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len,int action){
+    if(action!=0&&action!=1)return E_INVALIDARG;
     ShellRefresh refresh(path);
     const bool exclude=action==1;
-    constexpr char marker[]="CloudSync.Excluded";
+    constexpr auto& marker=local_exclusion_marker;
     const auto matches=[&](CF_PLACEHOLDER_STANDARD_INFO* i){
         return len==i->FileIdentityLength&&(!len||memcmp(expected,i->FileIdentity,len)==0);
     };
@@ -560,29 +866,25 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
             if(!exclude&&!marked&&directory)return S_OK;
             const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
             const bool partial=(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK))!=0;
-            if(!directory&&(exclude||(!marked&&i->PinState==CF_PIN_STATE_PINNED))&&partial){
-                LARGE_INTEGER offset{},length{};length.QuadPart=-1;
-                hr=CfHydratePlaceholder(h,offset,length,CF_HYDRATE_FLAG_NONE,nullptr);
-                if(FAILED(hr))return hr;
-                refresh.changed=true;
-                if(!exclude)return S_OK;
-            }
-            if(!exclude&&!marked&&(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||
-                i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||i->ModifiedDataSize.QuadPart!=0||
-                i->OnDiskDataSize.QuadPart==0))return S_OK;
+            // Ask the Rust owner to await hydration without holding this
+            // handle. Retry exclusion only after rechecking the same identity.
+            if(!directory&&partial&&(exclude||(!marked&&i->PinState==CF_PIN_STATE_PINNED)))
+                return exclude?4:3;
+            if(!exclude&&!marked)return S_OK;
         }
     }
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    // Explorer may hold the directory open for enumeration. A directory pin
+    // changes only metadata. Keep the exclusive data handle for file actions.
+    auto h=directory?open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,FILE_SHARE_READ|FILE_SHARE_WRITE):
+        open(path,GENERIC_READ|GENERIC_WRITE,0);
+    if(!h)return HRESULT_FROM_WIN32(GetLastError());
     FILE_ATTRIBUTE_TAG_INFO tag{};
     if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
     if(((tag.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0)!=directory||placeholder(h)!=cloud)
         return HRESULT_FROM_WIN32(ERROR_RETRY);
     if(!cloud){
         if(!exclude||(tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return HRESULT_FROM_WIN32(ERROR_RETRY);
-        auto hr=CfConvertToPlaceholder(h,marker,sizeof(marker)-1,directory?CF_CONVERT_FLAG_NONE:CF_CONVERT_FLAG_ALWAYS_FULL,nullptr,nullptr);
-        if(FAILED(hr))return hr;
-        refresh.changed=true;
-        return CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+        return mark_local_excluded(h,directory,refresh);
     }
     std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
     auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
@@ -602,20 +904,14 @@ int32_t cs_cache_policy(const wchar_t* path,const uint8_t* expected,uint32_t len
         refresh.changed=true;
         return CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);
     }
-    if(action!=2||i->PinState!=CF_PIN_STATE_UNPINNED||i->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
-        i->ModifiedDataSize.QuadPart!=0||i->OnDiskDataSize.QuadPart==0)return S_OK;
-    LARGE_INTEGER offset{},length{};length.QuadPart=-1;
-    hr=CfDehydratePlaceholder(h,offset,length,CF_DEHYDRATE_FLAG_NONE,nullptr);
-    if(FAILED(hr))return hr;
-    refresh.changed=true;
-    return CfSetPinState(h,CF_PIN_STATE_UNSPECIFIED,CF_SET_PIN_FLAG_NONE,nullptr);
+    return S_FALSE;
 }
 // WPS rules may exclude an existing remote placeholder without downloading it.
 // Preserve its validated identity and hydrated ranges. Unlike a marker created
 // for an ordinary local file, inclusion need not revert the placeholder.
 int32_t cs_exclusion_pin(const wchar_t* path,const uint8_t* expected,uint32_t len,int32_t exclude){
     ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,FILE_SHARE_READ|FILE_SHARE_WRITE);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     if(!placeholder(h))return HRESULT_FROM_WIN32(ERROR_RETRY);
     std::vector<uint8_t> buf;CF_PLACEHOLDER_STANDARD_INFO* i=nullptr;
     auto hr=standard_info(h,buf,i);if(FAILED(hr))return hr;
@@ -684,9 +980,12 @@ int32_t cs_cloud_volume(const wchar_t* root){
         return HRESULT_FROM_WIN32(GetLastError());
     return _wcsicmp(filesystem,L"NTFS")==0?S_OK:S_FALSE;
 }
-int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_initial,int32_t wps_scope_capability,void** out){
+int32_t cs_connect(const wchar_t* root,ReadRange read,SubmitFetch submit,CacheProgress progress,void* user,int32_t reject_initial,int32_t wps_scope_capability,void (*checkpoint)(uint32_t),void** out) try {
+    if(!out||!checkpoint||!root||!read||!submit)return E_INVALIDARG;
+    *out=nullptr;
+    checkpoint(1); // native root ownership
     if((reject_initial!=0&&reject_initial!=1)||(wps_scope_capability<0||wps_scope_capability>2))return E_INVALIDARG;
-    auto context=std::make_unique<Context>();context->read=read;context->user=user;
+    auto context=std::make_unique<Context>();context->read=read;context->submit=submit;context->progress=progress;context->user=user;
     context->hydration_admission.set_pause_reject(reject_initial!=0);
     CF_SYNC_REGISTRATION reg{};reg.StructSize=sizeof(reg);
     reg.ProviderName=L"CloudSync";reg.ProviderVersion=L"0.1";
@@ -723,6 +1022,7 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
         reg.SyncRootIdentity=&joint;reg.SyncRootIdentityLength=sizeof joint;
     }
     int32_t shell_fallback_safe=0,shell_retry_safe=0;
+    checkpoint(2); // Shell lookup or fresh registration
     auto shell=cs_shell_register_with_outcome(root,static_cast<const uint8_t*>(reg.SyncRootIdentity),reg.SyncRootIdentityLength,new_scope_registration,&shell_fallback_safe,&shell_retry_safe);
     own=cs_root_owned(root);
     if(FAILED(own))return own;
@@ -754,13 +1054,16 @@ int32_t cs_connect(const wchar_t* root,ReadRange read,void* user,int32_t reject_
     if(FAILED(shell))std::fprintf(stderr,"CloudSync: Explorer registration unavailable (0x%08lx); using Cloud Filter registration.\n",static_cast<unsigned long>(shell));
     static const CF_CALLBACK_REGISTRATION callbacks[]={
         {CF_CALLBACK_TYPE_FETCH_DATA,fetch},
+        {CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,cancel_fetch},
         {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,notify_dehydrate},
         {CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE_COMPLETION,notify_dehydrate_completion},
         CF_CALLBACK_REGISTRATION_END};
-    hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_NONE,&context->key);
+    checkpoint(3); // last operation before callbacks can run
+    hr=CfConnectSyncRoot(root,callbacks,context.get(),CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO,&context->key);
     if(FAILED(hr))return hr;
     *out=context.release();return S_OK;
-}
+}catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+catch(...){return E_FAIL;}
 int32_t cs_set_pause_hydration_reject(void* ptr,int32_t reject){
     if(!ptr||(reject!=0&&reject!=1))return E_INVALIDARG;
     static_cast<Context*>(ptr)->hydration_admission.set_pause_reject(reject!=0);
@@ -814,7 +1117,7 @@ int32_t cs_sync_root_definitely_absent(const wchar_t* root){
     if(status==HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)||status==HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE))return S_OK;
     return FAILED(status)?status:S_FALSE;
 }
-int32_t cs_root_owned(const wchar_t* root){
+int32_t cs_root_owned(const wchar_t* root) try {
     auto h=open(root,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     BY_HANDLE_FILE_INFORMATION f{};if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return E_INVALIDARG;
@@ -831,7 +1134,8 @@ int32_t cs_root_owned(const wchar_t* root){
     if(!cs_registration::is_legacy(i->SyncRootIdentity,i->SyncRootIdentityLength)&&
        !cs_registration::decode(i->SyncRootIdentity,i->SyncRootIdentityLength,f,joint))return S_FALSE;
     return S_OK;
-}
+}catch(const std::bad_alloc&){return E_OUTOFMEMORY;}
+catch(...){return E_FAIL;}
 static HRESULT revert_eligibility(HANDLE h,int allow_hydration){
     FILE_ATTRIBUTE_TAG_INFO tag{};
     if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return HRESULT_FROM_WIN32(GetLastError());
@@ -959,7 +1263,7 @@ int32_t cs_replace(const wchar_t* path,const uint8_t* old,uint32_t oldlen,const 
     if(pinned){
         auto pin=CfSetPinState(h,CF_PIN_STATE_PINNED,CF_SET_PIN_FLAG_NONE,nullptr);
         if(SUCCEEDED(hr)&&FAILED(pin))hr=pin;
-        if(SUCCEEDED(hr)){LARGE_INTEGER off{},hydrate_len{};hydrate_len.QuadPart=-1;hr=CfHydratePlaceholder(h,off,hydrate_len,CF_HYDRATE_FLAG_NONE,nullptr);}
+        if(SUCCEEDED(hr))return 3; // owner hydrates the verified replacement asynchronously
     }
     return hr;
 }
@@ -969,29 +1273,99 @@ static bool sync_directory_id(const CF_PLACEHOLDER_BASIC_INFO* state){
     return (state->FileIdentityLength==sizeof(current)-1&&!memcmp(state->FileIdentity,current,sizeof(current)-1))||
            (state->FileIdentityLength==sizeof(legacy)-1&&!memcmp(state->FileIdentity,legacy,sizeof(legacy)-1));
 }
-// An in-sync directory suppresses volatile Shell progress. Scope this change
-// to one read callback and the same open directory, never a replacement path.
-HANDLE cs_begin_directory_read(const wchar_t* path,int64_t* stamp){
-    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,sharing);
-    FILE_BASIC_INFO basic{};
-    if(!h||!GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))||
-       !(basic.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||!placeholder(h))return nullptr;
-    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
-    if(FAILED(info(h,buf,state))||!sync_directory_id(state)||state->PinState==CF_PIN_STATE_EXCLUDED||
-       state->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC)return nullptr;
-    *stamp=basic.LastWriteTime.QuadPart;
-    if(FAILED(CfSetInSyncState(h,CF_IN_SYNC_STATE_NOT_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr)))return nullptr;
-    HANDLE raw=h.value;h.value=INVALID_HANDLE_VALUE;return raw;
+// In-sync directory rows suppress volatile progress. Share the exact held
+// directory across overlapping hydration callbacks and ordinary plans. The
+// registry lock never covers CF calls, Shell notifications or filesystem I/O.
+extern "C++" {
+struct DirectoryReadState {
+    uint64_t volume,id,root=0;
+    std::mutex mutex;
+    Handle held;
+    int64_t stamp=0;
+    size_t users=0;
+    DirectoryReadState(uint64_t v,uint64_t i):volume(v),id(i){}
+};
+using DirectoryReadRef=std::shared_ptr<DirectoryReadState>;
+static DirectoryReadRef directory_read_state(uint64_t volume,uint64_t id) noexcept {
+    try{
+        static std::mutex registry;
+        static std::vector<std::weak_ptr<DirectoryReadState>> entries;
+        std::lock_guard guard(registry);
+        for(auto it=entries.begin();it!=entries.end();){
+            auto state=it->lock();
+            if(!state){it=entries.erase(it);continue;}
+            if(state->volume==volume&&state->id==id)return state;
+            ++it;
+        }
+        auto state=std::make_shared<DirectoryReadState>(volume,id);
+        entries.emplace_back(state);
+        return state;
+    }catch(...){return {};}
 }
-void cs_end_directory_read(HANDLE raw,int64_t stamp){
-    Handle h(raw);FILE_BASIC_INFO basic{};
-    std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
-    if(GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))&&basic.LastWriteTime.QuadPart==stamp&&
-       SUCCEEDED(info(h,buf,state))&&sync_directory_id(state)&&state->PinState!=CF_PIN_STATE_EXCLUDED&&
-       state->InSyncState==CF_IN_SYNC_STATE_NOT_IN_SYNC)
-        CfSetInSyncState(h,CF_IN_SYNC_STATE_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr);
+// The FFI token is opaque. Both callers return it only to cs_end_directory_read.
+static void* begin_directory_read(const wchar_t* path,int64_t* stamp,uint64_t volume,
+                                  uint64_t file_id,uint64_t root_id) noexcept {
+    try{
+        if(!path||!stamp)return nullptr;
+        auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,sharing);
+        BY_HANDLE_FILE_INFORMATION f{};
+        if(!h||!GetFileInformationByHandle(h,&f)||!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+           !(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||!placeholder(h))return nullptr;
+        const uint64_t id=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
+        if(root_id&&(f.dwVolumeSerialNumber!=volume||id!=file_id||id==root_id))return nullptr;
+        auto entry=directory_read_state(f.dwVolumeSerialNumber,id);
+        if(!entry)return nullptr;
+        auto token=std::make_unique<DirectoryReadRef>(entry);
+        std::lock_guard guard(entry->mutex);
+        FILE_BASIC_INFO basic{};
+        std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
+        if(!GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))||
+           FAILED(info(h,buf,state))||!sync_directory_id(state)||state->PinState==CF_PIN_STATE_EXCLUDED||
+           (root_id&&uint64_t(state->SyncRootFileId.QuadPart)!=root_id))return nullptr;
+        if(entry->users){
+            if(entry->root!=uint64_t(state->SyncRootFileId.QuadPart)||
+               state->InSyncState!=CF_IN_SYNC_STATE_NOT_IN_SYNC)return nullptr;
+        }else{
+            if(state->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
+               FAILED(CfSetInSyncState(h,CF_IN_SYNC_STATE_NOT_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr)))return nullptr;
+            entry->stamp=basic.LastWriteTime.QuadPart;
+            entry->root=uint64_t(state->SyncRootFileId.QuadPart);
+            entry->held=std::move(h);
+        }
+        ++entry->users;
+        *stamp=entry->stamp;
+        return token.release();
+    }catch(...){return nullptr;}
 }
-int32_t cs_mark_synced_directory(const wchar_t* path,uint64_t volume,uint64_t file_id){
+} // C++ helpers
+void* cs_begin_directory_read(const wchar_t* path,int64_t* stamp){
+    return begin_directory_read(path,stamp,0,0,0);
+}
+void* cs_begin_directory_transfer(const wchar_t* path,int64_t* stamp,uint64_t volume,
+                                  uint64_t file_id,uint64_t root_id){
+    if(!volume||!file_id||!root_id)return nullptr;
+    return begin_directory_read(path,stamp,volume,file_id,root_id);
+}
+void cs_end_directory_read(void* raw,int64_t stamp){
+    if(!raw)return;
+    std::unique_ptr<DirectoryReadRef> token(static_cast<DirectoryReadRef*>(raw));
+    try{
+        auto& entry=**token;
+        std::lock_guard guard(entry.mutex);
+        if(--entry.users)return;
+        Handle h=std::move(entry.held);
+        FILE_BASIC_INFO basic{};
+        std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
+        if(entry.stamp==stamp&&GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))&&
+           basic.LastWriteTime.QuadPart==stamp&&SUCCEEDED(info(h,buf,state))&&sync_directory_id(state)&&
+           uint64_t(state->SyncRootFileId.QuadPart)==entry.root&&state->PinState!=CF_PIN_STATE_EXCLUDED&&
+           state->InSyncState==CF_IN_SYNC_STATE_NOT_IN_SYNC)
+            CfSetInSyncState(h,CF_IN_SYNC_STATE_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr);
+    }catch(...){/* Leave uncertain state for the next verified pass. */}
+}
+int32_t cs_mark_synced_directory(const wchar_t* path,uint64_t volume,uint64_t file_id,int* verified){
+    if(!verified)return E_POINTER;
+    *verified=0;
     ShellRefresh refresh(path);
     auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,sharing);
     if(!h)return HRESULT_FROM_WIN32(GetLastError());
@@ -999,20 +1373,28 @@ int32_t cs_mark_synced_directory(const wchar_t* path,uint64_t volume,uint64_t fi
     if(!GetFileInformationByHandle(h,&f))return HRESULT_FROM_WIN32(GetLastError());
     if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||f.dwVolumeSerialNumber!=volume||
        ((uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow)!=file_id)return E_INVALIDARG;
+    auto activity=directory_read_state(volume,file_id);
+    if(!activity)return E_OUTOFMEMORY;
+    std::lock_guard guard(activity->mutex);
+    if(activity->users)return S_FALSE;
     static constexpr char marker[]="CloudSync.Directory.v1";
     HRESULT hr;
     if(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT){
         if(!placeholder(h))return S_FALSE;
         std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
         hr=info(h,buf,state);if(FAILED(hr))return hr;
-        if(!sync_directory_id(state)||
-           state->PinState==CF_PIN_STATE_EXCLUDED||state->InSyncState==CF_IN_SYNC_STATE_IN_SYNC)return S_FALSE;
+        if(!sync_directory_id(state)||state->PinState==CF_PIN_STATE_EXCLUDED)return S_FALSE;
+        // Distinguish an owned, already-current directory from a foreign
+        // reparse point or an opt-out. Only the former can retire stale UI.
+        if(state->InSyncState==CF_IN_SYNC_STATE_IN_SYNC){*verified=1;return S_FALSE;}
         hr=CfSetInSyncState(h,CF_IN_SYNC_STATE_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr);
     }else{
         // Fully enumerated by the provider, never enable on-demand population.
         hr=CfConvertToPlaceholder(h,marker,sizeof(marker)-1,CF_CONVERT_FLAG_MARK_IN_SYNC,nullptr,nullptr);
     }
-    refresh.changed=SUCCEEDED(hr);return hr;
+    refresh.changed=hr==S_OK;
+    if(refresh.changed)*verified=1;
+    return hr;
 }
 // Only the admitted ordinary replacement may become a placeholder. Never
 // update an intervening CF identity or clear an existing exclusion/pin.
@@ -1029,7 +1411,18 @@ int32_t cs_mark_conflict_fresh_exact(const wchar_t* path,const uint8_t* id,uint3
 }
 int32_t cs_mark(const wchar_t* path,const uint8_t* id,uint32_t len,uint64_t size,uint64_t modified,uint64_t volume,uint64_t file_id){
     ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    // Shell icon extraction, preview and scanners can hold read handles.
+    // Continue to deny writers and replacement through verification + mark.
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ);
+    if(!h){
+        const auto error=GetLastError();
+        if(error!=ERROR_SHARING_VIOLATION)return HRESULT_FROM_WIN32(error);
+        // An Explorer preview or scanner may hold a read-only share. CFAPI
+        // permits WRITE_DAC instead of WRITE_DATA for Convert/Update. This
+        // request does not change any ACL, relax sharing or permit a writer.
+        h=open(path,GENERIC_READ|WRITE_DAC,FILE_SHARE_READ);
+        if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    }
     BY_HANDLE_FILE_INFORMATION i{};if(!GetFileInformationByHandle(h,&i))return HRESULT_FROM_WIN32(GetLastError());
     uint64_t currentSize=(uint64_t(i.nFileSizeHigh)<<32)|i.nFileSizeLow;
     uint64_t ft=(uint64_t(i.ftLastWriteTime.dwHighDateTime)<<32)|i.ftLastWriteTime.dwLowDateTime;

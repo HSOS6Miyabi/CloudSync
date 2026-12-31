@@ -4,12 +4,9 @@
 //! without a second storage implementation. Only 127.0.0.1 is bound and every
 //! request must carry a random per-mount token.
 //!
-//! Important runtime rule: `Store` for S3/WebDAV/FTP/FTPS owns a Tokio runtime
-//! and calls `runtime.block_on()` internally. Every store call dogfoods that
-//! runtime and therefore must run on a blocking thread (`spawn_blocking`),
-//! never directly on an async worker thread of the bridge. All handlers below
-//! funnel store access through `run_store` (or `spawn_blocking`) and only hold
-//! the store mutex inside the blocking closure.
+//! All store visitors run on the shared Tokio visitor executor. Backpressure
+//! and provider waits yield to other operations. A single-session provider
+//! must also yield while awaiting its turn.
 
 use crate::remote_store::{Config, Stat, Store};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -19,14 +16,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 /// Maximum bytes read per `Store::read` call while streaming copies and large
 /// HTTP read responses. Store reads are capped at 128 MiB; 8 MiB keeps memory
@@ -36,24 +32,7 @@ const COPY_CHUNK: u64 = 8 * 1024 * 1024;
 /// buffering the entire range in memory before responding.
 const READ_STREAM_THRESHOLD: u64 = 8 * 1024 * 1024;
 
-pub struct BridgeHandle {
-    pub endpoint: String,
-    pub token: String,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl BridgeHandle {
-    /// Stop accepting requests and wait for the bridge thread to finish.
-    pub fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
+pub use super::BridgeHandle;
 
 /// Concurrency-aware wrapper around `Store`: Local, Remote (S3/WebDAV) and FTP
 /// (which already owns an internal connection mutex) can execute concurrently
@@ -75,9 +54,7 @@ impl BridgeStore {
         match self {
             Self::Concurrent(store) => f(store),
             Self::Serialized(mutex) => {
-                let guard = mutex
-                    .lock()
-                    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "storage bridge lock poisoned"))?;
+                let guard = cloudsync_transfer_io::wait(mutex.lock());
                 f(&guard)
             }
         }
@@ -157,15 +134,13 @@ impl BridgeCore {
     }
 }
 
-/// Run one synchronous store operation on Tokio's blocking pool. Nested
-/// `runtime.block_on` inside S3/WebDAV/FTP/FTPS stores is safe there, and the
-/// async worker thread that serves the HTTP request never blocks.
+/// Bridge a borrowed store operation from an HTTP request to an owned job.
 async fn run_store<T, F>(core: AppState, f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&BridgeCore) -> Result<T, ApiError> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(move || f(&core)).await {
+    match crate::transfer::dispatch::spawn(move || f(&core)).await {
         Ok(result) => result,
         Err(e) => Err(ApiError::internal(anyhow!("storage task failed: {e}"))),
     }
@@ -351,7 +326,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
     // instead of buffering the entire requested range in RAM.
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(2);
     let stream_core = core.clone();
-    tokio::task::spawn_blocking(move || {
+    crate::transfer::dispatch::spawn(move || {
         let mut done: u64 = 0;
         while done < len {
             let part_len = (len - done).min(COPY_CHUNK);
@@ -365,7 +340,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
                     }
                     let got = part.len() as u64;
                     done += got;
-                    if tx.blocking_send(Ok(bytes::Bytes::from(part))).is_err() {
+                    if cloudsync_transfer_io::wait(tx.send(Ok(bytes::Bytes::from(part)))).is_err() {
                         break;
                     }
                     if got != part_len {
@@ -373,7 +348,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
                     }
                 }
                 Err(err) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(err.message)));
+                    let _ = cloudsync_transfer_io::wait(tx.send(Err(std::io::Error::other(err.message))));
                     break;
                 }
             }
@@ -391,7 +366,7 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     core.ensure_writable()?;
     let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
     let overwrite = q.get("overwrite").map(|v| v == "true").unwrap_or(false);
-    // Existence check runs on the blocking pool as well (nested runtime).
+    // Verify existence through the same provider as publication.
     run_store(core.clone(), {
         let raw = raw.clone();
         move |core| {
@@ -413,40 +388,11 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
         }
     })
     .await?;
-    let tmp = std::env::temp_dir().join(format!("cloudsync-vfs-upload-{}.part", uuid::Uuid::new_v4().simple()));
-    let write_result: Result<u64, ApiError> = async {
-        let file = tokio::fs::File::create(&tmp).await.map_err(|e| ApiError::internal(anyhow!(e)))?;
-        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
-        let mut total: u64 = 0;
-        let mut stream = body.into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("incomplete upload body: {e}")))?;
-            total += chunk.len() as u64;
-            writer.write_all(&chunk).await.map_err(|e| ApiError::internal(anyhow!(e)))?;
-        }
-        writer.flush().await.map_err(|e| ApiError::internal(anyhow!(e)))?;
-        let file = writer.into_inner();
-        file.sync_all().await.map_err(|e| ApiError::internal(anyhow!(e)))?;
-        Ok(total)
-    }
-    .await;
-    let total = match write_result {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-    };
-    if let Some(expected) = q.get("size").and_then(|v| v.parse::<u64>().ok()) {
-        if expected != total {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("upload size mismatch: sent {total}, expected {expected}")));
-        }
-    }
+    let expected=q.get("size").and_then(|v|v.parse::<u64>().ok());
+    let (tmp,_)=super::stage_http_body(body,expected).await.map_err(|(status,detail)|ApiError::new(status,detail))?;
     // `publish` stages and atomically replaces where the backend supports it;
     // the previous object is preserved until the new object is ready.
     let publish_result = run_store(core, {
-        let tmp = tmp.clone();
         let raw = raw.clone();
         move |core| {
             let full = core.full(&raw)?;
@@ -454,7 +400,6 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
         }
     })
     .await;
-    let _ = tokio::fs::remove_file(&tmp).await;
     publish_result?;
     Ok(Json(json!({"ok": true})))
 }
@@ -516,23 +461,20 @@ fn parent_and_name(p: &str) -> (String, String) {
 fn copy_file_stream(store: &Store, from: &str, to: &str) -> Result<()> {
     let stat = store.stat(from)?.with_context(|| format!("source not found: {from}"))?;
     ensure!(stat.file, "copy source {from} is not a file");
-    let tmp = std::env::temp_dir().join(format!("cloudsync-vfs-copy-{}.part", uuid::Uuid::new_v4().simple()));
-    let result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&tmp).with_context(|| format!("create copy temp {}", tmp.display()))?;
-        let mut offset: u64 = 0;
-        while offset < stat.size {
-            let len = COPY_CHUNK.min(stat.size - offset);
-            let chunk = store.read(from, offset, len).with_context(|| format!("read {from} at offset {offset}"))?;
-            ensure!(chunk.len() as u64 == len, "short read while copying {from} at offset {offset}");
-            file.write_all(&chunk).with_context(|| format!("write copy temp {}", tmp.display()))?;
-            offset += len;
-        }
-        file.sync_all().with_context(|| format!("sync copy temp {}", tmp.display()))?;
-        drop(file);
-        store.publish(to, &tmp).with_context(|| format!("publish copied object to {to}"))
-    })();
-    let _ = std::fs::remove_file(&tmp);
-    result
+    let tmp = tempfile::Builder::new().prefix("cloudsync-vfs-copy-").suffix(".part").tempfile()?;
+    let mut output = cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?;
+    let mut offset: u64 = 0;
+    while offset < stat.size {
+        let len = COPY_CHUNK.min(stat.size - offset);
+        let chunk = store.read(from, offset, len).with_context(|| format!("read {from} at offset {offset}"))?;
+        ensure!(chunk.len() as u64 == len, "short read while copying {from} at offset {offset}");
+        output.write_all(&chunk).context("write copy temp")?;
+        offset += len;
+    }
+    drop(output);
+    tmp.as_file().sync_all().context("sync copy temp")?;
+    let path = tmp.into_temp_path();
+    store.publish(to, &path).with_context(|| format!("publish copied object to {to}"))
 }
 
 /// After a case-only rename on a possibly case-insensitive backend, delete the
@@ -705,32 +647,18 @@ pub fn start(config_path: &Path, remote_path: &str, _driver: &str, read_only: bo
         }
     }
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind storage bridge loopback listener")?;
-    let port = listener.local_addr()?.port();
-    listener.set_nonblocking(true)?;
     let core: AppState = Arc::new(BridgeCore { store: BridgeStore::new(store), prefix, token: token.clone(), read_only });
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let join = std::thread::Builder::new()
-        .name("cloudsync-vfs-bridge".into())
-        .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() else { return };
-            runtime.block_on(async move {
-                let Ok(tokio_listener) = tokio::net::TcpListener::from_std(listener) else { return };
-                let app = Router::new()
-                    .route("/vfs/stat", post(stat_handler))
-                    .route("/vfs/list", post(list_handler))
-                    .route("/vfs/read", get(read_handler))
-                    .route("/vfs/write", put(write_handler))
-                    .route("/vfs/mkdir", post(mkdir_handler))
-                    .route("/vfs/remove", post(remove_handler))
-                    .route("/vfs/rename", post(rename_handler))
-                    .route("/vfs/close", post(close_handler))
-                    .with_state(core);
-                let _ = axum::serve(tokio_listener, app).with_graceful_shutdown(async move { let _ = rx.await; }).await;
-            });
-        })
-        .context("start storage bridge thread")?;
-    let handle = BridgeHandle { endpoint: format!("http://127.0.0.1:{port}"), token, shutdown_tx: Some(tx), join: Some(join) };
+    let app = Router::new()
+        .route("/vfs/stat", post(stat_handler))
+        .route("/vfs/list", post(list_handler))
+        .route("/vfs/read", get(read_handler))
+        .route("/vfs/write", put(write_handler))
+        .route("/vfs/mkdir", post(mkdir_handler))
+        .route("/vfs/remove", post(remove_handler))
+        .route("/vfs/rename", post(rename_handler))
+        .route("/vfs/close", post(close_handler))
+        .with_state(core);
+    let handle = BridgeHandle::start(app, token)?;
     // Opt-in diagnostics/live-test hook: when set, write the ephemeral loopback
     // endpoint and per-mount token to this path so a test can probe the bridge
     // protocol directly. Nothing is written unless the variable is explicitly set.

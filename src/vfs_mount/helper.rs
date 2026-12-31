@@ -242,7 +242,7 @@ pub fn wait_ready(ready_file: &Path, child: &mut Child, timeout: Duration) -> Re
             let _ = child.wait();
             bail!("WinFsp helper did not become ready within {}s", timeout.as_secs());
         }
-        std::thread::sleep(Duration::from_millis(25));
+        cloudsync_transfer_io::sleep(Duration::from_millis(25));
     }
 }
 
@@ -252,7 +252,8 @@ pub fn read_ready(ready_file: &Path) -> Option<Value> {
 
 /// Send an authenticated POST to the helper's loopback control endpoint.
 pub fn control_post(port: u16, token: &str, path: &str, timeout: Duration) -> Result<Value> {
-    let client = reqwest::blocking::Client::builder()
+    use cloudsync_transfer_io::http::RequestIo;
+    let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(timeout)
         .build()
@@ -261,7 +262,7 @@ pub fn control_post(port: u16, token: &str, path: &str, timeout: Duration) -> Re
     let response = client
         .post(&url)
         .header("X-CloudSync-Control", token)
-        .send()
+        .send_io()
         .with_context(|| format!("contact mount helper at {url}"))?;
     let status = response.status();
     let bytes = response.bytes().unwrap_or_default();
@@ -269,16 +270,13 @@ pub fn control_post(port: u16, token: &str, path: &str, timeout: Duration) -> Re
     Ok(value)
 }
 
-/// Raw HTTP GET used by status probes (kept dependency-light and short-lived).
+/// Bounded, non-redirecting loopback probe.
 #[allow(dead_code)]
 pub fn tcp_get_ok(port: u16, token: &str) -> bool {
-    use std::net::TcpStream;
-    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(400)) else { return false };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-CloudSync-Control: {token}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 128];
-    matches!(stream.read(&mut buf), Ok(n) if n > 0 && String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"))
+    use cloudsync_transfer_io::http::RequestIo;
+    let Ok(client)=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(400)).timeout(Duration::from_millis(1100)).build()
+        else{return false};
+    client.get(format!("http://127.0.0.1:{port}/health")).header("X-CloudSync-Control",token)
+        .send_io().is_ok_and(|response|response.status()==reqwest::StatusCode::OK)
 }

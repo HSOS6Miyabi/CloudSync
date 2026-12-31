@@ -1,6 +1,129 @@
 # 本地构建环境与验证记录
 
+新版补充见 [0.1.4 普通权限启动、PDB 匹配、WER 转储与桌面复测](WINDOWS-CLOUD-RECOVERY-V14-ZH.md)。
+
+[同步处理按钮与清单的增量验证](SYNC-ONE-CLICK-RECOVERY-ZH.md#增量验证)单列回环服务、真实 Cloud Filter、WinUI、构建与未验证的边界。开发目标 `CloudSyncRecoveryUiTest` 必须独立构建，不得随正式桌面端分发。相同产品版本须用配套核心、桌面与安装包哈希区分。
+
+本轮 WPS 上传、桌面提醒及 Explorer 的[回归入口与结果](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)按测试范围分别记录。打包前核对本轮 x64 核心的 profile 和桌面端 Release 来源，禁止启用 `owned-wps-loopback-fixture`。旧版本的账号、安装或图标验收不能直接沿用。
+
 本机（Windows x64）已配置并验证 Rust 与 WinUI 桌面端工具链。以下命令在 PowerShell 中执行。
+
+## 0.1.4 增量验证
+
+复核[桌面进程管道和退出顺序](desktop-ipc.md#desktop-pipe-ownership-in-014)。正式构建不含隔离测试入口。桌面测试程序需核对二进制事件按批次读取、取消与断连、媒体服务有限重试。读取 WPS 归档源时，拒绝发布和正常完成后都应保留约定的源句柄位置。Windows 目录恢复需要实际注册的测试根，使用[桌面修复与复测](DESKTOP-RECOVERY-V13-ZH.md)中的范围与检查步骤。
+
+## 0.1.3 增量验证
+
+核对[桌面修复与回归场景](DESKTOP-RECOVERY-V13-ZH.md)中的重启、多文件调度及 UI，并检查 WinUI 历史窗口、管道关闭、菜单过滤和媒体快照不可用时的反馈。测试介质必须是自建隔离目录。运行前后检查目录注册与普通退出。测试进程不能访问真实云盘或把测试注册保留给下一次启动。
+
+## 0.1.2 增量验证
+
+本轮以 [共享传输与启动修复](TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md) 记录批次、实测和仍需复核的范围。运行 `pwsh -NoProfile -File tests/transfer-io-policy.ps1` 和 `pwsh -NoProfile -File tests/no-classic-notifications.ps1`。前者检查仓库内部分已知的阻塞调用和并发边界，不能替代依赖检查、真实 IOCP 读写和取消用例。旧的 WPS 账号上传、旧目录截图以及其他存储驱动的验收回执不能当作本轮通过。
+
+开发目标 `CloudSyncRecoveryUiTest` 用于检查设置中的扩展名映射、并发建议和[最近活动的系统图标](windows-explorer-status-acceptance-zh.md#最近活动的文件类型图标)。运行隔离测试后应检查实际截图，确认缩放、长路径、按钮行距以及图标异步回填。安装包只包含生产组件。
+
+## 配套分发与校验
+
+本轮 `0.1.4` 使用 `release-fast` 核心和 Release 桌面端。目标目录为 `target/p0-20261231/win-package-dist-shared-v14-fast/`。`0.1.3` 位于同级 `win-package-dist-shared-v13-fast/`，不含后续桌面进程管道、退出顺序和归档源句柄修复。旧 `0.1.2` 保留在同级 `win-package-dist-shared-v12-fast/`，含测试连接和小文件并发的已知问题。`0.1.1` 预览包保留在同级 `win-package-dist-shared-v12-preview/`，不含最近活动系统图标和后续的 I/O 修复。各版本使用原有的 x64 机器级安装方式。核对版本、安装包、同名校验文件和各自的交付摘要。发布步骤不应打开测试客户端、卸载现有安装、强制注销根或清空用户索引。
+
+历史批次 `0.1.0` 的回执在 `target/p0-20261230/`。首个 v11 候选包的旧打包脚本曾复制辅助模块的测试文件、编译缓存和两个本地检测程序。v11b 起改用运行资源、模型、依赖说明、许可证和指定运行脚本的清单。核对时区分本项目的测试程序和第三方组件随运行包携带的文件。
+
+```powershell
+$package = 'target/p0-20261231/win-package-dist-shared-v14-fast/CloudSync-Setup-0.1.4-x64.exe'
+$expected = ((Get-Content -LiteralPath "$package.sha256" -Raw).Trim() -split '\s+')[0]
+$observed = (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash
+if ($observed -ne $expected) { throw '安装包与随附的摘要不一致' }
+$observed
+```
+
+同目录校验用于查出取错版本或文件损坏。安装包的发布者签名需要单独核实。测试回环功能和 `CloudSyncRecoveryUiTest` 都不能混入正式包。打包后还要逐一比较暂存文件与已核对的正式核心、WinUI 主程序和 Shell 组件。
+
+### Windows x64 打包注意事项
+
+- 用 PowerShell 7（`pwsh`）运行 `windows/installer/build.ps1`。Windows PowerShell 5.1 中的 `ProcessStartInfo` 缺少 `ArgumentList`，会在正式核心传输能力检查时失败。
+- 先创建新的 `BuildDirectory`，再指定它的直接子目录 `installer-stage-批次` 作为 `StageDirectory`。暂存目录本身必须尚不存在。输出使用独立的 `OutputDirectory`。复用已有桌面编译产物时显式给出 `GuiArtifactDirectory`，同时检查 `AgentPath` 指向本批核心。
+- 变更 `app.rc.in` 或图标生成脚本时重新配置 CMake。打包前读回桌面程序内的图标组及尺寸，尤其是附加状态图标。压缩后核对暂存与生成组件、安装程序、校验文件及编译选项。不能只核对产品版本号。
+
+### 交互回归和打包前检查
+
+1. Windows 端运行 `tests/no-classic-notifications.ps1`、`CloudSyncNotificationPayloadTest`、`CloudSyncNotificationRoutingTest`、`CloudSyncRecoveryGuidanceTest`。CI 同步检查禁用气泡和内容路由。
+2. 在独立测试身份运行 `CloudSyncNotificationLiveTest --live` 和 `--live-sta`。核对通知历史中的实际操作、工作区路由和旧动作拒绝。退出时仅清理测试组。系统不支持或通知被关闭时记录为跳过，不计为通过。
+3. 在独立用户界面测试目录构建 `CloudSyncRecoveryUiTest` 并运行 `--smoke-sync-recovery-only`。核对截图中的长文件名、行距、保护说明、单项操作、混合按钮和冲突选择，记录终态和选择掩码。不要把测试专用身份或截图功能加入生产程序。
+4. 让 LUNA 复核实际截图。测试进程设置 `CLOUDSYNC_UI_TEST_VISUAL_REVIEW=1`，`CLOUDSYNC_UI_TEST_VISUAL_DIR` 指向新的绝对路径。仅截取使用合成数据的测试窗口。记录 DPI、尺寸和截图批次，检查高缩放下的单项、混合四项、冲突版本、核对与缺失并存等状态。长文字允许换行，不能丢失文件名末尾或让按钮数量独占一行。核对受保护的原因是否在对应行内，检查最下面的按钮是否可以完整操作。
+5. 只检查“上传临时改为逐片发送”时，在上述测试目标的独立进程设置 `CLOUDSYNC_UI_TEST_CONTENTION_ONLY=1`，同时启用 `CLOUDSYNC_UI_TEST_VISUAL_REVIEW=1` 和绝对路径 `CLOUDSYNC_UI_TEST_VISUAL_DIR`。该分支只打开 440 × 640 有效像素的窄窗口，用 `RenderTargetBitmap` 渲染生产传输设置卡片。检查上传原因完整、多文件和分段下载仍可用，回执带有 DPI 和布局信息。此项不能代替完整桌面、系统通知、菜单或 Explorer 的截图。
+
+**列表空白的已知原因**。不能在 `ContainerContentChanging` 中直接替换 `ListViewItem.Content` 来绘制行。WinUI 再次准备容器时可能只剩勾选框，操作仍能发出正确的选择。这次首轮候选包因此被拒用。缺失和冲突列表共用固定的 `DataTemplate`，通过 `ContentTemplateRoot` 填充文件名、父目录与保护原因。容器复用时重置隐藏字段。测试必须在列表内部查找已经排版的 `TextBlock`，检查文字与实际宽高，再复核截图。不得用外部预览区、`Items` 数量、`SelectedItems` 或自动化名称代替。
+
+### Windows x64 增量验证（shared-v11b-fast）
+
+[WPS 上传实测与资源管理器进度](WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md)记录了 v11 实测条件、微软接口、临时降低并发的边界和未验收范围。以下均为 `target/p0-20261230/` 下不同批次独立回执。v10 的菜单与范围缓存增量包含在 v11b 中。
+
+| 范围 | 本轮验证与记录 |
+|---|---|
+| 同账号 WPS 验证 | `wps-exe-v11/check{1,2,3}.log` 与 `write{1..7}.log`。读取两份已有云端对象并比对本机副本。关闭秒传，用旧版 3 个 EXE 在独立目录复现分块故障。修复后，约 69 MiB、248 MiB 两次都出现 PUT 409，程序只补发被拒片段。完整回读 SHA-256、索引、重开及清理均通过。采用调试验证入口和真实 WPS，未执行安装或写入正式同步目录。 |
+| 旧文件启动刷新 | `cfapi-evidence/v9-pre-fod-held-read-exe-cfapi-v3.log`。在实际 NTFS 根启用按需文件，故意让第三个文件上传失败，验证已上传两文件转换后进度、图标、内容和上传次数。两组分别无占用、只共享读取，都通过，均正常解除注册。前两次夹具初始化位置和无连接断开条件不对，未计入通过。 |
+| 缓存、右键与排除 | `rust-dev-evidence/wps-v10-exclusions-observed.log` 5 项，`win-evidence/v10-shell-hints-20261230T1957Z/test-results.json` 3 项。对 4 个路径进行 10,000 次菜单状态查询，匹配规则约 6.76 µs/次，已扫描缓存约 0.71 µs/次。仅代表测试查询耗时。 |
+| 桌面端 | `win-evidence/v11-validation/pure-tests-results.json` 中通知内容、路由和错误处理提示 3 项通过。另验证经典通知禁用检查。 |
+| 分块拒绝与断线 | `rust-dev-evidence/wps-v29-block-part-409-once.log`、`wps-v21-block-part-409-persistent.log`、`wps-v19-block-part-disconnect.log` 3 项通过。一次拒绝时等同批结束，只补发被拒片段，其余转单路，合并和提交各一次。持续拒绝或断线都不得合并或提交。v17 夹具的线程数为 3，与断言设定的 2 不同，修正后重新实测。 |
+| 选择范围 | `cfapi-evidence/v10-v11-selected-team-scope-cfapi.log`。只选一个团队目录，真实 NTFS 根下放入范围外 EXE 和目录，验证不会上传、显示范围外状态，移入范围后清除附加属性 9001，正常解除测试注册。 |
+| 文件与父目录上传进度 | `cfapi-evidence/v10-v11-progress-normal-cfapi.log` 通过。实际注册的按需根、8 MiB 新文件，上传过程中同时读到文件和目录的不同中间值，完成后两者均清空。目录和子项排除、再纳入及移动均在同一用例。 |
+| 真实 Windows 通知中心 | `win-evidence/v11-validation/live_silent.stdout.log` 与 `live_sta_silent.stdout.log`。两种线程模型和独立测试进程，使用随机通知组，普通用户权限，禁用测试弹屏。验证 Windows 通知历史中的删除 3 项、恢复 4 项、详情、冲突五选项、核对、重试和激活路由，STA 显示返回 S_OK。已清理测试组并解绑本次事件，保留其他应用通知。未在实际工作区执行点击或重现原先通知失败的系统环境。 |
+| 模拟批量 EXE | `rust-dev-evidence/wps-v28-synthetic-exe-batch.log` 通过。使用 5,888、21,309 和 60,231 KiB 三份合成内容，4 个上传票据请求同时在途。共 8 次数据发送，2 次合并，3 次提交。核对每个文件的进度和完整字节，重启无重复传输。早期用例先后修正了调试版摘要耗时、控制请求与数据请求屏障位置、创建请求字段名、重开时仅有同步摘要的断言。未延长正式超时，未将失败用例计作通过。 |
+| 测试主进程意外退出 | 一次观察脚本在 PowerShell 线程回调中提前退出。专属测试目录当时尚未上传，核实身份、清单、本地内容、模拟数据和零笔未确认记录后正常脱离。见 `cfapi-evidence/v10-v11-progress-failure-nKIS0V-read-only-normal-detach-v2.log`，未计入上传验收。 |
+| 上传进度资源 | `win-evidence/icon-250-260-visual/desktop-icon-resource-verification.json` 和 `upload-progress-contact-sheet.png`。独立 Release 应用包含 #250 至 #260，每组 8 个图像尺寸。使用 100% 至 200% 缩放查看，16 px 时相邻约 10% 区别只有 1–2 px。实拍程序和打包程序独立构建，按数据资源模式核对两者的 11 组及全部 88 张图像内容，均一致。见 `win-evidence/v11-package-candidate/v11b-vs-observer-icon-resource-comparison.json`。 |
+| 上传附加图标及清除 | `cfapi-evidence/v10-v11-progress-9002-normal-resource-assertion.log`。将带资源的桌面端放到精确测试程序同目录，以 `CLOUDSYNC_CFAPI_REQUIRE_PROGRESS_BADGE=1` 在上传中读取到 9002、正在上传 12%、资源 251。校验 8 MiB 文件同步完成，文件和父目录均无进度值及残留图标，正常退出并解除注册。未放资源时单测只验了字节和清理。 |
+| 实窗拍摄过程 | [Windows 详细信息视图](windows-explorer-status-acceptance-zh.md#上传中的真实状态列)。初次观察只见系统箭头，添加进度资源后 `cfapi-evidence/v10-v11-progress-visual-observe-v2.log` 对应画面出现上箭头和横条。长时间暂停和脚本行尾不匹配曾造成两轮超时，两次均不计作完整通过。通过产品核对接口处理各自隔离根中唯一一笔测试记录，恢复合成内容，正常解除注册。回执分别为 `cfapi-evidence/v10-v11-progress-failure-5HGrGu-reviewed-clear-detach-v2.log`、`cfapi-evidence/v10-v11-progress-failure-uTgloL-reviewed-clear-detach-v2.log`。 |
+| 实拍及全流程 | `cfapi-evidence/v10-v11-progress-visual-observe-v4.log` 与 `win-evidence/cfapi-progress-visual/run-20261230-2216-8s/`。改为 8 秒内自动截图和应答，真实 Windows 视图中出现原生上传长条，项目属性 9002 和进度向量有效，12%、25%、38% 三档可读。各阶段回执均收到，正常传完并清除文件及父目录进度，解除注册后比对字节通过。 |
+| 临时降低并发的提示 | 初次用桌面截图失败，未计入。独立渲染合成 WinUI 窗口，`win-evidence/ui-transfer-settings-narrow-part-contention/contention-only-trace.log` 通过。LUNA 复核 `contention-only-visual/transfer-settings-narrow-part-contention-xaml.png`，175% 缩放、770 × 1120，上传说明换两行，未截断。四个选择器对齐且可用，下载说明、线程数和底部提示完整。测试窗口下方有空白。 |
+| 启动诊断和公共进度逻辑 | `rust-dev-evidence/wps-v31-*.log` 共 11 项，每个用例均按完整名称运行并通过。覆盖诊断脱敏、失败类型、跨轮次回调、移动、目录总数及重验条件。v30 过滤条件未匹配到测试，未计入。 |
+| 发布组件 | `luna-rust-release-fast-shared-v11-meter.log` 与 `source-diff-shared-v11-meter.json`。编译有警告，构建前后 398 个核心源文件一致。Windows 正式版与安装包构建使用单独日志 `win-evidence/v11-package-candidate/`，最终回执在 `win-package-dist-shared-v11b-fast/package-verify-shared-v11b-fast.json`。 |
+
+本次安装程序 260,793,992 字节，x64 应用，未签名。7 个随包 EXE 和清单内 DLL 均为 x64，核心、辅助程序、WinUI 和 Shell 摘要与构建输出匹配，Windows App Runtime 安装程序签名有效。未混入本机编译缓存、项目测试用例、回环夹具或 EXE 调试探针。第三方依赖按分发包保留，含少量包内测试脚本。没有在目标机器运行安装程序，也没有把其他供应商的端到端测试计入本轮。
+
+| 文件 | SHA-256 |
+|---|---|
+| CloudSync-Setup-0.1.0-x64.exe | `2CDCD84F6FD7D51C2B1BFA758A15B7AFE6951A9515F188E10815A1A01256D2CF` |
+| CloudSyncDesktop.exe | `E4DAB8874ACB1EECF658533C18E296A2717F369FCAA68B92A38132C01FDC7446` |
+| CloudSyncShell.dll | `54ACB5AAEFF36840D8CDCB3FDE9789E3ECDCE934EC000DD53936AFBB6DCCD2DB` |
+| cloudsync.exe | `BA3BCF9CC92BC15F5296457D82879EA8D1F1839EDE15426EFC587590EAB11995` |
+| nwafu-captcha.exe | `754C59B5DAEE4A238E0B0EA305619D84B97A782C3025DFBCEBDDD911628CC706` |
+
+### Windows x64 增量验证（shared-v9-fast）
+
+本批的使用说明、调度公式、适配器矩阵和验收步骤见[传输并行度与资源管理器](TRANSFER-AND-EXPLORER-V9-ZH.md)。以下是独立工作目录 `target/p0-20261230/` 下的增量回执，之前版本的结果保留在各自记录里。
+
+| 范围 | 本轮验证与记录 |
+|---|---|
+| WPS 回环 HTTP | 8 个新用例。并行下载 3 个同级文件、多个上传含一个失败、把在途上限设为 2、新建文件多个 PUT、断片不合并也不提交、206 并发返回后按序核对、200 改用完整读取、小文件单次传输。前期两个用例遇到模拟服务会话未初始化，补齐夹具后分别通过。见 `rust-dev-evidence/wps-multipart-v16-parallel.log` 中的 4 个通过项及 `wps-multipart-v19-{parallel-limit,parallel-upload-failure,range-fallback,small-direct}.log`。 |
+| 动态调度 | `rust-dev-evidence/wps-multipart-v19-transfer-units.log` 中 5 项通过。包含精确阈值、极大文件、自定义倍率和封顶、分段输出顺序和短读拒绝。21,309 KiB 的并行 PUT 测试显式将起点调为 4 MiB、上限调为 2，三片按序结算。 |
+| 重启时清除蓝箭头 | `cfapi-evidence/v9-v10-wps_fod_restart_clears_stale_queue_after_dirty_placeholder_write_and_retrofits_legacy.log` 通过。实际 NTFS 根，先核对旧普通文件，再在有服务的情况下完整读取另一文件。断开后写回相同内容、设置未完成进度并重开。验证内容、状态、进度、无重复提交、正常解除注册。此前离线测试对仍为仅联机的文件写入，Windows 返回 362，该次不计通过。 |
+| 资源管理器与按需文件 | `cfapi-evidence/v9-v9-wps_fod_{failure_severity_restart_and_recovery_clear_transfer,selected_team_scope_badges_outside_entries_then_clears_on_move}.log` 通过。另见 v5 的 `uploaded_ordinary_files_become_in_sync_placeholders_and_pins_reconcile`、v6 的 `exclusion_and_folder_operations_preserve_real_files`、`v9-team-propagation` 的冲突选择回执。验证红黄级别、上级目录、作用域移动、目录与释放。完整清除既要检查排除位又要检查附加属性 9001。 |
+| 桌面显示 | `win-evidence/v9-final-ui-20261230T1926Z/run-20261230T1930Z/` 下 `CloudSyncRecoveryUiTest --smoke-sync-recovery-only` 通过。LUNA 在 175% 缩放复核窄窗口、按需活动和多操作、支持与不支持两类文案、示例和开关。`ui-for-package` 下 10 张 PNG 与原 BMP 像素一致，禁用经典气泡检查通过。后续改动仅涉及菜单匹配和对应测试。 |
+| 回执和状态单测 | `rust-dev-evidence/wps-multipart-v19-{sdk-journal-exact,cloud-issue-tree,cloud-cache-progress}.log` 各 1 项通过。前一次不带模块名的日志命中 0 项，未计入通过数。 |
+| Shell 最终构建 | `win-evidence/luna-shell-glob-final-v9-20261230T1939Z-{main,processor-policy-only,titles-only}.log` 通过，覆盖 14 个动作、5 个开关、精确手动排除、范围外、目录通配符与挂载提示。10,000 次同步根外快速查询共 216,440 µs，带活动挂载提示 575,029 µs。这个数据不代表资源管理器整体响应时间。 |
+| 发行包 | `luna-rust-release-fast-shared-v9.log`、`win-evidence/cli-parameter-validation-shared-v9-fast.json`、`win-package-dist-shared-v9-fast/package-verify-shared-v9-fast.json`。正式核心构建通过，有编译警告。独立核对 7 个暂存组件、38 个资源、生成的 Shell、四项 CLI 参数和测试功能未混入。未运行安装程序。 |
+
+下表为 `shared-v9-fast` 的文件摘要。安装包大小 260,672,885 字节，未签名。Inno 引导程序的 PE 类型与随包的 x64 应用分开检查。没有拿真实工作区、租户、网络或其他存储驱动做验收。
+
+| 文件 | SHA-256 |
+|---|---|
+| CloudSync-Setup-0.1.0-x64.exe | `280564B68B03CD5174AB5429A90C2F234C7752FC6517F2FE5E54B58720CC00C0` |
+| CloudSyncDesktop.exe | `DE66F28A8149CECB59FD523B98ADF2FD9115408D18003A86BC44DB93C9794529` |
+| CloudSyncShell.dll | `8404BD917A0A9C03C4A57F6814A38002E891F737F681116481D4E337BA600482` |
+| cloudsync.exe | `666466F5527B86461285FFC648EBF2D3B8880789C21D73D0318FE299C473BA73` |
+| nwafu-captcha.exe | `09D2A637AE1C08431C88D1384AED35E24E1B74CC23D04D704C7F9053AC4ADA30` |
+
+### Windows x64 历史回执（shared-v8-fast）
+
+`shared-v8-fast` 的状态栏、缺失清单和冲突清单使用同一轮 Release 桌面源码。第一次生成的候选包发现列表文字空白，已标记为拒用。当时分发的是下列第二次构建。请核对摘要与同目录的校验文件。
+
+| 文件 | SHA-256 |
+|---|---|
+| CloudSync-Setup-0.1.0-x64.exe（260,369,515 字节） | `2AA5FD0A313B99A45798EDCF8032B3260E3C1F57794CA1B69747C3A92F6B9F71` |
+| CloudSyncDesktop.exe | `1AA005D31810648DDF010F5ED647792F53F38095DCAE1E8B8D07F957592B3CEE` |
+| cloudsync.exe | `4AA461B3C276B847641ED44010FEE1EF4790CC235C111893AEC8B68CA09B4CF0` |
+
+标准 Inno 安装引导程序为 32 位，内含的桌面、同步、辅助和 Shell 组件均为 x64。组件摘要与打包暂存路径逐项一致。此包未签名，未实际安装或升级，也未连接生产 WPS。以下工具链历史记录中的版本和摘要仅对应原批次。
 
 ## 工具链
 

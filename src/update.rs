@@ -1,6 +1,7 @@
 //! Release discovery and fail-closed Authenticode update verification.
 use anyhow::{ensure,Context,Result};
-use reqwest::{blocking::Client,redirect::Policy,Url};
+use cloudsync_transfer_io::http::RequestIo;
+use reqwest::{Client,redirect::Policy,Url};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{io::{Read,Write},path::Path,time::Duration};
@@ -82,7 +83,7 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     let installed_signer=signer(desktop).ok();
     let mut out=UpdateInfo{version:current.into(),available:false,can_install:installed_signer.is_some(),release_url:format!("{REPO}/releases"),installer:None,sha256:None};
     let http=client()?;
-    let response=http.get(API).header("Accept","application/vnd.github+json").send()?;
+    let response=http.get(API).header("Accept","application/vnd.github+json").send_io()?;
     if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(out);}
     let mut raw=Vec::new();response.error_for_status()?.take(4*1024*1024+1).read_to_end(&mut raw)?;
     ensure!(raw.len()<=4*1024*1024,"release metadata is too large");
@@ -93,7 +94,7 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     if !download{return Ok(out);}
     let publisher=installed_signer.context("unsigned installations cannot automatically install updates")?;
     let (path,checksum)=prepare_download(exe,sum,publisher,|asset|{
-        Ok(Box::new(http.get(&asset.browser_download_url).send()?.error_for_status()?) as Box<dyn Read>)
+        Ok(Box::new(http.get(&asset.browser_download_url).send_io()?.error_for_status()?) as Box<dyn Read>)
     })?;
     out.installer=Some(path);out.sha256=Some(checksum);Ok(out)
 }
@@ -105,16 +106,17 @@ fn prepare_download(exe:&Asset,sum:&Asset,publisher:[u8;32],fetch:impl Fn(&Asset
     if let Some(d)=&exe.digest{ensure!(d==&format!("sha256:{expected}"),"release asset digest differs from checksum");}
     let temp=tempfile::Builder::new().prefix("CloudSync-update-").tempdir()?;
     let path=temp.path().join(&exe.name);
-    let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let file=std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
+    let mut output=cloudsync_transfer_io::file::Writer::new(&file,0)?;
     let mut response=fetch(exe)?;
     let mut hash=Sha256::new();let mut buffer=[0;128*1024];let mut total=0u64;
     loop{
         let n=response.read(&mut buffer)?;if n==0{break;}
         total=total.checked_add(n as u64).context("installer size overflow")?;
         ensure!(total<=exe.size&&total<=MAX_INSTALLER,"installer exceeds declared size");
-        hash.update(&buffer[..n]);file.write_all(&buffer[..n])?;
+        hash.update(&buffer[..n]);output.write_all(&buffer[..n])?;
     }
-    file.sync_all()?;drop(file);
+    drop(output);file.sync_all()?;drop(file);
     ensure!(total==exe.size&&format!("{:x}",hash.finalize())==expected,"installer SHA-256 mismatch");
     ensure!(signer(&path)?==publisher,"installer signer differs from the installed CloudSync publisher");
     let path=path.to_str().context("invalid installer filename")?.to_string();

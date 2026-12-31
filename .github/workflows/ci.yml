@@ -837,12 +837,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncWorkspaceNameReuseTest.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check transfer I/O and tray icon lookup policy
+        shell: pwsh
+        run: ./tests/transfer-io-policy.ps1
       - name: Verify notification content, rate limits and routing after display name reuse
         shell: pwsh
         run: |
-          cmake --build windows/build --config Release --target CloudSyncNotificationPayloadTest CloudSyncNotificationRoutingTest
+          & ./tests/no-classic-notifications.ps1
+          cmake --build windows/build --config Release --target CloudSyncNotificationPayloadTest CloudSyncNotificationRoutingTest CloudSyncRecoveryGuidanceTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncNotificationPayloadTest.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & windows/build/Release/CloudSyncRecoveryGuidanceTest.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & windows/build/Release/CloudSyncNotificationRoutingTest.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

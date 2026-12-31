@@ -120,7 +120,7 @@
 //! | `scope`, `folders` | Used by inspection/connection-test helpers |
 //! | `transform_compress` | `off` (default), `gzip` or `zstd`; runs before encryption |
 //! | `transform_encrypt`, `transform_crypt_password`, `transform_crypt_password2` | rclone/OpenList-compatible crypt stage (off by default); passwords may instead be referenced via `credentials.transform_crypt_password[_2]` |
-//! | `transform_compress_level` | level 1–9 for gzip (default `6`) or Zstd (default `3`); `-1` selects that mode's default |
+//! | `transform_compress_level` | gzip 1–9 (default `6`) or Zstd 1–22 (default `3`); `-1` selects that mode's default |
 //!
 //! Content-format compatibility does not imply remote-layout interoperability.
 //! The WPS upload path stores one transformed object under the original name;

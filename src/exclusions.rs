@@ -4,6 +4,9 @@ use anyhow::{ensure,Context,Result};
 use globset::{GlobBuilder,GlobSet,GlobSetBuilder};
 use std::{collections::BTreeSet,fs::{self,File,OpenOptions},io::{Read,Write},path::Path,sync::Arc};
 
+#[path="shell_observations.rs"]
+pub(crate) mod observed;
+
 const MAX_BYTES:usize=1024*1024;
 const MAX_GLOBS:usize=1024;
 const DEFAULT_GLOBS:[&str;3]=["*.crdownload","*.tmp","*.temp"];
@@ -91,10 +94,19 @@ impl Rules{
     pub fn scope(&self,p:&str)->crate::allow_roots::Scope{
         use crate::allow_roots::Scope;
         if p.split('/').any(|part|part.eq_ignore_ascii_case(crate::model::WORK)){return Scope::Exclude}
-        if self.manual_excludes(p){return Scope::Exclude}
-        self.allow_scope.as_ref().map_or(Scope::Include,|(_,selection)|selection.classify(p,false).unwrap_or(Scope::Exclude))
+        let outcome=if self.manual_excludes(p){Scope::Exclude}else{
+            self.allow_scope.as_ref().map_or(Scope::Include,|(_,selection)|selection.classify(p,false).unwrap_or(Scope::Exclude))
+        };
+        observed::observe(self,p,outcome);
+        outcome
     }
     /// Traversal-only ancestors are not transfer or deletion targets.
+    /// A local-only Shell exclusion marker never adds a manual exclusion.
+    #[cfg(windows)]
+    pub(crate) fn outside_selection(&self,p:&str)->bool{
+        !self.manual_excludes(p) && self.allow_scope.as_ref().is_some_and(|(_,s)|
+            matches!(s.classify(p,false),Ok(crate::allow_roots::Scope::Exclude)))
+    }
     pub fn excludes(&self,p:&str)->bool{self.scope(p)!=crate::allow_roots::Scope::Include}
     pub fn may_scan(&self,p:&str,is_directory:bool)->bool{
         match self.scope(p){crate::allow_roots::Scope::Include=>true,crate::allow_roots::Scope::TraverseOnly=>is_directory,crate::allow_roots::Scope::Exclude=>false}
@@ -109,6 +121,49 @@ impl Rules{
             if policy.iter().any(|(r,include)|!*include&&r.starts_with(&prefix)){return true}
         }
         false
+    }
+    /// The desktop keeps an advisory per-worker copy for Explorer. Always
+    /// send the selection after backend binding and never send credentials.
+    /// A stale or oversized snapshot must not authorize a rule mutation.
+    pub(crate) fn publish_shell_scope(&self,state:&Path,selected:Option<&[String]>)->Option<observed::Capture>{
+        use crate::allow_roots::Selection;
+        use crate::sync_protocol as ipc;
+        use std::sync::Mutex;
+        if !ipc::is_event_pipe_connected(){return None;}
+        let mut roots=Vec::<(&str,bool)>::new();
+        let default_include=if let Some(folders)=selected{
+            roots.extend(folders.iter().map(|s|(s.as_str(),true)));
+            false
+        }else{match self.allow_scope.as_ref().map(|(_,s)|s){
+            None|Some(Selection::All)=>true,
+            Some(Selection::Only(list))=>{roots.extend(list.iter().map(|p|(p.as_str(),true)));false}
+            Some(Selection::Overrides{default_include,prefix})=>{
+                roots.extend(prefix.iter().map(|(p,b)|(p.as_str(),*b)));*default_include
+            }
+        }};
+        let mut payload=(||->Result<_>{
+            let manual=read_text(&state.join("exclusions.manual.txt"))?;
+            let manual:BTreeSet<String>=manual.lines().filter_map(|line|line.strip_prefix("path:"))
+                .map(str::to_lowercase).collect();
+            let custom=Self::parse(&read_text(&state.join("exclusions.txt"))?)?;
+            let blocked=self.paths.iter().filter(|p|!manual.contains(*p)||custom.excludes(p)).collect::<Vec<_>>();
+            let value=serde_json::json!({"valid":true,"default_include":default_include,
+                "roots":roots,"skip_dot":selected.is_some(),"manual":manual,"blocked":blocked,
+                "patterns":self.globs().collect::<Vec<_>>()});
+            ensure!(serde_json::to_vec(&value)?.len()<ipc::MAX_EVENT_PAYLOAD-512,"shell snapshot too large");
+            Ok(value)
+        })().unwrap_or_else(|_|serde_json::json!({"valid":false}));
+        static LAST:Mutex<Option<blake3::Hash>>=Mutex::new(None);
+        let raw=serde_json::to_vec(&payload).ok()?;
+        let digest=blake3::hash(&raw);
+        let mut last=LAST.lock().unwrap_or_else(|e|e.into_inner());
+        let changed=*last!=Some(digest);
+        if changed{
+            payload["epoch"]=digest.to_hex().to_string().into();
+            ipc::emit_provider_notice("cloudsync","shell-scope-v1",&payload);
+            *last=Some(digest);
+        }
+        (payload["valid"]==true).then(|| observed::start(self,digest,changed))
     }
     pub fn globs(&self)->impl Iterator<Item=&str>{
         self.patterns.iter().map(String::as_str).chain(DEFAULT_GLOBS.iter().copied().filter(|_|self.defaults))

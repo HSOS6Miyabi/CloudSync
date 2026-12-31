@@ -14,6 +14,7 @@
 #endif
 
 #include "process_runner.h"
+#include "child_pipe_iocp.h"
 #include "provider_registry.h"
 #include "ui_guards.h"
 #include "binary_event_pipe.h"
@@ -121,11 +122,15 @@ int run_helper_mode(int argc, wchar_t** argv) {
         write_all_handle(h_out, report);
         return 0;
     }
-    if (mode == L"echo-stdin") {
+    if (mode == L"echo-stdin" || mode == L"duplex") {
         char buf[4096];
         DWORD got = 0;
         while (::ReadFile(h_in, buf, sizeof(buf), &got, nullptr) && got > 0) {
             write_all_handle(h_out, std::string_view(buf, got));
+            if (mode == L"duplex") {
+                for (DWORD i = 0; i < got; ++i) buf[i] = static_cast<char>(buf[i] ^ 0x20);
+                write_all_handle(h_err, std::string_view(buf, got));
+            }
         }
         return 0;
     }
@@ -394,6 +399,68 @@ void test_process_runner_execution() {
         CHECK(res.launch_failed);
         CHECK(res.win32_error != ERROR_SUCCESS);
     }
+
+    // Both child outputs must drain while the parent is still feeding stdin.
+    // Distinct, ordered streams catch accidentally swapped or replayed chunks.
+    {
+        std::string input(1024u * 1024u + 17, 'A');
+        for (std::size_t i = 0; i < input.size(); ++i)
+            input[i] = static_cast<char>('A' + i % 26);
+        auto env = SanitizedEnvBlock::from_current_process_allowlist();
+        RunOptions opts{};
+        opts.timeout = std::chrono::seconds(10);
+        opts.stdin_utf8 = input;
+        auto res = run_process(self_exe, L"--helper duplex", env, opts);
+        CHECK(res.ok());
+        CHECK(res.stdout_bytes == input);
+        for (auto& byte : input) byte = static_cast<char>(byte ^ 0x20);
+        CHECK(res.stderr_bytes == input);
+    }
+}
+
+void test_child_pipe_lifetime() {
+    using namespace child_pipe_iocp;
+    const std::string input(128u * 1024u, 'x');
+    DWORD before{}, after{};
+    for (int round = 0; round < 8; ++round) {
+        // Exclude first-use initialization of the Win32 security providers.
+        if (round == 2) CHECK(::GetProcessHandleCount(::GetCurrentProcess(), &before));
+        Pump pump;
+        process_runner::UniqueHandle reader, writer;
+        CHECK(pump.open(Stream::In, reader.put(), 4096, false));
+        CHECK(pump.open(Stream::Out, writer.put(), 4096, false));
+        if (!reader || !writer) return;
+        DWORD flags{};
+        CHECK(::GetHandleInformation(writer.get(), &flags));
+        CHECK((flags & HANDLE_FLAG_INHERIT) == 0);
+        CHECK(pump.start(input));
+        const auto deadline = ::GetTickCount64() + 3000;
+        if (round % 2 == 0) {
+            // Both peers stay open and idle. Cancellation owns the pending
+            // read and write even if a completion packet is already queued.
+            if (round % 4 == 0) {
+                while (!pump.try_cancel_and_drain() && ::GetTickCount64() < deadline)
+                    ::Sleep(1);
+            } else {
+                pump.cancel_and_drain();
+            }
+            CHECK(pump.status(Stream::In).error == ERROR_OPERATION_ABORTED);
+            CHECK(pump.status(Stream::Out).error == ERROR_OPERATION_ABORTED);
+        } else {
+            reader.reset();
+            writer.reset();
+            while (!pump.done() && ::GetTickCount64() < deadline)
+                pump.poll(10, [](Stream, std::string_view) noexcept {});
+            CHECK(pump.status(Stream::In).error == ERROR_BROKEN_PIPE);
+            CHECK(!pump.status(Stream::In).eof);
+            CHECK(pump.status(Stream::Out).eof && !pump.status(Stream::Out).error);
+        }
+        CHECK(pump.done());
+        CHECK(::GetTickCount64() < deadline);
+        pump.cancel_and_drain(); // idempotent after either terminal path
+    }
+    CHECK(::GetProcessHandleCount(::GetCurrentProcess(), &after));
+    CHECK(after <= before + 1);
 }
 
 // ============================================================================
@@ -604,6 +671,83 @@ bool write_all_pipe_bytes(HANDLE pipe, std::span<std::uint8_t const> bytes) {
     return true;
 }
 
+void test_binary_event_pipe_reopen() {
+    using namespace binary_event_pipe;
+    BinaryEventPipeServer server;
+    EventFrame frame{};
+    CHECK(server.open());
+    if (!server.is_open()) return;
+    const auto name = server.pipe_name();
+    CHECK(!server.poll_connect());
+    CHECK(server.try_read_frame(frame) == ReadStatus::WaitingForClient);
+    server.close(); // cancel a pending accept with no client
+    CHECK(!server.is_open() && !server.is_connected());
+
+    // Reuse the exact name to expose leaked handles and stale completions.
+    for (int round = 0; round < 2; ++round) {
+        CHECK(server.open(name));
+        if (!server.is_open()) return;
+        process_runner::UniqueHandle client(::CreateFileW(
+            name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+        CHECK(client);
+        if (!client) return;
+        const auto deadline = ::GetTickCount64() + 3000;
+        while (!server.poll_connect() && ::GetTickCount64() < deadline) ::Sleep(1);
+        CHECK(server.is_connected());
+        if (!server.is_connected()) return;
+        const auto start = ::GetTickCount64();
+        for (int i = 0; i < 256; ++i) {
+            const auto idle = server.try_read_frame(frame);
+            CHECK(idle == ReadStatus::WouldBlock);
+            if (idle != ReadStatus::WouldBlock) return;
+        }
+        CHECK(::GetTickCount64() - start < 1000);
+        if (!round) {
+            // Abandon a partial frame with a live writer and an outstanding read.
+            const auto header = encode_header(EventKind::Transfer, 0, 100);
+            CHECK(write_all_pipe_bytes(client.get(), header));
+            CHECK(server.try_read_frame(frame) == ReadStatus::WouldBlock);
+            server.close();
+            CHECK(!server.is_open() && !server.is_connected());
+            continue;
+        }
+
+        // One small write fits the inbound buffer. The first 256 frames must
+        // stop at the caller's budget, even with EOF already queued.
+        std::vector<std::uint8_t> bytes;
+        for (int i = 0; i < 257; ++i) {
+            std::vector<std::uint8_t> encoded;
+            CHECK(encode_frame({1, EventKind::Activity, 0, std::to_string(i)}, encoded));
+            bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+        }
+        CHECK(write_all_pipe_bytes(client.get(), bytes));
+        client.reset();
+        std::vector<EventFrame> frames;
+        const auto until = ::GetTickCount64() + 3000;
+        ReadStatus status;
+        do {
+            status = server.drain_frames(frames, 256);
+            if (status != ReadStatus::WouldBlock || !frames.empty()) break;
+            ::Sleep(1);
+        } while (::GetTickCount64() < until);
+        CHECK(status == ReadStatus::FrameReady);
+        CHECK(frames.size() == 256);
+        do {
+            status = server.drain_frames(frames, 256);
+            if (status != ReadStatus::WouldBlock) break;
+            ::Sleep(1);
+        } while (::GetTickCount64() < until);
+        CHECK(status == ReadStatus::EndOfStream);
+        CHECK(frames.size() == 257);
+        for (std::size_t i = 0; i < frames.size(); ++i) {
+            CHECK(frames[i].kind == EventKind::Activity);
+            CHECK(frames[i].payload_utf8 == std::to_string(i));
+        }
+        CHECK(server.protocol_error() == ProtocolErrorCode::None);
+        server.close();
+    }
+}
+
 void test_binary_event_pipe() {
     using namespace binary_event_pipe;
 
@@ -801,6 +945,13 @@ void test_binary_event_pipe() {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 2 && std::wstring_view(argv[1]) == L"--helper") {
+        if (argc == 3 && std::wstring_view(argv[2]) == L"pipe-lifetime") {
+            test_child_pipe_lifetime();
+            test_binary_event_pipe_reopen();
+            test_binary_event_pipe();
+            std::cout << "pipe-lifetime: " << g_checks << " checks, " << g_failures << " failures\n";
+            return g_failures == 0 ? 0 : 1;
+        }
         return run_helper_mode(argc, argv);
     }
 
@@ -809,7 +960,17 @@ int wmain(int argc, wchar_t** argv) {
     test_process_runner_execution();
     test_provider_registry();
     test_ui_guards();
-    test_binary_event_pipe();
+    // A broken nonblocking poll or cancellation destructor cannot be timed
+    // out from its own stack. Isolate those calls behind a process deadline.
+    auto env = process_runner::SanitizedEnvBlock::from_current_process_allowlist();
+    process_runner::RunOptions opts{};
+    opts.timeout = std::chrono::seconds(20);
+    auto pipes = process_runner::run_process(current_exe_path(), L"--helper pipe-lifetime", env, opts);
+    std::cout << pipes.stdout_bytes;
+    std::cerr << pipes.stderr_bytes;
+    CHECK(!pipes.timed_out);
+    CHECK(pipes.ok());
+    CHECK(pipes.stdout_bytes.starts_with("pipe-lifetime: "));
 
     std::cout << "shared_infra_test: " << g_checks << " checks, " << g_failures << " failures\n";
     return g_failures == 0 ? 0 : 1;

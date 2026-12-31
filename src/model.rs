@@ -404,14 +404,15 @@ impl Workspace {
         // synthetic baseline entry must not bypass hashing the real bytes even
         // when mtime, size and file id happen to match.
         if !force&&!cloud {if let Some(e)=old {if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{return Ok((e.clone(),None));}}}
-        let mut file=File::open(&p)?;
+        let file=File::open(&p)?;
         let before=file.metadata()?;
+        let mut input=cloudsync_transfer_io::file::input(&file)?;
         let (n,hash,content)=if catalog{
-            let mf=manifest(&mut file)?;
+            let mf=manifest(&mut input)?;
             (mf.size,mf.hash.clone(),Some(mf))
         }else{
             let mut h=blake3::Hasher::new();
-            let n=std::io::copy(&mut file,&mut h)?;
+            let n=std::io::copy(&mut input,&mut h)?;
             (n,h.finalize().to_hex().to_string(),None)
         };
         let after=file.metadata()?;
@@ -585,12 +586,12 @@ mod chunk_tests{
     }
 }
 pub fn read_chunk(f:&mut File,c:&Chunk)->Result<Vec<u8>>{
-    let mut b=vec![0;c.len as usize];f.seek(SeekFrom::Start(c.offset))?;f.read_exact(&mut b)?;
+    let mut b=vec![0;c.len as usize];cloudsync_transfer_io::file::Reader::new(f,c.offset)?.read_exact(&mut b)?;
     ensure!(digest(&b)==c.hash,"chunk changed");Ok(b)
 }
 pub fn write_chunk(f:&mut File,c:&Chunk,b:&[u8])->Result<()>{
     ensure!(b.len()==c.len as usize && digest(b)==c.hash,"invalid chunk");
-    f.seek(SeekFrom::Start(c.offset))?;f.write_all(b)?;Ok(())
+    cloudsync_transfer_io::file::Writer::new(f,c.offset)?.write_all(b)?;Ok(())
 }
 pub fn sync_dir(p:&Path)->Result<()>{
     #[cfg(unix)] { File::open(p)?.sync_all()?; }
@@ -599,9 +600,9 @@ pub fn sync_dir(p:&Path)->Result<()>{
 }
 pub fn verify_manifest(p:&Path,m:&Manifest)->Result<()>{
     ensure!(m.valid(),"invalid manifest");
-    let mut file=File::open(p)?;ensure!(file.metadata()?.len()==m.size,"file size mismatch");
+    let file=File::open(p)?;ensure!(file.metadata()?.len()==m.size,"file size mismatch");
     // valid() proves contiguous offsets; this freshly opened handle is at 0.
-    verify_valid_manifest_stream(&mut file,m)
+    verify_valid_manifest_stream(cloudsync_transfer_io::file::input(&file)?,m)
 }
 fn verify_valid_manifest_stream(mut file:impl Read,m:&Manifest)->Result<()>{
     let mut h=blake3::Hasher::new();let mut data=Vec::new();
@@ -640,9 +641,9 @@ fn sequential_manifest_verify_retains_chunk_whole_hash_short_read_and_random_see
     assert!(verify_manifest(&p,&m).unwrap_err().to_string().contains("file size mismatch"));
 }
 pub fn verify_file(p:&Path,e:&Entry)->Result<()>{
-    let mut f=File::open(p)?;
+    let f=File::open(p)?;
     let mut h=blake3::Hasher::new();
-    let n=std::io::copy(&mut f,&mut h)?;
+    let n=std::io::copy(&mut cloudsync_transfer_io::file::input(&f)?,&mut h)?;
     ensure!(n==e.size&&h.finalize().to_hex().as_str()==e.hash,"file hash mismatch");Ok(())
 }
 fn ordinary_history_metadata(m:&fs::Metadata)->Result<()>{
@@ -774,7 +775,8 @@ impl ScopedUploadStage {
 fn history_verify_handle(f:&mut File,path:&Path,e:&Entry,key:&str,modified:std::time::SystemTime)->Result<()>{
     let m=f.metadata()?;let current=fs::symlink_metadata(path)?;ordinary_history_metadata(&current)?;
     ensure!(history_handle_key(f)?.0==key&&file_key(path,&current)==key&&m.len()==e.size&&current.len()==e.size&&m.modified()?==modified&&current.modified()?==modified,"history source identity or metadata changed");
-    f.seek(SeekFrom::Start(0))?;let mut h=blake3::Hasher::new();let n=std::io::copy(f,&mut h)?;
+    let mut h=blake3::Hasher::new();
+    let n=std::io::copy(&mut cloudsync_transfer_io::file::input(f)?,&mut h)?;
     let after=f.metadata()?;let current=fs::symlink_metadata(path)?;ordinary_history_metadata(&current)?;
     ensure!(n==e.size&&h.finalize().to_hex().as_str()==e.hash&&history_handle_key(f)?.0==key&&file_key(path,&current)==key&&after.len()==e.size&&current.len()==e.size&&after.modified()?==modified&&current.modified()?==modified,"history bytes or identity changed");
     Ok(())
@@ -913,11 +915,13 @@ impl Workspace{
             else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file())?==original_acl,"ordinary restore ACL cannot be preserved");}
         }
         #[cfg(unix)] if !private{use std::os::unix::fs::{MetadataExt,PermissionsExt};let mode=from.metadata()?.mode()&0o777;stage.as_file().set_permissions(fs::Permissions::from_mode(mode))?;let sm=stage.as_file().metadata()?;let fm=from.metadata()?;ensure!(sm.uid()==fm.uid()&&sm.gid()==fm.gid()&&(sm.mode()&0o777)==mode,"ordinary restore owner or mode cannot be preserved");}
-        from.seek(SeekFrom::Start(0))?;
+        let mut reader=cloudsync_transfer_io::file::input(&from)?;
+        let mut writer=cloudsync_transfer_io::file::Writer::new(stage.as_file(),0)?;
         // The reserved copy must never write beyond the verified length,
         // even if a non-mandatory-share platform observes a growing source.
-        ensure!(std::io::copy(&mut (&mut from).take(e.size),stage.as_file_mut())?==e.size,"short history copy");
-        let mut excess=[0u8;1];ensure!(from.read(&mut excess)?==0,"history source grew during copy");
+        ensure!(std::io::copy(&mut (&mut reader).take(e.size),&mut writer)?==e.size,"short history copy");
+        let mut excess=[0u8;1];ensure!(reader.read(&mut excess)?==0,"history source grew during copy");
+        drop((reader,writer));
         stage.as_file().sync_all()?;
         let stamp=stage.as_file().metadata()?.modified()?;let stage_path=stage.path().to_path_buf();
         history_verify_handle(stage.as_file_mut(),&stage_path,e,&new_id,stamp)?;

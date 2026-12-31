@@ -136,7 +136,7 @@ impl<A:S3PreviewReadOwner+'static> S3PreviewReadBridge<A>{
   // Use the existing Operator's signer, not Config::read/open or a new
   // credential lookup. Only the clone gets this one-request raw gate/context.
   let bounded=self.op.as_ref().clone().with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-  let bytes=self.runtime.block_on(async{
+  let bytes=cloudsync_transfer_io::wait_on(&self.runtime, async{
    match object{
     Object::Head=>bounded.read_with(&expected.path).if_match(&expected.etag).await,
     Object::Pack=>bounded.read_with(&expected.path).if_match(&expected.etag).range(v.offset..v.offset+v.range_len).await,

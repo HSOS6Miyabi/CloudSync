@@ -60,8 +60,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Default upper bound for a single helper process, including its own retries.
@@ -180,9 +178,9 @@ pub fn login(request: &WpsEmailLoginRequest) -> Result<WpsEmailSession> {
     let helper = resolve_helper(request.helper.as_deref())?;
     let temp = tempfile::tempdir().context("create temporary directory for WPS email login helper")?;
     let cookie_path = temp.path().join("wps-email-cookie.txt");
-    let mut command = helper_command(&helper, &cookie_path, request)?;
+    let command = helper_command(&helper, &cookie_path, request)?;
     let started = Instant::now();
-    let output = run_helper(&mut command, &helper, request)?;
+    let output = run_helper(command, &helper, request)?;
     let elapsed = started.elapsed();
     let stderr_tail = redact_diagnostics(&tail_text(&output.stderr, 2000), &request.email, &request.password);
     if !output.status.success() {
@@ -418,7 +416,7 @@ fn helper_command(helper: &Path, cookie_path: &Path, request: &WpsEmailLoginRequ
     // Credentials go through the environment only: never argv, never a file.
     command.env("WPS_EMAIL", &request.email).env("WPS_PASSWORD", &request.password);
     command.env("WPS_HEADLESS", if request.headless { "1" } else { "0" });
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.stdin(Stdio::null());
     Ok(command)
 }
 
@@ -428,41 +426,11 @@ struct HelperOutput {
     stderr: Vec<u8>,
 }
 
-fn run_helper(command: &mut Command, helper: &Path, request: &WpsEmailLoginRequest) -> Result<HelperOutput> {
+fn run_helper(command: Command, helper: &Path, request: &WpsEmailLoginRequest) -> Result<HelperOutput> {
     let timeout = request.timeout;
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "spawn WPS email login helper {} (Node.js 20+ is required for .mjs/.js helpers; or use a packaged wps-email-login.exe)",
-            helper.display()
-        )
-    })?;
-    let stdout = child.stdout.take().context("capture WPS email login helper stdout")?;
-    let stderr = child.stderr.take().context("capture WPS email login helper stderr")?;
-    let stdout_capture = capture_pipe(stdout);
-    let stderr_capture = capture_pipe(stderr);
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait().context("wait for WPS email login helper")? {
-            Some(status) => break Some(status),
-            None if Instant::now() >= deadline => break None,
-            None => thread::sleep(Duration::from_millis(40)),
-        }
-    };
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    // Give the pipe readers a bounded grace period. A helper may spawn a
-    // browser (or a batch file a child process) that inherits the pipes and
-    // keeps them open after the direct process exits or is killed; timeouts
-    // must stay bounded even then.
-    let grace = if status.is_some() { Duration::from_millis(1500) } else { Duration::from_millis(250) };
-    let grace_deadline = Instant::now() + grace;
-    for capture in [&stdout_capture, &stderr_capture] {
-        capture.wait(grace_deadline.saturating_duration_since(Instant::now()));
-    }
-    let stdout = stdout_capture.snapshot();
-    let stderr = stderr_capture.snapshot();
+    let cloudsync_transfer_io::child::Capture { status, stdout, stderr } =
+        cloudsync_transfer_io::wait(cloudsync_transfer_io::child::capture(command, PROCESS_OUTPUT_LIMIT, timeout))
+            .with_context(|| format!("run WPS email login helper {}", helper.display()))?;
     let Some(status) = status else {
         let tail = redact_diagnostics(&tail_text(&stderr, 1200), &request.email, &request.password);
         bail!(
@@ -472,48 +440,6 @@ fn run_helper(command: &mut Command, helper: &Path, request: &WpsEmailLoginReque
         );
     };
     Ok(HelperOutput { status, stdout, stderr })
-}
-
-/// A pipe drained on a background thread into a bounded shared buffer.
-struct PipeCapture {
-    data: Arc<Mutex<Vec<u8>>>,
-    done: mpsc::Receiver<()>,
-}
-
-impl PipeCapture {
-    fn snapshot(&self) -> Vec<u8> {
-        self.data.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
-    }
-
-    fn wait(&self, timeout: Duration) {
-        let _ = self.done.recv_timeout(timeout);
-    }
-}
-
-/// Drain a child pipe completely (so the child can never block on a full pipe)
-/// while retaining only a bounded prefix for diagnostics/JSON parsing.
-fn capture_pipe<R: Read + Send + 'static>(mut reader: R) -> PipeCapture {
-    let data = Arc::new(Mutex::new(Vec::new()));
-    let (done, receiver) = mpsc::channel();
-    let shared = data.clone();
-    thread::spawn(move || {
-        let mut buffer = [0u8; 8192];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let mut kept = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if kept.len() < PROCESS_OUTPUT_LIMIT {
-                        let take = (PROCESS_OUTPUT_LIMIT - kept.len()).min(count);
-                        kept.extend_from_slice(&buffer[..take]);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = done.send(());
-    });
-    PipeCapture { data, done: receiver }
 }
 
 fn tail_text(bytes: &[u8], max_chars: usize) -> String {
@@ -573,7 +499,12 @@ fn read_cookie_file(path: &Path) -> Result<String> {
         "WPS email login helper wrote an empty or oversized cookie file ({} bytes)",
         metadata.len()
     );
-    let raw = fs::read_to_string(path).context("read WPS email login cookie output")?;
+    let mut raw = String::new();
+    cloudsync_transfer_io::file::Reader::new(&fs::File::open(path)?, 0)?
+        .take(COOKIE_MAX_BYTES as u64 + 1)
+        .read_to_string(&mut raw)
+        .context("read WPS email login cookie output")?;
+    ensure!(raw.len() <= COOKIE_MAX_BYTES, "WPS email login cookie grew while reading");
     let cookie = raw.trim();
     ensure!(!cookie.is_empty(), "WPS email login helper wrote an empty cookie");
     ensure!(

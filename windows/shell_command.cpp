@@ -6,6 +6,8 @@
 #include <cwctype>
 #include <filesystem>
 #include "shell_generation_path.h"
+#include "shell_mount_target.h"
+#include "shell_decision_snapshot.h"
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -46,8 +48,12 @@ const wchar_t* args[]={
     L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy",
     L"--shell-conflict-decision"
 };
-constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,rootMenuAction=9;
-constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,openAction};
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,rootMenuAction=14;
+constexpr const wchar_t* processorsZh[]={L"压缩",L"内容加密",L"分块",L"打包",L"预览"};
+constexpr const wchar_t* processorsEn[]={L"compression",L"content encryption",L"splitting",L"packing",L"previews"};
+constexpr unsigned processorIcons[]={242,241,245,243,244};
+static_assert(firstToggleAction==std::size(ids)&&rootMenuAction==firstToggleAction+std::size(processorIcons));
+constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,openAction};
 
 // Cache theme foreground polarity briefly so opening a 7-item submenu does not
 // activate WinRT UISettings 7 times in the same millisecond.
@@ -90,12 +96,6 @@ std::wstring normal(std::wstring p){
     if(p.starts_with(L"\\\\?\\UNC\\"))p=L"\\\\"+p.substr(8);
     else if(p.starts_with(L"\\\\?\\"))p=p.substr(4);
     for(auto& c:p)if(c==L'/')c=L'\\';
-    // The Shell may return the long name for a path saved with a legacy
-    // DOS short-name component. Avoid resolving ordinary network paths here.
-    if(p.size()>=3&&p[1]==L':'&&p.find(L'~')!=std::wstring::npos){
-        DWORD size=GetLongPathNameW(p.c_str(),nullptr,0);
-        if(size>0&&size<=32768){std::vector<wchar_t> b(size);DWORD n=GetLongPathNameW(p.c_str(),b.data(),size);if(n>0&&n<size)p.assign(b.data(),n);}
-    }
     while(p.size()>3&&p.back()==L'\\')p.pop_back();
     return p;
 }
@@ -109,9 +109,6 @@ bool try_normalize_fast_local(std::wstring p,std::wstring& out) noexcept {
     if(p.size()<2||!iswalpha(p[0])||p[1]!=L':')return false;
     if(p.size()>2&&p[2]!=L'\\')return false;
     if(p.find(L'~')!=std::wstring::npos)return false;
-    wchar_t root[4]={static_cast<wchar_t>(towupper(p[0])),L':',L'\\',0};
-    const UINT dtype=GetDriveTypeW(root);
-    if(dtype==DRIVE_REMOTE||dtype==DRIVE_UNKNOWN||dtype==DRIVE_NO_ROOT_DIR)return false;
     while(p.size()>3&&p.back()==L'\\')p.pop_back();
     out=std::move(p);
     return true;
@@ -160,6 +157,7 @@ struct WorkspaceProfileEntry{
     std::wstring rawRoot;
     std::wstring storageConfigLower;
     bool historyCapable{false};
+    std::vector<std::wstring> mountPoints;
 };
 
 // Event-invalidated in-memory snapshot of HKCU\Software\CloudSync\Desktop (+ Profiles\*).
@@ -191,6 +189,15 @@ class WorkspaceSnapshotCache{
         std::vector<WorkspaceProfileEntry> out;
         const std::wstring base=L"Software\\CloudSync\\Desktop";
         out.push_back(read_profile_entry(L"default",base));
+        HKEY owners{};
+        if(RegOpenKeyExW(HKEY_CURRENT_USER,(base+L"\\MountOwners").c_str(),0,KEY_QUERY_VALUE,&owners)==ERROR_SUCCESS){
+            for(DWORD i=0;i<1024;++i){
+                wchar_t name[4096];DWORD n=std::size(name);
+                if(RegEnumValueW(owners,i,name,&n,nullptr,nullptr,nullptr,nullptr)!=ERROR_SUCCESS)break;
+                if(n)out.front().mountPoints.push_back(normal(std::wstring(name,n)));
+            }
+            RegCloseKey(owners);
+        }
         HKEY profiles{};
         const std::wstring profilesKey=base+L"\\Profiles";
         if(RegOpenKeyExW(HKEY_CURRENT_USER,profilesKey.c_str(),0,KEY_READ,&profiles)==ERROR_SUCCESS){
@@ -229,8 +236,12 @@ public:
         if(changeEvent){CloseHandle(changeEvent);changeEvent=nullptr;}
         armed=false;loaded=false;
     }
-    std::shared_ptr<const std::vector<WorkspaceProfileEntry>> snapshot(){
-        std::lock_guard<std::mutex> lock(mtx);
+    std::shared_ptr<const std::vector<WorkspaceProfileEntry>> snapshot(bool dispatchWorker=false){
+        // A menu query must never queue behind a concurrent settings refresh.
+        // Only an already-dispatched action needs an authoritative owner.
+        std::unique_lock lock(mtx,std::defer_lock);
+        if(dispatchWorker)lock.lock();
+        else if(!lock.try_lock())return std::make_shared<const std::vector<WorkspaceProfileEntry>>();
         bool needReload=!loaded||!armed;
         if(!needReload&&changeEvent&&WaitForSingleObject(changeEvent,0)==WAIT_OBJECT_0){
             needReload=true;
@@ -255,7 +266,7 @@ WorkspaceSnapshotCache& workspace_cache(){
 }
 
 bool workspace_normalized(std::wstring const& p,bool history,std::wstring* profile=nullptr,bool includeRoot=false){
-    auto snap=workspace_cache().snapshot();
+    auto snap=workspace_cache().snapshot(profile!=nullptr);
     for(auto const& entry:*snap){
         if(entry.shellRoot.empty()||(history&&!entry.historyCapable))continue;
         if(includeRoot&&same_ci(p,entry.shellRoot)){
@@ -275,7 +286,7 @@ bool workspace(std::wstring const& path,bool history,std::wstring* profile=nullp
     return workspace_normalized(normal(path),history,profile,includeRoot);
 }
 bool managed_workspace_normalized(std::wstring const& p,std::wstring* profile=nullptr){
-    auto snap=workspace_cache().snapshot();
+    auto snap=workspace_cache().snapshot(profile!=nullptr);
     for(auto const& entry:*snap){
         if(!under_root(p,entry.managedRoot))continue;
         if(profile)*profile=entry.profile;
@@ -424,6 +435,36 @@ MountSnapshotCache& mount_cache(){
 std::shared_ptr<const std::vector<MountRef>> active_mounts(){
     return mount_cache().snapshot();
 }
+// CLI mounts have no Desktop profile. The mount process owns both event
+// handles for its lifetime. Existence is a hint only. Never wait on a hint.
+bool live_mount_hint(std::wstring const& path){
+    if(path.size()<2||path[1]!=L':')return false;
+    auto present=[](std::wstring const& name){
+        HANDLE event=OpenEventW(SYNCHRONIZE,FALSE,name.c_str());
+        if(!event)return false;
+        CloseHandle(event);
+        return true;
+    };
+    auto lower=[](wchar_t c){return static_cast<wchar_t>((c>=L'A'&&c<=L'Z')?c+32:c);};
+    if(!present(std::wstring(L"Local\\CloudSync.MountVolume.v1.")+lower(path.front())))return false;
+    uint64_t hash=14695981039346656037ull;
+    unsigned prefixes=0;
+    for(size_t i=0;i<path.size();++i){
+        hash=(hash^static_cast<uint64_t>(lower(path[i])))*1099511628211ull;
+        if(i+1<path.size()&&path[i+1]!=L'\\')continue;
+        if(++prefixes>128)break;
+        if(present(L"Local\\CloudSync.LiveMount.v1."+std::to_wstring(hash)))return true;
+    }
+    return false;
+}
+bool known_mount(std::wstring const& path,bool dispatchWorker=false){
+    auto snapshot=workspace_cache().snapshot(dispatchWorker);
+    if(!snapshot->empty()){
+        for(auto const& point:snapshot->front().mountPoints)
+            if(path_within_point_normalized(path,point))return true;
+    }
+    return live_mount_hint(path);
+}
 bool active_mount_contains_normalized(std::wstring const& normalizedPath){
     auto mounts=active_mounts();
     for(auto const& mount:*mounts){
@@ -482,7 +523,7 @@ std::wstring mount_owner_profile(std::wstring const& path){
     MountRef matched;bool found=false;
     for(auto const& mount:*mounts)if(path_within_point_normalized(p,mount.mountpointNorm)){matched=mount;found=true;break;}
     if(!found)return {};
-    auto snap=workspace_cache().snapshot();
+    auto snap=workspace_cache().snapshot(true);
     auto recorded=read(L"Software\\CloudSync\\Desktop\\MountOwners",matched.mountpoint.c_str());
     if(!recorded.empty()){
         if(recorded==L"default")return recorded;
@@ -496,13 +537,48 @@ std::wstring mount_owner_profile(std::wstring const& path){
     }
     return {};
 }
-bool is_directory(std::wstring const& path){
-    auto attr=GetFileAttributesW(path.c_str());return attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY);
+bool shortcut_name(std::wstring const& path) noexcept {
+    return path.size()>=4&&CompareStringOrdinal(path.data()+path.size()-4,4,L".lnk",4,TRUE)==CSTR_EQUAL;
+}
+bool directory_selection(IShellItemArray* items,std::wstring const& path,bool wantDirectory){
+    if(shortcut_name(path))return !wantDirectory;
+    SFGAOF attrs{};
+    return items&&SUCCEEDED(items->GetAttributes(SIATTRIBFLAGS_AND,SFGAO_FOLDER,&attrs))&&
+           bool(attrs&SFGAO_FOLDER)==wantDirectory;
+}
+// Shell namespace folders also include archives and shortcuts. Only accept
+// the single filesystem directory described by the supplied selection.
+// No SFGAO_VALIDATE, selected-item open, mount-state file or volume probe.
+bool mount_selection(IShellItemArray* items,std::wstring const& path){
+    constexpr SFGAOF required=SFGAO_FOLDER|SFGAO_FILESYSTEM;
+    constexpr SFGAOF mask=required|SFGAO_STREAM|SFGAO_LINK;
+    SFGAOF attrs{};
+    return !shortcut_name(path)&&cloudsync_shell_mount::local_path(path)&&items&&
+        SUCCEEDED(items->GetAttributes(SIATTRIBFLAGS_AND,mask,&attrs))&&(attrs&mask)==required;
+}
+cloudsync::shell_decisions::State decision_for(std::wstring const& normalized,std::wstring* owner=nullptr,
+                                          cloudsync::shell_decisions::Reader* reader=nullptr,bool dispatchWorker=false){
+    auto snap=workspace_cache().snapshot(dispatchWorker);
+    WorkspaceProfileEntry const* best=nullptr;
+    bool ambiguous=false;
+    for(auto const& entry:*snap){
+        if(!under_root(normalized,entry.shellRoot))continue;
+        if(!best||entry.shellRoot.size()>best->shellRoot.size()){best=&entry;ambiguous=false;}
+        else if(entry.shellRoot.size()==best->shellRoot.size())ambiguous=true;
+    }
+    if(!best||ambiguous)return {};
+    auto start=best->shellRoot.size();
+    if(start<normalized.size()&&normalized[start]==L'\\')++start;
+    if(owner)*owner=best->profile;
+    if(reader)return reader->get(best->profile,best->shellRoot,normalized.substr(start));
+    return cloudsync::shell_decisions::query(best->profile,best->shellRoot,normalized.substr(start));
 }
 HRESULT selection(IShellItemArray* items,std::wstring& path){
     if(!items)return E_INVALIDARG;DWORD n=0;if(FAILED(items->GetCount(&n))||n!=1)return E_INVALIDARG;
-    IShellItem* item=nullptr;auto hr=items->GetItemAt(0,&item);if(FAILED(hr))return hr;
-    PWSTR value=nullptr;hr=item->GetDisplayName(SIGDN_FILESYSPATH,&value);item->Release();if(FAILED(hr))return hr;
+    IShellItem* item=nullptr;auto hr=items->GetItemAt(0,&item);if(FAILED(hr))return hr;if(!item)return E_INVALIDARG;
+    // The filesystem name denotes the selected .lnk itself. Never bind to its
+    // handler, follow a link, or obtain its target for a processor command.
+    PWSTR value=nullptr;hr=item->GetDisplayName(SIGDN_FILESYSPATH,&value);item->Release();if(FAILED(hr))return hr;if(!value)return E_INVALIDARG;
     try{path=value;}catch(...){CoTaskMemFree(value);return E_OUTOFMEMORY;}CoTaskMemFree(value);return S_OK;
 }
 std::wstring quote(std::wstring const& value){
@@ -517,15 +593,56 @@ std::filesystem::path desktop(){
 
 class Command final:public IExplorerCommand{
     std::atomic<ULONG> refs{1};unsigned action;bool submenuChild;
+    struct Offer {
+        std::wstring path,profile;
+        unsigned code{};
+        bool titled{};
+    };
+    std::mutex offerLock;
+    Offer offered;
+    // Both the legacy cascade and the packaged command can query title/state
+    // in either order, including a final GetTitle(nullptr). Never turn a
+    // missing argument into a new direction or overwrite a displayed choice
+    // merely because Explorer polled GetState again.
+    unsigned observe(std::wstring const& path,bool title){
+        const unsigned bit=1u<<(action-firstToggleAction);
+        std::wstring profile;
+        auto state=path.empty()?cloudsync::shell_decisions::State{}:decision_for(path,&profile,reader.get());
+        unsigned code=(state.available&bit)?((state.enabled&bit)?bit:128u|bit):0;
+        std::unique_lock lock(offerLock,std::try_to_lock);
+        if(!lock)return 0;
+        if(title&&!code&&(path.empty()||path==offered.path)){
+            if(offered.code)offered.titled=true;
+            return offered.code;
+        }
+        if(code&&(title||!offered.titled||path!=offered.path))
+            offered={path,std::move(profile),code,title};
+        return code;
+    }
+    std::shared_ptr<cloudsync::shell_decisions::Reader> reader;
 public:
-    explicit Command(unsigned a,bool isSubmenuChild=false):action(a),submenuChild(isSubmenuChild){++objects;}~Command(){--objects;}
+    explicit Command(unsigned a,bool isSubmenuChild=false,std::shared_ptr<cloudsync::shell_decisions::Reader> shared={}):
+        action(a),submenuChild(isSubmenuChild),reader(std::move(shared)){++objects;}~Command(){--objects;}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override{
         if(!out)return E_POINTER;*out=nullptr;if(iid!=IID_IUnknown&&iid!=__uuidof(IExplorerCommand))return E_NOINTERFACE;
         *out=static_cast<IExplorerCommand*>(this);AddRef();return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
-    HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*,LPWSTR* out) override{try{return duplicate((PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?titles_zh:titles)[action],out);}catch(...){return E_OUTOFMEMORY;}}
+    HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray* items,LPWSTR* out) override{
+        try{
+            const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+            if(action<firstToggleAction)return duplicate((zh?titles_zh:titles)[action],out);
+            const auto index=action-firstToggleAction,bit=1u<<index;
+            std::wstring path;
+            if(FAILED(selection(items,path)))path.clear();
+            const auto code=observe(normal(path),true);
+            if(!code)return duplicate(std::wstring((zh?processorsZh:processorsEn)[index])+L"…",out);
+            bool enabled=code==bit;
+            return duplicate(std::wstring(zh?(enabled?L"关闭":L"启用"):(enabled?L"Turn off ":L"Turn on "))+
+                             (zh?processorsZh:processorsEn)[index],out);
+        }catch(...){return E_OUTOFMEMORY;}
+    }
     HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{
         if(!out)return E_POINTER;*out=nullptr;
         try{
@@ -533,7 +650,8 @@ public:
             // A failed module lookup must not yield a successful relative
             // icon location such as ",-201". Do not probe the filesystem here.
             if(exe.empty()||!exe.is_absolute())return E_FAIL;
-            if(action==conflictDecisionAction)return duplicate(exe.wstring()+L",-223",out);
+            if(action>=firstToggleAction)return duplicate(exe.wstring()+L",-"+std::to_wstring(processorIcons[action-firstToggleAction]),out);
+            if(action==conflictDecisionAction)return duplicate(exe.wstring()+L",-233",out);
             return duplicate(exe.wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);
         }catch(...){return E_FAIL;}
     }
@@ -544,59 +662,106 @@ public:
         }
         if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}
     }
-    HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;*out=ids[action];return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;
+        *out=ids[action<firstToggleAction?action:0];
+        if(action>=firstToggleAction)out->Data4[7]=static_cast<BYTE>(0x41+action);
+        return S_OK;}
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL fOkToBeSlow,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
         // Standalone top-level COM instances defer fast queries via E_PENDING, whereas
         // cascading submenu children enumerated during WM_INITMENUPOPUP must answer
         // synchronously (shell32 treats E_PENDING inside WM_INITMENUPOPUP as enabled).
-        if(!fOkToBeSlow&&!submenuChild)return E_PENDING;
+        if(!fOkToBeSlow&&!submenuChild&&action!=mountAction)return E_PENDING;
         try{
             std::wstring p;if(FAILED(selection(items,p)))return S_OK;
+            if(action==mountAction&&!mount_selection(items,p))return S_OK;
+            p=normal(std::move(p));
+            // The legacy and packaged handlers share the same live hints.
+            // Only the dispatch worker may consult the on-disk mount list.
+            auto mounted=[&]{return known_mount(p);};
             switch(action){
-                case excludeAction:case includeAction:
-                    if(!workspace(p,false))return S_OK;
-                    *out=ECS_ENABLED;break;
+                case excludeAction:case includeAction:{
+                    auto state=decision_for(p,nullptr,reader.get());
+                    if(action==excludeAction?state.included:state.manual)*out=ECS_ENABLED;
+                    break;
+                }
                 case historyAction:
-                    if(!workspace(p,true))return S_OK;
-                    {auto attr=GetFileAttributesW(p.c_str());if(attr==INVALID_FILE_ATTRIBUTES||(attr&FILE_ATTRIBUTE_DIRECTORY))return S_OK;}
-                    *out=ECS_ENABLED;break;
+                    if(workspace_normalized(p,true)&&directory_selection(items,p,false))*out=ECS_ENABLED;
+                    break;
                 case mountAction:
-                    if(workspace(p,false,nullptr,true)&&!mounted_root(p))*out=ECS_ENABLED;
+                    if(workspace_normalized(p,false,nullptr,true)&&!known_mount(p))*out=ECS_ENABLED;
                     break;
-                case unmountAction:{
-                    if(mounted_root(p))*out=ECS_ENABLED;
+                case unmountAction:
+                    if(mounted())*out=ECS_ENABLED;
+                    break;
+                case openAction:
+                    if(workspace_normalized(p,false,nullptr,true)||mounted())*out=ECS_ENABLED;
+                    break;
+                case processorPolicyAction:{
+                    auto state=decision_for(p,nullptr,reader.get());
+                    if((state.present&&(state.included||state.rootSelected))||
+                       (!workspace_normalized(p,false,nullptr,true)&&managed_workspace_normalized(p)))*out=ECS_ENABLED;
                     break;
                 }
-                case openAction:{
-                    if(workspace(p,false,nullptr,true)||mounted_root(p))*out=ECS_ENABLED;
-                    break;
-                }
-                case processorPolicyAction:
-                    if(workspace(p,false,nullptr,true)||managed_workspace(p))*out=ECS_ENABLED;
-                    break;
                 case conflictDecisionAction:
-                    if(workspace(p,false,nullptr,true))*out=ECS_ENABLED;
+                    if(decision_for(p,nullptr,reader.get()).conflict)*out=ECS_ENABLED;
                     break;
                 case pinAction:
-                    if((workspace(p,false,nullptr,true)||mounted_root(p))&&is_directory(p))*out=ECS_ENABLED;
+                    if((workspace_normalized(p,false,nullptr,true)||mounted())&&directory_selection(items,p,true))*out=ECS_ENABLED;
+                    break;
+                default:
+                    if(action>=firstToggleAction&&observe(p,false))*out=ECS_ENABLED;
                     break;
             }
         }catch(...){}return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items,IBindCtx*) override{
-        try{EXPCMDSTATE state{};GetState(items,TRUE,&state);if(state!=ECS_ENABLED)return E_ACCESSDENIED;
-            std::wstring p;auto hr=selection(items,p);if(FAILED(hr))return hr;auto exe=desktop();if(exe.empty())return E_FAIL;
+private:
+    struct Launch {
+        unsigned action;
+        std::wstring path;
+        Offer offer;
+        HMODULE lease{};
+    };
+    static HRESULT launch(Launch const& request) noexcept {
+        try{
+            const auto action=request.action;
+            auto const& p=request.path;
+            auto exe=desktop();if(exe.empty()||!exe.is_absolute())return E_FAIL;
             std::wstring profile;bool inWorkspace=workspace(p,action==historyAction,&profile,true);
+            if(action==historyAction&&(!inWorkspace||profile.empty()))return E_ACCESSDENIED;
+            if(action==excludeAction||action==includeAction||action==conflictDecisionAction){
+                auto current=decision_for(normal(p),&profile,nullptr,true);
+                if(!(action==excludeAction?current.included:action==includeAction?current.manual:current.conflict))return E_ACCESSDENIED;
+            }
+            if(action==processorPolicyAction&&inWorkspace){
+                profile.clear();
+                decision_for(normal(p),&profile,nullptr,true);
+                if(profile.empty())return E_ACCESSDENIED;
+            }
             if(!inWorkspace&&action==processorPolicyAction)inWorkspace=managed_workspace(p,&profile);
             if(action==processorPolicyAction&&!inWorkspace)return E_ACCESSDENIED;
             if(action==openAction&&mounted_root(p)){auto owner=mount_owner_profile(p);if(!owner.empty())profile=owner;}
             std::wstring cmd=quote(exe.wstring());
-            if(action==unmountAction){
+            if(action>=firstToggleAction){
+                profile.clear();
+                auto path=normal(p);
+                auto current=decision_for(path,&profile,nullptr,true);
+                if(profile.empty())return E_ACCESSDENIED;
+                cmd+=L" --profile "+quote(profile)+L" --shell-processor-policy "+quote(p);
+                const unsigned bit=1u<<(action-firstToggleAction);
+                auto const& offer=request.offer;
+                // An expired/ambiguous choice may only open the policy editor.
+                // The desktop revalidates the exact selection and desired state.
+                if(offer.path==path&&offer.profile==profile&&(current.available&bit)&&
+                   offer.code==((current.enabled&bit)?bit:(128u|bit)))
+                    cmd+=L" --shell-toggle-processor "+std::to_wstring(offer.code);
+            }else if(action==unmountAction){
                 auto point=matching_mount_point(p);if(point.empty())return E_FAIL;
                 cmd+=L" --shell-unmount "+quote(point);
             }else if(action==mountAction||action==pinAction){
                 if(!inWorkspace&&action==pinAction&&mounted_root(p)){}else if(!inWorkspace)return E_ACCESSDENIED;
+                if(action==mountAction&&(!cloudsync_shell_mount::directory_now(p)||
+                    known_mount(normal(p),true)||active_mount_contains_normalized(normal(p))))return E_ACCESSDENIED;
                 if(!profile.empty())cmd+=L" --profile "+quote(profile);
                 cmd+=L" "+std::wstring(args[action])+L" "+quote(p);
             }else if(action==openAction){
@@ -606,9 +771,50 @@ public:
                 if(!profile.empty())cmd+=L" --profile "+quote(profile);
                 cmd+=L" "+std::wstring(args[action])+L" "+quote(p);
             }
-            STARTUPINFOW si{};si.cb=sizeof si;PROCESS_INFORMATION pi{};
+            STARTUPINFOW si{};si.cb=sizeof si;si.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION pi{};
             if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,0,nullptr,exe.parent_path().c_str(),&si,&pi))return HRESULT_FROM_WIN32(GetLastError());
+            if(action==historyAction||action==processorPolicyAction||action>=firstToggleAction)AllowSetForegroundWindow(pi.dwProcessId);
             CloseHandle(pi.hThread);CloseHandle(pi.hProcess);return S_OK;
+        }catch(...){return E_FAIL;}
+    }
+    static void CALLBACK dispatch(PTP_CALLBACK_INSTANCE instance,void* context) noexcept {
+        std::unique_ptr<Launch> request(static_cast<Launch*>(context));
+        FreeLibraryWhenCallbackReturns(instance,request->lease);
+        if(FAILED(launch(*request)))OutputDebugStringW(L"CloudSync: Explorer command dispatch failed.\n");
+        request.reset();
+        --objects;
+    }
+public:
+    HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items,IBindCtx*) override{
+        try{
+            std::wstring path;
+            if(FAILED(selection(items,path))||path.empty())return E_ACCESSDENIED;
+            auto request=std::make_unique<Launch>();
+            request->action=action;
+            if(action>=firstToggleAction){
+                if(!cloudsync_shell_mount::local_path(path))return E_ACCESSDENIED;
+                std::unique_lock lock(offerLock,std::try_to_lock);
+                if(lock)request->offer=offered;
+            }else{
+                EXPCMDSTATE state{};
+                GetState(items,TRUE,&state);
+                if(state!=ECS_ENABLED)return E_ACCESSDENIED;
+            }
+            request->path=std::move(path);
+            // Capture only values on the Shell apartment. Hold the DLL through
+            // callback return even if all COM references disappear immediately.
+            if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    reinterpret_cast<LPCWSTR>(&module),&request->lease))return HRESULT_FROM_WIN32(GetLastError());
+            ++objects;
+            auto raw=request.release();
+            if(!TrySubmitThreadpoolCallback(dispatch,raw,nullptr)){
+                auto error=GetLastError();
+                --objects;
+                FreeLibrary(raw->lease);
+                delete raw;
+                return HRESULT_FROM_WIN32(error);
+            }
+            return S_OK;
         }catch(...){return E_FAIL;}
     }
     HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override{if(!out)return E_POINTER;*out=ECF_DEFAULT;return S_OK;}
@@ -618,6 +824,7 @@ public:
 class SubCommandEnumerator final:public IEnumExplorerCommand{
     std::atomic<ULONG> refs{1};
     size_t position{0};
+    std::shared_ptr<cloudsync::shell_decisions::Reader> shared;
 public:
     explicit SubCommandEnumerator(size_t start=0):position(start){++objects;}
     ~SubCommandEnumerator(){--objects;}
@@ -633,8 +840,12 @@ public:
         if(celt>1&&!pceltFetched)return E_INVALIDARG;
         ULONG fetched=0;
         constexpr size_t total=std::size(subMenuOrder);
+        if(!shared){
+            try{shared=std::make_shared<cloudsync::shell_decisions::Reader>();}
+            catch(...){return E_OUTOFMEMORY;}
+        }
         while(fetched<celt&&position<total){
-            auto cmd=new(std::nothrow) Command(subMenuOrder[position],true);
+            auto cmd=new(std::nothrow) Command(subMenuOrder[position],true,shared);
             if(!cmd){
                 for(ULONG i=0;i<fetched;++i){pUICommand[i]->Release();pUICommand[i]=nullptr;}
                 if(pceltFetched)*pceltFetched=0;
@@ -702,12 +913,13 @@ public:
             if(!fOkToBeSlow){
                 std::wstring fastPath;
                 if(!try_normalize_fast_local(rawPath,fastPath))return E_PENDING;
-                if(workspace_normalized(fastPath,false,nullptr,true)||managed_workspace_normalized(fastPath)||active_mount_contains_normalized(fastPath)){
+                if(workspace_normalized(fastPath,false,nullptr,true)||managed_workspace_normalized(fastPath)||known_mount(fastPath)){
                     *out=ECS_ENABLED;
                 }
                 return S_OK;
             }
-            if(workspace(rawPath,false,nullptr,true)||managed_workspace(rawPath)||mounted_root(rawPath)){
+            rawPath=normal(rawPath);
+            if(workspace_normalized(rawPath,false,nullptr,true)||managed_workspace_normalized(rawPath)||known_mount(rawPath)){
                 *out=ECS_ENABLED;
             }
         }catch(...){}

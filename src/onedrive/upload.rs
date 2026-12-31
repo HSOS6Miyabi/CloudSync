@@ -6,7 +6,8 @@ use super::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
-use reqwest::{blocking::Response, header, Method, StatusCode};
+use cloudsync_transfer_io::http::Response;
+use reqwest::{header, Method, StatusCode};
 use serde_json::{json, Value};
 use std::{
     fs::{File, Metadata},
@@ -22,7 +23,9 @@ const CHUNK: u64 = 32 * 320 * 1024;
 
 fn read_block(file: &mut File, size: u64) -> Result<Bytes> {
     let mut data = vec![0; size.min(CHUNK) as usize];
-    file.read_exact(&mut data)?;
+    let at=file.stream_position()?;
+    cloudsync_transfer_io::file::Reader::new(file,at)?.read_exact(&mut data)?;
+    file.seek(std::io::SeekFrom::Start(at+data.len() as u64))?;
     Ok(data.into())
 }
 
@@ -83,6 +86,17 @@ impl Drive {
         name: &str,
         existing: Option<&Item>,
         file: &mut File,
+    ) -> Result<Item> {
+        self.upload_observed(parent_id, name, existing, file, &mut |_| {})
+    }
+
+    pub(super) fn upload_observed(
+        &self,
+        parent_id: &str,
+        name: &str,
+        existing: Option<&Item>,
+        file: &mut File,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<Item> {
         validate_name(name)?;
         ensure!(!parent_id.is_empty(), "missing OneDrive upload parent");
@@ -172,7 +186,7 @@ impl Drive {
             );
             drop(session);
             self.http.validate_external(signed.as_str())?;
-            match self.upload_fragments(signed.as_str(), file, &before, existing) {
+            match self.upload_fragments(signed.as_str(), file, &before, existing, progress) {
                 Ok(response) => response,
                 Err(err) => {
                     // Cancel only this private session, never the target item.
@@ -210,15 +224,13 @@ impl Drive {
             }
         }
         if item.hashes.any() {
-            file.rewind()?;
-            Verifier::verify_reader(&item.hashes, &mut *file)?;
+            Verifier::verify_reader(&item.hashes, cloudsync_transfer_io::file::input(file)?)?;
         }
         if verify {
             let mut remote = blake3::Hasher::new();
             self.download(&item, 0, item.size, &mut remote)?;
             let mut source = blake3::Hasher::new();
-            file.rewind()?;
-            std::io::copy(file, &mut source)?;
+            std::io::copy(&mut cloudsync_transfer_io::file::input(file)?, &mut source)?;
             ensure!(
                 source.finalize() == remote.finalize(),
                 "OneDrive upload readback differs"
@@ -234,6 +246,7 @@ impl Drive {
         file: &mut File,
         before: &Metadata,
         existing: Option<&Item>,
+        progress: &mut dyn FnMut(u64),
     ) -> Result<Response> {
         let total = before.len();
         let mut offset = 0;
@@ -277,7 +290,7 @@ impl Drive {
                 // Never replay an ambiguous commit blindly. Recover only from
                 // a live session confirming exactly what remains to send.
                 ensure!(retries < 2, "OneDrive upload retry limit reached");
-                std::thread::sleep(Duration::from_millis(500 << retries));
+                cloudsync_transfer_io::sleep(Duration::from_millis(500 << retries));
                 retries += 1;
                 let status = self.http.external(Method::GET, signed, |r| r)?;
                 ensure!(
@@ -292,6 +305,7 @@ impl Drive {
                 ensure!(resume == offset, "inconsistent OneDrive upload status");
             }
             offset = next;
+            progress(offset);
         }
         bail!("missing OneDrive upload completion")
     }

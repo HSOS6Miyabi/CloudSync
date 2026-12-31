@@ -425,7 +425,7 @@ impl Keys{
       let canonical=old.path(&id).unwrap_or(&path);
       let (recipe,active_rev)=self.active_write_recipe(canonical,&id)?;let content_key=k.content_for_write_recipe(&p.public,&recipe,active_rev)?;
       let bytes=digest_file(&source,DATA_LIMIT)?;let stage=stage_dir(&state)?;
-      let prep=streaming_object::prepare_stream(p.public.binding.clone(),canonical,security::open_regular_read(&source)?,bytes,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path())?;
+      let prep=streaming_object::prepare_stream_at_level(p.public.binding.clone(),canonical,security::open_regular_read(&source)?,bytes,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
       let proposal=random_id()?;let result=object.put_catalog(expected,&id,canonical,&proposal,&prep,content_key,&k.manifest,&k.catalog,limits(),stage.path())?;
       if matches!(result,PutOutcome::Committed{..}){self.refresh_active_processor_pointer()?;}
       Ok(match result{PutOutcome::Committed{catalog_generation,proposal_id}=>serde_json::json!({"status":"committed","id":id,"proposal":proposal_id,"generation":catalog_generation}),PutOutcome::ConflictRetained{proposal_id,current_generation}=>serde_json::json!({"status":"conflict_retained","id":id,"proposal":proposal_id,"generation":current_generation})})

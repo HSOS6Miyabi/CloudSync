@@ -4,7 +4,7 @@
 //
 // Security & Isolation Invariants:
 // - Invokes paired `cloudsync.exe joint-v3 --state <STATE> --root <ROOT> ...`
-//   via sanitized CreateProcessW with allowlisted OS env vars and restricted
+//   via the shared IOCP runner with allowlisted OS env vars and restricted
 //   handle inheritance (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
 // - Lifecycle credentials are passed ONLY via `CLOUDSYNC_JOINT_V3_CREDENTIAL`
 //   (and optional managed layout-proof master via `CLOUDSYNC_MANAGED_MASTER`)
@@ -133,7 +133,8 @@ JointV3ExecOutput joint_v3_invoke_cli(
     std::wstring const& subcommandArgs,
     std::wstring_view lifecycleCredential = {},
     std::wstring_view managedMaster = {},
-    DWORD timeoutMs = 120000) {
+    DWORD timeoutMs = 120000,
+    std::atomic<bool> const* cancel = nullptr) {
     JointV3ExecOutput out;
     if (!joint_v3_valid_path_arg(stateDir) || !joint_v3_valid_path_arg(syncRoot)) {
         out.diag = L"invalid-joint-v3-path";
@@ -150,248 +151,18 @@ JointV3ExecOutput joint_v3_invoke_cli(
         return out;
     }
 
-    std::wstring cmd = quote(exe.wstring()) +
-                       L" joint-v3 --state " + quote(stateDir.wstring()) +
-                       L" --root " + quote(syncRoot.wstring()) +
-                       L" " + subcommandArgs;
-
-    struct VecWipe {
-        std::vector<wchar_t>& v;
-        ~VecWipe() {
-            if (!v.empty()) SecureZeroMemory(v.data(), v.size() * sizeof(wchar_t));
-        }
-    };
-    struct StrWipe {
-        std::wstring& s;
-        ~StrWipe() {
-            if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
-        }
-    };
-    struct EntriesWipe {
-        std::vector<std::wstring>& v;
-        ~EntriesWipe() {
-            for (auto& s : v) {
-                if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
-            }
-        }
-    };
-    struct HandleGuard {
-        HANDLE value = nullptr;
-        HandleGuard() = default;
-        HandleGuard(HandleGuard const&) = delete;
-        HandleGuard& operator=(HandleGuard const&) = delete;
-        ~HandleGuard() {
-            if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
-        }
-    };
-
-    auto ordinary = child_environment(L"");
-    VecWipe ordinaryWipe{ordinary};
-    constexpr wchar_t const* allowed[] = {
-        L"SystemRoot=", L"WINDIR=", L"PATH=", L"TEMP=", L"TMP=",
-        L"USERPROFILE=", L"LOCALAPPDATA=", L"APPDATA=", L"PROGRAMDATA=",
-        L"SystemDrive=", L"HOMEDRIVE=", L"HOMEPATH="
-    };
-    std::vector<std::wstring> entries;
-    EntriesWipe entriesWipe{entries};
-
-    for (auto p = ordinary.data(); *p; p += wcslen(p) + 1) {
-        if (std::any_of(std::begin(allowed), std::end(allowed), [&](auto pfx) {
-                return _wcsnicmp(p, pfx, wcslen(pfx)) == 0;
-            })) {
-            entries.emplace_back(p);
-        }
-    }
-
-    std::wstring credVar;
-    StrWipe credVarWipe{credVar};
-    if (!lifecycleCredential.empty()) {
-        credVar = L"CLOUDSYNC_JOINT_V3_CREDENTIAL=";
-        credVar.append(lifecycleCredential.data(), lifecycleCredential.size());
-        entries.push_back(credVar);
-    }
-
-    std::wstring masterVar;
-    StrWipe masterVarWipe{masterVar};
-    if (!managedMaster.empty()) {
-        masterVar = L"CLOUDSYNC_MANAGED_MASTER=";
-        masterVar.append(managedMaster.data(), managedMaster.size());
-        entries.push_back(masterVar);
-    }
-
-    std::sort(entries.begin(), entries.end(), [](auto const& a, auto const& b) {
-        return _wcsicmp(a.c_str(), b.c_str()) < 0;
-    });
-
-    std::vector<wchar_t> env;
-    VecWipe envWipe{env};
-    for (auto const& item : entries) {
-        env.insert(env.end(), item.begin(), item.end());
-        env.push_back(0);
-    }
-    env.push_back(0);
-
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HandleGuard reader, writer, input;
-    if (!CreatePipe(&reader.value, &writer.value, &sa, 0) ||
-        !SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0)) {
-        out.diag = L"pipe-failed";
-        return out;
-    }
-    input.value = CreateFileW(
-        L"NUL",
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &sa,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (input.value == INVALID_HANDLE_VALUE) {
-        out.diag = L"nul-input-failed";
-        return out;
-    }
-
-    STARTUPINFOEXW sx{};
-    sx.StartupInfo.cb = sizeof(sx);
-    sx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    sx.StartupInfo.hStdInput = input.value;
-    sx.StartupInfo.hStdOutput = writer.value;
-    sx.StartupInfo.hStdError = writer.value;
-
-    SIZE_T reqSize = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &reqSize);
-    if (!reqSize) {
-        out.diag = L"attr-size-failed";
-        return out;
-    }
-    std::vector<unsigned char> attrBuf(reqSize);
-    sx.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
-    if (!InitializeProcThreadAttributeList(sx.lpAttributeList, 1, 0, &reqSize)) {
-        out.diag = L"attr-init-failed";
-        return out;
-    }
-    struct AttrGuard {
-        LPPROC_THREAD_ATTRIBUTE_LIST p;
-        ~AttrGuard() { DeleteProcThreadAttributeList(p); }
-    } attrGuard{sx.lpAttributeList};
-
-    HANDLE inherited[] = {input.value, writer.value};
-    if (!UpdateProcThreadAttribute(
-            sx.lpAttributeList,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            inherited,
-            sizeof(inherited),
-            nullptr,
-            nullptr)) {
-        out.diag = L"attr-update-failed";
-        return out;
-    }
-
-    PROCESS_INFORMATION pi{};
-    HandleGuard child, thread;
-    BOOL started = CreateProcessW(
-        exe.c_str(),
-        cmd.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-        env.data(),
-        exe.parent_path().c_str(),
-        &sx.StartupInfo,
-        &pi);
-    DWORD spawnErr = started ? 0 : GetLastError();
-    // Wipe credential copies immediately after CreateProcessW returns.
-    if (!env.empty()) SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
-    if (!credVar.empty()) SecureZeroMemory(credVar.data(), credVar.size() * sizeof(wchar_t));
-    if (!masterVar.empty()) SecureZeroMemory(masterVar.data(), masterVar.size() * sizeof(wchar_t));
-    for (auto& s : entries) {
-        if (!s.empty()) SecureZeroMemory(s.data(), s.size() * sizeof(wchar_t));
-    }
-
-    if (!started) {
-        out.diag = L"child-spawn-" + std::to_wstring(spawnErr);
-        return out;
-    }
-    child.value = pi.hProcess;
-    thread.value = pi.hThread;
-    CloseHandle(writer.value);
-    writer.value = nullptr;
-
-    auto deadline = GetTickCount64() + timeoutMs;
-    bool timedOut = false, readFailed = false, tooLarge = false;
-    auto drain_available = [&]() -> bool {
-        DWORD avail = 0;
-        if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &avail, nullptr)) {
-            if (GetLastError() != ERROR_BROKEN_PIPE) {
-                readFailed = true;
-            }
-            return false;
-        }
-        if (!avail) return false;
-        char chunk[4096]{};
-        DWORD n = 0;
-        if (!ReadFile(reader.value, chunk, std::min<DWORD>(avail, sizeof(chunk)), &n, nullptr)) {
-            if (GetLastError() != ERROR_BROKEN_PIPE) {
-                readFailed = true;
-            }
-            return false;
-        }
-        if (out.rawJson.size() + n <= 4u * 1024u * 1024u && !tooLarge) {
-            out.rawJson.append(chunk, n);
-        } else {
-            tooLarge = true;
-        }
-        SecureZeroMemory(chunk, sizeof(chunk));
-        return n > 0;
-    };
-    for (;;) {
-        if (GetTickCount64() >= deadline) {
-            timedOut = true;
-            break;
-        }
-        if (drain_available()) {
-            continue;
-        }
-        if (readFailed) {
-            break;
-        }
-        const DWORD waitRc = WaitForSingleObject(child.value, 5);
-        if (waitRc == WAIT_OBJECT_0) {
-            // Drain any remaining buffered pipe output emitted right before exit.
-            while (!readFailed && drain_available()) {}
-            break;
-        }
-        if (waitRc == WAIT_FAILED) {
-            readFailed = true;
-            break;
-        }
-    }
-    if (timedOut || readFailed) {
-        TerminateProcess(child.value, 1);
-        WaitForSingleObject(child.value, 3000);
-    }
-    DWORD code = 1;
-    if (!GetExitCodeProcess(child.value, &code)) {
-        readFailed = true;
-    }
-    out.exitCode = code;
-    if (timedOut) {
-        out.diag = L"child-timeout";
-        return out;
-    }
-    if (readFailed || tooLarge) {
-        out.diag = tooLarge ? L"output-too-large" : L"pipe-read-failed";
-        return out;
-    }
-    out.ok = (code == 0);
-    if (!out.ok) {
-        out.diag = widen_text(out.rawJson);
-        if (out.diag.size() > 360) {
-            out.diag = out.diag.substr(0, 360) + L"…";
-        }
-    }
+    const std::wstring args = L"joint-v3 --state " + quote(stateDir.wstring()) +
+                              L" --root " + quote(syncRoot.wstring()) +
+                              L" " + subcommandArgs;
+    decision_process::Environment env(child_environment(L""), lifecycleCredential, managedMaster);
+    decision_process::Capture capture(exe, args, env, timeoutMs, 4u * 1024u * 1024u,
+                                      subcommandArgs == L"status", cancel);
+    out.diag = capture.transport_error();
+    if (!out.diag.empty()) return out;
+    out.exitCode = capture.result.exit_code;
+    out.ok = capture.result.ok();
+    if (out.ok) out.rawJson.swap(capture.result.stdout_bytes);
+    else out.diag = L"joint-command-failed";
     return out;
 }
 
@@ -649,6 +420,12 @@ std::wstring joint_v3_localize_diag(std::wstring_view diag) const {
     }
     if (diag == L"companion-cloudsync-missing") {
         return joint_v3_tr(L"Companion cloudsync.exe was not found.", L"未找到配套程序 cloudsync.exe。");
+    }
+    if (diag == L"mutation-uncertain" || diag == L"child-cancelled") {
+        return joint_v3_tr(L"Result unconfirmed. Refresh the status before another action.", L"结果未确认，请先刷新状态再操作。");
+    }
+    if (diag == L"joint-command-failed") {
+        return joint_v3_tr(L"Joint V3 command failed. Refresh the status.", L"Joint V3 命令失败，请刷新状态。");
     }
     if (diag == L"child-timeout") {
         return joint_v3_tr(L"Joint V3 command timed out.", L"Joint V3 命令执行超时。");

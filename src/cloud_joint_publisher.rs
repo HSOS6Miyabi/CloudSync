@@ -50,6 +50,16 @@ pub fn write_verified_explorer_processor_policy(
         "rules": rules,
     });
     let policy: Policy = serde_json::from_value(wire).context("invalid processor policy")?;
+    write_verified_processor_snapshot(state_dir, policy, control_generation, key_ready)
+}
+
+pub fn write_verified_processor_snapshot(
+    state_dir: &Path,
+    policy: Policy,
+    control_generation: u64,
+    key_ready: bool,
+) -> Result<PathBuf> {
+    ensure!(policy.revision() > 0 && control_generation > 0, "invalid processor snapshot generation");
     let policy_digest = ManagedWriteRecipe::policy_digest(&policy)
         .map_err(|e| anyhow::anyhow!("compute processor policy digest: {e}"))?;
     let cfg = ExplorerProcessorPolicyConfig {

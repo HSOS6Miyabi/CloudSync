@@ -1,554 +1,169 @@
-//! File and directory Explorer progress is presentation only; the transfer
-//! planner and commit checks remain the authoritative synchronization state.
+//! WPS-specific error classification and persistence of provider-owned flags.
 use crate::cloud;
-use std::{collections::{BTreeMap,BTreeSet},path::{Path,PathBuf},sync::{Arc,Mutex}};
-use wps365_sdk::client::TransferProgress;
-
-#[derive(Clone,Copy,Default)]
-struct Folder{done:u64,total:u64}
-struct TransferObservation{done:u64,total:Option<u64>,closed:bool}
-type Current=Arc<Mutex<TransferObservation>>;
-// Serialize each attempt's progress events with its terminal snapshot. The
-// callback can outlive finish (SDK retains an Arc); it must not resurrect a
-// transfer after close. The short state/event lock never covers Shell calls.
-fn record_progress(current:&Current,done:u64,total:u64,emit:impl FnOnce())->bool{
-    let Ok(mut c)=current.lock() else{return false};
-    if c.closed{return false;}
-    c.done=done;c.total=Some(total);
-    emit();true
-}
-fn close_progress(current:&Current)->(u64,Option<u64>){
-    current.lock().map(|mut c|{c.closed=true;(c.done,c.total)}).unwrap_or((0,None))
-}
-// Byte consumption is not success; the caller's verified result alone
-// selects the terminal event and closes all future display callbacks.
-fn finish_progress(current:&Current,success:bool)->(&'static str,u64,Option<u64>){
-    let (done,total)=close_progress(current);
-    (if success{"complete"}else{"error"},done,total)
-}
-fn progress_open(current:&Current)->bool{
-    current.lock().map(|c|!c.closed).unwrap_or(false)
-}
-#[derive(Clone,Copy)]
-pub(super) enum Direction{Upload,Download}
-impl Direction{fn as_str(self)->&'static str{match self{Self::Upload=>"upload",Self::Download=>"download"}}}
-
-pub(super) struct ExplorerPlan{
-    root:PathBuf,
-    shell:bool,
-    files:BTreeMap<PathBuf,(Option<u64>,Direction)>,
-    folders:BTreeMap<PathBuf,Folder>,
-    started:BTreeMap<PathBuf,Current>,
-    // Never hold the event mutex across Shell calls. Fence a previously
-    // admitted progress write before issuing the terminal property clear.
-    rendering:Arc<Mutex<()>>,
-    touched:BTreeMap<PathBuf,NativeWitness>,
-    root_witness:Option<NativeWitness>,
-}
-// Native property publication is advisory and path-based. Never knowingly
-// send a previous attempt's state to a replacement item. A successful
-// observed identity check is NOT atomic with the subsequent Shell call.
-#[derive(Clone,Debug,PartialEq,Eq)]
-enum NativeIdentity { Known(String), Missing, Unknown, Invalidated }
-#[derive(Clone)]
-struct NativeWitness(Arc<Mutex<NativeIdentity>>);
-impl NativeWitness{
-    fn new(identity:NativeIdentity)->Self{Self(Arc::new(Mutex::new(identity)))}
-    fn planned_file(planned_id:Option<&str>,planned_absent:bool,current:NativeIdentity)->Self{
-        let identity=if planned_absent{
-            if current==NativeIdentity::Missing{current}else{NativeIdentity::Invalidated}
-        }else if let Some(expected)=planned_id.filter(|id|!id.is_empty()){
-            if current==NativeIdentity::Known(expected.to_owned()){current}else{NativeIdentity::Invalidated}
-        }else{NativeIdentity::Unknown};
-        Self::new(identity)
-    }
-    fn bound(&self)->bool{self.0.lock().map(|identity|matches!(&*identity,NativeIdentity::Known(_))).unwrap_or(false)}
-    fn admit(&self,current:NativeIdentity)->bool{
-        let Ok(mut expected)=self.0.lock() else{return false};
-        match (&*expected,&current){
-            (NativeIdentity::Known(id),NativeIdentity::Known(actual)) if id==actual=>true,
-            (NativeIdentity::Known(_),_)=>{*expected=NativeIdentity::Invalidated;false}
-            _=>false,
-        }
-    }
-    // Only an actual successful new-file publication may supply its saved
-    // verified baseline ID. Never rebound a previous existing/unknown target.
-    fn bind_verified_creation(&self,verified_id:&str,current:NativeIdentity)->bool{
-        let Ok(mut expected)=self.0.lock() else{return false};
-        if *expected!=NativeIdentity::Missing{return false}
-        if !verified_id.is_empty()&&current==NativeIdentity::Known(verified_id.to_owned()){
-            *expected=current;true
-        }else{*expected=NativeIdentity::Invalidated;false}
-    }
-}
-#[cfg(windows)]
-fn observe_native_identity(path:&Path)->NativeIdentity{
-    match std::fs::symlink_metadata(path){
-        Ok(meta) if !meta.file_type().is_symlink()=>{
-            match cloud::file_id(path){Ok(id) if !id.is_empty()=>NativeIdentity::Known(id),_=>NativeIdentity::Unknown}
-        }
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>NativeIdentity::Missing,
-        _=>NativeIdentity::Unknown,
-    }
-}
-#[cfg(not(windows))]
-fn observe_native_identity(_: &Path)->NativeIdentity{NativeIdentity::Unknown}
-fn observed_display_with(scope:&NativeWitness,scope_current:impl FnOnce()->NativeIdentity,target:&NativeWitness,target_current:impl FnOnce()->NativeIdentity,
-    publish:impl FnOnce())->bool{
-    // Suppressed targets need no further metadata work, and never inspect a
-    // descendant after the observed root has changed.
-    if !scope.bound()||!target.bound()||!scope.admit(scope_current())||!target.admit(target_current()){return false}
-    publish();true
-}
-fn observed_display(root:&Path,scope:&NativeWitness,path:&Path,target:&NativeWitness,done:u64,total:u64,active:bool){
-    observed_display_with(scope,||observe_native_identity(root),target,||observe_native_identity(path),
-        ||{
-            display(path,done,total,active);
-            // Directory totals can be abandoned on error or interrupted
-            // before reaching 100%. Invalidate the actual item in either case.
-            if !active&&path.is_dir(){cloud::notify_sync_result(path);}
-        });
-}
-fn parents(path:&Path,root:&Path)->Vec<PathBuf>{
-    let mut result=Vec::new();
-    let mut parent=path.parent();
-    while let Some(dir)=parent{
-        if !dir.starts_with(root){break;}
-        result.push(dir.to_path_buf());
-        if dir==root{break;}
-        parent=dir.parent();
-    }
-    result
-}
-fn display(path:&Path,done:u64,total:u64,active:bool){
-    // Explorer availability depends on Windows and shell registration. A
-    // presentation failure must never prevent the actual sync operation.
-    if let Err(err)=cloud::shell_transfer_progress(path,done,total,active){
-        if std::env::var_os("CLOUDSYNC_CFAPI_TEST").is_some(){eprintln!("shell transfer update failed: {err:#}");}
-    }
-}
-fn event(path:&str,phase:&str,direction:Direction,completed:u64,total:Option<u64>){
-    // Stable, single-line agent protocol. Only a successful verified action
-    // emits complete, even if the transport already consumed all bytes.
-    crate::sync_protocol::emit_transfer(path,phase,Some(direction.as_str()),completed,total,None);
-}
-// Classify only typed, explicit permission denials. Authentication renewal,
-// network/temporary failures and unknown errors keep the retry state.
-pub(super) fn failure_state(error:&anyhow::Error)->&'static str{
-    if error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied){
+use crate::transfer::explorer::{failure_feedback, FailureFeedbackWitness};
+pub(super) use crate::transfer::explorer::{
+    refresh_confirmed_move, stopped_feedback, terminal_feedback, verified_unchanged_upload_feedback,
+};
+use std::path::Path;
+// Typed reconciliation, policy denials and incompatible signed request
+// contracts require intervention. Network failures and authentication renewal
+// remain retryable. A malformed ticket is not an indication of network load.
+pub(super) fn failure_state(error: &anyhow::Error) -> &'static str {
+    if wps365_sdk::client::upload_ticket_fault_diagnostic(error).is_some() {
         return "permanent-error";
     }
-    if let Some(e)=error.downcast_ref::<wps365_sdk::client::ApiError>(){
-        if e.status==403&&matches!(e.result.as_str(), "Forbidden"|"PermissionDenied"|"AccessDenied"|"NoPermission"){
+    if error
+        .downcast_ref::<super::startup::Fault>()
+        .is_some_and(|fault| {
+            matches!(
+                fault.code,
+                super::startup::Code::ReconciliationRequired | super::startup::Code::AccessDenied
+            )
+        })
+    {
+        return "permanent-error";
+    }
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied
+            || (cfg!(windows) && matches!(e.raw_os_error(), Some(225 | 226))))
+        || error.downcast_ref::<wps365_sdk::client::UploadFault>()
+            .is_some_and(|f| matches!(f.reason, "file-type-denied" | "permission-denied"))
+    {
+        return "permanent-error";
+    }
+    if let Some(e) = error.downcast_ref::<wps365_sdk::client::ApiError>() {
+        if e.status == 403
+            && matches!(
+                e.result.as_str(),
+                "Forbidden" | "PermissionDenied" | "AccessDenied" | "NoPermission"
+            )
+        {
             return "permanent-error";
         }
     }
     "retry"
 }
-/// Keep typed diagnostic publication and view invalidation independent.
-/// A failed advisory property write must not prevent the item/parent refresh
-/// request; neither action is evidence of a successful synchronization.
-fn terminal_feedback_with(path:&Path,state:cloud::ShellSyncState,
-    publish:impl FnOnce(&Path,cloud::ShellSyncState),refresh:impl FnOnce(&Path)){
-    use cloud::ShellSyncState::*;
-    if !matches!(state,Conflict|PermanentError){return;}
-    publish(path,state);
-    refresh(path);
+// Remember only flags first set by this action. A later success must not
+// clear a conflict, exclusion or another object's diagnostic. Persisting a
+// badge is advisory and cannot fail the synchronization.
+fn issue_key(path: &Path, file_key: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(path.as_os_str().as_encoded_bytes());
+    h.update(&[0]);
+    h.update(file_key.as_bytes());
+    format!("explorer_issue_v1_{}", h.finalize().to_hex())
 }
-pub(super) fn terminal_feedback(path:&Path,state:cloud::ShellSyncState){
-    terminal_feedback_with(path,state,cloud::shell_sync_status,cloud::notify_sync_result);
-}
-// Snapshot the planned target before execution. For active data transfers
-// share the exact sticky native witness with progress and terminal clear.
-// For other actions do not invent identity for absent or unknown targets.
-// This is an observation immediately before an advisory Shell call,
-// not a lease or an atomic Shell/property transaction.
-pub(super) struct FailureFeedbackWitness{root:PathBuf,path:PathBuf,scope:NativeWitness,target:NativeWitness}
-fn permanent_failure_feedback_with(path:&Path,witness:Option<&FailureFeedbackWitness>,
-    scope_current:impl FnOnce()->NativeIdentity,target_current:impl FnOnce()->NativeIdentity,
-    publish:impl FnOnce(&Path,cloud::ShellSyncState),refresh:impl FnOnce(&Path)){
-    if let Some(w)=witness.filter(|w|w.path.as_path()==path){
-        observed_display_with(&w.scope,scope_current,&w.target,target_current,
-            ||publish(path,cloud::ShellSyncState::PermanentError));
-    }
-    // Unknown/replaced targets may refresh their view without writing the
-    // previous object's permanent error to a newly observed name.
-    refresh(path);
-}
-// A held/retryable item has no verified success or permanent diagnostic.
-// Reset the transfer tuple only for the original object, even when no byte
-// callback was started (e.g. a retained unconfirmed upload on restart).
-pub(super) fn stopped_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>){
-    if let Some(w)=witness.filter(|w|w.path.as_path()==path){
-        observed_display_with(&w.scope,||observe_native_identity(&w.root),
-            &w.target,||observe_native_identity(path),||display(path,0,0,false));
-    }
-    cloud::notify_sync_result(path);
-}
-pub(super) fn permanent_failure_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>){
-    permanent_failure_feedback_with(path,witness,
-        ||witness.map_or(NativeIdentity::Unknown,|w|observe_native_identity(&w.root)),
-        ||observe_native_identity(path),cloud::shell_sync_status,cloud::notify_sync_result);
-}
-// A verified upload keeps its original local identity; no fresh path adoption
-// is needed or permitted for advisory success. The caller has already
-// checked the committed baseline against the original planned file key.
-fn verified_unchanged_upload_feedback_with(path:&Path,witness:Option<&FailureFeedbackWitness>,feedback:Option<cloud::ShellFeedbackState>,
-    scope_current:impl FnOnce()->NativeIdentity,target_current:impl FnOnce()->NativeIdentity,
-    publish:impl FnOnce(&Path,cloud::ShellFeedbackState),refresh:impl FnOnce(&Path)){
-    let Some(state)=feedback else{return};
-    if let Some(w)=witness.filter(|w|w.path.as_path()==path){
-        observed_display_with(&w.scope,scope_current,&w.target,target_current,||publish(path,state));
-    }
-    refresh(path);
-}
-pub(super) fn verified_unchanged_upload_feedback(path:&Path,witness:Option<&FailureFeedbackWitness>,feedback:Option<cloud::ShellFeedbackState>){
-    verified_unchanged_upload_feedback_with(path,witness,feedback,
-        ||witness.map_or(NativeIdentity::Unknown,|w|observe_native_identity(&w.root)),
-        ||observe_native_identity(path),cloud::shell_feedback_status,cloud::notify_sync_result);
-}
-#[cfg(test)]
-mod failure_tests{
-    use super::{failure_state,terminal_feedback_with};
-    #[test]
-    fn verified_unchanged_upload_feedback_requires_current_plan_identity(){
-        use super::{FailureFeedbackWitness,NativeIdentity,NativeWitness,verified_unchanged_upload_feedback_with};
-        use crate::cloud::{ShellFeedbackState as Feedback,ShellSyncState as State};
-        use std::{cell::RefCell,path::{Path,PathBuf}};
-        let root=PathBuf::from("synthetic-root");let path=root.join("item");let id=|s:&str|NativeIdentity::Known(s.into());
-        let make=||FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),target:NativeWitness::planned_file(Some("local"),false,id("local"))};
-        let calls=RefCell::new(Vec::new());
-        let publish=|p:&Path,s|{assert_eq!(p,path.as_path());calls.borrow_mut().push(Some(s));};
-        let refresh=|p:&Path|{assert_eq!(p,path.as_path());calls.borrow_mut().push(None);};
-        for feedback in [Feedback::Legacy(State::Clear),Feedback::RepresentationPending]{
-            let w=make();
-            verified_unchanged_upload_feedback_with(&path,Some(&w),Some(feedback),||id("root"),||id("local"),publish,refresh);
-            assert_eq!(*calls.borrow(),vec![Some(feedback),None]);calls.borrow_mut().clear();
-            verified_unchanged_upload_feedback_with(&path,Some(&w),Some(feedback),||id("root"),||id("replacement"),publish,refresh);
-            verified_unchanged_upload_feedback_with(&path,Some(&w),Some(feedback),||panic!("invalidated upload scope queried"),||panic!("invalidated upload target queried"),publish,refresh);
-            let changed_root=make();
-            verified_unchanged_upload_feedback_with(&path,Some(&changed_root),Some(feedback),||id("other-root"),||panic!("descendant queried after root change"),publish,refresh);
-            verified_unchanged_upload_feedback_with(&path,None,Some(feedback),||panic!("unbound root queried"),||panic!("unbound target queried"),publish,refresh);
-            assert_eq!(*calls.borrow(),vec![None;4]);calls.borrow_mut().clear();
-            verified_unchanged_upload_feedback_with(&path,Some(&make()),None,||panic!("no success root queried"),||panic!("no success target queried"),publish,refresh);
-            assert!(calls.borrow().is_empty());
+
+pub(super) fn action_failure_feedback(
+    db: &rusqlite::Connection,
+    path: &Path,
+    witness: Option<&FailureFeedbackWitness>,
+    file_key: Option<&str>,
+    permanent: bool,
+) {
+    failure_feedback(path, witness, |path| {
+        #[cfg(windows)]
+        if let (Some(key), Ok(flags)) = (file_key, cloud::shell_read_sync_flags(path)) {
+            let flag = if permanent { 0x10 } else { 0x80 };
+            if flags.unwrap_or(0) & flag == 0 {
+                let _ = db.execute(
+                    "INSERT INTO wps_meta(key,value) VALUES(?1,?2)
+                        ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)|excluded.value",
+                    rusqlite::params![issue_key(path, key), flag],
+                );
+            }
         }
-    }
-    #[test]
-    fn permanent_failure_feedback_requires_current_plan_identity_but_always_refreshes(){
-        use super::{FailureFeedbackWitness,NativeIdentity,NativeWitness,permanent_failure_feedback_with};
-        use crate::cloud::ShellSyncState;
-        use std::{cell::RefCell,path::{Path,PathBuf}};
-        let root=PathBuf::from("synthetic-root");let path=root.join("item");
-        let id=|s:&str|NativeIdentity::Known(s.into());
-        let w=FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),
-            target:NativeWitness::planned_file(Some("old"),false,id("old"))};
-        let calls=RefCell::new(Vec::new());
-        let publish=|p:&Path,s|{assert_eq!(p,path.as_path());assert_eq!(s,ShellSyncState::PermanentError);calls.borrow_mut().push("status");};
-        let refresh=|p:&Path|{assert_eq!(p,path.as_path());calls.borrow_mut().push("refresh");};
-        permanent_failure_feedback_with(&path,Some(&w),||id("root"),||id("old"),publish,refresh);
-        assert_eq!(*calls.borrow(),vec!["status","refresh"]);calls.borrow_mut().clear();
-        permanent_failure_feedback_with(&path,Some(&w),||id("root"),||id("replacement"),publish,refresh);
-        permanent_failure_feedback_with(&path,Some(&w),||panic!("invalidated scope query"),||panic!("invalidated target query"),publish,refresh);
-        let changed_root=FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),target:NativeWitness::new(id("old"))};
-        permanent_failure_feedback_with(&path,Some(&changed_root),||id("other-root"),||panic!("descendant query after root change"),publish,refresh);
-        let unknown=FailureFeedbackWitness{root:root.clone(),path:path.clone(),scope:NativeWitness::new(id("root")),target:NativeWitness::planned_file(None,true,NativeIdentity::Missing)};
-        permanent_failure_feedback_with(&path,Some(&unknown),||panic!("missing scope query"),||panic!("missing target query"),publish,refresh);
-        permanent_failure_feedback_with(&path,None,||panic!("unbound scope query"),||panic!("unbound target query"),publish,refresh);
-        assert_eq!(*calls.borrow(),vec!["refresh";5]);
-    }
-    #[test]
-    fn block_transport_all_bytes_then_failure_is_error_not_complete(){
-        let current=std::sync::Arc::new(std::sync::Mutex::new(super::TransferObservation{done:0,total:Some(14),closed:false}));
-        assert!(super::record_progress(&current,12,14,||{}));
-        assert!(super::record_progress(&current,14,14,||{}));
-        assert_eq!(super::finish_progress(&current,false),("error",14,Some(14)));
-        assert!(!super::progress_open(&current));
-        assert!(!super::record_progress(&current,14,14,||panic!("late body callback must not reopen an error")));
-        let verified=std::sync::Arc::new(std::sync::Mutex::new(super::TransferObservation{done:14,total:Some(14),closed:false}));
-        assert_eq!(super::finish_progress(&verified,true),("complete",14,Some(14)));
-    }
-    #[test]
-    fn terminal_diagnostic_and_refresh_remain_independent(){
-        use crate::cloud::ShellSyncState::*;
-        use std::{cell::RefCell,path::Path};
-        let path=Path::new("synthetic-row");
-        for state in [PermanentError,Conflict,Clear,Excluded]{
-            let calls=RefCell::new(Vec::new());
-            // The real advisory status wrapper has no success return value:
-            // even an unconfirmed property publication must still refresh.
-            terminal_feedback_with(path,state,
-                |p,s|{assert_eq!(p,path);assert_eq!(s,state);calls.borrow_mut().push("status");},
-                |p|{assert_eq!(p,path);calls.borrow_mut().push("refresh");});
-            if matches!(state,PermanentError|Conflict){
-                assert_eq!(*calls.borrow(),vec!["status","refresh"]);
-            }else{assert!(calls.borrow().is_empty());}
+        if permanent {
+            cloud::shell_sync_status(path, cloud::ShellSyncState::PermanentError);
+        } else {
+            cloud::shell_feedback_status(path, cloud::ShellFeedbackState::RetryWarning);
         }
-    }
-    use wps365_sdk::client::ApiError;
-    #[test]fn only_explicit_permission_denial_is_permanent(){
-        for (status,result,expected) in [
-            (403,"Forbidden","permanent-error"),(403,"TokenExpired","retry"),(403,"HTTP 403","retry"),
-            (401,"InvalidGrant","retry"),(429,"TooManyRequests","retry"),
-            (503,"Unavailable","retry"),(500,"PermissionDenied","retry")
-        ]{
-            assert_eq!(failure_state(&ApiError{status,result:result.into(),message:String::new()}.into()),expected);
-        }
-        assert_eq!(failure_state(&std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),"permanent-error");
-        assert_eq!(failure_state(&anyhow::anyhow!("unknown failure")),"retry");
-    }
-}
-fn move_refresh_targets<'a>(root:&Path,old:&'a Path,new:&'a Path)->Vec<&'a Path>{
-    use std::path::Component;
-    let scoped=|path:&Path|root.is_absolute()&&path.strip_prefix(root).is_ok_and(|relative|{
-        !relative.as_os_str().is_empty()&&relative.components().all(|c|matches!(c,Component::Normal(_)))
     });
-    if !scoped(old)||!scoped(new){return Vec::new()}
-    if old.parent()!=new.parent(){vec![old,new]}else{vec![new]}
-}
-/// Advisory only, after the actual move and baseline have been verified.
-/// Existing native refresh invalidates the parent even when the old item
-/// disappeared; it does not set/clear sync flags or infer object identity.
-pub(super) fn refresh_confirmed_move(root:&Path,old:&Path,new:&Path){
-    for path in move_refresh_targets(root,old,new){cloud::notify_sync_result(path);}
-}
-fn relative(path:&Path,root:&Path)->String{
-    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\',"/")
-}
-impl ExplorerPlan{
-    pub(super) fn new(root:&Path,files:impl IntoIterator<Item=(PathBuf,(Option<u64>,Direction))>,shell:bool)->Self{
-        let files:BTreeMap<_,_>=files.into_iter().filter(|(p,_)|p!=root&&p.starts_with(root)).collect();
-        let mut folders:BTreeMap<PathBuf,Folder>=BTreeMap::new();
-        if shell{
-            // A directory ratio is only meaningful when every planned data
-            // transfer below it has a known, representable byte total.
-            // Unknown transformed sizes or overflow must not turn a partial
-            // denominator into apparent completion. Independent known
-            // subtrees and the individual file rows remain available.
-            let mut unknown=BTreeSet::new();
-            for (path,(size,_)) in &files{
-                for folder in parents(path,root){
-                    if unknown.contains(&folder){continue;}
-                    let Some(size)=*size else{
-                        folders.remove(&folder);
-                        unknown.insert(folder);
-                        continue;
-                    };
-                    if size==0{continue;}
-                    let state=folders.entry(folder.clone()).or_default();
-                    if let Some(total)=state.total.checked_add(size){
-                        state.total=total;
-                    }else{
-                        folders.remove(&folder);
-                        unknown.insert(folder);
-                    }
-                }
-            }
-        }
-        Self{root:root.to_path_buf(),shell,files,folders,started:BTreeMap::new(),rendering:Arc::new(Mutex::new(())),touched:BTreeMap::new(),root_witness:None}
-    }
-    pub(super) fn begin(&mut self,path:&Path,planned_id:Option<&str>,planned_absent:bool)->Option<TransferProgress>{
-        let &(expected,direction)=self.files.get(path)?;
-        if self.started.contains_key(path){return None;}
-        let current=Arc::new(Mutex::new(TransferObservation{done:0,total:expected,closed:false}));
-        self.started.insert(path.to_path_buf(),current.clone());
-        let name=relative(path,&self.root);
-        event(&name,"start",direction,0,expected);
-        let file=path.to_path_buf();
-        let shell=self.shell&&expected.is_some_and(|n|n>0);
-        let (scope,target,folders)=if shell{
-            let root=&self.root;
-            let scope=self.root_witness.get_or_insert_with(||NativeWitness::new(observe_native_identity(root))).clone();
-            let scope_current=scope.admit(observe_native_identity(root));
-            let target=NativeWitness::planned_file(planned_id,planned_absent,if scope_current{observe_native_identity(path)}else{NativeIdentity::Unknown});
-            self.touched.insert(path.to_path_buf(),target.clone());
-            let folders=parents(path,&self.root).into_iter().filter_map(|p|{
-                let state=*self.folders.get(&p)?;
-                // Keep the same folder witness for this plan; never rebind
-                // an old denominator to a newly observed unrelated folder.
-                let witness=self.touched.entry(p.clone()).or_insert_with(||{
-                    if p==self.root{scope.clone()}else{NativeWitness::new(if scope_current{observe_native_identity(&p)}else{NativeIdentity::Unknown})}
-                }).clone();
-                Some((p,state,witness))
-            }).collect::<Vec<_>>();
-            (Some(scope),Some(target),folders)
-        }else{(None,None,Vec::new())};
-        let root=self.root.clone();
-        if let (Some(scope),Some(target))=(&scope,&target){
-            let size=expected.unwrap();
-            observed_display(&root,scope,&file,target,0,size,true);
-            for (parent,state,witness) in &folders{observed_display(&root,scope,parent,witness,state.done,state.total,true);}
-        }
-        let rendering=self.rendering.clone();
-        let cb:TransferProgress=Arc::new(move|completed,total|{
-            let done=completed.min(total);
-            if !record_progress(&current,done,total,||event(&name,"progress",direction,done,Some(total))){return;}
-            // Only compatible totals contribute to the original planned
-            // directory bytes. Do not invent transformed/plaintext figures.
-            // Recheck after acquiring the render fence. A late callback
-            // waiting behind finish must not restore a blue transfer icon.
-            let _render=rendering.lock().unwrap_or_else(|e|e.into_inner());
-            if expected==Some(total)&&progress_open(&current){
-                if let (Some(scope),Some(target))=(&scope,&target){
-                    observed_display(&root,scope,&file,target,done,total,true);
-                    for (parent,state,witness) in &folders{
-                        if !progress_open(&current){break;}
-                        observed_display(&root,scope,parent,witness,state.done.saturating_add(done).min(state.total),state.total,true);
-                    }
-                }
-            }
-        });
-        Some(cb)
-    }
-    pub(super) fn failure_witness(&self,path:&Path,planned_id:Option<&str>)->Option<FailureFeedbackWitness>{
-        if !self.shell||path==self.root.as_path()||!path.starts_with(&self.root){return None}
-        let expected=planned_id.filter(|id|!id.is_empty())?;
-        let scope=self.root_witness.clone().unwrap_or_else(||NativeWitness::new(observe_native_identity(&self.root)));
-        let target=if self.started.contains_key(path){self.touched.get(path).cloned()}else{None};
-        let target=target.unwrap_or_else(||NativeWitness::planned_file(Some(expected),false,
-            if scope.bound()&&scope.admit(observe_native_identity(&self.root)){observe_native_identity(path)}else{NativeIdentity::Unknown}));
-        Some(FailureFeedbackWitness{root:self.root.clone(),path:path.to_owned(),scope,target})
-    }
-    pub(super) fn finish(&mut self,path:&Path,success:bool,verified_new_file_id:Option<&str>){
-        let Some(current)=self.started.remove(path) else{return;};
-        let (terminal,done,total)=finish_progress(&current,success);
-        let _render=self.rendering.lock().unwrap_or_else(|e|e.into_inner());
-        let Some(&(_,direction))=self.files.get(path) else{return;};
-        event(&relative(path,&self.root),terminal,direction,done,total);
-        if !self.shell{return;}
-        let Some(scope)=self.root_witness.as_ref() else{return;};
-        if let Some(target)=self.touched.remove(path){
-            if success{
-                if let Some(id)=verified_new_file_id{
-                    if scope.admit(observe_native_identity(&self.root)){
-                        target.bind_verified_creation(id,observe_native_identity(path));
-                    }
-                }
-            }
-            observed_display(&self.root,scope,path,&target,0,0,false);
-        }
-        let size=self.files.get(path).and_then(|(size,_)|*size).unwrap_or_default();
-        if !success||size==0{return;}
-        // Only the verified operation can settle folder bytes. Source read
-        // callbacks alone do not imply that the remote commit succeeded.
-        for folder in parents(path,&self.root){
-            let Some(state)=self.folders.get_mut(&folder) else{continue;};
-            state.done=state.done.saturating_add(size).min(state.total);
-            if state.done==state.total{
-                if let Some(target)=self.touched.remove(&folder){
-                    observed_display(&self.root,scope,&folder,&target,0,0,false);
-                }
-            }else if let Some(target)=self.touched.get(&folder){
-                observed_display(&self.root,scope,&folder,target,state.done,state.total,true);
-            }
-        }
-    }
-}
-impl Drop for ExplorerPlan{
-    fn drop(&mut self){
-        for (path,current) in &self.started{
-            let (done,total)=close_progress(current);
-            if let Some(&(_,direction))=self.files.get(path){event(&relative(path,&self.root),"error",direction,done,total);}
-        }
-        let _render=self.rendering.lock().unwrap_or_else(|e|e.into_inner());
-        if let Some(scope)=&self.root_witness{
-            for (path,target) in &self.touched{observed_display(&self.root,scope,path,target,0,0,false);}
-        }
-    }
 }
 
+pub(super) fn resolve_action_feedback(
+    db: &rusqlite::Connection,
+    path: &Path,
+    witness: Option<&FailureFeedbackWitness>,
+    file_key: Option<&str>,
+) {
+    let Some(file_key) = file_key else { return };
+    let key = issue_key(path, file_key);
+    let Ok(bits) = db.query_row(
+        "SELECT CAST(value AS INTEGER) FROM wps_meta WHERE key=?1",
+        [&key],
+        |r| r.get::<_, i32>(0),
+    ) else {
+        return;
+    };
+    let state = match bits {
+        0x10 => cloud::ShellFeedbackState::ResolvedError,
+        0x80 => cloud::ShellFeedbackState::ResolvedWarning,
+        0x90 => cloud::ShellFeedbackState::ResolvedBoth,
+        _ => return,
+    };
+    if let Some(w) = witness {
+        w.publish(path, ||{
+                cloud::shell_feedback_status(path,state);
+                #[cfg(windows)]
+                if !matches!(cloud::shell_read_sync_flags(path),Ok(Some(flags)) if flags & bits as u32 == 0) {
+                    return;
+                }
+                let _=db.execute("DELETE FROM wps_meta WHERE key=?1",[&key]);
+            });
+    }
+}
 
 #[cfg(test)]
-mod folder_total_tests{
-    use super::*;
+mod failure_tests {
+    use super::failure_state;
+    use wps365_sdk::client::ApiError;
     #[test]
-    fn observed_identity_fences_old_attempt_and_requires_explicit_new_binding(){
-        use std::cell::Cell;
-        let id=|s:&str|NativeIdentity::Known(s.to_owned());
-        let root=NativeWitness::new(id("root"));
-        let a=NativeWitness::planned_file(Some("A"),false,id("A"));
-        let already_replaced=NativeWitness::planned_file(Some("A"),false,id("B"));
-        assert!(!already_replaced.admit(id("B")));
-        let late_arrival=NativeWitness::planned_file(None,true,id("B"));
-        assert!(!late_arrival.admit(id("B")));
-        assert!(!late_arrival.bind_verified_creation("B",id("B")));
-        let published=Cell::new(0);
-        let publish=||published.set(published.get()+1);
-        assert!(observed_display_with(&root,||id("root"),&a,||id("A"),publish));
-        // A currently reused name, and even A later returning to it, cannot
-        // receive the old retained callback or terminal clear.
-        assert!(!observed_display_with(&root,||id("root"),&a,||id("B"),publish));
-        assert!(!observed_display_with(&root,||id("root"),&a,||id("A"),publish));
-        assert!(!a.bind_verified_creation("B",id("B")));
-        let b=NativeWitness::new(id("B"));
-        assert!(observed_display_with(&root,||id("root"),&b,||id("B"),publish));
-        let missing=NativeWitness::planned_file(None,true,NativeIdentity::Missing);
-        assert!(!observed_display_with(&root,||id("root"),&missing,||id("created"),publish));
-        assert!(missing.bind_verified_creation("created",id("created")));
-        assert!(observed_display_with(&root,||id("root"),&missing,||id("created"),publish));
-        let ambiguous=NativeWitness::new(NativeIdentity::Missing);
-        assert!(!ambiguous.bind_verified_creation("expected",id("replacement")));
-        assert!(!ambiguous.bind_verified_creation("expected",id("expected")));
-        let unknown=NativeWitness::new(NativeIdentity::Unknown);
-        assert!(!unknown.bind_verified_creation("expected",id("expected")));
-        assert!(!observed_display_with(&root,||panic!("no root query for unknown target"),&unknown,||panic!("no unknown target query"),publish));
-        let folder=NativeWitness::new(id("folder"));
-        assert!(!observed_display_with(&root,||id("root"),&folder,||NativeIdentity::Unknown,publish));
-        assert!(!observed_display_with(&root,||id("root"),&folder,||id("folder"),publish));
-        let another=NativeWitness::new(id("another"));
-        assert!(!observed_display_with(&root,||id("other-root"),&another,||panic!("no descendant query after root change"),publish));
-        assert!(!observed_display_with(&root,||id("root"),&another,||id("another"),publish));
-        assert_eq!(published.get(),3);
+    fn reconciliation_requires_a_typed_hold_even_at_first_failure() {
+        let hold = crate::wps::startup::reconciliation_required("pending upload");
+        assert_eq!(failure_state(&hold), "permanent-error");
+        assert_eq!(
+            failure_state(&anyhow::anyhow!("reconciliation-required")),
+            "retry"
+        );
     }
     #[test]
-    fn closed_attempt_rejects_retained_callback_without_affecting_successor(){
-        use std::cell::RefCell;
-        let current=Arc::new(Mutex::new(TransferObservation{done:0,total:Some(10),closed:false}));
-        let late=current.clone();
-        let events=RefCell::new(Vec::new());
-        assert!(record_progress(&current,3,10,||{assert!(current.try_lock().is_err());events.borrow_mut().push("progress");}));
-        assert!(progress_open(&current));
-        assert_eq!(close_progress(&current),(3,Some(10)));
-        events.borrow_mut().push("terminal");
-        drop(current);
-        assert!(!record_progress(&late,10,10,||events.borrow_mut().push("late")));
-        assert!(!progress_open(&late));
-        assert_eq!(close_progress(&late),(3,Some(10)));
-        assert_eq!(*events.borrow(),vec!["progress","terminal"]);
-        let next=Arc::new(Mutex::new(TransferObservation{done:0,total:None,closed:false}));
-        assert!(record_progress(&next,1,20,||events.borrow_mut().push("next")));
-        assert!(!progress_open(&late)&&progress_open(&next));
-        assert_eq!(close_progress(&next),(1,Some(20)));
-    }
-    #[test]
-    fn confirmed_move_refresh_is_scoped_and_covers_both_parents(){
-        let root=if cfg!(windows){PathBuf::from(r"C:\synthetic-root")}else{PathBuf::from("/synthetic-root")};
-        let old=root.join("a").join("old.bin");
-        let moved=root.join("b").join("new.bin");
-        let renamed=root.join("a").join("renamed.bin");
-        assert_eq!(move_refresh_targets(&root,&old,&moved),vec![old.as_path(),moved.as_path()]);
-        assert_eq!(move_refresh_targets(&root,&old,&renamed),vec![renamed.as_path()]);
-        assert!(move_refresh_targets(&root,&old,&root).is_empty());
-        assert!(move_refresh_targets(&root,&root.join("..").join("outside"),&moved).is_empty());
-        assert!(move_refresh_targets(&root,&old,&root.with_file_name("other-root").join("new.bin")).is_empty());
-    }
-    #[test]
-    fn mixed_unknown_and_overflow_never_publish_partial_folder_totals(){
-        let root=PathBuf::from("fixture");
-        let entries=[
-            ("mixed/known",Some(10)),("mixed/unknown",None),
-            ("overflow/a",Some(u64::MAX)),("overflow/b",Some(1)),
-            ("known/a",Some(12)),("known/empty",Some(0)),("known/b",Some(8)),
-            ("empty/a",Some(0)),
-        ].into_iter().map(|(path,size)|(root.join(path),(size,Direction::Upload)));
-        // Only inspect the pure plan. No file access, callbacks or Shell calls.
-        let plan=ExplorerPlan::new(&root,entries,true);
-        assert!(!plan.folders.contains_key(&root));
-        assert!(!plan.folders.contains_key(&root.join("mixed")));
-        assert!(!plan.folders.contains_key(&root.join("overflow")));
-        assert!(!plan.folders.contains_key(&root.join("empty")));
-        assert_eq!(plan.folders.get(&root.join("known")).unwrap().total,20);
-        assert_eq!(plan.files.get(&root.join("mixed/known")).unwrap().0,Some(10));
-        assert_eq!(plan.files.get(&root.join("mixed/unknown")).unwrap().0,None);
+    fn only_explicit_permission_denial_is_permanent() {
+        for (status, result, expected) in [
+            (403, "Forbidden", "permanent-error"),
+            (403, "TokenExpired", "retry"),
+            (403, "HTTP 403", "retry"),
+            (401, "InvalidGrant", "retry"),
+            (429, "TooManyRequests", "retry"),
+            (503, "Unavailable", "retry"),
+            (500, "PermissionDenied", "retry"),
+        ] {
+            assert_eq!(
+                failure_state(
+                    &ApiError {
+                        status,
+                        result: result.into(),
+                        message: String::new()
+                    }
+                    .into()
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            failure_state(&std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+            "permanent-error"
+        );
+        assert_eq!(failure_state(&anyhow::anyhow!("unknown failure")), "retry");
+        for (reason, expected) in [
+            ("file-type-denied", "permanent-error"),
+            ("permission-denied", "permanent-error"),
+            ("part-conflict", "retry"),
+            ("storage-timeout", "retry"),
+        ] {
+            let fault = wps365_sdk::client::UploadFault { stage: "part-send", reason, http: 0 };
+            assert_eq!(failure_state(&anyhow::Error::new(fault).context("send")), expected);
+        }
     }
 }

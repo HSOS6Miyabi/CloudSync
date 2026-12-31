@@ -16,7 +16,10 @@
 // The selection-launch helper is included in the internal implementation
 // namespace below. Load its standalone standard/SDK dependencies here so
 // they never declare a nested std or Win32 implementation namespace.
+#include <condition_variable>
+#include <coroutine>
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -65,9 +68,14 @@
 #include "r2_7_workspace_options_view.h"
 #include "cloud_media_http.h"
 #include "agent_exit_drain_contract.h"
+#include "agent_exit_diagnostic.h"
 #include "local_build_identity_label.h"
 #include "wps_login_action_grid.h"
 #include "machine_install_admission.h"
+#if !defined(CLOUDSYNC_RECOVERY_UI_TEST) && !defined(CLOUDSYNC_FIRST_USE_TESTS) && !defined(CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER)
+#define CLOUDSYNC_INSTALLER_ENTRY 1
+#include "installer_launch.h"
+#endif
 #include "managed_packed_desktop_route.h"
 #include "managed_packed_master_grant.h"
 #include <variant>
@@ -89,17 +97,23 @@
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Data.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Microsoft.Windows.ApplicationModel.Resources.h>
 #include "desktop_notifications.h"
+#include "provider_registry.h"
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.Provider.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.Web.WebView2.Core.h>
+#include "recent_activity_icons.h"
+#include "shell_mount_target.h"
+#include "child_pipe_iocp.h"
+#include "process_runner.h"
 
 extern "C" {
 HRESULT __stdcall MddBootstrapInitialize2(UINT32,PCWSTR,PACKAGE_VERSION,UINT32) noexcept;
@@ -113,7 +127,9 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "wps_startup_diagnostic.h"
 #include "wps_startup_stop_guard.h"
 #include "wps_watch_diagnostic.h"
+#include "sync_recovery_guidance.h"
 #include "desktop_ipc.h"
+#include "decision_process.h"
 #include "binary_event_pipe.h"
 #include "sftp_capability_status.h"
 #include "sftp_identity_notice.h"
@@ -139,6 +155,9 @@ using namespace Microsoft::UI::Xaml::Media;
 extern "C" int32_t cs_lock_verified_update(const wchar_t*,const wchar_t*,const uint8_t*,HANDLE*);
 namespace fs=std::filesystem;
 namespace {
+#include "shell_decision_snapshot.h"
+#include "shell_activation.h"
+namespace activation = cloudsync::shell_activation;
 std::wstring local_app_data(){
     wchar_t buffer[32768];auto n=GetEnvironmentVariableW(L"LOCALAPPDATA",buffer,32768);
     if(!n||n>=32768)throw std::runtime_error("LOCALAPPDATA unavailable");
@@ -201,10 +220,23 @@ std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath,shellConflictDecisionPath;
+unsigned shellProcessorToggle=0;
+constexpr bool valid_processor_switch(unsigned code){return activation::valid_switch(code);}
+ULONG_PTR processor_message(){
+    return shellProcessorToggle?activation::toggle|shellProcessorToggle:activation::policy;
+}
 bool shellOpenRequested=false,managedLocalSetupRequested=false,managedPackedSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
 #endif
+std::optional<activation::Request> requested_shell_action(){
+    if(!historySelection.empty())return activation::Request{activation::history,historySelection};
+    if(!shellProcessorPolicyPath.empty())return activation::Request{processor_message(),shellProcessorPolicyPath};
+    if(!shellConflictDecisionPath.empty())return activation::Request{activation::resolve,shellConflictDecisionPath};
+    if(!shellMountPath.empty())return activation::Request{activation::mount,shellMountPath};
+    if(shellOpenRequested)return activation::Request{activation::open,{}};
+    return {};
+}
 const wchar_t* settingsKey=settingsPath.c_str();
 std::wstring profile_key(std::wstring const& id){return id==L"default"?baseSettings:baseSettings+L"\\Profiles\\"+id;}
 void choose_profile(std::wstring const& id){
@@ -330,22 +362,29 @@ void save_setting(wchar_t const* name,std::wstring const& value){
     auto e=RegSetValueExW(key,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));
     RegCloseKey(key);if(e!=ERROR_SUCCESS)throw std::runtime_error("cannot save settings");
 }
-void save_secret(std::wstring const& secret,const wchar_t* name=L"Token"){
+constexpr wchar_t keyPurposePrefix[]=L"CloudSync.ContentKey.v1|";
+void save_secret(std::wstring const& secret,const wchar_t* name=L"Token",const wchar_t* purpose=L"CloudSync"){
     DATA_BLOB input{static_cast<DWORD>(secret.size()*sizeof(wchar_t)),reinterpret_cast<BYTE*>(const_cast<wchar_t*>(secret.data()))},encrypted{};
-    if(!CryptProtectData(&input,L"CloudSync",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))throw std::runtime_error("cannot protect credentials");
+    if(!CryptProtectData(&input,purpose,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))throw std::runtime_error("cannot protect credentials");
     HKEY key{};auto r=RegCreateKeyExW(HKEY_CURRENT_USER,settingsKey,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr);
     if(r==ERROR_SUCCESS){r=RegSetValueExW(key,name,0,REG_BINARY,encrypted.pbData,encrypted.cbData);RegCloseKey(key);}
     LocalFree(encrypted.pbData);if(r!=ERROR_SUCCESS)throw std::runtime_error("cannot save credentials");
 }
-std::wstring load_secret(const wchar_t* name=L"Token"){
+std::wstring load_secret(const wchar_t* name=L"Token",const wchar_t* purpose=nullptr){
     DWORD bytes=0;
     if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_REG_BINARY,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||bytes>131072)return {};
     std::vector<BYTE> b(bytes);
     if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,name,RRF_RT_REG_BINARY,nullptr,b.data(),&bytes)!=ERROR_SUCCESS)return {};
     DATA_BLOB input{bytes,b.data()},plain{};
-    if(!CryptUnprotectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))return {};
-    std::wstring out(reinterpret_cast<wchar_t*>(plain.pbData),plain.cbData/sizeof(wchar_t));
-    SecureZeroMemory(plain.pbData,plain.cbData);LocalFree(plain.pbData);return out;
+    LPWSTR label=nullptr;
+    if(!CryptUnprotectData(&input,&label,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain))return {};
+    struct ClearPlain {
+        DATA_BLOB& data;LPWSTR description;
+        ~ClearPlain(){SecureZeroMemory(data.pbData,data.cbData);LocalFree(data.pbData);LocalFree(description);}
+    } clear{plain,label};
+    if(purpose?(!label||_wcsicmp(label,purpose)!=0):(label&&std::wstring_view(label).starts_with(keyPurposePrefix)))return {};
+    if(plain.cbData%sizeof(wchar_t))return {};
+    return std::wstring(reinterpret_cast<wchar_t*>(plain.pbData),plain.cbData/sizeof(wchar_t));
 }
 std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstring const& path);
 // A disposable WPS configuration contains only a random environment reference.
@@ -383,45 +422,41 @@ std::vector<wchar_t> child_environment(std::wstring const& token,std::wstring co
     for(auto& entry:entries)SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
     return out;
 }
+// Short commands share the completion-port runner. Keep the caller's exact
+// environment, including the isolated system-only block used by probes.
+process_runner::RunOptions companion_command_options(fs::path const& exe,std::size_t limit){
+    process_runner::RunOptions opts;
+    opts.working_directory=exe.parent_path();
+    opts.stderr_mode=process_runner::StderrMode::MergeWithStdout;
+    opts.max_stdout_bytes=limit;
+    opts.timeout=std::chrono::milliseconds{0};
+    opts.null_stdin=true;
+    return opts;
+}
 std::string run_agent(std::wstring arguments,std::wstring password={},std::wstring const& storage={},WpsCandidateSecret const* candidate=nullptr,bool quotaProbe=false,bool separateStderr=false){
-    desktop_ipc::external_command_gate commandAdmission;if(!commandAdmission){if(!password.empty())SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));throw std::runtime_error("Workspace retirement has paused desktop commands");}
-    auto exe=executable_dir()/L"cloudsync.exe";auto cmd=quote(exe.wstring())+L" "+arguments;
-    auto env=child_environment(L"",password,storage,L"",candidate);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
-    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr,nulErr=INVALID_HANDLE_VALUE;
-    if(!CreatePipe(&reader,&writer,&sa,0)){SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));throw std::runtime_error("Cannot create command output pipe");}SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
-    if(separateStderr){
-        nulErr=CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
+    struct PasswordGuard{
+        std::wstring& value;
+        void clear() noexcept {if(!value.empty()){SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));value.clear();}}
+        ~PasswordGuard(){clear();}
+    } wipe{password};
+    desktop_ipc::external_command_gate commandAdmission;
+    if(!commandAdmission)throw std::runtime_error("Workspace retirement has paused desktop commands");
+    auto exe=executable_dir()/L"cloudsync.exe";
+    auto opts=companion_command_options(exe,16u*1024u*1024u);
+    if(separateStderr)opts.stderr_mode=process_runner::StderrMode::SinkToNul;
+    if(quotaProbe){
+        opts.timeout=std::chrono::seconds{45};
+        opts.after_eof_timeout=std::chrono::seconds{5};
     }
-    STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=(separateStderr&&nulErr!=INVALID_HANDLE_VALUE)?nulErr:writer;
-    PROCESS_INFORMATION pi{};
-    BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
-    SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);if(nulErr!=INVALID_HANDLE_VALUE)CloseHandle(nulErr);if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start CloudSync command");}
-    CloseHandle(pi.hThread);std::string out;char b[8192];DWORD n=0;bool truncated=false;
-    const auto deadline=GetTickCount64()+45000;
-    for(;;){
-        DWORD amount=sizeof b;
-        if(quotaProbe){
-            DWORD available=0;
-            if(GetTickCount64()>=deadline){
-                TerminateProcess(pi.hProcess,ERROR_TIMEOUT);
-                CloseHandle(reader);CloseHandle(pi.hProcess);
-                throw std::runtime_error("quota-timeout");
-            }
-            if(!PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr))break;
-            if(!available){
-                if(WaitForSingleObject(pi.hProcess,40)==WAIT_TIMEOUT)continue;
-                if(!PeekNamedPipe(reader,nullptr,0,nullptr,&available,nullptr)||!available)break;
-            }
-            amount=std::min<DWORD>(available,sizeof b);
-        }
-        if(!ReadFile(reader,b,amount,&n,nullptr)||!n)break;
-        if(out.size()+n<=16*1024*1024)out.append(b,n);else truncated=true;}
-    CloseHandle(reader);
-    if(WaitForSingleObject(pi.hProcess,quotaProbe?5000:INFINITE)==WAIT_TIMEOUT){
-        TerminateProcess(pi.hProcess,ERROR_TIMEOUT);CloseHandle(pi.hProcess);throw std::runtime_error("quota-timeout");
-    }
-    DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);
-    if(code)throw std::runtime_error(out.empty()?"CloudSync command failed":out);if(truncated)throw std::runtime_error("Command result exceeds the display limit");return out;
+    auto env=child_environment(L"",password,storage,L"",candidate);
+    wipe.clear();
+    auto result=process_runner::run_process(exe,arguments,env,opts);
+    if(result.launch_failed)throw std::runtime_error(result.pipe_setup_failed?"Cannot create command output pipe":"Cannot start CloudSync command");
+    if(quotaProbe&&result.timed_out)throw std::runtime_error("quota-timeout");
+    if(result.cancelled||result.timed_out||result.win32_error)throw std::runtime_error("CloudSync command failed");
+    if(result.exit_code)throw std::runtime_error(result.stdout_bytes.empty()?"CloudSync command failed":result.stdout_bytes);
+    if(result.truncated)throw std::runtime_error("Command result exceeds the display limit");
+    return std::move(result.stdout_bytes);
 }
 // Startup checks pending by presence. Keep version in the same value so a
 // subsequent legacy intent cannot accidentally reuse evidence from V2.
@@ -509,45 +544,24 @@ RetirementCommandResult retirement_command(std::wstring const& arguments,bool mu
             env.insert(env.end(),name.begin(),name.end());env.push_back(L'=');env.insert(env.end(),value.begin(),value.end());env.push_back(0);
         }
         for(auto const& item:std::vector<std::wstring>{L"LOCALAPPDATA="+std::wstring(local,ln),L"Path="+system+L"\\System32",L"SystemDrive="+systemDrive,L"SystemRoot="+system,L"WINDIR="+system}){env.insert(env.end(),item.begin(),item.end());env.push_back(0);}env.push_back(0);
-        SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};Guard reader,writer,process,thread;
-        if(!CreatePipe(&reader.value,&writer.value,&security,0)||!SetHandleInformation(reader.value,HANDLE_FLAG_INHERIT,0)){result.terminal=true;return result;}
-        STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;startup.StartupInfo.hStdOutput=writer.value;startup.StartupInfo.hStdError=writer.value;
-        SIZE_T need=0;InitializeProcThreadAttributeList(nullptr,1,0,&need);if(!need){result.terminal=true;return result;}
-        std::vector<unsigned char> buffer(need);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-        if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&need)){result.terminal=true;return result;}
-        struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};
-        // The event fences readback even before the child executes its first instruction.
-        Guard childGuard;
-        if(mutation&&(!lifetimeGuard||!DuplicateHandle(GetCurrentProcess(),lifetimeGuard,GetCurrentProcess(),&childGuard.value,0,TRUE,DUPLICATE_SAME_ACCESS))){result.terminal=true;return result;}
-        HANDLE inherited[]={writer.value,childGuard.value};
-        if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,mutation?sizeof(inherited):sizeof(HANDLE),nullptr,nullptr)){result.terminal=true;return result;}
-        PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+L" "+arguments;result.output.reserve(4096);
-        if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info)){result.terminal=true;return result;}
-        SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;auto deadline=GetTickCount64()+(!recoveryCredential.empty()?300000:(mutation?20000:3500));auto hardDeadline=deadline+10000;bool bad=false,pipeFailed=false;
-        for(;;){
-            const auto nowTick=GetTickCount64();
-            if(nowTick>=deadline){bad=true;if(!mutation&&!retainSchemaInspection)return {};if(nowTick>=hardDeadline)return {};}
-            DWORD available=0;if(!pipeFailed&&PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)&&available){
-                char bytes[512];DWORD count=0;if(!ReadFile(reader.value,bytes,std::min<DWORD>(available,sizeof bytes),&count,nullptr)){bad=true;pipeFailed=true;CloseHandle(reader.value);reader.value=nullptr;}
-                else if(result.output.size()+count>4096){bad=true;if(!mutation&&!retainSchemaInspection)return {};}
-                else if(!bad)result.output.append(bytes,count);
-                if(!pipeFailed)continue;
-            }
-            auto wait=WaitForSingleObject(process.value,20);if(wait==WAIT_OBJECT_0){
-                bool diagnosticEof=false;
-                if(!pipeFailed){
-                    if(PeekNamedPipe(reader.value,nullptr,0,nullptr,&available,nullptr)){if(available)continue;}
-                    else diagnosticEof=GetLastError()==ERROR_BROKEN_PIPE;
-                }
-                result.terminal=true;DWORD code=1;
-                if(bad||(retainSchemaInspection&&!diagnosticEof)||!GetExitCodeProcess(process.value,&code))result.output.clear();
-                else if(code){
-                    if(classifyOrdinaryRetireFailure&&mutation&&recoveryCredential.empty()&&diagnosticEof)result.failure=workspace_retirement_failure::classify(result.output);
-                    result.output.clear();
-                }return result;
-            }
-            if(wait==WAIT_FAILED){result.output.clear();return result;}
-        }
+        if(mutation&&!process_runner::UniqueHandle::is_valid(lifetimeGuard)){result.terminal=true;return result;}
+        auto opts=companion_command_options(exe,4096);
+        opts.timeout=std::chrono::milliseconds{!recoveryCredential.empty()?300000:(mutation?20000:3500)};
+        opts.terminate_on_interrupt=false;
+        opts.abandon_on_interrupt=!mutation&&!retainSchemaInspection;
+        if(!opts.abandon_on_interrupt)opts.natural_exit_grace=std::chrono::seconds{10};
+        // The event fences readback before the child executes its first instruction.
+        opts.lifetime_event=mutation?lifetimeGuard:nullptr;
+        auto child=process_runner::run_process(exe,arguments,env,opts);
+        if(opts.abandon_on_interrupt&&(child.timed_out||child.truncated))return result;
+        result.terminal=child.launch_failed||child.exit_observed;
+        if(child.launch_failed||!child.exit_observed||child.timed_out||child.cancelled||
+           child.truncated||child.win32_error||!child.stdout_eof)return result;
+        if(child.exit_code){
+            if(classifyOrdinaryRetireFailure&&mutation&&recoveryCredential.empty())
+                result.failure=workspace_retirement_failure::classify(child.stdout_bytes);
+        }else result.output=std::move(child.stdout_bytes);
+        return result;
     }catch(...){result.output.clear();return result;}
 }
 struct ExplorerSchemaUiResult{explorer_schema_status_view::State state=explorer_schema_status_view::State::Unknown;bool terminal=false;};
@@ -586,6 +600,33 @@ bool query_wps_startup_stop_pipe_capability() noexcept{
         auto value=Windows::Data::Json::JsonObject::Parse(to_hstring(result.output));return value.Size()==1&&value.GetNamedBoolean(L"wps_startup_stop_pipe_v1");
     }catch(...){return false;}
 }
+// Create both ends before spawning. The sole inherited endpoint is still
+// the write-only client, and no pipe name is passed through the command line.
+bool make_advisory_pair(HANDLE& reader,HANDLE& writer){
+    transfer_advisory_v2_fixture::Generation nonce{};
+    if(BCryptGenRandom(nullptr,nonce.data(),static_cast<ULONG>(nonce.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)return false;
+    auto name=std::wstring(LR"(\\.\pipe\cloudsync-advisory-)")+transfer_advisory_v2_fixture::format_generation_hex_wide(nonce);
+    PSECURITY_DESCRIPTOR sd=nullptr;DWORD error=0;
+    if(!binary_event_pipe::detail::create_current_user_security_descriptor(sd,error))return false;
+    SECURITY_ATTRIBUTES attrs{sizeof(SECURITY_ATTRIBUTES),sd,FALSE};
+    auto server=CreateNamedPipeW(name.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE|FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,0,65536,0,&attrs);
+    LocalFree(sd);
+    if(server==INVALID_HANDLE_VALUE)return false;
+    auto client=CreateFileW(name.c_str(),GENERIC_WRITE|FILE_READ_ATTRIBUTES,0,nullptr,OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+    ULONG pid=0;
+    if(client==INVALID_HANDLE_VALUE||!GetNamedPipeClientProcessId(server,&pid)||pid!=GetCurrentProcessId()){
+        if(client!=INVALID_HANDLE_VALUE)CloseHandle(client);
+        CloseHandle(server);return false;
+    }
+    reader=server;writer=client;return true;
+}
+
+// One read may span many UI ticks. Its storage must remain stable until a
+// completion has been observed, even during a child replacement or shutdown.
+using AdvisoryReader = pipe_input_iocp::Receiver<8192>;
+
 bool query_native_advisory_v2_capability() noexcept{
     try{auto result=retirement_command(std::wstring(native_advisory_launch::capability_command),false);
         return result.terminal&&native_advisory_launch::exact_reply(result.output);
@@ -969,7 +1010,6 @@ HWND hwnd(Window const& w){HWND h{};check_hresult(w.as<::IWindowNative>()->get_W
 // Query only the companion executable at the normal installation location.
 // No profile, storage config, credentials or user environment are passed.
 std::string probe_transport_capabilities(bool selection=false,bool pauseHydration=false,bool processorPolicy=false){
-    struct Guard{HANDLE value=nullptr;~Guard(){if(value)CloseHandle(value);}};
     try{
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe))return {};
         wchar_t windows[32768]{};auto n=GetSystemWindowsDirectoryW(windows,32768);if(!n||n>=32768)return {};
@@ -977,35 +1017,13 @@ std::string probe_transport_capabilities(bool selection=false,bool pauseHydratio
         std::vector<wchar_t> env;for(auto const& item:std::vector<std::wstring>{L"Path="+system+L"\\System32",L"SystemDrive="+systemDrive,L"SystemRoot="+system,L"WINDIR="+system}){
             env.insert(env.end(),item.begin(),item.end());env.push_back(0);
         }env.push_back(0);
-        SECURITY_ATTRIBUTES security{sizeof(security),nullptr,TRUE};Guard reader,writer,process,thread;
-        if(!CreatePipe(&reader.value,&writer.value,&security,0)||!SetHandleInformation(reader.value,HANDLE_FLAG_INHERIT,0))return {};
-        STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdOutput=writer.value;startup.StartupInfo.hStdError=writer.value;
-        SIZE_T required=0;InitializeProcThreadAttributeList(nullptr,1,0,&required);if(!required)return {};
-        std::vector<unsigned char> buffer(required);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
-        if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&required))return {};
-        struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attributes{startup.lpAttributeList};
-        HANDLE inherited[]={writer.value};
-        if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited,sizeof(inherited),nullptr,nullptr))return {};
-        PROCESS_INFORMATION info{};auto command=quote(exe.wstring())+(processorPolicy?L" processor-policy-capabilities":pauseHydration?L" pause-hydration-capabilities":selection?L" selection-capabilities":L" transport-capabilities");
-        if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
-                           env.data(),exe.parent_path().c_str(),&startup.StartupInfo,&info))return {};
-        process.value=info.hProcess;thread.value=info.hThread;CloseHandle(writer.value);writer.value=nullptr;
-        auto deadline=GetTickCount64()+2500;std::string out;
-        for(;;){
-            DWORD avail=0;
-            if(PeekNamedPipe(reader.value,nullptr,0,nullptr,&avail,nullptr)&&avail){
-                char bytes[512];DWORD count=0;
-                if(!ReadFile(reader.value,bytes,std::min<DWORD>(avail,sizeof bytes),&count,nullptr)){TerminateProcess(process.value,1);return {};}
-                if(out.size()+count>4096){TerminateProcess(process.value,1);return {};}
-                out.append(bytes,count);continue;
-            }
-            if(WaitForSingleObject(process.value,20)==WAIT_OBJECT_0){
-                if(PeekNamedPipe(reader.value,nullptr,0,nullptr,&avail,nullptr)&&avail)continue;
-                DWORD code=1;if(!GetExitCodeProcess(process.value,&code)||code)return {};return out;
-            }
-            if(GetTickCount64()>=deadline){TerminateProcess(process.value,1);WaitForSingleObject(process.value,250);return {};}
-        }
+        auto opts=companion_command_options(exe,4096);
+        opts.timeout=std::chrono::milliseconds{2500};
+        auto args=processorPolicy?L"processor-policy-capabilities":pauseHydration?L"pause-hydration-capabilities":
+                  selection?L"selection-capabilities":L"transport-capabilities";
+        auto result=process_runner::run_process(exe,args,env,opts);
+        if(!result.ok()||result.win32_error)return {};
+        return std::move(result.stdout_bytes);
     }catch(...){return {};}
 }
 // Fixed capability and actual runtime policy are deliberately independent of the saved preference.
@@ -1062,6 +1080,7 @@ std::optional<int> read_checked_profile_mode(){
 #include "managed_selection_settings_launch.h"
 #include "direct_selection_ui.h"
 #include "manual_exclusions_editor.h"
+#include "processor_key_control.h"
 #include "processor_policy_ui.h"
 std::wstring find_managed_profile_for_path(std::wstring const& rawPath){
     if(rawPath.empty())return {};
@@ -1096,7 +1115,9 @@ std::vector<std::pair<std::wstring,std::wstring>> storage_environment(std::wstri
     }
     for(auto const& [key,name]:credentials){
         if(managed_storage_secret(name)){
-            auto value=load_secret(name.c_str());
+            bool scoped=configuration.GetNamedString(L"backend")==L"wps"&&
+                (key==processor_keys::primary||key==processor_keys::secondary)&&processor_keys::tagged(name);
+            auto value=scoped?load_secret(name.c_str(),processor_keys::purpose(path,credentials,key).c_str()):load_secret(name.c_str());
             if(value.empty())throw std::runtime_error("A saved storage credential is unavailable. Open Configure storage and enter it again.");
             result.emplace_back(name,std::move(value));
         }
@@ -1993,7 +2014,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
     Window settings{nullptr},panel{nullptr},historyWindow{nullptr},quickPreprocWindow{nullptr},quickConflictWindow{nullptr};
     uint64_t historyRequestSeq=0;
-    TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr},parallelism{nullptr};
+    TextBox server{nullptr},root{nullptr},state{nullptr},activity{nullptr},interval{nullptr};
     PasswordBox token{nullptr},repositoryPassword{nullptr};
     ComboBox storageMode{nullptr};TextBox storageConfig{nullptr},repositoryLabel{nullptr},remoteCheck{nullptr};
     Button configureStorage{nullptr},testStorage{nullptr},importStorage{nullptr},editDriveConfig{nullptr};TextBlock storageSummary{nullptr},storageTestNote{nullptr};
@@ -2054,11 +2075,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::wstring cloudPreviewPath;
     int cloudPreviewRequest=0,cloudPreviewBusyRequest=0;
     bool cloudPreviewBusy=false,cloudPreviewAuto=false;
-    HANDLE cloudServer=nullptr,cloudServerPipe=nullptr;
+    std::unique_ptr<process_runner::MergedChild> cloudServer;
+    fs::path cloudServerState;
+    ULONGLONG cloudDrainAt=0,cloudGateUntil=0;
+    DWORD cloudStartOwner=0,cloudDrainBudget=1500;
+    bool cloudPipeFault=false,cloudKillSent=false,cloudPolling=false;
     std::string cloudServerPending;
     std::wstring cloudServerEndpoint,cloudServerPipeName,cloudServerError,cloudServerPolicy,cloudMediaToken,activeConfig;
+    // Snapshot the actual launch argument for every storage driver. Only the
+    // WPS media server uses activeConfig, and edits in Settings are not live.
+    std::wstring activeProcessorConfig;
     unsigned short cloudServerPort=0;
     bool cloudServerReady=false,cloudServerStopping=false,cloudMediaAutoAttempted=false;
+    bool cloudMediaRecoveryUsed=false;
+    ULONGLONG cloudMediaRetryAfter=0;
+    DWORD cloudMediaLastHold=0;
+    DWORD cloudMediaOwnerPid=0;
     uint64_t cloudServerStartedAt=0,cloudServerStopAt=0;
     int settingsStatusKind=0; std::wstring settingsOperationMessage,wpsPassMessage;
     bool storageEditorOpen=false,storageTestBusy=false;
@@ -2145,6 +2177,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Button quitInstance{nullptr},workspaceRetireButton{nullptr},workspaceRebuildButton{nullptr},workspaceForceRemoveButton{nullptr},panelErrorDetailsBtn{nullptr};
     Button panelOpenFolderBtn{nullptr},panelViewOnlineBtn{nullptr};
     InfoBar settingsStatusInfoBar{nullptr};
+    Button settingsDetailsButton{nullptr},settingsRepairButton{nullptr},settingsMissingButton{nullptr},settingsFileConflictButton{nullptr};
+    sync_recovery::RestoreOffer restoreOffer;
     Expander rebuildRecoveryExpander{nullptr};
     std::shared_ptr<processor_policy_ui::EmbeddedPageHost> preprocessorsPageHost;
     std::vector<ScrollViewer> pageScrollers;
@@ -2171,20 +2205,48 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     ContentControl pageHost{nullptr};
     std::vector<UIElement> pages;
     Microsoft::UI::Dispatching::DispatcherQueueTimer timer{nullptr};
-    HANDLE child=nullptr,pipe=nullptr,advisoryPipe=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;
-    std::unique_ptr<binary_event_pipe::BinaryEventPipeServer> eventPipe;
+    // Pending OVERLAPPED storage stays put until the UI timer observes all
+    // cancellation packets. The list is intrusive so retirement cannot throw.
+    struct WorkerPipe {
+        child_pipe_iocp::Pump pump;
+        std::unique_ptr<WorkerPipe> next;
+    };
+    std::unique_ptr<WorkerPipe> activityPipe,retiringWorkerPipes;
+    void retire_worker_pipe(std::unique_ptr<WorkerPipe>& owner) noexcept {
+        if(!owner||owner->pump.try_cancel_and_drain()){owner.reset();return;}
+        owner->next=std::move(retiringWorkerPipes);
+        retiringWorkerPipes=std::move(owner);
+    }
+    void reap_worker_pipes() noexcept {
+        auto link=&retiringWorkerPipes;
+        while(*link){
+            if(!(*link)->pump.try_cancel_and_drain()){link=&(*link)->next;continue;}
+            auto old=std::move(*link);
+            *link=std::move(old->next);
+        }
+    }
+    HANDLE child=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;
+    std::shared_ptr<binary_event_pipe::BinaryEventPipeServer> eventPipe;
     void close_event_pipe() noexcept{if(eventPipe){eventPipe->close();eventPipe.reset();}}
     HWND trayWindow=nullptr;
+    activation::Inbox shellInbox;
+    activation::Ready shellReady;
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
-    enum class TransferDirection{Unknown,Upload,Download};
+    enum class TransferDirection{Unknown,Upload,Download,Hydrate,Dehydrate};
     struct TransferRecord{uint64_t done=0,total=0,reused=0;bool known=false,reuseKnown=false;TransferDirection direction=TransferDirection::Unknown;};
-    struct TransferSummary{bool active=false,known=false,zeroTotal=false,reuseKnown=true;uint64_t done=0,total=0,reused=0;};
+    struct TransferSummary{bool active=false,known=false,zeroTotal=false,reuseKnown=true;size_t files=0;uint64_t done=0,total=0,reused=0;};
     std::map<std::wstring,TransferRecord> activeTransfers;
+    // A Shell request can be independent of a sync pass or overlap another
+    // range on the same file. It owns only its own lifetime and subtotal.
+    struct CacheTransfer{std::wstring path;TransferRecord record;};
+    std::map<uint64_t,CacheTransfer> cacheTransfers;
+    bool showingCacheStatus=false;
     bool transferOverflow=false;
     native_sync_activity_fallback::Pass nativeSyncActivity;bool panelNativeActivityLabel=false,settingsNativeActivityLabel=false;
     transfer_advisory_v2_receiver::Receiver nativeAdvisoryV2;
     transfer_advisory_v2_fixture::Generation advisoryGeneration{};
+    std::unique_ptr<AdvisoryReader> advisoryPipe;
     std::string advisoryPending;
     std::optional<bool> nativeAdvisoryV2Capability;
     bool currentChildUsesAdvisoryV2=false,drainingAgentPipes=false,transferRenderDirty=false;
@@ -2207,18 +2269,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool updateBusy=false;
     uint64_t nextUpdateCheck=0;
     bool recentDirty=false,activeCloud=false,detaching=false,detachOnly=false,detachSucceeded=false;
-    // An unnamed stop pipe exists only for its exact freshly launched WPS child.
-    struct StartupStopPipe{
-        HANDLE writer=nullptr,child=nullptr;
+    // A private latched stop byte belongs to exactly one WPS startup.
+    enum class StopIntent { Idle, Disconnect, Reconnect, Quit, StopThenQuit };
+    struct StartupStopPipe {
+        std::unique_ptr<WorkerPipe> writer;
+        HANDLE child=nullptr;
         fs::path root,state;
-        void reset() noexcept {if(writer)CloseHandle(writer);writer=nullptr;child=nullptr;root.clear();state.clear();}
-        ~StartupStopPipe(){reset();}
+        StopIntent intent=StopIntent::Idle;
+        std::chrono::steady_clock::time_point deadline{};
+        bool failed=false;
     } wpsStartupStop;
+    void reset_startup_stop() noexcept {
+        retire_worker_pipe(wpsStartupStop.writer);
+        wpsStartupStop.child=nullptr;
+        wpsStartupStop.root.clear();
+        wpsStartupStop.state.clear();
+        wpsStartupStop.intent=StopIntent::Idle;
+        wpsStartupStop.failed=false;
+    }
     std::optional<bool> wpsStartupStopPipeCapability;
     bool wpsStartupStopPipeProbeBusy=false;
     bool agentStopPending=false;
     bool connection_transition() const noexcept {
-        return agentStopPending||restart||quitting||detaching||detachOnly||detachSucceeded;
+        return wpsStartupStop.intent!=StopIntent::Idle||agentStopPending||restart||quitting||detaching||detachOnly||detachSucceeded;
     }
     void refresh_connected_actions(){
         const bool enabled=!connection_transition();
@@ -2229,14 +2302,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     std::wstring activeEndpoint;
     AgentLineFramer pending;
     std::optional<std::chrono::steady_clock::time_point> exitObserved;
+    agent_exit::Evidence agentExit;
     std::wstring log;
     // Private smoke-only counters: never display raw agent error content.
     bool smokeResumeDiagnosticArmed=false;
     unsigned smokeResumeErrorMask=0,smokeResumeErrorLines=0;
     struct Activity{std::wstring path,action;uint64_t size,time;std::wstring kind;std::shared_ptr<bool> filenameExpanded=std::make_shared<bool>(false);};
     std::deque<Activity> events;
+    sync_recovery::AffectedItems affectedItems;
+    sync_recovery::Issue currentSyncIssue=sync_recovery::Issue::Unknown;
     std::deque<std::shared_ptr<bool>> renderedRecent;
     std::optional<ElementTheme> renderedRecentTheme;
+    recent_activity_icons::Cache recentIcons;
     static constexpr UINT trayMessage=WM_APP+42,activateMessage=WM_APP+43,shutdownMessage=WM_APP+44;
     static constexpr wchar_t trayClass[]=L"CloudSync.NotificationHost";
 
@@ -2337,7 +2414,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return {};
     }
     std::wstring current_storage_config() const{
-        if(child&&!activeConfig.empty())return activeConfig;
+        if(child)return activeProcessorConfig;
         if(storageConfig){auto typed=trim_copy(std::wstring(storageConfig.Text()));if(!typed.empty())return typed;}
         return load_setting(L"StorageConfig");
     }
@@ -2348,6 +2425,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool is_connected_state() const noexcept{return child!=nullptr;}
     void refresh_preprocessors_page(std::wstring targetPath=L""){
         if(!preprocessorsPageHost||quitting||rebuilding)return;
+        refresh_extension_settings();
         preprocessorsPageHost->refresh(
             active_folder_path(),
             active_state_path(),
@@ -2356,30 +2434,240 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             is_connected_state(),
             std::move(targetPath));
     }
-    winrt::fire_and_forget open_quick_preprocessor_window(std::wstring targetPath){
-        if(quitting||rebuilding)co_return;
+    // Click handlers keep weak references. Each outstanding IPC operation owns
+    // its form and request by value until the UI thread receives the result.
+    struct QuickProcessorForm {
+        processor_policy_ui::CliRequest binding;
+        processor_policy_ui::PolicySnapshot snapshot;
+        ComboBox compression{nullptr},crypt{nullptr},split{nullptr},part{nullptr};
+        std::shared_ptr<processor_policy_ui::CompressionLevelEditor> level;
+        TextBlock effective{nullptr},relative{nullptr},limit{nullptr};
+        Button apply{nullptr},clear{nullptr};
+        Grid newPath{nullptr};
+        TextBox subPath{nullptr};
+        Button addPath{nullptr};
+        InfoBar notice{nullptr};
+        StackPanel fields{nullptr};
+        uint64_t generation{};
+        DWORD pid{};
+        bool connected{},busy{},hasRule{},hasLevel{};
+        bool level_only() const {return snapshot.formatBound||!snapshot.formatEditable;}
+        void message(InfoBarSeverity severity,std::wstring const& text){
+            notice.Severity(severity);notice.Message(hstring(text));notice.IsOpen(true);
+        }
+        void enable(bool ready){
+            using namespace cloudsync::shell_decisions;
+            auto const& target=snapshot.target;
+            bool valid=ready&&snapshot.success&&target.present&&!target.isRoot&&!target.relativePath.empty();
+            bool format=valid&&!level_only();
+            bool strength=valid&&snapshot.compressionLevelEditable&&
+                (!level_only()||target.effective.compression==L"gzip"||target.effective.compression==L"zstd");
+            subPath.IsEnabled(ready&&snapshot.success);
+            addPath.IsEnabled(ready&&snapshot.success);
+            compression.IsEnabled(format&&(snapshot.processorMask&Compression));
+            crypt.IsEnabled(format&&(snapshot.processorMask&Encryption));
+            split.IsEnabled(format&&(snapshot.processorMask&Split));
+            part.IsEnabled(split.IsEnabled()&&split.SelectedIndex()>=2);
+            level->set_enabled(strength);
+            apply.IsEnabled(compression.IsEnabled()||crypt.IsEnabled()||split.IsEnabled()||strength);
+            clear.IsEnabled(level_only()?strength&&hasLevel:valid&&hasRule);
+        }
+        void load(processor_policy_ui::PolicySnapshot const& next){
+            using namespace cloudsync::shell_decisions;
+            snapshot=next;
+            auto const& target=next.target;
+            auto const& eff=target.effective;
+            bool zh=ui::chinese();
+            std::wstring summary=(zh?L"压缩 ":L"Compression ")+processor_policy_ui::format_comp_label(eff.compression,eff.compressionLevel)+
+                (zh?L" · 加密 ":L" · Encryption ")+(eff.contentCrypt?(zh?L"开启":L"On"):(zh?L"关闭":L"Off"));
+            effective.Text(hstring(summary));
+            if(!target.isRoot){
+                auto shown=fs::path(binding.target).lexically_relative(binding.workspace).wstring();
+                relative.Text(hstring(fold(shown)==fold(target.relativePath)?shown:target.relativePath));
+            }
+            processor_policy_ui::RuleItem rule;
+            hasRule=false;
+            for(auto const& r:next.rules){
+                if(!target.isRoot&&fold(r.path)==fold(target.relativePath)){
+                    if(r.kind!=target.kind)throw std::runtime_error("Processor target kind changed");
+                    rule=r;hasRule=true;break;
+                }
+            }
+            hasLevel=rule.compressionLevel>=0;
+            level->set_parent(processor_policy_ui::compression_parent(next,target.relativePath));
+            compression.SelectedIndex(rule.compression==L"off"?1:rule.compression==L"zstd"?2:rule.compression==L"gzip"?3:0);
+            level->load(rule.compression,rule.compressionLevel);
+            crypt.SelectedIndex(rule.contentCrypt==L"off"?1:rule.contentCrypt==L"on"?2:0);
+            split.SelectedIndex(processor_policy_ui::split_rule_index(rule.splitMode));
+            auto size=rule.splitPartBytes/processor_policy_ui::kMiB;
+            if(!size)size=256;
+            auto label=hstring(std::to_wstring(size)+L" MiB");
+            uint32_t index=0;
+            while(index<part.Items().Size()&&unbox_value<hstring>(part.Items().GetAt(index))!=label)++index;
+            if(index==part.Items().Size())part.Items().Append(box_value(label));
+            part.SelectedIndex(static_cast<int>(index));
+            auto splitVisibility=(next.processorMask&Split)?Visibility::Visible:Visibility::Collapsed;
+            split.Visibility(splitVisibility);part.Visibility(splitVisibility);
+            std::wstring hint;
+            fields.Visibility(target.isRoot?Visibility::Collapsed:Visibility::Visible);
+            apply.Visibility(target.isRoot?Visibility::Collapsed:Visibility::Visible);
+            bool canAdd=target.kind==L"directory"&&(next.formatEditable||next.compressionLevelEditable);
+            newPath.Visibility(canAdd?Visibility::Visible:Visibility::Collapsed);
+            if(next.formatLimitReason==L"wps-original-recovery")
+                hint=zh?L"原件恢复需要保留未处理的原始文件，当前不能开启压缩或加密。":
+                    L"Original recovery needs the original bytes. Compression and encryption are unavailable.";
+            else if(target.isRoot)hint=zh?L"请在完整设置中修改工作区默认值或添加路径规则。":
+                L"Open full settings to change workspace defaults or add a path rule.";
+            else if(next.formatBound){
+                hint=zh?L"为保证已有文件可以读回，此工作区不能切换压缩算法或加密方式。":
+                    L"Compression and encryption are fixed so existing files remain readable.";
+                if(next.compressionLevelEditable&&eff.compression!=L"off")
+                    hint+=zh?L"可调整此路径的压缩等级，重新连接后用于后续写入。":
+                        L" You can change the level for this path. Reconnect to use it for future writes.";
+                else if(eff.compression==L"off")
+                    hint+=zh?L"当前未启用压缩，没有可调整的等级。":L" Compression is off, so no level is available.";
+            }else if(!next.formatEditable)
+                hint=zh?L"此工作区不支持切换路径的存储格式。":L"This workspace cannot change the storage format by path.";
+            limit.Text(hstring(hint));limit.Visibility(hint.empty()?Visibility::Collapsed:Visibility::Visible);
+            clear.Visibility(level_only()&&!hasLevel?Visibility::Collapsed:Visibility::Visible);
+            clear.Content(box_value(hstring(level_only()?(zh?L"恢复继承的压缩等级":L"Inherit compression level"):
+                (zh?L"清除此路径自定义规则（恢复继承）":L"Clear custom rule (inherit)"))));
+            apply.Content(box_value(hstring(level_only()?(zh?L"保存等级":L"Save level"):
+                hasRule?(zh?L"保存规则":L"Save rule"):(zh?L"新建路径规则":L"Add path rule"))));
+            enable(true);
+        }
+    };
+    bool quick_processor_current(QuickProcessorForm const& form) const{
+        using cloudsync::shell_decisions::fold;
+        auto const& req=form.binding;
+        if(quitting||rebuilding||connection_transition()||form.connected!=(child!=nullptr)||
+           fold(active_folder_path().wstring())!=fold(req.workspace.wstring())||
+           fold(active_state_path().wstring())!=fold(req.state.wstring())||
+           fold(current_storage_config())!=fold(req.storageConfig))return false;
+        if(!form.connected)return savedWorkspaceConfigured;
+        if(form.generation!=shellGeneration||!form.pid||form.pid!=currentChildPid||WaitForSingleObject(child,0)!=WAIT_TIMEOUT)return false;
+        auto item=shell_target_state(req.target);
+        return item.included||item.rootSelected;
+    }
+    winrt::fire_and_forget quick_processor_ipc(Window win,std::shared_ptr<QuickProcessorForm> form,processor_policy_ui::CliRequest req){
         auto lifetime=get_strong();
-        winrt::apartment_context ui;
+        winrt::apartment_context apartment;
+        bool save=req.verb!=processor_policy_ui::CliVerb::Get;
+        bool zh=ui::chinese();
+        bool checkKey=save&&req.verb==processor_policy_ui::CliVerb::SetRule&&req.contentCrypt==L"on"&&!form->level_only();
+        bool needsKey=false;
+        processor_policy_ui::PolicySnapshot result;
+        try{
+            co_await winrt::resume_background();
+            if(checkKey){
+                auto key=processor_keys::query(req.storageConfig);
+                needsKey=key!=processor_keys::State::Ready&&key!=processor_keys::State::Unsupported&&key!=processor_keys::State::External;
+            }
+            if(!needsKey)result=processor_policy_ui::run_ipc(req);
+        }catch(...){result.success=false;}
+        try{co_await apartment;}catch(...){trace("quick processor: UI unavailable");co_return;}
+        if(quitting)co_return;
+        try{
+            form->busy=false;
+            if(quickPreprocWindow!=win){
+                if(save&&!result.success)processor_prompt(zh?L"无法确认路径规则是否已保存。请在前处理器设置中核对。":
+                    L"Couldn't confirm the saved rule. Check it in Preprocessors.");
+                if(save&&result.success&&quick_processor_current(*form))load_shell_policy();
+                co_return;
+            }
+            if(!quick_processor_current(*form)){
+                form->message(InfoBarSeverity::Warning,zh?L"同步范围或连接已改变。请重新打开此项目核对规则。":
+                    L"The scope or connection changed. Reopen the item to check its rule.");
+                co_return;
+            }
+            if(!result.success){
+                if(!save)form->effective.Text(zh?L"无法读取策略":L"Could not load policy");
+                if(save)form->enable(true);
+                form->message(InfoBarSeverity::Error,needsKey?
+                    (zh?L"请在完整设置中设置或恢复内容密钥。":L"Set up or restore the content key in full settings."):
+                    processor_policy_ui::friendly_error(result.failure));
+                co_return;
+            }
+            using cloudsync::shell_decisions::fold;
+            auto const& target=result.target;
+            if(!target.present||!target.existsLocally||fold(result.workspaceRoot)!=fold(req.workspace.wstring())||
+               fold((req.workspace/fs::path(target.relativePath)).wstring())!=fold(req.target)||
+               (save&&(fold(target.relativePath)!=fold(req.path)||target.kind!=req.kind))){
+                form->message(InfoBarSeverity::Warning,zh?L"无法核对所选项目。请重新选择文件或文件夹。":
+                    L"Couldn't verify the target. Select the file or folder again.");
+                co_return;
+            }
+            form->load(result);
+            publish_shell_policy(result);
+            if(save){
+                form->message(InfoBarSeverity::Success,result.executionScope==L"wps_storage_transforms"&&form->connected?
+                    (zh?L"规则已保存。重新连接后，后续写入将使用新设置。":L"Saved. Reconnect to use the new settings for future writes."):
+                    (zh?L"路径规则已保存。":L"Path rule saved."));
+                refresh_preprocessors_page();
+            }
+        }catch(...){
+            try{form->enable(false);form->message(InfoBarSeverity::Error,zh?L"无法核对当前规则，请在完整设置中刷新。":
+                L"Couldn't verify this rule. Refresh it in full settings.");}catch(...){trace("quick processor: could not show result");}
+        }
+    }
+    void save_quick_processor(Window const& win,std::shared_ptr<QuickProcessorForm> const& form,bool clear){
+        if(quickPreprocWindow!=win||form->busy||!(clear?form->clear:form->apply).IsEnabled())return;
+        bool zh=ui::chinese();
+        try{
+            if(!quick_processor_current(*form)){
+                form->enable(false);
+                form->message(InfoBarSeverity::Warning,zh?L"同步范围或连接已改变。请重新打开此项目。":
+                    L"The scope or connection changed. Reopen the item.");
+                return;
+            }
+            auto req=form->binding;
+            auto const& before=form->snapshot;
+            req.verb=clear&&!form->level_only()?processor_policy_ui::CliVerb::RemoveRule:processor_policy_ui::CliVerb::SetRule;
+            req.expectedRevision=before.policyRevision;req.expectedSplitRevision=before.splitRevision;
+            req.kind=before.target.kind;req.path=before.target.relativePath;
+            preserve_rule(req,before);
+            // Bound formats can only override the encoder strength. An
+            // inherited algorithm must stay inherited, even on reset.
+            if(before.compressionLevelEditable)req.compressionLevel=clear?-1:form->level->level;
+            if(!clear&&!form->level_only()){
+                if(form->compression.IsEnabled()){
+                    auto ci=form->compression.SelectedIndex();
+                    req.compression=ci==1?L"off":ci==2?L"zstd":ci==3?L"gzip":L"inherit";
+                }
+                if(form->crypt.IsEnabled()){
+                    auto ci=form->crypt.SelectedIndex();
+                    req.contentCrypt=ci==1?L"off":ci==2?L"on":L"inherit";
+                }
+                if(form->split.IsEnabled()){
+                    auto previous=req.splitMode;
+                    req.splitMode=processor_policy_ui::split_rule_token(form->split.SelectedIndex());
+                    req.hasSplitSizing=req.splitMode==L"rclone"||req.splitMode==L"openlist";
+                    if(req.hasSplitSizing){
+                        auto mib=std::stoull(std::wstring(unbox_value<hstring>(form->part.SelectedItem())));
+                        req.splitPartBytes=mib*processor_policy_ui::kMiB;
+                        req.splitThresholdBytes=std::max(req.splitPartBytes,previous==req.splitMode?
+                            req.splitThresholdBytes:processor_policy_ui::kDefaultSplitThresholdBytes);
+                    }
+                }
+            }
+            form->busy=true;form->enable(false);form->notice.IsOpen(false);
+            ++policySequence;
+            quick_processor_ipc(win,form,std::move(req));
+        }catch(...){
+            form->busy=false;form->enable(true);
+            form->message(InfoBarSeverity::Error,zh?L"无法提交路径规则，请检查设置。":L"Could not submit the path rule. Check the settings.");
+        }
+    }
+    void open_quick_preprocessor_window(std::wstring targetPath){
+        if(quitting)return;
+        try{
         if(quickPreprocWindow){try{quickPreprocWindow.Close();}catch(...){}quickPreprocWindow=nullptr;}
-        if(quickConflictWindow){try{quickConflictWindow.Close();}catch(...){}quickConflictWindow=nullptr;}
-        using Windows::UI::Color;
-
-        bool connected=child!=nullptr;
-        auto savedState=load_setting(L"State");
-        auto typedState=state?std::wstring(state.Text()):std::wstring{};
-        auto boundState=manual_exclusions_ui::bound_index_text(connected,savedState,typedState,activeState.wstring());
-        auto boundRoot=connected?activeRoot.wstring():load_setting(L"Root");
-        auto cfgPath=current_storage_config();
-
-        std::error_code ec;
-        bool isDir=fs::is_directory(fs::path(targetPath),ec)&&!ec;
         auto itemName=fs::path(targetPath).filename().wstring();
         if(itemName.empty())itemName=targetPath;
-
         Window win;
-        win.Title(hstring((ui::chinese()?L"透明预处理 — ":L"Transparent preprocessor — ")+itemName));
+        win.Title(hstring((ui::chinese()?L"前处理规则 — ":L"Preprocessor rule — ")+itemName));
         try{win.SystemBackdrop(MicaBackdrop());}catch(...){}
-        center_standalone_window(win,540,510);
+        try{fit_settings(win,540,620,true);}catch(...){center_standalone_window(win,540,620);}
         apply_window_icon(win);
         auto rootTheme=settings?settings_theme():ElementTheme::Light;
 
@@ -2393,9 +2681,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto headerGrid=Grid();headerGrid.ColumnSpacing(12);
         col_def(headerGrid,GridUnitType::Auto);col_def(headerGrid,GridUnitType::Star);
         auto iconBox=Border();iconBox.Width(42);iconBox.Height(42);iconBox.CornerRadius({10,10,10,10});
-        iconBox.Background(SolidColorBrush(Color{30,86,105,212}));
-        auto glyph=Controls::FontIcon();glyph.Glyph(isDir?L"\uE8B7":L"\uE8A5");glyph.FontSize(19);
-        glyph.Foreground(SolidColorBrush(Color{255,86,105,212}));
+        iconBox.Background(subtle_bg_brush(rootTheme));
+        auto glyph=Controls::FontIcon();glyph.Glyph(L"\uE713");glyph.FontSize(19);
+        glyph.Foreground(accent_brush(rootTheme));
         glyph.HorizontalAlignment(HorizontalAlignment::Center);glyph.VerticalAlignment(VerticalAlignment::Center);
         iconBox.Child(glyph);Grid::SetColumn(iconBox,0);headerGrid.Children().Append(iconBox);
 
@@ -2403,12 +2691,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto titleTxt=raw_text(hstring(itemName),16,true);titleTxt.TextTrimming(TextTrimming::CharacterEllipsis);
         auto relTxt=raw_subdued(hstring(targetPath),12);relTxt.TextTrimming(TextTrimming::CharacterEllipsis);
         auto effTxt=raw_subdued(hstring(ui::chinese()?L"正在读取当前生效策略…":L"Loading effective policy…"),12);
+        effTxt.TextWrapping(TextWrapping::Wrap);
         meta.Children().Append(titleTxt);meta.Children().Append(relTxt);meta.Children().Append(effTxt);
         Grid::SetColumn(meta,1);headerGrid.Children().Append(meta);
 
         auto headerCard=Border();headerCard.Padding({14,12,14,12});headerCard.CornerRadius({10,10,10,10});
-        headerCard.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,39,39,42}:Color{255,255,255,255}));
-        headerCard.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{60,255,255,255}:Color{30,0,0,0}));
+        headerCard.Background(card_bg_brush(rootTheme));
+        headerCard.BorderBrush(card_border_brush(rootTheme));
         headerCard.BorderThickness({1,1,1,1});headerCard.Child(headerGrid);
         Grid::SetRow(headerCard,0);rootGrid.Children().Append(headerCard);
 
@@ -2434,7 +2723,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
         auto splitBox=ComboBox();splitBox.HorizontalAlignment(HorizontalAlignment::Stretch);
         splitBox.Header(box_value(hstring(ui::chinese()?L"大文件分块":L"Large file chunking")));
-        for(auto const* l:{ui::chinese()?L"继承上级设置":L"Inherit parent",ui::chinese()?L"关闭分块":L"Off",ui::chinese()?L"开启分块":L"On"})
+        for(auto const* l:{ui::chinese()?L"继承上级设置":L"Inherit parent",ui::chinese()?L"关闭分块":L"Off",L"Rclone",L"OpenList"})
             splitBox.Items().Append(box_value(hstring(l)));
         splitBox.SelectedIndex(0);
 
@@ -2447,12 +2736,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto clearRuleBtn=Button();clearRuleBtn.Content(box_value(hstring(ui::chinese()?L"清除此路径自定义规则（恢复继承）":L"Clear custom rule (inherit)")));
         clearRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);clearRuleBtn.IsEnabled(false);
 
-        form.Children().Append(compBox);form.Children().Append(cryptBox);
+        auto compLevel=processor_policy_ui::CompressionLevelEditor::create(compBox,L"QuickCompressionLevel",true,true);
+        auto limit=raw_subdued(L"",13);limit.TextWrapping(TextWrapping::Wrap);limit.Visibility(Visibility::Collapsed);
+        auto fieldLayout=StackPanel();fieldLayout.Spacing(12);
+        fieldLayout.Children().Append(limit);fieldLayout.Children().Append(form);
+        auto newPath=Grid();newPath.ColumnSpacing(8);newPath.Visibility(Visibility::Collapsed);
+        col_def(newPath,GridUnitType::Star);col_def(newPath,GridUnitType::Auto);
+        auto subPath=TextBox();
+        subPath.PlaceholderText(ui::chinese()?L"子路径，如 归档/报表":L"Subpath, e.g. archive/reports");
+        Automation::AutomationProperties::SetName(subPath,ui::chinese()?L"子路径":L"Subpath");
+        auto addPath=Button();addPath.Content(box_value(hstring(ui::chinese()?L"编辑子路径…":L"Edit subpath…")));
+        Grid::SetColumn(addPath,1);newPath.Children().Append(subPath);newPath.Children().Append(addPath);
+        fieldLayout.Children().Append(newPath);
+        form.Children().Append(compBox);form.Children().Append(compLevel->body);form.Children().Append(cryptBox);
         form.Children().Append(splitBox);form.Children().Append(partBox);form.Children().Append(clearRuleBtn);
         auto formCard=Border();formCard.Padding({16,14,16,14});formCard.CornerRadius({10,10,10,10});
-        formCard.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,39,39,42}:Color{255,255,255,255}));
-        formCard.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{60,255,255,255}:Color{30,0,0,0}));
-        formCard.BorderThickness({1,1,1,1});formCard.Child(form);
+        formCard.Background(card_bg_brush(rootTheme));
+        formCard.BorderBrush(card_border_brush(rootTheme));
+        formCard.BorderThickness({1,1,1,1});formCard.Child(fieldLayout);
         auto formScroll=ScrollViewer();formScroll.Content(formCard);
         Grid::SetRow(formScroll,2);rootGrid.Children().Append(formScroll);
 
@@ -2462,139 +2763,97 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto fullBtn=Button();fullBtn.Content(box_value(hstring(ui::chinese()?L"打开完整设置…":L"Full settings…")));
         Grid::SetColumn(fullBtn,0);footer.Children().Append(fullBtn);
         auto applyBtn=Button();applyBtn.Content(box_value(hstring(ui::chinese()?L"一键应用":L"Apply")));
-        applyBtn.Style(Application::Current().Resources().Lookup(box_value(hstring(L"AccentButtonStyle"))).as<Style>());applyBtn.IsEnabled(false);
+        try{applyBtn.Style(Application::Current().Resources().Lookup(box_value(hstring(L"AccentButtonStyle"))).as<Style>());}catch(...){}
+        applyBtn.IsEnabled(false);
         Grid::SetColumn(applyBtn,2);footer.Children().Append(applyBtn);
         auto closeBtn=Button();closeBtn.Content(box_value(hstring(ui::chinese()?L"关闭":L"Close")));
         Grid::SetColumn(closeBtn,3);footer.Children().Append(closeBtn);
         Grid::SetRow(footer,3);rootGrid.Children().Append(footer);
 
+        auto editor=std::make_shared<QuickProcessorForm>();
+        editor->compression=compBox;editor->crypt=cryptBox;editor->split=splitBox;editor->part=partBox;
+        editor->level=compLevel;editor->effective=effTxt;editor->relative=relTxt;editor->limit=limit;
+        editor->apply=applyBtn;editor->clear=clearRuleBtn;editor->notice=noticeBar;editor->fields=form;editor->newPath=newPath;
+        editor->subPath=subPath;editor->addPath=addPath;
+        editor->enable(false);
         win.Content(rootGrid);
         quickPreprocWindow=win;
         apply_title_theme(win,rootTheme);
-        win.Closed([weak=get_weak(),win](auto&&,auto&&){if(auto self=weak.get();self&&self->quickPreprocWindow==win)self->quickPreprocWindow=nullptr;});
-        closeBtn.Click([win](auto&&,auto&&){try{win.Close();}catch(...){}});
-        fullBtn.Click([weak=get_weak(),win,targetPath](auto&&,auto&&){
-            if(auto self=weak.get()){try{win.Close();}catch(...){}self->open_preprocessors_tab(targetPath);}
+        auto weakWin=winrt::make_weak(win);
+        auto weakForm=std::weak_ptr<QuickProcessorForm>(editor);
+        // Keep the editor alive only while its window or a pending request owns it.
+        win.Closed([weak=get_weak(),weakWin,editor](auto&&,auto&&){
+            if(auto self=weak.get();self&&self->quickPreprocWindow==weakWin.get())self->quickPreprocWindow=nullptr;
+        });
+        closeBtn.Click([weakWin](auto&&,auto&&){try{if(auto w=weakWin.get())w.Close();}catch(...){}});
+        fullBtn.Click([weak=get_weak(),weakWin,targetPath](auto&&,auto&&){
+            if(auto self=weak.get())self->safe([self,weakWin,targetPath]{
+                self->open_preprocessors_tab(targetPath);
+                if(auto w=weakWin.get())w.Close();
+            });
+        });
+        addPath.Click([weak=get_weak(),weakWin,weakForm,subPath](auto&&,auto&&){
+            auto self=weak.get();auto e=weakForm.lock();auto w=weakWin.get();
+            if(!self||!e||!w||e->busy||self->quickPreprocWindow!=w)return;
+            self->safe([self,e,w,subPath]{
+                if(!self->quick_processor_current(*e)){
+                    e->message(InfoBarSeverity::Warning,ui::chinese()?L"同步范围已改变，请重新打开。":L"The scope changed. Reopen this folder.");
+                    return;
+                }
+                fs::path childPath(trim_copy(std::wstring(subPath.Text())));
+                if(childPath.empty()||childPath.has_root_path()||std::any_of(childPath.begin(),childPath.end(),
+                    [](auto const& part){return part==L"."||part==L".."||part.empty()||part.native().find(L':')!=std::wstring::npos;})){
+                    e->message(InfoBarSeverity::Warning,ui::chinese()?L"请输入当前目录下的相对子路径。":L"Enter a relative path inside this folder.");
+                    return;
+                }
+                // Only prefill the full editor. The owner resolves kind, scope
+                // and existing rules before the user chooses to save.
+                self->open_preprocessors_tab((fs::path(e->binding.target)/childPath).wstring());
+                w.Close();
+            });
+        });
+        auto save=[weak=get_weak(),weakWin,weakForm](bool clear){
+            auto self=weak.get();auto w=weakWin.get();auto uiForm=weakForm.lock();
+            if(self&&w&&uiForm)self->save_quick_processor(w,uiForm,clear);
+        };
+        applyBtn.Click([save](auto&&,auto&&){save(false);});
+        clearRuleBtn.Click([save](auto&&,auto&&){save(true);});
+        splitBox.SelectionChanged([weakForm](auto&&,auto&&){
+            if(auto e=weakForm.lock())e->part.IsEnabled(e->split.IsEnabled()&&e->split.SelectedIndex()>=2);
         });
         win.Activate();
-        SetForegroundWindow(hwnd(win));
+        auto handle=hwnd(win);
+        if(IsIconic(handle))ShowWindow(handle,SW_RESTORE);
+        BringWindowToTop(handle);SetForegroundWindow(handle);
 
+        bool connected=child!=nullptr;
+        auto savedState=load_setting(L"State");
+        auto typedState=state?std::wstring(state.Text()):std::wstring{};
+        auto boundState=manual_exclusions_ui::bound_index_text(connected,savedState,typedState,activeState.wstring());
+        auto boundRoot=connected?activeRoot.wstring():load_setting(L"Root");
         if(!boundState||boundRoot.empty()||(!connected&&!savedWorkspaceConfigured)){
             effTxt.Text(hstring(ui::chinese()?L"工作区尚未初始化":L"Workspace not initialized"));
-            noticeBar.Severity(InfoBarSeverity::Warning);
-            noticeBar.Message(hstring(ui::chinese()?L"请先完成并保存工作区设置，再为路径标记预处理规则。":L"Save workspace settings before applying path rules."));
-            noticeBar.IsOpen(true);
-            co_return;
+            editor->message(InfoBarSeverity::Warning,ui::chinese()?L"请先完成并保存工作区设置，再为路径添加规则。":
+                L"Save workspace settings before applying path rules.");
+            return;
         }
-
-        auto statePtr=std::make_shared<processor_policy_ui::PolicySnapshot>();
-        auto relKey=std::make_shared<std::wstring>();
-        auto applySnapshot=[compBox,cryptBox,splitBox,partBox,effTxt,relTxt,applyBtn,clearRuleBtn,statePtr,relKey](processor_policy_ui::PolicySnapshot const& snap){
-            *statePtr=snap;
-            auto const& eff=snap.target.present?snap.target.effective:snap.defaults;
-            std::wstring summary=(ui::chinese()?L"生效：压缩 ":L"Effective: comp ")+eff.compression+
-                (ui::chinese()?L" · 加密 ":L" · crypt ")+(eff.contentCrypt?L"on":L"off")+
-                (ui::chinese()?L" · 分块 ":L" · split ")+eff.splitMode;
-            effTxt.Text(hstring(summary));
-            if(snap.target.present&&!snap.target.relativePath.empty()){
-                *relKey=snap.target.relativePath;
-                relTxt.Text(hstring(snap.target.relativePath));
-            }
-            bool hasRule=false;
-            for(auto const& r:snap.rules){
-                if(!relKey->empty()&&r.path==*relKey){
-                    hasRule=true;
-                    compBox.SelectedIndex(r.compression==L"off"?1:r.compression==L"zstd"?2:r.compression==L"gzip"?3:0);
-                    cryptBox.SelectedIndex(r.contentCrypt==L"off"?1:r.contentCrypt==L"on"?2:0);
-                    splitBox.SelectedIndex(r.splitMode==L"off"?1:r.splitMode==L"on"?2:0);
-                    uint64_t mib=r.splitPartBytes/(1024ULL*1024ULL);
-                    for(int i=0;i<7;++i)if(kPartChoices[i]==mib)partBox.SelectedIndex(i);
-                    break;
-                }
-            }
-            bool editable=snap.success&&!snap.target.isRoot&&!relKey->empty();
-            applyBtn.IsEnabled(editable);
-            clearRuleBtn.IsEnabled(editable&&hasRule);
-        };
-
-        auto getReq=processor_policy_ui::CliRequest{};
-        getReq.surface=processor_policy_ui::Surface::OrdinaryWorkspace;
-        getReq.verb=processor_policy_ui::CliVerb::Get;
-        getReq.workspace=fs::path(boundRoot);
-        getReq.state=fs::path(*boundState);
-        getReq.storageConfig=cfgPath;
-        getReq.target=targetPath;
-
-        processor_policy_ui::PolicySnapshot initSnap;
-        co_await winrt::resume_background();
-        initSnap=processor_policy_ui::run_ipc(getReq);
-        co_await ui;
-        if(quitting||quickPreprocWindow!=win)co_return;
-        if(!initSnap.success){
-            effTxt.Text(hstring(ui::chinese()?L"无法读取策略":L"Could not load policy"));
-            noticeBar.Severity(InfoBarSeverity::Warning);
-            noticeBar.Message(hstring(processor_policy_ui::friendly_error(initSnap.failure)));
-            noticeBar.IsOpen(true);
-            co_return;
+        editor->binding.workspace=fs::path(boundRoot);
+        editor->binding.state=fs::path(*boundState);
+        editor->binding.storageConfig=current_storage_config();
+        editor->binding.target=targetPath;
+        editor->connected=connected;editor->generation=shellGeneration;editor->pid=currentChildPid;
+        if(!quick_processor_current(*editor)){
+            effTxt.Text(ui::chinese()?L"当前无法编辑":L"Editing unavailable");
+            editor->message(InfoBarSeverity::Warning,ui::chinese()?L"项目不在当前同步范围内，或连接正在改变。请检查工作区设置。":
+                L"The item is outside the active sync scope or the connection is changing. Check workspace settings.");
+            return;
         }
-        applySnapshot(initSnap);
-        if(initSnap.target.isRoot){
-            noticeBar.Severity(InfoBarSeverity::Informational);
-            noticeBar.Message(hstring(ui::chinese()?L"当前选中的是工作区根目录，请点击左下角「打开完整设置…」修改默认策略。":L"Selected item is the workspace root. Open full settings to edit workspace defaults."));
-            noticeBar.IsOpen(true);
+        editor->busy=true;
+        quick_processor_ipc(win,editor,editor->binding);
+        }catch(...){
+            processor_prompt(ui::chinese()?L"无法打开路径规则，请在前处理器设置中查看。":
+                L"Couldn't open this path rule. Check it in Preprocessors.");
         }
-
-        auto runMutation=[lifetime,ui,win,boundRoot,boundState,cfgPath,isDir,relKey,statePtr,applyBtn,clearRuleBtn,noticeBar,applySnapshot]
-                         (processor_policy_ui::CliVerb verb,std::wstring comp,std::wstring crypt,std::wstring split,uint64_t partMiB) mutable -> winrt::fire_and_forget {
-            applyBtn.IsEnabled(false);clearRuleBtn.IsEnabled(false);noticeBar.IsOpen(false);
-            processor_policy_ui::CliRequest req;
-            req.surface=processor_policy_ui::Surface::OrdinaryWorkspace;
-            req.verb=verb;
-            req.workspace=fs::path(boundRoot);
-            req.state=fs::path(*boundState);
-            req.storageConfig=cfgPath;
-            req.expectedRevision=statePtr->policyRevision;
-            req.expectedSplitRevision=statePtr->splitRevision;
-            req.kind=isDir?L"directory":L"file";
-            req.path=*relKey;
-            req.compression=std::move(comp);
-            req.contentCrypt=std::move(crypt);
-            req.splitMode=std::move(split);
-            if(verb==processor_policy_ui::CliVerb::SetRule&&req.splitMode==L"on"){
-                req.hasSplitSizing=true;
-                req.splitPartBytes=partMiB*1024ULL*1024ULL;
-                req.splitThresholdBytes=std::max(req.splitPartBytes,processor_policy_ui::kDefaultSplitThresholdBytes);
-            }
-            processor_policy_ui::PolicySnapshot res;
-            co_await winrt::resume_background();
-            res=processor_policy_ui::run_ipc(req);
-            co_await ui;
-            if(lifetime->quitting||lifetime->quickPreprocWindow!=win)co_return;
-            if(!res.success){
-                noticeBar.Severity(InfoBarSeverity::Error);
-                noticeBar.Message(hstring(processor_policy_ui::friendly_error(res.failure)));
-                noticeBar.IsOpen(true);
-                applyBtn.IsEnabled(true);clearRuleBtn.IsEnabled(true);
-                co_return;
-            }
-            applySnapshot(res);
-            noticeBar.Severity(InfoBarSeverity::Success);
-            noticeBar.Message(hstring(ui::chinese()?L"透明预处理规则已保存并即时生效。":L"Transparent preprocessor rule saved."));
-            noticeBar.IsOpen(true);
-            lifetime->refresh_preprocessors_page();
-        };
-
-        applyBtn.Click([compBox,cryptBox,splitBox,partBox,runMutation](auto&&,auto&&) mutable {
-            int ci=compBox.SelectedIndex(),ri=cryptBox.SelectedIndex(),si=splitBox.SelectedIndex(),pi=partBox.SelectedIndex();
-            std::wstring comp=ci==1?L"off":ci==2?L"zstd":ci==3?L"gzip":L"inherit";
-            std::wstring crypt=ri==1?L"off":ri==2?L"on":L"inherit";
-            std::wstring split=si==1?L"off":si==2?L"on":L"inherit";
-            uint64_t partMiB=(pi>=0&&pi<7)?kPartChoices[pi]:256ULL;
-            runMutation(processor_policy_ui::CliVerb::SetRule,comp,crypt,split,partMiB);
-        });
-        clearRuleBtn.Click([runMutation](auto&&,auto&&) mutable {
-            runMutation(processor_policy_ui::CliVerb::RemoveRule,L"inherit",L"inherit",L"inherit",256ULL);
-        });
     }
     void open_preprocessors_tab(std::wstring targetPath=L""){
         if(quitting||rebuilding)return;
@@ -2607,17 +2866,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool has_sync_attention() const noexcept{
         return panelStatusState==state_permanent_error||panelStatusState==state_error||panelStatusState==state_conflict;
     }
+#include "shell_actions_ui.h"
+#include "transfer_settings_ui.h"
+#include "transfer_pressure_ui.h"
+#include "extension_rules_ui.h"
+#include "sync_recovery_ui.h"
+#include "sync_conflict_ui.h"
+
     void update_settings_status_infobar(){
         if(!settingsStatusInfoBar)return;
+        refresh_recovery_button();
         const bool syncAttn=has_sync_attention();
         const bool opErr=settingsStatusKind==2&&!settingsOperationMessage.empty();
+        if(can_decide_missing()&&!restoreOffer.uploads){
+            settingsStatusInfoBar.Severity(panelStatusState==state_permanent_error?InfoBarSeverity::Error:InfoBarSeverity::Warning);
+            settingsStatusInfoBar.Title(hstring(restoreOffer.question(ui::chinese())));
+            settingsStatusInfoBar.Message(hstring(restoreOffer.description(ui::chinese())));
+            settingsStatusInfoBar.IsOpen(true);
+            settingsStatusInfoBar.Visibility(Visibility::Visible);
+            return;
+        }
         if(conflictDecisionWpsAttention==wps_watch_ui::Attention::Reconcile){
             auto shownTitle=ui::tr(panelStatusTitle);
-            settingsStatusInfoBar.Severity(InfoBarSeverity::Warning);
+            settingsStatusInfoBar.Severity(InfoBarSeverity::Error);
             settingsStatusInfoBar.Title(hstring(shownTitle));
-            settingsStatusInfoBar.Message(hstring(ui::chinese()
-                ?L"此工作区同步已暂停，请在下方「待处理项」卡片中查看受影响文件并一键处理。"
-                :L"Sync is paused. Inspect affected files and resolve them in the Pending items card below."));
+            settingsStatusInfoBar.Message(hstring(sync_recovery::summary(currentSyncIssue==sync_recovery::Issue::Unknown?
+                sync_recovery::Issue::Reconcile:currentSyncIssue,ui::chinese())));
             settingsStatusInfoBar.IsOpen(true);
             settingsStatusInfoBar.Visibility(Visibility::Visible);
             return;
@@ -2625,9 +2899,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(syncAttn){
             auto shownTitle=ui::tr(panelStatusTitle),shownDetail=ui::tr(panelStatusDetail);
             auto [cleanMessage,techDetail]=split_diagnostic_copy(shownDetail);
-            settingsStatusInfoBar.Severity(panelStatusState==state_conflict?InfoBarSeverity::Warning:InfoBarSeverity::Error);
+            settingsStatusInfoBar.Severity(panelStatusState==state_permanent_error?InfoBarSeverity::Error:InfoBarSeverity::Warning);
             settingsStatusInfoBar.Title(hstring(shownTitle));
             auto displayMsg=cleanMessage.empty()?(ui::chinese()?L"请查看详情以了解原因与建议操作。":L"View details for the cause and recommended next steps."):capped_text(cleanMessage,320);
+            if(currentSyncIssue==sync_recovery::Issue::Upload||currentSyncIssue==sync_recovery::Issue::UploadMetadata)
+                displayMsg=sync_recovery::summary(currentSyncIssue,ui::chinese());
             settingsStatusInfoBar.Message(hstring(displayMsg));
             settingsStatusInfoBar.IsOpen(true);
             settingsStatusInfoBar.Visibility(Visibility::Visible);
@@ -2665,8 +2941,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             panelErrorDetailsBtn.Visibility(showPanelDetails?Visibility::Visible:Visibility::Collapsed);
         }
     }
+    void open_recovery_destination(sync_recovery::Destination destination){
+        using Target=sync_recovery::Destination;
+        switch(destination){
+        case Target::Folder:open_folder();break;
+        case Target::Settings:open_current_connection_settings();break;
+        case Target::Preprocessors:open_preprocessors_tab();break;
+        case Target::Pending:{
+            show_settings(0);
+            if(!conflictDecisionCard||conflictDecisionCard.Visibility()!=Visibility::Visible){
+                open_activity();
+                break;
+            }
+            auto target=winrt::make_weak(conflictDecisionCard);
+            settings.DispatcherQueue().TryEnqueue([target]{if(auto card=target.get())card.StartBringIntoView();});
+            break;
+        }
+        case Target::Activity:open_activity();break;
+        }
+    }
     winrt::fire_and_forget show_sync_diagnostics_dialog(){
         if(quitting||rebuilding||modalDialogOpen||!settings)co_return;
+        if(can_decide_missing()&&!restoreOffer.uploads){review_missing_decision();co_return;}
+        if(can_review_files()&&!restoreOffer.uploads){review_file_conflicts();co_return;}
         ModalDialogGuard modal{modalDialogOpen};
         if(!modal)co_return;
         auto lifetime=get_strong();
@@ -2680,13 +2977,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto [cleanOp,techOp]=split_diagnostic_copy(rawOpDetail);
             std::wstring plainText;
             if(has_sync_attention()&&!cleanSync.empty())plainText=cleanSync;
-            if(!cleanOp.empty()&&cleanOp!=plainText){if(!plainText.empty())plainText+=L"\n\n";plainText+=cleanOp;}
+            if(!cleanOp.empty()&&cleanOp!=plainText&&!(has_sync_attention()&&settingsOperationMessage==wpsPassMessage)){if(!plainText.empty())plainText+=L"\n\n";plainText+=cleanOp;}
             if(plainText.empty()&&!cleanSync.empty())plainText=cleanSync;
             if(plainText.empty())plainText=ui::chinese()?L"请检查网络连接、登录状态和同步目录权限后重试。":L"Check your network connection, sign-in status, and sync folder permissions before retrying.";
 
+            using Issue=sync_recovery::Issue;
+            using Target=sync_recovery::Destination;
+            const bool zh=ui::chinese();
+            const auto capturedProfile=profileId;
+            const auto capturedChild=child;
+            const auto issue=has_sync_attention()?currentSyncIssue:sync_recovery::symptom(rawOpDetail);
+            const auto guidance=sync_recovery::advice(issue);
+            auto destination=guidance.destination;
+            if(destination==Target::Pending&&(!conflictDecisionCard||conflictDecisionCard.Visibility()!=Visibility::Visible))
+                destination=Target::Activity;
+            if(destination==Target::Folder&&!child)destination=Target::Settings;
+            const bool agentCrashed=!child&&agent_exit::abnormal(agentExit.code);
             std::wostringstream diag;
             diag<<L"Workspace: "<<profileId<<L" ("<<current_mode_label()<<L")\n";
             diag<<L"Status: "<<shownTitle<<L"\n";
+            if(agentCrashed)diag<<agentExit.technical()<<L"\n";
             if(!techSync.empty())diag<<techSync<<L"\n";
             if(!rawSyncDetail.empty()&&rawSyncDetail!=cleanSync)diag<<L"Detail: "<<rawSyncDetail<<L"\n";
             if(!rawOpDetail.empty())diag<<L"Operation error: "<<rawOpDetail<<L"\n";
@@ -2715,15 +3025,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             dialog.XamlRoot(rootEl.XamlRoot());
             dialog.RequestedTheme(rootEl.ActualTheme());
             dialog.Title(box_value(hstring(shownTitle.empty()?ui::tr(L"View details"):shownTitle)));
-            const bool canReconnect=!child&&!connection_transition()&&!workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&savedWorkspaceConfigured;
-            const bool canSyncNow=child&&!paused&&pauseTransition==PauseTransition::Idle&&!sync_protectively_held()&&!connection_transition()&&panelStatusTitle!=L"Disconnecting";
-            if(canReconnect){
-                dialog.PrimaryButtonText(hstring(ui::chinese()?L"重试连接":L"Retry connection"));
-            }else if(canSyncNow){
-                dialog.PrimaryButtonText(ui::htr(L"Retry now"));
-            }
+            const auto action=current_recovery_fix();
+            const auto signal=restoreOffer.token;
+            const auto actionLabel=sync_recovery::fix_label(action,zh,restoreOffer.count);
+            const auto navigationLabel=hstring(destination==Target::Pending?(zh?L"查看待处理项":L"Pending items"):
+                destination==Target::Folder?(zh?L"打开文件夹":L"Open folder"):
+                destination==Target::Settings?(zh?L"工作区设置":L"Workspace settings"):
+                destination==Target::Preprocessors?(zh?L"前处理器":L"Preprocessors"):
+                (zh?L"查看活动记录":L"View activity"));
+            if(!actionLabel.empty()){
+                dialog.PrimaryButtonText(hstring(actionLabel));
+                if(action!=sync_recovery::Fix::Review)dialog.SecondaryButtonText(navigationLabel);
+            }else dialog.PrimaryButtonText(navigationLabel);
             dialog.CloseButtonText(ui::htr(L"Close"));
-            dialog.DefaultButton((canReconnect||canSyncNow)?ContentDialogButton::Primary:ContentDialogButton::Close);
+            dialog.DefaultButton(ContentDialogButton::Primary);
 
             auto body=StackPanel();body.Spacing(12);
             auto explanation=raw_text(hstring(plainText),14);
@@ -2731,6 +3046,44 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             explanation.IsTextSelectionEnabled(true);
             body.Children().Append(explanation);
 
+            auto addSection=[&](wchar_t const* heading,std::wstring_view text,wchar_t const* id){
+                auto section=StackPanel();section.Spacing(4);
+                section.Children().Append(raw_text(hstring(heading),14,true));
+                auto content=raw_text(hstring(text),14);
+                content.TextWrapping(TextWrapping::Wrap);content.IsTextSelectionEnabled(true);
+                Automation::AutomationProperties::SetAutomationId(content,hstring(id));
+                section.Children().Append(content);
+                body.Children().Append(section);
+            };
+            if(auto hint=sync_recovery::fix_hint(action,zh);!hint.empty()&&action!=sync_recovery::Fix::Verify)
+                addSection(zh?L"一键处理":L"Quick action",hint,L"SyncRecoveryActionHint");
+            if(agentCrashed&&issue==Issue::Connection)
+                addSection(zh?L"建议处理步骤":L"What to do",zh?
+                    L"请重新连接工作区。如果再次中断，请复制下方技术详情并记录应用版本。":
+                    L"Reconnect the workspace. If it stops again, copy the technical details below and note the app version.",L"SyncRecoverySteps");
+            else addSection(zh?L"建议处理步骤":L"What to do",guidance.text(zh),L"SyncRecoverySteps");
+            auto addItems=[&](wchar_t const* heading,std::vector<std::wstring> const& items,wchar_t const* id){
+                if(items.empty())return;
+                std::wstring lines;
+                for(auto const& path:items){
+                    if(!lines.empty())lines+=L"\n";
+                    lines+=path;
+                }
+                addSection(heading,lines,id);
+            };
+            // Keep paths out of copied technical diagnostics. A concurrent
+            // directory warning is independent of any unconfirmed upload.
+            if(has_sync_attention()){
+                addItems(zh?L"待核对的上传":L"Unconfirmed uploads",affectedItems.uploads,L"SyncPendingPaths");
+                if(!affectedItems.uploads.empty()&&issue!=Issue::Upload&&issue!=Issue::UploadMetadata)
+                    addSection(zh?L"如何核对上传":L"How to check uploads",sync_recovery::advice(Issue::Upload).text(zh),L"SyncUploadSteps");
+                if(!can_decide_missing())addItems(zh?L"本地找不到的项目":L"Missing from this PC",affectedItems.missing,L"SyncRetainedPaths");
+                if(!can_decide_missing()&&!affectedItems.missing.empty()&&issue!=Issue::WpsRetained)
+                    addSection(zh?L"是否删除":L"Deletion choices",sync_recovery::advice(Issue::WpsRetained).text(zh),L"SyncRetainedSteps");
+                if(!can_review_files())addItems(zh?L"冲突项目":L"Conflicts",affectedItems.conflicts,L"SyncConflictPaths");
+                if(!can_review_files()&&!affectedItems.conflicts.empty()&&issue!=Issue::Conflict)
+                    addSection(zh?L"如何处理冲突":L"How to resolve conflicts",sync_recovery::advice(Issue::Conflict).text(zh),L"SyncConflictSteps");
+            }
             auto techExpander=Expander();
             techExpander.Header(box_value(ui::htr(L"Technical details")));
             techExpander.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -2739,7 +3092,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto techText=raw_subdued(hstring(diagText),12);
             techText.TextWrapping(TextWrapping::Wrap);
             techText.IsTextSelectionEnabled(true);
-            techExpander.Content(techText);
+            if(agentCrashed){
+                auto technical=StackPanel();technical.Spacing(8);
+                technical.Children().Append(techText);
+                auto openDumps=button(zh?L"打开本机崩溃转储文件夹":L"Open local crash dump folder");
+                Automation::AutomationProperties::SetAutomationId(openDumps,L"SyncOpenCrashDumps");
+                auto feedback=raw_subdued(zh?L"转储可能包含敏感信息。CloudSync 不会自动上传。":
+                    L"Dumps can contain sensitive information. CloudSync does not upload them automatically.",12);
+                feedback.TextWrapping(TextWrapping::Wrap);
+                openDumps.Click([weak=winrt::make_weak(feedback)](auto&&,auto&&){
+                    try{
+                        PWSTR local=nullptr;
+                        const auto hr=SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_DONT_VERIFY,nullptr,&local);
+                        std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> release(local,&CoTaskMemFree);
+                        if(SUCCEEDED(hr)&&local&&*local){
+                            const auto folder=fs::path(local)/L"CloudSync"/L"CrashDumps";
+                            const auto attributes=GetFileAttributesW(folder.c_str());
+                            if(attributes!=INVALID_FILE_ATTRIBUTES&&(attributes&FILE_ATTRIBUTE_DIRECTORY)&&
+                               !(attributes&FILE_ATTRIBUTE_REPARSE_POINT)&&
+                               reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32)return;
+                        }
+                    }catch(...){}
+                    if(auto text=weak.get())text.Text(ui::chinese()?L"本机尚无可打开的转储文件夹。Windows 可能未生成转储，或将其保存在其他位置。":
+                        L"The local dump folder is unavailable. Windows may not have created a dump or may have saved it elsewhere.");
+                });
+                technical.Children().Append(openDumps);technical.Children().Append(feedback);
+                techExpander.Content(technical);
+            }else techExpander.Content(techText);
             body.Children().Append(techExpander);
 
             auto copyRow=StackPanel();copyRow.Orientation(Orientation::Horizontal);copyRow.Spacing(8);
@@ -2754,9 +3133,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
             dialog.Content(dialog_scroll(body,rootEl,400.0));
             auto result=co_await dialog.ShowAsync();
-            if(result==ContentDialogResult::Primary&&!quitting&&!rebuilding){
-                if(canReconnect)safe([this]{launch();},true);
-                else if(canSyncNow)safe([this]{sync_now();});
+            if(quitting||rebuilding||capturedProfile!=profileId||capturedChild!=child)co_return;
+            if(result==ContentDialogResult::Primary&&!actionLabel.empty()){
+                // Let the diagnostic dialog's modal guard unwind first. A
+                // subsequent sign-in may need its own guarded settings dialog.
+                settings.DispatcherQueue().TryEnqueue([weak=get_weak(),capturedProfile,capturedChild,action,signal]{
+                    if(auto self=weak.get();self&&capturedProfile==profileId&&capturedChild==self->child)
+                        self->safe([self,action,signal]{self->run_recovery_fix(action,signal);});
+                });
+            }else if(result==ContentDialogResult::Secondary||result==ContentDialogResult::Primary){
+                safe([this,destination]{open_recovery_destination(destination);});
             }
         }catch(hresult_error const&){}
     }
@@ -2808,11 +3194,94 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto target=winrt::make_weak(activityExpander);
         settings.DispatcherQueue().TryEnqueue([target]{if(auto view=target.get())view.StartBringIntoView();});
     }
-    void balloon(std::wstring const& title,std::wstring const& message,DWORD flags,cs_notice::Kind kind=cs_notice::Kind::attention){
-        if(smoke||quitting||!trayAdded||(flags==NIIF_INFO?!notifyCompleteSaved:!notifyErrorSaved))return;NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_INFO;n.dwInfoFlags=flags;
-        auto shownTitle=ui::tr(title),shownMessage=ui::tr(message);
-        if(notices.show(trayWindow,flags==NIIF_INFO?cs_notice::Kind::complete:kind,ui::chinese(),shownTitle,shownMessage))return;
-        wcsncpy_s(n.szInfoTitle,shownTitle.c_str(),_TRUNCATE);wcsncpy_s(n.szInfo,shownMessage.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
+    bool show_app_notification(std::wstring const& title,std::wstring const& message,
+            cs_notice::Kind kind=cs_notice::Kind::attention,std::optional<cs_notice::SyncIssue> issue={},
+            unsigned removable=0,unsigned total=0,bool silent=false,std::wstring const& repairLabel={}){
+        if(smoke||quitting||!trayWindow||(kind==cs_notice::Kind::complete?!notifyCompleteSaved:!notifyErrorSaved))return false;
+        auto caption=ui::tr(title);
+        if(profileId!=L"default"&&(cs_notice::is_recovery(kind)||cs_notice::is_file_choice(kind)||cs_notice::is_missing(kind)||kind==cs_notice::Kind::pressure))
+            caption=sync_recovery::short_name(workspace_label(profileId),20)+L" · "+caption;
+        if(notices.show(trayWindow,kind,ui::chinese(),caption,ui::tr(message),issue,removable,total,silent,repairLabel))return true;
+        if(!notices.reported.changed(notices.phase,notices.failure))return false;
+        const bool zh=ui::chinese();
+        const auto hint=notices.phase==cs_notice::FailureStage::Elevated?
+            (zh?L"以管理员身份运行时无法使用 Windows 交互通知。请从开始菜单正常打开 CloudSync。":
+                L"Windows interactive notifications are unavailable when elevated. Open CloudSync normally from Start."):
+            notices.phase==cs_notice::FailureStage::Settings&&notices.failure==E_ACCESSDENIED?
+            (zh?L"系统已关闭应用通知。可在 Windows 通知设置中允许 CloudSync 发送通知。":
+                L"Notifications are off. Allow CloudSync in Windows notification settings."):
+            (zh?L"Windows 未能显示通知。可在 CloudSync 中处理。":
+                L"Windows could not display this notification. Use CloudSync to take action.");
+        wchar_t code[16]{};
+        swprintf_s(code,L"0x%08X",static_cast<unsigned>(notices.failure));
+        add_log(std::wstring(hint)+L" ["+std::wstring(cs_notice::failure_stage(notices.phase))+L" "+code+L"]");
+        return false;
+    }
+    // A background rescan temporarily clears the displayed offers. Retain a
+    // click only until the next terminal state, for the exact original route.
+    struct ReviewClick {WPARAM verb{};LPARAM route{};ULONGLONG expires{};};
+    ReviewClick missingClick{},conflictClick{},recoveryClick{};
+    void flush_review_clicks(){
+        if(panelStatusState==state_syncing||quitting||rebuilding)return;
+        auto forward=[this](ReviewClick& pending,LPARAM route){
+            auto click=pending;
+            pending={};
+            if(route&&route==click.route&&GetTickCount64()<click.expires)
+                SendMessageW(trayWindow,cs_notice::action_message,click.verb,route);
+        };
+        forward(missingClick,notices.decisionToken);
+        forward(conflictClick,notices.conflictToken);
+        forward(recoveryClick,notices.verifyToken);
+    }
+    bool verifyingUploads=false;
+    std::wstring recoveryNoticeSignal;
+    sync_recovery::Fix recoveryNoticeFix=sync_recovery::Fix::None;
+    void forget_recovery_notice(){
+        notices.forget_recovery();
+        recoveryNoticeSignal.clear();
+        recoveryNoticeFix=sync_recovery::Fix::None;
+    }
+    void notify_sync_issue(cs_notice::SyncIssue issue,std::wstring const& title,std::wstring const& body){
+        if(!notifyError.IsOn()||!notifyErrorSaved)return;
+        using Fix=sync_recovery::Fix;
+        auto fix=current_recovery_fix();
+        auto kind=cs_notice::Kind::attention;
+        if(fix==Fix::Verify&&restoreOffer.uploads)kind=cs_notice::Kind::upload_check;
+        else if(fix==Fix::Retry)kind=cs_notice::Kind::retry_sync;
+        else if(fix!=Fix::None&&fix!=Fix::Restore&&fix!=Fix::Verify)
+            kind=cs_notice::Kind::repair;
+        if(kind==cs_notice::Kind::attention){
+            forget_recovery_notice();
+            show_app_notification(title,body,kind,issue);
+            return;
+        }
+        // Keep the action usable in notification history across retries. A
+        // replacement gets a new live route without sounding another alert.
+        const bool refresh=notices.verifyToken&&(fix!=recoveryNoticeFix||recoveryNoticeSignal!=restoreOffer.token);
+        recoveryNoticeFix=fix;
+        recoveryNoticeSignal=restoreOffer.token;
+        show_app_notification(title,body,kind,issue,0,0,refresh,sync_recovery::fix_label(fix,ui::chinese()));
+    }
+    void handle_recovery_notification(cs_notice::Action action){
+        using Fix=sync_recovery::Fix;
+        if(quitting||rebuilding||modalDialogOpen||recoveryNoticeFix!=current_recovery_fix()||
+           recoveryNoticeSignal!=restoreOffer.token)return;
+        if(action==cs_notice::Action::details){
+            show_settings(0);
+            show_sync_diagnostics_dialog();
+            return;
+        }
+        if((action==cs_notice::Action::verify&&recoveryNoticeFix==Fix::Verify)||
+           (action==cs_notice::Action::retry&&recoveryNoticeFix==Fix::Retry)||
+           (action==cs_notice::Action::repair&&recoveryNoticeFix!=Fix::None&&recoveryNoticeFix!=Fix::Restore&&
+            recoveryNoticeFix!=Fix::Verify&&recoveryNoticeFix!=Fix::Retry)){
+            auto fix=recoveryNoticeFix;
+            auto signal=recoveryNoticeSignal;
+            forget_recovery_notice();
+            if(fix==Fix::Capacity||fix==Fix::Inspect||fix==Fix::Review||fix==Fix::Configure||
+               fix==Fix::Processors||fix==Fix::SignIn)show_settings(0);
+            run_recovery_fix(fix,signal);
+        }
     }
     static wchar_t const* taskbar_overlay_description(int icon){
         switch(icon){
@@ -2849,14 +3318,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     TransferSummary current_transfer_progress(std::optional<TransferDirection> direction=std::nullopt) const{
         TransferSummary result;result.active=transferOverflow&&(!direction||*direction==TransferDirection::Unknown);result.known=!transferOverflow;
-        for(auto const& [path,transfer]:activeTransfers){
-            if(direction&&*direction!=transfer.direction)continue;
+        std::set<std::wstring_view> files;
+        auto add=[&](std::wstring const& path,TransferRecord const& transfer){
+            if(direction&&*direction!=transfer.direction)return;
+            files.insert(path);
             result.active=true;
-            if(!transfer.known||~uint64_t{0}-result.done<transfer.done||~uint64_t{0}-result.total<transfer.total){result.known=false;continue;}
+            if(!transfer.known||~uint64_t{0}-result.done<transfer.done||~uint64_t{0}-result.total<transfer.total){result.known=false;return;}
             result.done+=transfer.done;result.total+=transfer.total;
             result.reuseKnown=result.reuseKnown&&transfer.reuseKnown;
-            if(result.reuseKnown)result.reused+=transfer.reused; // each contribution is bounded by done
-        }
+            if(result.reuseKnown)result.reused+=transfer.reused;
+        };
+        for(auto const& [path,transfer]:activeTransfers)add(path,transfer);
+        for(auto const& [id,op]:cacheTransfers)add(op.path,op.record);
+        result.files=files.size();
         result.zeroTotal=result.active&&result.known&&result.total==0;
         if(!result.active||result.total==0)result.known=false;
         return result;
@@ -3000,7 +3474,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             detailBlock.Text(label);Automation::AutomationProperties::SetHelpText(bar,label);
             ToolTipService::SetToolTip(detailBlock,box_value(label));return;
         }
-        bool active=transfer.active;bool uncertain=!transfer.known;bool stopped=paused||state_stops_transfer(panelStatusState);
+        bool active=transfer.active;bool uncertain=!transfer.known;bool stopped=cacheTransfers.empty()&&(paused||state_stops_transfer(panelStatusState));
         detailBlock.Visibility(active?Visibility::Visible:Visibility::Collapsed);
         bar.Visibility(active&&(!uncertain||!stopped)?Visibility::Visible:Visibility::Collapsed);
         bar.IsIndeterminate(active&&uncertain&&!stopped);
@@ -3008,16 +3482,36 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         bar.Value(percentage);
         bar.Foreground(panelStatusState==state_permanent_error?critical_brush(theme):panelStatusState==state_conflict?warning_brush(theme):paused||panelStatusState==state_error?subdued_brush(theme):accent_brush(theme));
         auto prefix=paused?L"Paused transfers: ":stopped?L"Transfer progress before interruption: ":L"Active transfers: ";
-        auto quantity=[stopped](auto const& part){
-            if(part.known){auto value=size_text(part.done)+L" / "+size_text(part.total);if(!stopped&&part.done==part.total)value+=L" · "+std::wstring(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");return value;}
-            if(part.zeroTotal)return stopped?size_text(0):size_text(0)+L" · "+(ui::chinese()?L"等待传输结果":L"Waiting for transfer result");
-            return ui::tr(L"total size not reported");
+        auto quantity=[stopped,wps=current_wps_diagnostic_child()](auto const& part,std::optional<TransferDirection> direction=std::nullopt){
+            if(!part.known&&!part.zeroTotal)return ui::tr(L"total size not reported");
+            auto value=part.known?size_text(part.done)+L" / "+size_text(part.total):size_text(0);
+            // The final body byte is not a commit. Explain the wait once on the WPS direction row.
+            if(!stopped&&(!part.known||part.done==part.total)&&(!wps||direction.has_value())){
+                value+=L" · ";
+                if(wps&&direction==TransferDirection::Upload)
+                    value+=ui::chinese()?L"等待 WPS 确认上传结果":L"Waiting for WPS upload confirmation";
+                else value+=ui::chinese()?L"等待传输结果":L"Waiting for transfer result";
+            }
+            return value;
         };
-        auto label=ui::tr(prefix)+quantity(transfer);
+        const bool zh=ui::chinese();
+        auto fileCount=[zh](size_t n){return std::to_wstring(n)+(zh?L" 个文件":n==1?L" file":L" files");};
+        std::wstring label;
+        auto append=[&](std::wstring row){if(!label.empty())label+=L"\n";label+=row;};
+        if(cacheTransfers.empty())append(ui::tr(prefix)+quantity(transfer));
+        for(auto direction:{TransferDirection::Hydrate,TransferDirection::Dehydrate}){
+            auto part=current_transfer_progress(direction);
+            if(!part.active)continue;
+            const bool fetch=direction==TransferDirection::Hydrate;
+            std::wstring row=fetch?(zh?L"按需下载":L"On-demand download"):(zh?L"释放空间":L"Freeing up space");
+            row+=L" · "+fileCount(part.files);
+            if(fetch&&part.known)row+=L" · "+size_text(part.done)+L" / "+size_text(part.total);
+            append(row);
+        }
         for(auto const& [direction,key]:std::array<std::pair<TransferDirection,wchar_t const*>,3>{{{TransferDirection::Upload,L"Upload: "},{TransferDirection::Download,L"Download: "},{TransferDirection::Unknown,L"Direction not reported: "}}}){
             auto part=current_transfer_progress(direction);
             if(part.active){
-                label+=L"\n"+ui::tr(key)+quantity(part);
+                append(ui::tr(key)+(part.files>1?fileCount(part.files)+L" · ":std::wstring{})+quantity(part,direction));
                 if(part.known&&part.reuseKnown&&part.reused){
                     label+=ui::chinese()?L"\n本次传输 ":L"\nTransferred this attempt ";
                     label+=size_text(part.done-part.reused);
@@ -3032,14 +3526,38 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void render_panel_transfer(){render_transfer_surface(panelTransferBar,panelTransferDetail,panelNativeActivityLabel,panel_theme());}
     void render_settings_transfer(){render_transfer_surface(settingsTransferBar,settingsTransferDetail,settingsNativeActivityLabel,settings_theme());}
-    void render_current_transfers(){++uiTransferRenderCount;render_panel_transfer();render_settings_transfer();apply_taskbar_progress();}
+    void render_cache_heading(){
+        bool visible=!cacheTransfers.empty()&&panelStatusState==state_synced&&!paused&&!detaching&&!quitting;
+        if(!visible&&!showingCacheStatus)return;
+        showingCacheStatus=visible;
+        if(!visible&&panelStatusState!=state_synced)return;
+        auto heading=ui::tr(panelStatusTitle);
+        auto description=ui::tr(panelStatusDetail);
+        if(visible){
+            const bool zh=ui::chinese();
+            const auto fetch=current_transfer_progress(TransferDirection::Hydrate);
+            const auto release=current_transfer_progress(TransferDirection::Dehydrate);
+            heading=fetch.active&&release.active?(zh?L"正在更新本地文件":L"Updating local files"):
+                fetch.active?(zh?L"正在按需下载":L"Downloading on demand"):(zh?L"正在释放空间":L"Freeing up space");
+            auto const& path=cacheTransfers.begin()->second.path;
+            description=path.substr(path.find_last_of(L"/\\")+1);
+            size_t count=current_transfer_progress().files;
+            if(count>1)description+=zh?L" 等 "+std::to_wstring(count)+L" 个文件":L" and "+std::to_wstring(count-1)+L" more";
+        }
+        if(status)status.Text(hstring(heading));
+        if(detail){detail.Text(hstring(capped_text(description)));ToolTipService::SetToolTip(detail,box_value(hstring(description)));}
+        if(statusIcon)statusIcon.Glyph(visible?L"\uE895":L"\uE73E");
+        if(syncPageState)syncPageState.Text(hstring(heading));
+        if(syncPageDetail)syncPageDetail.Text(hstring(capped_text(description)));
+    }
+    void render_current_transfers(){render_cache_heading();++uiTransferRenderCount;render_panel_transfer();render_settings_transfer();apply_taskbar_progress();}
     void request_transfer_render(){if(drainingAgentPipes){transferRenderDirty=true;return;}render_current_transfers();}
     void flush_transfer_render(){if(transferRenderDirty){transferRenderDirty=false;render_current_transfers();}}
     void clear_current_transfers(){
         activeTransfers.clear();transferOverflow=false;nativeSyncActivity.clear();request_transfer_render();
     }
     void close_advisory_pipe() noexcept{
-        if(advisoryPipe){CloseHandle(advisoryPipe);advisoryPipe=nullptr;}
+        advisoryPipe.reset();
         advisoryPending.clear();advisoryGeneration={};
     }
     static bool parse_advisory_v2_pass_line(std::string_view line,transfer_advisory_v2_fixture::Generation& genOut,std::uint64_t& passOut)noexcept{
@@ -3127,20 +3645,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!feedChunk(saved)){sync_advisory_v2_transfers();return;}
         }
         while(advisoryPipe&&advisoryPending.empty()&&tickBytes<65536&&tickFrames<256){
-            DWORD avail=0;
-            if(!PeekNamedPipe(advisoryPipe,nullptr,0,nullptr,&avail,nullptr)){
-                if(GetLastError()==ERROR_BROKEN_PIPE)nativeAdvisoryV2.eof(childId,gen);
+            DWORD n=0;
+            const DWORD status=advisoryPipe->poll(n);
+            if(status==ERROR_IO_PENDING)break;
+            if(status!=ERROR_SUCCESS){
+                if(status==ERROR_BROKEN_PIPE)nativeAdvisoryV2.eof(childId,gen);
                 else nativeAdvisoryV2.retire();
                 close_advisory_pipe();break;
             }
-            if(!avail)break;
-            char buf[8192];DWORD n=0;
-            if(!ReadFile(advisoryPipe,buf,std::min<DWORD>(avail,sizeof buf),&n,nullptr)||!n){
-                nativeAdvisoryV2.eof(childId,gen);
-                close_advisory_pipe();break;
-            }
             tickBytes+=n;
-            if(!feedChunk(std::string_view(buf,n)))break;
+            if(!feedChunk(std::string_view(advisoryPipe->bytes,n)))break;
         }
         sync_advisory_v2_transfers();
     }
@@ -3149,8 +3663,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         ++uiTransferEventCount;
         auto path=std::wstring(value.GetNamedString(L"path")),phase=std::wstring(value.GetNamedString(L"phase"));
         if(path.empty()||path.size()>32768)return;
-        if(phase==L"complete"||phase==L"error"){activeTransfers.erase(path);request_transfer_render();return;}
-        if(phase!=L"start"&&phase!=L"progress")return;
+
         auto number=[&](wchar_t const* name,uint64_t& out){
             if(!value.HasKey(name))return false;
             auto field=value.GetNamedValue(name);if(field.ValueType()!=JsonValueType::Number)return false;
@@ -3158,7 +3671,46 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             out=static_cast<uint64_t>(n);return true;
         };
         TransferRecord transfer;
-        if(value.HasKey(L"direction")){auto field=value.GetNamedValue(L"direction");if(field.ValueType()==JsonValueType::String){auto direction=field.GetString();if(direction==L"upload")transfer.direction=TransferDirection::Upload;else if(direction==L"download")transfer.direction=TransferDirection::Download;}}
+        auto direction=value.GetNamedString(L"direction",L"");
+        if(direction==L"hydrate"||direction==L"dehydrate"){
+            uint64_t id=0;
+            if(!number(L"operation_id",id)||!id)return;
+            transfer.direction=direction==L"hydrate"?TransferDirection::Hydrate:TransferDirection::Dehydrate;
+            auto it=cacheTransfers.find(id);
+            if(it!=cacheTransfers.end()&&(it->second.path!=path||it->second.record.direction!=transfer.direction))return;
+            if(phase==L"complete"||phase==L"error"||phase==L"cancelled"){
+                if(it!=cacheTransfers.end()){cacheTransfers.erase(it);request_transfer_render();}
+                return;
+            }
+            if(phase!=L"start"&&phase!=L"progress")return;
+            if(phase==L"start"?(it!=cacheTransfers.end()||cacheTransfers.size()>=1024):it==cacheTransfers.end())return;
+            if(!number(L"completed_bytes",transfer.done))return;
+            transfer.known=number(L"total_bytes",transfer.total)&&transfer.total>0;
+            if(transfer.known&&transfer.done>transfer.total)return;
+            if(it!=cacheTransfers.end()&&(transfer.done<it->second.record.done||transfer.total!=it->second.record.total))return;
+            cacheTransfers.insert_or_assign(id,CacheTransfer{std::move(path),transfer});
+            request_transfer_render();return;
+        }
+        if(phase==L"complete"||phase==L"error"){
+            // Repeated failures update one row. A failed attempt does not
+            // establish whether the server committed a revision.
+            if((direction==L"upload"||direction==L"download")&&sync_recovery::valid_review_path(path)){
+                const auto label=direction==L"upload"?L"upload-error":L"download-error";
+                const bool removed=std::erase_if(events,[&](auto const& a){
+                    return a.action==label&&a.path==path;
+                })!=0;
+                if(phase==L"error"){
+                    uint64_t bytes=0;number(L"total_bytes",bytes);
+                    events.push_front(Activity{path,label,bytes,unix_time(),L"file"});
+                    if(events.size()>50)events.pop_back();
+                }
+                recentDirty=recentDirty||removed||phase==L"error";
+            }
+            activeTransfers.erase(path);request_transfer_render();return;
+        }
+        if(phase!=L"start"&&phase!=L"progress")return;
+        if(direction==L"upload")transfer.direction=TransferDirection::Upload;
+        else if(direction==L"download")transfer.direction=TransferDirection::Download;
         auto haveDone=number(L"completed_bytes",transfer.done);
         transfer.known=haveDone&&number(L"total_bytes",transfer.total)&&transfer.done<=transfer.total;
         transfer.reuseKnown=transfer.known&&number(L"reused_bytes",transfer.reused)&&transfer.reused<=transfer.done;
@@ -3204,8 +3756,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(syncWelcomeCard)syncWelcomeCard.Visibility(configured?Visibility::Collapsed:Visibility::Visible);
         if(syncOverviewCard)syncOverviewCard.Visibility(configured?Visibility::Visible:Visibility::Collapsed);
         if(syncConfiguredContent)syncConfiguredContent.Visibility(configured?Visibility::Visible:Visibility::Collapsed);
-        if(syncPageState)syncPageState.Text(hstring(ui::tr(panelStatusTitle)));
+        const bool reviewing=has_sync_attention()&&(can_decide_missing()||can_review_files()||
+            currentSyncIssue==sync_recovery::Issue::Upload||currentSyncIssue==sync_recovery::Issue::UploadMetadata);
+        if(syncPageState){
+            syncPageState.Text(hstring(ui::tr(panelStatusTitle)));
+            syncPageState.Visibility(reviewing?Visibility::Collapsed:Visibility::Visible);
+        }
         if(syncPageDetail){
+            syncPageDetail.Visibility(reviewing?Visibility::Collapsed:Visibility::Visible);
             auto shown=ui::tr(panelStatusDetail);
             auto [cleanDetail,techDetail]=split_diagnostic_copy(shown);
             syncPageDetail.Text(hstring(capped_text(cleanDetail.empty()?shown:cleanDetail)));
@@ -3246,28 +3804,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void apply_panel_status_icon_theme(){
         if(!statusIcon)return;
         const auto theme=panel_theme();
-        statusIcon.Foreground(panelStatusState==state_permanent_error?critical_brush(theme):panelStatusState==state_conflict?warning_brush(theme):panelStatusState==state_paused||panelStatusState==state_error||panelStatusState==state_offline?subdued_brush(theme):panelStatusState==state_syncing?accent_brush(theme):success_brush(theme));
+        statusIcon.Foreground(panelStatusState==state_permanent_error?critical_brush(theme):(panelStatusState==state_conflict||panelStatusState==state_error)?warning_brush(theme):panelStatusState==state_paused||panelStatusState==state_offline?subdued_brush(theme):panelStatusState==state_syncing?accent_brush(theme):success_brush(theme));
     }
-    void update_status(hstring const& title,hstring const& description,bool busy,int icon=0){
+    void update_status(hstring const& title,hstring const& description,bool busy,int icon=0,
+                       sync_recovery::Issue issue=sync_recovery::Issue::Unknown){
         if(icon<0||icon>=state_icon_count)icon=state_offline;
         if(state_stops_transfer(icon))clear_connected_setup_success();
-        if(!busy||icon!=state_syncing)nativeSyncActivity.clear();
+        if(!busy||icon!=state_syncing){nativeSyncActivity.clear();verifyingUploads=false;}
         auto rawTitle=std::wstring(title),shownTitle=ui::tr(rawTitle),shownDescription=ui::tr(std::wstring(description));panelStatusTitle=rawTitle;panelStatusDetail=std::wstring(description);panelStatusState=icon;
+        currentSyncIssue=has_sync_attention()?issue:sync_recovery::Issue::Unknown;
+        if(has_sync_attention()&&currentSyncIssue==sync_recovery::Issue::Unknown)
+            currentSyncIssue=sync_recovery::symptom(panelStatusDetail);
         auto [cleanDesc,techDesc]=split_diagnostic_copy(shownDescription);
         auto panelDesc=cleanDesc.empty()?shownDescription:cleanDesc;
         status.Text(hstring(shownTitle));render_workspace_overview();detail.Text(hstring(capped_text(panelDesc)));ToolTipService::SetToolTip(detail,box_value(hstring(capped_text(panelDesc))));render_settings_sync_status();
         Automation::AutomationProperties::SetLiveSetting(detail,icon==state_permanent_error||icon==state_conflict?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
         progress.IsActive(busy);
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
-        statusIcon.Glyph(icon==state_permanent_error?L"\uE711":icon==state_conflict?L"\uE7BA":icon==state_error?L"\uE917":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":icon==state_syncing?L"\uE895":L"\uE73E");
+        statusIcon.Glyph(icon==state_permanent_error?L"\uE711":(icon==state_conflict||icon==state_error)?L"\uE7BA":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":icon==state_syncing?L"\uE895":L"\uE73E");
         apply_panel_status_icon_theme();
-        wasBusy=busy;refresh_panel_sync_action();conflict_decision_sync_from_app();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);request_transfer_render();
+        wasBusy=busy;refresh_panel_sync_action();conflict_decision_sync_from_app();refresh_recovery_button();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);request_transfer_render();
     }
     void report_operation_error(std::wstring const& message,bool synchronizationStartup){
         add_log(message);
         if(synchronizationStartup&&!child)update_status(L"Attention required",hstring(message),false,state_error);
         settings_message(message,2);
-        if(!settingsVisible&&!panelVisible&&!smoke)balloon(L"Attention required",L"Operation failed. Open CloudSync for details.",NIIF_ERROR);
+        if(!settingsVisible&&!panelVisible&&!smoke)show_app_notification(L"Attention required",L"Operation failed. Open CloudSync for details.");
     }
     void safe(std::function<void()> f,bool synchronizationStartup=false){
         try{f();}catch(hresult_error const& e){report_operation_error(std::wstring(e.message()),synchronizationStartup);}
@@ -3708,7 +4270,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
            mode()!=0||!root.Text().empty()||!state.Text().empty()||!server.Text().empty()||
            !storageConfig.Text().empty()||repositoryLabel.Text()!=hstring(profileId)||
            remember.IsOn()||initializeDirect.IsOn()||checkMtime.IsOn()||deleteRemote.IsOn()||!nativeCloudPreference||
-           interval.Text()!=L"5"||parallelism.Text()!=L"8"||transport.SelectedIndex()!=0||remoteCheck.Text()!=L"60")return false;
+           interval.Text()!=L"5"||transfer_limit(fileThreadsBox,16)!=8||transfer_limit(parallelFilesBox,8)!=4||curve_value(thresholdBox,32)!=32||curve_value(threadGrowthBox,4)!=4||transport.SelectedIndex()!=0||remoteCheck.Text()!=L"60")return false;
         // Presence (including empty, malformed or inaccessible) is not proof of a fresh workspace.
         // Only metadata is queried; no existing credential or configuration value is read here.
         HKEY key{};const auto open=RegOpenKeyExW(HKEY_CURRENT_USER,settingsKey,0,KEY_QUERY_VALUE,&key);
@@ -3820,20 +4382,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         message+=ui::chinese()?L" 无法确认一致的设置：":L" Setting not confirmed unchanged: ";message+=category;
         throw hresult_error(E_FAIL,hstring(message));
     }
-    unsigned transfer_parallelism(){
-        return parse_interval(std::wstring(parallelism.Text()),1,32,L"Enter a transfer concurrency from 1 to 32.");
-    }
     struct PersistNumbers{int mode;uint64_t remoteCheck;unsigned parallelism;uint64_t interval;std::optional<std::wstring> mountPoint;};
     PersistNumbers validate_persist(launch_path_snapshot::Paths const* launchPaths=nullptr){
         require_known_profile_mode();
         check_workspace_settings(launchPaths);check_new_workspace_disjoint(launchPaths?launchPaths->root:std::wstring(root.Text()),launchPaths?launchPaths->index:std::wstring(state.Text()));
         auto selected=mode();
+        (void)extension_argument(selected);
         uint64_t remote=60;
         if(selected==2)remote=remote_check();
         else{try{remote=remote_check();}catch(...){remote=60;}}
-        unsigned parallel=8;
-        if(selected==0)parallel=transfer_parallelism();
-        else{try{parallel=transfer_parallelism();}catch(...){parallel=8;}}
+        const auto parallel=transfer_limit(fileThreadsBox,16);
         auto seconds=selected==3?wps_polling_interval():scan_interval();std::optional<std::wstring> point;if(mountPoint)try{point=normalize_mount_point(std::wstring(mountPoint.Text()));}catch(...){}
         if(is_drive_mode(selected)){
             require_drive_config(std::wstring(storageConfig.Text()),selected);
@@ -3874,6 +4432,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(explorerSchemaStatus)explorerSchemaStatus.Text(hstring(ui::chinese()?L"设置已保存；需要新的只读检查。":L"Settings saved; a new read-only check is required."));
         auto wpsCloud=mode()==3&&wps_config_cloud_files();
         save_setting(L"Cloud",(mode()==2||(mode()==0&&cloud.IsOn())||wpsCloud)?L"1":L"0");save_setting(L"Transport",std::to_wstring(transport.SelectedIndex()));save_setting(L"Parallelism",std::to_wstring(validatedParallelism));
+        save_extension_settings(selectedMode);
+        if(parallelFilesBox)save_setting(L"ParallelFiles",std::to_wstring(transfer_limit(parallelFilesBox,8)));
+        if(thresholdBox)save_setting(L"ThreadThresholdMiB",std::to_wstring(curve_value(thresholdBox,32)));
+        if(threadGrowthBox)save_setting(L"ThreadGrowth",std::to_wstring(curve_value(threadGrowthBox,4)));
+        if(fileThreadsBox)save_setting(L"ThreadsPerFile",std::to_wstring(transfer_limit(fileThreadsBox,16)));
         if(selectedMode==3)save_setting(L"WpsInterval",std::to_wstring(validatedInterval));
         else if(selectedMode==driveMode)save_setting(L"GoogleDriveInterval",std::to_wstring(validatedInterval));
         else if(selectedMode==oneDriveMode)save_setting(L"OneDriveInterval",std::to_wstring(validatedInterval));
@@ -3904,44 +4467,64 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(autostartChanged)startup_setting(autostart.IsOn());savedWorkspaceMode=selectedMode;savedWorkspaceConfigured=!root.Text().empty();render_workspace_overview();refresh_preprocessors_page();}catch(hresult_error const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(e.message()))));}catch(std::exception const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(to_hstring(e.what())))));}
     }
-    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE startupStopChild=nullptr,HANDLE advisoryChildWriter=nullptr){
+    void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE* stopSlot=nullptr,HANDLE* advisorySlot=nullptr){
+        struct Wipe {std::wstring& value;~Wipe(){SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}};
+        Wipe clearSecret{secret},clearPassword{password};
         nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;
         close_event_pipe();
-        auto localEventPipe=std::make_unique<binary_event_pipe::BinaryEventPipeServer>();
+        auto localEventPipe=std::make_shared<binary_event_pipe::BinaryEventPipeServer>();
         if(!localEventPipe->open())throw std::runtime_error("cannot create binary event pipe for synchronization agent");
         std::wstring eventPipeName=localEventPipe->pipe_name();
         auto env=child_environment(secret,password,storage,L"",nullptr,eventPipeName);SecureZeroMemory(password.data(),password.size()*sizeof(wchar_t));
-        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
-        if(!CreatePipe(&pipe,&writer,&sa,0))throw std::runtime_error("cannot create activity pipe");
-        const bool pipePrivate=SetHandleInformation(pipe,HANDLE_FLAG_INHERIT,0)!=FALSE;
-        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;si.hStdInput=nullptr;
+        struct WipeEnv {std::vector<wchar_t>& value;~WipeEnv(){SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}} wipeEnv{env};
+        auto activity=std::make_unique<WorkerPipe>();
         PROCESS_INFORMATION pi{};
         BOOL ok=FALSE;
-        if(startupStopChild||advisoryChildWriter){
-            STARTUPINFOEXW sx{};sx.StartupInfo=si;sx.StartupInfo.cb=sizeof(sx);
+        {
+            // Every concurrent Desktop launch must restrict inheritance. Do
+            // not admit broad inheritance anywhere in the same process.
+            struct ChildEnd {HANDLE value;~ChildEnd(){if(value)CloseHandle(value);}};
+            ChildEnd startup{stopSlot?std::exchange(*stopSlot,nullptr):nullptr};
+            ChildEnd advisory{advisorySlot?std::exchange(*advisorySlot,nullptr):nullptr};
+            ChildEnd writer{};
+            if(!activity->pump.open(child_pipe_iocp::Stream::Out,&writer.value,65536,false))
+                throw std::runtime_error("cannot create activity pipe");
+            STARTUPINFOEXW sx{};
+            sx.StartupInfo.cb=sizeof(sx);
+            sx.StartupInfo.dwFlags=STARTF_USESTDHANDLES|STARTF_FORCEOFFFEEDBACK;
+            sx.StartupInfo.hStdOutput=sx.StartupInfo.hStdError=writer.value;
+            HANDLE handles[3]={writer.value};
+            DWORD handleCount=1;
+            if(startup.value)handles[handleCount++]=startup.value;
+            if(advisory.value)handles[handleCount++]=advisory.value;
             SIZE_T size=0;InitializeProcThreadAttributeList(nullptr,1,0,&size);
-            try{
-                if(pipePrivate&&size){
-                    std::vector<unsigned char> storageBuf(size);
-                    sx.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storageBuf.data());
-                    if(InitializeProcThreadAttributeList(sx.lpAttributeList,1,0,&size)){
-                        struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attrs{sx.lpAttributeList};
-                        HANDLE handles[3]={writer,nullptr,nullptr};
-                        DWORD handleCount=1;
-                        if(startupStopChild)handles[handleCount++]=startupStopChild;
-                        if(advisoryChildWriter&&advisoryChildWriter!=startupStopChild)handles[handleCount++]=advisoryChildWriter;
-                        if(UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,handleCount*sizeof(HANDLE),nullptr,nullptr)){
-                            ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),executable_dir().c_str(),&sx.StartupInfo,&pi);
-                        }
-                    }
-                }
-            }catch(...){ok=FALSE;}
-        }else ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
-        SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));CloseHandle(writer);
-        if(!ok){CloseHandle(pipe);pipe=nullptr;throw std::runtime_error("cannot start synchronization agent");}
+            if(!size)throw std::runtime_error("cannot size synchronization handle list");
+            std::vector<unsigned char> storageBuf(size);
+            sx.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storageBuf.data());
+            if(!InitializeProcThreadAttributeList(sx.lpAttributeList,1,0,&size))
+                throw std::runtime_error("cannot create synchronization handle list");
+            struct Attributes{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attributes(){DeleteProcThreadAttributeList(value);}} attrs{sx.lpAttributeList};
+            auto cwd=executable_dir();
+            for(DWORD i=0;i<handleCount;++i){
+                if(!SetHandleInformation(handles[i],HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT))
+                    throw std::runtime_error("cannot qualify synchronization handle");
+            }
+            if(!UpdateProcThreadAttribute(sx.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,handles,handleCount*sizeof(HANDLE),nullptr,nullptr))
+                throw std::runtime_error("cannot restrict synchronization handles");
+            if(!activity->pump.start())throw std::runtime_error("cannot read activity pipe");
+            ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,env.data(),cwd.c_str(),&sx.StartupInfo,&pi);
+        }
+        SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));SecureZeroMemory(secret.data(),secret.size()*sizeof(wchar_t));
+        if(!ok){retire_worker_pipe(activity);throw std::runtime_error("cannot start synchronization agent");}
+        activityPipe=std::move(activity);
+        if(agent_exit::abnormal(agentExit.code))forget_recovery_notice();
+        agentExit={};
         eventPipe=std::move(localEventPipe);
-        clear_wps_pass_message();nativeSyncActivity.clear();pending.reset();child=pi.hProcess;currentChildPid=pi.dwProcessId;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
+        affectedItems.begin_pass();restoreOffer.clear();invalidate_missing_decision();clear_file_review();
+        nativeSyncActivity.clear();pending.reset();child=pi.hProcess;currentChildPid=pi.dwProcessId;sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;CloseHandle(pi.hThread);
         if(job)AssignProcessToJobObject(job,child);
+        // A disposed UI must not unwind before the caller adopts its stop endpoint.
+        try{clear_wps_pass_message();}catch(...){wpsPassMessage.clear();}
     }
     // Future explicit one-shot test UI admission seam only. Not connected to
     // normal launch(), watcher, profile persistence or any executable UI action.
@@ -4689,7 +5272,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         else throw hresult_error(E_INVALIDARG,hstring(unsupported_profile_mode_message()));
         if(sendHydration)cmd+=L" --pause-hydration "+policy;pauseHydrationActual.reset();
         struct HandleGuard{HANDLE value=nullptr;~HandleGuard(){if(value)CloseHandle(value);}};
-        HandleGuard startupReader,startupWriter,startupChild,advReader,advWriter;
+        HandleGuard startupChild,advReader,advWriter;
+        std::unique_ptr<AdvisoryReader> candidateAdvisory;
+        std::unique_ptr<WorkerPipe> startupWriter;
         transfer_advisory_v2_fixture::Generation advGen{};
         bool useAdvisoryV2=false;
         if(selectedMode==0){
@@ -4699,14 +5284,15 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 for(int attempt=0;attempt<4&&!transfer_advisory_v2_fixture::nonzero(advGen);++attempt){
                     if(BCryptGenRandom(nullptr,advGen.data(),static_cast<ULONG>(advGen.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)advGen={};
                 }
+                candidateAdvisory=std::make_unique<AdvisoryReader>();
                 if(transfer_advisory_v2_fixture::nonzero(advGen)&&
-                   CreatePipe(&advReader.value,&advWriter.value,nullptr,65536)&&
-                   SetHandleInformation(advWriter.value,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT)){
+                   make_advisory_pair(advReader.value,advWriter.value)&&
+                   candidateAdvisory->adopt(std::exchange(advReader.value,nullptr),false)==ERROR_SUCCESS){
                     useAdvisoryV2=true;
-                    cmd+=L" --desktop-advisory-v2-pipe-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(advWriter.value))+
+                    cmd+=L" --desktop-advisory-v2-iocp --desktop-advisory-v2-pipe-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(advWriter.value))+
                          L" --desktop-advisory-v2-generation "+transfer_advisory_v2_fixture::format_generation_hex_wide(advGen);
                 }else{
-                    advReader=HandleGuard{};advWriter=HandleGuard{};advGen={};
+                    candidateAdvisory.reset();advGen={};
                 }
             }
         }
@@ -4716,38 +5302,44 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(attrs==INVALID_FILE_ATTRIBUTES&&(missingError==ERROR_FILE_NOT_FOUND||missingError==ERROR_PATH_NOT_FOUND)){
                 if(startupStopSupported){
 
-                    if(!CreatePipe(&startupReader.value,&startupWriter.value,nullptr,0)
-                        ||!DuplicateHandle(GetCurrentProcess(),startupReader.value,GetCurrentProcess(),&startupChild.value,GENERIC_READ,TRUE,0))
+                    startupWriter=std::make_unique<WorkerPipe>();
+                    if(!startupWriter->pump.open(child_pipe_iocp::Stream::In,&startupChild.value,4096,false)
+                        ||!startupWriter->pump.start({},true))
                         throw std::runtime_error("Cannot create private WPS startup cancellation");
-                    CloseHandle(startupReader.value);startupReader.value=nullptr;
                     startupRoot=activeRoot;startupState=activeState;
                     cmd+=L" --desktop-startup-stop-pipe-handle "+std::to_wstring(reinterpret_cast<std::uintptr_t>(startupChild.value));
                 }
             }
         }
         auto capacityScope=capture_capacity_connection(selectedMode,activeRoot.wstring(),config);
-        wpsStartupStop.reset();
-        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,startupChild.value,useAdvisoryV2?advWriter.value:nullptr);
+        reset_startup_stop();
+        cmd+=L" --parallel-files "+std::to_wstring(transfer_limit(parallelFilesBox,8))+
+            L" --file-threads "+std::to_wstring(transfer_limit(fileThreadsBox,16))+
+            L" --thread-threshold-mib "+std::to_wstring(curve_value(thresholdBox,32))+
+            L" --thread-growth "+std::to_wstring(curve_value(threadGrowthBox,4));
+        if(auto rules=extension_argument(selectedMode);!rules.empty())cmd+=L" --extension-map "+quote(rules);
+        clear_pressure();
+        transferSupport={};render_transfer_support();
+        spawn_agent(exe,cmd,secret,std::move(password),selectedMode==0?L"":config,&startupChild.value,useAdvisoryV2?&advWriter.value:nullptr);
         trace_sync_agent_started(child); // Only a successfully spawned real synchronization agent, not probes or detach.
-        if(advWriter.value){CloseHandle(advWriter.value);advWriter.value=nullptr;}
-        if(useAdvisoryV2&&advReader.value&&nativeAdvisoryV2.arm(reinterpret_cast<std::uintptr_t>(child),advGen)){
-            advisoryPipe=advReader.value;advReader.value=nullptr;
+        if(useAdvisoryV2&&candidateAdvisory&&nativeAdvisoryV2.arm(reinterpret_cast<std::uintptr_t>(child),advGen)){
+            advisoryPipe=std::move(candidateAdvisory);
             advisoryGeneration=advGen;currentChildUsesAdvisoryV2=true;
         }
-        if(startupChild.value){CloseHandle(startupChild.value);startupChild.value=nullptr;}
-        if(startupWriter.value){
-            wpsStartupStop.writer=startupWriter.value;startupWriter.value=nullptr;wpsStartupStop.child=child;
+        if(startupWriter){
+            wpsStartupStop.writer=std::move(startupWriter);wpsStartupStop.child=child;
             wpsStartupStop.root=std::move(startupRoot);wpsStartupStop.state=std::move(startupState);
         }
         connectedWorkspaceMode=selectedMode;if(selectedMode==3)wpsDiagnosticChild=child;
         if(preserveFirstWizardHold)firstWizardRetryHoldChild=child;
         else if(load_setting(L"ManualDisconnectV1")==L"1"){try{save_setting(L"ManualDisconnectV1",L"0");}catch(...){add_log(L"Automatic reconnect remains disabled.");}}
         reset_capacity_connection(std::move(capacityScope),true);
+        activeProcessorConfig=selectedMode==0?std::wstring{}:config;
         activeConfig=selectedMode==3?config:std::wstring{};
         clear_webdav_protocol();clear_retained_remote_directories();
         clear_protected_missing_pass();
         cloudPreviewRequest++;cloudPreviewBusy=false;cloudPreviewBusyRequest=0;cloudPreviewAuto=false;cloudPreviewResult=CloudPreviewResult{};cloudPreviewPath.clear();
-        cloudMediaAutoAttempted=false;
+        cloudMediaAutoAttempted=false;cloudMediaRecoveryUsed=false;cloudMediaRetryAfter=0;cloudMediaLastHold=0;cloudMediaOwnerPid=0;cloudStartOwner=0;cloudGateUntil=0;
         if(selectedMode==3){
             // The primary sync agent owns first-time workspace/index creation.
             // Start the shared media view only after its first successful sync
@@ -4757,7 +5349,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         save_setting(L"ShellRoot",activeRoot.wstring());
         detachButton.IsEnabled(activeCloud);update_mode_cards();refresh_wps_card();
         connect.IsEnabled(false);disconnect.IsEnabled(true);accountLabel.Text(hstring(activeRoot.filename().wstring().empty()?activeRoot.wstring():activeRoot.filename().wstring()));
-        events.clear();pendingConflictCopyNotice=false;pendingSyncErrorState=state_error;render_recent();syncSummaryKnown=false;render_sync_summary();clear_current_transfers();pending.reset();paused=false;wasError=false;
+        notices.throttle.connect_workspace(activeRoot.native());
+        events.clear();pendingConflictCopyNotice=false;pendingSyncErrorState=state_error;render_recent();syncSummaryKnown=false;render_sync_summary();clear_shell_scope();cacheTransfers.clear();clear_current_transfers();pending.reset();paused=false;wasError=false;
         pauseTransition=persisted_pause_requested()?PauseTransition::Pausing:PauseTransition::Idle;
         settings_message(L"",0);update_status(L"Connecting",pauseTransition==PauseTransition::Pausing?L"The saved pause remains in effect until resumed or its duration ends.":L"Checking local and remote files.",true,1);flush_transfer_render();emit_f1_metrics_trace("agent-spawn");add_log(L"Synchronization agent started.");refresh_preprocessors_page();
     }
@@ -4828,15 +5421,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(std::exception const& e){
             // Keep the existing connection and UI intent until the request succeeds.
             // If the agent nevertheless received it, its actual exit is authoritative.
-            balloon(L"CloudSync needs attention",L"Operation failed. Open CloudSync for details.",NIIF_WARNING);
+            show_app_notification(L"CloudSync needs attention",L"Operation failed. Open CloudSync for details.");
             throw;
         }
     }
-        bool ordinary_wps_recovery_ready(std::wstring const& storage){
+    static std::optional<std::wstring> retirement_wps_cookie(StorageJson const& config,bool cloud){
+        if(config.GetNamedString(L"backend")!=L"wps")return {};
+        auto options=storage_map(config,L"options"),refs=storage_map(config,L"credentials");
+        if(setup_ui::wps_cloud_config(options)!=std::optional<bool>(cloud)||
+           !cloudsync::wps_existing_edit::retirement_cookie_only(options,refs))return {};
+        if(auto rules=options.find(L"transform_rules");rules!=options.end()&&!rules->second.empty()){
+            for(auto const& rule:Windows::Data::Json::JsonArray::Parse(hstring(rules->second))){
+                auto patch=rule.GetObject().GetNamedObject(L"patch");
+                if((patch.HasKey(L"encrypt")&&patch.GetNamedBoolean(L"encrypt"))||
+                   (patch.HasKey(L"compress")&&patch.GetNamedString(L"compress")!=L"off"))return {};
+            }
+        }
+        return refs.at(L"cookie");
+    }
+    bool ordinary_wps_recovery_ready(std::wstring const& storage){
         try{
             if(!workspaceRecoveryAvailable||mode()!=3||load_setting(L"Mode",L"0")!=L"3"||!registered_root().empty()||storage.empty())return false;
-            auto config=read_storage_json(fs::path(storage));auto credentials=storage_map(config,L"credentials");
-            return config.GetNamedString(L"backend")==L"wps"&&setup_ui::wps_cloud_config(storage_map(config,L"options"))==std::optional<bool>(false)&&credentials.size()==1&&credentials.contains(L"cookie")&&managed_storage_secret(credentials.at(L"cookie"));
+            return retirement_wps_cookie(read_storage_json(fs::path(storage)),false).has_value();
         }catch(...){return false;}
     }
     bool registered_wps_recovery_ready(std::wstring const& storage){
@@ -4844,8 +5450,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(load_setting(L"Mode",L"0")!=L"3"||load_setting(L"RegisteredMode",L"0")!=L"3"||storage.empty())return false;
             auto r=load_setting(L"Root"),s=load_setting(L"State"),rr=registered_root(),rs=load_setting(L"RegisteredState"),endpoint=load_setting(L"RegisteredEndpoint");
             if(rr.empty()||!workspace_reconnect_guard::same_existing_path(r,rr,true)||!workspace_reconnect_guard::same_existing_path(s,rs,true)||!workspace_reconnect_guard::same_existing_file_entry(storage,endpoint))return false;
-            auto config=read_storage_json(fs::path(storage));auto credentials=storage_map(config,L"credentials");
-            return config.GetNamedString(L"backend")==L"wps"&&setup_ui::wps_cloud_config(storage_map(config,L"options"))==std::optional<bool>(true)&&credentials.size()==1&&credentials.contains(L"cookie")&&managed_storage_secret(credentials.at(L"cookie"));
+            return retirement_wps_cookie(read_storage_json(fs::path(storage)),true).has_value();
         }catch(...){return false;}
     }
     std::optional<std::wstring> choose_recovery_parent(std::wstring const& local,std::wstring const& index){
@@ -4931,7 +5536,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto savedRoot=load_setting(L"Root"),savedIndex=load_setting(L"State"),savedRegistration=registered_root();
         auto bindingUnchanged=[&]{
             return id==profileId&&selected_workspace_id()==id&&!quitting&&!wizardActive&&!workspaceRetireBusy&&
-                !workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&!freshRecoveryBusy&&!detaching&&!detachOnly&&!agentStopPending&&
+                !workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&!freshRecoveryBusy&&!detaching&&!detachOnly&&!agentStopPending&&wpsStartupStop.intent==StopIntent::Idle&&
                 savedRoot==load_setting(L"Root")&&savedIndex==load_setting(L"State")&&savedRegistration==registered_root()&&
                 storedConfig==load_setting(L"StorageConfig");
         };
@@ -4981,7 +5586,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             confirmation.PrimaryButtonText(hstring(ui::chinese()?L"确认移出同步目录":L"Confirm move out of sync folder"));confirmation.CloseButtonText(ui::htr(L"Cancel"));
             try{if(co_await confirmation.ShowAsync()!=ContentDialogResult::Primary)co_return;}catch(...){co_return;}
             if(id!=profileId||selected_workspace_id()!=id||child||cloudServer||quitting||workspaceRetireBusy||(!missingRoot&&!cloudPartial&&!registered_root().empty())||storedConfig!=load_setting(L"StorageConfig")||savedRoot!=load_setting(L"Root")||savedIndex!=load_setting(L"State")||!(cloudPartial?(workspaceCloudRecoveryAvailable&&registered_wps_recovery_ready(storedConfig)):ordinary_wps_recovery_ready(storedConfig)))co_return;
-            try{auto c=read_storage_json(fs::path(storedConfig));auto refer=storage_map(c,L"credentials");if(c.GetNamedString(L"backend")!=L"wps"||refer.size()!=1||!refer.contains(L"cookie")||!managed_storage_secret(refer.at(L"cookie")))co_return;recoveryCredential=refer.at(L"cookie");}catch(...){co_return;}
+            try{auto cookie=retirement_wps_cookie(read_storage_json(fs::path(storedConfig)),cloudPartial);if(!cookie)co_return;recoveryCredential=*cookie;}catch(...){co_return;}
         }
         auto canStartRemoval=[&]{
             return bindingUnchanged()&&!child&&!cloudServer&&!mountBusy&&!mountStatusBusy&&!storageTestBusy&&!storageEditorOpen&&
@@ -5085,8 +5690,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(pendingConfirmed)finish_workspace_retire_pending();else finish_workspace_retire_confirmed();
     }
     // Explicit Quit, Disconnect and Reconnect signal the same original child.
-    // Reconnect intent is recorded by stop_agent only after this succeeds.
-    void signal_agent_stop(){
+    // Only a confirmed signal may commit restart or begin the quit timer.
+    bool stop_byte_confirmed(){
+        auto& writer=wpsStartupStop.writer->pump;
+        writer.poll(0,[](child_pipe_iocp::Stream,std::string_view) noexcept {});
+        auto status=writer.status(child_pipe_iocp::Stream::In);
+        if(status.error||status.done||(writer.write_idle()&&status.bytes!=1))
+            throw std::runtime_error("Cannot confirm the original WPS startup stop request");
+        return writer.write_idle();
+    }
+    bool signal_agent_stop(StopIntent intent){
+        if(wpsStartupStop.failed)throw std::runtime_error("The original WPS startup stop request is unconfirmed");
         using wps_startup_stop_guard::SignalRoute;
         const bool writerPresent=wpsStartupStop.writer!=nullptr;
         const bool qualified=writerPresent&&wps_startup_stop_guard::matches(reinterpret_cast<std::uintptr_t>(wpsStartupStop.child),reinterpret_cast<std::uintptr_t>(child),
@@ -5095,7 +5709,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         const auto route=wps_startup_stop_guard::signal_route(writerPresent,qualified);
         if(route==SignalRoute::Refuse)throw std::runtime_error("Cannot signal the original WPS startup process");
         if(route==SignalRoute::Pipe){
-            const unsigned char stop=1;DWORD written=0;if(!WriteFile(wpsStartupStop.writer,&stop,1,&written,nullptr)||written!=1)throw std::runtime_error("Cannot signal the original WPS startup process");
+            static constexpr char stop=1;
+            auto& writer=wpsStartupStop.writer->pump;
+            if(writer.status(child_pipe_iocp::Stream::In).bytes||!writer.write(std::string_view(&stop,1)))
+                throw std::runtime_error("Cannot signal the original WPS startup process");
+            if(!stop_byte_confirmed()){
+                wpsStartupStop.intent=intent;
+                wpsStartupStop.deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+                try{refresh_connected_actions();}catch(...){}
+                return false;
+            }
         }else{
             // Old CLI: no authority to create the internal index from the
             // desktop. If it is still absent, preserve existing preferences
@@ -5107,8 +5730,43 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             request_agent_stop();
         }
+        return true;
+    }
+    void poll_startup_stop(){
+        auto intent=wpsStartupStop.intent;
+        if(intent==StopIntent::Idle)return;
+        try{
+            if(!child||child!=wpsStartupStop.child||!wpsStartupStop.writer||connectedWorkspaceMode!=3||
+               activeRoot.native()!=wpsStartupStop.root.native()||activeState.native()!=wpsStartupStop.state.native())
+                throw std::runtime_error("WPS startup stop identity changed");
+            if(!stop_byte_confirmed()){
+                if(std::chrono::steady_clock::now()<wpsStartupStop.deadline)return;
+                throw std::runtime_error("Timed out confirming WPS startup stop");
+            }
+        }catch(...){
+            wpsStartupStop.intent=StopIntent::Idle;
+            wpsStartupStop.failed=true; // never retry a possibly delivered byte or use a path marker
+            retire_worker_pipe(wpsStartupStop.writer);
+            try{refresh_connected_actions();}catch(...){}
+            throw;
+        }
+        wpsStartupStop.intent=StopIntent::Idle;
+        if(intent==StopIntent::StopThenQuit){
+            // The prior Disconnect/Reconnect owns event-pipe teardown.
+            // Quit suppresses restart, even if refreshing controls throws.
+            safe([this]{finish_stop_request(false);});
+            finish_quit_request();
+        }else if(intent==StopIntent::Quit)finish_quit_request();
+        else finish_stop_request(intent==StopIntent::Reconnect);
     }
     void stop_agent(bool reconnect){
+        if(wpsStartupStop.intent!=StopIntent::Idle){
+            if(!reconnect&&wpsStartupStop.intent==StopIntent::Reconnect){
+                wpsStartupStop.intent=StopIntent::Disconnect;
+                clear_connected_setup_success();settings_message(L"",0);
+            }
+            return;
+        }
         if(agentStopPending){
             // Cancelling a wizard reconnect can still suppress the queued launch.
             if(!reconnect){restart=false;clear_connected_setup_success();settings_message(L"",0);}
@@ -5116,7 +5774,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(connection_transition())throw std::runtime_error("Wait for the current connection change to finish.");
         if(!child){close_event_pipe();if(reconnect)safe([this]{launch();},true);else settings_message(L"",0);return;}
-        signal_agent_stop();
+        if(signal_agent_stop(reconnect?StopIntent::Reconnect:StopIntent::Disconnect))finish_stop_request(reconnect);
+    }
+    void finish_stop_request(bool reconnect){
         close_event_pipe();
         agentStopPending=true;restart=reconnect;
         refresh_connected_actions();
@@ -5143,7 +5803,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Dedicated WPS test is active or its cleanup is uncertain. Wait for terminal proof.",2);return;}
 #endif
-        if(child&&!connection_transition())signal_agent_stop();
+        if(wpsStartupStop.intent!=StopIntent::Idle){
+            if(wpsStartupStop.intent!=StopIntent::Quit)wpsStartupStop.intent=StopIntent::StopThenQuit;
+            return;
+        }
+        if(child&&!connection_transition()&&!signal_agent_stop(StopIntent::Quit))return;
+        finish_quit_request();
+    }
+    void finish_quit_request(){
         quitting=true;quitStartedAt=std::chrono::steady_clock::now();refresh_quit_instance();restart=false;hide_panel();if(settings)settings.AppWindow().Hide();settingsVisible=false;
         cloudPreviewRequest++;
         if(cloudServer)request_cloud_media_stop();
@@ -5152,7 +5819,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void finish_quit(){
         if(!managed_close_active_picker_for_quit())return;
-        if(cloudServer)stop_cloud_media_server_now(true);
+        reap_worker_pipes();
+        if(retiringWorkerPipes)return; // the still-live UI timer retries before shutdown
+        if(cloudServer){stop_cloud_media_server_now(true);return;}
         if(timer)timer.Stop();
         if(preprocessorsPageHost){preprocessorsPageHost->dispose();preprocessorsPageHost.reset();}
         if(setupWizard)setupWizard->abandon();wizardActive=false;
@@ -5161,7 +5830,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(trayAdded){NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;Shell_NotifyIconW(NIM_DELETE,&n);trayAdded=false;}
         if(trayIcon){DestroyIcon(trayIcon);trayIcon=nullptr;}
         notices.stop();
-        if(trayWindow){SetWindowLongPtrW(trayWindow,GWLP_USERDATA,0);DestroyWindow(trayWindow);trayWindow=nullptr;}
+        if(trayWindow){shellReady.reset();SetWindowLongPtrW(trayWindow,GWLP_USERDATA,0);DestroyWindow(trayWindow);trayWindow=nullptr;}
         desktop_ipc::shutdown();
         nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
         if(job){CloseHandle(job);job=nullptr;}
@@ -5201,6 +5870,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }
         if(!reuse){children.Clear();renderedRecent.clear();inserted=events.size();}
+        const auto iconDpi=panel&&inserted?GetDpiForWindow(hwnd(panel)):96u;
         for(size_t i=inserted;i>0;--i){
             auto const& a=events[i-1];
             auto row=Grid();row.Padding({10,6,10,6});row.ColumnSpacing(8);col_def(row,GridUnitType::Auto);col_def(row,GridUnitType::Star);col_def(row,GridUnitType::Auto);
@@ -5209,34 +5879,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             while(!rawPath.empty()&&(rawPath.back()==L'/'||rawPath.back()==L'\\'))rawPath.pop_back();
             auto p=fs::path(rawPath);
             auto filenameW=p.filename().wstring();
-            bool isFolder=false;
-            if(a.kind==L"dir"){
-                isFolder=true;
-            }else if(a.kind==L"file"){
-                isFolder=false;
-            }else{
-                isFolder=trailingSep;
-                if(!isFolder){
-                    auto baseFolder=active_folder_path();
-                    fs::path fullPath=p.is_absolute()?p:(baseFolder.empty()?fs::path{}:(baseFolder/p));
-                    std::error_code ec;
-                    bool existsDir=!fullPath.empty()&&fs::is_directory(fullPath,ec)&&!ec;
-                    ec.clear();
-                    bool existsFile=!fullPath.empty()&&fs::is_regular_file(fullPath,ec)&&!ec;
-                    if(existsDir){
-                        isFolder=true;
-                    }else if(!existsFile){
-                        if(a.action.find(L"folder")!=std::wstring::npos||a.action.find(L"dir")!=std::wstring::npos||
-                           (a.size==0&&!p.has_extension()&&!filenameW.empty())){
-                            isFolder=true;
-                        }
-                    }
-                }
-            }
+            // Legacy events may lack kind. Never stat a live or deleted workspace item here.
+            const bool isFolder=a.kind==L"dir"||(a.kind!=L"file"&&
+                (trailingSep||a.action.find(L"folder")!=std::wstring::npos||a.action.find(L"dir")!=std::wstring::npos||
+                 (a.size==0&&!p.has_extension()&&!filenameW.empty())));
             auto tile=Border();tile.Width(30);tile.Height(30);tile.CornerRadius({6,6,6,6});tile.VerticalAlignment(VerticalAlignment::Center);tile.Background(subtle_bg_brush(currentTheme));
             auto itemIcon=glyph(isFolder?L"\uE8B7":L"\uE7C3",18);itemIcon.HorizontalAlignment(HorizontalAlignment::Center);itemIcon.VerticalAlignment(VerticalAlignment::Center);
             itemIcon.Foreground(isFolder?warning_brush(currentTheme):accent_brush(currentTheme));
-            tile.Child(itemIcon);row.Children().Append(tile);
+            tile.Child(itemIcon);
+            recentIcons.bind(tile,isFolder,p.extension().wstring(),iconDpi);
+            row.Children().Append(tile);
             auto labels=StackPanel();labels.Spacing(2);labels.VerticalAlignment(VerticalAlignment::Center);
             auto filename=hstring(filenameW.empty()?a.path:filenameW);auto name=raw_text(filename,13.5,true);
             auto nameToggle=Primitives::ToggleButton();nameToggle.Content(name);nameToggle.HorizontalAlignment(HorizontalAlignment::Stretch);nameToggle.HorizontalContentAlignment(HorizontalAlignment::Left);nameToggle.VerticalContentAlignment(VerticalAlignment::Center);
@@ -5267,17 +5919,40 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto changed=[expanded=a.filenameExpanded,showName](auto const& sender,auto&&){auto control=sender.template as<Primitives::ToggleButton>();*expanded=toggle_checked(control);showName(control);};
             nameToggle.Checked(changed);nameToggle.Unchecked(changed);
             labels.Children().Append(nameToggle);
-            auto action=a.action==L"wps-pending-upload"?std::wstring(ui::chinese()?L"上传待核对":L"Upload unconfirmed"):std::wstring(ui::tr(std::wstring(a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Downloaded":a.action==L"removed"?L"Removed":a.action==L"conflict"?L"Conflict copy saved":L"File activity")));
+            const bool cacheError=a.action==L"hydrate-error"||a.action==L"dehydrate-error";
+            const bool pendingUpload=a.action==L"wps-pending-upload";
+            const bool verifiedUpload=a.action==L"wps-upload-verified";
+            const bool retainedFolder=is_retained_activity(a.action);
+            const bool transferError=a.action==L"upload-error"||a.action==L"download-error";
+            const bool warning=retainedFolder||a.action==L"conflict"||transferError;
+            const bool entrySynced=a.action==L"cloud-entry-synced";
+            const bool entryMoved=a.action==L"entry-moved";
+            auto action=entrySynced?std::wstring(ui::chinese()?L"已同步云端信息":L"Cloud entry synced"):
+                entryMoved?std::wstring(ui::chinese()?L"已移动或重命名":L"Moved or renamed"):
+                a.action==L"hydrated"?std::wstring(ui::chinese()?L"已下载（按需）":L"Downloaded on demand"):
+                a.action==L"dehydrated"?std::wstring(ui::chinese()?L"已释放空间":L"Freed up space"):
+                a.action==L"hydrate-error"?std::wstring(ui::chinese()?L"按需下载失败，重新打开文件可重试":L"Download failed. Reopen the file to retry."):
+                a.action==L"dehydrate-error"?std::wstring(ui::chinese()?L"未释放空间，关闭文件后重试":L"Close the file and try freeing space again."):
+                a.action==L"upload-error"?std::wstring(ui::chinese()?L"上传未完成":L"Upload incomplete"):
+                a.action==L"download-error"?std::wstring(ui::chinese()?L"下载未完成":L"Download incomplete"):
+                pendingUpload?std::wstring(ui::chinese()?L"上传待核对":L"Upload unconfirmed"):
+                verifiedUpload?std::wstring(ui::chinese()?L"已核对云端文件":L"Cloud file verified"):
+                retainedFolder?std::wstring(ui::chinese()?L"本地找不到，等待你确认是否删除":L"Missing on this PC. Waiting for your choice."):
+                std::wstring(ui::tr(std::wstring(a.action==L"uploaded"?L"Uploaded":a.action==L"downloaded"?L"Downloaded":a.action==L"removed"?L"Removed":(a.action==L"conflict"||a.action==L"preserved")?L"Conflict copy saved":L"File activity")));
             std::wstring metaSuffix;
             if(isFolder){
                 metaSuffix=L" · "+ui::tr(L"Folder");
-            }else if(a.action!=L"removed"){
+            }else if(!entrySynced&&!entryMoved&&a.action!=L"removed"&&a.action!=L"dehydrated"&&!cacheError){
                 metaSuffix=L" · "+size_text(a.size);
             }
             auto sub=raw_subdued(hstring(action+metaSuffix),12);ellipsis(sub);labels.Children().Append(sub);
             auto location=raw_subdued(hstring(p.parent_path().wstring()),11);ellipsis(location);if(!p.parent_path().empty())labels.Children().Append(location);
             Grid::SetColumn(labels,1);row.Children().Append(labels);
-            auto right=StackPanel();right.Spacing(4);right.HorizontalAlignment(HorizontalAlignment::Right);right.VerticalAlignment(VerticalAlignment::Center);auto knownSuccess=a.action==L"uploaded"||a.action==L"downloaded";auto mark=glyph(a.action==L"conflict"?L"\uE7BA":a.action==L"removed"?L"\uE74D":knownSuccess?L"\uE73E":L"\uE946",13);mark.Foreground(a.action==L"conflict"?warning_brush(currentTheme):knownSuccess?success_brush(currentTheme):subdued_brush(currentTheme));mark.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(mark);
+            auto right=StackPanel();right.Spacing(4);right.HorizontalAlignment(HorizontalAlignment::Right);right.VerticalAlignment(VerticalAlignment::Center);
+            const bool knownSuccess=entrySynced||entryMoved||a.action==L"dehydrated"||a.action==L"hydrated"||verifiedUpload||a.action==L"uploaded"||a.action==L"downloaded";
+            auto mark=glyph((pendingUpload||cacheError)?L"\uE711":warning?L"\uE7BA":a.action==L"removed"?L"\uE74D":knownSuccess?L"\uE73E":L"\uE946",13);
+            mark.Foreground((pendingUpload||cacheError)?critical_brush(currentTheme):warning?warning_brush(currentTheme):knownSuccess?success_brush(currentTheme):subdued_brush(currentTheme));
+            mark.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(mark);
             auto stamp=raw_subdued(hstring(time_text(a.time)),10);stamp.HorizontalAlignment(HorizontalAlignment::Right);right.Children().Append(stamp);Grid::SetColumn(right,2);row.Children().Append(right);
             ToolTipService::SetToolTip(row,box_value(hstring(a.path)));children.InsertAt(0,separator());children.InsertAt(0,row);renderedRecent.push_front(a.filenameExpanded);
         }
@@ -5387,8 +6062,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void clear_retained_remote_directories(){
         retainedDirectoryNotice=false;retainedDirectoryNoticeReported=false;retainedRemoteDirectories.reset();
+        affectedItems.begin_pass();restoreOffer.clear();invalidate_missing_decision();clear_file_review();
     }
     std::wstring retained_directory_detail() const{
+        if(retainedRemoteDirectories&&*retainedRemoteDirectories==restoreOffer.count&&restoreOffer.matches(affectedItems.missing))
+            return restoreOffer.description(ui::chinese());
+        if(current_wps_diagnostic_child()&&retainedRemoteDirectories&&*retainedRemoteDirectories>0){
+            auto count=std::to_wstring(*retainedRemoteDirectories);
+            return ui::chinese()?L"本地找不到 "+count+L" 项，正在保留 WPS 中的副本。其他项目已处理。":
+                count+L" items are missing on this PC. WPS copies have been kept. Other items were processed.";
+        }
         if(retainedRemoteDirectories&&*retainedRemoteDirectories>0)
             return ui::tr(L"Remote folders retained for safety: ")+std::to_wstring(*retainedRemoteDirectories)+L". "+
                 ui::tr(L"The server cannot guarantee safe empty-folder deletion.");
@@ -5409,6 +6092,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{
             auto count=value.GetNamedNumber(L"retained_remote_directories");
             if(!std::isfinite(count)||count<0||count>9007199254740991.0||std::floor(count)!=count)return;
+            if(current_wps_diagnostic_child()||value.HasKey(L"retained_remote_files")){
+                auto files=value.GetNamedNumber(L"retained_remote_files",0);
+                if(!std::isfinite(files)||files<0||std::floor(files)!=files||files>9007199254740991.0-count)return;
+                count+=files;
+            }
             retainedRemoteDirectories=static_cast<uint64_t>(count);
             retainedDirectoryNotice=*retainedRemoteDirectories!=0;if(!retainedDirectoryNotice)retainedDirectoryNoticeReported=false;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -5441,6 +6129,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             {"DIRECT-STARTUP 1 registration REGISTRATION_REJECTED",L"The workspace could not be registered. Check the selected workspace and its original index before retrying.",L"工作区登记未完成。重试前请检查所选工作区及其原索引。"},
         };
         for(auto const& message:messages)if(message.event==line){
+            auto fixedStage=message.event.substr(sizeof("DIRECT-STARTUP 1 ")-1);
+            fixedStage=fixedStage.substr(0,fixedStage.find(' '));
+            agentExit.lastStage.assign(fixedStage.begin(),fixedStage.end());
             directFirstUseFailure=ui::chinese()?message.zh:message.en;directMoveStartupHold=line==webdav_move_notice::startup_event;
             add_log(directFirstUseFailure); // Only the exact fixed CLI diagnostic above.
             return;
@@ -5486,6 +6177,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             add_log(msg);
             return;
         }
+        // The worker also prints an aggregate. Never show raw item paths
+        // or emit a separate log warning for each successful conversion.
+        if(line.starts_with("IN-SYNC RETROFIT "))return;
         if(auto known=wps_watch_ui::auxiliary(line)){add_log(std::wstring(ui::chinese()?known->zh:known->en));return;}
         // Old companions may emit multiline provider error chains. Never copy
         // arbitrary continuation text, headers, URLs or response bodies.
@@ -5529,11 +6223,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         if(!reasonStr.empty())statusJson+=",\"reason\":\""+json_escape_utf8(reasonStr)+"\"";
                         statusJson.push_back('}');
                         handle_line("SYNC STATUS "+statusJson,advisoryAuthority);
+                        // Only this WPS frame may explain its public fault.
+                        // Do not correlate failures with asynchronous stderr.
+                        auto frameIssue=sync_recovery::Issue::Unknown;
+                        if(current_wps_diagnostic_child()){
+                            try{frameIssue=sync_recovery::wps_issue(std::wstring(obj.GetNamedString(L"category",L"")));}catch(...){}
+                        }
                         std::string reasonUtf8=to_string(hstring(reasonStr));
                         if(!reasonUtf8.empty()&&!msg.starts_with(reasonUtf8))
-                            handle_line("SYNC ERROR "+reasonUtf8+": "+msg,advisoryAuthority);
+                            handle_line("SYNC ERROR "+reasonUtf8+": "+msg,advisoryAuthority,frameIssue);
                         else
-                            handle_line("SYNC ERROR: "+msg,advisoryAuthority);
+                            handle_line("SYNC ERROR: "+msg,advisoryAuthority,frameIssue);
                     }else if(ev==L"detach_error"){
                         auto msg=to_string(obj.GetNamedString(L"message",L""));
                         handle_line("DETACH ERROR: "+msg,advisoryAuthority);
@@ -5555,6 +6255,50 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto obj=JsonObject::Parse(to_hstring(frame.payload_utf8));
                     auto provider=capped_text(std::wstring(obj.GetNamedString(L"provider",L"")),64);
                     auto code=capped_text(std::wstring(obj.GetNamedString(L"code",L"")),128);
+                    if(provider==L"cloudsync"&&code==L"shell-scope-v1"){
+                        try{receive_shell_scope(obj.GetNamedObject(L"payload"));}
+                        catch(...){clear_shell_scope();}
+                        break;
+                    }
+                    if(provider==L"cloudsync"&&code==L"shell-items-v1"){
+                        try{
+                            auto payload=obj.GetNamedObject(L"payload");
+                            if(child&&shellScopeKnown)
+                                shellPublisher.accept_items(payload.GetNamedString(L"epoch"),payload.GetNamedString(L"items"));
+                        }catch(...){/* Optional scanner hints. Scope rules are still available. */}
+                        break;
+                    }
+                    if(provider==L"cloudsync"&&code==L"advisory-pass-v2"){
+                        if(advisoryAuthority){
+                            auto payload=obj.GetNamedObject(L"payload");
+                            auto line=std::string("ADVISORY V2 PASS ")+to_string(payload.GetNamedString(L"generation"))+" "+to_string(payload.GetNamedString(L"pass"));
+                            transfer_advisory_v2_fixture::Generation gen{};std::uint64_t pass=0;
+                            if(parse_advisory_v2_pass_line(line,gen,pass)&&advisoryAuthority->source.generation==gen)
+                                nativeAdvisoryV2.announce(advisoryAuthority->source.child,gen,pass);
+                        }
+                        break;
+                    }
+                    if(provider==L"cloudsync"&&code==L"transfer-backoff-v1"){
+                        receive_pressure(obj.GetNamedObject(L"payload"));break;
+                    }
+                    if(provider==L"cloudsync"&&code==L"transfer-capabilities-v1"){
+                        auto payload=obj.GetNamedObject(L"payload");
+                        transferSupport={true,payload.GetNamedBoolean(L"files",false),
+                            std::wstring(payload.GetNamedString(L"upload",L"")),std::wstring(payload.GetNamedString(L"download",L""))};
+                        agentExit.capabilities=true;
+                        render_transfer_support();break;
+                    }
+                    if(provider==L"cloudsync"&&(code==L"conflict-held-v1"||code==L"conflict-items-v1")){
+                        try{read_file_offer(obj,code==L"conflict-held-v1");}
+                        catch(...){conflictPages.clear();fileOffer.clear();fileReady=false;}
+                        break;
+                    }
+                    if(child&&provider==(current_wps_diagnostic_child()?L"wps":L"cloudsync")&&
+                       (code==L"repair-held-v1"||code==L"repair-items-v1")){
+                        try{read_recovery_offer(obj,code==L"repair-held-v1");}
+                        catch(...){missingPages.clear();restoreOffer.clear();}
+                        break;
+                    }
                     if(!provider.empty()||!code.empty()){
                         add_log(L"Provider notice ("+(provider.empty()?L"unknown":provider)+L"): "+(code.empty()?L"notice":code));
                     }
@@ -5565,7 +6309,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             try{add_log(L"Unable to read a binary event message.");}catch(...){}
         }
     }
-    void handle_line(std::string const& line,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={}){
+    void handle_line(std::string const& line,std::optional<transfer_advisory_v2_receiver::AuthorityStamp> const& advisoryAuthority={},
+                     sync_recovery::Issue frameIssue=sync_recovery::Issue::Unknown){
         // An internal SFTP reconnect does not re-emit statvfs. Do not keep
         // presenting the previous connection's snapshot after a sync failure.
         if(child&&connectedWorkspaceMode==1&&capacityConnection.kind==CapacityConnection::Kind::SftpVolume&&line.starts_with("SYNC ERROR"))clear_sftp_volume_capacity();
@@ -5582,6 +6327,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // The typed SYNC STATUS belongs only to the immediately adjacent SYNC ERROR.
         // Auxiliary lines have early returns below: invalidate before dispatch.
         if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR")){pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;}
+        if(agentExit.consume(line))return;
         if(sync_protectively_held()&&(line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||line.starts_with("SYNC ERROR")||line.starts_with("SYNC STATUS "))){
             if(line.starts_with("SYNC ERROR"))add_log(to_hstring(line).c_str());
             pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; // Discard any classification while this child is held.
@@ -5592,7 +6338,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(child&&firstWizardRetryHoldChild==child&&connectedWorkspaceMode==0&&activeCloud&&line.starts_with("Error: CF provider stage:")){
             auto stage=native_cf_first_use_notice::parse(line);
             if(stage!=native_cf_first_use_notice::Stage::None&&nativeCfFirstUseStage!=stage){
-                nativeCfFirstUseStage=stage;add_log(native_cf_first_use_detail());
+                nativeCfFirstUseStage=stage;agentExit.lastStage=native_cf_first_use_notice::code(stage);
+                add_log(native_cf_first_use_detail());
             }
             return;
         }
@@ -5618,6 +6365,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 std::wstring metadataType;
                 if(*startupKind==StartupKind::Error){try{metadataType=event.GetNamedString(L"metadata_type",L"");}catch(...){}}
                 if(wpsStartup.accept(*startupKind,std::wstring(backend),std::wstring(stage),std::wstring(code),metadataType)){
+                    if(*startupKind!=StartupKind::Warning)agentExit.lastStage=wpsStartup.stage;
                     if(*startupKind==StartupKind::Warning){
                         add_log(ui::tr(L"Files On-Demand is unavailable; synchronizing regular local files."));
                     }else if(*startupKind==StartupKind::Stage){
@@ -5640,20 +6388,29 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(line.starts_with("ACTIVITY ")){
             auto value=JsonObject::Parse(to_hstring(line.substr(9)));
             Activity a{std::wstring(value.GetNamedString(L"path")),std::wstring(value.GetNamedString(L"action")),static_cast<uint64_t>(value.GetNamedNumber(L"size")),static_cast<uint64_t>(value.GetNamedNumber(L"time")),json_string(value,L"kind")};
-            if(a.action==L"wps-pending-upload"){
+            if(a.action==L"wps-pending-upload"||a.action==L"wps-upload-verified"){
                 if(!current_wps_diagnostic_child())return;
+                std::erase_if(events,[&](auto const& old){return (old.action==L"wps-pending-upload"||old.action==L"upload-error")&&old.path==a.path;});
+                if(a.action==L"wps-pending-upload")affectedItems.add(affectedItems.uploads,a.path);
+                else std::erase(affectedItems.uploads,a.path);
+            }
+            if(a.action==L"hydrated"||a.action==L"dehydrated"||a.action==L"hydrate-error"||a.action==L"dehydrate-error"){
                 std::erase_if(events,[&](auto const& old){return old.action==a.action&&old.path==a.path;});
             }
-            if(a.action==L"conflict")pendingConflictCopyNotice=true;
+            if(is_retained_activity(a.action)){
+                if(!child||current_wps_diagnostic_child()!=a.action.starts_with(L"wps-")||
+                   a.kind!=(a.action.ends_with(L"-dir")?L"dir":L"file"))return;
+                affectedItems.add(affectedItems.missing,a.path);
+                std::erase_if(events,[&](auto const& old){return old.action==a.action&&old.path==a.path;});
+            }
+            if(a.action==L"conflict"){
+                pendingConflictCopyNotice=true;
+                affectedItems.add(affectedItems.conflicts,a.path);
+            }
             events.push_front(std::move(a));if(events.size()>50)events.pop_back();recentDirty=true;return;
         }
-        if(line.starts_with("ADVISORY V2 PASS ")){
-            transfer_advisory_v2_fixture::Generation parsedGen{};std::uint64_t pass=0;
-            if(advisoryAuthority&&parse_advisory_v2_pass_line(line,parsedGen,pass)&&advisoryAuthority->source.generation==parsedGen){
-                nativeAdvisoryV2.announce(advisoryAuthority->source.child,parsedGen,pass);
-            }
-            return;
-        }
+        // Never accept authority for the overlapped pair from a text stream.
+        if(line.starts_with("ADVISORY V2 PASS "))return;
         if(line.starts_with("TRANSFER ")){
             read_transfer_event(JsonObject::Parse(to_hstring(line.substr(9))));return;
         }
@@ -5662,6 +6419,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto value=JsonObject::Parse(to_hstring(line.substr(13)));
             syncSummaryFiles=static_cast<uint64_t>(value.GetNamedNumber(L"files"));syncSummaryBytes=static_cast<uint64_t>(value.GetNamedNumber(L"bytes"));syncSummaryKnown=true;
             read_retained_remote_summary(value);
+            read_file_summary(value);
             if(protectedMissingSummary)read_protected_missing_summary(value);
             render_sync_summary();
             return;
@@ -5684,6 +6442,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             return;
         }
         if(line=="SYNC START"){wpsUnstructuredNotice=false;
+            affectedItems.begin_pass();restoreOffer.clear();missingPages.clear();missingPrompt.begin_pass();begin_file_review();
+            if(std::erase_if(events,[](auto const& a){return is_retained_activity(a.action);}))recentDirty=true;
             clear_protected_missing_pass();if(child&&connectedWorkspaceMode==1)protectedMissingPassChild=child;
             wpsStartup.next_attempt();tlsStartupFailure=TlsStartupFailure::None;
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
@@ -5694,7 +6454,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 nativeSyncActivity.begin(reinterpret_cast<std::uintptr_t>(child),connectedWorkspaceMode==0,
                     child&&!quitting&&!restart&&pauseTransition==PauseTransition::Idle,
                     child&&connectedWorkspaceMode==0&&!exitObserved&&WaitForSingleObject(child,0)==WAIT_TIMEOUT);
-                update_status(L"Syncing files",L"Applying local and remote changes.",true,1);
+                if(verifyingUploads)show_verifying_uploads();
+                else update_status(L"Syncing files",L"Applying local and remote changes.",true,1);
                 flush_transfer_render();
                 emit_f1_metrics_trace("sync-start");
                 if(child&&setupWizard&&setupWizard->waiting_for_reconnect())
@@ -5709,10 +6470,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             clear_protected_missing_pass();
             clear_current_transfers();
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
-            if(paused||pauseTransition==PauseTransition::Pausing||detaching||panelStatusTitle==L"Disconnecting"){wasError=false;flush_transfer_render();emit_f1_metrics_trace("sync-ok-suppressed");return;}
+            if(quitting||restart||paused||pauseTransition==PauseTransition::Pausing||detaching||panelStatusTitle==L"Disconnecting"){wasError=false;flush_transfer_render();emit_f1_metrics_trace("sync-ok-suppressed");return;}
+            // A completed pass ends the episode. Ignore a late completion
+            // while pausing, disconnecting or replacing the sync agent.
+            forget_recovery_notice();
+            notices.throttle.reset_sync_issues();
             directFirstUseFailure.clear();
             if(child&&!capacityConnectionConfirmed){capacityConnectionConfirmed=true;nextCapacityPoll=0;if(!smoke){refresh_dual_capacity(false,true,true);}}
-            bool conflictCopy=pendingConflictCopyNotice;pendingConflictCopyNotice=false;
+            bool conflictCopy=pendingConflictCopyNotice&&!reportedConflicts.value_or(0);pendingConflictCopyNotice=false;
             auto completionTitle=conflictCopy?L"Synchronization complete with conflict copies":retainedDirectoryNotice?L"Synchronization complete with retained folders":L"Synchronization complete";
             std::wstring completionNotice;
             if(conflictCopy)completionNotice=ui::tr(L"Conflict copies were preserved. Review recent activity.");
@@ -5725,17 +6490,45 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
             bool newRetainedNotice=retainedDirectoryNotice&&!retainedDirectoryNoticeReported;
             if(retainedDirectoryNotice)retainedDirectoryNoticeReported=true;
-            if(conflictCopy||newRetainedNotice){
-                if(notifyError.IsOn())balloon(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",NIIF_WARNING,conflictCopy?cs_notice::Kind::conflict:cs_notice::Kind::retained);
-            }else if(!retainedDirectoryNotice&&wasBusy&&notifyComplete.IsOn())balloon(L"CloudSync",L"Synchronization completed.",NIIF_INFO);
-            if(std::erase_if(events,[](auto const& a){return a.action==L"wps-pending-upload";}))recentDirty=true;
+            const bool question=retainedDirectoryNotice&&retainedRemoteDirectories&&*retainedRemoteDirectories==restoreOffer.count&&
+                restoreOffer.matches(affectedItems.missing);
+            const bool fileQuestion=finish_file_review();
+            const bool heldFiles=reportedConflicts.value_or(0)>0;
+            if(fileQuestion){
+                if(!completionNotice.empty())completionNotice+=L" ";
+                completionNotice+=fileOffer.explanation(ui::chinese());
+            }
+            if(!question&&!heldFiles&&!resolvedConflicts&&(conflictCopy||newRetainedNotice)){
+                if(notifyError.IsOn())show_app_notification(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",conflictCopy?cs_notice::Kind::conflict:cs_notice::Kind::retained);
+            }else if(!retainedDirectoryNotice&&!heldFiles&&!resolvedConflicts&&wasBusy&&notifyComplete.IsOn())show_app_notification(L"CloudSync",L"Synchronization completed.",cs_notice::Kind::complete);
+            affectedItems.uploads.clear();
+            if(!retainedDirectoryNotice){affectedItems.missing.clear();restoreOffer.clear();invalidate_missing_decision();}
+            if(std::erase_if(events,[&](auto const& a){return a.action==L"wps-pending-upload"||
+                (!retainedDirectoryNotice&&(is_retained_activity(a.action)));}))recentDirty=true;
             clear_wps_pass_message();wasError=false;paused=false;wpsStartup.success();tlsStartupFailure=TlsStartupFailure::None;
             nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
-            if(conflictCopy||retainedDirectoryNotice)update_status(completionTitle,hstring(completionNotice),false,state_conflict);
+            if(question){
+                update_status(hstring(restoreOffer.question(ui::chinese())),hstring(completionNotice),false,state_conflict,
+                    current_wps_diagnostic_child()?sync_recovery::Issue::WpsRetained:sync_recovery::Issue::RemoteRetained);
+                notify_missing_decision();
+            }else if(fileQuestion){
+                update_status(hstring(fileOffer.question(ui::chinese())),hstring(completionNotice),false,state_conflict,sync_recovery::Issue::Conflict);
+            }else if(heldFiles){
+                update_status(ui::chinese()?L"冲突清单不完整":L"Incomplete conflict list",
+                    ui::chinese()?L"已保留两端版本。请点“立即重试”重新获取清单。":L"Both versions are safe. Retry to refresh the list.",
+                    false,state_error,sync_recovery::Issue::Service);
+            }else if(conflictCopy||retainedDirectoryNotice)update_status(completionTitle,hstring(completionNotice),false,state_conflict,
+                conflictCopy?sync_recovery::Issue::Conflict:current_wps_diagnostic_child()?sync_recovery::Issue::WpsRetained:sync_recovery::Issue::RemoteRetained);
             else update_status(completionTitle,hstring(completionNotice.empty()?ui::tr(L"The selected sync scope is up to date."):completionNotice),false);
             flush_transfer_render();
+            if(fileQuestion)notify_file_conflicts(question);
             emit_f1_metrics_trace("sync-ok");
-            if(child&&!activeConfig.empty()&&!cloudMediaAutoAttempted){
+            const bool retryMedia=cloudMediaRetryAfter&&child&&!restart&&MediaRetryCheck{
+                cloudMediaRetryAfter,cloudMediaOwnerPid,GetProcessId(child),WaitForSingleObject(child,0),
+                cloudServer!=nullptr,cloudMediaRecoveryUsed,cloud_preview_session_ready(),connection_transition()
+            }.due(line,GetTickCount64());
+            if(child&&!connection_transition()&&!activeConfig.empty()&&(!cloudMediaAutoAttempted||retryMedia)){
+                if(retryMedia){cloudMediaRecoveryUsed=true;cloudMediaRetryAfter=0;}
                 cloudMediaAutoAttempted=true;
                 try{start_cloud_media_server();}
                 catch(hresult_error const& e){cloudServerError=std::wstring(e.message());add_log(L"WPS cloud media server could not start: "+cloudServerError);}
@@ -5771,8 +6564,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             log_wps_child_line(line);add_log(detail);
             clear_protected_missing_pass();clear_current_transfers();
             pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;webdavMoveHoldChild=child;
-            if(!wasError||panelStatusState!=state_permanent_error){if(notifyError.IsOn())balloon(L"CloudSync needs attention",detail,NIIF_WARNING);}
-            wasError=true;update_status(L"Synchronization needs attention",hstring(detail),false,state_permanent_error);
+            wasError=true;update_status(L"Synchronization needs attention",hstring(detail),false,state_permanent_error,sync_recovery::Issue::Move);
+            notify_sync_issue(cs_notice::SyncIssue::webdav_move,L"CloudSync needs attention",detail);
             if(setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_protective_hold(detail);
             return;
         }
@@ -5809,9 +6602,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto const* s3Message=ui::chinese()?s3_publication_notice::detail.zh:s3_publication_notice::detail.en;
             if(s3Notice)add_log(s3Message);
             bool needsAttention=errorState==state_permanent_error;
+            using Issue=sync_recovery::Issue;
+            auto recovery=Issue::Unknown;
             auto wpsAttention=wps_watch_ui::Attention::None;
-            if(current_wps_diagnostic_child()&&errorState==state_error&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"){
-                if(auto fault=wps_watch_ui::parse(line))wpsAttention=wps_watch_ui::attention_kind(fault->operation,fault->stage,fault->code);
+            if(current_wps_diagnostic_child()&&!quitting&&!restart&&!detaching&&panelStatusTitle!=L"Disconnecting"){
+                if(auto fault=wps_watch_ui::parse(line)){
+                    wpsAttention=wps_watch_ui::attention_kind(fault->operation,fault->stage,fault->code);
+                    recovery=frameIssue==Issue::Unknown?sync_recovery::wps_issue(fault->code):frameIssue;
+                    if(wpsAttention==wps_watch_ui::Attention::SignIn)recovery=Issue::Login;
+                    if(wpsAttention==wps_watch_ui::Attention::Reconcile&&recovery!=Issue::Upload&&
+                       recovery!=Issue::UploadMetadata&&recovery!=Issue::Delete)recovery=Issue::Reconcile;
+                }
+            }else if(!current_wps_diagnostic_child()){
+                recovery=identityRejected?Issue::Identity:s3Notice?Issue::Publication:sync_recovery::symptom(std::wstring(to_hstring(line)));
             }
             if(wpsAttention!=wps_watch_ui::Attention::None){
                 auto copy=wps_watch_ui::attention_copy(wpsAttention);
@@ -5820,17 +6623,30 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 // Activity is historical; a typed reconciliation fault may
                 // concern a rename, local replacement or another item.
                 // Never substitute an unrelated pending upload path.
+                if(recovery==Issue::Upload||recovery==Issue::UploadMetadata||recovery==Issue::Delete)
+                    detail=sync_recovery::summary(recovery,ui::chinese());
+                if((recovery==Issue::Upload||recovery==Issue::UploadMetadata)&&restoreOffer.uploads){
+                    const auto n=std::to_wstring(restoreOffer.uploads);
+                    title=ui::chinese()?n+L" 个文件需要核对上传结果":L"Check upload results for "+n+L" file(s)";
+                }
                 show_wps_pass_error(detail);
-                if((!wasError||panelStatusTitle!=title)&&notifyError.IsOn())balloon(title,std::wstring(ui::chinese()?copy.detail.zh:copy.detail.en),NIIF_WARNING);
-                wasError=true;update_status(hstring(title),hstring(detail),false,state_error);
+                const bool reconcile=wpsAttention==wps_watch_ui::Attention::Reconcile;
+                const auto state=reconcile?state_permanent_error:state_error;
+                wasError=true;update_status(hstring(title),hstring(detail),false,state,recovery);
+                if(can_decide_missing())notify_missing_decision();
+                if(!can_decide_missing()||restoreOffer.uploads)notify_sync_issue(reconcile?cs_notice::SyncIssue::reconcile:cs_notice::SyncIssue::sign_in,title,detail);
                 flush_transfer_render();
                 emit_f1_metrics_trace("sync-error");
                 if(child&&setupWizard&&setupWizard->waiting_for_reconnect())setupWizard->first_sync_attention(detail);
                 return;
             }
-            if((!wasError||panelStatusState!=errorState)&&notifyError.IsOn())
-                balloon(L"CloudSync needs attention",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Open Activity in Settings for error details before retrying synchronization.":L"Synchronization will retry. Open activity in settings for details.",NIIF_WARNING);
-            wasError=true;update_status(needsAttention?L"Synchronization needs attention":L"Syncing is interrupted",identityRejected?identityMessage:s3Notice?s3Message:needsAttention?L"Review the error details in Activity before retrying.":L"CloudSync will retry automatically.",false,errorState);
+            const auto issue=identityRejected?cs_notice::SyncIssue::sftp_identity:
+                s3Notice?cs_notice::SyncIssue::s3_publication:
+                needsAttention?cs_notice::SyncIssue::permanent:cs_notice::SyncIssue::retry;
+            auto guidance=identityRejected?std::wstring(identityMessage):s3Notice?std::wstring(s3Message):
+                std::wstring(sync_recovery::summary(recovery,ui::chinese()));
+            wasError=true;update_status(needsAttention?L"Synchronization needs attention":L"Syncing is interrupted",hstring(guidance),false,errorState,recovery);
+            notify_sync_issue(issue,L"CloudSync needs attention",guidance);
             flush_transfer_render();
             emit_f1_metrics_trace("sync-error");
             if(child&&setupWizard&&setupWizard->waiting_for_reconnect()){if(identityRejected)setupWizard->first_sync_identity_hold();else if(s3Notice)setupWizard->first_sync_protective_hold(s3Message);else setupWizard->first_sync_retry(wpsStartup.retrying?startup_detail():std::wstring{});}
@@ -5839,23 +6655,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     static std::string update_tool(bool download){
         auto exe=executable_dir()/L"cloudsync.exe";
         auto desktop=executable_dir()/L"CloudSyncDesktop.exe";
-        std::wstring cmd=quote(exe.wstring())+L" check-update --desktop "+quote(desktop.wstring());
-        if(download)cmd+=L" --download";
-        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE reader=nullptr,writer=nullptr;
-        if(!CreatePipe(&reader,&writer,&sa,0))throw std::runtime_error("Cannot create update output pipe");
-        SetHandleInformation(reader,HANDLE_FLAG_INHERIT,0);
-        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;
-        PROCESS_INFORMATION pi{};
+        auto args=L"check-update --desktop "+quote(desktop.wstring());
+        if(download)args+=L" --download";
+        auto opts=companion_command_options(exe,65536);
         auto env=child_environment(L"");
-        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),exe.parent_path().c_str(),&si,&pi);
-        CloseHandle(writer);
-        if(!ok){CloseHandle(reader);throw std::runtime_error("Cannot start update checker");}
-        CloseHandle(pi.hThread);
-        std::string out;char b[4096];DWORD n=0;
-        while(ReadFile(reader,b,sizeof b,&n,nullptr)&&n){if(out.size()<65536)out.append(b,n);}
-        CloseHandle(reader);WaitForSingleObject(pi.hProcess,INFINITE);DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);
-        if(code)throw std::runtime_error(out.empty()?"Update check failed":out);
-        return out;
+        auto result=process_runner::run_process(exe,args,env,opts);
+        if(result.launch_failed)throw std::runtime_error(result.pipe_setup_failed?"Cannot create update output pipe":"Cannot start update checker");
+        if(result.cancelled||result.timed_out||result.win32_error)throw std::runtime_error("Update check failed");
+        if(result.exit_code)throw std::runtime_error(result.stdout_bytes.empty()?"Update check failed":result.stdout_bytes);
+        if(result.truncated)throw std::runtime_error("Command result exceeds the display limit");
+        return std::move(result.stdout_bytes);
     }
     winrt::fire_and_forget check_updates(bool download=false,bool automatic=false){
         if(freshRecoveryBusy||updateBusy||quitting||smoke)co_return;
@@ -5906,9 +6715,31 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }catch(hresult_error const& e){updateStatus.Text(ui::htr(std::wstring(e.message())));}
         catch(std::exception const& e){updateStatus.Text(ui::htr(std::wstring(to_hstring(e.what()))));}
     }
+    // Closing the sync process can leave either companion output or a
+    // cancelled worker read outstanding. Both retire on this same UI timer.
+    static bool agent_poll_needed(bool exiting,bool hasAgent,bool hasMedia,bool draining) noexcept {
+        return !exiting||hasAgent||hasMedia||draining;
+    }
+    bool needs_agent_poll() const noexcept {
+        return agent_poll_needed(quitting,child!=nullptr,cloudServer!=nullptr,retiringWorkerPipes!=nullptr);
+    }
     void poll(){
+        reap_worker_pipes();
+        if(wpsStartupStop.intent!=StopIntent::Idle)safe([this]{poll_startup_stop();});
         if(!quitting&&settingsVisible)refresh_direct_selection_controls();
         poll_cloud_server();
+        if(!quitting&&!cloudServer&&cloudStartOwner){
+            auto target=std::exchange(cloudStartOwner,0u);
+            if(child&&GetProcessId(child)==target&&WaitForSingleObject(child,0)==WAIT_TIMEOUT
+                &&cloud_preview_session_ready()&&!restart){
+                try{start_cloud_media_server();}
+                catch(...){
+                    cloudGateUntil=0;
+                    cloudServerError=ui::tr(L"The local cloud media server is not running. Choose Load preview to retry.");
+                    add_log(cloudServerError);update_cloud_preview_controls();apply_cloud_preview_result();
+                }
+            }else cloudGateUntil=0;
+        }
         if(!smoke&&!quitting&&!workspaceRetireBusy&&!workspaceRetirementUncertain&&!workspaceRetiredConfirmed){
             // Keep the cached mount list fresh even when only the tray is
             // visible, so opening the tray menu never runs the CLI on the UI
@@ -5928,10 +6759,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             TerminateProcess(child,1);
             WaitForSingleObject(child,500);
             nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
-            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;currentChildPid=0;
+            reset_startup_stop();retire_worker_pipe(activityPipe);CloseHandle(child);child=nullptr;currentChildPid=0;
             finish_quit();
             return;
         }
+        auto pipeState=AgentPipeObservation::ReadError;
         {
             struct PipeDrainRenderScope{
                 App& app;
@@ -5954,10 +6786,24 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             // Never present an exited native child as live while its buffered output drains.
             if(connectedWorkspaceMode==0&&nativeSyncActivity.armed()&&WaitForSingleObject(child,0)==WAIT_OBJECT_0&&nativeSyncActivity.clear())
                 request_transfer_render();
-            DWORD avail=0;size_t total=0;
-            while(total<131072&&PeekNamedPipe(pipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
-                char data[4096];DWORD n=0;if(!ReadFile(pipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;total+=n;
-                bool callbacksOk=pending.feed(std::string_view(data,n),[this,advisorySource](std::string const& line){
+            // Keep the 128 KiB/tick data limit and cap completion overhead
+            // even for tiny or zero-length writes. Never reenter Pump in a callback.
+            auto* const owner=activityPipe.get();
+            std::array<char,child_pipe_iocp::Pump::packet_capacity> data;
+            std::size_t total=0;
+            for(unsigned packet=0;owner&&packet<64&&total+data.size()<=131072;++packet){
+                std::size_t n=0;
+                bool received=owner->pump.poll(0,[&](child_pipe_iocp::Stream,std::string_view bytes) noexcept {
+                    n=bytes.size();std::memcpy(data.data(),bytes.data(),n);
+                });
+                auto status=owner->pump.status(child_pipe_iocp::Stream::Out);
+                pipeState=status.error?AgentPipeObservation::ReadError:
+                    status.eof?AgentPipeObservation::ConfirmedEof:
+                    received?AgentPipeObservation::Buffered:AgentPipeObservation::EmptyOpen;
+                if(!received)break;
+                if(!n)continue;
+                total+=n;
+                bool callbacksOk=pending.feed(std::string_view(data.data(),n),[this,advisorySource](std::string const& line){
                     if(is_csae_protocol_line(line)){
                         try{add_log(L"Rejected legacy stdout protocol event; CSAE binary event pipe is mandatory.");}catch(...){}
                         return;
@@ -5965,13 +6811,27 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     handle_line(line,advisorySource?nativeAdvisoryV2.stamp_line(*advisorySource):std::nullopt);
                 },[this]{add_log(L"Unable to read an activity message.");});
                 if(!callbacksOk){try{add_log(L"Unable to read an activity message.");}catch(...){/* diagnostic failure must not mutate stream state */}}
+                SecureZeroMemory(data.data(),n);
+                if(activityPipe.get()!=owner)return;
             }
-            drain_advisory_v2_pipe();
-            if(eventPipe){
-                (void)eventPipe->poll_connect();
-                const auto eventStatus=eventPipe->drain_frames([this,advisorySource](binary_event_pipe::EventFrame&& frame){
+            // A frame can start a disconnect. Keep its receiver alive until
+            // the callback returns, but never dispatch into a replacement.
+            if(auto receiver=eventPipe){
+                const auto eventStatus=receiver->drain_frames([this,advisorySource](binary_event_pipe::EventFrame&& frame){
                     handle_event_frame(frame,advisorySource?nativeAdvisoryV2.stamp_line(*advisorySource):std::nullopt);
                 },256);
+                if(eventPipe!=receiver)return;
+                // Only drain advisory frames after the authoritative queue.
+                // A budget-limited batch may still contain SYNC START / PASS.
+                if(eventStatus==binary_event_pipe::ReadStatus::WouldBlock)
+                    drain_advisory_v2_pipe();
+                // A queued SYNC START supersedes a question whose timer just
+                // expired. Never prompt until the pending frames are drained.
+                if(eventStatus==binary_event_pipe::ReadStatus::WouldBlock&&WaitForSingleObject(child,0)==WAIT_TIMEOUT){
+                    poll_missing_decision();
+                    poll_file_conflicts();
+                    flush_review_clicks();
+                }
                 if(eventStatus==binary_event_pipe::ReadStatus::EndOfStream||
                    eventStatus==binary_event_pipe::ReadStatus::ProtocolError||
                    eventStatus==binary_event_pipe::ReadStatus::IoError){
@@ -5995,11 +6855,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(!exitObserved)exitObserved=now;
             if(nativeSyncActivity.clear())
                 try{render_current_transfers();}catch(...){/* advisory UI must not interrupt drain */}
-            DWORD left=0;
-            const auto pipeState=PeekNamedPipe(pipe,nullptr,0,nullptr,&left,nullptr)
-                ?(left?AgentPipeObservation::Buffered:AgentPipeObservation::EmptyOpen)
-                :(GetLastError()==ERROR_BROKEN_PIPE?AgentPipeObservation::ConfirmedEof:AgentPipeObservation::ReadError);
+            // A byte sent immediately before exit may have a completion
+            // queued after this tick. Its own deadline bounds the wait.
+            if(wpsStartupStop.intent!=StopIntent::Idle)return;
             auto evidence=pending.evidence();
+            // Stdout EOF does not prove that all authoritative CSAE events
+            // have been delivered. Give queued frames the same bounded drain.
+            if(eventPipe&&pipeState==AgentPipeObservation::ConfirmedEof)
+                pipeState=AgentPipeObservation::Buffered;
             auto drain=decide_agent_exit_drain(true,pipeState,std::chrono::duration_cast<std::chrono::milliseconds>(now-*exitObserved),
                 evidence.incomplete_row||evidence.discarding_record||evidence.dropped_record_seen,evidence.callback_failed_seen);
             if(drain==AgentDrainDecision::Await)return;
@@ -6008,37 +6871,60 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             const bool ordinaryNoRestart=!restart&&!detaching&&!detachOnly&&!detachSucceeded;
             exitObserved.reset();agentStopPending=false;
             DWORD code=1;
-            if(!GetExitCodeProcess(child,&code)||(drain!=AgentDrainDecision::Drained&&(detaching||detachOnly||detachSucceeded)))code=1;
-            if((detaching||detachOnly)&&!detachSucceeded)code=1;
+            if(!GetExitCodeProcess(child,&code))code=1;
+            const bool crashed=agent_exit::abnormal(code);
+            const bool wasDetaching=detaching||detachOnly||detachSucceeded;
+            if(crashed){
+                // Keep the original result even on a failed detach. Never turn a
+                // queued Save and reconnect into an immediate crash loop.
+                agentExit.code=code;agentExit.pid=currentChildPid;
+                restart=false;
+            }else if((drain!=AgentDrainDecision::Drained&&wasDetaching)||
+                     ((detaching||detachOnly)&&!detachSucceeded))code=1;
             const bool guardedWizardExit=firstWizardRetryHoldChild==child;
             const DWORD exitedPid=currentChildPid;
             nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
-            wpsStartupStop.reset();CloseHandle(child);CloseHandle(pipe);child=pipe=nullptr;currentChildPid=0;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
+            reset_startup_stop();retire_worker_pipe(activityPipe);CloseHandle(child);child=nullptr;currentChildPid=0;pending.reset();sftpIdentityHoldChild=nullptr;webdavMoveHoldChild=nullptr;pendingMoveReason=false;pendingS3Reason=false;wpsDiagnosticChild=nullptr;wpsUnstructuredNotice=false;pendingSyncErrorState=state_error;syncSummaryKnown=false;render_sync_summary();clear_shell_scope();cacheTransfers.clear();clear_current_transfers();clear_webdav_protocol();clear_retained_remote_directories();
             clear_protected_missing_pass();
             directPendingFirstChild=nullptr;directPendingFullPass=false;directPendingFirstUseId.clear();
             firstWizardRetryHoldChild=nullptr;
             reset_capacity_connection({});
-            if(cloudServer){request_cloud_media_stop();if(WaitForSingleObject(cloudServer,0)==WAIT_OBJECT_0)stop_cloud_media_server_now(false);}
+            if(cloudServer)request_cloud_media_stop();
             update_cloud_preview_controls();apply_cloud_preview_result();
             bool completedDetach=detachSucceeded&&!code;
             if(completedDetach){save_setting(L"RegisteredRoot",L"");save_setting(L"RegisteredState",L"");save_setting(L"RegisteredLabel",L"");save_setting(L"RegisteredEndpoint",L"");save_setting(L"RegisteredMode",L"0");save_setting(L"Cloud",L"0");cloud.IsOn(false);}
             detaching=false;detachOnly=false;detachSucceeded=false;activeCloud=false;connectedWorkspaceMode=-1;pauseHydrationActual.reset();render_pause_hydration();
             connect.IsEnabled(true);disconnect.IsEnabled(false);apply.IsEnabled(true);detachButton.IsEnabled(!registered_root().empty());update_mode_cards();refresh_wps_card();paused=false;pauseTransition=PauseTransition::Idle;
-            auto exitDetail=startup_detail();
+            const auto crashTitle=ui::chinese()?L"同步连接已中断":L"Sync connection interrupted";
+            std::wstring exitDetail;
+            if(!crashed)exitDetail=startup_detail();
+            else if(wasDetaching)exitDetail=ui::chinese()?L"同步进程意外退出，无法确认按需文件是否已断开。请保留同步目录和索引，并检查工作区设置。":
+                L"The sync process stopped unexpectedly. Files On-Demand disconnection is unconfirmed. Keep the sync folder and index and check workspace settings.";
+            else if(directMoveStartupHold)exitDetail=ui::chinese()?L"同步进程意外退出。请先检查活动中的移动保护提示。":
+                L"The sync process stopped unexpectedly. Review the move protection notice in Activity first.";
+            else exitDetail=ui::chinese()?L"同步进程意外退出。请重新连接工作区。如果再次中断，请复制技术详情。":
+                L"The sync process stopped unexpectedly. Reconnect the workspace. If it stops again, copy the technical details.";
             nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
-            if(code&&!directFirstUseFailure.empty()){
+            if(!crashed&&code&&!directFirstUseFailure.empty()){
                 if(!exitDetail.empty())exitDetail+=L"\n";
                 exitDetail+=directFirstUseFailure;
             }
             if(completedDetach){add_log(L"Files restored locally. CloudSync disconnected.");update_status(L"Files are available locally",L"Files On-Demand is disconnected.",false,3);}
-            else update_status(code?L"CloudSync needs attention":L"Not connected",hstring(code?(exitDetail.empty()?ui::tr(L"Review the activity log in settings."):exitDetail):ui::tr(L"Connect to start synchronizing this workspace.")),false,code?(directMoveStartupHold?state_permanent_error:state_error):state_offline);
+            else if(crashed)update_status(crashTitle,hstring(exitDetail),false,directMoveStartupHold?state_permanent_error:state_error,
+                directMoveStartupHold?sync_recovery::Issue::Move:wasDetaching?sync_recovery::Issue::Configuration:sync_recovery::Issue::Connection);
+            else update_status(code?L"CloudSync needs attention":L"Not connected",hstring(code?(exitDetail.empty()?ui::tr(L"Review the activity log in settings."):exitDetail):ui::tr(L"Connect to start synchronizing this workspace.")),false,code?(directMoveStartupHold?state_permanent_error:state_error):state_offline,
+                directMoveStartupHold?sync_recovery::Issue::Move:sync_recovery::wps_issue(wpsStartup.code));
             flush_transfer_render();
             emit_f1_metrics_trace("agent-exit",exitedPid,code);
-            add_log(L"Agent exited with code "+std::to_wstring(code));
+            if(crashed)add_log(exitDetail);
+            else add_log(L"Agent exited with code "+std::to_wstring(code));
             refresh_workspace_retire_action();
             refresh_preprocessors_page();
             clear_connected_setup_success();
             if(quitting){finish_quit();return;}
+            if(crashed&&!smoke&&!wizardActive&&!wasDetaching&&!directMoveStartupHold&&
+               current_recovery_fix()==sync_recovery::Fix::Reconnect)
+                notify_sync_issue(cs_notice::SyncIssue::retry,crashTitle,exitDetail);
             directFirstUseFailure.clear();const bool moveStartupHold=directMoveStartupHold;directMoveStartupHold=false;
             if(!restart&&setupWizard&&setupWizard->waiting_for_reconnect()){
                 const bool canceled=wizard_close_gate::confirmed_cancel_stop(wizardRequestedStop,stopWasPending,
@@ -6051,7 +6937,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         L"The first sync is incomplete. Reopening the app will not reconnect automatically. Review Activity and choose Connect to retry manually.";
                     detail=detail.empty()?retry:retry+L"\n"+detail;
                 }
-                setupWizard->connect_failed(ui::tr(L"Synchronization agent stopped before the first sync completed. Exit code: ")+std::to_wstring(code)+
+                if(crashed)setupWizard->connect_failed(detail,moveStartupHold);
+                else setupWizard->connect_failed(ui::tr(L"Synchronization agent stopped before the first sync completed. Exit code: ")+std::to_wstring(code)+
                     (detail.empty()?ui::tr(L". Review the activity log."):L".\n"+detail),moveStartupHold);
                 }
             }
@@ -6201,6 +7088,51 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         wcscpy_s(n.szTip,L"CloudSync");trayAdded=Shell_NotifyIconW(NIM_ADD,&n)!=FALSE;
         if(trayAdded){n.uVersion=NOTIFYICON_VERSION_4;Shell_NotifyIconW(NIM_SETVERSION,&n);tray_update(panelStatusState,status.Text());}
     }
+    void run_shell_request(activation::Request request){
+        if(quitting)return;
+        auto raise=[this]{
+            if(!settings)return;
+            auto window=hwnd(settings);
+            if(IsIconic(window))ShowWindow(window,SW_RESTORE);
+            SetForegroundWindow(window);
+        };
+        try{
+            if(request.op==activation::history){
+                show_history(std::move(request.path));return;
+            }
+            if(activation::is_toggle(request.op)){
+                quick_processor_toggle(std::move(request.path),static_cast<unsigned>(request.op&255));return;
+            }
+            if(request.op==activation::policy){
+                open_quick_preprocessor_window(std::move(request.path));return;
+            }
+            if(request.op==activation::resolve){
+                open_quick_conflict_decision_window(std::move(request.path));return;
+            }
+            if(request.op==activation::open){
+                show_settings(0);raise();return;
+            }
+            if(request.op==activation::mount){
+                const auto allowed=accept_shell_mount(request.path.c_str());
+                show_drive_settings();raise();
+                if(!allowed){
+                    settings_message(ui::chinese()?L"请在当前工作区选择一个可访问的文件夹，等正在进行的挂载完成后再试。":
+                        L"Select an accessible folder in this workspace and wait for any current mount to finish.",2);
+                    return;
+                }
+                auto letter=next_free_drive_letter();
+                if(!letter.empty()&&mountPoint)mountPoint.Text(hstring(letter));
+                mount_drive();
+            }
+        }catch(...){
+            trace("shell: action could not be opened");
+            safe([this,raise]{
+                show_settings(0);raise();
+                settings_message(ui::chinese()?L"无法打开此操作。请检查工作区状态后重试。":
+                    L"This action could not be opened. Check the workspace status and try again.",2);
+            });
+        }
+    }
     static LRESULT CALLBACK tray_proc(HWND h,UINT msg,WPARAM w,LPARAM l){
         if(msg==WM_NCCREATE){SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));}
         auto self=reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
@@ -6209,39 +7141,53 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(self->quitting||self->rebuilding)return DefWindowProcW(h,msg,w,l);
             if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();self->apply_taskbar_overlay(self->panelStatusState);self->apply_taskbar_progress();return 0;}
             if(msg==cs_notice::action_message){
+                if(l&&l==self->notices.pressureToken&&cs_notice::is_pressure_action(static_cast<cs_notice::Action>(w))){
+                    self->safe([self,w]{
+                        if(w==static_cast<WPARAM>(cs_notice::Action::lower_limits))self->accept_lower_limits();
+                        else self->open_parallel_settings();
+                    });
+                    return 0;
+                }
+                if(l&&l==self->notices.conflictToken&&cs_notice::is_conflict_action(static_cast<cs_notice::Action>(w))){
+                    if(self->panelStatusState==state_syncing&&self->has_live_review_worker()){
+                        self->conflictClick={w,l,GetTickCount64()+90000ULL};
+                        return 0;
+                    }
+                    self->safe([self,w]{self->handle_conflict_notification(static_cast<cs_notice::Action>(w));});
+                    return 0;
+                }
+                if(l&&l==self->notices.verifyToken&&!self->quitting&&cs_notice::is_recovery_action(static_cast<cs_notice::Action>(w))){
+                    if(self->panelStatusState==state_syncing&&self->has_live_review_worker()){
+                        self->recoveryClick={w,l,GetTickCount64()+90000ULL};
+                        return 0;
+                    }
+                    self->safe([self,w]{self->handle_recovery_notification(static_cast<cs_notice::Action>(w));});
+                    return 0;
+                }
+                if(l&&l==self->notices.decisionToken&&!self->quitting&&cs_notice::is_missing_action(static_cast<cs_notice::Action>(w))){
+                    if(self->panelStatusState==state_syncing&&self->has_live_review_worker()){
+                        self->missingClick={w,l,GetTickCount64()+90000ULL};
+                        return 0;
+                    }
+                    self->safe([self,w]{self->handle_missing_notification(static_cast<cs_notice::Action>(w));});
+                    return 0;
+                }
                 if(l&&l==self->notices.token&&!self->quitting)self->safe([self,w]{
                     if(w==static_cast<WPARAM>(cs_notice::Action::activity))self->open_activity();
                     else if(w==static_cast<WPARAM>(cs_notice::Action::folder))self->open_folder();
+                    else if(w==static_cast<WPARAM>(cs_notice::Action::processors))self->open_shell_processor_settings();
                 });
                 return 0;
             }
             if(msg==activateMessage){self->safe([self]{self->show_panel();});return 0;}
             if(msg==shutdownMessage){self->safe([self]{self->quit();});return 0;}
-            if(msg==WM_COPYDATA){
-                auto data=reinterpret_cast<COPYDATASTRUCT*>(l);
-                if(data&&data->dwData==0x43534834){self->safe([self]{self->show_settings(0);});return TRUE;}
-                if(data&&(data->dwData==0x43534831||data->dwData==0x43534832||data->dwData==0x43534835||data->dwData==0x43534836)&&data->cbData>=sizeof(wchar_t)&&data->cbData<=65536&&data->cbData%sizeof(wchar_t)==0){
-                    auto b=static_cast<const wchar_t*>(data->lpData);auto n=data->cbData/sizeof(wchar_t);
-                    if(b&&b[n-1]==0){
-                        if(data->dwData==0x43534831)self->show_history(std::wstring(b,n-1));
-                        else if(data->dwData==0x43534835){
-                            std::wstring target(b,n-1);
-                            self->safe([self,target]{self->open_quick_preprocessor_window(target);});
-                        }else if(data->dwData==0x43534836){
-                            std::wstring target(b,n-1);
-                            self->safe([self,target]{self->open_quick_conflict_decision_window(target);});
-                        }else{
-                            auto letter=next_free_drive_letter();
-                            if(!letter.empty()&&self->mountPoint)self->mountPoint.Text(hstring(letter));
-                            self->show_settings(0);
-                            self->safe([self]{self->mount_drive();});
-                        }
-                        return TRUE;
-                    }
-                }
-                return FALSE;
+            if(msg==WM_COPYDATA)
+                return self->shellInbox.accept(h,reinterpret_cast<COPYDATASTRUCT const*>(l));
+            if(msg==activation::drain){
+                if(auto request=self->shellInbox.pop())self->run_shell_request(std::move(*request));
+                return 0;
             }
-            if(msg==trayMessage){auto event=LOWORD(l);if(event==NIN_BALLOONUSERCLICK){self->safe([self]{self->open_activity();});return 0;}if(event==WM_CONTEXTMENU){self->tray_context(w,l);return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
+            if(msg==trayMessage){auto event=LOWORD(l);if(event==WM_CONTEXTMENU){self->tray_context(w,l);return 0;}if(event==NIN_SELECT||event==NIN_KEYSELECT){self->safe([self]{if(self->panelVisible)self->hide_panel();else self->show_panel();});return 0;}}
         }
         return DefWindowProcW(h,msg,w,l);
     }
@@ -6250,7 +7196,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");WNDCLASSW wc{};wc.lpfnWndProc=tray_proc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=trayClass;
         if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)throw std::runtime_error("cannot register notification host");
         trayWindow=CreateWindowExW(WS_EX_TOOLWINDOW,trayClass,profile_title().c_str(),WS_OVERLAPPED,0,0,0,0,nullptr,nullptr,wc.hInstance,this);
-        if(!trayWindow)throw std::runtime_error("cannot create notification host");tray_add();
+        if(!trayWindow)throw std::runtime_error("cannot create notification host");
+        tray_add();
+        shellReady.signal(profileId);
         job=CreateJobObjectW(nullptr,nullptr);if(job){JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits));}
         desktop_ipc::set_job(job);
     }
@@ -6299,7 +7247,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto stateBox=Grid();stateBox.Padding({14,5,14,5});stateBox.ColumnSpacing(8);col_def(stateBox,GridUnitType::Auto);col_def(stateBox,GridUnitType::Star);
         auto symbol=Grid();symbol.Width(28);symbol.Height(28);statusIcon=glyph(L"\uE753",24);statusIcon.Foreground(subdued_brush(panel_theme()));symbol.Children().Append(statusIcon);
         progress=ProgressRing();progress.Width(25);progress.Height(25);progress.IsActive(false);progress.Visibility(Visibility::Collapsed);symbol.Children().Append(progress);stateBox.Children().Append(symbol);
-        auto labels=StackPanel();labels.Spacing(2);status=text(L"Not connected",15,true);detail=subdued(L"Connect to start syncing your files.",12);detail.TextWrapping(TextWrapping::Wrap);detail.TextTrimming(TextTrimming::CharacterEllipsis);detail.MaxLines(2);labels.Children().Append(status);labels.Children().Append(detail);panelWebdavProtocol=subdued(L"",12);panelWebdavProtocol.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelWebdavProtocol,L"PanelWebdavActualProtocol");labels.Children().Append(panelWebdavProtocol);render_webdav_protocol();panelSftpCapabilities=subdued(L"",12);panelSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelSftpCapabilities,L"PanelSftpCapabilities");labels.Children().Append(panelSftpCapabilities);render_sftp_capabilities();panelTransferBar=ProgressBar();panelTransferBar.Minimum(0);panelTransferBar.Maximum(100);panelTransferBar.Height(6);panelTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferBar,L"PanelTransferProgress");Automation::AutomationProperties::SetName(panelTransferBar,ui::htr(L"Active transfer progress"));labels.Children().Append(panelTransferBar);panelTransferDetail=subdued(L"",12);panelTransferDetail.TextWrapping(TextWrapping::Wrap);panelTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferDetail,L"PanelTransferDetail");labels.Children().Append(panelTransferDetail);panelHydrationState=subdued(L"",12);panelHydrationState.TextWrapping(TextWrapping::Wrap);panelHydrationState.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelHydrationState,L"PanelPauseHydrationState");labels.Children().Append(panelHydrationState);render_pause_hydration();panelOperationStatus=subdued(L"",12);panelOperationStatus.TextWrapping(TextWrapping::Wrap);panelOperationStatus.TextTrimming(TextTrimming::CharacterEllipsis);panelOperationStatus.MaxLines(2);panelOperationStatus.IsTextSelectionEnabled(true);Automation::AutomationProperties::SetAutomationId(panelOperationStatus,L"PanelOperationError");labels.Children().Append(panelOperationStatus);
+        auto labels=StackPanel();labels.Spacing(2);status=text(L"Not connected",15,true);detail=subdued(L"Connect to start syncing your files.",12);detail.TextWrapping(TextWrapping::Wrap);detail.TextTrimming(TextTrimming::CharacterEllipsis);detail.MaxLines(2);labels.Children().Append(status);labels.Children().Append(detail);panelWebdavProtocol=subdued(L"",12);panelWebdavProtocol.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelWebdavProtocol,L"PanelWebdavActualProtocol");labels.Children().Append(panelWebdavProtocol);render_webdav_protocol();panelSftpCapabilities=subdued(L"",12);panelSftpCapabilities.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(panelSftpCapabilities,L"PanelSftpCapabilities");labels.Children().Append(panelSftpCapabilities);render_sftp_capabilities();panelTransferBar=ProgressBar();panelTransferBar.Minimum(0);panelTransferBar.Maximum(100);panelTransferBar.Height(6);panelTransferBar.Margin({0,6,0,4});panelTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferBar,L"PanelTransferProgress");Automation::AutomationProperties::SetName(panelTransferBar,ui::htr(L"Active transfer progress"));labels.Children().Append(panelTransferBar);panelTransferDetail=subdued(L"",12);panelTransferDetail.TextWrapping(TextWrapping::Wrap);panelTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelTransferDetail,L"PanelTransferDetail");labels.Children().Append(panelTransferDetail);panelHydrationState=subdued(L"",12);panelHydrationState.TextWrapping(TextWrapping::Wrap);panelHydrationState.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(panelHydrationState,L"PanelPauseHydrationState");labels.Children().Append(panelHydrationState);render_pause_hydration();panelOperationStatus=subdued(L"",12);panelOperationStatus.TextWrapping(TextWrapping::Wrap);panelOperationStatus.TextTrimming(TextTrimming::CharacterEllipsis);panelOperationStatus.MaxLines(2);panelOperationStatus.IsTextSelectionEnabled(true);Automation::AutomationProperties::SetAutomationId(panelOperationStatus,L"PanelOperationError");labels.Children().Append(panelOperationStatus);
         panelErrorDetailsBtn=button(L"View details");panelErrorDetailsBtn.HorizontalAlignment(HorizontalAlignment::Left);panelErrorDetailsBtn.Padding({10,4,10,4});panelErrorDetailsBtn.Visibility(Visibility::Collapsed);
         Automation::AutomationProperties::SetAutomationId(panelErrorDetailsBtn,L"PanelViewDetails");
         panelErrorDetailsBtn.Click([weak=get_weak()](auto&&,auto&&){
@@ -6426,7 +7374,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto scope=options.contains(L"scope")?options.at(L"scope"):L"drive";
         auto cloud=setup_ui::wps_cloud_config(options).value_or(false)?ui::tr(L" · Files On-Demand"):L"";
         std::wstring extras=cloud;
-        extras+=(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest")?ui::tr(L" · Conflicts: latest"):ui::tr(L" · Conflicts: copies");
+        extras+=(options.contains(L"conflict_policy")&&options.at(L"conflict_policy")==L"latest")?ui::tr(L" · Conflicts: latest"):ui::tr(L" · Ask about conflicts");
         if(scope==L"folders"){
             auto count=wps_ui::split_folders(options.contains(L"folders")?options.at(L"folders"):L"").size();
             return ui::tr(L"WPS 365 · ")+std::to_wstring(count)+ui::tr(count==1?L" selected folder":L" selected folders")+extras;
@@ -6573,8 +7521,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     static bool can_start_wps_media(bool wpsMode,bool currentChild,bool hasConfig,bool firstSuccessfulSync,bool stopping){
         return wpsMode&&currentChild&&hasConfig&&firstSuccessfulSync&&!stopping;
     }
+    static ULONGLONG media_retry_after(ULONGLONG now) noexcept {return now+10000;}
+    struct MediaRetryCheck {
+        ULONGLONG deadline;
+        DWORD ownerPid,currentPid,childWait;
+        bool hasMedia,used,ready,transition;
+        bool due(std::string_view event,ULONGLONG now) const noexcept {
+            return event=="SYNC OK"&&deadline&&now>=deadline&&!hasMedia&&!used&&ready&&!transition
+                &&ownerPid&&currentPid==ownerPid&&childWait==WAIT_TIMEOUT;
+        }
+    };
     bool cloud_preview_session_ready() const{
-        return can_start_wps_media(mode()==3,child!=nullptr,!activeConfig.empty(),cloudMediaAutoAttempted,detaching||quitting);
+        return can_start_wps_media(mode()==3,child!=nullptr,!activeConfig.empty(),cloudMediaAutoAttempted,connection_transition());
     }
     void update_cloud_preview_controls(){
         auto m=mode();
@@ -6588,7 +7546,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(m==3&&child&&!cloudMediaAutoAttempted)serverState=ui::tr(L"The local cloud media server can start after the first successful synchronization.");
         else if(!sessionReady)serverState=ui::tr(L"Connect WPS 365 to start the local cloud media server.");
         else if(cloudServerReady&&!cloudServerEndpoint.empty())serverState=ui::tr(L"Cloud media server ready on loopback (authenticated).");
-        else if(cloudServer&&!cloudServerStopping)serverState=ui::tr(L"Starting the local cloud media server…");
+        else if(cloudStartOwner||(cloudServer&&!cloudServerStopping))serverState=ui::tr(L"Starting the local cloud media server…");
         else if(!cloudServerError.empty()){serverState=ui::tr(L"Cloud media server unavailable: ")+capped_text(cloudServerError,240);serverError=true;}
         else if(m!=3||!child)serverState=ui::tr(L"Connect WPS 365 to start the local cloud media server.");
         else serverState=ui::tr(L"The local cloud media server is not running. Choose Load preview to retry.");
@@ -6600,7 +7558,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(cloudPreview.browseFile)cloudPreview.browseFile.IsEnabled(active);
         if(cloudPreview.useRecent)cloudPreview.useRecent.IsEnabled(active&&latest_cloud_activity_index()>=0);
         if(cloudPreview.path)cloudPreview.path.IsEnabled(active);
-        bool spinning=cloudPreviewBusy||(m==3&&cloudServer&&!cloudServerReady&&!cloudServerStopping);
+        bool spinning=cloudPreviewBusy||(m==3&&(cloudStartOwner||(cloudServer&&!cloudServerReady&&!cloudServerStopping)));
         if(cloudPreview.progress){cloudPreview.progress.IsActive(spinning);cloudPreview.progress.Visibility(spinning?Visibility::Visible:Visibility::Collapsed);}
     }
     void apply_cloud_preview_result(){
@@ -6720,82 +7678,105 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }catch(...){}
     }
     void withdraw_cloud_media_endpoint(){
-        try{if(!activeState.empty()){std::error_code ec;fs::remove(activeState/L"cloud-media.endpoint.json",ec);fs::remove(activeState/L"cloud-media.endpoint.tmp",ec);}}catch(...){}
+        try{
+            const auto& state=cloudServerState.empty()?activeState:cloudServerState;
+            if(!state.empty()){
+                std::error_code ec;
+                fs::remove(state/L"cloud-media.endpoint.json",ec);
+                fs::remove(state/L"cloud-media.endpoint.tmp",ec);
+            }
+        }catch(...){}
     }
     void start_cloud_media_server(){
         if(!cloud_preview_session_ready()||activeRoot.empty()||activeState.empty())throw std::runtime_error("The local cloud media server can start after the first successful synchronization.");
+        const auto ownerPid=GetProcessId(child);
+        if(!ownerPid||WaitForSingleObject(child,0)!=WAIT_TIMEOUT)throw std::runtime_error("Connect WPS 365 to start the local cloud media server.");
+        cloudMediaRetryAfter=0;
         auto config=cloud_preview_config();std::error_code ec;
         if(config.empty()||!fs::is_regular_file(fs::path(config),ec)||ec)throw std::runtime_error("The WPS 365 storage configuration is unavailable.");
-        stop_cloud_media_server_now();
+        if(cloudServer){
+            if(!cloudServerStopping)stop_cloud_media_server_now();
+            cloudStartOwner=ownerPid; // launch only after previous IO is retired
+            return;
+        }
         auto exe=executable_dir()/L"cloudsync.exe";if(!fs::is_regular_file(exe,ec)||ec)throw std::runtime_error("cloudsync.exe must be beside CloudSyncDesktop.exe");
         if(cloudMediaToken.empty())cloudMediaToken=load_or_create_cloud_media_token();
         fs::remove(activeState/L"cloud-media.stop.request",ec);withdraw_cloud_media_endpoint();
         auto pipeName=make_cloud_media_pipe_name();
         auto cmd=quote(exe.wstring())+L" server --root "+quote(activeRoot.wstring())+L" --state "+quote(activeState.wstring())+L" --listen 127.0.0.1:0 --pipe "+quote(pipeName)+L" --shared-workspace";
+        auto launch=std::make_unique<process_runner::MergedChild>();
+        auto state=activeState;
         auto env=child_environment(cloudMediaToken,L"",config,config);
-        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE writer=nullptr;
-        if(!CreatePipe(&cloudServerPipe,&writer,&sa,0))throw std::runtime_error("Cannot create the cloud media server pipe.");
-        SetHandleInformation(cloudServerPipe,HANDLE_FLAG_INHERIT,0);
-        STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdOutput=writer;si.hStdError=writer;si.hStdInput=nullptr;
-        PROCESS_INFORMATION pi{};
-        BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&si,&pi);
-        SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));CloseHandle(writer);
-        if(!ok){CloseHandle(cloudServerPipe);cloudServerPipe=nullptr;throw std::runtime_error("Cannot start the local cloud media server.");}
-        cloudServer=pi.hProcess;CloseHandle(pi.hThread);if(job)AssignProcessToJobObject(job,cloudServer);
+        const auto result=launch->launch(exe,cmd,env,job);
+        if(result==process_runner::MergedChild::Launch::Busy){
+            const auto now=GetTickCount64();
+            if(!cloudGateUntil)cloudGateUntil=now+1200;
+            if(now<cloudGateUntil){cloudStartOwner=ownerPid;return;}
+        }
+        cloudGateUntil=0;cloudStartOwner=0;
+        if(result!=process_runner::MergedChild::Launch::Started)
+            throw std::runtime_error("Cannot start the local cloud media server.");
+        cloudServer=std::move(launch);
+        cloudMediaOwnerPid=ownerPid;cloudServerState=std::move(state);
+        cloudDrainAt=0;cloudDrainBudget=1500;cloudKillSent=false;
+        cloudPipeFault=!cloudServer->output.start();
         cloudServerPending.clear();cloudServerEndpoint.clear();cloudServerPipeName=std::move(pipeName);cloudServerPort=0;cloudServerError.clear();cloudServerPolicy.clear();cloudServerReady=false;cloudServerStopping=false;cloudServerStartedAt=unix_time();cloudServerStopAt=0;
         add_log(L"Starting the local WPS cloud media server.");
         update_cloud_preview_controls();
     }
-    void request_cloud_media_stop(){
-        if(!cloudServer){cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;return;}
-        cloudServerStopping=true;cloudServerStopAt=unix_time();cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
-        try{std::ofstream out(activeState/L"cloud-media.stop.request",std::ios::trunc);out<<"stop\n";}catch(...){}
-        update_cloud_preview_controls();
-    }
-    static void release_cloud_media_handles_async(HANDLE proc,HANDLE pipeH,fs::path stopMarker){
-        if(!proc){if(pipeH)CloseHandle(pipeH);return;}
-        if(WaitForSingleObject(proc,0)==WAIT_OBJECT_0){
-            CloseHandle(proc);if(pipeH)CloseHandle(pipeH);
-            if(!stopMarker.empty()){std::error_code ec;fs::remove(stopMarker,ec);}
+    void request_cloud_media_stop(DWORD grace=3000,DWORD drain=1500){
+        cloudStartOwner=0;cloudGateUntil=0;
+        if(!cloudServer)return;
+        const auto deadline=GetTickCount64()+grace;
+        cloudDrainBudget=(std::min)(cloudDrainBudget,drain);
+        if(cloudServerStopping){
+            if(!cloudKillSent)cloudServerStopAt=(std::min)(cloudServerStopAt,deadline);
+            if(cloudDrainAt)cloudDrainAt=(std::min)(cloudDrainAt,GetTickCount64()+cloudDrainBudget);
             return;
         }
-        std::thread([proc,pipeH,stopMarker=std::move(stopMarker)](){
-            if(WaitForSingleObject(proc,1200)!=WAIT_OBJECT_0){
-                TerminateProcess(proc,0);
-                WaitForSingleObject(proc,1500);
-            }
-            CloseHandle(proc);
-            if(pipeH)CloseHandle(pipeH);
-            if(!stopMarker.empty()){std::error_code ec;fs::remove(stopMarker,ec);}
-        }).detach();
-    }
-    void stop_cloud_media_server_now(bool synchronousForQuit=false){
-        auto stopMarker=activeState.empty()?fs::path{}:(activeState/L"cloud-media.stop.request");
-        if(cloudServer){
-            cloudServerStopping=true;
-            auto proc=std::exchange(cloudServer,nullptr);
-            auto pipeH=std::exchange(cloudServerPipe,nullptr);
-            if(WaitForSingleObject(proc,0)==WAIT_OBJECT_0){
-                CloseHandle(proc);if(pipeH)CloseHandle(pipeH);
-                if(!stopMarker.empty()){std::error_code ec;fs::remove(stopMarker,ec);}
-            }else if(synchronousForQuit){
-                if(WaitForSingleObject(proc,400)!=WAIT_OBJECT_0){TerminateProcess(proc,0);WaitForSingleObject(proc,400);}
-                CloseHandle(proc);if(pipeH)CloseHandle(pipeH);
-                if(!stopMarker.empty()){std::error_code ec;fs::remove(stopMarker,ec);}
-            }else{
-                if(!stopMarker.empty()){try{std::ofstream out(stopMarker,std::ios::trunc);out<<"stop\n";}catch(...){}}
-                release_cloud_media_handles_async(proc,pipeH,std::move(stopMarker));
-            }
-        }else if(!stopMarker.empty()){std::error_code ec;fs::remove(stopMarker,ec);}
-        cloudServerReady=false;cloudServerStopping=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;cloudServerPending.clear();cloudServerStopAt=0;withdraw_cloud_media_endpoint();
+        cloudServerStopping=true;cloudServerStopAt=deadline;cloudServerReady=false;
+        cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;
+        withdraw_cloud_media_endpoint();
+        try{std::ofstream out(cloudServerState/L"cloud-media.stop.request",std::ios::trunc);out<<"stop\n";}catch(...){}
         update_cloud_preview_controls();
     }
+    void stop_cloud_media_server_now(bool forQuit=false){
+        if(forQuit)request_cloud_media_stop(400,400);
+        else request_cloud_media_stop(1200,1500);
+    }
+    // WpsMediaHold is returned only by the read-only companion. Never
+    // interpret stderr, a file name or the sync child's exit as permission.
+    static bool media_hold_retryable(DWORD code,bool alreadyRetried){
+        return !alreadyRetried&&code>=81&&code<=83;
+    }
+    static std::wstring media_hold_message(DWORD code){
+        const bool zh=ui::chinese();
+        switch(code){
+        case 81:return zh?L"同步索引尚未就绪。同步完成后可点“加载预览”重试。":L"The sync index is not ready. Choose Load preview after synchronization.";
+        case 82:return zh?L"同步索引仍在核对。请先处理待核对项目，再点“加载预览”。":L"The sync index is awaiting recovery. Resolve pending items, then choose Load preview.";
+        case 83:return zh?L"本地文件与同步记录尚未核对一致。同步完成后可点“加载预览”重试。":L"Local files and the index do not match yet. Choose Load preview after synchronization.";
+        case 84:return zh?L"无法确认工作区或同步范围。请检查同步目录并重新连接。":L"The workspace or sync scope could not be verified. Check the sync folder and reconnect.";
+        case 85:return zh?L"工作区超过本地预览服务的核对上限。同步不受影响。":L"The workspace exceeds the preview verification limit. Synchronization is unaffected.";
+        case 86:return zh?L"无法安全读取同步索引。请检查同步状态并重新连接。":L"The sync index could not be read safely. Check synchronization and reconnect.";
+        default:return {};
+        }
+    }
     void poll_cloud_server(){
-        if(!cloudServer)return;
-        DWORD avail=0;size_t total=0;
-        while(total<262144&&PeekNamedPipe(cloudServerPipe,nullptr,0,nullptr,&avail,nullptr)&&avail){
-            char data[4096];DWORD n=0;if(!ReadFile(cloudServerPipe,data,std::min<DWORD>(avail,sizeof data),&n,nullptr)||!n)break;
-            cloudServerPending.append(data,n);total+=n;
+        if(!cloudServer||cloudPolling)return;
+        struct PollScope{bool& flag;~PollScope(){flag=false;}} scope{cloudPolling};
+        cloudPolling=true;
+        auto& pump=cloudServer->output;
+        auto proc=cloudServer->process.get();
+        const auto now=GetTickCount64();
+        // No UI work in the pump callback. It must return before parsing a
+        // readiness line can trigger other UI actions. Bound zero-byte reads too.
+        for(unsigned n=0;n<32;++n){
+            if(!pump.poll(0,[&](child_pipe_iocp::Stream,std::string_view data){
+                if(!cloudServerStopping&&!cloudPipeFault)cloudServerPending.append(data);
+            }))break;
+        }
+        if(pump.status(child_pipe_iocp::Stream::Out).error&&!cloudServerStopping)cloudPipeFault=true;
+        if(!cloudServerStopping&&!cloudPipeFault){
             size_t nl;
             while((nl=cloudServerPending.find('\n'))!=std::string::npos){
                 auto line=cloudServerPending.substr(0,nl);cloudServerPending.erase(0,nl+1);if(!line.empty()&&line.back()=='\r')line.pop_back();if(line.empty())continue;
@@ -6804,25 +7785,76 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!cloudServerReady){
                     std::wstring endpoint;unsigned short port=0;
                     if(parse_cloud_listening_endpoint(line,endpoint,port)){
-                        cloudServerEndpoint=endpoint;cloudServerPort=port;cloudServerReady=true;cloudServerError.clear();publish_cloud_media_endpoint(port);
+                        if(WaitForSingleObject(proc,0)!=WAIT_TIMEOUT)continue;
+                        if(cloudServerStopping||!child||!cloudMediaOwnerPid||GetProcessId(child)!=cloudMediaOwnerPid
+                            ||WaitForSingleObject(child,0)!=WAIT_TIMEOUT||connection_transition()){
+                            if(!cloudServerStopping)request_cloud_media_stop();
+                            continue;
+                        }
+                        cloudServerEndpoint=endpoint;cloudServerPort=port;cloudServerReady=true;cloudServerError.clear();cloudMediaLastHold=0;cloudMediaRetryAfter=0;publish_cloud_media_endpoint(port);
                         add_log(L"WPS cloud media server ready on 127.0.0.1:"+std::to_wstring(port));
                         update_cloud_preview_controls();
                         if(cloudPreviewAuto&&!cloudPreviewPath.empty()&&!cloudPreviewBusy){cloudPreviewAuto=false;load_wps_cloud_preview();}
                     }else if(line.starts_with("Error:")){cloudServerError=capped_text(widen_text(line),300);}
                     else if(cloudServerError.empty()&&!line.starts_with("INDEX ")&&!line.starts_with("USN JOURNAL")&&!line.starts_with("WPS cloud media enabled"))cloudServerError=capped_text(widen_text(line),300);
+                }else if(line=="WPS media snapshot temporarily unavailable"){
+                    add_log(ui::chinese()?L"预览暂停，正在等待同步索引完成核对。":L"Preview paused while the sync index is being verified.");
+                }else if(line=="WPS media snapshot resumed"){
+                    add_log(ui::chinese()?L"同步索引已就绪，预览已恢复。":L"The sync index is ready. Preview resumed.");
                 }else if(line.starts_with("WPS cloud")){add_log(capped_text(widen_text(line),400));}
             }
-            if(cloudServerPending.size()>1048576)cloudServerPending.clear();
+            if(cloudServerPending.size()>1048576){cloudServerPending.clear();cloudPipeFault=true;}
         }
-        if(!cloudServer)return;
-        if(cloudServerStopping&&cloudServerStopAt&&unix_time()>=cloudServerStopAt+3){TerminateProcess(cloudServer,0);cloudServerStopAt=0;}
-        if(WaitForSingleObject(cloudServer,0)==WAIT_OBJECT_0){
-            DWORD code=0;GetExitCodeProcess(cloudServer,&code);
-            CloseHandle(cloudServer);CloseHandle(cloudServerPipe);cloudServer=nullptr;cloudServerPipe=nullptr;
+        const DWORD wait=WaitForSingleObject(proc,0);
+        if(wait==WAIT_FAILED)cloudPipeFault=true;
+        if(cloudPipeFault&&!cloudServerStopping)request_cloud_media_stop();
+        if(wait!=WAIT_OBJECT_0){
+            if(wait==WAIT_TIMEOUT&&cloudServerStopping&&!cloudKillSent&&now>=cloudServerStopAt){
+                // No lookup by PID or executable name. Only terminate this
+                // exact handle returned by the media companion launch.
+                if(cloudServer->pid&&GetProcessId(proc)==cloudServer->pid&&TerminateProcess(proc,0)){
+                    cloudKillSent=true;
+                    cloudDrainAt=now+cloudDrainBudget;
+                }else cloudServerStopAt=now+cloudDrainBudget;
+            }
+            if(cloudKillSent&&now>=cloudDrainAt&&!pump.done())pump.begin_cancel();
+            return;
+        }
+        if(cloudServerReady&&!cloudServerEndpoint.empty()){
+            // Keep the ready bit only for exit classification. Make a stale
+            // endpoint unusable before draining any remaining output.
+            cloudServerEndpoint.clear();cloudServerPort=0;
+            withdraw_cloud_media_endpoint();update_cloud_preview_controls();
+        }
+        // A signalled process is not EOF. Drain queued bytes first, including
+        // delayed errors. Cancel an orphan writer only after the grace period.
+        if(!pump.done()){
+            if(!cloudDrainAt)cloudDrainAt=now+cloudDrainBudget;
+            if(now>=cloudDrainAt)pump.begin_cancel();
+            return;
+        }
+        {
+            DWORD code=0;
+            if(!GetExitCodeProcess(proc,&code))cloudPipeFault=true;
+            if(cloudPipeFault)cloudServerError=ui::tr(L"The local cloud media server did not respond.");
+            cloudServer.reset(); // no outstanding OVERLAPPED can reference it
+            const auto hold=cloudServerReady?std::wstring{}:media_hold_message(code);
             cloudServerReady=false;cloudServerEndpoint.clear();cloudServerPipeName.clear();cloudServerPolicy.clear();cloudServerPort=0;withdraw_cloud_media_endpoint();
-            bool expected=cloudServerStopping;cloudServerStopping=false;cloudServerStopAt=0;
+            bool expected=cloudServerStopping&&!cloudPipeFault;
+            if(cloudServerStopping&&!cloudServerState.empty()){
+                std::error_code ec;fs::remove(cloudServerState/L"cloud-media.stop.request",ec);
+            }
+            cloudServerState.clear();cloudServerStopping=false;cloudServerStopAt=0;cloudDrainAt=0;
             auto detail=cloudServerError;cloudServerError.clear();cloudServerPending.clear();
-            if(!expected&&!quitting){
+            if(!expected&&!quitting&&!hold.empty()){
+                cloudServerError=hold;
+                if(code!=cloudMediaLastHold)add_log(hold);
+                cloudMediaLastHold=code;
+                // At most one fresh launch on a subsequent successful sync
+                // in this connection. Manual Load preview remains available.
+                if(media_hold_retryable(code,cloudMediaRecoveryUsed)&&cloud_preview_session_ready()&&!restart)
+                    cloudMediaRetryAfter=media_retry_after(GetTickCount64());
+            }else if(!expected&&!quitting){
                 if(detail.empty())detail=ui::tr(L"the local cloud media server stopped unexpectedly");
                 cloudServerError=detail;add_log(L"WPS cloud media server exited: "+detail);
             }
@@ -6835,6 +7867,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto snap=cloud_http_get(L"/v1/snapshot",port,token,64*1024*1024);
         if(snap.status==0)return fail(ui::tr(L"The local cloud media server did not respond."));
         if(snap.status==401)return fail(ui::tr(L"The local cloud media server rejected its access token. Reconnect WPS 365."));
+        if(snap.status==503)return fail(media_hold_message(81));
         if(!snap.has_success_body())return fail(ui::tr(L"Could not read the WPS synchronized index.")+L" (HTTP "+std::to_wstring(snap.status)+L")");
         std::string entry;std::wstring actual=relative;
         if(!json_find_snapshot_entry(snap.body,relative,entry)){
@@ -6919,7 +7952,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(child&&mode()==3&&!cloudServer){
                     try{start_cloud_media_server();}catch(std::exception const& e){cloudServerError=widen_text(e.what());add_log(L"WPS cloud media server could not start: "+cloudServerError);}
                 }
-                cloudPreviewAuto=cloudServer&&!cloudServerStopping;
+                cloudPreviewAuto=cloudStartOwner||(cloudServer&&!cloudServerStopping);
                 if(!cloudPreviewAuto&&!cloudServer){
                     cloudPreviewRequest++;cloudPreviewPath.clear();cloudPreviewResult=CloudPreviewResult{};
                     cloudPreviewResult.error=mode()==3&&!child?ui::tr(L"Connect WPS 365 before loading a cloud preview."):ui::tr(L"The local cloud media server is not running. Reconnect WPS 365 and try again.");
@@ -7236,6 +8269,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     struct MountSource{
         bool ok=false,local=false;std::wstring reason,label,root,storage,state;
     };
+    bool accept_shell_mount(wchar_t const* selection) const noexcept{
+        try{
+            if(!selection||!*selection||quitting||rebuilding||mountBusy)return false;
+            const auto folder=child&&!activeRoot.empty()?activeRoot.wstring():(root?trim_copy(std::wstring(root.Text())):std::wstring{});
+            auto registered=load_setting(L"ShellRoot");
+            if(registered.empty())registered=load_setting(L"RegisteredRoot");
+            return cloudsync_shell_mount::in_workspace(selection,registered)&&
+                   cloudsync_shell_mount::in_workspace(selection,folder)&&
+                   cloudsync_shell_mount::directory_now(selection);
+        }catch(...){return false;}
+    }
     MountSource mount_source() const{
         MountSource src;auto m=mode();std::error_code ec;
         auto cfg=storageConfig?trim_copy(std::wstring(storageConfig.Text())):std::wstring{};
@@ -7932,7 +8976,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         add_row(ui::chinese()?L"自动恢复返回原对象":L"Recover returned originals",recoveryReview(s->restoreOriginal),nullptr,false);
         auto preserveConflicts=!s->conflictCopies||s->conflictCopies.IsOn();
         add_row(L"Conflicts",preserveConflicts
-            ?L"Copies — the WPS original stays canonical, and your local edit is saved as “name (conflict copy <unix time>).ext” and uploaded on the next pass"
+            ?L"Ask me which versions to keep after each scan finds new conflicts"
             :L"Newest edit wins — ties go to local; the other side is replaced. Only file/file conflicts; file/folder type changes still keep a copy");
         if(s->reviewHint)s->reviewHint.Text(hstring(problem.empty()?ui::tr((wizardWpsDefaults?L"Ready to save and continue setup. Synchronization will not start until you finish the main wizard.":L"Ready to save. Save & connect stores this configuration and starts WPS 365 synchronization.")):ui::tr(L"Before saving: ")+ui::tr(problem)));
     }
@@ -8126,8 +9170,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         note(hstring(cloudsync::wps_deletion_display::recovery_limits(ui::chinese())));
         s->cloudFiles=toggle(L"Files On-Demand",cloudPreferred);s->form.Children().Append(s->cloudFiles);
         s->cloudNote=subdued(L"");s->cloudNote.TextWrapping(TextWrapping::Wrap);s->form.Children().Append(s->cloudNote);
-        s->conflictCopies=toggle(L"Preserve conflict copies",conflictCopies);s->form.Children().Append(s->conflictCopies);
-        note(L"On, both edits are kept: the WPS original stays canonical and your local edit is saved as “name (conflict copy <unix time>).ext”, then uploaded on the next pass. Off, the newer edit wins (ties go to local) and the other side is replaced. This applies only to file/file conflicts; file/folder type changes still keep a copy.");
+        s->conflictCopies=toggle(L"Ask me about file conflicts",conflictCopies);s->form.Children().Append(s->conflictCopies);
+        note(L"When on, CloudSync groups file conflicts so you can choose which versions to keep. When off, the newer version replaces the older one automatically. The local version wins a tie. File and folder type changes still keep a copy.");
 
         auto advancedOptionsExpander=Expander();
         advancedOptionsExpander.Header(box_value(ui::htr(L"Advanced options")));
@@ -9632,7 +10676,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         storageEditorOpen=false;
         if(setupWizard&&setupWizard->active())setupWizard->on_external_storage_config(trim_copy(std::wstring(storageConfig.Text())));
     }
-    winrt::fire_and_forget test_storage(){
+    winrt::fire_and_forget test_storage(bool resumeSync=false){
 #ifdef CLOUDSYNC_WPS_SEED_ONLY_APPROVED_CLI_SHA
         if(seed_only_ui_blocking()){settings_message(L"Wait for the dedicated WPS test outcome and cleanup.",2);co_return;}
 #endif
@@ -9643,6 +10687,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto config=std::wstring(storageConfig.Text());
         auto selectedMode=mode();
         const bool drive=is_drive_mode(selectedMode);
+        const auto checkProfile=profileId;
+        const auto checkAgent=child;
+        const auto checkIssue=currentSyncIssue;
+        if(resumeSync&&((selectedMode!=3&&!drive)||config!=load_setting(L"StorageConfig")||
+           sync_protectively_held()||connection_transition()||paused||persisted_pause_requested())){
+            open_current_connection_settings();
+            co_return;
+        }
         if(config.empty()){
             if(selectedMode==oneDriveMode)settings_message(ui::chinese()?L"请先导入或新建 Microsoft OneDrive JSON 配置文件，再测试访问权限。":L"Import or create a Microsoft OneDrive JSON configuration before testing access.",2);
             else if(drive)settings_message(ui::chinese()?L"请先导入或新建 Google Drive JSON 配置文件，再测试访问权限。":L"Import or create a Google Drive JSON configuration before testing access.",2);
@@ -9665,7 +10717,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         catch(hresult_error const& e){error=to_string(e.message());}catch(std::exception const& e){error=e.what();}
         co_await ui;set_storage_test_busy(false);
         if(!quitting&&!rebuilding&&settings==owner){
-            if(drive&&(mode()!=selectedMode||std::wstring(storageConfig.Text())!=config))co_return;
+            if((drive||resumeSync)&&(mode()!=selectedMode||std::wstring(storageConfig.Text())!=config))co_return;
+            if(resumeSync){
+                if(profileId!=checkProfile||child!=checkAgent||currentSyncIssue!=checkIssue||!has_sync_attention()||
+                    config!=load_setting(L"StorageConfig")||sync_protectively_held()||connection_transition()||
+                    paused||pauseTransition!=PauseTransition::Idle||persisted_pause_requested())co_return;
+                if(error.empty()){
+                    safe([this]{if(child)sync_now();else if(savedWorkspaceConfigured)launch();},true);
+                    co_return;
+                }
+                open_current_connection_settings();
+            }
             if(drive&&error.empty()){
                 if(selectedMode==oneDriveMode)settings_message(ui::chinese()?L"OneDrive 访问验证通过，未写入文件。":L"OneDrive access verified. No files were written.",1);
                 else settings_message(ui::chinese()?L"Google Drive 访问验证通过，未写入文件。":L"Google Drive access verified. No files were written.",1);
@@ -9725,7 +10787,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     static constexpr wchar_t historyBusyMessage[]=L"A file history operation is already open. Finish or close it before opening another file.";
     bool historyBusyRequested=false;TextBlock historyBusyNotice{nullptr};
     void begin_history(){historyBusyRequested=false;historyBusyNotice=nullptr;historyOpen=true;}
-    void end_history(){historyBusyNotice=nullptr;historyBusyRequested=false;historyOpen=false;}
+    void end_history(){++historyRequestSeq;historyBusyNotice=nullptr;historyBusyRequested=false;historyOpen=false;}
     void render_history_busy_notice(){
         if(!historyBusyNotice||!historyBusyRequested)return;
         historyBusyNotice.Text(ui::htr(historyBusyMessage));
@@ -9734,6 +10796,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void history_busy_feedback() noexcept {
         historyBusyRequested=true;
         try{
+            if(historyWindow){
+                auto handle=hwnd(historyWindow);
+                if(IsIconic(handle))ShowWindow(handle,SW_RESTORE);
+                historyWindow.Activate();SetForegroundWindow(handle);
+            }
             if(historyBusyNotice)render_history_busy_notice();
             else settings_message(historyBusyMessage,0);
         }catch(...){} // Presentation cannot interrupt the original operation.
@@ -9780,12 +10847,31 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         return {dialog,list,std::move(ids),notice};
     }
     static std::wstring history_error_display(std::wstring const& raw){
-        // Rust CLI may decorate a single known internal validation message with
-        // 'Error: ' and a final newline. Never truncate or reinterpret its details.
-        if(!ui::chinese())return raw;
         auto known=trim_copy(raw);if(known.starts_with(L"Error: "))known=known.substr(7);
-        if(known.find_first_of(L"\r\n")!=std::wstring::npos)return raw;
-        auto const& translated=ui::lookup(known);return translated.empty()?raw:translated;
+        if(known.find_first_of(L"\r\n")==std::wstring::npos&&!ui::lookup(known).empty())
+            return ui::chinese()?ui::lookup(known):known;
+        return ui::chinese()?L"请检查工作区连接和文件的同步状态，然后重试。":L"Check the workspace connection and file sync status, then retry.";
+    }
+#ifdef CLOUDSYNC_RECOVERY_UI_TEST
+    std::string historyFixtureResponse;
+#endif
+    // Both functions are owned by the coroutine frame. Only plain input
+    // values cross into work. All WinUI and App state stays on the UI thread.
+    static winrt::fire_and_forget history_work(std::function<std::string()> work,
+            std::function<void(std::string,std::wstring)> finish){
+        try{
+            winrt::apartment_context owner;
+            std::string response;std::wstring error;
+            co_await winrt::resume_background();
+            try{response=work();}
+            catch(std::exception const& e){
+                try{error=widen_text(e.what());}catch(...){}
+                if(error.empty())error=L"CloudSync command failed";
+            }
+            catch(...){error=L"CloudSync command failed";}
+            co_await owner;
+            finish(std::move(response),std::move(error));
+        }catch(...){trace("history: UI completion unavailable");}
     }
     static void center_standalone_window(Window const& win,int width,int height){
         try{
@@ -9804,20 +10890,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         std::wstring secondaryText;
         std::wstring suggestName;
     };
-    winrt::fire_and_forget run_standalone_history_window(std::wstring selected,bool isWps){
-        if(quitting)co_return;
+    void run_standalone_history_window(std::wstring selected,bool isWps){
         auto lifetime=get_strong();
-        winrt::apartment_context ui;
         const uint64_t reqSeq=++historyRequestSeq;
-        if(historyWindow){try{historyWindow.Close();}catch(...){}historyWindow=nullptr;}
-        using Windows::UI::Color;
 
         auto fileName=fs::path(selected).filename().wstring();
         auto parentDir=fs::path(selected).parent_path().wstring();
         Window win;
         win.Title(hstring((ui::chinese()?L"文件历史记录 — ":L"File history — ")+fileName));
         try{win.SystemBackdrop(MicaBackdrop());}catch(...){}
-        center_standalone_window(win,660,560);
+        fit_settings(win,660,560,true);
         apply_window_icon(win);
         auto rootTheme=settings?settings_theme():ElementTheme::Light;
 
@@ -9837,55 +10919,59 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         col_def(headerGrid,GridUnitType::Auto);
         auto iconBox=Border();
         iconBox.Width(44);iconBox.Height(44);iconBox.CornerRadius({10,10,10,10});
-        iconBox.Background(SolidColorBrush(Color{30,86,105,212}));
+        iconBox.Background(subtle_bg_brush(rootTheme));
         auto fileIcon=Controls::FontIcon();fileIcon.Glyph(L"\uE8A5");fileIcon.FontSize(20);
-        fileIcon.Foreground(SolidColorBrush(Color{255,86,105,212}));
+        fileIcon.Foreground(accent_brush(rootTheme));
         fileIcon.HorizontalAlignment(HorizontalAlignment::Center);fileIcon.VerticalAlignment(VerticalAlignment::Center);
         iconBox.Child(fileIcon);
+        recentIcons.bind(iconBox,false,fs::path(fileName).extension().wstring(),GetDpiForWindow(hwnd(win)));
         Grid::SetColumn(iconBox,0);headerGrid.Children().Append(iconBox);
 
         auto metaStack=StackPanel();metaStack.Spacing(2);metaStack.VerticalAlignment(VerticalAlignment::Center);
-        auto nameText=raw_text(hstring(fileName),18,true);nameText.TextTrimming(TextTrimming::CharacterEllipsis);
-        auto pathText=raw_subdued(hstring(parentDir),12);pathText.TextTrimming(TextTrimming::CharacterEllipsis);
+        auto nameText=raw_text(hstring(fileName),18,true);ellipsis(nameText);
+        auto pathText=raw_subdued(hstring(parentDir),12);ellipsis(pathText);
+        ToolTipService::SetToolTip(nameText,box_value(hstring(fileName)));
+        ToolTipService::SetToolTip(pathText,box_value(hstring(parentDir)));
         metaStack.Children().Append(nameText);metaStack.Children().Append(pathText);
         Grid::SetColumn(metaStack,1);headerGrid.Children().Append(metaStack);
 
         auto badgeStack=StackPanel();badgeStack.Orientation(Orientation::Horizontal);badgeStack.Spacing(6);badgeStack.VerticalAlignment(VerticalAlignment::Center);
-        auto makePill=[](std::wstring const& label,Color bg,Color fg){
-            auto b=Border();b.CornerRadius({12,12,12,12});b.Padding({10,4,10,4});b.Background(SolidColorBrush(bg));
-            auto t=TextBlock();t.Text(hstring(label));t.FontSize(11);t.FontWeight(Windows::UI::Text::FontWeights::SemiBold());t.Foreground(SolidColorBrush(fg));
+        auto makePill=[rootTheme](std::wstring const& label){
+            auto b=Border();b.CornerRadius({12,12,12,12});b.Padding({10,4,10,4});b.Background(subtle_bg_brush(rootTheme));
+            auto t=TextBlock();t.Text(hstring(label));t.FontSize(11);t.FontWeight(Windows::UI::Text::FontWeights::SemiBold());t.Foreground(accent_brush(rootTheme));
             b.Child(t);return b;
         };
-        badgeStack.Children().Append(makePill(isWps?L"WPS 365":L"Restic",Color{28,86,105,212},Color{255,86,105,212}));
-        auto currentBadge=makePill(ui::chinese()?L"读取中…":L"Loading…",Color{24,120,120,120},Color{255,110,110,110});
+        badgeStack.Children().Append(makePill(isWps?L"WPS 365":L"Restic"));
+        auto currentBadge=makePill(ui::chinese()?L"读取中…":L"Loading…");
         currentBadge.Visibility(Visibility::Collapsed);
         badgeStack.Children().Append(currentBadge);
         Grid::SetColumn(badgeStack,2);headerGrid.Children().Append(badgeStack);
 
         auto headerCard=Border();
         headerCard.Padding({16,14,16,14});headerCard.CornerRadius({10,10,10,10});
-        headerCard.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,39,39,42}:Color{255,255,255,255}));
-        headerCard.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{60,255,255,255}:Color{30,0,0,0}));
+        headerCard.Background(card_bg_brush(rootTheme));
+        headerCard.BorderBrush(card_border_brush(rootTheme));
         headerCard.BorderThickness({1,1,1,1});
         headerCard.Child(headerGrid);
         Grid::SetRow(headerCard,0);rootGrid.Children().Append(headerCard);
 
         auto infoStack=StackPanel();infoStack.Spacing(8);
-        auto noticeBar=InfoBar();noticeBar.IsClosable(true);noticeBar.IsOpen(false);
+        auto noticeBar=InfoBar();noticeBar.IsClosable(false);noticeBar.IsOpen(false);
         auto retryBtn=Button();retryBtn.Content(box_value(hstring(ui::chinese()?L"重试":L"Retry")));
         retryBtn.Visibility(Visibility::Collapsed);noticeBar.ActionButton(retryBtn);
         auto subtitle=raw_subdued(hstring(isWps
             ?(ui::chinese()?L"将历史副本另存到同步文件夹之外，不会覆盖当前文件。":L"Save a historical copy outside synchronized folders without replacing the current file.")
             :(ui::chinese()?L"从 Restic 快照另存为独立副本，不会覆盖当前文件。":L"Save a separate copy from Restic snapshots without replacing the current file.")),12);
         subtitle.TextWrapping(TextWrapping::Wrap);
+        auto busy=make_history_busy_notice();attach_history_busy_notice(busy);infoStack.Children().Append(busy);
         infoStack.Children().Append(noticeBar);infoStack.Children().Append(subtitle);
         Grid::SetRow(infoStack,1);rootGrid.Children().Append(infoStack);
 
         auto bodyHost=Grid();
         auto bodyFrame=Border();
         bodyFrame.CornerRadius({10,10,10,10});
-        bodyFrame.Background(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{255,32,32,35}:Color{255,250,250,252}));
-        bodyFrame.BorderBrush(SolidColorBrush(rootTheme==ElementTheme::Dark?Color{50,255,255,255}:Color{24,0,0,0}));
+        bodyFrame.Background(card_bg_brush(rootTheme));
+        bodyFrame.BorderBrush(card_border_brush(rootTheme));
         bodyFrame.BorderThickness({1,1,1,1});
         bodyFrame.Child(bodyHost);
         Grid::SetRow(bodyFrame,2);rootGrid.Children().Append(bodyFrame);
@@ -9930,21 +11016,38 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto refreshBtn=Button();refreshBtn.Content(box_value(hstring(ui::chinese()?L"刷新":L"Refresh")));
         Grid::SetColumn(refreshBtn,1);footerGrid.Children().Append(refreshBtn);
         auto downloadBtn=Button();downloadBtn.Content(box_value(hstring(ui::chinese()?L"下载所选副本":L"Download copy")));
-        downloadBtn.Style(Application::Current().Resources().Lookup(box_value(hstring(L"AccentButtonStyle"))).as<Style>());downloadBtn.IsEnabled(false);
+        apply_accent_button(downloadBtn);downloadBtn.IsEnabled(false);
         Grid::SetColumn(downloadBtn,2);footerGrid.Children().Append(downloadBtn);
         auto closeBtn=Button();closeBtn.Content(box_value(hstring(ui::chinese()?L"关闭":L"Close")));
         Grid::SetColumn(closeBtn,3);footerGrid.Children().Append(closeBtn);
         Grid::SetRow(footerGrid,3);rootGrid.Children().Append(footerGrid);
 
-        win.Content(rootGrid);
+        Automation::AutomationProperties::SetAutomationId(noticeBar,L"HistoryNotice");
+        Automation::AutomationProperties::SetAutomationId(retryBtn,L"HistoryRetry");
+        Automation::AutomationProperties::SetAutomationId(refreshBtn,L"HistoryRefresh");
+        Automation::AutomationProperties::SetAutomationId(list,L"HistoryVersions");
+        Automation::AutomationProperties::SetAutomationId(downloadBtn,L"HistoryDownload");
+        // A short work area must not collapse the version list or hide retry.
+        // Bound the inner ListView while allowing the full page to scroll.
+        ScrollViewer historyViewport;
+        historyViewport.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+        historyViewport.HorizontalScrollMode(ScrollMode::Disabled);
+        historyViewport.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+        rootGrid.Height(420);
+        historyViewport.Content(rootGrid);
+        historyViewport.SizeChanged([weak=winrt::make_weak(rootGrid)](auto&&,SizeChangedEventArgs const& args){
+            if(auto page=weak.get())page.Height(std::max(420.0,double(args.NewSize().Height)));
+        });
+        win.Content(historyViewport);
+        bind_window_dpi_sizing(win,historyViewport,660,560,true);
         historyWindow=win;
         apply_title_theme(win,rootTheme);
-        win.Closed([weak=get_weak(),win](auto&&,auto&&){
+        win.Closed([weak=get_weak(),reqSeq](auto&&,auto&&){
             if(auto self=weak.get()){
-                if(self->historyWindow==win){self->historyWindow=nullptr;self->end_history();}
+                if(self->historyRequestSeq==reqSeq){self->historyWindow=nullptr;self->end_history();}
             }
         });
-        closeBtn.Click([win](auto&&,auto&&){try{win.Close();}catch(...){}});
+        closeBtn.Click([weak=winrt::make_weak(win)](auto&&,auto&&){try{if(auto w=weak.get())w.Close();}catch(...){}});
         win.Activate();
         SetForegroundWindow(hwnd(win));
 
@@ -9956,112 +11059,122 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         });
 
-        auto config=std::wstring(storageConfig.Text());
         auto profile=profileId;
-        auto repoPass=isWps?std::wstring{}:std::wstring(repositoryPassword.Password());
-        auto repoLbl=isWps?std::wstring{}:std::wstring(repositoryLabel.Text());
+        auto config=std::wstring(storageConfig.Text());
         auto binding=std::make_shared<std::wstring>();
         auto relativePath=std::make_shared<std::wstring>();
         auto items=std::make_shared<std::vector<HistoryVersionItem>>();
         auto downloading=std::make_shared<bool>(false);
-
-        auto doDownload=[lifetime,ui,win,isWps,selected,config,profile,repoPass,repoLbl,binding,relativePath,
-                         noticeBar,footerStatus,revealBtn,savedOutputPath,downloadBtn,refreshBtn,downloading,reqSeq]
-                         (HistoryVersionItem const& target) mutable -> winrt::fire_and_forget {
-            if(*downloading||lifetime->quitting||lifetime->historyRequestSeq!=reqSeq)co_return;
-            auto source=fs::path(selected);
-            auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);
-            check_hresult(save->SetFileName(target.suggestName.c_str()));
-            auto hr=save->Show(hwnd(win));
-            if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED))co_return;
+        auto current=[lifetime,reqSeq]{return !lifetime->quitting&&!lifetime->rebuilding&&lifetime->historyWindow&&lifetime->historyRequestSeq==reqSeq;};
+        auto ready=[lifetime,profile,config,isWps]{
+            return profileId==profile&&lifetime->mode()==(isWps?3:2)&&
+                std::wstring(lifetime->storageConfig.Text())==config&&!lifetime->detaching&&(!isWps||lifetime->child);
+        };
+        auto downloadError=[current,downloading,downloadBtn,refreshBtn,footerStatus,noticeBar](std::wstring const& error){
+            if(!current())return;
+            *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);footerStatus.Text(L"");
+            noticeBar.Severity(InfoBarSeverity::Error);
+            noticeBar.Title(hstring(ui::chinese()?L"下载失败":L"Download failed"));
+            noticeBar.Message(hstring(history_error_display(error)));noticeBar.IsOpen(true);
+        };
+        auto doDownload=[lifetime,current,ready,downloadError,isWps,selected,config,profile,binding,relativePath,
+                         noticeBar,footerStatus,revealBtn,savedOutputPath,downloadBtn,refreshBtn,downloading]
+                         (HistoryVersionItem target){
+            if(!current()||*downloading||!downloadBtn.IsEnabled())return;
             try{
+                *downloading=true;
+                downloadBtn.IsEnabled(false);refreshBtn.IsEnabled(false);
+                auto save=create_instance<IFileSaveDialog>(CLSID_FileSaveDialog);
+                check_hresult(save->SetFileName(target.suggestName.c_str()));
+                auto hr=save->Show(hwnd(lifetime->historyWindow));
+                if(!current())return;
+                if(hr==HRESULT_FROM_WIN32(ERROR_CANCELLED)){
+                    *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);return;
+                }
                 check_hresult(hr);
+                if(!ready())throw std::runtime_error("The selected WPS file or version changed; open its history again");
                 com_ptr<IShellItem> item;check_hresult(save->GetResult(item.put()));
                 PWSTR raw=nullptr;check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));
                 std::wstring output(raw);CoTaskMemFree(raw);
                 if(fs::exists(output))throw std::runtime_error("Choose a new filename to preserve existing data.");
-                *downloading=true;
-                downloadBtn.IsEnabled(false);refreshBtn.IsEnabled(false);
                 noticeBar.IsOpen(false);revealBtn.Visibility(Visibility::Collapsed);
                 footerStatus.Text(hstring(ui::chinese()?L"正在保存历史副本…":L"Saving historical copy…"));
-                std::string dlErr;
-                auto id=target.id;auto bindVal=*binding;auto relVal=*relativePath;
-                co_await winrt::resume_background();
-                try{
-                    if(isWps){
-                        run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" download-copy --selection "+quote(bindVal)+L" --version "+quote(id)+L" --output "+quote(output),L"",config);
-                    }else{
-                        run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relVal)+L" --output "+quote(output),repoPass,config);
-                    }
-                }catch(hresult_error const& e){dlErr=to_string(e.message());}
-                catch(std::exception const& e){dlErr=e.what();}
-                co_await ui;
-                *downloading=false;
-                if(lifetime->quitting||lifetime->historyRequestSeq!=reqSeq)co_return;
-                downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
-                if(!dlErr.empty()){
-                    footerStatus.Text(L"");
-                    noticeBar.Severity(InfoBarSeverity::Error);
-                    noticeBar.Title(hstring(ui::chinese()?L"下载失败":L"Download failed"));
-                    noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(dlErr)))));
-                    noticeBar.IsOpen(true);
-                }else{
+                auto password=isWps?std::wstring{}:std::wstring(lifetime->repositoryPassword.Password());
+                history_work([isWps,config,profile,selected,output,id=target.id,bindVal=*binding,relVal=*relativePath,password=std::move(password)]() mutable {
+                    if(profile_retired_marker(profile)||profile_retirement_pending(profile)||
+                        query_workspace_retirement(profile)!=WorkspaceRetireStatus::active)
+                        throw std::runtime_error("Workspace unavailable");
+                    if(isWps)
+                        return run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" download-copy --selection "+quote(bindVal)+L" --version "+quote(id)+L" --output "+quote(output),L"",config);
+                    auto sel=lookup_shell_selection(selected);
+                    if(sel.profile!=profile||sel.mode!=L"restic"||sel.excluded||sel.repositoryPath!=relVal)
+                        throw std::runtime_error("Select a file in this repository workspace");
+                    return run_agent(L"restic --storage "+quote(config)+L" export --snapshot "+quote(id)+L" --path "+quote(relVal)+L" --output "+quote(output),std::move(password),config);
+                },[current,downloadError,downloading,downloadBtn,refreshBtn,footerStatus,noticeBar,savedOutputPath,revealBtn,output](std::string,std::wstring error){
+                    if(!current())return;
+                    if(!error.empty()){downloadError(error);return;}
+                    *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
                     *savedOutputPath=output;
                     footerStatus.Text(hstring(ui::chinese()?L"已保存历史副本":L"Historical copy saved"));
                     revealBtn.Visibility(Visibility::Visible);
                     noticeBar.Severity(InfoBarSeverity::Success);
                     noticeBar.Title(hstring(ui::chinese()?L"已保存副本":L"Copy saved"));
-                    noticeBar.Message(hstring(output));
-                    noticeBar.IsOpen(true);
-                }
-            }catch(hresult_error const& e){
-                *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
-                noticeBar.Severity(InfoBarSeverity::Error);noticeBar.Message(e.message());noticeBar.IsOpen(true);
-            }catch(std::exception const& e){
-                *downloading=false;downloadBtn.IsEnabled(true);refreshBtn.IsEnabled(true);
-                noticeBar.Severity(InfoBarSeverity::Error);noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(e.what())))));noticeBar.IsOpen(true);
-            }
+                    noticeBar.Message(hstring(output));noticeBar.IsOpen(true);
+                });
+            }catch(std::exception const& e){downloadError(widen_text(e.what()));}
+            catch(...){downloadError(L"");}
         };
 
         auto loadVersions=std::make_shared<std::function<void()>>();
-        *loadVersions=[lifetime,ui,isWps,selected,config,profile,repoPass,repoLbl,binding,relativePath,items,
-                       loadingPanel,emptyPanel,list,currentBadge,noticeBar,retryBtn,downloadBtn,footerStatus,doDownload,reqSeq]() mutable {
+        *loadVersions=[lifetime,current,ready,isWps,selected,config,profile,binding,relativePath,items,rootTheme,
+                       loadingPanel,emptyPanel,list,currentBadge,noticeBar,retryBtn,downloadBtn,footerStatus,doDownload,refreshBtn,revealBtn]() {
+            if(!current()||!refreshBtn.IsEnabled())return;
+            refreshBtn.IsEnabled(false);
             loadingPanel.Visibility(Visibility::Visible);
             emptyPanel.Visibility(Visibility::Collapsed);
             list.Visibility(Visibility::Collapsed);
-            list.Items().Clear();items->clear();
+            currentBadge.Visibility(Visibility::Collapsed);revealBtn.Visibility(Visibility::Collapsed);
+            list.Items().Clear();items->clear();binding->clear();relativePath->clear();
             noticeBar.IsOpen(false);retryBtn.Visibility(Visibility::Collapsed);
             downloadBtn.IsEnabled(false);footerStatus.Text(L"");
-            [lifetime,ui,isWps,selected,config,profile,repoPass,repoLbl,binding,relativePath,items,
-             loadingPanel,emptyPanel,list,currentBadge,noticeBar,retryBtn,downloadBtn,doDownload,reqSeq]() mutable -> winrt::fire_and_forget {
-                std::string response,error;std::wstring relOut;
-                co_await winrt::resume_background();
-                try{
-                    if(isWps){
-                        if(!lifetime->child||lifetime->mode()!=3||lifetime->detaching)
-                            throw std::runtime_error("Connect WPS 365 before opening file history.");
-                        response=run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" list",L"",config);
-                    }else{
-                        auto sel=lookup_shell_selection(selected);
-                        if(sel.profile!=profile||sel.mode!=L"restic")throw std::runtime_error("Select a file in this repository workspace");
-                        relOut=sel.repositoryPath;
-                        if(repoPass.empty())throw std::runtime_error("Enter the repository password in Settings");
-                        response=run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(relOut)+L" --label "+quote(repoLbl),repoPass,config);
-                    }
-                }catch(hresult_error const& e){error=to_string(e.message());}
-                catch(std::exception const& e){error=e.what();}
-                co_await ui;
-                if(lifetime->quitting||lifetime->historyRequestSeq!=reqSeq)co_return;
+            auto loadError=[current,loadingPanel,noticeBar,retryBtn,refreshBtn,list,items,downloadBtn](std::wstring const& reason){
+                if(!current())return;
+                list.Items().Clear();items->clear();list.Visibility(Visibility::Collapsed);
+                downloadBtn.IsEnabled(false);refreshBtn.IsEnabled(true);
                 loadingPanel.Visibility(Visibility::Collapsed);
-                if(!error.empty()){
-                    noticeBar.Severity(InfoBarSeverity::Error);
-                    noticeBar.Title(hstring(ui::chinese()?L"无法读取历史版本":L"Could not load version history"));
-                    noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(error)))));
-                    noticeBar.IsOpen(true);retryBtn.Visibility(Visibility::Visible);
-                    emptyPanel.Visibility(Visibility::Visible);
-                    co_return;
-                }
+                noticeBar.Severity(InfoBarSeverity::Error);
+                noticeBar.Title(hstring(ui::chinese()?L"无法读取历史版本":L"Could not load version history"));
+                noticeBar.Message(hstring(history_error_display(reason)));
+                retryBtn.Visibility(Visibility::Visible);noticeBar.IsOpen(true);
+            };
+            try{
+                if(!ready()){loadError(isWps?L"Connect WPS 365 before opening file history.":L"Select a file in this repository workspace");return;}
+                auto repoPass=isWps?std::wstring{}:std::wstring(lifetime->repositoryPassword.Password());
+                auto repoLbl=isWps?std::wstring{}:std::wstring(lifetime->repositoryLabel.Text());
+                auto rel=std::make_shared<std::wstring>();
+#ifdef CLOUDSYNC_RECOVERY_UI_TEST
+                auto work=[response=lifetime->historyFixtureResponse]{return response;};
+#else
+                auto work=[isWps,selected,config,profile,repoPass=std::move(repoPass),repoLbl,rel]() mutable {
+                    if(profile_retired_marker(profile)||profile_retirement_pending(profile)||
+                        query_workspace_retirement(profile)!=WorkspaceRetireStatus::active)
+                        throw std::runtime_error("Workspace unavailable");
+                    auto sel=lookup_shell_selection(selected);
+                    if(sel.profile!=profile||sel.mode!=(isWps?L"wps":L"restic")||sel.excluded)
+                        throw std::runtime_error(isWps?"Select a synchronized WPS file in this workspace":"Select a file in this repository workspace");
+                    if(isWps)
+                        return run_agent(L"wps-path-history --storage "+quote(config)+L" --profile "+quote(profile)+L" --path "+quote(selected)+L" list",L"",config);
+                    *rel=sel.repositoryPath;
+                    if(repoPass.empty())throw std::runtime_error("Enter the repository password in Settings");
+                    return run_agent(L"restic --storage "+quote(config)+L" history --path "+quote(*rel)+L" --label "+quote(repoLbl),std::move(repoPass),config);
+                };
+#endif
+                history_work(std::move(work),[current,ready,loadError,rel,isWps,selected,binding,relativePath,items,rootTheme,
+                    loadingPanel,emptyPanel,list,currentBadge,downloadBtn,doDownload,refreshBtn](std::string response,std::wstring error){
+                if(!current())return;
                 try{
+                    if(!error.empty()||!ready()){loadError(error);return;}
+                    refreshBtn.IsEnabled(true);loadingPanel.Visibility(Visibility::Collapsed);
                     std::wstring currentLabel;
                     Windows::Data::Json::JsonArray arr{nullptr};
                     if(isWps){
@@ -10069,7 +11182,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         *binding=std::wstring(obj.GetNamedString(L"selection"));
                         arr=obj.GetNamedArray(L"versions");
                     }else{
-                        *relativePath=relOut;
+                        *relativePath=*rel;
                         arr=Windows::Data::Json::JsonArray::Parse(to_hstring(response));
                     }
                     auto source=fs::path(selected);
@@ -10103,9 +11216,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         col_def(rowGrid,GridUnitType::Auto);col_def(rowGrid,GridUnitType::Star);col_def(rowGrid,GridUnitType::Auto);
                         auto verBadge=Border();verBadge.CornerRadius({8,8,8,8});verBadge.Padding({10,5,10,5});
                         verBadge.MinWidth(52);verBadge.VerticalAlignment(VerticalAlignment::Center);
-                        verBadge.Background(SolidColorBrush(Color{28,86,105,212}));
+                        verBadge.Background(subtle_bg_brush(rootTheme));
                         auto verTxt=TextBlock();verTxt.Text(hstring(item.badge));verTxt.FontSize(12);verTxt.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
-                        verTxt.Foreground(SolidColorBrush(Color{255,86,105,212}));verTxt.HorizontalAlignment(HorizontalAlignment::Center);
+                        verTxt.Foreground(accent_brush(rootTheme));verTxt.HorizontalAlignment(HorizontalAlignment::Center);
                         verBadge.Child(verTxt);
                         Grid::SetColumn(verBadge,0);rowGrid.Children().Append(verBadge);
 
@@ -10131,26 +11244,23 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         list.Visibility(Visibility::Visible);
                         downloadBtn.IsEnabled(true);
                     }
-                }catch(std::exception const& e){
-                    noticeBar.Severity(InfoBarSeverity::Error);
-                    noticeBar.Message(hstring(history_error_display(std::wstring(to_hstring(e.what())))));
-                    noticeBar.IsOpen(true);emptyPanel.Visibility(Visibility::Visible);
-                }
-            }();
+                }catch(...){loadError(L"");}
+                });
+            }catch(...){loadError(L"");}
         };
 
-        refreshBtn.Click([loadVersions](auto&&,auto&&){(*loadVersions)();});
-        retryBtn.Click([loadVersions](auto&&,auto&&){(*loadVersions)();});
-        downloadBtn.Click([list,items,doDownload](auto&&,auto&&) mutable {
+        auto refreshToken=refreshBtn.Click([loadVersions](auto&&,auto&&){if(*loadVersions)(*loadVersions)();});
+        auto retryToken=retryBtn.Click([loadVersions](auto&&,auto&&){if(*loadVersions)(*loadVersions)();});
+        auto downloadToken=downloadBtn.Click([list,items,doDownload](auto&&,auto&&) mutable {
             int idx=list.SelectedIndex();
             if(idx>=0&&static_cast<size_t>(idx)<items->size())doDownload((*items)[idx]);
         });
+        win.Closed([loadVersions,refreshBtn,retryBtn,downloadBtn,list,refreshToken,retryToken,downloadToken](auto&&,auto&&){
+            *loadVersions={};
+            refreshBtn.Click(refreshToken);retryBtn.Click(retryToken);downloadBtn.Click(downloadToken);
+            try{list.Items().Clear();}catch(...){}
+        });
         (*loadVersions)();
-    }
-    winrt::fire_and_forget show_wps_history(std::wstring selected){
-        if(quitting)co_return;
-        begin_history();
-        run_standalone_history_window(std::move(selected),true);
     }
 
     winrt::fire_and_forget choose_history_source(int expectedMode){
@@ -10216,18 +11326,34 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         end_history();
     }
 
-    winrt::fire_and_forget show_history(std::wstring selected,bool fromSettingsPicker=false){
+    void show_history(std::wstring selected,bool fromSettingsPicker=false) noexcept {
         (void)fromSettingsPicker;
-        if(quitting)co_return;
-        if(mode()==3){show_wps_history(std::move(selected));co_return;}
-        if(is_drive_mode(mode())){
-            show_settings(1);
-            if(mode()==oneDriveMode)settings_message(ui::chinese()?L"请在 OneDrive 中查看文件版本。":L"Open OneDrive to view file versions.",0);
-            else settings_message(ui::chinese()?L"请在 Google Drive 中查看文件版本。":L"Open Google Drive to view file versions.",0);
-            co_return;
+        if(quitting)return;
+        if(historyOpen){history_busy_feedback();return;}
+        try{
+            const auto selectedMode=mode();
+            if(selectedMode!=2&&selectedMode!=3){
+                show_settings(1);
+                if(is_drive_mode(selectedMode)){
+                    settings_message(selectedMode==oneDriveMode?
+                        (ui::chinese()?L"请在 OneDrive 中查看文件版本。":L"Open OneDrive to view file versions."):
+                        (ui::chinese()?L"请在 Google Drive 中查看文件版本。":L"Open Google Drive to view file versions."),0);
+                }else settings_message(ui::tr(L"File history is available in Restic and WPS 365 workspaces"),2);
+                return;
+            }
+            begin_history();
+            run_standalone_history_window(std::move(selected),selectedMode==3);
+        }catch(...){
+            trace("history: window creation failed");
+            auto failedWindow=historyWindow;historyWindow=nullptr;end_history();
+            try{if(failedWindow)failedWindow.Close();}catch(...){}
+            auto message=ui::chinese()?L"无法打开文件历史，请在设置中重试。":L"Could not open file history. Retry from Settings.";
+            try{show_settings(1);settings_message(message,2);}
+            catch(...){
+                try{show_app_notification(L"File version history",message);}
+                catch(...){trace("history: desktop feedback unavailable");}
+            }
         }
-        begin_history();
-        run_standalone_history_window(std::move(selected),false);
     }
     void rebuild_ui_for_language(int pageIndex){
         if(rebuilding||quitting)return;
@@ -10238,7 +11364,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             bool valid=false;
             int modeIndex=0,transportIndex=0,mountCacheModeIndex=0,pauseHydrationIndex=-1;
             std::wstring serverText,tokenText,rootText,stateText,storageConfigText,repoLabelText,repoPassText;
-            std::wstring intervalText,driveIntervalText,oneDriveIntervalText,parallelismText,remoteCheckText;
+            std::wstring intervalText,driveIntervalText,oneDriveIntervalText,remoteCheckText;
+            int files=-1,threads=-1,threshold=-1,growth=-1;
             std::wstring mountPointText,mountCacheSizeText,mountCacheDirText;
             bool rememberOn=false,cloudOn=false,nativeCloud=true,autostartOn=false;
             bool initDirectOn=false,checkMtimeOn=false,deleteRemoteOn=false;
@@ -10262,7 +11389,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             snap.intervalText=interval?std::wstring(interval.Text()):std::wstring{};
             snap.driveIntervalText=driveInterval?std::wstring(driveInterval.Text()):std::wstring{};
             snap.oneDriveIntervalText=oneDriveInterval?std::wstring(oneDriveInterval.Text()):std::wstring{};
-            snap.parallelismText=parallelism?std::wstring(parallelism.Text()):std::wstring{};
+            if(parallelFilesBox)snap.files=parallelFilesBox.SelectedIndex();
+            if(fileThreadsBox)snap.threads=fileThreadsBox.SelectedIndex();
+            if(thresholdBox)snap.threshold=thresholdBox.SelectedIndex();
+            if(threadGrowthBox)snap.growth=threadGrowthBox.SelectedIndex();
             snap.remoteCheckText=remoteCheck?std::wstring(remoteCheck.Text()):std::wstring{};
             snap.transportIndex=transport?transport.SelectedIndex():0;
             snap.rememberOn=remember&&remember.IsOn();
@@ -10307,7 +11437,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(interval&&!snap.intervalText.empty())interval.Text(hstring(snap.intervalText));
             if(driveInterval&&!snap.driveIntervalText.empty())driveInterval.Text(hstring(snap.driveIntervalText));
             if(oneDriveInterval&&!snap.oneDriveIntervalText.empty())oneDriveInterval.Text(hstring(snap.oneDriveIntervalText));
-            if(parallelism&&!snap.parallelismText.empty())parallelism.Text(hstring(snap.parallelismText));
+            if(parallelFilesBox&&snap.files>=0)parallelFilesBox.SelectedIndex(snap.files);
+            if(fileThreadsBox&&snap.threads>=0)fileThreadsBox.SelectedIndex(snap.threads);
+            if(thresholdBox&&snap.threshold>=0)thresholdBox.SelectedIndex(snap.threshold);
+            if(threadGrowthBox&&snap.growth>=0)threadGrowthBox.SelectedIndex(snap.growth);
             if(remoteCheck&&!snap.remoteCheckText.empty())remoteCheck.Text(hstring(snap.remoteCheckText));
             if(transport&&snap.transportIndex>=0&&snap.transportIndex<=2)transport.SelectedIndex(snap.transportIndex);
             if(remember)remember.IsOn(snap.rememberOn);
@@ -10332,7 +11465,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         try{if(oldPanel)oldPanel.Close();if(oldSettings)oldSettings.Close();}catch(...){}
         rebuilding=false;
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));
-        timer.Tick([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&(!self->quitting||self->child!=nullptr))self->poll();});
+        timer.Tick([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&self->needs_agent_poll())self->poll();});
         timer.Start();
         if(child){
             render_sync_summary();if(!oldAccount.empty())accountLabel.Text(hstring(oldAccount));
@@ -10396,6 +11529,55 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     Expander build_workspace_details_expander(StackPanel const& detailsHost){
         workspaceDetailsExpander=Expander();workspaceDetailsExpander.Header(box_value(ui::htr(L"Edit current workspace connection")));workspaceDetailsExpander.HorizontalAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.HorizontalContentAlignment(HorizontalAlignment::Stretch);workspaceDetailsExpander.IsExpanded(false);workspaceDetailsExpander.Content(detailsHost);Automation::AutomationProperties::SetAutomationId(workspaceDetailsExpander,L"WorkspaceConnectionDetails");return workspaceDetailsExpander;
     }
+    void build_sync_status_bar(){
+        settingsStatusInfoBar=InfoBar();
+        settingsStatusInfoBar.IsClosable(false);
+        settingsStatusInfoBar.IsOpen(false);
+        settingsStatusInfoBar.Visibility(Visibility::Collapsed);
+        settingsStatusInfoBar.Margin({16,10,16,8});
+        Automation::AutomationProperties::SetAutomationId(settingsStatusInfoBar,L"SettingsStatusInfoBar");
+        settingsRepairButton=button(L"Retry now");
+        settingsRepairButton.Visibility(Visibility::Collapsed);
+        settingsRepairButton.HorizontalAlignment(HorizontalAlignment::Left);
+        apply_accent_button(settingsRepairButton);
+        Automation::AutomationProperties::SetAutomationId(settingsRepairButton,L"SyncRecoveryAction");
+        settingsRepairButton.Click([weak=get_weak()](auto&&,auto&&){
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)
+                self->safe([self]{self->run_recovery_fix(self->current_recovery_fix(),self->restoreOffer.token);});
+        });
+        settingsMissingButton=button(L"View details");
+        settingsMissingButton.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(settingsMissingButton,L"SyncMissingReview");
+        settingsMissingButton.Click([weak=get_weak()](auto&&,auto&&){
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->review_missing_decision();
+        });
+        settingsFileConflictButton=button(L"View details");
+        settingsFileConflictButton.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(settingsFileConflictButton,L"SyncFileConflictReview");
+        settingsFileConflictButton.Click([weak=get_weak()](auto&&,auto&&){
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->review_file_conflicts();
+        });
+        settingsDetailsButton=button(L"View details");
+        settingsDetailsButton.Click([weak=get_weak()](auto&&,auto&&){
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_sync_diagnostics_dialog();
+        });
+        recoveryActions=Grid();
+        recoveryActions.HorizontalAlignment(HorizontalAlignment::Left);
+        recoveryActions.ColumnSpacing(8);
+        recoveryActions.RowSpacing(8);
+        recoveryActions.Margin(Thickness{0,8,0,12});
+        for(auto const& action:{settingsRepairButton,settingsMissingButton,settingsFileConflictButton,settingsDetailsButton}){
+            action.Padding(Thickness{12,5,12,5});
+            action.MinHeight(34);
+            action.HorizontalAlignment(HorizontalAlignment::Stretch);
+            action.VerticalAlignment(VerticalAlignment::Stretch);
+            recoveryActions.Children().Append(action);
+        }
+        settingsStatusInfoBar.Content(recoveryActions);
+        settingsStatusInfoBar.SizeChanged([weak=get_weak()](auto&&,auto&&){
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->layout_recovery_actions();
+        });
+    }
     void build_settings(){
         pages.clear();
         pageScrollers.clear();
@@ -10452,15 +11634,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto sidebarScroll=make_vertical_scroll(sidebarLayout);sidebarScroll.IsTabStop(false);Automation::AutomationProperties::SetAutomationId(sidebarScroll,L"SettingsSidebarScroll");Automation::AutomationProperties::SetName(sidebarScroll,ui::htr(L"Settings"));
         sidebarScroll.SizeChanged([sidebarLayout](auto&&,SizeChangedEventArgs const& e){auto h=static_cast<double>(e.NewSize().Height);if(std::isfinite(h)&&h>=0.0&&sidebarLayout.MinHeight()!=h)sidebarLayout.MinHeight(h);});Grid::SetRow(sidebarScroll,1);layout.Children().Append(sidebarScroll);apply_capacity();
         auto contentPane=Grid();row_def(contentPane,GridUnitType::Auto);row_def(contentPane,GridUnitType::Star);
-        settingsStatusInfoBar=InfoBar();
-        settingsStatusInfoBar.IsClosable(false);
-        settingsStatusInfoBar.IsOpen(false);
-        settingsStatusInfoBar.Visibility(Visibility::Collapsed);
-        settingsStatusInfoBar.Margin({16,10,16,8});
-        Automation::AutomationProperties::SetAutomationId(settingsStatusInfoBar,L"SettingsStatusInfoBar");
-        auto infoBarDetailsBtn=button(L"View details");
-        infoBarDetailsBtn.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_sync_diagnostics_dialog();});
-        settingsStatusInfoBar.ActionButton(infoBarDetailsBtn);
+        build_sync_status_bar();
         Grid::SetRow(settingsStatusInfoBar,0);contentPane.Children().Append(settingsStatusInfoBar);
         pageHost=ContentControl();pageHost.HorizontalContentAlignment(HorizontalAlignment::Stretch);pageHost.VerticalContentAlignment(VerticalAlignment::Stretch);
         Grid::SetRow(pageHost,1);contentPane.Children().Append(pageHost);
@@ -10539,11 +11713,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto processorDiagnosticsSection=setting_section(L"Transparent preprocessors",L"Read existing compression, encryption, thumbnail and large-file chunking rules by file or folder. Editing and transfer integration are not yet available for ordinary workspaces.",processorActions);
         transport=ComboBox();transport.Header(box_value(ui::htr(L"Server change notifications")));transport.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(transport,L"SettingsNotifyTransport");Automation::AutomationProperties::SetName(transport,ui::htr(L"Server change notifications"));for(auto v:{L"Server-Sent Events",L"WebSocket",L"HTTP polling"})transport.Items().Append(box_value(ui::htr(v)));int selected=0;try{selected=std::stoi(load_setting(L"Transport",L"0"));}catch(...){}transport.SelectedIndex(std::clamp(selected,0,2));
         auto advanced=StackPanel();advanced.Spacing(12);advanced.Children().Append(transport);
-        parallelism=TextBox();parallelism.Header(box_value(ui::htr(L"Simultaneous data transfers (1–32)")));parallelism.Text(hstring(load_setting(L"Parallelism",L"8")));Automation::AutomationProperties::SetAutomationId(parallelism,L"SettingsTransferParallelism");Automation::AutomationProperties::SetName(parallelism,ui::htr(L"Simultaneous data transfers (1–32)"));
-        advanced.Children().Append(parallelism);
-        advanced.Children().Append(subdued(L"Increase concurrency on fast or high-latency networks. Reduce it on slower connections."));
         advancedCard=setting_section(L"Advanced settings",L"All notification methods use the same HTTP synchronization protocol.",advanced);
-        syncConfiguredContent.Children().Append(onDemandCard);auto behaviorBody=StackPanel();behaviorBody.Spacing(12);behaviorBody.Padding({4,4,4,4});behaviorBody.Children().Append(backendPreferences);behaviorBody.Children().Append(advancedCard);auto behavior=Expander();behavior.Header(box_value(ui::htr(L"Background and advanced settings")));behavior.HorizontalAlignment(HorizontalAlignment::Stretch);behavior.HorizontalContentAlignment(HorizontalAlignment::Stretch);behavior.IsExpanded(false);behavior.Content(behaviorBody);syncConfiguredContent.Children().Append(behavior);
+        syncConfiguredContent.Children().Append(onDemandCard);
+        syncConfiguredContent.Children().Append(build_transfer_settings());
+        auto behaviorBody=StackPanel();behaviorBody.Spacing(12);behaviorBody.Padding({4,4,4,4});behaviorBody.Children().Append(backendPreferences);behaviorBody.Children().Append(advancedCard);auto behavior=Expander();behavior.Header(box_value(ui::htr(L"Background and advanced settings")));behavior.HorizontalAlignment(HorizontalAlignment::Stretch);behavior.HorizontalContentAlignment(HorizontalAlignment::Stretch);behavior.IsExpanded(false);behavior.Content(behaviorBody);syncConfiguredContent.Children().Append(behavior);
         mountAccessExpander=Expander();auto driveAccess=mountAccessExpander;driveAccess.Header(box_value(ui::htr(L"Access storage as a drive")));driveAccess.HorizontalAlignment(HorizontalAlignment::Stretch);driveAccess.HorizontalContentAlignment(HorizontalAlignment::Stretch);driveAccess.IsExpanded(false);driveAccess.Content(virtualDrive);syncPage.Children().Append(driveAccess);
         pages.push_back(syncPage);
         trace("settings: account page");auto accountPage=page(L"Workspaces",L"Open a separate workspace or manage the current connection.");
@@ -10805,9 +11978,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("settings: preprocessors page");
         preprocessorsPageHost=processor_policy_ui::build_embedded_page(
             settings,
-            [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->settings_message(ui::chinese()?L"透明预处理策略规则已保存。":L"Transparent preprocessor policy saved.",1);},
+            [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding){self->load_shell_policy();self->settings_message(ui::chinese()?L"前处理规则已保存。":L"Preprocessor policy saved.",1);}},
             [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->show_settings(1);},
             [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe([self]{self->open_setup_wizard();});});
+        preprocessorsPageHost->root.as<StackPanel>().Children().InsertAt(2,build_extension_settings());
         pages.push_back(preprocessorsPageHost->root);
         trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
         auto options=StackPanel();options.Spacing(12);notifyErrorSaved=load_setting(L"NotifyError",L"1")==L"1";notifyCompleteSaved=load_setting(L"NotifyComplete",L"0")==L"1";notifyError=toggle(L"Notify me when synchronization needs attention",notifyErrorSaved);notifyComplete=toggle(L"Notify me when synchronization completes",notifyCompleteSaved);notifyError.Toggled([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->save_notification_preference(self->notifyError,self->notifyErrorSaved,L"NotifyError");});notifyComplete.Toggled([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->save_notification_preference(self->notifyComplete,self->notifyCompleteSaved,L"NotifyComplete");});options.Children().Append(notifyError);options.Children().Append(notifyComplete);
@@ -10817,12 +11991,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto title=ui::tr(L"CloudSync");
                 std::wstring body=ui::chinese()?L"这是一条测试通知，说明 Windows 通知通道已可用。":L"This is a test notification confirming Windows notifications are working.";
                 bool sent=false;
-                if(self->trayWindow)sent=self->notices.show(self->trayWindow,cs_notice::Kind::complete,ui::chinese(),title,body);
-                if(!sent&&self->trayAdded&&self->trayWindow){
-                    NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=self->trayWindow;n.uID=1;n.uFlags=NIF_INFO;n.dwInfoFlags=NIIF_INFO;
-                    wcsncpy_s(n.szInfoTitle,title.c_str(),_TRUNCATE);wcsncpy_s(n.szInfo,body.c_str(),_TRUNCATE);
-                    sent=Shell_NotifyIconW(NIM_MODIFY,&n)!=FALSE;
-                }
+                if(self->trayWindow)sent=self->notices.show(self->trayWindow,cs_notice::Kind::test,ui::chinese(),title,body);
+
                 self->settings_message(sent?(ui::chinese()?L"已发送测试通知。若未看到弹窗，请检查 Windows 通知与勿扰模式设置。":L"Test notification sent. If no toast appeared, check Windows notification and Focus Assist settings."):(ui::chinese()?L"无法发送测试通知，请检查 Windows 通知设置。":L"Could not send test notification. Check Windows notification settings."),sent?1:2);
             }
         });
@@ -10941,7 +12111,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto wizardRoot=Grid();wizardRoot.Background(nullptr);wizardRoot.Children().Append(layout);
         setupWizard=std::make_shared<setup_ui::WizardUi>(wizard_host());setupWizard->build(wizardRoot);
         auto refreshConnect=[weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->refresh_workspace_connect_action();};
-        for(auto const& field:{root,state,server,storageConfig,repositoryLabel,interval,driveInterval,oneDriveInterval,parallelism,remoteCheck})field.TextChanged(refreshConnect);
+        for(auto const& field:{root,state,server,storageConfig,repositoryLabel,interval,driveInterval,oneDriveInterval,remoteCheck})field.TextChanged(refreshConnect);
         for(auto const& field:{token,repositoryPassword})field.PasswordChanged(refreshConnect);
         for(auto const& choice:{storageMode,transport})choice.SelectionChanged(refreshConnect);
         for(auto const& toggle:{remember,initializeDirect,checkMtime,deleteRemote,cloud})toggle.Toggled(refreshConnect);
@@ -11338,7 +12508,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             fs::path(*boundState),
             initialTarget,
             L"",
-            [weak]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding){self->settings_message(ui::chinese()?L"透明预处理策略规则已保存。":L"Transparent preprocessor policy saved.",1);self->refresh_preprocessors_page();}},
+            [weak]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding){{self->load_shell_policy();self->settings_message(ui::chinese()?L"前处理规则已保存。":L"Preprocessor policy saved.",1);}self->refresh_preprocessors_page();}},
             current_storage_config(),
             current_mode_label(),
             [weak]{
@@ -12107,7 +13277,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             cs_notice::dispatch(L"0000000000001234.activity");
             for(int i=0;i<25&&!activityExpander.IsExpanded();++i){co_await winrt::resume_after(std::chrono::milliseconds(50));co_await ui;}
             RemovePropW(trayWindow,cs_notice::owner_property);notices.token=0;
-            if(!activityExpander.IsExpanded()||navigation.SelectedIndex()!=0||notices.attempted)throw std::runtime_error("notification failed to open activity");
+            if(!activityExpander.IsExpanded()||navigation.SelectedIndex()!=0||notices.manager||notices.phase!=cs_notice::FailureStage::None)throw std::runtime_error("notification failed to open activity");
             activityExpander.IsExpanded(false);
             settings.AppWindow().Hide();settingsVisible=false;
             show_panel();
@@ -12247,6 +13417,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 events.clear();recentDirty=false;render_recent();
             }
 #endif
+            {
+                events.clear();render_recent();
+                handle_line(R"(ACTIVITY {"path":"Projects/online.txt","action":"cloud-entry-synced","kind":"file","size":1048576,"time":1699999998})");
+                handle_line(R"(ACTIVITY {"path":"Projects/moved.txt","action":"entry-moved","kind":"file","size":1048576,"time":1699999999})");
+                render_recent();
+                auto activityLabel=[this](uint32_t index){
+                    auto row=recent.Children().GetAt(index*2).as<Grid>();
+                    auto labels=row.Children().GetAt(1).as<StackPanel>();
+                    return std::wstring(labels.Children().GetAt(1).as<TextBlock>().Text());
+                };
+                if(activityLabel(0)!=(ui::chinese()?L"已移动或重命名":L"Moved or renamed")||
+                   activityLabel(1)!=(ui::chinese()?L"已同步云端信息":L"Cloud entry synced"))
+                    throw std::runtime_error("metadata activity incorrectly displayed a content transfer");
+                events.clear();recentDirty=false;render_recent();
+            }
             handle_line(R"(ACTIVITY {"path":"Projects/example.txt","action":"downloaded","size":1024,"time":1700000000})");
             handle_line(R"(SYNC SUMMARY {"files":1,"bytes":1024})");
             render_recent();handle_line("SYNC OK");
@@ -12305,7 +13490,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto wpsVersions=Windows::Data::Json::JsonArray::Parse(LR"([{"id":"123","version":2,"size":10,"time":1699000000,"current":false}])");
                 verify_busy(make_wps_history_dialog(L"synthetic first.txt",wpsVersions));
             }
-            auto check_numeric=[&](TextBox const& control,std::function<uint64_t()> read,wchar_t const* message){auto before=control.Text();for(auto const& invalid:{L"",L"abc",L"-1",L"99999999999999999999999999999"}){control.Text(invalid);bool correct=false;try{(void)read();}catch(std::exception const& e){correct=to_hstring(e.what())==hstring(message);}if(!correct){control.Text(before);throw std::runtime_error("numeric input did not show its field-specific message");}}control.Text(before);};check_numeric(interval,[this]{return scan_interval();},L"Enter a synchronization interval from 1 to 3600 seconds.");check_numeric(parallelism,[this]{return transfer_parallelism();},L"Enter a transfer concurrency from 1 to 32.");check_numeric(remoteCheck,[this]{return remote_check();},L"Remote checking interval must be 0 to 86400 seconds");
+            auto check_numeric=[&](TextBox const& control,std::function<uint64_t()> read,wchar_t const* message){auto before=control.Text();for(auto const& invalid:{L"",L"abc",L"-1",L"99999999999999999999999999999"}){control.Text(invalid);bool correct=false;try{(void)read();}catch(std::exception const& e){correct=to_hstring(e.what())==hstring(message);}if(!correct){control.Text(before);throw std::runtime_error("numeric input did not show its field-specific message");}}control.Text(before);};check_numeric(interval,[this]{return scan_interval();},L"Enter a synchronization interval from 1 to 3600 seconds.");check_numeric(remoteCheck,[this]{return remote_check();},L"Remote checking interval must be 0 to 86400 seconds");
             // WPS 365 onboarding invariants and a real layout/selection pass.
             auto normalized=wps_ui::normalize_cookie(L"  Cookie: sid=smoke; csrf=smoke-token\r\n");
             if(normalized!=L"sid=smoke; csrf=smoke-token")throw std::runtime_error("WPS cookie normalization is incorrect");
@@ -12403,7 +13588,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto latestWps=wps_ui::make_config(normalized,false,L"",true,false,managedName,true,L"latest");
             if(storage_map(latestWps,L"options").at(L"conflict_policy")!=L"latest"||
                 friendly_storage_summary(latestWps).find(ui::tr(L"Conflicts: latest"))==std::wstring::npos||
-                friendly_storage_summary(savedWps).find(ui::tr(L"Conflicts: copies"))==std::wstring::npos)
+                friendly_storage_summary(savedWps).find(ui::tr(L"Ask about conflicts"))==std::wstring::npos)
                 throw std::runtime_error("WPS conflict policy serialization or summary is incorrect");
             auto guardDir=managed_storage_directory();fs::create_directories(guardDir);
             auto guardPath=guardDir/(L"smoke-"+storage_id()+L".json");
@@ -12459,6 +13644,36 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 std::wstring(Automation::AutomationProperties::GetAutomationId(cloudPreview.path))!=L"WpsCloudPreviewPath")
                 throw std::runtime_error("WPS cloud preview panel is missing in WPS 365 mode");
             if(!previewCapabilityCard||previewCapabilityCard.Visibility()!=Visibility::Collapsed||!can_start_wps_media(true,true,true,true,false)||can_start_wps_media(true,true,true,false,false)||can_start_wps_media(false,true,true,true,false)||can_start_wps_media(true,false,true,true,false)||can_start_wps_media(true,true,false,true,false)||can_start_wps_media(true,true,true,true,true))throw std::runtime_error("WPS preview readiness or mode availability gate incorrect");
+            for(DWORD code=80;code<=87;++code){
+                if((!media_hold_message(code).empty())!=(code>=81&&code<=86)||
+                    media_hold_retryable(code,false)!=(code>=81&&code<=83)||media_hold_retryable(code,true))
+                    throw std::runtime_error("WPS media hold classification or retry bound incorrect");
+            }
+            {
+                constexpr ULONGLONG start=0x100000000ULL+700;
+                const MediaRetryCheck eligible{media_retry_after(start),17,17,WAIT_TIMEOUT,false,false,true,false};
+                if(eligible.due("SYNC OK",start+9999)||!eligible.due("SYNC OK",start+10000)||
+                    !eligible.due("SYNC OK",start+20000)||eligible.due("",start+10000)||
+                    eligible.due("SYNC START",start+10001)||eligible.due("SYNC ERROR",start+10001))
+                    throw std::runtime_error("WPS media must wait ten seconds and a subsequent successful sync");
+                auto refused=[&](MediaRetryCheck check){
+                    if(check.due("SYNC OK",start+60000))
+                        throw std::runtime_error("WPS media retried without a live eligible owner or after its one retry");
+                };
+                auto check=eligible;check.used=true;refused(check);
+                check=eligible;check.deadline=0;refused(check);
+                check=eligible;check.transition=true;refused(check);
+                check=eligible;check.ready=false;refused(check);
+                check=eligible;check.hasMedia=true;refused(check);
+                check=eligible;check.currentPid=18;refused(check);
+                check=eligible;check.currentPid=check.ownerPid=0;refused(check);
+                check=eligible;check.childWait=WAIT_OBJECT_0;refused(check);
+                check=eligible;check.childWait=WAIT_FAILED;refused(check);
+                if(!agent_poll_needed(false,false,false,false)||!agent_poll_needed(true,true,false,false)||
+                    !agent_poll_needed(true,false,true,false)||!agent_poll_needed(true,false,false,true)||
+                    !agent_poll_needed(true,false,true,true)||agent_poll_needed(true,false,false,false))
+                    throw std::runtime_error("Quit must keep polling until the agent, media and retiring pipes are gone");
+            }
             if(!cloud_preview_session_ready()&&(cloudPreview.load.IsEnabled()||cloudPreview.browseFile.IsEnabled()||cloudPreview.useRecent.IsEnabled()))throw std::runtime_error("preview action available before genuine first synchronization");
             {
                 auto savedPath=cloudPreviewPath;auto savedResult=cloudPreviewResult;auto savedBusy=cloudPreviewBusy;
@@ -12610,8 +13825,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(selectedScope.find(ui::tr(L"Selected folders and teams"))==std::wstring::npos||
                    selectedScope.find(ui::chinese()?L"尚无已验证的文件夹选择":L"No verified folder selection yet")==std::wstring::npos||
                    findReviewValue(L"Propagate deletions")!=(ui::chinese()?
-                       L"本地删除 → WPS 删除：关闭；WPS 删除 → 本地删除：关闭。另一端的文件将保留；已删除项目可能重新出现。":
-                       L"Local deletion → WPS deletion: Off; WPS deletion → local deletion: Off. Counterparts are kept; deleted items may reappear."))
+                       L"本地删除 → WPS 删除：关闭；WPS 删除 → 本地删除：关闭。不会自动删除另一端的副本。本机找不到文件时，会询问你是否删除了它。":
+                       L"Local deletion → WPS deletion: Off; WPS deletion → local deletion: Off. Deletions do not propagate automatically. If a local item is missing, CloudSync asks whether you deleted it."))
                     throw std::runtime_error("Unverified WPS review does not reflect selected scope and deletion off");
                 auto cloudRow=findReviewValue(L"Files On-Demand");
                 std::wstring expectedCloudRow;
@@ -12658,13 +13873,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 return false;
             };
-            if(!reviewHas(ui::tr(L"conflict copy")))throw std::runtime_error("WPS conflict-copy review text is missing");
+            if(!reviewHas(ui::tr(L"Ask me which versions to keep")))throw std::runtime_error("WPS conflict-copy review text is missing");
             setup->conflictCopies.IsOn(false);update_wps_review(setup);
             WpsFormData conflictData;wps_form_problem(setup,conflictData,true);
             if(conflictData.conflictPolicy!=L"latest"||!reviewHas(ui::tr(L"Newest edit wins"))||!reviewHas(ui::tr(L"type changes still keep a copy")))
                 throw std::runtime_error("WPS latest-wins conflict policy was not reflected in review or form data");
             setup->conflictCopies.IsOn(true);update_wps_review(setup);
-            if(!reviewHas(ui::tr(L"Copies —")))throw std::runtime_error("WPS conflict-copy review did not restore");
+            if(!reviewHas(ui::tr(L"Ask me which versions to keep")))throw std::runtime_error("WPS conflict-copy review did not restore");
             setup->root.Text(L"C:\\Temp\\WPS 365\r\n");
             if(std::wstring(setup->root.Text())!=L"C:\\Temp\\WPS 365")throw std::runtime_error("Folder field did not sanitize a trailing newline");
             setup->dialog.Hide();co_await operation;setup->closed=true;setup->clear_sensitive_ui_controls();wpsSetup.reset();wps_ui::zero_string(normalized);
@@ -13162,7 +14377,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         throw std::runtime_error("wizard safety explanations are incorrect");
                 }
                 if(!wizard_should_auto_open())throw std::runtime_error("wizard did not detect a first run with no configured mode");
-                if(ui::chinese()&&(ui::tr(L"Setup wizard")!=L"设置向导"||ui::tr(L"Keep both copies (recommended)")==L"Keep both copies (recommended)"||
+                if(ui::chinese()&&(ui::tr(L"Setup wizard")!=L"设置向导"||ui::tr(L"Ask me when files conflict (recommended)")==L"Ask me when files conflict (recommended)"||
                     ui::tr(L"Skip setup")==L"Skip setup"||ui::tr(L"Choose how CloudSync should sync your files.")==L"Choose how CloudSync should sync your files."))
                     throw std::runtime_error("setup wizard Chinese localization is missing");
                 using namespace Microsoft::UI::Xaml::Automation;
@@ -13635,7 +14850,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 auto serverUrl=L"http://127.0.0.1:"+std::to_wstring(port);
                 {
                     auto env=child_environment(testToken);
-                    STARTUPINFOW startup{};startup.cb=sizeof(startup);PROCESS_INFORMATION info{};
+                    STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION info{};
                     auto command=quote(serverExe)+L" server --root "+quote(serverRoot.wstring())+L" --state "+quote(serverState.wstring())+L" --listen 127.0.0.1:"+std::to_wstring(port);
                     if(!CreateProcessW(serverExe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.data(),executable_dir().c_str(),&startup,&info))
                         throw std::runtime_error("wizard smoke could not start the local CloudSync server");
@@ -13691,7 +14906,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(testBusy||testIdle)setupWizard->on_demand_toggle().IsOn(false);
                 invoke(setupWizard->next_button());co_await winrt::resume_after(std::chrono::milliseconds(120));co_await ui;
                 if(setupWizard->step()!=setup_ui::Step::Review)throw std::runtime_error("wizard Server flow did not reach Review");
-                if(std::wstring(setupWizard->review_block().Text()).find(ui::tr(L"On (fixed for CloudSync Server) — deleting a tracked file on one side propagates to an unchanged counterpart. If the other side changed, CloudSync reconciles the conflict and may preserve a conflicting file copy instead. Windows Recycle Bin recovery is not guaranteed; keep backups before the first sync."))==std::wstring::npos||
+                if(std::wstring(setupWizard->review_block().Text()).find(ui::tr(L"On (fixed for CloudSync Server) — a server deletion can remove an unchanged local copy. If a local item goes missing between scans, CloudSync asks before deleting it on the server. Windows Recycle Bin recovery is not guaranteed. Back up your files first."))==std::wstring::npos||
                     buttonText(setupWizard->next_button())!=ui::tr(L"Connect & start syncing"))
                     throw std::runtime_error("wizard Server Review is missing the deletion warning or Connect label");
                 setupWizard->next();
@@ -14183,19 +15398,61 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }catch(...){}
         if(!approved||quitting||rebuilding)co_return;
 
+        if(wpsStartupStop.intent!=StopIntent::Idle){
+            settings_message(ui::chinese()?L"请等待启动取消请求完成后重试。":L"Wait for startup cancellation to complete and try again.",2);
+            co_return;
+        }
         auto targetId=profileId;
         // Stop timer, cloud media server, child agent, and open pipes before clearing state/metadata.
+        const auto originalChild=child;
+        const auto originalPid=currentChildPid;
         if(timer)timer.Stop();
         stop_cloud_media_server_now(true);
+        // The regular timer is stopped for force removal. Keep the owner
+        // alive, resume on this UI apartment and never remove live state.
+        const auto deadline=GetTickCount64()+1200;
+        while(cloudServer&&GetTickCount64()<deadline){
+            poll_cloud_server();
+            if(!cloudServer)break;
+            co_await winrt::resume_after(std::chrono::milliseconds(20));
+            co_await ui;
+            if(quitting||rebuilding||profileId!=targetId||child!=originalChild||currentChildPid!=originalPid)break;
+        }
+        if(cloudServer||quitting||rebuilding||wpsStartupStop.intent!=StopIntent::Idle||profileId!=targetId||child!=originalChild||currentChildPid!=originalPid){
+            if(timer)timer.Start();
+            if(!quitting&&!rebuilding)settings_message(ui::chinese()?L"请等待媒体服务停止，核对工作区后重试。":L"Wait for the media service to stop, check the workspace and retry.",2);
+            co_return;
+        }
         if(child){
             try{request(L"stop.request");}catch(...){}
-            if(WaitForSingleObject(child,1500)==WAIT_TIMEOUT){
+            auto stopped=WaitForSingleObject(child,1500);
+            if(stopped==WAIT_TIMEOUT){
                 TerminateProcess(child,0);
-                WaitForSingleObject(child,1000);
+                stopped=WaitForSingleObject(child,1000);
             }
-            CloseHandle(child);child=nullptr;currentChildPid=0;
+            if(stopped!=WAIT_OBJECT_0){
+                if(timer)timer.Start();
+                settings_message(ui::chinese()?L"无法确认同步进程已退出。没有移除工作区，请稍后重试。":L"Could not confirm that sync has stopped. The workspace was not removed. Try again later.",2);
+                co_return;
+            }
         }
-        if(pipe){CloseHandle(pipe);pipe=nullptr;}
+        retire_worker_pipe(activityPipe);
+        // The UI timer cannot retire outstanding worker reads while stopped.
+        const auto drainLimit=GetTickCount64()+1200;
+        while(retiringWorkerPipes&&GetTickCount64()<drainLimit){
+            reap_worker_pipes();
+            if(!retiringWorkerPipes)break;
+            co_await winrt::resume_after(std::chrono::milliseconds(20));
+            co_await ui;
+            if(quitting||rebuilding||profileId!=targetId||child!=originalChild||currentChildPid!=originalPid||cloudServer)break;
+        }
+        if(retiringWorkerPipes||quitting||rebuilding||profileId!=targetId||child!=originalChild||currentChildPid!=originalPid||cloudServer){
+            if(timer&&!rebuilding)timer.Start();
+            if(!quitting&&!rebuilding)settings_message(ui::chinese()?L"同步连接正在变化。没有移除工作区，请核对后重试。":L"The sync connection is changing. The workspace was not removed. Check its status before trying again.",2);
+            co_return;
+        }
+        reset_startup_stop();
+        if(child){CloseHandle(child);child=nullptr;currentChildPid=0;clear_pressure();}
         nativeAdvisoryV2.retire();close_advisory_pipe();currentChildUsesAdvisoryV2=false;close_event_pipe();
         co_await winrt::resume_background();
         force_remove_workspace_ignoring_risks(targetId,deleteLocal);
@@ -14805,7 +16062,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         workspaceRetireProbeBusy=true;finish.IsEnabled(false);try{if(co_await dialog.ShowAsync()!=ContentDialogResult::Primary){workspaceRetireProbeBusy=false;finish.IsEnabled(true);co_return;}}catch(...){workspaceRetireProbeBusy=false;finish.IsEnabled(true);co_return;}workspaceRetireProbeBusy=false;
         if(id!=profileId||r!=load_setting(L"Root")||s!=load_setting(L"State")||config!=load_setting(L"StorageConfig")||!registered_wps_recovery_ready(config)){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置或目录发生变化，未开始下载。请返回重新核对。":L"Original configuration or paths changed; no download started. Return and review again."));co_return;}
         RetirementGuard retirementGuard;if(!retirementGuard.acquire(id)){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"工作区正忙。":L"Workspace busy."));co_return;}
-        std::wstring reference;try{auto c=read_storage_json(fs::path(config));auto refs=storage_map(c,L"credentials");if(refs.size()!=1||!refs.contains(L"cookie")||!managed_storage_secret(refs.at(L"cookie"))){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置凭据引用无效，未开始下载。":L"Original configuration credential reference is invalid; no download started."));co_return;}reference=refs.at(L"cookie");save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetirementPendingV1",L"1");if(!flush_direct_setup_settings()){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"无法保存待处理记录，未开始下载。":L"Could not persist pending intent; no download started."));co_return;}}catch(...){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置或待处理记录无法确认，未开始下载。":L"Original configuration or pending intent could not be verified; no download started."));co_return;}
+        std::wstring reference;try{auto cookie=retirement_wps_cookie(read_storage_json(fs::path(config)),true);if(!cookie){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置凭据引用无效，未开始下载。":L"Original configuration credential reference is invalid; no download started."));co_return;}reference=*cookie;save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetirementPendingV1",L"1");if(!flush_direct_setup_settings()){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"无法保存待处理记录，未开始下载。":L"Could not persist pending intent; no download started."));co_return;}}catch(...){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"原配置或待处理记录无法确认，未开始下载。":L"Original configuration or pending intent could not be verified; no download started."));co_return;}
         workspaceRetireBusy=true;finish.IsEnabled(false);back.IsEnabled(false);status.Text(hstring(ui::chinese()?L"正在处理剩余文件，请等待自然结束。":L"Processing remaining files; wait for natural completion."));
         bool terminal=true,confirmed=false;auto finalState=WorkspaceRetireStatus::unknown;
         co_await winrt::resume_background();
@@ -14935,11 +16192,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         bind_window_dpi_sizing(settings,scroll,600,520,true);
         settings.Activate();load_pending_recovery_action(finish,statusBlock);
     }
+#ifdef CLOUDSYNC_RECOVERY_UI_TEST
+#include "../tests/sync_recovery_ui.h"
+#endif
     void OnLaunched(LaunchActivatedEventArgs const&){
       try{
         trace("OnLaunched: initialize resources");
         UnhandledException([](auto&&,UnhandledExceptionEventArgs const& e){trace("Unhandled XAML: "+to_string(e.Message()));});
         Resources().MergedDictionaries().Append(XamlControlsResources());trace("OnLaunched: resources ready");
+#ifdef CLOUDSYNC_RECOVERY_UI_TEST
+        smoke=!smokeDirectory.empty()&&profileId.starts_with(L"smoke-");
+        if(!smoke)throw std::runtime_error("Recovery UI test is not isolated");
+        smoke_sync_recovery();return;
+#endif
         if(smokeAccountFieldsOnly){
             smoke=!smokeDirectory.empty();
             if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("account folder smoke admission missing");
@@ -14987,7 +16252,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         capacity.state=L"disconnected";
         build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));
-        timer.Tick([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&(!self->quitting||self->child!=nullptr))self->poll();});
+        timer.Tick([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&self->needs_agent_poll())self->poll();});
         timer.Start();nextUpdateCheck=unix_time()+10;
         if(freshWorkspaceSetupRequested){
             try{
@@ -15040,23 +16305,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             return;
         }
         if(!smokeRetiredName.empty()){trace("smoke: replacement did not open wizard");quit();return;}
-        if(!shellMountPath.empty()){
-            auto point=next_free_drive_letter();if(!point.empty())mountPoint.Text(hstring(point));
-            show_settings(0);trace("shell: mount requested");safe([this]{mount_drive();});return;
+        if(auto request=requested_shell_action();request&&request->op!=activation::history){
+            run_shell_request(std::move(*request));return;
         }
-        if(!shellProcessorPolicyPath.empty()){
-            auto pendingTarget=std::exchange(shellProcessorPolicyPath,std::wstring{});
-            trace("shell: processor policy requested");
-            open_quick_preprocessor_window(pendingTarget);
-            return;
-        }
-        if(!shellConflictDecisionPath.empty()){
-            auto pendingTarget=std::exchange(shellConflictDecisionPath,std::wstring{});
-            trace("shell: conflict decision requested");
-            open_quick_conflict_decision_window(pendingTarget);
-            return;
-        }
-        if(shellOpenRequested){show_settings(0);trace("shell: settings requested");return;}
         // An explicitly skipped or still unfinished setup must never silently
         // connect merely because the first attempt persisted its form fields.
         if(load_setting(L"SetupWizardCompleted").empty()&&!load_setting(L"SetupWizardPendingWps").empty()){trace_startup_gate(StartupGateTrace::PendingWps);show_settings(1);return;}
@@ -15065,7 +16316,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(mode()==3||is_drive_mode(mode())){std::error_code ec;providerAuto=fs::is_regular_file(fs::path(std::wstring(storageConfig.Text())),ec)&&!ec;}
         if(!root.Text().empty()&&((mode()==0&&!server.Text().empty()&&token.Password().size()>=16)||(mode()==1&&!storageConfig.Text().empty())||(mode()==2&&!storageConfig.Text().empty()&&!repositoryPassword.Password().empty())||providerAuto)){trace_startup_gate(StartupGateTrace::AutomaticConnect);safe([this]{launch();},true);}
         else{trace_startup_gate(StartupGateTrace::NoConfiguredWorkspace);show_settings(1);}
-        if(child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
+        if(historySelection.empty()&&child&&std::wstring(GetCommandLineW()).find(L"--background")==std::wstring::npos)show_panel();
         if(!trayAdded&&!settingsVisible)show_settings();
         if(!historySelection.empty())show_history(historySelection);
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
@@ -15139,11 +16390,78 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     if(machineState!=machine_install_admission::outcome::portable&&machineState!=machine_install_admission::outcome::admitted){
         machineAdmission.release();machine_install_admission::explain(machineState);return 79;
     }
+#ifdef CLOUDSYNC_INSTALLER_ENTRY
+    if(auto result=cloudsync_installer_launch::handle(machineState==machine_install_admission::outcome::admitted))return *result;
+#endif
     SmokeIsolation isolation;bool smoke=false;
+    bool (*showShellNotification)(std::wstring const&,std::wstring const&,std::wstring const&) noexcept=nullptr;
+    cs_notice::openChooser=&open_workspace_chooser_process;
+    auto shellFailure=[&showShellNotification](activation::Outcome result) noexcept {
+        try{
+            using Status=activation::Status;
+            auto request=requested_shell_action();
+            const auto op=request?request->op:activation::open;
+            trace("shell: request "+std::to_string(op)+" result "+std::to_string(static_cast<int>(result.status))+
+                " win32 "+std::to_string(result.error));
+            const bool zh=ui::chinese();
+            const std::wstring title=op==activation::history?ui::tr(L"File version history"):
+                op==activation::policy||activation::is_toggle(op)?(zh?L"前处理器":L"Preprocessors"):
+                op==activation::resolve?(zh?L"处理同步问题":L"Resolve sync issues"):
+                op==activation::mount?(zh?L"挂载驱动器":L"Mount drive"):L"CloudSync";
+            const wchar_t* message=nullptr;
+            switch(result.status){
+            case Status::Denied:
+                message=zh?L"Windows 阻止了资源管理器与 CloudSync 通信。请退出以管理员身份运行的 CloudSync，从开始菜单正常启动后重试。":
+                           L"Windows blocked communication with Explorer. Exit the elevated CloudSync instance, then start CloudSync normally from Start.";
+                break;
+            case Status::DifferentInstallation:
+                message=zh?L"正在运行的是另一份 CloudSync。请退出旧版本，再从开始菜单打开当前版本。":
+                           L"A different copy of CloudSync is running. Close it and start the installed version from Start.";
+                break;
+            case Status::Invalid:
+                message=zh?L"无法确认所选项目属于此工作区。请在同步范围内选择可用的项目。":
+                           L"Could not match this selection to the workspace. Choose an available item in its sync scope.";
+                break;
+            case Status::Timeout:case Status::Failed:
+                message=zh?L"工作区没有及时确认操作。请查看当前状态。为避免重复操作，未自动重试。":
+                           L"The workspace did not confirm this action in time. Check its current state before trying again.";
+                break;
+            default:
+                message=zh?L"工作区窗口尚未就绪。请打开对应工作区后重试。":
+                           L"The workspace window isn't ready. Open the workspace and try again.";
+                break;
+            }
+            if(!showShellNotification||!showShellNotification({},title,message))open_workspace_chooser_process();
+        }catch(...){trace("shell: activation feedback unavailable");}
+        return 1;
+    };
+    auto historyFailure=[&]{return shellFailure({activation::Status::Invalid});};
+    auto forward=[&](HWND host,activation::Request const& request){
+        const auto result=activation::deliver(host,request);
+        return result.accepted()?0:shellFailure(result);
+    };
     try{
         winrt::init_apartment(winrt::apartment_type::single_threaded);
         int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);if(!argv)return 1;
         std::vector<std::wstring> args;for(int i=1;i<argc;++i)args.emplace_back(argv[i]);LocalFree(argv);
+#ifdef CLOUDSYNC_RECOVERY_UI_TEST
+        if(args.size()==1&&args[0]==L"--smoke-processor-key-only"){
+            isolation.initialize();
+            if(smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
+            struct StopKeyServer {~StopKeyServer(){desktop_ipc::shutdown();}} stopKeyServer;
+            return processor_keys::fixture(smokeDirectory);
+        }
+        if(args.size()!=1||args[0]!=L"--smoke-sync-recovery-only")return 64;
+        isolation.initialize();
+        if(smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
+        ui::set_language(L"zh-CN");
+        check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
+        {
+            struct Runtime{~Runtime(){MddBootstrapShutdown();}} runtime;
+            Application::Start([](auto&&){make<App>();});
+        }
+        return smokePassed?0:1;
+#endif
 #ifdef CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER
         // Before production profile loading, trace, shell actions or global registry handling.
         if(!isolated_first_use::authorize(args))return 78;
@@ -15169,8 +16487,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 auto const& folder=args[3];auto const& mode=args[4];
                 if(!folder.starts_with(L"CloudSync-")||folder.size()>80||
                    folder.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")!=std::wstring::npos||
-                   (mode!=L"check"&&mode!=L"write-direct"&&mode!=L"write-rapid"&&mode!=L"sync-pair"&&mode!=L"sync-large"&&mode!=L"sync-revision"&&mode!=L"sync-placeholder"))return 64;
-                if(spaceProbe||mode.starts_with(L"sync-")){
+                   (mode!=L"check"&&mode!=L"write-direct"&&mode!=L"write-rapid"&&mode!=L"sync-pair"&&mode!=L"sync-large"&&mode!=L"sync-revision"&&mode!=L"sync-placeholder"&&mode!=L"check-exe"&&mode!=L"sync-exe"))return 64;
+                if(spaceProbe||mode.starts_with(L"sync-")||mode==L"check-exe"){
                     constexpr std::wstring_view prefix=L"CloudSync-Acceptance-";
                     if(!folder.starts_with(prefix)||folder.size()!=prefix.size()+32||
                        folder.find_first_not_of(L"0123456789abcdefABCDEF",prefix.size())!=std::wstring::npos)return 64;
@@ -15224,6 +16542,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
         shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellConflictDecisionPath=value(L"--shell-conflict-decision");shellOpenRequested=has(L"--shell-open");
+        if(has(L"--shell-toggle-processor")){
+            auto toggle=value(L"--shell-toggle-processor");
+            if(toggle.empty()||toggle.size()>3||toggle.find_first_not_of(L"0123456789")!=std::wstring::npos||
+               shellProcessorPolicyPath.empty())return 2;
+            shellProcessorToggle=static_cast<unsigned>(std::stoul(toggle));
+            if(!valid_processor_switch(shellProcessorToggle))return 2;
+        }
         auto shellUnmountPoint=value(L"--shell-unmount");
         if(has(L"--shutdown")){EnumWindows([](HWND h,LPARAM)->BOOL{wchar_t cls[128]{};if(GetClassNameW(h,cls,128)&&wcscmp(cls,L"CloudSync.NotificationHost")==0)PostMessageW(h,WM_APP+44,0,0);return TRUE;},0);return 0;}
         if(has(L"--cleanup-storage-secrets")){
@@ -15306,6 +16631,19 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         DWORD written{};
                         WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),text.data(),static_cast<DWORD>(text.size()),&written,nullptr);
                     };
+                    const bool exeProbe=args[4]==L"check-exe"||args[4]==L"sync-exe";
+                    // Never forward captured exceptions, request bodies, IDs or paths.
+                    auto reportExe=[&](std::string const& output){
+                        std::istringstream stream(output);std::string line;
+                        size_t reported=0;
+                        while(reported<32&&std::getline(stream,line)){
+                            if(!line.empty()&&line.back()=='\r')line.pop_back();
+                            if(!line.starts_with("EXE-PROBE ")||line.size()>192||
+                               line.substr(10).find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789- =")!=std::string::npos)continue;
+                            report(line+"\n");++reported;
+                        }
+                        return reported>0;
+                    };
                     try{
                         const bool placeholder=args[4]==L"sync-placeholder";
                         // This debug-only invocation exits immediately after the child. Do not
@@ -15313,6 +16651,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         if(!SetEnvironmentVariableW(L"CS_OWNED_WPS_PAIR_FOD",placeholder?L"verify-placeholder-detach-v1":nullptr)
                             &&(placeholder||GetLastError()!=ERROR_ENVVAR_NOT_FOUND))return 66;
                         auto output=run_agent(std::wstring(spaceProbe?L"wps-probe-folder --personal-space --storage ":L"wps-probe-folder --storage ")+quote(config)+L" --folder "+quote(name)+L" --mode "+(placeholder?std::wstring(L"sync-pair"):args[4]),L"",config);
+                        if(exeProbe)return reportExe(output)?0:66;
                         auto verified=[&](std::string_view expected){
                             std::istringstream stream(output);std::string line;
                             while(std::getline(stream,line)){
@@ -15336,6 +16675,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                         return 0;
                     }catch(std::exception const& e){
                         std::string line=e.what();
+                        if(exeProbe){reportExe(line);return 68;}
                         if(args[4]==L"sync-pair"||args[4]==L"sync-large"||args[4]==L"sync-revision"||args[4]==L"sync-placeholder"){
                             auto pos=line.find("stage=pair-");
                             if(pos!=std::string::npos){
@@ -15402,29 +16742,57 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 packed_marker2_owner_required_message();return ERROR_NOT_READY;
             }
         }
-        auto showShellNotification=[&](std::wstring const& title,std::wstring const& body,DWORD infoFlags){
-            HINSTANCE hInst=GetModuleHandleW(nullptr);
-            WNDCLASSW wc{};wc.lpfnWndProc=DefWindowProcW;wc.hInstance=hInst;wc.lpszClassName=L"CloudSync.ShellNotice";
-            RegisterClassW(&wc);
-            HWND hwnd=CreateWindowExW(0,wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,hInst,nullptr);
-            NOTIFYICONDATAW nid{};nid.cbSize=sizeof(nid);nid.hWnd=hwnd;nid.uID=0x4353;
-            nid.uFlags=NIF_ICON|NIF_TIP|NIF_INFO;
-            nid.hIcon=static_cast<HICON>(LoadImageW(hInst,MAKEINTRESOURCEW(101),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_DEFAULTCOLOR));
-            if(!nid.hIcon)nid.hIcon=LoadIconW(nullptr,IDI_INFORMATION);
-            wcsncpy_s(nid.szTip,L"CloudSync",_TRUNCATE);
-            wcsncpy_s(nid.szInfoTitle,title.c_str(),_TRUNCATE);
-            wcsncpy_s(nid.szInfo,body.c_str(),_TRUNCATE);
-            nid.dwInfoFlags=infoFlags|NIIF_NOSOUND;
-            nid.uTimeout=4000;
-            Shell_NotifyIconW(NIM_ADD,&nid);
-            Shell_NotifyIconW(NIM_MODIFY,&nid);
-            Sleep(350);
-            Shell_NotifyIconW(NIM_DELETE,&nid);
-            if(hwnd)DestroyWindow(hwnd);
+        showShellNotification=[](std::wstring const& path,std::wstring const& title,std::wstring const& body) noexcept -> bool {
+            try{
+                if(FAILED(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010)))return false;
+                struct Runtime{~Runtime(){MddBootstrapShutdown();}} runtime;
+                if(!cs_notice::sdk::AppNotificationManager::IsSupported())return false;
+                auto manager=cs_notice::sdk::AppNotificationManager::Default();
+                auto callback=manager.NotificationInvoked(auto_revoke,cs_notice::forward_callback);
+                manager.Register();
+                struct Registration{
+                    cs_notice::sdk::AppNotificationManager manager;
+                    ~Registration(){try{manager.Unregister();}catch(...){}}
+                } registration{manager};
+                if(manager.Setting()!=cs_notice::sdk::AppNotificationSetting::Enabled)return false;
+                std::wstring xml;
+                if(!path.empty()){
+                    try{
+                        auto selected=lookup_shell_selection(path);
+                        choose_profile(selected.profile);
+                        if(auto host=activation::find(profile_title())){
+                            if(auto token=GetPropW(host,cs_notice::owner_property)){
+                                wchar_t key[17]{};
+                                swprintf_s(key,L"%016llx",reinterpret_cast<unsigned long long>(token));
+                                xml=cs_notice::payload(cs_notice::Kind::attention,ui::chinese(),title,body,key);
+                            }
+                        }
+                    }catch(...){}
+                }
+                if(xml.empty())xml=cs_notice::workspace_payload(ui::chinese(),title,body);
+                cs_notice::sdk::AppNotification notice{hstring(xml)};
+                notice.Expiration(winrt::clock::now()+std::chrono::minutes(5));
+                manager.Show(notice);
+                return true;
+            }catch(...){OutputDebugStringW(L"CloudSync: Explorer app notification unavailable.\n");return false;}
         };
+        // Route every active workspace command through the same acknowledged
+        // path. The profile is a hint only. The host revalidates the selection.
+        historySelection=value(L"--shell-history");
+        if(auto request=requested_shell_action();request&&!id.empty()&&!profile_retired_marker(id)&&
+           !profile_retirement_pending(id)&&!packed_marker2_blocks_ordinary(id)){
+            if(auto host=activation::find(profile_title()))return forward(host,*request);
+        }
         for(auto const& action:{L"--shell-exclude",L"--shell-include",L"--shell-history"}){
             auto path=value(action);if(path.empty())continue;
-            if(wcscmp(action,L"--shell-history")==0){auto selection=lookup_shell_selection(path);if(selection.mode!=L"restic"&&selection.mode!=L"wps")throw std::runtime_error("File history is available in Restic and WPS 365 workspaces");choose_profile(selection.profile);historySelection=path;}
+            if(wcscmp(action,L"--shell-history")==0){
+                try{
+                    auto selection=lookup_shell_selection(path);
+                    if((selection.mode!=L"restic"&&selection.mode!=L"wps")||selection.excluded||
+                        (!id.empty()&&selection.profile!=id))return historyFailure();
+                    choose_profile(selection.profile);
+                }catch(...){return historyFailure();}
+            }
             else{
                 const bool include=wcscmp(action,L"--shell-include")==0;
                 try{
@@ -15442,11 +16810,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                     if(!report.GetNamedBoolean(L"refresh_requested"))
                         message+=ui::chinese()?L"更新尚未请求，请在工作区准备好时手动同步。":L" Refresh is pending. Sync from the workspace when ready.";
                     else message+=ui::chinese()?L"已请求同步更新。":L" Sync refresh requested.";
-                    showShellNotification(ui::chinese()?(include?L"CloudSync · 已取消排除":L"CloudSync · 已加入排除"):L"CloudSync",message,NIIF_INFO);
+                    showShellNotification(path,ui::chinese()?(include?L"CloudSync · 已取消排除":L"CloudSync · 已加入排除"):L"CloudSync",message);
                 }catch(...){
                     // A report/transport failure can follow a committed rule.
                     // Never retry the modifying CLI command or expose its raw error.
-                    showShellNotification(L"CloudSync",ui::chinese()?L"无法确认排除规则操作结果，请先复核当前规则；不要直接重复修改。":L"Could not confirm the exclusion edit result. Review current rules before another edit.",NIIF_WARNING);return 1;
+                    showShellNotification(path,L"CloudSync",ui::chinese()?L"无法确认排除规则操作结果，请先复核当前规则；不要直接重复修改。":L"Could not confirm the exclusion edit result. Review current rules before another edit.");return 1;
                 }
                 return 0;
             }
@@ -15463,9 +16831,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             auto state=query_workspace_retirement(profileId);
             if(profile_retired_marker(profileId)||profile_retirement_pending(profileId)||state==WorkspaceRetireStatus::retired||state==WorkspaceRetireStatus::retired_pending){if(workspaceBackgroundRequested)return 0;workspaceChooserRequested=true;}
             else if(state==WorkspaceRetireStatus::unknown){trace("startup: paired retirement status unknown");if(smoke)return 1;MessageBoxW(nullptr,ui::chinese()?L"无法确认工作区退役状态，请确认配套 CLI。":L"Cannot confirm workspace retirement status with the paired CLI.",L"CloudSync",MB_ICONWARNING);return 1;}
-        }catch(...){return 1;}
+        }catch(...){return historySelection.empty()?1:historyFailure();}
     }
 #endif
+    if(!historySelection.empty()&&(workspaceChooserRequested||workspacePendingRecoveryRequested||packed_marker2_blocks_ordinary(profileId)||profile_is_managed_manual(profileId)))return historyFailure();
     if(!workspaceChooserRequested&&!workspacePendingRecoveryRequested&&!managedLocalSetupRequested&&!managedPackedSetupRequested&&!packed_marker2_blocks_ordinary(profileId)&&!profile_is_managed_manual(profileId)&&!read_checked_profile_mode()){
         auto message=unsupported_profile_mode_message();
         MessageBoxW(nullptr,message.c_str(),L"CloudSync",MB_ICONERROR);
@@ -15473,27 +16842,22 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     }
     HANDLE presence=CreateMutexW(nullptr,FALSE,L"Local\\CloudSync.Desktop");
     auto mutexName=smokeCleanup?L"Local\\CloudSync.Desktop.SmokeChooser."+profileId:workspaceChooserRequested?std::wstring(L"Local\\CloudSync.Desktop.WorkspaceChooser"):workspacePendingRecoveryRequested?L"Local\\CloudSync.Desktop.PendingRecovery."+profileId:L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());
-    if(!instance){if(presence)CloseHandle(presence);return 1;}
+    if(!instance){if(presence)CloseHandle(presence);return historySelection.empty()?1:historyFailure();}
     if(GetLastError()==ERROR_ALREADY_EXISTS){
+        if(auto request=requested_shell_action();request&&!workspacePendingRecoveryRequested&&
+           !workspaceChooserRequested&&!managedPackedSetupRequested&&!packed_marker2_blocks_ordinary(profileId)&&
+           (!profile_is_managed_manual(profileId)||request->op!=activation::open)){
+            auto host=activation::await_start(profileId,profile_title());
+            CloseHandle(instance);if(presence)CloseHandle(presence);
+            return forward(host,*request);
+        }
         if(workspacePendingRecoveryRequested){auto title=pending_window_title();if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}else if(workspaceChooserRequested){auto window=FindWindowW(nullptr,L"CloudSync 工作区");if(!window)window=FindWindowW(nullptr,L"CloudSync workspaces");if(window){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
         else if(managedPackedSetupRequested||packed_marker2_blocks_ordinary(profileId)){auto title=auxiliary_workspace_caption()+L" — "+(ui::chinese()?L"Data Pack (marker2) 持续聚合同步":L"Data Pack (marker2) Continuous Sync");if(auto window=FindWindowW(nullptr,title.c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}}
         else if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){
-            if(!shellProcessorPolicyPath.empty()){
-                if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
-                    COPYDATASTRUCT data{0x43534835,static_cast<DWORD>((shellProcessorPolicyPath.size()+1)*sizeof(wchar_t)),shellProcessorPolicyPath.data()};
-                    DWORD_PTR reply=0;
-                    SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);
-                }
-            }
             if(auto window=FindWindowW(nullptr,managed_window_title().c_str())){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);}
         }
-        else if(auto h=FindWindowW(L"CloudSync.NotificationHost",profile_title().c_str())){
-            if(!historySelection.empty()){COPYDATASTRUCT data{0x43534831,static_cast<DWORD>((historySelection.size()+1)*sizeof(wchar_t)),historySelection.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
-            else if(!shellMountPath.empty()){COPYDATASTRUCT data{0x43534832,static_cast<DWORD>((shellMountPath.size()+1)*sizeof(wchar_t)),shellMountPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
-            else if(!shellProcessorPolicyPath.empty()){COPYDATASTRUCT data{0x43534835,static_cast<DWORD>((shellProcessorPolicyPath.size()+1)*sizeof(wchar_t)),shellProcessorPolicyPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
-            else if(!shellConflictDecisionPath.empty()){COPYDATASTRUCT data{0x43534836,static_cast<DWORD>((shellConflictDecisionPath.size()+1)*sizeof(wchar_t)),shellConflictDecisionPath.data()};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
-            else if(shellOpenRequested){COPYDATASTRUCT data{0x43534834,0,nullptr};DWORD_PTR reply=0;SendMessageTimeoutW(h,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG,5000,&reply);}
-            else PostMessageW(h,WM_APP+43,0,0);
+        else if(auto h=activation::find(profile_title())){
+            PostMessageW(h,WM_APP+43,0,0);
         }CloseHandle(instance);if(presence)CloseHandle(presence);return smoke?1:0;
     }
     if((freshWorkspaceSetupRequested||newWorkspaceNameRequested)&&(!strictly_absent_workspace_name(profileId)||query_workspace_retirement(profileId)!=WorkspaceRetireStatus::unregistered)){CloseHandle(instance);if(presence)CloseHandle(presence);MessageBoxW(nullptr,ui::chinese()?L"新工作区名称已变化，未开始设置。请选择其他名称。":L"The new workspace name changed; setup did not start. Choose a different name.",L"CloudSync",MB_ICONWARNING);return 1;}

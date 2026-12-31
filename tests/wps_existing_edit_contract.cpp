@@ -22,6 +22,26 @@ int main(){
     require(std::wstring_view(wps_startup_ui::code_text(L"scope-unavailable"))==L"The selected WPS scope is not accessible.");
     // Synthetic option values and credential names only. No environment,
     // filesystem, network, account or WinRT operation.
+    {
+        auto ref=[](wchar_t ch){return L"CLOUDSYNC_UI_STORAGE_"+std::wstring(32,ch);};
+        Map refs{{L"cookie",ref(L'a')}};
+        require(retirement_cookie_only({},refs));
+        refs[L"transform_crypt_password"]=ref(L'b');
+        require(retirement_cookie_only({{L"transform_encrypt",L"false"}},refs));
+        refs[L"transform_crypt_password2"]=ref(L'c');
+        auto saved=refs;
+        require(retirement_cookie_only({{L"transform_compress",L"off"}},refs)&&refs==saved);
+        require(!recovery_untransformed({},refs));
+        require(!retirement_cookie_only({{L"transform_encrypt",L"true"}},refs));
+        require(!retirement_cookie_only({{L"transform_compress",L"gzip"}},refs));
+        require(!retirement_cookie_only({{L"transform_crypt_password",L"inline"}},refs));
+        refs[L"unrelated"]=ref(L'd');require(!retirement_cookie_only({},refs));
+        refs=saved;refs[L"transform_crypt_password2"]=ref(L'B');require(!retirement_cookie_only({},refs));
+        refs=saved;refs[L"transform_crypt_password"]=ref(L'A');require(!retirement_cookie_only({},refs));
+        refs=saved;refs[L"transform_crypt_password"]=L"EXTERNAL";require(!retirement_cookie_only({},refs));
+        refs=saved;refs.erase(L"transform_crypt_password");require(!retirement_cookie_only({},refs));
+        refs=saved;refs.erase(L"cookie");require(!retirement_cookie_only({},refs));
+    }
     Map prior{{L"scope",L"folders"},{L"folders",L"7:8"},
       {L"delete_remote",L"false"},{L"delete_local",L"false"},{L"enable_rapid_upload",L"true"},
       {L"cloud_files",L"false"},{L"conflict_policy",L"copy"},

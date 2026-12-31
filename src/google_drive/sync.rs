@@ -13,6 +13,7 @@ use crate::{
     moves,
     reconcile::under,
     sync_protocol::{self, ItemKind},
+    sync_decision::{Choice, Item as ReviewItem, MissingChoice, Review},
     sync_runtime::{classify_missing_side, MissingSideAction, ThreeWayDeletePolicy},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -172,6 +173,41 @@ fn apply_changes_to_tree(scope: &Scope, mut tree: Tree, changes: Vec<Change>) ->
     Some(tree)
 }
 
+fn project_tree(raw:Tree,base:&Baseline)->Result<Tree> {
+    let mut by_id=std::collections::HashMap::new();
+    for (path,row) in base {
+        by_id.insert(&row.remote.id,(leaf(path),&row.remote.name));
+    }
+    let mut result=Tree::new();
+    let mut seen=std::collections::HashSet::new();
+    for (path,item) in raw {
+        let prior=by_id.get(&item.id).filter(|(_,name)|*name==&item.name).map(|(s,_)|*s);
+        let local=crate::extension_rules::project_leaf(&item.name,item.folder(),prior)?;
+        let key=format!("{}{}", &path[..path.len()-leaf(&path).len()],local);
+        ensure!(model::valid_path(&key) && seen.insert(key.to_lowercase()),
+            "Google Drive extension rule collision");
+        result.insert(key,item);
+    }
+    Ok(result)
+}
+
+// The change cursor must continue to describe Google's physical namespace.
+fn wire_tree(logical:&Tree)->Result<Tree> {
+    let mut raw=Tree::new();
+    for (path,item) in logical {
+        let key=format!("{}{}", &path[..path.len()-leaf(path).len()],item.name);
+        ensure!(raw.insert(key,item.clone()).is_none(),"Drive wire path collision");
+    }
+    Ok(raw)
+}
+
+fn upload_name<'a>(path:&'a str,existing:Option<&'a Item>)->Result<std::borrow::Cow<'a,str>> {
+    match existing {
+        Some(item)=>Ok(std::borrow::Cow::Borrowed(&item.name)),
+        None=>crate::extension_rules::plain_file(leaf(path)),
+    }
+}
+
 fn load_remote_tree(
     client: &Client,
     scope: &Scope,
@@ -210,19 +246,33 @@ fn load_remote_tree(
     Ok((remote, token_before, 0))
 }
 
+#[cfg(test)]
 pub(super) fn sync_once(
+    client: &Client, w: &Workspace, scope: &Scope, account: &str,
+    delete_local: bool, delete_remote: bool,
+) -> Result<()> {
+    sync_with_review(client, w, scope, account, delete_local, delete_remote, &mut Review::default())
+}
+
+pub(super) fn sync_with_review(
     client: &Client,
     w: &Workspace,
     scope: &Scope,
     account: &str,
     delete_local: bool,
     delete_remote: bool,
+    review: &mut Review,
 ) -> Result<()> {
     let index = Index::open(w, scope, account)?;
     let rules = Rules::read(&w.state)?;
+    use crate::transfer::{Capabilities,Method};
+    Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
+    let _shell_results=rules.publish_shell_scope(&w.state,None);
     index.recover_apply(w)?;
     let (remote, next_token, next_inc_passes) = load_remote_tree(client, scope, &index)?;
+    let remote=project_tree(remote,&index.load()?)?;
     let mut pass = Pass {
+        review,
         w,
         client,
         scope,
@@ -249,11 +299,61 @@ pub(super) fn sync_once(
             delete_empty_dirs: true,
         };
         let mut retained = Vec::<String>::new();
-        for path in paths {
+        let mut queue=paths.into_iter().peekable();
+        let mut pool=crate::transfer::FileBatches::default();
+        let limit=crate::transfer::limits().files;
+        while let Some(path)=queue.next(){
+            let independent=|p:&str|{
+                if pass.rules.excludes(p)||retained.iter().any(|folder|under(p,folder)){return None;}
+                pass.ordinary_direction(p,base.get(p))
+            };
+            if let Some(upload)=independent(&path).filter(|_|limit>1){
+                let mut batch=vec![(path,upload)];
+                while batch.len()<limit{
+                    let Some(direction)=queue.peek().and_then(|p|independent(p)) else{break};
+                    batch.push((queue.next().expect("peeked file"),direction));
+                }
+                pass.transfer_batch(batch,&mut pool)?;
+                continue;
+            }
             if pass.rules.excludes(&path) || retained.iter().any(|p| under(&path, p)) {
                 continue;
             }
             let row = base.get(&path);
+            if pass.review.active() && !pass.local.contains_key(&path) {
+                if let (Some(prior), Some(item)) = (row, pass.remote.get(&path)) {
+                    ensure!(prior.remote.id == item.id && prior.remote.folder() == item.folder()
+                        && !item.unsupported(), "Drive object changed during review");
+                    let prefix = format!("{path}/");
+                    let children = if item.folder() {
+                        pass.remote.range(prefix.clone()..).take_while(|(p,_)| p.starts_with(&prefix)).count()
+                    } else { 0 };
+                    let blocked = if !prior.remote.same(item) { "changed" }
+                        else if children != 0 { "nonempty" } else { "" };
+                    match pass.review.missing(&path, &(item,prior), !item.folder(), children, blocked, pass.delete_remote)? {
+                        MissingChoice::Hold => {
+                            if item.folder() { retained.push(path); }
+                            continue;
+                        }
+                        MissingChoice::Restore => {
+                            // Pull current content into an absent path. Never
+                            // turn a restore into an overwrite or a trash.
+                            pass.check_child(&path, Some(item))?;
+                            pass.reconcile(&path, None)?;
+                            continue;
+                        }
+                        MissingChoice::Remove => {
+                            let allow = pass.delete_remote;
+                            pass.delete_remote = true;
+                            let result = if item.folder() { pass.remove_empty_folder(&path, prior) }
+                                else { pass.reconcile(&path, row) };
+                            pass.delete_remote = allow;
+                            result?;
+                            continue;
+                        }
+                    }
+                }
+            }
             if let Some(record) = row.filter(|r| r.remote.folder()) {
                 let has_local = pass.local.contains_key(&path);
                 let has_remote = pass.remote.contains_key(&path);
@@ -293,7 +393,7 @@ pub(super) fn sync_once(
         w.verify()?;
         if let Some(token) = next_token {
             pass.index
-                .save_change_state(&token, next_inc_passes, &pass.remote)?;
+                .save_change_state(&token, next_inc_passes, &wire_tree(&pass.remote)?)?;
         }
         let (summary_files, summary_bytes) = pass
             .local
@@ -302,7 +402,7 @@ pub(super) fn sync_once(
             .fold((0u64, 0u64), |(f, b), (_, e)| {
                 (f + 1, b.saturating_add(e.size))
             });
-        sync_protocol::emit_sync_summary(summary_files, summary_bytes, None);
+        pass.review.summary(summary_files, summary_bytes, None);
         return Ok(());
     }
 }
@@ -354,7 +454,95 @@ fn scan(w: &Workspace) -> Result<Entries> {
     Ok(entries)
 }
 
+struct RemoteView<'a>{
+    client:&'a Client,
+    scope:&'a Scope,
+    remote:&'a Tree,
+}
+impl RemoteView<'_>{
+    // Resolve every ancestor again by ID before a write. A still-accessible
+    // folder may have been moved out of the selected tree since files.list.
+    fn parent(&self, path: &str) -> Result<String> {
+        let mut at = path;
+        let mut parent = None;
+        while let Some((prefix, _)) = at.rsplit_once('/') {
+            let known = self.remote.get(prefix).context("unknown Drive parent")?;
+            let live = self.client.get(&known.id)?;
+            ensure!(
+                live.folder()
+                    && !live.trashed
+                    && live.name == known.name
+                    && live.parents == known.parents
+                    && live.drive_id == self.scope.drive_id,
+                "Google Drive parent moved or changed"
+            );
+            parent.get_or_insert(live.id);
+            at = prefix;
+        }
+        let root = self.client.get(&self.scope.root_id)?;
+        ensure!(
+            root.folder() && !root.trashed && root.drive_id == self.scope.drive_id,
+            "Google Drive root unavailable"
+        );
+        Ok(parent.unwrap_or(root.id))
+    }
+
+    fn check_child(&self, path: &str, expected: Option<&Item>) -> Result<String> {
+        self.check_named_child(path, expected, &upload_name(path, expected)?)
+    }
+
+    fn check_named_child(&self, path:&str, expected:Option<&Item>, wire:&str) -> Result<String> {
+        let parent = self.parent(path)?;
+        let prefix = &path[..path.len()-leaf(path).len()];
+        let target = leaf(path).to_lowercase();
+        let folded = wire.to_lowercase();
+        let mut matched = false;
+        // Use one complete physical listing for both checks. A literal
+        // x.exe.csy and the encoded x.exe may coexist as distinct siblings.
+        for child in self.client.children(self.scope, &parent)? {
+            if child.name.to_lowercase() == folded {
+                ensure!(expected.is_some_and(|item| child.same(item)),
+                    "Google Drive path changed during sync");
+                matched = true;
+                continue;
+            }
+            let known = |name:&str| self.remote.get(&format!("{prefix}{name}"))
+                .is_some_and(|old| old.id == child.id && old.name == child.name);
+            let prior = if known(&child.name) { Some(child.name.as_str()) }
+                else { child.name.rsplit_once('.').map(|(base,_)|base).filter(|s| known(s)) };
+            let projected = crate::extension_rules::project_leaf(&child.name, child.folder(), prior)?;
+            ensure!(projected.to_lowercase() != target, "Google Drive logical name collision");
+        }
+        ensure!(matched == expected.is_some(), "Google Drive path changed during sync");
+        Ok(parent)
+    }
+
+    fn transfer(&self,w:&Workspace,path:String,local:Entry,upload_id:Option<String>)
+        -> Result<(String,Entry,Item,Option<media::DownloadStage>,crate::transfer::FileProgress)> {
+        let existing=self.remote.get(&path);
+        if let Some(id)=upload_id{
+            let (source,hashes)=media::snapshot(w,&path,&local)?;
+            let parent=self.check_child(&path,existing)?;
+            ensure!(w.inspect(&path,None,true)?==local,"local source changed before upload");
+            let modified=format_rfc3339(local.modified);
+            let mut progress=crate::transfer::FileProgress::start(&w.root,&path,true,local.size,Some(&local.file_key));
+            let result=self.client.upload_observed(&id,&parent,&upload_name(&path,existing)?,existing,source,local.size,modified.as_deref(),
+                &mut |done|progress.position(done))?;
+            ensure!(hashes.matches(&result),"Google Drive upload checksum mismatch");
+            self.check_child(&path,Some(&result))?;
+            Ok((path,local,result,None,progress))
+        }else{
+            let item=existing.context("Drive download object missing")?;
+            ensure!(w.inspect(&path,Some(&local),false)?==local,"Drive destination changed before download");
+            let (stage,new,progress)=media::download(self.client,w,item,&path,&local)?;
+            self.check_child(&path,Some(item))?;
+            Ok((path,new,item.clone(),Some(stage),progress))
+        }
+    }
+}
+
 struct Pass<'a> {
+    review: &'a mut Review,
     w: &'a Workspace,
     client: &'a Client,
     scope: &'a Scope,
@@ -406,46 +594,78 @@ impl Pass<'_> {
         Ok(paths)
     }
 
-    // Resolve every ancestor again by ID before a write. A still-accessible
-    // folder may have been moved out of the selected tree since files.list.
-    fn parent(&self, path: &str) -> Result<String> {
-        let mut at = path;
-        let mut parent = None;
-        while let Some((prefix, _)) = at.rsplit_once('/') {
-            let known = self.remote.get(prefix).context("unknown Drive parent")?;
-            let live = self.client.get(&known.id)?;
-            ensure!(
-                live.folder()
-                    && !live.trashed
-                    && live.name == known.name
-                    && live.parents == known.parents
-                    && live.drive_id == self.scope.drive_id,
-                "Google Drive parent moved or changed"
-            );
-            parent.get_or_insert(live.id);
-            at = prefix;
-        }
-        let root = self.client.get(&self.scope.root_id)?;
-        ensure!(
-            root.folder() && !root.trashed && root.drive_id == self.scope.drive_id,
-            "Google Drive root unavailable"
-        );
-        Ok(parent.unwrap_or(root.id))
+    fn view(&self)->RemoteView<'_>{
+        RemoteView{client:self.client,scope:self.scope,remote:&self.remote}
     }
 
-    fn check_child(&self, path: &str, expected: Option<&Item>) -> Result<String> {
-        let parent = self.parent(path)?;
-        let actual = self.client.child(self.scope, &parent, leaf(path))?;
-        ensure!(
-            match (actual, expected) {
-                (None, None) => true,
-                (Some(current), Some(item)) => current.same(item),
-                _ => false,
-            },
-            "Google Drive path changed during sync"
-        );
-        Ok(parent)
+    fn parent(&self,path:&str)->Result<String>{ self.view().parent(path) }
+    fn check_child(&self,path:&str,item:Option<&Item>)->Result<String>{
+        self.view().check_child(path,item)
     }
+
+    fn reserve_id(&self,path:&str,existing:Option<&Item>)->Result<String>{
+        let id = if let Some(item) = existing {
+            item.id.clone()
+        } else if let Some(id) = self.pending.get(path) {
+            id.clone()
+        } else {
+            let id = self.client.generate_id()?;
+            self.index.reserve(path, &id)?;
+            id
+        };
+        Ok(id)
+    }
+
+    // Only a one-sided file change can skip the serial decision path.
+    // No directory moves, deletes, missing baselines or conflict choices.
+    fn ordinary_direction(&self,path:&str,base:Option<&Record>)->Option<bool>{
+        let left=self.local.get(path);
+        let right=self.remote.get(path);
+        if left.is_some_and(|e|e.kind!="file") ||
+            right.is_some_and(|r|r.folder()||r.unsupported()) {return None;}
+        match (left,right,base) {
+            (Some(_),None,None)=>Some(true),
+            (None,Some(_),None)=>Some(false),
+            (Some(entry),Some(item),Some(prior))
+                if !prior.remote.folder() && prior.remote.id==item.id => {
+                if entry.same(&prior.local) {
+                    (!prior.remote.same_content(item)).then_some(false)
+                } else {
+                    prior.remote.same(item).then_some(true)
+                }
+            }
+            _=>None,
+        }
+    }
+
+    fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut crate::transfer::FileBatches)->Result<()>{
+        let mut jobs=Vec::with_capacity(batch.len());
+        for (path,upload) in batch{
+            let id=if upload{Some(self.reserve_id(&path,self.remote.get(&path))?)}else{None};
+            let local=self.local.get(&path).cloned().unwrap_or_default();
+            jobs.push((path,local,id));
+        }
+        let view=self.view();
+        let w=self.w;
+        let results=pool.run(jobs,|(p,e,id)|view.transfer(w,p,e,id))?;
+        for result in results{
+            let (path,entry,item,stage,progress)=result?;
+            let (local,kind)=if let Some(stage)=stage{
+                let old=self.local.get(&path).cloned().unwrap_or_default();
+                self.check_child(&path,Some(&item))?;
+                let local=self.apply(&path,&old,entry.clone(),Some(stage))?;
+                ensure!(local.same(&entry),"local destination changed after download");
+                (local,"download")
+            }else{(entry,"upload")};
+            self.index.put(&path,&Record{local:local.clone(),remote:item.clone()})?;
+            progress.complete();
+            sync_protocol::emit_activity(&path,kind,ItemKind::File,local.size,now_unix_secs());
+            self.local.insert(path.clone(),local);
+            self.remote.insert(path,item);
+        }
+        Ok(())
+    }
+
 
     fn apply(
         &self,
@@ -510,7 +730,7 @@ impl Pass<'_> {
                     fs::read_dir(&full)?.next().transpose()?.is_none(),
                     "refusing to delete non-empty local folder"
                 );
-                self.check_child(path, None)?;
+                self.view().check_named_child(path, None, &b.remote.name)?;
                 let current = self.client.get(&b.remote.id)?;
                 ensure!(
                     current.trashed
@@ -536,31 +756,33 @@ impl Pass<'_> {
         } else {
             None
         };
-        let id = if let Some(item) = existing {
-            item.id.clone()
-        } else if let Some(id) = self.pending.get(path) {
-            id.clone()
+        let id = self.reserve_id(path, existing)?;
+        let parent = if local.kind == "dir" {
+            self.view().check_named_child(path, existing, leaf(path))?
         } else {
-            let id = self.client.generate_id()?;
-            self.index.reserve(path, &id)?;
-            id
+            self.check_child(path, existing)?
         };
-        let parent = self.check_child(path, existing)?;
         ensure!(
             self.w.inspect(path, None, true)? == *local,
             "local source changed before upload"
         );
+        let mut progress = None;
         let result = if let Some((source, hashes)) = snapshot {
             let modified_time = format_rfc3339(local.modified);
-            let uploaded = self.client.upload(
+            let mut transfer = crate::transfer::FileProgress::start(
+                &self.w.root, path, true, local.size, Some(&local.file_key),
+            );
+            let uploaded = self.client.upload_observed(
                 &id,
                 &parent,
-                leaf(path),
+                &upload_name(path,existing)?,
                 existing,
                 source,
                 local.size,
                 modified_time.as_deref(),
+                &mut |done| transfer.position(done),
             )?;
+            progress = Some(transfer);
             ensure!(
                 hashes.matches(&uploaded),
                 "Google Drive upload checksum mismatch"
@@ -571,6 +793,7 @@ impl Pass<'_> {
             self.client.create_folder(&id, &parent, leaf(path))?
         };
         self.check_child(path, Some(&result))?;
+        if let Some(progress) = progress { progress.complete(); }
         if local.kind == "file" {
             sync_protocol::emit_activity(
                 path,
@@ -586,23 +809,24 @@ impl Pass<'_> {
     }
 
     fn pull(&self, path: &str, old: &Entry, item: &Item) -> Result<Entry> {
-        let (stage, new) = if item.folder() {
+        let (stage, new, transfer) = if item.folder() {
             ensure!(
                 item.same(&self.client.get(&item.id)?),
                 "Google Drive folder changed"
             );
-            (None, Entry::directory())
+            (None, Entry::directory(), None)
         } else {
             ensure!(
                 self.w.inspect(path, Some(old), false)? == *old,
                 "local destination changed before Google Drive transfer"
             );
-            let (stage, new) = media::download(self.client, self.w, item)?;
-            (Some(stage), new)
+            let (stage, new, transfer) = media::download(self.client, self.w, item, path, old)?;
+            (Some(stage), new, Some(transfer))
         };
         self.check_child(path, Some(item))?;
         let local = self.apply(path, old, new.clone(), stage)?;
         ensure!(local.same(&new), "local destination changed after download");
+        if let Some(transfer) = transfer { transfer.complete(); }
         if item.folder() {
             sync_protocol::emit_activity(path, "create", ItemKind::Dir, 0, now_unix_secs());
         } else {
@@ -615,6 +839,23 @@ impl Pass<'_> {
             );
         }
         Ok(local)
+    }
+
+    // Publish the verified remote bytes at a fresh sibling before replacing
+    // the primary. A crash leaves the sibling as an ordinary local addition.
+    fn preserve_remote_copy(&mut self, path: &str, item: &Item) -> Result<()> {
+        let copy = crate::sync_decision::sibling(path)?;
+        ensure!(!self.rules.excludes(&copy) && !self.local.contains_key(&copy)
+            && !self.remote.contains_key(&copy), "conflict copy unavailable");
+        self.check_child(&copy, None)?;
+        let (stage, new, progress) = media::download(self.client, self.w, item, &copy, &Entry::default())?;
+        self.check_child(path, Some(item))?;
+        let saved = self.apply(&copy, &Entry::default(), new.clone(), Some(stage))?;
+        ensure!(saved.same(&new), "local conflict copy changed");
+        progress.complete();
+        sync_protocol::emit_activity(&copy,"conflict",ItemKind::File,saved.size,now_unix_secs());
+        self.local.insert(copy, saved);
+        Ok(())
     }
 
     fn reconcile(&mut self, path: &str, base: Option<&Record>) -> Result<()> {
@@ -698,7 +939,7 @@ impl Pass<'_> {
                         local.file_key == b.local.file_key,
                         "local object was replaced"
                     );
-                    self.check_child(path, None)?;
+                    self.view().check_named_child(path, None, &b.remote.name)?;
                     let current = self.client.get(&b.remote.id)?;
                     ensure!(
                         current.trashed
@@ -741,7 +982,30 @@ impl Pass<'_> {
                                 crate::cloud::shell_sync_status(&fp, crate::cloud::ShellSyncState::Conflict);
                                 crate::cloud::notify_sync_result(&fp);
                             }
-                            ensure!(same, "content conflict, both versions retained");
+                            if !same {
+                                ensure!(self.review.active(), "content conflict, both versions retained");
+                                let remote_time = item.modified_time.as_deref()
+                                    .and_then(super::parse_rfc3339)
+                                    .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
+                                    .map_or(0, |d| d.as_secs() as i64);
+                                let metadata = ReviewItem::capture(&(&local,item,old),
+                                    local.modified / 1_000_000_000, remote_time, local.size,
+                                    item.size.as_deref().and_then(|s|s.parse().ok()).unwrap_or(0))?;
+                                let Some(choice) = self.review.file(path,metadata)? else { return Ok(()) };
+                                match choice {
+                                    Choice::Remote => local = self.pull(path,&local,item)?,
+                                    Choice::Both | Choice::Local => {
+                                        if choice == Choice::Both {
+                                            self.preserve_remote_copy(path,item)?;
+                                        }
+                                        remote = Some(self.upload(path,&local,Some(item))?);
+                                    }
+                                    Choice::Latest => unreachable!(),
+                                }
+                                let fp = self.w.path(path)?;
+                                crate::cloud::shell_clear_warning(&fp);
+                                crate::cloud::notify_sync_result(&fp);
+                            }
                         }
                     }
                 }
@@ -874,8 +1138,11 @@ impl Pass<'_> {
             );
             let moved = if from_remote {
                 ensure!(row.remote.same(&item), "Drive revision changed before move");
-                let parent = self.check_child(&new, None)?;
-                let result = self.client.move_item(&item, &parent, leaf(&new))?;
+                let wire = if item.folder() {std::borrow::Cow::Borrowed(leaf(&new))}
+                    else if leaf(old)==leaf(&new) {std::borrow::Cow::Borrowed(item.name.as_str())}
+                    else {crate::extension_rules::plain_file(leaf(&new))?};
+                let parent = self.view().check_named_child(&new, None, &wire)?;
+                let result = self.client.move_item(&item, &parent, &wire)?;
                 self.check_child(&new, Some(&result))?;
                 result
             } else {

@@ -17,13 +17,15 @@
 //!   `copy-data` server-side copy when available).
 
 use super::*;
+use crate::sync_decision::{self,MissingChoice};
 use crate::allow_roots::Scope;
 use crate::ordinary_file::Identity;
 use crate::ordinary_reconcile::{self, DeletePolicy, Plan, Seen, Side};
 use crate::remote_store::{DirectDispatch, DirectRemoteObservation};
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Seek, SeekFrom};
+#[cfg(windows)]
+use cloudsync_transfer_io::file::Exclusive;
 use std::path::{Path, PathBuf};
 
 const MAX_BIDIR_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB bounded stream
@@ -216,26 +218,28 @@ fn held_directory_id(path:&Path)->Result<(File,String)>{
     ensure!(crate::managed_local_security::identity(path,true)?==id,"Direct pull parent changed");Ok((held,id))
 }
 #[cfg(windows)]
-fn open_pull_recovery_locked(path:&Path)->Result<File>{
+fn open_pull_recovery_locked(path:&Path)->Result<Exclusive>{
     use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,DELETE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED,FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,FILE_GENERIC_READ,DELETE};
     let m=fs::symlink_metadata(path)?;
     ensure!(m.is_file()&&m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"nonresident pull recovery object retained");
     let f=fs::OpenOptions::new().access_mode(FILE_GENERIC_READ|DELETE).share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_NO_RECALL|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        .custom_flags(FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_NO_RECALL|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"pull recovery object changed");
     let _=crate::remote_store::direct_local_file_id(&f)?;
-    crate::managed_local_security::locked_path_matches(&f,path)?;Ok(f)
+    crate::managed_local_security::locked_path_matches(&f,path)?;
+    // SAFETY: fresh overlapped handle, still exclusive and never associated with a port.
+    Ok(unsafe { Exclusive::from_overlapped(f) }?)
 }
 #[cfg(windows)]
-fn held_pull_file(path:&Path,expected:&Identity,fid:&str)->Result<Option<File>>{
+fn held_pull_file(path:&Path,expected:&Identity,fid:&str)->Result<Option<Exclusive>>{
     use std::os::windows::fs::MetadataExt;
     let m=match fs::symlink_metadata(path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(m)=>m};
     if !m.is_file()||m.file_attributes()&(0x400|0x1000|0x40000|0x400000)!=0{return Ok(None)}
-    let mut held=open_pull_recovery_locked(path)?;
+    let held=open_pull_recovery_locked(path)?;
     if held.metadata()?.file_attributes()&(0x400|0x1000|0x40000|0x400000)!=0{return Ok(None)}
     if crate::remote_store::direct_local_file_id(&held)?!=fid||held.metadata()?.len()!=expected.size{return Ok(None)}
-    let bytes=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),expected.size)?;
+    let bytes=crate::ordinary_file::copy_checked(&mut held.reader(),&mut std::io::sink(),expected.size)?;
     if &bytes!=expected||crate::remote_store::direct_local_file_id(&held)?!=fid{return Ok(None)}
     crate::managed_local_security::locked_path_matches(&held,path)?;
     Ok(Some(held))
@@ -356,12 +360,12 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     ensure!(meta.is_file(), "non-regular local entry: {}", path.display());
     let len = meta.len();
     ensure!(len <= MAX_BIDIR_FILE_BYTES, "local file exceeds bidirectional limit");
-    let mut f = File::open(path)?;
+    let f = File::open(path)?;
     #[cfg(windows)]
     let file_id = crate::remote_store::direct_local_file_id(&f).ok();
     #[cfg(not(windows))]
     let file_id = None;
-    let identity = crate::ordinary_file::copy_checked(&mut f, &mut std::io::sink(), len)?;
+    let identity = crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&f)?, &mut std::io::sink(), len)?;
     ensure!(
         identity.size == len && f.metadata()?.len() == len,
         "local file changed while hashing: {}",
@@ -394,13 +398,13 @@ fn archive_verified_local_version(
     fs::create_dir_all(parent)?;
     let _archive_parent = crate::model::ordinary_directory_lease(parent)?;
     w.verify()?;
-    let mut file = crate::managed_local_security::open_move_locked(&path, false)?;
+    let file = crate::managed_local_security::open_move_io(&path, false)?;
     if crate::remote_store::direct_local_file_id(&file)? != physical
         || file.metadata()?.len() != observed.identity.size {
         return Ok(false);
     }
     let actual = crate::ordinary_file::copy_checked(
-        &mut file, &mut std::io::sink(), observed.identity.size,
+        &mut file.reader(), &mut std::io::sink(), observed.identity.size,
     )?;
     if actual != observed.identity || crate::remote_store::direct_local_file_id(&file)? != physical {
         return Ok(false);
@@ -423,8 +427,8 @@ fn publish_verified_recovery_stage(w: &Workspace, source: &Path, relative: &str,
     };
     let (target,_target_parents)=crate::remote_store::direct_local_path_lease(&w.root,relative)?.context("missing recovery destination parent")?;
     w.verify()?;
-    let mut held=crate::managed_local_security::open_move_locked(source,false)?;
-    let actual=crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),expected.size)?;
+    let held=crate::managed_local_security::open_move_io(source,false)?;
+    let actual=crate::ordinary_file::copy_checked(&mut held.reader(),&mut std::io::sink(),expected.size)?;
     ensure!(&actual==expected,"recovery stage content changed");
     w.verify()?;
     crate::managed_local_security::rename_locked(&held,&target)
@@ -753,10 +757,9 @@ impl Direct {
                 self.w.verify()?;crate::managed_local_security::rename_locked(&held,&target)?;crate::managed_local_security::locked_path_matches(&held,&target)?;published=Some(held);
             }
         }
-        if let Some(mut held)=published{
+        if let Some(held)=published{
             if row.action!="CONFLICT_COPY_PULL"&&!remote_current{return Ok("HOLD_PENDING")}
-            held.seek(SeekFrom::Start(0))?;
-            ensure!(crate::ordinary_file::copy_checked(&mut held,&mut std::io::sink(),desired.size)?==desired
+            ensure!(crate::ordinary_file::copy_checked(&mut held.reader(),&mut std::io::sink(),desired.size)?==desired
                 &&crate::remote_store::direct_local_file_id(&held)?==receipt.stage_fid,"published recovery generation changed");
             crate::managed_local_security::locked_path_matches(&held,&target)?;
             self.w.verify()?;
@@ -1352,22 +1355,30 @@ impl Direct {
         let remote_key = Self::remote_path(remote_source_path);
 
         #[cfg(windows)]
-        let mut stage_file = crate::managed_local_security::open_move_locked(&stage_path, true)?;
+        let stage_file = crate::managed_local_security::open_move_io(&stage_path, true)?;
         #[cfg(not(windows))]
-        let mut stage_file = fs::OpenOptions::new()
+        let stage_file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&stage_path)?;
 
         let downloaded = (|| -> Result<DirectRemoteObservation> {
+            #[cfg(windows)]
+            let mut output = stage_file.writer();
+            #[cfg(not(windows))]
+            let mut output = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
             let obs = self
                 .store
-                .read_direct_verified(&remote_key, remote_obs, &mut stage_file)?;
+                .read_direct_verified(&remote_key, remote_obs, &mut output)?;
+            drop(output);
             stage_file.sync_all()?;
-            stage_file.seek(SeekFrom::Start(0))?;
+            #[cfg(windows)]
+            let mut input = stage_file.reader();
+            #[cfg(not(windows))]
+            let mut input = cloudsync_transfer_io::file::Reader::new(&stage_file, 0)?;
             let readback = crate::ordinary_file::copy_checked(
-                &mut stage_file,
+                &mut input,
                 &mut std::io::sink(),
                 remote_obs.identity.size,
             )?;
@@ -1476,8 +1487,7 @@ impl Direct {
         #[cfg(windows)]
         let final_local = {
             self.w.verify()?;
-            stage_file.seek(SeekFrom::Start(0))?;
-            let identity=crate::ordinary_file::copy_checked(&mut stage_file,&mut std::io::sink(),obs.identity.size)?;
+            let identity=crate::ordinary_file::copy_checked(&mut stage_file.reader(),&mut std::io::sink(),obs.identity.size)?;
             let file_id=crate::remote_store::direct_local_file_id(&stage_file)?;
             ensure!(file_id==staged_id,"published local generation changed before baseline commit: {path}");
             LocalObserved { identity, file_id:Some(file_id) }
@@ -1542,11 +1552,32 @@ impl Direct {
         match &self.store {
             Store::GoogleDrive(_) => anyhow::bail!("use the native google-drive command"),
             Store::OneDrive(_) => anyhow::bail!("use the native onedrive command"),
+            // Windows publication must retain the original generation lease
+            // across archiving and commit. It is handled by the caller.
+            #[cfg(windows)]
+            Store::Local(_) => anyhow::bail!("local archive requires the observed Windows peer lease"),
+            #[cfg(not(windows))]
             Store::Local(remote_root) => {
                 let existing_remote = remote_root.join(remote_key);
                 let dir_path = remote_root.join(archive_dir);
-                fs::create_dir_all(&dir_path)?;
-                fs::copy(&existing_remote, dir_path.join(archive_leaf))?;
+                self.store.mkdir(archive_dir)?;
+                // Never expose a partial archive, or overwrite an archive created
+                // after the preflight. Read the same verified object as the other
+                // direct backends, retaining its ordinary Unix permission bits.
+                let staged = tempfile::NamedTempFile::new_in(&dir_path)?;
+                self.store.read_direct_verified(remote_key, live_remote,
+                    &mut cloudsync_transfer_io::file::Writer::new(staged.as_file(), 0)?)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let meta = fs::symlink_metadata(&existing_remote)?;
+                    ensure!(meta.is_file() && meta.len() == live_remote.identity.size,
+                        "local archive source changed");
+                    staged.as_file().set_permissions(fs::Permissions::from_mode(meta.permissions().mode() & 0o777))?;
+                }
+                staged.as_file().sync_all()?;
+                staged.persist_noclobber(dir_path.join(archive_leaf)).map_err(|e| e.error)?;
+                crate::model::sync_dir(&dir_path)?;
             }
             Store::Sftp(_) => {
                 self.ensure_remote_ancestors(&archive_key, false)?;
@@ -1558,10 +1589,10 @@ impl Direct {
                 )? {
                     used_sftp_copy = true;
                 } else {
-                    let mut tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                    let tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
                     self.store
-                        .read_direct_verified(remote_key, live_remote, tmp.as_file_mut())?;
-                    tmp.as_file_mut().sync_all()?;
+                        .read_direct_verified(remote_key, live_remote, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?)?;
+                    tmp.as_file().sync_all()?;
                     self.store.sftp_owned_stage(
                         &archive_key,
                         &self.w.work,
@@ -1572,10 +1603,10 @@ impl Direct {
             }
             Store::Remote { .. } => {
                 self.ensure_remote_ancestors(&archive_key, false)?;
-                let mut tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                let tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
                 self.store
-                    .read_direct_verified(remote_key, live_remote, tmp.as_file_mut())?;
-                tmp.as_file_mut().sync_all()?;
+                    .read_direct_verified(remote_key, live_remote, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?)?;
+                tmp.as_file().sync_all()?;
                 if self.store.is_s3(){
                     if let Some(tag)=self.store.direct_s3_conditional_publish(&archive_key,tmp.path(),&live_remote.identity,None,&DirectDispatch::default())?{
                         self.store.verify_direct_s3_receipt(&archive_key,&live_remote.identity,&tag)?;
@@ -1718,6 +1749,7 @@ impl Direct {
             }
         }
 
+        let mut progress = None;
         if !used_sftp_copy {
             if let Some(live_obs) = live_remote.as_ref() {
                 let archive_observation=if self.store.is_s3(){observed_remote.context("missing original S3 scan observation").map_err(failed)?}else{live_obs};
@@ -1729,6 +1761,9 @@ impl Direct {
                     used_sftp_copy = true;
                 }
             }
+            progress = Some(crate::transfer::FileProgress::start(
+                &self.w.root, path, true, local_obs.identity.size, local_obs.file_id.as_deref(),
+            ));
             let old_entry = match expected_remote {
                 Some(old) => Entry {
                     kind: "file".into(),
@@ -1780,7 +1815,7 @@ impl Direct {
                 }
             } else {
                 let _lease =
-                    self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry, &dispatch).map_err(failed)?;
+                    self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &entry, &dispatch, progress.as_mut()).map_err(failed)?;
             }
         }
 
@@ -1812,6 +1847,7 @@ impl Direct {
             Some(&op_id),
             webdav_attempt.as_ref(),
         )?;
+        if let Some(progress) = progress { progress.complete(); }
         Ok((true, used_sftp_copy))
     }
 
@@ -2017,6 +2053,7 @@ impl Direct {
             .collect();
         all_dirs.sort_by_key(|p| p.matches('/').count());
 
+        let mut remove_reviewed_dirs = BTreeSet::new();
         for dir in &all_dirs {
             if rules.excludes(dir)
                 || is_guarded(&deferred_prefixes, dir)
@@ -2026,6 +2063,27 @@ impl Direct {
             }
             let in_l = local_scan.dirs.contains(dir);
             let in_r = remote_scan.dirs.contains(dir);
+            if self.review.active() && base_dirs.contains(dir) && !in_l && in_r {
+                let prefix=format!("{dir}/");
+                let children=remote_scan.files.range(prefix.clone()..).take_while(|(p,_)|p.starts_with(&prefix)).count()
+                    + remote_scan.dirs.range(prefix.clone()..).take_while(|p|p.starts_with(&prefix)).count();
+                let remote_path=Self::remote_path(dir);
+                let stamp=self.store.stat_dir_or_file(&remote_path)?.filter(|s|!s.file)
+                    .context("remote folder changed during review")?.modified;
+                let blocked=if children!=0 {"nonempty"} else if !self.store.direct_nonrecursive_remove_supported()
+                    || deferred_prefixes.iter().chain(conflict_paths.iter()).any(|p|covers(dir,p))
+                    || stamp.is_none() || !self.store.direct_list_children(&remote_path)?.is_empty() {"protected"} else {""};
+                match self.review.missing(dir,&(dir,&stamp),false,children,blocked,opts.delete_remote)? {
+                    MissingChoice::Hold=>{deferred_prefixes.insert(dir.clone());}
+                    MissingChoice::Restore=>{
+                        self.ensure_local_ancestors_for_pull(&format!("{dir}/entry"),rules,&remote_scan.dirs,&remote_scan.traverse_dirs)?;
+                        self.commit_dir_baseline(dir)?;
+                        applied+=1;
+                    }
+                    MissingChoice::Remove=>{remove_reviewed_dirs.insert(dir.clone());}
+                }
+                continue;
+            }
             if !base_dirs.contains(dir) {
                 if in_l && !in_r {
                     self.ensure_remote_ancestors(&Self::remote_path(dir), true)?;
@@ -2082,6 +2140,9 @@ impl Direct {
                 if let Some(new_p) =
                     ordinary_reconcile::unique_new_path(&base.identity(), &local_new_candidates)
                 {
+                    // Equal bytes at a different name do not prove a local move.
+                    if self.review.active() && (base.local_file_id.is_none()
+                        || local_scan.files[new_p].file_id!=base.local_file_id) { continue; }
                     if claimed_new_local.insert(new_p.to_owned()) {
                         let local_new_obs = &local_scan.files[new_p];
                         let (ok, sftp_copied) = self.push_local_to_remote(
@@ -2234,7 +2295,62 @@ impl Direct {
                 Some(r) => Seen::File(r.identity.clone()),
                 None => Seen::Missing,
             };
-            match ordinary_reconcile::plan(base.as_ref(), &left, &right, &delete_policy) {
+            let mut plan=ordinary_reconcile::plan(base.as_ref(), &left, &right, &delete_policy);
+            let mut reviewed_edit=false;
+            if self.review.active() && remote_scan.files.contains_key(&p) &&
+                (plan==Plan::Conflict || (base.is_some() && left==Seen::Missing)) {
+                let r=&remote_scan.files[&p];
+                let l=local_scan.files.get(&p);
+                let fp=self.w.path(&p)?;
+                let modified=l.and_then(|_|sync_decision::modified(&fp));
+                let stamp=r.modified.as_deref().unwrap_or_default();
+                let remote_time=if matches!(self.store,Store::Local(_)){
+                    stamp.parse::<u64>().unwrap_or(0)/1_000_000_000
+                } else if self.store.is_sftp() {stamp.parse().unwrap_or(0)}
+                else {crate::google_drive::parse_rfc3339(stamp)
+                    .and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0,|d|d.as_secs())};
+                let tag=r.strong_etag.as_deref();
+                let can_archive=!self.store.is_s3() || (tag.is_some() &&
+                    self.store.supports_direct_s3_conditional_publish(None,r.identity.size));
+                let can_update=!self.store.is_webdav() && can_archive && (!self.store.is_s3() ||
+                    self.store.supports_direct_s3_conditional_publish(tag,l.map_or(0,|v|v.identity.size)));
+                let can_delete=!self.store.is_webdav() && can_archive &&
+                    (!self.store.is_s3() || self.store.supports_direct_s3_conditional_delete()) &&
+                    base_files.get(&p).is_none_or(|b|b.strong_etag==r.strong_etag);
+                let facts=(&r.strong_etag,&r.local_file_id,&r.modified,l.map(|v|&v.file_id),modified);
+                let Some((selected,copy))=self.review.ordinary_plan(&p,base.as_ref(),&left,&right,plan,&facts,
+                    modified.map_or(0,|d|d.as_secs()),remote_time as i64,can_update,can_delete)? else {
+                    if l.is_some() {
+                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
+                        crate::cloud::notify_sync_result(&fp);
+                    }
+                    deferred_prefixes.insert(p);
+                    continue;
+                };
+                if copy {
+                    // Preserve the local edit without requiring overwrite
+                    // support on WebDAV or a weakly versioned object store.
+                    let sibling=sync_decision::sibling(&p)?;
+                    ensure!(!rules.excludes(&sibling) && !remote_scan.files.contains_key(&sibling)
+                        && !remote_scan.dirs.contains(&sibling) && !base_files.contains_key(&sibling),
+                        "conflict copy outside selected namespace");
+                    self.w.verify()?;
+                    #[cfg(windows)]
+                    let (dest,_lease)=crate::remote_store::direct_local_path_lease(&self.w.root,&sibling)?
+                        .context("conflict parent changed")?;
+                    #[cfg(not(windows))]
+                    let dest=self.w.path(&sibling)?;
+                    let temp=tempfile::tempdir_in(&self.w.work)?;
+                    let area=crate::ordinary_file::StagingArea::create(&temp.path().join("copy"))?;
+                    let source=&l.context("conflict source missing")?.identity;
+                    sync_decision::preserve_sibling(&area,&fp,&dest,source)?;
+                    sync_protocol::emit_activity(&sibling,"conflict",sync_protocol::ItemKind::File,source.size,
+                        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs());
+                }
+                reviewed_edit=l.is_some();
+                plan=selected;
+            }
+            match plan {
                 Plan::Adopt(Some(id)) => {
                     let r = remote_scan.files.get(&p);
                     let l = local_scan.files.get(&p);
@@ -2350,6 +2466,10 @@ impl Direct {
                 } => {
                     let observed=&remote_scan.files[&p];
                     ensure!(observed.identity==expected,"delete plan remote observation mismatch");
+                    if self.review.active() {
+                        self.w.verify()?;
+                        ensure!(!self.w.inspect(&p,None,true)?.exists(),"Direct missing path reappeared");
+                    }
                     if self.delete_remote_bidirectional(&p, observed)? {
                         applied += 1;
                     } else {
@@ -2428,8 +2548,14 @@ impl Direct {
                     );
                 }
                 Plan::Deferred => {
-                    deferred_prefixes.insert(p);
+                    deferred_prefixes.insert(p.clone());
                 }
+            }
+            if reviewed_edit {
+                ensure!(!conflict_paths.contains(&p),"Direct file changed while applying a reviewed conflict");
+                let fp=self.w.path(&p)?;
+                crate::cloud::shell_clear_warning(&fp);
+                crate::cloud::notify_sync_result(&fp);
             }
         }
 
@@ -2457,7 +2583,9 @@ impl Direct {
 
             if !l_exists && !r_exists {
                 self.remove_baseline_row(&dir, None)?;
-            } else if !l_exists && r_exists && opts.delete_remote {
+            } else if !l_exists && r_exists && (if self.review.active() {
+                remove_reviewed_dirs.contains(&dir)
+            } else {opts.delete_remote}) {
                 if self.store.direct_nonrecursive_remove_supported()
                     && self.store.direct_list_children(&remote_dir_key)?.is_empty()
                 {

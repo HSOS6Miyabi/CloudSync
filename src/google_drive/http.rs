@@ -4,15 +4,16 @@
 use super::writes::{RESUMABLE_CHUNK_SIZE, RESUMABLE_THRESHOLD};
 use crate::remote_store::Config;
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use cloudsync_transfer_io::http::{Response,RequestIo};
+use tokio::sync::Mutex;
 use reqwest::{
-    blocking::{Client as Http, RequestBuilder, Response},
+    Client as Http, RequestBuilder,
     header::{HeaderMap, RETRY_AFTER},
     Method, StatusCode, Url,
 };
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
 use std::{
     io::Read,
-    sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -69,7 +70,7 @@ pub(super) struct Client {
     resumable_chunk_size: usize,
 }
 
-fn transport() -> reqwest::blocking::ClientBuilder {
+fn transport() -> reqwest::ClientBuilder {
     crate::remote_store::initialize_tls();
     Http::builder()
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
@@ -137,7 +138,7 @@ fn credentials(config: &Config) -> Result<Credentials> {
 }
 
 fn send_raw_request(req: RequestBuilder) -> Result<Response> {
-    req.send().map_err(|err| {
+    req.send_io().map_err(|err| {
         if err.is_timeout() {
             anyhow!("Google Drive request timed out")
         } else {
@@ -213,7 +214,7 @@ impl Refresh {
                 {
                     let delay = backoff_for(backoff_base, attempt, parse_retry_after(resp.headers()));
                     drop(resp);
-                    std::thread::sleep(delay);
+                    cloudsync_transfer_io::sleep(delay);
                     attempt += 1;
                     continue;
                 }
@@ -328,9 +329,7 @@ impl Client {
         Ok(match &self.credentials {
             Credentials::Access(token) => req.bearer_auth(token.as_str()),
             Credentials::Offline(state) => {
-                let mut refresh = state
-                    .lock()
-                    .map_err(|_| anyhow!("Google Drive credentials unavailable"))?;
+                let mut refresh = cloudsync_transfer_io::wait(state.lock());
                 req.bearer_auth(refresh.access_token(&self.http, self.backoff_base)?)
             }
         })
@@ -392,9 +391,7 @@ impl Client {
 
     pub(super) fn invalidate_cached_token(&self) {
         if let Credentials::Offline(state) = &self.credentials {
-            if let Ok(mut refresh) = state.lock() {
-                refresh.invalidate();
-            }
+            cloudsync_transfer_io::wait(state.lock()).invalidate();
         }
     }
 
@@ -413,7 +410,7 @@ impl Client {
                 Ok(resp) => resp,
                 Err(err) => {
                     if policy == RetryPolicy::Read && attempt < self.max_retries {
-                        std::thread::sleep(self.backoff_delay(attempt, None));
+                        cloudsync_transfer_io::sleep(self.backoff_delay(attempt, None));
                         attempt += 1;
                         continue;
                     }
@@ -430,9 +427,7 @@ impl Client {
             if status == StatusCode::UNAUTHORIZED {
                 if allow_401_refresh && policy == RetryPolicy::Read && !refreshed_on_401 {
                     if let Credentials::Offline(state) = &self.credentials {
-                        let mut refresh = state
-                            .lock()
-                            .map_err(|_| anyhow!("Google Drive credentials unavailable"))?;
+                        let mut refresh = cloudsync_transfer_io::wait(state.lock());
                         refresh.invalidate();
                         refreshed_on_401 = true;
                         continue;
@@ -452,7 +447,7 @@ impl Client {
                 _ => false,
             };
             if retryable && attempt < self.max_retries {
-                std::thread::sleep(self.backoff_delay(attempt, retry_after));
+                cloudsync_transfer_io::sleep(self.backoff_delay(attempt, retry_after));
                 attempt += 1;
                 continue;
             }
@@ -807,7 +802,7 @@ mod tests {
             .to_string();
         assert!(!err.contains("expired-token") && !err.contains("secret"));
         if let Credentials::Offline(state) = &client.credentials {
-            assert!(state.lock().unwrap().cached.is_none());
+            assert!(cloudsync_transfer_io::wait(state.lock()).cached.is_none());
         } else {
             panic!("expected offline credentials");
         }

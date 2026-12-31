@@ -106,6 +106,14 @@ impl std::fmt::Display for SharedIndexUnavailable{
     }
 }
 impl std::error::Error for SharedIndexUnavailable{}
+#[derive(Debug)]
+pub(crate) struct SharedOwnerPending;
+impl std::fmt::Display for SharedOwnerPending{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("workspace owner recovery pending")
+    }
+}
+impl std::error::Error for SharedOwnerPending{}
 #[cfg(all(windows,test))]
 std::thread_local! {
     static TEST_ORDINARY_PUBLISH_PRECOMMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -289,7 +297,7 @@ impl Index{
         (||->Result<()>{
             self.require_shared_binding(w)?;
             ensure!(self.db.query_row("SELECT count(*) FROM meta WHERE key IN ('pending','pending_move')",[],|r|r.get::<_,i64>(0))?==0,
-                "workspace owner recovery pending");
+                SharedOwnerPending);
             Ok(())
         })().context(SharedIndexUnavailable)?;
         let value=read(self);

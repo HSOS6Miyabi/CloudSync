@@ -9,7 +9,6 @@
 //! no claim that Windows directory metadata is power-loss durable.
 use super::*;
 use crate::managed_local_security as security;
-use std::io::{Seek,SeekFrom};
 #[cfg(test)] use std::io::Write;
 
 const MAX_RECORD:usize=65536;
@@ -55,20 +54,18 @@ pub(super) fn retained_error(e:anyhow::Error)->anyhow::Error{
     e.context(crate::wps::startup::Fault{stage:crate::wps::startup::Stage::Synchronization,
         code:crate::wps::startup::Code::ReconciliationRequired,metadata_type:None})
 }
-fn fact(f:&mut fs::File,limit:u64)->Result<Fact>{
+fn fact(f:&mut ExclusiveStage,limit:u64)->Result<Fact>{
     let (legacy,physical)=seed_only_source_identity(f)?;
     let prior=f.metadata()?;let acl=security::acl_fingerprint_handle(f)?;
-    f.seek(SeekFrom::Start(0))?;
-    let bytes=crate::ordinary_file::copy_checked(&mut *f,&mut std::io::sink(),limit)?;
+    let bytes=crate::ordinary_file::copy_checked(&mut f.reader(),&mut std::io::sink(),limit)?;
     let after=f.metadata()?;
     ensure!(bytes.size==limit&&prior.len()==limit&&after.len()==limit&&prior.modified()?==after.modified()?
         &&seed_only_source_identity(f)?==(legacy.clone(),physical.clone())
         &&security::acl_fingerprint_handle(f)?==acl,"locked WPS replacement bytes/identity changed");
     let modified=after.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().min(u64::MAX as u128) as u64;
-    f.seek(SeekFrom::Start(0))?;
     Ok(Fact{legacy,physical,acl,hash:bytes.digest,size:bytes.size,modified})
 }
-fn check_fact(f:&mut fs::File,path:&Path,want:&Fact)->Result<()>{
+fn check_fact(f:&mut ExclusiveStage,path:&Path,want:&Fact)->Result<()>{
     seed_only_held_path_matches(f,path)?;
     // The same exclusive handle already verified the full digest; no other
     // opener can write/replace it. Recheck identity/extent/time/ACL without
@@ -174,7 +171,7 @@ fn advance(db:&mut Connection,r:&mut Record,phase:&str,stage:Option<Fact>,direct
 
 pub(super) struct Published{
     r:Record,names:Names,parents:HeldDirs,private_dir:HeldDirs,
-    old:fs::File,stage:fs::File,
+    old:ExclusiveStage,stage:ExclusiveStage,
 }
 impl Published{
     fn check(&mut self,w:&Workspace,authority:&impl Fn()->Result<()>)->Result<()>{
@@ -229,7 +226,7 @@ impl Published{
 /// moved and the destination absence was observed, immediately before the
 /// kernel no-replace publication.
 pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,Baseline>,path:&str,expected:&Entry,
-    mut download:tempfile::NamedTempFile,hash:&str,size:u64,remote:RemoteRevision,authority:&impl Fn()->Result<()>,
+    download:tempfile::NamedTempFile,hash:&str,size:u64,remote:RemoteRevision,authority:&impl Fn()->Result<()>,
     before_publish:impl FnOnce(&Path)->Result<()>)->Result<Published>{
     ensure!(expected.kind=="file"&&!expected.file_key.is_empty()&&remote.group>0&&remote.file>0&&remote.parent>=0&&remote.version>0,
         "replacement expected ordinary file/remote identity unavailable");
@@ -237,7 +234,7 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
     let id=format!("{}{}",model::new_id(),model::new_id());let names=Names::new(w,path,&id)?;
     require_ordinary_download_destination(&names.active,expected)?;
     let parents=HeldDirs::open(&[names.active.parent().context("replacement parent missing")?,&w.work,&w.root,&w.state])?;
-    let mut old=security::open_move_locked(&names.active,false)?;
+    let mut old=security::open_move_io(&names.active,false)?;
     let old_fact=fact(&mut old,expected.size)?;
     ensure!(old_fact.legacy==expected.file_key&&old_fact.hash==expected.hash&&old_fact.modified==expected.modified,
         "replacement original no longer matches scanned file");
@@ -262,11 +259,10 @@ pub(super) fn publish(w:&Workspace,db:&mut Connection,baseline:&BTreeMap<String,
         // Same parent preserves ordinary inheritance. Protected originals
         // require the exact privileged helper; unknown ACLs fail closed.
         let mut stage=if security::acl_is_protected(&old)?{
-            security::create_private_replacement_locked(&old,&names.stage)?
-        }else{security::open_move_locked(&names.stage,true)?};
+            security::create_private_replacement_io(&old,&names.stage)?
+        }else{security::open_move_io(&names.stage,true)?};
         ensure!(security::acl_fingerprint_handle(&stage)?==r.old.acl,"replacement stage ACL differs; retain original");
-        download.as_file_mut().seek(SeekFrom::Start(0))?;
-        let actual=crate::ordinary_file::copy_checked(download.as_file_mut(),&mut stage,size)?;
+        let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(download.as_file())?,&mut stage.writer(),size)?;
         ensure!(actual.size==size&&actual.digest==hash,"replacement download staging differs");
         stage.sync_all()?;
         let staged=fact(&mut stage,size)?;
@@ -327,15 +323,15 @@ mod tests{
             security::create_private(&local)?;security::create_private(&state)?;
             let w=Workspace::open(&local,&state)?;
             let active=w.root.join("a.bin");
-            let mut old=security::open_move_locked(&active,true)?;
-            old.write_all(OLD)?;old.sync_all()?;drop(old);
+            let mut old=security::open_move_io(&active,true)?;
+            old.writer().write_all(OLD)?;old.sync_all()?;drop(old);
             let expected=w.inspect("a.bin",None,true)?;
             ensure!(expected.hash==blake3::hash(OLD).to_hex().as_str(),"fixture original differs");
             let base=Baseline{upload_revision:None,kind:"file".into(),hash:expected.hash.clone(),size:expected.size,
                 local_mtime:expected.modified,local_file_key:expected.file_key.clone(),group_id:7,remote_id:9,parent_id:6,
                 remote_name:"a.bin".into(),fver:1,remote_mtime:1,remote_size:OLD.len() as u64,fsha:String::new()};
             let db_path=w.state.join("replace-test.sqlite");
-            let empty=security::open_move_locked(&db_path,true)?;drop(empty);
+            let empty=security::open_move_io(&db_path,true)?;drop(empty);
             let db=Connection::open(&db_path)?;
             db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
                 CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
@@ -377,7 +373,7 @@ mod tests{
             let same=security::wps_replace_directory_lease(&f.w.root)?;
             assert_eq!(directory_full_id(&lease)?,directory_full_id(&same)?);
             assert_eq!(security::wps_replace_directory_acl(&lease)?,security::wps_replace_directory_acl(&same)?);
-            let file=security::open_move_locked(&f.w.root.join("a.bin"),false)?;
+            let file=security::open_move_io(&f.w.root.join("a.bin"),false)?;
             assert!(directory_full_id(&file).is_err());
             assert!(security::wps_replace_directory_acl(&file).is_err());
             assert!(security::wps_replace_directory_lease(&f.w.root.join("a.bin")).is_err());
@@ -391,8 +387,8 @@ mod tests{
         p.commit(&f.w,&mut f.db,&mut f.memory,base.clone(),&||Ok(()))?;
         super::super::super::local_replace_guard::require_clear(&f.db)?;
         assert_eq!(fs::read(f.w.root.join("a.bin"))?,NEW);assert_eq!(fs::read(&old)?,OLD);
-        let mut held=security::open_move_locked(&old,false)?;assert_eq!(fact(&mut held,original.size)?,original);drop(held);
-        let mut held=security::open_move_locked(&f.w.root.join("a.bin"),false)?;assert_eq!(fact(&mut held,new.size)?,new);drop(held);
+        let mut held=security::open_move_io(&old,false)?;assert_eq!(fact(&mut held,original.size)?,original);drop(held);
+        let mut held=security::open_move_io(&f.w.root.join("a.bin"),false)?;assert_eq!(fact(&mut held,new.size)?,new);drop(held);
         assert_eq!(f.raw_baseline()?,Some(serde_json::to_string(&base)?));
         assert_eq!(f.memory["a.bin"],base);
         // Late same-name creator between last absence check and actual
@@ -400,19 +396,19 @@ mod tests{
         let mut f=Fixture::open()?;let before=f.raw_baseline()?;
         let mut late_fact=None;
         let error=f.publish(|path|{
-            let mut new=security::open_move_locked(path,true)?;
-            new.write_all(LATE)?;new.sync_all()?;
+            let mut new=security::open_move_io(path,true)?;
+            new.writer().write_all(LATE)?;new.sync_all()?;
             late_fact=Some(fact(&mut new,LATE.len() as u64)?);Ok(())
         }).err().context("late target unexpectedly published")?;
         assert_eq!(error.downcast_ref::<crate::wps::startup::Fault>().map(|v|v.code),Some(crate::wps::startup::Code::ReconciliationRequired));
         let pending=f.read_pending()?;assert_eq!(pending.phase,"publish_armed");
         let names=Names::new(&f.w,&pending.path,&pending.op)?;
         assert_eq!(fs::read(&names.active)?,LATE);assert_eq!(fs::read(&names.old)?,OLD);assert_eq!(fs::read(&names.stage)?,NEW);
-        let mut held=security::open_move_locked(&names.active,false)?;
+        let mut held=security::open_move_io(&names.active,false)?;
         assert_eq!(fact(&mut held,LATE.len() as u64)?,late_fact.context("late fact missing")?);drop(held);
-        let mut held=security::open_move_locked(&names.old,false)?;assert_eq!(fact(&mut held,pending.old.size)?,pending.old);drop(held);
+        let mut held=security::open_move_io(&names.old,false)?;assert_eq!(fact(&mut held,pending.old.size)?,pending.old);drop(held);
         let stage=pending.stage.as_ref().context("pending stage absent")?;
-        let mut held=security::open_move_locked(&names.stage,false)?;assert_eq!(&fact(&mut held,stage.size)?,stage);drop(held);
+        let mut held=security::open_move_io(&names.stage,false)?;assert_eq!(&fact(&mut held,stage.size)?,stage);drop(held);
         assert_eq!(f.raw_baseline()?,before);
         drop(f.db);
         f.db=Connection::open(f.w.state.join("replace-test.sqlite"))?;
@@ -427,7 +423,7 @@ mod tests{
         let mut f=Fixture::open()?;let before=f.raw_baseline()?;
         let original=f.w.root.join("original-parked.bin");let active=f.w.root.join("a.bin");
         fs::rename(&active,&original)?;
-        let mut different=security::open_move_locked(&active,true)?;different.write_all(OLD)?;different.sync_all()?;drop(different);
+        let mut different=security::open_move_io(&active,true)?;different.writer().write_all(OLD)?;different.sync_all()?;drop(different);
         assert!(f.publish(|_|panic!("same-byte newcomer cannot publish")).is_err());
         assert_eq!(fs::read(&active)?,OLD);assert_eq!(fs::read(&original)?,OLD);
         assert_eq!(f.raw_baseline()?,before);
@@ -456,8 +452,8 @@ mod tests{
         // state using the real product writer, then stops/reopens read-only.
         let mut late=Fixture::open()?;
         let err=late.publish(|path|{
-            let mut f=security::open_move_locked(path,true)?;
-            f.write_all(LATE)?;f.sync_all()?;Ok(())
+            let mut f=security::open_move_io(path,true)?;
+            f.writer().write_all(LATE)?;f.sync_all()?;Ok(())
         }).err().context("late target must remain held")?;
         assert!(err.downcast_ref::<crate::wps::startup::Fault>().is_some());
         let pending=late.read_pending()?;let names=Names::new(&late.w,&pending.path,&pending.op)?;
@@ -520,7 +516,7 @@ mod tests{
 
         let id="a".repeat(32);let dir=state.join("wps-upload-history-v1");security::create_private(&dir)?;
         let path=dir.join(format!("{id}.revision"));
-        let mut archive=security::open_move_locked(&path,true)?;archive.write_all(NEW)?;archive.sync_all()?;drop(archive);
+        let mut archive=security::open_move_io(&path,true)?;archive.writer().write_all(NEW)?;archive.sync_all()?;drop(archive);
         let writer=Connection::open(&db)?;
         writer.execute("INSERT INTO wps_upload_revision VALUES(?1,'a.bin',7,6,'a.bin',9,1,?2,?3,9,2)",
             params![id,pending.new_hash,pending.new_size])?;drop(writer);
@@ -555,7 +551,7 @@ mod tests{
         fn open(with_archive:bool)->Result<Self>{
             let mut f=Fixture::open()?;
             let db=f.w.state.join("settle-test.sqlite");
-            let empty=security::open_move_locked(&db,true)?;drop(empty);
+            let empty=security::open_move_io(&db,true)?;drop(empty);
             let writer=Connection::open(&db)?;
             writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
                 CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
@@ -569,7 +565,7 @@ mod tests{
             let archive=if with_archive {
                 let id="a".repeat(32);let dir=f.w.state.join("wps-upload-history-v1");security::create_private(&dir)?;
                 let path=dir.join(format!("{id}.revision"));
-                let mut output=security::open_move_locked(&path,true)?;output.write_all(NEW)?;output.sync_all()?;drop(output);
+                let mut output=security::open_move_io(&path,true)?;output.writer().write_all(NEW)?;output.sync_all()?;drop(output);
                 f.db.execute("INSERT INTO wps_upload_revision VALUES(?1,'a.bin',7,6,'a.bin',9,1,?2,?3,9,2)",
                     params![id,pending.new_hash,pending.new_size])?;
                 Some(path)
@@ -634,7 +630,7 @@ mod tests{
         fn physical_data(&self)->Result<()>{
             let quarantined_old=self.pending.quarantined_old();
             for (path,want) in [(&self.names.active,self.pending.stage.as_ref().context("fixture stage absent")?),(&self.names.old,&quarantined_old)]{
-                let mut f=security::open_move_locked(path,false)?;assert_eq!(&fact(&mut f,want.size)?,want);
+                let mut f=security::open_move_io(path,false)?;assert_eq!(&fact(&mut f,want.size)?,want);
             }
             if let Some(archive)=&self.archive{assert_eq!(fs::read(archive)?,NEW);}
             Ok(())
@@ -699,8 +695,8 @@ mod tests{
             let f=SettleFixture::open(false)?;let before=f.rows()?;
             let late=std::cell::RefCell::new(None);
             let create_late=||->Result<()>{
-                let mut file=security::open_move_locked(&f.names.stage,true)?;
-                file.write_all(LATE)?;file.sync_all()?;
+                let mut file=security::open_move_io(&f.names.stage,true)?;
+                file.writer().write_all(LATE)?;file.sync_all()?;
                 *late.borrow_mut()=Some(fact(&mut file,LATE.len() as u64)?);Ok(())
             };
             let result=if after{f.settle(||Ok(()),||Ok(()),create_late)}
@@ -718,7 +714,7 @@ mod tests{
             let current=f.rows()?;
             assert!(f.settle(||panic!("late stage retry reached tx"),||Ok(()),||Ok(())).is_err());
             assert_eq!(f.rows()?,current);
-            let mut file=security::open_move_locked(&f.names.stage,false)?;
+            let mut file=security::open_move_io(&f.names.stage,false)?;
             assert_eq!(fact(&mut file,LATE.len() as u64)?,late.into_inner().context("late stage hook absent")?);
             drop(file);assert_eq!(fs::read(&f.names.stage)?,LATE);f.physical_data()?;
         }
@@ -729,12 +725,12 @@ mod tests{
     fn wps_published_settlement_reviewed_identity_and_sql_drift_hold()->Result<()>{
         let f=SettleFixture::open(false)?;let before=f.rows()?;
         let parked=f.root.join("retained-published-copy.bin");fs::rename(&f.names.active,&parked)?;
-        let mut newcomer=security::open_move_locked(&f.names.active,true)?;newcomer.write_all(NEW)?;newcomer.sync_all()?;
+        let mut newcomer=security::open_move_io(&f.names.active,true)?;newcomer.writer().write_all(NEW)?;newcomer.sync_all()?;
         let newcomer_fact=fact(&mut newcomer,NEW.len() as u64)?;drop(newcomer);
         assert!(f.settle(||panic!("identity drift reached tx"),||Ok(()),||Ok(())).is_err());
         assert_eq!(f.rows()?,before);
-        let mut held=security::open_move_locked(&f.names.active,false)?;assert_eq!(fact(&mut held,NEW.len() as u64)?,newcomer_fact);drop(held);
-        let mut held=security::open_move_locked(&parked,false)?;assert_eq!(fact(&mut held,NEW.len() as u64)?,*f.pending.stage.as_ref().unwrap());drop(held);
+        let mut held=security::open_move_io(&f.names.active,false)?;assert_eq!(fact(&mut held,NEW.len() as u64)?,newcomer_fact);drop(held);
+        let mut held=security::open_move_io(&parked,false)?;assert_eq!(fact(&mut held,NEW.len() as u64)?,*f.pending.stage.as_ref().unwrap());drop(held);
         assert_eq!(fs::read(&f.names.old)?,OLD);
         // Exact production DDL drift is distinct from changed row bytes.
         // First alter only our stopped meta table after the reviewed snapshot;

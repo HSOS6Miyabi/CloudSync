@@ -9,7 +9,8 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include "child_pipe_iocp.h"
+#include "managed_picker_coordinator.h"
 #include <variant>
 #include <iterator>
 #include <type_traits>
@@ -203,61 +204,137 @@ inline bool same_held_file(HANDLE first,HANDLE second){
       &&!(b.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))
       &&a.dwVolumeSerialNumber==b.dwVolumeSerialNumber&&a.nFileIndexHigh==b.nFileIndexHigh&&a.nFileIndexLow==b.nFileIndexLow;
 }
+// Preserve the original lease and sharing restriction throughout the hash.
+// A separate OVERLAPPED handle is reopened by identity, never by path.
+class HeldImageHash {
+    Handle file_,port_;
+    OVERLAPPED ov_{};
+    std::array<unsigned char,262144> buffer_{};
+    BCRYPT_ALG_HANDLE algorithm_{};
+    BCRYPT_HASH_HANDLE hash_{};
+    std::vector<unsigned char> object_;
+    std::uint64_t total_{},expected_{};
+    DWORD request_{};
+    bool pending_{},valid_{};
+
+    bool complete(DWORD error,DWORD count) noexcept {
+        if(total_==expected_){
+            valid_=!count&&(error==ERROR_SUCCESS||error==ERROR_HANDLE_EOF);
+            return true;
+        }
+        if(error||!count||count>request_||BCryptHashData(hash_,buffer_.data(),count,0)<0)return true;
+        total_+=count;
+        return false;
+    }
+ public:
+    HeldImageHash()=default;
+    HeldImageHash(HeldImageHash const&)=delete;
+    HeldImageHash& operator=(HeldImageHash const&)=delete;
+    ~HeldImageHash(){
+        if(pending_){
+            (void)CancelIoEx(file_.value,&ov_);
+            DWORD n{};ULONG_PTR key{};OVERLAPPED* done{};
+            do{(void)GetQueuedCompletionStatus(port_.value,&n,&key,&done,INFINITE);}while(done!=&ov_);
+        }
+        if(hash_)BCryptDestroyHash(hash_);
+        if(algorithm_)BCryptCloseAlgorithmProvider(algorithm_,0);
+        if(!object_.empty())SecureZeroMemory(object_.data(),object_.size());
+    }
+    bool begin(HANDLE held,std::uint64_t bytes){
+        LARGE_INTEGER length{};
+        if(!bytes||bytes>1024ull*1024ull*1024ull||!GetFileSizeEx(held,&length)||
+           length.QuadPart<0||static_cast<std::uint64_t>(length.QuadPart)!=bytes)return false;
+        expected_=bytes;
+        file_=Handle(ReOpenFile(held,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT));
+        if(!file_||!same_held_file(held,file_.value))return false;
+        port_=Handle(CreateIoCompletionPort(file_.value,nullptr,0,1));
+        if(!port_||BCryptOpenAlgorithmProvider(&algorithm_,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return false;
+        DWORD size{},written{};
+        if(BCryptGetProperty(algorithm_,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&size),
+            sizeof(size),&written,0)<0||written!=sizeof(size)||!size||size>1024*1024)return false;
+        object_.resize(size);
+        return BCryptCreateHash(algorithm_,&hash_,object_.data(),size,nullptr,0,0)>=0;
+    }
+    // true = terminal (success or failure). The picker always uses wait=0.
+    bool step(DWORD wait) noexcept {
+        for(unsigned packet=0;packet<16;++packet){
+            if(!pending_){
+                request_=total_==expected_?1:static_cast<DWORD>((std::min<std::uint64_t>)(expected_-total_,buffer_.size()));
+                ov_={};ov_.Offset=static_cast<DWORD>(total_);ov_.OffsetHigh=static_cast<DWORD>(total_>>32);
+                if(!ReadFile(file_.value,buffer_.data(),request_,nullptr,&ov_)){
+                    auto error=GetLastError();
+                    if(error!=ERROR_IO_PENDING)return complete(error,0);
+                }
+                pending_=true;
+            }
+            DWORD count{};ULONG_PTR key{};OVERLAPPED* done{};
+            auto ok=GetQueuedCompletionStatus(port_.value,&count,&key,&done,wait);
+            DWORD error=ok?ERROR_SUCCESS:GetLastError();
+            if(!done)return error!=WAIT_TIMEOUT;
+            if(done!=&ov_)return true;
+            pending_=false;
+            if(complete(error,count))return true;
+        }
+        return false;
+    }
+    std::optional<std::wstring> finish(){
+        unsigned char digestBytes[32]{};
+        if(!valid_||BCryptFinishHash(hash_,digestBytes,sizeof(digestBytes),0)<0)return std::nullopt;
+        constexpr wchar_t hex[]=L"0123456789abcdef";std::wstring result;result.reserve(64);
+        for(auto v:digestBytes){result.push_back(hex[v>>4]);result.push_back(hex[v&15]);}
+        return result;
+    }
+};
+// Existing installed-package admission is a synchronous boundary. It does
+// not allocate a worker, weaken the lease or fall back to a synchronous read.
 inline std::optional<std::wstring> held_sha256(HANDLE file,std::uint64_t bytes){
-    LARGE_INTEGER length{},zero{};if(!bytes||bytes>1024ull*1024ull*1024ull||!GetFileSizeEx(file,&length)||length.QuadPart<0||static_cast<std::uint64_t>(length.QuadPart)!=bytes||!SetFilePointerEx(file,zero,nullptr,FILE_BEGIN))return std::nullopt;
-    BCRYPT_ALG_HANDLE algorithm{};
-    if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return std::nullopt;
-    struct CloseAlgorithm{BCRYPT_ALG_HANDLE h;~CloseAlgorithm(){BCryptCloseAlgorithmProvider(h,0);}} closeAlgorithm{algorithm};
-    DWORD objectSize=0,written=0;
-    if(BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&objectSize),sizeof(objectSize),&written,0)<0||written!=sizeof(objectSize)||!objectSize||objectSize>1024*1024)return std::nullopt;
-    std::vector<unsigned char> object(objectSize);BCRYPT_HASH_HANDLE hash{};
-    if(BCryptCreateHash(algorithm,&hash,object.data(),objectSize,nullptr,0,0)<0)return std::nullopt;
-    struct CloseHash{BCRYPT_HASH_HANDLE h;~CloseHash(){BCryptDestroyHash(h);}} closeHash{hash};
-    unsigned char buffer[65536]{};std::uint64_t total=0;
-    while(total<bytes){DWORD n=0;auto take=static_cast<DWORD>(std::min<std::uint64_t>(sizeof(buffer),bytes-total));
-      if(!ReadFile(file,buffer,take,&n,nullptr)||!n||n>take||BCryptHashData(hash,buffer,n,0)<0)return std::nullopt;total+=n;}
-    DWORD extra=0;if(!ReadFile(file,buffer,1,&extra,nullptr)||extra)return std::nullopt;
-    unsigned char digestBytes[32]{};if(BCryptFinishHash(hash,digestBytes,sizeof(digestBytes),0)<0)return std::nullopt;
-    constexpr wchar_t hex[]=L"0123456789abcdef";std::wstring result;result.reserve(64);
-    for(auto v:digestBytes){result.push_back(hex[v>>4]);result.push_back(hex[v&15]);}
-    return result;
+    auto hash=std::make_unique<HeldImageHash>();
+    if(!hash->begin(file,bytes))return std::nullopt;
+    while(!hash->step(INFINITE)){}
+    return hash->finish();
+}
+inline schedule::Task<std::optional<std::wstring>> picker_sha256(HANDLE file,std::uint64_t bytes){
+    auto hash=std::make_unique<HeldImageHash>();
+    if(!hash->begin(file,bytes))co_return std::nullopt;
+    while(!hash->step(0))co_await schedule::NextTurn{};
+    co_return hash->finish();
 }
 struct CompanionLease{std::vector<Handle> ancestors;Handle exe,desktop,dedicatedHost;
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
     Handle fixtureHost;
 #endif
 };
-inline std::optional<CompanionLease> lock_companion(fs::path const& executable,CompanionAdmission const& admission){
-    if(!admission.qualified()||!safe_absolute(executable)||_wcsicmp(executable.filename().c_str(),L"cloudsync.exe")!=0)return std::nullopt;
+inline schedule::Task<std::optional<CompanionLease>> lock_companion(fs::path const& executable,CompanionAdmission const& admission){
+    if(!admission.qualified()||!safe_absolute(executable)||_wcsicmp(executable.filename().c_str(),L"cloudsync.exe")!=0)co_return std::nullopt;
     auto const& expected=admission.pair();
-    if(executable!=expected.companion||!safe_absolute(expected.desktop)||!safe_absolute(expected.companion))return std::nullopt;
+    if(executable!=expected.companion||!safe_absolute(expected.desktop)||!safe_absolute(expected.companion))co_return std::nullopt;
     wchar_t module[32768]{};auto n=GetModuleFileNameW(nullptr,module,32768);
-    if(!n||n>=32768)return std::nullopt;
+    if(!n||n>=32768)co_return std::nullopt;
     auto running=fs::path(std::wstring(module,n));
     auto const& dedicated=admission.dedicated_host();
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
     auto const& fixture=admission.fixture_host();
 #endif
-    if(dedicated){if(running!=dedicated->executable||!safe_absolute(running))return std::nullopt;}else{
+    if(dedicated){if(running!=dedicated->executable||!safe_absolute(running))co_return std::nullopt;}else{
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
-    if(fixture){if(running!=fixture->executable||!safe_absolute(running))return std::nullopt;}else
+    if(fixture){if(running!=fixture->executable||!safe_absolute(running))co_return std::nullopt;}else
 #endif
-    if(running!=expected.desktop)return std::nullopt;
+    if(running!=expected.desktop)co_return std::nullopt;
     }
-    CompanionLease lease;if(!hold_ancestors(executable.parent_path(),lease.ancestors)||!hold_ancestors(expected.desktop.parent_path(),lease.ancestors))return std::nullopt;
+    CompanionLease lease;if(!hold_ancestors(executable.parent_path(),lease.ancestors)||!hold_ancestors(expected.desktop.parent_path(),lease.ancestors))co_return std::nullopt;
     auto exe=held_ordinary_file(executable);auto desktop=held_ordinary_file(expected.desktop);
-    if(!exe||!desktop||held_sha256(exe->value,expected.companionBytes)!=std::optional<std::wstring>(expected.companionSha256)||
-       held_sha256(desktop->value,expected.desktopBytes)!=std::optional<std::wstring>(expected.desktopSha256))return std::nullopt;
+    if(!exe||!desktop||(co_await picker_sha256(exe->value,expected.companionBytes))!=std::optional<std::wstring>(expected.companionSha256)||
+       (co_await picker_sha256(desktop->value,expected.desktopBytes))!=std::optional<std::wstring>(expected.desktopSha256))co_return std::nullopt;
     lease.exe=std::move(*exe);lease.desktop=std::move(*desktop);
-    if(dedicated){if(!hold_ancestors(running.parent_path(),lease.ancestors))return std::nullopt;auto held=held_ordinary_file(running);if(!held||held_sha256(held->value,dedicated->bytes)!=std::optional<std::wstring>(dedicated->sha256))return std::nullopt;lease.dedicatedHost=std::move(*held);}
+    if(dedicated){if(!hold_ancestors(running.parent_path(),lease.ancestors))co_return std::nullopt;auto held=held_ordinary_file(running);if(!held||(co_await picker_sha256(held->value,dedicated->bytes))!=std::optional<std::wstring>(dedicated->sha256))co_return std::nullopt;lease.dedicatedHost=std::move(*held);}
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
     if(fixture){
-        if(!hold_ancestors(running.parent_path(),lease.ancestors))return std::nullopt;
-        auto held=held_ordinary_file(running);if(!held||held_sha256(held->value,fixture->bytes)!=std::optional<std::wstring>(fixture->sha256))return std::nullopt;
+        if(!hold_ancestors(running.parent_path(),lease.ancestors))co_return std::nullopt;
+        auto held=held_ordinary_file(running);if(!held||(co_await picker_sha256(held->value,fixture->bytes))!=std::optional<std::wstring>(fixture->sha256))co_return std::nullopt;
         lease.fixtureHost=std::move(*held);
     }
 #endif
-    return std::optional<CompanionLease>(std::move(lease));
+    co_return std::optional<CompanionLease>(std::move(lease));
 }
 struct ProfileLease{std::vector<Handle> ancestors;Handle profile;};
 inline std::optional<ProfileLease> lock_profile(Binding const& binding){
@@ -300,62 +377,40 @@ struct JobStatus {
     std::optional<LiveDiagnostic> diagnostic()const noexcept{for(int i=0;i<3;++i){auto first=observationVersion.load();if(first&1)continue;LiveDiagnostic d{currentPid.load(),currentBirth.load(),currentResumed.load(),phase.load()};if(first==observationVersion.load())return d;}return std::nullopt;}
     void cancel()noexcept{invalidated.store(true);}
 };
-inline void drain(Handle pipe,Capture& out,std::size_t cap)noexcept{
-    try{
-        char data[8192]{};
-        for(;;){DWORD n=0;if(!ReadFile(pipe.value,data,sizeof(data),&n,nullptr)){
-                auto e=GetLastError();if(e==ERROR_BROKEN_PIPE)out.eof=true;else out.failed=true;break;}
-            if(!n){out.eof=true;break;}out.append(data,n,cap);
-        }
-        SecureZeroMemory(data,sizeof(data));
-    }catch(...){out.failed=true;}
-}
-inline void send_input(Handle pipe,std::string_view bytes,std::size_t& written,bool& eof,bool& failed)noexcept{
-    while(written<bytes.size()){
-        DWORD n=0;auto take=static_cast<DWORD>(std::min<std::size_t>(8192,bytes.size()-written));
-        if(!WriteFile(pipe.value,bytes.data()+written,take,&n,nullptr)||!n||n>take){failed=true;return;}
-        written+=n;
-    }
-    pipe.reset();eof=true;
-}
-inline bool pipe_pair(Handle& read,Handle& write,bool parentReads){
-    // Both anonymous ends begin non-inheritable. Duplicate ONLY the child
-    // end under the already held app-wide inheritance-window gate.
-    SECURITY_ATTRIBUTES attributes{sizeof(attributes),nullptr,FALSE};
-    HANDLE r{},w{};if(!CreatePipe(&r,&w,&attributes,0))return false;
-    read=Handle(r);write=Handle(w);auto& child=parentReads?write:read;
-    HANDLE inherited{};
-    if(!DuplicateHandle(GetCurrentProcess(),child.value,GetCurrentProcess(),&inherited,0,TRUE,DUPLICATE_SAME_ACCESS))return false;
-    child=Handle(inherited);return true;
-}
-// This function is called only inside the owned background transaction. Each
-// of three blocking pipe tasks owns its own handle. No UI thread waits here.
-inline ChildResult run_child(fs::path const& executable,Binding const& b,WireRequest const& request,std::wstring const& master,JobStatus& job,CompanionLease const& companion,ProfileLease const& profile,InheritanceGate& inheritance,active::Request const* settings=nullptr){
+// The caller owns the suspended image checks, capabilities and ticket.
+// IOCP owns only the transport. An invalid ticket must still drain.
+inline schedule::Task<ChildResult> run_child(fs::path const& executable,Binding const& b,WireRequest request,std::wstring const& master,JobStatus& job,CompanionLease const& companion,ProfileLease const& profile,InheritanceGate& inheritance,active::Request const* settings=nullptr){
+    struct WipeInput{std::string& text;~WipeInput(){if(!text.empty())SecureZeroMemory(text.data(),text.size());}} wipeInput{request.input};
     ChildResult result;job.publish({0,0,false,JobPhase::Preparing});
     // Existing read-only verb gate stays unchanged. An active settings child
     // accepts only an independently validated typed request and its exact
     // generated argv/input, never a raw string or the generic manual launcher.
     bool exactRequest=fixed_request(request);
     if(settings){auto args=active::arguments(*settings);exactRequest=args&&*args==request.args&&active::input(*settings)==request.input;}
-    if(!inheritance.qualified()||job.invalidated.load()||!safe_absolute(executable)||!safe_absolute(b.state)||!exactRequest)return result;
+    if(!inheritance.qualified()||job.invalidated.load()||!safe_absolute(executable)||!safe_absolute(b.state)||!exactRequest)co_return std::move(result);
     std::vector<wchar_t> env;WipeBytes envWipe{env};ephemeral_environment(master,env);
     std::wstring command=quote_arg(executable.wstring())+L" managed-local --state "+quote_arg(b.state.wstring());
     for(auto const& arg:request.args)command+=L" "+quote_arg(arg);
-    if(command.size()>=32760)return result;
+    if(command.size()>=32760)co_return std::move(result);
     auto inheritanceWindow=inheritance.enter();
-    Handle outRead,outWrite,errRead,errWrite,inRead,inWrite;
-    if(!pipe_pair(outRead,outWrite,true)||!pipe_pair(errRead,errWrite,true)||!pipe_pair(inRead,inWrite,false))return result;
-    STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+    using child_pipe_iocp::Stream;
+    child_pipe_iocp::Pump io;
+    Handle outWrite,errWrite,inRead;
+    // Reserve all I/O resources and arm reads before creating the child.
+    // Keep stdin idle until the held image and actual birth are verified.
+    if(!io.open(Stream::Out,&outWrite.value)||!io.open(Stream::Err,&errWrite.value)||
+       !io.open(Stream::In,&inRead.value)||!io.start({},true))co_return std::move(result);
+    STARTUPINFOEXW startup{};startup.StartupInfo.cb=sizeof(startup);startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
     startup.StartupInfo.hStdInput=inRead.value;startup.StartupInfo.hStdOutput=outWrite.value;startup.StartupInfo.hStdError=errWrite.value;
-    SIZE_T needed=0;InitializeProcThreadAttributeList(nullptr,1,0,&needed);if(!needed)return result;
+    SIZE_T needed=0;InitializeProcThreadAttributeList(nullptr,1,0,&needed);if(!needed)co_return std::move(result);
     std::vector<unsigned char> attrs(needed);startup.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrs.data());
-    if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&needed))return result;
+    if(!InitializeProcThreadAttributeList(startup.lpAttributeList,1,0,&needed))co_return std::move(result);
     struct Attrs{LPPROC_THREAD_ATTRIBUTE_LIST value;~Attrs(){DeleteProcThreadAttributeList(value);}} release{startup.lpAttributeList};
     HANDLE inherit[]={inRead.value,outWrite.value,errWrite.value};
-    if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),nullptr,nullptr))return result;
+    if(!UpdateProcThreadAttribute(startup.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherit,sizeof(inherit),nullptr,nullptr))co_return std::move(result);
     PROCESS_INFORMATION pi{};
-    if(job.invalidated.load()||!same_named_file(executable,companion.exe.value)||!same_named_file(b.state/L"profile.json",profile.profile.value))return result;
-    if(!CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT|CREATE_SUSPENDED,env.data(),executable.parent_path().c_str(),&startup.StartupInfo,&pi))return result;
+    if(job.invalidated.load()||!same_named_file(executable,companion.exe.value)||!same_named_file(b.state/L"profile.json",profile.profile.value))co_return std::move(result);
+    if(!CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT|CREATE_SUSPENDED,env.data(),executable.parent_path().c_str(),&startup.StartupInfo,&pi))co_return std::move(result);
     result.started=true;result.pid=pi.dwProcessId;Handle child(pi.hProcess),thread(pi.hThread);
     // Parent no longer owns the three inherited child ends; EOF is observable.
     inRead.reset();outWrite.reset();errWrite.reset();inheritanceWindow.unlock();
@@ -367,28 +422,18 @@ inline ChildResult run_child(fs::path const& executable,Binding const& b,WireReq
     result.receipt.exactOwnChild=GetProcessId(child.value)==pi.dwProcessId&&birthKnown&&result.birth!=0&&same_child_image(child.value,companion.exe.value);
 
     if(!result.receipt.exactOwnChild){job.uncertain.store(true);job.invalidated.store(true);}
-    std::thread outThread,errThread,inThread;std::atomic_bool outDone{false},errDone{false},inDone{false};
-    try{
-        outThread=std::thread([h=std::move(outRead),&result,&outDone]()mutable{drain(std::move(h),result.output,max_output);outDone.store(true);});
-        errThread=std::thread([h=std::move(errRead),&result,&errDone]()mutable{drain(std::move(h),result.error,max_error);errDone.store(true);});
-        inThread=std::thread([h=std::move(inWrite),&result,&request,&inDone]()mutable{send_input(std::move(h),request.input,result.receipt.stdinBytes,result.receipt.stdinEof,result.inputFailed);inDone.store(true);});
-    }catch(...){
-        // Close only parent-side unassigned handles; child is still owned and
-        // must terminate naturally. Do not relaunch or label it stopped.
-        outRead.reset();errRead.reset();inWrite.reset();if(!outThread.joinable())outDone.store(true);if(!errThread.joinable())errDone.store(true);if(!inThread.joinable())inDone.store(true);job.invalidated.store(true);job.uncertain.store(true);
-    }
     // The exact suspended image is checked against the held companion before
     // allowing execution. In an unconfirmed state retain the owned child
     // and busy observation; do not resume, force or pretend it exited.
     // Cancellation after an exactly qualified suspended read-only child exists
     // can let that same child finish naturally, with all output discarded.
-    if(result.receipt.exactOwnChild&&outThread.joinable()&&errThread.joinable()&&inThread.joinable()){
+    if(result.receipt.exactOwnChild){
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
         // One-shot deterministic fixture-only pause after actual image and owned
         // PID/birth qualification, before same child resume. No production hook.
         if(auto barrier=inheritance.fixture_barrier();barrier&&barrier->claim()){
             barrier->observe();auto due=GetTickCount64()+120000;
-            while(!barrier->released.load()){if(GetTickCount64()>=due){job.deadline.store(true);job.invalidated.store(true);}Sleep(25);}
+            while(!barrier->released.load()){if(GetTickCount64()>=due){job.deadline.store(true);job.invalidated.store(true);}co_await schedule::NextTurn{};}
         }
 #endif
         auto count=ResumeThread(thread.value);result.resumed=count==1;
@@ -398,27 +443,41 @@ inline ChildResult run_child(fs::path const& executable,Binding const& b,WireReq
     // A user-requested bounded content batch can take longer than a query.
     // Deadline only invalidates acceptance; owner still waits natural + drains.
     auto deadline=GetTickCount64()+(settings&&settings->operation==active::Operation::Batch?3600000ull:120000ull);
-    for(;;){
-        auto wait=WaitForSingleObject(child.value,50);
-        if(wait==WAIT_OBJECT_0){DWORD code=0;if(GetExitCodeProcess(child.value,&code)&&code!=STILL_ACTIVE){result.receipt.exitCode=code;result.receipt.naturalTerminal=true;break;}job.uncertain.store(true);job.invalidated.store(true);}
-        else if(wait!=WAIT_TIMEOUT){job.uncertain.store(true);job.invalidated.store(true);Sleep(50);}
+    if(result.resumed&&!io.write(request.input))result.inputFailed=true;
+    auto capture=[&](Stream lane,std::string_view bytes){
+        if(lane==Stream::Out)result.output.append(bytes.data(),bytes.size(),max_output);
+        else result.error.append(bytes.data(),bytes.size(),max_error);
+    };
+    // Cancellation/deadline only revokes acceptance. Keep servicing all
+    // streams and the natural terminal independently. Limit work per turn.
+    while(!result.receipt.naturalTerminal||!io.done()){
+        for(unsigned packets=0;packets<32&&io.poll(0,capture);++packets){}
+        if(io.write_idle()&&!io.status(Stream::In).done)(void)io.close_input();
+        if(!result.receipt.naturalTerminal){
+            auto wait=WaitForSingleObject(child.value,0);
+            if(wait==WAIT_OBJECT_0){
+                DWORD code=0;
+                if(GetExitCodeProcess(child.value,&code)&&code!=STILL_ACTIVE){
+                    result.receipt.exitCode=code;
+                    result.receipt.naturalTerminal=true;
+                    job.publish({result.pid,result.birth,result.resumed,JobPhase::Draining});
+                }else{job.uncertain.store(true);job.invalidated.store(true);}
+            }else if(wait!=WAIT_TIMEOUT){job.uncertain.store(true);job.invalidated.store(true);}
+        }
         if(GetTickCount64()>=deadline){job.deadline.store(true);job.invalidated.store(true);}
+        if(!result.receipt.naturalTerminal||!io.done())co_await schedule::NextTurn{};
     }
-    // Child may have terminated before output drains; keep the ticket busy.
-    job.publish({result.pid,result.birth,result.resumed,JobPhase::Draining});
-    // No finite wait is treated as EOF. Task ownership remains in this worker.
-    while(!inDone.load()||!outDone.load()||!errDone.load()){
-        if(GetTickCount64()>=deadline){job.deadline.store(true);job.invalidated.store(true);}
-        Sleep(25);
-    }
-    if(inThread.joinable())inThread.join();
-    if(outThread.joinable())outThread.join();
-    if(errThread.joinable())errThread.join();
+    const auto in=io.status(Stream::In),out=io.status(Stream::Out),err=io.status(Stream::Err);
+    result.receipt.stdinBytes=in.bytes;
+    result.receipt.stdinEof=in.eof;
+    result.inputFailed=result.inputFailed||in.error||in.bytes!=request.input.size();
+    result.output.eof=out.eof;result.output.failed=out.error!=0;
+    result.error.eof=err.eof;result.error.failed=err.error!=0;
     result.receipt.stdoutEof=result.output.eof;result.receipt.stderrEof=result.error.eof;
     result.receipt.stdoutBytes=result.output.observed;result.receipt.stderrBytes=result.error.observed;
     result.readFailed=result.output.failed||result.error.failed;result.overflow=result.output.overflow||result.error.overflow;
     try{auto secret=winrt::to_string(winrt::hstring(master));if(!secret.empty()){bool leaked=result.output.bytes.find(secret)!=std::string::npos||result.error.bytes.find(secret)!=std::string::npos;SecureZeroMemory(secret.data(),secret.size());if(leaked)job.invalidated.store(true);}}catch(...){job.invalidated.store(true);}
-    job.publish({0,0,false,JobPhase::BetweenChildren});result.invalidated=job.invalidated.load();return result;
+    job.publish({0,0,false,JobPhase::BetweenChildren});result.invalidated=job.invalidated.load();co_return std::move(result);
 }
 inline std::optional<BoundList> qualified_list(Binding const& b,std::wstring const& beforeToken,ChildResult const& raw){
     auto const& r=raw.receipt;
@@ -445,19 +504,19 @@ struct TransactionResult{
     std::wstring status{L"read-only-query-failed"};
     BoundList before,after;Parsed parsed;std::vector<ChildIdentity> children;
 };
-inline TransactionResult run_transaction(fs::path executable,Binding b,Query query,std::wstring master,JobStatus& job,InheritanceGate& inheritance,CompanionAdmission const& admission){
+inline schedule::Task<TransactionResult> run_transaction(fs::path executable,Binding b,Query query,std::wstring master,JobStatus& job,InheritanceGate& inheritance,CompanionAdmission const& admission){
     WipeString wipe{master};TransactionResult result;
     try{
-        auto request=read_only_request(query);auto companion=lock_companion(executable,admission);auto profile=lock_profile(b);auto initial=profile_token(b);
-        if(!inheritance.qualified()||!request||!initial||!companion||!profile||job.invalidated.load())return result;
-        auto beforeRaw=run_child(executable,b,list_request(),master,job,*companion,*profile,inheritance);result.children.push_back(observed_identity(beforeRaw));auto before=qualified_list(b,*initial,beforeRaw);
-        if(!before||job.invalidated.load())return result;
+        auto request=read_only_request(query);auto companion=co_await lock_companion(executable,admission);auto profile=lock_profile(b);auto initial=profile_token(b);
+        if(!inheritance.qualified()||!request||!initial||!companion||!profile||job.invalidated.load())co_return std::move(result);
+        auto beforeRaw=co_await run_child(executable,b,list_request(),master,job,*companion,*profile,inheritance);result.children.push_back(observed_identity(beforeRaw));auto before=qualified_list(b,*initial,beforeRaw);
+        if(!before||job.invalidated.load())co_return std::move(result);
         result.before=*before;
-        if(profile_token(b)!=initial){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";return result;}
-        auto queryRaw=run_child(executable,b,*request,master,job,*companion,*profile,inheritance);result.children.push_back(observed_identity(queryRaw));
-        if(!queryRaw.resumed||!queryRaw.pid||!queryRaw.birth||job.invalidated.load()||queryRaw.inputFailed||queryRaw.readFailed||queryRaw.overflow)return result;
+        if(profile_token(b)!=initial){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";co_return std::move(result);}
+        auto queryRaw=co_await run_child(executable,b,std::move(*request),master,job,*companion,*profile,inheritance);result.children.push_back(observed_identity(queryRaw));
+        if(!queryRaw.resumed||!queryRaw.pid||!queryRaw.birth||job.invalidated.load()||queryRaw.inputFailed||queryRaw.readFailed||queryRaw.overflow)co_return std::move(result);
         bool stale=std::visit([&](auto const& r){return transport_stale(r,queryRaw.receipt,queryRaw.error.bytes);},query);
-        if(stale){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";return result;}
+        if(stale){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";co_return std::move(result);}
         result.parsed=std::visit([&](auto const& r)->Parsed{
             using T=std::decay_t<decltype(r)>;
             if constexpr(std::is_same_v<T,Request>){
@@ -468,14 +527,14 @@ inline TransactionResult run_transaction(fs::path executable,Binding b,Query que
                 else{auto parsed=proof::json::parse_preview(queryRaw.output.bytes,r,queryRaw.receipt);if(parsed)return std::move(*parsed);}
             }return {};
         },query);
-        if(std::holds_alternative<std::monostate>(result.parsed)||job.invalidated.load())return result;
-        if(profile_token(b)!=initial){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";result.parsed=std::monostate{};return result;}
-        auto afterRaw=run_child(executable,b,list_request(),master,job,*companion,*profile,inheritance);result.children.push_back(observed_identity(afterRaw));auto after=qualified_list(b,*initial,afterRaw);
-        if(!after||job.invalidated.load()){result.parsed=std::monostate{};return result;}result.after=*after;
+        if(std::holds_alternative<std::monostate>(result.parsed)||job.invalidated.load())co_return std::move(result);
+        if(profile_token(b)!=initial){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";result.parsed=std::monostate{};co_return std::move(result);}
+        auto afterRaw=co_await run_child(executable,b,list_request(),master,job,*companion,*profile,inheritance);result.children.push_back(observed_identity(afterRaw));auto after=qualified_list(b,*initial,afterRaw);
+        if(!after||job.invalidated.load()){result.parsed=std::monostate{};co_return std::move(result);}result.after=*after;
         auto observed=std::visit([](auto const& p)->std::optional<Context>{using T=std::decay_t<decltype(p)>;if constexpr(std::is_same_v<T,std::monostate>)return std::nullopt;else if constexpr(std::is_same_v<T,proof::ProofPreview>)return p.preview.context;else return p.context;},result.parsed);
-        if(!observed||!list_pair(result.before,result.after,*observed)){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";result.parsed=std::monostate{};return result;}
-        result.completion=Completion::Accepted;result.status=L"read-only-query-complete";return result;
-    }catch(...){result.parsed=std::monostate{};return result;}
+        if(!observed||!list_pair(result.before,result.after,*observed)){result.completion=Completion::RefreshRequired;result.status=L"workspace-review-changed";result.parsed=std::monostate{};co_return std::move(result);}
+        result.completion=Completion::Accepted;result.status=L"read-only-query-complete";co_return std::move(result);
+    }catch(...){result.parsed=std::monostate{};co_return std::move(result);}
 }
 struct Ticket{
     JobStatus status;std::mutex mutex;std::optional<TransactionResult> result;
@@ -487,23 +546,31 @@ struct Ticket{
         auto out=std::move(result);result.reset();return out;
     }
 };
-// Caller keeps this ticket; cancel/deadline never releases busy or launches a
-// replacement. The detached worker owns its transaction/master until natural
-// termination/drain. No existing profile/cache persistence is invoked.
+// The ticket and master stay owned through natural termination and both EOFs.
 namespace detail {
+struct Secret {
+    std::wstring value;
+    ~Secret(){if(!value.empty())SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}
+};
+inline schedule::Entry query_owner(std::shared_ptr<Ticket> ticket,fs::path executable,Binding binding,Query query,
+        std::shared_ptr<Secret> secret,std::shared_ptr<InheritanceGate> gate,std::shared_ptr<CompanionAdmission> admission){
+    TransactionResult result;
+    try{
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;
+        result=co_await run_transaction(std::move(executable),std::move(binding),std::move(query),
+            secret->value,ticket->status,*gate,*admission);
+    }catch(...){/* No raw error, argv, master or child output escapes. */}
+    {std::lock_guard lock(ticket->mutex);ticket->result=std::move(result);}
+    ticket->status.publish({0,0,false,JobPhase::Done});ticket->status.busy.store(false);
+}
 inline std::shared_ptr<Ticket> start_owned(fs::path executable,Binding b,Query query,std::wstring master,std::shared_ptr<InheritanceGate> inheritance,std::shared_ptr<CompanionAdmission> admission){
-    WipeString callerWipe{master};if(!inheritance||!inheritance->qualified()||!admission||!admission->qualified())return {};struct Secret{std::wstring value;~Secret(){if(!value.empty())SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}};
+    WipeString callerWipe{master};
+    if(!inheritance||!inheritance->qualified()||!admission||!admission->qualified())return {};
     auto ticket=std::make_shared<Ticket>();auto secret=std::make_shared<Secret>();secret->value=master;
-    std::thread([ticket,executable=std::move(executable),b=std::move(b),query=std::move(query),secret=std::move(secret),inheritance=std::move(inheritance),admission=std::move(admission)]()mutable{
-        TransactionResult result;
-        try{
-          winrt::init_apartment(winrt::apartment_type::multi_threaded);
-          struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;
-          result=run_transaction(std::move(executable),std::move(b),std::move(query),secret->value,ticket->status,*inheritance,*admission);
-        }catch(...){/* Generic read-only failure; no raw output or exception text. */}
-        {std::lock_guard lock(ticket->mutex);ticket->result=std::move(result);}
-        ticket->status.publish({0,0,false,JobPhase::Done});ticket->status.busy.store(false);
-    }).detach();return ticket;
+    if(!schedule::coordinator().admit(query_owner(ticket,std::move(executable),std::move(b),
+        std::move(query),std::move(secret),std::move(inheritance),std::move(admission))))return {};
+    return ticket;
 }
 } // namespace detail
 // The workspace/profile owner retains one controller across dialog close/reopen.

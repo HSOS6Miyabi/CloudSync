@@ -20,7 +20,7 @@ impl Stage{
     /// Writes only to an unpublished candidate sink; caller must not expose it before Ok.
     pub fn read_verified(&self,writer:&mut impl Write)->Result<()>{
         ordinary(&self.path)?;
-        let mut reader=File::open(&self.path)?;
+        let mut reader=cloudsync_transfer_io::file::input(&File::open(&self.path)?)?;
         let actual=copy_checked(&mut reader,writer,self.id.size)?;
         ensure!(actual==self.id,"stage changed"); Ok(())
     }
@@ -44,18 +44,18 @@ impl StagingArea{
     }
     pub fn snapshot(&self,source:&Path,limit:u64)->Result<Stage>{
         ordinary(source)?;
-        let mut src=File::open(source)?; let before=fingerprint(&src)?;
+        let src=File::open(source)?; let before=fingerprint(&src)?;
         ensure!(before.0<=limit,"source exceeds transfer budget");
-        let (path,mut out)=self.stage_file()?;
+        let (path,out)=self.stage_file()?;
         let result=(||{
-            let identity=copy_checked(&mut src,&mut out,limit)?;
+            let identity=copy_checked(&mut cloudsync_transfer_io::file::input(&src)?,&mut cloudsync_transfer_io::file::Writer::new(&out,0)?,limit)?;
             ensure!(identity.size==before.0&&fingerprint(&src)?==before,"source changed during snapshot");
             out.sync_all()?; let now=fs::metadata(source)?;
             ensure!((now.len(),now.modified()?)==before,"source path changed during snapshot");
             // Re-read actual source; a same-size timestamp-coarse edit cannot
             // silently substitute a different version between scan and snapshot.
             ordinary(source)?;
-            let mut check=File::open(source)?;
+            let mut check=cloudsync_transfer_io::file::input(&File::open(source)?)?;
             ensure!(copy_checked(&mut check,&mut io::sink(),limit)?==identity,"source bytes changed during snapshot");
             Ok(identity)
         })();
@@ -64,9 +64,9 @@ impl StagingArea{
     }
     pub fn receive(&self,input:&mut impl Read,expected:&Identity,limit:u64)->Result<Stage>{
         ensure!(expected.size<=limit&&valid_digest(&expected.digest),"invalid committed object identity");
-        let (path,mut out)=self.stage_file()?;
+        let (path,out)=self.stage_file()?;
         let result=(||{
-            let actual=copy_checked(input,&mut out,expected.size)?;
+            let actual=copy_checked(input,&mut cloudsync_transfer_io::file::Writer::new(&out,0)?,expected.size)?;
             ensure!(&actual==expected,"committed object integrity mismatch");
             out.sync_all()?; Ok(actual)
         })();

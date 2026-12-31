@@ -18,7 +18,7 @@ impl EmptyCollection {
     pub(in crate::remote_store) async fn stage_large_put(
         &self,
         stage: &str,
-        file: tokio::fs::File,
+        file: std::fs::File,
         size: u64,
     ) -> Result<String> {
         checked_relative(stage)?;
@@ -33,8 +33,9 @@ impl EmptyCollection {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid staging identity"
         );
-        let before = file.metadata().await?;
-        let source_check = file.try_clone().await?;
+        let before = file.metadata()?;
+        let source_check = file;
+        let file = crate::remote_store::payload_read(&source_check)?;
         ensure!(
             before.is_file() && before.len() == size && size > 0,
             "invalid staged PUT source length"
@@ -112,7 +113,7 @@ impl EmptyCollection {
                 "WebDAV staged PUT response exceeds bound; preserve stage"
             );
         }
-        let after = source_check.metadata().await?;
+        let after = source_check.metadata()?;
         ensure!(
             after.len() == before.len() && after.modified()? == before.modified()?,
             "WebDAV staged PUT source changed; preserve source and stage"

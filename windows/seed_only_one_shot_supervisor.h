@@ -555,7 +555,7 @@ inline Result run(ValidatedLaunch const& spec,std::vector<wchar_t>&& moved_envir
     attribute_list attributes;
     if(!attributes.initialize(inherit)){result.error_code=GetLastError();return result;}
     STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);
-    si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+    si.StartupInfo.dwFlags=STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;
     si.StartupInfo.hStdInput=si.StartupInfo.hStdError=sink.get();
     si.StartupInfo.hStdOutput=writer.get();
     si.lpAttributeList=attributes.get();

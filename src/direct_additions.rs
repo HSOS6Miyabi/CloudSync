@@ -11,6 +11,23 @@ impl Direct {
 }
 
 #[cfg(windows)]
+struct Addition {
+    path:String,
+    is_dir:bool,
+    target:std::path::PathBuf,
+    parents:Vec<File>,
+    key:String,
+    indexed:bool,
+    local:Entry,
+}
+
+#[cfg(windows)]
+struct Completed {
+    job:Addition, entry:Entry, stamp:Stat, _held:Option<File>,
+    progress:Option<crate::transfer::FileProgress>,
+}
+
+#[cfg(windows)]
 impl Direct {
     pub(super) fn discover_additions(&self, rules: &Rules) -> Result<()> {
         use std::collections::{BTreeMap, BTreeSet};
@@ -65,18 +82,40 @@ impl Direct {
             );
         }
         drop(query);
+        let mut pool = crate::transfer::FileBatches::default();
+        let limit=if self.file_capabilities().files {crate::transfer::limits().files}else{1};
+        let mut queue=Vec::new();
         for (p, is_dir) in paths {
-            self.receive_addition(&p, is_dir, rules, &traversal_only)?;
+            // Structural ancestors are prepared and committed before their children.
+            if is_dir { self.receive_additions(&mut queue,&mut pool)?; }
+            if let Some(job)=self.prepare_addition(&p, is_dir, rules, &traversal_only)? {
+                queue.push(job);
+                if is_dir || queue.len()==limit { self.receive_additions(&mut queue,&mut pool)?; }
+            }
         }
-        Ok(())
+        self.receive_additions(&mut queue,&mut pool)
     }
 
-    fn receive_addition(
+    fn receive_additions(&self, jobs:&mut Vec<Addition>, pool:&mut crate::transfer::FileBatches)->Result<()> {
+        if jobs.is_empty(){return Ok(())}
+        let stores = jobs.len()>1;
+        let batch=std::mem::take(jobs).into_iter().map(|job| {
+            let store=if stores {self.store.file_worker()} else {self.store.clone()};
+            (store,job)
+        }).collect();
+        let workspace=&self.w;
+        let results=pool.run(batch, |(store,job)| Self::receive_one(workspace,&store,job))?;
+        let mut failure = None;
+        for result in results {
+            if let Err(e)=result.and_then(|done|self.commit_addition(done)){failure.get_or_insert(e);}
+        }
+        failure.map_or(Ok(()),Err)
+    }
+
+    fn prepare_addition(
         &self, p: &str, is_dir: bool, rules: &Rules,
         traversal_only: &std::collections::BTreeSet<String>,
-    ) -> Result<()> {
-        use crate::managed_local_security as security;
-        use std::io::{Seek, SeekFrom};
+    ) -> Result<Option<Addition>> {
         ensure!(model::valid_path(p) && !rules.excludes(p), "unselected Direct addition");
         // Qualify the selected target before creating any missing structure.
         // The actual selected entry remains separately checked by its normal
@@ -140,7 +179,8 @@ impl Direct {
         let old: Option<Entry> = old.map(|s| serde_json::from_str(&s)).transpose()?;
         if self.mode == DirectMode::LocalUpdates && !is_dir {
             if let Some(previous) = &old {
-                return self.update_local_pair(p,previous, |_| Ok(()));
+                self.update_local_pair(p,previous, |_| Ok(()))?;
+                return Ok(None);
             }
         }
         let local = self.w.inspect(p, None, true)?;
@@ -150,9 +190,17 @@ impl Direct {
                 "Direct additions local edit or removal: {p}"
             );
         }
-        let stamp = self
-            .store
-            .stat_dir_or_file(&key)?
+        Ok(Some(Addition{path:p.to_owned(),is_dir,target,parents,key,indexed:old.is_some(),local}))
+    }
+
+    fn receive_one(workspace:&Workspace, store:&Store, mut job:Addition) -> Result<Completed> {
+        use crate::managed_local_security as security;
+        use std::io::{Seek, SeekFrom};
+        let p=job.path.as_str();
+        let mut progress = None;
+        let (target,is_dir,key,local,parents)=(&job.target,job.is_dir,job.key.as_str(),&job.local,&mut job.parents);
+        let stamp = store
+            .stat_dir_or_file(key)?
             .context("remote addition disappeared")?;
         ensure!(stamp.file != is_dir, "remote addition type changed: {p}");
         let mut held = None;
@@ -162,29 +210,30 @@ impl Direct {
                 "Direct additions type conflict: {p}"
             );
             if !local.exists() {
-                fs::create_dir(&target)?;
+                fs::create_dir(target)?;
             }
-            parents.push(model::ordinary_directory_lease(&target)?);
+            parents.push(model::ordinary_directory_lease(target)?);
             Entry::directory()
         } else if local.exists() {
             ensure!(
                 local.kind == "file" && local.size == stamp.size,
                 "Direct additions conflict: {p}"
             );
-            let actual = self
-                .store
-                .copy_full_checked(&key, stamp.size, &mut std::io::sink())?;
+            let actual = store
+                .copy_full_checked(key, stamp.size, &mut std::io::sink())?;
             ensure!(
                 actual.digest == local.hash,
                 "Direct additions content conflict: {p}"
             );
-            held = Some(self.w.hold_ordinary_publish_readback(p, &local, &local)?);
-            local
+            held = Some(workspace.hold_ordinary_publish_readback(p, &local, &local)?);
+            local.clone()
         } else {
-            let path = self.w.work.join(format!("direct-add-{}", model::new_id()));
+            let path = workspace.work.join(format!("direct-add-{}", model::new_id()));
             let mut stage = security::open_move_locked(&path, true)?;
             let prepared = (|| -> Result<Entry> {
-                let received = self.store.copy_full_checked(&key, stamp.size, &mut stage)?;
+                let mut transfer = crate::transfer::FileProgress::start(&workspace.root, p, false, stamp.size, None);
+                let received = store.copy_full_checked(key, stamp.size, &mut transfer.writer(&mut stage))?;
+                progress = Some(transfer);
                 stage.sync_all()?;
                 stage.seek(SeekFrom::Start(0))?;
                 let readback = crate::ordinary_file::copy_checked(
@@ -198,16 +247,16 @@ impl Direct {
                 );
                 // Also re-read providers without an immutable generation token.
                 ensure!(
-                    self.store
-                        .copy_full_checked(&key, stamp.size, &mut std::io::sink())?
+                    store
+                        .copy_full_checked(key, stamp.size, &mut std::io::sink())?
                         == received,
                     "remote addition changed while staging"
                 );
                 ensure!(
-                    self.store.stat(&key)?.as_ref() == Some(&stamp),
+                    store.stat(key)?.as_ref() == Some(&stamp),
                     "remote addition metadata changed"
                 );
-                self.w.verify()?;
+                workspace.verify()?;
                 Ok(Entry {
                     kind: "file".into(),
                     size: received.size,
@@ -224,11 +273,18 @@ impl Direct {
             };
             // No pathname cleanup on an uncertain rename. Keep the same
             // exclusive handle through the local database transaction.
-            security::rename_locked(&stage, &target)?;
+            security::rename_locked(&stage, target)?;
             held = Some(stage);
             entry
         };
-        if old.is_none() {
+        Ok(Completed{job,entry,stamp,_held:held,progress})
+    }
+
+    fn commit_addition(&self,done:Completed)->Result<()> {
+        let Completed{job,entry,stamp,_held,progress}=done;
+        let p=job.path.as_str();
+        let key=job.key.as_str();
+        if !job.indexed {
             ensure!(
                 self.store.stat_dir_or_file(&key)?.as_ref() == Some(&stamp),
                 "remote addition changed before commit"
@@ -249,8 +305,9 @@ impl Direct {
             tx.execute("DELETE FROM client_pending WHERE path=?1", [p])?;
             tx.commit()?;
         }
-        drop(held);
-        drop(parents);
+        drop(_held);
+        drop(job.parents);
+        if let Some(progress) = progress {progress.complete();}
         Ok(())
     }
 }

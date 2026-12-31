@@ -1,6 +1,6 @@
 #pragma once
-// Process-local launch-window inventory, reviewed against main 05df8fb.
-// No existing launcher is wired by this header; no coverage token is minted.
+// Process-local launch-window inventory. Direct Desktop pipe launches use explicit handle lists.
+// External components are not qualified by this static inventory.
 // All broad inheriting calls must share the same window as child-end
 // duplication/closure. HANDLE_LIST protects only the particular child.
 #include <array>
@@ -20,13 +20,13 @@ enum class Site{
 };
 struct Entry{Site site;Mode mode;bool productionDesktop;};
 inline constexpr std::array inventory={
-    Entry{Site::CommandCapture,Mode::BroadInherit,true},
+    Entry{Site::CommandCapture,Mode::ExplicitHandleList,true},
     Entry{Site::OneShotCommand,Mode::ExplicitHandleList,true},
     Entry{Site::WorkspaceHelper,Mode::ExplicitHandleList,true},
     Entry{Site::SyncRestricted,Mode::ExplicitHandleList,true},
-    Entry{Site::SyncFallback,Mode::BroadInherit,true},
-    Entry{Site::UpdateCheck,Mode::BroadInherit,true},
-    Entry{Site::CloudMedia,Mode::BroadInherit,true},
+    Entry{Site::SyncFallback,Mode::ExplicitHandleList,true},
+    Entry{Site::UpdateCheck,Mode::ExplicitHandleList,true},
+    Entry{Site::CloudMedia,Mode::ExplicitHandleList,true},
     Entry{Site::Server,Mode::NoInherit,true},
     Entry{Site::DirectSelection,Mode::ExplicitHandleList,true},
     Entry{Site::ManagedManual,Mode::ExplicitHandleList,true},
@@ -69,8 +69,8 @@ constexpr bool complete(CoverageEvidence const& e){
 constexpr std::size_t count(Mode mode,bool desktop){
     std::size_t n=0;for(auto e:inventory)if(e.productionDesktop==desktop&&e.mode==mode)++n;return n;
 }
-static_assert(count(Mode::BroadInherit,true)==4);
-static_assert(count(Mode::ExplicitHandleList,true)==6);
+static_assert(count(Mode::BroadInherit,true)==0);
+static_assert(count(Mode::ExplicitHandleList,true)==10);
 static_assert(count(Mode::NoInherit,true)==2);
 static_assert(count(Mode::ShellDispatchUnknown,true)==13);
 static_assert(!complete({required_known_windows(),false}));

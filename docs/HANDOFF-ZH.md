@@ -1,5 +1,15 @@
 # CloudSync 交接手册（2026-12-26）
 
+最新 WPS 分块、真实 EXE 样本与公共上传进度见[故障复盘和接口说明](WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md)。分块的明确拒绝、未收到响应和提交待核对必须分别处理。
+
+后续变更见[传输并行度、按需进度、父目录警告与按状态显示的菜单](TRANSFER-AND-EXPLORER-V9-ZH.md)。涉及并发、能力和验收范围时以后续记录为准。
+
+**交互处理更新**　配套的 Windows 常驻进程通过[公共决策协议](desktop-ipc.md#shared-desktop-decisions)汇总本地缺失和文件冲突。默认在完整清点后再通知。其他驱动已接入的范围及尚未执行的测试统一看[驱动范围和待办](SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办)。下文旧版的自动保留冲突副本说明仍适用于独立命令行。
+
+**后续修正**　出现 `remote-directory-delete-hold`、同步中断或本地文件消失时，按[处理按钮与批量确认](SYNC-ONE-CLICK-RECOVERY-ZH.md)处理。配套桌面仅在无法确定删除意图时合并提问。运行中明确观察到的删除按已启用的传播策略处理。通知使用现代交互式按钮和下拉选择，禁止经典气泡。其他项目可继续同步。版本、验证和维护约束见[本轮交接](MAINTAINER-HANDOFF-20261230-ZH.md)。
+
+**2026-12-30 WPS 补记**　遇到上传进度已满、启动时提示未确认操作、Explorer 状态不更新或反复通知，先看[故障处理与验证范围](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)。保留原始索引与归档，先进行只读核对。下方各批次验收仅覆盖其对应版本。
+
 [第 29 批十个工作包的合并记录与剩余验收](HANDOFF-W29-MERGE-ZH.md)
 
 [Explorer 注册身份、图标读回及 A1 跨进程实机验收通过](windows-explorer-enabled-processor-glyphs-zh.md)。旧登记不自动迁移。四视图完整验收另行跟踪。

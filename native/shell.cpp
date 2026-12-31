@@ -28,6 +28,8 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <string_view>
+#include <map>
 
 extern "C" int32_t cs_root_owned(const wchar_t*);
 extern "C" int32_t cs_sync_root_definitely_absent(const wchar_t*);
@@ -55,6 +57,24 @@ using namespace winrt;
 using namespace Windows::Storage;
 using namespace Windows::Storage::Provider;
 using namespace Windows::Security::Cryptography;
+
+// Called only from catch handlers at the C ABI. Do not format or originate
+// exceptions here. Formatting a localized filesystem error can itself fail,
+// and unknown exceptions must not escape a noexcept error translator.
+winrt::hresult shell_exception_code() noexcept {
+    try { throw; }
+    catch(winrt::hresult_error const& error){return error.code();}
+    catch(std::bad_alloc const&){return E_OUTOFMEMORY;}
+    catch(std::invalid_argument const&){return E_INVALIDARG;}
+    catch(std::out_of_range const&){return E_BOUNDS;}
+    catch(std::system_error const& error){
+        const auto code=error.code();
+        if(code.category()==std::system_category()&&code.value()>0)return HRESULT_FROM_WIN32(code.value());
+        if(code==std::errc::permission_denied)return E_ACCESSDENIED;
+        return E_FAIL;
+    }
+    catch(...){return E_FAIL;}
+}
 constexpr winrt::guid kProviderId{0x47fd9afa,0x242a,0x4437,{0x91,0xf3,0x9a,0x5b,0x89,0x56,0x82,0x1c}};
 struct Handle {
     HANDLE h = INVALID_HANDLE_VALUE;
@@ -135,21 +155,49 @@ struct PropertyValue{
 };
 constexpr UINT32 progress_flags(UINT32 prior,bool active){
     const UINT32 transfer=static_cast<UINT32>(STS_TRANSFERRING);
-    return active && !(prior&STS_EXCLUDED)?(prior|transfer):(prior&~transfer);
+    if(!active||(prior&STS_EXCLUDED))return prior&~transfer;
+    // A newly created local file may already project NEEDSUPLOAD and
+    // INCOMPLETE. Replaying that queued state hides the live transfer in
+    // Explorer. Keep independent warning, error and pause bits intact.
+    constexpr auto queued=static_cast<UINT32>(STS_NEEDSUPLOAD|STS_NEEDSDOWNLOAD|STS_INCOMPLETE|STS_FETCHING_METADATA);
+    return (prior&~queued)|transfer;
+}
+// The volatile store can return the Shell's pending/incomplete projection.
+// Copying those bits back when publishing an issue leaves a queued transfer
+// ahead of the actual failure. A diagnostic ends this transfer, without
+// changing the Cloud Files in-sync state or any unrelated flags.
+constexpr UINT32 issue_flags(UINT32 prior,UINT32 severity){
+    constexpr auto queued=static_cast<UINT32>(STS_TRANSFERRING|STS_NEEDSUPLOAD|STS_NEEDSDOWNLOAD|STS_INCOMPLETE|STS_FETCHING_METADATA);
+    return (prior&~queued)|severity;
 }
 constexpr UINT32 feedback_flags(UINT32 prior,int state){
     switch(state){
         case 0:return progress_flags(prior,false); // no ownership proof for older diagnostics
-        case 1:return progress_flags(prior|STS_EXCLUDED,false);
-        case 2:return progress_flags(prior|STS_HASERROR,false);
-        case 3:case 4:return progress_flags(prior|STS_HASWARNING,false);
+        case 1:case 11:return issue_flags(prior,STS_EXCLUDED);
+        case 2:return issue_flags(prior,STS_HASERROR);
+        case 3:case 4:case 7:return issue_flags(prior,STS_HASWARNING);
         case 5:return prior&~static_cast<UINT32>(STS_EXCLUDED); // verified reinclusion only
         case 6:return progress_flags(prior&~static_cast<UINT32>(STS_HASWARNING|STS_HASERROR),false); // conflict/warning cleared
+        case 8:return progress_flags(prior&~static_cast<UINT32>(STS_HASERROR),false);
+        case 9:return progress_flags(prior&~static_cast<UINT32>(STS_HASWARNING),false);
+        // Only a verified current CFAPI file may end stale queued states.
+        // Preserve independent errors, warnings, exclusions and pause flags.
+        case 10:return (prior&STS_EXCLUDED)?prior:issue_flags(prior,0);
+        // The provider verified this directory's own inclusion, CF identity
+        // and in-sync state. A descendant's exclusion can be projected here.
+        case 12:return issue_flags(prior&~static_cast<UINT32>(STS_EXCLUDED),0);
         default:return prior;
     }
 }
+static_assert(progress_flags(STS_NEEDSUPLOAD|STS_INCOMPLETE,true)==STS_TRANSFERRING);
+static_assert(progress_flags(STS_NEEDSDOWNLOAD|STS_FETCHING_METADATA|STS_HASWARNING,true)
+              ==static_cast<UINT32>(STS_TRANSFERRING|STS_HASWARNING));
 static_assert(progress_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,true)
               ==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED));
+static_assert(feedback_flags(STS_TRANSFERRING|STS_NEEDSUPLOAD|STS_INCOMPLETE|STS_HASWARNING,10)==STS_HASWARNING);
+static_assert(feedback_flags(STS_NEEDSDOWNLOAD|STS_FETCHING_METADATA|STS_HASERROR,10)==STS_HASERROR);
+static_assert(feedback_flags(STS_TRANSFERRING|STS_EXCLUDED|STS_HASWARNING|STS_PAUSED,12)==static_cast<UINT32>(STS_HASWARNING|STS_PAUSED));
+static_assert(feedback_flags(STS_NEEDSUPLOAD|STS_INCOMPLETE|STS_HASERROR,12)==STS_HASERROR);
 static_assert(feedback_flags(STS_TRANSFERRING,2)==static_cast<UINT32>(STS_HASERROR));
 static_assert(feedback_flags(STS_TRANSFERRING,3)==static_cast<UINT32>(STS_HASWARNING));
 static_assert(feedback_flags(STS_TRANSFERRING,4)==static_cast<UINT32>(STS_HASWARNING));
@@ -162,6 +210,11 @@ static_assert(feedback_flags(STS_HASERROR|STS_EXCLUDED,4)==static_cast<UINT32>(S
 static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,5)==static_cast<UINT32>(STS_HASERROR|STS_HASWARNING));
 static_assert(feedback_flags(STS_HASWARNING|STS_HASERROR|STS_TRANSFERRING,6)==0);
 static_assert(feedback_flags(STS_HASWARNING|STS_EXCLUDED,6)==static_cast<UINT32>(STS_EXCLUDED));
+static_assert(feedback_flags(STS_TRANSFERRING,7)==static_cast<UINT32>(STS_HASWARNING));
+static_assert(feedback_flags(STS_NEEDSUPLOAD|STS_INCOMPLETE|STS_TRANSFERRING,2)==static_cast<UINT32>(STS_HASERROR));
+static_assert(feedback_flags(STS_NEEDSDOWNLOAD|STS_INCOMPLETE|STS_PAUSED,7)==static_cast<UINT32>(STS_HASWARNING|STS_PAUSED));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_TRANSFERRING,8)==static_cast<UINT32>(STS_HASWARNING));
+static_assert(feedback_flags(STS_HASERROR|STS_HASWARNING|STS_EXCLUDED,9)==static_cast<UINT32>(STS_HASERROR|STS_EXCLUDED));
 UINT32 existing_sync_flags(IPropertyStore* store){
     PropertyValue prior;
     check_hresult(store->GetValue(PKEY_SyncTransferStatus,&prior.value));
@@ -218,12 +271,13 @@ struct UpdatePidl {
 // The property store and its already resolved Shell item are both alive.
 // Obtain the desktop-relative PIDL from that item, not by parsing/opening a
 // second pathname. SHChangeNotify is advisory, not an Explorer display ACK.
-HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool changedStatus){
+HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool changedStatus,
+                               UINT flush=SHCNF_FLUSHNOWAIT){
     UpdatePidl pidl;
     const auto hr=item?SHGetIDListFromObject(item,&pidl.value):E_NOINTERFACE;
     const bool available=SUCCEEDED(hr)&&pidl.value;
     if(update_notification(available,0)==UpdateNotification::ItemIdList){
-        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|SHCNF_FLUSHNOWAIT,pidl.value,nullptr);
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_IDLIST|flush,pidl.value,nullptr);
         cs_shell_record_notification(0);
         // A property status transition can also change the visible containing
         // directory row. Clone the already resolved item PIDL; never parse a
@@ -244,7 +298,7 @@ HRESULT notify_property_update(IShellItem2* item,const wchar_t* path,bool change
     }
     auto display=shell_path(path);
     if(update_notification(false,display.size())==UpdateNotification::ShortPath){
-        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|SHCNF_FLUSHNOWAIT,display.c_str(),nullptr);
+        SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW|flush,display.c_str(),nullptr);
         cs_shell_record_notification(0);
         return S_OK;
     }
@@ -437,7 +491,7 @@ extern "C" int32_t cs_machine_owner_dir_qualified(const wchar_t* path,const wcha
             else return E_ACCESSDENIED;
         }
         return own&&system&&admin?S_OK:E_ACCESSDENIED;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_machine_shell_registration_count(uint32_t* count){
     if(!count)return E_INVALIDARG;*count=0;
@@ -545,7 +599,7 @@ extern "C" int32_t cs_machine_witness_context(wchar_t* baseOut,uint32_t baseCap,
         if(b.empty()||sid.empty()||b.size()>=baseCap||sid.size()>=sidCap)return E_INVALIDARG;
         memcpy(baseOut,b.c_str(),(b.size()+1)*sizeof(wchar_t));memcpy(sidOut,sid.c_str(),(sid.size()+1)*sizeof(wchar_t));
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 static bool valid_machine_generation(const wchar_t* text){
     if(!text)return false;
@@ -647,7 +701,7 @@ extern "C" int32_t cs_machine_removal_census_context(const wchar_t* expectedGene
         if(b.empty()||b.size()>=baseCap)return E_INVALIDARG;
         memcpy(baseOut,b.c_str(),(b.size()+1)*sizeof(wchar_t));
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 namespace {
 struct SearchPrerequisite {
@@ -699,6 +753,67 @@ constexpr int progress_commit_failure_class(HRESULT value){
 static_assert(progress_commit_failure_class(S_OK)==0);
 static_assert(progress_commit_failure_class(HRESULT_FROM_WIN32(ERROR_SERVICE_DISABLED))==1);
 static_assert(progress_commit_failure_class(E_ACCESSDENIED)==2);
+// A new local file can retain the pending arrows in the Status column
+// even though Explorer has our live byte vector. In that case also use
+// the optional, provider-owned custom slot for an upload meter. Never
+// interpret a visual hint as a receipt or as permission to change data.
+constexpr int upload_meter_id=9002;
+constexpr int upload_step(TransferPropertyProgress wire){
+    return wire.maximum?static_cast<int>(static_cast<uint64_t>(wire.current)*10/wire.maximum):-1;
+}
+static_assert(upload_step({100,49})==4&&upload_step({100,100})==10);
+static_assert(upload_step(transfer_property_progress(1ull<<32,1ull<<33,true))==5);
+// The initial 0/size tuple often leaves pending arrows in a cached view.
+// Wake the item at the first real bytes, the first whole percent, 5%, then
+// each tenth, and every 300 ms of continued progress within a band.
+// Never wait for Explorer or invalidate an entire view for a byte change.
+constexpr int paint_band(TransferPropertyProgress wire){
+    if(!wire.maximum||!wire.current)return -1;
+    const auto pct=static_cast<uint64_t>(wire.current)*100/wire.maximum;
+    return pct<1?0:pct<5?1:pct<10?5:static_cast<int>(pct/10)*10;
+}
+static_assert(paint_band({10000,0})==-1&&paint_band({10000,1})==0);
+static_assert(paint_band({100,1})==1&&paint_band({100,8})==5&&paint_band({100,15})==10);
+// An unflushed stream of ordinary samples can stay coalesced until F5.
+struct PaintPulse {
+    int band=-1;
+    uint32_t current=0,maximum=0;
+    ULONGLONG sent=0;
+    constexpr bool advance(TransferPropertyProgress wire,ULONGLONG now){
+        const auto next=paint_band(wire);
+        if(next<0){*this={};return false;}
+        if(next==band&&maximum==wire.maximum&&current<=wire.current&&
+           (current==wire.current||now-sent<300))return false;
+        *this={next,wire.current,wire.maximum,now};
+        return true;
+    }
+};
+static_assert([]{
+    PaintPulse pulse;
+    return !pulse.advance({1000,0},100) && pulse.advance({1000,1},110) &&
+        pulse.advance({1000,10},120) && !pulse.advance({1000,11},200) &&
+        pulse.advance({1000,15},420) && !pulse.advance({1000,15},900) &&
+        pulse.advance({1000,52},901) && !pulse.advance({0,0},902) &&
+        pulse.advance({1000,52},903);
+}());
+bool paint_milestone(const wchar_t* path,TransferPropertyProgress wire){
+    static std::mutex fence;
+    static std::map<std::wstring,PaintPulse,std::less<>> previous;
+    const auto now=GetTickCount64();
+    std::lock_guard guard(fence);
+    auto found=previous.find(path);
+    if(paint_band(wire)<0){
+        if(found!=previous.end())previous.erase(found);
+        return false;
+    }
+    if(found==previous.end()){
+        if(previous.size()>=512)previous.clear();
+        found=previous.try_emplace(path).first;
+    }
+    return found->second.advance(wire,now);
+}
+void upload_meter(IShellItem2* item,const wchar_t* path,int phase,UINT32 flags,
+                  TransferPropertyProgress wire,bool reconcile=false) noexcept;
 std::atomic<bool> g_progress_commit_service_disabled_reported{false};
 std::atomic<bool> g_progress_commit_other_reported{false};
 void report_progress_commit_failure(HRESULT value) noexcept {
@@ -729,94 +844,420 @@ extern "C" int32_t cs_shell_transfer_progress(const wchar_t* path,uint64_t compl
         check_hresult(InitPropVariantFromUInt64Vector(values,2,&progress.value));
         const UINT32 after=progress_flags(before,active!=0);
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
-        check_hresult(store->SetValue(transfer_progress_key,progress.value));
-        check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
-        const auto committed=store->Commit();
-        if(FAILED(committed)){report_progress_commit_failure(committed);return committed;}
-        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after));
-    }catch(...){return winrt::to_hresult();}
+        auto committed=store->SetValue(transfer_progress_key,progress.value);
+        if(SUCCEEDED(committed))committed=store->SetValue(PKEY_SyncTransferStatus,status.value);
+        if(SUCCEEDED(committed))committed=store->Commit();
+        // Custom and volatile stores are independent. One may be unavailable
+        // while the other can still render a provider-owned upload indicator.
+        upload_meter(item.get(),path,active,after,wire);
+        if(FAILED(committed)){
+            report_progress_commit_failure(committed);
+            (void)notify_property_update(item.get(),path,false,active?0:SHCNF_FLUSHNOWAIT);
+            return committed;
+        }
+        // Match CloudMirror's path invalidation for byte updates. Keep
+        // the existing long-name PIDL route and initial parent refresh.
+        const bool transition=parent_refresh_for_status(before,after);
+        const bool milestone=paint_milestone(path,wire);
+        if(active&&!transition&&!milestone){
+            auto display=shell_path(path);
+            if(update_notification(false,display.size())==UpdateNotification::ShortPath){
+                // Let Explorer coalesce ordinary byte samples. Forcing the
+                // shell notification queue to flush here wakes every handler.
+                SHChangeNotify(SHCNE_UPDATEITEM,SHCNF_PATHW,display.c_str(),nullptr);
+                cs_shell_record_notification(0);
+                return S_OK;
+            }
+        }
+        // Coalesce long-path byte samples just like the short-path branch.
+        return notify_property_update(item.get(),path,transition,
+                                      active&&!transition&&!milestone?0:SHCNF_FLUSHNOWAIT);
+    }catch(...){return shell_exception_code();}
 }
 // Standard Explorer state flags. Only call following verified provider
 // events; display failures must not change synchronization decisions.
 namespace {
-std::wstring conflict_warning_icon_resource(int state){
+// SyncTransferStatus drives progress but does not select Explorer's primary
+// error icon. LastSyncError/Warning live in the item's extrinsic store and
+// expect failing HRESULTs. Keep them separate from the Cloud Files in-sync bit.
+const UINT32 issue_error=static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_UNSUCCESSFUL));
+const UINT32 issue_warning=static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_IN_SYNC));
+const UINT32 issue_retry=static_cast<UINT32>(HRESULT_FROM_WIN32(ERROR_RETRY));
+
+// WinRT StorageFile excludes link formats. Work only with the Shell item
+// for the link itself. No target binding, execution or thumbnail lookup.
+bool shell_link_name(const wchar_t* path) noexcept{
+    const auto ext=std::wcsrchr(path,L'.');
+    return ext&&(!_wcsicmp(ext,L".lnk")||!_wcsicmp(ext,L".url")||!_wcsicmp(ext,L".wsh"));
+}
+bool owned_diagnostic_item(IShellItem2* item){
+    PropertyValue id;
+    if(item->GetProperty(PKEY_StorageProviderFullyQualifiedId,&id.value)!=S_OK||
+       id.value.vt!=VT_LPWSTR||!id.value.pwszVal||_wcsnicmp(id.value.pwszVal,L"CloudSync!",10)!=0)return false;
+    auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(id.value.pwszVal);
+    if(!info||!info.Path())return false;
+    const auto root=info.Path().Path();
+    return same_lifecycle_registration(info,root.c_str())&&cs_root_owned(root.c_str())==S_OK;
+}
+
+bool update_primary_issue(IShellItem2* item,int state,UINT32 flags) noexcept {
+    if(state==0||state==1||state==5)return false;
+    try{
+        if(!owned_diagnostic_item(item))return false;
+        winrt::com_ptr<IPropertyStore> store;
+        check_hresult(item->GetPropertyStore(static_cast<GETPROPERTYSTOREFLAGS>(
+            GPS_READWRITE|GPS_EXTRINSICPROPERTIESONLY),__uuidof(IPropertyStore),store.put_void()));
+        bool changed=false;
+        auto update=[&](const PROPERTYKEY& key,UINT32 value,bool error){
+            PropertyValue previous,next;
+            check_hresult(store->GetValue(key,&previous.value));
+            // Only remove values published by this provider. A different
+            // diagnostic may have arrived since the failing sync action.
+            if(previous.value.vt==VT_UI4){
+                const auto old=previous.value.ulVal;
+                if(old==value)return;
+                if(error?old!=issue_error:(old!=issue_retry&&old!=issue_warning))return;
+                if(old==issue_warning&&value==issue_retry)return;
+            }else if(previous.value.vt!=VT_EMPTY||value==0)return;
+            if(value)check_hresult(InitPropVariantFromUInt32(value,&next.value));
+            check_hresult(store->SetValue(key,next.value));
+            changed=true;
+        };
+        if(state==6||state==8)update(PKEY_LastSyncError,0,true);
+        if(state==6||state==9)update(PKEY_LastSyncWarning,0,false);
+        if(!(flags&STS_EXCLUDED)){
+            if(state==2)update(PKEY_LastSyncError,issue_error,true);
+            if(state==3||state==4||state==7)
+                update(PKEY_LastSyncWarning,state==7?issue_retry:issue_warning,false);
+        }
+        if(changed)check_hresult(store->Commit());
+        store=nullptr;
+        if(!(flags&(STS_HASERROR|STS_HASWARNING)))return false;
+        item->Update(nullptr);
+        PropertyValue projected;
+        const auto expected=(flags&STS_HASERROR)?STORAGEPROVIDERSTATE_ERROR:STORAGEPROVIDERSTATE_WARNING;
+        return item->GetProperty(PKEY_StorageProviderState,&projected.value)==S_OK&&
+            projected.value.vt==VT_UI4&&projected.value.ulVal==expected;
+    }catch(...){return false;}
+}
+
+// StorageProviderItemProperties::SetAsync replaces the complete custom
+// vector. Only diagnostics, exclusions and a standalone meter are ours.
+// A joint scope/processor vector is republished by its own verified writer.
+// Keep the standard transfer result even if custom state cannot be read.
+bool may_replace_legacy_badges(IShellItem2* item,bool& has_badges,bool* outside=nullptr,bool* upload=nullptr){
+    if(upload)*upload=false;
+    has_badges=false;
+    constexpr PROPERTYKEY states={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},120};
+    PropertyValue blob;
+    if(item->GetProperty(states,&blob.value)!=S_OK)return false;
+    if(blob.value.vt==VT_EMPTY||blob.value.vt==VT_NULL)return true;
+    const BYTE* bytes=nullptr;ULONG size=0;
+    if(blob.value.vt==(VT_VECTOR|VT_UI1)){
+        bytes=blob.value.caub.pElems;size=blob.value.caub.cElems;
+    }else if(blob.value.vt==VT_BLOB){
+        bytes=blob.value.blob.pBlobData;size=blob.value.blob.cbSize;
+    }
+    if(!bytes||!size||size>1024*1024)return false;
+    winrt::com_ptr<IPropertyStore> bag;
+    check_hresult(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),bag.put_void()));
+    auto persist=bag.try_as<IPersistSerializedPropStorage>();
+    if(!persist||persist->SetPropertyStorage(reinterpret_cast<PCUSERIALIZEDPROPSTORAGE>(bytes),size)!=S_OK)return false;
+    // A missing ID vector alone is not an empty store. Never replace a
+    // partial vector, a duplicate ID or a badge outside the legacy set.
+    PropertyValue ids,labels,icons;
+    auto read=[&](DWORD pid,PropertyValue& destination){
+        auto key=states;key.pid=pid;
+        return bag->GetValue(key,&destination.value)==S_OK;
+    };
+    if(!read(121,ids)||!read(122,labels)||!read(123,icons))return false;
+    auto count=[](const PROPVARIANT& value)->int{
+        if(value.vt==VT_EMPTY)return 0;
+        if(value.vt==VT_LPWSTR&&value.pwszVal&&*value.pwszVal)return 1;
+        if(value.vt!=(VT_VECTOR|VT_LPWSTR)||!value.calpwstr.pElems||
+            value.calpwstr.cElems==0||value.calpwstr.cElems>2)return -1;
+        for(ULONG i=0;i<value.calpwstr.cElems;++i)
+            if(!value.calpwstr.pElems[i]||!*value.calpwstr.pElems[i])return -1;
+        return static_cast<int>(value.calpwstr.cElems);
+    };
+    const int n=count(ids.value);
+    if(n<0||count(labels.value)!=n||count(icons.value)!=n)return false;
+    bool diagnostic=false,exclusion=false;
+    for(int i=0;i<n;++i){
+        const auto id=ids.value.vt==VT_LPWSTR?ids.value.pwszVal:ids.value.calpwstr.pElems[i];
+        if(!wcscmp(id,L"2")&&!diagnostic)diagnostic=true;
+        else if(n==1&&!wcscmp(id,L"9002")){
+            // A meter is always a standalone vector from this provider.
+            const std::wstring_view icon=icons.value.vt==VT_LPWSTR?icons.value.pwszVal:icons.value.calpwstr.pElems[i];
+            const auto pos=icon.find_last_of(L"\\/");
+            const auto name=pos==std::wstring_view::npos?icon:icon.substr(pos+1);
+            constexpr std::wstring_view prefix=L"CloudSyncDesktop.exe,-";
+            if(!name.starts_with(prefix)||name.size()!=prefix.size()+3)return false;
+            auto code=name.substr(prefix.size());
+            if(!((code.substr(0,2)==L"25"&&code[2]>=L'0'&&code[2]<=L'9')||code==L"260"))return false;
+            if(upload)*upload=true;
+        }
+        else if(!wcscmp(id,L"9001")&&!exclusion){
+            exclusion=true;
+            const auto label=labels.value.vt==VT_LPWSTR?labels.value.pwszVal:labels.value.calpwstr.pElems[i];
+            if(outside)*outside=!wcscmp(label,L"未在同步范围内");
+        }
+        else return false;
+    }
+    has_badges=n!=0;
+    return true;
+}
+// Remember only successful writes. A transient lookup/store failure must
+// not suppress another sample at the same percentage or the terminal clear.
+// The per-path badge fence serializes a write with its acknowledgement.
+bool meter_change(const wchar_t* path,int step,bool ack=false){
+    static std::mutex fence;
+    static std::map<std::wstring,int,std::less<>> levels;
+    std::lock_guard lock(fence);
+    const auto found=levels.find(path);
+    if(!ack)return found==levels.end()?step>=0&&step<100:found->second!=step;
+    if(step<0){if(found!=levels.end())levels.erase(found);}
+    else if(found!=levels.end())found->second=step;
+    else{
+        if(levels.size()>=512)levels.clear();
+        levels.emplace(path,step);
+    }
+    return true;
+}
+
+std::wstring upload_resource(int step){
+    wchar_t module[32768]{};
+    const auto n=GetModuleFileNameW(nullptr,module,32768);
+    if(!n||n>=32768)return {};
+    auto desktop=std::filesystem::path(module).parent_path()/L"CloudSyncDesktop.exe";
+    const auto attrs=GetFileAttributesW(desktop.c_str());
+    // A standalone CLI need not have the companion desktop icon resources.
+    if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&FILE_ATTRIBUTE_DIRECTORY))return {};
+    return desktop.wstring()+L",-"+std::to_wstring(250+step);
+}
+
+// Serialize competing badge changes only for paths in the same stripe.
+// A late meter update must not erase a diagnostic or a processor vector.
+std::mutex& badge_fence(const wchar_t* path){
+    static std::mutex fences[64];
+    return fences[std::hash<std::wstring_view>{}(path)%64];
+}
+void upload_meter(IShellItem2* item,const wchar_t* path,int phase,UINT32 flags,
+                  TransferPropertyProgress wire,bool reconcile) noexcept {
+    try{
+        if(phase==1||shell_link_name(path))return;
+        const UINT32 blocked=STS_HASERROR|STS_HASWARNING|STS_EXCLUDED|STS_PAUSED;
+        const int band=phase==2&&!(flags&blocked)?paint_band(wire):-1;
+        const int step=band<0?-1:upload_step(wire);
+        if(!meter_change(path,band)&&!reconcile)return;
+        const auto attrs=GetFileAttributesW(path);
+        if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&FILE_ATTRIBUTE_DIRECTORY))return;
+        std::lock_guard guard(badge_fence(path));
+        bool any=false,meter=false;
+        if(!may_replace_legacy_badges(item,any,nullptr,&meter))return;
+        if((any&&!meter)||(step<0&&!meter)){
+            meter_change(path,-1,true);
+            return;
+        }
+        if(!owned_diagnostic_item(item))return;
+        std::vector<StorageProviderItemProperty> properties;
+        if(step>=0){
+            auto resource=upload_resource(step);
+            if(resource.empty())return;
+            StorageProviderItemProperty prop;
+            prop.Id(upload_meter_id);
+            prop.IconResource(resource);
+            const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+            const auto percent=static_cast<uint64_t>(wire.current)*100/wire.maximum;
+            const std::wstring label=step==10?
+                (zh?L"上传完成，正在核对":L"Uploaded, verifying"):
+                (zh?L"正在上传 ":L"Uploading ")+(percent?std::to_wstring(percent):std::wstring(L"<1"))+L"%";
+            prop.Value(label);
+            properties.push_back(prop);
+        }
+        auto file=StorageFile::GetFileFromPathAsync(shell_path(path)).get();
+        auto view=winrt::single_threaded_vector<StorageProviderItemProperty>(std::move(properties)).GetView();
+        StorageProviderItemProperties::SetAsync(file,view).get();
+        meter_change(path,band,true);
+    }catch(...){
+        // A display failure must never suppress native progress or affect
+        // upload authorization, the verified result, or the next sync.
+    }
+}
+std::wstring sync_badge_icon_resource(int state){
     wchar_t module[32768]{};
     auto n=GetModuleFileNameW(nullptr,module,32768);
     if(n&&n<32768){
         auto desktop=std::filesystem::path(module).parent_path()/L"CloudSyncDesktop.exe";
         if(GetFileAttributesW(desktop.c_str())!=INVALID_FILE_ATTRIBUTES){
-            return desktop.wstring()+(state==2?L",-232":L",-233");
+            return desktop.wstring()+(state==1?L",-231":state==2?L",-232":state==7?L",-234":L",-233");
         }
     }
+    if(state==1)return L"CloudSyncDesktop.exe,-231";
     return state==2?L"imageres.dll,-98":L"imageres.dll,-84";
 }
+// Write PKEY_StorageProviderCustomStates (pid 120) directly to the item's
+// extrinsic store for link items (.lnk/.url/.wsh) without calling WinRT
+// StorageFile::GetFileFromPathAsync, which rejects or resolves shortcuts.
+void write_link_custom_states(IShellItem2* item,
+    const std::vector<std::pair<std::wstring,std::pair<std::wstring,std::wstring>>>& entries){
+    if(!owned_diagnostic_item(item))return;
+    winrt::com_ptr<IPropertyStore> store;
+    check_hresult(item->GetPropertyStore(static_cast<GETPROPERTYSTOREFLAGS>(
+        GPS_READWRITE|GPS_EXTRINSICPROPERTIESONLY),__uuidof(IPropertyStore),store.put_void()));
+    constexpr PROPERTYKEY custom_states_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},120};
+    if(entries.empty()){
+        PROPVARIANT empty{};
+        check_hresult(store->SetValue(custom_states_key,empty));
+        check_hresult(store->Commit());
+        return;
+    }
+    PropertyValue fqid;
+    check_hresult(item->GetProperty(PKEY_StorageProviderFullyQualifiedId,&fqid.value));
+    if(fqid.value.vt!=VT_LPWSTR||!fqid.value.pwszVal||!*fqid.value.pwszVal)return;
+    winrt::com_ptr<IPropertyStore> mem;
+    check_hresult(PSCreateMemoryPropertyStore(__uuidof(IPropertyStore),mem.put_void()));
+    PropertyValue fq_val,ids_val,vals_val,icons_val,blob_val;
+    check_hresult(InitPropVariantFromString(fqid.value.pwszVal,&fq_val.value));
+    std::vector<PCWSTR> ids,vals,icons;
+    ids.reserve(entries.size());vals.reserve(entries.size());icons.reserve(entries.size());
+    for(const auto& e:entries){
+        ids.push_back(e.first.c_str());
+        vals.push_back(e.second.first.c_str());
+        icons.push_back(e.second.second.c_str());
+    }
+    check_hresult(InitPropVariantFromStringVector(ids.data(),static_cast<ULONG>(ids.size()),&ids_val.value));
+    check_hresult(InitPropVariantFromStringVector(vals.data(),static_cast<ULONG>(vals.size()),&vals_val.value));
+    check_hresult(InitPropVariantFromStringVector(icons.data(),static_cast<ULONG>(icons.size()),&icons_val.value));
+    constexpr PROPERTYKEY custom_fqid_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},119};
+    constexpr PROPERTYKEY custom_ids_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},121};
+    constexpr PROPERTYKEY custom_vals_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},122};
+    constexpr PROPERTYKEY custom_icons_key={{0xFCEFF153,0xE839,0x4CF3,{0xA9,0xE7,0xEA,0x22,0x83,0x20,0x94,0xB8}},123};
+    check_hresult(mem->SetValue(custom_fqid_key,fq_val.value));
+    check_hresult(mem->SetValue(custom_ids_key,ids_val.value));
+    check_hresult(mem->SetValue(custom_vals_key,vals_val.value));
+    check_hresult(mem->SetValue(custom_icons_key,icons_val.value));
+    auto persist=mem.try_as<IPersistSerializedPropStorage>();
+    if(!persist)return;
+    SERIALIZEDPROPSTORAGE* raw=nullptr;
+    DWORD bytes=0;
+    check_hresult(persist->GetPropertyStorage(&raw,&bytes));
+    struct FreeBlob{SERIALIZEDPROPSTORAGE* p;~FreeBlob(){if(p)CoTaskMemFree(p);}} freeBlob{raw};
+    if(!raw||!bytes)return;
+    check_hresult(InitPropVariantFromBuffer(raw,bytes,&blob_val.value));
+    check_hresult(store->SetValue(custom_states_key,blob_val.value));
+    check_hresult(store->Commit());
+}
+}
+// Moving a file can drop STS_EXCLUDED while the property vector follows it.
+// Probe only our own scope label. No sync state write for an unrelated file.
+extern "C" int32_t cs_shell_outside_badge(const wchar_t* path){
+    try{
+        if(!path||!*path)return E_INVALIDARG;
+        PropertyApartment apartment;
+        winrt::com_ptr<IShellItem2> item;
+        auto store=volatile_properties(path,&item);
+        bool has=false,outside=false;
+        return may_replace_legacy_badges(item.get(),has,&outside)&&outside?S_OK:S_FALSE;
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
     try{
         if(!path||!*path)return E_INVALIDARG;
-        if(state<0||state>6)return E_INVALIDARG;
+        if(state<0||state>12)return E_INVALIDARG;
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
         const UINT32 before=existing_sync_flags(store.get());
         const UINT32 after=feedback_flags(before,state);
-        if((state>=1&&state<=4)||state==6){
+        if(state==12&&before==after){
+            // A stale byte vector can outlive STS_TRANSFERRING. Do not
+            // rewrite properties on already clean directories.
+            PropertyValue progress;
+            if(SUCCEEDED(store->GetValue(transfer_progress_key,&progress.value))&&
+               (progress.value.vt==VT_EMPTY||progress.value.vt==VT_NULL))
+                return notify_property_update(item.get(),path,false);
+        }
+        if((state>=1&&state<=4)||state>=6){
             PropertyValue cleared;
             UINT64 zero[]{0,0};
-            check_hresult(InitPropVariantFromUInt64Vector(zero,2,&cleared.value));
-            check_hresult(store->SetValue(transfer_progress_key,cleared.value));
+            // A store may reject the optional byte tuple. Still end the
+            // transfer and publish the authoritative severity flags.
+            if(SUCCEEDED(InitPropVariantFromUInt64Vector(zero,2,&cleared.value)))
+                (void)store->SetValue(transfer_progress_key,cleared.value);
         }
         PropertyValue status;
         check_hresult(InitPropVariantFromUInt32(after,&status.value));
         check_hresult(store->SetValue(PKEY_SyncTransferStatus,status.value));
         check_hresult(store->Commit());
-        if(state>=1&&state<=6){
-            // Best-effort custom Explorer Status column badge for Excluded / Conflict / Pending / Error / Clear.
-            // Never let a WinRT/Shell failure break the primary PKEY_SyncTransferStatus update.
+        if(state==10||state==0)
+            upload_meter(item.get(),path,0,after,{},state==10);
+        if(state>=1&&state!=10&&state!=12){
+            const DWORD attrs=GetFileAttributesW(path);
+            const bool is_link=shell_link_name(path)&&attrs!=INVALID_FILE_ATTRIBUTES&&!(attrs&FILE_ATTRIBUTE_DIRECTORY);
+            const bool primary=update_primary_issue(item.get(),state,after);
+            const bool show_issue=!primary&&!(after&STS_EXCLUDED)&&(after&(STS_HASERROR|STS_HASWARNING));
+            // A primary warning can leave Explorer's previous green check
+            // cached. Republish the empty legacy vector in that case. A
+            // second warning icon would duplicate the updated primary.
+            const bool refresh_warning=primary&&!(after&STS_HASERROR)&&(after&STS_HASWARNING);
+            const bool publish=(after&STS_EXCLUDED)||show_issue||refresh_warning;
+            // Never erase an unrelated badge vector.
             try{
-                const DWORD attrs=GetFileAttributesW(path);
-                if(attrs!=INVALID_FILE_ATTRIBUTES){
-                    winrt::Windows::Storage::IStorageItem storageItem{nullptr};
-                    if((attrs&FILE_ATTRIBUTE_DIRECTORY)!=0){
-                        storageItem=winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(path).get();
-                    }else{
-                        storageItem=winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(path).get();
-                    }
-                    if(storageItem){
-                        std::vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty> props;
-                        if(state==1||(state==6&&(after&STS_EXCLUDED)!=0)){
-                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
-                            prop.Id(9001);
-                            prop.Value(L"已排除");
-                            prop.IconResource(L"imageres.dll,-5306");
-                            props.push_back(prop);
-                        }else if(state==3){
-                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
-                            prop.Id(2);
-                            prop.Value(L"同步冲突");
-                            prop.IconResource(conflict_warning_icon_resource(3));
-                            props.push_back(prop);
-                        }else if(state==4){
-                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
-                            prop.Id(2);
-                            prop.Value(L"待核对");
-                            prop.IconResource(conflict_warning_icon_resource(4));
-                            props.push_back(prop);
-                        }else if(state==2){
-                            winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
-                            prop.Id(2);
-                            prop.Value(L"同步错误");
-                            prop.IconResource(conflict_warning_icon_resource(2));
-                            props.push_back(prop);
+                std::lock_guard guard(badge_fence(path));
+                bool has_badges=false;
+                if(attrs!=INVALID_FILE_ATTRIBUTES&&may_replace_legacy_badges(item.get(),has_badges)&&(publish||has_badges)){
+                    if(is_link){
+                        std::vector<std::pair<std::wstring,std::pair<std::wstring,std::wstring>>> entries;
+                        if(state==1||(after&STS_EXCLUDED)!=0){
+                            entries.emplace_back(L"9001",std::make_pair(
+                                std::wstring(state==11?L"未在同步范围内":L"已排除"),
+                                sync_badge_icon_resource(1)));
                         }
-                        auto view=winrt::single_threaded_vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty>(std::move(props)).GetView();
-                        winrt::Windows::Storage::Provider::StorageProviderItemProperties::SetAsync(storageItem,view).get();
+                        if(show_issue){
+                            const bool severe=(after&STS_HASERROR)!=0;
+                            entries.emplace_back(L"2",std::make_pair(
+                                std::wstring(severe?L"同步错误":state==7?L"同步暂时中断":state==4?L"待核对":L"同步冲突"),
+                                sync_badge_icon_resource(severe?2:state)));
+                        }
+                        write_link_custom_states(item.get(),entries);
+                    }else{
+                        const auto displayPath=shell_path(path);
+                        winrt::Windows::Storage::IStorageItem storageItem{nullptr};
+                        if((attrs&FILE_ATTRIBUTE_DIRECTORY)!=0){
+                            storageItem=winrt::Windows::Storage::StorageFolder::GetFolderFromPathAsync(displayPath).get();
+                        }else{
+                            storageItem=winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(displayPath).get();
+                        }
+                        if(storageItem){
+                            std::vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty> props;
+                            if(state==1||(after&STS_EXCLUDED)!=0){
+                                winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                                prop.Id(9001);
+                                prop.Value(state==11?L"未在同步范围内":L"已排除");
+                                prop.IconResource(sync_badge_icon_resource(1));
+                                props.push_back(prop);
+                            }
+                            if(show_issue){
+                                // A retry cannot demote an outstanding blocking error.
+                                const bool severe=(after&STS_HASERROR)!=0;
+                                winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                                prop.Id(2);
+                                prop.Value(severe?L"同步错误":state==7?L"同步暂时中断":state==4?L"待核对":L"同步冲突");
+                                prop.IconResource(sync_badge_icon_resource(severe?2:state));
+                                props.push_back(prop);
+                            }
+                            auto view=winrt::single_threaded_vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty>(std::move(props)).GetView();
+                            winrt::Windows::Storage::Provider::StorageProviderItemProperties::SetAsync(storageItem,view).get();
+                        }
                     }
                 }
+            }catch(winrt::hresult_error const& e){
+                if(is_link)std::fprintf(stderr,"CloudSync: link custom state write failed (0x%08lx).\n",static_cast<unsigned long>(e.code()));
             }catch(...){}
         }
-        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after)||state==3||state==6);
-    }catch(...){return winrt::to_hresult();}
+        return notify_property_update(item.get(),path,parent_refresh_for_status(before,after)||(state>=1&&state!=10&&state!=12));
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value){
     try{
@@ -829,7 +1270,7 @@ extern "C" int32_t cs_shell_read_sync_flags(const wchar_t* path,uint32_t* value)
         if(status.value.vt!=VT_UI4)return S_FALSE;
         *value=status.value.ulVal;
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t* completed,uint64_t* total,int* active){
     try{
@@ -865,7 +1306,7 @@ extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t* path,uint64_t*
         if(!valid_transfer_property_progress(maximum,current))return E_INVALIDARG;
         *completed=current;*total=maximum;*active=1;
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration,int32_t* fallback_safe,int32_t* retry_safe){
     if(!fallback_safe||!retry_safe)return E_INVALIDARG;
@@ -937,7 +1378,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
                 std::fprintf(stderr,"CloudSync Explorer existing WinRT registration mismatch (%s)\n",stage);
                 return E_ACCESSDENIED;
             }catch(...){
-                const auto hr=winrt::to_hresult();
+                const auto hr=shell_exception_code();
                 std::fprintf(stderr,"CloudSync Explorer existing WinRT registration error (%s): 0x%08lx\n",
                              stage,static_cast<unsigned long>(hr.value));
                 return hr;
@@ -1033,7 +1474,7 @@ extern "C" int32_t cs_shell_register_with_outcome(const wchar_t* root,const uint
         }
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
-    catch(...){return winrt::to_hresult();}
+    catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity,uint32_t len,int32_t new_scope_registration){
     int32_t fallback_safe=0,retry_safe=0;
@@ -1041,7 +1482,7 @@ extern "C" int32_t cs_shell_register(const wchar_t* root,const uint8_t* identity
 }
 extern "C" int32_t cs_shell_registered(const wchar_t* root){
     try{return registry_root(root_id(root),root)?S_OK:S_FALSE;}
-    catch(...){return winrt::to_hresult();}
+    catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_unregister(const wchar_t* root){
     try{
@@ -1084,11 +1525,11 @@ extern "C" int32_t cs_shell_unregister(const wchar_t* root){
                 std::fprintf(stderr,"CloudSync Explorer unregister failed at stage (%s)\n",stage);
                 result=e.code();
             }
-            catch(...){result=winrt::to_hresult();}
+            catch(...){result=shell_exception_code();}
         });
         worker.join();
         return result;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 namespace {
 std::string utf8_from_wide(std::wstring_view w){
@@ -1152,7 +1593,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
         bool reg_present=false;
         int32_t reg_hr=S_OK;
         try{reg_present=registry_root(id,root);}
-        catch(...){reg_hr=winrt::to_hresult();}
+        catch(...){reg_hr=shell_exception_code();}
         const int32_t cf_owned_hr=cs_root_owned(root);
         const int32_t cf_absent_hr=cs_sync_root_definitely_absent(root);
 
@@ -1170,7 +1611,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
                 by_id_ver=info.Version().c_str();
                 for(auto const& d:info.StorageProviderItemPropertyDefinitions())by_id_props.push_back(d.Id());
             }else{by_id_hr=HRESULT_FROM_WIN32(ERROR_NOT_FOUND);}
-        }catch(...){by_id_hr=winrt::to_hresult();}
+        }catch(...){by_id_hr=shell_exception_code();}
 
         bool by_folder_found=false;int32_t by_folder_hr=S_OK;
         std::wstring by_folder_id,by_folder_path;
@@ -1184,7 +1625,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
                 if(info.Path())by_folder_path=info.Path().Path().c_str();
                 for(auto const& d:info.StorageProviderItemPropertyDefinitions())by_folder_props.push_back(d.Id());
             }else{by_folder_hr=HRESULT_FROM_WIN32(ERROR_NOT_FOUND);}
-        }catch(...){by_folder_hr=winrt::to_hresult();}
+        }catch(...){by_folder_hr=shell_exception_code();}
 
         std::string json="{";
         json+="\"expected_id\":"+json_string(id)+",";
@@ -1208,7 +1649,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
         json+="\"by_folder_property_ids\":"+format_int_list(by_folder_props);
         json+="}";
         return write_json_buffer(json,out,cap,written);
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 #include "joint_readback_shape.h"
 
@@ -1300,7 +1741,7 @@ extern "C" int32_t cs_shell_read_joint_custom_states(const wchar_t* root,const w
         json+="]";
         if(json.size()>cap)return S_FALSE; // malformed/oversized, not a transient read
         return write_json_buffer(json,out,cap,written);
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_read_item_properties(const wchar_t* path,uint8_t* out,uint32_t cap,uint32_t* written){
     try{
@@ -1381,6 +1822,6 @@ extern "C" int32_t cs_shell_read_item_properties(const wchar_t* path,uint8_t* ou
         json+="\"custom_states\":"+states_json;
         json+="}";
         return write_json_buffer(json,out,cap,written);
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 #include "shell_joint_v3_production.inc"

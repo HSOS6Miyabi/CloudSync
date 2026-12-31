@@ -200,7 +200,7 @@ impl DavPutStage {
         let s = self.scope.clone();
         Box::pin(async move {
             let file_scope = s.clone();
-            tokio::task::spawn_blocking(move || -> FsResult<()> {
+            crate::transfer::dispatch::indexed(move || -> FsResult<()> {
                 if !o.write || o.read || o.append {
                     return Err(FsError::NotImplemented);
                 }
@@ -287,12 +287,11 @@ impl DavPutStage {
             .lock()
             .map_err(|_| anyhow::anyhow!("DAV stage lock poisoned"))?;
         ensure!(i.flushed && !i.failed, "DAV stage not completely flushed");
-        let mut stage = i.stage.take().context("DAV stage absent")?;
+        let stage = i.stage.take().context("DAV stage absent")?;
         drop(i);
         verify_private_stage(&s.w, &stage)?;
         stage.file.sync_all()?;
-        stage.file.seek(SeekFrom::Start(0))?;
-        let manifest = manifest(&mut stage.file)?;
+        let manifest = manifest(cloudsync_transfer_io::file::input(&stage.file)?)?;
         ensure!(
             manifest.valid() && manifest.size == stage.file.metadata()?.len(),
             "DAV stage manifest extent differs"
@@ -326,7 +325,7 @@ impl DavStagedFile {
     fn write_owned(&self, mut data: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
         let s = self.scope.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            crate::transfer::dispatch::indexed(move || {
                 s.mutation(|stage, body_bytes| {
                     let _reserve = s.gate.lock().map_err(|_| FsError::GeneralFailure)?;
                     verify_private_stage(&s.w, stage).map_err(|_| FsError::Forbidden)?;
@@ -344,15 +343,19 @@ impl DavStagedFile {
                     let requested = previous.max(end);
                     s.check_growth(previous, requested)
                         .map_err(|_| FsError::InsufficientStorage)?;
+                    let mut output = cloudsync_transfer_io::file::Writer::new(&stage.file, end - count)
+                        .map_err(FsError::from)?;
                     while data.has_remaining() {
                         let chunk = data.chunk();
                         if chunk.is_empty() {
                             return Err(FsError::GeneralFailure);
                         }
                         let n = chunk.len();
-                        stage.file.write_all(chunk).map_err(FsError::from)?;
+                        output.write_all(chunk).map_err(FsError::from)?;
                         data.advance(n);
                     }
+                    // Positional writes leave the DAV seek cursor unchanged.
+                    stage.file.seek(SeekFrom::Start(end)).map_err(FsError::from)?;
                     *body_bytes = body_bytes
                         .checked_add(count)
                         .ok_or(FsError::TooLarge)?;
@@ -384,7 +387,7 @@ impl DavFile for DavStagedFile {
     fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
         let s = self.scope.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            crate::transfer::dispatch::indexed(move || {
                 s.mutation(|stage, _| stage.file.seek(pos).map_err(FsError::from))
             })
             .await
@@ -394,7 +397,7 @@ impl DavFile for DavStagedFile {
     fn flush(&mut self) -> FsFuture<'_, ()> {
         let s = self.scope.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
+            crate::transfer::dispatch::indexed(move || {
                 let mut i = s.inner.lock().map_err(|_| FsError::GeneralFailure)?;
                 if i.failed || i.flushed {
                     return Err(FsError::GeneralFailure);
@@ -489,7 +492,8 @@ impl DavPutStage {
         if !matches!(response.status(), StatusCode::CREATED | StatusCode::NO_CONTENT) {
             return Ok(DavPutHandled::Rejected(response));
         }
-        let stage = self.finish_after_handler(response.status())?;
+        let status = response.status();
+        let stage = crate::transfer::dispatch::indexed(move || self.finish_after_handler(status)).await??;
         let mut response = response;
         response.headers_mut().remove(axum::http::header::ETAG);
         response
@@ -696,7 +700,7 @@ fn prepare_dav_publish_candidate(
     verify_private_stage(&s.w, &stage.stage)?;
     let target_path = s.w.path(&stage.name)?;
     #[cfg(windows)]
-    let (mut out, expected_security) = {
+    let (out, expected_security) = {
         use crate::managed_local_security as sec;
         if stage.old.exists() {
             let old_file = open_live_readonly_nofollow(&target_path)?;
@@ -724,7 +728,7 @@ fn prepare_dav_publish_candidate(
         }
     };
     #[cfg(unix)]
-    let (mut out, expected_security) = {
+    let (out, expected_security) = {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let (expected_uid, expected_gid, mode) = if stage.old.exists() {
             let old_file = open_live_readonly_nofollow(&target_path)?;
@@ -766,7 +770,7 @@ fn prepare_dav_publish_candidate(
         )
     };
     #[cfg(not(any(windows, unix)))]
-    let (mut out, expected_security) = (
+    let (out, expected_security) = (
         OpenOptions::new()
             .read(true)
             .write(true)
@@ -775,22 +779,34 @@ fn prepare_dav_publish_candidate(
         DavTargetSecurity::Other,
     );
 
+    // SAFETY: both DAV candidate constructors create a fresh, exclusive
+    // FILE_FLAG_OVERLAPPED handle which has never been bound to a port.
+    #[cfg(windows)]
+    let out = unsafe { cloudsync_transfer_io::file::Exclusive::from_overlapped(out) }?;
     let copied = (|| -> Result<()> {
-        stage.stage.file.seek(SeekFrom::Start(0))?;
         let limit = stage
             .manifest
             .size
             .checked_add(1)
             .context("DAV publish candidate size overflow")?;
-        let n = std::io::copy(&mut (&mut stage.stage.file).take(limit), &mut out)?;
+        #[cfg(windows)]
+        let mut writer = out.writer();
+        #[cfg(not(windows))]
+        let mut writer = cloudsync_transfer_io::file::Writer::new(&out, 0)?;
+        let mut source = cloudsync_transfer_io::file::input(&stage.stage.file)?.take(limit);
+        let n = std::io::copy(&mut source, &mut writer)?;
+        drop(writer);
         ensure!(
             n == stage.manifest.size,
             "DAV publish candidate copy length mismatch"
         );
         out.sync_all()?;
-        out.seek(SeekFrom::Start(0))?;
+        #[cfg(windows)]
+        let reader = out.reader();
+        #[cfg(not(windows))]
+        let reader = cloudsync_transfer_io::file::Reader::new(&out, 0)?;
         let mut h = blake3::Hasher::new();
-        let verified = std::io::copy(&mut (&mut out).take(limit), &mut h)?;
+        let verified = std::io::copy(&mut std::io::BufReader::with_capacity(128 * 1024, reader).take(limit), &mut h)?;
         ensure!(
             verified == stage.manifest.size
                 && h.finalize().to_hex().as_str() == stage.manifest.hash
@@ -1059,13 +1075,22 @@ pub(super) async fn handle_dav_put(
         }
     };
 
-    let stage = match DavPutStage::new(
-        s.w.clone(),
-        s.storage.clone(),
-        s.staging_gate.clone(),
-        &name,
-        old_actual,
-    ) {
+    // Construction rehashes the live predecessor, just like open and finish.
+    let owner = s.clone();
+    let prepare = crate::transfer::dispatch::indexed(move || {
+        DavPutStage::new(
+            owner.w.clone(),
+            owner.storage.clone(),
+            owner.staging_gate.clone(),
+            &name,
+            old_actual,
+        )
+    });
+    let stage = match prepare.await {
+        Err(e) => return internal(e).into_response(),
+        Ok(result) => result,
+    };
+    let stage = match stage {
         Ok(stage) => stage,
         Err(e) => {
             drop(guard);
@@ -1089,7 +1114,7 @@ pub(super) async fn handle_dav_put(
         DavPutHandled::Staged { stage, response } => (stage, response),
     };
 
-    let committed = tokio::task::spawn_blocking(move || {
+    let committed = crate::transfer::dispatch::indexed(move || {
         let _guard = guard;
         commit_dav_put_stage(&s, completed, &epoch, &old_indexed)
     })
@@ -1131,8 +1156,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn dav_put_detached_partial_and_rejected_complete_preserve_live_bytes() -> Result<()> {
+    #[test]
+    fn dav_put_detached_partial_and_rejected_complete_preserve_live_bytes() -> Result<()> {
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, dav_put_detached_partial_and_rejected_complete_preserve_live_bytes_run())
+    }
+
+    async fn dav_put_detached_partial_and_rejected_complete_preserve_live_bytes_run() -> Result<()> {
         let t = tempfile::tempdir()?;
         let root = t.path().join("root");
         let state = t.path().join("state");
@@ -1202,8 +1231,12 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn dav_put_original_handler_conditions_and_body_completion_stay_unpublished() -> Result<()> {
+    #[test]
+    fn dav_put_original_handler_conditions_and_body_completion_stay_unpublished() -> Result<()> {
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, dav_put_original_handler_conditions_and_body_completion_stay_unpublished_run())
+    }
+
+    async fn dav_put_original_handler_conditions_and_body_completion_stay_unpublished_run() -> Result<()> {
         let t = tempfile::tempdir()?;
         let root = t.path().join("root");
         let state = t.path().join("state");

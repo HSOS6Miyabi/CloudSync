@@ -369,7 +369,7 @@ async fn thumbnail_with(server: Server, q: Thumbnail) -> Response {
                 let worker_mapping=(*mapping).clone();
                 let file_id=mapping.file_id;
                 let workspace=server.w.clone();let relative=version.path.clone();let expected_entry=before.clone();
-                let task=tokio::task::spawn_blocking(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
+                let task=crate::transfer::dispatch::spawn(move || -> Result<Option<wps365_sdk::CloudThumbnail>>{
                     let current=||worker.thumbnail_mapping_is_current(&workspace,&relative,&expected_entry,&worker_mapping);
                     job.admit()?;
                     if !current(){return Ok(None)}
@@ -447,7 +447,7 @@ async fn properties_with(server: Server, q: Thumbnail) -> Response {
     let worker = service.clone();
     let group_id = mapping.group_id;
     let file_id = mapping.file_id;
-    let outcome = tokio::task::spawn_blocking(move || worker.fetch_properties(group_id, file_id)).await;
+    let outcome = crate::transfer::dispatch::spawn(move || worker.fetch_properties(group_id, file_id)).await;
     match outcome {
         Ok(Ok(props)) => {
             if !version_is_current(&server, &version, &before).await {

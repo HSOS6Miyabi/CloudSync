@@ -9,6 +9,19 @@ struct Args{
     command:Command,
     #[arg(long,env="CLOUDSYNC_DESKTOP_PROFILE",global=true,hide=true)]
     desktop_profile:Option<String>,
+    /// Append a suffix on remote files, e.g. exe=csy,msi=csy. Local names stay unchanged.
+    #[arg(long,global=true)]
+    extension_map:Option<String>,
+    /// Maximum number of independent physical files in flight.
+    #[arg(long,global=true,value_parser=clap::value_parser!(u32).range(1..=8))]
+    parallel_files:Option<u32>,
+    /// Maximum concurrent transport parts per independently addressable file.
+    #[arg(long,global=true,value_parser=clap::value_parser!(u32).range(1..=16))]
+    file_threads:Option<u32>,
+    #[arg(long,global=true,default_value_t=32,value_parser=clap::value_parser!(u32).range(1..=4096))]
+    thread_threshold_mib:u32,
+    #[arg(long,global=true,default_value_t=4,value_parser=clap::value_parser!(u32).range(2..=16))]
+    thread_growth:u32,
     #[arg(long,env="CLOUDSYNC_TOKEN",hide_env_values=true,global=true)]
     token:Option<String>,
 }
@@ -68,6 +81,8 @@ enum Command{
     /// Explicitly clear stuck unconfirmed WPS upload-revision or remote-namespace records while stopped.
     WpsPendingClear{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,
         #[arg(long,default_value="all-unconfirmed")]kind:String,
+        /// Require an unchanged batch from wps-pending-inspect.
+        #[arg(long)]review_digest:Option<String>,
         #[arg(long)]confirm_user_decision:bool},
     /// Explicit opt-in P5 controlled WPS path-policy and remote encrypted preview-pack commands.
     #[cfg(windows)]
@@ -85,7 +100,7 @@ enum Command{
     #[command(hide=true)]
     WpsOriginalRecoveryCapabilities,
     #[command(hide=true)]
-    NativeTransferAdvisoryCapabilities,
+    NativeTransferAdvisoryCapabilities{#[arg(long,hide=true)]iocp:bool},
     /// Edit an already registered disconnected Direct profile through a local bounded stdin/stdout session.
     #[cfg(windows)]
     DirectSelection{#[arg(long)]profile:String},
@@ -249,7 +264,7 @@ enum Command{
         /// Exit after the first client disconnects (tests); the desktop uses reconnect mode.
         #[arg(long)]once:bool,
     },
-    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy,#[arg(long,hide=true)]desktop_advisory_v2_pipe_handle:Option<usize>,#[arg(long,hide=true)]desktop_advisory_v2_generation:Option<String>},
+    Client{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]server:String,#[arg(long)]once:bool,#[arg(long)]cloud_files:bool,#[arg(long,default_value="sse",value_parser=["sse","websocket","poll"])]notify:String,#[arg(long,default_value_t=5)]interval:u64,#[arg(long,default_value_t=8,value_parser=clap::value_parser!(u32).range(1..=32))]parallelism:u32,#[arg(long,value_enum,default_value="allow")]pause_hydration:cloudsync::pause_hydration::Policy,#[arg(long,hide=true)]desktop_advisory_v2_pipe_handle:Option<usize>,#[arg(long,hide=true)]desktop_advisory_v2_generation:Option<String>,#[arg(long,hide=true)]desktop_advisory_v2_iocp:bool},
 }
 
 #[derive(Subcommand)]
@@ -552,6 +567,8 @@ enum ManagedLocalCommand{
     ProcessorPolicyGet{#[arg(long)]target:Option<String>},
     /// Create or update one per-subfolder or per-file preprocessor rule with revision CAS.
     ProcessorPolicySetRule{
+        /// Zstd 1..22, Gzip 1..9, 0 for algorithm default, -1 to inherit.
+        #[arg(long,allow_negative_numbers=true)]compression_level:Option<i8>,
         #[arg(long)]expected_revision:u64,
         #[arg(long,default_value_t=0)]expected_split_revision:u64,
         #[arg(long)]kind:String,
@@ -575,6 +592,8 @@ enum ManagedLocalCommand{
     },
     /// Update workspace default preprocessor settings with revision CAS.
     ProcessorPolicySetDefault{
+        /// Zstd 1..22, Gzip 1..9, 0 for algorithm default.
+        #[arg(long,allow_negative_numbers=true)]compression_level:Option<i8>,
         #[arg(long)]expected_revision:u64,
         #[arg(long,default_value_t=0)]expected_split_revision:u64,
         #[arg(long)]compression:String,
@@ -593,6 +612,8 @@ enum WorkspaceProcessorPolicyCommand{
     #[command(alias="inspect")]
     Get{#[arg(long)]target:Option<String>},
     SetRule{
+        /// Zstd 1..22, Gzip 1..9, 0 for algorithm default, -1 to inherit.
+        #[arg(long,allow_negative_numbers=true)]compression_level:Option<i8>,
         #[arg(long)]expected_revision:u64,
         #[arg(long,default_value_t=0)]expected_split_revision:u64,
         #[arg(long)]kind:String,
@@ -616,6 +637,8 @@ enum WorkspaceProcessorPolicyCommand{
         #[arg(long)]target:Option<String>,
     },
     SetDefault{
+        /// Zstd 1..22, Gzip 1..9, 0 for algorithm default.
+        #[arg(long,allow_negative_numbers=true)]compression_level:Option<i8>,
         #[arg(long)]expected_revision:u64,
         #[arg(long,default_value_t=0)]expected_split_revision:u64,
         #[arg(long)]compression:String,
@@ -789,13 +812,25 @@ enum ResticCommand{
         #[arg(long,default_value_t=120)]max_delay_seconds:u64,
         #[arg(long,default_value_t=30)]min_interval_seconds:u64},
 }
-fn main()->Result<()>{
+fn main()->Result<std::process::ExitCode>{
     // clap's generated subcommand tree for this large CLI needs more stack
     // than the 1 MiB Windows main-thread default in debug builds. Run the
     // real entry point on a dedicated thread with a generous, fixed stack.
     let stack_size=32*1024*1024;
     let result=std::thread::Builder::new().name("cloudsync-main".into()).stack_size(stack_size).spawn(run)?.join();
-    match result{Ok(r)=>r,Err(_)=>Err(anyhow::anyhow!("main thread panicked"))}
+    match result{
+        Ok(Ok(()))=>Ok(std::process::ExitCode::SUCCESS),
+        Ok(Err(error))=>{
+            if let Some(reason)=error.downcast_ref::<cloudsync::server::WpsMediaHold>(){
+                // Only the media companion returns these bounded statuses.
+                // Neither an owner path nor raw SQLite diagnostics reach the desktop.
+                eprintln!("{reason}");
+                return Ok(std::process::ExitCode::from(*reason as u8))
+            }
+            Err(error)
+        }
+        Err(_)=>Err(anyhow::anyhow!("main thread panicked"))
+    }
 }
 /// GUI saved-card admission only; standalone storage-test callers retain the
 /// prior contract when this optional marker is absent.
@@ -878,9 +913,58 @@ mod saved_card_test_guard_tests{
         assert_eq!(saved_card_test_guard("wps",false,None).unwrap(),false);
     }
 }
+// The two explicit retirement actions only handle ordinary content. A saved
+// but inactive content key must never be loaded into the retirement child.
+// Strip only the in-memory copy, then require the SDK to prove that no path
+// uses a transform before marking the profile retired. The recovery worker
+// still verifies the original index fingerprint and account binding.
+#[cfg(windows)]
+fn ordinary_wps_retirement_config(mut config:cloudsync::remote_store::Config)->Result<cloudsync::remote_store::Config>{
+    ensure!(config.backend=="wps","existing WPS configuration required");
+    for key in ["transform_crypt_password","transform_crypt_password2"]{
+        config.credentials.remove(key);
+        config.options.remove(key);
+    }
+    let policy=wps365_sdk::TransformPolicyV2::from_options(&config.options,&config.credentials)?;
+    ensure!(!policy.any_active(),"WPS local recovery requires untransformed content");
+    Ok(config)
+}
+#[cfg(all(windows,test))]
+#[test]
+fn retirement_ignores_dormant_key_references_but_rejects_active_transforms()->Result<()>{
+    let mut saved=cloudsync::remote_store::Config{
+        backend:"wps".into(),options:Default::default(),credentials:Default::default(),
+    };
+    for (key,letter) in [("cookie","a"),("transform_crypt_password","b"),("transform_crypt_password2","c")]{
+        saved.credentials.insert(key.into(),format!("CLOUDSYNC_UI_STORAGE_{}",letter.repeat(32)));
+    }
+    let plain=ordinary_wps_retirement_config(saved.clone())?;
+    assert_eq!(plain.credentials.len(),1);
+    assert_eq!(plain.credentials["cookie"],saved.credentials["cookie"]);
+    for (key,value) in [
+        ("transform_encrypt","true"),("transform_compress","gzip"),
+        ("transform_rules",r#"[{"kind":"directory","path":"Team","patch":{"encrypt":true}}]"#),
+        ("transform_rules",r#"[{"kind":"file","path":"Team/a","patch":{"compress":"zstd"}}]"#),
+        ("transform_rules","invalid"),
+    ]{
+        let mut changed=saved.clone();
+        changed.options.insert(key.into(),value.into());
+        assert!(ordinary_wps_retirement_config(changed).is_err());
+    }
+    Ok(())
+}
 fn run()->Result<()>{
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
+    if let Some(raw) = &a.extension_map {
+        ensure!(matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}
+            |Command::GoogleDrive{..}|Command::OneDrive{..}),
+            "this storage mode does not expose reversible ordinary object names");
+        cloudsync::extension_rules::configure(raw)?;
+    }
+    let limits=cloudsync::transfer::Limits::default();
+    cloudsync::transfer::configure(a.parallel_files.map_or(limits.files,|n|n as usize),
+        a.file_threads.map_or(limits.threads_per_file,|n|n as usize),a.thread_threshold_mib,a.thread_growth)?;
     #[cfg(windows)]
     if let Command::DirectS3ProcessorV2Inspect{root,state,storage,journal_state,catalog_state,physical_state,scope_digest,inspect}=&a.command{
         ensure!(*inspect&&a.desktop_profile.is_none()&&a.token.is_none(),"physical-v2 readonly inspection requires isolated explicit inspect CLI");
@@ -939,8 +1023,8 @@ fn run()->Result<()>{
         else{println!("{}",serde_json::to_string_pretty(&out)?);}
         return Ok(());
     }
-    if let Command::WpsPendingClear{root,state,kind,confirm_user_decision}=&a.command{
-        let out=cloudsync::wps::sync::clear_pending_reconciliation(root,state,kind,*confirm_user_decision)?;
+    if let Command::WpsPendingClear{root,state,kind,confirm_user_decision,review_digest}=&a.command{
+        let out=cloudsync::wps::sync::clear_reviewed_pending_reconciliation(root,state,kind,*confirm_user_decision,review_digest.as_deref())?;
         println!("{}",serde_json::to_string(&out)?);
         return Ok(());
     }
@@ -981,14 +1065,16 @@ fn run()->Result<()>{
     // lease (which can create registry metadata), without changing the valid
     // registry-before-provider ownership sequence.
     let mut prequalified_desktop_advisory=None;
-    if let Command::Client{root,state,server,once,interval,pause_hydration,desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation,..}=&a.command{
+    if let Command::Client{root,state,server,once,interval,pause_hydration,desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation,desktop_advisory_v2_iocp,..}=&a.command{
         ensure!(*interval>0,"invalid interval");
         ensure!(!*once||*pause_hydration==cloudsync::pause_hydration::Policy::Allow,"pause hydration policy is for a connected watch; --once retains its explicit behavior");
         prequalified_desktop_advisory=match (*desktop_advisory_v2_pipe_handle,desktop_advisory_v2_generation.as_deref()){
-            (None,None)=>None,
+            (None,None) if !*desktop_advisory_v2_iocp=>None,
             (Some(handle),Some(generation))=>{
                 ensure!(a.desktop_profile.is_some()&&!*once,"native desktop advisory pipe is for a paired desktop watch");
-                Some(cloudsync::client::qualify_desktop_advisory_v2(handle,generation)?)
+                let pipe=cloudsync::client::qualify_desktop_advisory_v2(handle,generation)?;
+                ensure!(pipe.overlapped()==*desktop_advisory_v2_iocp,"unexpected native advisory I/O mode");
+                Some(pipe)
             }
             _=>anyhow::bail!("native desktop advisory pipe requires both handle and generation"),
         };
@@ -1020,8 +1106,10 @@ fn run()->Result<()>{
     if matches!(&a.command,Command::WpsStartupStopCapabilities){
         println!("{{\"wps_startup_stop_pipe_v1\":{}}}",cfg!(windows));return Ok(());
     }
-    if matches!(&a.command,Command::NativeTransferAdvisoryCapabilities){
-        if cfg!(windows){
+    if let Command::NativeTransferAdvisoryCapabilities{iocp}=&a.command{
+        if cfg!(windows)&&*iocp{
+            println!(r#"{{"native_transfer_advisory_v2":true,"max_frame":8192,"max_active":64,"iocp":true}}"#);
+        }else if cfg!(windows){
             println!(r#"{{"native_transfer_advisory_v2":true,"max_frame":8192,"max_active":64}}"#);
         }else{
             println!(r#"{{"native_transfer_advisory_v2":false}}"#);
@@ -1074,8 +1162,7 @@ fn run()->Result<()>{
     #[cfg(windows)]
     if let Command::WorkspaceRemoveLocal{profile,root,state,storage,recovery_parent}=&a.command{
         ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
-        let config=cloudsync::remote_store::Config::read(storage)?;
-        ensure!(config.backend=="wps","WPS local recovery requires existing WPS configuration");
+        let config=ordinary_wps_retirement_config(cloudsync::remote_store::Config::read(storage)?)?;
         let registry=cloudsync::workspaces::Registry::user()?;
         // A previous retirement/unknown cleanup is never implicitly replayed.
         let recovery_target=registry.prepare_wps_recovery_target(profile,root,state,recovery_parent)?;
@@ -1093,8 +1180,7 @@ fn run()->Result<()>{
     #[cfg(windows)]
     if let Command::WorkspaceFinishRetiredKeepLocal{profile,root,state,storage}=&a.command{
         ensure!(a.desktop_profile.as_ref().is_none_or(|current|current==profile),"workspace profile binding changed");
-        let config=cloudsync::remote_store::Config::read(storage)?;
-        ensure!(config.backend=="wps","existing WPS configuration required");
+        let config=ordinary_wps_retirement_config(cloudsync::remote_store::Config::read(storage)?)?;
         cloudsync::workspaces::Registry::user()?.finish_retired_wps_keep_local(profile,root,state,
             |record|cloudsync::wps::sync::finish_retired_wps_keep_local(record,&config))?;
         println!("{}",serde_json::json!({"schema":1,"profile":profile,"status":"retired","local_files_preserved":true,"remote_mutations":false}));
@@ -1182,10 +1268,11 @@ fn run()->Result<()>{
         use cloudsync::managed_local_profile::processor_policy_control as ppc;
         let out=match command{
             WorkspaceProcessorPolicyCommand::Get{target}=>ppc::workspace_explorer_policy_get_with_storage(root,state,storage.as_deref(),target.as_deref())?,
-            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,split_threshold_mib,split_part_mib,target}=>{
+            WorkspaceProcessorPolicyCommand::SetRule{expected_revision,expected_split_revision,kind,path,compression,compression_level,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,split_threshold_mib,split_part_mib,target}=>{
                 let resolved_threshold=ppc::resolve_split_byte_arg(*threshold_bytes,*split_threshold_mib,"split threshold")?;
                 let resolved_part=ppc::resolve_split_byte_arg(*part_bytes,*split_part_mib,"split part size")?;
                 ppc::workspace_explorer_policy_set_rule_with_storage(root,state,storage.as_deref(),ppc::ProcessorRuleEditInput{
+                    compression_level:*compression_level,
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     kind:ppc::parse_rule_kind(kind)?,
@@ -1199,7 +1286,7 @@ fn run()->Result<()>{
             WorkspaceProcessorPolicyCommand::RemoveRule{expected_revision,expected_split_revision,kind,path,target}=>{
                 ppc::workspace_explorer_policy_remove_rule_with_storage(root,state,storage.as_deref(),*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
             }
-            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,split_threshold_mib,split_part_mib,target}=>{
+            WorkspaceProcessorPolicyCommand::SetDefault{expected_revision,expected_split_revision,compression,compression_level,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,split_threshold_mib,split_part_mib,target}=>{
                 let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
                 let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
                 let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
@@ -1207,6 +1294,7 @@ fn run()->Result<()>{
                 let resolved_part=ppc::resolve_split_byte_arg(*part_bytes,*split_part_mib,"split part size")?;
                 let sp=match ppc::SplitChoice::parse(split,resolved_threshold,resolved_part)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
                 ppc::workspace_explorer_policy_set_default_with_storage(root,state,storage.as_deref(),ppc::ProcessorDefaultEditInput{
+                    compression_level:*compression_level,
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     compression:comp,
@@ -1308,9 +1396,10 @@ fn run()->Result<()>{
             ManagedLocalCommand::PreviewCapabilities=>cloudsync::managed_local_profile::ManagedSession::open(state)?.packed_preview_capabilities()?,
             ManagedLocalCommand::NativePreviewDeploymentStatus=>cloudsync::managed_local_profile::ManagedSession::open(state)?.native_preview_deployment_status()?,
             ManagedLocalCommand::ProcessorPolicyGet{target}=>cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_get(target.as_deref())?,
-            ManagedLocalCommand::ProcessorPolicySetRule{expected_revision,expected_split_revision,kind,path,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            ManagedLocalCommand::ProcessorPolicySetRule{expected_revision,expected_split_revision,kind,path,compression,compression_level,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_rule_with_pack(ppc::ProcessorRuleEditInput{
+                    compression_level:*compression_level,
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     kind:ppc::parse_rule_kind(kind)?,
@@ -1325,13 +1414,14 @@ fn run()->Result<()>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_remove_rule(*expected_revision,*expected_split_revision,ppc::parse_rule_kind(kind)?,path,target.as_deref())?
             },
-            ManagedLocalCommand::ProcessorPolicySetDefault{expected_revision,expected_split_revision,compression,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
+            ManagedLocalCommand::ProcessorPolicySetDefault{expected_revision,expected_split_revision,compression,compression_level,content_crypt,pack,self_preview,split,threshold_bytes,part_bytes,target}=>{
                 use cloudsync::managed_local_profile::processor_policy_control as ppc;
                 let comp=match ppc::CompressionChoice::parse(compression)?{ppc::CompressionChoice::Set(c)=>c,ppc::CompressionChoice::Inherit=>anyhow::bail!("default compression cannot be inherit")};
                 let crypt=ppc::TriBoolChoice::parse(content_crypt)?.into_option().ok_or_else(||anyhow::anyhow!("default content_crypt cannot be inherit"))?;
                 let prev=ppc::TriBoolChoice::parse(self_preview)?.into_option().ok_or_else(||anyhow::anyhow!("default self_preview cannot be inherit"))?;
                 let sp=match ppc::SplitChoice::parse(split,*threshold_bytes,*part_bytes)?{ppc::SplitChoice::Set(s)=>s,ppc::SplitChoice::Inherit=>anyhow::bail!("default split cannot be inherit")};
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.processor_policy_set_default_with_pack(ppc::ProcessorDefaultEditInput{
+                    compression_level:*compression_level,
                     expected_revision:*expected_revision,
                     expected_split_revision:*expected_split_revision,
                     compression:comp,
@@ -1422,7 +1512,7 @@ fn run()->Result<()>{
         Command::PauseHydrationCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsStartupStopCapabilities=>unreachable!("reported before backend initialization"),
         Command::WpsOriginalRecoveryCapabilities=>unreachable!("reported before backend initialization"),
-        Command::NativeTransferAdvisoryCapabilities=>unreachable!("reported before backend initialization"),
+        Command::NativeTransferAdvisoryCapabilities{..}=>unreachable!("reported before backend initialization"),
         #[cfg(windows)]
         Command::DirectSelection{..}=>unreachable!("handled before ordinary workspace initialization"),
         #[cfg(windows)]
@@ -1439,6 +1529,10 @@ fn run()->Result<()>{
             if personal_space {
                 let group = cloudsync::wps::ops::personal_probe_group(&config, &folder)?;
                 config.options.insert("folders".into(), format!("{group}:0"));
+            }
+            #[cfg(windows)]
+            if matches!(mode.as_str(),"check-exe"|"sync-exe") {
+                return cloudsync::wps::sync::probe_executable_sync(&config,&folder,mode=="sync-exe");
             }
             if mode=="sync-large" {
                 cloudsync::wps::sync::probe_sync_large(&config,&folder)?;
@@ -1538,7 +1632,7 @@ fn run()->Result<()>{
             let epoch=index.start_recovery_history(&workspace)?;
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
-        Command::Server{root,state,listen,unix_socket,pipe,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none()&&pipe.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode,pipe};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;tokio::runtime::Runtime::new()?.block_on(s.run(options,Duration::from_secs(interval)))},
+        Command::Server{root,state,listen,unix_socket,pipe,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none()&&pipe.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode,pipe};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,s.run(options,Duration::from_secs(interval)))},
         Command::Restic{storage,command}=>{
             use cloudsync::restic as r;
             let config=cloudsync::remote_store::Config::read(&storage)?;
@@ -1701,6 +1795,7 @@ fn run()->Result<()>{
                     cloudsync::wps::WpsSync::open_reported_with_pause_hydration(&root,&state,&config,pause_hydration)?
                 };
                 startup::desktop_stop_checkpoint()?;
+                cloudsync::sync_protocol::connection_checkpoint("watch");
                 let synchronized=startup::step(Stage::Synchronization,||{if once{sync.sync(true)}else{sync.run(Duration::from_secs(interval))}});
                 if let Err(error)=synchronized{
                     if report_seed_only_failure{println!("WPS SEED ONLY FAILURE {}",sync.seed_only_failure_payload(&error));seed_only_failure_reported=true;}
@@ -1833,7 +1928,9 @@ fn run()->Result<()>{
             register(&root,&state,"native",cloud_files)?;
             let mut c=Client::open_with_pause_hydration(&root,&state,server,token,cloud_files,pause_hydration)?;
             if let Some(pipe)=prequalified_desktop_advisory.take(){let _=c.install_desktop_advisory_v2(pipe);}
-            c.set_parallelism(parallelism as usize)?;
+            c.set_parallelism(a.file_threads.unwrap_or(parallelism) as usize)?;
+            use cloudsync::transfer::{Capabilities,Method};
+            Capabilities{files:true,upload:Method::Chunks,download:Method::Chunks}.publish();
             if once{c.sync_once(true)?;}else{c.run(Duration::from_secs(interval),&notify)?;}
             #[cfg(windows)]
             if cloud_files&&!cloudsync::cloud::owned_root(&root)?{detached()?;}
@@ -2101,7 +2198,7 @@ fn managed_processor_rule_cli_is_additive_explicit_and_cas_bound(){
  let with_mib_rule=Args::try_parse_from(["cloudsync","processor-policy","--root","fixture-root","--state","fixture-state","set-rule","--expected-revision","1","--kind","directory","--path","Docs","--split","openlist","--split-threshold-mib","128","--split-part-mib","16"]).unwrap();
  assert!(matches!(with_mib_rule.command,Command::ProcessorPolicy{command:WorkspaceProcessorPolicyCommand::SetRule{split_threshold_mib:Some(128),split_part_mib:Some(16),..},..}));
  let usage_state=Args::try_parse_from(["cloudsync","storage-usage","--storage","s3.json","--root","fixture-root","--state","fixture-state","--json"]).unwrap();
- assert!(matches!(usage_state.command,Command::StorageUsage(ref u) if u.state.as_deref()==Some(Path::new("fixture-state"))));
+ assert!(matches!(usage_state.command,Command::StorageUsage(ref u) if u.state.as_deref()==Some(std::path::Path::new("fixture-state"))));
   }).expect("start processor CLI parser fixture").join().expect("processor CLI parser fixture panicked");
 }
 

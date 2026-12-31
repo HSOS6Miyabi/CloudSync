@@ -399,7 +399,7 @@ HRESULT run_supervised_candidate(const OwnerApprovedWorker& policy,HANDLE verifi
         add(L"TMP",profile_temp);
         add(L"WINDIR",windows);
         environment.push_back(L'\0');
-        STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);si.lpAttributeList=attributes.p;
+        STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);si.StartupInfo.dwFlags=STARTF_FORCEOFFFEEDBACK;si.lpAttributeList=attributes.p;
         phase=kPhaseCreate;
         PROCESS_INFORMATION pi{};
         if(!CreateProcessW(executable.c_str(),command.data(),nullptr,nullptr,TRUE,

@@ -9,6 +9,7 @@ use super::{
 use crate::{
     remote_store::Config,
     sync_protocol::{self, ItemKind},
+    sync_decision::{Choice, Item as ReviewItem, MissingChoice, Review},
     sync_runtime::{
         classify_missing_side, ControlFiles, MissingSideAction, RetryBackoff, ThreeWayDeletePolicy,
     },
@@ -36,6 +37,35 @@ pub struct Sync {
     local: Local,
     delete_local: bool,
     delete_remote: bool,
+}
+
+fn upload_file(disk: &Local, drive: &Drive, remote: &Remote, path: &str, entry: &Entry) -> Result<Item> {
+    let mut file = disk.stage(path, entry)?;
+    let mut progress = crate::transfer::FileProgress::start(
+        disk.root_path(), path, true, entry.size, Some(&entry.local_id),
+    );
+    let name = match remote.get(path) {
+        Some(item)=>std::borrow::Cow::Borrowed(item.name.as_str()),
+        None=>crate::extension_rules::plain_file(split(path).1)?,
+    };
+    let item = drive.upload_observed(
+        parent_id(drive, remote, path)?, &name, remote.get(path), &mut file,
+        &mut |position| progress.position(position),
+    ).with_context(|| format!("upload {path}"))?;
+    disk.verify_file(path, entry)?;
+    progress.complete();
+    Ok(item)
+}
+
+fn receive_file(disk: &Local, drive: &Drive, path: &str, old: Option<&Entry>, item: &Item) -> Result<Entry> {
+    let mut progress = crate::transfer::FileProgress::start(
+        disk.root_path(), path, false, item.size, old.map(|e| e.local_id.as_str()),
+    );
+    let received = disk.receive(path, old, (item.modified != 0).then_some(item.modified),
+        |out| drive.download(item, 0, item.size, &mut progress.writer(out)),
+    ).with_context(|| format!("download {path}"))?;
+    progress.complete();
+    Ok(received)
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -222,7 +252,7 @@ impl Sync {
             (1..=86400).contains(&interval),
             "OneDrive interval must be 1..86400 seconds"
         );
-        let (local_tx, local_rx) = std::sync::mpsc::sync_channel(1);
+        let (local_tx, mut local_rx) = crate::observer::wake_channel();
         let observer = if once {
             None
         } else {
@@ -237,6 +267,7 @@ impl Sync {
             }
         };
         let controls = ControlFiles::new(&self.state.workspace.state);
+        let mut review = Review::default();
         let mut backoff = RetryBackoff::new(Duration::from_secs(300));
         let mut paused = false;
         let mut last_error = false;
@@ -254,12 +285,13 @@ impl Sync {
             }
             if !paused {
                 controls.take_sync(false)?;
-                while local_rx.try_recv().is_ok() {}
+                local_rx.clear();
                 if let Some(obs) = &observer {
                     let _ = obs.take(false);
                 }
                 sync_protocol::emit_sync_start();
-                match self.sync_once() {
+                if !once { review.begin(&self.state.workspace.root,&self.state.workspace.state,observer.as_ref()); }
+                match self.sync_review(&mut review) {
                     Ok(()) => {
                         last_error = false;
                         backoff.record_ok();
@@ -284,15 +316,14 @@ impl Sync {
             let start = Instant::now();
             while start.elapsed() < wait_budget
                 && !controls.stop_pending()?
-                && (paused || !controls.sync_pending()?)
+                && (paused || (!review.requested() && !controls.sync_pending()?))
                 && controls.pause_active()? == paused
             {
-                let signaled = local_rx.recv_timeout(Duration::from_millis(250)).is_ok();
+                let signaled = local_rx.wait(Duration::from_millis(250));
                 if signaled && !paused && (!last_error || start.elapsed() >= Duration::from_secs(2))
                 {
-                    while local_rx.try_recv().is_ok() {}
-                    crate::observer::debounce_wakeup(
-                        &local_rx,
+                    local_rx.clear();
+                    local_rx.debounce(
                         crate::observer::LOCAL_DEBOUNCE,
                         crate::observer::LOCAL_DEBOUNCE_MAX,
                         || {
@@ -314,15 +345,26 @@ impl Sync {
     }
 
     pub fn sync_once(&mut self) -> Result<()> {
+        self.sync_review(&mut Review::default())
+    }
+
+    fn sync_review(&mut self, review: &mut Review) -> Result<()> {
         self.state.workspace.verify()?;
         let rules = crate::exclusions::Rules::read(&self.state.workspace.state)?;
+        use crate::transfer::{Capabilities,Method};
+        Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
+        let _shell_results=rules.publish_shell_scope(&self.state.workspace.state,None);
         let prior = self.state.snapshot.as_ref();
         let mut snapshot = self.drive.delta(prior)?;
+        snapshot.map_file_names(prior)?;
         let mut remote = snapshot.paths(&self.drive.root_id)?;
         let mut old = prior
             .map(|s| s.paths(&self.drive.root_id))
             .transpose()?
             .unwrap_or_default();
+        if let Some(prior) = prior {
+            old.extend(prior.review_base.clone());
+        }
         let mut local = self.local.scan_included(&rules)?;
         // An unmounted volume can leave an empty directory at the same path.
         // Check the committed identities before a resync can clear the baseline.
@@ -338,8 +380,12 @@ impl Sync {
         if snapshot.resync_upload {
             // Graph requests that all divergent local copies be preserved,
             // even those equal to the previously committed baseline.
-            old.clear();
-            baseline.clear();
+            if review.active() {
+                baseline.retain(|p,_|!local.contains_key(p) && remote.contains_key(p));
+            } else {
+                old.clear();
+                baseline.clear();
+            }
         }
         baseline.retain(|path, _| !rules.excludes(path));
         old.retain(|path, _| baseline.contains_key(path));
@@ -454,6 +500,28 @@ impl Sync {
             delete_local: self.delete_local,
             delete_empty_dirs: true,
         };
+        let mut decisions = BTreeMap::new();
+        if review.active() {
+            for path in &paths {
+                if local.contains_key(path) { continue; }
+                if let Some(choice) = review.ancestor(path) {
+                    decisions.insert(path.clone(),choice);
+                    continue;
+                }
+                let (Some(item),Some(prior)) = (remote.get(path),baseline.get(path)) else {continue};
+                let prefix = format!("{path}/");
+                let children = if item.folder {
+                    remote.range(prefix.clone()..).take_while(|(p,_)|p.starts_with(&prefix)).count()
+                } else {0};
+                let blocked = if snapshot.resync_upload || !old.get(path).is_some_and(|last|
+                    last.id==item.id && last.etag==item.etag && last.parent_id==item.parent_id) { "changed" }
+                    else if children > 0 { "nonempty" }
+                    else if item.folder && ignored.iter().any(|(p,_)|p.starts_with(&prefix)) { "outside-scope" }
+                    else { "" };
+                let choice = review.missing(path,&(item,prior,old.get(path)),!item.folder,children,blocked,self.delete_remote)?;
+                decisions.insert(path.clone(),choice);
+            }
+        }
         let mut retire = HashSet::new();
         let mut recycle = HashSet::new();
         let mut retain_local_missing = HashSet::new();
@@ -481,6 +549,20 @@ impl Sync {
                 ) {
                     continue;
                 }
+            }
+            if let Some(choice) = decisions.get(path) {
+                match choice {
+                    MissingChoice::Hold => {
+                        retain_local_missing.insert(path.clone());
+                        required.insert(split(path).0.to_owned());
+                    }
+                    MissingChoice::Remove => { recycle.insert(path.clone()); }
+                    MissingChoice::Restore => {
+                        required.insert(split(path).0.to_owned());
+                        need_local.insert(split(path).0.to_owned());
+                    }
+                }
+                continue;
             }
             if !snapshot.resync_upload {
                 if l.is_some() && l == prev && r.is_none() {
@@ -550,7 +632,65 @@ impl Sync {
         }
         let mut next = Files::new();
         let mut persisted_retained_remote_missing = BTreeSet::new();
-        for path in &paths {
+        let mut workers=crate::transfer::FileBatches::default();
+        let mut remaining=paths.iter().peekable();
+        let file_limit=crate::transfer::limits().files;
+        while let Some(path)=remaining.next(){
+            // Reconciliation and directory effects are barriers. Only plain
+            // uploads/downloads can run together, each on a distinct leaf.
+            let direction=|p:&str|->Option<bool>{
+                if retire.contains(p)||recycle.contains(p)||retain_local_missing.contains(p)
+                    ||retain_remote_missing.contains(p)||decisions.contains_key(p){return None;}
+                let left=local.get(p);
+                let right=remote.get(p);
+                let prior=baseline.get(p);
+                if left.is_some_and(|e|e.folder)||right.is_some_and(|e|e.folder){return None;}
+                match (left,right) {
+                    (Some(_),None)=>Some(true),
+                    (None,Some(_))=>Some(false),
+                    (Some(entry),Some(item))=>{
+                        let unchanged=old.get(p).is_some_and(|base|same_content(base,item));
+                        match (Some(entry)==prior,unchanged){
+                            (true,false)=>Some(false),
+                            (false,true)=>Some(true),
+                            _=>None,
+                        }
+                    }
+                    _=>None,
+                }
+            };
+            if let Some(upload)=direction(path).filter(|_|file_limit>1){
+                let mut batch=vec![(path,upload)];
+                while batch.len()<file_limit{
+                    let Some(&candidate)=remaining.peek() else{break};
+                    let Some(send)=direction(candidate) else{break};
+                    batch.push((candidate,send));
+                    remaining.next();
+                }
+                let disk=&self.local;
+                let drive=&self.drive;
+                let results=workers.run(batch,|(p,send)|{
+                    if send{
+                        let entry=&local[p];
+                        let item=upload_file(disk,drive,&remote,p,entry)?;
+                        Ok((p,entry.clone(),Some(item)))
+                    }else{
+                        let item=&remote[p];
+                        let entry=receive_file(disk,drive,p,local.get(p),item)?;
+                        Ok((p,entry,None))
+                    }
+                })?;
+                for result in results{
+                    let (p,entry,uploaded)=result?;
+                    let action=if let Some(item)=uploaded{
+                        remote.insert(p.clone(),item);
+                        "upload"
+                    }else{"download"};
+                    sync_protocol::emit_activity(p,action,ItemKind::File,entry.size,now_unix_secs());
+                    next.insert(p.clone(),entry);
+                }
+                continue;
+            }
             if retire.contains(path) || recycle.contains(path) {
                 continue;
             }
@@ -561,6 +701,9 @@ impl Sync {
                 continue;
             }
             if retain_local_missing.contains(path) {
+                if let Some(prior) = old.get(path).filter(|_| r.is_some()) {
+                    snapshot.review_base.insert(path.clone(),prior.clone());
+                }
                 if let Some(prev) = baseline.get(path) {
                     next.insert(path.clone(), prev.clone());
                 }
@@ -611,19 +754,43 @@ impl Sync {
             let unchanged = r
                 .zip(old.get(path))
                 .is_some_and(|(new, old)| same_content(old, new));
+            let mut choice = None;
+            if let (Some(entry), Some(item)) = (l, r) {
+                if review.active() && !unchanged && previous != Some(entry) {
+                    let fp = self.state.workspace.path(path)?;
+                    let stamp = std::fs::symlink_metadata(&fp)?.modified()?.duration_since(UNIX_EPOCH).ok();
+                    let data = ReviewItem::capture(&(entry,item,previous,old.get(path),stamp),
+                        stamp.map_or(0,|d|d.as_secs()),item.modified,entry.size,item.size)?;
+                    if item.size == entry.size && !review.already_compared(path,&data) {
+                        let mut hash = blake3::Hasher::new();
+                        self.drive.download(item,0,item.size,&mut hash)?;
+                        self.local.verify_file(path,entry)?;
+                        if hash.finalize().to_hex().as_str()==entry.hash {
+                            next.insert(path.clone(),entry.clone());
+                            crate::cloud::shell_clear_warning(&fp);
+                            continue;
+                        }
+                    }
+                    choice = review.file(path,data)?;
+                    if choice.is_none() {
+                        if let (Some(prior),Some(last)) = (previous,old.get(path)) {
+                            next.insert(path.clone(),prior.clone());
+                            snapshot.review_base.insert(path.clone(),last.clone());
+                        }
+                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
+                        crate::cloud::notify_sync_result(&fp);
+                        continue;
+                    }
+                    let live = self.drive.get(&item.id)?.context("OneDrive conflict target missing")?;
+                    ensure!(live.id==item.id && live.etag==item.etag && live.parent_id==item.parent_id
+                        && live.name==item.name && !live.folder, "OneDrive conflict changed");
+                    self.local.verify_file(path,entry)?;
+                }
+            }
             let entry = match (l, r) {
                 (Some(entry), Some(_)) if unchanged && Some(entry) == previous => entry.clone(),
-                (Some(entry), _) if r.is_none() || unchanged => {
-                    let mut source = self.local.stage(path, entry)?;
-                    let item = self
-                        .drive
-                        .upload(
-                            parent_id(&self.drive, &remote, path)?,
-                            split(path).1,
-                            r,
-                            &mut source,
-                        )
-                        .with_context(|| format!("upload {path}"))?;
+                (Some(entry), _) if r.is_none() || unchanged || choice==Some(Choice::Local) => {
+                    let item = upload_file(&self.local, &self.drive, &remote, path, entry)?;
                     remote.insert(path.clone(), item);
                     sync_protocol::emit_activity(
                         path,
@@ -634,7 +801,7 @@ impl Sync {
                     );
                     entry.clone()
                 }
-                (Some(entry), Some(item)) if Some(entry) != previous => {
+                (Some(entry), Some(item)) if Some(entry) != previous && choice!=Some(Choice::Remote) => {
                     let merged = self.merge(path, entry, item)?;
                     sync_protocol::emit_activity(
                         path,
@@ -646,15 +813,7 @@ impl Sync {
                     merged
                 }
                 (_, Some(item)) => {
-                    let received = self
-                        .local
-                        .receive(
-                            path,
-                            l,
-                            (item.modified != 0).then_some(item.modified),
-                            |out| self.drive.download(item, 0, item.size, out),
-                        )
-                        .with_context(|| format!("download {path}"))?;
+                    let received = receive_file(&self.local, &self.drive, path, l, item)?;
                     sync_protocol::emit_activity(
                         path,
                         "download",
@@ -666,6 +825,11 @@ impl Sync {
                 }
                 (_, None) => unreachable!("local-only paths are uploaded above"),
             };
+            if choice.is_some() {
+                let fp = self.state.workspace.path(path)?;
+                crate::cloud::shell_clear_warning(&fp);
+                crate::cloud::notify_sync_result(&fp);
+            }
             next.insert(path.clone(), entry);
         }
 
@@ -692,7 +856,13 @@ impl Sync {
                     ItemKind::File
                 };
                 let size = item.size;
-                if item.folder {
+                if decisions.get(path)==Some(&MissingChoice::Remove) {
+                    self.state.workspace.verify()?;
+                    ensure!(!self.state.workspace.inspect(path,None,true)?.exists(),"OneDrive local path reappeared");
+                    // Keep the exact reviewed eTag. Never replace it with a
+                    // newly fetched version in the interactive branch.
+                    self.drive.delete(item)?;
+                } else if item.folder {
                     // Removing children can change their parent's eTag.
                     let fresh = self
                         .drive
@@ -714,6 +884,11 @@ impl Sync {
         }
         // Fold our confirmed writes into the snapshot without advancing past
         // concurrent changes. The next delta also includes our own writes.
+        snapshot.logical_names = remote.iter().chain(ignored.iter().map(|(p,i)|(p,i)))
+            .filter_map(|(path,item)| {
+                let leaf=split(path).1;
+                (!item.folder && leaf!=item.name).then(||(item.id.clone(),leaf.to_owned()))
+            }).collect();
         snapshot.items = remote
             .into_values()
             .chain(ignored.into_iter().map(|(_, item)| item))
@@ -726,7 +901,7 @@ impl Sync {
             .filter(|e| !e.folder)
             .fold((0u64, 0u64), |(f, b), e| (f + 1, b.saturating_add(e.size)));
         self.state.commit(snapshot, next)?;
-        sync_protocol::emit_sync_summary(summary_files, summary_bytes, None);
+        review.summary(summary_files,summary_bytes,None);
         Ok(())
     }
 
@@ -791,9 +966,12 @@ impl Sync {
             } else {
                 self.local.verify_file(&to, &local[&to])?;
             }
+            let wire=if remote[&from].folder {std::borrow::Cow::Borrowed(name)}
+                else if split(&from).1==name {std::borrow::Cow::Borrowed(remote[&from].name.as_str())}
+                else {crate::extension_rules::plain_file(name)?};
             let (item, verify) =
                 self.drive
-                    .move_item(&remote[&from], parent_id(&self.drive, remote, &to)?, name)?;
+                    .move_item(&remote[&from], parent_id(&self.drive, remote, &to)?, &wire)?;
             if verify && !item.folder {
                 let mut digest = blake3::Hasher::new();
                 self.drive.download(&item, 0, item.size, &mut digest)?;

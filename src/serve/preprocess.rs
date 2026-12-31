@@ -32,7 +32,8 @@ use md5::{Digest as _, Md5};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom, Write};
+use cloudsync_transfer_io::file::{input, Reader, Writer};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use wps365_sdk::transform::{
@@ -112,7 +113,7 @@ struct CacheKey {
 }
 
 struct CachedPlaintext {
-    file: tempfile::NamedTempFile,
+    file: Arc<tempfile::NamedTempFile>,
     len: u64,
     last_used: u64,
 }
@@ -125,20 +126,11 @@ struct DecodeCache {
 }
 
 impl DecodeCache {
-    fn read_slice(&mut self, key: &CacheKey, pos: u64, len: u64) -> Option<Result<Bytes>> {
+    fn lookup(&mut self, key: &CacheKey) -> Option<(Arc<tempfile::NamedTempFile>, u64)> {
         self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
         let entry = self.entries.get_mut(key)?;
-        entry.last_used = tick;
-        if pos.saturating_add(len) > entry.len {
-            return Some(Err(anyhow::anyhow!("range beyond decoded plaintext length")));
-        }
-        Some((|| {
-            let mut buf = vec![0u8; usize::try_from(len)?];
-            entry.file.as_file().seek(SeekFrom::Start(pos))?;
-            entry.file.as_file().read_exact(&mut buf)?;
-            Ok(Bytes::from(buf))
-        })())
+        entry.last_used = self.clock;
+        Some((entry.file.clone(), entry.len))
     }
 
     fn insert(&mut self, key: CacheKey, file: tempfile::NamedTempFile, len: u64) {
@@ -171,7 +163,7 @@ impl DecodeCache {
         self.entries.insert(
             key,
             CachedPlaintext {
-                file,
+                file: Arc::new(file),
                 len,
                 last_used: tick,
             },
@@ -349,38 +341,15 @@ impl Preprocessor {
                 .as_deref(),
         )?;
 
-        let mut compress_level = match opt("transform_compression_level")
+        let legacy_level = opt("transform_compression_level")
             .or_else(|| opt("transform_compress_level"))
             .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-        {
-            None => {
-                if default_compress == CompressModeV2::Zstd {
-                    3
-                } else {
-                    6
-                }
-            }
-            Some(v) => {
-                let parsed: i64 = v
-                    .parse()
-                    .context("transform_compression_level must be an integer")?;
-                let lvl = if parsed == -1 {
-                    if default_compress == CompressModeV2::Zstd {
-                        3
-                    } else {
-                        6
-                    }
-                } else {
-                    parsed
-                };
-                ensure!(
-                    (1..=9).contains(&lvl),
-                    "transform_compression_level must be in 1..=9 (or -1 for default)"
-                );
-                lvl as u32
-            }
-        };
+            .filter(|v| !v.is_empty() && v != "-1")
+            .map(|v| v.parse::<u32>())
+            .transpose()
+            .context("transform_compression_level must be a positive integer or -1")?;
+        let mut write_levels = opt("transform_write_levels")
+            .as_deref().map(transform::WriteLevels::from_json).transpose()?;
 
         let (mut name_mode, mut name_encoding) = match opt("transform_filename_encryption")
             .map(|v| v.trim().to_owned())
@@ -475,6 +444,7 @@ impl Preprocessor {
                         p,
                         &mut default_encrypt,
                         &mut default_compress,
+                        &mut write_levels,
                         &mut name_mode,
                         &mut name_encoding,
                         &mut pack_enabled,
@@ -490,6 +460,7 @@ impl Preprocessor {
                     &explorer_cfg.policy,
                     &mut default_encrypt,
                     &mut default_compress,
+                    &mut write_levels,
                     &mut name_mode,
                     &mut name_encoding,
                     &mut pack_enabled,
@@ -505,6 +476,7 @@ impl Preprocessor {
                         &p,
                         &mut default_encrypt,
                         &mut default_compress,
+                        &mut write_levels,
                         &mut name_mode,
                         &mut name_encoding,
                         &mut pack_enabled,
@@ -527,6 +499,7 @@ impl Preprocessor {
                     &rc.policy,
                     &mut default_encrypt,
                     &mut default_compress,
+                    &mut write_levels,
                     &mut name_mode,
                     &mut name_encoding,
                     &mut pack_enabled,
@@ -577,11 +550,12 @@ impl Preprocessor {
         // Apply explicit CLI overrides in `opts`.
         if let Some(ref comp) = opts.compression {
             default_compress = parse_compress_mode(Some(comp))?;
-            if default_compress == CompressModeV2::Zstd && compress_level == 6 {
-                compress_level = 3;
-            }
-            policy_source.get_or_insert_with(|| "cli".into());
         }
+        let base_level = legacy_level.unwrap_or_else(|| transform::WriteLevels::encoder(0, default_compress));
+        ensure!(transform::valid_compression_level(default_compress, base_level),
+            "invalid compression level for {default_compress:?}");
+        let compress_level = write_levels.as_ref().map_or(base_level, |levels|
+            transform::WriteLevels::encoder(levels.default, default_compress));
         if let Some(ref sm) = opts.split_mode {
             split_mode = SplitMode::parse(Some(sm))?;
             policy_source.get_or_insert_with(|| "cli".into());
@@ -651,6 +625,7 @@ impl Preprocessor {
         let policy = if default_encrypt
             || default_compress != CompressModeV2::Off
             || !rules.is_empty()
+            || write_levels.is_some()
         {
             let base = TransformConfigV2 {
                 encrypt: default_encrypt,
@@ -668,9 +643,9 @@ impl Preprocessor {
                 } else {
                     None
                 },
-                gzip_level: compress_level,
+                gzip_level: base_level,
             };
-            Some(TransformPolicyV2::new(base, rules)?)
+            Some(TransformPolicyV2::with_levels(base, rules, write_levels)?)
         } else {
             None
         };
@@ -1555,6 +1530,16 @@ impl Preprocessor {
         }
     }
 
+    fn cached_slice(&self, key: &CacheKey, pos: u64, len: u64) -> Result<Option<Bytes>> {
+        // Keep the file alive through eviction, but never suspend with the cache locked.
+        let hit = self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).lookup(key);
+        let Some((file, size)) = hit else { return Ok(None) };
+        ensure!(pos.checked_add(len).is_some_and(|end| end <= size), "range beyond decoded plaintext length");
+        let mut buf = vec![0u8; usize::try_from(len)?];
+        Reader::new(file.as_file(), pos)?.read_exact(&mut buf)?;
+        Ok(Some(Bytes::from(buf)))
+    }
+
     fn decoded_size_cached(
         &self,
         store: &Store,
@@ -1593,55 +1578,52 @@ impl Preprocessor {
         st: &Stat,
         eff: wps365_sdk::transform::TransformEffectiveV2,
     ) -> Result<(tempfile::NamedTempFile, u64)> {
-        let mut raw_file = tempfile::NamedTempFile::new()?;
+        let raw_file = tempfile::NamedTempFile::new()?;
+        let mut output = Writer::new(raw_file.as_file(), 0)?;
         let mut pos = 0u64;
         while pos < st.size {
             let n = (st.size - pos).min(4 << 20);
             let chunk = store.read(phys_path, pos, n)?;
             ensure!(chunk.len() as u64 == n, "short storage read");
-            raw_file.write_all(&chunk)?;
+            output.write_all(&chunk)?;
             pos += n;
         }
-        raw_file.flush()?;
-        raw_file.as_file().seek(SeekFrom::Start(0))?;
+        drop(output);
 
         let mut magic = [0u8; 8];
-        let magic_len = raw_file.as_file().read(&mut magic)?;
-        raw_file.as_file().seek(SeekFrom::Start(0))?;
+        let magic_len = st.size.min(magic.len() as u64) as usize;
+        Reader::new(raw_file.as_file(), 0)?.read_exact(&mut magic[..magic_len])?;
 
         let is_crypt = magic_len == 8 && &magic == CRYPT_MAGIC;
         let is_gzip = magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
         let is_zstd = magic_len >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd];
 
-        let mut out_file = tempfile::NamedTempFile::new()?;
+        let out_file = tempfile::NamedTempFile::new()?;
         let decoded_len = if is_crypt || eff.encrypt {
             let crypt = self.require_crypt()?;
             if eff.compress != CompressModeV2::Off {
-                let mut dec_spool = tempfile::NamedTempFile::new()?;
-                crypt.decrypt(raw_file.as_file(), dec_spool.as_file_mut())?;
-                dec_spool.flush()?;
-                dec_spool.as_file().seek(SeekFrom::Start(0))?;
+                let dec_spool = tempfile::NamedTempFile::new()?;
+                crypt.decrypt(input(raw_file.as_file())?, &mut Writer::new(dec_spool.as_file(), 0)?)?;
                 match eff.compress {
                     CompressModeV2::Gzip => {
-                        transform::gzip_decompress(dec_spool.as_file(), out_file.as_file_mut())?
+                        transform::gzip_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
                     }
                     CompressModeV2::Zstd => {
-                        transform::zstd_decompress(dec_spool.as_file(), out_file.as_file_mut())?
+                        transform::zstd_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
                     }
                     CompressModeV2::Off => unreachable!(),
                 }
             } else {
-                crypt.decrypt(raw_file.as_file(), out_file.as_file_mut())?
+                crypt.decrypt(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
             }
         } else if eff.compress == CompressModeV2::Gzip && is_gzip {
-            transform::gzip_decompress(raw_file.as_file(), out_file.as_file_mut())?
+            transform::gzip_decompress(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
         } else if eff.compress == CompressModeV2::Zstd && is_zstd {
-            transform::zstd_decompress(raw_file.as_file(), out_file.as_file_mut())?
+            transform::zstd_decompress(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
         } else {
             // Raw plaintext file inside a mixed directory (when filename is unencrypted and magic doesn't match).
-            std::io::copy(raw_file.as_file_mut(), out_file.as_file_mut())?
+            std::io::copy(&mut input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
         };
-        out_file.flush()?;
         Ok((out_file, decoded_len))
     }
 
@@ -1685,14 +1667,8 @@ impl Preprocessor {
                     size: data_stat.size,
                     modified: data_stat.modified.clone(),
                 };
-                if let Some(res) = self
-                    .0
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_slice(&key, pos, len)
-                {
-                    return res;
+                if let Some(slice) = self.cached_slice(&key, pos, len)? {
+                    return Ok(slice);
                 }
                 let meta_bytes = store.read_all(&meta_path)?;
                 let data_bytes = store.read_all(&data_path)?;
@@ -1707,9 +1683,8 @@ impl Preprocessor {
                     plain.len() as u64 == plain_size,
                     "rclone compress pair decoded length mismatch"
                 );
-                let mut tmp = tempfile::NamedTempFile::new()?;
-                tmp.write_all(&plain)?;
-                tmp.flush()?;
+                let tmp = tempfile::NamedTempFile::new()?;
+                Writer::new(tmp.as_file(), 0)?.write_all(&plain)?;
                 let end = pos
                     .checked_add(len)
                     .context("range overflow")?;
@@ -1737,20 +1712,15 @@ impl Preprocessor {
                     size: manifest_stat.size,
                     modified: manifest_stat.modified.clone(),
                 };
-                if let Some(res) = self
-                    .0
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_slice(&key, pos, len)
-                {
-                    return res;
+                if let Some(slice) = self.cached_slice(&key, pos, len)? {
+                    return Ok(slice);
                 }
                 let parent = manifest_path
                     .rsplit_once('/')
                     .map_or("", |(p, _)| p);
                 // Reassemble data wire stream into a temporary file, then decrypt/decompress.
-                let mut data_wire = tempfile::NamedTempFile::new()?;
+                let data_wire = tempfile::NamedTempFile::new()?;
+                let mut output = Writer::new(data_wire.as_file(), 0)?;
                 for member in &manifest.data_group.members {
                     if !matches!(
                         member.role,
@@ -1770,47 +1740,44 @@ impl Preprocessor {
                     while mpos < ms.size {
                         let n = (ms.size - mpos).min(4 << 20);
                         let b = store.read(&mp, mpos, n)?;
-                        data_wire.write_all(&b)?;
+                        ensure!(b.len() as u64 == n, "short V4 data read");
+                        output.write_all(&b)?;
                         mpos += n;
                     }
                 }
-                data_wire.flush()?;
-                data_wire.as_file().seek(SeekFrom::Start(0))?;
+                drop(output);
 
-                let mut out_tmp = tempfile::NamedTempFile::new()?;
+                let out_tmp = tempfile::NamedTempFile::new()?;
                 let decoded_len = if manifest.transform.encrypt {
                     let crypt = self.require_crypt()?;
                     if manifest.transform.compress != CompressModeV2::Off {
-                        let mut dec = tempfile::NamedTempFile::new()?;
-                        crypt.decrypt(data_wire.as_file(), dec.as_file_mut())?;
-                        dec.flush()?;
-                        dec.as_file().seek(SeekFrom::Start(0))?;
+                        let dec = tempfile::NamedTempFile::new()?;
+                        crypt.decrypt(input(data_wire.as_file())?, &mut Writer::new(dec.as_file(), 0)?)?;
                         match manifest.transform.compress {
                             CompressModeV2::Gzip => {
-                                transform::gzip_decompress(dec.as_file(), out_tmp.as_file_mut())?
+                                transform::gzip_decompress(input(dec.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
                             }
                             CompressModeV2::Zstd => {
-                                transform::zstd_decompress(dec.as_file(), out_tmp.as_file_mut())?
+                                transform::zstd_decompress(input(dec.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
                             }
                             CompressModeV2::Off => unreachable!(),
                         }
                     } else {
-                        crypt.decrypt(data_wire.as_file(), out_tmp.as_file_mut())?
+                        crypt.decrypt(input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
                     }
                 } else {
                     match manifest.transform.compress {
                         CompressModeV2::Gzip => {
-                            transform::gzip_decompress(data_wire.as_file(), out_tmp.as_file_mut())?
+                            transform::gzip_decompress(input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
                         }
                         CompressModeV2::Zstd => {
-                            transform::zstd_decompress(data_wire.as_file(), out_tmp.as_file_mut())?
+                            transform::zstd_decompress(input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
                         }
                         CompressModeV2::Off => {
-                            std::io::copy(data_wire.as_file_mut(), out_tmp.as_file_mut())?
+                            std::io::copy(&mut input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
                         }
                     }
                 };
-                out_tmp.flush()?;
                 ensure!(
                     decoded_len == manifest.logical_bytes,
                     "V4 decoded length mismatch"
@@ -1818,8 +1785,7 @@ impl Preprocessor {
                 let end = pos.checked_add(len).context("range overflow")?;
                 ensure!(end <= decoded_len, "range beyond V4 plaintext");
                 let mut buf = vec![0u8; usize::try_from(len)?];
-                out_tmp.as_file().seek(SeekFrom::Start(pos))?;
-                out_tmp.as_file().read_exact(&mut buf)?;
+                Reader::new(out_tmp.as_file(), pos)?.read_exact(&mut buf)?;
                 self.0
                     .cache
                     .lock()
@@ -1841,22 +1807,15 @@ impl Preprocessor {
                     size: stat.size,
                     modified: stat.modified.clone(),
                 };
-                if let Some(res) = self
-                    .0
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_slice(&key, pos, len)
-                {
-                    return res;
+                if let Some(slice) = self.cached_slice(&key, pos, len)? {
+                    return Ok(slice);
                 }
                 let (tmp, decoded_len) =
                     self.decode_single_to_temp(store, &phys_path, &stat, eff)?;
                 let end = pos.checked_add(len).context("range overflow")?;
                 ensure!(end <= decoded_len, "range beyond decoded plaintext");
                 let mut buf = vec![0u8; usize::try_from(len)?];
-                tmp.as_file().seek(SeekFrom::Start(pos))?;
-                tmp.as_file().read_exact(&mut buf)?;
+                Reader::new(tmp.as_file(), pos)?.read_exact(&mut buf)?;
                 self.0
                     .cache
                     .lock()
@@ -1877,6 +1836,9 @@ impl Preprocessor {
             bail!("packed catalog entry is read-only via serve; refusing overwrite");
         }
         let eff = self.effective_for_rel(rel);
+        let encoder = self.0.policy.as_ref()
+            .map(|policy| policy.transform_for_path(rel)).transpose()?.flatten();
+        let level = encoder.map_or(self.0.compress_level, |t| t.config().gzip_level);
         let (phys_parent, logical_leaf, _) = self.resolve_phys_parent_and_leaf(store, full_path)?;
         if !phys_parent.is_empty() {
             store.mkdir(&phys_parent)?;
@@ -1895,13 +1857,15 @@ impl Preprocessor {
             && self.0.name_mode == NameEncryptionMode::Off
             && plain_len <= MAX_PAIR_PLAIN_BYTES as u64
         {
-            let plain = std::fs::read(src)?;
+            let mut plain = Vec::with_capacity(usize::try_from(plain_len)?);
+            input(&std::fs::File::open(src)?)?.take(plain_len + 1).read_to_end(&mut plain)?;
+            ensure!(plain.len() as u64 == plain_len, "staged file size changed");
             let parts = match eff.compress {
                 CompressModeV2::Gzip => {
-                    compress_rclone_parts(&logical_leaf, &plain, self.0.compress_level)?
+                    compress_rclone_parts(&logical_leaf, &plain, level)?
                 }
                 CompressModeV2::Zstd => {
-                    compress_rclone_zstd_parts(&logical_leaf, &plain, self.0.compress_level)?
+                    compress_rclone_zstd_parts(&logical_leaf, &plain, level)?
                 }
                 CompressModeV2::Off => unreachable!(),
             };
@@ -1938,50 +1902,42 @@ impl Preprocessor {
         let target_full = join_child(&phys_parent, &target_leaf);
 
         if eff.active() {
-            let mut tmp = tempfile::NamedTempFile::new()?;
+            let tmp = tempfile::NamedTempFile::new()?;
             if eff.encrypt {
                 let crypt = self.require_crypt()?;
-                let src_file = std::fs::File::open(src)?;
+                let src_file = input(&std::fs::File::open(src)?)?;
                 if eff.compress != CompressModeV2::Off {
-                    let mut comp_spool = tempfile::NamedTempFile::new()?;
+                    let comp_spool = tempfile::NamedTempFile::new()?;
                     match eff.compress {
                         CompressModeV2::Gzip => {
                             transform::gzip_compress(
                                 src_file,
-                                comp_spool.as_file_mut(),
-                                self.0.compress_level,
+                                &mut Writer::new(comp_spool.as_file(), 0)?,
+                                level,
                             )?;
                         }
                         CompressModeV2::Zstd => {
                             transform::zstd_compress(
                                 src_file,
-                                comp_spool.as_file_mut(),
-                                self.0.compress_level,
+                                &mut Writer::new(comp_spool.as_file(), 0)?,
+                                level,
                             )?;
                         }
                         CompressModeV2::Off => unreachable!(),
                     }
-                    comp_spool.flush()?;
-                    comp_spool.as_file().seek(SeekFrom::Start(0))?;
-                    crypt.encrypt(comp_spool.as_file(), tmp.as_file_mut())?;
+                    crypt.encrypt(input(comp_spool.as_file())?, &mut Writer::new(tmp.as_file(), 0)?)?;
                 } else {
-                    crypt.encrypt(src_file, tmp.as_file_mut())?;
+                    crypt.encrypt(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
                 }
             } else {
-                let t = self
-                    .0
-                    .policy
-                    .as_ref()
-                    .and_then(|p| p.transform_for_path(rel).ok().flatten());
-                if let Some(tx) = t {
-                    let src_file = std::fs::File::open(src)?;
-                    tx.encode_reader(src_file, tmp.as_file_mut())?;
+                if let Some(tx) = encoder {
+                    let src_file = input(&std::fs::File::open(src)?)?;
+                    tx.encode_reader(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
                 } else {
-                    let mut src_file = std::fs::File::open(src)?;
-                    std::io::copy(&mut src_file, tmp.as_file_mut())?;
+                    let mut src_file = input(&std::fs::File::open(src)?)?;
+                    std::io::copy(&mut src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
                 }
             }
-            tmp.flush()?;
             store.publish(&target_full, tmp.path())?;
             self.invalidate_prefix(&target_full);
             return Ok(());
@@ -2004,25 +1960,26 @@ impl Preprocessor {
         match self.0.split_mode {
             SplitMode::Off => unreachable!(),
             SplitMode::Rclone => {
-                let mut f = std::fs::File::open(src)?;
+                let mut f = input(&std::fs::File::open(src)?)?;
                 let mut md5 = Md5::new();
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut idx: u32 = 0;
                 let mut remaining_in_file = plain_len;
                 while remaining_in_file > 0 {
                     idx += 1;
-                    let mut part_tmp = tempfile::NamedTempFile::new()?;
+                    let part_tmp = tempfile::NamedTempFile::new()?;
+                    let mut output = Writer::new(part_tmp.as_file(), 0)?;
                     let mut part_left = part_size.min(remaining_in_file);
                     while part_left > 0 {
                         let to_read = (buf.len() as u64).min(part_left) as usize;
                         let n = f.read(&mut buf[..to_read])?;
                         ensure!(n > 0, "unexpected EOF splitting file");
                         md5.update(&buf[..n]);
-                        part_tmp.write_all(&buf[..n])?;
+                        output.write_all(&buf[..n])?;
                         part_left -= n as u64;
                         remaining_in_file -= n as u64;
                     }
-                    part_tmp.flush()?;
+                    drop(output);
                     let part_name = format!("{logical_leaf}{RCLONE_CHUNK_INFIX}{idx:03}");
                     let part_full = join_child(phys_parent, &part_name);
                     store.publish(&part_full, part_tmp.path())?;
@@ -2044,22 +2001,23 @@ impl Preprocessor {
             SplitMode::OpenList => {
                 let folder = join_child(phys_parent, &format!("{OPENLIST_PREFIX}{logical_leaf}"));
                 store.mkdir(&folder)?;
-                let mut f = std::fs::File::open(src)?;
+                let mut f = input(&std::fs::File::open(src)?)?;
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut idx: u32 = 0;
                 let mut remaining_in_file = plain_len;
                 while remaining_in_file > 0 {
-                    let mut part_tmp = tempfile::NamedTempFile::new()?;
+                    let part_tmp = tempfile::NamedTempFile::new()?;
+                    let mut output = Writer::new(part_tmp.as_file(), 0)?;
                     let mut part_left = part_size.min(remaining_in_file);
                     while part_left > 0 {
                         let to_read = (buf.len() as u64).min(part_left) as usize;
                         let n = f.read(&mut buf[..to_read])?;
                         ensure!(n > 0, "unexpected EOF splitting file");
-                        part_tmp.write_all(&buf[..n])?;
+                        output.write_all(&buf[..n])?;
                         part_left -= n as u64;
                         remaining_in_file -= n as u64;
                     }
-                    part_tmp.flush()?;
+                    drop(output);
                     let part_full = join_child(&folder, &idx.to_string());
                     store.publish(&part_full, part_tmp.path())?;
                     idx += 1;
@@ -2454,6 +2412,7 @@ fn apply_processor_policy(
     policy: &processor_policy::Policy,
     default_encrypt: &mut bool,
     default_compress: &mut CompressModeV2,
+    write_levels: &mut Option<transform::WriteLevels>,
     name_mode: &mut NameEncryptionMode,
     name_encoding: &mut NameEncoding,
     pack_enabled: &mut bool,
@@ -2462,6 +2421,9 @@ fn apply_processor_policy(
     let def = policy.default_effective();
     *default_encrypt = def.content_crypt;
     *default_compress = map_policy_compression(def.compress);
+    if !policy.levels.is_empty() {
+        *write_levels = Some(policy.levels.clone());
+    }
     let (nm, ne) = map_policy_name_mode(def.name);
     *name_mode = nm;
     *name_encoding = ne;
@@ -2488,6 +2450,7 @@ fn apply_processor_policy_file(
     path: &Path,
     default_encrypt: &mut bool,
     default_compress: &mut CompressModeV2,
+    write_levels: &mut Option<transform::WriteLevels>,
     name_mode: &mut NameEncryptionMode,
     name_encoding: &mut NameEncoding,
     pack_enabled: &mut bool,
@@ -2503,6 +2466,7 @@ fn apply_processor_policy_file(
             &pol,
             default_encrypt,
             default_compress,
+            write_levels,
             name_mode,
             name_encoding,
             pack_enabled,
@@ -2517,6 +2481,7 @@ fn apply_processor_policy_file(
             &pol,
             default_encrypt,
             default_compress,
+            write_levels,
             name_mode,
             name_encoding,
             pack_enabled,
@@ -2636,6 +2601,24 @@ mod tests {
             .into(),
             credentials: Default::default(),
         }
+    }
+
+    #[test]
+    fn serve_compression_levels_resolve_per_path() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg = local_cfg(tmp.path());
+        let store = cfg.open()?;
+        let opts = PreprocessOptions::default();
+        cfg.options.insert("transform_compress".into(), "zstd".into());
+        cfg.options.insert("transform_compress_level".into(), "21".into());
+        cfg.options.insert("transform_write_levels".into(), r#"{"default":21,"files":{"a.bin":22}}"#.into());
+        let pp = Preprocessor::load(&cfg, &opts, &store, "")?;
+        let policy = pp.0.policy.as_ref().unwrap();
+        assert_eq!(policy.transform_for_path("a.bin")?.unwrap().config().gzip_level, 22);
+        assert_eq!(policy.transform_for_path("b.bin")?.unwrap().config().gzip_level, 21);
+        cfg.options.insert("transform_compress".into(), "gzip".into());
+        assert!(Preprocessor::load(&cfg, &opts, &store, "").is_err());
+        Ok(())
     }
 
     #[test]

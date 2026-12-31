@@ -31,8 +31,6 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 
 Add-Type -TypeDefinition @"
 using System;
-using System.Drawing;
-using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
 public static class WpsAttentionWin32 {
@@ -56,34 +54,8 @@ public static class WpsAttentionWin32 {
     public const uint SWP_SHOWWINDOW = 0x0040;
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
-    public static int CapturePng(IntPtr hWnd, string outputPath, out int width, out int height) {
-        RECT r;
-        if (!GetWindowRect(hWnd, out r)) throw new InvalidOperationException("GetWindowRect failed");
-        width = r.Right - r.Left;
-        height = r.Bottom - r.Top;
-        if (width < 200 || height < 150) throw new InvalidOperationException("Invalid window bounds");
-        using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb)) {
-            using (var g = Graphics.FromImage(bmp)) {
-                IntPtr hdc = g.GetHdc();
-                bool ok = false;
-                try { ok = PrintWindow(hWnd, hdc, PW_RENDERFULLCONTENT); }
-                finally { g.ReleaseHdc(hdc); }
-                if (!ok) throw new InvalidOperationException("PrintWindow failed");
-            }
-            var colors = new System.Collections.Generic.HashSet<int>();
-            for (int y = 0; y < height; y += 3) {
-                for (int x = 0; x < width; x += 3) {
-                    colors.Add(bmp.GetPixel(x, y).ToArgb() & 0x00FFFFFF);
-                    if (colors.Count >= 64) break;
-                }
-                if (colors.Count >= 64) break;
-            }
-            bmp.Save(outputPath, ImageFormat.Png);
-            return colors.Count;
-        }
-    }
 }
-"@ -ReferencedAssemblies System.Drawing
+"@
 
 $nonce = [Guid]::NewGuid().ToString("N").Substring(0, 16)
 $readyEventName = "Local\CloudSync-WpsAttention-Ready-$nonce"
@@ -213,7 +185,7 @@ try {
     if ($errorInfo.process_id -ne $proc.Id -or $cancelInfo.process_id -ne $proc.Id -or $bodyInfo.process_id -ne $proc.Id) {
         throw "UIA control ProcessId mismatch"
     }
-    $expectedPaused = [regex]::Unescape("\u6b64\u5de5\u4f5c\u533a\u540c\u6b65\u6682\u505c")
+    $expectedPaused = [regex]::Unescape("\u53d7\u5f71\u54cd\u7684\u64cd\u4f5c\u5df2\u6682\u505c")
     $expectedIncomplete = [regex]::Unescape("\u540c\u6b65\u5c1a\u672a\u5b8c\u6210")
     $expectedRetained = [regex]::Unescape("\u539f\u6587\u4ef6\u3001\u6682\u5b58\u6587\u4ef6\u3001\u65b0\u6587\u4ef6\u4e0e\u7d22\u5f15\u5df2\u4fdd\u7559")
     $expectedNotGlobalSuccess = [regex]::Unescape("\u65e0\u5f85\u5904\u7406\u6216\u672a\u77e5\u72b6\u6001\u4e0d\u4ee3\u8868\u5168\u5c40\u540c\u6b65\u6210\u529f")
@@ -233,9 +205,33 @@ try {
 
     # Independent PNG capture of the exact owned HWND
     $pngPath = Join-Path $resolvedEvidence "wps-attention-reconcile-zh-uia.png"
-    $capW = 0
-    $capH = 0
-    $distinctColors = [WpsAttentionWin32]::CapturePng($hwnd, $pngPath, [ref]$capW, [ref]$capH)
+    # Keep drawing in PowerShell. In PS7 the C# compiler's System.Drawing
+    # reference is a type forwarder and does not include Bitmap or Graphics.
+    $rect = [WpsAttentionWin32+RECT]::new()
+    if (-not [WpsAttentionWin32]::GetWindowRect($hwnd, [ref]$rect)) { throw "GetWindowRect failed" }
+    $capW = $rect.Right - $rect.Left
+    $capH = $rect.Bottom - $rect.Top
+    if ($capW -lt 200 -or $capH -lt 150) { throw "Invalid window bounds" }
+    $bitmap = [System.Drawing.Bitmap]::new($capW, $capH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        try {
+            $hdc = $graphics.GetHdc()
+            try {
+                if (-not [WpsAttentionWin32]::PrintWindow($hwnd, $hdc, [WpsAttentionWin32]::PW_RENDERFULLCONTENT)) {
+                    throw "PrintWindow failed"
+                }
+            } finally { $graphics.ReleaseHdc($hdc) }
+        } finally { $graphics.Dispose() }
+        $colors = [System.Collections.Generic.HashSet[int]]::new()
+        for ($y = 0; $y -lt $capH -and $colors.Count -lt 64; $y += 3) {
+            for ($x = 0; $x -lt $capW -and $colors.Count -lt 64; $x += 3) {
+                [void]$colors.Add($bitmap.GetPixel($x, $y).ToArgb() -band 0x00ffffff)
+            }
+        }
+        $distinctColors = $colors.Count
+        $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bitmap.Dispose() }
     if ($distinctColors -lt 16) {
         throw "Captured window PNG appears blank (distinct_colors=$distinctColors)"
     }

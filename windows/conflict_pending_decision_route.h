@@ -1152,8 +1152,8 @@ struct SituationBannerCopy {
     case SituationKind::wps_reconcile_pending:
         return {
             {L"WPS pending reconciliation requires safe review", L"WPS 待结算项需要安全核查"},
-            {L"Synchronization for this workspace is paused. Original, staged, and new files and the index are retained. Stop the workspace to run read-only inspection first; explicit settlement opens only for a verified already-published item. No-pending or unknown status is not global sync success.",
-             L"此工作区同步已暂停。原文件、暂存文件、新文件与索引已保留，不会自动重试或删除索引。请先停止同步后执行只读检查；仅在确认存在可结算的已发布待处理项时才开放带二次确认的显式结算。无待处理或未知状态不代表全局同步成功。"}
+            {L"Affected operations are paused. Original, staged, and new files and the index are retained. Disconnect before inspecting local replacements. Only verified, already published items can be settled with confirmation. No-pending or unknown status is not global sync success.",
+             L"受影响的操作已暂停。原文件、暂存文件、新文件与索引已保留。检查本地替换记录前请先断开同步。只有已发布并核实的项目可以在二次确认后结算。无待处理或未知状态不代表全局同步成功。"}
         };
     case SituationKind::wps_sign_in_required:
         return {

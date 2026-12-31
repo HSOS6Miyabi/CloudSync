@@ -364,7 +364,7 @@ async fn refresh_quota(app: &App) -> Option<serde_json::Value> {
     let root = app.quota_root.clone();
     let storage = app.quota_storage.clone();
     let state = app.state_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
+    let res = crate::transfer::dispatch::spawn(move || {
         let report = if let Some(cfg_path) = storage.as_deref() {
             crate::vfs_mount::capacity::report_storage_with_state(
                 cfg_path,

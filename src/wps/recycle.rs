@@ -514,7 +514,7 @@ pub fn restore_original_once(
             break;
         }
         if attempt + 1 < polls && !options.postflight_poll_delay.is_zero() {
-            std::thread::sleep(options.postflight_poll_delay);
+            cloudsync_transfer_io::sleep(options.postflight_poll_delay);
         }
     }
 

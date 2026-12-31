@@ -372,16 +372,57 @@ fn build_baseline_json(revision_id: &str, receipt: &PathPolicyReceipt) -> Result
     .map_err(Into::into)
 }
 
-fn has_rclone_magic(file: &mut File) -> Result<bool> {
-    let len = file.metadata()?.len();
-    if len < 8 {
-        file.seek(SeekFrom::Start(0))?;
-        return Ok(false);
+use cloudsync_transfer_io::file as payload;
+
+// Rewind the same held object for codec proof passes. The positional
+// cursor is independent of the metadata handle and other proof readers.
+pub(super) struct ProofStream<'a> {
+    file: &'a File,
+    reader: payload::Reader,
+    writer: Option<payload::Writer>,
+}
+impl<'a> ProofStream<'a> {
+    pub(super) fn new(file: &'a File) -> std::io::Result<Self> {
+        Ok(Self { file, reader: payload::Reader::new(file, 0)?, writer: None })
     }
-    file.seek(SeekFrom::Start(0))?;
+}
+impl Read for ProofStream<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        self.reader.read(bytes)
+    }
+}
+impl Seek for ProofStream<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let at = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::Current(n) => self.reader.position().checked_add_signed(n),
+            SeekFrom::End(n) => self.file.metadata()?.len().checked_add_signed(n),
+        }.ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.reader = self.reader.at_offset(at);
+        Ok(at)
+    }
+}
+impl Write for ProofStream<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let at = self.reader.position();
+        if self.writer.as_ref().is_none_or(|w| w.position() != at) {
+            self.writer = Some(payload::Writer::new(self.file, at)?);
+        }
+        let writer = self.writer.as_mut().expect("initialized proof writer");
+        let n = writer.write(bytes)?;
+        self.reader = self.reader.at_offset(writer.position());
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(writer) = &mut self.writer { writer.flush()?; }
+        Ok(())
+    }
+}
+
+fn has_rclone_magic(file: &File) -> Result<bool> {
+    if file.metadata()?.len() < 8 { return Ok(false); }
     let mut header = [0u8; 8];
-    file.read_exact(&mut header)?;
-    file.seek(SeekFrom::Start(0))?;
+    payload::Reader::new(file, 0)?.read_exact(&mut header)?;
     Ok(&header == RCLONE_MAGIC)
 }
 
@@ -791,34 +832,35 @@ pub fn upload_controlled_file(
     }
 
     // Read clear source from held handle and stage wire payload according to per-path policy.
-    let mut clear_file = File::open(source_file).context("open controlled source file")?;
+    let clear_file = File::open(source_file).context("open controlled source file")?;
     let clear_len = clear_file.metadata()?.len();
     ensure!(clear_len <= MAX_CONTROLLED_FILE_BYTES, "controlled source file exceeds P5 stage bound");
-    let clear_id = StreamIdentity::observe(&mut clear_file, clear_len)?;
+    let clear_id = StreamIdentity::observe(&mut ProofStream::new(&clear_file)?, clear_len)?;
 
     let effective = ctrl.policy.resolve(projected_path)?;
     let stage_root = stage_dir(state);
     fs::create_dir_all(&stage_root)?;
     let wire_stage_path = stage_root.join(format!("wire-{}.stage", uuid::Uuid::new_v4().simple()));
     let (wire_id, wire_magic) = {
-        let mut wire_file = fs::OpenOptions::new()
+        let wire_file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&wire_stage_path)?;
+        let mut input = payload::input(&clear_file)?;
+        let mut output = payload::Writer::new(&wire_file, 0)?;
         if let Some(transform) = ctrl.policy.transform_for_path(projected_path)? {
-            clear_file.seek(SeekFrom::Start(0))?;
-            transform.encode_reader(&mut clear_file, &mut wire_file)?;
+            transform.encode_reader(&mut input, &mut output)?;
         } else {
-            clear_file.seek(SeekFrom::Start(0))?;
-            let copied = std::io::copy(&mut clear_file, &mut wire_file)?;
+            let copied = std::io::copy(&mut input, &mut output)?;
             ensure!(copied == clear_len, "raw stage copy extent mismatch");
         }
-        wire_file.flush()?;
+        output.flush()?;
+        drop(output);
         wire_file.sync_all()?;
         let wire_len = wire_file.metadata()?.len();
-        let wid = StreamIdentity::observe(&mut wire_file, wire_len)?;
-        let wmagic = has_rclone_magic(&mut wire_file)?;
+        let wid = StreamIdentity::observe(&mut ProofStream::new(&wire_file)?, wire_len)?;
+        let wmagic = has_rclone_magic(&wire_file)?;
         (wid, wmagic)
     };
     if effective.encrypt {
@@ -831,13 +873,15 @@ pub fn upload_controlled_file(
     let revision_id = format!("rev-{}", uuid::Uuid::new_v4().simple());
     let archive_path = archive_dir(state).join(format!("{revision_id}.revision"));
     {
-        clear_file.seek(SeekFrom::Start(0))?;
-        let mut archive = fs::OpenOptions::new()
+        let archive = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&archive_path)?;
-        std::io::copy(&mut clear_file, &mut archive)?;
-        archive.flush()?;
+        let mut output = payload::Writer::new(&archive, 0)?;
+        let copied = std::io::copy(&mut payload::input(&clear_file)?, &mut output)?;
+        ensure!(copied == clear_len, "clear archive extent mismatch");
+        output.flush()?;
+        drop(output);
         archive.sync_all()?;
     }
     let (expected_id, expected_ver) = match &prior_receipt {
@@ -902,13 +946,13 @@ pub fn upload_controlled_file(
         remote_stamp_from_wps_file(ctrl.group, leaf_parent_id, committed_file, refreshed_parents)?;
 
     // Independent cold wire download from WPS to prove real stored wire digests.
-    let mut cold_download = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
-    let cold_wire = StreamIdentity::observe(cold_download.file.as_file_mut(), current_stamp.stored_size)?;
+    let cold_download = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
+    let cold_wire = StreamIdentity::observe(&mut ProofStream::new(cold_download.file.as_file())?, current_stamp.stored_size)?;
     ensure!(
         cold_wire == wire_id,
         "independent cold WPS wire readback differs from staged wire digest"
     );
-    let cold_magic = has_rclone_magic(cold_download.file.as_file_mut())?;
+    let cold_magic = has_rclone_magic(cold_download.file.as_file())?;
     ensure!(cold_magic == wire_magic, "independent cold wire header differs");
 
     let receipt = PathPolicyReceipt::candidate(
@@ -1031,9 +1075,9 @@ pub fn read_controlled_file(
     let stage_root = stage_dir(state);
     fs::create_dir_all(&stage_root)?;
     let raw_client = ctrl.open_raw_wire_client(state)?;
-    let mut cold_wire = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
-    let wire_magic = has_rclone_magic(cold_wire.file.as_file_mut())?;
-    let mut plain_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
+    let cold_wire = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
+    let wire_magic = has_rclone_magic(cold_wire.file.as_file())?;
+    let plain_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
     let mut spill_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
     let budget = BoundedDecodeBudget {
         max_cipher_bytes: MAX_CONTROLLED_FILE_BYTES + 16 * 1024 * 1024,
@@ -1047,18 +1091,20 @@ pub fn read_controlled_file(
         &ctrl.policy,
         projected_path,
         &current_stamp,
-        cold_wire.file.as_file_mut(),
-        plain_stage.as_file_mut(),
+        &mut ProofStream::new(cold_wire.file.as_file())?,
+        &mut ProofStream::new(plain_stage.as_file())?,
         Some(spill_stage.as_file_mut()),
         budget,
     )?;
     if let Some(parent) = output_file.parent() {
         fs::create_dir_all(parent)?;
     }
-    plain_stage.as_file_mut().seek(SeekFrom::Start(0))?;
-    let mut dest = File::create(output_file)?;
-    let written = std::io::copy(plain_stage.as_file_mut(), &mut dest)?;
-    dest.flush()?;
+    let mut input = payload::input(plain_stage.as_file())?;
+    let dest = File::create(output_file)?;
+    let mut output = payload::Writer::new(&dest, 0)?;
+    let written = std::io::copy(&mut input, &mut output)?;
+    output.flush()?;
+    drop(output);
     dest.sync_all()?;
     ensure!(written == receipt.clear().size(), "published output byte count mismatch");
 
@@ -1204,13 +1250,13 @@ pub fn move_controlled_file(
                 remote_stamp_from_wps_file(ctrl.group, to_parent_id, settled_live, settled_parents)?;
 
             let stage_root = stage_dir(state);
-            let mut cold_wire =
+            let cold_wire =
                 raw_client.download_to(ctrl.group, settled_stamp.file_id, &stage_root)?;
             let observed_wire = StreamIdentity::observe(
-                cold_wire.file.as_file_mut(),
+                &mut ProofStream::new(cold_wire.file.as_file())?,
                 settled_stamp.stored_size,
             )?;
-            let wire_magic = has_rclone_magic(cold_wire.file.as_file_mut())?;
+            let wire_magic = has_rclone_magic(cold_wire.file.as_file())?;
             let revision_id = format!("rev-rename-{}", uuid::Uuid::new_v4().simple());
 
             // Build candidate baseline for atomic rename commit.
@@ -1394,8 +1440,8 @@ pub fn inspect_or_reconcile_reopen(
     ensure!(group_id == ctrl.group && expected_id == 0, "reconcile supports pending first-upload revisions");
 
     let archive_path = archive_dir(state).join(format!("{rev_id}.revision"));
-    let mut archive_file = File::open(&archive_path).context("open retained .revision archive")?;
-    let archive_clear = StreamIdentity::observe(&mut archive_file, expected_size)?;
+    let archive_file = File::open(&archive_path).context("open retained .revision archive")?;
+    let archive_clear = StreamIdentity::observe(&mut ProofStream::new(&archive_file)?, expected_size)?;
     ensure!(
         archive_clear.blake3() == expected_hash && archive_clear.size() == expected_size,
         "retained .revision archive digest mismatch"
@@ -1424,9 +1470,9 @@ pub fn inspect_or_reconcile_reopen(
     let stage_root = stage_dir(state);
     fs::create_dir_all(&stage_root)?;
     let raw_client = ctrl.open_raw_wire_client(state)?;
-    let mut cold_wire = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
-    let wire_id = StreamIdentity::observe(cold_wire.file.as_file_mut(), current_stamp.stored_size)?;
-    let wire_magic = has_rclone_magic(cold_wire.file.as_file_mut())?;
+    let cold_wire = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
+    let wire_id = StreamIdentity::observe(&mut ProofStream::new(cold_wire.file.as_file())?, current_stamp.stored_size)?;
+    let wire_magic = has_rclone_magic(cold_wire.file.as_file())?;
 
     let candidate_receipt = PathPolicyReceipt::candidate(
         binding,
@@ -1437,7 +1483,7 @@ pub fn inspect_or_reconcile_reopen(
         wire_id,
         archive_clear.clone(),
     )?;
-    let mut plain_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
+    let plain_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
     let mut spill_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
     let budget = BoundedDecodeBudget {
         max_cipher_bytes: MAX_CONTROLLED_FILE_BYTES + 16 * 1024 * 1024,
@@ -1451,8 +1497,8 @@ pub fn inspect_or_reconcile_reopen(
         &ctrl.policy,
         &path,
         &current_stamp,
-        cold_wire.file.as_file_mut(),
-        plain_stage.as_file_mut(),
+        &mut ProofStream::new(cold_wire.file.as_file())?,
+        &mut ProofStream::new(plain_stage.as_file())?,
         Some(spill_stage.as_file_mut()),
         budget,
     )?;

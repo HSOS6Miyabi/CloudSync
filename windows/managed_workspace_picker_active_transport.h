@@ -19,67 +19,80 @@ inline bool distinct_batch(std::vector<tr::ChildIdentity> const& children,BatchR
         for(std::size_t j=0;j<i;++j)if(c.pid==children[j].pid&&c.birth==children[j].birth)return false;
     }return true;
 }
-inline Result run_settings(std::filesystem::path executable,tr::Binding binding,Request request,std::wstring master,tr::JobStatus& job,tr::InheritanceGate& gate,tr::CompanionAdmission const& admission){
+inline schedule::Task<Result> run_settings(std::filesystem::path executable,tr::Binding binding,Request request,std::wstring master,tr::JobStatus& job,tr::InheritanceGate& gate,tr::CompanionAdmission const& admission){
     tr::WipeString wipe{master};Result out;bool attempted=false;
     try{
-        if(!request_valid(request)||!gate.qualified()||!admission.qualified()||job.invalidated.load())return out;
-        auto companion=tr::lock_companion(executable,admission);auto profile=tr::lock_profile(binding);auto initial=tr::profile_token(binding);
-        if(!companion||!profile||!initial)return out;
-        auto list=[&]()->std::optional<BoundList>{auto raw=tr::run_child(executable,binding,tr::list_request(),master,job,*companion,*profile,gate);out.children.push_back(tr::observed_identity(raw));return tr::qualified_list(binding,*initial,raw);};
-        auto child=[&](Request const& typed)->std::optional<tr::ChildResult>{auto args=arguments(typed);if(!args)return std::nullopt;
-            tr::WireRequest wire{std::move(*args),std::string(input(typed))};auto result=tr::run_child(executable,binding,wire,master,job,*companion,*profile,gate,&typed);out.children.push_back(tr::observed_identity(result));return std::optional<tr::ChildResult>{std::move(result)};};
-        auto before=list();if(!before||job.invalidated.load())return out;
+        if(!request_valid(request)||!gate.qualified()||!admission.qualified()||job.invalidated.load())co_return std::move(out);
+        auto companion=co_await tr::lock_companion(executable,admission);auto profile=tr::lock_profile(binding);auto initial=tr::profile_token(binding);
+        if(!companion||!profile||!initial)co_return std::move(out);
+        auto list=[&]()->schedule::Task<std::optional<BoundList>>{auto raw=co_await tr::run_child(executable,binding,tr::list_request(),master,job,*companion,*profile,gate);out.children.push_back(tr::observed_identity(raw));co_return tr::qualified_list(binding,*initial,raw);};
+        auto child=[&](Request const& typed)->schedule::Task<std::optional<tr::ChildResult>>{auto args=arguments(typed);if(!args)co_return std::nullopt;
+            tr::WireRequest wire{std::move(*args),std::string(input(typed))};auto result=co_await tr::run_child(executable,binding,std::move(wire),master,job,*companion,*profile,gate,&typed);out.children.push_back(tr::observed_identity(result));co_return std::optional<tr::ChildResult>{std::move(result)};};
+        auto before=co_await list();if(!before||job.invalidated.load())co_return std::move(out);
         if(request.operation==Operation::Batch){
             // Explicit action commits no selection record; require the exact
             // current independently observed active status and catalog version
             // before the single content child, then independently read back.
-            auto const& asked=*request.batch;if(before->generation!=asked.generation){out.outcome=Outcome::RefreshRequired;return out;}
-            Request statusOnly;auto priorRaw=child(statusOnly);if(!priorRaw||job.invalidated.load())return out;
+            auto const& asked=*request.batch;if(before->generation!=asked.generation){out.outcome=Outcome::RefreshRequired;co_return std::move(out);}
+            Request statusOnly;auto priorRaw=co_await child(statusOnly);if(!priorRaw||job.invalidated.load())co_return std::move(out);
             auto prior=parse_status(priorRaw->output.bytes,statusOnly,priorRaw->receipt);
-            if(!prior||!same_status(*prior,asked.prior)||tr::profile_token(binding)!=initial||!distinct_natural(out.children,2)){out.outcome=Outcome::RefreshRequired;return out;}
+            if(!prior||!same_status(*prior,asked.prior)||tr::profile_token(binding)!=initial||!distinct_natural(out.children,2)){out.outcome=Outcome::RefreshRequired;co_return std::move(out);}
             attempted=true;out.outcome=Outcome::PublicationUnknown;
-            auto raw=child(request);if(!raw||job.invalidated.load()||raw->invalidated||raw->inputFailed||raw->readFailed||raw->overflow)return out;
+            auto raw=co_await child(request);if(!raw||job.invalidated.load()||raw->invalidated||raw->inputFailed||raw->readFailed||raw->overflow)co_return std::move(out);
             auto report=parse_batch(raw->output.bytes,request,raw->receipt);
-            if(!report||!distinct_batch(out.children,*report,3))return out;
+            if(!report||!distinct_batch(out.children,*report,3))co_return std::move(out);
             // The natural terminal report is historical evidence even if the
             // following independent status/list cannot be fully qualified.
             out.batch=std::move(report);
-            auto currentRaw=child(statusOnly);if(!currentRaw||job.invalidated.load())return out;
+            auto currentRaw=co_await child(statusOnly);if(!currentRaw||job.invalidated.load())co_return std::move(out);
             auto current=parse_status(currentRaw->output.bytes,statusOnly,currentRaw->receipt);
-            auto after=list();if(!current||!after||job.invalidated.load()||tr::profile_token(binding)!=initial||!same_status(*prior,*current)||!same_list_scope(*before,*after)||!distinct_batch(out.children,*out.batch,5)||!batch_post_generation(*out.batch,after->generation))return out;
+            auto after=co_await list();if(!current||!after||job.invalidated.load()||tr::profile_token(binding)!=initial||!same_status(*prior,*current)||!same_list_scope(*before,*after)||!distinct_batch(out.children,*out.batch,5)||!batch_post_generation(*out.batch,after->generation))co_return std::move(out);
             out.status=std::move(current);out.generation=after->generation;out.contentConfiguration=after->contentConfiguration;
-            out.outcome=out.batch->status==BatchStatus::CompleteFreshOnly?Outcome::Accepted:Outcome::BatchHeld;return out;
+            out.outcome=out.batch->status==BatchStatus::CompleteFreshOnly?Outcome::Accepted:Outcome::BatchHeld;co_return std::move(out);
         }
         auto context=request.draft?std::optional<Context>{request.draft->context}:request.review?std::optional<Context>{request.review->draft.context}:std::nullopt;
-        if(context&&before->generation!=context->generation){out.outcome=Outcome::RefreshRequired;return out;}
+        if(context&&before->generation!=context->generation){out.outcome=Outcome::RefreshRequired;co_return std::move(out);}
         if(request.operation==Operation::Confirm){
             // One independent live readback before mutation. A stale prior
             // never sends the confirmation child, even though the backend
             // independently re-reviews the exact receipt under sync.lock.
-            Request statusOnly;auto raw=child(statusOnly);if(!raw||job.invalidated.load())return out;
+            Request statusOnly;auto raw=co_await child(statusOnly);if(!raw||job.invalidated.load())co_return std::move(out);
             auto prior=parse_status(raw->output.bytes,statusOnly,raw->receipt);
-            if(!prior||!same_status(*prior,request.review->prior)){out.outcome=Outcome::RefreshRequired;return out;}
-            if(tr::profile_token(binding)!=initial){out.outcome=Outcome::RefreshRequired;return out;}
+            if(!prior||!same_status(*prior,request.review->prior)){out.outcome=Outcome::RefreshRequired;co_return std::move(out);}
+            if(tr::profile_token(binding)!=initial){out.outcome=Outcome::RefreshRequired;co_return std::move(out);}
             attempted=true;out.outcome=Outcome::PublicationUnknown;
         }
-        auto raw=child(request);if(!raw||job.invalidated.load()||raw->inputFailed||raw->readFailed||raw->overflow)return out;
+        auto raw=co_await child(request);if(!raw||job.invalidated.load()||raw->inputFailed||raw->readFailed||raw->overflow)co_return std::move(out);
         auto observedStatus=request.operation==Operation::Review?std::optional<Status>{}:parse_status(raw->output.bytes,request,raw->receipt);
         auto observedReview=request.operation==Operation::Review?parse_review(raw->output.bytes,request,raw->receipt):std::optional<Review>{};
-        if(!observedStatus&&!observedReview)return out;
+        if(!observedStatus&&!observedReview)co_return std::move(out);
         if(request.operation==Operation::Confirm){
-            Request statusOnly;auto current=child(statusOnly);if(!current||job.invalidated.load())return out;
+            Request statusOnly;auto current=co_await child(statusOnly);if(!current||job.invalidated.load())co_return std::move(out);
             auto exact=parse_status(current->output.bytes,statusOnly,current->receipt);
-            if(!exact||!same_status(*exact,*observedStatus)||!observedStatus->committed)return out;
+            if(!exact||!same_status(*exact,*observedStatus)||!observedStatus->committed)co_return std::move(out);
             // The displayed result is the independent current status, not the
             // response alone. A failed readback never implies rollback.
             observedStatus=std::move(exact);
         }
-        auto after=list();if(!after||job.invalidated.load()||tr::profile_token(binding)!=initial||!same_list(*before,*after)||!distinct_natural(out.children,attempted?5:3))return out;
-        if(context&&!list_pair(*before,*after,*context)){if(!attempted)out.outcome=Outcome::RefreshRequired;return out;}
-        out.status=std::move(observedStatus);out.review=std::move(observedReview);out.contentConfiguration=after->contentConfiguration;out.generation=after->generation;out.outcome=Outcome::Accepted;return out;
-    }catch(...){if(attempted)out.outcome=Outcome::PublicationUnknown;out.status.reset();out.review.reset();return out;}
+        auto after=co_await list();if(!after||job.invalidated.load()||tr::profile_token(binding)!=initial||!same_list(*before,*after)||!distinct_natural(out.children,attempted?5:3))co_return std::move(out);
+        if(context&&!list_pair(*before,*after,*context)){if(!attempted)out.outcome=Outcome::RefreshRequired;co_return std::move(out);}
+        out.status=std::move(observedStatus);out.review=std::move(observedReview);out.contentConfiguration=after->contentConfiguration;out.generation=after->generation;out.outcome=Outcome::Accepted;co_return std::move(out);
+    }catch(...){if(attempted)out.outcome=Outcome::PublicationUnknown;out.status.reset();out.review.reset();co_return std::move(out);}
 }
 struct SettingsTicket{tr::JobStatus job;std::mutex mutex;std::optional<Result> result;Operation operation{Operation::Status};};
+inline schedule::Entry settings_owner(std::shared_ptr<SettingsTicket> ticket,std::filesystem::path executable,
+        tr::Binding binding,Request request,std::shared_ptr<tr::detail::Secret> secret,
+        std::shared_ptr<tr::InheritanceGate> gate,std::shared_ptr<tr::CompanionAdmission> admission){
+    Result result;
+    try{
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;
+        result=co_await run_settings(std::move(executable),std::move(binding),std::move(request),
+            secret->value,ticket->job,*gate,*admission);
+    }catch(...){if(mutating(ticket->operation))result.outcome=Outcome::PublicationUnknown;}
+    {std::lock_guard lock(ticket->mutex);ticket->result=std::move(result);}
+    ticket->job.publish({0,0,false,tr::JobPhase::Done});ticket->job.busy.store(false);
+}
 class Controller{
     std::shared_ptr<SettingsTicket> current_;
  public:
@@ -92,12 +105,12 @@ class Controller{
     auto diagnostic()const noexcept{return current_?current_->job.diagnostic():std::optional<tr::LiveDiagnostic>{tr::LiveDiagnostic{0,0,false,tr::JobPhase::Done}};}
     bool launch(std::filesystem::path executable,tr::Binding binding,Request request,std::wstring master,std::shared_ptr<tr::InheritanceGate> gate,std::shared_ptr<tr::CompanionAdmission> admission){
         tr::WipeString wipe{master};if(current_||!gate||!admission||!gate->qualified()||!admission->qualified()||!request_valid(request))return false;
-        try{struct Secret{std::wstring value;~Secret(){if(!value.empty())SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}};auto secret=std::make_shared<Secret>();secret->value=master;
+        try{
+            auto secret=std::make_shared<tr::detail::Secret>();secret->value=master;
             auto ticket=std::make_shared<SettingsTicket>();ticket->operation=request.operation;
-            std::thread([ticket,executable=std::move(executable),binding=std::move(binding),request=std::move(request),secret=std::move(secret),gate=std::move(gate),admission=std::move(admission)]()mutable{
-                Result result;try{winrt::init_apartment(winrt::apartment_type::multi_threaded);struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;result=run_settings(std::move(executable),std::move(binding),std::move(request),secret->value,ticket->job,*gate,*admission);}catch(...){if(mutating(ticket->operation))result.outcome=Outcome::PublicationUnknown;}
-                {std::lock_guard lock(ticket->mutex);ticket->result=std::move(result);}ticket->job.publish({0,0,false,tr::JobPhase::Done});ticket->job.busy.store(false);
-            }).detach();current_=std::move(ticket);return true;
+            if(!schedule::coordinator().admit(settings_owner(ticket,std::move(executable),std::move(binding),
+                std::move(request),std::move(secret),std::move(gate),std::move(admission))))return false;
+            current_=std::move(ticket);return true;
         }catch(...){return false;}
     }
     // A confirmed settings mutation is not cancelable. Close/quit must retain

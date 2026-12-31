@@ -276,11 +276,19 @@
    }
   }
   pub fn open_move_locked(p:&Path,create:bool)->Result<File>{
+   open_move_handle(p,create,0)
+  }
+  pub fn open_move_io(p:&Path,create:bool)->Result<cloudsync_transfer_io::file::Exclusive>{
+   let file=open_move_handle(p,create,windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)?;
+   // SAFETY: this is the original exclusive overlapped handle and has no prior I/O association.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
+  fn open_move_handle(p:&Path,create:bool,flags:u32)->Result<File>{
    use std::os::windows::io::FromRawHandle;
    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
    let f=if !create{
     ordinary(p,false)?;
-    fs::OpenOptions::new().read(true).write(false).create_new(false).access_mode(FILE_GENERIC_READ|DELETE).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?
+    fs::OpenOptions::new().read(true).write(false).create_new(false).access_mode(FILE_GENERIC_READ|DELETE).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|flags).open(p)?
    }else{
     ordinary(p.parent().context("stage parent")?,true)?;
     let owner=sid_string()?;
@@ -290,7 +298,7 @@
      ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare current-user stage owner");
      let _descriptor=Local(sd);
      let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
-     let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+     let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL|flags,null_mut());
      if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}
      File::from_raw_handle(h as _)
     }
@@ -548,10 +556,19 @@
    verify().map_err(|_|invalid())?;
    Ok(file)
   }
+  #[cfg(test)]
   pub(crate) fn create_wps_saved_archive_child(p:&Path)->std::io::Result<File>{
+   create_wps_archive_handle(p,0)
+  }
+  pub(crate) fn create_wps_archive_io(p:&Path)->std::io::Result<cloudsync_transfer_io::file::Exclusive>{
+   let file=create_wps_archive_handle(p,windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)?;
+   // SAFETY: the file is new, exclusive and opened for overlapped operations.
+   unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}
+  }
+  fn create_wps_archive_handle(p:&Path,flags:u32)->std::io::Result<File>{
    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_GENERIC_WRITE};
    // Preserve the existing saved-seed move-stage rights and exclusive share.
-   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT)
+   create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,FILE_FLAG_OPEN_REPARSE_POINT|flags)
   }
   // Fresh Native server and client history use this wrapper. The
   // stage parent is an exact newly-created private history-copy directory;
@@ -931,7 +948,9 @@
     let _descriptor=Local(sd);
     let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
     let access=FILE_GENERIC_READ|FILE_GENERIC_WRITE|READ_CONTROL|WRITE_DAC|WRITE_OWNER|DELETE;
-    let h=CreateFileW(wide(p).as_ptr(),access,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+    // DAV binds this exclusive handle once to the transfer completion port.
+    let flags=FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL|windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    let h=CreateFileW(wide(p).as_ptr(),access,0,&attrs,CREATE_NEW,flags,null_mut());
     if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into());}
     File::from_raw_handle(h as _)
    };
@@ -1175,10 +1194,24 @@
   // and current-user-private source descriptor. No existing ACL is changed.
   // Caller verifies exact owner/group/DACL before writing any content.
   pub fn create_private_replacement_locked(original:&File,p:&Path)->Result<File>{
-   use std::os::windows::io::FromRawHandle;use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Security::GROUP_SECURITY_INFORMATION,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
-   private_acl_handle(original,false)?;ordinary(p.parent().context("private replacement parent")?,true)?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null(),"private replacement descriptor unavailable");let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};let handle=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,null_mut());if handle==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}let f=File::from_raw_handle(handle as _);let _=locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)}
+   create_replacement_handle(original,p,0)
   }
-  pub fn private_archive_locked(p:&Path)->Result<File>{ordinary(p,false)?;local_ntfs(p)?;let f=fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let _=locked_id(&f)?;locked_path_matches(&f,p)?;private_acl_handle(&f,false)?;Ok(f)}
+  pub fn create_private_replacement_io(original:&File,p:&Path)->Result<cloudsync_transfer_io::file::Exclusive>{
+   let file=create_replacement_handle(original,p,windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)?;
+   // SAFETY: CREATE_NEW returned an exclusive overlapped handle, not bound elsewhere.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
+  fn create_replacement_handle(original:&File,p:&Path,attributes:u32)->Result<File>{
+   use std::os::windows::io::FromRawHandle;use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Security::GROUP_SECURITY_INFORMATION,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
+   private_acl_handle(original,false)?;ordinary(p.parent().context("private replacement parent")?,true)?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!owner.is_null()&&!group.is_null()&&!acl.is_null(),"private replacement descriptor unavailable");let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};let handle=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|attributes,null_mut());if handle==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}let f=File::from_raw_handle(handle as _);let _=locked_id(&f)?;locked_path_matches(&f,p)?;Ok(f)}
+  }
+  pub fn private_archive_locked(p:&Path)->Result<File>{private_archive_handle(p,0)}
+  pub fn private_archive_io(p:&Path)->Result<cloudsync_transfer_io::file::Exclusive>{
+   let file=private_archive_handle(p,windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)?;
+   // SAFETY: the handle was opened exclusively for overlapped reads and has no previous port.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
+  fn private_archive_handle(p:&Path,flags:u32)->Result<File>{ordinary(p,false)?;local_ntfs(p)?;let f=fs::OpenOptions::new().read(true).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|flags).open(p)?;let _=locked_id(&f)?;locked_path_matches(&f,p)?;private_acl_handle(&f,false)?;Ok(f)}
   pub fn locked_id(f:&File)->Result<String>{unsafe{let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0&&i.dwFileAttributes&0x410==0&&i.nNumberOfLinks==1,"unsafe linked/changed locked file");Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))}}
   pub fn acl_is_protected(f:&File)->Result<bool>{unsafe{let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"DACL unavailable");let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0,"DACL control unavailable");Ok(control&SE_DACL_PROTECTED!=0)}}
   pub fn acl_fingerprint_handle(f:&File)->Result<String>{

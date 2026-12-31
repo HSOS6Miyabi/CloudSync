@@ -379,7 +379,7 @@ extern "C" int32_t cs_shell_register_fresh_joint_v3(const wchar_t* root,const ui
         }
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
-    catch(...){return winrt::to_hresult();}
+    catch(...){return shell_exception_code();}
 }
 
 extern "C" int32_t cs_shell_unregister_joint_v3(const wchar_t* root,const uint8_t* expected_generation,
@@ -463,11 +463,11 @@ extern "C" int32_t cs_shell_unregister_joint_v3(const wchar_t* root,const uint8_
                     Sleep(200*(attempt+1));
                 }
             }catch(hresult_error const& e){shell_error(operation,e);result=e.code();}
-            catch(...){result=winrt::to_hresult();}
+            catch(...){result=shell_exception_code();}
         });
         worker.join();
         return result;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 
 extern "C" int32_t cs_shell_publish_joint_v3_vector(
@@ -598,7 +598,7 @@ extern "C" int32_t cs_shell_publish_joint_v3_vector(
         return S_OK;
     }catch(...){
         if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);
-        return static_cast<int32_t>(winrt::to_hresult());
+        return static_cast<int32_t>(shell_exception_code());
     }
 }
 
@@ -783,7 +783,7 @@ extern "C" int32_t cs_shell_read_joint_v3_custom_states(
 
         if(json.size()>cap)return S_FALSE;
         return write_json_buffer(json,out,cap,written);
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 
 extern "C" int32_t cs_shell_joint_v3_root_fqid(const wchar_t* root,uint8_t* out,uint32_t cap,uint32_t* written){
@@ -803,7 +803,7 @@ extern "C" int32_t cs_shell_joint_v3_root_fqid(const wchar_t* root,uint8_t* out,
         if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,id.c_str(),static_cast<int>(id.size()),utf8.data(),utf8_len,nullptr,nullptr)!=utf8_len)
             return E_FAIL;
         return write_json_buffer(utf8,out,cap,written);
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 
 // Explicit rejoin of a previously cleanly retired Joint V3 root.
@@ -953,5 +953,5 @@ extern "C" int32_t cs_shell_rejoin_retired_joint_v3(
         }
         return S_OK;
     }catch(hresult_error const& e){shell_error(operation,e);return e.code();}
-    catch(...){return winrt::to_hresult();}
+    catch(...){return shell_exception_code();}
 }

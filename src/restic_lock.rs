@@ -3,7 +3,7 @@ use super::{crypto, Store};
 use anyhow::{ensure, Context, Result};
 use rustic_core::{jiff::Timestamp, repofile::MasterKey};
 use serde::{Deserialize, Serialize};
-use std::{sync::{Arc, Mutex, mpsc},thread,time::{Duration,Instant}};
+use std::{sync::{Arc, Mutex},time::{Duration,Instant}};
 
 const REFRESH:Duration=Duration::from_secs(180);
 const MAX_AGE:Duration=Duration::from_secs(1200);
@@ -70,34 +70,103 @@ impl Worker {
         self.publish()
     }
 }
-pub(super) struct Lock { stop:mpsc::Sender<()>,worker:Option<thread::JoinHandle<()>>,health:Arc<Health> }
+type Writer=crate::remote_store::StorageLock;
+type Done=tokio::task::JoinHandle<Result<()>>;
+
+pub(super) fn check_context()->Result<()>{
+    ensure!(cloudsync_transfer_io::in_task() || tokio::runtime::Handle::try_current().is_err(),
+        "synchronous repository operation requires a transfer task or synchronous owner");
+    Ok(())
+}
+
+// The cleanup task owns access for its entire lifetime. The caller hands
+// back its writer before signaling stop, even if it cannot await cleanup.
+pub(super) struct Lock {
+    stop:Option<tokio::sync::oneshot::Sender<Option<Writer>>>,
+    worker:Option<Done>,
+    writer:Option<Writer>,
+    health:Arc<Health>,
+}
 impl Lock {
-    pub(super) fn acquire(store:Store,key:MasterKey,exclusive:bool,health:Arc<Health>)->Result<Self>{
-        let record=Record{time:String::new(),exclusive,hostname:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"CloudSync".into()),username:"CloudSync".into(),pid:std::process::id(),uid:0,gid:0,cloudsync_owner:crate::model::new_id()};
-        let mut owner=Worker{store,key:crypto::Key::new(key)?,record,path:String::new(),health:health.clone()};
-        owner.conflicts()?;
-        owner.publish()?;
-        thread::sleep(Duration::from_millis(200));
-        if let Err(error)=owner.conflicts(){let _=owner.store.delete_file(&owner.path);health.invalidate();return Err(error)}
-        let (stop,receive)=mpsc::channel();
-        let worker=thread::spawn(move||{
-            loop {
-                match receive.recv_timeout(REFRESH){
-                    Ok(())|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
-                    Err(mpsc::RecvTimeoutError::Timeout)=>{
-                        if let Err(error)=owner.refresh(){owner.health.invalidate();eprintln!("Repository lock refresh failed: {error:#}");break}
-                    }
-                }
-            }
-            owner.health.invalidate();
-            if let Err(error)=owner.store.delete_file(&owner.path){eprintln!("Repository lock retained: {error:#}");}
-        });
-        Ok(Self{stop,worker:Some(worker),health})
+    #[cfg(test)]
+    fn acquire(store:Store,key:MasterKey,exclusive:bool,health:Arc<Health>)->Result<Self>{
+        Self::acquire_with(store,key,exclusive,health,None,None)
     }
-    pub(super) fn verify(&self)->Result<()>{self.health.check()}
+    pub(super) fn acquire_with(store:Store,key:MasterKey,exclusive:bool,health:Arc<Health>,
+        access:Option<super::OperationLock>,writer:Option<Writer>)->Result<Self>{
+        check_context()?;
+        // Dropping the waiter must not interrupt a publish or its readback.
+        // If the result is never collected, Lock::drop still signals stop.
+        let job=crate::transfer::dispatch::service(move||cloudsync_transfer_io::task(move||{
+            let access=access;
+            let writer=writer;
+            let record=Record{time:String::new(),exclusive,hostname:std::env::var("COMPUTERNAME").or_else(|_|std::env::var("HOSTNAME")).unwrap_or_else(|_|"CloudSync".into()),username:"CloudSync".into(),pid:std::process::id(),uid:0,gid:0,cloudsync_owner:crate::model::new_id()};
+            let mut owner=Worker{store,key:crypto::Key::new(key)?,record,path:String::new(),health:health.clone()};
+            owner.conflicts()?;
+            owner.publish()?;
+            cloudsync_transfer_io::sleep(Duration::from_millis(200));
+            if let Err(error)=owner.conflicts(){let _=owner.store.delete_file(&owner.path);health.invalidate();return Err(error)}
+            let (stop,mut receive)=tokio::sync::oneshot::channel::<Option<Writer>>();
+            let worker=crate::transfer::dispatch::service(move||cloudsync_transfer_io::task(move||{
+                let mut refresh=Ok(());
+                let writer=loop {
+                    match cloudsync_transfer_io::wait(async{tokio::time::timeout(REFRESH,&mut receive).await}){
+                        Ok(signal)=>break signal.unwrap_or(None),
+                        Err(_)=>if let Err(error)=owner.refresh(){
+                            owner.health.invalidate();
+                            eprintln!("Repository lock refresh failed: {error:#}");
+                            refresh=Err(error);
+                            // Never release access while a failing owner is
+                            // still settling an in-flight publication.
+                            break cloudsync_transfer_io::wait(receive).unwrap_or(None)
+                        }
+                    }
+                };
+                owner.health.invalidate();
+                let deleted=owner.store.delete_file(&owner.path).context("repository lock retained");
+                let released=writer.map(Writer::release).transpose();
+                let unlocked=access.map(super::OperationLock::release).transpose();
+                if let Err(error)=&deleted{eprintln!("{error:#}");}
+                if let Err(error)=&released{eprintln!("Repository writer lock retained: {error:#}");}
+                if let Err(error)=&unlocked{eprintln!("Repository access record retained: {error:#}");}
+                refresh?;
+                deleted?;
+                released?;
+                unlocked?;
+                Ok(())
+            }));
+            Ok(Self{stop:Some(stop),worker:Some(worker),writer,health})
+        }));
+        cloudsync_transfer_io::wait(job).context("repository lock acquisition task failed")?
+    }
+    pub(super) fn verify(&self)->Result<()>{
+        if let Some(writer)=&self.writer{writer.verify()?;}
+        self.health.check()
+    }
+    fn stop(&mut self)->Option<Done>{
+        if let Some(stop)=self.stop.take(){let _=stop.send(self.writer.take());}
+        self.worker.take()
+    }
+    pub(super) fn close(mut self)->impl std::future::Future<Output=Result<()>>{
+        let worker=self.stop();
+        async move{
+            if let Some(worker)=worker{
+                worker.await.context("repository lock cleanup task failed")??;
+            }
+            Ok(())
+        }
+    }
 }
 impl Drop for Lock {
-    fn drop(&mut self){let _=self.stop.send(());if let Some(worker)=self.worker.take(){let _=worker.join();}}
+    fn drop(&mut self){
+        if let Some(worker)=self.stop(){
+            if !std::thread::panicking() && check_context().is_ok() {
+                if let Err(error)=cloudsync_transfer_io::wait(worker).context("repository lock cleanup task failed"){
+                    eprintln!("{error:#}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

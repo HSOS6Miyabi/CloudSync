@@ -199,7 +199,8 @@ pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>)
         return r;
     };
     crate::remote_store::initialize_tls();
-    let mut builder = reqwest::blocking::Client::builder()
+    use cloudsync_transfer_io::http::RequestIo;
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10));
@@ -219,7 +220,7 @@ pub fn report_server(server_url: &str, token: Option<&str>, root: Option<&Path>)
         .get(&endpoint)
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/json")
-        .send()
+        .send_io()
     {
         Ok(resp) => resp,
         Err(e) => {
@@ -645,7 +646,8 @@ fn fetch_wps_quota(config:&Config,state_dir:Option<&Path>)->std::result::Result<
     })?;
     let company=info.companyid;
     if company==0{return Err("wps-no-company")}
-    let http=reqwest::blocking::Client::builder()
+    use cloudsync_transfer_io::http::RequestIo;
+    let http=reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(10))
@@ -657,7 +659,7 @@ fn fetch_wps_quota(config:&Config,state_dir:Option<&Path>)->std::result::Result<
     ]{
         let response=match http.get(format!("https://plussvr.wps.cn{path}"))
             .header("Cookie",client.cookie_header()).header("Accept","application/json")
-            .header("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36").send(){
+            .header("User-Agent","Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36").send_io(){
             Ok(r)=>r,
             Err(e)=>{last=if e.is_timeout(){"quota-timeout"}else{"quota-network"};continue;}
         };

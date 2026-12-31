@@ -357,11 +357,15 @@ pub fn run(a: Args) -> Result<()> {
         state_dir: state,
         quota_cache: Default::default(),
     };
-    tokio::runtime::Runtime::new()?.block_on(async move {
+    cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, async move {
         let cleaner = app.db.clone();
         let pending = cleaner.3.parts.unfinished()?;
+        let tcp = tokio::net::TcpListener::bind(a.listen).await?;
+        let address = tcp.local_addr()?;
+        // These maintenance jobs belong to this service, not the shared runtime.
+        let mut maintenance = tokio::task::JoinSet::new();
         let sweep = cleaner.clone();
-        tokio::spawn(async move {
+        maintenance.spawn(async move {
             if let Some(native) = &sweep.3.native {
                 for (key, id) in pending {
                     if native.abort(&key, &id).await.is_ok() {
@@ -370,23 +374,24 @@ pub fn run(a: Args) -> Result<()> {
                 }
             }
         });
-        tokio::spawn(async move {
+        maintenance.spawn(async move {
             loop {
                 cleaner.sweep().await;
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
-        let tcp = tokio::net::TcpListener::bind(a.listen).await?;
         eprintln!(
             "CloudSync http://{}/ (public read access) | WebDAV /dav/ | S3 /{}/",
-            tcp.local_addr()?,
+            address,
             a.bucket
         );
-        axum::serve(tcp, Router::new().fallback(dispatch).with_state(app))
+        let result = axum::serve(tcp, Router::new().fallback(dispatch).with_state(app))
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })
-            .await?;
+            .await;
+        maintenance.shutdown().await;
+        result?;
         Ok(())
     })
 }

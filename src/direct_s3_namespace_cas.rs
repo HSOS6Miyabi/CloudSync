@@ -1116,7 +1116,7 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
             .clone()
             .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
         let payload = body.to_vec();
-        let res = self.runtime.block_on(async {
+        let res = cloudsync_transfer_io::wait_on(&self.runtime, async {
             match condition {
                 CasCondition::IfNoneMatchStar => {
                     isolated
@@ -1169,7 +1169,7 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
         relative_key: &str,
     ) -> Result<Option<RemoteObjectMeta>> {
         domain.assert_key_strictly_owned(relative_key)?;
-        let meta = match self.runtime.block_on(self.op.stat(relative_key)) {
+        let meta = match cloudsync_transfer_io::wait_on(&self.runtime, self.op.stat(relative_key)) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -1225,9 +1225,7 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
             .op
             .clone()
             .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-        let buf = self
-            .runtime
-            .block_on(async { isolated.read_with(relative_key).if_match(if_match).await })
+        let buf = cloudsync_transfer_io::wait_on(&self.runtime, async { isolated.read_with(relative_key).if_match(if_match).await })
             .with_context(|| format!("conditional full GET failed for '{relative_key}'"))?;
         ensure!(
             attempts.load(Ordering::SeqCst) == 1 && sent.load(Ordering::SeqCst) == 1,
@@ -1284,9 +1282,7 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
             .op
             .clone()
             .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-        let _ = self
-            .runtime
-            .block_on(async { isolated.read_with(relative_key).if_match(if_match).await })
+        let _ = cloudsync_transfer_io::wait_on(&self.runtime, async { isolated.read_with(relative_key).if_match(if_match).await })
             .with_context(|| format!("conditional full GET verify failed for '{relative_key}'"))?;
         ensure!(
             attempts.load(Ordering::SeqCst) == 1 && sent.load(Ordering::SeqCst) == 1,
@@ -1346,9 +1342,7 @@ impl RemoteS3PublicationPort for OpenDalS3PublicationAdapter {
             .op
             .clone()
             .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-        let buf = self
-            .runtime
-            .block_on(async {
+        let buf = cloudsync_transfer_io::wait_on(&self.runtime, async {
                 isolated
                     .read_with(relative_key)
                     .if_match(if_match)

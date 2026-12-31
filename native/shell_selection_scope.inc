@@ -579,7 +579,7 @@ extern "C" int32_t cs_shell_selection_scope_qualified(const wchar_t* root){
         if(!installed_scope_icons(icons))return S_FALSE;
         auto info=StorageProviderSyncRootManager::GetSyncRootInformationForId(root_id(root));
         return same_owned_registration(info,root)&&scope_definition(info)?S_OK:S_FALSE;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wchar_t* path,uint64_t root_volume,uint64_t root_file,
     uint64_t volume,uint64_t file,const uint8_t* expected,uint32_t len,int32_t exclude,int32_t(*current)(void*),void* context){
@@ -671,7 +671,7 @@ extern "C" int32_t cs_shell_publish_selection_scope(const wchar_t* root,const wc
         }
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         return S_OK;
-    }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+    }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(shell_exception_code());}
 }
 extern "C" int32_t cs_shell_joint_generation(const wchar_t* root,uint8_t* generation){
     try{
@@ -684,7 +684,7 @@ extern "C" int32_t cs_shell_joint_generation(const wchar_t* root,uint8_t* genera
         if(!generation||!joint_registration(info,root,binding,true))return S_FALSE;
         memcpy(generation,&binding.generation,sizeof(GUID));
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 // Read-only observation of an already qualified V3 registration. Never
 // register, reconnect, unregister, change properties or imply policy authority.
@@ -730,7 +730,7 @@ extern "C" int32_t cs_shell_observe_joint_v3_registration(const wchar_t* root,ui
            !identity(held.h,physical.dwVolumeSerialNumber,root_file)||!same_path(final_name(held.h),initial_name))return S_FALSE;
         memcpy(generation,&last.generation,sizeof(GUID));*volume=physical.dwVolumeSerialNumber;*file=root_file;
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 // Explicit diagnostic only: two complete, matching observations of the exact
 // existing root under a non-deletable physical lease. Never mutate a root.
@@ -795,7 +795,7 @@ extern "C" int32_t cs_shell_explorer_schema_status(const wchar_t* root,uint32_t*
            !identity(held.h,physical.dwVolumeSerialNumber,root_file)||!same_path(final_name(held.h),initial_name))return S_FALSE;
         *status=static_cast<uint32_t>(last.schema);
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar_t* path,const uint8_t* generation,uint64_t root_volume,uint64_t root_file,
     uint64_t volume,uint64_t file,int32_t is_directory,const uint8_t* prop_ids,const uint16_t* icon_ids,uint32_t count){
@@ -901,7 +901,7 @@ extern "C" int32_t cs_shell_publish_joint_vector(const wchar_t* root,const wchar
         notify_joint_property_update(path);
         if(!verify())return HRESULT_FROM_WIN32(ERROR_RETRY);
         return S_OK;
-    }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(winrt::to_hresult());}
+    }catch(...){if(attempted)return HRESULT_FROM_WIN32(ERROR_RETRY);return static_cast<int32_t>(shell_exception_code());}
 }
 extern "C" int32_t cs_shell_test_register_joint_fixture(const wchar_t* root,const uint8_t* provider_guid,
     const uint8_t* winrt_context,uint32_t winrt_context_len,const uint8_t* cf_identity,uint32_t cf_identity_len,
@@ -970,7 +970,7 @@ extern "C" int32_t cs_shell_test_register_joint_fixture(const wchar_t* root,cons
             }
         }
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }
 extern "C" int32_t cs_shell_test_unregister_joint_fixture(const wchar_t* root){
     try{
@@ -983,5 +983,5 @@ extern "C" int32_t cs_shell_test_unregister_joint_fixture(const wchar_t* root){
         const auto hr=CfUnregisterSyncRoot(root);
         if(FAILED(hr)&&hr!=HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)&&hr!=HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE))return hr;
         return S_OK;
-    }catch(...){return winrt::to_hresult();}
+    }catch(...){return shell_exception_code();}
 }

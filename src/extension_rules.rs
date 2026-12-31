@@ -1,0 +1,251 @@
+//! Reversible filename-only preprocessing at the ordinary object boundary.
+//! Sync keys, digests, conflict policies and exclusions use logical paths.
+use crate::processor_policy::NameMode;
+use anyhow::{ensure, Context, Result};
+use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SuffixRules {
+    suffixes: BTreeMap<String, String>,
+}
+
+static WORKER: OnceLock<SuffixRules> = OnceLock::new();
+
+pub fn configure(raw: &str) -> Result<()> {
+    let rules = SuffixRules::parse(raw)?;
+    ensure!(
+        WORKER.set(rules.clone()).is_ok() || worker() == &rules,
+        "extension rules already initialized for this worker"
+    );
+    Ok(())
+}
+
+pub(crate) fn worker() -> &'static SuffixRules {
+    WORKER.get_or_init(SuffixRules::default)
+}
+
+fn token(x: &str) -> Result<String> {
+    let x = x.trim();
+    let x = x.strip_prefix('.').unwrap_or(x);
+    ensure!(
+        (1..=24).contains(&x.len())
+            && x.as_bytes()[0].is_ascii_alphanumeric()
+            && x.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        "extension rule must contain a simple file extension and suffix"
+    );
+    Ok(x.to_owned())
+}
+
+impl SuffixRules {
+    pub fn parse(raw: &str) -> Result<Self> {
+        ensure!(raw.len() <= 4096, "extension rules too long");
+        let mut suffixes = BTreeMap::new();
+        for row in raw
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (from, to) = row
+                .split_once('=')
+                .context("use extension=suffix, for example exe=csy")?;
+            let from = token(from)?.to_ascii_lowercase();
+            let to = token(to)?;
+            ensure!(
+                suffixes.insert(from, to).is_none(),
+                "duplicate extension rule"
+            );
+            ensure!(suffixes.len() <= 32, "too many extension rules");
+        }
+        ensure!(
+            !suffixes
+                .values()
+                .any(|s| suffixes.contains_key(&s.to_ascii_lowercase())),
+            "a suffix cannot also be a source extension"
+        );
+        Ok(Self { suffixes })
+    }
+
+    pub fn active(&self) -> bool {
+        !self.suffixes.is_empty()
+    }
+
+    fn suffix(&self, leaf: &str) -> Option<&str> {
+        if !self.active() {
+            return None;
+        }
+        let (mut stem, last) = leaf.rsplit_once('.')?;
+        if stem.is_empty() {
+            return None;
+        }
+        if let Some(tag) = self.suffixes.get(&last.to_ascii_lowercase()) {
+            return Some(tag);
+        }
+        // Escape literal names (a.exe.bin -> a.exe.bin.bin) once.
+        while let Some((head, next)) = stem.rsplit_once('.') {
+            if head.is_empty() {
+                break;
+            }
+            if let Some(tag) = self.suffixes.get(&next.to_ascii_lowercase()) {
+                return tag.eq_ignore_ascii_case(last).then_some(tag);
+            }
+            if !next.eq_ignore_ascii_case(last) {
+                break;
+            }
+            stem = head;
+        }
+        None
+    }
+
+    /// Call only for files. Content-only encryption leaves the name visible.
+    pub fn stored<'a>(&self, leaf: &'a str, naming: NameMode) -> Result<Cow<'a, str>> {
+        if naming != NameMode::Plain {
+            return Ok(Cow::Borrowed(leaf));
+        }
+        let Some(tag) = self.suffix(leaf) else {
+            return Ok(Cow::Borrowed(leaf));
+        };
+        ensure!(safe_leaf(leaf), "invalid logical file name");
+        let stored = format!("{leaf}.{tag}");
+        ensure!(
+            stored.encode_utf16().count() <= 255 && stored.len() <= 255,
+            "extension suffix would make the stored name too long"
+        );
+        Ok(Cow::Owned(stored))
+    }
+
+    /// Keep names from an exact prior binding across configuration changes.
+    /// Only accept a literal or one extra suffix, never arbitrary aliases.
+    pub fn logical<'a>(
+        &self,
+        stored: &'a str,
+        naming: NameMode,
+        prior: Option<&str>,
+    ) -> Result<&'a str> {
+        if naming != NameMode::Plain || prior == Some(stored) {
+            return Ok(stored);
+        }
+        let Some((base, tag)) = stored.rsplit_once('.') else {
+            return Ok(stored);
+        };
+        if (prior == Some(base) && token(tag).is_ok_and(|canonical| canonical == tag))
+            || self
+                .suffix(base)
+                .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+        {
+            ensure!(
+                safe_leaf(base),
+                "unsafe file name after removing extension suffix"
+            );
+            return Ok(base);
+        }
+        Ok(stored)
+    }
+}
+
+fn safe_leaf(leaf: &str) -> bool {
+    !leaf.contains(['/', '\\'])
+        && crate::model::valid_path(leaf)
+        && !leaf.eq_ignore_ascii_case(crate::model::WORK)
+}
+
+pub(crate) fn plain_file(leaf: &str) -> Result<Cow<'_, str>> {
+    worker().stored(leaf, NameMode::Plain)
+}
+
+/// Validate a pair recorded by an ID-based drive. Directories are literal.
+/// A changed rule never authorizes moving or deleting a sibling of this item.
+pub(crate) fn bound_leaf(logical: &str, physical: &str, directory: bool) -> bool {
+    logical == physical
+        || (!directory
+            && physical
+                .strip_prefix(logical)
+                .and_then(|s| s.strip_prefix('.'))
+                .is_some_and(|s| token(s).is_ok_and(|t| t == s))
+            && safe_leaf(logical))
+}
+
+pub(crate) fn project_leaf<'a>(
+    physical: &'a str,
+    directory: bool,
+    prior: Option<&str>,
+) -> Result<&'a str> {
+    if directory {
+        Ok(physical)
+    } else {
+        worker().logical(physical, NameMode::Plain, prior)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn visible_names_roundtrip_and_encrypted_names_bypass() {
+        let rules = SuffixRules::parse(" .exe = .bin ; MSI=attachment\n docx=bin").unwrap();
+        for (plain, wire) in [
+            ("x.EXE", "x.EXE.bin"),
+            ("x.msi", "x.msi.attachment"),
+            ("abc.exe.bin", "abc.exe.bin.bin"),
+            ("a.exe.bin.bin", "a.exe.bin.bin.bin"),
+            ("版本.最终.docx", "版本.最终.docx.bin"),
+            (".exe", ".exe"),
+            ("a.bin", "a.bin"),
+        ] {
+            assert_eq!(rules.stored(plain, NameMode::Plain).unwrap(), wire);
+            assert_eq!(rules.logical(wire, NameMode::Plain, None).unwrap(), plain);
+            for crypt in [NameMode::StandardBase32, NameMode::StandardBase64] {
+                assert_eq!(rules.stored(plain, crypt).unwrap(), plain);
+                assert_eq!(rules.logical(wire, crypt, None).unwrap(), wire);
+            }
+        }
+        assert_eq!(
+            rules
+                .logical("x.exe.bin", NameMode::Plain, Some("x.exe.bin"))
+                .unwrap(),
+            "x.exe.bin"
+        );
+        assert_eq!(
+            SuffixRules::default()
+                .logical("x.exe.bin", NameMode::Plain, Some("x.exe"))
+                .unwrap(),
+            "x.exe"
+        );
+    }
+    #[test]
+    fn prior_binding_and_mixed_case_escapes_are_exact() {
+        let rules = SuffixRules::parse("exe=csy").unwrap();
+        for name in ["x.ExE.CSY", "x.eXe.Csy.csy", "x.exe.csy.CSY.csy"] {
+            let stored = rules.stored(name, NameMode::Plain).unwrap();
+            assert_eq!(stored, format!("{name}.csy"));
+            assert_eq!(rules.logical(&stored, NameMode::Plain, None).unwrap(), name);
+            assert_eq!(
+                rules
+                    .logical(&stored, NameMode::Plain, Some(&stored))
+                    .unwrap(),
+                stored
+            );
+            assert!(bound_leaf(name, &stored, false));
+            assert!(!bound_leaf(name, &stored, true));
+        }
+        for raw in ["x.exe. csy", "x.exe.csy ", "x.exe..csy "] {
+            assert_eq!(
+                rules.logical(raw, NameMode::Plain, Some("x.exe")).unwrap(),
+                raw
+            );
+        }
+    }
+    #[test]
+    fn rejects_ambiguous_unsafe_or_oversize_names() {
+        for bad in [
+            "exe", "exe=exe", "x=y,y=z", "X=a,x=b", "x=../z", "x=.", "x=:a", "x=..x", "x=s/a",
+        ] {
+            assert!(SuffixRules::parse(bad).is_err(), "{bad}");
+        }
+        let rules = SuffixRules::parse("exe=bin").unwrap();
+        assert!(rules
+            .stored(&format!("{}.exe", "x".repeat(249)), NameMode::Plain)
+            .is_err());
+        assert!(rules.stored("../x.exe", NameMode::Plain).is_err());
+    }
+}

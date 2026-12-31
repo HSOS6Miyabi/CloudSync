@@ -11,10 +11,14 @@ pub enum ShellSyncState {
 // Keep the public, exhaustively matchable legacy enum unchanged. New feedback
 // semantics are private to the normal provider and use the existing native codes.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum ShellFeedbackState { Legacy(ShellSyncState), RepresentationPending, Included, ClearWarning }
+pub(crate) enum ShellFeedbackState {
+    Legacy(ShellSyncState), RepresentationPending, Included, ResolvedBoth,
+    RetryWarning, ResolvedError, ResolvedWarning, VerifiedCurrent, OutsideScope, VerifiedDirectory,
+}
 impl ShellFeedbackState {
     pub(crate) fn native_code(self)->i32{
-        match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5,Self::ClearWarning=>6 }
+        match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5,Self::ResolvedBoth=>6,
+            Self::RetryWarning=>7,Self::ResolvedError=>8,Self::ResolvedWarning=>9,Self::VerifiedCurrent=>10,Self::OutsideScope=>11,Self::VerifiedDirectory=>12 }
     }
     pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
         if !success { None }
@@ -26,7 +30,9 @@ impl ShellFeedbackState {
 pub(crate) fn shell_feedback_status(p:&Path,state:ShellFeedbackState){windows::shell_feedback_status(p,state)}
 #[cfg(not(windows))]
 pub(crate) fn shell_feedback_status(_:&Path,_:ShellFeedbackState){}
-pub fn shell_clear_warning(p:&Path){shell_feedback_status(p,ShellFeedbackState::ClearWarning);}
+// A user resolving a conflict has no authority to clear an independent
+// blocking error. Only the owner of both flags may emit native state 6.
+pub fn shell_clear_warning(p:&Path){shell_feedback_status(p,ShellFeedbackState::ResolvedWarning);}
 #[cfg(test)]
 mod shell_feedback_tests {
     use super::{ShellFeedbackState as S,ShellSyncState as Legacy};
@@ -44,7 +50,11 @@ mod shell_feedback_tests {
         }
         assert_eq!(S::RepresentationPending.native_code(),4);
         assert_eq!(S::Included.native_code(),5);
-        assert_eq!(S::ClearWarning.native_code(),6);
+        assert_eq!(S::ResolvedBoth.native_code(),6);
+        assert_eq!(S::RetryWarning.native_code(),7);
+        assert_eq!(S::ResolvedError.native_code(),8);
+        assert_eq!(S::ResolvedWarning.native_code(),9);
+        assert_eq!(S::VerifiedDirectory.native_code(),12);
     }
 }
 #[cfg(not(windows))]

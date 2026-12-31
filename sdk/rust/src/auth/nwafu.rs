@@ -27,7 +27,8 @@ use aes::Aes128;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
 use regex::Regex;
-use reqwest::blocking::Client;
+use reqwest::Client;
+use cloudsync_transfer_io::http::RequestIo;
 use reqwest::header::{CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -311,7 +312,7 @@ impl BrowserSession {
         jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
     }
 
-    fn store_cookies(&mut self, url: &str, response: &reqwest::blocking::Response) {
+    fn store_cookies(&mut self, url: &str, response: &cloudsync_transfer_io::http::Response) {
         for value in response.headers().get_all(SET_COOKIE).iter() {
             let Ok(text) = value.to_str() else { continue };
             let Some(pair) = text.split(';').next() else { continue };
@@ -332,7 +333,7 @@ impl BrowserSession {
         }
     }
 
-    fn send(&mut self, method: Method, url: &str, form: Option<&[(String, String)]>, json: Option<&Value>, headers: &[(&str, &str)]) -> Result<reqwest::blocking::Response> {
+    fn send(&mut self, method: Method, url: &str, form: Option<&[(String, String)]>, json: Option<&Value>, headers: &[(&str, &str)]) -> Result<cloudsync_transfer_io::http::Response> {
         let cookie = self.cookie_header_for(url);
         let is_get = method == Method::GET;
         let mut request = self.client.request(method, url)
@@ -346,12 +347,12 @@ impl BrowserSession {
         if let Some(json) = json {
             request = request.header(CONTENT_TYPE, "application/json").json(json);
         }
-        let response = request.send().with_context(|| format!("NWAFU login request {url}"))?;
+        let response = request.send_io().with_context(|| format!("NWAFU login request {url}"))?;
         self.store_cookies(url, &response);
         Ok(response)
     }
 
-    fn get_follow(&mut self, url: &str, max_hops: usize) -> Result<(String, reqwest::blocking::Response)> {
+    fn get_follow(&mut self, url: &str, max_hops: usize) -> Result<(String, cloudsync_transfer_io::http::Response)> {
         let mut current = url.to_owned();
         for _ in 0..=max_hops {
             let response = self.send(Method::GET, &current, None, None, &[])?;
@@ -385,7 +386,7 @@ fn id_value(html: &str, id: &str) -> Option<String> {
     reverse.captures(html).map(|c| c[1].to_owned())
 }
 
-fn response_text(response: reqwest::blocking::Response) -> Result<String> {
+fn response_text(response: cloudsync_transfer_io::http::Response) -> Result<String> {
     let status = response.status();
     let bytes = response.bytes().context("read NWAFU response")?;
     if !status.is_success() { bail!("HTTP {status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(240)])); }
@@ -626,7 +627,7 @@ fn verify_slider_once(session: &mut BrowserSession, referer: &str) -> Result<()>
         );
     }
     // The server expects the drag to have taken about sum(tracks[].c) ms.
-    std::thread::sleep(Duration::from_millis(solution.wait_ms));
+    cloudsync_transfer_io::sleep(Duration::from_millis(solution.wait_ms));
 
     let form = [("sign".to_owned(), solution.sign)];
     let verify = session.send(Method::POST, &format!("{AUTH}/authserver/common/verifySliderCaptcha.htl"), Some(&form), None,
@@ -779,7 +780,7 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
     }
     let now = SystemTime::now();
     let remaining = 30 - (now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() % 30);
-    if remaining < 8 { std::thread::sleep(Duration::from_secs(remaining + 1)); }
+    if remaining < 8 { cloudsync_transfer_io::sleep(Duration::from_secs(remaining + 1)); }
     let mut otp_text = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -787,7 +788,7 @@ pub fn login(request: &NwafuLoginRequest) -> Result<WpsSession> {
             // rejected submission, wait for the next window before retrying.
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let wait = 30 - (now % 30) + 1;
-            std::thread::sleep(Duration::from_secs(wait));
+            cloudsync_transfer_io::sleep(Duration::from_secs(wait));
         }
         // Try the current window first; later windows allow one step of host
         // clock skew without ever reusing a code from the same window.

@@ -24,7 +24,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -443,6 +443,30 @@ impl AuthorizedPreviewIndex for CatalogPreviewIndex {
     }
 }
 
+use cloudsync_transfer_io::file as payload;
+
+fn write_payload(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file = File::create(path)?;
+    let mut output = payload::Writer::new(&file, 0)?;
+    output.write_all(bytes)?;
+    output.flush()?;
+    Ok(())
+}
+
+fn digest_payload(file: &File) -> Result<(u64, String, String)> {
+    let mut input = payload::Reader::new(file, 0)?;
+    let mut buf = vec![0; 128 * 1024];
+    let mut blake = blake3::Hasher::new();
+    let mut sha = Sha1::new();
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        blake.update(&buf[..n]);
+        sha.update(&buf[..n]);
+    }
+    Ok((input.position(), blake.finalize().to_hex().to_string(), format!("{:x}", sha.finalize())))
+}
+
 struct LocalInstanceASource {
     root: PathBuf,
 }
@@ -451,14 +475,17 @@ impl HydratedSource for LocalInstanceASource {
         let rel = ticket.request().path;
         let full = self.root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let file = File::open(&full).with_context(|| format!("open local source {}", full.display()))?;
-        Ok(Box::new(file))
+        Ok(Box::new(payload::input(&file)?))
     }
 }
 
 struct BuiltinImagePreviewRenderer;
 impl TrustedRenderer for BuiltinImagePreviewRenderer {
     fn render_private(&self, input: &Path, max_edge: u32) -> Result<RenderedBytes> {
-        let img = image::open(input).context("decode private image for thumbnail")?;
+        let file = File::open(input)?;
+        let reader = BufReader::with_capacity(128 * 1024, controlled_path_policy::ProofStream::new(&file)?);
+        let img = image::ImageReader::with_format(reader, image::ImageFormat::from_path(input)?)
+            .decode().context("decode private image for thumbnail")?;
         let thumb = img.thumbnail(max_edge, max_edge);
         let mut buf = Cursor::new(Vec::new());
         thumb.write_to(&mut buf, image::ImageFormat::Png)?;
@@ -509,20 +536,26 @@ impl PackStore for LocalStagingPackStore {
     fn create_immutable(&self, p: &PackInfo, source: &Path) -> Result<()> {
         ensure!(p.domain == Domain::Preview, "staging store permits Domain::Preview only");
         let dest = self.dir.join(format!("pack-{}.pack", p.id));
-        fs::copy(source, &dest)?;
+        let source = File::open(source)?;
+        let mut input = payload::input(&source)?;
+        let target = File::create(&dest)?;
+        let mut output = payload::Writer::new(&target, 0)?;
+        target.set_permissions(source.metadata()?.permissions())?;
+        let copied = std::io::copy(&mut input, &mut output)?;
+        output.flush()?;
+        ensure!(copied == p.len, "staged pack size mismatch");
         self.packs
             .borrow_mut()
             .insert(p.id.clone(), (p.clone(), dest));
         Ok(())
     }
     fn read_range(&self, p: &PackInfo, offset: u64, len: u64) -> Result<Vec<u8>> {
-        let map = self.packs.borrow();
-        let (_, path) = map.get(&p.id).context("staged pack missing")?;
-        let data = fs::read(path)?;
-        let start = usize::try_from(offset)?;
-        let end = start.checked_add(usize::try_from(len)?).context("range end overflow")?;
-        ensure!(end <= data.len(), "staged pack range out of bounds");
-        Ok(data[start..end].to_vec())
+        let path = self.packs.borrow().get(&p.id).context("staged pack missing")?.1.clone();
+        let file = File::open(path)?;
+        let end = offset.checked_add(len).context("range end overflow")?;
+        ensure!(end <= file.metadata()?.len(), "staged pack range out of bounds");
+        let reader = payload::Reader::new(&file, 0)?;
+        Ok(cloudsync_transfer_io::wait(reader.read_exact_at(offset, usize::try_from(len)?))?)
     }
     fn publish_manifest(&self, expected: u64, sealed: &[u8]) -> Result<()> {
         let next = expected + 1;
@@ -1114,9 +1147,10 @@ pub fn publish_preview_pack_to_wps(
     for rel in relative_paths {
         ensure!(desktop_preview::valid_path(rel), "invalid relative preview path {rel}");
         let local_file = workspace_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let bytes = fs::read(&local_file)
+        let source = File::open(&local_file)
             .with_context(|| format!("read Instance A local file {}", local_file.display()))?;
-        let meta = fs::metadata(&local_file)?;
+        let (source_len, source_b3, _) = digest_payload(&source)?;
+        let meta = source.metadata()?;
         let modified_secs = meta
             .modified()
             .ok()
@@ -1127,9 +1161,8 @@ pub fn publish_preview_pack_to_wps(
         let directory_id = blake3_hex(format!("dir:{binding_id}:{parent_rel}").as_bytes());
         let parent_id = blake3_hex(format!("parent:{binding_id}:{parent_rel}").as_bytes());
         let logical_id = blake3_hex(format!("logical:{binding_id}:{}", rel.to_lowercase()).as_bytes());
-        let source_b3 = blake3_hex(&bytes);
         let content_version =
-            blake3_hex(format!("content:{source_b3}:{}", bytes.len()).as_bytes());
+            blake3_hex(format!("content:{source_b3}:{source_len}").as_bytes());
         catalog_items.push(CatalogItemMetadata {
             relative_path: rel.clone(),
             directory_id,
@@ -1137,7 +1170,7 @@ pub fn publish_preview_pack_to_wps(
             logical_id,
             content_version,
             source_modified: modified_secs.to_string(),
-            source_size: bytes.len() as u64,
+            source_size: source_len,
             source_blake3: source_b3,
         });
     }
@@ -1213,9 +1246,9 @@ pub fn publish_preview_pack_to_wps(
         "same-directory preview batch must produce 1 multi-entry encrypted pack"
     );
     let (_, (pack_info, staged_pack_path)) = staged_packs.iter().next().unwrap();
-    let pack_bytes = fs::read(staged_pack_path)?;
+    let (pack_len, pack_b3, pack_sha1) = digest_payload(&File::open(staged_pack_path)?)?;
     ensure!(
-        pack_bytes.len() as u64 == pack_info.len && blake3_hex(&pack_bytes) == pack_info.id,
+        pack_len == pack_info.len && pack_b3 == pack_info.id,
         "staged pack digest mismatch"
     );
 
@@ -1223,7 +1256,7 @@ pub fn publish_preview_pack_to_wps(
     let manifest_b3 = blake3_hex(&sealed_manifest_bytes);
     let manifest_remote_name = format!("manifest-g{new_gen}-{}.manifest", &manifest_b3[..24]);
     let manifest_stage_path = stage_root.join(&manifest_remote_name);
-    fs::write(&manifest_stage_path, &sealed_manifest_bytes)?;
+    write_payload(&manifest_stage_path, &sealed_manifest_bytes)?;
 
     let _ = writer.upload_file_observed_with_stats(
         group_id,
@@ -1256,9 +1289,9 @@ pub fn publish_preview_pack_to_wps(
         id: remote_pack.id,
         version: remote_pack.fver,
         name: pack_remote_name.clone(),
-        bytes: pack_bytes.len() as u64,
+        bytes: pack_len,
         blake3: pack_info.id.clone(),
-        sha1: sha1_hex(&pack_bytes),
+        sha1: pack_sha1,
     };
     let manifest_ref = ObjectRef {
         group: group_id,
@@ -1290,7 +1323,7 @@ pub fn publish_preview_pack_to_wps(
     let sealed_head_bytes = append_only_heads::seal_proposal(codec.head_mac_key(), head_body)?;
     let head_digest = blake3_hex(&sealed_head_bytes);
     let head_stage_path = stage_root.join(&head_name);
-    fs::write(&head_stage_path, &sealed_head_bytes)?;
+    write_payload(&head_stage_path, &sealed_head_bytes)?;
 
     let _ = writer.upload_file_observed_with_stats(
         group_id,
@@ -1424,7 +1457,7 @@ pub fn inject_competing_preview_head(
     let sealed = append_only_heads::seal_proposal(codec.head_mac_key(), competing_body)?;
     let competing_digest = blake3_hex(&sealed);
     let tmp = state_dir.join(&head_name);
-    fs::write(&tmp, &sealed)?;
+    write_payload(&tmp, &sealed)?;
     let _ = writer.upload_file_observed_with_stats(
         group_id,
         catalog.head_folder_id,
@@ -1630,7 +1663,7 @@ pub fn read_preview_on_instance_b(
                     if let Some(p) = out.parent() {
                         fs::create_dir_all(p)?;
                     }
-                    fs::write(out, &rendered.bytes)?;
+                    write_payload(out, &rendered.bytes)?;
                 }
                 return Ok(InstanceBPreviewReadReport::Rendered {
                     path: relative_path.to_owned(),
@@ -1838,7 +1871,7 @@ pub fn read_preview_on_instance_b(
     };
     let pack_storage = owner.resolve_approved_storage_v2(group_id, tip.pack_ref.id, grant_ttl)?;
     if fault == PreviewReadFaultCheck::ExpiredGrant {
-        std::thread::sleep(Duration::from_millis(10));
+        cloudsync_transfer_io::sleep(Duration::from_millis(10));
     }
 
     let mut pack_expected_obj = ExpectedRawObjectV2 {
@@ -1917,7 +1950,7 @@ pub fn read_preview_on_instance_b(
                 if let Some(p) = out.parent() {
                     fs::create_dir_all(p)?;
                 }
-                fs::write(out, &preview.bytes)?;
+                write_payload(out, &preview.bytes)?;
             }
             Ok(InstanceBPreviewReadReport::Rendered {
                 path: relative_path.to_owned(),
@@ -2009,9 +2042,8 @@ pub fn serve_instance_b_explorer_loopback(
         fs::create_dir_all(p)?;
     }
 
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = cloudsync_transfer_io::wait(TcpListener::bind(("127.0.0.1", port)))?;
     let actual_port = listener.local_addr()?.port();
-    listener.set_nonblocking(true)?;
 
     // Pre-warm the current tip + sealed manifest once before publishing
     // `cloud-media.endpoint.json` so Explorer's 4000 ms WinHTTP budget is
@@ -2140,10 +2172,14 @@ pub fn serve_instance_b_explorer_loopback(
     let hold_set: BTreeSet<String> = hold_paths.iter().map(|s| s.to_lowercase()).collect();
     let deadline = Instant::now() + Duration::from_secs(max_seconds.clamp(5, 600));
     while Instant::now() < deadline {
-        match listener.accept() {
-            Ok((stream, _)) => {
+        let accepted = cloudsync_transfer_io::wait(async {
+            tokio::time::timeout_at(deadline.into(), listener.accept()).await
+        });
+        match accepted {
+            Err(_) => break,
+            Ok(Ok((stream, _))) => {
                 let _ = handle_loopback_client(
-                    stream,
+                    LoopbackIo(stream),
                     &token_str,
                     &local_secret,
                     &catalog,
@@ -2157,10 +2193,7 @@ pub fn serve_instance_b_explorer_loopback(
                     audit_log,
                 );
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            Ok(Err(_)) => cloudsync_transfer_io::sleep(Duration::from_millis(25)),
         }
     }
 
@@ -2174,9 +2207,35 @@ fn append_audit_line(path: &Path, value: &serde_json::Value) {
     }
 }
 
+// Keep the bounded HTTP parser and synchronous provider callbacks outside
+// the socket future. Each socket operation retains its own idle timeout,
+// including partial writes retried by Write::write_all.
+struct LoopbackIo(TcpStream);
+
+fn socket_wait<T>(io: impl std::future::Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    cloudsync_transfer_io::wait(async {
+        tokio::time::timeout(Duration::from_secs(3), io).await
+    }).map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+impl Read for LoopbackIo {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        socket_wait(tokio::io::AsyncReadExt::read(&mut self.0, buf))
+    }
+}
+
+impl Write for LoopbackIo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        socket_wait(tokio::io::AsyncWriteExt::write(&mut self.0, buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        socket_wait(tokio::io::AsyncWriteExt::flush(&mut self.0))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_loopback_client(
-    mut stream: TcpStream,
+    mut stream: LoopbackIo,
     expected_token: &str,
     _secret: &LocalSecret,
     catalog: &InstanceBCatalogFile,
@@ -2202,10 +2261,7 @@ fn handle_loopback_client(
 ) -> Result<()> {
     use subtle::ConstantTimeEq;
     let started = Instant::now();
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let mut reader = BufReader::new(stream.try_clone()?.take((MAX_LOOPBACK_HEADER_BYTES + 1) as u64));
+    let mut reader = BufReader::new((&mut stream).take((MAX_LOOPBACK_HEADER_BYTES + 1) as u64));
     let mut total_header_bytes = 0usize;
     let mut req_line = String::new();
     let req_bytes = reader.read_line(&mut req_line)?;
@@ -2214,6 +2270,7 @@ fn handle_loopback_client(
     }
     total_header_bytes += req_bytes;
     if total_header_bytes > MAX_LOOPBACK_HEADER_BYTES || !req_line.ends_with('\n') {
+        drop(reader);
         write_http_reply(&mut stream, 400, "text/plain", None, b"request line too large")?;
         return Ok(());
     }
@@ -2234,6 +2291,7 @@ fn handle_loopback_client(
             || header_lines > MAX_LOOPBACK_HEADER_LINES
             || !line.ends_with('\n')
         {
+            drop(reader);
             write_http_reply(&mut stream, 400, "text/plain", None, b"headers exceed bound")?;
             return Ok(());
         }
@@ -2246,6 +2304,7 @@ fn handle_loopback_client(
         }
     }
 
+    drop(reader);
     let authed = bearer.as_deref().is_some_and(|b| {
         b.len() == expected_token.len()
             && bool::from(b.as_bytes().ct_eq(expected_token.as_bytes()))
@@ -2506,7 +2565,7 @@ fn handle_loopback_client(
 }
 
 fn write_http_reply(
-    stream: &mut TcpStream,
+    stream: &mut LoopbackIo,
     status: u16,
     content_type: &str,
     source_header: Option<&str>,
@@ -2811,7 +2870,7 @@ pub fn run_cli(cmd: WpsControlledP5Command) -> Result<()> {
                     absent = true;
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(350));
+                cloudsync_transfer_io::sleep(Duration::from_millis(350));
             }
             println!(
                 "{}",

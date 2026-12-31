@@ -1,0 +1,332 @@
+//! Structured, thread-local adapter for SDK callbacks with borrowed inputs.
+//! Pending yields a coroutine stack, never a worker thread.
+use corosensei::{Coroutine, CoroutineResult, ScopedCoroutine, Yielder};
+use futures_util::future::{join_all, LocalBoxFuture};
+use std::cell::Cell;
+use std::future::{poll_fn, Future};
+use std::ptr::NonNull;
+use std::task::{Context, Poll, Waker};
+
+type Switch = Yielder<Waker, ()>;
+type Frame = (NonNull<Switch>, Waker);
+thread_local! {
+    static CURRENT: Cell<Option<Frame>> = const { Cell::new(None) };
+}
+struct Restore(Option<Frame>);
+impl Drop for Restore {
+    fn drop(&mut self) {
+        CURRENT.set(self.0.take());
+    }
+}
+fn enter<T>(y: &Switch, w: Waker, run: impl FnOnce() -> T) -> T {
+    CURRENT.set(Some((NonNull::from(y), w)));
+    run()
+}
+fn step<T>(cx: &mut Context<'_>, resume: impl FnOnce(Waker) -> CoroutineResult<(), T>) -> Poll<T> {
+    let _restore = Restore(CURRENT.take());
+    match resume(cx.waker().clone()) {
+        CoroutineResult::Yield(()) => Poll::Pending,
+        CoroutineResult::Return(out) => Poll::Ready(out),
+    }
+}
+// Dropping a suspended coroutine can run its destructors on that
+// coroutine's stack without going through step(). Never expose a parent
+// yielder there. Restore the caller only after the child has been destroyed.
+struct Owned<C>(Option<C>);
+impl<C> Drop for Owned<C> {
+    fn drop(&mut self) {
+        let _restore = Restore(CURRENT.take());
+        drop(self.0.take());
+    }
+}
+impl<C> Owned<C> {
+    fn inner(&mut self) -> &mut C {
+        self.0.as_mut().expect("live job")
+    }
+}
+
+struct LeaveScope<'a>(&'a mut Option<Restore>);
+impl Drop for LeaveScope<'_> {
+    fn drop(&mut self) {
+        *self.0 = Some(Restore(CURRENT.take()));
+    }
+}
+
+pub fn in_task() -> bool {
+    let slot = CURRENT.take();
+    let active = slot.is_some();
+    CURRENT.set(slot);
+    active
+}
+
+/// Only the outer, synchronous application boundary enters the reactor.
+/// An inner file, part or transport callback suspends on Pending.
+pub fn wait<F: Future>(future: F) -> F::Output {
+    let Some(frame) = CURRENT.take() else {
+        // A provider future can call a synchronous reader or a progress
+        // visitor which itself waits for I/O. Give it a stack before polling.
+        return wait_on(
+            super::runtime().expect("transfer reactor unavailable"),
+            future,
+        );
+    };
+    drive(future, frame)
+}
+
+fn drive<F: Future>(future: F, (y, mut wake): Frame) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    loop {
+        CURRENT.set(Some((y, wake.clone())));
+        if let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&wake)) {
+            return result;
+        }
+        CURRENT.set(None);
+        // SAFETY: the frame holds this coroutine's own Yielder. step restores
+        // the parent TLS slot on every exit. Nothing is borrowed from the poll
+        // context across suspension, and the coroutine is strictly local.
+        wake = unsafe { y.as_ref().suspend(()) };
+    }
+}
+
+/// A positional read/write has no visitor or progress callback. Avoid
+/// allocating another coroutine stack per buffer in sequential CLI copies.
+/// File operations inside a task always suspend their current stack.
+pub(super) fn wait_file<F: Future>(future: F) -> F::Output {
+    if in_task() {
+        return wait(future);
+    }
+    super::runtime()
+        .expect("transfer reactor unavailable")
+        .block_on(future)
+}
+
+/// Poll a provider future on the owning reactor. It may in turn invoke a
+/// synchronous visitor (e.g. a positional file sink) which yields on I/O.
+/// Install a scoped frame at the outer boundary to avoid nested block_on.
+pub fn wait_on<F: Future>(rt: &tokio::runtime::Runtime, future: F) -> F::Output {
+    if let Some(frame) = CURRENT.take() {
+        return drive(future, frame);
+    }
+    // Corosensei limits its initial stack transfer to 1024 bytes. Provider
+    // futures (notably pipe buffers) can be much larger. The scoped stack
+    // borrows the pinned future and cannot outlive this call.
+    let future = std::pin::pin!(future);
+    ScopedCoroutine::new(move |y, w| drive(future, (NonNull::from(y), w)))
+        .scope(|mut c| rt.block_on(poll_fn(move |cx| step(cx, |w| c.resume(w)))))
+}
+
+pub fn sleep(duration: std::time::Duration) {
+    wait(async { tokio::time::sleep(duration).await });
+}
+
+/// Run one borrowed synchronous adapter, periodically visiting its owner
+/// while it yields on I/O. No spawned task, concurrent callback or retained
+/// pointer. A ready result (including an error) wins over a pending tick.
+pub fn with_heartbeat<T>(
+    period: std::time::Duration,
+    run: impl FnOnce() -> T,
+    mut tick: impl FnMut(),
+) -> T {
+    assert!(!period.is_zero());
+    let mut parent = None;
+    let run = Box::new(run);
+    ScopedCoroutine::new(move |y, w| enter(y, w, run)).scope(|mut c| {
+        let _leave = LeaveScope(&mut parent);
+        wait(async {
+            let mut work = std::pin::pin!(poll_fn(|cx| step(cx, |w| c.resume(w))));
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut work => return result,
+                    _ = tokio::time::sleep(period) => tick(),
+                }
+            }
+        })
+    })
+}
+
+/// Convert an owned SDK job to a non-migrating Tokio-compatible future.
+pub fn task<T: 'static>(run: impl FnOnce() -> T + 'static) -> LocalBoxFuture<'static, T> {
+    // Transfer just a pointer even for a closure owning a large request.
+    let run = Box::new(run);
+    let mut c = Owned(Some(Coroutine::new(move |y, w| enter(y, w, run))));
+    Box::pin(poll_fn(move |cx| step(cx, |w| c.inner().resume(w))))
+}
+
+/// The lexical scopes guarantee that no borrowed request or callback can
+/// survive its owner's stack, including during unwind. A window is bounded.
+pub fn batch<T, R>(jobs: Vec<T>, run: impl Fn(T) -> R) -> Vec<R> {
+    assert!(jobs.len() <= 32, "unbounded transfer job group");
+    if jobs.len() < 2 {
+        return jobs.into_iter().map(run).collect();
+    }
+    group(jobs.into_iter(), &run, Vec::new())
+}
+
+fn group<'a, T, R>(
+    mut jobs: std::vec::IntoIter<T>,
+    run: &impl Fn(T) -> R,
+    tasks: Vec<LocalBoxFuture<'a, R>>,
+) -> Vec<R> {
+    let Some(job) = jobs.next() else {
+        return wait(join_all(tasks));
+    };
+    let mut parent = None;
+    let job = Box::new(job);
+    ScopedCoroutine::new(move |y, w| enter(y, w, || run(*job))).scope(|mut c| {
+        // The scoped coroutine is destroyed after this closure exits.
+        let _leave = LeaveScope(&mut parent);
+        let mut all: Vec<LocalBoxFuture<'_, R>> = tasks;
+        all.push(Box::pin(poll_fn(move |cx| step(cx, |w| c.resume(w)))));
+        group(jobs, run, all)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn borrowed_heartbeat_yields_without_reentering_or_outliving_the_owner() {
+        use std::time::Duration;
+        let visits = Cell::new(0);
+        let notified = tokio::sync::Notify::new();
+        wait(task(move || {
+            let value = with_heartbeat(
+                Duration::from_millis(2),
+                || {
+                    wait(notified.notified());
+                    42
+                },
+                || {
+                    visits.set(visits.get() + 1);
+                    notified.notify_one();
+                },
+            );
+            assert_eq!(value, 42);
+            sleep(Duration::from_millis(5));
+            assert_eq!(visits.get(), 1);
+            assert!(in_task());
+        }));
+    }
+
+    #[test]
+    fn nested_128_jobs_overlap_on_one_owner_without_blocking_workers() {
+        let here = std::thread::current().id();
+        let gate = tokio::sync::Barrier::new(128);
+        let live = Rc::new(Cell::new(0));
+        let outcomes = batch((0..8).collect(), |i| {
+            batch((0..16).collect(), |j| {
+                assert_eq!(here, std::thread::current().id());
+                live.set(live.get() + 1);
+                wait(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), gate.wait()).await
+                })
+                .unwrap();
+                assert_eq!(live.get(), 128);
+                assert_eq!(here, std::thread::current().id());
+                i * 16 + j
+            })
+        });
+        assert_eq!(outcomes.concat(), (0..128).collect::<Vec<_>>());
+        assert!(!in_task());
+    }
+
+    #[test]
+    fn large_visitors_and_buffers_do_not_transfer_inline_to_a_new_stack() {
+        let bytes = [7u8; 8192];
+        let first = wait(async move {
+            tokio::task::yield_now().await;
+            std::hint::black_box(bytes)[0]
+        });
+        let second = wait(task(move || {
+            wait(tokio::task::yield_now());
+            std::hint::black_box(bytes)[1]
+        }));
+        let group = batch(vec![bytes, bytes], |item| {
+            wait(tokio::task::yield_now());
+            std::hint::black_box(item)[2]
+        });
+        assert_eq!((first, second, group), (7, 7, vec![7, 7]));
+    }
+
+    #[test]
+    fn outer_wait_can_reenter_from_a_synchronous_visitor() {
+        assert!(!in_task());
+        let result = wait(async {
+            tokio::task::yield_now().await;
+            wait(async {
+                tokio::task::yield_now().await;
+                wait_file(async { 17 })
+            })
+        });
+        assert_eq!(result, 17);
+        assert!(!in_task());
+    }
+
+    #[test]
+    fn nested_provider_callback_can_suspend_without_reentering_reactor() {
+        let rt = crate::runtime().unwrap();
+        let mut out = Vec::new();
+        wait_on(rt, async {
+            tokio::task::yield_now().await;
+            wait_on(rt, async {
+                tokio::task::yield_now().await;
+                out.push(1);
+            });
+            wait(tokio::task::yield_now());
+            out.push(2);
+        });
+        assert_eq!(out, [1, 2]);
+        assert!(!in_task());
+    }
+
+    #[test]
+    fn cancelled_child_does_not_see_parent_yielder() {
+        struct Probe(Rc<Cell<Option<bool>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.set(Some(in_task()));
+            }
+        }
+        wait(task(|| {
+            let seen = Rc::new(Cell::new(None));
+            let child = seen.clone();
+            let mut pending = task(move || {
+                let _probe = Probe(child);
+                wait(std::future::pending::<()>());
+            });
+            wait(poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }));
+            drop(pending);
+            assert_eq!(seen.get(), Some(false));
+            assert!(in_task());
+            wait(tokio::task::yield_now());
+        }));
+        assert!(!in_task());
+    }
+
+    #[test]
+    fn unwind_restores_parent_and_cancels_borrowed_job() {
+        let result = std::panic::catch_unwind(|| {
+            batch(vec![false, true], |fail| {
+                if fail {
+                    panic!("failed request");
+                }
+                wait(std::future::pending::<()>())
+            });
+        });
+        assert!(result.is_err());
+        assert!(!in_task());
+        assert_eq!(
+            wait(task(|| {
+                wait(tokio::task::yield_now());
+                9
+            })),
+            9
+        );
+    }
+}

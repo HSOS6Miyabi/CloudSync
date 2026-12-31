@@ -66,8 +66,8 @@ impl<'a> NativePreviewReadLease<'a>{
  }
  pub(super) fn verify_digest(&mut self,n:u64,h:blake3::Hash)->Result<()>{
   self.verify()?;
-  let reader=self.reader.as_mut().context("native read lease unavailable")?;
-  reader.seek(SeekFrom::Start(0))?;
+  // Read the held object without moving the cursor passed to the worker.
+  let reader=cloudsync_transfer_io::file::input(self.reader()?)?;
   let after=read_source_digest(reader,std::io::sink(),n)?;
   ensure!(after==(n,h),"native stage source digest changed");
   self.verify()?;
@@ -219,7 +219,7 @@ pub(crate) struct NativeRenderer<'a>{
 }
 fn installed_digest(file:&File,expected:&HandleIdentity)->Result<[u8;32]>{
  ensure!(full_identity(file)?==*expected&&expected.len>0,"native worker binary identity unavailable");
- let mut reader=file;reader.seek(SeekFrom::Start(0))?;
+ let mut reader=cloudsync_transfer_io::file::input(file)?;
  let mut hash=Sha256::new();let mut buffer=[0u8;65536];let mut total=0u64;
  while total<expected.len{
   let nmax=(expected.len-total).min(buffer.len() as u64) as usize;

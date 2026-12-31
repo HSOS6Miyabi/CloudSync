@@ -36,6 +36,8 @@
 //!   * `7 wps_inspect`: UTF-8 JSON WPS folder/space inspect request -> UTF-8 JSON tree.
 //!   * `8 cli_json_rpc`: UTF-8 JSON allowlisted structured RPC dispatch (no arbitrary
 //!     shell execution; transient secrets are zeroized immediately).
+//!   * `9 key_backup`: private binary password backup or recovery. Handled
+//!     outside general dispatch so plaintext never enters a Debug response.
 //!
 //! Security: the desktop generates a fresh random pipe name per launch and
 //! the server uses the default same-user DACL, `reject_remote_clients(true)`,
@@ -75,6 +77,7 @@ pub const OP_STORAGE_USAGE_V2: u8 = 5;
 pub const OP_PROCESSOR_POLICY: u8 = 6;
 pub const OP_WPS_INSPECT: u8 = 7;
 pub const OP_CLI_JSON_RPC: u8 = 8;
+pub const OP_KEY_BACKUP: u8 = 9;
 
 pub const STORAGE_USAGE_KIND_AUTO: u8 = 0;
 pub const STORAGE_USAGE_KIND_LOCAL_ROOT: u8 = 1;
@@ -329,15 +332,19 @@ pub fn decode_request(frame: &[u8]) -> Result<(u8, Vec<u8>)> {
 }
 
 fn encode_response_frame(op: u8, response: &Response) -> Result<Vec<u8>> {
-    ensure!(response.payload.len() <= MAX_RESPONSE_PAYLOAD, "IPC response payload is too large");
-    let mut out = Vec::with_capacity(HEADER_LEN + response.payload.len());
+    encode_response_bytes(op, response.status, &response.payload)
+}
+
+fn encode_response_bytes(op: u8, status: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    ensure!(payload.len() <= MAX_RESPONSE_PAYLOAD, "IPC response payload is too large");
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
     out.extend_from_slice(&RESPONSE_MAGIC);
     out.push(PROTOCOL_VERSION);
-    out.push(response.status);
+    out.push(status);
     out.push(op);
     out.push(0);
-    out.extend_from_slice(&(response.payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&response.payload);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
     Ok(out)
 }
 
@@ -779,6 +786,8 @@ where
 #[derive(Deserialize)]
 struct ProcessorPolicyRequest {
     action: String,
+    #[serde(default)]
+    wps_key_ready: Option<bool>,
     root: String,
     state: String,
     #[serde(default)]
@@ -787,6 +796,8 @@ struct ProcessorPolicyRequest {
     target: Option<String>,
     #[serde(default)]
     compression: Option<String>,
+    #[serde(default)]
+    compression_level: Option<i8>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_bool")]
     content_crypt: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_bool")]
@@ -851,6 +862,10 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         let storage = req.storage.as_deref().and_then(opt_path);
         let target = req.target.as_deref().and_then(opt_non_empty);
         let action = req.action.trim().to_ascii_lowercase();
+        if storage.is_none() && matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
+            return error(STATUS_ERROR, "processor configuration-only backend");
+        }
+        let desktop = Some(ppc::DesktopEdit { wps_key_ready: req.wps_key_ready });
 
         let result: Result<serde_json::Value> = match action.as_str() {
             "get" | "inspect" => ppc::workspace_explorer_policy_get_with_storage(root, state, storage, target),
@@ -893,11 +908,12 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                 };
                 let pack_raw = req.pack.as_deref().and_then(opt_non_empty).unwrap_or("inherit");
                 let pack = ppc::TriBoolChoice::parse(pack_raw)?;
-                ppc::workspace_explorer_policy_set_default_with_storage(
+                ppc::desktop_set_default(
                     root,
                     state,
                     storage,
                     ppc::ProcessorDefaultEditInput {
+                        compression_level: req.compression_level,
                         expected_revision: req.expected_revision.unwrap_or(0),
                         expected_split_revision: req.expected_split_revision.unwrap_or(0),
                         compression: comp,
@@ -907,6 +923,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     },
                     pack,
                     target,
+                    desktop,
                 )
             })(),
             "set-rule" => (|| -> Result<serde_json::Value> {
@@ -935,11 +952,12 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     req.part_mib,
                     "split part size",
                 )?;
-                ppc::workspace_explorer_policy_set_rule_with_storage(
+                ppc::desktop_set_rule(
                     root,
                     state,
                     storage,
                     ppc::ProcessorRuleEditInput {
+                        compression_level: req.compression_level,
                         expected_revision: req.expected_revision.unwrap_or(0),
                         expected_split_revision: req.expected_split_revision.unwrap_or(0),
                         kind: ppc::parse_rule_kind(kind_raw)?,
@@ -951,6 +969,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     },
                     ppc::TriBoolChoice::parse(pack_raw)?,
                     target,
+                    desktop,
                 )
             })(),
             "remove-rule" => (|| -> Result<serde_json::Value> {
@@ -964,7 +983,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     .as_deref()
                     .and_then(opt_non_empty)
                     .context("path is required for remove-rule")?;
-                ppc::workspace_explorer_policy_remove_rule_with_storage(
+                ppc::desktop_remove_rule(
                     root,
                     state,
                     storage,
@@ -973,6 +992,7 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
                     ppc::parse_rule_kind(kind_raw)?,
                     path_raw,
                     target,
+                    desktop,
                 )
             })(),
             other => return error(STATUS_BAD_REQUEST, format!("unsupported processor-policy action '{other}'")),
@@ -1140,7 +1160,8 @@ fn dispatch_cli_json_rpc(payload: &[u8]) -> Response {
                 OP_STORAGE_USAGE_V2,
                 OP_PROCESSOR_POLICY,
                 OP_WPS_INSPECT,
-                OP_CLI_JSON_RPC
+                OP_CLI_JSON_RPC,
+                OP_KEY_BACKUP
             ]
         })),
         "mount-unmount" | "unmount" => (|| -> Result<serde_json::Value> {
@@ -1309,8 +1330,8 @@ fn dispatch_cli_json_rpc(payload: &[u8]) -> Response {
     }
 }
 
-/// Execute one operation synchronously.  Called on a Tokio blocking worker
-/// thread by the multi-pipe server, and directly by parity tests.
+/// The pipe server runs synchronous callers inside a transfer coroutine.
+/// Direct synchronous callers use the outer runtime boundary.
 pub fn dispatch(op: u8, payload: &[u8]) -> Response {
     match op {
         OP_MOUNT_STATUS => {
@@ -1455,7 +1476,9 @@ async fn serve_pipe(pipe_name: &str, once: bool) -> Result<()> {
     let drain = async {
         while tasks.join_next().await.is_some() {}
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+    if tokio::time::timeout(Duration::from_secs(2), drain).await.is_err() {
+        tasks.shutdown().await;
+    }
     Ok(())
 }
 
@@ -1517,8 +1540,22 @@ async fn serve_connection(
             return Ok(true);
         }
         let op = header.op;
-        let response = tokio::task::spawn_blocking(move || dispatch(op, payload.as_slice()))
-            .await
+        if op == OP_KEY_BACKUP {
+            let frame = private_backup_frame(payload).await?;
+            conn.write_all(&frame).await.context("write private IPC response")?;
+            drop(frame);
+            conn.flush().await.context("flush private IPC response")?;
+            continue;
+        }
+        let job = move || dispatch(op, payload.as_slice());
+        // Status reads no shared index. Suspend loopback probes on the
+        // bounded visitor pool without holding the service's SQLite slot.
+        let task = if op == OP_MOUNT_STATUS {
+            crate::transfer::dispatch::spawn(job)
+        } else {
+            crate::transfer::dispatch::indexed(job)
+        };
+        let response = task.await
             .unwrap_or_else(|e| error(STATUS_ERROR, format!("IPC worker task failed: {e}")));
         let frame = encode_response_frame(op, &response)?;
         conn.write_all(&frame).await.context("write IPC response")?;
@@ -1526,11 +1563,21 @@ async fn serve_connection(
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) async fn private_backup_frame(payload: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>> {
+    let output = crate::key_backup::dispatch(payload).await;
+    let (status, bytes) = match &output {
+        Some(data) => (STATUS_OK, data.as_slice()),
+        None => (STATUS_ERROR, b"key-backup-failed".as_slice()),
+    };
+    Ok(Zeroizing::new(encode_response_bytes(OP_KEY_BACKUP, status, bytes)?))
+}
+
 // The '!' delimiter cannot occur in a caller-supplied IPC name (including
 // legacy servers). This separate, local-only endpoint proves a process role
 // for the retirement census. It never carries requests, paths or credentials.
 #[cfg(windows)]
-fn advertise_query_role() -> std::io::Result<()> {
+fn advertise_query_role(listeners: &mut tokio::task::JoinSet<()>) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
     use tokio::net::windows::named_pipe::ServerOptions;
 
@@ -1543,7 +1590,7 @@ fn advertise_query_role() -> std::io::Result<()> {
             .access_outbound(false)
             .reject_remote_clients(true)
             .create(&name)?;
-        tokio::spawn(async move {
+        listeners.spawn(async move {
             while pipe.connect().await.is_ok() {
                 let mut byte = [0u8; 1];
                 let _ = tokio::time::timeout(Duration::from_secs(2), pipe.read(&mut byte)).await;
@@ -1562,18 +1609,15 @@ fn advertise_query_role() -> std::io::Result<()> {
 pub fn run_server(pipe_name: &str, once: bool) -> Result<()> {
     #[cfg(windows)]
     {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .max_blocking_threads(MAX_CONCURRENT_CLIENTS)
-            .enable_all()
-            .build()
-            .context("create IPC server runtime")?;
-        rt.block_on(async {
+        cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, async {
             validate_pipe_name(pipe_name)?;
             // If the role cannot be advertised, IPC still works but other
             // processes will conservatively reject concurrent retirement.
-            let _ = advertise_query_role();
-            serve_pipe(pipe_name, once).await
+            let mut listeners = tokio::task::JoinSet::new();
+            let _ = advertise_query_role(&mut listeners);
+            let result = serve_pipe(pipe_name, once).await;
+            listeners.shutdown().await;
+            result
         })
     }
     #[cfg(not(windows))]
@@ -1980,113 +2024,71 @@ mod tests {
         assert_eq!(snap0["split_revision"], 0);
         assert_eq!(snap0["default"]["compression"], "off");
 
-        // 2. set-default
-        let (st, snap1) = call_policy(json!({
-            "action": "set-default",
-            "root": root.to_string_lossy(),
-            "state": state.to_string_lossy(),
-            "expected_revision": 0,
-            "expected_split_revision": 0,
-            "compression": "gzip",
-            "content_crypt": "off",
-            "pack": "on",
-            "self_preview": "off",
-            "split_mode": "off"
-        }));
+        assert_eq!(snap0["format_editable"], false);
+        assert_eq!(snap0["format_limit_reason"], "configuration-only");
+        let mut set_default = json!({
+            "action":"set-default","root":root,"state":state,
+            "expected_revision":0,"expected_split_revision":0,
+            "compression":"gzip","compression_level":7,"content_crypt":"off",
+            "pack":"off","self_preview":"off","split_mode":"off"
+        });
+        assert_eq!(call_policy(set_default.clone()).0, STATUS_ERROR);
+        assert!(!state.exists(), "an unsupported backend must not create a draft");
+
+        let storage = temp.path().join("storage.json");
+        let original = br#"{"backend":"wps","options":{},"credentials":{}}"#;
+        std::fs::write(&storage, original).unwrap();
+        set_default["storage"] = json!(storage);
+        for (field, value) in [("pack","on"), ("self_preview","on"), ("split_mode","rclone_simple_json"), ("content_crypt","on")] {
+            let mut unsupported = set_default.clone();
+            unsupported[field] = json!(value);
+            unsupported["wps_key_ready"] = json!(true); // a hint cannot create a missing credential
+            assert_eq!(call_policy(unsupported).0, STATUS_ERROR);
+        }
+        for (mode, level) in [("gzip", 10), ("zstd", 23)] {
+            let mut invalid = set_default.clone();
+            invalid["compression"] = json!(mode);
+            invalid["compression_level"] = json!(level);
+            assert_eq!(call_policy(invalid).0, STATUS_ERROR);
+        }
+        assert_eq!(std::fs::read(&storage).unwrap().as_slice(), original);
+        let (st, snap1) = call_policy(set_default);
         assert_eq!(st, STATUS_OK, "set-default failed: {snap1}");
         assert_eq!(snap1["policy_revision"], 1);
         assert_eq!(snap1["default"]["compression"], "gzip");
-        assert_eq!(snap1["default"]["pack"], true);
-
-        // 3. set-rule
-        let (st, snap2) = call_policy(json!({
-            "action": "set-rule",
-            "root": root.to_string_lossy(),
-            "state": state.to_string_lossy(),
-            "expected_revision": 1,
-            "expected_split_revision": 0,
-            "kind": "directory",
-            "path": "Docs",
-            "compression": "zstd",
-            "content_crypt": "inherit",
-            "pack": "off",
-            "self_preview": "inherit",
-            "split_mode": "rclone_simple_json",
-            "target": "Docs"
-        }));
+        assert_eq!(snap1["default"]["compression_level"], 7);
+        assert_eq!(snap1["format_bound"], false);
+        assert_eq!(snap1["format_editable"], true);
+        let mut rule = json!({
+            "action":"set-rule","root":root,"state":state,"storage":storage,
+            "expected_revision":1,"expected_split_revision":0,
+            "kind":"directory","path":"Docs","target":"Docs",
+            "compression":"zstd","compression_level":22,
+            "content_crypt":"inherit","self_preview":"inherit","split_mode":"inherit"
+        });
+        for size in [5, 16] {
+            let mut split = rule.clone();
+            split["split_mode"] = json!("rclone_simple_json");
+            split["part_mib"] = json!(size);
+            split["threshold_mib"] = json!(128);
+            assert_eq!(call_policy(split).0, STATUS_ERROR);
+        }
+        let (st, snap2) = call_policy(rule.clone());
         assert_eq!(st, STATUS_OK, "set-rule failed: {snap2}");
         assert_eq!(snap2["policy_revision"], 2);
-        assert_eq!(snap2["split_revision"], 1);
+        assert_eq!(snap2["split_revision"], 0);
         assert_eq!(snap2["target"]["effective"]["compression"], "zstd");
-        assert_eq!(snap2["target"]["effective"]["pack"], false);
-        assert_eq!(snap2["target"]["effective"]["split_mode"], "rclone_simple_json");
-
-        // 3b. set-rule using part_mib / threshold_mib and reject invalid non-4-MiB multiple.
-        let (st, bad_snap) = call_policy(json!({
-            "action": "set-rule",
-            "root": root.to_string_lossy(),
-            "state": state.to_string_lossy(),
-            "expected_revision": 2,
-            "expected_split_revision": 1,
-            "kind": "directory",
-            "path": "Docs",
-            "split_mode": "rclone_simple_json",
-            "threshold_mib": 64,
-            "part_mib": 5
-        }));
-        assert_eq!(st, STATUS_ERROR, "non-4MiB part_mib should fail: {bad_snap}");
-
-        let (st, snap2b) = call_policy(json!({
-            "action": "set-rule",
-            "root": root.to_string_lossy(),
-            "state": state.to_string_lossy(),
-            "expected_revision": 2,
-            "expected_split_revision": 1,
-            "kind": "directory",
-            "path": "Docs",
-            "compression": "zstd",
-            "content_crypt": "inherit",
-            "pack": "off",
-            "self_preview": "inherit",
-            "split_mode": "rclone_simple_json",
-            "threshold_mib": 128,
-            "part_mib": 16,
-            "target": "Docs"
-        }));
-        assert_eq!(st, STATUS_OK, "set-rule with MiB sizing failed: {snap2b}");
-        assert_eq!(snap2b["split_revision"], 2);
-        assert_eq!(snap2b["target"]["effective"]["split_threshold_bytes"], 128 * 1024 * 1024u64);
-        assert_eq!(snap2b["target"]["effective"]["split_part_bytes"], 16 * 1024 * 1024u64);
-
-        // Stale CAS revision fails with STATUS_ERROR
-        let (st, err_body) = call_policy(json!({
-            "action": "remove-rule",
-            "root": root.to_string_lossy(),
-            "state": state.to_string_lossy(),
-            "expected_revision": 0,
-            "expected_split_revision": 2,
-            "kind": "directory",
-            "path": "Docs"
-        }));
-        assert_eq!(st, STATUS_ERROR, "stale CAS should fail: {err_body}");
-
-        // 4. remove-rule
-        let (st, snap3) = call_policy(json!({
-            "action": "remove-rule",
-            "root": root.to_string_lossy(),
-            "state": state.to_string_lossy(),
-            "expected_revision": 2,
-            "expected_split_revision": 2,
-            "kind": "directory",
-            "path": "Docs",
-            "target": "Docs"
-        }));
+        assert_eq!(snap2["target"]["effective"]["compression_level"], 22);
+        assert_eq!(snap2["rules"][0]["compression_level"], 22);
+        assert_eq!(snap2["target"]["effective"]["split_mode"], "off");
+        rule["action"] = json!("remove-rule");
+        assert_eq!(call_policy(rule.clone()).0, STATUS_ERROR, "stale revision");
+        rule["expected_revision"] = json!(2);
+        let (st,snap3) = call_policy(rule);
         assert_eq!(st, STATUS_OK, "remove-rule failed: {snap3}");
         assert_eq!(snap3["policy_revision"], 3);
-        assert_eq!(snap3["split_revision"], 3);
-        assert_eq!(snap3["rules"].as_array().unwrap().len(), 0);
-        assert_eq!(snap3["target"]["effective"]["compression"], "gzip");
-        assert_eq!(snap3["target"]["effective"]["split_mode"], "off");
+        assert_eq!(snap3["rules"].as_array().unwrap().len(),0);
+        assert_eq!(snap3["target"]["effective"]["compression"],"gzip");
     }
 
     #[cfg(windows)]

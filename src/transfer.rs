@@ -1,5 +1,26 @@
 use anyhow::{ensure,Result};
 use std::sync::{Mutex,atomic::{AtomicUsize,AtomicBool,Ordering}};
+pub(crate) mod explorer;
+pub(crate) mod dispatch;
+mod file_progress;
+pub(crate) use file_progress::FileProgress;
+mod file_window;
+mod ranges;
+pub(crate) use ranges::{ordered_async_ranges,try_http_ranges};
+#[cfg(windows)]
+pub(crate) use ranges::ordered_parts;
+mod limits;
+pub(crate) mod backoff;
+
+fn effective_files(requested: usize) -> usize {
+    configured_limits().map_or(requested, |v| requested.min(v.files))
+}
+
+pub(crate) use limits::configured_limits;
+pub use limits::{configure,limits,threads_for,Capabilities,Limits,Method};
+pub use file_window::{check_file_parallelism, DEFAULT_FILE_PARALLELISM, MAX_FILE_PARALLELISM};
+pub(crate) use file_window::{FileBatches,FileWindow};
+
 pub const DEFAULT_PARALLELISM:usize=8;
 pub const MAX_PARALLELISM:usize=32;
 
@@ -15,8 +36,8 @@ pub(crate) fn validate_missing_plan(count:usize,missing:&[usize])->Result<()>{
     Ok(())
 }
 
-// Use a fixed number of workers and stop scheduling when one operation fails
-// or cooperative interruption is requested. All in-flight workers finish and
+// Use bounded cooperative tasks and stop scheduling when one operation fails
+// or cooperative interruption is requested. All in-flight tasks finish and
 // join before the caller can publish or abort the reconstructed file.
 pub fn parallel(count:usize,workers:usize,job:impl Fn(usize)->Result<()>+Sync)->Result<()>{
     let _=parallel_until(count,workers,||false,job)?;
@@ -34,23 +55,21 @@ pub fn parallel_until(count:usize,workers:usize,stop:impl Fn()->bool+Sync,job:im
         return Ok(true);
     }
     let next=AtomicUsize::new(0);let failed=AtomicBool::new(false);let interrupted=AtomicBool::new(false);let error=Mutex::new(None);
-    std::thread::scope(|s|{
-        for _ in 0..workers.min(count){
-            let next=&next;let failed=&failed;let interrupted=&interrupted;let error=&error;let stop=&stop;let job=&job;
-            s.spawn(move||{
-                while !failed.load(Ordering::Acquire)&&!interrupted.load(Ordering::Acquire){
-                    if stop(){interrupted.store(true,Ordering::Release);break;}
-                    let i=next.fetch_add(1,Ordering::Relaxed);if i>=count{break;}
-                    if stop(){interrupted.store(true,Ordering::Release);break;}
-                    if let Err(e)=job(i){
-                        failed.store(true,Ordering::Release);
-                        let mut slot=error.lock().unwrap();if slot.is_none(){*slot=Some(e);}break;
-                    }
-                }
-            });
+    cloudsync_transfer_io::batch((0..workers.min(count)).collect(), |_| {
+        while !failed.load(Ordering::Acquire)&&!interrupted.load(Ordering::Acquire){
+            if stop(){interrupted.store(true,Ordering::Release);break;}
+            let i=next.fetch_add(1,Ordering::Relaxed);if i>=count{break;}
+            if stop(){interrupted.store(true,Ordering::Release);break;}
+            if let Err(e)=job(i){
+                failed.store(true,Ordering::Release);
+                let mut slot=error.lock().unwrap();if slot.is_none(){*slot=Some(e);}break;
+            }
         }
     });
-    match error.into_inner().unwrap(){Some(e)=>Err(e),None=>Ok(!interrupted.load(Ordering::Acquire))}
+    match error.into_inner().unwrap(){
+        Some(e)=>{backoff::observe(&e,backoff::Axis::Parts);Err(e)}
+        None=>Ok(!interrupted.load(Ordering::Acquire))
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -76,7 +95,7 @@ mod tests{
         parallel(counts.len(),4,|i|{
             counts[i].fetch_add(1,Ordering::Relaxed);
             let n=active.fetch_add(1,Ordering::AcqRel)+1;peak.fetch_max(n,Ordering::AcqRel);
-            std::thread::sleep(std::time::Duration::from_millis(2));active.fetch_sub(1,Ordering::AcqRel);Ok(())
+            cloudsync_transfer_io::sleep(std::time::Duration::from_millis(2));active.fetch_sub(1,Ordering::AcqRel);Ok(())
         }).unwrap();
         assert!(peak.load(Ordering::Relaxed)>1&&peak.load(Ordering::Relaxed)<=4);
         assert!(counts.iter().all(|x|x.load(Ordering::Relaxed)==1));
@@ -89,7 +108,7 @@ mod tests{
         let finished=parallel_until(64,4,||stop.load(Ordering::Acquire),|_|{
             let count=ran.fetch_add(1,Ordering::AcqRel)+1;
             if count>=4{stop.store(true,Ordering::Release);}
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            cloudsync_transfer_io::sleep(std::time::Duration::from_millis(2));
             Ok(())
         }).unwrap();
         assert!(!finished);

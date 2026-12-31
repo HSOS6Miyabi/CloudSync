@@ -221,7 +221,7 @@ static bool storage_config_ipc_safe(std::wstring const& path) {
 // Runs `cloudsync.exe <arguments>` for storage-usage probes while passing
 // secrets strictly via environment variables (CLOUDSYNC_TOKEN / RESTIC_PASSWORD)
 // and wiping all secret buffers immediately with SecureZeroMemory.
-std::string dual_capacity_run_agent(
+static std::string dual_capacity_run_agent(
     std::wstring const& arguments,
     std::wstring tokenSecret,
     std::wstring passwordSecret,
@@ -239,17 +239,6 @@ std::string dual_capacity_run_agent(
             if (!v.empty()) SecureZeroMemory(v.data(), v.size() * sizeof(wchar_t));
         }
     };
-    struct HandleGuard {
-        HANDLE value = nullptr;
-        HandleGuard() = default;
-        explicit HandleGuard(HANDLE h) noexcept : value(h) {}
-        HandleGuard(HandleGuard const&) = delete;
-        HandleGuard& operator=(HandleGuard const&) = delete;
-        ~HandleGuard() {
-            if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
-        }
-    };
-
     WStringWipe tokenGuard{tokenSecret};
     WStringWipe passwordGuard{passwordSecret};
 
@@ -259,7 +248,6 @@ std::string dual_capacity_run_agent(
     }
 
     auto exe = executable_dir() / L"cloudsync.exe";
-    auto cmd = quote(exe.wstring()) + L" " + arguments;
     auto env = child_environment(tokenSecret, passwordSecret, storagePath, L"", nullptr);
     WVecWipe envGuard{env};
 
@@ -268,95 +256,20 @@ std::string dual_capacity_run_agent(
     tokenSecret.clear();
     passwordSecret.clear();
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HandleGuard reader, writer, nulErr;
-    if (!CreatePipe(&reader.value, &writer.value, &sa, 0)) {
+    if (!timeoutMs) throw std::runtime_error("quota-timeout");
+    process_runner::RunOptions opts;
+    opts.working_directory = exe.parent_path();
+    opts.timeout = std::chrono::milliseconds{timeoutMs};
+    opts.after_eof_timeout = std::chrono::seconds{5};
+    opts.max_stdout_bytes = 16u * 1024u * 1024u;
+    opts.null_stdin = true;
+    opts.stderr_mode = process_runner::StderrMode::SinkToNul;
+    auto result = process_runner::run_process(exe, arguments, env, opts);
+    if (result.timed_out) throw std::runtime_error("quota-timeout");
+    if (result.launch_failed || result.cancelled || result.win32_error || result.truncated)
         throw std::runtime_error("quota-command");
-    }
-    SetHandleInformation(reader.value, HANDLE_FLAG_INHERIT, 0);
-    // Keep stderr separate from stdout so Rust `Error: ...` messages never
-    // corrupt or displace the structured JSON report printed on stdout.
-    HANDLE hNulErr = CreateFileW(
-        L"NUL",
-        GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        &sa,
-        OPEN_EXISTING,
-        0,
-        nullptr);
-    if (hNulErr != INVALID_HANDLE_VALUE) {
-        nulErr.value = hNulErr;
-    }
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = writer.value;
-    si.hStdError = nulErr.value ? nulErr.value : writer.value;
-
-    PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(
-        exe.c_str(),
-        cmd.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-        env.data(),
-        exe.parent_path().c_str(),
-        &si,
-        &pi);
-    if (!env.empty()) SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
-    env.clear();
-    CloseHandle(writer.value);
-    writer.value = nullptr;
-    if (nulErr.value) {
-        CloseHandle(nulErr.value);
-        nulErr.value = nullptr;
-    }
-
-    if (!ok) {
-        throw std::runtime_error("quota-command");
-    }
-
-    HandleGuard process{pi.hProcess};
-    CloseHandle(pi.hThread);
-
-    std::string out;
-    char buf[8192];
-    bool truncated = false;
-    const auto deadline = GetTickCount64() + timeoutMs;
-    for (;;) {
-        DWORD available = 0;
-        if (GetTickCount64() >= deadline) {
-            TerminateProcess(process.value, ERROR_TIMEOUT);
-            throw std::runtime_error("quota-timeout");
-        }
-        if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &available, nullptr)) break;
-        if (!available) {
-            if (WaitForSingleObject(process.value, 40) == WAIT_TIMEOUT) continue;
-            if (!PeekNamedPipe(reader.value, nullptr, 0, nullptr, &available, nullptr) || !available) break;
-        }
-        DWORD n = 0;
-        DWORD amount = std::min<DWORD>(available, static_cast<DWORD>(sizeof(buf)));
-        if (!ReadFile(reader.value, buf, amount, &n, nullptr) || !n) break;
-        if (out.size() + n <= 16 * 1024 * 1024) {
-            out.append(buf, n);
-        } else {
-            truncated = true;
-        }
-    }
-
-    if (WaitForSingleObject(process.value, 5000) == WAIT_TIMEOUT) {
-        TerminateProcess(process.value, ERROR_TIMEOUT);
-        throw std::runtime_error("quota-timeout");
-    }
-    DWORD exitCode = 1;
-    GetExitCodeProcess(process.value, &exitCode);
-    if (truncated) {
-        throw std::runtime_error("quota-command");
-    }
-    if (exitCode != 0) {
+    auto& out = result.stdout_bytes;
+    if (result.exit_code != 0) {
         // Preserve structured JSON error reports emitted on stdout even when
         // cloudsync.exe exits non-zero (e.g. wps-auth, quota-timeout).
         auto jsonLine = dual_capacity_extract_json_line(out);
@@ -365,7 +278,7 @@ std::string dual_capacity_run_agent(
         }
         throw std::runtime_error(out.empty() ? "quota-command" : out);
     }
-    return out;
+    return std::move(out);
 }
 
 dual_capacity::DualCapacityScope capture_dual_capacity_scope() const {

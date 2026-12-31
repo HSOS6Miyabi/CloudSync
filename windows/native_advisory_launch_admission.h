@@ -2,9 +2,9 @@
 #include "transfer_advisory_v2/wire_gate.h"
 
 namespace native_advisory_launch {
-inline constexpr std::wstring_view capability_command=L"native-transfer-advisory-capabilities";
+inline constexpr std::wstring_view capability_command=L"native-transfer-advisory-capabilities --iocp";
 inline constexpr std::string_view capability_reply=
-    R"({"native_transfer_advisory_v2":true,"max_frame":8192,"max_active":64})";
+    R"({"native_transfer_advisory_v2":true,"max_frame":8192,"max_active":64,"iocp":true})";
 inline bool exact_reply(std::string_view text)noexcept{
     if(text.size()>=2&&text.substr(text.size()-2)=="\r\n")text.remove_suffix(2);
     else if(!text.empty()&&text.back()=='\n')text.remove_suffix(1);

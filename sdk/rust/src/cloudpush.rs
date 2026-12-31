@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde::Serialize;
 use serde_json::Value;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpStream};
 use std::time::Duration;
 
 #[derive(Debug, Serialize)]
@@ -103,6 +103,21 @@ fn response_result(body: &[u8]) -> Option<String> {
     found
 }
 
+// Preserve the socket's idle timeout across fragmented frames.
+async fn timed<T>(op: impl std::future::Future<Output=std::io::Result<T>>) -> std::io::Result<T> {
+    tokio::time::timeout(Duration::from_secs(8), op).await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+async fn read_frame_bytes(stream: &mut TcpStream, mut buf: &mut [u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = timed(stream.read(buf)).await?;
+        if n == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
 /// Connect to native cloudpush, send the recovered Auth request with a fresh
 /// connector token and return the server's unencrypted Auth acknowledgement.
 pub fn auth_probe(client: &WpsClient, protocol: &str) -> Result<CloudPushAuthProbe> {
@@ -112,23 +127,30 @@ pub fn auth_probe(client: &WpsClient, protocol: &str) -> Result<CloudPushAuthPro
     let addr_text = connector.get("Connectors").and_then(Value::as_array).and_then(|items| items.iter().find_map(|item| {
         if item.get("Protocol").and_then(Value::as_str) == Some(protocol) { item.get("Addr").and_then(Value::as_str) } else { None }
     })).context("connector response has no matching address")?;
-    let addr: SocketAddr = addr_text.to_socket_addrs()?.next().context("connector address did not resolve")?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(8)).with_context(|| format!("connect cloudpush {addr}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(8)))?;
     let body = auth_body(token);
-    stream.write_all(&frame(0x1c05, 1, &body))?;
-    stream.flush()?;
-    let mut header = [0u8; 25];
-    stream.read_exact(&mut header).context("cloudpush Auth response header")?;
-    if u32::from_le_bytes(header[0..4].try_into().unwrap()) != 0x4b837900 { bail!("cloudpush bad response magic"); }
-    let hlen = u16::from_le_bytes(header[6..8].try_into().unwrap()) as usize;
-    let blen = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-    if hlen != 25 || blen > 1024 * 1024 { bail!("cloudpush unexpected response header hlen={hlen} blen={blen}"); }
-    let _msg_type = u32::from_le_bytes(header[12..16].try_into().unwrap());
-    let _msg_id = u64::from_le_bytes(header[16..24].try_into().unwrap());
-    let mut response = vec![0u8; blen];
-    stream.read_exact(&mut response).context("cloudpush Auth response body")?;
+    let (addr, response) = cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?, async {
+        let addr = lookup_host(addr_text).await?.next().context("connector address did not resolve")?;
+        let mut stream = timed(TcpStream::connect(addr)).await.with_context(|| format!("connect cloudpush {addr}"))?;
+        let request = frame(0x1c05, 1, &body);
+        let mut pending = request.as_slice();
+        while !pending.is_empty() {
+            let n = timed(stream.write(pending)).await?;
+            if n == 0 { return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()); }
+            pending = &pending[n..];
+        }
+        timed(stream.flush()).await?;
+        let mut header = [0u8; 25];
+        read_frame_bytes(&mut stream, &mut header).await.context("cloudpush Auth response header")?;
+        if u32::from_le_bytes(header[0..4].try_into().unwrap()) != 0x4b837900 { bail!("cloudpush bad response magic"); }
+        let hlen = u16::from_le_bytes(header[6..8].try_into().unwrap()) as usize;
+        let blen = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        if hlen != 25 || blen > 1024 * 1024 { bail!("cloudpush unexpected response header hlen={hlen} blen={blen}"); }
+        let _msg_type = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let _msg_id = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let mut response = vec![0u8; blen];
+        read_frame_bytes(&mut stream, &mut response).await.context("cloudpush Auth response body")?;
+        Ok::<_, anyhow::Error>((addr, response))
+    })?;
     let result = response_result(&response).unwrap_or_default();
     let enc = connector.get("EncryptInfo");
     Ok(CloudPushAuthProbe {

@@ -1,8 +1,16 @@
 # 新增存储后端接入指南（Adding a Storage Backend）
 
+**接入前核对 [0.1.3–0.1.4 目录收尾和写入策略](DESKTOP-RECOVERY-V13-ZH.md)与 [0.1.2 传输约束](TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md)**　文件与分块分别限流，共用 `sdk/transfer-io` 的有界协程和 Tokio 网络。Windows 文件数据必须走重叠 I/O 与 IOCP。逐层检查第三方库、失败回退、取消后在途请求的收尾和线程数，禁止用 `tokio::fs`、阻塞池、Rayon 或每项一个线程模拟异步。接入退让时保留原提交边界。仅在能按对象身份双向解析名称、保留旧绑定并拒绝重名时开放 `supports_extension_map`，复用 `src/extension_rules.rs`。
+
+**必查**　[共享传输和菜单能力](TRANSFER-AND-EXPLORER-V9-ZH.md)与[桌面协议](desktop-ipc.md#shared-transfer-and-shell-events)。必须先复用共享层，按当前工作区发布文件并发、上传方式、下载方式、作用域和处理器能力。若协议不支持并发，返回明确的限制原因。目录与删除、索引和回执必须保持安全的先后关系。界面不得按供应商品牌自行猜测能力。
+
 本文提供在 CloudSync 中端到端接入一个新存储后端的完整工程步骤与强制验收清单，覆盖 **Rust 同步核心 → 二进制 IPC → WinUI 3 桌面端 → Shell/测试验证**。阅读前请先熟悉仓库根目录的导航 [AGENTS.md](../AGENTS.md) 与详细不变量/踩坑手册 [MAINTENANCE_AND_GOTCHAS.md](MAINTENANCE_AND_GOTCHAS.md)。
 
 ---
+
+### 文件传输进度
+
+新增驱动优先接入 [公共进度接口](WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md#公共进度和资源管理器)。独立文件用 `crate::transfer::FileProgress`。整批总量已知时复用 `ExplorerPlan`，在工作区协调线程按结果终结。发送成功的分片、已校验的可复用块和下载写入量分别计数，不把扫描、压缩或回读核对算成第二次上传。未注册的普通目录使用应用内进度。资源管理器的易失属性写入需要核对注册状态和实际读回。
 
 ## 0. 架构定位：先判断接入层级
 
@@ -55,6 +63,9 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
    - 必须挂载 `src/observer.rs::Observer`（Windows 下基于 `ReadDirectoryChangesW`），因为 CFAPI 不提供通用本地创建/修改回调。
    - 选择性同步排除判断一律使用 `!rules.excludes(rel_path)`，**严禁**在父目录上使用 `intersects`。
 4. **删除安全与冲突保护**
+   - 桌面双向常驻端接入 [`sync_decision`](../src/sync_decision.rs)。在每轮观察前调用 `Review::begin(state, observer)`，传入覆盖相同同步根的实时监听器。仅在驱动允许同步删除、监听连续且重新核实原始对象与范围后使用一次性删除事件。离线消失、重命名和同名重建都不得自动删除。等待时轮询 `requested()`，按完整的本地、远端及原基线身份提交 `file` 或 `missing`，通过 `summary` 收口。需要专属审核数据的驱动可组合 `Control<T>`，参考 [WPS](../src/wps/sync/conflict_review.rs)。
+   - 桌面入口统一复用处理清单和现代交互式通知。通知必须携带可直接完成的动作，禁止经典气泡。删除按钮动态显示可处理的数量，受保护的行只影响自己。
+   - 对未确认项保留基线、跳过受保护子树，允许无关项目继续。选择后以本轮新快照核对，并沿用驱动原来的写前校验、日志和回读。缺少条件写或不可核实目录范围时收窄选项。不得将超时、字节相同、旧通知或文本日志当成授权。[协议](desktop-ipc.md#shared-desktop-decisions) · [支持范围及新增用例](SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办)
    - 双向同步遇到基线存在但单侧/双侧缺失的条目时，**必须**调用 `classify_missing_side(had_baseline, has_local, has_remote, is_dir, is_empty_dir, policy)`：
      - 策略禁止删除或非空目录 → `RetainBaselineNoResurrect`（绝不重新下载/上传复活已删对象）；
      - 双侧均缺失 → `ClearBothMissingBaseline`（清理陈旧基线）；

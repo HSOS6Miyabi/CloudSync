@@ -145,7 +145,7 @@ fn encode_seekable_zstd_official_logical_offsets<R: Read, W: Write>(
     level: u32,
     max_metadata: usize,
 ) -> Result<Option<Vec<u32>>> {
-    ensure!((1..=9).contains(&level), "zstd level must be 1..=9");
+    ensure!(valid_compression_level(CompressModeV2::Zstd,level), "zstd level must be 1..=22");
     let mut logical_offsets = vec![0u32];
     let mut entries = Vec::new();
     let mut compressed_total = 0u64;
@@ -161,7 +161,7 @@ fn encode_seekable_zstd_official_logical_offsets<R: Read, W: Write>(
             "zstd seek table exceeds metadata budget"
         );
         let mut frame = Vec::new();
-        zstd_compress(&block[..n], &mut frame, level)?;
+        encode_zstd_stream(&block[..n], &mut frame, level, Some(n as u64))?;
         let compressed = u32::try_from(frame.len()).context("zstd frame too large")?;
         compressed_total = compressed_total
             .checked_add(u64::from(compressed))
@@ -211,7 +211,7 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
             && expected.len <= i64::MAX as u64,
         "invalid logical name or resource size"
     );
-    ensure!((1..=9).contains(&level), "compression level must be 1..=9");
+    ensure!(valid_compression_level(mode,level), "invalid compression level for {mode:?}");
     let m = std::fs::symlink_metadata(stage_dir)?;
     ensure!(
         m.is_dir() && !m.file_type().is_symlink(),
@@ -236,7 +236,7 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
     }
     let mut stage = tempfile::NamedTempFile::new_in(stage_dir)?;
     let mut reader = InputDigest::new(&mut source, expected);
-    let mut writer = LimitedStored::new(stage.as_file_mut(), limits.max_stored);
+    let mut writer = LimitedStored::new(payload::Writer::new(stage.as_file(), 0)?, limits.max_stored);
     let mut representable = true;
     let (mut gzip, mut zstd) = match mode {
         CompressModeV2::Off => {
@@ -300,9 +300,9 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
     } else {
         if mode != CompressModeV2::Off {
             source.seek(SeekFrom::Start(0))?;
-            let mut raw = tempfile::NamedTempFile::new_in(stage_dir)?;
+            let raw = tempfile::NamedTempFile::new_in(stage_dir)?;
             let mut fresh = InputDigest::new(&mut source, expected);
-            let mut raw_writer = LimitedStored::new(raw.as_file_mut(), limits.max_stored);
+            let mut raw_writer = LimitedStored::new(payload::Writer::new(raw.as_file(), 0)?, limits.max_stored);
             std::io::copy(&mut fresh, &mut raw_writer)?;
             let fresh_md5 = fresh.verify()?;
             ensure!(

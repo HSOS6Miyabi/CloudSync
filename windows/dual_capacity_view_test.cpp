@@ -59,6 +59,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.Peers.h>
 
 #include "desktop_ipc.h"
+#include "process_runner.h"
 #include "quota_messages.h"
 #include "sftp_capability_status.h"
 

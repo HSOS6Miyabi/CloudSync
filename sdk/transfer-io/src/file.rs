@@ -1,0 +1,450 @@
+//! Positional payload I/O on the held identity. Do not use tokio::fs here:
+//! on stable Windows it implements ordinary files via a blocking pool.
+use bytes::Bytes;
+use futures_util::{stream, Stream};
+use std::{
+    fs::File,
+    io::{self, Read, Write},
+    sync::Arc,
+};
+
+#[cfg(windows)]
+#[path = "windows_file.rs"]
+mod platform;
+#[cfg(target_os = "linux")]
+#[path = "linux_file.rs"]
+mod platform;
+#[cfg(not(any(windows, target_os = "linux")))]
+mod platform {
+    use super::*;
+    pub(super) struct Port;
+    impl Port {
+        pub(super) fn open(_: &File, _: bool) -> io::Result<Arc<Self>> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "no asynchronous file backend for this target",
+            ))
+        }
+        pub(super) async fn perform(
+            &self,
+            _: u64,
+            _: Vec<u8>,
+            _: bool,
+        ) -> io::Result<(Vec<u8>, usize)> {
+            unreachable!()
+        }
+    }
+}
+const STEP: usize = 128 * 1024;
+
+/// A newly-created, exclusively shared Windows handle cannot be reopened.
+/// The owner must have selected FILE_FLAG_OVERLAPPED before locking the name.
+/// Keep a single IOCP association for the handle's entire lifetime.
+#[cfg(windows)]
+pub struct Exclusive(Arc<platform::Port>);
+
+#[cfg(windows)]
+impl Exclusive {
+    /// Create a fresh private spill with the same sharing and lifetime as
+    /// tempfile::tempfile(). Reopening such a handle would violate share mode 0.
+    pub fn create_temp(path: &std::path::Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED,
+        };
+        let file = File::options()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .custom_flags(
+                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OVERLAPPED,
+            )
+            .open(path)?;
+        // SAFETY: fresh overlapped handle, never exposed or bound elsewhere.
+        unsafe { Self::from_overlapped(file) }
+    }
+
+    /// # Safety
+    /// The file was opened with FILE_FLAG_OVERLAPPED and is not associated
+    /// with another completion port. All payload access must use this owner.
+    pub unsafe fn from_overlapped(file: File) -> io::Result<Self> {
+        platform::Port::bind(file).map(Self)
+    }
+    pub fn reader(&self) -> Reader {
+        Reader {
+            port: self.0.clone(),
+            at: 0,
+        }
+    }
+    pub fn writer(&self) -> Writer {
+        Writer {
+            port: self.0.clone(),
+            at: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for Exclusive {
+    type Target = File;
+    fn deref(&self) -> &File {
+        self.0.handle()
+    }
+}
+
+/// A fresh evidence file. Never reopen it for generic write access or
+/// replace a previous session. A failed append or sync must stop the caller.
+pub struct AppendJournal {
+    #[cfg(windows)]
+    owner: Exclusive,
+    #[cfg(not(windows))]
+    owner: File,
+    writer: Writer,
+}
+
+impl AppendJournal {
+    pub fn create_new(path: &std::path::Path) -> io::Result<Self> {
+        let mut opts = File::options();
+        opts.create_new(true).append(true);
+        #[cfg(windows)]
+        let (owner, writer) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, FILE_SHARE_READ};
+            let file = opts
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(path)?;
+            // SAFETY: the only owner of this new overlapped append-only handle.
+            let owner = unsafe { Exclusive::from_overlapped(file)? };
+            let writer = owner.writer();
+            (owner, writer)
+        };
+        #[cfg(not(windows))]
+        let (owner, writer) = {
+            let file = opts.open(path)?;
+            let writer = Writer::new(&file, 0)?;
+            (file, writer)
+        };
+        Ok(Self { owner, writer })
+    }
+
+    pub fn append_synced(&mut self, mut data: &[u8]) -> io::Result<()> {
+        #[cfg(windows)]
+        while !data.is_empty() {
+            // OVERLAPPED offsets of all ones request an atomic append to EOF.
+            let chunk = &data[..data.len().min(STEP)];
+            let written = super::coop::wait_file(self.writer.write_at(u64::MAX, chunk.to_vec()))?;
+            data = &data[written..];
+        }
+        #[cfg(not(windows))]
+        self.writer.write_all(data)?;
+        self.owner.sync_all()
+    }
+}
+
+/// For streaming validators and copy visitors, avoid issuing an overlapped
+/// I/O request for each tiny parser read.
+pub fn input(file: &File) -> io::Result<io::BufReader<Reader>> {
+    Ok(io::BufReader::with_capacity(STEP, Reader::new(file, 0)?))
+}
+
+#[derive(Clone)]
+pub struct Reader {
+    port: Arc<platform::Port>,
+    at: u64,
+}
+
+impl Reader {
+    pub fn new(file: &File, at: u64) -> io::Result<Self> {
+        Ok(Self {
+            port: platform::Port::open(file, false)?,
+            at,
+        })
+    }
+
+    /// Independent cursor sharing this handle's original completion port.
+    pub fn at_offset(&self, at: u64) -> Self {
+        Self {
+            port: self.port.clone(),
+            at,
+        }
+    }
+
+    pub async fn read_at(&self, at: u64, len: usize) -> io::Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let (mut data, n) = self.port.perform(at, vec![0u8; len], false).await?;
+        if n > len {
+            return Err(io::Error::other("invalid read completion"));
+        }
+        data.truncate(n);
+        Ok(data)
+    }
+    pub async fn read_exact_at(&self, at: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut data = Vec::with_capacity(len);
+        while data.len() < len {
+            let off = at
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| io::Error::other("read offset overflow"))?;
+            let bytes = self.read_at(off, (len - data.len()).min(STEP)).await?;
+            if bytes.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            data.extend_from_slice(&bytes);
+        }
+        Ok(data)
+    }
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+}
+impl Read for Reader {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let data = super::coop::wait_file(self.read_at(self.at, bytes.len().min(STEP)))?;
+        bytes[..data.len()].copy_from_slice(&data);
+        self.at += data.len() as u64;
+        Ok(data.len())
+    }
+}
+
+pub struct Writer {
+    port: Arc<platform::Port>,
+    at: u64,
+}
+
+impl Writer {
+    pub fn new(file: &File, at: u64) -> io::Result<Self> {
+        Ok(Self {
+            port: platform::Port::open(file, true)?,
+            at,
+        })
+    }
+    pub async fn write_at(&self, at: u64, data: Vec<u8>) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let (bytes, n) = self.port.perform(at, data, true).await?;
+        if n > bytes.len() || n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "invalid file completion",
+            ));
+        }
+        Ok(n)
+    }
+    pub fn position(&self) -> u64 {
+        self.at
+    }
+}
+impl Write for Writer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = super::coop::wait_file(
+            self.write_at(self.at, bytes[..bytes.len().min(STEP)].to_vec()),
+        )?;
+        self.at += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The source stays alive until the last HTTP body poll. Reads are positional,
+/// so independent slices never race over a duplicated handle's shared cursor.
+pub enum Source {
+    Held(Reader, File),
+    Memory(Bytes),
+}
+
+impl Source {
+    pub fn file(file: File, at: u64) -> io::Result<Self> {
+        Ok(Self::Held(Reader::new(&file, at)?, file))
+    }
+    pub fn bytes(bytes: Vec<u8>) -> Self {
+        Self::Memory(bytes.into())
+    }
+    pub fn stream(
+        self,
+        length: u64,
+        observe: impl FnMut(&[u8], u64) -> io::Result<()> + Send + 'static,
+    ) -> impl Stream<Item = io::Result<Bytes>> + Send + 'static {
+        stream::try_unfold(
+            (self, 0u64, observe),
+            move |(mut input, pos, mut record)| async move {
+                if pos >= length {
+                    return Ok(None);
+                }
+                let want = (length - pos).min(64 * 1024) as usize;
+                let chunk = match &mut input {
+                    Self::Held(reader, _) => {
+                        Bytes::from(reader.read_at(reader.at + pos, want).await?)
+                    }
+                    Self::Memory(bytes) => bytes.split_to(bytes.len().min(want)),
+                };
+                if chunk.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short upload source",
+                    ));
+                }
+                let end = pos + chunk.len() as u64;
+                record(&chunk, end)?;
+                Ok(Some((chunk, (input, end, record))))
+            },
+        )
+    }
+}
+
+#[cfg(all(test, windows))]
+mod exclusive_tests {
+    use super::*;
+    fn unique_path(label: &str) -> std::path::PathBuf {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::env::temp_dir().join(format!(
+            "transfer-io-{label}-{}-{}",
+            std::process::id(),
+            time.as_nanos()
+        ))
+    }
+
+    #[test]
+    fn append_preserves_each_complete_record() -> io::Result<()> {
+        let path = unique_path("journal");
+        let mut log = AppendJournal::create_new(&path)?;
+        log.append_synced(b"one\n")?;
+        assert!(AppendJournal::create_new(&path).is_err());
+        log.append_synced(b"two\n")?;
+        log.append_synced(b"three\n")?;
+        drop(log);
+        let mut bytes = Vec::new();
+        input(&File::open(&path)?)?.read_to_end(&mut bytes)?;
+        std::fs::remove_file(path)?;
+        assert_eq!(bytes, b"one\ntwo\nthree\n");
+        Ok(())
+    }
+
+    #[test]
+    fn private_temp_uses_one_port_until_last_reader() -> io::Result<()> {
+        let path = unique_path("spill");
+        let spill = Exclusive::create_temp(&path)?;
+        assert!(File::open(&path).is_err());
+        spill.writer().write_all(b"abcdef")?;
+        let mut reader = spill.reader().at_offset(2);
+        drop(spill);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"cdef");
+        drop(reader);
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+}
+
+/// Writes for an unpublished staging object. Awaiting each completion
+/// provides backpressure without parking an OS thread on a file operation.
+pub struct StageWriter {
+    file: File,
+    output: Writer,
+    pos: u64,
+}
+
+impl StageWriter {
+    pub fn new(file: File) -> io::Result<Self> {
+        let output = Writer::new(&file, 0)?;
+        Ok(Self {
+            file,
+            output,
+            pos: 0,
+        })
+    }
+
+    pub async fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let size = bytes.len().min(STEP);
+            let n = self
+                .output
+                .write_at(self.pos, bytes[..size].to_vec())
+                .await?;
+            self.pos = self
+                .pos
+                .checked_add(n as u64)
+                .ok_or_else(|| io::Error::other("stage length overflow"))?;
+            bytes = &bytes[n..];
+        }
+        Ok(())
+    }
+
+    /// Preserve the OS durability barrier at publication. Never run one
+    /// per chunk, drop it, or move it into an unbounded blocking pool.
+    pub fn finish(self) -> io::Result<()> {
+        drop(self.output);
+        self.file.sync_all()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_handle_keeps_share_denials_and_uses_one_port() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OVERLAPPED,
+        };
+        let path =
+            std::env::temp_dir().join(format!("cloudsync-exclusive-iocp-{}", std::process::id()));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&path)?;
+        // SAFETY: this exclusive overlapped handle was just created.
+        let bound = unsafe { Exclusive::from_overlapped(file) }?;
+        assert!(File::open(&path).is_err());
+        let data = vec![41; 2 * STEP + 17];
+        bound.writer().write_all(&data)?;
+        bound.sync_all()?;
+        let mut result = Vec::new();
+        bound.reader().read_to_end(&mut result)?;
+        assert_eq!(result, data);
+        assert!(File::options().write(true).open(&path).is_err());
+        drop(bound);
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn completion_port_held_file_writes_and_reads_do_not_move_cursor() -> io::Result<()> {
+        use std::io::Seek;
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("cloudsync-iocp-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path)?;
+        let writer = Writer::new(&file, 0)?;
+        let reader = Reader::new(&file, 0)?;
+        super::super::wait(async {
+            let (a, b) = tokio::join!(
+                writer.write_at(0, b"left".to_vec()),
+                writer.write_at(4, b"right".to_vec())
+            );
+            assert_eq!((a?, b?), (4, 5));
+            let (x, y) = tokio::join!(reader.read_at(4, 12), reader.read_at(0, 4));
+            assert_eq!(x?, b"right");
+            assert_eq!(y?, b"left");
+            assert_eq!(reader.read_at(9, 4).await?.len(), 0);
+            io::Result::Ok(())
+        })?;
+        assert_eq!(file.stream_position()?, 0);
+        Ok(())
+    }
+}

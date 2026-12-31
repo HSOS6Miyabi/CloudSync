@@ -24,9 +24,8 @@
 //!
 //! ## Runtime rules
 //!
-//! `WpsClient` is synchronous (blocking `reqwest` + `Mutex` session state). All
-//! bridge work runs on Tokio's blocking pool via [`run_wps`]; async worker
-//! threads never call the client directly. File contents are read with
+//! The WPS session is serialized with an async mutex. SDK visitors submitted
+//! by [`run_wps`] yield on HTTP and file completions. File contents are read with
 //! `read_range_with_size` in <= 4 MiB pieces (signed URL Range requests, never a
 //! whole-object download for ordinary files). Writes are streamed to a local
 //! temp file first and then uploaded with `upload_file` (new object or an
@@ -50,15 +49,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
 use wps365_sdk::{parse_folders, WpsClient, WpsFile, WpsSpace};
 
 /// Maximum bytes requested from `WpsClient::read_range_with_size` per call
@@ -69,28 +66,11 @@ const MAX_RANGE_READ: u64 = 4 * 1024 * 1024;
 const DIR_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_TREE_DEPTH: usize = 64;
 
-pub struct WpsBridgeHandle {
-    pub endpoint: String,
-    pub token: String,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl WpsBridgeHandle {
-    /// Stop accepting requests and wait for the bridge thread to finish.
-    pub fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
+pub use super::BridgeHandle as WpsBridgeHandle;
 
 /// Narrow WPS operation surface used by the bridge. [`WpsClient`] implements
 /// the real one; unit tests use an in-memory fake to exercise mount semantics
-/// without a network. Kept synchronous: every caller runs on the blocking pool.
+/// without a network. HTTP visitors run as cooperative dispatch jobs.
 pub trait WpsMountOps: Send + Sync {
     fn list_spaces(&self) -> Result<Vec<WpsSpace>>;
     fn list_children(&self, group_id: i64, parent_id: i64) -> Result<Vec<WpsFile>>;
@@ -335,7 +315,7 @@ type AppState = Arc<WpsBridgeCore>;
 
 struct WpsBridgeCore {
     ops: Arc<dyn WpsMountOps>,
-    state: Mutex<BridgeState>,
+    state: tokio::sync::Mutex<BridgeState>,
     token: String,
     read_only: bool,
 }
@@ -347,8 +327,8 @@ impl BridgeState {
 }
 
 impl WpsBridgeCore {
-    fn lock(&self) -> Result<MutexGuard<'_, BridgeState>, ApiError> {
-        self.state.lock().map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "WPS bridge cache lock poisoned"))
+    fn lock(&self) -> Result<tokio::sync::MutexGuard<'_, BridgeState>, ApiError> {
+        Ok(cloudsync_transfer_io::wait(self.state.lock()))
     }
 
     fn ensure_writable(&self) -> Result<(), ApiError> {
@@ -428,7 +408,7 @@ impl WpsBridgeCore {
         }
 
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        Ok(Self { ops, state: Mutex::new(state), token, read_only })
+        Ok(Self { ops, state: tokio::sync::Mutex::new(state), token, read_only })
     }
 }
 
@@ -1206,7 +1186,7 @@ fn delete_dir_confirmed(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, gro
     // it empty (never assume success blindly).
     for pass in 0..4 {
         if pass > 0 {
-            std::thread::sleep(Duration::from_millis(150));
+            cloudsync_transfer_io::sleep(Duration::from_millis(150));
         }
         let children = list_children_fresh(ops, state, group, dir_id)?;
         if children.is_empty() {
@@ -1274,7 +1254,7 @@ where
     T: Send + 'static,
     F: FnOnce(&WpsBridgeCore) -> Result<T, ApiError> + Send + 'static,
 {
-    match tokio::task::spawn_blocking(move || f(&core)).await {
+    match crate::transfer::dispatch::spawn(move || f(&core)).await {
         Ok(result) => result,
         Err(err) => Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("WPS bridge task failed: {err}"))),
     }
@@ -1326,35 +1306,12 @@ async fn write_handler(State(core): State<AppState>, headers: HeaderMap, Query(q
     // Stream the request body to a private temp file first; `upload_file` only
     // sees a complete local file and the old remote object is untouched until
     // the WPS commit succeeds.
-    let tmp = std::env::temp_dir().join(format!("cloudsync-vfs-wps-upload-{}.part", uuid::Uuid::new_v4().simple()));
-    let write_result: Result<u64, ApiError> = async {
-        let mut file = tokio::fs::File::create(&tmp).await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("create upload staging file: {e}")))?;
-        let mut total: u64 = 0;
-        let mut stream = body.into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("incomplete upload body: {e}")))?;
-            total += chunk.len() as u64;
-            file.write_all(&chunk).await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("write upload staging file: {e}")))?;
-        }
-        file.flush().await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("flush upload staging file: {e}")))?;
-        file.sync_all().await.map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("sync upload staging file: {e}")))?;
-        Ok(total)
-    }
-    .await;
-    let total = match write_result {
-        Ok(total) => total,
-        Err(err) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(err);
-        }
-    };
+    let (tmp,total)=super::stage_http_body(body,expected).await.map_err(|(status,detail)|ApiError::new(status,detail))?;
     let result = run_wps(core, {
-        let tmp = tmp.clone();
         let raw = raw.clone();
         move |core| core.write_file(&raw, &tmp, overwrite, expected.or(Some(total)))
     })
     .await;
-    let _ = tokio::fs::remove_file(&tmp).await;
     result?;
     Ok(Json(json!({"ok": true})))
 }
@@ -1391,22 +1348,7 @@ async fn close_handler(State(core): State<AppState>, headers: HeaderMap, _body: 
 
 fn spawn_bridge(core: Arc<WpsBridgeCore>) -> Result<WpsBridgeHandle> {
     let token = core.token.clone();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind WPS mount bridge loopback listener")?;
-    let port = listener.local_addr()?.port();
-    listener.set_nonblocking(true)?;
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let join = std::thread::Builder::new()
-        .name("cloudsync-vfs-wps-bridge".into())
-        .spawn(move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() else { return };
-            runtime.block_on(async move {
-                let Ok(tokio_listener) = tokio::net::TcpListener::from_std(listener) else { return };
-                let app = build_router(core);
-                let _ = axum::serve(tokio_listener, app).with_graceful_shutdown(async move { let _ = rx.await; }).await;
-            });
-        })
-        .context("start WPS mount bridge thread")?;
-    Ok(WpsBridgeHandle { endpoint: format!("http://127.0.0.1:{port}"), token, shutdown_tx: Some(tx), join: Some(join) })
+    WpsBridgeHandle::start(build_router(core), token)
 }
 
 fn build_router(core: Arc<WpsBridgeCore>) -> Router {

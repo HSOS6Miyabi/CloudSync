@@ -300,6 +300,8 @@ pub fn wait_until_next_pass(
     hooks: &mut impl WaitHooks,
 ) -> Result<WakeReason> {
     let start = Instant::now();
+    ensure!(cloudsync_transfer_io::in_task() || tokio::runtime::Handle::try_current().is_err(),
+            "synchronous watch requires an outer caller or a dispatch visitor");
     let deadline = start + config.interval;
     let step = if config.tick_step.is_zero() {
         Duration::from_millis(50)
@@ -361,9 +363,9 @@ pub fn wait_until_next_pass(
             wait_slice = wait_slice.min(at.saturating_duration_since(now));
         }
 
-        match wake_rx.recv_timeout(wait_slice) {
+        match crate::observer::legacy_wait(wake_rx, wait_slice) {
             Ok(()) => {
-                while wake_rx.try_recv().is_ok() {}
+                // Debounce checks the stop and hard deadlines after each wake.
                 if paused {
                     continue;
                 }
@@ -400,7 +402,7 @@ pub fn wait_until_next_pass(
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 if !wait_slice.is_zero() {
-                    std::thread::sleep(wait_slice);
+                    cloudsync_transfer_io::sleep(wait_slice);
                 }
             }
         }

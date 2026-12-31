@@ -1279,6 +1279,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             group.pack_target_bytes,
             &codec,
             PackFaultBoundary::None,
+            Some(&self.config.policy),
         )?;
 
         match outcome {
@@ -1411,7 +1412,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             });
             let transform = CombinedTransformSpec::combined(
                 format_to_v2(file.format),
-                6,
+                transform::WriteLevels::encoder(self.config.policy.compression_level(&file.relative_path,false), format_to_v2(file.format)),
                 file.encrypted,
                 file.key_version,
             );
@@ -1921,6 +1922,7 @@ impl OwnedWireObservation {
 /// held local source, using the exact same streaming transform codec as Split V4.
 fn measure_post_transform_wire(
     held: &HeldLocalSource,
+    compression_level: u8,
     effective: Effective,
     split_setting: SplitSettingV2,
     limits: RouteLimitsConfig,
@@ -2003,7 +2005,7 @@ fn measure_post_transform_wire(
         &mut reader,
         expected_logical,
         compression_to_v2(effective.compress),
-        6,
+        transform::WriteLevels::encoder(compression_level, compression_to_v2(effective.compress)),
         sdk_limits,
         compress_tmp.path(),
     )?;
@@ -2383,7 +2385,7 @@ pub fn execute_opted_in_direct_s3_pass(
                     &existing,
                     cfg.limits.max_logical_bytes,
                     owner_snapshot.selection_revision,
-                    owner_snapshot.policy_revision,
+                    cfg.policy.compatible_write_revision(existing.policy_revision),
                     owner_snapshot.split_revision,
                 )
                 .unwrap_or(false)
@@ -2427,7 +2429,7 @@ pub fn execute_opted_in_direct_s3_pass(
                 held.logical_bytes,
                 &held.logical_blake3,
                 owner_snapshot.selection_revision,
-                owner_snapshot.policy_revision,
+                cfg.policy.compatible_write_revision(existing.policy_revision),
                 owner_snapshot.split_revision,
             ) {
                 already_committed_files += 1;
@@ -2454,6 +2456,7 @@ pub fn execute_opted_in_direct_s3_pass(
             (Some(eff), Some(setting)) if eff.name == NameMode::Plain => {
                 match measure_post_transform_wire(
                     &held,
+                    cfg.policy.compression_level(&held.relative_path,false),
                     eff,
                     setting,
                     cfg.limits,

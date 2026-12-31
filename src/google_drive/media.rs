@@ -38,10 +38,38 @@ impl Hashes {
     }
 }
 
+#[derive(Default)]
+struct Checksums {
+    local: blake3::Hasher,
+    sha256: Sha256,
+    md5: Md5,
+}
+
+impl Checksums {
+    fn write(&mut self, dst: &mut impl Write, bytes: &[u8]) -> Result<()> {
+        dst.write_all(bytes)?;
+        self.local.update(bytes);
+        self.sha256.update(bytes);
+        self.md5.update(bytes);
+        Ok(())
+    }
+
+    fn finish(self, size: u64) -> Hashes {
+        Hashes {
+            entry: Entry {
+                kind: "file".into(),
+                hash: self.local.finalize().to_hex().to_string(),
+                size,
+                ..Entry::default()
+            },
+            sha256: format!("{:x}", self.sha256.finalize()),
+            md5: format!("{:x}", self.md5.finalize()),
+        }
+    }
+}
+
 pub(super) fn transfer(mut src: impl Read, mut dst: impl Write, size: u64) -> Result<Hashes> {
-    let mut local = blake3::Hasher::new();
-    let mut sha256 = Sha256::new();
-    let mut md5 = Md5::new();
+    let mut sums=Checksums::default();
     let mut left = size;
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -54,23 +82,10 @@ pub(super) fn transfer(mut src: impl Read, mut dst: impl Write, size: u64) -> Re
         left = left
             .checked_sub(n as u64)
             .context("Google Drive transfer exceeds expected size")?;
-        let bytes = &buf[..n];
-        dst.write_all(bytes)?;
-        local.update(bytes);
-        sha256.update(bytes);
-        md5.update(bytes);
+        sums.write(&mut dst,&buf[..n])?;
     }
     ensure!(left == 0, "truncated Google Drive transfer");
-    Ok(Hashes {
-        entry: Entry {
-            kind: "file".into(),
-            hash: local.finalize().to_hex().to_string(),
-            size,
-            ..Entry::default()
-        },
-        sha256: format!("{:x}", sha256.finalize()),
-        md5: format!("{:x}", md5.finalize()),
-    })
+    Ok(sums.finish(size))
 }
 
 /// Opens a regular local file without following symlinks, FIFOs, or Windows reparse points.
@@ -185,7 +200,9 @@ pub(super) fn download(
     client: &Client,
     w: &Workspace,
     item: &Item,
-) -> Result<(DownloadStage, Entry)> {
+    path: &str,
+    previous: &Entry,
+) -> Result<(DownloadStage, Entry, crate::transfer::FileProgress)> {
     super::listing::validate_metadata(item)?;
     ensure!(
         valid_id(&item.id)
@@ -207,7 +224,7 @@ pub(super) fn download(
     );
     let route = format!("/drive/v3/files/{}", item.id);
     let etag = current.etag.as_deref();
-    let response = client.send_with_retry(RetryPolicy::Read, || {
+    let request = |range: Option<(u64, u64)>| client.send_with_retry(RetryPolicy::Read, || {
         let mut request = client
             .request(Method::GET, &route)?
             .query(&[("alt", "media"), ("supportsAllDrives", "true")])
@@ -215,30 +232,43 @@ pub(super) fn download(
         if let Some(tag) = etag {
             request = request.header(header::IF_MATCH, tag);
         }
+        if let Some((start,end))=range {
+            request=request.header(header::RANGE,format!("bytes={start}-{end}"));
+        }
         Ok(request)
-    })?;
-    ensure!(
-        response.status() == StatusCode::OK
-            && response.content_length().is_none_or(|n| n == size)
-            && response
-                .headers()
-                .get_all(header::CONTENT_ENCODING)
-                .iter()
-                .all(|v| v == "identity")
-            && response
-                .headers()
-                .get_all(header::CONTENT_RANGE)
-                .iter()
-                .next()
-                .is_none(),
-        "unexpected Google Drive media response"
-    );
+    });
     w.verify()?;
     let mut stage = tempfile::Builder::new()
         .prefix("google-drive-download-")
         .rand_bytes(32)
         .tempfile_in(&w.work)?;
-    let hashes = transfer(response, &mut stage, size)?;
+    let mut progress = crate::transfer::FileProgress::start(&w.root, path, false, size,
+        previous.exists().then_some(previous.file_key.as_str()));
+    let mut sums = Checksums::default();
+    let hashes = if crate::transfer::try_http_ranges(size,
+        |start,end| request(Some((start,end))),
+        |bytes| sums.write(&mut progress.writer(&mut stage),bytes))? {
+        sums.finish(size)
+    } else {
+        let response=request(None)?;
+        ensure!(
+            response.status() == StatusCode::OK
+                && response.content_length().is_none_or(|n| n == size)
+                && response
+                    .headers()
+                    .get_all(header::CONTENT_ENCODING)
+                    .iter()
+                    .all(|v| v == "identity")
+                && response
+                    .headers()
+                    .get_all(header::CONTENT_RANGE)
+                    .iter()
+                    .next()
+                    .is_none(),
+            "unexpected Google Drive media response"
+        );
+        transfer(response, progress.writer(&mut stage), size)?
+    };
     ensure!(
         hashes.matches(item),
         "Google Drive download checksum mismatch"
@@ -265,7 +295,7 @@ pub(super) fn download(
         path,
         journaled: false,
     };
-    Ok((stage, hashes.entry))
+    Ok((stage, hashes.entry, progress))
 }
 
 #[cfg(test)]

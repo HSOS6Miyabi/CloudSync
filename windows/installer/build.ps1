@@ -220,10 +220,24 @@ try {
         $yoloStage = Join-Path $stage 'tools/captcha-yolo'
         if($normalMachinePackaging){[void](Ensure-NormalPackageDirectory (Split-Path -Parent $yoloStage));[void](New-NormalPackageDirectory $yoloStage)}
         else{New-Item -ItemType Directory -Path $yoloStage -Force | Out-Null}
-        foreach ($item in 'models','scripts','bin','tests') {
+        # Only runtime assets. Never recurse into a developer's scripts or
+        # tests tree (WinML scratch binaries, build logs and Python caches).
+        foreach ($item in 'models','bin') {
             $src = Join-Path $yoloHelper $item
             if (Test-Path -LiteralPath $src) {
                 if($normalMachinePackaging){Copy-NormalPackageTree $src (Join-Path $yoloStage $item)}else{Copy-Item $src (Join-Path $yoloStage $item) -Recurse -Force}
+            }
+        }
+        # The installed command wrapper uses this one Python entry point.
+        $predictSource = Join-Path $yoloHelper 'scripts/predict.py'
+        if (Test-Path -LiteralPath $predictSource -PathType Leaf) {
+            $scriptsStage = Join-Path $yoloStage 'scripts'
+            if($normalMachinePackaging){
+                [void](New-NormalPackageDirectory $scriptsStage)
+                Copy-NormalPackageFile $predictSource (Join-Path $scriptsStage 'predict.py')
+            }else{
+                [void](New-Item -ItemType Directory -Path $scriptsStage -Force)
+                Copy-Item -LiteralPath $predictSource -Destination (Join-Path $scriptsStage 'predict.py')
             }
         }
         foreach ($item in 'README.md','NOTICE.md','LICENSE-MIT.txt','LICENSE-AGPL-3.0.txt','requirements.txt') {

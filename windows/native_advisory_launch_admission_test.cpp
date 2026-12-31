@@ -5,6 +5,7 @@ using namespace native_advisory_launch;
 void require(bool value){if(!value)std::exit(1);}
 int main(){
     require(exact_reply(capability_reply));
+    require(!exact_reply(R"({"native_transfer_advisory_v2":true,"max_frame":8192,"max_active":64})"));
     require(exact_reply(std::string(capability_reply)+"\n"));
     require(exact_reply(std::string(capability_reply)+"\r\n"));
     require(!exact_reply(std::string(capability_reply)+"\n\n"));

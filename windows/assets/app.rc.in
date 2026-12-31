@@ -37,6 +37,17 @@
 243 ICON "@ASSET_DIR@/processor-pack.ico"
 244 ICON "@ASSET_DIR@/processor-preview.ico"
 245 ICON "@ASSET_DIR@/processor-large-file-split.ico"
+250 ICON "@ASSET_DIR@/explorer-upload-0.ico"
+251 ICON "@ASSET_DIR@/explorer-upload-1.ico"
+252 ICON "@ASSET_DIR@/explorer-upload-2.ico"
+253 ICON "@ASSET_DIR@/explorer-upload-3.ico"
+254 ICON "@ASSET_DIR@/explorer-upload-4.ico"
+255 ICON "@ASSET_DIR@/explorer-upload-5.ico"
+256 ICON "@ASSET_DIR@/explorer-upload-6.ico"
+257 ICON "@ASSET_DIR@/explorer-upload-7.ico"
+258 ICON "@ASSET_DIR@/explorer-upload-8.ico"
+259 ICON "@ASSET_DIR@/explorer-upload-9.ico"
+260 ICON "@ASSET_DIR@/explorer-upload-10.ico"
 1 VERSIONINFO
  FILEVERSION @CLOUDSYNC_VERSION_COMMAS@
  PRODUCTVERSION @CLOUDSYNC_VERSION_COMMAS@

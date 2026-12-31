@@ -46,6 +46,32 @@ struct RecoveryOptions {
         return known(tracking)&&known(automatic)&&(!restore()||track());
     }
 };
+// Local retirement can authenticate with the cookie alone. Saved, dormant
+// processor references are not credentials to forward or delete. The agent
+// independently validates the complete transform policy and index binding.
+inline bool retirement_cookie_only(Map const& options,Map const& credentials){
+    if(!credentials.contains(L"cookie")||credentials.size()>3||
+       (credentials.contains(L"transform_crypt_password2")&&!credentials.contains(L"transform_crypt_password")))return false;
+    if(options.contains(L"cookie")||options.contains(L"transform_crypt_password")||options.contains(L"transform_crypt_password2"))return false;
+    for(auto const& [key,value]:options){
+        if(key==L"transform_encrypt"&&!value.empty()&&value!=L"false"&&value!=L"off"&&value!=L"0"&&value!=L"no")return false;
+        if(key==L"transform_compress"&&!value.empty()&&value!=L"off")return false;
+    }
+    constexpr wchar_t prefix[]=L"CLOUDSYNC_UI_STORAGE_";
+    constexpr auto length=sizeof(prefix)/sizeof(wchar_t)-1;
+    std::wstring seen[3];
+    size_t count=0;
+    for(auto const& [key,name]:credentials){
+        if(key!=L"cookie"&&key!=L"transform_crypt_password"&&key!=L"transform_crypt_password2")return false;
+        if(!name.starts_with(prefix)||name.size()!=length+32||
+           name.find_first_not_of(L"0123456789abcdefABCDEF",length)!=std::wstring::npos)return false;
+        auto id=name.substr(length);
+        for(auto& c:id)if(c>=L'A'&&c<=L'F')c=static_cast<wchar_t>(c-L'A'+L'a');
+        for(size_t i=0;i<count;++i)if(seen[i]==id)return false;
+        seen[count++]=std::move(id);
+    }
+    return true;
+}
 inline bool recovery_untransformed(Map const& options,Map const& credentials){
     for(auto const& [key,value]:options){
         if(key.starts_with(L"transform_")){

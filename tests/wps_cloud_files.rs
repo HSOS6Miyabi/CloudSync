@@ -7,6 +7,10 @@
 //! runs when `CLOUDSYNC_CFAPI_TEST=1` (matching tests/sync.rs). The fake WPS
 //! server implements the small authenticated API surface the client uses.
 
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[path = "support/wps_repair_pipe.rs"]
+mod wps_repair_pipe;
+
 use cloudsync::remote_store::Config;
 use cloudsync::wps::{WpsClient, WpsSync, WpsSyncOptions};
 use serde_json::{json, Value};
@@ -48,6 +52,9 @@ struct Node {
     content: Vec<u8>,
     fver: i64,
     mtime: i64,
+    // Opt in only for an immutable synthetic object. Otherwise recompute
+    // after every mutation, including deliberate test-side corruption.
+    fixed_metadata_sha1: Option<(i64, String)>,
 }
 
 impl Node {
@@ -55,6 +62,9 @@ impl Node {
         self.content.len() as i64
     }
     fn fsha(&self) -> String {
+        if let Some((_,sha1)) = self.fixed_metadata_sha1.as_ref().filter(|(v,_)|*v==self.fver) {
+            return sha1.clone();
+        }
         if self.is_folder { String::new() } else { sha1_hex(&self.content) }
     }
     fn listing_json(&self) -> Value {
@@ -132,6 +142,9 @@ struct State {
     upload_read_delay_ms: u64,
     observation_gate: Option<Arc<ObservationGate>>,
     commit_bad_fsha: bool,
+    reject_direct_headers: bool,
+    omit_current_sha1: bool,
+    inconsistent_metadata_name: Option<String>,
     protocol_errors: Vec<String>,
 }
 
@@ -171,6 +184,9 @@ impl State {
             upload_read_delay_ms: 0,
             observation_gate: None,
             commit_bad_fsha: false,
+            reject_direct_headers: false,
+            omit_current_sha1: false,
+            inconsistent_metadata_name: None,
             protocol_errors: Vec::new(),
         }
     }
@@ -180,7 +196,7 @@ impl State {
         let id = self.next_id;
         self.next_id += 1;
         self.clock += 1;
-        self.nodes.insert(id, Node { id, parent_id, name: name.to_owned(), is_folder, content: content.to_vec(), fver: 1, mtime: self.clock });
+        self.nodes.insert(id, Node { id, parent_id, name: name.to_owned(), is_folder, content: content.to_vec(), fver: 1, mtime: self.clock, fixed_metadata_sha1: None });
         id
     }
 }
@@ -200,6 +216,91 @@ struct ObservationGate {
     native_during_hold: AtomicBool,
 }
 
+#[cfg(windows)]
+struct ActivitySample {
+    baseline: BTreeSet<u32>,
+    seen: BTreeSet<u32>,
+    observer_seen: BTreeSet<u32>,
+    allowed_pids: BTreeSet<u32>,
+    allowlisted: BTreeSet<String>,
+    wait: usize,
+    app_starting: usize,
+    waits: u32,
+    app_starts: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct CursorInfo { size:u32, flags:u32, cursor:*mut std::ffi::c_void, x:i32, y:i32 }
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessEntry32W {
+    size:u32, usage:u32, pid:u32, heap:usize, module:u32, threads:u32,
+    parent:u32, priority:i32, flags:u32, name:[u16;260],
+}
+#[cfg(windows)]
+#[link(name="user32")]
+unsafe extern "system" {
+    fn GetCursorInfo(info:*mut CursorInfo)->i32;
+    fn LoadCursorW(instance:*mut std::ffi::c_void,name:*const u16)->*mut std::ffi::c_void;
+}
+#[cfg(windows)]
+#[link(name="kernel32")]
+unsafe extern "system" {
+    fn CreateToolhelp32Snapshot(flags:u32,pid:u32)->*mut std::ffi::c_void;
+    fn Process32FirstW(snapshot:*mut std::ffi::c_void,entry:*mut ProcessEntry32W)->i32;
+    fn Process32NextW(snapshot:*mut std::ffi::c_void,entry:*mut ProcessEntry32W)->i32;
+    fn CloseHandle(handle:*mut std::ffi::c_void)->i32;
+}
+
+#[cfg(windows)]
+fn process_snapshot()->Vec<(u32,String)> {
+    let handle=unsafe{CreateToolhelp32Snapshot(2,0)};
+    if handle.is_null()||handle as isize == -1{return Vec::new();}
+    let mut row=ProcessEntry32W{size:std::mem::size_of::<ProcessEntry32W>() as u32,usage:0,pid:0,heap:0,module:0,threads:0,parent:0,priority:0,flags:0,name:[0;260]};
+    let mut result=Vec::new();
+    let mut more=unsafe{Process32FirstW(handle,&mut row)}!=0;
+    while more {
+        let end=row.name.iter().position(|c|*c==0).unwrap_or(row.name.len());
+        result.push((row.pid,String::from_utf16_lossy(&row.name[..end]).to_ascii_lowercase()));
+        more=unsafe{Process32NextW(handle,&mut row)}!=0;
+    }
+    unsafe{CloseHandle(handle);}
+    result
+}
+
+#[cfg(windows)]
+impl ActivitySample {
+    fn new()->Self {
+        let wait=unsafe{LoadCursorW(std::ptr::null_mut(),32514usize as *const u16)} as usize;
+        let app_starting=unsafe{LoadCursorW(std::ptr::null_mut(),32650usize as *const u16)} as usize;
+        Self{baseline:process_snapshot().into_iter().map(|(pid,_)|pid).collect(),seen:BTreeSet::new(),observer_seen:BTreeSet::new(),allowed_pids:BTreeSet::new(),
+            allowlisted:BTreeSet::new(),wait,app_starting,waits:0,app_starts:0}
+    }
+    fn sample(&mut self) {
+        let mut cursor=CursorInfo{size:std::mem::size_of::<CursorInfo>() as u32,flags:0,cursor:std::ptr::null_mut(),x:0,y:0};
+        if unsafe{GetCursorInfo(&mut cursor)}!=0&&cursor.flags&1!=0 {
+            if cursor.cursor as usize==self.wait&&self.wait!=0 {self.waits=self.waits.saturating_add(1);}
+            if cursor.cursor as usize==self.app_starting&&self.app_starting!=0 {self.app_starts=self.app_starts.saturating_add(1);}
+        }
+        const ALLOWED:&[&str]=&["cloudsync.exe","cloudsyncdesktop.exe","explorer.exe","dllhost.exe","searchindexer.exe","msedgewebview2.exe"];
+        const OBSERVER:&[&str]=&["powershell.exe","cfapi_explorerbrowser_host.exe","cfapi_progress_read_and_notify.exe"];
+        for (pid,name) in process_snapshot() {
+            if OBSERVER.contains(&name.as_str()) {
+                if !self.baseline.contains(&pid) {self.observer_seen.insert(pid);}
+                continue;
+            }
+            if !self.baseline.contains(&pid)&&self.seen.insert(pid)&&ALLOWED.contains(&name.as_str()) {
+                self.allowed_pids.insert(pid);self.allowlisted.insert(name);
+            }
+        }
+    }
+    fn report(self,stage:&str) {
+        eprintln!("OBSERVE_SYSTEM_ACTIVITY {stage} wait_cursor_samples={} appstarting_samples={} new_processes={} observer_processes_excluded={} allowed_new_basenames={:?} other_new_processes={}",
+            self.waits,self.app_starts,self.seen.len(),self.observer_seen.len(),self.allowlisted,self.seen.len().saturating_sub(self.allowed_pids.len()));
+    }
+}
+
 impl ObservationGate {
     fn new(commands: std::sync::mpsc::Receiver<String>) -> Self {
         Self {
@@ -211,23 +312,36 @@ impl ObservationGate {
         }
     }
 
+    fn forward_commands(reader: impl std::io::BufRead, tx: std::sync::mpsc::SyncSender<String>) {
+        // Windows PowerShell can emit a UTF-8 preamble just by creating its
+        // redirected writer. Strip one at byte zero, never inside a command.
+        for (index, line) in reader.lines().enumerate() {
+            let Ok(mut line) = line else { break };
+            if index == 0 && line.starts_with('\u{feff}') {
+                line.remove(0);
+            }
+            if tx.send(line).is_err() { break; }
+        }
+    }
+
     fn from_stdin() -> Arc<Self> {
-        use std::io::BufRead;
         let (tx,rx)=std::sync::mpsc::sync_channel(8);
         // The input helper is intentionally detached: the exact isolated test
         // process may exit even if its supervisor keeps the stdin pipe open.
-        thread::spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line)=line else {break};
-                if tx.send(line).is_err(){break;}
-            }
-        });
+        thread::spawn(move || Self::forward_commands(std::io::stdin().lock(), tx));
         Arc::new(Self::new(rx))
     }
 
     fn wait(&self,stage:&str,budget:Duration)->bool {
         let deadline=Instant::now()+budget;
         let expected=format!("continue {stage}");
+        #[cfg(windows)]
+        let mut activity=if stage=="upload"&&std::env::var("CLOUDSYNC_CFAPI_OBSERVE_ACTIVITY").as_deref()==Ok("1") {
+            Some(ActivitySample::new())
+        }else{None};
+        let file_ack=if stage=="upload" {
+            std::env::var_os("CLOUDSYNC_CFAPI_OBSERVE_UPLOAD_ACK_FILE").map(std::path::PathBuf::from)
+        }else{None};
         eprintln!("OBSERVE_READY {stage} (bounded)");
         // Take the test receiver briefly, then release the mutex before
         // waiting. Stage ownership is sequential, including the body gate.
@@ -235,9 +349,19 @@ impl ObservationGate {
         let acknowledged=if let Some(commands)=commands {
             let acknowledged=loop {
                 let Some(remaining)=deadline.checked_duration_since(Instant::now()) else {break false};
-                match commands.recv_timeout(remaining) {
+                #[cfg(windows)]
+                if let Some(sample)=activity.as_mut(){sample.sample();}
+                if file_ack.as_ref().and_then(|path|std::fs::read_to_string(path).ok())
+                    .is_some_and(|command|command.trim()==expected) {break true;}
+                #[cfg(windows)]
+                let interval=if file_ack.is_some()||activity.is_some(){remaining.min(Duration::from_millis(100))}else{remaining};
+                #[cfg(not(windows))]
+                let interval=file_ack.as_ref().map_or(remaining,|_|remaining.min(Duration::from_millis(100)));
+                match commands.recv_timeout(interval) {
                     Ok(command) if command==expected=>break true,
                     Ok(_)=>{},
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if file_ack.is_some()=>{},
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if file_ack.is_some()=>{},
                     Err(_)=>break false,
                 }
             };
@@ -245,9 +369,13 @@ impl ObservationGate {
             acknowledged
         }else{false};
         if acknowledged{
+            #[cfg(windows)]
+            if let Some(sample)=activity.take(){sample.report(stage);}
             eprintln!("OBSERVE_ACK {stage}");
             return true;
         }
+        #[cfg(windows)]
+        if let Some(sample)=activity.take(){sample.report(stage);}
         self.incomplete.store(true,Ordering::SeqCst);
         eprintln!("VISUAL_HOLD {stage}: acknowledgement unavailable");
         false
@@ -256,6 +384,11 @@ impl ObservationGate {
 
 #[test]
 fn owned_observation_gate_requires_exact_stage_and_releases_on_timeout() {
+    let (writer, input) = std::sync::mpsc::sync_channel(2);
+    ObservationGate::forward_commands("\u{feff}continue retry\r\n\u{feff}continue held\r\n".as_bytes(), writer);
+    let piped = ObservationGate::new(input);
+    assert!(piped.wait("retry", Duration::from_secs(1)));
+    assert!(!piped.wait("held", Duration::from_secs(1)));
     let (tx,rx)=std::sync::mpsc::channel();
     let gate=ObservationGate::new(rx);
     tx.send("continue other".to_owned()).unwrap();
@@ -581,14 +714,16 @@ fn read_request(stream: &mut TcpStream,upload_delay_ms:u64,observation:Option<&O
         }
         body.extend_from_slice(&chunk[..read]);
         // Only the exact synthetic 8 MiB PUT in the opted-in owned fixture.
-        // This is real TCP backpressure, not a synthetic Shell progress write.
-        if method=="PUT"&&path.starts_with("/upload/")&&content_length==8*1024*1024&&body.len()>=64*1024&&body.len()<content_length{
+        // Stop after 45% has crossed the loopback socket so Explorer can show
+        // a useful mid-transfer status; this is real TCP backpressure, not a
+        // synthetic Shell progress write.
+        if method=="PUT"&&path.starts_with("/upload/")&&content_length==8*1024*1024
+            &&body.len()>=content_length*45/100&&body.len()<content_length{
             if let Some(gate)=observation {
                 // The only mock listener thread processes requests serially.
                 if !gate.upload_waited.load(Ordering::SeqCst) {
-                    // SDK request explicitly allows 600 seconds (client.rs);
-                    // the fixture read timeout is 30 seconds. Keep this
-                    // one-shot pause much shorter than either.
+                    // Hold briefly for the already-running local observer;
+                    // a missed visual ACK releases this mock request promptly.
                     gate.upload_held.store(true,Ordering::SeqCst);
                     gate.upload_waited.store(true,Ordering::SeqCst);
                     gate.wait("upload",Duration::from_secs(8));
@@ -790,14 +925,28 @@ fn handle(state: &Arc<Mutex<State>>, req: &HttpRequest) -> HttpResponse {
         ("GET", ["api", "v5", "groups", group, "files", file_id, "metadata"]) if *group == GROUP.to_string() => {
             let Some(id) = parse_file_id(file_id) else { return HttpResponse::json(400, json!({"error": "file id"})) };
             match st.nodes.get(&id) {
-                Some(node) => HttpResponse::json(200, json!({"result": "ok", "fileinfo": node.metadata_json()})),
+                Some(node) => {
+                    let mut info = node.metadata_json();
+                    if st.omit_current_sha1 { info["fsha"] = json!(""); }
+                    if st.inconsistent_metadata_name.as_deref() == Some(&node.name) {
+                        info["fver"] = json!(node.fver + 1);
+                    }
+                    HttpResponse::json(200, json!({"result": "ok", "fileinfo": info}))
+                },
                 None => HttpResponse::json(404, json!({"error": "metadata"})),
             }
         }
         ("GET", ["api", "v5", "files", file_id, "metadata"]) => {
             let Some(id) = parse_file_id(file_id) else { return HttpResponse::json(400, json!({"error": "file id"})) };
             match st.nodes.get(&id) {
-                Some(node) => HttpResponse::json(200, json!({"result": "ok", "fileinfo": node.metadata_json()})),
+                Some(node) => {
+                    let mut info = node.metadata_json();
+                    if st.omit_current_sha1 { info["fsha"] = json!(""); }
+                    if st.inconsistent_metadata_name.as_deref() == Some(&node.name) {
+                        info["fver"] = json!(node.fver + 1);
+                    }
+                    HttpResponse::json(200, json!({"result": "ok", "fileinfo": info}))
+                },
                 None => HttpResponse::json(404, json!({"error": "metadata"})),
             }
         }
@@ -871,7 +1020,7 @@ fn handle_create_update(st: &mut State, req: &HttpRequest) -> Result<HttpRespons
     st.pending.insert(token.clone(), PendingUpload { token: token.clone(), parent_id, name, size, sha1, sha256, existing_id, etag, uploaded: None });
     Ok(HttpResponse::json(200, json!({
         "result": "ok", "method": "PUT", "url": format!("http://{}/upload/{token}", st.addr), "store": "ks3",
-        "request": {"headers": {}},
+        "request": {"headers": if st.reject_direct_headers { json!({"x-fixture-unknown":"1"}) } else { json!({}) }},
         "response": {
             "expect_code": [200],
             "args_etag": if cfg!(feature = "owned-wps-loopback-fixture") { "header.ETag" } else { "etag" },
@@ -1498,6 +1647,86 @@ fn upload_commit_metadata_is_verified_before_baseline() {
     assert!(baseline_paths(&state).is_empty(), "unverified commit cannot become a baseline after restart");
     assert_eq!(std::fs::read(root.join("Team/new.txt")).unwrap(), content);
     assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+}
+
+#[test]
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn explicit_upload_clear_does_not_resubmit_identical_content_under_local_policy() {
+    let mock=MockWps::start();
+    let temp=tempfile::tempdir().unwrap();
+    let root=temp.path().join("workspace");
+    let state=temp.path().join("state");
+    std::fs::create_dir_all(root.join("Team")).unwrap();
+    let path=root.join("Team").join("image.jpg");
+    let bytes=data(39,111111);
+    std::fs::write(&path,&bytes).unwrap();
+    mock.set_commit_bad_fsha(true);
+    let mut sync=open_drive_test(&temp,&mock,"local");
+    sync.sync(true).expect_err("mismatched upload receipt must hold");
+    drop(sync);
+    assert_eq!(mock.commits().len(),1);
+    assert!(baseline_paths(&state).is_empty());
+    // Exercise the actual desktop/CLI contract using only this temporary
+    // workspace. A displayed digest by itself must never authorize deletion.
+    let pending_cli=|command:&str, arguments:&[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+            .arg(command).arg("--root").arg(&root).arg("--state").arg(&state)
+            .args(arguments).env_remove("CLOUDSYNC_EVENT_PIPE")
+            .stdin(std::process::Stdio::null()).output().unwrap()
+    };
+    let inspect=pending_cli("wps-pending-inspect",&["--json"]);
+    assert!(inspect.status.success(),"{:?}",inspect.status);
+    let review:serde_json::Value=serde_json::from_slice(&inspect.stdout).unwrap();
+    let digest=review["review_digest"].as_str().unwrap();
+    assert_eq!(digest.len(),64);
+    let denied=pending_cli("wps-pending-clear",&["--kind","all-unconfirmed","--review-digest",digest]);
+    assert!(!denied.status.success());
+    assert_eq!(cloudsync::wps::sync::inspect_pending_reconciliation(&root,&state).unwrap(),review);
+    let db=rusqlite::Connection::open(state.join("wps-sync.db")).unwrap();
+    db.execute("INSERT INTO wps_meta(key,value) VALUES('remote_namespace_intent_v1','{}')",[]).unwrap();
+    let stale=cloudsync::wps::sync::clear_reviewed_pending_reconciliation(
+        &root,&state,"all-unconfirmed",true,Some(digest)).unwrap_err();
+    assert!(stale.to_string().contains("changed"),"{stale:#}");
+    let current=cloudsync::wps::sync::inspect_pending_reconciliation(&root,&state).unwrap();
+    assert_eq!(current["count"],2,"a stale confirmation must leave both records untouched");
+    assert_ne!(current["review_digest"],review["review_digest"]);
+    db.execute("DELETE FROM wps_meta WHERE key='remote_namespace_intent_v1'",[]).unwrap();
+    // A late receipt changes the evidence even if the visible items are
+    // identical. A dialog opened earlier must no longer authorize deletion.
+    let (key,marker):(String,String)=db.query_row(
+        "SELECT key,value FROM wps_meta WHERE key GLOB 'upload_attempt_v1_*'",[],
+        |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    db.execute("UPDATE wps_meta SET value=value||' ' WHERE key=?1",[&key]).unwrap();
+    let changed=cloudsync::wps::sync::inspect_pending_reconciliation(&root,&state).unwrap();
+    assert_eq!(review["items"],changed["items"]);
+    let stale=cloudsync::wps::sync::clear_reviewed_pending_reconciliation(
+        &root,&state,"upload-revision",true,Some(digest)).unwrap_err();
+    assert!(stale.to_string().contains("changed"),"{stale:#}");
+    assert_eq!(db.execute("UPDATE wps_meta SET value=?1 WHERE key=?2",[&marker,&key]).unwrap(),1);
+    drop(db);
+    let clear=pending_cli("wps-pending-clear",&["--kind","all-unconfirmed","--review-digest",digest,
+        "--confirm-user-decision"]);
+    assert!(clear.status.success(),"{:?}",clear.status);
+    let result:serde_json::Value=serde_json::from_slice(&clear.stdout).unwrap();
+    assert_eq!(result["cleared_upload_revisions"],1);
+    mock.set_commit_bad_fsha(false);
+    lock(&mock.state).omit_current_sha1=true;
+    let mut reopened=open_drive_test(&temp,&mock,"local");
+    reopened.sync(true).unwrap();
+    reopened.sync(true).unwrap();
+    assert_eq!(mock.commits().len(),1,"same version must not be re-submitted");
+    assert_eq!(mock.blob_body_downloads(),1,"missing live digest requires one exact readback");
+    lock(&mock.state).omit_current_sha1=false;
+    assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    assert_eq!(mock.content(mock.commits()[0].0),bytes);
+    assert!(baseline_paths(&state).iter().any(|p|p=="Team/image.jpg"));
+    // A real local change of the same length must still update the object.
+    let changed=data(40,111111);
+    std::fs::write(&path,&changed).unwrap();
+    reopened.sync(true).unwrap();
+    assert_eq!(mock.commits().len(),2);
+    assert_eq!(mock.content(mock.commits()[0].0),changed);
+    assert!(mock.errors().is_empty(),"{:?}",mock.errors());
 }
 
 #[test]
@@ -2408,19 +2637,37 @@ mod windows_cloud {
         set_attrib(&photo_path, &["-P", "+U"]);
         sync.sync(true).unwrap();
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(0), "unpinned uploaded placeholder is dehydrated");
+        // Explorer's release-space action must survive a provider restart.
+        // Reopening the download surface must not immediately pin the file
+        // again; only a real read is allowed to hydrate it.
+        drop(sync);
+        let mut sync = open_upload(&temp, &mock, true);
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(0), "restart must preserve online-only residency");
+        assert!(placeholder_clean(&photo_path, "Team/photo.jpg"));
+        assert_eq!(cloudsync::cloud::shell_read_sync_flags(&photo_path).unwrap().map(|f| f & (0x10 | 0x80 | 0x04)), Some(0));
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&photo_path).unwrap(), None);
+        // An intentionally online-only item is sparse (1), not locally in-sync
+        // (2); the blue cloud remains visible until the user actually reads it.
+        assert_eq!(cloudsync::cloud::shell_read_item_properties(&photo_path).unwrap().provider_state, Some(1));
         assert!(!cloudsync::cloud::local_thumbnail_available(&photo_path).unwrap());
         assert!(cloudsync::cloud::is_placeholder(&photo_path));
         assert!(placeholder_clean(&photo_path, "Team/photo.jpg"));
         assert_eq!(fs::read(&photo_path).unwrap(), photo, "online-only placeholder hydrates on read");
         assert!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap().unwrap() > 0);
+        assert_eq!(cloudsync::cloud::shell_read_item_properties(&photo_path).unwrap().provider_state, Some(2), "hydration must restore local in-sync state");
         assert!(cloudsync::cloud::local_thumbnail_available(&photo_path).unwrap(),"hydrated file should prefer local thumbnail");
         // Reading an unpinned file must leave it locally available; the periodic
         // reconciler must not immediately send it back online-only.
         let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
         assert_eq!(stats.dehydrated, 0, "freshly hydrated file stays locally available");
+        sync.sync(true).unwrap();
+        assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(photo.len() as u64), "a read-back file must not be immediately dehydrated after sync resumes");
+        assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&photo_path).unwrap(), None);
         // Unpin it again and dehydrate through the reconcile entry point.
         set_attrib(&photo_path, &["-P", "+U"]);
         let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        eprintln!("CFAPI_CACHE_RECONCILE operation=dehydrate file=photo.jpg stats={stats:?} resident_bytes={:?}",cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap());
         assert_eq!((stats.dehydrated, stats.errors), (1, 0), "{stats:?}");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(0));
         // Explorer "Always keep on this device" sets Pinned on the still-offline
@@ -2428,6 +2675,7 @@ mod windows_cloud {
         set_attrib(&photo_path, &["+P", "-U"]);
         assert_eq!(cloudsync::cloud::placeholder_is_pinned(&photo_path).unwrap(), Some(true));
         let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        eprintln!("CFAPI_CACHE_RECONCILE operation=hydrate file=photo.jpg stats={stats:?} resident_bytes={:?}",cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap());
         assert_eq!((stats.hydrated, stats.errors), (1, 0), "{stats:?}");
         assert_eq!(cloudsync::cloud::placeholder_is_pinned(&photo_path).unwrap(), Some(true));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(photo.len() as u64));
@@ -2438,6 +2686,7 @@ mod windows_cloud {
         // The other uploaded file is independent: unpinning it releases only it.
         set_attrib(&document_path, &["-P", "+U"]);
         let stats = cloudsync::cloud::reconcile_pin_states(&root).unwrap();
+        eprintln!("CFAPI_CACHE_RECONCILE operation=dehydrate file=document.pdf stats={stats:?} resident_bytes={:?}",cloudsync::cloud::placeholder_on_disk_bytes(&document_path).unwrap());
         assert_eq!((stats.dehydrated, stats.errors), (1, 0), "{stats:?}");
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&document_path).unwrap(), Some(0));
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&photo_path).unwrap(), Some(photo.len() as u64));
@@ -2485,7 +2734,12 @@ mod windows_cloud {
         let local=first.join("excluded-local.txt");
         let bytes=data(61,2345);
         fs::write(&local,&bytes).unwrap();
-        fs::write(state.join("exclusions.txt"),"path:Team/excluded-remote.bin\npath:Team/first/excluded-local.txt\n").unwrap();
+        let excluded_folder=team.join("excluded-folder");
+        fs::create_dir(&excluded_folder).unwrap();
+        let excluded_child=excluded_folder.join("kept-local.txt");
+        let excluded_child_bytes=data(63,3210);
+        fs::write(&excluded_child,&excluded_child_bytes).unwrap();
+        fs::write(state.join("exclusions.txt"),"path:Team/excluded-remote.bin\npath:Team/first/excluded-local.txt\npath:Team/excluded-folder\n").unwrap();
         sync.sync(true).unwrap();
         // SYNC_TRANSFER_STATUS (shobjidl_core.h): STS_EXCLUDED = 0x100.
         // A correct CF pin alone does not prove the Shell status column.
@@ -2497,6 +2751,15 @@ mod windows_cloud {
                 Ok(None)=>panic!("{label}: HOLD, native SyncTransferStatus property unavailable"),
                 Err(error)=>panic!("{label}: HOLD, native SyncTransferStatus read failed: {error:#}"),
             }
+            let shell=cloudsync::cloud::shell_read_item_properties(p).unwrap_or_else(|error|panic!("{label}: Shell properties unavailable: {error:#}"));
+            let badges=shell.custom_states.iter().filter(|state|state.id==9001).collect::<Vec<_>>();
+            if expected {
+                let [badge]=badges.as_slice() else {panic!("{label}: expected exactly one excluded badge: {shell:?}")};
+                assert_eq!(badge.value,"已排除","{label}: exclusion label differs");
+                assert!(badge.icon_reference.ends_with("CloudSyncDesktop.exe,-231"),"{label}: exclusion icon must use the branded application resource, got {}",badge.icon_reference);
+            }else{
+                assert!(badges.is_empty(),"{label}: stale exclusion badge remains: {shell:?}");
+            }
         };
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&remote).unwrap(),Some(true));
         check_shell_exclusion(&remote,true,"excluded online-only file");
@@ -2504,8 +2767,24 @@ mod windows_cloud {
         assert_eq!(cloudsync::cloud::placeholder_is_excluded(&local).unwrap(),Some(true));
         check_shell_exclusion(&local,true,"excluded local file");
         assert_eq!(fs::read(&local).unwrap(),bytes);
+        assert_eq!(cloudsync::cloud::placeholder_is_excluded(&excluded_folder).unwrap(),Some(true));
+        check_shell_exclusion(&excluded_folder,true,"excluded directory");
+        assert!(cloudsync::cloud::is_placeholder(&excluded_child)
+            &&cloudsync::cloud::placeholder_is_excluded(&excluded_child).unwrap()==Some(true),
+            "excluded folder child must retain the exclusion pin");
+        assert_eq!(fs::read(&excluded_child).unwrap(),excluded_child_bytes);
+        assert!(lock(&mock.state).nodes.values().all(|n|n.name!="kept-local.txt"),"excluded directory child must not upload");
         assert_eq!(mock.blob_requests().len(),blobs);
         assert_eq!(mock.commits().len(),commits,"excluded local file must not upload");
+        // Re-including only this folder removes its provider badge and sends
+        // its child through the ordinary verified upload path.
+        fs::write(state.join("exclusions.txt"),"path:Team/excluded-remote.bin\npath:Team/first/excluded-local.txt\n").unwrap();
+        sync.sync(true).unwrap();
+        check_shell_exclusion(&excluded_folder,false,"re-included directory");
+        assert_eq!(cloudsync::cloud::placeholder_is_excluded(&excluded_folder).unwrap(),Some(false));
+        assert!(placeholder_clean(&excluded_child,"Team/excluded-folder/kept-local.txt"));
+        assert_eq!(fs::read(&excluded_child).unwrap(),excluded_child_bytes);
+        assert_eq!(mock.commits().len(),commits+1,"re-including the folder uploads its child once");
         checkpoint("excluded");
         let normal=first.join("copy.txt");
         fs::copy(&local,&normal).unwrap();
@@ -2527,32 +2806,65 @@ mod windows_cloud {
             eprintln!("Shell explicit property roundtrip: set={set:?} read={got:?} clear={clear:?}");
         }
         let observed_gate=observation.clone();
+        let require_progress_badge=std::env::var("CLOUDSYNC_CFAPI_REQUIRE_PROGRESS_BADGE").as_deref()==Ok("1");
+        let progress_badge_seen=Arc::new(AtomicBool::new(false));
+        let observed_badge_seen=progress_badge_seen.clone();
         let observer=thread::spawn(move||{
-            let until=Instant::now()+Duration::from_secs(45);
+            // Leave time to reconcile and detach before the mock session expires,
+            // even when the Shell never publishes the expected progress.
+            let until=Instant::now()+Duration::from_secs(if observed_gate.is_some(){45}else{20});
             let mut last=String::new();
             let mut genuine_progress=false;
+            #[cfg(windows)]
+            let mut standalone_activity=if observed_gate.is_none()
+                &&std::env::var("CLOUDSYNC_CFAPI_OBSERVE_ACTIVITY").as_deref()==Ok("1") {
+                Some(ActivitySample::new())
+            }else{None};
             while Instant::now()<until{
+                #[cfg(windows)]
+                if let Some(sample)=standalone_activity.as_mut(){sample.sample();}
                 let held_before=observed_gate.as_ref().is_some_and(|gate|gate.upload_held.load(Ordering::SeqCst));
                 let file=cloudsync::cloud::shell_read_transfer_progress(&observed_file);
                 let folder=cloudsync::cloud::shell_read_transfer_progress(&observed_folder);
                 let status=format!("file={file:?} folder={folder:?}"); if status!=last{eprintln!("Shell property observer: {status}");last=status;}
-                if matches!(file,Ok(Some((done,total))) if done>0&&done<total&&total==file_total)
-                    &&matches!(folder,Ok(Some((done,total))) if done>0&&done<total&&total==folder_total){
+                if matches!(file.as_ref(),Ok(Some((done,total))) if *done>0&&*done<*total&&*total==file_total)
+                    &&matches!(folder.as_ref(),Ok(Some((done,total))) if *done>0&&*done<*total&&*total==folder_total){
                     genuine_progress=true;
+                    if let Ok(shell)=cloudsync::cloud::shell_read_item_properties(&observed_file) {
+                        eprintln!("OBSERVE_PROGRESS_SHELL: placeholder_status={:?} provider_state={:?} sync_transfer_status={:?} transfer_progress={:?} fqid_present={} fqid_cloudsync_prefix={} custom_state_ids={:?}",
+                            shell.placeholder_status,shell.provider_state,shell.sync_transfer_status,shell.transfer_progress,
+                            !shell.custom_provider_fqid.is_empty(),shell.custom_provider_fqid.starts_with("CloudSync!"),
+                            shell.custom_states.iter().map(|state|state.id).collect::<Vec<_>>());
+                        for badge in shell.custom_states.iter().filter(|state|state.id==9002) {
+                            let resource_id=badge.icon_reference.rsplit_once(",-")
+                                .and_then(|(_,value)|value.parse::<u32>().ok());
+                            eprintln!("OBSERVE_PROGRESS_BADGE: id={} value={:?} resource_id={resource_id:?}",badge.id,badge.value);
+                            if badge.value.contains('%')&&resource_id.is_some_and(|id|(250..=259).contains(&id)) {
+                                observed_badge_seen.store(true,Ordering::SeqCst);
+                            }
+                        }
+                    }
                     if let Some(gate)=&observed_gate {
                         if held_before&&gate.upload_held.load(Ordering::SeqCst){
                             gate.native_during_hold.store(true,Ordering::SeqCst);
                             eprintln!("OBSERVE_PROGRESS_READY: concurrent genuine intermediate file/folder values");
                             return true;
                         }
-                    }else{return true;}
+                    }else if !require_progress_badge||observed_badge_seen.load(Ordering::SeqCst){
+                        #[cfg(windows)]
+                        if let Some(sample)=standalone_activity.take(){sample.report("upload-no-gate");}
+                        return true;
+                    }
                 }
+                if require_progress_badge&&genuine_progress&&matches!(&file,Ok(None)){break;}
                 if genuine_progress&&observed_gate.as_ref().is_some_and(|gate|
                     gate.upload_waited.load(Ordering::SeqCst)&&!gate.upload_held.load(Ordering::SeqCst)){
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
+            #[cfg(windows)]
+            if let Some(sample)=standalone_activity.take(){sample.report("upload-no-gate");}
             genuine_progress
         });
         sync.sync(true).unwrap();
@@ -2563,6 +2875,11 @@ mod windows_cloud {
         assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&other).unwrap(),None);
         assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&normal).unwrap(),None);
         assert_eq!(cloudsync::cloud::shell_read_transfer_progress(&first).unwrap(),None);
+        for (path,label) in [(&other,"uploaded file"),(&first,"containing folder")] {
+            let shell=cloudsync::cloud::shell_read_item_properties(path).unwrap();
+            assert!(shell.custom_states.iter().all(|state|state.id!=9002),
+                "completed {label} retains upload-progress badge 9002: {shell:?}");
+        }
         assert!(placeholder_clean(&normal,"Team/first/copy.txt"));
         assert_eq!(fs::read(&normal).unwrap(),bytes);
         let second=team.join("second");
@@ -2584,15 +2901,16 @@ mod windows_cloud {
         assert!(!baseline_paths(&state).iter().any(|p|p.starts_with("Team/second/")));
         let second_id = lock(&mock.state).nodes.values().find(|n| n.is_folder && n.name == "second").unwrap().id;
         fs::remove_dir(&second).unwrap();
-        // A filtered snapshot cannot authorize recursive provider deletion.
-        let hold = sync.sync(true).unwrap_err();
-        assert!(hold.root_cause().to_string().contains("recursive remote directory deletion is not qualified"), "{hold:#}");
-        assert!(!second.exists());
-        assert_eq!(mock.node_name(second_id).as_deref(), Some("second"));
-        assert!(baseline_paths(&state).iter().any(|p|p=="Team/second"));
-        fs::create_dir(&second).unwrap();
+        // This directory and its child were observed during ordinary sync;
+        // once the last child is removed, the same watcher can safely remove
+        // the empty remote directory. Nonempty, unobserved, and out-of-scope
+        // deletion cases remain guarded by their dedicated coverage.
         sync.sync(true).unwrap();
+        assert!(!second.exists());
+        assert_eq!(mock.node_name(second_id), None, "observed empty remote directory should be removed");
+        assert!(!baseline_paths(&state).iter().any(|p|p=="Team/second"));
         assert_eq!(fs::read(&local).unwrap(),bytes,"unrelated excluded file remains unchanged");
+        assert_eq!(mock.content(remote_id),remote_bytes,"unrelated remote file remains unchanged");
         // Inclusion restores the ordinary file's upload eligibility while the
         // online WPS placeholder keeps its original remote identity and data.
         fs::write(state.join("exclusions.txt"),"").unwrap();
@@ -2604,15 +2922,96 @@ mod windows_cloud {
         check_shell_exclusion(&local,false,"re-included local file");
         assert!(placeholder_clean(&local,"Team/first/excluded-local.txt"));
         assert_eq!(mock.content(remote_id),remote_bytes);
+        let read_flags=|stage:&str| {
+            let flags=cloudsync::cloud::shell_read_sync_flags(&remote).ok().flatten();
+            let shell=cloudsync::cloud::shell_read_item_properties(&remote).ok();
+            eprintln!("CFAPI_PIN_STATUS stage={stage} flags={flags:?} provider_state={:?} progress={:?} custom_ids={:?}",shell.as_ref().and_then(|value|value.provider_state),shell.as_ref().and_then(|value|value.transfer_progress),shell.as_ref().map(|value|value.custom_states.iter().map(|entry|entry.id).collect::<Vec<_>>()));
+            flags
+        };
+        let reinclude_flags=read_flags("after-reinclusion");
         checkpoint("included");
         checkpoint("close");
-        sync.detach().unwrap();
-        assert!(!cloudsync::cloud::owned_root(&root).unwrap());
-        assert!(!cloudsync::cloud::is_placeholder(&local));
-        assert_eq!(fs::read(&local).unwrap(),bytes);
-        assert_eq!(fs::read(&remote).unwrap(),remote_bytes);
+        // Pin/release the online-only WPS placeholder through the production
+        // async CFAPI path. Reconcile counts advance only after the native
+        // completion callback returns success.
+        set_attrib(&remote,&["+P","-U"]);
+        let pin_before_flags=read_flags("after-pin-before-reconcile");
+        let hydrated_result=cloudsync::cloud::reconcile_pin_states(&root);
+        let hydrated_bytes_result=cloudsync::cloud::placeholder_on_disk_bytes(&remote);
+        let pinned_shell_result=cloudsync::cloud::shell_read_item_properties(&remote);
+        read_flags("hydrate-returned-before-read");
+        let hydrated=hydrated_result.as_ref().ok().cloned();
+        let hydrated_bytes=hydrated_bytes_result.as_ref().ok().copied().flatten();
+        let pinned_shell=pinned_shell_result.as_ref().ok().cloned();
+        let content_matches=hydrated_bytes==Some(remote_bytes.len() as u64)&&fs::read(&remote).is_ok_and(|bytes|bytes==remote_bytes);
+        let read_shell_result=cloudsync::cloud::shell_read_item_properties(&remote);
+        let readback_flags=read_flags("after-complete-content-read");
+        let readback_shell=read_shell_result.as_ref().ok().cloned();
+        let active_mask=0x27|0x10|0x80;
+        let settle_flags=|stage:&str,initial:Option<u32>| {
+            let started=Instant::now();
+            let mut final_flags=read_flags(stage);
+            while final_flags.is_some_and(|flags|flags&active_mask!=0)&&started.elapsed()<Duration::from_secs(3) {
+                thread::sleep(Duration::from_millis(75));
+                final_flags=cloudsync::cloud::shell_read_sync_flags(&remote).ok().flatten();
+            }
+            eprintln!("CFAPI_PIN_STATUS_SETTLE stage={stage} initial={initial:?} final={final_flags:?} elapsed_ms={} incomplete_initial={} incomplete_final={}",started.elapsed().as_millis(),initial.is_some_and(|flags|flags&0x200!=0),final_flags.is_some_and(|flags|flags&0x200!=0));
+            final_flags
+        };
+        let pinned_settled_flags=settle_flags("hydrate",readback_flags);
+        set_attrib(&remote,&["-P","+U"]);
+        let release_before_flags=read_flags("after-release-space-before-reconcile");
+        let dehydrated_result=cloudsync::cloud::reconcile_pin_states(&root);
+        let dehydrated_bytes_result=cloudsync::cloud::placeholder_on_disk_bytes(&remote);
+        let release_shell_result=cloudsync::cloud::shell_read_item_properties(&remote);
+        let release_return_flags=read_flags("release-space-returned");
+        let dehydrated=dehydrated_result.as_ref().ok().cloned();
+        let dehydrated_bytes=dehydrated_bytes_result.as_ref().ok().copied().flatten();
+        let release_shell=release_shell_result.as_ref().ok().cloned();
+        let release_settled_flags=settle_flags("release-space",release_return_flags);
+        let detach_result=sync.detach();
+        let detached_owned=cloudsync::cloud::owned_root(&root).ok();
+        let detached_registered=cloudsync::cloud::explorer_registered(&root).ok();
+        let detached_local_plain=!cloudsync::cloud::is_placeholder(&local);
+        let detached_local_bytes=fs::read(&local).ok();
+        let detached_remote_bytes=fs::read(&remote).ok();
+        assert!(detach_result.is_ok(),"normal detach failed after hydrate/release observations: {detach_result:?}");
+        assert_eq!(detached_owned,Some(false),"normal detach left CloudSync ownership behind");
+        assert_eq!(detached_registered,Some(false),"normal detach left Explorer registration behind");
+        assert!(detached_local_plain,"normal detach did not restore the excluded local file");
+        assert_eq!(detached_local_bytes,Some(bytes.clone()));
+        assert_eq!(detached_remote_bytes,Some(remote_bytes.clone()));
+        let hydrated=hydrated.expect("async CFAPI hydrate failed");
+        assert_eq!((hydrated.hydrated,hydrated.errors),(1,0),"async CFAPI hydrate did not complete cleanly: {hydrated:?}");
+        assert_eq!(hydrated_bytes,Some(remote_bytes.len() as u64));
+        assert!(content_matches,"full local bytes after hydration must equal the mock WPS object");
+        let pinned_shell=pinned_shell.expect("pinned Shell property read failed");
+        let readback_shell=readback_shell.expect("post-read Shell property read failed");
+        assert_eq!(pinned_shell.provider_state,Some(3),"pinned files report STORAGEPROVIDERSTATE_PINNED");
+        assert_eq!(readback_shell.provider_state,Some(3),"pinned readback must retain STORAGEPROVIDERSTATE_PINNED");
+        assert!(pinned_shell.custom_states.is_empty()&&pinned_shell.transfer_progress.is_none(),"pinned hydrated file must have no custom warning or progress: {pinned_shell:?}");
+        assert!(readback_shell.custom_states.is_empty()&&readback_shell.transfer_progress.is_none(),"pinned readback must have no custom warning or progress: {readback_shell:?}");
+        // A newly requested pin or release can legitimately be queued until
+        // reconcile_pin_states services it. Only the completed state must be idle.
+        for (stage,flags) in [("pin",pin_before_flags),("release",release_before_flags)] {
+            assert!(flags.is_some_and(|value|value&(0x80|0x10)==0),"{stage}: warning/error before reconciliation: {flags:?}");
+        }
+        for (stage,flags) in [("re-inclusion",reinclude_flags),("after-content-read",pinned_settled_flags)] {
+            assert!(flags.is_some_and(|value|value&active_mask==0),"{stage}: active/warning/error flags did not settle within 3s; 0x200 INCOMPLETE is recorded separately: {flags:?}");
+        }
+        let dehydrated=dehydrated.expect("async CFAPI dehydrate failed");
+        assert_eq!((dehydrated.dehydrated,dehydrated.errors),(1,0),"async CFAPI dehydrate did not complete cleanly: {dehydrated:?}");
+        assert_eq!(dehydrated_bytes,Some(0));
+        let release_shell=release_shell.expect("release-space Shell property read failed");
+        assert_eq!(release_shell.provider_state,Some(1),"released file must be sparse/online-only");
+        assert!(release_shell.custom_states.is_empty()&&release_shell.transfer_progress.is_none(),"released file must have no custom warning or progress: {release_shell:?}");
+        assert!(release_settled_flags.is_some_and(|value|value&active_mask==0),"release-space active flags did not settle within 3s: {release_settled_flags:?}");
         assert!(mock.errors().is_empty(),"{:?}",mock.errors());
         assert!(progress_observed,"expected actual transfer progress in native file/folder Shell property store");
+        if require_progress_badge {
+            assert!(progress_badge_seen.load(Ordering::SeqCst),
+                "resource-verified run did not observe a percent-labeled 9002 badge from CloudSyncDesktop.exe,-250..-259");
+        }
         // detach() is the normal checked hydrate/disconnect/revert/unregister
         // path. Do not call unregister from a destructor on failure.
         drop(sync);
@@ -2624,16 +3023,861 @@ mod windows_cloud {
         cloudsync::cloud::ensure_plain_tree(temp.path()).unwrap();
         // A failure anywhere above leaves this exact fixture intact for
         // owner-qualified recovery; only full success permits cleanup.
-        // Visual HOLD is not a native test failure, but keep its own evidence
-        // even after a successful strict detach. Acknowledgement is not proof
-        // that Explorer actually displayed anything.
+        // A missing visual acknowledgement is reported as a test failure only
+        // after normal detach, so the assertion cannot strand a test root.
         if let Some(gate)=&observation {
             if gate.incomplete.load(Ordering::SeqCst)||!gate.native_during_hold.load(Ordering::SeqCst) {
-                eprintln!("VISUAL_HOLD: native fixture detached; observation evidence retained");
-                return;
+                panic!("visual upload status was not observed and acknowledged before the bounded gate; native fixture already detached");
             }
         }
         temp.disable_cleanup(false);
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_refreshes_previously_uploaded_exes_before_unrelated_upload_failure() -> anyhow::Result<()> {
+        use rusqlite::Connection;
+        use std::os::windows::fs::OpenOptionsExt;
+        if !live(){return Ok(());}
+        for hold_read in [false,true] {
+            let mock=MockWps::start();
+            let mut temp=retained_cloud_status_temp();
+            eprintln!("Owned pre-FOD executable refresh fixture (read-holder={hold_read}): {}",temp.path().display());
+            let (root,state)=upload_root(&temp);
+            let team=root.join("Team");
+            fs::create_dir(&team)?;
+            let first=team.join("legacy-viewer.exe");
+            let second=team.join("legacy-indexer.exe");
+            let first_bytes=data(143,17_321);
+            let second_bytes=data(144,23_017);
+            fs::write(&first,&first_bytes)?;
+            fs::write(&second,&second_bytes)?;
+            let mut old=open_upload(&temp,&mock,false);
+            old.sync(true)?;
+            anyhow::ensure!(!cloudsync::cloud::is_placeholder(&first)&&!cloudsync::cloud::is_placeholder(&second),
+                "pre-FOD files unexpectedly became placeholders");
+            let old_commits=mock.commits().len();
+            anyhow::ensure!(old_commits==2,"pre-FOD pass must commit exactly the two EXEs: {old_commits}");
+            let db=Connection::open_with_flags(state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut old_ids=Vec::new();
+            for (relative,bytes) in [("Team/legacy-viewer.exe",first_bytes.as_slice()),("Team/legacy-indexer.exe",second_bytes.as_slice())] {
+                let raw:String=db.query_row("SELECT data FROM wps_base WHERE path=?1",[relative],|row|row.get(0))?;
+                let baseline:Value=serde_json::from_str(&raw)?;
+                anyhow::ensure!(baseline["hash"]==blake3::hash(bytes).to_hex().to_string()
+                    &&baseline["size"]==bytes.len() as u64,"pre-FOD baseline did not retain exact BLAKE3/size: {relative}");
+                old_ids.push(baseline["remote_id"].as_i64().ok_or_else(||anyhow::anyhow!("old remote id absent"))?);
+            }
+            drop(db);
+            drop(old);
+            anyhow::ensure!(!cloudsync::cloud::owned_root(&root)?&&!cloudsync::cloud::explorer_registered(&root)?,
+                "FOD-disabled upload unexpectedly registered a Cloud Files root");
+            let failing=team.join("new-upload-fails-once.exe");
+            let failing_bytes=data(145,4_097);
+            fs::write(&failing,&failing_bytes)?;
+            let mut upgraded=open_upload(&temp,&mock,true);
+            let mut read_holder=if hold_read {Some(fs::OpenOptions::new().read(true).share_mode(0x1).open(&first)?)} else {None};
+            let test_result=(||->anyhow::Result<()> {
+                // Publish stale transfer witnesses only once the upgraded
+                // provider is registered and connected, before its first
+                // startup reconciliation pass.
+                for (path,bytes) in [(&first,&first_bytes),(&second,&second_bytes)] {
+                    cloudsync::cloud::shell_transfer_progress(path,3,bytes.len() as u64,true)?;
+                    anyhow::ensure!(cloudsync::cloud::shell_read_transfer_progress(path)?.is_some(),"registered provider did not retain stale transfer marker for {}",path.display());
+                }
+                lock(&mock.state).reject_direct_headers=true;
+                let failed=upgraded.sync(true);
+                anyhow::ensure!(failed.is_err(),"the unrelated fresh upload should fail once");
+                eprintln!("Pre-FOD refresh: read-holder={hold_read}; unrelated upload error={failed:?}");
+                for (path,relative,bytes) in [
+                    (&first,"Team/legacy-viewer.exe",first_bytes.as_slice()),
+                    (&second,"Team/legacy-indexer.exe",second_bytes.as_slice()),
+                ] {
+                    anyhow::ensure!(cloudsync::cloud::is_placeholder(path)&&placeholder_clean(path,relative),"old file not upgraded to clean WPS placeholder: {relative}");
+                    anyhow::ensure!(fs::read(path)?==bytes,"old EXE bytes changed: {relative}");
+                    let flags=cloudsync::cloud::shell_read_sync_flags(path)?.ok_or_else(||anyhow::anyhow!("Shell flags unavailable: {relative}"))?;
+                    anyhow::ensure!(flags&(0x27|0x10|0x80)==0&&cloudsync::cloud::shell_read_transfer_progress(path)?.is_none(),
+                        "stale queued transfer did not clear for {relative}: flags={flags:#x}");
+                    let shell=cloudsync::cloud::shell_read_item_properties(path)?;
+                    anyhow::ensure!(shell.provider_state==Some(2)&&shell.custom_states.is_empty()&&shell.transfer_progress.is_none(),"old EXE Shell state did not settle: {relative}: {shell:?}");
+                }
+                anyhow::ensure!(mock.commits().len()==old_commits,"an old EXE was uploaded again before the unrelated failure");
+                for (id,bytes) in old_ids.iter().zip([&first_bytes,&second_bytes]) {
+                    anyhow::ensure!(mock.content(*id)==*bytes,"pre-FOD remote bytes changed for id {id}");
+                }
+                drop(read_holder.take());
+                lock(&mock.state).reject_direct_headers=false;
+                upgraded.sync(true)?;
+                anyhow::ensure!(mock.commits().len()==old_commits+1,"retry should commit only the fresh EXE");
+                anyhow::ensure!(cloudsync::cloud::is_placeholder(&failing)&&placeholder_clean(&failing,"Team/new-upload-fails-once.exe"),"fresh EXE did not settle after retry");
+                anyhow::ensure!(fs::read(&failing)?==failing_bytes,"fresh EXE bytes changed during retry");
+                for (id,bytes) in old_ids.iter().zip([&first_bytes,&second_bytes]) {
+                    anyhow::ensure!(mock.content(*id)==*bytes,"retry re-uploaded or changed old remote id {id}");
+                }
+                Ok(())
+            })();
+            drop(read_holder);
+            lock(&mock.state).reject_direct_headers=false;
+            let detach_result=upgraded.detach();
+            drop(upgraded);
+            if let Err(test_error)=test_result {
+                if let Err(detach_error)=detach_result {
+                    return Err(anyhow::anyhow!("{test_error:#}; normal detach also failed: {detach_error:#}"));
+                }
+                return Err(test_error);
+            }
+            detach_result?;
+            anyhow::ensure!(!cloudsync::cloud::owned_root(&root)?&&!cloudsync::cloud::explorer_registered(&root)?,"normal detach left pre-FOD fixture registered");
+            cloudsync::cloud::ensure_plain_tree(temp.path())?;
+            anyhow::ensure!(fs::read(&first)?==first_bytes&&fs::read(&second)?==second_bytes&&fs::read(&failing)?==failing_bytes,
+                "normal detach changed synthetic executable bytes");
+            temp.disable_cleanup(false);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_restart_clears_stale_queue_after_dirty_placeholder_write_and_retrofits_legacy() -> anyhow::Result<()> {
+        if !live(){return Ok(());}
+        let mock=MockWps::start();
+        let mut temp=retained_cloud_status_temp();
+        eprintln!("Owned stale-queue restart fixture (retained on failure): {}",temp.path().display());
+        let (root,state)=upload_root(&temp);
+        let initial=(cloudsync::cloud::file_id(temp.path())?,cloudsync::cloud::file_id(&root)?,cloudsync::cloud::file_id(&state)?);
+        let team=root.join("Team");
+        fs::create_dir(&team)?;
+        let legacy=team.join("legacy.jpg");
+        let legacy_bytes=data(118,234_567);
+        fs::write(&legacy,&legacy_bytes)?;
+
+        // The first generation left a clean ordinary file plus a real-hash
+        // baseline. The Files-On-Demand upgrade must retrofit it after
+        // reopening without a remote upload.
+        {
+            let mut old=open_upload(&temp,&mock,false);
+            old.sync(true)?;
+            anyhow::ensure!(!cloudsync::cloud::is_placeholder(&legacy),"legacy pre-FOD file unexpectedly became a placeholder");
+        }
+        let commits=mock.commits().len();
+        {
+            let mut upgraded=open_upload(&temp,&mock,true);
+            upgraded.sync(true)?;
+            anyhow::ensure!(cloudsync::cloud::is_placeholder(&legacy)&&placeholder_clean(&legacy,"Team/legacy.jpg"),"ordinary legacy file was not retrofitted as the current WPS placeholder");
+            let flags=cloudsync::cloud::shell_read_sync_flags(&legacy)?.ok_or_else(||anyhow::anyhow!("legacy Shell sync status unavailable after retrofit"))?;
+            // Shell may retain STS_INCOMPLETE (0x200) on a completed item;
+            // it is not itself a blue-cloud/active-transfer indicator. Check
+            // the queued/transfer/error/warning bits and the actual provider
+            // state below, alongside the badge and byte assertions.
+            anyhow::ensure!(flags&(0x27|0x10|0x80)==0,"legacy retrofit left stale active flags: {flags:#x}");
+            anyhow::ensure!(cloudsync::cloud::shell_read_transfer_progress(&legacy)?.is_none(),"legacy retrofit left active byte progress");
+            let shell=cloudsync::cloud::shell_read_item_properties(&legacy)?;
+            anyhow::ensure!(shell.provider_state==Some(2)&&shell.custom_states.is_empty()&&shell.transfer_progress.is_none(),"legacy retrofit did not settle the Shell item: {shell:?}");
+            anyhow::ensure!(fs::read(&legacy)?==legacy_bytes,"legacy retrofit changed local bytes");
+            anyhow::ensure!(mock.commits().len()==commits,"retrofit must not issue another remote commit");
+            upgraded.detach()?;
+        }
+        anyhow::ensure!(!cloudsync::cloud::owned_root(&root)?&&!cloudsync::cloud::explorer_registered(&root)?);
+
+        // A separately opened CFAPI provider now exercises the interrupted
+        // dirty-placeholder path, including the case where the placeholder's
+        // in-sync state was cleared by a local write. Restoring the exact
+        // verified bytes must settle the stale queue without another upload.
+        let stable_id=mock.add_file(0,"restart.jpg",&data(119,17));
+        let restart=root.join("Team").join("restart.jpg");
+        // Add the remote fixture before opening the provider so the first
+        // attach creates a normal in-sync Cloud Files placeholder.
+        let restart_bytes=mock.content(stable_id);
+        let mut sync=open_upload(&temp,&mock,true);
+        sync.sync(true)?;
+        anyhow::ensure!(placeholder_clean(&restart,"Team/restart.jpg"),"restart fixture did not start in sync");
+        // Establish residency while the provider and loopback listener are
+        // active. A later local edit must start from verified bytes, never
+        // rely on a stopped provider to satisfy an implicit hydration read.
+        anyhow::ensure!(fs::read(&restart)?==restart_bytes,"restart placeholder did not hydrate to its verified remote bytes while connected");
+        anyhow::ensure!(cloudsync::cloud::placeholder_on_disk_bytes(&restart)?==Some(restart_bytes.len() as u64),
+            "restart fixture must be fully resident before the provider is dropped");
+        let before_commits=mock.commits().len();
+        drop(sync);
+        let edited=data(120,restart_bytes.len());
+        fs::write(&restart,&edited)?;
+        fs::write(&restart,&restart_bytes)?;
+        anyhow::ensure!(cloudsync::cloud::is_placeholder(&restart),"local edit unexpectedly replaced the owned placeholder");
+        cloudsync::cloud::shell_transfer_progress(&restart,3,restart_bytes.len() as u64,true)?;
+        let before=cloudsync::cloud::shell_read_item_properties(&restart)?;
+        anyhow::ensure!(before.transfer_progress.is_some(),"dirty placeholder did not retain an interrupted Shell transfer");
+        let mut reopened=open_upload(&temp,&mock,true);
+        reopened.sync(true)?;
+        anyhow::ensure!(placeholder_clean(&restart,"Team/restart.jpg"),"restart did not restore the verified placeholder identity");
+        let flags=cloudsync::cloud::shell_read_sync_flags(&restart)?.ok_or_else(||anyhow::anyhow!("restarted Shell sync status unavailable"))?;
+        anyhow::ensure!(flags&(0x27|0x10|0x80)==0,"reopened provider left stale active flags: {flags:#x}");
+        anyhow::ensure!(cloudsync::cloud::shell_read_transfer_progress(&restart)?.is_none(),"reopened provider left transfer progress");
+        let shell=cloudsync::cloud::shell_read_item_properties(&restart)?;
+        anyhow::ensure!(shell.provider_state==Some(2)&&shell.custom_states.is_empty()&&shell.transfer_progress.is_none(),"restarted placeholder did not settle to the normal Shell state: {shell:?}");
+        anyhow::ensure!(fs::read(&restart)?==restart_bytes,"restart changed verified bytes");
+        anyhow::ensure!(mock.commits().len()==before_commits,"restart recovery re-uploaded unchanged content");
+        anyhow::ensure!(mock.content(stable_id)==restart_bytes,"restart changed the loopback remote bytes");
+        anyhow::ensure!(cloudsync::cloud::file_id(temp.path())?==initial.0&&cloudsync::cloud::file_id(&root)?==initial.1&&cloudsync::cloud::file_id(&state)?==initial.2,"owned fixture identity changed");
+        reopened.detach()?;
+        drop(reopened);
+        anyhow::ensure!(!cloudsync::cloud::owned_root(&root)?&&!cloudsync::cloud::explorer_registered(&root)?,"normal provider detach left the owned fixture registered");
+        cloudsync::cloud::ensure_plain_tree(temp.path())?;
+        anyhow::ensure!(fs::read(&legacy)?==legacy_bytes&&fs::read(&restart)?==restart_bytes);
+        anyhow::ensure!(mock.errors().is_empty(),"loopback mock reported errors: {:?}",mock.errors());
+        temp.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_restart_repairs_old_exe_keys_and_same_version_legacy_receipt_before_peer_failure() -> anyhow::Result<()> {
+        use anyhow::Context;
+        use rusqlite::{params, Connection};
+        if !live(){return Ok(());}
+
+        let mock=MockWps::start();
+        let mut temp=retained_cloud_status_temp();
+        eprintln!("Owned old-EXE startup reconciliation fixture (retained on failure): {}",temp.path().display());
+        let (root,state)=upload_root(&temp);
+        let team=root.join("Team");
+        fs::create_dir(&team)?;
+        let receipt_exe=team.join("legacy-receipt.exe");
+        let key_exe=team.join("legacy-key.exe");
+        let receipt_bytes=data(151,31_337);
+        let key_bytes=data(152,42_019);
+        fs::write(&receipt_exe,&receipt_bytes)?;
+        fs::write(&key_exe,&key_bytes)?;
+
+        // Seed ordinary pre-FOD BLAKE3 baselines and real loopback WPS objects.
+        {
+            let mut old=open_upload(&temp,&mock,false);
+            old.sync(true)?;
+        }
+        let original_commits=mock.commits();
+        anyhow::ensure!(original_commits.len()==2,"pre-FOD seed should upload exactly two EXEs: {original_commits:?}");
+        let receipt_id=original_commits.iter().find(|(_,name,_)|name=="legacy-receipt.exe")
+            .map(|(id,_,_)|*id).context("receipt EXE seed missing")?;
+        let key_id=original_commits.iter().find(|(_,name,_)|name=="legacy-key.exe")
+            .map(|(id,_,_)|*id).context("key EXE seed missing")?;
+        let before_upgrade=Connection::open_with_flags(state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        for (relative,bytes) in [("Team/legacy-receipt.exe",receipt_bytes.as_slice()),("Team/legacy-key.exe",key_bytes.as_slice())] {
+            let raw:String=before_upgrade.query_row("SELECT data FROM wps_base WHERE path=?1",[relative],|r|r.get(0))?;
+            let base:Value=serde_json::from_str(&raw)?;
+            anyhow::ensure!(base["hash"]==blake3::hash(bytes).to_hex().to_string()
+                &&base["fsha"]==sha1_hex(bytes)&&base["size"]==bytes.len() as u64,
+                "pre-FOD baseline lost exact local hash, WPS fsha, or size for {relative}: {base}");
+        }
+        drop(before_upgrade);
+
+        // Reproduce the machine's legacy startup shape: files are still
+        // ordinary local files, but their saved hash is the synthetic WPS
+        // identity. Their bytes and WPS fsha remain unchanged. One old journal
+        // has an empty local key; its sibling has a stale nonempty key.
+        fs::write(&receipt_exe,&receipt_bytes)?;
+        fs::write(&key_exe,&key_bytes)?;
+        let db=Connection::open(state.join("wps-sync.db"))?;
+        let mut receipt_raw:String=db.query_row("SELECT data FROM wps_base WHERE path='Team/legacy-receipt.exe'",[],|r|r.get(0))?;
+        let mut receipt_base:Value=serde_json::from_str(&receipt_raw)?;
+        let expected_parent=receipt_base["parent_id"].as_i64().context("receipt EXE baseline parent missing")?;
+        let expected_version=receipt_base["fver"].as_i64().context("receipt EXE baseline version missing")?;
+        let receipt_fsha=receipt_base["fsha"].as_str().context("receipt EXE fsha missing")?.to_owned();
+        anyhow::ensure!(receipt_base["remote_id"]==receipt_id&&expected_version>0,
+            "same-version test requires the exact current remote object and version: {receipt_base}");
+        let receipt_identity=wps365_sdk::client::WpsIdentity::synthetic_hash(GROUP,receipt_id,expected_version,
+            receipt_bytes.len() as u64,&receipt_fsha);
+        receipt_base["hash"]=json!(receipt_identity);
+        receipt_base["local_file_key"]=json!("");
+        receipt_raw=serde_json::to_string(&receipt_base)?;
+        db.execute("UPDATE wps_base SET data=?1 WHERE path='Team/legacy-receipt.exe'",[receipt_raw])?;
+        let mut key_raw:String=db.query_row("SELECT data FROM wps_base WHERE path='Team/legacy-key.exe'",[],|r|r.get(0))?;
+        let mut key_base:Value=serde_json::from_str(&key_raw)?;
+        let key_version=key_base["fver"].as_i64().context("key EXE baseline version missing")?;
+        anyhow::ensure!(key_base["remote_id"]==key_id&&key_version>0,
+            "stale-key test requires the exact current remote object and version: {key_base}");
+        key_base["hash"]=json!(wps365_sdk::client::WpsIdentity::synthetic_hash(GROUP,key_id,key_version,
+            key_bytes.len() as u64,key_base["fsha"].as_str().context("key EXE fsha missing")?));
+        key_base["local_file_key"]=json!("fixture-stale-file-key");
+        key_raw=serde_json::to_string(&key_base)?;
+        db.execute("UPDATE wps_base SET data=?1 WHERE path='Team/legacy-key.exe'",[key_raw])?;
+
+        const LEGACY_REVISION:&str="9d6c4a2e8f104b73a5c9012e6d8f4b10";
+        let archive_dir=state.join("wps-upload-history-v1");
+        fs::create_dir_all(&archive_dir)?;
+        let archive=archive_dir.join(format!("{LEGACY_REVISION}.revision"));
+        fs::write(&archive,&receipt_bytes)?;
+        db.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver)
+                    VALUES(?1,'Team/legacy-receipt.exe',?2,?3,'legacy-receipt.exe',?4,?5,?6,?7,NULL,NULL)",
+            params![LEGACY_REVISION,GROUP,expected_parent,receipt_id,expected_version,
+                blake3::hash(&receipt_bytes).to_hex().to_string(),receipt_bytes.len() as u64])?;
+        let marker:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)",
+            [format!("upload_attempt_v1_{LEGACY_REVISION}")],|r|r.get(0))?;
+        anyhow::ensure!(!marker,"legacy test row must not have a newer upload-attempt marker");
+        drop(db);
+        anyhow::ensure!(fs::read(&archive)?==receipt_bytes&&sha1_hex(&fs::read(&archive)?)==receipt_fsha,
+            "legacy journal archive must exactly match the current EXE and WPS fsha");
+        anyhow::ensure!(mock.content(receipt_id)==receipt_bytes&&mock.content(key_id)==key_bytes,
+            "loopback objects changed before restart");
+
+        let failing=team.join("unrelated-upload-fails-once.exe");
+        let failing_bytes=data(153,5_013);
+        fs::write(&failing,&failing_bytes)?;
+        let mut reopened=open_upload(&temp,&mock,true);
+        let mut event_pipe_lease:Option<wps_repair_pipe::EventPipeLease>=None;
+        let test_result=(||->anyhow::Result<()> {
+            // The provider is now connected while the original EXEs remain
+            // ordinary and resident. Publish stale Shell transfer witnesses
+            // before its first restart reconciliation pass.
+            for (path,size) in [(&receipt_exe,receipt_bytes.len()),(&key_exe,key_bytes.len())] {
+                cloudsync::cloud::shell_transfer_progress(path,3,size as u64,true)?;
+                anyhow::ensure!(cloudsync::cloud::shell_read_transfer_progress(path)?.is_some(),
+                    "connected provider did not retain stale marker for {}",path.display());
+            }
+            lock(&mock.state).reject_direct_headers=true;
+            let reads_before=mock.blob_body_downloads();
+            let activities=Arc::new(Mutex::new(Vec::<Value>::new()));
+            let sync_error=Arc::new(AtomicBool::new(false));
+            let captured=Arc::clone(&activities);
+            let captured_error=Arc::clone(&sync_error);
+            event_pipe_lease=Some(wps_repair_pipe::watch_with_timeout_keep_pipe(&mut reopened,&state,Duration::from_secs(30),move |kind,value| {
+                if kind==cloudsync::sync_protocol::EventKind::Activity {
+                    captured.lock().unwrap().push(value.clone());
+                }
+                if kind==cloudsync::sync_protocol::EventKind::SyncError {
+                    captured_error.store(true,Ordering::SeqCst);
+                }
+                matches!(kind,cloudsync::sync_protocol::EventKind::SyncError|cloudsync::sync_protocol::EventKind::SyncSummary)
+            }));
+            let activity_rows=activities.lock().unwrap().clone();
+            let full_reads=mock.blob_body_downloads()-reads_before;
+            anyhow::ensure!(sync_error.load(Ordering::SeqCst),"unrelated new EXE failure did not produce a SyncError event");
+
+            for (path,relative,bytes) in [
+                (&receipt_exe,"Team/legacy-receipt.exe",receipt_bytes.as_slice()),
+                (&key_exe,"Team/legacy-key.exe",key_bytes.as_slice()),
+            ] {
+                anyhow::ensure!(placeholder_clean(path,relative)&&fs::read(path)?==bytes,
+                    "old EXE did not settle as the exact resident placeholder: {relative}");
+                let flags=cloudsync::cloud::shell_read_sync_flags(path)?.ok_or_else(||anyhow::anyhow!("Shell flags absent: {relative}"))?;
+                anyhow::ensure!(flags&(0x27|0x10|0x80)==0&&cloudsync::cloud::shell_read_transfer_progress(path)?.is_none(),
+                    "old EXE retained queued, warning/error, or transfer state: {relative}; flags={flags:#x}");
+                let shell=cloudsync::cloud::shell_read_item_properties(path)?;
+                anyhow::ensure!(shell.provider_state==Some(2)&&shell.custom_states.is_empty()&&shell.transfer_progress.is_none(),
+                    "old EXE Shell state did not settle: {relative}: {shell:?}");
+            }
+            anyhow::ensure!(mock.commits().len()==2,"startup reconciliation uploaded an old EXE before the unrelated failure: {:?}",mock.commits());
+            anyhow::ensure!(!placeholder_clean(&failing,"Team/unrelated-upload-fails-once.exe"),
+                "the unrelated upload unexpectedly completed during the failure pass");
+            let failed_flags=cloudsync::cloud::shell_read_sync_flags(&failing)?.ok_or_else(||anyhow::anyhow!("unrelated failed upload Shell flags unavailable"))?;
+            anyhow::ensure!(failed_flags&0x10!=0,"unrelated EXE failure did not retain its error state: {failed_flags:#x}");
+            anyhow::ensure!(mock.content(receipt_id)==receipt_bytes&&mock.content(key_id)==key_bytes,
+                "old WPS objects changed during startup");
+            anyhow::ensure!(full_reads==1,"same-version legacy pending row must use one full readback, got {full_reads}");
+            let pending:i64=Connection::open_with_flags(state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+                .query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL",[],|r|r.get(0))?;
+            anyhow::ensure!(pending==0,"verified same-version legacy row was not converted to observed provenance");
+            let verified_count=activity_rows.iter().filter(|v|v["path"]=="Team/legacy-receipt.exe"
+                &&v["action"]=="wps-upload-verified").count();
+            anyhow::ensure!(verified_count==1,"legacy same-version readback should emit one verified-observation event, got {verified_count}: {activity_rows:?}");
+            anyhow::ensure!(activity_rows.iter().filter(|v|v["path"]=="Team/legacy-receipt.exe")
+                    .all(|v|v["action"]=="wps-upload-verified"),
+                "old EXE emitted a false upload activity: {activity_rows:?}");
+            anyhow::ensure!(activity_rows.iter().all(|v|v["path"]!="Team/legacy-key.exe"),
+                "key-only Explorer repair emitted transfer activity: {activity_rows:?}");
+            Ok(())
+        })();
+        lock(&mock.state).reject_direct_headers=false;
+        match test_result {
+            Ok(())=>{},
+            Err(error)=>{
+                let detach=reopened.detach();
+                drop(reopened);
+                drop(event_pipe_lease.take());
+                return match detach {Ok(())=>Err(error),Err(detach_error)=>Err(anyhow::anyhow!("{error:#}; normal detach also failed: {detach_error:#}"))};
+            }
+        }
+        let retry=reopened.sync(true);
+        let retry_settled=placeholder_clean(&failing,"Team/unrelated-upload-fails-once.exe")&&fs::read(&failing)?==failing_bytes;
+        let before_detach=reopened.detach();
+        drop(reopened);
+        drop(event_pipe_lease.take());
+        before_detach?;
+        retry?;
+        anyhow::ensure!(mock.commits().len()==3,"retry should upload exactly the unrelated new EXE");
+        let committed=mock.commits();
+        anyhow::ensure!(committed.iter().filter(|(_,name,_)|name=="legacy-receipt.exe"||name=="legacy-key.exe").count()==2,
+            "retry re-uploaded an old EXE: {committed:?}");
+        anyhow::ensure!(mock.commits().last().is_some_and(|(_,name,_)|name=="unrelated-upload-fails-once.exe"),
+            "successful retry did not upload only the unrelated EXE: {committed:?}");
+        anyhow::ensure!(retry_settled,
+            "unrelated EXE did not settle as the exact placeholder before normal detach");
+        anyhow::ensure!(!cloudsync::cloud::is_placeholder(&failing)&&fs::read(&failing)?==failing_bytes,
+            "normal detach did not restore the exact unrelated EXE bytes");
+        anyhow::ensure!(!cloudsync::cloud::owned_root(&root)?&&!cloudsync::cloud::explorer_registered(&root)?,
+            "normal provider detach left the v12 fixture registered");
+        cloudsync::cloud::ensure_plain_tree(temp.path())?;
+        anyhow::ensure!(fs::read(&receipt_exe)?==receipt_bytes&&fs::read(&key_exe)?==key_bytes&&fs::read(&failing)?==failing_bytes,
+            "normal detach changed synthetic EXE bytes");
+        anyhow::ensure!(mock.errors().is_empty(),"loopback mock errors: {:?}",mock.errors());
+        temp.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_restart_repairs_unsynced_directory_chain_without_reupload() -> anyhow::Result<()> {
+        if !live(){return Ok(());}
+        use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_WRITE_ATTRIBUTES,WRITE_DAC};
+        #[link(name="cldapi")]
+        unsafe extern "system" { fn CfSetInSyncState(handle:windows_sys::Win32::Foundation::HANDLE,state:i32,flags:u32,usn:*mut i64)->i32; }
+        let mark_not_in_sync=|path:&Path|->anyhow::Result<()> {
+            let file=std::fs::OpenOptions::new().read(true).write(true)
+                .access_mode(FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC)
+                .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+            let hr=unsafe{CfSetInSyncState(file.as_raw_handle() as _,0,0,std::ptr::null_mut())};
+            anyhow::ensure!(hr>=0,"CfSetInSyncState(NOT_IN_SYNC) failed: 0x{:08X}",hr as u32);Ok(())
+        };
+        let mock=MockWps::start();
+        let online_bytes=data(174,8192);mock.add_file(0,"online-only.bin",&online_bytes);
+        let mut temp=retained_cloud_status_temp();
+        eprintln!("Owned directory-chain fixture (retained on failure): {}",temp.path().display());
+        let (root,state)=upload_root(&temp);let team=root.join("Team");
+        let branch_a=team.join("branch-a");let branch_b=team.join("branch-b");
+        fs::create_dir_all(&branch_a)?;fs::create_dir_all(&branch_b)?;
+        let a=branch_a.join("a.exe");let a_bytes=data(171,4097);fs::write(&a,&a_bytes)?;
+        let b=branch_b.join("b.exe");let b_bytes=data(172,6171);fs::write(&b,&b_bytes)?;
+        let excluded=branch_b.join("excluded-local.txt");let excluded_bytes=data(173,3333);fs::write(&excluded,&excluded_bytes)?;
+        fs::write(state.join("exclusions.txt"),"path:Team/branch-b/excluded-local.txt\n")?;
+        let mut sync=open_upload(&temp,&mock,true);
+        if let Err(error)=sync.sync(true){let detach=sync.detach();anyhow::ensure!(detach.is_ok(),"initial sync failed ({error:#}) and normal detach failed: {detach:?}");return Err(error.into());}
+        let setup_files_clean=placeholder_clean(&a,"Team/branch-a/a.exe")&&placeholder_clean(&b,"Team/branch-b/b.exe");
+        let excluded_shell=cloudsync::cloud::shell_read_item_properties(&excluded).ok();
+        let excluded_flags=cloudsync::cloud::shell_read_sync_flags(&excluded).ok().flatten();
+        let excluded_state=cloudsync::cloud::placeholder_is_excluded(&excluded).ok().flatten();
+        let excluded_bytes_before=fs::read(&excluded).ok();
+        let excluded_not_uploaded=lock(&mock.state).nodes.values().all(|node|node.name!="excluded-local.txt");
+        eprintln!("V12_DIRECTORY_EXCLUDED state={excluded_state:?} flags={excluded_flags:?} custom_ids={:?} bytes_match={} remote_absent={excluded_not_uploaded}",excluded_shell.as_ref().map(|shell|shell.custom_states.iter().map(|item|item.id).collect::<Vec<_>>()),excluded_bytes_before.as_deref()==Some(excluded_bytes.as_slice()));
+        let online=team.join("online-only.bin");
+        let online_resident_before=cloudsync::cloud::placeholder_on_disk_bytes(&online).ok().flatten();
+        let commits=mock.commits().len();let aid=cloudsync::cloud::file_id(&a)?;let bid=cloudsync::cloud::file_id(&b)?;
+        let blobs_before_restart=mock.blob_requests().len();
+        let progress_set=(cloudsync::cloud::shell_transfer_progress(&team,25,100,true),cloudsync::cloud::shell_transfer_progress(&branch_a,30,100,true),cloudsync::cloud::shell_transfer_progress(&branch_b,40,100,true));
+        // The Shell projects the volatile tuple only once CFAPI marks the
+        // directory dirty. Probe the native bit separately from Explorer's
+        // choice of a cloud (online children) or checkmark (resident) icon.
+        let native_synced = |path:&Path| -> Option<bool> {
+            use std::os::windows::ffi::OsStrExt;
+            unsafe extern "C" {
+                fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,
+                    size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
+            }
+            let w:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut identity=[0u8;4096];
+            let (mut n,mut state,mut size,mut disk,mut pin)=(0,0,0,0,0);
+            let hr=unsafe{cs_query(w.as_ptr(),identity.as_mut_ptr(),identity.len() as u32,
+                &mut n,&mut state,&mut size,&mut disk,&mut pin)};
+            (hr==0 && n>0 && pin!=3).then_some(state==1)
+        };
+        let native_chain=|| [native_synced(&team),native_synced(&branch_a),native_synced(&branch_b)];
+        let mark_sample=|stage:&str,path:&Path|{
+            let flags=cloudsync::cloud::shell_read_sync_flags(path).ok().flatten();let shell=cloudsync::cloud::shell_read_item_properties(path).ok();
+            eprintln!("V12_DIRECTORY_CHAIN stage={stage} path={} flags={flags:?} provider_state={:?} progress={:?}",path.strip_prefix(&root).unwrap_or(path).display(),shell.as_ref().and_then(|x|x.provider_state),shell.as_ref().and_then(|x|x.transfer_progress));(flags,shell)
+        };
+        let injected=(mark_not_in_sync(&branch_a),mark_not_in_sync(&branch_b),mark_not_in_sync(&team));
+        let dirty_a=mark_sample("branch-a-not-in-sync",&branch_a);let dirty_b=mark_sample("branch-b-not-in-sync",&branch_b);let dirty_team=mark_sample("Team-not-in-sync",&team);
+        let progress_before=[&dirty_team,&dirty_a,&dirty_b].map(|sample|sample.1.as_ref().and_then(|s|s.transfer_progress));
+        let native_dirty=native_chain();
+        drop(sync);let mut restarted=open_upload(&temp,&mock,true);let restart_result=restarted.sync(true);
+        let active=0x27|0x10|0x80|0x100|0x8;
+        let settle=|stage:&str,path:&Path|{
+            let start=Instant::now();let mut flags=cloudsync::cloud::shell_read_sync_flags(path).ok().flatten();
+            while flags.is_some_and(|value|value&active!=0)&&start.elapsed()<Duration::from_secs(3){thread::sleep(Duration::from_millis(75));flags=cloudsync::cloud::shell_read_sync_flags(path).ok().flatten();}
+            let shell=cloudsync::cloud::shell_read_item_properties(path).ok();eprintln!("V12_DIRECTORY_CHAIN_SETTLED stage={stage} path={} flags={flags:?} provider_state={:?} progress={:?} elapsed_ms={} incomplete={}",path.strip_prefix(&root).unwrap_or(path).display(),shell.as_ref().and_then(|x|x.provider_state),shell.as_ref().and_then(|x|x.transfer_progress),start.elapsed().as_millis(),flags.is_some_and(|value|value&0x200!=0));(flags,shell)
+        };
+        let fixed_a=settle("restart",&branch_a);let fixed_b=settle("restart",&branch_b);let fixed_team=settle("restart",&team);
+        let native_fixed=native_chain();
+        eprintln!("V12_DIRECTORY_CFAPI before={native_dirty:?} after={native_fixed:?}");
+        // Launch the same read-only snapshot path as the media companion
+        // while the real Cloud Files provider owns its DB and workspace lock.
+        // Only this opt-in process may set the sentinel. No sidecar or server
+        // is started, no account is loaded and no service port is opened.
+        let media_view = if std::env::var("CLOUDSYNC_CFAPI_MEDIA_VIEW").as_deref() == Ok("1") {
+            (|| -> anyhow::Result<()> {
+                anyhow::ensure!(std::env::var("CLOUDSYNC_WPS_STORAGE").as_deref() == Ok("__cloudsync_owned_readonly_media_test__"),
+                    "use only the isolated media-view sentinel");
+                let view = cloudsync::server::Server::open_with_policy_mode(
+                    &root, &state, "owned-loopback-readonly-test".into(),
+                    cloudsync::storage::Policy::default(), true,
+                )?;
+                view.refresh(true)?;
+                eprintln!("WPS_CFAPI_SHARED_MEDIA_OK existing owner accepted; no network listener");
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+        let commits_after=mock.commits().len();let blobs_after=mock.blob_requests().len();let online_resident=cloudsync::cloud::placeholder_on_disk_bytes(&online).ok().flatten();let a_after=fs::read(&a).ok();let b_after=fs::read(&b).ok();
+        let detach=restarted.detach();let owned=cloudsync::cloud::owned_root(&root).ok();let registered=cloudsync::cloud::explorer_registered(&root).ok();
+        let plain_a=!cloudsync::cloud::is_placeholder(&a);let plain_b=!cloudsync::cloud::is_placeholder(&b);
+        let plain_a_bytes=fs::read(&a).ok();let plain_b_bytes=fs::read(&b).ok();let online_plain=fs::read(&online).ok();
+        anyhow::ensure!(detach.is_ok()&&owned==Some(false)&&registered==Some(false),"normal detach failed/left root registered: result={detach:?} owned={owned:?} registered={registered:?}");
+        anyhow::ensure!(plain_a&&plain_b&&plain_a_bytes.as_deref()==Some(a_bytes.as_slice())&&plain_b_bytes.as_deref()==Some(b_bytes.as_slice())&&online_plain.as_deref()==Some(online_bytes.as_slice())&&fs::read(&excluded).ok().as_deref()==Some(excluded_bytes.as_slice()),"normal detach changed synthetic files");
+        let clean=|value:&(Option<u32>,Option<cloudsync::cloud::ShellItemProperties>)|value.0.is_some_and(|flags|flags&active==0)&&value.1.as_ref().is_some_and(|shell|matches!(shell.provider_state,Some(1 | 2))&&shell.custom_states.is_empty()&&shell.transfer_progress.is_none());
+        anyhow::ensure!(restart_result.is_ok(),"WPS restart sync failed: {restart_result:?}");
+        media_view?;
+        anyhow::ensure!(setup_files_clean,"setup files were not verified placeholders");
+        anyhow::ensure!(excluded_state==Some(true)&&excluded_flags.is_some_and(|f|f&0x100!=0)&&excluded_shell.as_ref().is_some_and(|shell|shell.custom_states.iter().any(|item|item.id==9001))&&excluded_bytes_before.as_deref()==Some(excluded_bytes.as_slice())&&excluded_not_uploaded,"excluded child lost its Excluded state, bytes, or remote scope");
+        anyhow::ensure!(online_resident_before==Some(0),"online-only setup item was unexpectedly hydrated: {online_resident_before:?}");
+        anyhow::ensure!(progress_set.0.is_ok()&&progress_set.1.is_ok()&&progress_set.2.is_ok()&&progress_before==[Some([25,100]),Some([30,100]),Some([40,100])],"volatile progress did not round-trip: set={progress_set:?} read={progress_before:?}");
+        anyhow::ensure!(injected.0.is_ok()&&injected.1.is_ok()&&injected.2.is_ok(),"NOT_IN_SYNC injection failed: {injected:?}");
+        anyhow::ensure!(dirty_a.0.is_some_and(|f|f&0x4!=0)&&dirty_b.0.is_some_and(|f|f&0x4!=0)&&dirty_team.0.is_some_and(|f|f&0x4!=0),"NOT_IN_SYNC injection was not visible on Team and both siblings");
+        anyhow::ensure!(native_dirty==[Some(false);3] && native_fixed==[Some(true);3],"CFAPI state did not transition on every directory: {native_dirty:?} -> {native_fixed:?}");
+        anyhow::ensure!(clean(&fixed_a)&&clean(&fixed_b)&&clean(&fixed_team),"restart did not settle the two sibling directories and Team: a={fixed_a:?} b={fixed_b:?} Team={fixed_team:?}");
+        anyhow::ensure!(commits_after==commits,"directory repair re-uploaded unchanged files: {commits}->{commits_after}");
+        anyhow::ensure!(blobs_after==blobs_before_restart&&online_resident==Some(0),"restart hydrated online-only item: blobs {blobs_before_restart}->{blobs_after} resident={online_resident:?}");
+        anyhow::ensure!(a_after.as_deref()==Some(a_bytes.as_slice())&&b_after.as_deref()==Some(b_bytes.as_slice())&&cloudsync::cloud::file_id(&a)?==aid&&cloudsync::cloud::file_id(&b)?==bid,"restart changed file bytes or identity");
+        anyhow::ensure!(mock.errors().is_empty(),"loopback errors: {:?}",mock.errors());temp.disable_cleanup(false);Ok(())
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    include!("support/wps_scope_shortcut.rs");
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    include!("support/wps_desktop_reconnect.rs");
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move() -> anyhow::Result<()> {
+        if !live(){return Ok(());}
+        use cloudsync::cloud;
+        let mock=MockWps::start();
+        let team_id=mock.add_folder(0,"Team");
+        let mut temp=retained_cloud_status_temp();
+        eprintln!("Owned selected-Team scope fixture (retained on failure): {}",temp.path().display());
+        let root=temp.path().join("workspace");
+        let state=temp.path().join("state");
+        fs::create_dir(&root)?;
+        fs::create_dir(&state)?;
+        let outside_file=root.join("unselected.exe");
+        let outside_bytes=data(131,4096);
+        fs::write(&outside_file,&outside_bytes)?;
+        let outside_folder=root.join("unselected-folder");
+        fs::create_dir(&outside_folder)?;
+        let outside_child=outside_folder.join("inside.exe");
+        let child_bytes=data(132,2049);
+        fs::write(&outside_child,&child_bytes)?;
+        // Ordinary WpsSync::open has no private SDK upload-control fixture.
+        // Use the feature-gated owned selected-folder loopback constructor so
+        // the test cannot fall back to an account/profile or user endpoint.
+        let mut sync=WpsSync::open_owned_selected_folder_fixture(&temp,&mock.fixture_listener,GROUP,team_id)?;
+        sync.sync(true)?;
+        let team=root.join("Team");
+        let check_scope_badge=|path:&Path,expected:bool,label:&str|->anyhow::Result<()> {
+            let shell=cloud::shell_read_item_properties(path)?;
+            let badges=shell.custom_states.iter().filter(|entry|entry.id==9001).collect::<Vec<_>>();
+            if expected {
+                let [badge]=badges.as_slice() else {anyhow::bail!("{label}: expected one out-of-scope badge, got {shell:?}")};
+                anyhow::ensure!(badge.value=="未在同步范围内"&&badge.icon_reference.ends_with("CloudSyncDesktop.exe,-231"),
+                    "{label}: out-of-scope label or branded icon differs: {badge:?}");
+                let flags=cloud::shell_read_sync_flags(path)?.ok_or_else(||anyhow::anyhow!("{label}: Shell flags unavailable"))?;
+                anyhow::ensure!(flags&0x100!=0,"{label}: STS_EXCLUDED missing ({flags:#x})");
+            }else{
+                anyhow::ensure!(badges.is_empty(),"{label}: stale out-of-scope icon remains: {shell:?}");
+                let flags=cloud::shell_read_sync_flags(path)?.ok_or_else(||anyhow::anyhow!("{label}: Shell flags unavailable"))?;
+                anyhow::ensure!(flags&0x100==0,"{label}: STS_EXCLUDED remains ({flags:#x})");
+            }
+            Ok(())
+        };
+        check_scope_badge(&outside_file,true,"ordinary file outside selected Team")?;
+        check_scope_badge(&outside_folder,true,"directory outside selected Team")?;
+        anyhow::ensure!(fs::read(&outside_file)?==outside_bytes&&fs::read(&outside_child)?==child_bytes);
+        anyhow::ensure!(lock(&mock.state).nodes.values().all(|node|node.name!="unselected.exe"&&node.name!="unselected-folder"&&node.name!="inside.exe"),
+            "out-of-scope local entries reached WPS");
+        let commits=mock.commits().len();
+        let inside_file=team.join("unselected.exe");
+        let inside_folder=team.join("unselected-folder");
+        fs::rename(&outside_file,&inside_file)?;
+        fs::rename(&outside_folder,&inside_folder)?;
+        sync.sync(true)?;
+        check_scope_badge(&inside_file,false,"file moved into selected Team")?;
+        check_scope_badge(&inside_folder,false,"directory moved into selected Team")?;
+        let inside_child=inside_folder.join("inside.exe");
+        anyhow::ensure!(placeholder_clean(&inside_file,"Team/unselected.exe"),"moved file did not become a verified WPS placeholder");
+        anyhow::ensure!(placeholder_clean(&inside_child,"Team/unselected-folder/inside.exe"),"moved directory child did not become a verified WPS placeholder");
+        anyhow::ensure!(fs::read(&inside_file)?==outside_bytes&&fs::read(&inside_child)?==child_bytes);
+        anyhow::ensure!(mock.commits().len()==commits+2,"only the in-scope file and child should upload");
+        let nodes=lock(&mock.state).nodes.clone();
+        let remote_folder=nodes.values().find(|node|node.is_folder&&node.name=="unselected-folder").ok_or_else(||anyhow::anyhow!("moved folder missing from WPS"))?;
+        anyhow::ensure!(nodes.values().any(|node|node.parent_id==remote_folder.id&&node.name=="inside.exe"&&node.content==child_bytes),
+            "moved child bytes were not published below the selected Team folder");
+        anyhow::ensure!(nodes.values().any(|node|!node.is_folder&&node.name=="unselected.exe"&&node.content==outside_bytes),
+            "moved file bytes were not published under the selected Team folder");
+        sync.detach()?;
+        drop(sync);
+        anyhow::ensure!(!cloud::owned_root(&root)?&&!cloud::explorer_registered(&root)?);
+        cloud::ensure_plain_tree(temp.path())?;
+        anyhow::ensure!(fs::read(&inside_file)?==outside_bytes&&fs::read(&inside_child)?==child_bytes);
+        anyhow::ensure!(mock.errors().is_empty(),"loopback mock reported errors: {:?}",mock.errors());
+        temp.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_failure_severity_restart_and_recovery_clear_transfer() -> anyhow::Result<()> {
+        if !live() { return Ok(()); }
+        let mock=MockWps::start();
+        let mut temp=retained_cloud_status_temp();
+        eprintln!("Owned CFAPI failure fixture (retained on failure): {}",temp.path().display());
+        let observation=(std::env::var("CLOUDSYNC_CFAPI_OBSERVE").as_deref()==Ok("1"))
+            .then(ObservationGate::from_stdin);
+        let checkpoint=|stage:&str|{
+            if let Some(gate)=&observation {
+                if !gate.incomplete.load(Ordering::SeqCst){gate.wait(stage,Duration::from_secs(45));}
+            }
+        };
+        let (root,state)=upload_root(&temp);
+        let ids=|| -> anyhow::Result<_> { Ok((cloudsync::cloud::file_id(temp.path())?,
+            cloudsync::cloud::file_id(&root)?,cloudsync::cloud::file_id(&state)?)) };
+        let initial_ids=ids()?;
+        assert!(!cloudsync::cloud::owned_root(&root)? && !cloudsync::cloud::explorer_registered(&root)?);
+        let mut sync=open_upload(&temp,&mock,true);
+        // Only detach through the provider of this exact fixture. Keep
+        // partially registered or unresolved evidence on any failed detach.
+        let pass = |sync: &mut WpsSync| -> anyhow::Result<()> {
+            if let Err(error) = sync.sync(true) {
+                if ids()? == initial_ids && cloudsync::cloud::owned_root(&root)? {
+                    if let Err(detach) = sync.detach() {
+                        eprintln!("Owned fixture retained after failed detach: {detach:#}");
+                    }
+                }
+                return Err(error);
+            }
+            Ok(())
+        };
+        pass(&mut sync)?;
+        anyhow::ensure!(cloudsync::cloud::owned_root(&root)?, "CFAPI fixture did not register");
+        let file=root.join("Team").join("photo.jpg");
+        let team=root.join("Team");
+        let bytes=data(103,123456);
+        fs::write(&file,&bytes)?;
+        // Collect failures now, report them only after normal detach. Shell
+        // badges are a separate contract from the volatile transfer flags.
+        let desktop=std::env::current_exe()?.with_file_name("CloudSyncDesktop.exe");
+        let status=|target:&Path, label:&str, expected:Option<(&str,u32)>| -> anyhow::Result<_> {
+            let flags=cloudsync::cloud::shell_read_sync_flags(target)?;
+            let progress=cloudsync::cloud::shell_read_transfer_progress(target)?;
+            let shell=cloudsync::cloud::shell_read_item_properties(target)?;
+            eprintln!("{label}: flags={flags:?}, progress={progress:?}, provider_state={:?}, custom_states={:?}",
+                shell.provider_state,shell.custom_states);
+            // An observed primary severity must not be duplicated by ID 2.
+            // The real Details view is checked separately at each checkpoint.
+            let primary=match expected {
+                Some((_,232))=>Some(7),
+                Some(_)=>Some(8),
+                None=>None,
+            };
+            if let Some((text,icon))=expected.filter(|_|shell.provider_state!=primary) {
+                let [badge]=shell.custom_states.as_slice() else {
+                    anyhow::bail!("{label}: expected one status badge");
+                };
+                let resource=if desktop.is_file(){
+                    format!("CloudSyncDesktop.exe,-{icon}")
+                }else if icon==232{"imageres.dll,-98".into()}else{"imageres.dll,-84".into()};
+                anyhow::ensure!(badge.id==2 && badge.value==text && badge.icon_reference.ends_with(&resource),
+                    "{label}: status text or severity icon differs");
+            } else {
+                anyhow::ensure!(shell.custom_states.is_empty(),"{label}: duplicate or stale status badge");
+            }
+            anyhow::ensure!(shell.transfer_progress.is_none(),"{label}: active byte progress remains");
+            // STS_INCOMPLETE (0x200) may remain set after completed sync and
+            // is not enough to indicate a blue cloud. Require all actionable
+            // queued/transfer/error/warning bits clear and provider_state=2.
+            Ok((flags.map(|v|v&(0x27|0x10|0x80)),progress,shell.provider_state))
+        };
+        lock(&mock.state).reject_direct_headers=true;
+        let retry=sync.sync(true);
+        let retry_status=status(&file,"retry",Some(("同步暂时中断",234)));
+        let team_retry=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("retry");
+        lock(&mock.state).reject_direct_headers=false;
+        let before=mock.commits().len();
+        // Require private readback while the root is a CFAPI reparse point.
+        lock(&mock.state).omit_current_sha1=true;
+        pass(&mut sync)?;
+        lock(&mock.state).omit_current_sha1=false;
+        let recovered_status=status(&file,"recovered retry",None);
+        let team_recovered=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("recovered");
+        let retry_readbacks=mock.blob_body_downloads();
+        // Exercise the same publish + refresh sequence as terminal_feedback.
+        cloudsync::cloud::shell_sync_status(&file,cloudsync::cloud::ShellSyncState::Conflict);
+        cloudsync::cloud::notify_sync_result(&file);
+        let conflict_status=status(&file,"conflict",Some(("同步冲突",233)));
+        let team_conflict=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("conflict");
+        // Mirror the actual right-click command. Its status update and
+        // subsequent item/parent invalidation are both required.
+        let clear_warning = || {
+            std::process::Command::new(env!("CARGO_BIN_EXE_cloudsync"))
+                .arg("shell-clear-warning").arg("--path").arg(&file)
+                .env_remove("CLOUDSYNC_EVENT_PIPE")
+                .env_remove("CLOUDSYNC_PROGRESS_PIPE")
+                .output()
+        };
+        let conflict_clear = clear_warning();
+        let conflict_resolved=status(&file,"resolved conflict",None);
+        let team_conflict_resolved=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("conflict-cleared");
+        let first_commits=mock.commits().len();
+
+        // Modify an existing placeholder to exercise the update path too.
+        let edit=data(108,234567);
+        fs::write(&file,&edit)?;
+        mock.set_commit_bad_fsha(true);
+        let held=sync.sync(true);
+        let held_status=status(&file,"commit held",Some(("同步错误",232)));
+        let team_held=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("held");
+        let severe_clear = clear_warning();
+        let still_held=status(&file,"clearing a warning must not clear a blocking error",Some(("同步错误",232)));
+        let team_still_held=cloudsync::cloud::shell_read_item_properties(&team)?;
+        mock.set_commit_bad_fsha(false);
+        drop(sync);
+        let mut reopened=open_upload(&temp,&mock,true);
+        let restart=reopened.sync(true);
+        let restart_status=status(&file,"restart",Some(("同步错误",232)));
+        let team_restart=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("restart");
+        drop(reopened);
+        let clear=cloudsync::wps::sync::clear_pending_reconciliation(&root,&state,"upload-revision",true)?;
+        let mut resolved=open_upload(&temp,&mock,true);
+        pass(&mut resolved)?;
+        let settled=status(&file,"settled",None);
+        let team_settled=cloudsync::cloud::shell_read_item_properties(&team)?;
+        checkpoint("settled");
+        let last_commits=mock.commits().len();
+        let in_sync=placeholder_clean(&file,"Team/photo.jpg");
+
+        // The Team directory has now been converted to a Cloud Files
+        // directory. Recreate an older unmarked journal on this fixture.
+        // Complete the normal explicit fallback before detach if the
+        // observation failed, and assert the actual result afterwards.
+        let old=root.join("Team").join("legacy.jpg");
+        let old_bytes=data(78,91_811);
+        let old_edit=data(79,92_052);
+        let mut history=Vec::new();
+        // First a new resident file, then an edit of the exact placeholder
+        // from that verified version. No other data or registration is used.
+        for contents in [&old_bytes,&old_edit] {
+            fs::write(&old,contents)?;
+            let original=cloudsync::cloud::wps_identity_at(&old);
+            mock.set_commit_bad_fsha(true);
+            let fault=resolved.sync(true);
+            let issue=status(&old,"legacy held",Some(("同步错误",232)));
+            if history.is_empty() {checkpoint("held-new");}
+            mock.set_commit_bad_fsha(false);
+            drop(resolved);
+            let db=rusqlite::Connection::open(state.join("wps-sync.db"))?;
+            let removed=db.execute("DELETE FROM wps_meta WHERE key IN
+                (SELECT 'upload_attempt_v1_' || id FROM wps_upload_revision
+                 WHERE path='Team/legacy.jpg' AND confirmed_id IS NULL AND confirmed_ver IS NULL)",[])?;
+            drop(db);
+            let mut recovered=open_upload(&temp,&mock,true);
+            let before_get=mock.blob_body_downloads();
+            let recheck=recovered.sync(true);
+            let clean=cloudsync::cloud::placeholder_at(&old,"Team/legacy.jpg");
+            let recovered_status=status(&old,"legacy settled",None);
+            if history.is_empty() {checkpoint("settled-new");checkpoint("close");}
+            let commits=mock.commits().len();
+            let readbacks=mock.blob_body_downloads()-before_get;
+            let failed=recheck.is_err();
+            history.push((fault,removed,recheck,clean,issue,recovered_status,commits,readbacks,original,fs::read(&old)));
+            resolved=if failed {
+                drop(recovered);
+                anyhow::ensure!(ids()?==initial_ids,"owned root changed before fixture fallback");
+                cloudsync::wps::sync::clear_pending_reconciliation(&root,&state,"upload-revision",true)?;
+                let mut fallback=open_upload(&temp,&mock,true);
+                pass(&mut fallback)?;
+                fallback
+            }else{recovered};
+        }
+        resolved.detach()?;
+        drop(resolved);
+        assert_eq!(initial_ids,ids()?);
+        assert!(!cloudsync::cloud::owned_root(&root)? && !cloudsync::cloud::explorer_registered(&root)?);
+        cloudsync::cloud::ensure_plain_tree(temp.path())?;
+        let retry=retry.expect_err("a rejected ticket must not result in a PUT");
+        let held=held.expect_err("an invalid receipt must stay unconfirmed");
+        let restart=restart.expect_err("restart cannot validate a contradictory receipt");
+        assert!(wps365_sdk::client::is_pre_upload_ticket_fault(&retry),"{retry:#}");
+        // A new ordinary file may still project PENDING_UPLOAD (4) until
+        // conversion. In that case status() requires an exact supplemental
+        // badge. Placeholders must show the primary error (7) or warning (8).
+        let retry_status=retry_status?;
+        // Windows may add low status bits during a live item update. Preserve
+        // the primary warning and the exact provider state while requiring no
+        // active byte progress; status() separately verifies the precise badge.
+        assert_eq!(retry_status.1,None,"{retry_status:?}");
+        assert!(matches!(retry_status.2,Some(4|8)),"{retry_status:?}");
+        assert_eq!(retry_status.0.unwrap_or_default()&0x80,0x80,"{retry_status:?}");
+        assert_eq!(retry_readbacks,1);
+        assert_eq!(recovered_status?,(Some(0),None,Some(2)));
+        assert_eq!(conflict_status?,(Some(0x80),None,Some(8)));
+        for output in [conflict_clear?, severe_clear?] {
+            assert!(output.status.success(), "clear warning failed: {:?}", output.status);
+            assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?, json!({"status":"ok"}));
+        }
+        assert_eq!(conflict_resolved?,(Some(0),None,Some(2)));
+        assert_eq!((before,first_commits,last_commits),(0,1,2));
+        assert!(format!("{held:#}").contains("reconciliation-required"),"{held:#}");
+        assert!(format!("{restart:#}").contains("reconciliation-required"),"{restart:#}");
+        // Windows may add low status bits during a live item update; require
+        // the blocking error and exact primary state, with no byte progress.
+        for (label,observed) in [
+            ("held",held_status?),
+            ("still held after warning clear",still_held?),
+            ("restart",restart_status?),
+        ] {
+            assert_eq!(observed.1,None,"{label}: {observed:?}");
+            assert_eq!(observed.2,Some(7),"{label}: {observed:?}");
+            assert_eq!(observed.0.unwrap_or_default()&0x10,0x10,"{label}: {observed:?}");
+        }
+        assert_eq!(team_retry.provider_state,Some(8),"a real retry failure must reach the selected Team folder: {team_retry:?}");
+        assert_eq!(team_recovered.provider_state,Some(2),"verified recovery must clear the Team warning: {team_recovered:?}");
+        assert_eq!(team_conflict.provider_state,Some(8),"a real conflict must reach the selected Team folder: {team_conflict:?}");
+        assert_eq!(team_conflict_resolved.provider_state,Some(2),"confirmed conflict resolution must clear Team feedback: {team_conflict_resolved:?}");
+        assert_eq!(team_held.provider_state,Some(7),"a blocking receipt error must reach Team: {team_held:?}");
+        assert_eq!(team_still_held.provider_state,Some(7),"warning clear must not hide Team's blocking error: {team_still_held:?}");
+        assert_eq!(team_restart.provider_state,Some(7),"restart must retain the Team error until reconciliation: {team_restart:?}");
+        assert_eq!(team_settled.provider_state,Some(2),"verified receipt recovery must clear Team's blocking error: {team_settled:?}");
+        assert_eq!(clear["cleared_upload_revisions"],1);
+        assert_eq!(settled?,(Some(0),None,Some(2)));
+        assert!(in_sync,"the verified edit must be marked clean after reconciliation");
+        assert_eq!(fs::read(file)?,edit);
+        for (index,(fault,removed,recheck,clean,issue,recovered,commits,readbacks,original,local)) in history.into_iter().enumerate() {
+            assert!(fault.is_err() && removed==1);
+            assert_eq!(original?.is_some(),index==1,"exercise both ordinary file and existing placeholder");
+            recheck?;
+            assert!(clean?.is_some(),"legacy upload must settle under a synced team directory");
+            let issue=issue?;
+            let expected_state=if index==0{4}else{7};
+            assert_eq!(issue.1,None,"legacy {index}: {issue:?}");
+            assert_eq!(issue.2,Some(expected_state),"legacy {index}: {issue:?}");
+            assert_eq!(issue.0.unwrap_or_default()&0x10,0x10,"legacy {index}: {issue:?}");
+            assert_eq!(recovered?,(Some(0),None,Some(2)));
+            assert_eq!(commits,3+index);
+            assert_eq!(readbacks,1);
+            assert_eq!(local?.as_slice(),if index==0{old_bytes.as_slice()}else{old_edit.as_slice()});
+        }
+        assert_eq!(fs::read(old)?,old_edit);
+        assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+        if observation.is_some_and(|gate|gate.incomplete.load(Ordering::SeqCst)) {
+            eprintln!("VISUAL_HOLD: fixture detached, retained without a complete visual observation");
+            return Ok(());
+        }
+        temp.disable_cleanup(false);
+        Ok(())
     }
 
     #[test]
@@ -2664,6 +3908,612 @@ mod windows_cloud {
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(mock.content(id),png);
         assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+    }
+
+    // Exercise the default in-root index under a real Cloud Filter root.
+    // Unlike the visual fixture, keep a valid receipt and recover on the
+    // next complete snapshot, without a manual clear or a second upload.
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_internal_index_rechecks_receipt_and_finishes_siblings() -> anyhow::Result<()> {
+        check_internal_index_recovery(false)
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_batch_latest_three_files_stable_after_two_rescans() -> anyhow::Result<()> {
+        if !live() || !wps_repair_pipe::child(
+            "windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans",
+        ) {
+            return Ok(());
+        }
+        use cloudsync::{cloud, sync_protocol::EventKind};
+        let mock = MockWps::start();
+        let names = ["newer-local.txt", "newer-remote.txt", "same-second.txt"];
+        let ids = names.map(|name| mock.add_file(0, name, b"initial"));
+        let mut temp = retained_cloud_status_temp();
+        eprintln!("Owned latest fixture retained on failure: {}", temp.path().display());
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root)?;
+        let root_id = cloud::file_id(&root)?;
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let team = root.join("Team");
+        anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener)?;
+        watcher.sync(true)?;
+        anyhow::ensure!(cloud::file_id(&root)? == root_id && cloud::owned_root(&root)?);
+        for (i, name) in names.iter().enumerate() {
+            let file = team.join(name);
+            assert!(placeholder_clean(&file, &format!("Team/{name}")));
+            assert_eq!(fs::read(&file)?, b"initial");
+            mock.fixture_update(ids[i], b"remote version");
+            let time = lock(&mock.state).nodes.get(&ids[i]).unwrap().mtime;
+            let when = (time + [10, -10, 0][i]) as u64;
+            fs::write(&file, b"local version")?;
+            fs::File::options().write(true).open(&file)?
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(when))?;
+        }
+        let manual = state.join("sync.request");
+        let server = mock.state.clone();
+        let mut pass = 0;
+        let mut latest = None;
+        let mut counts = (0, 0);
+        wps_repair_pipe::watch(&mut watcher, &state, move |kind, v| {
+            match kind {
+                EventKind::SyncError => panic!("unexpected latest error {v}"),
+                EventKind::SyncSummary => {
+                    counts = (v["file_conflicts"].as_u64().unwrap(),
+                        v["resolved_file_conflicts"].as_u64().unwrap());
+                }
+                EventKind::ProviderNotice if v["code"] == "conflict-held-v1" => {
+                    assert_eq!(pass, 0, "settled choice was offered again");
+                    assert_eq!(v["payload"]["count"], 3);
+                    latest = Some(v["payload"]["latest"].as_str().unwrap().to_owned());
+                }
+                EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
+                    let commits = lock(&server).commits.len();
+                    eprintln!("Latest round {pass}, conflicts/resolved {counts:?}, commits {commits}");
+                    match pass {
+                        0 => {
+                            assert_eq!((counts, commits), ((3, 0), 0));
+                            wps_repair_pipe::signal("KeepLatest", latest.take().as_deref().unwrap());
+                        }
+                        1 => {
+                            assert_eq!((counts, commits), ((0, 3), 1));
+                            fs::write(&manual, b"verify copy").unwrap();
+                        }
+                        _ => {
+                            assert_eq!((counts, commits), ((0, 0), 2));
+                            if pass == 3 {
+                                return true;
+                            }
+                            fs::write(&manual, b"verify stability").unwrap();
+                        }
+                    }
+                    pass += 1;
+                }
+                _ => {}
+            }
+            false
+        });
+        let checked = (|| -> anyhow::Result<()> {
+            for (i, name) in names.iter().enumerate() {
+                let file = team.join(name);
+                let expected: &[u8] = if i == 0 { b"local version" } else { b"remote version" };
+                anyhow::ensure!(fs::read(&file)? == expected && mock.content(ids[i]) == expected);
+                anyhow::ensure!(placeholder_clean(&file, &format!("Team/{name}")));
+                let flags = cloud::shell_read_sync_flags(&file)?.unwrap_or_default();
+                let props = cloud::shell_read_item_properties(&file)?;
+                eprintln!("Latest {name}, flags {flags:#x}, state {:?}", props.provider_state);
+                anyhow::ensure!(flags & 0x94 == 0 && props.transfer_progress.is_none()
+                    && props.custom_states.iter().all(|p| p.id != 2));
+            }
+            let copies = fs::read_dir(&team)?.filter_map(|d| d.ok().map(|e| e.path()))
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("same-second (conflict copy "))
+                .collect::<Vec<_>>();
+            anyhow::ensure!(copies.len() == 1 && fs::read(&copies[0])? == b"local version");
+            let copy = copies[0].file_name().unwrap().to_str().unwrap();
+            anyhow::ensure!(lock(&mock.state).nodes.values().any(|n| n.name == copy && n.content == b"local version"));
+            anyhow::ensure!(mock.errors().is_empty(), "{:?}", mock.errors());
+            Ok(())
+        })();
+        watcher.detach()?;
+        drop(watcher);
+        anyhow::ensure!(cloud::file_id(&root)? == root_id && !cloud::owned_root(&root)?
+            && !cloud::explorer_registered(&root)?);
+        cloud::ensure_plain_tree(temp.path())?;
+        checked?;
+        temp.disable_cleanup(false);
+        eprintln!("Latest choices stayed resolved over two rescans. Clean detach.");
+        Ok(())
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_batch_conflict_keep_remote_replaces_only_after_choice() -> anyhow::Result<()> {
+        reviewed_cloud_conflict("wps_fod_batch_conflict_keep_remote_replaces_only_after_choice", "KeepRemote", "remote")
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_batch_conflict_keep_both_preserves_local_edit() -> anyhow::Result<()> {
+        reviewed_cloud_conflict("wps_fod_batch_conflict_keep_both_preserves_local_edit", "KeepBoth", "signal")
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_batch_conflict_keep_local_updates_once() -> anyhow::Result<()> {
+        reviewed_cloud_conflict("wps_fod_batch_conflict_keep_local_updates_once", "KeepLocal", "local")
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    fn reviewed_cloud_conflict(name: &str, action: &'static str, key: &'static str) -> anyhow::Result<()> {
+        if !live() || !wps_repair_pipe::child(&format!("windows_cloud::{name}")) {
+            return Ok(());
+        }
+        use cloudsync::{cloud,sync_protocol::EventKind};
+        let mock = MockWps::start();
+        let original = data(31, 131_385);
+        let remote = data(32, 131_385);
+        let local = data(33, 128_007);
+        let id = mock.add_file(0, "conflict.txt", &original);
+        let mut temp = retained_cloud_status_temp();
+        eprintln!("Owned conflict fixture retained on failure: {}", temp.path().display());
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root)?;
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let team = root.join("Team");
+        let file = root.join("Team/conflict.txt");
+        let root_id = cloud::file_id(&root)?;
+        anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener)?;
+        watcher.sync(true)?;
+        anyhow::ensure!(cloud::owned_root(&root)? && cloud::file_id(&root)? == root_id);
+        anyhow::ensure!(placeholder_clean(&file, "Team/conflict.txt"));
+        assert_eq!(fs::read(&file)?,original);
+        mock.fixture_update(id,&remote);
+        fs::write(&file,&local)?;
+        let check = file.clone();
+        let mut offer = Value::Null;
+        let mut clicked = false;
+        let mut counts = (0,0);
+        let callback_team=team.clone();
+        wps_repair_pipe::watch(&mut watcher,&state,move |kind,v| {
+            match kind {
+                EventKind::SyncError => panic!("unexpected failure: {v}"),
+                EventKind::ProviderNotice if v["code"]=="conflict-held-v1" => offer=v["payload"].clone(),
+                EventKind::SyncSummary => counts=(v["file_conflicts"].as_u64().unwrap(),v["resolved_file_conflicts"].as_u64().unwrap()),
+                EventKind::SyncLifecycle if v["event"]=="sync_ok" => {
+                    if clicked {assert_eq!(counts,(0,1)); return true;}
+                    assert_eq!(counts,(1,0));
+                    assert_eq!(offer["items"][0]["path"],"Team/conflict.txt");
+                    assert_eq!(fs::read(&check).unwrap(),local);
+                    let flags=cloud::shell_read_sync_flags(&check).unwrap().unwrap_or_default();
+                    eprintln!("Conflict held, yellow status flags {flags:#x}");
+                    assert_eq!(flags & (0x80|0x04),0x80);
+                    let parent=cloud::shell_read_item_properties(&callback_team).expect("read selected Team conflict projection");
+                    assert_eq!(parent.provider_state,Some(8),"real child conflict must propagate to Team: {parent:?}");
+                    wps_repair_pipe::signal(action,offer[key].as_str().unwrap());
+                    clicked=true;
+                }
+                _=>{}
+            }
+            false
+        });
+        let after=cloud::shell_read_sync_flags(&file);
+        let progress=cloud::shell_read_transfer_progress(&file);
+        let props=cloud::shell_read_item_properties(&file);
+        let team_props=cloud::shell_read_item_properties(&team);
+        eprintln!("{action} after choice, flags={after:?}, progress={progress:?}");
+        let sibling=fs::read_dir(root.join("Team"))?.filter_map(|d|d.ok().map(|e|e.path()))
+            .filter(|p|p.file_name().unwrap().to_string_lossy().starts_with("conflict (conflict copy "))
+            .collect::<Vec<_>>();
+        let applied=fs::read(&file);
+        watcher.detach()?;
+        drop(watcher);
+        anyhow::ensure!(cloud::file_id(&root)?==root_id && !cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        cloud::ensure_plain_tree(temp.path())?;
+        assert_eq!(after?.unwrap_or_default() & (0x80|0x10|0x04),0);
+        assert!(progress?.is_none());
+        let props=props?;
+        assert!(props.transfer_progress.is_none()&&props.custom_states.iter().all(|v|v.id!=2));
+        let team_props=team_props?;
+        assert_eq!(team_props.provider_state,Some(2),"confirmed conflict must clear Team's inherited state: {team_props:?}");
+        assert!(team_props.transfer_progress.is_none()&&team_props.custom_states.iter().all(|v|v.id!=2),"resolved Team retains stale child progress/error: {team_props:?}");
+        let expected=if action=="KeepLocal"{data(33,128_007)}else{remote};
+        assert_eq!(applied?,expected);
+        assert_eq!(fs::read(file)?,expected);
+        assert_eq!(mock.content(id),expected);
+        assert_eq!(mock.commits().len(),usize::from(action=="KeepLocal"));
+        assert_eq!(sibling.len(),usize::from(action=="KeepBoth"));
+        if let Some(copy)=sibling.first(){assert_eq!(fs::read(copy)?,data(33,128_007));}
+        if action=="KeepRemote" {
+            let saved=fs::read_dir(root.join(cloudsync::model::WORK))?.filter_map(|d|d.ok().map(|e|e.path()))
+                .find(|p|p.file_name().unwrap().to_string_lossy().starts_with("wps-conflict-")).unwrap();
+            assert_eq!(fs::read(saved.join("original"))?,data(33,128_007));
+        }
+        assert!(mock.errors().is_empty(),"{:?}",mock.errors());
+        eprintln!("Confirmed {action}, verified both endpoints and recovered bytes, no stale warning, clean detach.");
+        temp.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_ask_for_missing_item_and_restore_without_downloading() -> anyhow::Result<()> {
+        if !live() || !wps_repair_pipe::child("windows_cloud::wps_fod_ask_for_missing_item_and_restore_without_downloading") {
+            return Ok(());
+        }
+        use cloudsync::{cloud, sync_protocol::EventKind};
+        let mock = MockWps::start();
+        let folder = mock.add_folder(0, "Photos");
+        let bytes = data(73, 131_385);
+        let id = mock.add_file(folder, "photo.jpg", &bytes);
+        let mut temp = retained_cloud_status_temp();
+        eprintln!("Owned recovery fixture retained on failure: {}", temp.path().display());
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root)?;
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let dir = root.join("Team/Photos");
+        let file = dir.join("photo.jpg");
+        let root_id = cloud::file_id(&root)?;
+        anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        let mut watcher = WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener)?;
+        watcher.sync(true)?;
+        anyhow::ensure!(cloud::owned_root(&root)? && cloud::file_id(&root)? == root_id);
+        anyhow::ensure!(placeholder_clean(&file, "Team/Photos/photo.jpg") && cloud::placeholder_on_disk_bytes(&file)? == Some(0));
+        let before = mock.blob_body_downloads();
+        // Remove only the named fixture's own offline entry and empty parent.
+        fs::remove_file(&file)?;
+        anyhow::ensure!(fs::read_dir(&dir)?.next().is_none());
+        fs::remove_dir(&dir)?;
+        let missing = file.clone();
+        let mut offer = Value::Null;
+        let mut clicked = false;
+        let mut count = None;
+        wps_repair_pipe::watch(&mut watcher, &state, move |kind, v| {
+            match kind {
+                EventKind::SyncError => panic!("unexpected failure: {v}"),
+                EventKind::ProviderNotice if v["code"] == "repair-held-v1" => offer = v["payload"].clone(),
+                EventKind::SyncSummary => count = v["retained_remote_directories"].as_u64(),
+                EventKind::SyncLifecycle if v["event"] == "sync_ok" => {
+                    if clicked { assert_eq!(count, Some(0)); return true; }
+                    assert_eq!(count, Some(1));
+                    assert!(!missing.exists());
+                    assert_eq!(offer["items"][0]["path"], "Team/Photos");
+                    assert_eq!(offer["items"][0]["online"], true);
+                    wps_repair_pipe::signal("Restore", offer["signal"].as_str().unwrap());
+                    clicked = true;
+                }
+                _ => {}
+            }
+            false
+        });
+        let clean = placeholder_clean(&file, "Team/Photos/photo.jpg");
+        let on_disk = cloud::placeholder_on_disk_bytes(&file);
+        let reads = mock.blob_body_downloads() - before;
+        let commits = mock.commits().len();
+        let retained = mock.content(id);
+        watcher.detach()?;
+        drop(watcher);
+        anyhow::ensure!(cloud::file_id(&root)? == root_id && !cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        cloud::ensure_plain_tree(temp.path())?;
+        assert!(clean);
+        assert_eq!(on_disk?, Some(0));
+        assert_eq!((reads, commits), (0, 0));
+        assert_eq!(retained, bytes);
+        assert_eq!(fs::read(file)?, bytes);
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+        eprintln!("Confirmed fresh online-only entry, zero stored bytes, no transfer or commit, detached with original bytes.");
+        temp.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_directory_retention_preserves_hidden_child_and_settles_siblings() -> anyhow::Result<()> {
+        check_internal_index_recovery(true)
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    fn check_internal_index_recovery(retain_directory: bool) -> anyhow::Result<()> {
+        if !live() {
+            return Ok(());
+        }
+        use cloudsync::cloud;
+        let mock = MockWps::start();
+        let mut temp = retained_cloud_status_temp();
+        let hidden = retain_directory.then(|| {
+            let folder = mock.add_folder(0, "Protected");
+            mock.add_file(folder, ".keep", b"never delete this cloud child")
+        });
+        eprintln!("Owned internal-index fixture (retained on failure): {}", temp.path().display());
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root)?;
+        let state = root.join(cloudsync::model::WORK).join(cloudsync::model::INTERNAL_INDEX);
+        let ids = || -> anyhow::Result<_> {
+            Ok((cloud::file_id(temp.path())?, cloud::file_id(&root)?))
+        };
+        let initial = ids()?;
+        anyhow::ensure!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        let open = || WpsSync::open_owned_internal_drive_fixture(&temp, &mock.fixture_listener);
+        let mut sync = open()?;
+        sync.sync(true)?;
+        anyhow::ensure!(cloud::owned_root(&root)? && ids()? == initial);
+        let index_id = cloud::file_id(&state)?;
+        let originals = [
+            ("a-image.jpg", data(85, 11_518 * 1024)),
+            ("b-setup.exe", data(86, 150_003)),
+            ("c-setup.exe", data(87, 77_109)),
+        ];
+        let team = root.join("Team");
+        let folder = team.join("Protected");
+        if retain_directory {
+            // The selected local view is empty. Only the isolated fixture's
+            // own empty directory is removed, never a subtree.
+            anyhow::ensure!(fs::read_dir(&folder)?.next().is_none());
+            fs::remove_dir(&folder)?;
+        }
+        for (name, bytes) in &originals {
+            fs::write(team.join(name), bytes)?;
+        }
+        let image = team.join(originals[0].0);
+        lock(&mock.state).inconsistent_metadata_name = Some(originals[0].0.to_owned());
+        let interrupted = sync.sync(true);
+        let pending_with_directory = retain_directory.then(|| sync.sync(false));
+        let pending_upload_count = rusqlite::Connection::open(state.join("wps-sync.db"))?
+            .query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL", [],
+                |row| row.get::<_, i64>(0))?;
+        let held_flags = cloud::shell_read_sync_flags(&image);
+        let held_progress = cloud::shell_read_transfer_progress(&image);
+        let held_properties = cloud::shell_read_item_properties(&image);
+        let peer_commits = mock.commits();
+        let peers_clean = originals[1..].iter().all(|(name, _)| {
+            placeholder_clean(&team.join(name), &format!("Team/{name}"))
+        });
+        // A failed durable receipt belongs to the image only. Both independent
+        // EXE uploads must have completed as clean placeholders, with their
+        // real Shell status settled and no error, warning, transfer bit, or
+        // byte progress left behind.
+        let peer_shell = originals[1..].iter().map(|(name, _)| {
+            let path = team.join(name);
+            let flags = cloud::shell_read_sync_flags(&path);
+            let progress = cloud::shell_read_transfer_progress(&path);
+            let properties = cloud::shell_read_item_properties(&path);
+            (name, flags, progress, properties)
+        }).collect::<Vec<_>>();
+        drop(sync);
+        {
+            let mut st = lock(&mock.state);
+            st.inconsistent_metadata_name = None;
+            st.omit_current_sha1 = true;
+        }
+        anyhow::ensure!(ids()? == initial && cloud::file_id(&state)? == index_id);
+        let before = mock.blob_body_downloads();
+        let mut reopened = open()?;
+        let verified = reopened.sync(true);
+        let retained = retain_directory && !folder.exists()
+            && baseline_paths(&state).iter().any(|path| path == "Team/Protected");
+        if retained {
+            fs::create_dir(&folder)?;
+        }
+        lock(&mock.state).omit_current_sha1 = false;
+        let stable = reopened.sync(false);
+        let reads = mock.blob_body_downloads() - before;
+        let actual = mock.commits();
+        let unsettled_after_restart = rusqlite::Connection::open(state.join("wps-sync.db"))?
+            .query_row("SELECT COUNT(*) FROM wps_upload_revision WHERE confirmed_id IS NULL OR confirmed_ver IS NULL", [],
+                |row| row.get::<_, i64>(0))?;
+        let flags = cloud::shell_read_sync_flags(&image);
+        let clean = cloud::placeholder_at(&image, "Team/a-image.jpg");
+        let properties = cloud::shell_read_item_properties(&image);
+        let settled_peer_shell = originals[1..].iter().map(|(name, _)| {
+            let path = team.join(name);
+            let flags = cloud::shell_read_sync_flags(&path);
+            let progress = cloud::shell_read_transfer_progress(&path);
+            let properties = cloud::shell_read_item_properties(&path);
+            (name, flags, progress, properties)
+        }).collect::<Vec<_>>();
+        let settled_peers_clean = originals[1..].iter().all(|(name, _)| {
+            placeholder_clean(&team.join(name), &format!("Team/{name}"))
+        });
+        anyhow::ensure!(ids()? == initial && cloud::file_id(&state)? == index_id);
+        if let Err(error) = reopened.detach() {
+            anyhow::bail!("detach failed: {error:#}; first={interrupted:?}, recovery={verified:?}, next={stable:?}");
+        }
+        drop(reopened);
+        assert_eq!(ids()?, initial);
+        assert!(!cloud::owned_root(&root)? && !cloud::explorer_registered(&root)?);
+        cloud::ensure_plain_tree(temp.path())?;
+        let failure = interrupted.expect_err("contradictory metadata cannot confirm the image");
+        assert!(format!("{failure:#}").contains("metadata not exact (version)"), "{failure:#}");
+        assert_eq!(pending_upload_count, 1, "exactly the image upload receipt remains unconfirmed while siblings settle");
+        assert_eq!(unsettled_after_restart, 0, "receipt recovery after restart must settle without another upload");
+        assert_eq!(held_flags?.map(|f| f & (0x10 | 0x04)), Some(0x10));
+        assert_eq!(held_progress?, None);
+        let held_properties = held_properties?;
+        eprintln!("held receipt Shell state: {held_properties:?}");
+        match held_properties.provider_state {
+            Some(7) => assert!(held_properties.custom_states.is_empty(),
+                "primary native error must not have a duplicate badge: {held_properties:?}"),
+            // A newly created ordinary file may retain the system PENDING_UPLOAD
+            // state until it becomes a placeholder. Require the exact red ID 2
+            // badge in that case; the failure flags alone are not enough.
+            Some(4) => {
+                let [badge] = held_properties.custom_states.as_slice() else {
+                    anyhow::bail!("pending-upload primary state needs one exact red error badge: {held_properties:?}");
+                };
+                let desktop = std::env::current_exe()?.with_file_name("CloudSyncDesktop.exe");
+                let icon = if desktop.is_file() { "CloudSyncDesktop.exe,-232" } else { "imageres.dll,-98" };
+                anyhow::ensure!(badge.id == 2 && badge.value == "同步错误" && badge.icon_reference.ends_with(icon),
+                    "pending-upload state lacks the exact red error badge: {held_properties:?}");
+            }
+            state => anyhow::bail!("durably unconfirmed upload has unexpected primary Shell state {state:?}: {held_properties:?}"),
+        }
+        assert!(held_properties.transfer_progress.is_none(),
+            "durable receipt failure must not leave active byte progress: {held_properties:?}");
+        assert!(peers_clean, "the pending image must not block either sibling");
+        assert_eq!(peer_shell.len(), 2);
+        for (name, flags, progress, properties) in peer_shell {
+            let flags = flags?;
+            assert_eq!(flags.map(|f| f & (0x10 | 0x80 | 0x04)), Some(0), "{name}: sibling must have no error/warning/transfer flags");
+            assert_eq!(progress?, None, "{name}: sibling must not retain active byte progress");
+            let properties = properties?;
+            assert_eq!(properties.provider_state, Some(2), "{name}: sibling Shell provider state must be in sync");
+            assert!(properties.transfer_progress.is_none() && properties.custom_states.is_empty(),
+                "{name}: sibling must have neither active progress nor a warning/error badge: {properties:?}");
+        }
+        assert_eq!(peer_commits.len(), originals.len());
+        if let Some(child) = hidden {
+            let pending = pending_with_directory.unwrap().expect_err("receipt still inconsistent");
+            assert!(format!("{pending:#}").contains("metadata not exact (version)"), "{pending:#}");
+            let held = verified.expect_err("strict one-shot still reports the retained directory");
+            assert!(format!("{held:#}").contains("recursive remote directory deletion"), "{held:#}");
+            assert!(retained);
+            assert_eq!(mock.content(child), b"never delete this cloud child");
+        } else {
+            verified?;
+        }
+        stable?;
+        assert_eq!(actual, peer_commits, "restart must not issue another commit");
+        assert_eq!(reads, 1, "exactly one full readback for the missing checksum");
+        assert!(clean?.is_some());
+        assert_eq!(flags?.map(|f| f & (0x10 | 0x80 | 0x04)), Some(0));
+        let properties = properties?;
+        assert_eq!(properties.provider_state, Some(2));
+        assert!(properties.custom_states.is_empty() && properties.transfer_progress.is_none());
+        assert_eq!(settled_peer_shell.len(), 2);
+        for (name, flags, progress, properties) in settled_peer_shell {
+            assert_eq!(flags?.map(|f| f & (0x10 | 0x80 | 0x04)), Some(0), "{name}: recovery must leave no error/warning/transfer flags");
+            assert_eq!(progress?, None, "{name}: recovery must leave no active byte progress");
+            let properties = properties?;
+            assert_eq!(properties.provider_state, Some(2), "{name}: recovery/restart must leave sibling in sync");
+            assert!(properties.transfer_progress.is_none() && properties.custom_states.is_empty(),
+                "{name}: recovery must not leave a warning/error badge: {properties:?}");
+        }
+        assert!(settled_peers_clean, "both exe siblings remain clean placeholders after recovery and before detach");
+        for (name, bytes) in originals {
+            assert_eq!(fs::read(team.join(name))?, bytes);
+            let (id, _, _) = actual.iter().find(|(_, n, _)| n == name).expect("missing commit");
+            assert_eq!(mock.content(*id), bytes);
+        }
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+        temp.disable_cleanup(false);
+        Ok(())
+    }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[test]
+    fn wps_fod_live_observer_deletes_witnessed_items_but_reviews_offline_deletion() -> anyhow::Result<()> {
+        if !live() {
+            return Ok(());
+        }
+        use cloudsync::sync_protocol::EventKind;
+
+        let mock = MockWps::start();
+        let live_file_id = mock.add_file(0, "live-delete.exe", &data(121, 12_003));
+        let live_folder_id = mock.add_folder(0, "live-folder");
+        let live_child_id = mock.add_file(live_folder_id, "inside.exe", &data(122, 8_111));
+        let offline_id = mock.add_file(0, "offline-delete.txt", &data(123, 4_201));
+        let mut temp = retained_cloud_status_temp();
+        eprintln!("Owned live-delete fixture (retained on failure): {}", temp.path().display());
+        let (root, state) = upload_root(&temp);
+        let team = root.join("Team");
+        let file = team.join("live-delete.exe");
+        let folder = team.join("live-folder");
+        let offline = team.join("offline-delete.txt");
+
+        // Run the actual WPS watcher against only this listener and owned root.
+        // The first settled summary is the live observer's boundary: only then
+        // does this callback perform the two synthetic Explorer deletions.
+        let mut sync = open_upload(&temp, &mock, true);
+        let live_prompted = Arc::new(AtomicBool::new(false));
+        let callback_prompted = Arc::clone(&live_prompted);
+        let callback_error = Arc::new(Mutex::new(None::<String>));
+        let callback_error_state = Arc::clone(&callback_error);
+        let watched_file = file.clone();
+        let watched_folder = folder.clone();
+        let mut started = false;
+        let mut removed = BTreeSet::new();
+        wps_repair_pipe::watch(&mut sync, &state, move |kind, value| {
+            if kind == EventKind::SyncSummary && !started {
+                started = true;
+                if !(watched_file.exists() && watched_folder.join("inside.exe").exists()) {
+                    *callback_error_state.lock().unwrap() = Some("initial watcher pass did not materialize the live deletion targets".into());
+                    return true;
+                }
+                if let Err(error) = fs::remove_file(&watched_file).and_then(|()| fs::remove_dir_all(&watched_folder)) {
+                    *callback_error_state.lock().unwrap() = Some(format!("live fixture deletion failed: {error}"));
+                    return true;
+                }
+            }
+            if kind == EventKind::Activity && value["action"] == "removed" {
+                if let Some(path) = value["path"].as_str() {
+                    if matches!(path, "Team/live-delete.exe" | "Team/live-folder") {
+                        removed.insert(path.to_owned());
+                    }
+                }
+            }
+            if kind == EventKind::ProviderNotice && value["code"] == "repair-held-v1" {
+                if value["payload"]["items"].as_array().is_some_and(|items| items.iter().any(|item| {
+                    matches!(item["path"].as_str(), Some("Team/live-delete.exe" | "Team/live-folder"))
+                })) {
+                    callback_prompted.store(true, Ordering::SeqCst);
+                }
+            }
+            removed.len() == 2
+        });
+        sync.detach()?;
+        // Drop the exclusive index lease before simulating a fresh watcher
+        // process. CFAPI is detached, but the SQLite instance lock belongs to
+        // the still-live WpsSync value until it is dropped.
+        drop(sync);
+        if let Some(error) = callback_error.lock().unwrap().take() {
+            anyhow::bail!("{error}");
+        }
+        assert!(!file.exists() && !folder.exists(), "live observer deletion must remove the local targets");
+        assert!(offline.exists(), "unrelated offline candidate must remain local");
+        assert!(!live_prompted.load(Ordering::SeqCst), "live observer deletions must not open the missing-item review");
+        assert!(!mock.state.lock().unwrap().nodes.contains_key(&live_file_id));
+        assert!(!mock.state.lock().unwrap().nodes.contains_key(&live_folder_id));
+        assert!(!mock.state.lock().unwrap().nodes.contains_key(&live_child_id));
+        assert!(mock.state.lock().unwrap().nodes.contains_key(&offline_id),
+            "unrelated offline candidate must remain in WPS");
+        assert_eq!(lock(&mock.state).delete_requests, 2,
+            "one witnessed file and one witnessed folder are each submitted once");
+        assert!(!cloudsync::cloud::owned_root(&root)? && !cloudsync::cloud::explorer_registered(&root)?);
+        cloudsync::cloud::ensure_plain_tree(temp.path())?;
+
+        // This second deletion happens while the watcher is stopped. On a new
+        // watcher startup, absence alone must produce a reviewed repair offer;
+        // it must not replay a remote DELETE or drop the retained baseline.
+        fs::remove_file(&offline)?;
+        let mut reopened = open_upload(&temp, &mock, true);
+        let reviewed = Arc::new(Mutex::new(BTreeSet::new()));
+        let callback_reviewed = Arc::clone(&reviewed);
+        wps_repair_pipe::watch(&mut reopened, &state, move |kind, value| {
+            if kind == EventKind::ProviderNotice && value["code"] == "repair-held-v1" {
+                if let Some(items) = value["payload"]["items"].as_array() {
+                    for item in items {
+                        if item["path"] == "Team/offline-delete.txt" {
+                            callback_reviewed.lock().unwrap().insert("Team/offline-delete.txt".to_owned());
+                        }
+                    }
+                }
+                return callback_reviewed.lock().unwrap().contains("Team/offline-delete.txt");
+            }
+            false
+        });
+        assert!(reviewed.lock().unwrap().contains("Team/offline-delete.txt"), "offline deletion startup must ask for review");
+        assert!(lock(&mock.state).nodes.contains_key(&offline_id), "offline deletion must not be sent to WPS before review");
+        assert!(baseline_paths(&state).iter().any(|path| path == "Team/offline-delete.txt"),
+            "offline deletion must retain its prior baseline for review");
+        reopened.detach()?;
+        assert!(!cloudsync::cloud::owned_root(&root)? && !cloudsync::cloud::explorer_registered(&root)?);
+        cloudsync::cloud::ensure_plain_tree(temp.path())?;
+        assert!(mock.errors().is_empty(), "{:?}", mock.errors());
+        temp.disable_cleanup(false);
+        Ok(())
     }
 
     #[test]
@@ -3046,4 +4896,9 @@ mod windows_cloud {
         assert_eq!(fs::read(&while_paused).unwrap(), paused_remote_bytes);
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
+
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    include!("support/wps_large_progress.rs");
+    #[cfg(feature = "owned-wps-loopback-fixture")]
+    include!("support/wps_hydration_progress.rs");
 }

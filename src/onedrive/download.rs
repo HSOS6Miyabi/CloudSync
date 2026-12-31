@@ -99,6 +99,21 @@ impl Drive {
             );
             // Release the Graph connection back to the pool before streaming content.
             drop(response);
+            // Graph authorizes a single version. Only the independent storage
+            // requests receive Range, and they never carry Graph credentials.
+            if !partial && crate::transfer::threads_for(item.size)>1 {
+                let mut verified=VerifyingWriter::new(out,&hashes);
+                if crate::transfer::try_http_ranges(item.size, |start,stop|{
+                    self.http.external_stream(Method::GET,url.as_str(),|r|{
+                        r.header(header::ACCEPT_ENCODING,"identity")
+                            .header(header::RANGE,format!("bytes={start}-{stop}"))
+                    })
+                }, |bytes|Ok(verified.write_all(bytes)?))? {
+                    verified.finish()?;
+                    self.check_download_version(item)?;
+                    return Ok(());
+                }
+            }
             self.http.external_stream(Method::GET, url.as_str(), |r| {
                 let r = r.header(header::ACCEPT_ENCODING, "identity");
                 if partial {

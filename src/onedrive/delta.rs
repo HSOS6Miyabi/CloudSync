@@ -14,15 +14,34 @@ const MAX_DELTA_PAGES: usize = 10_000;
 pub(super) struct Snapshot {
     pub(super) cursor: String,
     pub(super) items: BTreeMap<String, Item>,
+    // Physical Graph names remain in items. Store only confirmed aliases.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) logical_names: BTreeMap<String,String>,
     #[serde(default)]
     pub(super) resync_upload: bool,
     /// Baseline paths deleted remotely while `delete_local == false` and
     /// retained without resurrecting them back to OneDrive.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) retained_remote_missing: BTreeSet<String>,
+    // Delta inventory advances while a review is pending. Keep the last
+    // paired cloud version separate so the next scan cannot mistake an
+    // unaccepted remote edit for the baseline and upload over it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) review_base: BTreeMap<String, Item>,
 }
 
 impl Snapshot {
+    pub(super) fn map_file_names(&mut self, prior:Option<&Snapshot>)->Result<()> {
+        for item in self.items.values().filter(|v| !v.folder) {
+            let previous = prior.and_then(|old| old.items.get(&item.id)
+                .filter(|p| !p.folder && p.name==item.name)
+                .map(|p|old.logical_names.get(&p.id).unwrap_or(&p.name).as_str()));
+            let logical=crate::extension_rules::project_leaf(&item.name,false,previous)?;
+            if logical!=item.name { self.logical_names.insert(item.id.clone(),logical.to_owned()); }
+        }
+        Ok(())
+    }
+
     pub(super) fn paths(&self, root_id: &str) -> Result<BTreeMap<String, Item>> {
         let mut children: HashMap<&str, Vec<&Item>> = HashMap::new();
         for (id, item) in &self.items {
@@ -38,11 +57,15 @@ impl Snapshot {
         while let Some((id, prefix)) = stack.pop() {
             let mut names = HashSet::new();
             for child in children.remove(id).into_iter().flatten() {
+                let name=self.logical_names.get(&child.id).unwrap_or(&child.name);
+                validate_name(name)?;
+                ensure!(crate::extension_rules::bound_leaf(name,&child.name,child.folder),
+                    "invalid OneDrive filename binding");
                 ensure!(
-                    names.insert(child.name.to_lowercase()),
+                    names.insert(name.to_lowercase()),
                     "OneDrive name collision"
                 );
-                let path = format!("{prefix}{}", child.name);
+                let path = format!("{prefix}{name}");
                 if child.folder {
                     stack.push((&child.id, format!("{path}/")));
                 }
@@ -299,6 +322,8 @@ impl Drive {
                     items,
                     resync_upload,
                     retained_remote_missing: BTreeSet::new(),
+                    review_base: BTreeMap::new(),
+                    logical_names: BTreeMap::new(),
                 });
             }
             ensure!(previous.is_some(), "incomplete OneDrive enumeration");
@@ -332,6 +357,8 @@ mod tests {
                 .context("needs full listing")?,
             resync_upload: false,
             retained_remote_missing: BTreeSet::new(),
+                    review_base: BTreeMap::new(),
+                    logical_names: BTreeMap::new(),
         })
     }
 

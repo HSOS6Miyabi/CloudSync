@@ -177,7 +177,11 @@ impl Mounted{
     fn refresh_session(&self)->Result<()>{
         let next=Session::reopen(&self.session,&self.config,Some(&self.w.state.join("restic-cache")))?;
         ensure!(next.repository_id()==self.repository,"repository replaced");
-        *self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?=next;
+        let old={
+            let mut current=self.session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+            std::mem::replace(&mut *current,next)
+        };
+        drop(old); // Never wait for lock cleanup while holding the session.
         Ok(())
     }
     fn protect(&self,snapshot:&str)->Result<()>{
@@ -208,6 +212,7 @@ impl Mounted{
         // Excluded remote versions remain protected even after the local
         // placeholder is converted to an ordinary file or omitted from backup.
         let rules=Rules::read(&self.w.state)?;
+        let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         let mut q=self.db.db.prepare("SELECT path,reference FROM restic_files WHERE kind='file' AND reference IS NOT NULL")?;
         let mut rows=q.query([])?;
         while let Some(row)=rows.next()?{
@@ -287,6 +292,7 @@ impl Mounted{
     /// never replaced. A conflict leaves the prior head and files recoverable.
     fn apply(&self,head:&Head,adopt:bool)->Result<()>{
         let rules=Rules::read(&self.w.state)?;
+        let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         let emit_activities=adopt||self.head()?.is_some();
         let activity_now=||std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let mut directories=std::collections::BTreeMap::<String,String>::new();
@@ -367,7 +373,7 @@ impl Mounted{
                         }
                         Self::remember_in(&t,&p,"file",Some(&next))?;
                         if emit_activities&&previous.as_ref().is_none_or(|r|r.content_id!=next.content_id||r.size!=next.size){
-                            crate::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{"downloaded"},crate::sync_protocol::ItemKind::File,next.size,activity_now());
+                            crate::sync_protocol::emit_activity(&p,if adopt{"uploaded"}else{crate::sync_protocol::CLOUD_ENTRY_SYNCED},crate::sync_protocol::ItemKind::File,next.size,activity_now());
                         }
                     }else if adopt{
                         // The file was removed after the snapshot. Never recreate it
@@ -380,7 +386,7 @@ impl Mounted{
                         self.provider().create(&target,&next,v.modified)?;
                         Self::remember_in(&t,&p,"file",Some(&next))?;
                         if emit_activities{
-                            crate::sync_protocol::emit_activity(&p,"downloaded",crate::sync_protocol::ItemKind::File,next.size,activity_now());
+                            crate::sync_protocol::emit_activity(&p,crate::sync_protocol::CLOUD_ENTRY_SYNCED,crate::sync_protocol::ItemKind::File,next.size,activity_now());
                         }
                     }
                     Ok(())
@@ -451,7 +457,7 @@ impl Mounted{
             for (name,key) in directories.into_iter().rev(){
                 if key.is_empty(){continue}
                 if let Ok(path)=self.w.path(&name){
-                    let _=cloud::mark_synced_directory(&path,&key);
+                    if let Some(provider)=&self.provider{let _=provider.directories.settle(&name,&path,&key);}
                 }
             }
         }
@@ -552,6 +558,7 @@ impl Mounted{
     }
     fn policy(&self,mode:Scan)->Result<()>{
         let rules=Rules::read(&self.w.state)?;
+        let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         self.policy_with_rules(mode,&rules)
     }
     fn policy_with_rules(&self,mode:Scan,rules:&Rules)->Result<()>{
@@ -580,6 +587,7 @@ impl Mounted{
     // or changed rule leaves the persisted marker pending across restarts.
     fn reconcile_deferred_availability(&self)->Result<String>{
         let rules=Rules::read(&self.w.state)?;
+        let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         let checked=serde_json::to_string(&rules)?;
         self.w.verify()?;
         self.restore_reincluded(&rules)?;
@@ -621,7 +629,7 @@ impl Mounted{
                 if let Ok(m)=fs::symlink_metadata(&path){
                     if m.is_dir()&&!m.file_type().is_symlink(){
                         let key=model::file_key(&path,&m);
-                        if !key.is_empty(){let _=cloud::mark_synced_directory(&path,&key);}
+                        if let Some(provider)=self.provider.as_ref().filter(|_|!key.is_empty()){let _=provider.directories.settle(&name,&path,&key);}
                     }
                 }
             }
@@ -636,6 +644,7 @@ impl Mounted{
         ensure!(!pending,"resolve the pending remote change before publishing a snapshot");
         self.provider().status(1);
         let rules=Rules::read(&self.w.state)?;
+        let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         self.restore_reincluded(&rules)?;
         let head=self.head()?;
         #[cfg(windows)]
@@ -695,7 +704,9 @@ impl Mounted{
         crate::sync_protocol::emit_detach_ok();Ok(())
     }
     pub fn run(&mut self,policy:Policy,remote_check:Duration)->Result<()>{
-        let (tx,rx)=std::sync::mpsc::sync_channel(1);
+        use crate::transfer::{Capabilities,Method};
+        Capabilities{files:false,upload:Method::Archive,download:Method::Archive}.publish();
+        let (tx,mut rx)=crate::observer::wake_channel();
         let signal=tx.clone();
         let mut observer=match Observer::start(&self.w.root,move||{let _=signal.try_send(());}){
             Ok(o)=>Some(o),
@@ -734,13 +745,13 @@ impl Mounted{
                     crate::sync_protocol::emit_detach_error("Repository startup recovery is pending; resume syncing and retry after recovery");
                 }
                 if observation.paused{
-                    let _=rx.recv_timeout(Duration::from_secs(1));continue;
+                    rx.wait(Duration::from_secs(1));continue;
                 }
                 if let Err(error)=self.attach(None,"workspace"){
                     crate::sync_protocol::emit_sync_error(&format!("repository startup recovery deferred: {error:#}"));
-                    let _=rx.recv_timeout(Duration::from_secs(1));continue;
+                    rx.wait(Duration::from_secs(1));continue;
                 }
-                if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){let _=rx.recv_timeout(Duration::from_secs(1));continue;}
+                if self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed){rx.wait(Duration::from_secs(1));continue;}
                 mark_restic_availability_deferred(&self.db.db)?;
                 pending.changed(Instant::now());
             }
@@ -766,7 +777,7 @@ impl Mounted{
             if !observation.reject_new_fetch&&restic_availability_deferred(&self.db.db)?{
                 match self.reconcile_deferred_availability(){
                     Ok(checked)=>{rules=checked;last_verify=now;last_pins=now;pending.changed(now);}
-                    Err(error)=>{eprintln!("Availability reconciliation deferred: {error:#}");let _=rx.recv_timeout(Duration::from_secs(1));continue;}
+                    Err(error)=>{eprintln!("Availability reconciliation deferred: {error:#}");rx.wait(Duration::from_secs(1));continue;}
                 }
             }
             if !observation.reject_new_fetch&&last_compact.elapsed()>=Duration::from_secs(3600){
@@ -790,7 +801,7 @@ impl Mounted{
                 else{Scan::Unchanged};
             let mode=match crate::backup_changes::observe(&self.w,&self.db,requested,true){
                 Ok(mode)=>mode,
-                Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}crate::sync_protocol::emit_sync_error(&format!("{error:#}"));let _=rx.recv_timeout(Duration::from_secs(1));continue}
+                Err(error)=>{if let Some(observer)=&observer{observer.invalidate();}crate::sync_protocol::emit_sync_error(&format!("{error:#}"));rx.wait(Duration::from_secs(1));continue}
             };
             if !matches!(mode,Scan::Unchanged){
                 if fallback_due{
@@ -822,11 +833,11 @@ impl Mounted{
             if !late_observation.paused&&!restic_availability_deferred(&self.db.db)?{
                 let refresh_pending:bool=refresh_pending(&self.db.db)?;
                 if refresh_pending||!remote_check.is_zero()&&last_remote.elapsed()>=remote_check{
-                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));last_remote=now;let _=rx.recv_timeout(Duration::from_secs(1));continue}}
+                    match self.refresh(){Ok(_)=>{},Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));last_remote=now;rx.wait(Duration::from_secs(1));continue}}
                     last_remote=now;
                 }
                 if pending.due(now){
-                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));let _=rx.recv_timeout(Duration::from_secs(1));continue}}
+                    if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));rx.wait(Duration::from_secs(1));continue}}
                     pending.attempted(now);
                     match self.commit_changes(crate::backup_changes::pending(&self.db)?){
                         Ok(())=>{crate::backup_changes::complete(&self.db)?;pending.completed();fallback_dirty=false;crate::sync_protocol::emit_sync_ok();}
@@ -834,7 +845,7 @@ impl Mounted{
                     }
                 }
             }
-            let _=rx.recv_timeout(Duration::from_secs(1));
+            rx.wait(Duration::from_secs(1));
         }
     }
 }

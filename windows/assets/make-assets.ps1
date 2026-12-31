@@ -160,103 +160,61 @@ function New-VerbIcon([int]$Size,[string]$Kind,[string]$Theme){
     $canvas=$Size*6
     $big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g=[Drawing.Graphics]::FromImage($big);$g.Clear([Drawing.Color]::Transparent);$g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $g.ScaleTransform([single]($canvas/256.0),[single]($canvas/256.0))
     $ink=if($Theme -eq 'dark'){[Drawing.Color]::FromArgb(236,237,239)}else{[Drawing.Color]::FromArgb(37,43,49)}
-    # Resource 202 also supplies the included-in-sync badge.
     if($Kind -eq 'include' -and $Theme -eq 'light'){
         $ink=[Drawing.ColorTranslator]::FromHtml($ExplorerInk.include)
     }
-    $Style='A'
-        $stroke=if($Size -le 20){2.15*256/24}elseif($Style -eq 'A'){20}else{19}
-        if($Kind -in @('include','exclude')){
-            $g.ResetTransform()
-            $edge=52-$stroke/2
-            Set-ExplorerBounds $g $canvas $edge $edge (152+$stroke) (152+$stroke)
-        }
-        $pen=Pen $ink $stroke
-        $fill=[Drawing.SolidBrush]::new($ink)
-        try {
-            switch($Kind){
-                'exclude' {
-                    if($Style -eq 'A'){$g.DrawEllipse($pen,52,52,152,152);$g.DrawLine($pen,90,128,166,128)}
-                    else{$doc=Round-Box 57 44 142 172 19;try{$g.DrawPath($pen,$doc)}finally{$doc.Dispose()};$g.DrawLine($pen,88,133,168,133)}
-                }
-                'include' {
-                    if($Style -eq 'A'){$g.DrawEllipse($pen,52,52,152,152)}
-                    else{$doc=Round-Box 57 44 142 172 19;try{$g.DrawPath($pen,$doc)}finally{$doc.Dispose()}}
-                    $g.DrawLine($pen,90,128,166,128);$g.DrawLine($pen,128,90,128,166)
-                }
-                'history' {
-                    # Fluent history clock with an open arc and a rewind arrow.
-                    if($Style -eq 'A'){$g.DrawArc($pen,54,54,148,148,208,295)}
-                    else{$g.DrawArc($pen,56,52,148,148,198,315)}
-                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 47 85),(Pt 47 131),(Pt 91 131)))
-                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 126 84),(Pt 126 131),(Pt 158 151)))
-                }
-                {$_ -eq 'mount' -or $_ -eq 'unmount'} {
-                    # Use the same drive outline; opposing arrows distinguish the commands.
-                    $g.ResetTransform()
-                    $g.ScaleTransform([single]($canvas/24.0),[single]($canvas/24.0))
-                    $pairStroke=if($Size -le 20){2.15}else{1.85}
-                    $pairPen=Pen $ink $pairStroke
-                    $drive=Round-Box 4.3 13.4 15.4 6 1.4
-                    try {
-                        $g.DrawPath($pairPen,$drive)
-                        $g.FillEllipse($fill,[single]7,[single]15.72,[single]1.4,[single]1.4)
-                        if($Kind -eq 'mount'){
-                            $g.DrawLine($pairPen,[single]12,[single]10.35,[single]12,[single]4.1)
-                            $g.DrawLines($pairPen,[Drawing.PointF[]]@((Pt 8.85 7.12),(Pt 12 4.1),(Pt 15.15 7.12)))
-                        }else{
-                            $g.DrawLine($pairPen,[single]12,[single]4.05,[single]12,[single]10.3)
-                            $g.DrawLines($pairPen,[Drawing.PointF[]]@((Pt 8.85 7.28),(Pt 12 10.3),(Pt 15.15 7.28)))
-                        }
-                    }finally{$drive.Dispose();$pairPen.Dispose()}
-                }
-                'open' {
-                    $folder=[Drawing.Drawing2D.GraphicsPath]::new()
-                    $folder.AddLines([Drawing.PointF[]]@((Pt 43 66),(Pt 104 66),(Pt 126 89),(Pt 209 89),(Pt 209 190),(Pt 43 190),(Pt 43 66)));$folder.CloseFigure()
-                    if($Style -eq 'A'){
-                        $g.DrawPath($pen,$folder)
-                        $g.DrawLine($pen,87,140,170,140)
-                        $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 145 112),(Pt 171 140),(Pt 145 168)))
-                    }else{
-                        $g.DrawPath($pen,$folder)
-                        $front=[Drawing.Drawing2D.GraphicsPath]::new()
-                        $front.AddLines([Drawing.PointF[]]@((Pt 57 130),(Pt 226 130),(Pt 204 188),(Pt 43 188),(Pt 57 130)));$front.CloseFigure()
-                        $g.FillPath($fill,$front);$front.Dispose()
-                    }
-                    $folder.Dispose()
-                }
-                'pin' {
-                    if($Style -eq 'A'){
-                        $g.RotateTransform(-23,[Drawing.Drawing2D.MatrixOrder]::Prepend)
-                        # Rotation around normalized centre via combined reset.
-                        $g.ResetTransform();$g.ScaleTransform([single]($canvas/256.0),[single]($canvas/256.0))
-                    }
-                    $g.TranslateTransform(128,128);$g.RotateTransform(-26);$g.TranslateTransform(-128,-128)
-                    $pin=[Drawing.Drawing2D.GraphicsPath]::new()
-                    $pin.AddLines([Drawing.PointF[]]@((Pt 91 57),(Pt 165 57),(Pt 151 118),(Pt 181 147),(Pt 181 163),(Pt 75 163),(Pt 75 147),(Pt 105 118),(Pt 91 57)));$pin.CloseFigure()
-                    if($Style -eq 'A'){$g.DrawPath($pen,$pin)}else{$g.FillPath($fill,$pin)}
-                    $g.DrawLine($pen,128,164,128,213);$pin.Dispose()
-                }
-                'preprocessor' {
-                    $g.ResetTransform()
-                    $g.ScaleTransform([single]($canvas/24.0),[single]($canvas/24.0))
-                    $pStroke=if($Size -le 20){2.15}else{1.85}
-                    $pPen=Pen $ink $pStroke
-                    try {
-                        $g.DrawLine($pPen,[single]4.2,[single]7,[single]19.8,[single]7)
-                        $g.FillEllipse($fill,[single]8.2,[single]4.8,[single]4.4,[single]4.4)
-                        $g.DrawLine($pPen,[single]4.2,[single]12,[single]19.8,[single]12)
-                        $g.FillEllipse($fill,[single]13.2,[single]9.8,[single]4.4,[single]4.4)
-                        $g.DrawLine($pPen,[single]4.2,[single]17,[single]19.8,[single]17)
-                        $g.FillEllipse($fill,[single]6.8,[single]14.8,[single]4.4,[single]4.4)
-                    } finally { $pPen.Dispose() }
-                }
-                default{throw 'Unknown Fluent glyph'}
+    # All verbs use the same 2..22 centreline box, including the pen's
+    # round caps. Explorer supplies its own padding in both menu hosts.
+    $stroke=if($Size -le 20){2.4}else{2.2}
+    $edge=2-$stroke/2
+    Set-ExplorerBounds $g $canvas $edge $edge (20+$stroke) (20+$stroke)
+    $pen=Pen $ink $stroke
+    $fill=[Drawing.SolidBrush]::new($ink)
+    try {
+        switch($Kind){
+            {$_ -in @('include','exclude')} {
+                $g.DrawEllipse($pen,2,2,20,20)
+                $g.DrawLine($pen,7,12,17,12)
+                if($Kind -eq 'include'){$g.DrawLine($pen,12,7,12,17)}
             }
-        }finally{$pen.Dispose();$fill.Dispose()}
-
+            'history' {
+                $g.DrawArc($pen,2,2,20,20,192,312)
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 2 4),(Pt 2 10),(Pt 8 10)))
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 12 6),(Pt 12 12),(Pt 16 15)))
+            }
+            {$_ -in @('mount','unmount')} {
+                $drive=Round-Box 2 15 20 7 2
+                try{$g.DrawPath($pen,$drive)}finally{$drive.Dispose()}
+                $g.FillEllipse($fill,[single]5,[single]17.45,[single]2.1,[single]2.1)
+                $g.DrawLine($pen,12,2,12,11)
+                if($Kind -eq 'mount'){
+                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.5 6.5),(Pt 12 2),(Pt 16.5 6.5)))
+                }else{
+                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.5 6.5),(Pt 12 11),(Pt 16.5 6.5)))
+                }
+            }
+            'open' {
+                $g.DrawPolygon($pen,[Drawing.PointF[]]@((Pt 2 2),(Pt 9 2),(Pt 12 5),(Pt 22 5),(Pt 22 22),(Pt 2 22)))
+                $g.DrawLine($pen,7,13,17,13)
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 13 9),(Pt 17 13),(Pt 13 17)))
+            }
+            'pin' {
+                # Diagonal thumbtack. Both tips touch the common optical box.
+                $g.DrawPolygon($pen,[Drawing.PointF[]]@((Pt 14 2),(Pt 22 10),(Pt 20 12),(Pt 18 12),(Pt 14 16),(Pt 14 20),(Pt 4 10),(Pt 8 10),(Pt 12 6),(Pt 12 4)))
+                $g.DrawLine($pen,9,15,2,22)
+            }
+            'preprocessor' {
+                $radius=2.7
+                $row=2+$radius-$stroke/2
+                foreach($knob in @((Pt 9 $row),(Pt 17 12),(Pt 7 (24-$row)))){
+                    $g.DrawLine($pen,[single]2,$knob.Y,[single]22,$knob.Y)
+                    $g.FillEllipse($fill,[single]($knob.X-$radius),[single]($knob.Y-$radius),[single](2*$radius),[single](2*$radius))
+                }
+            }
+            default{throw 'Unknown Fluent glyph'}
+        }
+    }finally{$pen.Dispose();$fill.Dispose()}
     $g.Dispose()
     $bmp=[Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $tg=[Drawing.Graphics]::FromImage($bmp);$tg.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic;$tg.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
@@ -317,8 +275,8 @@ function New-StateIcon([string]$State,[int]$Size){
       'synced'          { '#13894E' }
       'syncing'         { '#0067C0' }
       'paused'          { '#D97706' }
-      'conflict'        { '#EA580C' }
-      'retry'           { '#E07000' }
+      'conflict'        { '#D6A100' }
+      'retry'           { '#D6A100' }
       'permanent-error' { '#C42B1C' }
       'excluded'        { '#64748B' }
       'offline'         { '#576577' }
@@ -435,7 +393,42 @@ function Set-ExplorerBounds($g,$canvas,$x,$y,$width,$height){
     $g.ScaleTransform([single]($canvas/$width),[single]($canvas/$height))
     $g.TranslateTransform([single](-$x),[single](-$y))
 }
+# Some Explorer views show a transfer glyph without the native progress bar.
+# The optional second status slot uses an up arrow and a horizontal meter.
+function New-UploadProgressIcon([int]$Step,[int]$Size){
+    if($Step -lt 0 -or $Step -gt 10){throw "Invalid upload progress resource"}
+    $canvas=$Size*6
+    $big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g=[Drawing.Graphics]::FromImage($big)
+    $arrow=EPen '#0078D4' 2.4
+    $track=EPen '#97A4B5' 5
+    $bar=EPen '#0078D4' 5
+    try{
+        $g.Clear([Drawing.Color]::Transparent)
+        $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        Set-ExplorerBounds $g $canvas 0 0 20 20
+        ELine $g $arrow @((EPoint 4.8 6.4),(EPoint 10 1.2),(EPoint 15.2 6.4))
+        ELine $g $arrow @((EPoint 10 1.3),(EPoint 10 11.4))
+        ELine $g $track @((EPoint 2.5 17.5),(EPoint 17.5 17.5))
+        # The first band is published only after the first actual byte.
+        # Keep a visible start marker at small sizes, with the exact value
+        # supplied separately in the Shell property.
+        $extent=if($Step -eq 0){1.2}else{$Step*2}
+        $g.SetClip([Drawing.RectangleF]::new(0,14,$extent,6))
+        ELine $g $bar @((EPoint 2.5 17.5),(EPoint 17.5 17.5))
+        $image=[Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $out=[Drawing.Graphics]::FromImage($image)
+        try{
+            $out.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $out.DrawImage($big,0,0,$Size,$Size)
+            return $image
+        }finally{$out.Dispose()}
+    }finally{$bar.Dispose();$track.Dispose();$arrow.Dispose();$g.Dispose();$big.Dispose()}
+}
+
 function New-ExplorerStateIcon([string]$Kind,[int]$Size){
+ if($Kind -eq 'retry'){ $Kind='conflict' }
  $canvas=$Size*6;$big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb);$g=[Drawing.Graphics]::FromImage($big);$g.Clear([Drawing.Color]::Transparent)
  $g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
  switch($Kind){
@@ -443,14 +436,13 @@ function New-ExplorerStateIcon([string]$Kind,[int]$Size){
   'syncing'{Set-ExplorerBounds $g $canvas 1.675 2.975 16.65 14.05}
   default{Set-ExplorerBounds $g $canvas 1.425 1.425 17.15 17.15}
  }
- $color=switch($Kind){'excluded'{$ExplorerInk.excluded}'permanent-error'{'#CF4551'}'conflict'{'#B5840B'}'syncing'{'#2584CF'}'synced'{'#258854'}'retry'{'#5D7C99'}default{'#737E8A'}}
+ $color=switch($Kind){'excluded'{$ExplorerInk.excluded}'permanent-error'{'#CF4551'}'conflict'{'#C79808'}'syncing'{'#2584CF'}'synced'{'#258854'}default{'#737E8A'}}
  $p=EPen $color
  try{
  switch($Kind){
   'excluded'{ECircle $g $p;ELine $g $p @((EPoint 6 10),(EPoint 14 10))}
   'permanent-error'{ECircle $g $p;ELine $g $p @((EPoint 6.7 6.7),(EPoint 13.3 13.3));ELine $g $p @((EPoint 13.3 6.7),(EPoint 6.7 13.3))}
   'conflict'{ELine $g $p @((EPoint 10 2.5),(EPoint 18.1 17.1),(EPoint 1.9 17.1),(EPoint 10 2.5));ELine $g $p @((EPoint 10 7.2),(EPoint 10 11.8));$b=[Drawing.SolidBrush]::new((EColor $color));try{$g.FillEllipse($b,9.15,13.1,1.7,1.7)}finally{$b.Dispose()}}
-  'retry'{ECircle $g $p;ELine $g $p @((EPoint 10 5.7),(EPoint 10 10.3),(EPoint 13.3 12.5))}
   'syncing'{ELine $g $p @((EPoint 2.5 7),(EPoint 17.5 7));ELine $g $p @((EPoint 14.2 3.8),(EPoint 17.5 7),(EPoint 14.2 10.2));ELine $g $p @((EPoint 17.5 13),(EPoint 2.5 13));ELine $g $p @((EPoint 5.8 9.8),(EPoint 2.5 13),(EPoint 5.8 16.2))}
   'paused'{ECircle $g $p;ELine $g $p @((EPoint 7.6 6.1),(EPoint 7.6 13.9));ELine $g $p @((EPoint 12.4 6.1),(EPoint 12.4 13.9))}
   'synced'{ECircle $g $p;ELine $g $p @((EPoint 5.8 10),(EPoint 9 13.1),(EPoint 14.2 7.6))}
@@ -465,7 +457,7 @@ function New-ExplorerStateIcon([string]$Kind,[int]$Size){
 # They are assets only: their existence does not mean a particular file is transformed.
 function New-ProcessorIcon([string]$Kind,[int]$Size) {
     if ($Kind -notin @('crypt','compress','pack','preview')) { throw "Unknown processor icon: $Kind" }
-    if ($Size -notin @(16,20,24,32,48,64,128,256)) { throw "Unsupported icon size: $Size" }
+    if ($Size -notin @(16,20,24,28,32,40,48,64,128,256)) { throw "Unsupported icon size: $Size" }
     $box={param([Drawing.Graphics]$graphics,[Drawing.Pen]$outline,[single]$x,[single]$y,[single]$w,[single]$h,[single]$r)
         $q=Round-Box $x $y $w $h $r
         try{$graphics.DrawPath($outline,$q)}finally{$q.Dispose()}
@@ -543,13 +535,13 @@ function Assert-ExplorerBounds([Drawing.Bitmap]$Image,[string]$Name){
 }
 
 function Write-IconSet([string]$Name,[string]$Kind) {
-    $sizes=@(16,20,24,32,48,64,128,256)
+    $sizes=@(16,20,24,28,32,40,48,64,128,256)
     $images=@()
     foreach($size in $sizes){
-        $bitmap=if($Kind -eq 'app'){New-CloudIcon $size}elseif($Kind.StartsWith('state:')){New-StateIcon $Kind.Substring(6) $size}elseif($Kind.StartsWith('explorer:')){New-ExplorerStateIcon $Kind.Substring(9) $size}elseif($Kind.StartsWith('processor:')){New-ProcessorIcon $Kind.Substring(10) $size}else{$verb=$Kind.Split(':');New-VerbIcon $size $verb[0] $verb[1]}
+        $bitmap=if($Kind -eq 'app'){New-CloudIcon $size}elseif($Kind.StartsWith('state:')){New-StateIcon $Kind.Substring(6) $size}elseif($Kind.StartsWith('explorer:upload-')){New-UploadProgressIcon ([int]$Kind.Substring(16)) $size}elseif($Kind.StartsWith('explorer:')){New-ExplorerStateIcon $Kind.Substring(9) $size}elseif($Kind.StartsWith('processor:')){New-ProcessorIcon $Kind.Substring(10) $size}else{$verb=$Kind.Split(':');New-VerbIcon $size $verb[0] $verb[1]}
         $ms=[IO.MemoryStream]::new()
         try{
-            if($Kind -match '^(explorer:|processor:|include:|exclude:)'){
+            if($Kind -match '^(explorer:|processor:)|:(light|dark)$'){
                 Assert-ExplorerBounds $bitmap $Name
             }
             $bitmap.Save($ms,[Drawing.Imaging.ImageFormat]::Png);$images+=,$ms.ToArray()}finally{$ms.Dispose();$bitmap.Dispose()}
@@ -582,6 +574,9 @@ foreach($state in @('excluded','permanent-error','conflict','retry','syncing','p
 
 foreach($state in @('excluded','permanent-error','conflict','retry','syncing','paused','synced','offline')){
     Write-IconSet "explorer-state-$state.ico" "explorer:$state"
+}
+foreach($step in 0..10){
+    Write-IconSet "explorer-upload-$step.ico" "explorer:upload-$step"
 }
 
 foreach($processor in @('crypt','compress','pack','preview')){

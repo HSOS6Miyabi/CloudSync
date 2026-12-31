@@ -48,7 +48,7 @@ impl ManagedThumbnailJob{
     }
     pub(crate) async fn run<T:Send+'static>(&self,work:impl FnOnce()->T+Send+'static)->Result<T,tokio::task::JoinError>{
         let permit=self.permit.clone();
-        tokio::task::spawn_blocking(move||{let _permit=permit;work()}).await
+        crate::transfer::dispatch::indexed(move||{let _permit=permit;work()}).await
     }
 }
 #[cfg(test)]
@@ -134,7 +134,7 @@ impl SharedIndexLease{
             let exists=match fs::symlink_metadata(&p){Ok(_)=>true,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
                 Err(e)=>return Err(e.into())};
             let expected=header[18]==2&&suffix!="-journal";
-            ensure!(exists==expected,"shared SQLite sidecar set unavailable; no reader bootstrap");
+            ensure!(exists==expected,crate::index::SharedOwnerPending);
             if exists{held.push(Self::open(&p)?);}
         }
         self.verify()?;Ok(held)
@@ -154,14 +154,84 @@ impl SharedIndexLease{
         Ok(())
     }
 }
+// Only coarse, non-secret outcomes cross the media process boundary.
+// Never use an error string or an untrusted path to authorize a retry.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
+pub enum WpsMediaHold {
+    Waiting=81,
+    Recovery=82,
+    Changed=83,
+    Identity=84,
+    Limit=85,
+    Unavailable=86,
+}
+impl std::fmt::Display for WpsMediaHold {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"WPS media snapshot unavailable ({self:?})")
+    }
+}
+impl std::error::Error for WpsMediaHold {}
+impl WpsMediaHold {
+    fn classify(error:&anyhow::Error)->Self {
+        if let Some(kind)=error.downcast_ref::<Self>(){return *kind}
+        if error.is::<crate::index::SharedOwnerPending>(){return Self::Recovery}
+        if let Some(e)=error.downcast_ref::<rusqlite::Error>(){
+            if matches!(e.sqlite_error_code(),Some(rusqlite::ErrorCode::DatabaseBusy|rusqlite::ErrorCode::DatabaseLocked)){
+                return Self::Waiting
+            }
+        }
+        if let Some(e)=error.downcast_ref::<std::io::Error>(){
+            if matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::WouldBlock|std::io::ErrorKind::UnexpectedEof){
+                return Self::Waiting
+            }
+            #[cfg(windows)]
+            if matches!(e.raw_os_error(),Some(32|33)){return Self::Waiting}
+        }
+        Self::Unavailable
+    }
+}
+
+fn retry_wps_snapshot<T>(mut open:impl FnMut()->Result<T>,mut pause:impl FnMut(Duration)->Result<()>)->Result<T>{
+    let mut delays=[250,750,2000,5000,10000].into_iter();
+    loop{
+        let error=match open(){Ok(value)=>return Ok(value),Err(error)=>error};
+        let reason=WpsMediaHold::classify(&error);
+        if matches!(reason,WpsMediaHold::Waiting|WpsMediaHold::Recovery){
+            if let Some(ms)=delays.next(){
+                drop(error);
+                pause(Duration::from_millis(ms))?;
+                continue
+            }
+        }
+        return Err(error.context(reason))
+    }
+}
+
 // WPS companion view is process-local only. The existing ordinary index,
 // when present, remains an independent owner-pending barrier, not a source.
 struct WpsMemoryView{
     baseline:SharedIndexLease,ordinary_path:std::path::PathBuf,
+    state_id:String,
+    scope:std::sync::OnceLock<String>,
     seal:Mutex<String>,valid:std::sync::atomic::AtomicBool,
 }
 impl WpsMemoryView{
+    // Workspace::verify already covers the root and internal state. Also
+    // pin an external state directory while waiting for the first WAL.
+    fn state_identity(w:&Workspace)->Result<String>{
+        let metadata=fs::symlink_metadata(&w.state)?;
+        ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink(),WpsMediaHold::Identity);
+        #[cfg(windows)]{
+            use std::os::windows::fs::MetadataExt;
+            ensure!(metadata.file_attributes()&0x400==0,WpsMediaHold::Identity);
+        }
+        let id=file_key(&w.state,&metadata);
+        ensure!(!id.is_empty(),WpsMediaHold::Identity);
+        Ok(id)
+    }
     fn owner_barrier(&self,w:&Workspace)->Result<()>{
+        ensure!(Self::state_identity(w)?==self.state_id,WpsMediaHold::Identity);
         match fs::symlink_metadata(&self.ordinary_path){
             Ok(_)=>{let lease=SharedIndexLease::open(&self.ordinary_path)?;
                 let sidecars=lease.existing_sqlite_sidecars()?;
@@ -181,25 +251,53 @@ impl WpsMemoryView{
         let sidecars=self.baseline.existing_sqlite_sidecars()?;
         let db=rusqlite::Connection::open_with_flags(&self.baseline.path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        db.busy_timeout(Duration::from_millis(250))?;
         db.execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
         self.baseline.verify()?;for f in &sidecars{f.verify()?;}Ok((db,sidecars))
     }
     fn observe(&self,w:&Workspace)->Result<crate::wps::sync::media_observation::WpsMediaObservation>{
         self.owner_barrier(w)?;
         let (db,sidecars)=self.baseline_connection()?;
-        let observed=crate::wps::sync::media_observation::observe_shared_wps_media(w,&db)?;
+        let observed=crate::wps::sync::media_observation::observe_shared_wps_media(w,&db,&self.scope)?;
         for f in &sidecars{f.verify()?;}self.verify_seal(w,observed.baseline_digest())?;Ok(observed)
     }
     fn verify_seal(&self,w:&Workspace,seal:&str)->Result<()>{
         self.owner_barrier(w)?;
         let (db,sidecars)=self.baseline_connection()?;
-        ensure!(crate::wps::sync::media_observation::current_shared_wps_media_digest(&db)?==seal,
-            "WPS committed baseline changed; refresh required");
+        ensure!(crate::wps::sync::media_observation::current_shared_wps_media_digest(w,&db,&self.scope)?==seal,
+            WpsMediaHold::Changed);
         self.baseline.verify()?;for f in &sidecars{f.verify()?;}w.verify()?;self.owner_barrier(w)
     }
-    fn open(w:&Workspace)->Result<(Index,Arc<Self>)>{
-        let view=Arc::new(Self{baseline:SharedIndexLease::open(&w.state.join("wps-sync.db"))?,
-            ordinary_path:w.state.join("index.db"),seal:Mutex::new(String::new()),valid:std::sync::atomic::AtomicBool::new(false)});
+    fn open(w:&Workspace,retry:bool)->Result<(Index,Arc<Self>)>{
+        let state_id=Self::state_identity(w)?;
+        let mut pinned=None;
+        let mut attempt=||{
+            w.verify().context(WpsMediaHold::Identity)?;
+            ensure!(Self::state_identity(w)?==state_id,WpsMediaHold::Identity);
+            if pinned.is_none(){
+                pinned=Some(Arc::new(Self{baseline:SharedIndexLease::open(&w.state.join("wps-sync.db"))?,
+                    state_id:state_id.clone(),scope:std::sync::OnceLock::new(),ordinary_path:w.state.join("index.db"),
+                    seal:Mutex::new(String::new()),valid:std::sync::atomic::AtomicBool::new(false)}));
+            }
+            let view=pinned.as_ref().context(WpsMediaHold::Unavailable)?;
+            view.baseline.verify().context(WpsMediaHold::Identity)?;
+            Self::build(w,view.clone())
+        };
+        if !retry{return attempt()}
+        retry_wps_snapshot(attempt,|delay|{
+            let stop=w.state.join("cloud-media.stop.request");
+            let mut left=delay;
+            while !left.is_zero(){
+                ensure!(!stop.try_exists()?,"media server stopping");
+                let step=left.min(Duration::from_millis(200));
+                cloudsync_transfer_io::sleep(step);
+                left-=step;
+            }
+            ensure!(!stop.try_exists()?,"media server stopping");
+            Ok(())
+        })
+    }
+    fn build(w:&Workspace,view:Arc<Self>)->Result<(Index,Arc<Self>)>{
         let obs=view.observe(w)?;let seal=obs.baseline_digest().to_owned();
         let mut db=Index::memory_observation(&w.root)?;
         db.observe_scan(obs.into_entries())?;
@@ -294,7 +392,7 @@ fn download_manifest_cache_bounds_aggregate_and_replaces_without_unrelated_evict
 fn bad(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::CONFLICT,e.to_string())}
 fn internal(e:impl std::fmt::Display)->ApiError{ApiError(StatusCode::INTERNAL_SERVER_ERROR,e.to_string())}
 async fn blocking<T:Send+'static>(f:impl FnOnce()->Result<T>+Send+'static)->Api<T>{
-    tokio::task::spawn_blocking(f).await.map_err(internal)?.map_err(|e|{
+    crate::transfer::dispatch::indexed(f).await.map_err(internal)?.map_err(|e|{
         if e.downcast_ref::<crate::index::SharedIndexUnavailable>().is_some(){ApiError(StatusCode::SERVICE_UNAVAILABLE,crate::index::SharedIndexUnavailable.to_string())}
         else{bad(e)}
     })
@@ -433,11 +531,36 @@ fn expired_upload_cleanup_preserves_descriptions_until_data_is_cleared(){
 }
 #[cfg(test)]
 #[test]
+fn shared_wps_media_startup_retries_only_temporary_holds()->Result<()>{
+    let mut round=0;
+    let mut delays=Vec::new();
+    retry_wps_snapshot(||{
+        round+=1;
+        match round {
+            1=>Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()),
+            2=>Err(anyhow::Error::new(WpsMediaHold::Recovery).context(SharedIndexUnavailable)),
+            _=>Ok(()),
+        }
+    },|delay|{delays.push(delay.as_millis());Ok(())})?;
+    assert_eq!(delays,vec![250,750]);
+    delays.clear();
+    let result=retry_wps_snapshot::<()>(||Err(SharedOwnerPending.into()),|delay|{delays.push(delay.as_millis());Ok(())});
+    assert_eq!(WpsMediaHold::classify(&result.unwrap_err()),WpsMediaHold::Recovery);
+    assert_eq!(delays,vec![250,750,2000,5000,10000]);
+    for reason in [WpsMediaHold::Identity,WpsMediaHold::Limit,WpsMediaHold::Changed,WpsMediaHold::Unavailable]{
+        let error=retry_wps_snapshot::<()>(||Err(reason.into()),|_|panic!("unsafe startup retry")).unwrap_err();
+        assert_eq!(WpsMediaHold::classify(&error),reason);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn shared_wps_memory_existing_baseline_missing_and_pending_never_bootstrap()->Result<()>{
     let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
     fs::create_dir(&root)?;let owner=Workspace::open(&root,&state)?;
     let open=||Server::open_with_policy_mode_inner(&root,&state,"owned-wps-memory-fixture".into(),
-        crate::storage::Policy::default(),true,true);
+        crate::storage::Policy::default(),true,true,false);
     let path=owner.state.join("wps-sync.db");let index=owner.state.join("index.db");
     ensure!(open().is_err()&&!path.exists()&&!index.exists(),"missing baseline created an owner DB");
     let bytes=b"owned WPS resident media";
@@ -454,6 +577,8 @@ fn shared_wps_memory_existing_baseline_missing_and_pending_never_bootstrap()->Re
         "local_file_key":key,"group_id":1,"remote_id":2,"parent_id":0,"remote_name":"media.txt","fver":1,
         "remote_mtime":0,"remote_size":bytes.len(),"fsha":""}).to_string();
     wps.execute("INSERT INTO wps_meta VALUES('binding',?1)",[digest(b"synthetic WPS baseline")])?;
+    let local=serde_json::json!({"identity":owner.root_identity(),"path":"previous-root-name"}).to_string();
+    wps.execute("INSERT INTO wps_meta VALUES('local_root_v1',?1)",[&local])?;
     wps.execute("INSERT INTO wps_base VALUES('media.txt',?1)",[&baseline])?;
     let wal=owner.state.join("wps-sync.db-wal");let shm=owner.state.join("wps-sync.db-shm");
     let before=fs::read(&path)?;let before_wal=fs::read(&wal)?;
@@ -470,6 +595,21 @@ fn shared_wps_memory_existing_baseline_missing_and_pending_never_bootstrap()->Re
     ensure!(shared.refresh(true).is_err()&&shared.read_index(|db|db.snapshot()).is_err()&&open().is_err(),
         "unconfirmed WPS upload did not HOLD");
     ensure!(fs::read(&path)?==pending&&fs::read(&wal)?==pending_wal&&!index.exists()&&fs::read(&file)?==bytes,"WPS HOLD changed owner data");
+    let mut waits=0;
+    let recovered=retry_wps_snapshot(open,|_|{
+        waits+=1;
+        wps.execute("UPDATE wps_upload_revision SET confirmed_id=2,confirmed_ver=1 WHERE id='pending'",[])?;
+        Ok(())
+    })?;
+    assert_eq!(waits,1);
+    assert_eq!(recovered.read_index(|db|db.entry("media.txt"))?.hash,digest(bytes));
+    wps.execute("UPDATE wps_meta SET value=?1 WHERE key='binding'",[digest(b"another scope")])?;
+    assert_eq!(WpsMediaHold::classify(&recovered.refresh(true).unwrap_err()),WpsMediaHold::Identity);
+    assert!(recovered.read_index(|db|db.snapshot()).is_err());
+    wps.execute("UPDATE wps_meta SET value=?1 WHERE key='binding'",[digest(b"synthetic WPS baseline")])?;
+    wps.execute("UPDATE wps_meta SET value=?1 WHERE key='local_root_v1'",[serde_json::json!({"identity":"other","path":"owned-root"}).to_string()])?;
+    assert_eq!(WpsMediaHold::classify(&shared.refresh(true).unwrap_err()),WpsMediaHold::Identity);
+    assert!(!index.exists());
     Ok(())
 }
 
@@ -610,10 +750,12 @@ fn shared_wps_memory_http_no_durable_index_no_hydration_and_hold_lifecycle()->Re
         CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;
         CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,confirmed_id INTEGER,confirmed_ver INTEGER);")?;
     wps.execute("INSERT INTO wps_meta VALUES('binding',?1)",[digest(b"synthetic WPS http baseline")])?;
+    let local=serde_json::json!({"identity":owner.root_identity(),"path":"owned-root"}).to_string();
+    wps.execute("INSERT INTO wps_meta VALUES('local_root_v1',?1)",[&local])?;
     write_row(&wps,"media.txt",&file,v1,1)?;
 
     let open=||Server::open_with_policy_mode_inner(&root,&state,token.into(),
-        crate::storage::Policy::default(),true,true);
+        crate::storage::Policy::default(),true,true,false);
     let shared=open()?;
     assert!(!index_path.exists());
     let epoch1=shared.read_index(|db|db.epoch())?;
@@ -919,10 +1061,15 @@ impl Server{
     /// run alongside the WPS sync agent (which keeps the locks). The desktop
     /// uses this only for its loopback, token-authenticated cloud-media reads.
     pub fn open_with_policy_mode(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool)->Result<Self>{
-        Self::open_with_policy_mode_inner(root,state,token,storage,shared_workspace,
-            shared_workspace&&std::env::var_os("CLOUDSYNC_WPS_STORAGE").is_some_and(|p|!p.is_empty()))
+        let wps=shared_workspace&&std::env::var_os("CLOUDSYNC_WPS_STORAGE").is_some_and(|p|!p.is_empty());
+        Self::open_with_policy_mode_inner(root,state,token,storage,shared_workspace,wps,true).map_err(|e|{
+            if wps&&e.is::<crate::index::SharedIndexUnavailable>(){
+                let reason=WpsMediaHold::classify(&e);
+                e.context(reason)
+            }else{e}
+        })
     }
-    fn open_with_policy_mode_inner(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool,wps_memory_mode:bool)->Result<Self>{
+    fn open_with_policy_mode_inner(root:&Path,state:&Path,token:String,storage:crate::storage::Policy,shared_workspace:bool,wps_memory_mode:bool,retry:bool)->Result<Self>{
         ensure!(!wps_memory_mode||shared_workspace,"WPS memory companion must be shared");
         storage.validate()?;
         ensure!(token.len()>=16,"token must contain at least 16 characters");
@@ -930,10 +1077,7 @@ impl Server{
         let w=if shared_workspace{Workspace::open_shared(root,state).context(crate::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
         let path=w.state.join("index.db");
         let (db,shared_index,shared_sidecars,wps_memory,startup_observer)=if wps_memory_mode{
-            let (db,view)=WpsMemoryView::open(&w).map_err(|e|{
-                eprintln!("WPS shared media view unavailable: {e:#}");
-                e
-            }).context(crate::index::SharedIndexUnavailable)?;
+            let (db,view)=WpsMemoryView::open(&w,retry).context(crate::index::SharedIndexUnavailable)?;
             (db,None,Vec::new(),Some(view),None)
         }else if shared_workspace{
             // Another process owns the instance locks and may have a
@@ -1140,13 +1284,24 @@ impl Server{
             let mut tick=tokio::time::interval_at(tokio::time::Instant::now()+interval,interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last=std::time::Instant::now();
+            let mut media_failures=0u32;
+            let mut media_retry=tokio::time::Instant::now();
             loop{
-                tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;while rx.try_recv().is_ok(){}}}
+                tokio::select!{_=tick.tick()=>{},Some(())=rx.recv()=>{tokio::time::sleep(Duration::from_millis(250)).await;let _=rx.try_recv();}}
+                if media_failures>0&&tokio::time::Instant::now()<media_retry{continue}
                 let guard=s.writes.clone().lock_owned().await;
                 let x=s.clone();let force=last.elapsed()>Duration::from_secs(900);
                 let mode=observer.as_ref().map(|o|o.take(force)).unwrap_or(crate::observer::Scan::Full(force));
                 match blocking(move||{let _guard=guard;x.refresh_scan(mode,!force)}).await{
-                    Ok(())=>{if force{last=std::time::Instant::now();}},
+                    Ok(())=>{
+                        if force{last=std::time::Instant::now();}
+                        if media_failures!=0{media_failures=0;eprintln!("WPS media snapshot resumed");}
+                    },
+                    Err(_) if s.wps_memory.is_some()=>{
+                        if media_failures==0{eprintln!("WPS media snapshot temporarily unavailable");}
+                        media_failures=media_failures.saturating_add(1);
+                        media_retry=tokio::time::Instant::now()+Duration::from_secs(1u64<<media_failures.min(5));
+                    }
                     Err(e)=>{if let Some(o)=&observer{o.invalidate();}eprintln!("observe: {}",e.1);}
                 }
             }
@@ -1172,6 +1327,7 @@ impl Server{
         };
         watcher.abort();
         shutdown.send_replace(true);
+        let _=watcher.await;
         if tokio::time::timeout(Duration::from_secs(10),async{while tasks.join_next().await.is_some(){}}).await.is_err(){tasks.abort_all();while tasks.join_next().await.is_some(){}}
         result
     }
@@ -1182,7 +1338,8 @@ impl Server{
         if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
         let persisted=self.read_index(|db|crate::catalog::manifest_for(&db.db,hash))?;
         let m=if let Some(m)=persisted{m}else{
-            let m=manifest(File::open(self.w.path(path)?)?)?;
+            let file=File::open(self.w.path(path)?)?;
+            let m=manifest(cloudsync_transfer_io::file::input(&file)?)?;
             ensure!(m.hash==hash&&m.size==e.size,"file changed");
             if !self.shared_workspace{crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;}m
         };
@@ -1635,7 +1792,7 @@ async fn history_file(State(s):State<Server>,Query(q):Query<HistoryFileQuery>)->
             Ok((crate::storage::download_file(&s.w,&v)?,v.entry.size))
         })
     }).await?;
-    let stream=tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+    let stream=cloudsync_transfer_io::file::Source::file(file,0).map_err(internal)?.stream(size,|_,_|Ok(()));
     Ok(([("content-type","application/octet-stream".to_string()),("content-length",size.to_string()),("cache-control","no-store".into()),("content-disposition","attachment".into())],Body::from_stream(stream)).into_response())
 }
 async fn history_restore(State(s):State<Server>,Json(input):Json<RestoreInput>)->Api<Json<Entry>>{

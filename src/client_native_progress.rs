@@ -11,29 +11,45 @@ use std::sync::Arc;
 
 pub(super) type ShellCallback = Box<dyn Fn(u64, u64, bool) + Send + Sync + 'static>;
 
-pub(super) struct Session { publisher:Option<Arc<writer::Publisher>>,generation:v2::Generation,last_pass:u64 }
+pub(super) struct Session { publisher:Option<Arc<writer::Publisher>>,generation:v2::Generation,last_pass:u64,event_anchor:bool }
 impl Session {
-    pub(super) fn new<W:std::io::Write+Send+'static>(generation:v2::Generation,sink:W)->Self{
-        Self{publisher:writer::Publisher::spawn(generation,sink).map(Arc::new),generation,last_pass:0}
+    pub(super) fn new<W:tokio::io::AsyncWrite+Unpin+Send+'static>(generation:v2::Generation,sink:W)->Self{
+        Self{publisher:writer::Publisher::spawn(generation,sink).map(Arc::new),generation,last_pass:0,event_anchor:false}
     }
     pub(super) fn writer_started(&self)->bool{self.publisher.is_some()}
-    pub(super) fn open_pass(&mut self,ordered:&mut impl std::io::Write)->Option<PassGuard>{
+    pub(super) fn use_event_anchor(&mut self){self.event_anchor=true;}
+    pub(super) fn open_pass(&mut self)->Option<PassGuard>{
+        self.open_with(|generation,pass| write_pass_anchor(std::io::stdout().lock(),generation,pass).is_ok())
+    }
+    fn open_with(&mut self,legacy:impl FnOnce(v2::Generation,u64)->bool)->Option<PassGuard>{
         let next=self.last_pass.checked_add(1)?;
         self.last_pass=next;
         let publisher=self.publisher.as_ref()?.clone();
         if !publisher.open_pass(next){return None}
         let guard=PassGuard{publisher,pass:next};
-        if write_pass_anchor(ordered,self.generation,next).is_err(){
+        let announced=if self.event_anchor{
+            // CSAE orders the authority stamp after SYNC START. CSAP data
+            // remains independent of the bounded control queue.
+            if crate::sync_protocol::is_event_pipe_connected(){
+                crate::sync_protocol::emit_provider_notice("cloudsync","advisory-pass-v2",
+                    &serde_json::json!({"generation":generation_hex(self.generation),"pass":next.to_string()}));
+                !crate::sync_protocol::is_event_pipe_failed()
+            }else{false}
+        }else{legacy(self.generation,next)};
+        if !announced{
             drop(guard);self.publisher=None;return None
         }
         Some(guard)
     }
 }
-fn write_pass_anchor(mut ordered:impl std::io::Write,generation:v2::Generation,pass:u64)->std::io::Result<()>{
+fn generation_hex(generation:v2::Generation)->String{
     let mut hex=String::with_capacity(32);
     const HEX:&[u8;16]=b"0123456789abcdef";
     for b in generation{hex.push(HEX[(b>>4) as usize] as char);hex.push(HEX[(b&15) as usize] as char);}
-    writeln!(ordered,"ADVISORY V2 PASS {hex} {pass}")?;
+    hex
+}
+fn write_pass_anchor(mut ordered:impl std::io::Write,generation:v2::Generation,pass:u64)->std::io::Result<()>{
+    writeln!(ordered,"ADVISORY V2 PASS {} {pass}",generation_hex(generation))?;
     ordered.flush()
 }
 pub(super) struct PassGuard{publisher:Arc<writer::Publisher>,pass:u64}
@@ -281,10 +297,10 @@ mod tests {
         assert_eq!(ordered,b"ADVISORY V2 PASS 2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a 17\n");
         let events=Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_events=events.clone();
-        let mut session=Session::new([0x44;16],std::io::sink());
+        let mut session=Session::new([0x44;16],tokio::io::sink());
         assert!(session.writer_started());
         ordered.clear();
-        let guard=session.open_pass(&mut ordered).unwrap();
+        let guard=session.open_with(|generation,pass|write_pass_anchor(&mut ordered,generation,pass).is_ok()).unwrap();
         let manifest=sample();
         {
             let attempt=Attempt::new_with("a.bin",Direction::Upload,Some(&guard),Some(Box::new(move|done,total,active|{

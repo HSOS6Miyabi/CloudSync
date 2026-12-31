@@ -2,7 +2,8 @@
 // No URL/config/env discovery, credentials acquisition, provider registration,
 // original downloader, public interface, or automatic activation.
 use super::*;
-use reqwest::{blocking::{Client,Request,Response},header::{HeaderMap,HeaderName,ACCEPT_ENCODING,CONTENT_ENCODING,CONTENT_LENGTH,CONTENT_RANGE,HOST,RANGE,TRANSFER_ENCODING},Method,Url};
+use cloudsync_transfer_io::http::Response;
+use reqwest::{Client,Request,header::{HeaderMap,HeaderName,ACCEPT_ENCODING,CONTENT_ENCODING,CONTENT_LENGTH,CONTENT_RANGE,HOST,RANGE,TRANSFER_ENCODING},Method,Url};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -102,7 +103,7 @@ impl<'a,P:AuthenticatedPreviewHttpProvider> ProviderPreviewHttpTransport<'a,P>{
   // Current authorization is checked independently after signing, before the
   // only possible send. The signed request never reaches another origin.
   self.check()?;
-  let mut response=self.client.execute(req).map_err(|_|anyhow::anyhow!("preview HTTP request failed"))?;
+  let mut response=cloudsync_transfer_io::http::execute(&self.client,req).map_err(|_|anyhow::anyhow!("preview HTTP request failed"))?;
   ensure!(response.url()==&expected_url&&response.status().as_u16()==status,"preview HTTP status/origin mismatch");
   Self::check_headers(&response,content_range.as_deref(),len)?;
   self.check()?;

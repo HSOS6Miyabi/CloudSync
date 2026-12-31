@@ -180,19 +180,15 @@ impl S3 for BucketStore {
             let crate::remote_store::Store::Local(root) = self.db.0.as_ref() else {
                 unreachable!()
             };
-            use tokio::io::{AsyncReadExt, AsyncSeekExt};
             // Read every chunk of a range from the same file, even if the
             // published pathname is replaced during the response.
             let root = root.clone();
-            let file = tokio::task::spawn_blocking(move || {
+            let file = crate::transfer::dispatch::spawn(move || {
                 let path = crate::remote_store::local_path(&root, &p)?;
                 Ok::<_, anyhow::Error>(std::fs::File::open(path)?)
             }).await.map_err(internal)?.map_err(internal)?;
-            let mut file = tokio::fs::File::from_std(file);
-            if range.start != 0 {
-                file.seek(std::io::SeekFrom::Start(range.start)).await.map_err(internal)?;
-            }
-            StreamingBlob::wrap(tokio_util::io::ReaderStream::with_capacity(file.take(len), 512 << 10))
+            let file=cloudsync_transfer_io::file::Source::file(file,range.start).map_err(internal)?;
+            StreamingBlob::wrap(file.stream(len,|_,_|Ok(())))
         } else {
             StreamingBlob::wrap(futures_util::stream::try_unfold(
                 (self.db.clone(), p, range.start),

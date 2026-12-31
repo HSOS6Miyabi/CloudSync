@@ -62,7 +62,7 @@ fn remote_exact(base:&Baseline,current:&wps365_sdk::client::CommitMetadataObserv
         &&current.size==Some(base.remote_size)&&current.mtime==Some(base.remote_mtime)
         &&current.sha1.as_deref().is_some_and(|s|known_sha1(s)&&s.eq_ignore_ascii_case(&base.fsha))
 }
-fn verify_held_bytes(f:&mut File,base:&Baseline)->Result<Id>{
+fn verify_held_bytes(f:&cloudsync_transfer_io::file::Exclusive,base:&Baseline)->Result<Id>{
     let meta=f.metadata()?;let id=identity(f)?;
     ensure!(meta.is_file()&&meta.file_attributes()&SPECIAL==0&&meta.len()==base.size
         &&crate::ordinary_file::valid_digest(&base.hash)&&known_sha1(&base.fsha),"local file differs from baseline");
@@ -78,8 +78,9 @@ fn verify_held_bytes(f:&mut File,base:&Baseline)->Result<Id>{
             ((legacy.nFileIndexHigh as u64)<<32)|legacy.nFileIndexLow as u64),
         "local physical identity differs from the recorded baseline");
     let mut blake=blake3::Hasher::new();let mut sha=Sha1::new();let mut bytes=0u64;let mut buffer=vec![0u8;65536];
+    let mut input=f.reader();
     loop{
-        let n=f.read(&mut buffer)?;if n==0{break}
+        let n=input.read(&mut buffer)?;if n==0{break}
         bytes=bytes.checked_add(n as u64).context("local file size overflow")?;
         ensure!(bytes<=base.size,"local file grew");
         blake.update(&buffer[..n]);sha.update(&buffer[..n]);
@@ -143,12 +144,12 @@ impl RecoverySession{
         // Nothing has been armed or moved until this entire qualification
         // succeeds. Untracked/modified/unavailable files are preserved and
         // do not obstruct an independently qualified sibling.
-        let qualified=(||->Result<Option<(Vec<File>,File,Id)>>{
+        let qualified=(||->Result<Option<(Vec<File>,cloudsync_transfer_io::file::Exclusive,Id)>>{
             let ancestors=lease_ancestors(&self.root,&source,self.cloud_root)?;
             let m=fs::symlink_metadata(&source)?;
             if !m.is_file()||m.file_attributes()&SPECIAL!=0{return Ok(None)}
-            let mut held=security::open_move_locked(&source,false)?;
-            let id=verify_held_bytes(&mut held,base)?;
+            let held=security::open_move_io(&source,false)?;
+            let id=verify_held_bytes(&held,base)?;
             ensure!(id.volume==self.root_volume,"local source volume changed");
             let current=observe()?;
             if !remote_exact(base,&current){return Ok(None)}

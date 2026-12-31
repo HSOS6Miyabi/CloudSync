@@ -100,7 +100,8 @@ std::wstring managed_error(std::wstring const& code){
     if(code==L"paths-overlap"||code==L"invalid-local-path")return managed_text(L"Use distinct absolute local workspace, repository and private state paths.",L"请使用彼此独立的绝对本地工作目录、仓库目录和私有状态目录。");
     if(code==L"binding-mismatch")return managed_text(L"The authenticated repository identity does not match this profile. Existing state is retained.",L"认证仓库身份与此配置不匹配，既有状态已保留。");
     if(code==L"filesystem-not-supported")return managed_text(L"Use an ordinary local NTFS folder with the required private permissions. Links or unsupported storage are not accepted.",L"请选择普通本地 NTFS 文件夹并满足私有权限要求，不接受链接或不受支持的存储。");
-    if(code==L"operation-interrupted")return managed_text(L"The manual operation timed out and was stopped. Existing state is retained; check the repository before retrying.",L"手动操作超时并已停止。既有状态已保留，请核对仓库后重试。");
+    if(code==L"mutation-uncertain")return managed_text(L"The operation may still be running. Check the repository status before another change.",L"操作可能仍在进行，请核对仓库状态后再变更。");
+    if(code==L"operation-interrupted")return managed_text(L"The status query was interrupted. Refresh the repository status.",L"状态查询已中断，请刷新仓库状态。");
     if(code==L"result-too-large")return managed_text(L"The operation result exceeds the display limit. Refresh the repository status before another change.",L"操作结果超过显示限制，请先刷新仓库状态再变更。");
     return managed_text(L"The managed operation did not complete. Check the shared key, local paths and repository, then explicitly retry if appropriate.",L"受管理操作未完成。请核对共享密钥、本地路径和仓库后再明确重试。");
 }

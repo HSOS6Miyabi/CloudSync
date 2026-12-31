@@ -54,10 +54,23 @@ use crate::large_file_streaming_chunk::{
     PhysicalMemberRecord, PhysicalMemberRole, WireSplitOutcome,
 };
 
+#[path="direct_s3_member_upload.rs"]
+mod member_upload;
+
 const HEAD_POINTER_MAX_BYTES: u64 = 65_536;
 const SPLIT_ENVELOPE_MAX_BYTES: u64 = 16 * 1024 * 1024 + 65_536;
 const SPLIT_PART_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const SPLIT_STREAM_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+
+fn read_staged_payload(path: &Path, expected: u64) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    ensure!(file.metadata()?.len() == expected, "staged object changed before read");
+    let limit = expected.checked_add(1).context("staged object length overflow")?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(limit)?)?;
+    cloudsync_transfer_io::file::Reader::new(&file, 0)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 
 fn hash_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -404,7 +417,7 @@ fn s3_conditional_put_owned_once_scoped(
     let isolated = op
         .clone()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-    let res = runtime.block_on(async {
+    let res = cloudsync_transfer_io::wait_on(&runtime, async {
         match condition {
             Condition::IfNoneMatchStar => isolated.write_with(relative_key, payload).if_not_exists(true).await,
             Condition::IfMatch(tag) => isolated.write_with(relative_key, payload).if_match(tag).await,
@@ -731,7 +744,7 @@ fn s3_conditional_get_full_once_scoped(
     let isolated = op
         .clone()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-    let res = runtime.block_on(async { isolated.read_with(relative_key).if_match(if_match).await });
+    let res = cloudsync_transfer_io::wait_on(&runtime, async { isolated.read_with(relative_key).if_match(if_match).await });
     match res {
         Ok(buf) => {
             if attempts.load(Ordering::SeqCst) != 1 || sent.load(Ordering::SeqCst) != 1 {
@@ -814,7 +827,7 @@ fn s3_conditional_verify_full_once(
     let isolated = op
         .clone()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-    let res = runtime.block_on(async { isolated.read_with(relative_key).if_match(if_match).await });
+    let res = cloudsync_transfer_io::wait_on(&runtime, async { isolated.read_with(relative_key).if_match(if_match).await });
     match res {
         Ok(_) => {
             if attempts.load(Ordering::SeqCst) != 1 || sent.load(Ordering::SeqCst) != 1 {
@@ -928,7 +941,7 @@ fn s3_conditional_get_range_206_once_scoped(
     let isolated = op
         .clone()
         .with_context(OperationContext::new().with_http_transport(HttpTransporter::new(gate)));
-    let res = runtime.block_on(async {
+    let res = cloudsync_transfer_io::wait_on(&runtime, async {
         isolated
             .read_with(relative_key)
             .if_match(if_match)
@@ -1325,8 +1338,7 @@ fn run_live_s3_pack_split_wire_probe(
     );
 
     let cleaned = if op.info().capability().delete_with_if_match {
-        runtime
-            .block_on(async { op.delete_with(&key).if_match(&etag_2).await })
+        cloudsync_transfer_io::wait_on(&runtime, async { op.delete_with(&key).if_match(&etag_2).await })
             .is_ok()
     } else {
         false
@@ -1875,7 +1887,7 @@ impl DirectS3DataPackSession {
         let (op, runtime) = self.s3_parts()?;
         let base_scope = self.build_scope(None)?;
         let head_key = base_scope.head_key()?;
-        let meta = match runtime.block_on(op.stat(&head_key)) {
+        let meta = match cloudsync_transfer_io::wait_on(&runtime, op.stat(&head_key)) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -1917,7 +1929,7 @@ impl DirectS3DataPackSession {
         let (op, runtime) = self.s3_parts()?;
         let scope = self.build_scope(None)?;
         let prefix = format!("{}/", scope.generations_prefix(generation)?);
-        let entries = match runtime.block_on(op.list(&prefix)) {
+        let entries = match cloudsync_transfer_io::wait_on(&runtime, op.list(&prefix)) {
             Ok(v) => v,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e.into()),
@@ -1942,7 +1954,7 @@ impl DirectS3DataPackSession {
         max_len: u64,
     ) -> Result<Option<String>> {
         let (op, runtime) = self.s3_parts()?;
-        let meta = match runtime.block_on(op.stat(key)) {
+        let meta = match cloudsync_transfer_io::wait_on(&runtime, op.stat(key)) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -2159,7 +2171,7 @@ impl DirectS3DataPackSession {
         fault: PackFaultBoundary,
     ) -> Result<PackPublishOutcome> {
         let (outcome, _) = self.publish_directory_batch_with_entries(
-            inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault,
+            inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault, None,
         )?;
         Ok(outcome)
     }
@@ -2176,12 +2188,13 @@ impl DirectS3DataPackSession {
         pack_target_bytes: usize,
         codec: &impl RecordCodec,
         fault: PackFaultBoundary,
+        policy: Option<&crate::processor_policy::Policy>,
     ) -> Result<(PackPublishOutcome, BTreeMap<String, Entry>)> {
         ensure!(!self.v2_only,"v2 Pack requires the typed SQL dispatch path");
         let mut entries = BTreeMap::new();
         let outcome = self.publish_directory_batch_inner(
             inputs, desired_format, encrypted, key_version, pack_target_bytes, codec, fault,
-            &mut P6Mutation::legacy(), &mut entries,
+            &mut P6Mutation::legacy(), &mut entries, policy,
         )?;
         Ok((outcome, entries))
     }
@@ -2191,7 +2204,7 @@ impl DirectS3DataPackSession {
         ->Result<(Self,CommittedPackGenerationReceipt,DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{
         armed.verify_pack_inputs(inputs)?;let session=Self::open_v2(armed.created_witness())?;
         let mut mutation=P6Mutation::v2(armed);
-        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation,&mut BTreeMap::new())?;
+        let result=session.publish_directory_batch_inner(inputs,Format::Raw,false,None,8*1024*1024,codec,PackFaultBoundary::None,&mut mutation,&mut BTreeMap::new(),None)?;
         let PackPublishOutcome::Committed(receipt)=result else{bail!("v2 Pack not committed; HOLD")};
         let(gate,retained)=mutation.finish_v2()?;Ok((session,receipt,gate,retained))
     }
@@ -2208,6 +2221,7 @@ impl DirectS3DataPackSession {
         fault: PackFaultBoundary,
         mutation:&mut P6Mutation<'_,'_,'_>,
         committed_entries: &mut BTreeMap<String, Entry>,
+        policy: Option<&crate::processor_policy::Policy>,
     ) -> Result<PackPublishOutcome> {
         self.verify_active()?;
         ensure!(
@@ -2261,7 +2275,16 @@ impl DirectS3DataPackSession {
             for item in &group {
                 id_to_path.insert(item.logical_id.clone(), item.relative_path.clone());
                 let source_ver = hash_bytes(&item.bytes);
-                let enc = immutable_pack::prepare_scoped(
+                let level = policy.map_or(6, |p| {
+                    let n = p.compression_level(&item.relative_path, false);
+                    use wps365_sdk::transform::{CompressModeV2, WriteLevels};
+                    WriteLevels::encoder(n, match desired_format {
+                        Format::Raw => CompressModeV2::Off,
+                        Format::Gzip => CompressModeV2::Gzip,
+                        Format::Zstd => CompressModeV2::Zstd,
+                    })
+                });
+                let enc = immutable_pack::prepare_scoped_at_level(
                     item.logical_id.clone(),
                     source_ver,
                     item.logical_revision,
@@ -2278,6 +2301,7 @@ impl DirectS3DataPackSession {
                     key_version,
                     &item.bytes,
                     codec,
+                    level,
                 )?;
                 encoded_group.push(enc);
             }
@@ -2439,10 +2463,16 @@ impl DirectS3DataPackSession {
             sealed_manifest_bytes: sealed_manifest.len() as u64,
             held_singleton_paths: held_singleton_paths.clone(),
         };
+        #[cfg(windows)]
+        let allow_probe=self.active.is_none()&&!self.v2_only&&!mutation.is_v2();
+        #[cfg(not(windows))]
+        let allow_probe=true;
+        let multipart=member_upload::qualify(&self.store,
+            qualified_stages.iter().map(|s|s.info().len).max().unwrap_or(0),allow_probe);
         mutation.start_pack(&self.active_intent_path(), &intent)?;
 
         for st in &qualified_stages {
-            let pack_bytes = fs::read(st.path())?;
+            let pack_bytes = read_staged_payload(st.path(), st.info().len)?;
             ensure!(
                 pack_bytes.len() as u64 == st.info().len && hash_bytes(&pack_bytes) == st.info().id,
                 "staged pack file corrupted before upload"
@@ -2450,13 +2480,8 @@ impl DirectS3DataPackSession {
             let p_key = scope_now.pack_key(&st.info().id)?;
             self.verify_active()?;
             mutation.verify_for_put()?;
-            let etag = match s3_conditional_put_owned_once(
-                op,
-                runtime,
-                &p_key,
-                pack_bytes,
-                Some(st.info().id.clone()),
-                &Condition::IfNoneMatchStar,
+            let etag = match member_upload::upload(
+                op,runtime,&p_key,pack_bytes,&st.info().id,multipart,
             )? {
                 ConditionalPutOutcome::Committed { etag, .. } => {
                     s3_conditional_verify_full_once(
@@ -3130,7 +3155,7 @@ impl DirectS3SplitV4Session {
     pub fn observe_remote_split_head_readonly(&self) -> Result<Option<(String, RemoteSplitHeadWire)>> {
         let (op, runtime) = self.s3_parts()?;
         let h_key = self.head_key();
-        let meta = match runtime.block_on(op.stat(&h_key)) {
+        let meta = match cloudsync_transfer_io::wait_on(&runtime, op.stat(&h_key)) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -3196,7 +3221,7 @@ impl DirectS3SplitV4Session {
         let (op, runtime) = self.s3_parts()?;
         let mut verified_members = 0usize;
         for m in &intent.members {
-            if let Ok(meta) = runtime.block_on(op.stat(&m.s3_key)) {
+            if let Ok(meta) = cloudsync_transfer_io::wait_on(&runtime, op.stat(&m.s3_key)) {
                 if meta.is_file() && meta.content_length() == m.bytes {
                     verified_members += 1;
                 }
@@ -3210,8 +3235,7 @@ impl DirectS3SplitV4Session {
             });
         }
         let env_key = self.envelope_key(intent.generation, &intent.envelope_digest);
-        let env_present = runtime
-            .block_on(op.stat(&env_key))
+        let env_present = cloudsync_transfer_io::wait_on(&runtime, op.stat(&env_key))
             .is_ok_and(|m| m.is_file() && m.content_length() == intent.envelope_bytes);
         Ok(SplitReopenStatus::HeldAtManifest {
             proposal_id: intent.proposal_id,
@@ -3423,47 +3447,57 @@ impl DirectS3SplitV4Session {
             envelope_bytes: 0,
             members: planned_members.clone(),
         };
+        let multipart=member_upload::qualify(&self.store,
+            planned_members.iter().map(|pm|pm.bytes).max().unwrap_or(0),
+            self.active.is_none()&&!self.v2_only&&!mutation.is_v2());
         mutation.start_split(&self.active_intent_path(), &preliminary_intent)?;
 
         let (op, runtime) = self.s3_parts()?;
-        for pm in &mut planned_members {
-            let local_file = dest_dir.join(&pm.relative_path);
-            let bytes = fs::read(&local_file)?;
-            ensure!(
-                bytes.len() as u64 == pm.bytes
-                    && hash_bytes(&bytes) == pm.blake3
-                    && sha256_hex(&bytes) == pm.sha256,
-                "staged split member '{}' digest drift",
-                pm.relative_path
-            );
+        // The complete immutable member list has one durable intent. Authorize
+        // each bounded window on the SQL owner, drain all concurrent physical
+        // writes, then place verified ETags back in exact manifest order.
+        let mut pool=crate::transfer::FileBatches::default();
+        let width=crate::transfer::limits().files;
+        for batch in planned_members.chunks_mut(width) {
+            let mut bodies=Vec::with_capacity(batch.len());
+            for pm in batch.iter() {
+                let local_file = dest_dir.join(&pm.relative_path);
+                let bytes = read_staged_payload(&local_file, pm.bytes)?;
+                ensure!(
+                    bytes.len() as u64 == pm.bytes
+                        && hash_bytes(&bytes) == pm.blake3
+                        && sha256_hex(&bytes) == pm.sha256,
+                    "staged split member '{}' digest drift",
+                    pm.relative_path
+                );
+                bodies.push((pm,bytes));
+            }
             self.verify_active()?;
             mutation.verify_for_put()?;
-            let etag = match s3_conditional_put_owned_once(
-                op,
-                runtime,
-                &pm.s3_key,
-                bytes,
-                Some(pm.blake3.clone()),
-                &Condition::IfNoneMatchStar,
-            )? {
-                ConditionalPutOutcome::Committed { etag, .. } => {
-                    s3_conditional_verify_full_once(
-                        op,
-                        runtime,
-                        &pm.s3_key,
-                        &etag,
-                        SPLIT_PART_MAX_BYTES,
-                        pm.bytes,
-                        &pm.blake3,
-                    )
-                    .map_err(|e| anyhow::anyhow!("split member readback failed: {e}"))?;
-                    etag
-                }
-                ConditionalPutOutcome::PreconditionFailed { .. } => {
-                    bail!("fresh proposal split member key '{}' unexpectedly occupied", pm.s3_key)
-                }
-            };
-            pm.etag = etag;
+            let receipts=pool.run(bodies, |(pm,bytes)| {
+                let etag = match member_upload::upload(
+                    op,runtime,&pm.s3_key,bytes,&pm.blake3,multipart,
+                )? {
+                    ConditionalPutOutcome::Committed { etag, .. } => {
+                        s3_conditional_verify_full_once(
+                            op,
+                            runtime,
+                            &pm.s3_key,
+                            &etag,
+                            SPLIT_PART_MAX_BYTES,
+                            pm.bytes,
+                            &pm.blake3,
+                        )
+                        .map_err(|e| anyhow::anyhow!("split member readback failed: {e}"))?;
+                        etag
+                    }
+                    ConditionalPutOutcome::PreconditionFailed { .. } => {
+                        bail!("fresh proposal split member key '{}' unexpectedly occupied", pm.s3_key)
+                    }
+                };
+                Ok(etag)
+            })?;
+            for (pm,receipt) in batch.iter_mut().zip(receipts){pm.etag=receipt?;}
         }
 
         let envelope = RemoteSplitGenerationEnvelope {
@@ -3749,18 +3783,9 @@ impl DirectS3SplitV4Session {
             .collect();
 
         let range_receipts = Arc::new(Mutex::new(Vec::new()));
-        let mut data_stream = S3SplitRangeStreamReader {
-            op: op.clone(),
-            runtime: runtime.clone(),
-            parts: data_parts,
-            part_idx: 0,
-            offset_in_part: 0,
-            part_b3: blake3::Hasher::new(),
-            part_sha256: Sha256::new(),
-            current_buf: Vec::new(),
-            buf_pos: 0,
-            receipts: range_receipts.clone(),
-        };
+        let mut data_stream = split_stream::Reader::new(
+            op.clone(),runtime.clone(),data_parts,range_receipts.clone(),
+        );
 
         let mut side_cursor = io::Cursor::new(sidecar_wire_buf);
         let side_reader_opt: Option<&mut dyn Read> = if opened_m.sidecar_group.is_some() {
@@ -3794,87 +3819,8 @@ impl DirectS3SplitV4Session {
 }
 
 #[cfg(windows)]
-struct S3SplitRangeStreamReader {
-    op: Operator,
-    runtime: Arc<tokio::runtime::Runtime>,
-    parts: Vec<RemoteSplitMemberObject>,
-    part_idx: usize,
-    offset_in_part: u64,
-    part_b3: blake3::Hasher,
-    part_sha256: Sha256,
-    current_buf: Vec<u8>,
-    buf_pos: usize,
-    receipts: Arc<Mutex<Vec<VerifiedRangeWireReceipt>>>,
-}
-
-#[cfg(windows)]
-impl Read for S3SplitRangeStreamReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        while self.buf_pos >= self.current_buf.len() {
-            if self.part_idx >= self.parts.len() {
-                return Ok(0);
-            }
-            let part = &self.parts[self.part_idx];
-            if self.offset_in_part >= part.bytes {
-                let got_b3 = self.part_b3.finalize().to_hex().to_string();
-                let got_sha = format!("{:x}", self.part_sha256.clone().finalize());
-                if got_b3 != part.blake3 || got_sha != part.sha256 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Split V4 part {:?} whole-part digest mismatch", part.index),
-                    ));
-                }
-                self.part_idx += 1;
-                self.offset_in_part = 0;
-                self.part_b3 = blake3::Hasher::new();
-                self.part_sha256 = Sha256::new();
-                continue;
-            }
-            let fetch_len = (part.bytes - self.offset_in_part).min(SPLIT_STREAM_RANGE_CHUNK_BYTES);
-            let (slice, receipt) = s3_conditional_get_range_206_once(
-                &self.op,
-                &self.runtime,
-                &part.s3_key,
-                &part.etag,
-                self.offset_in_part,
-                fetch_len,
-                part.bytes,
-                None,
-                None,
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            self.part_b3.update(&slice);
-            self.part_sha256.update(&slice);
-            self.offset_in_part += fetch_len;
-            self.receipts.lock().unwrap().push(receipt);
-            self.current_buf = slice;
-            self.buf_pos = 0;
-
-            if self.offset_in_part == part.bytes {
-                let got_b3 = self.part_b3.finalize().to_hex().to_string();
-                let got_sha = format!("{:x}", self.part_sha256.clone().finalize());
-                if got_b3 != part.blake3 || got_sha != part.sha256 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Split V4 part {:?} digest mismatch", part.index),
-                    ));
-                }
-                self.part_idx += 1;
-                self.offset_in_part = 0;
-                self.part_b3 = blake3::Hasher::new();
-                self.part_sha256 = Sha256::new();
-            }
-        }
-        let avail = self.current_buf.len() - self.buf_pos;
-        let take = avail.min(out.len());
-        out[..take].copy_from_slice(&self.current_buf[self.buf_pos..self.buf_pos + take]);
-        self.buf_pos += take;
-        Ok(take)
-    }
-}
+#[path="direct_s3_split_stream.rs"]
+mod split_stream;
 
 #[cfg(windows)]
 #[path="direct_s3_split_readonly_digest_v2.rs"]

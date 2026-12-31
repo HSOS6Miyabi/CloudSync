@@ -309,7 +309,7 @@ fn find_child(client: &WpsClient, group_id: i64, parent_id: i64, name: &str) -> 
             return Ok(Some(found));
         }
         if attempt < 11 {
-            std::thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
+            cloudsync_transfer_io::sleep(Duration::from_millis(250 * (attempt as u64 + 1).min(4)));
         }
     }
     Ok(None)
@@ -537,7 +537,7 @@ fn connection_test_with_payload(client:&WpsClient,group_id:i64,parent_id:i64,sco
     verify.map_err(|_|connection_test_failure(&name,"readback",None))?;
     let duplicate=if repeat {
         // Bound the wait for the provider to index the first new object.
-        std::thread::sleep(Duration::from_secs(8));
+        cloudsync_transfer_io::sleep(Duration::from_secs(8));
         let second=uuid::Uuid::new_v4().simple().to_string();
         let snapshot=client.observe_directory_readonly(group_id,parent_id)?;
         ensure!(snapshot.files.len()==1 && snapshot.files[0].id==uploaded.id &&
@@ -557,7 +557,7 @@ fn connection_test_with_payload(client:&WpsClient,group_id:i64,parent_id:i64,sco
         if !still_listed {
             break;
         }
-        std::thread::sleep(Duration::from_millis(300));
+        cloudsync_transfer_io::sleep(Duration::from_millis(300));
     }
     if still_listed{return Err(connection_test_failure(&name,"cleanup-listing",None));}
     if let Some(result)=duplicate{result?;}

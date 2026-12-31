@@ -29,6 +29,103 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use status::MountRecord;
 
+/// The synchronous mount supervisor owns exactly one loopback listener.
+pub struct BridgeHandle {
+    pub endpoint: String,
+    pub token: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    listener: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl BridgeHandle {
+    fn start(app: axum::Router, token: String) -> Result<Self> {
+        let runtime = cloudsync_transfer_io::runtime()?;
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").context("bind VFS loopback listener")?;
+        socket.set_nonblocking(true)?;
+        let endpoint = format!("http://{}", socket.local_addr()?);
+        // Register before returning the endpoint. A failed registration is
+        // a startup error, never an apparently successful dead bridge.
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::TcpListener::from_std(socket).context("register VFS listener")?
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move { let _ = rx.await; })
+                .await
+        });
+        Ok(Self { endpoint, token, stop: Some(tx), listener: Some(task) })
+    }
+
+    fn stop(&mut self) {
+        let Some(mut listener) = self.listener.take() else { return };
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        let drain = async move {
+            match tokio::time::timeout(Duration::from_secs(10), &mut listener).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => eprintln!("VFS listener failed: {e}"),
+                Ok(Err(e)) => eprintln!("VFS listener task failed: {e}"),
+                Err(_) => {
+                    // Stop waiting for stalled HTTP connections. Never cancel
+                    // the separate dispatch job owning a publication lease.
+                    listener.abort();
+                    let _ = tokio::time::timeout(Duration::from_secs(1), listener).await;
+                    eprintln!("VFS listener shutdown timed out; outstanding requests may be incomplete");
+                }
+            }
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // A handle dropped by an async owner must never block its reactor.
+            // This runtime is process-wide and already initialized by start.
+            if let Ok(runtime) = cloudsync_transfer_io::runtime() {
+                runtime.spawn(drain);
+            }
+        } else {
+            cloudsync_transfer_io::wait(drain);
+        }
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop();
+    }
+}
+
+impl Drop for BridgeHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Both bridges stage only complete HTTP bodies. The path guard moves into
+/// the publication job so cancellation never deletes a file under a reader.
+async fn stage_http_body(
+    body: axum::body::Body,
+    expected: Option<u64>,
+) -> Result<(tempfile::TempPath, u64), (axum::http::StatusCode, String)> {
+    use axum::http::StatusCode;
+    use futures_util::StreamExt;
+    let error = |e:std::io::Error| (StatusCode::INTERNAL_SERVER_ERROR, format!("upload staging: {e}"));
+    let (file,path)=tempfile::Builder::new().prefix("cloudsync-vfs-upload-")
+        .suffix(".part").tempfile().map_err(error)?.into_parts();
+    let mut writer=cloudsync_transfer_io::file::StageWriter::new(file).map_err(error)?;
+    let mut total=0u64;
+    let mut stream=body.into_data_stream();
+    while let Some(chunk)=stream.next().await {
+        let chunk=chunk.map_err(|_|(StatusCode::BAD_REQUEST,"incomplete upload body".to_owned()))?;
+        total=total.checked_add(chunk.len() as u64).filter(|n|expected.is_none_or(|e|*n<=e))
+            .ok_or_else(||(StatusCode::BAD_REQUEST,"upload exceeds declared length".to_owned()))?;
+        writer.write_all(&chunk).await.map_err(error)?;
+    }
+    if expected.is_some_and(|e|e!=total){
+        return Err((StatusCode::BAD_REQUEST,"upload size mismatch".into()));
+    }
+    writer.finish().map_err(error)?;
+    Ok((path,total))
+}
+
 #[derive(Args, Clone, Debug)]
 pub struct MountArgs {
     /// Source and mount point. Either `<remote:path> <mountpoint>` or, with
@@ -572,6 +669,29 @@ fn print_effective_human(remote: &ResolvedRemote, mp: &str, e: &options::Effecti
     if dry_run { println!("dry-run: not mounting"); }
 }
 
+// Explorer checks these session-local names without inspecting the volume,
+// reading state.json, or connecting to the helper. Existence is presentation
+// only. Invoke still resolves and verifies the actual live mount record.
+#[cfg(windows)]
+fn shell_mount_hints(point:&str)->Vec<std::os::windows::io::OwnedHandle>{
+    use std::os::windows::io::FromRawHandle;
+    let mut leases=Vec::new();
+    let mut publish=|name:String|{
+        let wide:Vec<_>=name.encode_utf16().chain(Some(0)).collect();
+        let event=unsafe{windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),1,0,wide.as_ptr())};
+        if !event.is_null(){leases.push(unsafe{std::os::windows::io::OwnedHandle::from_raw_handle(event)});}
+    };
+    let point=point.to_ascii_lowercase();
+    if point.as_bytes().get(1)==Some(&b':'){
+        let hash=point.encode_utf16().fold(14695981039346656037u64,|h,c|
+            (h^u64::from(c)).wrapping_mul(1099511628211));
+        publish(format!(r"Local\CloudSync.LiveMount.v1.{hash}"));
+        publish(format!(r"Local\CloudSync.MountVolume.v1.{}",&point[..1]));
+    }
+    leases
+}
+
 fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result<()> {
     let network_mode = parse_bool_flag(args.network_mode.as_deref(), "--network-mode")?;
     let read_only_flag = args.read_only;
@@ -635,7 +755,6 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     // (foreground) or the detached daemon (background) for the helper's
     // lifetime.
     let mut bridge_handle: Option<bridge::BridgeHandle> = None;
-    let mut wps_bridge_handle: Option<wps_bridge::WpsBridgeHandle> = None;
     let (endpoint, bridge_token) = match &resolved.source {
         MountSource::Bridge { config_path, remote_path, driver } => {
             let handle = bridge::start(config_path, remote_path, &resolved.caps.driver, effective.read_only)
@@ -668,7 +787,7 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
                 .with_context(|| format!("start CloudSync direct WPS mount bridge for {}", config_path.display()))?;
             let endpoint = handle.endpoint.clone();
             let token = handle.token.clone();
-            wps_bridge_handle = Some(handle);
+            bridge_handle = Some(handle);
             (endpoint, token)
         }
         MountSource::Local { root } => {
@@ -712,7 +831,6 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         Ok(c) => c,
         Err(e) => {
             if let Some(b) = bridge_handle.take() { b.shutdown(); }
-            if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
             return Err(e);
         }
     };
@@ -720,7 +838,6 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         Ok(v) => v,
         Err(e) => {
             if let Some(b) = bridge_handle.take() { b.shutdown(); }
-            if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
             let tail = tail_file(&helper_log, 2000);
             let msg = if tail.is_empty() { format!("{e:#}") } else { format!("{e:#}: {tail}") };
             return Err(anyhow::anyhow!(msg));
@@ -731,7 +848,6 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         let message = ready.get("error").and_then(Value::as_str).unwrap_or("WinFsp helper failed to mount").to_string();
         let _ = child.wait();
         if let Some(b) = bridge_handle.take() { b.shutdown(); }
-        if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
         let _ = fs::remove_file(&helper_ready);
         bail!("{message}");
     }
@@ -775,17 +891,17 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
         }
         let _ = child.wait();
         if let Some(b) = bridge_handle.take() { b.shutdown(); }
-        if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
         return Err(e);
     }
     let _ = status::live_status(state_dir);
+    #[cfg(windows)]
+    let _shell_hints=shell_mount_hints(&record.mountpoint);
     let mount_json = serde_json::to_value(&record)?;
     if daemon_child {
         if let Err(e) = write_json_atomic(&bg_ready, &json!({"version": 1, "ok": true, "mount": mount_json})) {
             let _ = helper::control_post(control_port.unwrap_or(0), control_token.as_deref().unwrap_or(""), "/unmount", Duration::from_secs(10));
             let _ = child.wait();
             if let Some(b) = bridge_handle.take() { b.shutdown(); }
-            if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
             status::remove_record(state_dir, &id);
             return Err(e);
         }
@@ -810,7 +926,6 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     };
     let _ = fs::remove_file(&helper_ready);
     if let Some(b) = bridge_handle.take() { b.shutdown(); }
-    if let Some(b) = wps_bridge_handle.take() { b.shutdown(); }
     // The helper removes its own record on graceful exit; make sure stale
     // state does not survive a forced/crashed helper either.
     status::remove_record(state_dir, &id);

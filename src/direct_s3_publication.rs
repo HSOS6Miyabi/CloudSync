@@ -47,12 +47,12 @@ fn verify_schema_and_durability(db:&Connection)->Result<()>{
     ensure!(db.query_row("PRAGMA main.synchronous",[],|r|r.get::<_,i64>(0))?>=2,"Direct S3 publication witness requires durable SQLite synchronization");
     verify_no_triggers(db)
 }
-pub(super) struct Attempt{id:String,path:String,target:String,owner_digest:String,old_entry:Option<String>,old_stamp:Option<String>,old_shard:Option<i64>,desired_entry:String,desired_digest:String,desired_size:String}
+pub(super) struct Attempt{id:String,marker:String,path:String,target:String,owner_digest:String,old_entry:Option<String>,old_stamp:Option<String>,old_shard:Option<i64>,desired_entry:String,desired_digest:String,desired_size:String}
 impl Attempt{
     pub(super) fn verify_before_commit(&self,tx:&Transaction<'_>,owner:&[u8])->Result<()>{
         verify_schema_and_durability(tx)?;
         ensure!(model::digest(owner)==self.owner_digest,"Direct S3 current owner changed");
-        let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM main.direct_s3_publication_v1 WHERE id=?1 AND path=?2 AND target=?3 AND owner_digest=?4 AND desired_entry=?5 AND desired_digest=?6 AND desired_size=?7 AND phase='dispatch_uncertain' AND epoch=(SELECT value FROM main.meta WHERE key='epoch') AND destination=(SELECT value FROM main.meta WHERE key='direct_destination') AND storage=(SELECT value FROM main.meta WHERE key='direct_storage') AND old_entry IS ?9 AND old_stamp IS ?10 AND old_shard IS ?11 AND old_entry IS (SELECT entry FROM main.direct_files WHERE path=?2) AND old_stamp IS (SELECT stamp FROM main.direct_files WHERE path=?2) AND old_shard IS (SELECT shard FROM main.direct_files WHERE path=?2) AND EXISTS(SELECT 1 FROM main.client_pending WHERE path=?2) AND EXISTS(SELECT 1 FROM main.meta WHERE key=?8 AND value=?1))",params![&self.id,&self.path,&self.target,&self.owner_digest,&self.desired_entry,&self.desired_digest,&self.desired_size,MARKER,&self.old_entry,&self.old_stamp,self.old_shard],|r|r.get(0))?;
+        let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM main.direct_s3_publication_v1 WHERE id=?1 AND path=?2 AND target=?3 AND owner_digest=?4 AND desired_entry=?5 AND desired_digest=?6 AND desired_size=?7 AND phase='dispatch_uncertain' AND epoch=(SELECT value FROM main.meta WHERE key='epoch') AND destination=(SELECT value FROM main.meta WHERE key='direct_destination') AND storage=(SELECT value FROM main.meta WHERE key='direct_storage') AND old_entry IS ?9 AND old_stamp IS ?10 AND old_shard IS ?11 AND old_entry IS (SELECT entry FROM main.direct_files WHERE path=?2) AND old_stamp IS (SELECT stamp FROM main.direct_files WHERE path=?2) AND old_shard IS (SELECT shard FROM main.direct_files WHERE path=?2) AND EXISTS(SELECT 1 FROM main.client_pending WHERE path=?2) AND EXISTS(SELECT 1 FROM main.meta WHERE key=?8 AND value=?12))",params![&self.id,&self.path,&self.target,&self.owner_digest,&self.desired_entry,&self.desired_digest,&self.desired_size,MARKER,&self.old_entry,&self.old_stamp,self.old_shard,&self.marker],|r|r.get(0))?;
         ensure!(matches,"Direct S3 original baseline or marker changed; preserve witness");
         Ok(())
     }
@@ -62,13 +62,24 @@ impl Attempt{
         ensure!(stamp.file&&stamp.size.to_string()==self.desired_size,"Direct S3 final verified stamp differs");
         let stamp=serde_json::to_string(stamp)?;let shard=model::prefix(&self.path) as i64;
         ensure!(tx.execute("DELETE FROM main.direct_s3_publication_v1 WHERE id=?1 AND path=?2 AND target=?3 AND owner_digest=?4 AND desired_entry=?5 AND desired_digest=?6 AND desired_size=?7 AND phase='dispatch_uncertain' AND epoch=(SELECT value FROM main.meta WHERE key='epoch') AND destination=(SELECT value FROM main.meta WHERE key='direct_destination') AND storage=(SELECT value FROM main.meta WHERE key='direct_storage') AND old_entry IS ?10 AND old_stamp IS ?11 AND old_shard IS ?12 AND desired_entry=(SELECT entry FROM main.direct_files WHERE path=?2) AND EXISTS(SELECT 1 FROM main.direct_files WHERE path=?2 AND stamp=?8 AND shard=?9) AND NOT EXISTS(SELECT 1 FROM main.client_pending WHERE path=?2) AND EXISTS(SELECT 1 FROM main.direct_dirty WHERE shard=?9) AND NOT EXISTS(SELECT 1 FROM main.direct_delete_identity WHERE path=?2)",params![&self.id,&self.path,&self.target,&self.owner_digest,&self.desired_entry,&self.desired_digest,&self.desired_size,stamp,shard,&self.old_entry,&self.old_stamp,self.old_shard])?==1,"Direct S3 journal or matching baseline changed");
-        ensure!(tx.execute("DELETE FROM main.meta WHERE key=?1 AND value=?2",params![MARKER,&self.id])?==1,"Direct S3 marker changed");Ok(())
+        // All members of one window share a durable gate. Only the last
+        // verified receipt can release it. An interrupted batch stays held.
+        let remaining:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM main.direct_s3_publication_v1)",[],|r|r.get(0))?;
+        if !remaining {
+            ensure!(tx.execute("DELETE FROM main.meta WHERE key=?1 AND value=?2",params![MARKER,&self.marker])?==1,"Direct S3 marker changed");
+        }
+        Ok(())
     }
 }
 pub(super) fn begin(db:&Connection,path:&str,target:&str,old:&Entry,desired:&Entry,owner:&[u8])->Result<Attempt>{
+    Ok(begin_batch(db,&[(path,target,old,desired)],owner)?.remove(0))
+}
+
+/// Arm the entire bounded window atomically, before dispatching any request.
+/// A legacy reader still observes the original marker and refuses replay.
+pub(super) fn begin_batch(db:&Connection,entries:&[(&str,&str,&Entry,&Entry)],owner:&[u8])->Result<Vec<Attempt>>{
+    ensure!(!entries.is_empty()&&entries.len()<=crate::transfer::MAX_FILE_PARALLELISM,"invalid S3 publication window");
     gate(db)?;verify_no_triggers(db)?;
-    ensure!(model::valid_path(path)&&target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&
-        (!old.exists()||old.kind=="file")&&!old.same(desired),"invalid Direct S3 publication witness");
     ensure!(db.query_row("PRAGMA main.synchronous",[],|r|r.get::<_,i64>(0))?>=2,"Direct S3 publication witness requires durable SQLite synchronization");
     let tx=db.unchecked_transaction()?;
     tx.execute_batch(&DDL.replacen("CREATE TABLE ","CREATE TABLE IF NOT EXISTS main.",1))?;
@@ -79,17 +90,25 @@ pub(super) fn begin(db:&Connection,path:&str,target:&str,old:&Entry,desired:&Ent
     // Bind the owner already verified by the ordinary cooperative pass, never
     // a newly manufactured remote credential or authorization.
     ensure!(serde_json::to_vec(&serde_json::json!({"version":1,"workspace":&epoch}))?.as_slice()==owner&&!destination.is_empty()&&!storage.is_empty(),"Direct S3 owner binding changed");
-    let prior:Option<(String,String,i64)>=tx.query_row("SELECT entry,stamp,shard FROM main.direct_files WHERE path=?1",[path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-    let actual_old:Entry=prior.as_ref().map(|(e,_,_)|serde_json::from_str(e)).transpose()?.unwrap_or_default();
-    ensure!(serde_json::to_string(&actual_old.wire())?==serde_json::to_string(&old.wire())?,"Direct S3 original baseline changed");
-    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.client_pending WHERE path=?1)",[path],|r|r.get::<_,bool>(0))?,"Direct S3 publication missing pending path");
-    ensure!(prior.as_ref().is_none_or(|(_,_,shard)|*shard==model::prefix(path) as i64),"Direct S3 original baseline shard changed");
-    let (old_entry,old_stamp,old_shard)=prior.map_or((None,None,None),|(e,s,k)|(Some(e),Some(s),Some(k)));
-    let a=Attempt{id:model::new_id(),path:path.to_owned(),target:target.to_owned(),owner_digest:model::digest(owner),old_entry,old_stamp,old_shard,
-        desired_entry:serde_json::to_string(&desired.wire())?,desired_digest:desired.hash.clone(),desired_size:desired.size.to_string()};
-    tx.execute("INSERT INTO main.direct_s3_publication_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'dispatch_uncertain')",params![&a.id,&a.path,&a.target,epoch,destination,storage,&a.owner_digest,&a.old_entry,&a.old_stamp,a.old_shard,&a.desired_entry,&a.desired_digest,&a.desired_size])?;
-    tx.execute("INSERT INTO main.meta VALUES(?1,?2)",params![MARKER,&a.id])?;
-    tx.commit()?;Ok(a)
+    let marker=model::new_id();
+    let mut attempts=Vec::with_capacity(entries.len());
+    for &(path,target,old,desired) in entries{
+        ensure!(model::valid_path(path)&&target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&
+            (!old.exists()||old.kind=="file")&&!old.same(desired),"invalid Direct S3 publication witness");
+        let prior:Option<(String,String,i64)>=tx.query_row("SELECT entry,stamp,shard FROM main.direct_files WHERE path=?1",[path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let actual_old:Entry=prior.as_ref().map(|(e,_,_)|serde_json::from_str(e)).transpose()?.unwrap_or_default();
+        ensure!(serde_json::to_string(&actual_old.wire())?==serde_json::to_string(&old.wire())?,"Direct S3 original baseline changed");
+        ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM main.client_pending WHERE path=?1)",[path],|r|r.get::<_,bool>(0))?,"Direct S3 publication missing pending path");
+        ensure!(prior.as_ref().is_none_or(|(_,_,shard)|*shard==model::prefix(path) as i64),"Direct S3 original baseline shard changed");
+        let (old_entry,old_stamp,old_shard)=prior.map_or((None,None,None),|(e,s,k)|(Some(e),Some(s),Some(k)));
+        let id=if attempts.is_empty(){marker.clone()}else{model::new_id()};
+        let a=Attempt{id,marker:marker.clone(),path:path.to_owned(),target:target.to_owned(),owner_digest:model::digest(owner),old_entry,old_stamp,old_shard,
+            desired_entry:serde_json::to_string(&desired.wire())?,desired_digest:desired.hash.clone(),desired_size:desired.size.to_string()};
+        tx.execute("INSERT INTO main.direct_s3_publication_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'dispatch_uncertain')",params![&a.id,&a.path,&a.target,epoch,destination,storage,&a.owner_digest,&a.old_entry,&a.old_stamp,a.old_shard,&a.desired_entry,&a.desired_digest,&a.desired_size])?;
+        attempts.push(a);
+    }
+    tx.execute("INSERT INTO main.meta VALUES(?1,?2)",params![MARKER,&marker])?;
+    tx.commit()?;Ok(attempts)
 }
 #[cfg(test)]
 mod tests{

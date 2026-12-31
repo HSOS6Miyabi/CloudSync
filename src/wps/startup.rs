@@ -26,6 +26,7 @@ pub enum Code{
     SignInFailed,ListSpacesFailed,ScopeUnverified,BindingInvalid,IndexUnavailable,TransformInvalid,CloudProviderUnavailable,SynchronizationFailed,
     AuthenticationRequired,AccessDenied,NetworkUnavailable,RequestFailed,MetadataInvalid,IdentityInvalid,GroupMismatch,NotFolder,FolderUnconfirmed,ParentMissing,
     ScopeUnavailable,ReservedRoot,StateBindingMismatch,TransformMismatch,ReconciliationRequired,
+    UploadTypeDenied,UploadBlockFailed,UploadSendFailed,UploadCommitPending,FileLocked,FileProtection,
 }
 impl Code{
     pub const fn key(self)->&'static str{match self{
@@ -34,6 +35,9 @@ impl Code{
         Self::SignInFailed=>"sign-in-failed",Self::ListSpacesFailed=>"list-spaces-failed",Self::ScopeUnverified=>"scope-unverified",
         Self::BindingInvalid=>"binding-invalid",Self::IndexUnavailable=>"index-unavailable",Self::TransformInvalid=>"transform-invalid",
         Self::CloudProviderUnavailable=>"cloud-provider-unavailable",Self::SynchronizationFailed=>"synchronization-failed",
+        Self::UploadTypeDenied=>"upload-type-denied",Self::UploadBlockFailed=>"upload-block-failed",
+        Self::UploadSendFailed=>"upload-send-failed",Self::UploadCommitPending=>"upload-commit-pending",
+        Self::FileLocked=>"file-locked",Self::FileProtection=>"file-protection",
         Self::AuthenticationRequired=>"authentication-required",Self::AccessDenied=>"access-denied",Self::NetworkUnavailable=>"network-unavailable",
         Self::RequestFailed=>"request-failed",Self::MetadataInvalid=>"metadata-invalid",Self::IdentityInvalid=>"identity-invalid",
         Self::GroupMismatch=>"selection-group-mismatch",Self::NotFolder=>"selection-not-folder",Self::FolderUnconfirmed=>"selection-type-unconfirmed",Self::ParentMissing=>"selection-parent-missing",
@@ -55,6 +59,17 @@ fn classify(stage:Stage,error:&Error)->Fault{
             FolderResolutionError::DifferentGroup=>Code::GroupMismatch,FolderResolutionError::NotFolder=>Code::NotFolder,
             FolderResolutionError::TypeUnconfirmed=>Code::FolderUnconfirmed,FolderResolutionError::ParentMissing=>Code::ParentMissing,
         }
+    }else if let Some(fault)=error.downcast_ref::<wps365_sdk::client::UploadFault>(){
+        match fault.reason {
+            "sign-in"=>Code::AuthenticationRequired,
+            "permission-denied"=>Code::AccessDenied,
+            "file-type-denied"=>Code::UploadTypeDenied,
+            _=>match fault.stage {
+                "block-init"|"part-ticket"|"part-send"|"merge-ticket"|"merge-send"=>Code::UploadBlockFailed,
+                "upload-commit"=>Code::UploadCommitPending,
+                _=>Code::UploadSendFailed,
+            }
+        }
     }else if let Some(api)=error.downcast_ref::<ApiError>(){
         if api.status==401||matches!(api.result.as_str(),"TokenInvalid"|"InvalidWpssid"|"PopTokenInvalid"|"userNotLogin"|"SessionIDNotExist"|"InvalidGrant"|"TokenExpired"){
             Code::AuthenticationRequired
@@ -63,6 +78,10 @@ fn classify(stage:Stage,error:&Error)->Fault{
         Code::RequestFailed
     }else if error.downcast_ref::<reqwest::Error>().is_some_and(|e|e.is_timeout()||e.is_connect()){
         Code::NetworkUnavailable
+    }else if cfg!(windows)&&error.downcast_ref::<std::io::Error>().is_some_and(|e|matches!(e.raw_os_error(),Some(32|33))){
+        Code::FileLocked
+    }else if cfg!(windows)&&error.downcast_ref::<std::io::Error>().is_some_and(|e|matches!(e.raw_os_error(),Some(225|226))){
+        Code::FileProtection
     }else if error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::PermissionDenied){
         Code::AccessDenied
     }else{stage.default_code()};
@@ -163,6 +182,21 @@ mod tests{
         assert_eq!(classify(Stage::Synchronization,&auth).code,Code::AuthenticationRequired);
         assert_eq!(classify(Stage::Synchronization,&denied).code,Code::AccessDenied);
         assert_eq!(classify(Stage::Synchronization,&unknown).code,Code::SynchronizationFailed);
+    }
+    #[test]
+    fn upload_diagnostics_keep_stage_without_leaking_request_data(){
+        use wps365_sdk::client::UploadFault;
+        for (stage,reason,http,expected) in [
+            ("part-send","storage-rejected",409,"upload-block-failed"),
+            ("part-ticket","file-type-denied",403,"upload-type-denied"),
+            ("part-send","permission-denied",403,"access-denied"),
+            ("upload-commit","storage-timeout",0,"upload-commit-pending"),
+            ("direct-send","send-failed",0,"upload-send-failed"),
+        ]{
+            let wrapped=Error::new(UploadFault{stage,reason,http}).context("private-signed-url-or-path");
+            let summary=public_watch_failure(Stage::Synchronization,&wrapped);
+            assert_eq!(summary,format!("WPS watch stage synchronization ({expected})"));
+        }
     }
     #[test]
     fn watch_and_detach_diagnostics_keep_fixed_codes_and_drop_private_error_chain(){

@@ -371,8 +371,9 @@ impl CombinedTransformSpec {
 
     pub fn validate(self) -> Result<()> {
         ensure!(
-            (1..=9).contains(&self.compression_level),
-            "compression level must be 1..=9"
+            wps365_sdk::transform::valid_compression_level(self.compress, self.compression_level),
+            "compression level for {:?} must be 1..={}", self.compress,
+            wps365_sdk::transform::max_compression_level(self.compress)
         );
         if self.encrypt {
             ensure!(
@@ -3747,6 +3748,20 @@ impl Read for MixedCompressibleLargeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_compression_levels_follow_algorithm_and_identify_resume_state() {
+        let spec = |mode, level| CombinedTransformSpec::combined(mode, level, false, None);
+        for level in [1, 9, 10, 21, 22] {
+            assert!(spec(CompressModeV2::Zstd, level).validate().is_ok());
+            assert_eq!(spec(CompressModeV2::Gzip, level).validate().is_ok(), level <= 9);
+        }
+        for level in [0, 23, u32::MAX] {
+            assert!(spec(CompressModeV2::Zstd, level).validate().is_err());
+        }
+        assert_ne!(spec(CompressModeV2::Zstd, 21).fingerprint(None),
+                   spec(CompressModeV2::Zstd, 22).fingerprint(None));
+    }
 
     #[test]
     fn streaming_v4_resident_source_flags_exclude_offline_and_recall() {
