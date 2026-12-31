@@ -8003,6 +8003,7 @@ fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
     h.write_local("Root/.jpg", b"dot jpg bytes");
     h.write_local("Root/.cloudsync-tmp", b"internal staging stays local");
     h.write_local("Root/tool.EXE", b"shorthand clsy payload");
+    h.write_local("Root/新建文件夹/29_2022级研究生新生入学同意报到通知.pdf", b"cjk folder bytes");
     let mut sync = h.open_parallel_no_rapid();
     sync.set_extension_rules(cloudsync::extension_rules::SuffixRules::parse("exe").unwrap()).unwrap();
     sync.sync(false).expect("sync shorthand clsy and extension-only dotfiles");
@@ -8011,6 +8012,8 @@ fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
     assert!(h.server.child(ROOT_ID, ".cloudsync-tmp").is_none(), "reserved .cloudsync-* must stay excluded");
     assert_eq!(h.server.child(ROOT_ID, "tool.EXE.clsy").unwrap().content, b"shorthand clsy payload");
     assert!(h.server.child(ROOT_ID, "tool.EXE").is_none());
+    let cjk_dir = h.server.child(ROOT_ID, "新建文件夹").expect("cjk folder synced");
+    assert_eq!(h.server.child(cjk_dir.id, "29_2022级研究生新生入学同意报到通知.pdf").unwrap().content, b"cjk folder bytes");
 
     // Rename an extension-only dotfile and confirm it settles cleanly.
     std::fs::rename(h.root.join("Root/.config"), h.root.join("Root/.env")).unwrap();

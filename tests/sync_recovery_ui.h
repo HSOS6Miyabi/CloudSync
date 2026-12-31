@@ -200,6 +200,64 @@ winrt::fire_and_forget smoke_sync_recovery() {
             trace("recovery-ui: isolated history activation, retry, duplicate, close, WPS and Restic PASS");
             smokePassed=true;child=wpsDiagnosticChild=nullptr;Application::Current().Exit();co_return;
         }
+        if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_WIZARD_FLOW_ONLY",only,8)==1&&only[0]==L'1'){
+            check(visualReview&&baseSettings.starts_with(L"Software\\CloudSyncDesktop-smoke-"),"wizard visual isolation");
+            ui::set_language(L"zh-CN");
+            fit_settings(settings,980,780,true);
+            Grid wizardHost;
+            settings.Content(wizardHost);
+            setup_ui::Host wh;
+            wh.theme=[&]{return wizardHost.ActualTheme();};
+            auto wiz=std::make_shared<setup_ui::WizardUi>(std::move(wh));
+            wiz->build(wizardHost);
+            setup_ui::Initial init;
+            init.configured=false;init.connected=false;
+            wiz->open(init);
+            co_await settle();
+            // 1. Welcome step
+            check(wiz->step()==setup_ui::Step::Welcome,"wizard step1 welcome");
+            capture(L"wizard-step1-welcome");
+            // 2. Select OneDrive -> Step 2 (CreateNew + CustomApp default, env card collapsed!)
+            wiz->choose_mode(setup_ui::Mode::OneDrive);
+            wiz->next();
+            co_await settle();
+            check(wiz->step()==setup_ui::Step::Configure,"wizard onedrive configure");
+            check(wiz->config_intent()==setup_ui::ConfigIntent::CreateNew,"onedrive default CreateNew");
+            check(wiz->cloud_app_choice()==setup_ui::CloudDriveAppChoice::CustomApp,"onedrive default CustomApp");
+            check(wiz->create_section_card()&&wiz->create_section_card().Visibility()==Visibility::Visible,"onedrive create visible");
+            check(wiz->import_section_card()&&wiz->import_section_card().Visibility()==Visibility::Collapsed,"onedrive import collapsed");
+            check(wiz->cloud_drive_env_card()&&wiz->cloud_drive_env_card().Visibility()==Visibility::Collapsed,"no premature env warning");
+            capture(L"wizard-step2-onedrive-create-custom");
+            // 3. Switch to OfficialApp
+            wiz->cloud_app_official_button().IsChecked(true);
+            co_await settle();
+            check(wiz->cloud_app_choice()==setup_ui::CloudDriveAppChoice::OfficialApp,"onedrive OfficialApp selected");
+            check(wiz->cloud_drive_env_card()&&wiz->cloud_drive_env_card().Visibility()==Visibility::Collapsed,"no premature env warning on official");
+            capture(L"wizard-step2-onedrive-create-official");
+            // 4. Switch to ImportExisting
+            wiz->intent_import_button().IsChecked(true);
+            co_await settle();
+            check(wiz->config_intent()==setup_ui::ConfigIntent::ImportExisting,"onedrive ImportExisting selected");
+            check(wiz->create_section_card()&&wiz->create_section_card().Visibility()==Visibility::Collapsed,"onedrive create collapsed");
+            check(wiz->import_section_card()&&wiz->import_section_card().Visibility()==Visibility::Visible,"onedrive import visible");
+            check(wiz->choose_config_button()&&wiz->choose_config_button().ActualWidth()>0,"import button visible");
+            check(wiz->cloud_drive_env_card()&&wiz->cloud_drive_env_card().Visibility()==Visibility::Collapsed,"env warning still hidden before file picked");
+            capture(L"wizard-step2-onedrive-import");
+            // 5. Direct storage CreateNew
+            wiz->back();
+            co_await settle();
+            wiz->choose_mode(setup_ui::Mode::Direct);
+            wiz->next();
+            co_await settle();
+            check(wiz->step()==setup_ui::Step::Configure&&wiz->mode()==setup_ui::Mode::Direct,"direct configure");
+            check(wiz->config_intent()==setup_ui::ConfigIntent::CreateNew,"direct default CreateNew");
+            check(wiz->create_section_card()&&wiz->create_section_card().Visibility()==Visibility::Visible,"direct create visible");
+            check(wiz->import_section_card()&&wiz->import_section_card().Visibility()==Visibility::Collapsed,"direct import collapsed");
+            capture(L"wizard-step2-direct-create");
+            smokePassed=true;
+            Application::Current().Exit();
+            co_return;
+        }
 #include "content_key_ui.h"
         if(GetEnvironmentVariableW(L"CLOUDSYNC_UI_TEST_TRANSFER_LEVELS_ONLY",only,8)==1&&only[0]==L'1'){
             check(visualReview&&baseSettings.starts_with(L"Software\\CloudSyncDesktop-smoke-"),

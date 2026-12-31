@@ -183,3 +183,70 @@ Windows Server 2025 独立只读探针发现 Search 范围枚举及默认包含�
 | `.strm` 路径规则 | **非必要不使用绝对路径**：优先父目录相对（`Video`），其次同步根相对（`/kuake_open/Video`）；**`/` 始终表示同步根目录，绝不表示系统根目录**；仅跨盘/根外无法相对化时才生成 `file:///`（如 `file:///C:/Users/Kenvix/Downloads`、`file:///mnt/data/Video`）。读取向下兼容旧裸盘符与任意域名 `http(s)://<host>/d/`、`/p/` URL（先拦截原始 `..` / `%2e%2e` 再解析与 UTF-8 解码）。 |
 | 全驱动 / `mount` / `serve` 对齐与实测 | 静态策略：`transfer-io-policy`、`no-classic-notifications`、`no-classic-messageboxes` 均 `EXIT=0`；`windows-modern-menu-manifest`（51 项）、`windows-machine-installer-smoke -SelfTest`（91 项）通过。Rust 单测（218 项通过）：覆盖 `links::tests`（UTF-8 `is_strm_name` 修复、目录链接 canonicalize 查重修复）、`storage_transforms`、`extension_rules`、`onedrive`（含批准目录链接/硬链接）、`google_drive`（含批准祖先/硬链接）、`direct_bidirectional`（含动态前处理与批准祖先）、`serve::preprocess`（`.clsy`、`.strm`、V4 manifest `v4_active` 折叠修复）、`vfs_mount::bridge`（Direct 桥 IOCP 前处理 + `.clsy` + `.strm` + 空 `prefix` 修复）与 `vfs_mount::wps_bridge`（`.clsy`）。回环：`wps_mock`（3/3）与非实盘 `wps_cloud_files`（1/1）通过。实盘 CFAPI（非 `AppData` 隔离目录）：`wps_fod_scope_shortcut_created_during_watch` 与 `wps_shell_register_overlap_preflight_returns_access_denied_without_crash` 均通过。端到端：`serve.cjs`、`serve_stream.cjs`、`CloudSyncRecoveryUiTest.exe --smoke-processor-key-only` 均返回 `0`。 |
 | 未验证 / 待办（如实列出） | OneDrive / Google Drive 线上账号实盘与独立 WinFsp `mount` 桥、Direct 远端服务器实盘、WinFsp 实盘挂载及用户本机 `SyncRootManager` / UAC 现场验证仍为待办；路径寻址 Direct 后端保持 `supports_extension_map = false`（仅 `serve` 与 `mount` 按配置支持 `extension_rules`）；系统复制窗口严格中间进度仍受前文所述 Windows 24H2 限制。 |
+
+## 2027-01-01 `v14-fix4` 完整回执（P0 UTF-8 越界切片崩溃修复、设置向导重设计、编译提速）
+
+本轮同时修复影响所有存储驱动的 P0 UTF-8 切片 panic（导致中文目录同步时 `cloudsync.exe` 退出码 `1` 并被脱敏为「WPS 提供了未分类诊断，原始细节不显示。」），完成设置向导配置意图与 OAuth 应用来源重设计，并落地低风险编译提速改动。未在本机安装或改动 `F:` / `C:\Program Files\CloudSync`，亦未打入 PDB 或测试二进制。
+
+| 交付项 | 内容与验证 |
+| --- | --- |
+| 安装包 | `target/p0-20261231/win-package-dist-shared-v14-fix4/CloudSync-Setup-0.1.4-x64.exe`（260,934,299 字节，未签名），SHA-256：`8936D061958D0FCA2DA6A357CF91AC8E5017C4653BE1CE0089DF78B2E610BE00`（与 `.sha256` 一致）。暂存 755 个文件，0 个 `.pdb`，0 个测试 `.exe`/`.dll`。 |
+| 核心二进制与归档 PDB | `cloudsync.exe`（`release-fast`，无 `owned-wps-loopback-fixture`，路径 `target/p0-20261230/rust-release-fast/release-fast/cloudsync.exe`）：82,732,544 字节，SHA-256 `2EE3BAD7F53FCD7FD58CEB2C77DDBF05B558C827A5EAA90C0C57EE06B16F0E03`；归档 PDB `target/p0-20261231/v14-fix4-symbols/cloudsync.pdb`（169,242,624 字节，SHA-256 `6558A0CFC99B3B5F02672F38B94DDBA63D9E1097689A5ED0C98E42057CA576C7`）。 |
+| WinUI 组件 | `CloudSyncDesktop.exe` SHA-256 `BF0E52615454EE2E3F157AFD83778CF790F1BADEAF854746762444FB04169588`（与暂存目录逐字节核对一致）。 |
+| P0 UTF-8 切片崩溃修复 | 1) `sdk/rust/src/model.rs` `is_reserved_dot_segment` 改为按字节切片 `segment.as_bytes()` 并先判断首字节 `.`，修复中文/多字节名称（如 `新建文件夹`）在第 10/18 字节落入字符中间触发 panic（退出码 1、绕过 `STARTUP ERROR`）；2) `src/links.rs` `same_path_prefix` 改为字节大小写比较加 `is_char_boundary(r.len())` 保护。 |
+| 设置向导重设计 | `windows/setup_wizard.h` 与 `windows/cloud_drive_config_ui.h`：Step 2 对 `Direct`、`WPS 365`、`Restic`、`OneDrive`、`Google Drive` 增加「创建新的存储配置 / 导入现有配置」双卡片选择器（原位切换 `Visibility`，不破坏已有自动化控件）；云盘新建流程增加「使用 CloudSync 官方应用 / 使用我自己建立的应用」选择，无内置官方 Client ID 时诚实提示并提供一键切换按钮与 3 步说明/门户跳转（不预填假 ID）；未创建或导入配置前隐藏黄色环境变量缺失警告。 |
+| 过期测试夹具对齐 | `windows/processor_key_control.h` `fixture()` 第 442 行对齐 `v14-fix3` 动态前处理契约（普通明文配置可随时设置新密钥，损坏索引仍拦截恢复丢失的已启用密钥 `36`）。 |
+| 低风险编译提速 | `windows/CMakeLists.txt` 启用 MSVC `/MP` 并将 `CloudSyncRecoveryUiTest`、`CloudSyncDesktopFirstUseTest` 接入 `windows/pch.h`（补入 WinRT Automation 头）；`Cargo.toml` 为 `dev`/`test` 配置 `line-tables-only` 与依赖 `debug = false, opt-level = 1`；新增 `.cargo/config.toml` 固定 `--cfg reqwest_unstable`；新增 `scripts/use-prebuilt-openssl.ps1` 复用已有静态 OpenSSL（`CloudSyncRecoveryUiTest` 启用 PCH 后增量重建耗时 88.2s）。 |
+| 验证回执 | Rust：`wps365-sdk` `model::tests`（1/1）、`links::tests`（3/3）、`wps_mock` `wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync`（含 `Root/新建文件夹/29_2022级研究生新生入学同意报到通知.pdf`，1/1）、`tests/transfer-io-policy.ps1` 通过。C++ / UI：`cloud_drive_config_test.exe`（256/0）、`no-classic-messageboxes.ps1` / `no-classic-notifications.ps1`（EXIT=0）、`CloudSyncRecoveryUiTest.exe --smoke-processor-key-only`（EXIT=0）、`CLOUDSYNC_UI_TEST_WIZARD_FLOW_ONLY=1`（EXIT=0）及 5 张实窗 `.bmp` 截图（`target/p0-20261231/win-evidence/wizard-redesign-v14-fix4/`）逐张目视核查无裁切、无重叠、无过早黄色警告。 |
+
+## 2027-01-01 R7 准确索引范围方案：512 MiB 真实窗口验收
+
+限定为 Windows Server 2025 24H2 Build 26100 同一隔离开发机、真实 Explorer 复制窗口、WPS 回环测试后端。R7 测试产物 EXE SHA-256 前缀 C2C45F87，18/18 构建输入固定一致（native/cloud.cpp 0E983658…，native/shell.cpp 1FD33922…）。**仅保留标准原生 CFAPI 进度路径和准确 Search 范围生命周期，不启用实验性的临时水合 PKEY 写入器**。此前小容量 R3 有正向窗口回执，R4/R5 仍出现 0% 间歇失败；这些反例保留，不能由最终通过结果删除。Search 范围允许 Windows 正常索引已驻留内容，但范围包含本身不是某个条目已索引、内容已水合、系统显示进度或通知一定可见的保证。
+
+| 真实复制场景 | 严格回执 | 结果 |
+| --- | --- | --- |
+| 512 MiB + 118 B 完全未水合 | 复制前空占位符 10,034 ms 不发生意外水合；标准 native 641 次正向报告、129 次数据接受，进程内 49 个不同窗口中间百分比，严格时间核对最后数据接受前 48 个不同百分比，独立 UI 观察其中 47 个。实际内容核对及正常注销完成，总测试 126.84 s。 | PASS（退出 0） |
+| 同尺寸部分水合/缓存尾段 | 复制前观察空占位符 3,013 ms，随后准确预读尾段请求 163,958 B；复制前仍有未驻留主体。共 3 个请求，2 个完成、1 个准确取消、0 个异常；642 次原生正向提示、130 次数据接受，实验 PKEY 事件 0。进程内 49 个不同窗口中间百分比，独立观察 293 个有效样本 / 310 次轮询 / 0 错误，最后数据接受前 48 个不同百分比（1 至 48）。实际内容核对及正常注销完成，总测试 119.85 s。 | PASS（退出 0） |
+
+两项均验证初始准确范围缺失且未包含（0）→ 默认准确范围及持久所有权存在且包含（1）→ 注销后恢复缺失且未包含（0），邻接范围始终不变，真实文件数据准确、无上传、专用 TEMP 遗留 0。原始日志保存在独立证据目录 dot-cs-cfapi-progress-20261231-r1/evidence 下：index-r7-full.log（88,617 B，SHA-256 01003B24452986FCEB4E26E50C9E9215E3EC63145B141DC972DE7951C164B96A）、index-r7-partial.log（89,796 B，SHA-256 A17D33337CD22C7305BED6F8BCA68F1317F0FEC24354FCDA4A78CB41B5C9ACB0）。这两项严格可见中间进度回执只证明该组真实路径，不是所有 Windows 版本、所有第三方程序、系统自动下载通知或所有后端的视觉验收。
+
+## 2027-01-01 自动索引检查与产品提示
+
+公共原生 `SearchScopeTicket` 捕获已核实的物理同步根标识及现有 WinRT/CF 注册上下文。维护时重新核对相同物理路径、归属和注册上下文；范围不明、原根变化、服务禁用/缺失、明确用户或策略排除、不索引内容属性以及模糊/撤销的已存凭据均不修改。仅符合条件且没有冲突的准确无凭据同步根允许现有范围加入机制；记录已观察到包含或排除/歧义后，不会在同一连接内自动重建后来缺失的范围。无凭据且此前因服务不可用而未加入时，服务恢复并仍有准确归属，可在下一次维护时重试。Native、WPS、Restic 的普通工作循环在完成停止/注销判断后，非暂停时调用共同维护例程：本地快速限流，临时问题最短 30 秒、其他状态 5 分钟检查一次；非 CF 回调、非逐文件调用。V3 独立短任务连接在准确重连时执行相同初始检查，不增设闲置线程。Windows Search 服务状态仅查询，不静默启动、启用、修改启动类型、全局重建索引或清除用户排除。正常服务可索引本地已驻留内容；空占位符不得被故意改为上传/下载任务，R7 指定夹具未观察到意外水合，并非普适保证。
+
+状态通过既有 CSAE `ProviderNotice`（provider `cloudsync`，code `search-readiness-v1`）传送，重复状态不反复通知；不改变 SyncError、传输进度或同步成功语义，不新增协议版本。设置页“同步和备份”独立提示区使用当前有效子进程的结构化通知，准确范围已包含时隐藏（不显示“进度已修复”），退出/重连关闭旧通道时清除，未知通知不会覆盖已有有效状态。中英文提示区别服务暂不可用/禁用/缺失、明确排除、归属不明、查询失败及注册未完整；仅提供用户明确点击打开 Windows 服务、索引选项或当前工作区连接设置的导航，未增加新的请求文件、同步命令或自动 UAC。服务恢复后由受限维护自动检查；受保护或已变更的范围仍不自动覆盖。
+
+验证边界：准确共享 readiness 决策涵盖 17/17 纯原生策略用例（包括服务恢复不能重建先前撤销范围），主工作区 `native/shell.cpp`、`native/cloud.cpp` x64 MSVC C++20 编译均通过；GUI 中英文固定状态/动作模型 34/34 通过。新增维护/显示逻辑的最终组编译及 UI 实机验收另行记录；既有 R7 实机回执对应其冻结的范围生命周期版本，不自动作为后续新增 UI 的实机回执。
+
+托盘警告行同时采用三列布局：原状态图标、可换行的标题/消息、右侧垂直居中的单行“查看详情”按钮。按钮保留完整提示和无障碍名称，显示时留适当间距，隐藏时右侧列应不占宽度；按钮不覆盖状态或传输信息，不改变原按键行为。已有托盘整体尺寸 420 DIP 宽、首选 494 DIP 高及底部单行快捷按钮仍维持原布局约束。针对英文长警告和中文警告编写实际托盘行测量断言，最终 GUI 产物验收以对应烟测日志为准。
+
+### 2027-01-01 GUI 最终实机验收（中英双语）
+
+CMake Release x64 增量构建返回 0；最终 Desktop SHA-256 588E852688246BC62286A6F9ED282FED4BB3E9CA54C9522BC4248377F7E06FF7，与独立冻结的 R7 CLI SHA-256 8E70F0ECC96088B5CC1D1F4FB3FBB16EF367C748EED028D99E61E4E598ADE0DA 配对进行隔离 GUI 烟测。中英文完整 `--smoke-test` 均通过，并增加实际 WinUI InfoBar 控件的合成 advisory 状态断言（服务延后/禁用、索引排除、连接不完整，标题/正文/操作本地化、无当前子进程通知拒绝、包含状态折叠、同步及传输状态不受影响），不执行服务或索引设置动作。本次 GUI 合成提示证明对应界面行为，不是 R8 worker→桌面的端到端真实故障事件回执。
+
+| 语言 | 实际警告行布局（DIP） | GUI 烟测 |
+| --- | --- | --- |
+| zh-CN | 右侧按钮 X=324.000、宽 78.286，文字列宽 266.286，行高 64；按钮垂直居中、单行完整、没有重叠，隐藏后不保留右列空间。 | PASS 17.451 秒，exit 0 |
+| en-US | 右侧按钮 X=306.286、宽 96.000，文字列宽 248.571，行高 64；相同严格行布局条件通过。 | PASS 15.856 秒，exit 0 |
+
+独立证据目录 `dot-cs-search-ui-smoke-20270101-r1`：zh-CN/receipt.json（SHA-256 EA2F1E1A35F4B461995678046C47F09C65CDA848DDE7BA552AD7D0B26E9668BB），en-US/receipt.json（SHA-256 0DFF9657BF04B0620A46CE0F09C9CB3D85530B283CA6579275B386C2AC31A9E6），各自 trace.txt 与 result.txt 保存。只有实际控件几何/语义回执，没有屏幕截图，不以合成图片替代。测试子进程均已退出；隔离 stage 9 文件 / 98,767,072 B 清理完成，独立证据保留（cleanup.json）。
+
+本轮临时编译中间物与弃用的控制文件方案进一步清理 19,243,927 B；连同独立 GUI stage，累计删除 118,010,999 B 逻辑字节。原始验收日志、脚本、纯策略测试源码、候选补丁及现行主工作区/R8 构建均保留；用于独立诊断的旧 native 对象已确认在其拥有者的证据目录保留同一哈希。详见 dot-cs-search-ui-smoke-20270101-r1/intermediate-cleanup.json。
+
+### 2027-01-01 自动索引维护 R8 最终真实回归及测试期限修正
+
+R8 针对自动索引维护新增代码的 Rust 优化分组构建（WPS、Native、Restic）完成，耗时 8m30s，测试目标生成正常。核对 24 个记录输入，其中外部并行更改 src/links.rs 从 70F0938B… 至 765AA740… 一项漂移；其他 23 项（含 `native/cloud.cpp` A2A903EC…、`native/shell.cpp` 1FD33922…、Search 生命周期/Readiness、公用工作循环与测试输入）一致。此为已冻结的实际构建产物范围，不代表整棵工作树零变化。三个公共路径回归及系统长文件视觉测试在同一独立环境完成，未额外启用实验 PKEY 水合写入。
+
+| 实际运行场景 | 结果与边界 | 原始回执 |
+| --- | --- | --- |
+| WPS 外部 ZIP 尾段读取 | 1 passed / 8.87s，非显式外部 163,840 B 读回准确，首个范围 163,958 B，10 次递增正向原生 Progress2 S_OK；其余注销过程水合另计。实际自动下载通知可见性仍无合格视觉回执。 | repair-r8-tail.log，SHA-256 9E020C3C35F569355F31A3BD727178FDD5D0CEFD8D8946C9834AC09DF5A3ADCB |
+| Native 普通权限真实 Cloud Files 上传、水合及资源管理器进度 | 1 passed / 12.19s，8 次正向原生提示、2 次接受，2,097,251 B 数据真实完成。已观察结构化 `search-readiness-v1` 范围包含通知，不等于模拟服务恢复的实机验收。 | repair-r8-native.log，SHA-256 7F38B772A4B4BBF4A3F0BA3785F9D7A767A8FDDD4B4B33D918357D5025C8BBAD |
+| Restic 挂载暂停、重连及注销 | 1 passed / 18.40s，原始和离线修改文件保留；该回执无 CF 水合跟踪，不外推系统视觉进度。 | repair-r8-restic.log，SHA-256 E58548ED4A77DADCC65BAC966224A689869E18F614E5267323E8A3586EBDA7DA |
+| WPS 512 MiB + 118 B 完全未水合真实 Shell 复制 | 1 passed / 133.15s，复制前 cold 10,085 ms、0 请求；641 次原生正向报告及 129 次数据接受、严格最后接受前 49 个不同可见中间值（独立 UI 观察 48 个）。实际字节通过。 | repair-r8-full.log，SHA-256 D916941B6A864E4BF0601A7901229324DB76597D926DF220596B1065F622FE73 |
+| WPS 同尺寸部分水合实际 Shell 复制，测试期限修正后 | 1 passed / 122.77s；cold 3,010 ms 后准确缓存尾段，3 个请求/2 完成/1 个正常小范围取消/0 异常，共 642 次原生正向提示、130 次数据接受；最后主体数据接受前 49 个不同实际百分比（1–49），独立 UI 275 个样本/289 次轮询/0 错误。最后可见 49% 比最终接受早 353ms；真实全部字节通过。 | repair-r8-partial-timeout-retry.log（89,950 B），SHA-256 AFAEE13C974B2B40F8203B17648162B5090712B6E60C7F217DA2BFB130787679 |
+
+首次 R8 部分水合结果必须保留为 **失败**：repair-r8-partial.log（81,747 B，SHA-256 8015E847AA19DDB485DB29CF72E1BC8ED48BCCA203D90B460D5A608A7C3590A6），真实窗口已显示 1–42%，但并未完成复制。原测试 Shell progress sink 设置人为 110 秒上限并返回 E_ABORT，末次回调 110,688ms、CF 取消 110,859ms；Windows SDK `sherrors.h` 的 0x80270000 对应 COPYENGINE_E_USER_CANCELLED。取消前所有相关原生 HR=0，已接受 461,635,584 / 536,707,072 B；剩余 75,071,488 B 在之后的 checked detach 中收到，不等于原复制成功。R7 部分水合的接受块间隔中位/P95 797/828ms，首轮 R8 部分为 828/1,906ms、最大 4,109ms，R8 全冷为 828/844ms；可确认不同运行的节拍差异，但不能据此归咎于具体系统负载或清理任务。该夹具只调用一次初始同步、没有普通 watch 循环，且唯一 readiness 通知在 SYNC START 前为 scope_included，后续维护限流 5 分钟，整次测试不足该时间；未发现新 readiness 调用引发取消的证据。
+
+重试仅修正测试工具时限（sink 110→210 秒，观察上限 220 秒、外部夹具安全预算 240 秒），未改产品水合数据路径，也未把失败重新标成通过。使用 Direct Rust 测试重新链接 55 个精确 R8 依赖；保留原 R8 core rlib（393,649,342 B，SHA-256 E2CFBFA512F0CA747636A86613AEC5C43232D9DB15456C8156ED82EF67D48647），重试 EXE 30,801,920 B，SHA-256 086BC32994D1AB40A636CEF7190E9A08444978CF98D5A43CDDD42CE7FF5F360F，唯一测试时限文件 SHA-256 1C8D72576FE8A47E7E86238DF6E68ECC4FD74C164551DB04C72E24B83C48A4F3。依赖映射 repair-r8-partial-direct-dependency-map.json SHA-256 C6137C001497291680E28016B15AF8A3BA941A0C77DDE8B720AEE82A2567F7F6，以及 repair-r8-partial-timeout-retry-artifact.json、原失败/重试日志均在 `dot-cs-cfapi-progress-20261231-r1/evidence` 保留。
+
+全冷与重试部分水合均证明准确索引范围初始缺失→注册后的默认准确规则及所有权存在→注销后恢复缺失，邻接范围不变、完整实际字节核对、无上传、专用 TEMP 清理为 0。最终五个指定 R8 路径验收通过（首次部分水合测试期限失败保留，后续仅测试期限修正重试通过）。此处是特定 Windows Server 2025 / WPS 回环与指定 Native、Restic 路径的实据，不代表全提供商或所有 Windows/第三方通知视觉验收。服务停用时的策略与受限重试已通过纯原生决策测试，未在实际系统修改服务配置进行额外实机故障注入；GUI 的合成 advisory 断言与真实 R8 scope_included 事件仍分层记录。

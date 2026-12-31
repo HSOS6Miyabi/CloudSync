@@ -68,11 +68,15 @@ pub fn valid_hash(value: &str) -> bool {
 /// Ordinary user dotfiles such as `.config`, `.jpg`, or `.gitignore` are valid
 /// sync items and must return `false`.
 pub fn is_reserved_dot_segment(segment: &str) -> bool {
+    let b = segment.as_bytes();
+    if b.first() != Some(&b'.') {
+        return false;
+    }
     segment == "."
         || segment == ".."
         || segment.eq_ignore_ascii_case(WORK)
-        || (segment.len() >= 10 && segment[..10].eq_ignore_ascii_case(".cloudsync"))
-        || (segment.len() >= 18 && segment[..18].eq_ignore_ascii_case(".wps-sdk-download-"))
+        || (b.len() >= 10 && b[..10].eq_ignore_ascii_case(b".cloudsync"))
+        || (b.len() >= 18 && b[..18].eq_ignore_ascii_case(b".wps-sdk-download-"))
 }
 
 /// Whether any `/`-separated segment of `path` is a reserved dot or internal name.
@@ -102,4 +106,43 @@ pub fn valid_path(value: &str) -> bool {
                     && (stem.starts_with("COM") || stem.starts_with("LPT"))
                     && matches!(stem.as_bytes()[3], b'1'..=b'9'))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_dot_segment_is_utf8_safe_for_cjk_and_emoji() {
+        for ordinary in [
+            "新建文件夹",
+            "29_2022级研究生新生入学同意报到通知.pdf",
+            "39. (CVPR 2024) FADC频率自适应扩张.pdf",
+            "WebCodex Revo 隧道.lnk",
+            ".新建文件夹测试中文名称超过十八字节",
+            "😀😀😀😀😀😀",
+            ".config",
+            ".jpg",
+            ".gitignore",
+            "plain.txt",
+        ] {
+            assert!(!is_reserved_dot_segment(ordinary), "{ordinary:?} should not be reserved");
+            assert!(!has_reserved_dot_segment(ordinary), "{ordinary:?} path should not be reserved");
+        }
+        for reserved in [
+            ".",
+            "..",
+            ".cloudsync-work",
+            ".CLOUDSYNC-work",
+            ".cloudsync-tmp",
+            ".CLOUDSYNC-tmp",
+            ".wps-sdk-download-abc",
+            ".WPS-SDK-DOWNLOAD-123",
+        ] {
+            assert!(is_reserved_dot_segment(reserved), "{reserved:?} should be reserved");
+            assert!(has_reserved_dot_segment(&format!("新建文件夹/{reserved}")), "{reserved:?} nested should be reserved");
+        }
+        assert!(has_reserved_dot_segment("MoeTeam/.cloudsync-tmp/新建文件夹"));
+        assert!(!has_reserved_dot_segment("MoeTeam/新建文件夹/.config"));
+    }
 }

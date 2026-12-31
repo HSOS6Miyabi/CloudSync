@@ -60,6 +60,44 @@ namespace cloud_drive_config_ui {
 constexpr int google_drive_mode = 5;
 constexpr int onedrive_mode = 6;
 
+enum class CloudDriveAppOrigin { OfficialApp, CustomApp };
+
+inline wchar_t const* official_onedrive_client_id() noexcept {
+#ifdef CLOUDSYNC_OFFICIAL_ONEDRIVE_CLIENT_ID
+    return CLOUDSYNC_OFFICIAL_ONEDRIVE_CLIENT_ID;
+#else
+    return L"";
+#endif
+}
+
+inline wchar_t const* official_google_drive_client_id() noexcept {
+#ifdef CLOUDSYNC_OFFICIAL_GDRIVE_CLIENT_ID
+    return CLOUDSYNC_OFFICIAL_GDRIVE_CLIENT_ID;
+#else
+    return L"";
+#endif
+}
+
+inline bool has_official_app(int mode) noexcept {
+    if (mode == onedrive_mode) {
+        return official_onedrive_client_id()[0] != L'\0';
+    }
+    if (mode == google_drive_mode) {
+        return official_google_drive_client_id()[0] != L'\0';
+    }
+    return false;
+}
+
+inline wchar_t const* app_registration_portal_url(int mode) noexcept {
+    if (mode == onedrive_mode) {
+        return L"https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade";
+    }
+    if (mode == google_drive_mode) {
+        return L"https://console.cloud.google.com/apis/credentials";
+    }
+    return L"";
+}
+
 struct OneDriveConfigDraft {
     std::wstring account_type = L"auto";
     std::wstring tenant = L"common";
@@ -1487,7 +1525,8 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
     std::wstring const& stateDir,
     std::function<void(std::wstring const& savedPath)> onSaved,
     HWND ownerHwnd = nullptr,
-    std::function<void()> onClosed = nullptr) {
+    std::function<void()> onClosed = nullptr,
+    CloudDriveAppOrigin preferredApp = CloudDriveAppOrigin::CustomApp) {
     using namespace winrt;
     using namespace winrt::Microsoft::UI::Xaml;
     using namespace winrt::Microsoft::UI::Xaml::Controls;
@@ -1634,6 +1673,10 @@ inline winrt::fire_and_forget show_cloud_drive_config_dialog(
                 ? std::wstring(L"Could not read the existing JSON configuration file.")
                 : readErr;
         }
+    }
+    if (state->isOneDrive && preferredApp == CloudDriveAppOrigin::OfficialApp &&
+        has_official_app(mode) && odDraft.client_id.empty()) {
+        odDraft.client_id = official_onedrive_client_id();
     }
     if (initialSavePath.empty()) {
         initialSavePath = default_cloud_drive_config_path(ui_dialog_detail::local_app_data_safe(), mode);

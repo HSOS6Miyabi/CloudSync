@@ -84,6 +84,20 @@ cc = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 tower = { version = "0.5", features = ["util"] }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

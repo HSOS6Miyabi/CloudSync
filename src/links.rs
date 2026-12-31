@@ -103,11 +103,12 @@ fn same_path_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
         return None;
     }
     let matches = if cfg!(windows) {
-        path.len() >= r.len() && path[..r.len()].eq_ignore_ascii_case(r)
+        path.len() >= r.len()
+            && path.as_bytes()[..r.len()].eq_ignore_ascii_case(r.as_bytes())
     } else {
         path.starts_with(r)
     };
-    if !matches {
+    if !matches || !path.is_char_boundary(r.len()) {
         return None;
     }
     let rest = &path[r.len()..];
@@ -1267,6 +1268,33 @@ mod tests {
         assert!(create_file_hardlink(&root.join("h2.txt"), &ext_file, &root).is_err());
         fs::remove_file(&h1)?;
         assert!(check_existing_entity_link(&ext_file)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn same_path_prefix_and_format_strm_handle_utf8_boundaries() -> Result<()> {
+        assert_eq!(same_path_prefix("D:/新建文件夹/a.txt", "D:/新建文"), None);
+        assert_eq!(same_path_prefix("D:/新建文件夹/a.txt", "D:/新建文件夹"), Some("a.txt"));
+        assert_eq!(same_path_prefix("D:/中文目录/子目录/video.mkv", "D:/中文目录"), Some("子目录/video.mkv"));
+        assert_eq!(same_path_prefix("D:/中文目录/a", "D:/中"), None);
+
+        let strm_rel = format_strm_target(
+            Path::new("D:/同步根/新建文件夹/Video.strm"),
+            Path::new("D:/同步根/新建文件夹/Video"),
+            Path::new("D:/同步根"),
+        )?;
+        assert_eq!(strm_rel, "Video");
+
+        let strm_root = format_strm_target(
+            Path::new("D:/同步根/新建文件夹/Video.strm"),
+            Path::new("D:/同步根/中文目录/子目录"),
+            Path::new("D:/同步根"),
+        )?;
+        assert_eq!(strm_root, "/中文目录/子目录");
+
+        assert!(is_strm_name("中文.strm"));
+        assert!(!is_strm_name("新建文件夹"));
+        assert!(!is_strm_name("新建"));
         Ok(())
     }
 }

@@ -8,6 +8,8 @@
 
 本机（Windows x64）已配置并验证 Rust 与 WinUI 桌面端工具链。以下命令在 PowerShell 中执行。
 
+- **本地编译提速**（2027-01-01）：`.cargo/config.toml` 统一固定 `--cfg reqwest_unstable`，避免切换 `--features webdav-http3` 时使依赖缓存失效；`Cargo.toml` 为 `dev`/`test` 启用 `line-tables-only` 并剥离依赖调试信息（不影响 `release` / `release-fast`）；切换 `CARGO_TARGET_DIR` 时可先 dot-source `. ./scripts/use-prebuilt-openssl.ps1` 复用已有静态 OpenSSL（跳过 Perl/`nmake` 全量重编）。WinUI 侧 `windows/CMakeLists.txt` 已启用 `/MP` 并为 `CloudSyncDesktop`、`CloudSyncRecoveryUiTest`、`CloudSyncDesktopFirstUseTest` 共享 `windows/pch.h`（已包含不可变 WinRT Automation 头）。
+
 ## 0.1.4 增量验证
 
 复核[桌面进程管道和退出顺序](desktop-ipc.md#desktop-pipe-ownership-in-014)。正式构建不含隔离测试入口。桌面测试程序需核对二进制事件按批次读取、取消与断连、媒体服务有限重试。读取 WPS 归档源时，拒绝发布和正常完成后都应保留约定的源句柄位置。Windows 目录恢复需要实际注册的测试根，使用[桌面修复与复测](DESKTOP-RECOVERY-V13-ZH.md)中的范围与检查步骤。

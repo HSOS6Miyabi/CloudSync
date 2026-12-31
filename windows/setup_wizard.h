@@ -23,6 +23,7 @@
 #include <string_view>
 #include <vector>
 #ifndef CLOUDSYNC_CLOUD_DRIVE_CONFIG_PURE_TEST
+#include <shellapi.h>
 #include <winhttp.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -111,6 +112,23 @@ constexpr int last_form_step=static_cast<int>(Step::Review); // 4
 constexpr int wizard_step_count=5;                            // Welcome..Review
 constexpr bool is_cloud_drive_mode(Mode mode) noexcept {
     return mode==Mode::GoogleDrive||mode==Mode::OneDrive;
+}
+
+enum class ConfigIntent { CreateNew=0, ImportExisting=1 };
+enum class CloudDriveAppChoice { OfficialApp=0, CustomApp=1 };
+
+constexpr ConfigIntent default_config_intent(std::wstring_view storage_config) noexcept {
+    for(wchar_t c:storage_config){
+        if(!wps_bool_space(c))return ConfigIntent::ImportExisting;
+    }
+    return ConfigIntent::CreateNew;
+}
+
+inline int settings_mode_index(Mode mode);
+inline CloudDriveAppChoice default_cloud_drive_app_choice(Mode mode) noexcept {
+    return cloud_drive_config_ui::has_official_app(settings_mode_index(mode))
+        ? CloudDriveAppChoice::OfficialApp
+        : CloudDriveAppChoice::CustomApp;
 }
 
 inline int settings_mode_index(Mode mode){
@@ -767,6 +785,15 @@ public:
     Button open_wps_button() const{return openWpsBtn_;}
     Button create_cloud_drive_config_button() const{return createCloudDriveBtn_;}
     Button recheck_cloud_drive_env_button() const{return recheckCloudDriveEnvBtn_;}
+    ConfigIntent config_intent() const noexcept{return config_intent_;}
+    CloudDriveAppChoice cloud_app_choice() const noexcept{return cloud_app_choice_;}
+    RadioButton intent_create_button() const{return intentCreateBtn_;}
+    RadioButton intent_import_button() const{return intentImportBtn_;}
+    RadioButton cloud_app_official_button() const{return cloudAppOfficialBtn_;}
+    RadioButton cloud_app_custom_button() const{return cloudAppCustomBtn_;}
+    Border create_section_card() const{return createSectionCard_;}
+    Border import_section_card() const{return importSectionCard_;}
+    Border cloud_drive_env_card() const{return cloudDriveEnvCard_;}
     RadioButton mode_button(int index) const{return index>=0&&index<mode_count?modeButtons_[index]:nullptr;}
     Border mode_card(int index) const{return index>=0&&index<mode_count?modeCards_[index]:nullptr;}
     RadioButton onedrive_button() const{return oneDriveBtn_;}
@@ -833,6 +860,8 @@ public:
         invalidate_io_caches();
         step_=initial.resume_wps?Step::Configure:Step::Welcome;mode_=mode_from_settings_index(initial.mode_index);mode_chosen_=initial.configured||initial.resume_wps||(initial.preselect_explicit_fresh_wps&&mode_==Mode::Wps&&!initial.configured&&!initial.connected&&!initial.resume_wps&&initial.storage_config.empty());
         server_url_=initial.server_url;token_=initial.token;storage_config_=initial.storage_config;
+        config_intent_=default_config_intent(storage_config_);
+        cloud_app_choice_=default_cloud_drive_app_choice(mode_);
         restic_password_=initial.restic_password;restic_label_=initial.restic_label;
         local_folder_=initial.root;state_folder_=initial.state;
         automatic_state_=is_recommended_state_selected(local_folder_,state_folder_);
@@ -875,6 +904,8 @@ public:
             wpsDeletion_.reset();wpsDeletionPath_.clear();wpsDeletionEdited_=false;
         }
         mode_=mode;mode_chosen_=true;
+        config_intent_=default_config_intent(storage_config_);
+        cloud_app_choice_=default_cloud_drive_app_choice(mode_);
         if(automatic_state_||(mode_==Mode::OneDrive&&(trim_copy(state_folder_).empty()||default_index_selected(local_folder_,state_folder_)))){
             automatic_state_=true;
             state_folder_=recommended_index_directory();
@@ -1256,7 +1287,11 @@ private:
         eyebrowIcon_=nullptr;eyebrowText_=nullptr;testSpinner_=nullptr;statusSpinner_=nullptr;
         nextBtn_=nullptr;backBtn_=nullptr;skipBtn_=nullptr;cancelBtn_=nullptr;testBtn_=nullptr;doneBtn_=nullptr;mountBtn_=nullptr;openFolderBtn_=nullptr;
         chooseConfigBtn_=nullptr;editConfigBtn_=nullptr;openWpsBtn_=nullptr;applyWpsPathBtn_=nullptr;deleteBothOffBtn_=nullptr;
-        createCloudDriveBtn_=nullptr;recheckCloudDriveEnvBtn_=nullptr;cloudDriveEnvPanel_=nullptr;
+        createCloudDriveBtn_=nullptr;recheckCloudDriveEnvBtn_=nullptr;cloudDriveEnvPanel_=nullptr;cloudDriveEnvCard_=nullptr;
+        intentCreateBtn_=nullptr;intentImportBtn_=nullptr;intentCreateCard_=nullptr;intentImportCard_=nullptr;intentCreateIcon_=nullptr;intentImportIcon_=nullptr;
+        createSectionCard_=nullptr;importSectionCard_=nullptr;
+        cloudAppOfficialBtn_=nullptr;cloudAppCustomBtn_=nullptr;cloudAppOfficialCard_=nullptr;cloudAppCustomCard_=nullptr;cloudAppOfficialIcon_=nullptr;cloudAppCustomIcon_=nullptr;
+        cloudAppOfficialPanel_=nullptr;cloudAppCustomPanel_=nullptr;cloudPortalBtn_=nullptr;switchToCustomAppBtn_=nullptr;
         for(auto& button:modeButtons_)button=nullptr;for(auto& card:modeCards_)card=nullptr;for(auto& icon:modeIcons_)icon=nullptr;
         oneDriveBtn_=nullptr;googleDriveBtn_=nullptr;oneDriveCard_=nullptr;googleDriveCard_=nullptr;oneDriveIcon_=nullptr;googleDriveIcon_=nullptr;
         conflictKeepBtn_=nullptr;conflictLatestBtn_=nullptr;deleteToggle_=nullptr;onDemandToggle_=nullptr;mountToggle_=nullptr;rememberToggle_=nullptr;
@@ -1515,6 +1550,17 @@ private:
         };
         styleCloudCard(oneDriveCard_,oneDriveIcon_,Mode::OneDrive);
         styleCloudCard(googleDriveCard_,googleDriveIcon_,Mode::GoogleDrive);
+        auto styleChoiceCard=[&](Border const& card,FontIcon const& icon,bool selected){
+            if(icon)icon.Foreground(accentText);
+            if(!card)return;
+            card.BorderBrush(selected?accentFill:idleBorder);
+            card.Background(selected?selectedBg:idleBg);
+            card.BorderThickness({selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0,selected?2.0:1.0});
+        };
+        styleChoiceCard(intentCreateCard_,intentCreateIcon_,config_intent_==ConfigIntent::CreateNew);
+        styleChoiceCard(intentImportCard_,intentImportIcon_,config_intent_==ConfigIntent::ImportExisting);
+        styleChoiceCard(cloudAppOfficialCard_,cloudAppOfficialIcon_,cloud_app_choice_==CloudDriveAppChoice::OfficialApp);
+        styleChoiceCard(cloudAppCustomCard_,cloudAppCustomIcon_,cloud_app_choice_==CloudDriveAppChoice::CustomApp);
     }
     void set_button_label(Button const& target,std::wstring const& english,bool dynamic=false){
         auto shown=dynamic?english:ui::tr(english);
@@ -1611,9 +1657,16 @@ private:
                         break;
                     case Step::Configure:
                         if(self->mode_==Mode::Server)target=self->serverUrlBox_;
-                        else if(self->mode_==Mode::Wps)target=self->storage_config_.empty()?self->openWpsBtn_:self->chooseConfigBtn_;
-                        else if(is_cloud_drive_mode(self->mode_))target=self->storage_config_.empty()&&self->createCloudDriveBtn_&&self->createCloudDriveBtn_.IsEnabled()?self->createCloudDriveBtn_:self->chooseConfigBtn_;
-                        else target=self->storage_config_.empty()&&self->editConfigBtn_&&self->editConfigBtn_.IsEnabled()?self->editConfigBtn_:self->chooseConfigBtn_;
+                        else if(self->config_intent_==ConfigIntent::ImportExisting)target=self->chooseConfigBtn_?self->chooseConfigBtn_.as<Control>():self->storagePathBox_.as<Control>();
+                        else if(self->mode_==Mode::Wps)target=self->openWpsBtn_&&self->openWpsBtn_.IsEnabled()?self->openWpsBtn_:self->chooseConfigBtn_;
+                        else if(is_cloud_drive_mode(self->mode_)){
+                            if(self->cloud_app_choice_==CloudDriveAppChoice::OfficialApp&&self->switchToCustomAppBtn_&&self->switchToCustomAppBtn_.Visibility()==Visibility::Visible)
+                                target=self->switchToCustomAppBtn_;
+                            else if(self->createCloudDriveBtn_&&self->createCloudDriveBtn_.IsEnabled())
+                                target=self->createCloudDriveBtn_;
+                            else target=self->intentCreateBtn_;
+                        }
+                        else target=self->editConfigBtn_&&self->editConfigBtn_.IsEnabled()?self->editConfigBtn_:self->chooseConfigBtn_;
                         break;
                     case Step::Folder:target=self->rootBox_;break;
                     case Step::Safety:break;
@@ -1769,12 +1822,12 @@ private:
         makeCloudDriveCard(
             Mode::OneDrive,L"WizardChoiceOneDrive",
             ui::chinese()?L"Microsoft OneDrive（个人版和企业版）":L"Microsoft OneDrive (Personal & Business)",
-            ui::chinese()?L"通过 Microsoft Graph 双向同步普通文件，使用环境变量名引用 OAuth 凭据。默认不传播删除。":L"Two-way ordinary-file sync via Microsoft Graph using OAuth credentials referenced by environment variable name. Deletion propagation stays off.",
+            ui::chinese()?L"双向同步普通文件。下一步可选择创建新配置或导入现有配置，默认不传播删除。":L"Two-way ordinary-file sync. Next, choose whether to create a new config or import an existing one. Deletion propagation stays off.",
             0,oneDriveCard_,oneDriveBtn_,oneDriveIcon_);
         makeCloudDriveCard(
             Mode::GoogleDrive,L"WizardChoiceGoogleDrive",
             L"Google Drive",
-            ui::chinese()?L"与 Google Drive 双向同步普通文件，使用环境变量名引用 OAuth 凭据。默认不传播删除。":L"Two-way ordinary-file sync with Google Drive using OAuth credentials referenced by environment variable name. Deletion propagation stays off.",
+            ui::chinese()?L"双向同步普通文件。下一步可选择创建新配置或导入现有配置，默认不传播删除。":L"Two-way ordinary-file sync. Next, choose whether to create a new config or import an existing one. Deletion propagation stays off.",
             1,googleDriveCard_,googleDriveBtn_,googleDriveIcon_);
         body_.Children().Append(cloudGrid);
 
@@ -1786,6 +1839,85 @@ private:
         auto box=TextBox();box.IsReadOnly(read_only);box.Text(hstring(value));box.TextWrapping(TextWrapping::Wrap);
         box.MaxHeight(96);ScrollViewer::SetVerticalScrollBarVisibility(box,ScrollBarVisibility::Auto);
         Automation::AutomationProperties::SetAutomationId(box,hstring(id));return box;
+    }
+    void update_configure_visibility(){
+        const bool isCreate=config_intent_==ConfigIntent::CreateNew;
+        if(createSectionCard_)createSectionCard_.Visibility(isCreate?Visibility::Visible:Visibility::Collapsed);
+        if(importSectionCard_)importSectionCard_.Visibility(isCreate?Visibility::Collapsed:Visibility::Visible);
+        if(is_cloud_drive_mode(mode_)){
+            const bool isOfficial=cloud_app_choice_==CloudDriveAppChoice::OfficialApp;
+            if(cloudAppOfficialPanel_)cloudAppOfficialPanel_.Visibility(isOfficial?Visibility::Visible:Visibility::Collapsed);
+            if(cloudAppCustomPanel_)cloudAppCustomPanel_.Visibility(isOfficial?Visibility::Collapsed:Visibility::Visible);
+            if(cloudDriveEnvCard_){
+                cloudDriveEnvCard_.Visibility(trim_copy(storage_config_).empty()?Visibility::Collapsed:Visibility::Visible);
+            }
+        }
+        style_mode_cards();
+    }
+    void set_config_intent(ConfigIntent intent){
+        if(!active_||testing_||connecting_||connected_)return;
+        config_intent_=intent;
+        if(intentCreateBtn_&&(!intentCreateBtn_.IsChecked()||intentCreateBtn_.IsChecked().Value()!=(intent==ConfigIntent::CreateNew)))
+            intentCreateBtn_.IsChecked(intent==ConfigIntent::CreateNew);
+        if(intentImportBtn_&&(!intentImportBtn_.IsChecked()||intentImportBtn_.IsChecked().Value()!=(intent==ConfigIntent::ImportExisting)))
+            intentImportBtn_.IsChecked(intent==ConfigIntent::ImportExisting);
+        update_configure_visibility();
+    }
+    void set_cloud_app_choice(CloudDriveAppChoice choice){
+        if(!active_||testing_||connecting_||connected_)return;
+        cloud_app_choice_=choice;
+        if(cloudAppOfficialBtn_&&(!cloudAppOfficialBtn_.IsChecked()||cloudAppOfficialBtn_.IsChecked().Value()!=(choice==CloudDriveAppChoice::OfficialApp)))
+            cloudAppOfficialBtn_.IsChecked(choice==CloudDriveAppChoice::OfficialApp);
+        if(cloudAppCustomBtn_&&(!cloudAppCustomBtn_.IsChecked()||cloudAppCustomBtn_.IsChecked().Value()!=(choice==CloudDriveAppChoice::CustomApp)))
+            cloudAppCustomBtn_.IsChecked(choice==CloudDriveAppChoice::CustomApp);
+        update_configure_visibility();
+    }
+    UIElement build_intent_selector(size_t rendered,std::wstring const& createTitle,std::wstring const& createDesc,std::wstring const& importTitle,std::wstring const& importDesc){
+        auto section=StackPanel();section.Spacing(8);
+        section.Children().Append(raw_text(hstring(ui::chinese()?L"你希望如何开始？":L"How would you like to start?"),15,true));
+        auto grid=Grid();grid.ColumnSpacing(12);grid.RowSpacing(10);grid.VerticalAlignment(VerticalAlignment::Top);
+        row_def(grid,GridUnitType::Auto);
+        col_def(grid,GridUnitType::Star);col_def(grid,GridUnitType::Star);
+        grid.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+            auto cardsGrid=sender.template try_as<Grid>();
+            auto width=args.NewSize().Width;if(!cardsGrid||width<=0)return;
+            auto columns=width<520?1u:2u;
+            if(cardsGrid.ColumnDefinitions().Size()==columns)return;
+            cardsGrid.ColumnDefinitions().Clear();cardsGrid.RowDefinitions().Clear();
+            for(uint32_t i=0;i<columns;++i)col_def(cardsGrid,GridUnitType::Star);
+            auto children=cardsGrid.Children();
+            for(uint32_t i=0;i<(children.Size()+columns-1)/columns;++i)row_def(cardsGrid,GridUnitType::Auto);
+            for(uint32_t i=0;i<children.Size();++i){auto cardItem=children.GetAt(i).template try_as<FrameworkElement>();if(!cardItem)continue;Grid::SetRow(cardItem,static_cast<int>(i/columns));Grid::SetColumn(cardItem,static_cast<int>(i%columns));}
+        });
+        auto makeCard=[&](ConfigIntent intent,wchar_t const* autoId,wchar_t const* glyphCode,std::wstring const& titleText,std::wstring const& descText,int col,Border& outCard,RadioButton& outBtn,FontIcon& outIcon){
+            auto border=Border();border.CornerRadius({8,8,8,8});border.Padding({2,2,2,2});
+            auto radio=RadioButton();radio.GroupName(L"WizardConfigIntent");radio.HorizontalAlignment(HorizontalAlignment::Stretch);
+            radio.HorizontalContentAlignment(HorizontalAlignment::Stretch);radio.VerticalContentAlignment(VerticalAlignment::Top);
+            radio.Padding({12,12,12,12});radio.VerticalAlignment(VerticalAlignment::Stretch);
+            radio.IsEnabled(!testing_&&!connecting_);
+            auto inner=Grid();inner.ColumnSpacing(10);inner.RowSpacing(4);inner.VerticalAlignment(VerticalAlignment::Top);
+            col_def(inner,GridUnitType::Auto);col_def(inner,GridUnitType::Star);
+            row_def(inner,GridUnitType::Auto);row_def(inner,GridUnitType::Auto);
+            auto symbol=glyph(glyphCode,18);symbol.Foreground(accent_text_brush(theme_));symbol.VerticalAlignment(VerticalAlignment::Top);inner.Children().Append(symbol);
+            auto title=raw_text(hstring(titleText),14,true);title.TextWrapping(TextWrapping::Wrap);Grid::SetColumn(title,1);inner.Children().Append(title);
+            auto desc=raw_subdued(hstring(descText),12);desc.TextWrapping(TextWrapping::Wrap);Grid::SetRow(desc,1);Grid::SetColumn(desc,1);inner.Children().Append(desc);
+            radio.Content(inner);radio.IsChecked(config_intent_==intent);
+            radio.Checked([weak=weak_from_this(),rendered,intent](auto&&,auto&&){
+                auto self=weak.lock();
+                if(!self||!self->active_||self->render_generation_!=rendered||self->testing_||self->connecting_||self->connected_)return;
+                self->config_intent_=intent;
+                self->update_configure_visibility();
+            });
+            Automation::AutomationProperties::SetAutomationId(radio,hstring(autoId));
+            Automation::AutomationProperties::SetName(radio,hstring(titleText+L" — "+descText));
+            border.Child(radio);
+            Grid::SetRow(border,0);Grid::SetColumn(border,col);grid.Children().Append(border);
+            outCard=border;outBtn=radio;outIcon=symbol;
+        };
+        makeCard(ConfigIntent::CreateNew,L"WizardIntentCreateNew",L"\uE710",createTitle,createDesc,0,intentCreateCard_,intentCreateBtn_,intentCreateIcon_);
+        makeCard(ConfigIntent::ImportExisting,L"WizardIntentImportExisting",L"\uE8E5",importTitle,importDesc,1,intentImportCard_,intentImportBtn_,intentImportIcon_);
+        section.Children().Append(grid);
+        return section;
     }
     void render_configure(){
         auto connectedNote=initial_.connected;
@@ -1835,9 +1967,16 @@ private:
             }
             case Mode::Direct:{
                 body_.Children().Append(subdued(L"Direct storage uploads new and changed files from one workspace only. Destination-only edits are not downloaded; another device must not use this same destination for Direct sync. Choose local storage, S3, WebDAV, FTP, FTPS or SFTP. Credentials are encrypted with Windows DPAPI."));
-                auto directCardBody=StackPanel();directCardBody.Spacing(10);
-                const bool freshDirectConfig=storage_config_.empty()&&!connectedNote;
-                editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",freshDirectConfig);
+                body_.Children().Append(build_intent_selector(
+                    rendered,
+                    ui::chinese()?L"创建新的存储配置":L"Create a new storage config",
+                    ui::chinese()?L"可视化配置本地目录、S3、WebDAV、FTP/FTPS 或 SFTP。":L"Configure a local folder, S3, WebDAV, FTP/FTPS or SFTP visually.",
+                    ui::chinese()?L"导入现有配置":L"Import an existing config",
+                    ui::chinese()?L"选择已有的直接存储 JSON 配置文件。":L"Select an existing direct-storage JSON configuration file."));
+
+                auto createBody=StackPanel();createBody.Spacing(10);
+                createBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"点击下方按钮配置存储后端与凭据，保存后将自动回到此向导继续下一步。":L"Configure your backend and credentials below. After saving, you will return here to finish setup."),13));
+                editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",true);
                 editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
                 editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
                 editConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
@@ -1845,20 +1984,33 @@ private:
                     if(!self||!self->active_||self->testing_||self->connecting_||self->connected_)return;
                     self->capture_controls();if(self->host_.edit_storage)self->host_.edit_storage();
                 });
-                if(freshDirectConfig)directCardBody.Children().Append(editConfigBtn_);
-                auto summary=text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);directCardBody.Children().Append(summary);
+                createBody.Children().Append(editConfigBtn_);
+                auto createSummary=text(hstring(describe_storage()),14,true);createSummary.TextWrapping(TextWrapping::Wrap);
+                if(!trim_copy(storage_config_).empty())createBody.Children().Append(createSummary);
+                if(connectedNote)createBody.Children().Append(subdued(L"Disconnect before using Configure storage. Choosing an existing configuration still works.",13));
+                createSectionCard_=make_section_card(createBody);
+                body_.Children().Append(createSectionCard_);
+
+                auto importBody=StackPanel();importBody.Spacing(10);
+                auto summary=text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);importBody.Children().Append(summary);
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
                 storagePathBox_.IsEnabled(editable);
                 storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));storagePathBox_.PlaceholderText(ui::htr(L"No storage configuration selected"));
                 storagePathBox_.MinHeight(44);
                 Automation::AutomationProperties::SetName(storagePathBox_,ui::htr(L"Configuration file"));
                 auto weakDirectSummary=winrt::make_weak(summary);
-                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakDirectSummary](auto const& sender,auto&&){
+                auto weakCreateSummary=winrt::make_weak(createSummary);
+                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakDirectSummary,weakCreateSummary](auto const& sender,auto&&){
                     auto self=weak.lock();
                     if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_||self->testing_||self->connecting_)return;
                     self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
                     self->storageCache_.valid=false;
-                    if(auto sum=weakDirectSummary.get())sum.Text(hstring(self->describe_storage()));
+                    auto desc=hstring(self->describe_storage());
+                    if(auto sum=weakDirectSummary.get())sum.Text(desc);
+                    if(auto csum=weakCreateSummary.get())csum.Text(desc);
+                    if(!self->storage_config_.empty()&&self->config_intent_!=ConfigIntent::ImportExisting){
+                        self->set_config_intent(ConfigIntent::ImportExisting);
+                    }
                     self->on_edit();
                 });
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");
@@ -1880,17 +2032,24 @@ private:
                     btn.HorizontalAlignment(stack?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
                     btn.VerticalAlignment(stack?VerticalAlignment::Top:VerticalAlignment::Bottom);
                 });
-                directCardBody.Children().Append(pathRow);
-                if(!freshDirectConfig)directCardBody.Children().Append(editConfigBtn_);
-                if(connectedNote)directCardBody.Children().Append(subdued(L"Disconnect before using Configure storage. Choosing an existing configuration still works.",13));
-                directCardBody.Children().Append(subdued(L"The selected configuration must be a direct-storage configuration. Provider credentials stay inside the configuration and are never shown here.",13));
-                body_.Children().Append(make_section_card(directCardBody));
+                importBody.Children().Append(pathRow);
+                importBody.Children().Append(subdued(L"The selected configuration must be a direct-storage configuration. Provider credentials stay inside the configuration and are never shown here.",13));
+                importSectionCard_=make_section_card(importBody);
+                body_.Children().Append(importSectionCard_);
+                update_configure_visibility();
                 break;
             }
             case Mode::Wps:{
                 body_.Children().Append(subdued(L"WPS 365 has its own guided sign-in and scope selection. Open the WPS 365 guided setup, sign in, choose what to sync and save. You return here to finish the folder and safety steps."));
+                body_.Children().Append(build_intent_selector(
+                    rendered,
+                    ui::chinese()?L"创建新的 WPS 365 配置":L"Create a new WPS 365 config",
+                    ui::chinese()?L"通过引导登录 WPS 365 并选择要同步的文件夹。":L"Sign in to WPS 365 through guided setup and pick folders to sync.",
+                    ui::chinese()?L"导入现有配置":L"Import an existing config",
+                    ui::chinese()?L"选择已保存的 WPS 365 配置文件路径。":L"Select an existing WPS 365 configuration file path."));
+
                 auto primaryCardBody=StackPanel();primaryCardBody.Spacing(10);
-                openWpsBtn_=action_button(L"Open WPS 365 guided setup…",L"WizardOpenWps",storage_config_.empty()&&!connectedNote);
+                openWpsBtn_=action_button(L"Open WPS 365 guided setup…",L"WizardOpenWps",true);
                 openWpsBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);openWpsBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
                 openWpsBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
                     auto self=weak.lock();
@@ -1899,7 +2058,9 @@ private:
                 });
                 primaryCardBody.Children().Append(openWpsBtn_);
                 auto summary=text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);primaryCardBody.Children().Append(summary);
-                body_.Children().Append(make_section_card(primaryCardBody));
+                if(connectedNote)primaryCardBody.Children().Append(subdued(L"Disconnect before changing WPS 365 settings.",13));
+                createSectionCard_=make_section_card(primaryCardBody);
+                body_.Children().Append(createSectionCard_);
 
                 auto existingCardBody=StackPanel();existingCardBody.Spacing(10);
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",connectedNote);
@@ -1942,17 +2103,45 @@ private:
                 storagePathBox_.TextChanged([weak=weak_from_this(),rendered](auto const& sender,auto&&){
                     auto self=weak.lock();
                     if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_)return;
+                    if(!trim_copy(std::wstring(self->storagePathBox_.Text())).empty()&&self->config_intent_!=ConfigIntent::ImportExisting){
+                        self->set_config_intent(ConfigIntent::ImportExisting);
+                    }
                     self->on_edit();
                     self->update_wps_apply_highlight();
                 });
                 update_wps_apply_highlight();
                 if(connectedNote)existingCardBody.Children().Append(subdued(L"Disconnect before changing WPS 365 settings.",13));
                 existingCardBody.Children().Append(subdued(L"The WPS cookie stays masked in the guided setup and is stored encrypted with Windows DPAPI. Completing the guided setup returns to this wizard; WPS 365 connects only when you finish the review step.",13));
-                body_.Children().Append(make_section_card(existingCardBody));
+                importSectionCard_=make_section_card(existingCardBody);
+                body_.Children().Append(importSectionCard_);
+                update_configure_visibility();
                 break;
             }
             case Mode::Restic:{
                 body_.Children().Append(subdued(L"Advanced: attach an existing encrypted Restic repository as a workspace. CloudSync restores the latest snapshot into your local folder and continues saving new snapshots. File version history is available from Help & settings."));
+                body_.Children().Append(build_intent_selector(
+                    rendered,
+                    ui::chinese()?L"创建新的存储配置":L"Create a new storage config",
+                    ui::chinese()?L"配置用于访问已有 Restic 仓库的后端连接。":L"Configure the backend connection for an existing Restic repository.",
+                    ui::chinese()?L"导入现有配置":L"Import an existing config",
+                    ui::chinese()?L"选择已有的存储配置文件。":L"Select an existing storage configuration file."));
+
+                auto createBody=StackPanel();createBody.Spacing(10);
+                createBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"先创建用于连接 Restic 仓库的存储配置，然后在下方填写工作区标签和仓库密码。":L"Create a storage configuration for your Restic repository first, then fill in the workspace label and repository password below."),13));
+                editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",true);
+                editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
+                editConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
+                    auto self=weak.lock();
+                    if(!self||!self->active_||self->testing_||self->connecting_||self->connected_)return;
+                    self->capture_controls();if(self->host_.edit_storage)self->host_.edit_storage();
+                });
+                createBody.Children().Append(editConfigBtn_);
+                auto createSummary=text(hstring(describe_storage()),14,true);createSummary.TextWrapping(TextWrapping::Wrap);
+                if(!trim_copy(storage_config_).empty())createBody.Children().Append(createSummary);
+                if(connectedNote)createBody.Children().Append(subdued(L"Disconnect before using Configure storage. Choosing an existing configuration still works.",13));
+                createSectionCard_=make_section_card(createBody);
+                body_.Children().Append(createSectionCard_);
+
                 auto storageCardBody=StackPanel();storageCardBody.Spacing(10);
                 auto summary=text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);storageCardBody.Children().Append(summary);
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
@@ -1961,12 +2150,18 @@ private:
                 storagePathBox_.MinHeight(44);
                 Automation::AutomationProperties::SetName(storagePathBox_,ui::htr(L"Configuration file"));
                 auto weakResticSummary=winrt::make_weak(summary);
-                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakResticSummary](auto const& sender,auto&&){
+                auto weakResticCreateSummary=winrt::make_weak(createSummary);
+                storagePathBox_.TextChanged([weak=weak_from_this(),rendered,weakResticSummary,weakResticCreateSummary](auto const& sender,auto&&){
                     auto self=weak.lock();
                     if(!self||!self->active_||self->render_generation_!=rendered||!self->storagePathBox_||sender!=self->storagePathBox_||self->testing_||self->connecting_)return;
                     self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
                     self->storageCache_.valid=false;
-                    if(auto sum=weakResticSummary.get())sum.Text(hstring(self->describe_storage()));
+                    auto desc=hstring(self->describe_storage());
+                    if(auto sum=weakResticSummary.get())sum.Text(desc);
+                    if(auto csum=weakResticCreateSummary.get())csum.Text(desc);
+                    if(!self->storage_config_.empty()&&self->config_intent_!=ConfigIntent::ImportExisting){
+                        self->set_config_intent(ConfigIntent::ImportExisting);
+                    }
                     self->on_edit();
                 });
                 chooseConfigBtn_=action_button(L"Choose existing configuration…",L"WizardChooseConfig");chooseConfigBtn_.IsEnabled(!testing_&&!connecting_);
@@ -1988,16 +2183,8 @@ private:
                     btn.VerticalAlignment(stack?VerticalAlignment::Top:VerticalAlignment::Bottom);
                 });
                 storageCardBody.Children().Append(pathRow);
-                editConfigBtn_=action_button(L"Configure storage…",L"WizardConfigureStorage",storage_config_.empty()&&!connectedNote);
-                editConfigBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);editConfigBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
-                editConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
-                    auto self=weak.lock();
-                    if(!self||!self->active_||self->testing_||self->connecting_||self->connected_)return;
-                    self->capture_controls();if(self->host_.edit_storage)self->host_.edit_storage();
-                });
-                storageCardBody.Children().Append(editConfigBtn_);
-                if(connectedNote)storageCardBody.Children().Append(subdued(L"Disconnect before using Configure storage. Choosing an existing configuration still works.",13));
-                body_.Children().Append(make_section_card(storageCardBody));
+                importSectionCard_=make_section_card(storageCardBody);
+                body_.Children().Append(importSectionCard_);
 
                 auto credCardBody=StackPanel();credCardBody.Spacing(10);
                 resticLabelBox_=path_box(restic_label_,L"WizardResticLabel",false);resticLabelBox_.IsEnabled(editable);resticLabelBox_.Header(box_value(ui::tr(L"Workspace label")));resticLabelBox_.PlaceholderText(ui::htr(L"Documents"));
@@ -2027,33 +2214,171 @@ private:
                 credCardBody.Children().Append(rememberToggle_);
                 credCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"该存储库必须已经存在。如需创建新的空存储库，请跳过或取消此向导，然后使用“工作区 → 初始化 Restic 存储库”，或使用 restic 命令行进行初始化。":L"The repository must already exist. To create a new empty repository, skip or cancel this wizard and use Workspaces → Initialize Restic repository, or initialize it with the restic command line."),13));
                 body_.Children().Append(make_section_card(credCardBody));
+                update_configure_visibility();
                 break;
             }
             case Mode::OneDrive:
             case Mode::GoogleDrive:{
                 const bool isOneDrive=mode_==Mode::OneDrive;
+                const int modeId=settings_mode_index(mode_);
+                const bool hasOfficial=cloud_drive_config_ui::has_official_app(modeId);
+                const auto portalUrl=std::wstring(cloud_drive_config_ui::app_registration_portal_url(modeId));
                 body_.Children().Append(raw_subdued(hstring(isOneDrive
-                    ?(ui::chinese()?L"Microsoft OneDrive 通过 Microsoft Graph 双向同步普通文件。请在同步目录和索引目录之外保存 JSON 配置，仅在 JSON 中填写环境变量名称，不保存明文 OAuth 令牌。":L"Microsoft OneDrive syncs ordinary files in both directions via Microsoft Graph. Store the JSON configuration outside the sync and index folders and reference OAuth credentials by environment variable name only.")
-                    :(ui::chinese()?L"Google Drive 双向同步普通文件。请在同步目录和索引目录之外保存 JSON 配置，仅在 JSON 中填写环境变量名称，不保存明文 OAuth 令牌。":L"Google Drive syncs ordinary files in both directions. Store the JSON configuration outside the sync and index folders and reference OAuth credentials by environment variable name only.")),13));
+                    ?(ui::chinese()?L"请选择创建新的 OneDrive 配置，或导入已有的 JSON 配置文件。配置仅记录环境变量名称，不保存明文 OAuth 令牌。":L"Choose whether to create a new OneDrive configuration or import an existing JSON file. Only environment variable names are stored — never plaintext OAuth tokens.")
+                    :(ui::chinese()?L"请选择创建新的 Google Drive 配置，或导入已有的 JSON 配置文件。配置仅记录环境变量名称，不保存明文 OAuth 令牌。":L"Choose whether to create a new Google Drive configuration or import an existing JSON file. Only environment variable names are stored — never plaintext OAuth tokens.")),13));
 
-                auto cfgCardBody=StackPanel();cfgCardBody.Spacing(10);
-                auto summary=raw_text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);
-                cfgCardBody.Children().Append(summary);
+                body_.Children().Append(build_intent_selector(
+                    rendered,
+                    ui::chinese()?L"创建新的存储配置":L"Create a new storage config",
+                    ui::chinese()?(isOneDrive?L"选择使用官方应用或你自己注册的 Entra 应用来生成 JSON 配置。":L"选择使用官方应用或你自己注册的 Google Cloud 应用来生成 JSON 配置。")
+                                 :(isOneDrive?L"Choose CloudSync's official app or your own Entra app to create JSON.":L"Choose CloudSync's official app or your own Google Cloud app to create JSON."),
+                    ui::chinese()?L"导入现有配置":L"Import an existing config",
+                    ui::chinese()?L"选择之前已保存的 JSON 配置文件并检测凭据环境变量。":L"Select an existing JSON config file and inspect credential env vars."));
 
-                auto actionsGrid=Grid();actionsGrid.ColumnSpacing(8);actionsGrid.RowSpacing(8);
-                col_def(actionsGrid,GridUnitType::Star);col_def(actionsGrid,GridUnitType::Star);
-                row_def(actionsGrid,GridUnitType::Auto);row_def(actionsGrid,GridUnitType::Auto);
+                // CreateNew card: OAuth app origin selector + dedicated official/custom panels.
+                auto createBody=StackPanel();createBody.Spacing(12);
+                createBody.Children().Append(raw_text(hstring(ui::chinese()?L"选择 OAuth 应用来源":L"Choose OAuth app"),15,true));
+                auto appGrid=Grid();appGrid.ColumnSpacing(12);appGrid.RowSpacing(10);appGrid.VerticalAlignment(VerticalAlignment::Top);
+                row_def(appGrid,GridUnitType::Auto);
+                col_def(appGrid,GridUnitType::Star);col_def(appGrid,GridUnitType::Star);
+                appGrid.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto cardsGrid=sender.template try_as<Grid>();
+                    auto width=args.NewSize().Width;if(!cardsGrid||width<=0)return;
+                    auto columns=width<520?1u:2u;
+                    if(cardsGrid.ColumnDefinitions().Size()==columns)return;
+                    cardsGrid.ColumnDefinitions().Clear();cardsGrid.RowDefinitions().Clear();
+                    for(uint32_t i=0;i<columns;++i)col_def(cardsGrid,GridUnitType::Star);
+                    auto children=cardsGrid.Children();
+                    for(uint32_t i=0;i<(children.Size()+columns-1)/columns;++i)row_def(cardsGrid,GridUnitType::Auto);
+                    for(uint32_t i=0;i<children.Size();++i){auto cardItem=children.GetAt(i).template try_as<FrameworkElement>();if(!cardItem)continue;Grid::SetRow(cardItem,static_cast<int>(i/columns));Grid::SetColumn(cardItem,static_cast<int>(i%columns));}
+                });
+                auto makeAppCard=[&](CloudDriveAppChoice choice,wchar_t const* autoId,wchar_t const* glyphCode,std::wstring const& titleText,std::wstring const& descText,int col,Border& outCard,RadioButton& outBtn,FontIcon& outIcon){
+                    auto border=Border();border.CornerRadius({8,8,8,8});border.Padding({2,2,2,2});
+                    auto radio=RadioButton();radio.GroupName(L"WizardCloudAppChoice");radio.HorizontalAlignment(HorizontalAlignment::Stretch);
+                    radio.HorizontalContentAlignment(HorizontalAlignment::Stretch);radio.VerticalContentAlignment(VerticalAlignment::Top);
+                    radio.Padding({12,12,12,12});radio.VerticalAlignment(VerticalAlignment::Stretch);
+                    radio.IsEnabled(!testing_&&!connecting_);
+                    auto inner=Grid();inner.ColumnSpacing(10);inner.RowSpacing(4);inner.VerticalAlignment(VerticalAlignment::Top);
+                    col_def(inner,GridUnitType::Auto);col_def(inner,GridUnitType::Star);
+                    row_def(inner,GridUnitType::Auto);row_def(inner,GridUnitType::Auto);
+                    auto symbol=glyph(glyphCode,18);symbol.Foreground(accent_text_brush(theme_));symbol.VerticalAlignment(VerticalAlignment::Top);inner.Children().Append(symbol);
+                    auto title=raw_text(hstring(titleText),14,true);title.TextWrapping(TextWrapping::Wrap);Grid::SetColumn(title,1);inner.Children().Append(title);
+                    auto desc=raw_subdued(hstring(descText),12);desc.TextWrapping(TextWrapping::Wrap);Grid::SetRow(desc,1);Grid::SetColumn(desc,1);inner.Children().Append(desc);
+                    radio.Content(inner);radio.IsChecked(cloud_app_choice_==choice);
+                    radio.Checked([weak=weak_from_this(),rendered,choice](auto&&,auto&&){
+                        auto self=weak.lock();
+                        if(!self||!self->active_||self->render_generation_!=rendered||self->testing_||self->connecting_||self->connected_)return;
+                        self->cloud_app_choice_=choice;
+                        self->update_configure_visibility();
+                    });
+                    Automation::AutomationProperties::SetAutomationId(radio,hstring(autoId));
+                    Automation::AutomationProperties::SetName(radio,hstring(titleText+L" — "+descText));
+                    border.Child(radio);
+                    Grid::SetRow(border,0);Grid::SetColumn(border,col);appGrid.Children().Append(border);
+                    outCard=border;outBtn=radio;outIcon=symbol;
+                };
+                makeAppCard(
+                    CloudDriveAppChoice::OfficialApp,L"WizardCloudAppOfficial",L"\uE73E",
+                    ui::chinese()?L"使用 CloudSync 官方应用":L"Use CloudSync official app",
+                    hasOfficial
+                        ?(ui::chinese()?L"已内置官方 OAuth 应用 ID，直接生成配置即可。":L"Official OAuth app ID is bundled and ready to use.")
+                        :(ui::chinese()?L"当前构建未内置官方应用 ID，请改用你自己的应用。":L"Not bundled in this build — use your own app instead."),
+                    0,cloudAppOfficialCard_,cloudAppOfficialBtn_,cloudAppOfficialIcon_);
+                makeAppCard(
+                    CloudDriveAppChoice::CustomApp,L"WizardCloudAppCustom",L"\uE713",
+                    ui::chinese()?L"使用我自己建立的应用":L"Use my own app",
+                    ui::chinese()?L"按下方步骤在云平台创建应用并使用环境变量引用凭据。":L"Follow the steps below to register your own app and use env var references.",
+                    1,cloudAppCustomCard_,cloudAppCustomBtn_,cloudAppCustomIcon_);
+                createBody.Children().Append(appGrid);
+
+                // Official app panel
+                cloudAppOfficialPanel_=StackPanel();cloudAppOfficialPanel_.Spacing(10);
+                if(hasOfficial){
+                    cloudAppOfficialPanel_.Children().Append(raw_subdued(hstring(ui::chinese()?L"将使用 CloudSync 内置的官方 OAuth 客户端 ID。你仍需在系统环境变量中提供对应的刷新令牌或访问令牌名称，绝不保存明文密钥。":L"Uses CloudSync's bundled official OAuth client ID. Reference your refresh or access token via environment variable name only."),13));
+                    auto officialCreateBtn=action_button(
+                        ui::chinese()?L"使用官方应用创建 JSON 配置…":L"Create JSON with official app…",
+                        L"WizardCreateCloudDriveConfigOfficial",true);
+                    officialCreateBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+                    officialCreateBtn.IsEnabled(!connectedNote&&!testing_&&!connecting_);
+                    officialCreateBtn.Click([weak=weak_from_this()](auto&&,auto&&){
+                        if(auto self=weak.lock())self->open_cloud_drive_builder();
+                    });
+                    cloudAppOfficialPanel_.Children().Append(officialCreateBtn);
+                }else{
+                    auto notice=InfoBar();
+                    notice.Severity(InfoBarSeverity::Informational);
+                    notice.IsClosable(false);notice.IsOpen(true);
+                    notice.Title(hstring(ui::chinese()?L"当前版本未内置官方 OAuth 应用":L"Official OAuth app is not bundled in this build"));
+                    notice.Message(hstring(ui::chinese()?(isOneDrive?L"你可以在 Microsoft Entra 免费注册自己的桌面应用并填写 Client ID；完成配置后即可正常使用 OneDrive 同步。":L"你可以在 Google Cloud 控制台免费创建自己的 OAuth 客户端并使用环境变量引用凭据；完成配置后即可正常使用 Google Drive 同步。"):L"Register your own free OAuth desktop app in the provider console to continue. No fake Client ID is pre-filled."));
+                    cloudAppOfficialPanel_.Children().Append(notice);
+                    switchToCustomAppBtn_=action_button(
+                        ui::chinese()?L"按说明使用我自己的应用":L"Follow steps to use my own app",
+                        L"WizardSwitchToCustomApp",true);
+                    switchToCustomAppBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
+                    switchToCustomAppBtn_.IsEnabled(!testing_&&!connecting_);
+                    switchToCustomAppBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
+                        if(auto self=weak.lock())self->set_cloud_app_choice(CloudDriveAppChoice::CustomApp);
+                    });
+                    cloudAppOfficialPanel_.Children().Append(switchToCustomAppBtn_);
+                }
+                createBody.Children().Append(cloudAppOfficialPanel_);
+
+                // Custom app panel
+                cloudAppCustomPanel_=StackPanel();cloudAppCustomPanel_.Spacing(10);
+                cloudAppCustomPanel_.Children().Append(raw_text(hstring(ui::chinese()?L"自建应用配置步骤":L"Steps to use your own app"),14,true));
+                auto stepsText=raw_subdued(hstring(isOneDrive
+                    ?(ui::chinese()
+                        ?L"1. 在 Microsoft Entra 管理中心注册一个“公共客户端 / 桌面应用”，记录 Client ID 并授予 Files.ReadWrite 权限。\n2. 在系统环境变量中设置 CLOUDSYNC_ONEDRIVE_REFRESH_TOKEN（或访问令牌环境变量），切勿把令牌写入 JSON 文件。\n3. 点击下方按钮可视化生成并保存 JSON 配置（请保存在同步目录和索引目录之外）。"
+                        :L"1. Register a public client / desktop app in Microsoft Entra, copy its Client ID, and grant Files.ReadWrite permission.\n2. Set CLOUDSYNC_ONEDRIVE_REFRESH_TOKEN (or an access token env var) in your environment — never store tokens in JSON.\n3. Click below to visually generate and save the JSON configuration outside your sync and index folders.")
+                    :(ui::chinese()
+                        ?L"1. 在 Google Cloud 控制台启用 Google Drive API，并创建桌面应用的 OAuth 2.0 客户端 ID。\n2. 在系统环境变量中设置 CLOUDSYNC_DRIVE_CLIENT_ID、CLOUDSYNC_DRIVE_CLIENT_SECRET 和 CLOUDSYNC_DRIVE_REFRESH_TOKEN。\n3. 点击下方按钮可视化生成并保存 JSON 配置（请保存在同步目录和索引目录之外）。"
+                        :L"1. Enable the Google Drive API in Google Cloud Console and create a Desktop OAuth 2.0 Client ID.\n2. Set CLOUDSYNC_DRIVE_CLIENT_ID, CLOUDSYNC_DRIVE_CLIENT_SECRET, and CLOUDSYNC_DRIVE_REFRESH_TOKEN in your environment.\n3. Click below to visually generate and save the JSON configuration outside your sync and index folders.")),13);
+                stepsText.TextWrapping(TextWrapping::Wrap);
+                cloudAppCustomPanel_.Children().Append(stepsText);
+
+                auto customActions=Grid();customActions.ColumnSpacing(8);customActions.RowSpacing(8);
+                col_def(customActions,GridUnitType::Star);col_def(customActions,GridUnitType::Auto);
+                row_def(customActions,GridUnitType::Auto);row_def(customActions,GridUnitType::Auto);
                 createCloudDriveBtn_=action_button(
                     storage_config_.empty()
-                        ?(ui::chinese()?L"可视化创建 JSON…":L"Create JSON visually…")
-                        :(ui::chinese()?L"可视化编辑 JSON…":L"Edit JSON visually…"),
-                    L"WizardCreateCloudDriveConfig",
-                    storage_config_.empty()&&!connectedNote);
+                        ?(ui::chinese()?L"可视化创建并保存 JSON 配置…":L"Create and save JSON config…")
+                        :(ui::chinese()?L"可视化编辑 JSON 配置…":L"Edit JSON config…"),
+                    L"WizardCreateCloudDriveConfig",true);
                 createCloudDriveBtn_.HorizontalAlignment(HorizontalAlignment::Stretch);
                 createCloudDriveBtn_.IsEnabled(!connectedNote&&!testing_&&!connecting_);
                 createCloudDriveBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
                     if(auto self=weak.lock())self->open_cloud_drive_builder();
                 });
+                cloudPortalBtn_=action_button(
+                    isOneDrive?(ui::chinese()?L"打开 Microsoft Entra 应用注册页…":L"Open Entra app registrations…")
+                              :(ui::chinese()?L"打开 Google Cloud 控制台…":L"Open Google Cloud Console…"),
+                    L"WizardOpenCloudPortal");
+                cloudPortalBtn_.Click([portalUrl](auto&&,auto&&){
+                    if(!portalUrl.empty())ShellExecuteW(nullptr,L"open",portalUrl.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+                });
+                customActions.Children().Append(createCloudDriveBtn_);
+                Grid::SetColumn(cloudPortalBtn_,1);customActions.Children().Append(cloudPortalBtn_);
+                customActions.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto btn=row.Children().GetAt(1).template try_as<Button>();if(!btn)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<560.0f;
+                    if(Grid::GetRow(btn)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Auto});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(btn,stack?1:0);Grid::SetColumn(btn,stack?0:1);
+                    btn.HorizontalAlignment(stack?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
+                });
+                cloudAppCustomPanel_.Children().Append(customActions);
+                createBody.Children().Append(cloudAppCustomPanel_);
+
+                if(connectedNote)createBody.Children().Append(subdued(L"Disconnect before creating or editing the JSON configuration. Choosing an existing JSON still works.",13));
+                createSectionCard_=make_section_card(createBody);
+                body_.Children().Append(createSectionCard_);
+
+                // ImportExisting card: JSON file picker + path box.
+                auto cfgCardBody=StackPanel();cfgCardBody.Spacing(10);
+                auto summary=raw_text(hstring(describe_storage()),15,true);summary.TextWrapping(TextWrapping::Wrap);
+                cfgCardBody.Children().Append(summary);
                 chooseConfigBtn_=action_button(
                     ui::chinese()?L"导入现有 JSON…":L"Import existing JSON…",
                     L"WizardChooseConfig");
@@ -2062,19 +2387,6 @@ private:
                 chooseConfigBtn_.Click([weak=weak_from_this()](auto&&,auto&&){
                     if(auto self=weak.lock())self->browse_current_configuration();
                 });
-                actionsGrid.Children().Append(createCloudDriveBtn_);
-                Grid::SetColumn(chooseConfigBtn_,1);actionsGrid.Children().Append(chooseConfigBtn_);
-                actionsGrid.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
-                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
-                    auto second=row.Children().GetAt(1).template try_as<FrameworkElement>();if(!second)return;
-                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<460.0f;
-                    if(Grid::GetRow(second)==(stack?1:0))return;
-                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Star});
-                    row.ColumnSpacing(stack?0:8);
-                    Grid::SetRow(second,stack?1:0);Grid::SetColumn(second,stack?0:1);
-                });
-                cfgCardBody.Children().Append(actionsGrid);
-
                 storagePathBox_=path_box(storage_config_,L"WizardStorageConfigPath",false);
                 storagePathBox_.IsEnabled(editable);
                 storagePathBox_.Header(box_value(ui::tr(L"Configuration file")));
@@ -2090,20 +2402,41 @@ private:
                     self->storage_config_=trim_copy(std::wstring(self->storagePathBox_.Text()));
                     self->storageCache_.valid=false;
                     if(auto sum=weakCloudSummary.get())sum.Text(hstring(self->describe_storage()));
+                    if(!self->storage_config_.empty()&&self->config_intent_!=ConfigIntent::ImportExisting){
+                        self->set_config_intent(ConfigIntent::ImportExisting);
+                    }
                     self->on_edit();
                     self->refresh_cloud_drive_env_panel();
                 });
-                cfgCardBody.Children().Append(storagePathBox_);
-                if(connectedNote)cfgCardBody.Children().Append(subdued(L"Disconnect before creating or editing the JSON configuration. Choosing an existing JSON still works.",13));
-                body_.Children().Append(make_section_card(cfgCardBody));
+                auto cloudPathRow=Grid();cloudPathRow.ColumnSpacing(8);cloudPathRow.RowSpacing(8);
+                col_def(cloudPathRow,GridUnitType::Star);col_def(cloudPathRow,GridUnitType::Auto);
+                row_def(cloudPathRow,GridUnitType::Auto);row_def(cloudPathRow,GridUnitType::Auto);
+                cloudPathRow.Children().Append(storagePathBox_);
+                chooseConfigBtn_.MinHeight(44);chooseConfigBtn_.VerticalAlignment(VerticalAlignment::Bottom);
+                Grid::SetColumn(chooseConfigBtn_,1);cloudPathRow.Children().Append(chooseConfigBtn_);
+                cloudPathRow.SizeChanged([](auto const& sender,SizeChangedEventArgs const& args){
+                    auto row=sender.template try_as<Grid>();if(!row||row.Children().Size()<2)return;
+                    auto btn=row.Children().GetAt(1).template try_as<Button>();if(!btn)return;
+                    bool stack=args.NewSize().Width>0&&args.NewSize().Width<520.0f;
+                    if(Grid::GetRow(btn)==(stack?1:0))return;
+                    row.ColumnDefinitions().GetAt(1).Width(stack?GridLength{0,GridUnitType::Pixel}:GridLength{1,GridUnitType::Auto});
+                    row.ColumnSpacing(stack?0:8);
+                    Grid::SetRow(btn,stack?1:0);Grid::SetColumn(btn,stack?0:1);
+                    btn.HorizontalAlignment(stack?HorizontalAlignment::Stretch:HorizontalAlignment::Left);
+                    btn.VerticalAlignment(stack?VerticalAlignment::Top:VerticalAlignment::Bottom);
+                });
+                cfgCardBody.Children().Append(cloudPathRow);
+                cfgCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"请将 JSON 配置保存在同步目录和索引目录之外。":L"Keep the JSON configuration outside both the sync folder and index directory."),12));
+                importSectionCard_=make_section_card(cfgCardBody);
+                body_.Children().Append(importSectionCard_);
 
+                // Live env status card: hidden while storage_config_ is empty so users do NOT
+                // see a premature yellow missing-env-var warning before creating/importing a config.
                 auto envCardBody=StackPanel();envCardBody.Spacing(8);
                 envCardBody.Children().Append(raw_text(hstring(ui::chinese()?L"环境变量凭据状态":L"Live environment variable status"),15,true));
                 cloudDriveEnvPanel_=StackPanel();cloudDriveEnvPanel_.Spacing(4);
                 Automation::AutomationProperties::SetAutomationId(cloudDriveEnvPanel_,hstring(L"WizardCloudDriveEnvStatus"));
                 envCardBody.Children().Append(cloudDriveEnvPanel_);
-                refresh_cloud_drive_env_panel();
-
                 auto envActions=Grid();envActions.ColumnSpacing(8);envActions.RowSpacing(8);
                 col_def(envActions,GridUnitType::Star);col_def(envActions,GridUnitType::Star);
                 row_def(envActions,GridUnitType::Auto);row_def(envActions,GridUnitType::Auto);
@@ -2131,7 +2464,10 @@ private:
                 });
                 envCardBody.Children().Append(envActions);
                 envCardBody.Children().Append(raw_subdued(hstring(ui::chinese()?L"仅检测环境变量是否存在，绝不读取、显示或记录密钥内容。":L"Checks environment variable presence only. Secret values are never displayed or logged."),12));
-                body_.Children().Append(make_section_card(envCardBody));
+                cloudDriveEnvCard_=make_section_card(envCardBody);
+                body_.Children().Append(cloudDriveEnvCard_);
+                refresh_cloud_drive_env_panel();
+                update_configure_visibility();
                 break;
             }
         }
@@ -2160,20 +2496,28 @@ private:
             return;
         }
         if(root_&&root_.XamlRoot()){
+            const auto origin=cloud_app_choice_==CloudDriveAppChoice::OfficialApp
+                ? cloud_drive_config_ui::CloudDriveAppOrigin::OfficialApp
+                : cloud_drive_config_ui::CloudDriveAppOrigin::CustomApp;
             cloud_drive_config_ui::show_cloud_drive_config_dialog(
-                root_.XamlRoot(),modeId,currentPath,rootDir,stateDir,std::move(onSaved));
+                root_.XamlRoot(),modeId,currentPath,rootDir,stateDir,std::move(onSaved),nullptr,nullptr,origin);
         }
     }
     void refresh_cloud_drive_env_panel(){
+        if(cloudDriveEnvCard_){
+            cloudDriveEnvCard_.Visibility(trim_copy(storage_config_).empty()?Visibility::Collapsed:Visibility::Visible);
+        }
         if(!cloudDriveEnvPanel_||!is_cloud_drive_mode(mode_))return;
         auto path=trim_copy(storage_config_);
+        if(path.empty()){
+            cloudDriveEnvPanel_.Children().Clear();
+            return;
+        }
         std::vector<cloud_drive_config_ui::EnvVarStatus> statuses;
         std::wstring parseErr;
-        if(!path.empty()){
-            statuses=cloud_drive_config_ui::inspect_config_file_env_vars(settings_mode_index(mode_),fs::path(path),&parseErr);
-        }
+        statuses=cloud_drive_config_ui::inspect_config_file_env_vars(settings_mode_index(mode_),fs::path(path),&parseErr);
         if(statuses.empty()){
-            if(!path.empty()&&!parseErr.empty()){
+            if(!parseErr.empty()){
                 cloudDriveEnvPanel_.Children().Clear();
                 auto note=raw_subdued(hstring(ui::tr(parseErr)),12);
                 note.Foreground(warning_brush(theme_));
@@ -2972,14 +3316,21 @@ private:
     TextBlock titleBlock_{nullptr},stepBlock_{nullptr},errorText_{nullptr},testStatus_{nullptr},statusText_{nullptr},reviewBlock_{nullptr},conflictNote_{nullptr},deleteNote_{nullptr},onDemandNote_{nullptr};
     TextBlock folderWarning_{nullptr},wpsPathPendingHint_{nullptr},reviewWarning_{nullptr},reviewDeletionValue_{nullptr},resultWarning_{nullptr},resultNotice_{nullptr},resultMountNote_{nullptr};
     Button nextBtn_{nullptr},backBtn_{nullptr},skipBtn_{nullptr},cancelBtn_{nullptr},testBtn_{nullptr},doneBtn_{nullptr},mountBtn_{nullptr},openFolderBtn_{nullptr},
-        chooseConfigBtn_{nullptr},editConfigBtn_{nullptr},openWpsBtn_{nullptr},applyWpsPathBtn_{nullptr},deleteBothOffBtn_{nullptr},
-        createCloudDriveBtn_{nullptr},recheckCloudDriveEnvBtn_{nullptr};
-    StackPanel cloudDriveEnvPanel_{nullptr};
+        chooseConfigBtn_{nullptr},editConfigBtn_{nullptr},openWpsBtn_{nullptr},applyWpsPathBtn_{nullptr},deleteBothOffBtn_{nullptr};
+    Button createCloudDriveBtn_{nullptr},recheckCloudDriveEnvBtn_{nullptr},cloudPortalBtn_{nullptr},switchToCustomAppBtn_{nullptr};
+    StackPanel cloudDriveEnvPanel_{nullptr},cloudAppOfficialPanel_{nullptr},cloudAppCustomPanel_{nullptr};
     RadioButton modeButtons_[mode_count]{nullptr,nullptr,nullptr,nullptr},conflictKeepBtn_{nullptr},conflictLatestBtn_{nullptr};
     RadioButton oneDriveBtn_{nullptr},googleDriveBtn_{nullptr};
+    RadioButton intentCreateBtn_{nullptr},intentImportBtn_{nullptr};
+    RadioButton cloudAppOfficialBtn_{nullptr},cloudAppCustomBtn_{nullptr};
     RadioButton directExistingBtn_{nullptr},directInitializeBtn_{nullptr};
     Border modeCards_[mode_count]{nullptr,nullptr,nullptr,nullptr};
     Border oneDriveCard_{nullptr},googleDriveCard_{nullptr};
+    Border intentCreateCard_{nullptr},intentImportCard_{nullptr},createSectionCard_{nullptr},importSectionCard_{nullptr};
+    Border cloudAppOfficialCard_{nullptr},cloudAppCustomCard_{nullptr},cloudDriveEnvCard_{nullptr};
+    FontIcon intentCreateIcon_{nullptr},intentImportIcon_{nullptr},cloudAppOfficialIcon_{nullptr},cloudAppCustomIcon_{nullptr};
+    ConfigIntent config_intent_=ConfigIntent::CreateNew;
+    CloudDriveAppChoice cloud_app_choice_=CloudDriveAppChoice::CustomApp;
     std::vector<Border> themedCards_;
     ToggleSwitch deleteToggle_{nullptr},onDemandToggle_{nullptr},mountToggle_{nullptr},rememberToggle_{nullptr};
     TextBox serverUrlBox_{nullptr},rootBox_{nullptr},stateBox_{nullptr},storagePathBox_{nullptr},resticLabelBox_{nullptr};

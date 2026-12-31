@@ -1,0 +1,4 @@
+# Keep reqwest_unstable consistent across all local builds/tests so Cargo's
+# fingerprint cache is not invalidated when toggling --features webdav-http3.
+[build]
+rustflags = ["--cfg", "reqwest_unstable"]

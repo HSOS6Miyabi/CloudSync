@@ -571,6 +571,31 @@ void test_safety_defaults_copy() {
     TEST_CHECK(gdConflict.find(L"Keep both copies") != std::wstring::npos);
 }
 
+void test_wizard_intent_and_app_origin_helpers() {
+    using setup_ui::CloudDriveAppChoice;
+    using setup_ui::ConfigIntent;
+    using setup_ui::Mode;
+
+    TEST_CHECK(setup_ui::default_config_intent(L"") == ConfigIntent::CreateNew);
+    TEST_CHECK(setup_ui::default_config_intent(L"   \t\r\n ") == ConfigIntent::CreateNew);
+    TEST_CHECK(setup_ui::default_config_intent(L"C:\\CloudSync\\onedrive.json") == ConfigIntent::ImportExisting);
+
+    // Without compile-time official Client ID macros, no fake app ID is advertised.
+    TEST_CHECK(!cloud_drive_config_ui::has_official_app(cloud_drive_config_ui::onedrive_mode));
+    TEST_CHECK(!cloud_drive_config_ui::has_official_app(cloud_drive_config_ui::google_drive_mode));
+    TEST_CHECK(!cloud_drive_config_ui::has_official_app(0));
+    TEST_CHECK(std::wstring_view(cloud_drive_config_ui::official_onedrive_client_id()).empty());
+    TEST_CHECK(std::wstring_view(cloud_drive_config_ui::official_google_drive_client_id()).empty());
+    TEST_CHECK(setup_ui::default_cloud_drive_app_choice(Mode::OneDrive) == CloudDriveAppChoice::CustomApp);
+    TEST_CHECK(setup_ui::default_cloud_drive_app_choice(Mode::GoogleDrive) == CloudDriveAppChoice::CustomApp);
+
+    const std::wstring_view entra = cloud_drive_config_ui::app_registration_portal_url(cloud_drive_config_ui::onedrive_mode);
+    const std::wstring_view gcp = cloud_drive_config_ui::app_registration_portal_url(cloud_drive_config_ui::google_drive_mode);
+    TEST_CHECK(entra.starts_with(L"https://portal.azure.com/"));
+    TEST_CHECK(gcp.starts_with(L"https://console.cloud.google.com/"));
+    TEST_CHECK(std::wstring_view(cloud_drive_config_ui::app_registration_portal_url(0)).empty());
+}
+
 } // namespace
 
 int main() {
@@ -582,6 +607,7 @@ int main() {
     test_path_overlap_and_folder_rules();
     test_live_env_var_presence_and_file_round_trip();
     test_safety_defaults_copy();
+    test_wizard_intent_and_app_origin_helpers();
 
     std::cout << "cloud_drive_config_test: " << g_passed << " checks passed, " << g_failed << " failed.\n";
     return g_failed == 0 ? 0 : 1;

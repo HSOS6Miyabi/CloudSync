@@ -439,7 +439,9 @@ inline int fixture(fs::path const& temp) noexcept try {
     auto third=(temp/L"unbound.json").wstring();
     publish(third,raw.data(),raw.size());
     publish(state/L"wps-sync.db","corrupt",7);
-    if(set(third,password,salt,state.wstring(),root.wstring())||query(third)!=State::Empty)return 35;
+    // Dynamic preprocessors allow setting a new key on an inactive/plaintext config anytime,
+    // while restoring a lost active encryption key onto a corrupt index must still be refused (36).
+    if(!set(third,password,salt,state.wstring(),root.wstring())||query(third)!=State::Ready)return 35;
     if(restore(second,phrase,file,root.wstring(),state.wstring())||query(second)!=State::Missing)return 36;
     return 0;
 }catch(...){return 23;}
