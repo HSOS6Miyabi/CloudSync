@@ -1,0 +1,56 @@
+[Unit]
+Description=CloudSync Serve Sync Drive (Linux WebUI & Sync Coordinator)
+Documentation=https://github.com/cloudsync/cloudsync
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cloudsync
+Group=cloudsync
+
+# Load secrets via EnvironmentFile (0600 owned by root or cloudsync), never on ExecStart CLI.
+# Expected variables: CLOUDSYNC_SERVE_USER, CLOUDSYNC_SERVE_PASSWORD
+EnvironmentFile=-/etc/cloudsync/serve.env
+
+ExecStart=/usr/local/bin/cloudsync serve \
+    --storage /etc/cloudsync/storage.json \
+    --sync-workspace /etc/cloudsync/sync-workspace.json \
+    --state /var/lib/cloudsync/serve \
+    --listen 127.0.0.1:8080
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+
+# Logging routed to systemd journal (configure rotation via journald.conf)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cloudsync-serve
+
+# Hardened non-privileged defaults
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Grant write access ONLY to the workspace root and private state directory.
+# Adjust paths to match sync-workspace.json before enabling.
+ReadWritePaths=/var/lib/cloudsync/serve /srv/cloudsync/workspace
+ReadOnlyPaths=/etc/cloudsync
+
+[Install]
+WantedBy=multi-user.target
