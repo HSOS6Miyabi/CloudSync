@@ -653,6 +653,147 @@ impl Fixture {
     }
 }
 
+fn noise(len: usize, seed: u8) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    blake3::Hasher::new_keyed(&[seed; 32]).finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+/// The setting of a workspace and the same codec for the bytes on the service.
+fn processor(password: &str) -> Result<(cloudsync_base::storage_transforms::WorkspaceTransforms, wps365_sdk::transform::TransformV2)> {
+    use wps365_sdk::transform::{CompressModeV2, TransformConfigV2, TransformV2};
+    let options = std::collections::BTreeMap::from([
+        ("transform_compress".into(), "gzip".into()),
+        ("transform_encrypt".into(), "true".into()),
+        ("transform_crypt_password".into(), password.to_owned()),
+    ]);
+    Ok((
+        cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&options, &Default::default())?.unwrap(),
+        TransformV2::new(TransformConfigV2 { encrypt: true, compress: CompressModeV2::Gzip, crypt_password: password.into(), ..Default::default() })?,
+    ))
+}
+
+fn pass_with(f: &Fixture, transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>) -> Result<()> {
+    let w = Workspace::open(&f.root, &f.temp.path().join("state"))?;
+    let scope = Scope { root_id: ROOT.to_owned(), drive_id: None };
+    super::sync::sync_with_review_and_transforms(&f.client, &w, &scope, ACCOUNT, transforms, true, true,
+        &mut cloudsync_base::sync_decision::Review::default())
+}
+
+/// The limit leaves room for the decoded file and nothing else: not for the
+/// stored bytes, not for a second decoded copy.
+#[test]
+fn a_processed_download_writes_the_file_only_once() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    let (transforms, codec) = processor("synthetic-drive-password")?;
+    let compressed = wps365_sdk::transform::TransformV2::new(wps365_sdk::transform::TransformConfigV2 {
+        compress: wps365_sdk::transform::CompressModeV2::Zstd, ..Default::default()
+    })?;
+    let payload = noise(300_000, 1).repeat(2);
+    for (transforms, stored) in [(Some(&transforms), codec.encode_bytes(&payload)?), (None, compressed.encode_bytes(&payload)?), (None, payload.clone())] {
+        let f = Fixture::new();
+        f.drive().insert("a", ROOT, "report.bin", Some(&stored));
+        let disk = arm(&f.root, Fault::Full(payload.len() as u64));
+        pass_with(&f, transforms)?;
+        assert_eq!(disk.hits(), 0);
+        assert!(fs::read(f.root.join("report.bin"))? == payload);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    let (transforms, codec) = processor("synthetic-drive-password")?;
+    for transforms in [None, Some(&transforms)] {
+        let stored = |bytes: &[u8]| if transforms.is_some() { codec.encode_bytes(bytes) } else { Ok(bytes.to_vec()) };
+        let f = Fixture::new();
+        let mut old = noise(600_000, 3);
+        f.drive().insert("a", ROOT, "report.bin", Some(&stored(&old)?));
+        pass_with(&f, transforms)?;
+        for (seed, fault) in [(4, Fault::Full(200_000)), (5, Fault::NoProgress), (6, Fault::Sync)] {
+            let new = noise(600_000, seed);
+            let added = f.root.join(format!("new {seed}.bin"));
+            f.drive().edit("a", &stored(&new)?);
+            f.drive().insert(&format!("new{seed}"), ROOT, &format!("new {seed}.bin"), Some(&stored(&new)?));
+            let disk = arm(&f.root, fault);
+            let error = pass_with(&f, transforms).expect_err("a disk fault must be reported");
+            assert!(disk.hits() > 0, "{fault:?} {error:#}");
+            assert!(fs::read(f.root.join("report.bin"))? == old, "{fault:?} damaged the old file");
+            assert!(!added.exists(), "{fault:?} left a partial file");
+            f.assert_no_pending_download()?;
+            drop(disk);
+            pass_with(&f, transforms)?;
+            assert!(fs::read(f.root.join("report.bin"))? == new);
+            assert!(fs::read(added)? == new);
+            old = new;
+        }
+        let new = noise(600_000, 7);
+        f.drive().edit("a", &stored(&new)?);
+        let disk = arm(&f.root, Fault::Short);
+        pass_with(&f, transforms)?;
+        assert!(disk.hits() > 0);
+        assert!(fs::read(f.root.join("report.bin"))? == new);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_download_without_the_right_key_keeps_the_old_file() -> Result<()> {
+    let (_, codec) = processor("synthetic-drive-password")?;
+    let (wrong, _) = processor("another-password")?;
+    for (transforms, message) in [(None, "requires decryption key"), (Some(&wrong), "")] {
+        let f = Fixture::new();
+        f.drive().insert("a", ROOT, "report.bin", Some(b"old"));
+        pass_with(&f, transforms)?;
+        f.drive().edit("a", &codec.encode_bytes(&noise(100_000, 8))?);
+        let error = pass_with(&f, transforms).expect_err("the key is missing or wrong");
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+        assert_eq!(fs::read(f.root.join("report.bin"))?, b"old");
+        f.assert_no_pending_download()?;
+    }
+    Ok(())
+}
+
+/// A change of the same size that could not be stored is still missing. It must
+/// come again, and a later local edit must not replace it.
+#[test]
+fn a_same_size_change_that_failed_locally_is_not_taken_as_received() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    // None: on Windows another program holds the file open.
+    for fault in [Some(Fault::Full(0)), Some(Fault::Sync), None] {
+        if fault.is_none() && !cfg!(windows) { continue; }
+        for edited in [false, true] {
+            let f = Fixture::new();
+            f.drive().insert("note", ROOT, "note.txt", Some(b"old!"));
+            f.pass(true, true)?;
+            f.drive().edit("note", b"new!");
+            {
+                #[cfg(windows)]
+                let _held = fault.is_none().then(|| cloudsync_transfer_io::fault::hold_open(&f.root.join("note.txt"))).transpose()?;
+                let disk = fault.map(|fault| arm(&f.root, fault));
+                let failed = f.pass(true, true);
+                assert!(failed.is_err(), "{fault:?} must be reported");
+                assert!(disk.is_none_or(|disk| disk.hits() > 0), "{fault:?} did not happen: {failed:?}");
+                assert_eq!(fs::read(f.root.join("note.txt"))?, b"old!");
+            }
+            // A publication that another program refused stays in the journal.
+            if fault.is_some() { f.assert_no_pending_download()?; }
+            if !edited {
+                f.pass(true, true)?;
+                assert_eq!(fs::read(f.root.join("note.txt"))?, b"new!");
+                continue;
+            }
+            fs::write(f.root.join("note.txt"), b"mine")?;
+            let error = f.pass(true, true).expect_err("the conflict must be shown");
+            assert!(format!("{error:#}").contains("both versions retained"), "{error:#}");
+            assert_eq!(fs::read(f.root.join("note.txt"))?, b"mine");
+            assert_eq!(f.drive().content["note"], b"new!");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn occupied_leaf_defers_without_false_delete_and_healthy_upload_continues() -> Result<()> {
