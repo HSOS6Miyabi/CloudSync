@@ -702,3 +702,11 @@ pub(crate) fn require_active_management_binding(conn:&Connection,scope:[u8;32],o
  require_root_readback_in_state(conn,scope,owner,&root)?;
  Ok((active.probe,root,active.native_warning_confirmed))
 }
+/// Inactive ordinary owner: a qualification-only synthetic probe is not a
+/// request to alter normal files. Owned-root enrollment/group/delay/history
+/// evidence, however, cannot be bypassed by a disabled/missing policy.
+pub(crate) fn require_no_managed_data_plane_evidence(conn:&Connection)->Result<()>{
+ let module:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module GLOB 'remote_history*' OR module GLOB 'remote_recycle*' OR module GLOB 'remote_delete_delay*' OR module GLOB 'remote_owned_capability_probe_activation*')",[],|r|r.get(0))?;
+ let orphan:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_history*' OR name GLOB 'remote_recycle*' OR name GLOB 'remote_delete_delay*' OR name GLOB 'remote_owned_capability_probe_activation*')",[],|r|r.get(0))?;
+ ensure!(!module&&!orphan,"retained management data-plane state cannot use legacy mutation");Ok(())
+}

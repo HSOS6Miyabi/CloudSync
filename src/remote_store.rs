@@ -715,6 +715,24 @@ impl DirectPublishedLease {
         crate::managed_local_security::locked_path_matches(&self.file,&dest)?;
         Ok(crate::remote_history_transport::HistoryObjectReceipt{relative:logical.into(),object_id:physical,object_version,stored_bytes:Some(stamp.size)})
     }
+    /// Recovery of a positively settled publication only: read back exact
+    /// already-committed content under the held destination without replay.
+    #[cfg(windows)]
+    pub(crate) fn reobserve_committed_history(root:&Path,logical:&str,stored:&str,expected:&crate::ordinary_file::Identity,
+      committed:&crate::remote_history_transport::HistoryObjectReceipt)->Result<Self>{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OVERLAPPED,FILE_FLAG_OPEN_REPARSE_POINT};
+        let(dest,parents)=direct_local_path_lease(root,stored)?.context("confirmed publication ancestor absent")?;
+        let raw=File::options().read(true).share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT).open(&dest)?;
+        let file=unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(raw)}?;
+        let lease=Self{file,_parents:parents,physical:committed.object_id.clone(),_retained_predecessor:None,expected:expected.clone()};
+        ensure!(&lease.verify_history_publication_receipt(root,logical,stored,expected)?==committed,"confirmed publication native receipt changed");
+        let actual=crate::ordinary_file::copy_checked(&mut lease.file.reader(),&mut std::io::sink(),expected.size)?;
+        ensure!(&actual==expected&&&lease.verify_history_publication_receipt(root,logical,stored,expected)?==committed,
+          "confirmed publication content changed");
+        Ok(lease)
+    }
     pub(crate) fn baseline_stamp(&self,expected:&crate::ordinary_file::Identity)->Result<Stat>{
         #[cfg(windows)]
         {

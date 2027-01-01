@@ -145,3 +145,226 @@ impl Direct{
   row.map(|(entry,stamp,pin)|Ok((serde_json::from_str(&entry)?,serde_json::from_str(&stamp)?,pin.context("actual Direct physical pin missing")?))).transpose()
  }
 }
+
+ /// Active pass state is constructed only from the actual owner/current policy
+ /// and durable resulting activation receipt, never a policy request alone.
+ pub(super) struct DirectManagementPass{
+  ready:crate::remote_history_transport::local::DirectLocalProbeReadiness,
+  active:crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute,
+  journal:HistoryJournal,delay:RemoteDeleteDelay,policy:crate::processor_policy::Policy,pub(super) recovered:bool,
+ }
+ impl Direct{
+  /// Initial registered owner load and real served policy/config changes only.
+  /// Inactive healthy passes do not re-read state or run management probes.
+  pub(super) fn refresh_management_request(&mut self)->Result<()>{
+   if self.registered_family.is_none(){self.management_requested=Some(false);return Ok(())}
+   let snapshot=crate::managed_local_profile::processor_policy_control::load_workspace_policy_for_bound_owner(&self.w.root,&self.w.state)?;
+   let requested=snapshot.as_ref().is_some_and(|p|p.policy.history_enabled()||p.policy.recycle_enabled()==Some(true));
+   if requested{self.management_requested=Some(true);return Ok(())}
+   // Disabled does not erase already owned history, recycle or an unresolved
+   // activation. Preserve current evidence rather than falling through to
+   // legacy overwrite or deletion. This is done only at cache invalidation.
+   let existing=crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?;
+   let evidence=existing.as_ref().is_some_and(|conn|crate::remote_history_journal::require_no_managed_data_plane_evidence(conn).is_err());
+   self.management_requested=Some(evidence);Ok(())
+  }
+  pub(super) fn prepare_management_pass(&self,writer:&crate::remote_store::StorageLock)->Result<Option<DirectManagementPass>>{
+   if self.registered_family.is_none(){return Ok(None)}
+   let requested=self.management_requested.context("registered Direct management policy not admitted")?;
+   if !requested{return Ok(None)}
+   writer.verify()?;self.w.require_exclusive_owner()?;
+   ensure!(self.mode==DirectMode::OneWay&&self.s3_processor_route.is_none(),"actual management mode not ordinary one-way");
+   let observed=self.observe_remote_management_owner()?;
+   let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
+    observed.workspace(),observed.verified(),observed.storage(),observed.config(),observed.config_scope())?;
+   let cfg=snapshot.policy();let policy=cfg.policy.clone();
+   ensure!(policy.history_enabled()^(policy.recycle_enabled()==Some(true)),"combined/disabled with existing management evidence needs explicit qualified lifecycle");
+   let ready=crate::remote_history_transport::local::inspect_direct_local_runtime_readiness(&observed)?;
+   let stamp=crate::remote_history_journal::ActiveManagementPolicyStamp{
+    control_generation:cfg.control_generation,policy_revision:cfg.policy.revision(),
+    split_revision:snapshot.revisions().2,policy_digest:cfg.policy_digest.clone(),
+    actual_config_owner_seal:snapshot.seal(),readiness:ready.binding_proof(),
+   };
+   let conn=crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active management state absent")?;
+   let active=crate::remote_history_transport::local::probe::load_active_management_route(&conn,&ready,&stamp)?;
+   let journal=HistoryJournal::open(conn,active.scope(),active.owner())?;
+   let delay=RemoteDeleteDelay::open(crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active delete delay authority absent")?,active.scope(),active.owner())?;
+   let mut pass=DirectManagementPass{ready,active,journal,delay,policy,recovered:false};
+   pass.recover_confirmed_projections(self,writer)?;
+   pass.delay.require_runtime_management_settled()?;
+   Ok(Some(pass))
+  }
+ }
+ impl DirectManagementPass{
+  fn history_status(&self,store:&Store)->HistoryStatus{
+   use cloudsync_base::remote_history::{history_status,HistoryFamily};
+   let ad=store.history_transport_advertisement();
+   history_status(HistoryFamily::CloudSync,ad.workspace_native_history,ad.native_move,self.active.scope(),
+    self.active.history().ok().map(|(move_cap,_)|move_cap),self.policy.history_enabled(),self.policy.history_max_versions(),self.active.native_warning_confirmed())
+  }
+  fn recycle_status(&self,store:&Store)->RecycleStatus{
+   use cloudsync_base::remote_recycle::{recycle_status_for_strategy,RecycleViewOrigin};
+   recycle_status_for_strategy(false,self.active.scope(),store.recycle_advertisement(),None,
+    self.active.managed_recycle().ok().map(|(cap,_)|cap),self.policy.recycle_strategy(),self.policy.recycle_enabled(),RecycleViewOrigin::ManagedScopedInventory)
+  }
+  fn actual_history_inventory(&self,store:&Store)->Result<(GroupHistoryAuthority,HistoryInventory,Vec<cloudsync_base::remote_history::ArchivedVersion>)>{
+   let (authority,inventory)=if let Some(root)=self.ready.roots().history(){
+    let t=LocalHistoryTransport::open(store,&self.journal,root,self.active.scope(),self.active.owner())?;
+    (self.journal.bind_group_owned_history(root)?,crate::remote_history_journal::flow::observe_history_inventory(&self.journal,&t)?)
+   }else{
+    let id=crate::remote_history_transport::local::observe_fresh_root(store)?.context("history root absence changed")?;
+    ensure!(id==self.ready.root_id(),"history absent root identity changed");
+    let proof=proof(("CS/direct-actual-no-owned-history/v1",self.active.scope(),self.active.owner(),&id,self.ready.binding_proof()))?;
+    let a=self.journal.bind_group_no_owned_history(&id,proof)?;
+    let(seq,rows)=self.journal.group_archive_metadata_census(&a)?;
+    ensure!(rows.is_empty(),"missing history root cannot have archived objects");
+    let inventory=HistoryInventory::from_complete_observation(self.active.scope(),self.active.owner(),seq,rows,true)?;
+    (a,inventory)
+   };
+   let(_,records)=self.journal.group_archive_metadata_census(&authority)?;
+   Ok((authority,inventory,records))
+  }
+  fn bind_existing(&mut self,direct:&Direct,p:&str)->Result<BoundOrdinaryCurrent>{
+   let observed=direct.observe_remote_management_owner()?;
+   let actual=crate::remote_history_transport::local::inspect_direct_local_ordinary_member(&observed,self.ready.roots(),p)?;
+   if self.journal.reobserve_committed_ordinary_identity(&actual)?.is_none(){
+    let(_,_,records)=self.actual_history_inventory(&direct.store)?;
+    ensure!(!records.iter().any(|v|v.original_relative.eq_ignore_ascii_case(p)),"prior archive logical path needs explicit reconciliation");
+    if let Some(root)=self.ready.roots().trash(){
+     let owned=self.journal.require_owned_trash_root(root)?;
+     let adapter=LocalOwnedRecycleAdapter::open(&direct.store,&self.journal,&owned,self.ready.roots().history())?;
+     let census=crate::remote_recycle_transport::RecycleTransport::census(&adapter,&self.journal)?;
+     ensure!(!census.records().iter().any(|r|r.plan.members.iter().any(|m|matches!(m,cloudsync_base::remote_history::HistoryGroupMember::Current(v) if v.relative.eq_ignore_ascii_case(p)))),"prior recycled logical path requires explicit admission");
+    }
+    // Shared ledger transaction independently refuses any previous logical
+    // path including old terminal states. Only actual committed predecessor
+    // with complete owned origin observation can receive a random new ID.
+    let member=actual.published_member()?;
+    let absence=proof(("CS/direct-first-committed-ordinary/v1",self.ready.binding_proof(),&member))?;
+    self.journal.admit_committed_identity(member,crate::remote_history_logical_identity::NewIdentityAdmission::FirstKnownCommitted{absence_proof:absence})?;
+   }
+   BoundOrdinaryCurrent::qualify(&direct.store,&self.journal,&actual)
+  }
+  pub(super) fn dispatch(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock,p:&str,e:&Entry,old:&Entry,gap:Option<&mut ApplyGap>)->Result<ManagedSingleOutcome>{
+   use crate::remote_history_journal::EnrolledManagementRoot;
+   // No unqualified create/reappearance, directory/type change, native or
+   // packed fallthrough. Initial narrowly qualified ordinary existing-file
+   // action only; the product must not advertise full management enabled
+   // until remaining user-visible operations are also qualified.
+   ensure!(old.kind=="file"&&matches!(e.kind.as_str(),"file"|"")&&old.valid(),"active management requires a qualified existing ordinary file action");
+   let current=self.bind_existing(direct,p)?;
+   if e.same(old){
+    let src=direct.source_for_upload(p,e,true)?;ensure!(src._generated.is_none(),"same-path source not ordinary");
+    let v=current.current();let old_id=self.journal.require_current_ordinary_member(&v)?;
+    let intent=PendingDeleteIntent{logical_id:v.logical_id,relative:p.into(),expected_remote_id:v.object_id,expected_remote_version:v.object_version,baseline_proof:old_id.member.committed_membership_proof};
+    let present=proof(("CS/direct-existing-reappeared/v1",p,src.held.generation_fingerprint()?,e.size,&e.hash))?;
+    match self.delay.observe_reappeared(&intent,present)?{
+     Reappeared::NoPending|Reappeared::CancelledBeforeDispatchReplaceSameLogical=>{},
+     _=>anyhow::bail!("prior armed/confirmed deletion cannot be acknowledged as same logical current"),
+    }
+    direct.db.db.execute("DELETE FROM client_pending WHERE path=?1",[p])?;
+    return Ok(ManagedSingleOutcome::Projected)
+   }
+   let hstatus=self.history_status(&direct.store);let rstatus=self.recycle_status(&direct.store);
+   match self.active.root(){
+    EnrolledManagementRoot::History(root) if e.kind=="file"=>{
+     ensure!(hstatus.enabled,"actual history status unqualified");
+     let transport=LocalHistoryTransport::open(&direct.store,&self.journal,root,self.active.scope(),self.active.owner())?;
+     let(cap,_)=self.active.history()?;
+     direct.dispatch_history_existing_ordinary(writer,&mut self.journal,&mut self.delay,transport,current,cap,&hstatus,p,e,old,now_ms()?,gap)
+    },
+    EnrolledManagementRoot::Trash(root) if !e.exists()=>{
+     ensure!(!hstatus.enabled&&rstatus.effective_enabled==Some(true),"actual owned recycle status unqualified");
+     let(owned_cap,cap)=self.active.managed_recycle()?;
+     let owned=self.journal.require_owned_trash_root(root)?;
+     let route=self.journal.bind_owned_trash_route(root,&owned_cap,&rstatus)?;
+     let(authority,inventory,_)=self.actual_history_inventory(&direct.store)?;
+     let adapter=LocalOwnedRecycleAdapter::open(&direct.store,&self.journal,&owned,self.ready.roots().history())?;
+     direct.dispatch_recycle_missing_ordinary(writer,&mut self.journal,&mut self.delay,adapter,current,&authority,&inventory,&hstatus,&rstatus,&route,cap,
+      p,old,self.policy.recycle_delete_delay_seconds(),self.policy.history_recent_delete_seconds(),gap)
+    },
+    _=>anyhow::bail!("actual active route action not yet qualified; no legacy mutation"),
+   }
+  }
+ }
+
+impl Direct{
+ fn require_projected_semantic_member(&self,p:&str,member:&crate::remote_history_logical_identity::PublishedMember)->Result<Option<(Entry,Stat,String)>>{
+  use crate::remote_history_logical_identity::StoredMember;
+  let StoredMember::Ordinary{stored_relative,object_id,stored_bytes,..}=&member.stored else{anyhow::bail!("packed projection requires its catalog")};
+  ensure!(member.logical_relative==p&&Self::remote_file_path(p)?==*stored_relative,"projection canonical ordinary locator differs");
+  let Some((entry,stamp,pin))=self.management_baseline(p)? else{return Ok(None)};
+  ensure!(entry.kind=="file"&&entry.valid()&&entry.size==member.logical_len&&entry.hash==::hex::encode(member.logical_b3)
+    &&pin==*object_id&&stamp.file&&stamp.size==*stored_bytes&&self.load_oneway_transform(p)?.is_none(),
+    "actual Direct baseline differs from durable exact management member");
+  Ok(Some((entry,stamp,pin)))
+ }
+}
+impl DirectManagementPass{
+ fn recover_confirmed_projections(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock)->Result<()>{
+  // Bounded confirmed recovery only, indexed known paths; unknown/armed
+  // attempts remain untouched and post-recovery runtime fence holds.
+  for p in self.journal.pending_history_projection_paths(256)?{
+   writer.verify()?;direct.w.verify()?;
+   let ticket=self.journal.confirmed_history_projection(&p)?.context("confirmed history projection absent")?;
+   let publication=ticket.publication();
+   let expected=crate::ordinary_file::Identity{size:publication.logical_bytes,digest: ::hex::encode(publication.logical_blake3)};
+   let Store::Local(remote)=&direct.store else{anyhow::bail!("confirmed publication Local root absent")};
+   let lease=crate::remote_store::DirectPublishedLease::reobserve_committed_history(remote,&p,&publication.stored_relative,&expected,&publication.object)?;
+   let stamp=lease.baseline_stamp(&expected)?;
+   let actual=direct.management_baseline(&p)?.context("confirmed replacement index predecessor absent")?;
+   // If already current, prove the index matches the held remote extent and
+   // actual committed metadata. Otherwise prove the exact old baseline and
+   // recover the real local Entry only from retained native source generation.
+   let current_matches=actual.0.kind=="file"&&actual.0.valid()&&actual.0.hash==expected.digest&&actual.0.size==expected.size&&actual.2==publication.object.object_id;
+   if current_matches{
+    ensure!(actual.1==stamp&&direct.load_oneway_transform(&p)?.is_none(),"confirmed current index metadata differs");
+   }else{
+    let(old,_,_)=direct.require_projected_semantic_member(&p,&ticket.prior().member)?.context("confirmed old index predecessor absent")?;
+    let plan=ticket.source();
+    let local=direct.w.path(&p)?;
+    use std::os::windows::fs::MetadataExt;
+    let meta=local.symlink_metadata()?;
+    ensure!(meta.is_file()&&meta.file_attributes()&0x400==0,"confirmed source is not plain ordinary");
+    let source=DirectUploadInput::ordinary(&local,&direct.w.root)?;
+    ensure!(source.held.generation_fingerprint()?==plan.native_source_identity,"confirmed source generation changed");
+    let entry=direct.w.inspect(&p,None,true)?;
+    source.held.verify_unchanged()?;
+    ensure!(entry.kind=="file"&&entry.valid()&&entry.size==expected.size&&entry.hash==expected.digest
+      &&entry.file_key==source.held.legacy_file_key()&&entry.modified==source.held.modified_ns()
+      &&source.held.generation_fingerprint()?==plan.native_source_identity,"confirmed original source Entry differs");
+    direct.commit_publication(&p,&entry,&old,stamp.clone(),None,Some(lease),None,None,None,None)?;
+    // The previous call consumes and releases the read-only projection lease.
+    let projected=direct.management_baseline(&p)?.context("confirmed projection did not persist")?;
+    ensure!(projected.0.same(&entry)&&projected.1==stamp&&projected.2==publication.object.object_id,"confirmed history index readback differs");
+    self.journal.settle_history_projected(&ticket,proof(("CS/direct-history-recovered-index/v1",direct.db.epoch()?,&p,ticket.op(),&projected.0,&projected.1,&projected.2))?)?;
+    self.recovered=true;
+    continue;
+   }
+   self.journal.settle_history_projected(&ticket,proof(("CS/direct-history-recovered-index/v1",direct.db.epoch()?,&p,ticket.op(),&actual.0,&actual.1,&actual.2))?)?;
+   self.recovered=true;
+  }
+  for p in self.delay.pending_group_projection_paths(256)?{
+   writer.verify()?;direct.w.verify()?;
+   let ticket=self.delay.confirmed_group_projection(&p)?.context("confirmed group projection absent")?;
+   let prior=self.journal.validate_confirmed_delete_projection(&ticket)?;
+   let crate::remote_history_journal::EnrolledManagementRoot::Trash(root)=self.active.root() else{anyhow::bail!("confirmed recycle projection actual trash root absent")};
+   let owned=self.journal.require_owned_trash_root(root)?;
+   let adapter=LocalOwnedRecycleAdapter::open(&direct.store,&self.journal,&owned,self.ready.roots().history())?;
+   let census=crate::remote_recycle_transport::RecycleTransport::census(&adapter,&self.journal)?;
+   ensure!(census.records().iter().any(|g|g.group_op==ticket.op()),"confirmed group actual physical census differs");
+   let crate::remote_history_logical_identity::StoredMember::Ordinary{stored_relative,..}=&prior.member.stored else{anyhow::bail!("projection stored representation differs")};
+   let Store::Local(remote)=&direct.store else{anyhow::bail!("projection actual Local root absent")};
+   let(path,_parents)=crate::remote_store::direct_local_path_lease(remote,stored_relative)?.context("current remote ancestor unknown")?;
+   ensure!(path.symlink_metadata().is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"confirmed recycled current path is occupied");
+   if let Some((entry,_,_))=direct.require_projected_semantic_member(&p,&prior.member)?{
+    direct.commit_publication(&p,&Entry::default(),&entry,Stat{file:false,size:0,modified:None},None,None,None,None,None,None)?;
+   }
+   let exact:bool=direct.db.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM direct_files WHERE path=?1) AND NOT EXISTS(SELECT 1 FROM direct_delete_identity WHERE path=?1)",[&p],|r|r.get(0))?;
+   ensure!(exact,"confirmed delete index projection differs");
+   self.delay.settle_projected_group(&ticket,proof(("CS/direct-recovered-delete-index/v1",direct.db.epoch()?,&p,ticket.op(),ticket.proof()))?)?;
+   self.recovered=true;
+  }
+  Ok(())
+ }
+}
