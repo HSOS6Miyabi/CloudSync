@@ -409,7 +409,12 @@ fn source_usn(file:&File)->Option<i64>{
     if unsafe{DeviceIoControl(file.as_raw_handle() as _,FSCTL_READ_FILE_USN_DATA,
         (&input as *const READ_FILE_USN_DATA).cast(),std::mem::size_of_val(&input) as u32,
         buf.as_mut_ptr().cast(),std::mem::size_of_val(&buf) as u32,&mut got,std::ptr::null_mut())}==0{return None}
-    let got=got as usize;if got<8||got>std::mem::size_of_val(&buf){return None}
+    decode_file_usn(&buf,got)
+}
+#[cfg(windows)]
+#[inline]
+fn decode_file_usn(buf:&[u64],got:u32)->Option<i64>{
+    let got=got as usize;if got<8||got>std::mem::size_of_val(buf){return None}
     // The kernel completed the request on the synchronous handle. Validate
     // record length/version before accessing the fixed USN field.
     let bytes=unsafe{std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(),got)};
@@ -419,6 +424,44 @@ fn source_usn(file:&File)->Option<i64>{
     if len>got||len<offset+8{return None}
     let usn=i64::from_le_bytes(bytes[offset..offset+8].try_into().ok()?);
     (usn>0).then_some(usn)
+}
+/// Metadata-only per-file USN on the existing exclusive IOCP file. Tag the
+/// event's low bit so this one explicit synchronous metadata observation
+/// does not enqueue a completion into the payload IOCP callback. The stack
+/// buffers live until GetOverlappedResult reports terminal completion.
+/// Microsoft: GetQueuedCompletionStatus hEvent low-bit suppression contract.
+#[cfg(windows)]
+fn source_usn_exclusive(file:&File)->Option<i64>{
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::{CloseHandle,ERROR_IO_PENDING,GetLastError,HANDLE},
+        System::{IO::{DeviceIoControl,GetOverlappedResult,OVERLAPPED},Ioctl::{FSCTL_READ_FILE_USN_DATA,READ_FILE_USN_DATA},Threading::CreateEventW}};
+    struct Event(HANDLE);
+    impl Drop for Event{fn drop(&mut self){unsafe{CloseHandle(self.0)};}}
+    let event=Event(unsafe{CreateEventW(std::ptr::null(),1,0,std::ptr::null())});
+    if event.0.is_null(){return None}
+    let mut ov:OVERLAPPED=unsafe{std::mem::zeroed()};
+    ov.hEvent=((event.0 as usize)|1) as HANDLE;
+    let input=READ_FILE_USN_DATA{MinMajorVersion:2,MaxMajorVersion:3};
+    let mut buf=[0u64;256];let mut got=0u32;
+    let h=file.as_raw_handle() as HANDLE;
+    let issued=unsafe{DeviceIoControl(h,FSCTL_READ_FILE_USN_DATA,
+        (&input as *const READ_FILE_USN_DATA).cast(),std::mem::size_of_val(&input) as u32,
+        buf.as_mut_ptr().cast(),std::mem::size_of_val(&buf) as u32,std::ptr::null_mut(),&mut ov)};
+    if issued==0&&unsafe{GetLastError()}!=ERROR_IO_PENDING{return None}
+    if unsafe{GetOverlappedResult(h,&ov,&mut got,1)}==0{return None}
+    decode_file_usn(&buf,got)
+}
+/// Strict held generation for a newly published exclusive overlapped file.
+/// No pathname reopen, payload reread or change to the ordinary source gate.
+#[cfg(windows)]
+pub fn ordinary_generation_exclusive(file:&crate::file::Exclusive)->Result<String>{
+    let before=identity(file,false)?;
+    if before.links!=1||before.created==0||before.cloud_tag!=0{return Err(UploadSourceError::Changed)}
+    let usn=source_usn_exclusive(file).ok_or_else(||UploadSourceError::Unknown("actual held IOCP file generation USN unavailable".into()))?;
+    let after=identity(file,false)?;
+    let after_usn=source_usn_exclusive(file).ok_or_else(||UploadSourceError::Unknown("actual held IOCP file generation readback unavailable".into()))?;
+    if before!=after||usn!=after_usn{return Err(UploadSourceError::Changed)}
+    Ok(generation_digest(&before,None,false,Some(usn)))
 }
 #[cfg(not(windows))]
 fn source_usn(_:&File)->Option<i64>{None}
@@ -873,4 +916,30 @@ fn ordinary_held_generation_required_usn_matches_shared_source_and_rejects_new_i
     std::fs::write(&p,b"actual synthetic generation").unwrap();
     let fresh=File::open(&p).unwrap();
     assert_ne!(ordinary_generation_handle(&fresh).expect("actual distinct NTFS USN"),expected);
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn exclusive_native_generation_uses_same_held_object_and_no_iocp_payload_collision()->Result<()>{
+    use std::{io::Write,os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    let d=tempfile::tempdir().map_err(map_io)?;
+    let file=d.path().join("synthetic-held");
+    let raw=File::options().create_new(true).read(true).write(true).share_mode(0).custom_flags(FILE_FLAG_OVERLAPPED).open(&file).map_err(map_io)?;
+    let exclusive=unsafe{crate::file::Exclusive::from_overlapped(raw)}.map_err(map_io)?;
+    exclusive.writer().write_all(b"synthetic bytes").map_err(map_io)?;exclusive.sync_all().map_err(map_io)?;
+    let id=full_file_identity_handle(&exclusive)?;let held=ordinary_generation_exclusive(&exclusive)?;
+    // The ordinary IOCP payload API must still work after metadata query.
+    let mut actual=Vec::new();std::io::Read::read_to_end(&mut exclusive.reader(),&mut actual).map_err(map_io)?;
+    assert_eq!(actual,b"synthetic bytes");assert_eq!(ordinary_generation_exclusive(&exclusive)?,held);
+    drop(exclusive);
+    let fresh=File::open(&file).map_err(map_io)?;
+    assert_eq!(full_file_identity_handle(&fresh)?,id);
+    // Write-handle CLOSE can advance USN. A fresh read-only generation,
+    // rather than the provisional held value, is the committed observation.
+    let committed=ordinary_generation_handle(&fresh)?;
+    drop(fresh);
+    let fresh=File::open(&file).map_err(map_io)?;
+    assert_eq!(ordinary_generation_handle(&fresh)?,committed);
+    Ok(())
 }
