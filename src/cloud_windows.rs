@@ -385,6 +385,12 @@ pub fn root_or_selected_pending(root:&Path,selected_dirs:&[std::path::PathBuf])-
 pub(crate) fn settle_synced_directory_now(name:&str,path:&Path,key:&str)->Result<()>{
     DirectoryFeedback::default().force_settle(name,path,key)
 }
+/// The shared observer does not traverse unrelated reparse directories.
+/// Cloud Filter directories are recognized through the native provider API.
+pub(crate) fn pending_audit_directory(path:&Path,m:&std::fs::Metadata)->bool{
+    use std::os::windows::fs::MetadataExt;
+    m.is_dir()&&!m.file_type().is_symlink()&&(m.file_attributes()&0x400==0||is_placeholder(path))
+}
 /// Shared cross-driver bounded pending-root audit + auto-heal sweep.
 /// Used by CloudSync Server (`Provider`), Restic, Direct, OneDrive, and Google Drive.
 /// Performs an O(1) root probe first; only walks pending subdirectories when needed.
@@ -415,42 +421,14 @@ pub fn audit_pending_generic(
         return outcome;
     }
     outcome.pending_detected=true;
-    let mut stack:Vec<(String,std::path::PathBuf)>=vec![(String::new(),root.to_path_buf())];
+    let walk=crate::cloud::pending_walk::collect(root,4096,|rel|rules.excludes(rel),pending_audit_directory);
+    if !walk.complete{outcome.needs_resync=true;}
     let mut dirs_to_settle:Vec<(String,std::path::PathBuf,String)>=Vec::new();
     let mut blocked_dirs:BTreeSet<String>=BTreeSet::new();
-    let mark_ancestors_blocked=|rel:&str,blocked:&mut BTreeSet<String>|{
-        let mut cur=rel;
-        while let Some((parent,_))=cur.rsplit_once('/'){
-            if !blocked.insert(parent.to_owned()){break;}
-            cur=parent;
-        }
-    };
-    const BUDGET:usize=4096;
-    let mut visited=0usize;
-    while let Some((rel_dir,abs_dir))=stack.pop(){
-        if visited>=BUDGET{outcome.needs_resync=true;break;}
-        let Ok(entries)=std::fs::read_dir(&abs_dir) else{continue};
-        if !rel_dir.is_empty(){
-            if let Ok(dm)=std::fs::symlink_metadata(&abs_dir){
-                if dm.is_dir()&&!dm.file_type().is_symlink()&&!rules.excludes(&rel_dir){
-                    let key=crate::model::file_key(&abs_dir,&dm);
-                    if !key.is_empty(){dirs_to_settle.push((rel_dir.clone(),abs_dir.clone(),key));}
-                }
-            }
-        }
-        for entry in entries.flatten(){
-            if visited>=BUDGET{outcome.needs_resync=true;break;}
-            visited+=1;
-            let fname=entry.file_name();
-            if fname.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){continue;}
-            let path=entry.path();
-            let Ok(rel_os)=path.strip_prefix(root) else{continue};
-            let Some(rel_raw)=rel_os.to_str() else{continue};
-            let rel=rel_raw.replace('\\',"/");
-            if !valid_path(&rel)||crate::model::has_reserved_dot_segment(&rel){continue;}
-            let Ok(meta)=std::fs::symlink_metadata(&path) else{continue};
-            if meta.file_type().is_symlink(){continue;}
-            if rules.excludes(&rel){
+    use crate::cloud::pending_walk::block_ancestors as mark_ancestors_blocked;
+    for item in &walk.items{
+            let rel=item.rel.clone();let path=item.path.clone();let meta=&item.metadata;
+            if item.excluded{
                 if matches!(shell_processor_badges(&path,0),Ok(true)){
                     outcome.healed_badges=outcome.healed_badges.saturating_add(1);
                 }
@@ -461,11 +439,9 @@ pub fn audit_pending_generic(
                 continue;
             }
             if meta.is_dir(){
-                // Once pending was detected at root/top-level, descend into
-                // non-excluded subdirectories within BUDGET without pruning on
-                // intermediate folder state (an IN_SYNC parent can still hold a
-                // pending grandchild).
-                stack.push((rel,path));
+                let key=crate::model::file_key(&path,meta);
+                if key.is_empty(){outcome.needs_resync=true;mark_ancestors_blocked(&rel,&mut blocked_dirs);}
+                else{dirs_to_settle.push((rel,path,key));}
                 continue;
             }
             if !meta.is_file(){continue;}
@@ -476,20 +452,23 @@ pub fn audit_pending_generic(
                 continue;
             };
             if is_placeholder(&path){
-                if let Ok(Some(d))=details(&path){
-                    if d.pin==PIN_EXCLUDED||d.identity==EXCLUDED_ID{continue;}
-                    if d.state==1&&(parse_resident_hash(&d.identity)==Some(base.hash.as_str())||parse(&d.identity).is_ok()||parse_restic(&d.identity).is_ok()){
-                        if refresh_verified_item(&path){
-                            outcome.healed_files=outcome.healed_files.saturating_add(1);
-                        }
-                        continue;
-                    }
-                    if d.state==0{
-                        outcome.needs_resync=true;
-                        mark_ancestors_blocked(&rel,&mut blocked_dirs);
-                        continue;
-                    }
-                }
+                // The generic ordinary providers own resident hashes only;
+                // native Server additionally owns its full remote identity.
+                // Never treat an arbitrary valid Native/Restic encoding (or
+                // dirty/unknown CF item) as a verified current placeholder.
+                let physical=crate::model::file_key(&path,meta);
+                let verified=details(&path).ok().flatten().is_some_and(|d|{
+                    if d.pin==PIN_EXCLUDED||d.identity==EXCLUDED_ID||d.state!=1||d.size!=base.size
+                        ||physical.is_empty()||(!base.file_key.is_empty()&&physical!=base.file_key){return false;}
+                    let resident=resident_placeholder_clean_hash(&path,base.size).ok().flatten().as_deref()==Some(base.hash.as_str());
+                    let native=driver=="cloudsync"&&parse(&d.identity).ok().is_some_and(|id|
+                        crate::cloud::pending_proof::native_current(&rel,&id.path,&id.entry,&base,d.size));
+                    (resident||native)&&file_id(&path).ok().as_deref()==Some(physical.as_str())
+                        &&details(&path).ok().flatten().is_some_and(|now|now.identity==d.identity&&now.size==d.size&&now.state==1&&now.pin==d.pin)
+                });
+                if verified&&owned_root(root).unwrap_or(false)&&refresh_verified_item(&path){outcome.healed_files=outcome.healed_files.saturating_add(1);}
+                else{outcome.needs_resync=true;mark_ancestors_blocked(&rel,&mut blocked_dirs);}
+                continue;
             }
             let key=crate::model::file_key(&path,&meta);
             let mtime=meta.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default();
@@ -515,14 +494,13 @@ pub fn audit_pending_generic(
                 outcome.needs_resync=true;
                 mark_ancestors_blocked(&rel,&mut blocked_dirs);
             }
-        }
     }
     dirs_to_settle.sort_by(|a,b|b.0.matches('/').count().cmp(&a.0.matches('/').count()));
     for (rel_dir,abs_dir,key) in dirs_to_settle{
-        if blocked_dirs.contains(&rel_dir){continue;}
+        if !walk.directory_settle_allowed(&rel_dir,&blocked_dirs){continue;}
         if settle_dir(&rel_dir,&abs_dir,&key).is_ok(){
             outcome.healed_dirs=outcome.healed_dirs.saturating_add(1);
-        }
+        }else{outcome.needs_resync=true;mark_ancestors_blocked(&rel_dir,&mut blocked_dirs);continue;}
         let dmask=dir_badge_mask(&rel_dir);
         if matches!(shell_processor_badges(&abs_dir,dmask),Ok(true)){
             outcome.healed_badges=outcome.healed_badges.saturating_add(1);
@@ -530,6 +508,8 @@ pub fn audit_pending_generic(
     }
     if let Some(remaining)=root_or_selected_pending(root,&[]){
         outcome.remaining_pending=remaining.into_iter().map(|_|".".to_owned()).collect();
+        scheduler.record_unresolved(now);
+    }else if outcome.needs_resync||!walk.complete{
         scheduler.record_unresolved(now);
     }else{
         scheduler.record_healed(now);

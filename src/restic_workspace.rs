@@ -179,47 +179,32 @@ impl Mounted{
             return outcome;
         }
         outcome.pending_detected=true;
-        let mut stack=vec![(String::new(),self.w.root.clone())];
-        let mut dirs_to_settle=Vec::new();
-        let mut blocked=std::collections::BTreeSet::new();
-        let mut visited=0usize;
-        const BUDGET:usize=4096;
-        while let Some((rel_dir,abs_dir))=stack.pop(){
-            if visited>=BUDGET{outcome.needs_resync=true;break;}
-            let Ok(entries)=fs::read_dir(&abs_dir) else{continue};
-            if !rel_dir.is_empty(){
-                if let Ok(dm)=fs::symlink_metadata(&abs_dir){
-                    if dm.is_dir()&&!dm.file_type().is_symlink()&&!rules.excludes(&rel_dir){
-                        let key=model::file_key(&abs_dir,&dm);
-                        if !key.is_empty(){dirs_to_settle.push((rel_dir.clone(),abs_dir.clone(),key));}
-                    }
-                }
-            }
-            for entry in entries.flatten(){
-                if visited>=BUDGET{outcome.needs_resync=true;break;}
-                visited+=1;
-                if entry.file_name().to_string_lossy().eq_ignore_ascii_case(model::WORK){continue;}
-                let path=entry.path();
-                let Some(rel)=path.strip_prefix(&self.w.root).ok().and_then(Path::to_str).map(|s|s.replace('\\',"/")) else{continue};
-                if !model::valid_path(&rel)||model::has_reserved_dot_segment(&rel){continue;}
-                let Ok(meta)=fs::symlink_metadata(&path) else{continue};
-                if meta.file_type().is_symlink(){continue;}
-                if rules.excludes(&rel){
+        let walk=cloud::pending_walk::collect(&self.w.root,4096,|rel|rules.excludes(rel),cloud::pending_audit_directory);
+        if !walk.complete{outcome.needs_resync=true;}
+        let mut dirs_to_settle=Vec::new();let mut blocked=std::collections::BTreeSet::new();
+        for item in &walk.items{
+                let rel=item.rel.clone();let path=item.path.clone();let meta=&item.metadata;
+                if item.excluded{
                     if cloud::probe_pending_status(&path,false).is_pending(){
                         cloud::shell_feedback_status(&path,cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Excluded));
                         outcome.healed_excluded=outcome.healed_excluded.saturating_add(1);
                     }
                     continue;
                 }
-                if meta.is_dir(){stack.push((rel,path));continue;}
+                if meta.is_dir(){let key=model::file_key(&path,meta);if key.is_empty(){outcome.needs_resync=true;cloud::pending_walk::block_ancestors(&rel,&mut blocked);}else{dirs_to_settle.push((rel,path,key));}continue;}
                 if !meta.is_file()||!cloud::probe_pending_status(&path,false).is_pending(){continue;}
                 let row:Option<(String,Option<String>)>=self.db.db.query_row("SELECT kind,reference FROM restic_files WHERE path=?1",[&rel],|r|Ok((r.get(0)?,r.get(1)?))).ok();
                 let healed=match row{
                     Some((k,Some(raw))) if k=="file"=>{
-                        if let Ok(Some(info))=cloud::restic_placeholder(&path){
-                            info.clean && cloud::refresh_verified_item(&path)
-                        }else if let Ok(reference)=serde_json::from_str::<crate::restic::Reference>(&raw){
-                            matches!(self.provider().mark(&path,&reference),Ok(true))
+                        if let Ok(reference)=serde_json::from_str::<crate::restic::Reference>(&raw){
+                            if cloud::is_placeholder(&path){
+                                let physical=model::file_key(&path,meta);
+                                cloud::restic_placeholder(&path).ok().flatten().is_some_and(|info|
+                                    info.clean&&!physical.is_empty()&&cloud::pending_proof::restic_current(&info.reference,&reference,meta.len())
+                                    &&std::fs::symlink_metadata(&path).ok().is_some_and(|m|model::file_key(&path,&m)==physical)
+                                    &&cloud::restic_placeholder(&path).ok().flatten().is_some_and(|now|now.clean&&now.reference==info.reference)
+                                    &&cloud::owned_root(&self.w.root).unwrap_or(false)&&cloud::refresh_verified_item(&path))
+                            }else{matches!(self.provider().mark(&path,&reference),Ok(true))}
                         }else{false}
                     }
                     _=>false,
@@ -228,23 +213,20 @@ impl Mounted{
                     outcome.healed_files=outcome.healed_files.saturating_add(1);
                 }else{
                     outcome.needs_resync=true;
-                    let mut cur=rel.as_str();
-                    while let Some((parent,_))=cur.rsplit_once('/'){
-                        if !blocked.insert(parent.to_owned()){break;}
-                        cur=parent;
-                    }
+                    cloud::pending_walk::block_ancestors(&rel,&mut blocked);
                 }
-            }
         }
         dirs_to_settle.sort_by(|a,b|b.0.matches('/').count().cmp(&a.0.matches('/').count()));
         for (rel_dir,abs_dir,key) in dirs_to_settle{
-            if blocked.contains(&rel_dir){continue;}
+            if !walk.directory_settle_allowed(&rel_dir,&blocked){continue;}
             if self.provider().directories.force_settle(&rel_dir,&abs_dir,&key).is_ok(){
                 outcome.healed_dirs=outcome.healed_dirs.saturating_add(1);
-            }
+            }else{outcome.needs_resync=true;cloud::pending_walk::block_ancestors(&rel_dir,&mut blocked);}
         }
         if let Some(remaining)=cloud::root_or_selected_pending(&self.w.root,&[]){
             outcome.remaining_pending=remaining.into_iter().map(|_|".".to_owned()).collect();
+            scheduler.record_unresolved(now);
+        }else if outcome.needs_resync||!walk.complete{
             scheduler.record_unresolved(now);
         }else{
             scheduler.record_healed(now);

@@ -1,6 +1,8 @@
 #[cfg(not(windows))]
 use anyhow::Result;
 use std::path::Path;
+#[path="cloud_pending_audit_walk.rs"] pub(crate) mod pending_walk;
+#[path="cloud_pending_audit_proof.rs"] pub(crate) mod pending_proof;
 #[cfg(not(windows))]
 use crate::model::Entry;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
