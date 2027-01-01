@@ -574,7 +574,11 @@ impl<'a> Control<'a>{
             })
     }
     pub(super) fn claim(&self)->Result<(AppendOutcome,Option<Claim>)>{
-        let head=self.head()?;let id=fresh_id()?;let epoch=head.state.epoch;
+        self.claim_correlated(fresh_id()?)
+    }
+    pub(super) fn claim_correlated(&self,id:String)->Result<(AppendOutcome,Option<Claim>)>{
+        ensure!(opaque(&id)&&id.bytes().any(|b|b!=b'0'),"invalid launch correlation");
+        let head=self.head()?;let epoch=head.state.epoch;
         let result=self.append(head,Kind::Claim,Some(id.clone()))?;
         let token=matches!(&result,AppendOutcome::DurablyRecorded(_)).then(||Claim{control:self.scope.id.clone(),id,epoch});
         Ok((result,token))
@@ -596,6 +600,61 @@ pub(super) fn phase_name(phase:Phase)->&'static str{match phase{Phase::Ready=>"r
     Phase::Paused=>"paused",Phase::StopRequested=>"stop_requested",Phase::Stopped=>"stopped",Phase::Finished=>"finished"}}
 pub(super) fn busy(error:&anyhow::Error)->bool{
     error.chain().any(|e|e.downcast_ref::<std::io::Error>().and_then(|e|e.raw_os_error()).is_some_and(|n|matches!(n,32|33)))
+}
+/// Read-only parent observation, never a processor or control writer token.
+/// The existing control claim event, intent, independent witness and epoch
+/// fence all must agree with the pre-release authenticated Ready state.
+pub(super) struct DetachedClaimObservation {
+    root:PathBuf,witness_root:PathBuf,lease:RootLease,witness_lease:RootLease,
+    scope:ControlScope,previous_id:String,previous_digest:String,prior_sequence:u64,
+    prior_state:State,expected_token:String,
+}
+impl DetachedClaimObservation{
+    pub(super) fn from_ready(control:&Control<'_>,expected_token:String)->Result<Self>{
+        let head=control.head()?;
+        ensure!(head.state.phase==Phase::Ready&&opaque(&expected_token)&&expected_token.bytes().any(|b|b!=b'0'),"V4 detached claim preflight is not Ready");
+        Ok(Self{root:control.root.clone(),witness_root:control.witness_root.clone(),
+            lease:RootLease::open(&control.root)?,witness_lease:RootLease::open(&control.witness_root)?,
+            scope:control.scope.clone(),previous_id:head.previous_id,previous_digest:head.previous_digest,
+            prior_sequence:head.state.sequence,prior_state:head.state,expected_token})
+    }
+    pub(super) fn observe_claim(&self,key:&CatalogKey)->Result<Option<(u64,u64)>>{
+        self.lease.verify()?;self.witness_lease.verify()?;
+        let sequence=self.prior_sequence.checked_add(1).context("V4 claim sequence overflow")?;
+        let event_path=self.root.join(event_name(sequence));
+        let intent_path=self.root.join(intent_name(sequence));
+        let witness_path=self.witness_root.join(witness_name(sequence));
+        let fence_path=self.root.join(fence_name(Kind::Claim,self.prior_state.epoch).context("V4 claim epoch")?);
+        for path in [&event_path,&intent_path,&witness_path,&fence_path]{
+            match fs::symlink_metadata(path){
+                Ok(_)=>{},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+                Err(e)=>return Err(e.into())
+            }
+        }
+        let previous=if self.prior_sequence==0{self.root.join("control.sealed")}else{self.root.join(event_name(self.prior_sequence))};
+        let (previous_blob,_)=Blob::open(previous,&self.lease,65536)?;
+        ensure!(previous_blob.id==self.previous_id&&previous_blob.digest==self.previous_digest,"V4 prelaunch control history changed");
+        let (event_blob,wire)=Blob::open(event_path,&self.lease,65536)?;
+        let context=format!("{}/{}",self.scope.id,sequence);
+        let event:ControlEvent=key.open(EVENT_DOMAIN,&context,&wire)?;
+        ensure!(event.control==self.scope.id&&event.sequence==sequence&&event.previous_id==self.previous_id
+            &&event.previous_digest==self.previous_digest&&matches!(event.kind,Kind::Claim)
+            &&event.claim.as_deref()==Some(self.expected_token.as_str()),"V4 detached claim belongs to another launch or owner");
+        let expected=EventIntent::of(&event,&wire);
+        let (intent,intent_wire)=Blob::open(intent_path,&self.lease,65536)?;
+        let (witness,witness_wire)=Blob::open(witness_path,&self.witness_lease,65536)?;
+        let (fence,fence_wire)=Blob::open(fence_path,&self.lease,65536)?;
+        ensure!(intent_wire==witness_wire&&intent_wire==fence_wire&&key.open::<EventIntent>(INTENT_DOMAIN,&context,&intent_wire)?==expected,
+            "V4 detached independent claim witness/fence differs");
+        let ids=[&previous_blob.id,&event_blob.id,&intent.id,&witness.id,&fence.id].into_iter().collect::<std::collections::BTreeSet<_>>();
+        ensure!(ids.len()==5,"V4 detached claim artifacts alias");
+        let next=self.prior_state.step(&event)?;
+        ensure!(next.phase==Phase::Running&&next.sequence==sequence&&next.epoch==self.prior_state.epoch,"V4 detached claim transition invalid");
+        for blob in [&previous_blob,&event_blob,&intent,&fence]{blob.check(&self.lease)?;}
+        witness.check(&self.witness_lease)?;self.lease.verify()?;self.witness_lease.verify()?;
+        Ok(Some((next.epoch,next.sequence)))
+    }
 }
 pub(super) fn request_kind(action:&str)->Result<Kind>{match action{"pause"=>Ok(Kind::Pause),"wake"|"resume"=>Ok(Kind::Wake),"stop"=>Ok(Kind::Stop),
     _=>anyhow::bail!("V4 watch control action must be pause, wake/resume or stop")}}

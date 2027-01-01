@@ -258,6 +258,10 @@ pub fn managed_streaming_v4_ordinary_reconcile_registered(family:crate::managed_
 pub fn managed_streaming_v4_ordinary_rearm_review_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_review_registered(family)}
 #[cfg(windows)]
 pub fn managed_streaming_v4_ordinary_rearm_registered(family:crate::managed_local_profile::ManagedFamilyLease,expected_generation:u64,terminal:&str,catalog:&str,baseline:&str,source_digest:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_registered(family,expected_generation,terminal,catalog,baseline,source_digest,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_start_registered(family:crate::managed_local_profile::ManagedFamilyLease,profile:&str,storage:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_start_registered(family,profile,storage,interval_seconds,max_polls,generation_limit,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_worker_launch_registered(family:crate::managed_local_profile::ManagedFamilyLease,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool,launch_token:String)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_worker_launch_registered(family,interval_seconds,max_polls,generation_limit,execute,launch_token)}
 const MANIFEST_MAX:usize=16*1024*1024+65536;
 const PACK_MAX:u64=32*1024*1024;
 const RANGE_MAX:u64=9*1024*1024;

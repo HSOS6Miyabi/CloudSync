@@ -187,6 +187,20 @@ impl ManagedFamilyLease {
         }
         self.verify_owner()
     }
+    /// Parent owns the registered route before spawning the child. The
+    /// child receives only the existing profile and config location, and must
+    /// acquire its own actual route; no credential/authority is minted here.
+    pub(crate) fn verify_worker_route(&self,profile:&str,storage:&Path)->Result<Config>{
+        self.require_existing()?;
+        let config=Config::read(storage)?;
+        self.family.require_config(&config)?;
+        let registry=crate::workspaces::Registry::user()?;
+        let owner=registry.registered_family_owner(profile,&self.workspace,ProcessorFamily::CloudSync)?;
+        owner.verify_runtime_mode("managed-local",false)?;
+        owner.verify_current()?;
+        self.family.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+        Ok(config)
+    }
     pub(crate) fn verify_owner(&self) -> Result<()> {
         self.family.cloudsync()?;
         self.family.verify_workspace(&self.workspace, &self.config)?;

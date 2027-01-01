@@ -384,7 +384,7 @@ enum ManagedStreamingV4Command{
         #[arg(long,default_value_t=8)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
     #[command(hide=true)]
     OrdinaryWorker{#[arg(long,default_value_t=2)]interval_seconds:u64,#[arg(long,default_value_t=0)]max_polls:u32,
-        #[arg(long,default_value_t=8)]generation_limit:u64,#[arg(long,required=true)]execute:bool},
+        #[arg(long,default_value_t=8)]generation_limit:u64,#[arg(long,required=true)]execute:bool,#[arg(long,hide=true)]launch_token:Option<String>},
     /// Request pause, resume/wake, or stop on the active ordinary marker4 runner.
     OrdinaryControl{#[arg(long,value_parser=["pause","resume","wake","stop"])]action:String,#[arg(long,required=true)]execute:bool},
     /// Inspect authenticated ordinary marker4 runner liveness, control phase/epoch, and committed repository generation chain.
@@ -1500,7 +1500,7 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
-    if let Command::ManagedStreamingV4{command,..}=&a.command{
+    if let Command::ManagedStreamingV4{command,storage,..}=&a.command{
         let preflight=managed_workspace_route.take().ok_or_else(||anyhow::anyhow!("Managed V4 family route unavailable"))?;
         let out=match command{
             ManagedStreamingV4Command::Init{select,compression,content_crypt,part_profile,execute,..}=>
@@ -1526,8 +1526,15 @@ fn run()->Result<()>{
             ManagedStreamingV4Command::OrdinaryInit{select,compression,content_crypt,part_profile,execute,..}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_init_registered(preflight,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
             ManagedStreamingV4Command::OrdinaryEnable{execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_enable_registered(preflight.open_existing()?,*execute)?,
             ManagedStreamingV4Command::OrdinaryRun{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_run_registered(preflight.open_existing()?,*interval_seconds,*max_polls,*generation_limit,*execute)?,
-            ManagedStreamingV4Command::OrdinaryStart{..}=>anyhow::bail!("detached Managed worker requires explicit owner propagation; retain state"),
-            ManagedStreamingV4Command::OrdinaryWorker{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker_registered(preflight.open_existing()?,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::OrdinaryStart{interval_seconds,max_polls,generation_limit,execute}=>{
+                let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Managed profile required for worker launch"))?;
+                cloudsync::local_managed_repository::managed_streaming_v4_ordinary_start_registered(preflight.open_existing()?,profile,storage,*interval_seconds,*max_polls,*generation_limit,*execute)?
+            },
+            ManagedStreamingV4Command::OrdinaryWorker{interval_seconds,max_polls,generation_limit,execute,launch_token}=>{
+                let family=preflight.open_existing()?;
+                if let Some(token)=launch_token{cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker_launch_registered(family,*interval_seconds,*max_polls,*generation_limit,*execute,token.clone())?}
+                else{cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker_registered(family,*interval_seconds,*max_polls,*generation_limit,*execute)?}
+            },
             ManagedStreamingV4Command::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_control_registered(preflight.open_existing()?,action,*execute)?,
             ManagedStreamingV4Command::OrdinaryStatus=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_status_registered(preflight.open_existing()?)?,
             ManagedStreamingV4Command::OrdinaryReconcileReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_review_registered(preflight.open_existing()?)?,
@@ -2988,4 +2995,13 @@ fn restic_family_init_requires_explicit_selection_and_rejects_workspace_enroll()
 fn managed_cli_requires_explicit_root_and_storage(){
     assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","list"]).is_err());
     assert!(Args::try_parse_from(["cloudsync","managed-local","--root","r","--state","s","--storage","config.json","list"]).is_ok());
+}
+
+
+#[cfg(all(test,windows))]
+#[test]
+fn managed_worker_launch_correlation_is_optional_not_family_authority(){
+    let args=Args::try_parse_from(["cloudsync","--desktop-profile","fixture","--processor-family","cloudsync","managed-streaming-v4","--root","r","--state","s","--storage","config.json","ordinary-worker","--interval-seconds","1","--max-polls","8","--generation-limit","4","--launch-token","synthetic-correlation-only","--execute"]).unwrap();
+    assert!(matches!(args.command,Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryWorker{launch_token:Some(_),..},..}));
+    assert!(!args.enroll_processor_family);
 }

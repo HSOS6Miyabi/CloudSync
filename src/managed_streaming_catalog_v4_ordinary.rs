@@ -222,10 +222,26 @@ pub(crate) fn cli_ordinary_worker_registered(family:ManagedFamilyLease,interval_
     ordinary_run_loop(owner,key,codec,&state,content.as_ref(),interval_seconds,effective_polls,generation_limit,true,
         |_|{std::thread::sleep(std::time::Duration::from_millis(ORDINARY_TICK_MS));Ok(())})
 }
+pub(crate) fn cli_ordinary_worker_launch_registered(family:ManagedFamilyLease,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool,launch_token:String)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(execute&&(1..=300).contains(&interval_seconds)&&max_polls<=ORDINARY_MAX_POLL_CAP&&
+        (1..=MAX_CHAIN_GENERATIONS).contains(&generation_limit),"V4 ordinary background worker explicit scope");
+    let effective_polls=if max_polls==0{ORDINARY_MAX_POLL_CAP}else{max_polls};
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 ordinary background worker authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;
+    ordinary_run_loop_bound(owner,key,codec,&state,content.as_ref(),interval_seconds,effective_polls,generation_limit,true,
+        |_|{std::thread::sleep(std::time::Duration::from_millis(ORDINARY_TICK_MS));Ok(())},Some(launch_token))
+}
 
 pub(super) fn ordinary_run_loop(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCodecV4,state:&Path,
     content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,limit:u64,is_background:bool,
     mut wait_tick:impl FnMut(u64)->Result<()>)->Result<serde_json::Value>{
+    ordinary_run_loop_bound(initial,key,codec,state,content,interval_seconds,max_polls,limit,is_background,wait_tick,None)
+}
+fn ordinary_run_loop_bound(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCodecV4,state:&Path,
+    content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,limit:u64,is_background:bool,
+    mut wait_tick:impl FnMut(u64)->Result<()>,launch_token:Option<String>)->Result<serde_json::Value>{
     ensure!((1..=300).contains(&interval_seconds)&&(1..=ORDINARY_MAX_POLL_CAP).contains(&max_polls)&&
         (1..=MAX_CHAIN_GENERATIONS).contains(&limit),"V4 ordinary run bounded scope");
     let(p,_)=initial.profile.as_ref().context("V4 ordinary authenticated owner")?;
@@ -239,7 +255,7 @@ pub(super) fn ordinary_run_loop(initial:Owner,key:CatalogKey,codec:LargeChunkMan
     let public=initial.public.clone();
     let public_digest=initial.public_blob.digest.clone();
     let ctl=Control::open(&initial,&key,&control_path)?;
-    let(claimed,token)=ctl.claim()?;
+    let(claimed,token)=match launch_token{Some(id)=>ctl.claim_correlated(id)?,None=>ctl.claim()?};
     let(token,mut last_sequence):(Claim,u64)=match(claimed,token){
         (AppendOutcome::DurablyRecorded(st),Some(tok))=>(tok,st.sequence),
         _=>return Ok(serde_json::json!({
@@ -350,8 +366,14 @@ impl Drop for WinHandleGuard{
     }
 }
 
+struct WorkerRouteArgs<'a>{profile:&'a str,root:&'a Path,storage:&'a Path,token:&'a str}
 fn spawn_detached_worker_no_inherit(exe:&Path,state:&Path,interval_seconds:u64,max_polls:u32,
     generation_limit:u64,secret:&str,content:Option<&ContentSecret>)->Result<(u32,WinHandleGuard)>{
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    spawn_detached_worker_bound(exe,state,interval_seconds,max_polls,generation_limit,secret,content,None)
+}
+fn spawn_detached_worker_bound(exe:&Path,state:&Path,interval_seconds:u64,max_polls:u32,
+    generation_limit:u64,secret:&str,content:Option<&ContentSecret>,route:Option<WorkerRouteArgs<'_>>)->Result<(u32,WinHandleGuard)>{
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Threading::{
         CreateProcessW,CREATE_NO_WINDOW,CREATE_UNICODE_ENVIRONMENT,DETACHED_PROCESS,PROCESS_INFORMATION,STARTUPINFOW,
@@ -363,9 +385,19 @@ fn spawn_detached_worker_no_inherit(exe:&Path,state:&Path,interval_seconds:u64,m
     let state_clean=state_str.trim_end_matches('\\');
     let mut exe_w:Vec<u16>=exe.as_os_str().encode_wide().collect();
     exe_w.push(0);
-    let cmdline=format!(
-        "\"{exe_clean}\" managed-streaming-v4 --state \"{state_clean}\" ordinary-worker --interval-seconds {interval_seconds} --max-polls {max_polls} --generation-limit {generation_limit} --execute"
-    );
+    let cmdline=if let Some(route)=route{
+        let root=route.root.to_str().context("V4 ordinary root UTF-8")?;
+        let storage=route.storage.to_str().context("V4 ordinary config UTF-8")?;
+        for value in [root,storage,route.profile,route.token,exe_clean,state_clean]{
+            ensure!(!value.is_empty()&&!value.contains('"')&&!value.contains(char::from(0))&&!value.ends_with('\\'),
+                "V4 ordinary worker arg contains unsupported quoting/terminator");
+        }
+        ensure!(opaque(route.token),"launch correlation invalid");
+        format!("\"{exe_clean}\" --desktop-profile \"{}\" --processor-family cloudsync managed-streaming-v4 --root \"{root}\" --state \"{state_clean}\" --storage \"{storage}\" ordinary-worker --interval-seconds {interval_seconds} --max-polls {max_polls} --generation-limit {generation_limit} --launch-token {} --execute",route.profile,route.token)
+    }else{
+        ensure!(cfg!(test),"registered CloudSync family route required");
+        format!("\"{exe_clean}\" managed-streaming-v4 --state \"{state_clean}\" ordinary-worker --interval-seconds {interval_seconds} --max-polls {max_polls} --generation-limit {generation_limit} --execute")
+    };
     let mut cmd_w:Vec<u16>=cmdline.encode_utf16().collect();
     cmd_w.push(0);
 
@@ -471,6 +503,53 @@ pub(crate) fn cli_ordinary_start_background(state:&Path,interval_seconds:u64,max
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+pub(crate) fn cli_ordinary_start_registered(family:ManagedFamilyLease,profile:&str,storage:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0,System::Threading::{GetExitCodeProcess,WaitForSingleObject}};
+    use crate::{processor_family::ProcessorFamily,processor_family_gate::RegisteredWorkspaceRoute};
+    ensure!(execute&&(1..=300).contains(&interval_seconds)&&max_polls<=ORDINARY_MAX_POLL_CAP&&(1..=MAX_CHAIN_GENERATIONS).contains(&generation_limit),"V4 ordinary background start explicit scope");
+    security::ordinary(storage,false)?;let storage=storage.canonicalize()?;
+    let config=family.verify_worker_route(profile,&storage)?;
+    let root=family.workspace().root.clone();let state=family.workspace().state.clone();
+    let secret=master()?;let(owner,key,_)=open_owner_registered(Arc::new(family),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 ordinary background start authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;
+    material_matches(p,content.as_ref().map(ContentSecret::material).as_ref())?;
+    ensure!(!probe_runner_alive(&owner)?,"V4 ordinary background worker already active");
+    let control_path=control::fixed_path(&owner)?;let ctl=Control::open(&owner,&key,&control_path)?;
+    let token=fresh_id()?;let observer=control::DetachedClaimObservation::from_ready(&ctl,token.clone())?;
+    drop(ctl);drop(owner); // released actual common workspace owner, child must acquire its own
+    let exe=std::env::current_exe().context("V4 ordinary current executable")?;
+    let(pid,proc_guard)=spawn_detached_worker_bound(&exe,&state,interval_seconds,max_polls,generation_limit,secret.as_str(),content.as_ref(),
+        Some(WorkerRouteArgs{profile,root:&root,storage:&storage,token:&token}))?;
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(90);
+    loop{
+        match observer.observe_claim(&key){
+            Ok(Some((epoch,sequence)))=>{
+                // This observer cannot obtain writer authority from the child's
+                // live Workspace. Re-read actual immutable family/config/owner
+                // through the common shared existing route before reporting.
+                let current=crate::remote_store::Config::read(&storage)?;
+                current.require_processor_family(ProcessorFamily::CloudSync)?;
+                ensure!(current.destination_fingerprint()?==config.destination_fingerprint()?,"V4 background destination changed");
+                let route=RegisteredWorkspaceRoute::preflight_shared_existing(profile,&root,&state,"managed-local",ProcessorFamily::CloudSync,&current)?;
+                let shared=route.open_shared_existing(&current)?;shared.verify()?;
+                ensure!(shared.root==root&&shared.state==state,"V4 background owner changed");
+                let process_state=unsafe{WaitForSingleObject(proc_guard.0,0)};ensure!(process_state==WAIT_OBJECT_0||process_state==258,"V4 background process observation failed");let alive=process_state==258;
+                return Ok(serde_json::json!({"mode":"managed_streaming_v4_ordinary","status":if alive{"background_running"}else{"background_claim_observed_process_exited"},"worker_pid":pid,"epoch":epoch,"phase":"claim_observed","sequence":sequence,"live_process_observed":alive,"automatic_sync":alive,"automatic_background":true,"explorer_badge_published":false}));
+            },
+            Ok(None)=>{},
+            Err(e) if control::busy(&e)=>{},
+            Err(e)=>return Err(e.context("V4 background launch receipt unknown; inspect, do not retry"))
+        }
+        if unsafe{WaitForSingleObject(proc_guard.0,0)}==WAIT_OBJECT_0{
+            let mut code=0u32;unsafe{GetExitCodeProcess(proc_guard.0,&mut code);}
+            anyhow::bail!("V4 background worker exited before exact durable claim observed: exit_code={code}; inspect retained state");
+        }
+        if std::time::Instant::now()>=deadline{anyhow::bail!("V4 background worker claim uncertain; inspect before any retry")}
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 
 pub(crate) fn cli_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{
     ensure!(execute,"V4 ordinary control requires explicit execute");
