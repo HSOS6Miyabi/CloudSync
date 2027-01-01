@@ -2586,11 +2586,12 @@ fn owned_connection_test_repeated_raw_body_selectors_and_ambiguous_cleanup(){
 /// Developer opt-in: exercise the actual Windows desktop first-use wizard and
 /// taskbar on a wholly synthetic, single-root loopback WPS profile.
 #[cfg(windows)]
+#[ignore = "needs the desktop program: CLOUDSYNC_DESKTOP_TEST_EXE"]
 #[test]
 fn desktop_first_use_wps_loopback_uploads_real_bytes() {
     use std::process::{Command, Stdio};
     use std::time::Instant;
-    let Some(exe) = std::env::var_os("CLOUDSYNC_DESKTOP_TEST_EXE") else { return; };
+    let exe = std::env::var_os("CLOUDSYNC_DESKTOP_TEST_EXE").expect("CLOUDSYNC_DESKTOP_TEST_EXE");
     let exe = PathBuf::from(exe);
     assert!(exe.is_absolute() && exe.is_file());
     let h = Harness::empty();
@@ -2995,11 +2996,12 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     let quiet=h.server.commits().len();once(&h.temp).unwrap();once(&b_temp).unwrap();assert_eq!(h.server.commits().len(),quiet,"stable reconciliation must not repeat uploads");
 }
 #[cfg(windows)]
+#[ignore = "needs the desktop program: CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE"]
 #[test]
 fn desktop_wps_diagnostic_preserves_invalid_pending_scope_and_local_bytes(){
     use std::process::{Command,Stdio};
     use std::time::Instant;
-    let Some(exe)=std::env::var_os("CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE")else{return;};
+    let exe=std::env::var_os("CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE").expect("CLOUDSYNC_DESKTOP_DIAGNOSTIC_TEST_EXE");
     let exe=PathBuf::from(exe);assert!(exe.is_absolute()&&exe.is_file());
     for (folders,expected) in [("100:201","selection-not-folder"),("101:200","selection-group-mismatch")]{
         let h=Harness::new();
@@ -3520,6 +3522,52 @@ fn owned_local_delete_rechecks_one_scan_remote_omission() {
 
 /// (4) Local delete removes the remote file (delete_remote=true); remote delete
 /// removes the local file (delete_local=true); both settle into a stable state.
+/// A change of the same size that could not be stored is still missing. It must
+/// come again, and a later local edit must not replace it.
+#[test]
+fn a_same_size_change_that_failed_locally_is_not_taken_as_received() {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    same_size_change_fails(|h| {
+        let disk = arm(h.temp.path(), Fault::Full(0));
+        Box::new(move || assert!(disk.hits() > 0, "the disk fault did not happen"))
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_change_refused_by_another_program_arrives_once_it_closes_the_file() {
+    same_size_change_fails(|h| {
+        let held = cloudsync_transfer_io::fault::hold_open(&h.root.join("Root/hello.txt")).unwrap();
+        Box::new(move || drop(held))
+    });
+}
+
+/// `fail` keeps the change from being stored until its result is called.
+fn same_size_change_fails(fail: impl Fn(&Harness) -> Box<dyn FnOnce()>) {
+    for edited in [false, true] {
+        let h = Harness::new();
+        let mut sync = h.open_upload();
+        sync_ok(&h, &mut sync);
+        let old = h.read_local("Root/hello.txt");
+        let (new, mine) = (vec![b'n'; old.len()], vec![b'm'; old.len()]);
+        h.server.fixture_update(201, &new);
+        let recover = fail(&h);
+        sync.sync(false).expect_err("the failure must be reported");
+        assert_eq!(h.read_local("Root/hello.txt"), old);
+        recover();
+        if edited { h.write_local("Root/hello.txt", &mine); }
+        let results = [sync.sync(false), sync.sync(false)];
+        if !edited {
+            assert_eq!(h.read_local("Root/hello.txt"), new, "{results:?}");
+            continue;
+        }
+        let mut kept: Vec<_> = local_files(&h.root).into_values().collect();
+        kept.extend(h.server.remote_tree(ROOT_ID, "Root").into_values());
+        assert!(kept.contains(&new), "the remote change was lost: {results:?}");
+        assert!(kept.contains(&mine), "the local edit was lost: {results:?}");
+    }
+}
+
 #[test]
 fn local_and_remote_deletes_are_propagated() {
     let h = Harness::new();

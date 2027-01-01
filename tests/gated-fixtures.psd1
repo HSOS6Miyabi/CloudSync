@@ -2,7 +2,8 @@
 # tests/gated-fixtures.ps1 reads this table: -Core passes the names to --skip,
 # -Suite runs each name exactly once. Add, rename or retire a fixture only here.
 #
-# Platform  any, windows, hosted (any GitHub-hosted runner) or hosted-windows
+# Platform  any, windows, windows-client (not Windows Server), hosted (any
+#           GitHub-hosted runner) or hosted-windows
 # Select    Cargo options that choose the test binary
 # Skip      $false when the core run must not filter the test out: it is either
 #           #[ignore]d there already or is meant to run in both places
@@ -10,8 +11,9 @@
 # Batch     $true runs all names of the entry in one process, for fixtures that
 #           only share the suite environment. Each name still has to pass
 # Filter    instead of Tests: runs every test whose name contains this text and
-#           requires at least one. These also run in the core run without the
-#           suite environment, where they check less
+#           requires at least one. Without Ignored they also belong to the core run
+# Ignored   the tests are #[ignore]d: they need this suite and its environment, and
+#           the core run reports them as ignored instead of passed
 # Except    instead of Tests: runs every test of the binary but those that the
 #           named suite lists. Each of them has to match exactly one test
 # Expect    every test must fail, and its output must contain this text. A test
@@ -278,7 +280,85 @@
             Name = 'cloud-filter'
             Platform = 'windows'
             Select = @('--test', 'sync')
-            Filter = 'cloud_filter'
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Batch = $true
+            Tests = @(
+                'cloud_filter_hydration'
+                'cloud_filter_detach_preserves_files'
+                'cloud_filter_moves_preserve_identity_and_hydrated_ranges'
+                'cloud_filter_rejects_marking_unverified_content'
+                'cloud_filter_exclusion_preserves_local_data_and_can_resume'
+                'cloud_filter_honors_shell_pin_attributes'
+            )
+        }
+        @{
+            Name = 'cloud-filter'
+            Platform = 'windows-client'
+            Select = @('--test', 'sync')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Batch = $true
+            Tests = @(
+                'cloud_filter_shell_registration_lifecycle'
+                'ordinary_native_f1_cloud_files_upload_hydration_and_explorer_transfer_progress'
+            )
+        }
+        @{
+            Name = 'shell-lifetime'
+            Platform = 'windows'
+            Select = @('--test', 'shell_lifetime')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Tests = @(
+                'repeated_registration_across_threads'
+                'appdata_temp_root_falls_back_cleanly_without_orphaned_shell_registration'
+            )
+        }
+        @{
+            Name = 'shell-lifetime'
+            Platform = 'windows-client'
+            Select = @('--test', 'shell_lifetime')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Tests = @(
+                'explorer_volatile_five_status_and_progress_roundtrip'
+                'sync_root_dual_query_by_id_and_folder_persists_across_disconnect_and_clears_on_unregister'
+                'notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_updates'
+                'real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties'
+            )
+        }
+        # The caller names the desktop program whose icons Explorer shows:
+        # CLOUDSYNC_DESKTOP_ICON_EXE.
+        @{
+            Name = 'explorer-joint'
+            Platform = 'windows-client'
+            Select = @('--test', 'explorer_joint_v3_actual_id5_id7', '--test', 'explorer_joint_v3_no_default_plus', '--test', 'explorer_joint_v3_product_lifecycle')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_EXPLORER_TEST = '1' }
+            Skip = $false
+            Ignored = $true
+            Batch = $true
+            Tests = @(
+                'joint_v3_refuses_appdata_nonempty_and_never_upgrades_existing_v2_root'
+                'joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement'
+                'r3_8_v3_no_default_plus_empty_ack_transitions_negatives_and_retirement'
+                'r3_8_legacy_same_semantics_republish_fence_enforced'
+                'joint_v3_cli_full_product_lifecycle_create_join_stop_rearm_retire_rejoin'
+                'joint_v3_never_auto_upgrades_v2_and_sticky_uncertain_holds_all_mutations'
+            )
+        }
+        # Our stored formats against the real rclone: on PATH or named by RCLONE_BIN.
+        @{
+            Name = 'rclone'
+            Platform = 'any'
+            Select = @('--test', 'transform')
+            Skip = $false
+            Ignored = $true
+            Filter = 'rclone_oracle_'
         }
         @{
             Name = 'usn-journal'
@@ -296,7 +376,40 @@
             Name = 'wps-detach'
             Platform = 'windows'
             Select = @('--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1' }
+            Ignored = $true
             Filter = 'detach'
+        }
+        @{
+            Name = 'wps-cloud-files'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_cloud_files')
+            Env = @{ CLOUDSYNC_CFAPI_TEST = '1'; CLOUDSYNC_USN_ACCESS = 'off' }
+            Skip = $false
+            Ignored = $true
+            Batch = $true
+            Tests = @(
+                'windows_cloud::wps_fod_internal_index_rechecks_receipt_and_finishes_siblings'
+                'windows_cloud::wps_fod_batch_conflict_keep_remote_replaces_only_after_choice'
+                'windows_cloud::wps_fod_batch_conflict_keep_both_preserves_local_edit'
+                'windows_cloud::wps_fod_batch_conflict_keep_local_updates_once'
+                'windows_cloud::wps_fod_directory_retention_preserves_hidden_child_and_settles_siblings'
+                'windows_cloud::wps_fod_refreshes_previously_uploaded_exes_before_unrelated_upload_failure'
+                'windows_cloud::wps_fod_restart_clears_stale_queue_after_dirty_placeholder_write_and_retrofits_legacy'
+                'windows_cloud::wps_fod_restart_repairs_old_exe_keys_and_same_version_legacy_receipt_before_peer_failure'
+                'windows_cloud::wps_fod_restart_repairs_unsynced_directory_chain_without_reupload'
+                'windows_cloud::wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move'
+                'windows_cloud::wps_fod_failure_severity_restart_and_recovery_clear_transfer'
+                'windows_cloud::wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png'
+                'windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans'
+                'windows_cloud::wps_fod_ask_for_missing_item_and_restore_without_downloading'
+                'windows_cloud::wps_fod_live_observer_deletes_witnessed_items_but_reviews_offline_deletion'
+                'windows_cloud::wps_fod_internal_index_is_hidden_and_never_synchronized'
+                'windows_cloud::wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes'
+                'windows_cloud::wps_desktop_reconnect_existing_placeholders'
+                'windows_cloud::wps_fod_scope_shortcut_created_during_watch'
+                'windows_cloud::wps_shell_register_overlap_preflight_returns_access_denied_without_crash'
+            )
         }
         @{
             Name = 'wps-recycle'

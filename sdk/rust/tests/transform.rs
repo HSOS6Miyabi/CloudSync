@@ -346,12 +346,10 @@ fn hex(text: &str) -> Vec<u8> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
 }
 
+#[ignore = "needs rclone v1.76.1 or newer, RCLONE_BIN names another one"]
 #[test]
 fn rclone_oracle_crypt_interoperates_both_directions() {
-    let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone crypt oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
-        return;
-    };
+    let oracle = Oracle::new().expect("install rclone v1.76.1 or newer, or set RCLONE_BIN");
     let plain = {
         let mut data = pattern(CRYPT_BLOCK_DATA_SIZE * 2 + 777);
         data.extend_from_slice(&incompressible(50_000));
@@ -379,12 +377,10 @@ fn rclone_oracle_crypt_interoperates_both_directions() {
     eprintln!("rclone crypt oracle: both directions verified, {} bytes plaintext / {} bytes ciphertext", plain.len(), ciphertext.len());
 }
 
+#[ignore = "needs rclone v1.76.1 or newer, RCLONE_BIN names another one"]
 #[test]
 fn rclone_oracle_compress_interoperates_both_directions() {
-    let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone compress oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
-        return;
-    };
+    let oracle = Oracle::new().expect("install rclone v1.76.1 or newer, or set RCLONE_BIN");
     // 2.2 MiB compressible input spans three sgzip blocks.
     let plain = pattern(2 * 1024 * 1024 + 200_000);
     // 1) our rclone-compress-compatible parts -> rclone compress backend.
@@ -422,12 +418,10 @@ fn rclone_oracle_compress_interoperates_both_directions() {
     eprintln!("rclone compress oracle: both directions plus block-table random access verified");
 }
 
+#[ignore = "needs rclone v1.76.1 or newer, RCLONE_BIN names another one"]
 #[test]
 fn rclone_oracle_combined_compress_then_encrypt() {
-    let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone combined oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
-        return;
-    };
+    let oracle = Oracle::new().expect("install rclone v1.76.1 or newer, or set RCLONE_BIN");
     let plain = pattern(1_500_000);
     let combined = Transform::new(config(true, CompressMode::Gzip)).unwrap();
     let stored = combined.encode_bytes(&plain).unwrap();
@@ -462,12 +456,10 @@ fn rclone_oracle_combined_compress_then_encrypt() {
     eprintln!("combined oracle: our compress->encrypt and rclone compress->rclone crypt->our decrypt+decompress verified");
 }
 
+#[ignore = "needs rclone v1.76.1 or newer, RCLONE_BIN names another one"]
 #[test]
 fn rclone_oracle_matches_without_password2_and_64k_boundary() {
-    let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone default-salt oracle: install rclone v1.76.1 or newer, or set RCLONE_BIN");
-        return;
-    };
+    let oracle = Oracle::new().expect("install rclone v1.76.1 or newer, or set RCLONE_BIN");
     // A file whose length is an exact multiple of the crypt block size, with
     // rclone's built-in salt (no password2). Write a separate crypt config.
     let password = obscure(&oracle.rclone, "only-password");
@@ -567,13 +559,11 @@ fn zstd_seekable_parts_and_strict_checksums() {
         assert_eq!(decompress_rclone_parts(&parts.data_name, &parts.data, &parts.metadata).unwrap(), raw);
     }
 }
+#[ignore = "needs rclone v1.76.1 or newer, RCLONE_BIN names another one"]
 #[test]
 fn rclone_oracle_zstd_parts_when_available() {
     use wps365_sdk::transform::compress_rclone_zstd_parts;
-    let Some(oracle) = Oracle::new() else {
-        eprintln!("skipping rclone zstd oracle: normal rclone executable unavailable");
-        return;
-    };
+    let oracle = Oracle::new().expect("install rclone v1.76.1 or newer, or set RCLONE_BIN");
     let root = slash(oracle.dir.path());
     fs::create_dir_all(oracle.dir.path().join("zstd_store")).unwrap();
     let mut config = fs::OpenOptions::new().append(true).open(&oracle.config).unwrap();

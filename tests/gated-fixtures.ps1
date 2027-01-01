@@ -24,15 +24,19 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $hosted = $env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted'
 $platforms = @('any')
-if ($IsWindows) { $platforms += 'windows' }
+if ($IsWindows) {
+    $platforms += 'windows'
+    # 1 is a client. Windows Server has no Explorer registration of sync folders.
+    if ((Get-CimInstance Win32_OperatingSystem).ProductType -eq 1) { $platforms += 'windows-client' }
+}
 if ($hosted) { $platforms += 'hosted' }
 if ($hosted -and $IsWindows) { $platforms += 'hosted-windows' }
 
 $table = @((Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'gated-fixtures.psd1')).Suites)
 foreach ($entry in $table) {
-    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or
+    if ($entry.Platform -cnotin 'any','windows','windows-client','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or
         @('Tests','Filter','Except' | Where-Object { $entry[$_] }).Count -ne 1 -or ($entry.Expect -and !$entry.Tests) -or
-        ($entry.Batch -and ($entry.Runner -or $entry.Ignored -or $entry.NoCapture -or $entry.Evidence -or $entry.Expect))) {
+        ($entry.Batch -and ($entry.Runner -or $entry.NoCapture -or $entry.Evidence -or $entry.Expect))) {
         throw "Malformed fixture suite $($entry.Name)"
     }
 }
@@ -152,7 +156,8 @@ function Get-TestCount([string[]]$Output) {
 
 # cargo succeeds when a filter matches nothing, for example after a rename.
 function Invoke-FilteredTests([hashtable]$Entry) {
-    $output = @(& cargo @options @($Entry.Select) $Entry.Filter -- --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+    $ignored = @(if ($Entry.Ignored) { '--ignored' })
+    $output = @(& cargo @options @($Entry.Select) $Entry.Filter -- @ignored --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $count = Get-TestCount $output
@@ -185,7 +190,8 @@ function Invoke-OtherTests([hashtable]$Entry) {
 function Invoke-TestBatch([hashtable]$Entry) {
     $names = @($Entry.Tests)
     $total = $names.Count
-    $output = @(& cargo @options @($Entry.Select) -- --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
+    $ignored = @(if ($Entry.Ignored) { '--ignored' })
+    $output = @(& cargo @options @($Entry.Select) -- @ignored --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })

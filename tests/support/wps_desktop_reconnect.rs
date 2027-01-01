@@ -1,5 +1,6 @@
 // Keep the process-global desktop sink isolated. The child owns both the
 // temporary root and the loopback listener throughout all reconnects.
+#[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn wps_desktop_reconnect_existing_placeholders() -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
@@ -8,13 +9,13 @@ fn wps_desktop_reconnect_existing_placeholders() -> anyhow::Result<()> {
     const ROUNDS: u32 = 3;
     const LEN: usize = 512 * 1024 + 113;
     let name = |i| format!("reconnect-{i}.bin");
-    if !live() { return Ok(()); }
+    require_cloud_files();
     const CASE: &str = "windows_cloud::wps_desktop_reconnect_existing_placeholders";
     if std::env::var(CHILD).as_deref() != Ok(CASE) {
         let out = std::process::Command::new(std::env::current_exe()?)
             .env(CHILD, CASE)
             .env_remove("CLOUDSYNC_EVENT_PIPE").env_remove("CLOUDSYNC_ADVISORY_PIPE")
-            .args(["--exact", CASE, "--nocapture", "--test-threads=1"]).output()?;
+            .args(["--exact", CASE, "--include-ignored", "--nocapture", "--test-threads=1"]).output()?;
         let log = String::from_utf8_lossy(&out.stderr);
         eprintln!("{log}");
         ensure!(out.status.success() && log.contains("desktop reconnect detach verified"),

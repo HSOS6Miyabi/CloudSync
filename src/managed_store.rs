@@ -133,8 +133,9 @@ impl ObjectStore for StoreProvider{
     moved.verify(&now.object,&now.digest,now.size).unwrap();moved.verify(&before.object,&before.digest,before.size).unwrap();moved.verify(losing,&stale_stage.identity().digest,stale_stage.identity().size).unwrap();
  }
  #[test]fn real_local_managed_store_provider(){let t=tempfile::tempdir().unwrap();let peer=t.path().join("peer");fs::create_dir(&peer).unwrap();contract(Store::Local(peer),t.path());}
+ #[ignore = "needs a storage server: CLOUDSYNC_MANAGED_FIXTURE_CONFIG"]
  #[test]fn mature_loopback_managed_fixture(){
-    let cfg=match std::env::var_os("CLOUDSYNC_MANAGED_FIXTURE_CONFIG"){Some(v)=>PathBuf::from(v),None=>{println!("fixture not supplied, not a real network test");return}};
+    let cfg=PathBuf::from(std::env::var_os("CLOUDSYNC_MANAGED_FIXTURE_CONFIG").expect("CLOUDSYNC_MANAGED_FIXTURE_CONFIG"));
     let config=crate::remote_store::Config::read(&cfg).unwrap();
     assert!(matches!(config.backend.as_str(),"s3"|"webdav"|"sftp"|"ftp"|"ftps"));
     let endpoint=config.options.get("endpoint").unwrap();
@@ -143,8 +144,9 @@ impl ObjectStore for StoreProvider{
     let root=tempfile::tempdir().unwrap();contract(config.open().unwrap(),root.path());
     println!("MATURE_MANAGED_FIXTURE_OK {}",config.backend);
  }
+ #[ignore = "needs a storage server: CLOUDSYNC_MANAGED_FIXTURE_CONFIG"]
  #[test]fn mature_ftp_delete_denied_fixture(){
-    let cfg=match std::env::var_os("CLOUDSYNC_MANAGED_FIXTURE_CONFIG"){Some(v)=>PathBuf::from(v),None=>{println!("fixture not supplied");return}};
+    let cfg=PathBuf::from(std::env::var_os("CLOUDSYNC_MANAGED_FIXTURE_CONFIG").expect("CLOUDSYNC_MANAGED_FIXTURE_CONFIG"));
     let config=crate::remote_store::Config::read(&cfg).unwrap();assert!(matches!(config.backend.as_str(),"ftp"|"ftps")&&config.credentials.is_empty());
     let endpoint=reqwest::Url::parse(config.options.get("endpoint").unwrap()).unwrap();assert_eq!(endpoint.host_str(),Some("127.0.0.1"));
     let store=config.open().unwrap();
@@ -154,8 +156,9 @@ impl ObjectStore for StoreProvider{
     assert_eq!(store.read_all(p).unwrap(),b"controlled fixture file");
     println!("MATURE_FTP_DENIAL_OK {}",config.backend);
  }
+ #[ignore = "needs a storage server: CLOUDSYNC_MANAGED_FIXTURE_CONFIG"]
  #[test]fn mature_ftp_metadata_denial_fixture(){
-    let cfg=match std::env::var_os("CLOUDSYNC_MANAGED_FIXTURE_CONFIG"){Some(v)=>PathBuf::from(v),None=>{println!("fixture not supplied");return}};
+    let cfg=PathBuf::from(std::env::var_os("CLOUDSYNC_MANAGED_FIXTURE_CONFIG").expect("CLOUDSYNC_MANAGED_FIXTURE_CONFIG"));
     let config=crate::remote_store::Config::read(&cfg).unwrap();assert!(matches!(config.backend.as_str(),"ftp"|"ftps")&&config.credentials.is_empty());
     let endpoint=reqwest::Url::parse(config.options.get("endpoint").unwrap()).unwrap();assert_eq!(endpoint.host_str(),Some("127.0.0.1"));
     let store=config.open().unwrap();

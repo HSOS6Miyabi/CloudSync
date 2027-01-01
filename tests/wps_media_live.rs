@@ -14,12 +14,10 @@ use tower::ServiceExt;
 
 const TOKEN: &str = "cloudsync-wps-media-live-token";
 
+#[ignore = "uses a real WPS account: WPS365_LIVE_COOKIE_FILE"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_cloudsync_thumbnail_cloud_first_and_properties_without_download() {
-    let Some(cookie_file) = std::env::var_os("WPS365_LIVE_COOKIE_FILE") else {
-        eprintln!("skipping live CloudSync WPS media test: WPS365_LIVE_COOKIE_FILE is not set");
-        return;
-    };
+    let cookie_file = std::env::var_os("WPS365_LIVE_COOKIE_FILE").expect("WPS365_LIVE_COOKIE_FILE");
     let cookie = std::fs::read_to_string(&cookie_file).expect("read WPS live cookie file").trim().to_owned();
     assert!(!cookie.is_empty(), "WPS live cookie file is empty");
     let file_id: i64 = std::env::var("WPS365_LIVE_THUMBNAIL_FILE").ok().and_then(|v| v.parse().ok()).unwrap_or(512_339_766_031);

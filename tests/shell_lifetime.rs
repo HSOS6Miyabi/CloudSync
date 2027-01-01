@@ -23,9 +23,10 @@ fn cycle(root: PathBuf) {
     }
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn repeated_registration_across_threads() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1") { return; }
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let directory = cloud::sync_root_tempdir("shell-lifetime-").unwrap();
     cycle(directory.path().join("sequential"));
     let workers: Vec<_> = (0..3).map(|index| {
@@ -35,9 +36,10 @@ fn repeated_registration_across_threads() {
     for worker in workers { worker.join().unwrap(); }
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn appdata_temp_root_falls_back_cleanly_without_orphaned_shell_registration() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1") { return; }
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") else { return; };
     let base = PathBuf::from(local_appdata).join("Temp");
     if !base.is_dir() { return; }
@@ -60,12 +62,11 @@ fn appdata_temp_root_falls_back_cleanly_without_orphaned_shell_registration() {
     temp.disable_cleanup(false);
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1"]
 #[test]
 fn explorer_volatile_five_status_and_progress_roundtrip() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return;
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
     let mut temp = cloud::sync_root_tempdir("shell-volatile-states-").unwrap();
     temp.disable_cleanup(true);
@@ -134,12 +135,12 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
     temp.disable_cleanup(false);
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_WAITING_UPLOAD_TEST=1"]
 #[test]
 fn explorer_waiting_upload_from_actual_shared_read_conflict() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_WAITING_UPLOAD_TEST").as_deref() != Ok("1")
-    { return; }
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST", "CLOUDSYNC_WAITING_UPLOAD_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
+    }
     use cloudsync::upload_source::{StableUploadSource, UploadSourceError};
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt, time::Duration};
     // A valid companion resource is required for this *actual* readback test.
@@ -210,12 +211,11 @@ fn explorer_waiting_upload_from_actual_shared_read_conflict() {
     cleanup.0=None;temp.disable_cleanup(false);
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1"]
 #[test]
 fn sync_root_dual_query_by_id_and_folder_persists_across_disconnect_and_clears_on_unregister() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return;
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
     let mut temp = cloud::sync_root_tempdir("shell-dual-query-").unwrap();
     temp.disable_cleanup(true);
@@ -265,12 +265,11 @@ fn sync_root_dual_query_by_id_and_folder_persists_across_disconnect_and_clears_o
     temp.disable_cleanup(false);
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1"]
 #[test]
 fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_updates() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return;
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
     let mut temp = cloud::sync_root_tempdir("shell-notify-counts-").unwrap();
     temp.disable_cleanup(true);
@@ -334,12 +333,11 @@ fn notification_stats_suppress_whole_dir_refresh_on_byte_progress_and_inplace_up
     temp.disable_cleanup(false);
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1"]
 #[test]
 fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_and_joint_custom_properties() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return;
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
     use cloudsync::{
         managed_local_profile::processor_policy_control::workspace_explorer_policy_binding,
@@ -1172,11 +1170,12 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
 // private synthetic test directory with real old/new Desktop sibling assets.
 // Changing the companion module must affect a new root, not migrate a valid
 // existing root or write ordinary sync-root desktop.ini/hidden attributes.
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_SYNC_ROOT_ICON_TEST=1"]
 #[test]
 fn explorer_sync_root_blue_resource_is_owned_registration_only() {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1")
-        ||std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1")
-        ||std::env::var("CLOUDSYNC_SYNC_ROOT_ICON_TEST").as_deref()!=Ok("1") {return;}
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST", "CLOUDSYNC_SYNC_ROOT_ICON_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
+    }
     use std::{path::Path,os::windows::{ffi::OsStrExt,fs::MetadataExt},process::Command};
     // Raw additive diagnostic member keeps the public exhaustively constructed
     // Rust SyncRootQueryReport type unchanged.
@@ -1268,7 +1267,7 @@ fn explorer_sync_root_blue_resource_is_owned_registration_only() {
         let child=bin.join("shell-icon-probe.exe");
         // Test executables/modules only, never any synchronized data.
         fs::copy(&executable,&child).unwrap();fs::copy(&module,bin.join("CloudSyncDesktop.exe")).unwrap();
-        let status=Command::new(&child).args(["explorer_sync_root_blue_resource_is_owned_registration_only","--exact","--nocapture","--test-threads=1"])
+        let status=Command::new(&child).args(["explorer_sync_root_blue_resource_is_owned_registration_only","--exact","--include-ignored","--nocapture","--test-threads=1"])
             .env("CLOUDSYNC_ROOT_ICON_CHILD",phase).env("CLOUDSYNC_ROOT_ICON_CHILD_TOKEN",&token).status().unwrap();
         assert!(status.success(),"actual {phase} child exited {status}");
     }

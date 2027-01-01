@@ -1,7 +1,9 @@
 // Create a real Shell shortcut while the selected team is idle.
+#[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn wps_fod_scope_shortcut_created_during_watch() -> anyhow::Result<()> {
-    if !live() || !wps_repair_pipe::child("windows_cloud::wps_fod_scope_shortcut_created_during_watch") { return Ok(()); }
+    require_cloud_files();
+        if !wps_repair_pipe::child("windows_cloud::wps_fod_scope_shortcut_created_during_watch") { return Ok(()); }
     use cloudsync::{cloud, sync_protocol::EventKind};
     use std::os::windows::process::CommandExt;
     let mock = MockWps::start();

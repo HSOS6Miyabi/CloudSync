@@ -18,27 +18,14 @@ use std::io::{BufRead, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-fn ensure_explorer_test_env() -> bool {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return false;
+/// The settings of this fixture. Returns the program whose icons Explorer shows.
+fn explorer_settings() -> PathBuf {
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
-    if std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_none() {
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            let home = PathBuf::from(home);
-            for cand in [
-                home.join(r"cp7dd4-o-32dc0c1a9dc640ed\b\installer-stage\CloudSyncDesktop.exe"),
-                home.join(r"attn-d9e7a3fcda30\gui\CloudSyncDesktop.exe"),
-            ] {
-                if cand.is_file() {
-                    std::env::set_var("CLOUDSYNC_DESKTOP_ICON_EXE", &cand);
-                    break;
-                }
-            }
-        }
-    }
-    std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_some()
+    let icon = PathBuf::from(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").expect("CLOUDSYNC_DESKTOP_ICON_EXE"));
+    assert!(icon.is_file(), "CLOUDSYNC_DESKTOP_ICON_EXE names no file: {}", icon.display());
+    icon
 }
 
 fn create_private_ntfs_dir(path: &Path) -> Result<()> {
@@ -62,11 +49,10 @@ fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn joint_v3_refuses_appdata_nonempty_and_never_upgrades_existing_v2_root() -> Result<()> {
-    if !ensure_explorer_test_env() {
-        return Ok(());
-    }
+    explorer_settings();
     let mut temp = cloud::sync_root_tempdir("p2-v3-boundaries-")?;
     temp.disable_cleanup(true);
     let base = temp.path().canonicalize()?;
@@ -134,11 +120,10 @@ fn joint_v3_refuses_appdata_nonempty_and_never_upgrades_existing_v2_root() -> Re
     Ok(())
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> Result<()> {
-    if !ensure_explorer_test_env() {
-        return Ok(());
-    }
+    explorer_settings();
     let mut temp = cloud::sync_root_tempdir("p2-v3-e2e-")?;
     temp.disable_cleanup(true);
     let base = temp.path().canonicalize()?;
@@ -757,10 +742,7 @@ fn joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement() -> R
 #[test]
 #[ignore = "requires interactive owned Explorer visual controller for same-FileID Split clear without F5"]
 fn joint_v3_same_fid_split_clear_no_f5_visual_actual() -> Result<()> {
-    ensure!(
-        ensure_explorer_test_env(),
-        "CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, and CLOUDSYNC_DESKTOP_ICON_EXE required"
-    );
+    explorer_settings();
     let mut temp = cloud::sync_root_tempdir("p2-v3-nof5-")?;
     temp.disable_cleanup(true);
     let base = temp.path().canonicalize()?;

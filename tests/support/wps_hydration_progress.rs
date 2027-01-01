@@ -2,14 +2,15 @@
 #[test]
 #[ignore = "registers a temporary Cloud Files root; requires CLOUDSYNC_CFAPI_TEST=1"]
 fn wps_fod_online_zip_tail_then_copy_progress() -> anyhow::Result<()> {
-    anyhow::ensure!(live(), "CLOUDSYNC_CFAPI_TEST=1 required");
+    require_cloud_files();
     hydration_progress::run(false, true, false)
 }
 
 #[test]
 #[ignore = "opens a real Windows Shell progress dialog on an isolated synthetic Cloud Files root"]
 fn wps_fod_online_zip_shell_copy_progress() -> anyhow::Result<()> {
-    anyhow::ensure!(live() && std::env::var("CLOUDSYNC_CFAPI_SHELL_COPY_TEST").as_deref() == Ok("1"),
+    require_cloud_files();
+    anyhow::ensure!(std::env::var("CLOUDSYNC_CFAPI_SHELL_COPY_TEST").as_deref() == Ok("1"),
         "CLOUDSYNC_CFAPI_TEST=1 and CLOUDSYNC_CFAPI_SHELL_COPY_TEST=1 required");
     hydration_progress::run(true, true, false)
 }
@@ -17,7 +18,8 @@ fn wps_fod_online_zip_shell_copy_progress() -> anyhow::Result<()> {
 #[test]
 #[ignore = "opens a real Windows Shell progress dialog on a fully dehydrated synthetic Cloud Files file"]
 fn wps_fod_fully_dehydrated_shell_copy_progress() -> anyhow::Result<()> {
-    anyhow::ensure!(live() && std::env::var("CLOUDSYNC_CFAPI_SHELL_COPY_TEST").as_deref() == Ok("1"),
+    require_cloud_files();
+    anyhow::ensure!(std::env::var("CLOUDSYNC_CFAPI_SHELL_COPY_TEST").as_deref() == Ok("1"),
         "CLOUDSYNC_CFAPI_TEST=1 and CLOUDSYNC_CFAPI_SHELL_COPY_TEST=1 required");
     hydration_progress::run(true, false, false)
 }
@@ -26,7 +28,8 @@ fn wps_fod_fully_dehydrated_shell_copy_progress() -> anyhow::Result<()> {
 #[test]
 #[ignore = "opens an external generated ZIP tail reader to exercise native automatic-download notification"]
 fn wps_fod_external_tail_hydration_notification() -> anyhow::Result<()> {
-    anyhow::ensure!(live() && std::env::var("CLOUDSYNC_CFAPI_NATIVE_DOWNLOAD_TEST").as_deref() == Ok("1"),
+    require_cloud_files();
+    anyhow::ensure!(std::env::var("CLOUDSYNC_CFAPI_NATIVE_DOWNLOAD_TEST").as_deref() == Ok("1"),
         "CLOUDSYNC_CFAPI_TEST=1 and CLOUDSYNC_CFAPI_NATIVE_DOWNLOAD_TEST=1 required");
     hydration_progress::run(false, false, true)
 }
@@ -195,7 +198,8 @@ mod hydration_progress {
     }
 
     pub(super) fn consumer() -> Result<()> {
-        ensure!(live() && std::env::var(CHILD).as_deref() == Ok("1"), "fixture child only");
+        require_cloud_files();
+        ensure!(std::env::var(CHILD).as_deref() == Ok("1"), "fixture child only");
         // Parent passes a single private TEMP leaf and object identities over
         // stdin. No caller-provided source or destination path is accepted.
         let (leaf, expected, shell, tail_only): (String, Vec<String>, bool, bool) =
