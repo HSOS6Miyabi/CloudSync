@@ -656,121 +656,41 @@ pub fn decode_self_describing_file(
     crypt: Option<&RcloneCrypt>,
     expected_legacy: Option<TransformEffectiveV2>,
 ) -> Result<(u64, &'static str)> {
-    let mut head = [0u8; CRYPT_HEADER_SIZE];
-    let head_len = {
-        let input = File::open(src)
-            .with_context(|| format!("open self-describing input {}", src.display()))?;
-        peek_header(payload::input(&input)?, &mut head)?
+    let (source,mut input)=open_explicit_path_source(src,dst)?;
+    let output=File::create(dst).with_context(||format!("create explicit decoded output {}",dst.display()))?;
+    let writer=payload::Writer::new(&output,0)?;
+    // Historical explicit-file API treats malformed reserved CSCOMP bytes as
+    // raw unless a valid header or matching legacy compression signature is
+    // present. Preserve that detection contract; actual compression/crypt
+    // streams must still authenticate and finish exactly.
+    let detect=|head:&[u8]|->CompressModeV2{
+        if let Some(hdr)=CsCompHeader::parse(head){return hdr.codec;}
+        match expected_legacy.map(|v|v.compress){
+            Some(CompressModeV2::Gzip) if head.starts_with(&[0x1f,0x8b])=>CompressModeV2::Gzip,
+            Some(CompressModeV2::Zstd) if head.starts_with(&[0x28,0xb5,0x2f,0xfd])=>CompressModeV2::Zstd,
+            _=>CompressModeV2::Off,
+        }
     };
-    let copy_raw = || -> Result<u64> {
-        let input = File::open(src)
-            .with_context(|| format!("open raw input {}", src.display()))?;
-        let output = File::create(dst)
-            .with_context(|| format!("create raw output {}", dst.display()))?;
-        let written = std::io::copy(
-            &mut payload::input(&input)?,
-            &mut payload::Writer::new(&output, 0)?,
-        )
-        .with_context(|| format!("copy raw {} -> {}", src.display(), dst.display()))?;
-        output.sync_all().context("sync raw output")?;
-        Ok(written)
+    let mut head=[0u8;CRYPT_HEADER_SIZE];let n=peek_header(&mut input,&mut head)?;
+    let is_crypt=head[..n].starts_with(CRYPT_MAGIC);
+    let replay=std::io::Cursor::new(&head[..n]).chain(&mut input);
+    let (written,mode)=if is_crypt{
+        let key=crypt.context("encrypted object detected but no crypt key is configured")?;
+        let mut decrypted=CryptDecodeReader::new(replay,key,source.len())?;
+        let mut inner=[0u8;CS_COMP_HEADER_SIZE];let n=peek_header(&mut decrypted,&mut inner)?;
+        let mode=detect(&inner[..n]);
+        let written=decode_compression_bounded(mode,std::io::Cursor::new(&inner[..n]).chain(&mut decrypted),writer,u64::MAX,27)?;
+        let mut probe=[0u8;1];ensure!(decrypted.read(&mut probe)?==0&&decrypted.done&&!decrypted.failed,"unconsumed decrypted content");
+        (written,mode)
+    }else{
+        let mode=detect(&head[..n]);
+        (decode_compression_bounded(mode,replay,writer,u64::MAX,27)?,mode)
     };
-
-    match probe_self_describing_header(&head[..head_len]) {
-        SelfDescribingKind::RcloneCrypt => {
-            let crypt = crypt.context("encrypted object detected but no crypt key is configured")?;
-            let work = dst.parent().unwrap_or_else(|| Path::new("."));
-            let spill = PrivateStage::new_in(work).context("create auto-decrypt spill")?;
-            let input = File::open(src)?;
-            crypt
-                .decrypt(payload::input(&input)?, spill.writer()?)
-                .context("decrypt stored content")?;
-            let mut inner_head = [0u8; CS_COMP_HEADER_SIZE];
-            let inner_len = peek_header(spill.reader()?, &mut inner_head)?;
-            if let Some(hdr) = CsCompHeader::parse(&inner_head[..inner_len]) {
-                let output = File::create(dst)?;
-                let written = decompress_cscomp_body(
-                    hdr,
-                    spill.reader_at(CS_COMP_HEADER_SIZE as u64)?,
-                    payload::Writer::new(&output, 0)?,
-                )?;
-                output.sync_all()?;
-                return Ok((
-                    written,
-                    match hdr.codec {
-                        CompressModeV2::Gzip => "gzip+crypt",
-                        CompressModeV2::Zstd => "zstd+crypt",
-                        CompressModeV2::Off => "crypt",
-                    },
-                ));
-            }
-            if let Some(legacy) = expected_legacy {
-                if legacy.compress == CompressModeV2::Gzip
-                    && inner_len >= 2
-                    && inner_head[..2] == [0x1f, 0x8b]
-                {
-                    let output = File::create(dst)?;
-                    let written =
-                        gzip_decompress(spill.reader()?, payload::Writer::new(&output, 0)?)?;
-                    output.sync_all()?;
-                    return Ok((written, "gzip+crypt"));
-                }
-                if legacy.compress == CompressModeV2::Zstd
-                    && inner_len >= 4
-                    && inner_head[..4] == [0x28, 0xb5, 0x2f, 0xfd]
-                {
-                    let output = File::create(dst)?;
-                    let written =
-                        zstd_decompress(spill.reader()?, payload::Writer::new(&output, 0)?)?;
-                    output.sync_all()?;
-                    return Ok((written, "zstd+crypt"));
-                }
-            }
-            let output = File::create(dst)?;
-            let written =
-                std::io::copy(&mut spill.reader()?, &mut payload::Writer::new(&output, 0)?)?;
-            output.sync_all()?;
-            Ok((written, "crypt"))
-        }
-        SelfDescribingKind::CsComp(hdr) => {
-            let input = File::open(src)?;
-            let output = File::create(dst)?;
-            let written = decompress_cscomp_body(
-                hdr,
-                payload::Reader::new(&input, CS_COMP_HEADER_SIZE as u64)?,
-                payload::Writer::new(&output, 0)?,
-            )?;
-            output.sync_all()?;
-            Ok((written, hdr.codec_tag()))
-        }
-        SelfDescribingKind::Plain => {
-            if let Some(legacy) = expected_legacy {
-                if legacy.compress == CompressModeV2::Gzip
-                    && head_len >= 2
-                    && head[..2] == [0x1f, 0x8b]
-                {
-                    let input = File::open(src)?;
-                    let output = File::create(dst)?;
-                    let written =
-                        gzip_decompress(payload::input(&input)?, payload::Writer::new(&output, 0)?)?;
-                    output.sync_all()?;
-                    return Ok((written, "gzip"));
-                }
-                if legacy.compress == CompressModeV2::Zstd
-                    && head_len >= 4
-                    && head[..4] == [0x28, 0xb5, 0x2f, 0xfd]
-                {
-                    let input = File::open(src)?;
-                    let output = File::create(dst)?;
-                    let written =
-                        zstd_decompress(payload::input(&input)?, payload::Writer::new(&output, 0)?)?;
-                    output.sync_all()?;
-                    return Ok((written, "zstd"));
-                }
-            }
-            Ok((copy_raw()?, "plain"))
-        }
-    }
+    input.finish(&source)?;output.sync_all()?;
+    Ok((written,match (is_crypt,mode){
+        (false,CompressModeV2::Off)=>"plain",(false,CompressModeV2::Gzip)=>"gzip",(false,CompressModeV2::Zstd)=>"zstd",
+        (true,CompressModeV2::Off)=>"crypt",(true,CompressModeV2::Gzip)=>"gzip+crypt",(true,CompressModeV2::Zstd)=>"zstd+crypt",
+    }))
 }
 
 /// Probe up to the first 32 bytes of `path` using the shared IOCP file reader.

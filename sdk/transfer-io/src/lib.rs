@@ -6,6 +6,7 @@ mod coop;
 #[path = "fiber.rs"]
 mod coroutine;
 pub mod file;
+pub mod owned_final_stage;
 pub mod http;
 pub mod source;
 use bytes::Bytes;

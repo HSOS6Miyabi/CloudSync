@@ -1658,8 +1658,11 @@ impl TransformEngine{
     /// Encrypt-then/after-compress one reader into a writer.
     ///
     /// Order is fixed: compress first, encrypt second. Returns stored bytes.
-    /// Intermediate compressed data spills to an unnamed temporary file so
-    /// memory stays bounded for large inputs.
+    /// Compatibility-only unknown-length Reader: CSCOMP puts logical length
+    /// in its leading header, so a one-shot generic Reader requires a
+    /// private compressed spill before that header can be emitted. Product
+    /// uploads and known-length callers use encode_reader_known_len or the
+    /// streaming plan instead; no hidden plaintext or wire payload copy.
     pub fn encode_reader<R: Read, W: Write>(&self, input: R, output: W) -> Result<u64> {
         if !self.active() {
             let mut reader = input;
@@ -1689,38 +1692,21 @@ impl TransformEngine{
     }
 
     /// Decrypt (if enabled) then decompress (if enabled) one reader into a
-    /// writer. Order is the exact reverse of [`Self::encode_reader`].
-    /// Accepts both `CSCOMP\0\x01`-framed streams and legacy raw gzip/zstd.
+    /// writer. Accepts CSCOMP and legacy raw gzip/zstd, without a plaintext
+    /// or decrypted spill. The caller's writer may contain partial verified
+    /// frames on a later error; publish only when this method succeeds.
     pub fn decode_reader<R: Read, W: Write>(&self, input: R, output: W) -> Result<u64> {
-        if !self.active() {
-            let mut reader = input;
-            let mut output = output;
-            return Ok(std::io::copy(&mut reader, &mut output).context("copy untransformed content")?);
-        }
-        let mut decrypted = self.decrypt_reader(input)?;
-        if self.compress == CompressModeV2::Zstd || self.compress == CompressModeV2::Gzip {
-            let mut head = [0u8; CS_COMP_HEADER_SIZE];
-            let head_len = peek_header(&mut decrypted, &mut head)?;
-            if let Some(hdr) = CsCompHeader::parse(&head[..head_len]) {
-                ensure!(
-                    hdr.codec == self.compress,
-                    "CSCOMP codec mismatch: expected {:?}, got {:?}",
-                    self.compress,
-                    hdr.codec
-                );
-                return decompress_cscomp_body(hdr, decrypted, output);
-            }
-            let chained = std::io::Cursor::new(head[..head_len].to_vec()).chain(decrypted);
-            if self.compress == CompressModeV2::Zstd {
-                zstd_decompress(chained, output).context("decompress transformed content")
-            } else {
-                gzip_decompress(chained, output).context("decompress transformed content")
-            }
-        } else {
-            let mut output = output;
-            let copied = std::io::copy(&mut decrypted, &mut output).context("copy decrypted content")?;
-            output.flush().context("flush decrypted output")?;
-            Ok(copied)
+        if let Some(crypt)=&self.crypt{
+            // Historical generic Reader API has no caller-provided extent or
+            // output budget. Keep that contract, but use bounded crypt frames
+            // and the same deployed zstd window as the verified decoder.
+            let mut decrypted=CryptDecodeReader::new(input,crypt,u64::MAX)?;
+            let written=decode_compression_bounded(self.compress,&mut decrypted,output,u64::MAX,27)?;
+            let mut extra=[0u8;1];
+            ensure!(decrypted.read(&mut extra)?==0&&decrypted.done&&!decrypted.failed,"unconsumed decrypted content");
+            Ok(written)
+        }else{
+            decode_compression_bounded(self.compress,input,output,u64::MAX,27)
         }
     }
 
@@ -1758,16 +1744,6 @@ impl TransformEngine{
         }
     }
 
-    fn decrypt_reader<'a, R: Read + 'a>(&self, input: R) -> Result<Box<dyn Read + 'a>> {
-        if let Some(crypt) = &self.crypt {
-            let spool = PrivateStage::new_in(&std::env::temp_dir()).context("create decryption spill file")?;
-            crypt.decrypt(input, spool.writer()?).context("decrypt stored content")?;
-            Ok(Box::new(BufReader::with_capacity(128 * 1024, spool.reader()?)))
-        } else {
-            Ok(Box::new(input))
-        }
-    }
-
     /// Encode `input` bytes into a new `Vec<u8>` (convenience for small data).
     pub fn encode_bytes(&self, input: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
@@ -1793,12 +1769,15 @@ impl TransformEngine{
         Ok(written)
     }
 
-    /// Decode `src` into the newly created file `dst` (truncating it).
+    /// Decode into the explicit destination (truncating it as before).
+    /// No intermediate file is created. On error the caller must not publish
+    /// partial output; use an owned private destination for atomic publication.
     pub fn decode_file(&self, src: &Path, dst: &Path) -> Result<u64> {
-        let input = File::open(src).with_context(|| format!("open transform input {}", src.display()))?;
-        let output = File::create(dst).with_context(|| format!("create transform output {}", dst.display()))?;
-        let written = self.decode_reader(payload::input(&input)?, payload::Writer::new(&output, 0)?).with_context(|| format!("decode {} -> {}", src.display(), dst.display()))?;
-        output.sync_all().with_context(|| format!("sync transform output {}", dst.display()))?;
+        let (source,mut input)=open_explicit_path_source(src,dst)?;
+        let output=File::create(dst).with_context(||format!("create transform output {}",dst.display()))?;
+        let written=self.decode_reader(&mut input,payload::Writer::new(&output,0)?)?;
+        input.finish(&source)?;
+        output.sync_all().with_context(||format!("sync transform output {}",dst.display()))?;
         Ok(written)
     }
 
@@ -1819,62 +1798,80 @@ impl TransformEngine{
         src: &Path,
         work: &Path,
     ) -> Result<Option<(tempfile::NamedTempFile, u64, &'static str)>> {
-        if !self.active() {
-            return Ok(None);
-        }
-        let input = File::open(src).with_context(|| format!("open transform input {}", src.display()))?;
-        let plain_len = input.metadata()?.len();
-        let try_compress = self.compress != CompressModeV2::Off
-            && should_attempt_compression_for_file(relative_path, &input, plain_len)?;
-        if try_compress {
-            let (spool, comp_len, _orig_len) =
-                compress_to_cscomp_stage(self.compress, self.level, payload::Reader::new(&input, 0)?, work)?;
-            let saves_enough = comp_len < plain_len
-                && (comp_len as f64) <= (plain_len as f64) * COMPRESS_MAX_RATIO;
-            if saves_enough {
-                let temp = tempfile::NamedTempFile::new_in(work)
-                    .with_context(|| format!("create transform staging file in {}", work.display()))?;
-                if let Some(crypt) = &self.crypt {
-                    let stored_size = crypt
-                        .encrypt(spool.reader()?, payload::Writer::new(temp.as_file(), 0)?)
-                        .context("encrypt compressed content")?;
-                    temp.as_file().sync_all().context("sync transform staging file")?;
-                    let tag = match self.compress {
-                        CompressModeV2::Gzip => "gzip+crypt",
-                        CompressModeV2::Zstd => "zstd+crypt",
-                        CompressModeV2::Off => "crypt",
-                    };
-                    return Ok(Some((temp, stored_size, tag)));
-                } else {
-                    let stored_size = std::io::copy(
-                        &mut spool.reader()?,
-                        &mut payload::Writer::new(temp.as_file(), 0)?,
-                    )
-                    .context("copy compressed content")?;
-                    temp.as_file().sync_all().context("sync transform staging file")?;
-                    let tag = match self.compress {
-                        CompressModeV2::Gzip => "gzip",
-                        CompressModeV2::Zstd => "zstd",
-                        CompressModeV2::Off => "plain",
-                    };
-                    return Ok(Some((temp, stored_size, tag)));
-                }
-            }
-        }
-        if let Some(crypt) = &self.crypt {
-            let temp = tempfile::NamedTempFile::new_in(work)
-                .with_context(|| format!("create transform staging file in {}", work.display()))?;
-            let stored_size = crypt
-                .encrypt(payload::Reader::new(&input, 0)?, payload::Writer::new(temp.as_file(), 0)?)
-                .context("encrypt raw content")?;
-            temp.as_file().sync_all().context("sync transform staging file")?;
-            Ok(Some((temp, stored_size, "crypt")))
-        } else {
-            Ok(None)
-        }
+        use cloudsync_transfer_io::source::{StableSource,ContentProofObserver,ContentProofMode};
+        if !self.active(){return Ok(None)}
+        let stable=std::sync::Arc::new(StableSource::open_caller_path(src)?);
+        let len=stable.len();
+        let file=stable.open_reader()?;
+        let mut input=payload::Reader::new(&file,0)?;
+        let mut observer=ContentProofObserver::new(len);
+        let mut buf=vec![0u8;1024*1024];
+        loop{let n=input.read(&mut buf)?;if n==0{break}observer.observe(&buf[..n])?;}
+        drop(input);drop(file);
+        let actual=observer.finish()?;
+        // The subsequent plan and single consuming stream check the exact
+        // observed logical digest, including a compression ratio fallback.
+        stable.verify_consumed_content(ContentProofMode::ExpectedContentDigest(actual.digest()),actual)?;
+        let digest=blake3::Hash::from_bytes(actual.digest().blake3).to_hex().to_string();
+        let opener=stable.clone();
+        let Some(plan)=self.plan_streaming_upload(relative_path,len,&digest,std::sync::Arc::new(move||Ok(opener.open_reader()?)))? else{
+            stable.verify_no_body_content(actual.digest())?;return Ok(None);
+        };
+        let len=plan.wire_len();let tag=plan.codec();
+        let temp=tempfile::NamedTempFile::new_in(work).context("create final transform output")?;
+        let mut writer=payload::Writer::new(temp.as_file(),0)?;
+        // This is an explicitly returned output object, not a protocol
+        // predeclared checksum. Use one fresh nonce and encode directly to it.
+        let mut reader=plan.start()?;
+        let written=std::io::copy(&mut reader,&mut writer)?;
+        ensure!(written==len,"explicit transform output length differs");
+        writer.flush()?;drop(writer);temp.as_file().sync_all()?;
+        stable.verify_unchanged()?;
+        ensure!(temp.as_file().metadata()?.len()==written,"explicit transform stage extent differs");
+        Ok(Some((temp,written,tag)))
     }
 }
 
+// Standalone explicit file operations preserve the caller's output handle
+// contract (truncate/write the requested path, not silently replace it).
+// Read the actual admitted source once through the decoder, then verify its
+// consumed BLAKE3 with an independent same-identity read. Never spool bytes.
+struct ExplicitPathObservedReader{
+    input:payload::Reader,observer:cloudsync_transfer_io::source::ContentProofObserver,eof:bool,
+}
+impl Read for ExplicitPathObservedReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}
+        let n=self.input.read(out)?;
+        if n==0{self.eof=true;}else{self.observer.observe(&out[..n]).map_err(std::io::Error::from)?;}
+        Ok(n)
+    }
+}
+impl ExplicitPathObservedReader{
+    fn finish(self,source:&cloudsync_transfer_io::source::StableSource)->Result<()>{
+        ensure!(self.eof,"explicit transform source EOF unavailable");
+        source.verify_consumed_content(cloudsync_transfer_io::source::ContentProofMode::NeedsIndependentReadback,self.observer.finish()?)?;
+        Ok(())
+    }
+}
+fn open_explicit_path_source(src:&Path,dst:&Path)->Result<(cloudsync_transfer_io::source::StableSource,ExplicitPathObservedReader)>{
+    let source=cloudsync_transfer_io::source::StableSource::open_caller_path(src)?;
+    // Reject an identical object before the caller's destructive output open,
+    // including hardlinks and aliases. The output itself still follows the
+    // explicit existing-file writer contract; it is not a second payload.
+    match std::fs::symlink_metadata(dst){
+        Ok(_)=>{
+            let other=cloudsync_transfer_io::source::StableSource::open_caller_path(dst)?;
+            ensure!(other.legacy_file_key()!=source.legacy_file_key(),"transform source and destination alias");
+        },
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    let file=source.open_reader()?;
+    let input=payload::Reader::new(&file,0)?;
+    let observer=cloudsync_transfer_io::source::ContentProofObserver::new(source.len());
+    Ok((source,ExplicitPathObservedReader{input,observer,eof:false}))
+}
 /// Anonymous plaintext never acquires a shareable Windows handle. Readers
 /// outlive the wrapper by retaining the same completion port (or Linux fd).
 pub(crate) struct PrivateStage {
