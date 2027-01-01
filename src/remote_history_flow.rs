@@ -7,7 +7,45 @@ use cloudsync_base::remote_history::{CurrentFileVersion,HistoryStatus,HistoryInv
 pub(super) fn ensure_workflow_schema(conn:&mut Connection)->Result<()>{
  cloudsync_workspace_state::ensure_schema(conn,"remote_history_replace_source",1,|tx|{
   tx.execute_batch("CREATE TABLE remote_history_replace_source(scope TEXT NOT NULL,owner TEXT NOT NULL,op TEXT NOT NULL,raw BLOB NOT NULL,b3 TEXT NOT NULL,receipt BLOB,receipt_b3 TEXT,PRIMARY KEY(scope,op),CHECK((receipt IS NULL)=(receipt_b3 IS NULL))) WITHOUT ROWID;")?;Ok(())
+ })?;
+ cloudsync_workspace_state::ensure_schema(conn,"remote_history_replace_projection",1,|tx|{
+  tx.execute_batch("CREATE TABLE remote_history_replace_projection(scope TEXT NOT NULL,owner TEXT NOT NULL,op TEXT NOT NULL,path_guard TEXT NOT NULL,logical_id TEXT NOT NULL,sequence INTEGER NOT NULL,terminal TEXT NOT NULL,projected TEXT,PRIMARY KEY(scope,op)) WITHOUT ROWID;
+    CREATE UNIQUE INDEX remote_history_projection_pending ON remote_history_replace_projection(scope,path_guard) WHERE projected IS NULL;
+    CREATE INDEX remote_history_intent_path_all ON remote_history_intent(scope,path_guard,phase);")?;Ok(())
  })
+}
+/// Small durable link to the already persisted replacement and identity
+/// receipts, not another copy of the catalog or payload.
+pub(super) fn require_no_pending_projection(conn:&Connection,scope:[u8;32],owner:[u8;32],relative:&str)->Result<()>{
+ let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_replace_projection WHERE scope=?1 AND path_guard=?2 AND (owner<>?3 OR projected IS NULL)) OR EXISTS(SELECT 1 FROM remote_history_intent i LEFT JOIN remote_history_replace_projection p ON p.scope=i.scope AND p.op=i.op WHERE i.scope=?1 AND i.path_guard=?2 AND i.phase=4 AND p.op IS NULL)",params![hex(scope),relative.to_lowercase(),hex(owner)],|r|r.get(0))?;
+ ensure!(!pending,"history replacement index projection unresolved; HOLD");Ok(())
+}
+pub(crate) struct ConfirmedHistoryProjection{scope:[u8;32],owner:[u8;32],op:String,prior:crate::remote_history_logical_identity::LogicalIdentity,current:crate::remote_history_logical_identity::LogicalIdentity,publication:VerifiedReplacement}
+impl ConfirmedHistoryProjection{
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn prior(&self)->&crate::remote_history_logical_identity::LogicalIdentity{&self.prior}
+ pub(crate) fn current(&self)->&crate::remote_history_logical_identity::LogicalIdentity{&self.current}
+ pub(crate) fn publication(&self)->&VerifiedReplacement{&self.publication}
+}
+impl HistoryJournal{
+ pub(crate) fn confirmed_history_projection(&self,relative:&str)->Result<Option<ConfirmedHistoryProjection>>{
+  let row:Option<(String,String,String,u64,String,Vec<u8>,String)>=self.conn.query_row("SELECT p.owner,p.op,p.logical_id,p.sequence,p.terminal,s.receipt,s.receipt_b3 FROM remote_history_replace_projection p JOIN remote_history_replace_source s ON s.scope=p.scope AND s.owner=p.owner AND s.op=p.op JOIN remote_history_intent i ON i.scope=p.scope AND i.op=p.op WHERE p.scope=?1 AND p.path_guard=?2 AND p.projected IS NULL AND i.phase=4 AND i.final_proof=p.terminal",params![hex(self.scope),relative.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+  let Some((owner,op,id,seq,terminal,raw,b3))=row else{require_no_pending_projection(&self.conn,self.scope,self.owner,relative)?;return Ok(None)};
+  ensure!(owner==hex(self.owner),"replacement projection owner differs");
+  let logical_id=*blake3::Hash::from_hex(id)?.as_bytes();let proof=*blake3::Hash::from_hex(terminal)?.as_bytes();
+  let publication:VerifiedReplacement=decode(&raw,&b3)?;
+  let(prior,current)=crate::remote_history_logical_identity::require_settled_replace(&self.conn,self.scope,self.owner,logical_id,seq,proof)?;
+  ensure!(prior.member.logical_relative==relative&&publication.logical_id==logical_id&&publication.exact_publication_proof==proof&&publication.membership()?==current.member,"replacement projection membership differs");
+  Ok(Some(ConfirmedHistoryProjection{scope:self.scope,owner:self.owner,op,prior,current,publication}))
+ }
+ pub(crate) fn settle_history_projected(&mut self,ticket:&ConfirmedHistoryProjection,index_projection_proof:[u8;32])->Result<()>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner&&index_projection_proof!=[0;32],"replacement projection owner/proof differs");
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let(prior,current)=crate::remote_history_logical_identity::require_settled_replace(&tx,self.scope,self.owner,ticket.current.logical_id,ticket.current.sequence,ticket.publication.exact_publication_proof)?;
+  ensure!(prior==ticket.prior&&current==ticket.current,"replacement projection CAS predecessor changed");
+  ensure!(tx.execute("UPDATE remote_history_replace_projection SET projected=?6 WHERE scope=?1 AND owner=?2 AND op=?3 AND sequence=?4 AND terminal=?5 AND projected IS NULL",params![hex(self.scope),hex(self.owner),ticket.op,ticket.current.sequence,hex(ticket.publication.exact_publication_proof),hex(index_projection_proof)])?==1,"replacement projection CAS refused");
+  tx.commit()?;Ok(())
+ }
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +110,8 @@ impl HistoryJournal{
   ensure!(tx.execute("UPDATE remote_history_intent SET phase=4,final_proof=?6 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND archive=?5 AND archive_b3=?7 AND phase=3",params![scope,op,raw,b3,a,hex(current.exact_publication_proof),ab])?==1,"replacement settle CAS refused");
   use crate::remote_history_logical_identity as ids;
   let prior=ids::require_ordinary_version(&tx,self.scope,self.owner,intent.logical_id,&intent.original_relative,&intent.old_id,&intent.old_version,intent.stored_bytes,ids::IdentityState::Live)?;
-  ids::settle(&tx,&prior,ids::IdentityAction::Replace,Some(current.membership()?),current.exact_publication_proof)?;
+  let next=ids::settle(&tx,&prior,ids::IdentityAction::Replace,Some(current.membership()?),current.exact_publication_proof)?;
+  tx.execute("INSERT INTO remote_history_replace_projection(scope,owner,op,path_guard,logical_id,sequence,terminal) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![scope,hex(self.owner),op,intent.original_relative.to_lowercase(),hex(next.logical_id),next.sequence,hex(current.exact_publication_proof)])?;
   tx.commit()?;Ok(())
  }
 }

@@ -116,6 +116,19 @@ pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[
   }
   Some(_)=>anyhow::bail!("history journal schema unknown"),
  }
+ // Noncreating policy fence for confirmed publication awaiting index
+ // projection. Old phase4 without the new exact link remains HOLD.
+ match module("remote_history_replace_projection")?{
+  None=>{
+   ensure!(!table("remote_history_replace_projection")?,"history projection schema orphan");
+   if module(MODULE)?==Some(1){let old:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND phase=4)",[&scope],|r|r.get(0))?;ensure!(!old,"old history projection lacks exact receipt");}
+  },
+  Some(1)=>{
+   let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_replace_projection WHERE scope=?1 AND (owner<>?2 OR projected IS NULL)) OR EXISTS(SELECT 1 FROM remote_history_intent i LEFT JOIN remote_history_replace_projection p ON p.scope=i.scope AND p.op=i.op WHERE i.scope=?1 AND i.phase=4 AND p.op IS NULL)",params![scope,owner],|r|r.get(0))?;
+   ensure!(!pending,"history replacement index projection unresolved");
+  },
+  Some(_)=>anyhow::bail!("history projection schema unknown"),
+ }
  match module("remote_history_directory")?{
   None=>ensure!(!table("remote_history_directory")?,"history directory schema unknown"),
   Some(1)=>{
@@ -346,6 +359,7 @@ impl HistoryJournal{
   }
   let(raw,b3)=canonical(intent)?;let scope=hex(self.scope);let logical=hex(intent.logical_id);let archive=intent.archive_relative.to_lowercase();
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  flow::require_no_pending_projection(&tx,self.scope,self.owner,&intent.original_relative)?;
   crate::remote_history_logical_identity::require_ordinary_version(&tx,self.scope,self.owner,intent.logical_id,&intent.original_relative,&intent.old_id,&intent.old_version,intent.stored_bytes,crate::remote_history_logical_identity::IdentityState::Live)?;
   let occupied:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_archive WHERE scope=?1 AND archive_guard=?2) OR EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND target_guard=?2 AND phase<2)",params![scope,archive],|r|r.get(0))?;
   ensure!(!occupied,"history archive name already reserved in durable history");

@@ -169,6 +169,7 @@ impl HistoryJournal{
   let(raw,b3)=canonical(plan)?;let(hb,hbb)=canonical(&authority.binding)?;let scope=hex(self.scope);
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   use crate::remote_history_logical_identity as ids;
+  flow::require_no_pending_projection(&tx,self.scope,self.owner,&current.relative)?;
   ids::require_ordinary_version(&tx,self.scope,self.owner,current.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,ids::IdentityState::Live)?;
   let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND logical_guard=?2 AND phase<4)",params![scope,hex(plan.logical_id)],|r|r.get(0))?;
   ensure!(!active,"history replacement remains pending for this logical file");
@@ -569,6 +570,21 @@ impl HistoryJournal{
 
 
 impl HistoryJournal{
+ /// Exact confirmed delay and still-terminal group; never issue provider
+ /// action during restart. Returning the original durable logical row lets
+ /// the index owner compare only its exact old baseline or exact absence.
+ pub(crate) fn validate_confirmed_delete_projection(&self,ticket:&crate::remote_delete_delay::ConfirmedGroupProjection)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
+  use crate::remote_history_logical_identity::IdentityState;
+  ensure!(ticket.scope()==self.scope&&ticket.owner()==self.owner,"confirmed delete projection owner differs");
+  let(raw,b3,phase,delay_raw,delay_b3,dispatch,proof):(Vec<u8>,String,i64,Vec<u8>,String,String,String)=self.conn.query_row("SELECT g.raw,g.b3,g.phase,d.raw,d.b3,d.dispatch_proof,d.final_proof FROM remote_history_recycle_group g JOIN remote_history_group_delay d ON d.scope=g.scope AND d.owner=g.owner AND d.op=g.op WHERE g.scope=?1 AND g.owner=?2 AND g.op=?3",params![hex(self.scope),hex(self.owner),ticket.op()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+  let group:HistoryDeleteGroup=decode(&raw,&b3)?;
+  let delay_intent:crate::remote_delete_delay::PendingDeleteIntent=decode(&delay_raw,&delay_b3)?;
+  ensure!(&delay_intent==ticket.intent()&&dispatch==ticket.dispatch()&&proof==hex(ticket.proof()),"linked delay projection receipt differs");
+  let(action,state)=match (Phase::decode(phase)?,group.kind){(Phase::Recycled,GroupDeleteKind::Recycle)=>(HistoryGroupAction::Recycle,IdentityState::Recycled),(Phase::PermanentlyDeleted,GroupDeleteKind::Permanent)=>(HistoryGroupAction::PermanentDelete,IdentityState::PermanentlyDeleted),_=>anyhow::bail!("group changed after delete; projection HOLD")};
+  self.settled_group_action_receipt(ticket.op(),action)?;
+  let identity=logical_group_version(&self.conn,self.scope,self.owner,&group,state)?;
+  ensure!(identity.logical_id==delay_intent.logical_id&&identity.member.logical_relative==delay_intent.relative&&identity.member.committed_membership_proof==delay_intent.baseline_proof,"confirmed deletion baseline logical receipt differs");Ok(identity)
+ }
  /// Exact immutable group deletion receipt for baseline projection. No
  /// remote body is replayed; unknown group yields error, not a new ticket.
  pub(crate) fn delayed_group_completion_proof(&self,op:&str)->Result<[u8;32]>{

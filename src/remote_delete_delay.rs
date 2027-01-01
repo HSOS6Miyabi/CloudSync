@@ -39,6 +39,17 @@ impl ArmedDelayedDelete{
  pub(crate) fn intent(&self)->&PendingDeleteIntent{&self.intent}
  pub(crate) fn dispatch_proof(&self)->&str{&self.dispatch_proof}
 }
+/// Positive durable group completion awaiting index projection. Not a
+/// dispatch ticket; the linked group journal must verify exact terminal state.
+pub(crate) struct ConfirmedGroupProjection{scope:[u8;32],owner:[u8;32],intent:PendingDeleteIntent,op:String,dispatch:String,proof:[u8;32]}
+impl ConfirmedGroupProjection{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn intent(&self)->&PendingDeleteIntent{&self.intent}
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn dispatch(&self)->&str{&self.dispatch}
+ pub(crate) fn proof(&self)->[u8;32]{self.proof}
+}
 pub(crate) struct RemoteDeleteDelay{conn:Connection,scope:[u8;32],owner:[u8;32]}
 impl RemoteDeleteDelay{
  pub(crate) fn open(mut conn:Connection,scope:[u8;32],owner:[u8;32])->Result<Self>{
@@ -127,6 +138,23 @@ impl RemoteDeleteDelay{
   ensure!(actual_receipt!=[0;32],"delayed delete actual receipt missing");
   let(raw,b3)=intent.wire()?;
   ensure!(self.conn.execute("UPDATE remote_delete_delay SET phase=2,final_proof=?6 WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND raw=?4 AND b3=?5 AND phase=1 AND group_op IS NULL",params![h(self.scope),h(self.owner),intent.relative.to_lowercase(),raw,b3,h(actual_receipt)])?==1,"delete delay completion CAS refused");Ok(())
+ }
+ /// Indexed read for restart/reappearance, including when the index row
+ /// is already absent. Phase 0/1 are explicitly not terminal receipts.
+ pub(crate) fn confirmed_group_projection(&self,relative:&str)->Result<Option<ConfirmedGroupProjection>>{
+  let row:Option<(String,Vec<u8>,String,i64,Option<String>,Option<String>,Option<String>)>=self.conn.query_row("SELECT owner,raw,b3,phase,group_op,dispatch_proof,final_proof FROM remote_delete_delay WHERE scope=?1 AND path_guard=?2",params![h(self.scope),relative.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+  let Some((owner,raw,b3,phase,op,dispatch,proof))=row else{return Ok(None)};
+  let intent=decode(&raw,&b3)?;ensure!(owner==h(self.owner)&&intent.relative==relative,"delay projection scope/path differs");
+  ensure!(phase==2,"delay projection not confirmed; HOLD");
+  let op=op.context("confirmed delete has no linked group")?;let dispatch=dispatch.context("delay dispatch proof absent")?;
+  let proof=*blake3::Hash::from_hex(proof.context("delay terminal proof absent")?)?.as_bytes();
+  ensure!(proof!=[0;32]&&dispatch.len()==64,"delay projection proof invalid");
+  Ok(Some(ConfirmedGroupProjection{scope:self.scope,owner:self.owner,intent,op,dispatch,proof}))
+ }
+ pub(crate) fn settle_projected_group(&mut self,ticket:&ConfirmedGroupProjection,index_projection_proof:[u8;32])->Result<()>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner&&index_projection_proof!=[0;32],"delete projection owner/proof differs");
+  let(raw,b3)=ticket.intent.wire()?;
+  ensure!(self.conn.execute("DELETE FROM remote_delete_delay WHERE scope=?1 AND owner=?2 AND path_guard=?3 AND raw=?4 AND b3=?5 AND phase=2 AND final_proof=?6 AND group_op=?7 AND dispatch_proof=?8",params![h(self.scope),h(self.owner),ticket.intent.relative.to_lowercase(),raw,b3,h(ticket.proof),ticket.op,ticket.dispatch])?==1,"linked delete projection CAS refused");Ok(())
  }
  /// Once the actual owner projected its existing confirmed deletion into
  /// the baseline, remove ONLY this confirmed delay record. Durable group
