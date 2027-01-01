@@ -469,6 +469,7 @@ impl Direct{
     }
     fn open_mode_owned(w:Workspace,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode,family:Option<&crate::processor_family_gate::VerifiedProcessorFamily>)->Result<Self>{
         let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
+        let never_used=preflight.never_used();
         match family{Some(verified)=>preflight.verify_locked_registered(&w,config,verified)?,None=>preflight.verify_locked(&w)?};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
@@ -496,6 +497,9 @@ impl Direct{
         let workspace_preflight_us=gap_lap(&mut at);
         let store=config.open_direct()?;
         store.check_disjoint(&w.root,&w.state)?;
+        // Before the empty index gets an epoch of its own: an owner here means
+        // that this or another workspace already worked with the storage.
+        if never_used{ensure!(store.stat(OWNER)?.is_none(),StartupIssue::DestinationOwnedElsewhere);}
         let store_overlap_us=gap_lap(&mut at);
 
         let db=Index::open(&w.state.join("direct.db"),&w.root)?;

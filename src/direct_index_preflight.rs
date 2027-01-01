@@ -93,7 +93,8 @@ impl Held {
     fn open(state:&Path,name:&'static str)->Result<Self>{
         let path=state.join(name);let original=fingerprint(&path)?;let mut file=read_original(&path)?;
         let m=file.metadata()?;ensure!(m.len()==original.len&&m.modified()?==original.modified,"Direct index changed during preflight; original retained");
-        if name==DB{
+        // Empty only while SQLite writes the first page; its journal tells.
+        if name==DB&&!(cfg!(windows)&&original.len==0&&sidecars(state)?==[JOURNAL]){
             let mut header=[0u8;16];ensure!(file.read_exact(&mut header).is_ok()&&&header==b"SQLite format 3\0","Direct index is not a database; original retained");
         }
         let hash=hash_open(&mut file)?;
@@ -181,7 +182,37 @@ impl Drop for PrivateStage{
 }
 #[derive(PartialEq,Eq)]
 struct Binding {epoch:String,destination:Option<String>}
-fn snapshot_view(path:&Path,root:&Path,root_id:&str,write_clone:bool)->Result<(Connection,Binding)>{
+/// An index whose first start was interrupted before it had an epoch. The
+/// epoch is written before any other content and before any storage operation,
+/// so there is nothing to lose: only our tables, all empty, and at most this root.
+fn never_used(db:&Connection,root:&Path,root_id:&str)->Result<bool>{
+    let tables:Vec<String>=db.prepare("SELECT name FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")?
+        .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for name in &tables{
+        if name=="meta"{continue;}
+        let used:bool=db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM main.\"{}\")",name.replace('"',"\"\"")),[],|r|r.get(0))?;
+        if used{return Ok(false);}
+    }
+    if !tables.iter().any(|name|name=="meta"){return Ok(tables.is_empty());}
+    let mut rows=db.prepare("SELECT key,value FROM main.meta")?;
+    for row in rows.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?{
+        let (key,value)=row?;
+        if !(key=="root"&&value==root.to_string_lossy()||key=="root_identity"&&value==root_id){return Ok(false);}
+    }
+    Ok(true)
+}
+/// An empty index is also what remains when an index was lost. A workspace that
+/// ever worked leaves more than the files of its first seconds.
+fn verify_no_trace_of_use(root:&Path,state:&Path)->Result<()>{
+    let work=root.join(model::WORK);
+    let mut clear=metadata_if_present(&work)?.is_none()
+        ||crate::db_recovery::staged_work_safety(&work,state)==crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild;
+    for entry in fs::read_dir(state)?{
+        clear&=matches!(entry?.file_name().to_str(),Some(DB|WAL|SHM|JOURNAL|"instance.lock"|".cloudsync-state-v1"|"state.db"|model::INTERNAL_MARKER));
+    }
+    ensure!(clear,"the Direct index is empty, but this workspace was used before; all retained");Ok(())
+}
+fn snapshot_view(path:&Path,root:&Path,root_id:&str,write_clone:bool)->Result<(Connection,Option<Binding>)>{
     let flags=if write_clone{OpenFlags::SQLITE_OPEN_READ_WRITE}else{OpenFlags::SQLITE_OPEN_READ_ONLY};
     let db=Connection::open_with_flags(path,flags|OpenFlags::SQLITE_OPEN_NO_MUTEX).context("read Direct index snapshot; original retained")?;
     db.execute_batch("PRAGMA trusted_schema=OFF;")?;
@@ -189,22 +220,21 @@ fn snapshot_view(path:&Path,root:&Path,root_id:&str,write_clone:bool)->Result<(C
     let flags=FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC|FunctionFlags::SQLITE_INNOCUOUS;
     db.create_scalar_function("cloudsync_fold",1,flags,|ctx|Ok(ctx.get::<String>(0)?.to_lowercase()))?;
     db.create_scalar_function("cloudsync_leaf",1,flags,|ctx|Ok(i64::from(crate::range_tree::leaf(&ctx.get::<String>(0)?))))?;
+    {
+        let mut q=db.prepare("PRAGMA quick_check")?;let mut rows=q.query([])?;
+        let first:Option<String>=rows.next()?.map(|r|r.get(0)).transpose()?;
+        ensure!(first.as_deref()==Some("ok")&&rows.next()?.is_none(),"Direct index integrity check failed; original retained");
+    }
+    // Linux and macOS keep refusing it, like every other interrupted write there.
+    if cfg!(windows)&&never_used(&db,root,root_id)?{return Ok((db,None));}
     let bound=query_meta(&db,"root")?.context("existing Direct index has no root binding; original retained")?;
     ensure!(bound==root.to_string_lossy(),"state belongs to another root");
     let id=query_meta(&db,"root_identity")?.context("existing Direct index has no root identity; original retained")?;
     ensure!(id==root_id,"workspace root identity changed; reconnect the original filesystem before synchronization");
     let epoch=query_meta(&db,"epoch")?.filter(|v|!v.is_empty()).context("existing Direct index has no epoch; original retained")?;
     let destination=query_meta(&db,"direct_destination")?;
-    {
-        let mut q=db.prepare("PRAGMA quick_check")?;let mut rows=q.query([])?;
-        let first:Option<String>=rows.next()?.map(|r|r.get(0)).transpose()?;
-        ensure!(first.as_deref()==Some("ok")&&rows.next()?.is_none(),"Direct index integrity check failed; original retained");
-    }
-    Ok((db,Binding{epoch,destination}))
+    Ok((db,Some(Binding{epoch,destination})))
 }
-// The independent SQLite clone has already accepted and checkpointed every
-// current committed frame. Consider only a complete, provable previous-cycle
-// extent beyond that endmark, never additional recovery data.
 fn wal_word(bytes:&[u8],start:usize)->u32 {
     u32::from_be_bytes(bytes[start..start+4].try_into().expect("fixed WAL word"))
 }
@@ -220,83 +250,110 @@ fn wal_checksum(data:&[u8],little_endian:bool,mut state:(u32,u32))->(u32,u32){
     }
     state
 }
-fn recognized_prior_wal_extent(wal:&mut Held,page:u64,end:u64)->Result<bool> {
+/// Explain every byte behind the last commit that the SQLite clone accepted;
+/// `end` is where that commit ends. Only two things may follow, in this order:
+/// 1. Frames of a transaction that was interrupted, in an unbroken checksum
+///    chain. Its last frame may be cut off or still carry an old page. The index
+///    commits with synchronous=FULL, so nothing ever acted on them. A commit
+///    mark among them may be a damaged commit instead.
+/// 2. Frames of earlier cycles, which a reset WAL keeps until they are
+///    overwritten. Each reset raises the first salt by one.
+fn explained_wal_tail(wal:&mut Held,page:u64,end:u64)->Result<bool>{
     let frame=page.checked_add(24).context("Direct WAL frame overflow")?;
-    let Some(tail)=wal.original.len.checked_sub(end) else{return Ok(false)};
-    if !(512..=65536).contains(&page)||!page.is_power_of_two()
-        ||end<32+frame||(end-32)%frame!=0||tail%frame!=0||tail/frame<2||tail>8*1024*1024 {
-        return Ok(false);
-    }
-    wal.file.seek(SeekFrom::Start(0))?;
-    let mut header=[0u8;32];wal.file.read_exact(&mut header)?;
-    let magic=wal_word(&header,0);
-    if !matches!(magic,0x377f0682|0x377f0683)||wal_word(&header,4)!=3_007_000
-        ||u64::from(wal_word(&header,8))!=page{return Ok(false);}
-    let little=magic==0x377f0682;
-    if wal_checksum(&header[..24],little,(0,0))!=(wal_word(&header,24),wal_word(&header,28)){
-        return Ok(false);
-    }
+    if !(512..=65536).contains(&page)||!page.is_power_of_two()||end<32||(end-32)%frame!=0||wal.original.len<end{return Ok(false);}
+    let mut file=std::io::BufReader::with_capacity(1<<18,&mut wal.file);
+    file.seek(SeekFrom::Start(0))?;
+    let mut header=[0u8;32];file.read_exact(&mut header)?;
+    let magic=wal_word(&header,0);let little=magic==0x377f0682;
     let current=(wal_word(&header,16),wal_word(&header,20));
+    let mut chain=(wal_word(&header,24),wal_word(&header,28));
+    if !matches!(magic,0x377f0682|0x377f0683)||wal_word(&header,4)!=3_007_000||u64::from(wal_word(&header,8))!=page
+        ||wal_checksum(&header[..24],little,(0,0))!=chain{return Ok(false);}
     let mut h=[0u8;24];
-    wal.file.seek(SeekFrom::Start(end-frame))?;
-    wal.file.read_exact(&mut h)?;
-    if wal_word(&h,0)==0||wal_word(&h,4)==0||(wal_word(&h,8),wal_word(&h,12))!=current{
-        return Ok(false);
+    if end>32{
+        file.seek(SeekFrom::Start(end-frame))?;file.read_exact(&mut h)?;
+        if wal_word(&h,0)==0||wal_word(&h,4)==0||(wal_word(&h,8),wal_word(&h,12))!=current{return Ok(false);}
+        chain=(wal_word(&h,16),wal_word(&h,20));
     }
-    wal.file.seek(SeekFrom::Start(end))?;
+    file.seek(SeekFrom::Start(end))?;
     let mut body=vec![0u8;page as usize];
-    let mut prior_salts=None;
-    let mut chain=None;
-    for _ in 0..tail/frame {
-        wal.file.read_exact(&mut h)?;
-        wal.file.read_exact(&mut body)?;
+    let mut at=end;
+    let mut finished=false; // the interrupted transaction reached its last frame
+    let mut older=None; // age and second salt of the earlier cycle being read
+    while at<wal.original.len{
+        let left=wal.original.len-at;
+        if left<24{return Ok(false);}
+        file.read_exact(&mut h)?;
         let salts=(wal_word(&h,8),wal_word(&h,12));
-        if wal_word(&h,0)==0||salts.0!=current.0.wrapping_sub(1)||salts.1==current.1
-            ||prior_salts.is_some_and(|prior|prior!=salts) {
-            return Ok(false);
-        }
-        prior_salts=Some(salts);
         let stored=(wal_word(&h,16),wal_word(&h,20));
-        // Prior prefix was overwritten. Its first remaining stored checksum is
-        // a seed, not a verified frame; require at least one verified link.
-        if let Some(previous)=chain {
-            let acquired=wal_checksum(&body,little,wal_checksum(&h[..8],little,previous));
-            if acquired!=stored{return Ok(false);}
+        if wal_word(&h,0)==0{return Ok(false);}
+        if salts==current{
+            if finished||older.is_some()||wal_word(&h,4)!=0{return Ok(false);}
+            if left<frame{return Ok(true);}
+            file.read_exact(&mut body)?;
+            finished=wal_checksum(&body,little,wal_checksum(&h[..8],little,chain))!=stored;
+        }else{
+            if left<frame{return Ok(false);}
+            file.read_exact(&mut body)?;
+            let age=current.0.wrapping_sub(salts.0);
+            if !(1..=65536).contains(&age)||salts.1==current.1{return Ok(false);}
+            match older{
+                // The first frame of a cycle has lost its predecessor; its salts
+                // alone identify it. All others must continue the chain.
+                Some((known,second)) if known==age=>if second!=salts.1
+                    ||wal_checksum(&body,little,wal_checksum(&h[..8],little,chain))!=stored{return Ok(false);},
+                Some((known,_)) if known>age=>return Ok(false),
+                _=>{}
+            }
+            older=Some((age,salts.1));
         }
-        chain=Some(stored);
+        chain=stored;at+=frame;
     }
     Ok(true)
 }
 
-
-fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<()>{
+/// Returns whether the recovered index was never used.
+fn validate_wal(main:&mut Held,wal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<bool>{
     // Complete checkpointed binding is independent evidence; it never alone
     // authorizes recovery when a WAL exists.
     let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
     let (base_db,base_binding)=snapshot_view(&base.join(DB),root,root_id,false)?;drop(base_db);
+    // A first sync that is killed before the first checkpoint has everything,
+    // the binding too, in the WAL. Its own root and identity are checked below.
     let full=stage.child("full")?;stage.verify_child(&full)?;main.copy_to(&full)?;wal.copy_to(&full)?;
     let (db,recovered)=snapshot_view(&full.join(DB),root,root_id,true)?;
-    ensure!(recovered==base_binding,"Direct WAL binding differs from checkpointed index; original retained");
+    ensure!(base_binding.is_none()||recovered==base_binding,"Direct WAL binding differs from checkpointed index; original retained");
     let page:u64=db.query_row("PRAGMA page_size",[],|r|r.get(0))?;
-    // Only a complete, recognized committed prefix is admitted in this first
-    // recovery path. Any ambiguous ignored tail stays intact for recovery.
+    // The clone took every commit it can read. Whatever it ignored must be
+    // explained, or the WAL stays as it is.
     let (busy,frames,done):(i64,i64,i64)=db.query_row("PRAGMA wal_checkpoint(PASSIVE)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-    ensure!(busy==0&&frames>0&&done==frames,"Direct WAL committed recovery could not be verified; original retained. Close other applications accessing this sync index, then reconnect normally. If this continues, keep the index and recovery files intact for diagnosis; do not delete them manually.");
+    ensure!(busy==0&&frames>=0&&done==frames,"Direct WAL committed recovery could not be verified; original retained. Close other applications accessing this sync index, then reconnect normally. If this continues, keep the index and recovery files intact for diagnosis; do not delete them manually.");
     let bytes=(frames as u64).checked_mul(page.checked_add(24).context("WAL frame size")?).and_then(|n|n.checked_add(32)).context("WAL length overflow")?;
-    ensure!(bytes==wal.original.len||recognized_prior_wal_extent(wal,page,bytes)?,"Direct WAL has an ambiguous tail; original retained");
+    ensure!(explained_wal_tail(wal,page,bytes)?,"Direct WAL has an ambiguous tail; original retained");
     super::direct_webdav_move::gate(&db)?; // authoritative recovered snapshot, before opening Store
     super::direct_s3_publication::gate(&db)?;
-    drop(db);Ok(())
+    drop(db);Ok(recovered.is_none())
+}
+
+/// A rollback journal exists only while a new file is switched to WAL, before
+/// its first table. Anything else with a journal stays held.
+#[cfg(windows)]
+fn admit_unfinished_new_file(main:&mut Held,journal:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<()>{
+    let full=stage.child("full")?;stage.verify_child(&full)?;main.copy_to(&full)?;journal.copy_to(&full)?;
+    let empty=snapshot_view(&full.join(DB),root,root_id,true).is_ok_and(|(db,binding)|binding.is_none()
+        &&db.query_row("SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_schema)",[],|r|r.get(0)).unwrap_or(false));
+    ensure!(empty,"unverified Direct index recovery sidecars; all retained");Ok(())
 }
 
 /// Admit a main file that holds every committed page by itself.
-fn admit_checkpointed(main:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<()>{
+fn admit_checkpointed(main:&mut Held,stage:&mut PrivateStage,root:&Path,root_id:&str)->Result<bool>{
     let base=stage.child("base")?;stage.verify_child(&base)?;main.copy_to(&base)?;
-    let (db,_)=snapshot_view(&base.join(DB),root,root_id,false)?;
-    super::direct_webdav_move::gate(&db)?;super::direct_s3_publication::gate(&db)
+    let (db,binding)=snapshot_view(&base.join(DB),root,root_id,false)?;
+    super::direct_webdav_move::gate(&db)?;super::direct_s3_publication::gate(&db)?;
+    Ok(binding.is_none())
 }
 
-pub struct DirectIndexPreflight {root:PathBuf,root_id:String,state:PathBuf,state_before:Option<(PathBuf,String)>,files:Vec<Held>,sidecars:Vec<&'static str>,fresh_neighbors:Option<model::DirectFreshNeighbors>}
+pub struct DirectIndexPreflight {root:PathBuf,root_id:String,state:PathBuf,state_before:Option<(PathBuf,String)>,files:Vec<Held>,never_used:bool,sidecars:Vec<&'static str>,fresh_neighbors:Option<model::DirectFreshNeighbors>}
 impl DirectIndexPreflight {
     pub(super) fn inspect(root:&Path,state:&Path,initialize:bool,allow_empty_lock_retry:bool)->Result<Self> {
         let root=root.canonicalize().context(super::StartupIssue::RootUnavailable)?;let root_id=root_identity(&root)?;
@@ -307,7 +364,7 @@ impl DirectIndexPreflight {
         }else{None};
         no_processor_draft_state(&state)?;
         let path=state.join(DB);
-        let mut files=Vec::new();let mut fresh_neighbors=None;
+        let mut files=Vec::new();let mut fresh_neighbors=None;let mut never_used=false;
         let seen=match metadata_if_present(&path)? {
             None=>{
                 ensure!(sidecars(&state)?.is_empty(),"Direct index recovery sidecars exist without a main database; all retained");
@@ -319,9 +376,16 @@ impl DirectIndexPreflight {
                 ordinary(&path,&m,false)?;
                 let mut main=Held::open(&state,DB)?;
                 let seen=sidecars(&state)?;
-                ensure!(!seen.contains(&JOURNAL)&&(!seen.contains(&SHM)||seen.contains(&WAL)),"unverified Direct index recovery sidecars; all retained");
+                let unfinished=cfg!(windows)&&seen==[JOURNAL];
+                ensure!(unfinished||!seen.contains(&JOURNAL)&&(!seen.contains(&SHM)||seen.contains(&WAL)),"unverified Direct index recovery sidecars; all retained");
                 let mut stage=PrivateStage::new()?;
-                if seen.contains(&WAL)&&metadata_if_present(&state.join(WAL))?.is_some_and(|m|m.len()==0){
+                if unfinished{
+                    #[cfg(windows)]{
+                        let mut journal=Held::open(&state,JOURNAL)?;
+                        admit_unfinished_new_file(&mut main,&mut journal,&mut stage,&root,&root_id)?;never_used=true;
+                        files.push(main);files.push(journal);
+                    }
+                }else if seen.contains(&WAL)&&metadata_if_present(&state.join(WAL))?.is_some_and(|m|m.len()==0){
                     // Zero bytes hold no frame, so the main file is complete and
                     // SQLite drops both sidecars on its next open. They are
                     // checked again under the workspace lock: a WAL that grew
@@ -331,7 +395,7 @@ impl DirectIndexPreflight {
                         ensure!(name!=WAL||held.original.len==0,"Direct recovery files changed; original retained");
                         files.push(held);
                     }
-                    admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.insert(0,main);
+                    never_used=admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.insert(0,main);
                 } else if seen.contains(&WAL){
                     // On non-Windows the original held read handles are not
                     // mandatory share-deny handles: keep the WAL recovery HOLD.
@@ -340,18 +404,19 @@ impl DirectIndexPreflight {
                         let mut wal=Held::open(&state,WAL)?;
                         let shm=if seen.contains(&SHM){Some(Held::open(&state,SHM)?)}else{None};
                         ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
-                        validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
+                        never_used=validate_wal(&mut main,&mut wal,&mut stage,&root,&root_id)?;
                         files.push(main);files.push(wal);if let Some(shm)=shm{files.push(shm);}
                     }
                 } else {
-                    admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.push(main);
+                    never_used=admit_checkpointed(&mut main,&mut stage,&root,&root_id)?;files.push(main);
                 }
                 ensure!(sidecars(&state)?==seen,"Direct recovery files changed; original retained");
                 for f in &mut files{f.verify(&state)?;}
+                if never_used{verify_no_trace_of_use(&root,&state)?;}
                 seen
             }
         };
-        Ok(Self{root,root_id,state,state_before,files,sidecars:seen,fresh_neighbors})
+        Ok(Self{root,root_id,state,state_before,files,never_used,sidecars:seen,fresh_neighbors})
     }
     // Detached prospective opt-in admission only. Never route the existing
     // ordinary Direct mode through this gate and never initialize a database
@@ -391,6 +456,8 @@ impl DirectIndexPreflight {
         anyhow::bail!("Direct S3 processor enrollment existing ordinary index not eligible; original retained")
     }
     pub fn is_fresh(&self)->bool{self.files.is_empty()}
+    /// The index exists, but its first start never got as far as an epoch.
+    pub(super) fn never_used(&self)->bool{self.never_used}
     #[cfg(windows)]
     pub(crate) fn verify_processor_fresh_locked(self,w:&Workspace)->Result<()>{
         ensure!(self.is_fresh()&&self.fresh_neighbors.as_ref().is_some_and(|n|n.is_empty()),
@@ -401,12 +468,14 @@ impl DirectIndexPreflight {
         self.verify_locked_inner(w,None)
     }
     pub(super) fn verify_locked_registered(self,w:&Workspace,config:&crate::remote_store::Config,verified:&crate::processor_family_gate::VerifiedProcessorFamily)->Result<()> {
-        if self.is_fresh(){
+        if self.is_fresh()||self.never_used{
             // No missing index becomes fresh just because there is a valid
             // established family seal. Only the fresh owner witness qualifies.
-            let before=verified.verify_fresh_authority_only(w,config)?;
+            let never_used=self.never_used;
+            let proof=||if never_used{verified.verify_unused_authority_only(w,config)}else{verified.verify_fresh_authority_only(w,config)};
+            let before=proof()?;
             self.verify_locked_inner(w,Some(()))?;
-            let after=verified.verify_fresh_authority_only(w,config)?;
+            let after=proof()?;
             ensure!(before==after,"fresh Direct family authority changed during index admission");
             Ok(())
         }else{self.verify_locked(w)}
@@ -419,7 +488,7 @@ impl DirectIndexPreflight {
         no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");
         if self.files.is_empty(){ensure!(metadata_if_present(&w.state.join(DB))?.is_none(),"Direct index appeared during preflight; retry or preserve");let actual=if fresh_family.is_some(){crate::model::verify_direct_fresh_state_with_family(&w.root,&w.state)?}else{crate::model::verify_direct_fresh_state(&w.root,&w.state,false,true)?};ensure!(self.fresh_neighbors.as_ref()==Some(&actual),"Direct external neighbors changed during preflight; original retained");}
-        else {for f in &mut self.files{f.verify(&w.state)?;}}
+        else {for f in &mut self.files{f.verify(&w.state)?;}if self.never_used{verify_no_trace_of_use(&w.root,&w.state)?;}}
         no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");Ok(())
     }
@@ -553,6 +622,9 @@ mod tests {
         let parent=state.parent().unwrap();
         assert_eq!(state.file_name().unwrap(),"state");assert_eq!(parent.parent(),Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
         assert!(parent.file_name().unwrap().to_str().unwrap().starts_with("cloudsync-direct-wal-fixture-"));
+        if let Some(stage)=std::env::var_os("CS_DIRECT_INDEX_FIRST_START"){
+            first_start(&parent.join("root"),&state,stage.to_str().unwrap());return;
+        }
         let db=Connection::open_with_flags(state.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
         crate::clientdb::register(&db).unwrap();crate::range_tree::register(&db).unwrap();
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
@@ -574,6 +646,171 @@ mod tests {
         // OS closes handles on the isolated child exit, but no SQLite clean-close
         // checkpoint runs. No process other than this fixture owns the paths.
         std::mem::forget(db);
+    }
+    // The index as a client leaves it that is killed during its first start.
+    fn first_start(root:&Path,state:&Path,stage:&str){
+        let root=root.canonicalize().unwrap();
+        if stage=="created"{
+            // Killed before the first page: an empty file and a journal header.
+            let mut journal=vec![0u8;512];
+            journal[..8].copy_from_slice(&[0xd9,0xd5,0x05,0xf9,0x20,0xa1,0x63,0xd7]);
+            journal[20..28].copy_from_slice(&[0,0,2,0,0,0,0x10,0]);
+            fs::write(state.join(DB),b"").unwrap();fs::write(state.join(JOURNAL),journal).unwrap();return;
+        }
+        if stage=="journal"{
+            // Killed while the new file is switched to WAL.
+            let db=Connection::open(state.join(DB)).unwrap();
+            db.execute_batch("PRAGMA page_size=4096; PRAGMA user_version=0; BEGIN IMMEDIATE; CREATE TABLE t(a); ").unwrap();
+            db.cache_flush().unwrap();std::mem::forget(db);return;
+        }
+        if stage=="tables"{
+            let db=Connection::open(state.join(DB)).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE entries(path TEXT PRIMARY KEY,entry TEXT NOT NULL,bucket INTEGER NOT NULL);").unwrap();
+            std::mem::forget(db);return;
+        }
+        let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+        index.db.execute("INSERT INTO meta VALUES('direct_destination','first destination')",[]).unwrap();
+        if stage.starts_with("cycles"){
+            for n in [160usize,96,48,28,20,19]{
+                index.db.execute("INSERT INTO meta VALUES(?1,?2)",[format!("direct_cycle_{n}"),"x".repeat(n*4092)]).unwrap();
+                index.db.query_row("PRAGMA wal_checkpoint(RESTART)",[],|_|Ok(())).unwrap();
+            }
+            index.db.execute("INSERT INTO meta VALUES('direct_new_cycle','kept')",[]).unwrap();
+        }
+        if stage=="large"||stage=="large later"||stage=="cycles interrupted"{
+            if stage=="large later"{
+                index.db.execute("INSERT INTO meta VALUES('direct_old_cycle',?1)",["x".repeat(600_000)]).unwrap();
+                index.db.query_row("PRAGMA wal_checkpoint(RESTART)",[],|_|Ok(())).unwrap();
+                index.db.execute("INSERT INTO meta VALUES('direct_new_cycle','kept')",[]).unwrap();
+            }
+            index.db.execute_batch("PRAGMA cache_size=10; BEGIN").unwrap();
+            for n in 0..64{index.db.execute("INSERT INTO meta VALUES(?1,?2)",[format!("lost_{n}"),"y".repeat(4000)]).unwrap();}
+        }
+        std::mem::forget(index);
+    }
+    fn killed_first_start(stage:&str)->(tempfile::TempDir,PathBuf,PathBuf){
+        let(t,root,state)=fixture();
+        let output=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","direct::direct_index_preflight::tests::healthy_wal_worker","--test-threads=1"])
+            .env("CS_DIRECT_INDEX_WAL_TEST_STATE",&state).env("CS_DIRECT_INDEX_FIRST_START",stage)
+            .env_remove("CS_DIRECT_INDEX_WAL_WRONG").env_remove("CS_DIRECT_INDEX_WAL_RESTART").output().unwrap();
+        assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stdout));
+        (t,root,state)
+    }
+    #[test]
+    fn an_index_killed_during_its_first_sync_starts_again_with_everything_committed(){
+        for stage in ["created","journal","tables","bound","large","large later"]{
+            let(_t,root,state)=killed_first_start(stage);
+            let found=sidecars(&state).unwrap();
+            assert_eq!(found.contains(&JOURNAL),matches!(stage,"created"|"journal"),"{stage}: {found:?}");
+            let before=inventory(&state);
+            let checked=DirectIndexPreflight::inspect(&root,&state,false,false).unwrap_or_else(|e|panic!("{stage}: {e:#}"));
+            assert_eq!(inventory(&state),before,"{stage}");
+            let w=Workspace::open(&root,&state).unwrap();checked.verify_locked(&w).unwrap();
+            let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+            let bound=(!matches!(stage,"created"|"journal"|"tables")).then_some("first destination");
+            assert_eq!(query_meta(&index.db,"direct_destination").unwrap().as_deref(),bound,"{stage}");
+            assert_eq!(query_meta(&index.db,"direct_new_cycle").unwrap().is_some(),stage=="large later");
+            assert_eq!(query_meta(&index.db,"lost_0").unwrap(),None);
+        }
+    }
+    // Rewrites one frame after the last commit; SQLite ignores all of them.
+    fn with_wal(state:&Path,change:impl Fn(&mut Vec<u8>,usize)){
+        let mut bytes=fs::read(state.join(WAL)).unwrap();
+        let frame=wal_word(&bytes,8) as usize+24;
+        let last=(32..bytes.len()-23).step_by(frame).filter(|&at|wal_word(&bytes,at+4)!=0&&bytes[at+8..at+16]==bytes[16..24]).last().unwrap();
+        change(&mut bytes,last+frame);fs::write(state.join(WAL),bytes).unwrap();
+    }
+    #[test]
+    fn a_wal_tail_that_may_hold_a_damaged_commit_stays_held(){
+        let refused=|root:&Path,state:&Path,why:&str|{
+            let before=inventory(state);
+            let error=match DirectIndexPreflight::inspect(root,state,false,false){Err(e)=>e,Ok(_)=>panic!("{why} was admitted")};
+            assert!(format!("{error:#}").contains("ambiguous tail"),"{why}: {error:#}");
+            assert_eq!(inventory(state),before,"{why}");
+        };
+        let(_t,root,state)=killed_first_start("large");
+        let frame=with_frame(&state);
+        with_wal(&state,|b,tail|b.truncate(tail+2*frame+100)); // cut off while it was written
+        DirectIndexPreflight::inspect(&root,&state,false,false).unwrap();
+        let whole=fs::read(state.join(WAL)).unwrap();
+        for (why,change) in [
+            ("a commit mark after the last valid commit",Box::new(|b:&mut Vec<u8>,tail:usize|b[tail+frame+7]=9) as Box<dyn Fn(&mut Vec<u8>,usize)>),
+            ("a commit mark in the cut frame",Box::new(|b,tail|b[tail+2*frame+7]=9)),
+            ("a cut frame header",Box::new(|b,tail|b.truncate(tail+2*frame+23))),
+            ("a frame of an unknown cycle",Box::new(|b,tail|b[tail+frame+8]^=0x55)),
+        ]{
+            fs::write(state.join(WAL),&whole).unwrap();with_wal(&state,change);refused(&root,&state,why);
+        }
+        // Damage inside the last commit itself: its mark is behind the last valid one.
+        let(_t,root,state)=killed_first_start("bound");
+        with_wal(&state,|b,tail|b[tail-1]^=0xff);refused(&root,&state,"a damaged last commit");
+    }
+    // A workspace in daily use: every reset keeps the unused rest of the cycle before.
+    #[test]
+    fn a_wal_with_many_earlier_cycles_is_admitted_and_their_damage_is_not(){
+        let cycles=|state:&Path|{
+            let bytes=fs::read(state.join(WAL)).unwrap();let frame=wal_word(&bytes,8) as usize+24;
+            let mut runs:Vec<(u32,usize)>=Vec::new();
+            for h in bytes[32..].chunks_exact(frame){let salt=wal_word(h,8);
+                match runs.last_mut(){Some((known,n)) if *known==salt=>*n+=1,_=>runs.push((salt,1))}}
+            runs.iter().map(|(_,n)|*n).collect::<Vec<_>>()
+        };
+        for stage in ["cycles","cycles interrupted"]{
+            let(_t,root,state)=killed_first_start(stage);
+            let found=cycles(&state);
+            assert!(if stage=="cycles"{found.len()>=6&&found.contains(&1)}else{found.len()>=3},"{found:?}");
+            let before=inventory(&state);
+            let checked=DirectIndexPreflight::inspect(&root,&state,false,false).unwrap_or_else(|e|panic!("{stage}: {e:#}"));
+            assert_eq!(inventory(&state),before);
+            let w=Workspace::open(&root,&state).unwrap();checked.verify_locked(&w).unwrap();
+            let index=crate::index::Index::open(&state.join(DB),&root).unwrap();
+            assert_eq!(query_meta(&index.db,"direct_new_cycle").unwrap().as_deref(),Some("kept"));
+            assert_eq!(query_meta(&index.db,"lost_0").unwrap(),None);
+        }
+        // The last current commit turned into something that only looks old, and
+        // an older cycle in front of a younger one.
+        let(_t,root,state)=killed_first_start("cycles");
+        let whole=fs::read(state.join(WAL)).unwrap();let frame=wal_word(&whole,8) as usize+24;
+        let first_old=(32..whole.len()).step_by(frame).find(|&at|whole[at+8..at+16]!=whole[16..24]).unwrap();
+        for (why,change) in [
+            ("the last commit with a foreign cycle",Box::new(|b:&mut Vec<u8>|b[first_old-frame+8]^=0x40) as Box<dyn Fn(&mut Vec<u8>)>),
+            ("the last commit with only its first salt lowered",Box::new(|b|{let v=wal_word(b,first_old-frame+8).wrapping_sub(1).to_be_bytes();b[first_old-frame+8..first_old-frame+12].copy_from_slice(&v)})),
+            ("cycles out of order",Box::new(|b|{let old=b[b.len()-frame..].to_vec();b[first_old..first_old+frame].copy_from_slice(&old)})),
+        ]{
+            let mut bytes=whole.clone();change(&mut bytes);fs::write(state.join(WAL),&bytes).unwrap();
+            let before=inventory(&state);
+            assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err(),"{why}");
+            assert_eq!(inventory(&state),before,"{why}");
+        }
+    }
+    fn with_frame(state:&Path)->usize{wal_word(&fs::read(state.join(WAL)).unwrap(),8) as usize+24}
+    #[test]
+    fn an_index_without_binding_is_only_admitted_while_it_is_unused(){
+        // A row, a foreign root or a foreign file means that it was in use.
+        for sql in ["INSERT INTO entries VALUES('a','{}',0)","INSERT INTO meta VALUES('direct_destination','x')","INSERT INTO meta VALUES('root','C:\\other')"]{
+            let(_t,root,state)=killed_first_start("tables");
+            {let db=Connection::open(state.join(DB)).unwrap();db.execute_batch(sql).unwrap();}
+            let before=inventory(&state);
+            assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err(),"{sql}");
+            assert_eq!(inventory(&state),before,"{sql}");
+        }
+        let(_t,root,state)=killed_first_start("bound");
+        {let other=Connection::open(state.join("other.db")).unwrap();other.execute_batch("CREATE TABLE foreign_table(a)").unwrap();}
+        fs::rename(state.join("other.db"),state.join(DB)).unwrap();
+        assert!(DirectIndexPreflight::inspect(&root,&state,false,false).is_err(),"WAL beside another main file");
+    }
+    #[test]
+    fn an_empty_index_with_traces_of_earlier_use_stays_held(){
+        for (trace,inside) in [("direct-cache.db",false),("download-1",true)]{
+            let(_t,root,state)=killed_first_start("tables");
+            if inside{fs::create_dir(root.join(model::WORK)).unwrap();fs::write(root.join(model::WORK).join(trace),b"x").unwrap();}
+            else{fs::write(state.join(trace),b"x").unwrap();}
+            let before=inventory(&state);
+            let error=match DirectIndexPreflight::inspect(&root,&state,false,false){Err(e)=>e,Ok(_)=>panic!("{trace}")};
+            assert!(format!("{error:#}").contains("was used before"),"{error:#}");
+            assert_eq!(inventory(&state),before);
+        }
     }
     fn committed_wal(root:&Path,state:&Path,wrong:bool){
         let index=crate::index::Index::open(&state.join(DB),root).unwrap();
@@ -643,10 +880,10 @@ mod tests {
     #[test]
     fn restarted_wal_complete_unproven_prior_extent_refuses_and_retains_origins(){
         use std::io::Write;
-        // These are three independently generated, disposable, ordinary
+        // These are two independently generated, disposable, ordinary
         // SQLite restart fixtures. The current committed prefix is never
         // changed. No product repair or user WAL is written.
-        for case in 0..3 {
+        for case in 0..2 {
             let(_t,root,state)=fixture();restarted_wal(&root,&state);
             let wal_path=state.join(WAL);
             let mut bytes=fs::read(&wal_path).unwrap();
@@ -666,7 +903,7 @@ mod tests {
             // prior extent before making any negative fixture. An invalid
             // baseline is a failed test, not a passing rejection.
             let mut held=Held::open(&state,WAL).unwrap();
-            assert!(recognized_prior_wal_extent(&mut held,page as u64,end as u64).unwrap(),
+            assert!(explained_wal_tail(&mut held,page as u64,end as u64).unwrap(),
                 "ordinary prior extent was not positively recognized");
             drop(held);
             let before_good=inventory(&state);
@@ -680,17 +917,15 @@ mod tests {
                 0=>bytes[end+frame+16]^=1,
                 // Keep complete lengths but invalidate the same prior salt chain.
                 1=>bytes[end+frame+12]^=1,
-                // A complete single prior frame is not a verifiable checksum chain.
-                2=>bytes.truncate(end+frame),
                 _=>unreachable!(),
             }
             assert!(bytes[..end]==original_prefix[..],"current prefix changed");
             assert_eq!((bytes.len()-32)%frame,0,"negative is not a partial-frame case");
-            if case<2{assert_eq!(bytes.len(),original_len);}else{assert_eq!(bytes.len()-end,frame);}
+            assert_eq!(bytes.len(),original_len);
             let mut output=OpenOptions::new().write(true).truncate(true).open(&wal_path).unwrap();
             output.write_all(&bytes).unwrap();output.sync_all().unwrap();drop(output);
             let mut held=Held::open(&state,WAL).unwrap();
-            assert!(!recognized_prior_wal_extent(&mut held,page as u64,end as u64).unwrap(),
+            assert!(!explained_wal_tail(&mut held,page as u64,end as u64).unwrap(),
                 "unproven prior extent was recognized");
             drop(held);
             let before=inventory(&state);
@@ -706,7 +941,7 @@ mod tests {
                 "negative preflight modified an original identity or metadata");
             assert!(!root.join(model::WORK).exists(),"negative preflight created workspace state");
         }
-        println!("DIRECT_WAL_COMPLETE_NEGATIVE_PASS checksum=1 salt=1 single_prior_frame=1 originals_retained=3 precise_ambiguous_tail=3");
+        println!("DIRECT_WAL_COMPLETE_NEGATIVE_PASS checksum=1 salt=1 originals_retained=2 precise_ambiguous_tail=2");
     }
 
     #[test]

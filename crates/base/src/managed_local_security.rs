@@ -661,7 +661,7 @@
    let role=parent.file_name().and_then(|s|s.to_str());
    let leaf=p.file_name().and_then(|s|s.to_str());
    let stage_name=stage.file_name().and_then(|s|s.to_str()).and_then(|s|s.strip_prefix("cloudsync-direct-index-check-"));
-   if !p.is_absolute()||!matches!((role,leaf),(Some("base"),Some("direct.db"))|(Some("full"),Some("direct.db"|"direct.db-wal")))
+   if !p.is_absolute()||!matches!((role,leaf),(Some("base"),Some("direct.db"))|(Some("full"),Some("direct.db"|"direct.db-wal"|"direct.db-journal")))
     ||!stage_name.is_some_and(|id|id.len()==32&&id.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))
     ||stage.parent()!=Some(std::env::temp_dir().canonicalize()?.as_path()){return Err(invalid());}
    // The originating PrivateStage already verifies its recorded directory
