@@ -32,6 +32,10 @@ pub(super) fn processor_indicators(path:&Path,mask:u32)->Result<PresentationRece
         if accepted{PresentationReceipt::Accepted}else{PresentationReceipt::NotAccepted})
 }
 
+// Preserve the existing native transfer property implementation, including
+// its upload indicator. This Windows export is the original function item.
+pub use crate::cloud_native::shell_display_transfer as display_transfer;
+
 #[path="windows_secret.rs"]
 mod secret;
 #[inline]

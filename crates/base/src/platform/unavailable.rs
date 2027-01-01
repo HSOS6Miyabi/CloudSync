@@ -21,6 +21,13 @@ pub(super) fn request_file_refresh(_:&Path)->FeedbackDispatch{FeedbackDispatch::
 #[inline]
 pub(super) fn processor_indicators(_:&Path,_:u32)->Result<PresentationReceipt>{Ok(PresentationReceipt::Unavailable)}
 
+// Same pre-existing advisory no-op on targets without native presentation.
+// Never interpret the unit result as an accepted Shell receipt.
+#[inline]
+pub fn display_transfer(path:&Path,done:u64,total:u64,active:bool,_upload:bool)->Result<()>{
+    crate::cloud_native::shell_transfer_progress(path,done,total,active)
+}
+
 #[inline]
 pub(super) fn managed_desktop_secret<F>(_:&str,_:F)->Result<Option<String>>
 where F:FnOnce(&str,Option<&str>)->bool {Ok(None)}

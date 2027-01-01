@@ -96,6 +96,10 @@ pub fn refresh_file(path:&Path){let _=request_file_refresh(path);}
 pub fn processor_indicators(path:&Path,mask:u32)->Result<PresentationReceipt>{
     selected::processor_indicators(path,mask)
 }
+/// Existing advisory transfer display action, statically selected. The
+/// workflow fixes complete/clear/upload intent, not the OS implementation.
+/// Unit success is not a completed transfer or a native acceptance proof.
+pub(crate) use selected::display_transfer;
 /// Managed desktop secret lookup only. OS-specific retrieval is static;
 /// the caller's shared purpose policy runs BEFORE any plaintext is returned.
 #[inline]
@@ -107,6 +111,13 @@ where F:FnOnce(&str,Option<&str>)->bool {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_transfer_display_is_same_native_function_item(){
+        let selected=display_transfer as fn(&Path,u64,u64,bool,bool)->Result<()>;
+        let original=crate::cloud_native::shell_display_transfer as fn(&Path,u64,u64,bool,bool)->Result<()>;
+        assert!(std::ptr::fn_addr_eq(selected,original));
+    }
     #[test]
     fn compiled_platform_capability_not_a_runtime_enable_receipt(){
         let caps=compiled_capabilities();

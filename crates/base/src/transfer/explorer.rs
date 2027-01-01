@@ -353,11 +353,7 @@ impl DisplayPhase {
 }
 #[doc(hidden)] pub fn display(path: &Path, done: u64, total: u64, phase: DisplayPhase) {
     let active = phase != DisplayPhase::Clear;
-    #[cfg(windows)]
-    let result =
-        cloud::shell_display_transfer(path, done, total, active, phase == DisplayPhase::Upload);
-    #[cfg(not(windows))]
-    let result = cloud::shell_transfer_progress(path, done, total, active);
+    let result = crate::platform::display_transfer(path, done, total, active, phase == DisplayPhase::Upload);
     // Shell failures are advisory and never authorize or fail a commit.
     if let Err(err) = result {
         if std::env::var_os("CLOUDSYNC_CFAPI_TEST").is_some() {
