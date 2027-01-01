@@ -23,3 +23,17 @@
 | WPS本地与SDK | Host和 SDK standalone `sync.rs:765/853,886/900` 不同同步工作流，独立 full source stage与下载后copy；部分 old helper仅证摘要仍下载整份 | 公共 StableSource+proof 与唯一final publish、共享metadata observation，不改变显式公开SDK契约；区分实际 public one-shot unknown-length 格式约束和生产可复用已知长度入口 |
 
 审计过程中记录每项真实可达的caller、当前公共模块与重复逻辑、行为不变量、能力证据、迁移 & 至少一个真实故障/正常回归，先消除真实P0，再逐步归并业务编排层。各层整体验收应检查多设备/重启、条件竞争、未知回执、没有全量磁盘中间副本和原有有效远端格式读取。当前仅初筛；完整分驱动清单及每项验证随本轮推进追加。
+
+
+## 01:02 第一轮扩展：已有公共原语必须接入实际业务路径
+
+- `src/storage_capability.rs::Capabilities::measured` 与 `plan_transaction` 已有绑定 exact endpoint scope 的实测条件写/Multipart/协调唯一发布证据及纯决策。实际全 `src` 搜索只找到本模块定义和测试，没有生产调用者。优先扩展和接入这个公共证据/策略层（补 append-only revision/range/read/list/native move/server-copy/ownership 等正交能力），而不是每个驱动再定义自己的业务能力分支，或把已有纯测试误报成生产已使用。
+- `sync_runtime.rs` 已有 ControlFiles、重试退避、缺失侧判定，`sync_decision.rs` 已有冲突选择和保留目录操作。真实 `client.rs:1759`、Restic `restic_workspace.rs:818`、WPS `sync.rs:7560` 使用公共 control，GD/OD 各有完整 sync_once 并复用部分三方判定/用户冲突助手，Direct/GD/OD/WPS 又分别实现 KeepAndUpload/ExcludeLocal/RecycleLocal/Hold 的执行分派（约2537–2884、451–492、1142–1193、4659–4697）。缺口不是所有 watcher 都重写，而是共同决策结果仍由每驱动重复开展业务步骤；下一步抽公共 typed action executor/目录事务，保各协议真实授权、远端版本、同名冲突而非用通用弱条件替代。
+- Windows `cloud_windows.rs` Provider/ResticCloud/WpsCloud 各有 native connect/maintain/pause/disconnect/Drop、callback guard、Search/rollback；`audit_pending_generic`（约393/477）合法 identity parse 被当成 current baseline，Restic 独立 `restic_workspace.rs:173/219` clean refresh 未核 exact DB ref，而 WPS 独立 `sync.rs:6537` 计算实际 hash/size。公共 traversal、ancestor blocked/incomplete预算 policy 和 provider proof adapter 必须要求真实 VerifiedCurrent（不能合法格式即同步完成），保真实 CF/version语义。CS Server `client.rs:497` batch progress delta 与共同 ExplorerPlan 的 witness 模型不一致；公共化进度/flag ownership receipts，保底层协议实际差异。
+- `src/direct_s3_preflight` 一类工作流不能按名称硬承诺已资格。任何 catalog publish 能力需由真实 endpoint+source/remote identity 证据支撑；Direct S3 普通自动打包前置 owner/census、WPS 无 expected fver 的 commit primitive、Managed Local same-inode publish 都只是该公共目录事务的不同执行策略。
+- Native CS `client_transfers.rs:223/277` remote cache hit/Missing为空等 no-body upload路径只复核metadata，无法证明同长度、同mtime映射改写的原源完整BLAKE3。统一 shared no-body content proof；partial subset仍需同actual source proof。`Direct source_for_upload`手写B3及 Direct/CS/Restic源资格 wrapper 重复，抽公共 Workspace source admission policy，绝不放宽CF或明确批准的双链证据。
+- `src/workspace_policy_state.rs` 约229/291 自己探测DB/witness/legacy，遗漏孤立 initializer candidate；SDK `state_journal.rs:385 has_evidence_for_rebuild` 也存在同类旁路，须复用共享不创建 authority probe，错误/HOLD保留证据。
+- WPS `sync.rs:5517–5524` 普通替换进入 `local_replace.rs:230–253,267` 把 SDK 已经完整下载的 logical stage 再复制到 private stage；seed-only 下载1338同类。正确复用已有 HistoryPrivateStage 单物理 final sink，适配共享持久本地替换而非再增加完整文件。旧 archive verify-only 已收敛为纯摘要观察的方向，普通原件共享读资格仍需核对。
+- Share/Serve/Store 审计继续：transform-enabled `serve/preprocess.rs:2297–2430` 可能先删旧目标再调用移动，若原生能力不足会破坏旧目标；真实 public capability preflight 必须早于 mkdir/delete，unknown 不能执行破坏性步骤。无需为能力不足创建完整副本或假回滚。
+
+以上是源代码与既有实际证据，不是声称所有发现都已经复现或修复。R11 编译已真实通过（文档变更不影响源 pin）；实际 Pack 原先重入死锁修正后逐项 bounded loopback 6/6（五个旧 Pack + 新 Split session），非 WPS 普通 Data Pack 实现证明。继续逐项以共享核心 + 能力适配闭合，不再将纯枚举/单位能力测试当产品已接入。
