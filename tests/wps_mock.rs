@@ -2966,12 +2966,12 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/hello.txt").map(Vec::as_slice),Some(b_data.as_slice()),"late canonical commit must be the last one on this no-CAS provider");
     assert_eq!(h.read_local("Root/hello.txt"),a_data);
     assert_eq!(fs::read(b_root.join("Root/hello.txt")).unwrap(),b_data);
-    // The exact acknowledged bytes must be independently durable before the
-    // next reconciliation, not merely still present in the mutable local file.
+    // Uploading leaves no second copy. The record of the exact acknowledged
+    // bytes must be durable before the next reconciliation.
     let receipt_a=baseline_rows(&h.state)["Root/hello.txt"]["upload_revision"].clone();
     let receipt_b=baseline_rows(&b_state)["Root/hello.txt"]["upload_revision"].clone();
-    let read_archive=|state:&Path,receipt:&Value|{let id=receipt["id"].as_str().expect("durable upload id");fs::read(state.join("wps-upload-history-v1").join(format!("{id}.revision"))).unwrap()};
-    assert_eq!(read_archive(&h.state,&receipt_a),a_data);assert_eq!(read_archive(&b_state,&receipt_b),b_data);
+    assert_upload_recorded(&h.state,receipt_a["id"].as_str().expect("durable upload id"),a_data);
+    assert_upload_recorded(&b_state,receipt_b["id"].as_str().expect("durable upload id"),b_data);
     // Ordinary reconciling clients must not silently erase the previously
     // acknowledged A revision when they observe B's later canonical update.
     once(&h.temp).expect("post-conflict reconciliation A");
@@ -2985,7 +2985,6 @@ fn wps_no_cas_two_clients_preserve_conflicting_versions(){
     assert!(a_preserved&&b_preserved,"acknowledged concurrent revision lost; ordinary provider needs cooperative coordination or durable conflict preservation");
     assert_eq!(h.read_local("Root/hello.txt"),b_data,"canonical must follow latest confirmed provider version");
     let copies:Vec<_>=local_a.iter().filter(|(p,data)|p.contains("conflict copy upload")&&data.as_slice()==a_data).collect();assert_eq!(copies.len(),1,"retain exactly one earlier acknowledged revision");
-    assert_eq!(read_archive(&h.state,&receipt_a),a_data,"visible copy is not a mutable alias for archive");
     for _ in 0..2{once(&h.temp).unwrap();once(&b_temp).unwrap();}
     let final_remote=h.server.remote_tree(ROOT_ID,"Root");assert_eq!(final_remote.get("Root/hello.txt").map(Vec::as_slice),Some(b_data.as_slice()));assert_eq!(h.server.commits().len(),prior+2,"retained historical copy is local-only, never an echo upload");assert_eq!(local_files(&h.root).values().filter(|data|data.as_slice()==a_data).count(),1,"exactly one visible retained revision after convergence");
     let quiet=h.server.commits().len();once(&h.temp).unwrap();once(&b_temp).unwrap();assert_eq!(h.server.commits().len(),quiet,"stable reconciliation must not repeat uploads");
@@ -3092,7 +3091,6 @@ fn local_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
 
 /// An upload keeps its identity and exact digest, never a second copy of the file
 /// (docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md).
-#[cfg(feature="owned-wps-loopback-fixture")]
 fn assert_upload_recorded(state: &Path, id: &str, data: &[u8]) {
     let db = rusqlite::Connection::open_with_flags(state.join("wps-sync.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let source: String = db.query_row("SELECT value FROM wps_meta WHERE key=?1", [format!("upload_source_v2_{id}")], |r| r.get(0)).unwrap();

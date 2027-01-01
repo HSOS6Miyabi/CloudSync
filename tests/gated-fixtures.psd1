@@ -12,6 +12,11 @@
 # Filter    instead of Tests: runs every test whose name contains this text and
 #           requires at least one. These also run in the core run without the
 #           suite environment, where they check less
+# Except    instead of Tests: runs every test of the binary but those that the
+#           named suite lists. Each of them has to match exactly one test
+# Expect    every test must fail, and its output must contain this text. A test
+#           that passes or fails in another way breaks the suite, so the entry
+#           goes away together with its cause
 # Evidence  a line the test must print, or the name of a check in the runner
 # Runner    script that prepares a private volume for the test
 @{
@@ -39,6 +44,7 @@
             Threads = 4
             Tests = @(
                 'client::complete_download_no_spool_tests::actual_512mib_wire_to_single_final_logical_file'
+                'client::owned_final_download_stage_tests::sdk_owned_final_download_512mib_adaptive_legacy_and_strict_owner'
                 'client::transformed_history_single_stage_tests::actual_512mib_transformed_history_one_final_stage'
                 'direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode'
                 'remote_store::remote_store_parts::tests::local_direct_held_source_512mib_no_input_spool'
@@ -187,6 +193,27 @@
             Skip = $false
             Tests = @(
                 'renames_and_moves_keep_remote_id_and_do_not_reupload'
+            )
+        }
+        @{
+            Name = 'wps-loopback'
+            Platform = 'any'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
+            Except = 'wps-hold'
+        }
+        # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
+        # holds instead of overwriting: docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 13.
+        # Without the feature these tests belong to the core run.
+        @{
+            Name = 'wps-hold'
+            Platform = 'any'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
+            Skip = $false
+            Expect = 'must be preserved by a qualified atomic conflict move'
+            Tests = @(
+                'owned_loopback_batch_offline_restart_and_changed_version_delete_preservation'
+                'transparent_compress_then_encrypt_roundtrips_through_wps_sync'
+                'wps_no_cas_two_clients_preserve_conflicting_versions'
             )
         }
         @{
