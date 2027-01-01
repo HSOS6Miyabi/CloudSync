@@ -235,7 +235,13 @@ fn allow_roots_and_exclusions_100k_classifications() -> Result<()> {
 }
 
 #[test]
-fn direct_local_5000_small_files_incremental_sync() -> Result<()> {
+fn direct_local_small_files_incremental_sync() -> Result<()> {
+    // The nightly run uses 5000. The steps are the same for every count.
+    let files: usize = match std::env::var("CLOUDSYNC_DIRECT_SCALE_FILES") {
+        Ok(count) => count.parse()?,
+        Err(_) => 500,
+    };
+    let per_folder = files.div_ceil(50);
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("local");
     let state = dir.path().join("state");
@@ -246,7 +252,7 @@ fn direct_local_5000_small_files_incremental_sync() -> Result<()> {
     for d in 0..50usize {
         let sub = root.join(format!("d{d:02}"));
         fs::create_dir(&sub)?;
-        for f in 0..100usize {
+        for f in 0..per_folder {
             fs::write(sub.join(format!("f{f:03}.txt")), format!("d{d}-f{f}"))?;
         }
     }
@@ -279,7 +285,7 @@ fn direct_local_5000_small_files_incremental_sync() -> Result<()> {
         "updated-payload-4"
     );
     println!(
-        "SCALE direct_local_5000_files: initial={initial:?} incremental_5_edits={incremental:?}"
+        "SCALE direct_local_{files}_files: initial={initial:?} incremental_5_edits={incremental:?}"
     );
     Ok(())
 }

@@ -291,6 +291,9 @@ impl Http {
                 return Ok(response);
             };
             drain_for_reuse(response);
+            // The chosen delays are checked on their own; tests need not wait.
+            #[cfg(test)]
+            let delay = delay / 100;
             cloudsync_transfer_io::sleep(delay);
             retries += 1;
         }
