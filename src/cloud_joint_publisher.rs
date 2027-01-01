@@ -1,5 +1,4 @@
 use anyhow::{ensure, Context, Result};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -12,25 +11,20 @@ use crate::{
         JointQueue, PositiveBadge,
     },
     explorer_processor_policy_vector::VerifiedPolicyGlyphState,
-    processor_policy::{self, Compression, Effective, ManagedWriteRecipe, NameMode, Policy, Preview, Rule},
+    processor_policy::{self, Compression, Effective, NameMode, Policy, Preview, Rule},
 };
 
-pub const EXPLORER_PROCESSOR_POLICY_FILE: &str = "explorer-processor-policy.json";
+pub const EXPLORER_PROCESSOR_POLICY_FILE: &str = cloudsync_workspace_state::DATABASE_FILE;
 const EXPLORER_JOINT_QUEUE_DB: &str = "explorer-joint-queue.db";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExplorerProcessorPolicyConfig {
-    pub policy: Policy,
-    pub policy_digest: String,
-    pub control_generation: u64,
-    pub key_ready: bool,
-}
+pub use crate::workspace_policy_state::{ExplorerProcessorPolicyConfig,load_verified_explorer_processor_policy};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JointBadgeEvidence {
     KnownAbsent,
     Conflict(String),
     Failure(String),
+    WaitingUpload,
+    ResolvedWaitingUpload,
 }
 
 pub fn write_verified_explorer_processor_policy(
@@ -59,46 +53,7 @@ pub fn write_verified_processor_snapshot(
     control_generation: u64,
     key_ready: bool,
 ) -> Result<PathBuf> {
-    ensure!(policy.revision() > 0 && control_generation > 0, "invalid processor snapshot generation");
-    let policy_digest = ManagedWriteRecipe::policy_digest(&policy)
-        .map_err(|e| anyhow::anyhow!("compute processor policy digest: {e}"))?;
-    let cfg = ExplorerProcessorPolicyConfig {
-        policy,
-        policy_digest,
-        control_generation,
-        key_ready,
-    };
-    fs::create_dir_all(state_dir)?;
-    let dest = state_dir.join(EXPLORER_PROCESSOR_POLICY_FILE);
-    let bytes = serde_json::to_vec_pretty(&cfg)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
-    std::io::Write::write_all(&mut tmp, &bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&dest)
-        .map_err(|e| anyhow::anyhow!("atomic persist {}: {}", dest.display(), e.error))?;
-    Ok(dest)
-}
-
-pub fn load_verified_explorer_processor_policy(
-    state_dir: &Path,
-) -> Result<Option<ExplorerProcessorPolicyConfig>> {
-    let path = state_dir.join(EXPLORER_PROCESSOR_POLICY_FILE);
-    let raw = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let cfg: ExplorerProcessorPolicyConfig =
-        serde_json::from_slice(&raw).context("parse explorer-processor-policy.json")?;
-    if cfg.control_generation == 0 || cfg.policy.revision() == 0 {
-        return Ok(None);
-    }
-    let actual_digest = ManagedWriteRecipe::policy_digest(&cfg.policy)
-        .map_err(|e| anyhow::anyhow!("verify processor policy digest: {e}"))?;
-    if actual_digest != cfg.policy_digest {
-        return Ok(None);
-    }
-    Ok(Some(cfg))
+    crate::workspace_policy_state::save_pair(state_dir, policy, control_generation, key_ready, None)
 }
 
 fn nonzero_hash(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
@@ -348,6 +303,7 @@ fn joint_property_value(id: u8, icon: u16) -> Option<&'static str> {
         (1, 231) => Some("Excluded from sync / 已排除同步"),
         (2, 232) => Some("Sync failed / 同步失败"),
         (2, 233) => Some("Sync conflict / 同步冲突"),
+        (2, 239) => Some("Waiting for file lock to be released / 等待文件锁释放"),
         (3, 241) => Some("Encryption enabled / 已启用加密"),
         (4, 242) => Some("Compression enabled / 已启用压缩"),
         (5, 243) => Some("Packing enabled / 已启用打包"),
@@ -720,6 +676,12 @@ impl JointWorkspacePublisher {
             }
             JointBadgeEvidence::Conflict(cause) => {
                 PositiveBadge::Conflict { cause: nonzero_hash("conflict-cause", &[rel_path.as_bytes(), cause.as_bytes()]) }
+            }
+            JointBadgeEvidence::WaitingUpload => {
+                PositiveBadge::WaitingUpload { cause: nonzero_hash("waiting-upload", &[rel_path.as_bytes(), &phys_digest]) }
+            }
+            JointBadgeEvidence::ResolvedWaitingUpload => {
+                PositiveBadge::ResolvedWaitingUpload { proof: nonzero_hash("resolved-waiting-upload", &[rel_path.as_bytes(), &phys_digest]) }
             }
             JointBadgeEvidence::KnownAbsent => {
                 PositiveBadge::KnownAbsent { proof: nonzero_hash("absent-proof", &[rel_path.as_bytes(), &phys_digest]) }

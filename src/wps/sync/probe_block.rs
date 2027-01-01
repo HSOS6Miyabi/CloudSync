@@ -1,10 +1,12 @@
 //! Receipt verification shared by the opt-in Windows test and debug sync-large probe.
-use anyhow::{ensure, Context, Result};
-use serde_json::{json, Value};
-use std::{fs, path::Path};
+use anyhow::{ensure, Result};
+use std::path::Path;
+#[cfg(test)]
+use {anyhow::Context,serde_json::{json,Value},std::fs};
 
 pub(super) const SIZE: u64 = 21 * 1024 * 1024 + 37;
 
+#[cfg(test)]
 pub(super) fn journal(path: &Path, scope: Value, id: i64, version: i64) -> Result<usize> {
     let bytes = fs::read(path)?;
     ensure!(bytes.ends_with(b"\n"), "incomplete journal");
@@ -95,22 +97,8 @@ pub(super) fn validate_scope(config: &crate::remote_store::Config, folder: &str)
     Ok(())
 }
 
-#[cfg(windows)]
-fn ordinary_file_metadata(path: &Path) -> Result<fs::Metadata> {
-    crate::managed_local_security::ordinary(path, false)
-}
-
-#[cfg(not(windows))]
-fn ordinary_file_metadata(path: &Path) -> Result<fs::Metadata> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_file() && !meta.file_type().is_symlink(),
-        "unsafe local file type"
-    );
-    Ok(meta)
-}
-
 pub(super) fn verify_upload(
+    client:&wps365_sdk::WpsClient,
     state: &Path,
     group: i64,
     parent: i64,
@@ -125,22 +113,8 @@ pub(super) fn verify_upload(
         "large object"
     );
     let sha1 = ::hex::encode(protocol_digest::Sha1::digest(data));
-    let key = serde_json::to_vec(&json!([group, parent, name, SIZE, sha1, hash]))?;
-    let receipt = state.join(format!(
-        "wps-block-session-b3-{}.json",
-        blake3::hash(&key).to_hex()
-    ));
-    let meta = ordinary_file_metadata(&receipt)?;
-    ensure!(
-        meta.len() > 0 && meta.len() <= 16 * 1024 * 1024,
-        "journal size"
-    );
-    journal(
-        &receipt,
-        json!({"group_id":group,"parent_id":parent,"name":name,"size":SIZE,"sha1":sha1,"blake3":hash}),
-        id,
-        version,
-    )?;
+    let parts=client.observed_block_parts(state,group,parent,name,SIZE,&sha1,hash,id,version)?;
+    ensure!(parts>=2,"provider returned a single part");
     Ok(())
 }
 

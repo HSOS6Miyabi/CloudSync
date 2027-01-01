@@ -518,14 +518,8 @@ impl TransformPolicyV2 {
     /// Decode `src` to `dst` using self-describing headers (`RCLONE\0\0`,
     /// `CSCOMP\0\x01`) unconditionally, falling back to `recorded_codec` or
     /// current path policy only for legacy unframed gzip/zstd objects.
-    pub fn decode_auto_file(
-        &self,
-        relative_path: Option<&str>,
-        recorded_codec: Option<&str>,
-        src: &Path,
-        dst: &Path,
-    ) -> Result<(u64, &'static str)> {
-        let expected_legacy = if let Some(tag) = recorded_codec.filter(|t| !t.is_empty() && *t != "auto") {
+    fn auto_legacy_hint(&self,relative_path:Option<&str>,recorded_codec:Option<&str>)->Result<Option<TransformEffectiveV2>>{
+        Ok(if let Some(tag) = recorded_codec.filter(|t| !t.is_empty() && *t != "auto") {
             let eff = TransformEffectiveV2::from_codec_tag(tag)
                 .with_context(|| format!("unknown stored codec tag: {tag:?}"))?;
             if eff.active() {
@@ -540,20 +534,10 @@ impl TransformPolicyV2 {
                     encrypt: self.base.encrypt,
                     compress: self.base.compress,
                 }))
-        };
-        let derived_fallback;
-        let crypt = if let Some(cached) = self.shared_crypt.as_ref() {
-            Some(cached)
-        } else if !self.base.crypt_password.is_empty() {
-            derived_fallback = RcloneCrypt::new(
-                &self.base.crypt_password,
-                self.base.crypt_password2.as_deref(),
-            )?;
-            Some(&derived_fallback)
-        } else {
-            None
-        };
-        let (written, detected) = decode_self_describing_file(src, dst, crypt, expected_legacy)?;
+        })
+    }
+
+    fn auto_recorded_check(recorded_codec:Option<&str>,detected:&str)->Result<()>{
         if let Some(tag) = recorded_codec.filter(|t| !t.is_empty() && *t != "auto" && *t != "plain") {
             if detected == "plain" {
                 if let Some(eff) = TransformEffectiveV2::from_codec_tag(tag) {
@@ -563,7 +547,41 @@ impl TransformPolicyV2 {
                 }
             }
         }
-        Ok((written, detected))
+        Ok(())
+    }
+
+    fn auto_decode_key(&self)->Result<Option<RcloneCrypt>>{
+        if let Some(cached)=self.shared_crypt.as_ref(){Ok(Some(cached.clone()))}
+        else if !self.base.crypt_password.is_empty(){Ok(Some(RcloneCrypt::new(
+            &self.base.crypt_password,self.base.crypt_password2.as_deref())?))}
+        else{Ok(None)}
+    }
+
+    pub fn decode_auto_file(
+        &self,
+        relative_path: Option<&str>,
+        recorded_codec: Option<&str>,
+        src: &Path,
+        dst: &Path,
+    ) -> Result<(u64, &'static str)> {
+        let expected_legacy=self.auto_legacy_hint(relative_path,recorded_codec)?;
+        let crypt=self.auto_decode_key()?;
+        let (written, detected)=decode_self_describing_file(src,dst,crypt.as_ref(),expected_legacy)?;
+        Self::auto_recorded_check(recorded_codec,detected)?;
+        Ok((written,detected))
+    }
+
+    /// Shared private-output stream decoder, same policy selection and key as
+    /// decode_auto_file; caller must gate any publication on full verification.
+    pub fn decode_auto_reader_bounded<R:Read,W:Write>(
+        &self,relative_path:Option<&str>,recorded_codec:Option<&str>,
+        reader:R,stored_len:u64,output:W,budget:BoundedDecodeBudget,
+    )->Result<(u64,&'static str)>{
+        let expected_legacy=self.auto_legacy_hint(relative_path,recorded_codec)?;
+        let crypt=self.auto_decode_key()?;
+        let (written,detected)=decode_self_describing_reader_bounded(reader,stored_len,output,crypt.as_ref(),expected_legacy,budget)?;
+        Self::auto_recorded_check(recorded_codec,detected)?;
+        Ok((written,detected))
     }
 
     /// Return the pre-initialized [`TransformV2`] for `relative_path`, or `None` when raw/off.
@@ -585,6 +603,20 @@ impl TransformPolicyV2 {
 #[cfg(test)]
 mod transform_policy_tests {
     use super::*;
+    #[test]
+    fn auto_reader_policy_matches_legacy_file_contract() -> Result<()> {
+        let cfg=TransformConfigV2{encrypt:true,compress:CompressModeV2::Gzip,crypt_password:"synthetic-policy-crypt".into(),crypt_password2:None,gzip_level:3};
+        let policy=TransformPolicyV2::new(cfg.clone(),Vec::new())?;
+        let payload=vec![b'X';300*1024];
+        let wire=TransformV2::new(cfg)?.encode_bytes(&payload)?;
+        let budget=BoundedDecodeBudget{max_cipher_bytes:wire.len() as u64,max_decoded_bytes:payload.len() as u64,max_intermediate_bytes:wire.len() as u64,max_peak_bytes:(wire.len()+payload.len()) as u64,max_zstd_window_log:23};
+        let mut actual=Vec::new();
+        let (n,tag)=policy.decode_auto_reader_bounded(Some("sample.bin"),None,std::io::Cursor::new(&wire),wire.len() as u64,&mut actual,budget)?;
+        assert_eq!(n,payload.len() as u64);assert_eq!(tag,"gzip+crypt");assert_eq!(actual,payload);
+        let raw=b"not encrypted";
+        assert!(policy.decode_auto_reader_bounded(Some("raw.bin"),Some("crypt"),std::io::Cursor::new(raw),raw.len() as u64,&mut std::io::sink(),budget).is_err());
+        Ok(())
+    }
 
     #[test]
     fn write_levels_zstd_21_22_roundtrip_and_cross_algorithm_inheritance() -> Result<()> {

@@ -4,6 +4,7 @@ pub mod child;
 mod coop;
 pub mod file;
 pub mod http;
+pub mod source;
 use bytes::Bytes;
 pub use coop::{batch, in_task, sleep, task, wait, wait_on, with_heartbeat};
 use futures_util::{stream, Stream};

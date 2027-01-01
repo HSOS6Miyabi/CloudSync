@@ -133,15 +133,34 @@ pub fn workspace_has_encrypted_files(state_dir: Option<&Path>) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    // Bug A: Inspect OneDrive's JSON state (`onedrive-v1.json`) and LKG meta
-    // since OneDrive does NOT use `onedrive.db`.
+    // Independent LKG encryption evidence is still a protective barrier.
+    // OneDrive v2 SQL is authoritative once present; legacy JSON is only
+    // inspected before migration, never as a fallback for a damaged DB.
     if let Some(lkg) = crate::db_recovery::load_lkg_meta(dir) {
         if lkg.has_encrypted_files {
             return true;
         }
     }
+    let od_db=dir.join(crate::onedrive::SQLITE_INDEX_NAME);
+    let od_exists=match fs::symlink_metadata(&od_db){
+        Ok(m)=>{if !m.is_file()||m.file_type().is_symlink(){return true;}true},
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,Err(_)=>return true,
+    };
+    if od_exists {
+        let Ok(db)=Connection::open_with_flags(&od_db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NO_MUTEX) else{return true};
+        let _=db.busy_timeout(Duration::from_millis(500));
+        let identity=db.query_row("PRAGMA application_id",[],|r|r.get::<_,i64>(0));
+        if !matches!(identity,Ok(0x43534f44)){return true;}
+        // Unknown or malformed row is protected; stable field parsing, not
+        // substring matching arbitrary file text. No repair or file mutation.
+        let encrypted=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM baseline WHERE CASE WHEN json_valid(entry)=0 THEN 1 ELSE instr(coalesce(json_extract(entry,'$.stored_codec'),''),'crypt')>0 END)",
+            [],|r|r.get::<_,bool>(0));
+        if encrypted.unwrap_or(true){return true;}
+    }
     let od_state = dir.join("onedrive-v1.json");
-    if od_state.is_file() {
+    if !od_exists && od_state.is_file() {
         match fs::File::open(&od_state) {
             Ok(file) => {
                 if onedrive_json_crypt_marker(file).unwrap_or(true) {

@@ -631,6 +631,7 @@ dependencies = [
  "cc",
  "clap",
  "cloudsync-transfer-io",
+ "cloudsync-workspace-state",
  "crc32fast",
  "dav-server",
  "fs2",
@@ -684,13 +685,27 @@ dependencies = [
 name = "cloudsync-transfer-io"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
  "corosensei",
  "futures-util",
+ "libc",
  "reqwest 0.12.28",
  "serde",
+ "tempfile",
  "tokio",
  "tokio-uring",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "cloudsync-workspace-state"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "rusqlite",
+ "tempfile",
  "windows-sys 0.59.0",
 ]
 
@@ -5385,6 +5400,7 @@ dependencies = [
  "blake3",
  "bytes",
  "cloudsync-transfer-io",
+ "cloudsync-workspace-state",
  "crc32fast",
  "crypto_secretbox",
  "flate2",

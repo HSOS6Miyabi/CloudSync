@@ -225,6 +225,7 @@ fn write_owned(p:impl AsRef<Path>,b:impl AsRef<[u8]>)->anyhow::Result<()>{manage
  "unknown-old-moved-b"|"unknown-new-published-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_sync_post_rename_unknown("course/file.txt",mode=="unknown-new-published-b").unwrap()},
  "interrupt-b"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_interrupt_managed_update("course/file.txt").unwrap();serde_json::json!({"interrupted":true})},
  "reserved-alias"=>{use std::os::windows::ffi::OsStrExt;let folder=r.join("workspace-a/.cloudsync-managed-state");let w:Vec<u16>=folder.as_os_str().encode_wide().chain(Some(0)).collect();let mut out=vec![0u16;32768];let n=unsafe{windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(w.as_ptr(),out.as_mut_ptr(),out.len() as u32)} as usize;if n==0||n>=out.len(){serde_json::json!({"alias_available":false})}else{let short=String::from_utf16(&out[..n]).unwrap();let alias=Path::new(&short).file_name().unwrap().to_str().unwrap();if alias.eq_ignore_ascii_case(".cloudsync-managed-state"){serde_json::json!({"alias_available":false})}else{let s=ManagedSession::open(&a).unwrap();let current=s.execute(Action::List).unwrap();let g=current["profile"]["generation"].as_u64().unwrap();let rejected=s.execute(Action::Put{path:format!("{alias}/index.sqlite"),expected:g}).is_err();serde_json::json!({"alias_available":true,"rejected":rejected})}}},
+ "history-before-old-b"|"history-after-acl-b"|"history-after-archive-b"=>{let s=ManagedSession::open(&b).unwrap();let phase=match mode.as_str(){"history-before-old-b"=>"before-old","history-after-acl-b"=>"after-acl",_=>"after-archive"};s.fixture_sync_history_move_phase("course/file.txt",phase).unwrap()},
  "interrupt-inherited-a"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_interrupt_inherited_update("ordinary.txt").unwrap();serde_json::json!({"interrupted":true})},
  "recover-a-only"=>{let s=ManagedSession::open(&a).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
  "recover-b-only"=>{let s=ManagedSession::open(&b).unwrap();s.fixture_recover_pending_only().unwrap();serde_json::json!({"recovered":true})},
@@ -653,7 +654,7 @@ fn worker(r:&Path,mode:&str)->serde_json::Value{let o=Command::new(std::env::cur
  let physical=own_inventory(&r.join("repo/logical"));assert_eq!(worker(&r,"sync-a")["uploaded"],1);assert_eq!(own_inventory(&r.join("repo/logical")),physical);
  let outbox=rusqlite::Connection::open(ai.join("index.sqlite")).unwrap();let n:i64=outbox.query_row("SELECT count(*) FROM upload_outbox",[],|r|r.get(0)).unwrap();assert_eq!(n,0);drop(outbox);
  let bi=r.join("workspace-b/.cloudsync-managed-state");worker(&r,"interrupt-b");assert!(!b.exists());let pending=rusqlite::Connection::open(bi.join("index.sqlite")).unwrap();let count:i64=pending.query_row("SELECT count(*) FROM pending",[],|r|r.get(0)).unwrap();assert_eq!(count,1);drop(pending);
- assert_eq!(worker(&r,"recover-b-only")["recovered"],true);assert_eq!(fs::read(&b).unwrap(),first);let archive_path=fs::read_dir(bi.join("history")).unwrap().next().unwrap().unwrap().path();assert_eq!(fs::read(&archive_path).unwrap(),first);write_owned(&b,b"local edit after independent recovery").unwrap();assert_eq!(fs::read(&archive_path).unwrap(),first);write_owned(&b,&first).unwrap();
+ assert_eq!(worker(&r,"recover-b-only")["recovered"],true);assert_eq!(fs::read(&b).unwrap(),first);assert_eq!(fs::read_dir(bi.join("history")).unwrap().count(),0);write_owned(&b,b"local edit after independent recovery").unwrap();assert_eq!(fs::read_dir(bi.join("history")).unwrap().count(),0);write_owned(&b,&first).unwrap();
  let repaired=worker(&r,"sync-b");assert_eq!(repaired["local_updates"],1);assert_eq!(fs::read(&b).unwrap(),updated);
  let pending=rusqlite::Connection::open(bi.join("index.sqlite")).unwrap();let count:i64=pending.query_row("SELECT count(*) FROM pending",[],|r|r.get(0)).unwrap();assert_eq!(count,0);drop(pending);
  let history:Vec<_>=fs::read_dir(bi.join("history")).unwrap().map(|e|fs::read(e.unwrap().path()).unwrap()).collect();assert!(history.iter().any(|b|b==&first));
@@ -812,7 +813,7 @@ fn managed_sync_legacy_recipe_absent_without_candidate_holds(){check_legacy_reci
  // Legacy journal compatibility: modified older installations may contain a
  // moved-inode history. Reject aliased or reparse archive reads without touching it.
  write_owned(&a,third).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"interrupt-legacy-b");assert!(!b.exists());let legacy=fs::read_dir(&history).unwrap().map(|e|e.unwrap().path()).find(|p|fs::read(p).unwrap()==second).unwrap();let legacy_acl=managed_local_security::acl_fingerprint(&legacy).unwrap();fs::hard_link(&legacy,&alias).unwrap();assert!(managed_local_security::private_archive_locked(&legacy).is_err());let result=worker(&r,"sync-b");assert!(result["conflicts"].as_array().unwrap().iter().any(|p|p=="course/file.txt"));assert!(!b.exists());assert_eq!(fs::read(&alias).unwrap(),second);assert_eq!(fs::read(&legacy).unwrap(),second);fs::remove_file(&alias).unwrap();
- let held=history.join("fixture-held-original.bin");fs::rename(&legacy,&held).unwrap();match std::os::windows::fs::symlink_file(&held,&legacy){Ok(())=>{assert!(managed_local_security::private_archive_locked(&legacy).is_err());let result=worker(&r,"sync-b");assert!(result["conflicts"].as_array().unwrap().iter().any(|p|p=="course/file.txt"));assert!(!b.exists());assert_eq!(fs::read(&held).unwrap(),second);fs::remove_file(&legacy).unwrap();println!("MANAGED_LEGACY_REPARSE_REAL=blocked")},Err(e)=>{println!("MANAGED_LEGACY_REPARSE_NA={:?}",e.kind());assert!(!legacy.exists())}}fs::rename(&held,&legacy).unwrap();assert_eq!(managed_local_security::acl_fingerprint(&legacy).unwrap(),legacy_acl);worker(&r,"recover-b-only");assert_eq!(fs::read(&b).unwrap(),second);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),legacy_acl);let snap=own_inventory(&history);write_owned(&b,b"restored edited private bytes").unwrap();assert_eq!(own_inventory(&history),snap);write_owned(&b,second).unwrap();assert_eq!(worker(&r,"sync-b")["local_updates"],1);assert_eq!(fs::read(&b).unwrap(),third);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),legacy_acl);println!("MANAGED_PRIVATE_HISTORY_REAL root={}",r.display());
+ let held=history.join("fixture-held-original.bin");fs::rename(&legacy,&held).unwrap();match std::os::windows::fs::symlink_file(&held,&legacy){Ok(())=>{assert!(managed_local_security::private_archive_locked(&legacy).is_err());let result=worker(&r,"sync-b");assert!(result["conflicts"].as_array().unwrap().iter().any(|p|p=="course/file.txt"));assert!(!b.exists());assert_eq!(fs::read(&held).unwrap(),second);fs::remove_file(&legacy).unwrap();println!("MANAGED_LEGACY_REPARSE_REAL=blocked")},Err(e)=>{println!("MANAGED_LEGACY_REPARSE_NA={:?}",e.kind());assert!(!legacy.exists())}}fs::rename(&held,&legacy).unwrap();assert_eq!(managed_local_security::acl_fingerprint(&legacy).unwrap(),legacy_acl);let held_result=worker(&r,"sync-b");assert!(held_result["conflicts"].as_array().unwrap().iter().any(|p|p=="course/file.txt"));assert!(!b.exists());assert_eq!(fs::read(&legacy).unwrap(),second);crate::moves::rename_no_replace(&legacy,&b).unwrap();worker(&r,"recover-b-only");assert_eq!(fs::read(&b).unwrap(),second);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),legacy_acl);let snap=own_inventory(&history);write_owned(&b,b"restored edited private bytes").unwrap();assert_eq!(own_inventory(&history),snap);write_owned(&b,second).unwrap();assert_eq!(worker(&r,"sync-b")["local_updates"],1);assert_eq!(fs::read(&b).unwrap(),third);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),legacy_acl);println!("MANAGED_PRIVATE_HISTORY_REAL root={}",r.display());
 }
 #[test]fn managed_private_unprotected_acl_preserves_exact_inherited_descriptor(){
  let mut nonce=[0u8;8];getrandom::fill(&mut nonce).unwrap();let r=std::env::temp_dir().join(format!("dot-cs-managed-sync-{}-{:x}",std::process::id(),u64::from_le_bytes(nonce)));fs::create_dir(&r).unwrap();managed_local_security::create_private(&r.join("workspace-a")).unwrap();fs::create_dir(r.join("workspace-b")).unwrap();worker(&r,"init-a");worker(&r,"attach-b");let a=r.join("workspace-a/original.txt");let b=r.join("workspace-b/original.txt");write_owned(&a,b"private inherited original").unwrap();let acl=managed_local_security::acl_fingerprint(&a).unwrap();{let f=managed_local_security::private_archive_locked(&a).unwrap();assert!(!managed_local_security::acl_is_protected(&f).unwrap());}assert_eq!(worker(&r,"sync-a")["uploaded"],1);assert_eq!(worker(&r,"sync-b")["downloaded"],1);write_owned(&b,b"remote updated private inherited").unwrap();assert_eq!(worker(&r,"sync-b")["uploaded"],1);let result=worker(&r,"sync-a");assert_eq!(result["local_updates"],1);assert_eq!(fs::read(&a).unwrap(),fs::read(&b).unwrap());assert_eq!(managed_local_security::acl_fingerprint(&a).unwrap(),acl);let history=r.join("workspace-a/.cloudsync-managed-state/history");let old=fs::read_dir(&history).unwrap().next().unwrap().unwrap().path();{let _locked=managed_local_security::private_archive_locked(&old).unwrap();}assert_eq!(fs::read(&old).unwrap(),b"private inherited original");println!("MANAGED_PRIVATE_INHERITED_REAL root={}",r.display());
@@ -843,14 +844,14 @@ fn managed_sync_legacy_recipe_absent_without_candidate_holds(){check_legacy_reci
    let result=worker(&r,mode);assert_eq!(result["local_updates"],0);assert_eq!(result["uploaded"],0);assert!(result["deferred"].as_array().unwrap().iter().any(|x|x=="course/file.txt"));assert!(!result["conflicts"].as_array().unwrap().iter().any(|x|x=="course/file.txt"));
    let held=inspect();assert_eq!(held.0,baseline);assert_eq!(held.1.len(),1);let row:serde_json::Value=serde_json::from_str(&held.1[0]).unwrap();assert_eq!(row["path"],"course/file.txt");assert_eq!(row["acl"]["original_id"],old_id);assert_eq!(row["acl"]["fingerprint"],acl);let stage_id=row["acl"]["stage_id"].as_str().unwrap();assert_ne!(stage_id,old_id);let op=row["op"].as_str().unwrap();let stage=b.parent().unwrap().join(format!(".cloudsync-managed-stage-{op}.tmp"));let q=b.parent().unwrap().join(format!(".cloudsync-managed-quarantine-{op}.tmp"));
    assert_eq!(managed_local_security::identity(&q,false).unwrap(),old_id);assert_eq!(managed_local_security::acl_fingerprint(&q).unwrap(),acl);assert_eq!(fs::read(&q).unwrap(),first);
-   let history=r.join("workspace-b/.cloudsync-managed-state/history");let archives:Vec<_>=fs::read_dir(&history).unwrap().map(|e|e.unwrap().path()).collect();assert_eq!(archives.len(),1);assert_eq!(fs::read(&archives[0]).unwrap(),first);let hid=managed_local_security::identity(&archives[0],false).unwrap();assert_ne!(hid,old_id);assert_ne!(hid,stage_id);let history_before=own_inventory(&history);
+   let history=r.join("workspace-b/.cloudsync-managed-state/history");let archives:Vec<_>=fs::read_dir(&history).unwrap().map(|e|e.unwrap().path()).collect();assert_eq!(archives.len(),0);let history_before=own_inventory(&history);
    if published{assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(fs::read(&b).unwrap(),newer);assert_eq!(fs::symlink_metadata(&stage).unwrap_err().kind(),std::io::ErrorKind::NotFound);}else{assert_eq!(fs::symlink_metadata(&b).unwrap_err().kind(),std::io::ErrorKind::NotFound);assert_eq!(managed_local_security::identity(&stage,false).unwrap(),stage_id);assert_eq!(managed_local_security::acl_fingerprint(&stage).unwrap(),acl);assert_eq!(fs::read(&stage).unwrap(),newer);}
    assert_eq!(own_inventory(&r.join("repo/logical")),objects);assert_eq!(worker(&r,"list-a")["profile"]["generation"],gen);assert_eq!(inspect(),held);
    if recovery_fault{
     assert!(!published);let result=worker(&r,"unknown-recovery-restore-b");for field in ["uploaded","downloaded","local_updates"]{assert_eq!(result[field],0);}assert!(result["deferred"].as_array().unwrap().iter().any(|x|x=="course/file.txt"));assert!(!result["conflicts"].as_array().unwrap().iter().any(|x|x=="course/file.txt"));
-    assert_eq!(managed_local_security::identity(&b,false).unwrap(),old_id);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(fs::read(&b).unwrap(),first);assert_eq!(fs::symlink_metadata(&q).unwrap_err().kind(),std::io::ErrorKind::NotFound);assert_eq!(managed_local_security::identity(&stage,false).unwrap(),stage_id);assert_eq!(managed_local_security::acl_fingerprint(&stage).unwrap(),acl);assert_eq!(fs::read(&stage).unwrap(),newer);assert_eq!(inspect(),held);assert_eq!(own_inventory(&history),history_before);assert_eq!(managed_local_security::identity(&archives[0],false).unwrap(),hid);assert_eq!(worker(&r,"list-a")["profile"]["generation"],gen);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
+    assert_eq!(managed_local_security::identity(&b,false).unwrap(),old_id);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(fs::read(&b).unwrap(),first);assert_eq!(fs::symlink_metadata(&q).unwrap_err().kind(),std::io::ErrorKind::NotFound);assert_eq!(managed_local_security::identity(&stage,false).unwrap(),stage_id);assert_eq!(managed_local_security::acl_fingerprint(&stage).unwrap(),acl);assert_eq!(fs::read(&stage).unwrap(),newer);assert_eq!(inspect(),held);assert_eq!(own_inventory(&history),history_before);assert_eq!(worker(&r,"list-a")["profile"]["generation"],gen);assert_eq!(own_inventory(&r.join("repo/logical")),objects);
    }
-   assert_eq!(worker(&r,"recover-b-only")["recovered"],true);assert!(inspect().1.is_empty());assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);assert_eq!(own_inventory(&history),history_before);assert_eq!(managed_local_security::identity(&archives[0],false).unwrap(),hid);
+   assert_eq!(worker(&r,"recover-b-only")["recovered"],true);assert!(inspect().1.is_empty());assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);if published{let archived=history.join(format!("{op}.bin"));assert_eq!(managed_local_security::identity(&archived,false).unwrap(),old_id);assert_eq!(fs::read(&archived).unwrap(),first);}else{assert_eq!(own_inventory(&history),history_before);}
    if recovery_fault{assert_eq!(fs::symlink_metadata(&stage).unwrap_err().kind(),std::io::ErrorKind::NotFound);assert_eq!(fs::symlink_metadata(&q).unwrap_err().kind(),std::io::ErrorKind::NotFound);}
    if published{assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);assert_eq!(fs::read(&b).unwrap(),newer);assert_eq!(inspect().0,(blake3::hash(&newer).to_hex().to_string(),newer.len() as i64,Some(stage_id.to_owned())));}else{assert_eq!(managed_local_security::identity(&b,false).unwrap(),old_id);assert_eq!(fs::read(&b).unwrap(),first);assert_eq!(inspect().0,baseline);assert_eq!(worker(&r,"sync-b")["local_updates"],1);assert_eq!(fs::read(&b).unwrap(),newer);}
    let final_state=inspect();assert!(final_state.1.is_empty());assert_eq!(final_state.0.0,blake3::hash(&newer).to_hex().to_string());assert_eq!(final_state.0.1,newer.len() as i64);let final_id=managed_local_security::identity(&b,false).unwrap();assert_eq!(final_state.0.2.as_deref(),Some(final_id.as_str()));let final_history=own_inventory(&history);assert!(history_before.iter().all(|x|final_history.contains(x)));let final_history_ids:Vec<_>=final_history.iter().map(|(p,_)|managed_local_security::identity(Path::new(p),false).unwrap()).collect();let again=worker(&r,"sync-b");for field in ["uploaded","downloaded","local_updates"]{assert_eq!(again[field],0);}for field in ["conflicts","deferred"]{assert!(!again[field].as_array().unwrap().iter().any(|x|x=="course/file.txt"));}assert_eq!(worker(&r,"list-a")["profile"]["generation"],gen);assert_eq!(own_inventory(&r.join("repo/logical")),objects);assert_eq!(inspect(),final_state);assert_eq!(managed_local_security::identity(&b,false).unwrap(),final_id);assert_eq!(fs::read(&b).unwrap(),newer);assert_eq!(own_inventory(&history),final_history);assert_eq!(final_history.iter().map(|(p,_)|managed_local_security::identity(Path::new(p),false).unwrap()).collect::<Vec<_>>(),final_history_ids);
@@ -948,41 +949,23 @@ fn managed_sync_held_ack_same_bytes_different_file_id_race(){
   assert_eq!(managed_local_security::identity(&quarantine,false).unwrap(),old_id);
   assert_eq!(managed_local_security::acl_fingerprint(&quarantine).unwrap(),acl);assert_eq!(fs::read(&quarantine).unwrap(),old);
   let history=r.join("workspace-b/.cloudsync-managed-state/history");let archives:Vec<_>=fs::read_dir(&history).unwrap().map(|e|e.unwrap().path()).collect();
-  assert_eq!(archives.len(),1);assert_eq!(fs::read(&archives[0]).unwrap(),old);
-  let history_id=managed_local_security::identity(&archives[0],false).unwrap();assert_ne!(history_id,old_id);assert_ne!(history_id,stage_id);
-  let history_before=own_inventory(&history);
+  assert_eq!(archives.len(),0);let history_before=own_inventory(&history);
   let receipt=worker(&r,if before{"held-ack-race-before-b"}else{"held-ack-race-after-b"});
   assert_eq!(receipt["before"],before);assert_eq!(receipt["expected_id"],stage_id);
-  let candidate_id=receipt["candidate_id"].as_str().unwrap();assert_ne!(candidate_id,stage_id);assert_ne!(candidate_id,old_id);assert_ne!(candidate_id,history_id);
+  let candidate_id=receipt["candidate_id"].as_str().unwrap();assert_ne!(candidate_id,stage_id);assert_ne!(candidate_id,old_id);
   let retained=r.join("ack-race-retained.bin");let candidate=r.join("ack-race-candidate.bin");
-  let absent=|p:&Path|assert_eq!(fs::symlink_metadata(p).unwrap_err().kind(),std::io::ErrorKind::NotFound);
-  assert_eq!(own_inventory(&history),history_before);assert_eq!(managed_local_security::identity(&archives[0],false).unwrap(),history_id);
-  assert_eq!(fs::read(&archives[0]).unwrap(),old);assert_eq!(fs::read(&b).unwrap(),new);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);
-  absent(&stage);
-  if before{
-   assert_eq!(inspect(),held,"different-generation acknowledgement altered baseline/pending");
-   assert_eq!(managed_local_security::identity(&b,false).unwrap(),candidate_id);
-   assert_eq!(managed_local_security::identity(&retained,false).unwrap(),stage_id);
-   assert_eq!(managed_local_security::acl_fingerprint(&retained).unwrap(),acl);assert_eq!(fs::read(&retained).unwrap(),new);
-   assert_eq!(managed_local_security::identity(&quarantine,false).unwrap(),old_id);
-   assert_eq!(managed_local_security::acl_fingerprint(&quarantine).unwrap(),acl);assert_eq!(fs::read(&quarantine).unwrap(),old);
-   absent(&candidate);
-  }else{
-   let final_state=inspect();assert!(final_state.1.is_empty());assert_eq!(final_state.0,(blake3::hash(&new).to_hex().to_string(),new.len() as i64,Some(stage_id.to_owned())));
-   assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);
-   absent(&retained);absent(&quarantine);
-   assert_eq!(managed_local_security::identity(&candidate,false).unwrap(),candidate_id);assert_eq!(fs::read(&candidate).unwrap(),new);assert_eq!(managed_local_security::acl_fingerprint(&candidate).unwrap(),acl);
-   let again=worker(&r,"sync-b");
-   for field in ["uploaded","downloaded","local_updates"]{assert_eq!(again[field],0);}
-   for field in ["conflicts","deferred"]{assert!(again[field].as_array().unwrap().is_empty());}
-   assert_eq!(inspect(),final_state);assert_eq!(managed_local_security::identity(&b,false).unwrap(),stage_id);
-   assert_eq!(own_inventory(&history),history_before);assert_eq!(managed_local_security::identity(&archives[0],false).unwrap(),history_id);
-  }
+  assert_eq!(inspect(),held,"different-generation acknowledgement altered baseline/pending");
+  assert_eq!(own_inventory(&history),history_before);assert_eq!(fs::read(&b).unwrap(),new);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),acl);
+  assert_eq!(managed_local_security::identity(&b,false).unwrap(),candidate_id);
+  assert_eq!(managed_local_security::identity(&retained,false).unwrap(),stage_id);
+  assert_eq!(fs::read(&retained).unwrap(),new);
+  assert_eq!(managed_local_security::identity(&quarantine,false).unwrap(),old_id);assert_eq!(fs::read(&quarantine).unwrap(),old);
+  assert_eq!(managed_local_security::acl_fingerprint(&quarantine).unwrap(),acl);assert!(!stage.exists()&&!candidate.exists());
   assert_eq!(worker(&r,"list-a")["profile"]["generation"],generation);
   assert_eq!(own_inventory(&r.join("repo/logical")),objects);
   println!("MANAGED_HELD_ACK_RACE_CASE={before} owned_root={}",r.display());
  }
- println!("MANAGED_HELD_ACK_RACE_PASS cases=2 different_generation_rejected=1 sharing_violation=1 no_real_provider=true");
+ println!("MANAGED_HELD_ACK_RACE_PASS cases=2 different_generation_rejected=2 shared_rename_permitted=2 no_real_provider=true");
 }
 
 #[test]
@@ -1146,3 +1129,46 @@ fn managed_sync_cold_preview_wire_result_and_readiness(){
  assert_eq!(fresh["list"],before);
  assert_eq!(own_inventory(&r.join("repo/logical")),objects);
 }
+
+ #[test]
+ fn managed_history_move_real_phase_matrix_no_copy(){
+  for(mode,phase)in [("history-before-old-b","Planned"),("unknown-old-moved-b","Planned"),("unknown-new-published-b","PublishDispatched"),("history-after-acl-b","NewVerified"),("history-after-archive-b","NewVerified")]{
+   let r=fixture_root(true);worker(&r,"init-a");
+   let a=r.join("workspace-a/course/file.txt");let b=r.join("workspace-b/course/file.txt");fs::create_dir(a.parent().unwrap()).unwrap();
+   let old=bytes("history physical old",8195);let new=bytes("history physical new",8201);write_owned(&a,&old).unwrap();
+   assert_eq!(worker(&r,"sync-a")["uploaded"],1);worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);
+   let old_id=managed_local_security::identity(&b,false).unwrap();
+   let old_native=managed_local_security::full_file_identity_handle(&std::fs::File::open(&b).unwrap()).unwrap();
+   let old_acl=managed_local_security::acl_fingerprint(&b).unwrap();
+   let index=r.join("workspace-b/.cloudsync-managed-state/index.sqlite");
+   let inspect=||{let db=rusqlite::Connection::open(&index).unwrap();let baseline:String=db.query_row("SELECT digest FROM baseline WHERE path='course/file.txt'",[],|x|x.get(0)).unwrap();let rows:Vec<String>=db.prepare("SELECT body FROM pending").unwrap().query_map([],|x|x.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();(baseline,rows)};
+   let baseline=inspect().0;write_owned(&a,&new).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
+   let report=worker(&r,mode);assert_eq!(report["local_updates"],0);
+   let(baseline_after,rows)=inspect();assert_eq!(baseline_after,baseline);assert_eq!(rows.len(),1);
+   let row:serde_json::Value=serde_json::from_str(&rows[0]).unwrap();let plan=&row["acl"]["history_move"];
+   assert_eq!(plan["phase"],phase);assert_eq!(plan["old_full_id"],old_native);
+   let new_id=row["acl"]["stage_id"].as_str().unwrap();assert_ne!(old_id,new_id);
+   let op=row["op"].as_str().unwrap();let stage=b.parent().unwrap().join(format!(".cloudsync-managed-stage-{op}.tmp"));let q=b.parent().unwrap().join(format!(".cloudsync-managed-quarantine-{op}.tmp"));
+   let history=r.join("workspace-b/.cloudsync-managed-state/history");let archive=history.join(format!("{op}.bin"));
+   let old_location=if mode=="history-before-old-b"{&b}else if mode=="history-after-archive-b"{&archive}else{&q};
+   assert_eq!(managed_local_security::identity(old_location,false).unwrap(),old_id);
+   assert_eq!(managed_local_security::full_file_identity_handle(&std::fs::File::open(old_location).unwrap()).unwrap(),old_native);
+   assert_eq!(fs::read(old_location).unwrap(),old);
+   let expected_old_acl=if mode=="history-after-acl-b"||mode=="history-after-archive-b"{plan["acl"]["archive_acl"].as_str().unwrap()}else{old_acl.as_str()};
+   assert_eq!(managed_local_security::acl_fingerprint(old_location).unwrap(),expected_old_acl);
+   let new_location=if phase=="Planned"{&stage}else{&b};assert_eq!(managed_local_security::identity(new_location,false).unwrap(),new_id);assert_eq!(fs::read(new_location).unwrap(),new);
+   assert_eq!(fs::read_dir(&history).unwrap().count(),if mode=="history-after-archive-b"{1}else{0});
+   assert_eq!(worker(&r,"recover-b-only")["recovered"],true);
+   assert!(inspect().1.is_empty());assert!(!stage.exists()&&!q.exists());
+   if phase=="Planned"{
+    assert_eq!(inspect().0,baseline);assert_eq!(fs::read(&b).unwrap(),old);assert_eq!(managed_local_security::identity(&b,false).unwrap(),old_id);assert_eq!(managed_local_security::acl_fingerprint(&b).unwrap(),old_acl);assert_eq!(fs::read_dir(&history).unwrap().count(),0);
+   }else{
+    assert_eq!(inspect().0,blake3::hash(&new).to_hex().to_string());assert_eq!(fs::read(&b).unwrap(),new);assert_eq!(managed_local_security::identity(&b,false).unwrap(),new_id);
+    assert_eq!(fs::read(&archive).unwrap(),old);assert_eq!(managed_local_security::identity(&archive,false).unwrap(),old_id);
+    assert_eq!(managed_local_security::full_file_identity_handle(&std::fs::File::open(&archive).unwrap()).unwrap(),old_native);
+    let lock=managed_local_security::private_archive_locked(&archive).unwrap();assert!(managed_local_security::acl_is_protected(&lock).unwrap());drop(lock);
+    assert_eq!(fs::read_dir(&history).unwrap().count(),1);
+   }
+   println!("MANAGED_HISTORY_MOVE_PHASE {mode} old={old_native} root={}",r.display());
+  }
+ }

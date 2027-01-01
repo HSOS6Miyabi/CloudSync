@@ -14,21 +14,23 @@ pub(crate) struct ItemKey{pub root:Digest,pub item:Digest,pub physical:Digest}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub(crate) enum PositiveBadge{
  Failure{cause:Digest},Conflict{cause:Digest},
+ WaitingUpload{cause:Digest},ResolvedWaitingUpload{proof:Digest},
  // Positive owner's proof that both typed ID2 causes are absent for this
  // exact current item. Not a missing record, native flags or an ACK/clear.
  KnownAbsent{proof:Digest},
 }
 impl PositiveBadge{
  fn valid(self)->bool{match self{
-  Self::Failure{cause}|Self::Conflict{cause}=>cause!=[0;32],
-  Self::KnownAbsent{proof}=>proof!=[0;32],
+  Self::Failure{cause}|Self::Conflict{cause}|Self::WaitingUpload{cause}=>cause!=[0;32],
+  Self::KnownAbsent{proof}|Self::ResolvedWaitingUpload{proof}=>proof!=[0;32],
  }}
  fn can_follow(self,prior:Self)->bool{
   // A downgrade requires an independently qualified exact ID2 resolution.
   // Even verified current absence cannot clear previously published ID2.
   !matches!((prior,self),
    (Self::Failure{..},Self::Conflict{..})|
-   (Self::Failure{..}|Self::Conflict{..},Self::KnownAbsent{..}))
+   (Self::Failure{..}|Self::Conflict{..},Self::KnownAbsent{..}|Self::WaitingUpload{..}|Self::ResolvedWaitingUpload{..})|
+   (Self::WaitingUpload{..},Self::KnownAbsent{..}))
  }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -96,7 +98,8 @@ impl FullVector{
   match self.item.badge{
    PositiveBadge::Failure{..}=>result.push((2,232)),
    PositiveBadge::Conflict{..}=>result.push((2,233)),
-   PositiveBadge::KnownAbsent{..}=>{},
+   PositiveBadge::WaitingUpload{..}=>result.push((2,239)),
+   PositiveBadge::KnownAbsent{..}|PositiveBadge::ResolvedWaitingUpload{..}=>{},
   }
   result.extend(self.policy.glyphs().into_iter().map(|g|(g.property_id,g.resource_id)));Some(result)
  }
@@ -504,6 +507,14 @@ pub(crate) fn authorize_v2_same_semantics_republish(
   assert_eq!(failure.resources().unwrap()[1],(2,232));
   assert!(positive(healthy,healthy)&&positive(conflict,healthy)&&positive(failure,healthy));
   assert!(!positive(healthy,conflict)&&!positive(healthy,failure)&&!positive(conflict,failure));
+  let waiting=FullVector{item:JointItem{badge:PositiveBadge::WaitingUpload{cause:[22;32]},..i},..healthy};
+  let resolved=FullVector{item:JointItem{badge:PositiveBadge::ResolvedWaitingUpload{proof:[23;32]},..i},..healthy};
+  assert_eq!(waiting.resources().unwrap()[1],(2,239));
+  assert_eq!(resolved.resources(),healthy.resources());
+  assert!(positive(waiting,healthy)&&positive(resolved,waiting));
+  assert!(positive(failure,waiting)&&positive(conflict,waiting));
+  assert!(!positive(waiting,failure)&&!positive(waiting,conflict));
+  assert!(!positive(resolved,failure)&&!positive(resolved,conflict)&&!positive(healthy,waiting));
   // Badge absence does not change scope or processor clear guards.
   let excluded=FullVector{item:JointItem{scope_epoch:2,excluded:true,..healthy.item},policy:p,presentation_revision:DISPLAY_PRESENTATION_REVISION};
   let fewer=FullVector{policy:VerifiedPolicyGlyphState{mask:7,..p},..healthy};

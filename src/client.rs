@@ -277,7 +277,7 @@ fn read_native_preview_metadata(reader:impl std::io::Read)->Result<NativeIndexed
 }
 
 #[derive(Clone,Debug)]
-enum JointDiagKind{Conflict(String),Failure(String)}
+enum JointDiagKind{Conflict(String),Failure(String),WaitingUpload,ResolvedWaitingUpload}
 
 #[derive(Clone,Debug)]
 struct JointDiagnostic{kind:JointDiagKind,physical:Option<String>}
@@ -339,6 +339,8 @@ fn joint_badge_for_observation(record:Option<&JointDiagnostic>,current:Option<&s
         Some(record) if record.matches_id(current)=>Some(match &record.kind{
             JointDiagKind::Failure(c)=>Badge::Failure(c.clone()),
             JointDiagKind::Conflict(c)=>Badge::Conflict(c.clone()),
+            JointDiagKind::WaitingUpload=>Badge::WaitingUpload,
+            JointDiagKind::ResolvedWaitingUpload=>Badge::ResolvedWaitingUpload,
         }),
         Some(_)=>None,
     }
@@ -606,6 +608,25 @@ fn is_permanent_sync_error(err:&anyhow::Error)->bool{
     }
     false
 }
+fn is_upload_source_busy(err:&anyhow::Error)->bool{
+    err.chain().any(|cause|matches!(cause.downcast_ref::<crate::upload_source::UploadSourceError>(),Some(crate::upload_source::UploadSourceError::Busy)))
+}
+fn only_source_deferred(err:&anyhow::Error)->bool{
+    if let Some(batch)=err.downcast_ref::<SyncFailures>(){
+        !batch.failures.is_empty()&&batch.errors().all(|(_,cause)|crate::upload_source::is_deferred(cause.as_ref()))
+    }else{crate::upload_source::is_deferred(err.as_ref())}
+}
+#[cfg(test)]
+#[test]
+fn source_deferred_batch_does_not_hide_real_failure(){
+    use crate::upload_source::UploadSourceError;
+    let busy=anyhow::Error::new(UploadSourceError::Busy);
+    assert!(only_source_deferred(&busy));
+    let deferred=anyhow::Error::new(SyncFailures{failures:vec![("a".into(),busy),("b".into(),UploadSourceError::Changed.into())]});
+    assert!(only_source_deferred(&deferred));
+    let mixed=anyhow::Error::new(SyncFailures{failures:vec![("a".into(),UploadSourceError::Busy.into()),("b".into(),anyhow::anyhow!("remote commit unknown"))]});
+    assert!(!only_source_deferred(&mixed));
+}
 
 pub struct Client{
     review:crate::sync_decision::Review,
@@ -677,7 +698,7 @@ impl Client{
         if let Some(v)=old{ensure!(v==endpoint,"state belongs to another server");}else{db.db.execute("INSERT INTO meta VALUES ('endpoint',?1)",[&endpoint])?;}
         let id=db.epoch()?;
         #[cfg(windows)]
-        let want_joint=cloud&&crate::cloud::load_verified_explorer_processor_policy(&w.state).ok().flatten().is_some();
+        let want_joint=cloud&&crate::managed_local_profile::processor_policy_control::load_workspace_policy_for_bound_owner(&w.root,&w.state)?.is_some();
         #[cfg(not(windows))]
         let want_joint=false;
         let provider=if cloud{
@@ -1232,7 +1253,7 @@ impl Client{
         if self.cloud.is_none() || !crate::cloud::owned_root(&self.w.root)?{return Ok(());}
         self.w.verify()?;
         let mark=|name:&str|->Result<()>{
-            if !valid_path(name)||self.exclusions.excludes(name){return Ok(());}
+            if !valid_path(name)||self.exclusions.excludes(name)||crate::clientdb::source_deferral_related(&self.db,name)?{return Ok(());}
             let local=crate::clientdb::entry(&self.db.db,2,name)?;
             if local.kind!="dir"||local.file_key.is_empty(){return Ok(());}
             let base=crate::clientdb::entry(&self.db.db,0,name)?;
@@ -1473,7 +1494,7 @@ impl Client{
         let scope_changed=d::configure_rules(&self.db,&self.exclusions)?;
         let mode=if scope_changed{Scan::Full(true)}else{mode};
         let resume=resume&&!scope_changed;
-        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&!d::cache_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
+        if matches!(mode,Scan::Unchanged)&&resume&&self.db.pending()?.is_none()&&!d::has_pending(&self.db)?&&!d::source_deferrals(&self.db)?&&!d::cache_pending(&self.db)?&&crate::journal::idle(&self.w,&self.db)?{
             if let Some((epoch,seq,count,bytes))=&self.idle{
                 self.w.verify()?;
                 let p:Page=self.get("/v1/changes",&[("epoch",epoch.clone()),("after",seq.to_string())])?;
@@ -1499,16 +1520,16 @@ impl Client{
         let sparse_feedback=had_idle_checkpoint&&!matches!(mode,Scan::Full(_));
         let scrub=matches!(mode,Scan::Full(true));
         if let Some(c)=&self.cloud{if let Err(e)=c.service_policy(&self.w,&mode,&self.exclusions,&self.db){if let Some(o)=observer{o.invalidate();}return Err(e);}}
-        if let Err(e)=d::observe_filtered(&self.w,&self.db,mode,&self.exclusions){
-            if let Some(o)=observer{o.invalidate();}return Err(e);
-        }
+        let mut scan_deferred=match d::observe_filtered_deferred(&self.w,&self.db,mode,&self.exclusions){
+            Ok(held)=>held,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}
+        };
         crate::journal::save(&self.db,cursor.as_ref())?;
-        if scope_changed{d::finish_rules_scan(&self.db)?;}
+        if scope_changed&&!d::source_deferrals(&self.db)?{d::finish_rules_scan(&self.db)?;}
         if scrub{crate::catalog::prune(&self.db.db)?;crate::storage::cleanup_client(&self.w,&self.db,&crate::storage::Policy::default())?;}
         let (epoch,seq)=self.fetch_index()?;
         if d::recovery_scan_pending(&self.db)?{
-            d::observe_filtered(&self.w,&self.db,Scan::Full(true),&self.exclusions)?;
-            d::finish_recovery_scan(&self.db)?;
+            scan_deferred=d::observe_filtered_deferred(&self.w,&self.db,Scan::Full(true),&self.exclusions)?;
+            if !d::source_deferrals(&self.db)?{d::finish_recovery_scan(&self.db)?;}
         }
         let (epoch,seq)=match self.reconcile_moves_indexed(epoch,seq){
             Ok(v)=>v,Err(e)=>{if let Some(o)=observer{o.invalidate();}return Err(e);}
@@ -1533,7 +1554,27 @@ impl Client{
         }
         let _batch_reset=BatchProgressReset{slot:self.cloud_progress.clone()};
         let mut files=transfer::FileBatches::default();
-        let mut errors=Vec::new();let mut started=false;let mut advisory_pass=None;let mut interrupted=false;
+        // Re-observe a current ordinary leaf before attaching the exclusive
+        // sharing-conflict badge. A scan failure alone is not proof that a
+        // subsequently replaced pathname belongs to that same file.
+        if self.cloud.is_some(){
+            for (rel,error) in &scan_deferred{
+                if !matches!(error,crate::upload_source::UploadSourceError::Busy){continue}
+                let Ok(path)=self.w.path(rel)else{continue};
+                let Some(id)=current_joint_file_id(&self.w,rel)else{continue};
+                if !matches!(crate::upload_source::StableUploadSource::open(&path),Err(crate::upload_source::UploadSourceError::Busy)){continue}
+                let diagnostic=JointDiagnostic::at_event(JointDiagKind::WaitingUpload,&id,current_joint_file_id(&self.w,rel));
+                if diagnostic.physical.is_none(){continue}
+                if let Ok(mut map)=self.joint_diagnostics.lock(){
+                    if !map.get(rel).is_some_and(|r|r.matches_id(Some(&id))&&matches!(&r.kind,JointDiagKind::Failure(_)|JointDiagKind::Conflict(_))){
+                        insert_joint_diagnostic_bounded(&mut map,rel.clone(),diagnostic,MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
+                    }
+                }
+            }
+        }
+        let mut errors=scan_deferred.into_iter().map(|(path,error)|(path,anyhow::Error::new(error))).collect::<Vec<_>>();
+        if errors.is_empty()&&d::source_deferrals(&self.db)?{errors.push((String::new(),crate::upload_source::UploadSourceError::Unknown("source scan deferred".into()).into()));}
+        let mut started=false;let mut advisory_pass=None;let mut interrupted=false;
         #[cfg(windows)]
         let mut pushed_paths=BTreeSet::<String>::new();
         loop{
@@ -1591,7 +1632,18 @@ impl Client{
                 match outcome{
                     Err(e)=>{
                         if is_watch_interrupted(&e){interrupted=true;break;}
-                        if self.cloud.is_some()&&is_permanent_sync_error(&e){
+                        if self.cloud.is_some()&&is_upload_source_busy(&e){
+                            if let Ok(mut map)=self.joint_diagnostics.lock(){
+                                let current=current_joint_file_id(&self.w,&p);
+                                let diagnostic=JointDiagnostic::at_event(JointDiagKind::WaitingUpload,&observed_file_key,current);
+                                if diagnostic.physical.is_some(){crate::upload_source::mark_waiting(&self.w.root.join(&p));}
+                                // Waiting is a transient cause and must never
+                                // displace a previously qualified terminal issue.
+                                if diagnostic.physical.is_some()&&!map.get(&p).is_some_and(|r|r.matches_id(diagnostic.physical.as_deref())&&matches!(&r.kind,JointDiagKind::Failure(_)|JointDiagKind::Conflict(_))){
+                                    insert_joint_diagnostic_bounded(&mut map,p.clone(),diagnostic,MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
+                                }
+                            }
+                        }else if self.cloud.is_some()&&is_permanent_sync_error(&e){
                             if let Ok(mut map)=self.joint_diagnostics.lock(){
                                 insert_joint_diagnostic_bounded(&mut map,p.clone(),JointDiagnostic::at_event(JointDiagKind::Failure(format!("{e}")),&observed_file_key,current_joint_file_id(&self.w,&p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                             }
@@ -1613,8 +1665,12 @@ impl Client{
                         if let Ok(mut map)=self.joint_diagnostics.lock(){
                             if let Some(record)=map.get(&p){
                                 let current=joint_diagnostic_identity(&observed_file_key,current_joint_file_id(&self.w,&p));
-                                if matches!(&record.kind,JointDiagKind::Failure(_))&&record.matches_id(current.as_deref()){
-                                    map.remove(&p);
+                                if record.matches_id(current.as_deref()){
+                                    if matches!(&record.kind,JointDiagKind::Failure(_)){map.remove(&p);}
+                                    else if pushed&&matches!(&record.kind,JointDiagKind::WaitingUpload){
+                                        let resolved=JointDiagnostic::at_event(JointDiagKind::ResolvedWaitingUpload,&observed_file_key,current);
+                                        map.insert(p.clone(),resolved);
+                                    }
                                 }
                             }
                         }
@@ -1751,7 +1807,7 @@ impl Client{
             let mut outcome=self.sync_scan_with_interrupt(mode,observer.as_ref(),resume,Some(&should_interrupt));
             let mut auto_retries=0u32;
             while let Err(ref e)=outcome{
-                if auto_retries>=3||should_interrupt(){break;}
+                if only_source_deferred(e)||auto_retries>=3||should_interrupt(){break;}
                 match auto_repair.plan(e){
                     crate::sync_autorepair::RepairDecision::RetryAfter{kind,delay}=>{
                         first=true;
@@ -1786,6 +1842,14 @@ impl Client{
                     }
                 }
                 Ok(false)=>{first=true;continue;}
+                Err(e) if only_source_deferred(&e)=>{
+                    // An exclusive writer may close without modifying the
+                    // file. Explicitly rescan on the next ordinary poll; do
+                    // not interpret source contention as an error or run
+                    // automatic repair, nor emit a false complete status.
+                    first=true;self.idle=None;backoff.record_ok();
+                    crate::sync_protocol::emit_sync_deferred();
+                },
                 Err(e)=>{
                     backoff.record_err();
                     if let Some(c)=&self.cloud{c.status(2);}

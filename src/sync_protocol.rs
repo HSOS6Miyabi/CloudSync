@@ -437,6 +437,11 @@ impl EventSink {
             &["SYNC OK".to_owned()],
         );
     }
+    /// This pass made progress, but one or more local sources were not
+    /// safely uploadable. It is neither a terminal error nor full sync OK.
+    pub fn emit_sync_deferred(&self) {
+        self.emit(EventKind::SyncLifecycle,&json!({"event":"sync_deferred"}),&["SYNC DEFERRED".to_owned()]);
+    }
 
     pub fn emit_sync_paused(&self, paused: bool) {
         let (event, line) = if paused {
@@ -749,6 +754,7 @@ pub fn emit_sync_start() {
 pub fn emit_sync_ok() {
     global_sink().emit_sync_ok();
 }
+pub fn emit_sync_deferred(){global_sink().emit_sync_deferred();}
 
 pub fn emit_sync_paused(paused: bool) {
     global_sink().emit_sync_paused(paused);
@@ -930,6 +936,13 @@ mod tests {
             format!("SYNC STATUS {{\"state\":\"error\"}}\nSYNC ERROR: {message}\n"));
     }
 
+    #[test]
+    fn source_deferred_is_distinct_from_completion_and_error(){
+        let binary=SharedBuf::default();EventSink::binary_writer(binary.clone()).emit_sync_deferred();
+        assert_eq!(parse_all_frames(&binary.snapshot()),vec![(EventKind::SyncLifecycle,json!({"event":"sync_deferred"}))]);
+        let text=SharedBuf::default();EventSink::text_writer(text.clone()).emit_sync_deferred();
+        assert_eq!(String::from_utf8(text.snapshot()).unwrap(),"SYNC DEFERRED\n");
+    }
     #[test]
     fn binary_sink_emits_all_event_kinds_with_expected_json() {
         let buf = SharedBuf::default();

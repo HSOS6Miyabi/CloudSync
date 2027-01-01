@@ -3,7 +3,6 @@
 //! WPS `3`, Google Drive `5`, OneDrive `6`) and discovers associated state dir,
 //! processor policy files, and optional DPAPI crypt credentials.
 use super::*;
-use crate::cloud::EXPLORER_PROCESSOR_POLICY_FILE;
 use crate::direct_s3_processor_route::DIRECT_S3_ROUTE_CONFIG_FILE;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -148,11 +147,8 @@ pub(super) fn load_profile(id: &str) -> Result<DesktopProfile> {
     };
 
     if let Some(ref sd) = state_dir {
-        let explorer_policy = sd.join(EXPLORER_PROCESSOR_POLICY_FILE);
         let route_policy = sd.join(DIRECT_S3_ROUTE_CONFIG_FILE);
-        if explorer_policy.is_file() {
-            preprocess.policy_path = Some(explorer_policy);
-        } else if route_policy.is_file() {
+        if crate::workspace_policy_state::load_verified_explorer_processor_policy(sd)?.is_none() && route_policy.is_file() {
             preprocess.policy_path = Some(route_policy);
         }
     }

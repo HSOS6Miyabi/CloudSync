@@ -22,7 +22,6 @@ pub const DEFAULT_SPLIT_PART_BYTES: u64 = 256 * 1024 * 1024;
 pub const SPLIT_PART_GRANULARITY_BYTES: u64 = 4 * 1024 * 1024;
 pub const MIN_SPLIT_PART_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_SPLIT_PART_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
-const EXPLORER_SPLIT_POLICY_FILE: &str = "explorer-split-policy-v2.json";
 
 /// Resolve an optional split byte limit supplied either directly in bytes or in MiB.
 pub fn resolve_split_byte_arg(
@@ -1662,6 +1661,16 @@ fn save_storage_transforms(
     atomic_write_json(storage_path, &doc)
 }
 
+/// Sync startup already holds the actual Workspace owner. Import only its
+/// qualified legacy policy; do not turn a lost/corrupt state into policy off.
+pub(crate) fn load_workspace_policy_for_bound_owner(root:&Path,state:&Path)->Result<Option<crate::workspace_policy_state::ExplorerProcessorPolicyConfig>>{
+    let (root,id)=validate_ordinary_workspace_root(root)?;
+    let (state,state_id,exists)=validate_ordinary_state_dir(&root,state,false)?;
+    ensure!(exists,"workspace state missing during policy owner load");
+    let binding=Binding::new("cloudsync-workspace",&state_id,&id)
+        .map_err(|_|anyhow::anyhow!("invalid workspace policy binding"))?;
+    Ok(crate::workspace_policy_state::load_pair_for_owner(&state,&binding)?.0)
+}
 fn load_workspace_explorer_state_with_storage(
     workspace_root: &Path,
     state_dir: &Path,
@@ -1675,8 +1684,17 @@ fn load_workspace_explorer_state_with_storage(
 
     if let StorageBinding::DirectS3Route { ref route, .. } = storage_binding {
         let ctrl_gen = if state_exists {
-            crate::cloud::load_verified_explorer_processor_policy(&state_canon)?
-                .map_or(route.expected_policy_revision.max(1), |cfg| cfg.control_generation)
+            let (cfg,stored_split)=crate::workspace_policy_state::load_pair_for_owner(&state_canon,&route.binding)?;
+            if let Some(cfg)=cfg{
+                let route_digest=ManagedWriteRecipe::policy_digest(&route.policy)
+                    .map_err(|e|anyhow::anyhow!("Direct route policy digest: {e}"))?;
+                ensure!(cfg.policy_digest==route_digest&&cfg.policy.revision()==route.expected_policy_revision
+                    &&stored_split.as_ref()==Some(&route.split),"Direct route and durable processor policy differ; HOLD");
+                cfg.control_generation
+            }else{
+                ensure!(stored_split.is_none(),"Direct route has split-only durable policy; HOLD");
+                route.expected_policy_revision.max(1)
+            }
         } else {
             route.expected_policy_revision.max(1)
         };
@@ -1699,11 +1717,9 @@ fn load_workspace_explorer_state_with_storage(
         .map_err(|_| anyhow::anyhow!("invalid workspace policy binding"))?;
 
     let mut wps_seeded_saved = false;
-    let existing_explorer = if state_exists {
-        crate::cloud::load_verified_explorer_processor_policy(&state_canon)?
-    } else {
-        None
-    };
+    let (existing_explorer, existing_split) = if state_exists {
+        crate::workspace_policy_state::load_pair_for_owner(&state_canon,&default_binding)?
+    } else { (None,None) };
     let (binding, policy, ctrl_gen) = match existing_explorer {
         Some(mut cfg) => {
             // Older Explorer snapshots had no strength field. Import a custom
@@ -1730,25 +1746,9 @@ fn load_workspace_explorer_state_with_storage(
         },
     };
 
-    let split_path = state_canon.join(EXPLORER_SPLIT_POLICY_FILE);
-    let split = if state_exists {
-        match fs::read(&split_path) {
-            Ok(bytes) => {
-                ensure!(bytes.len() <= 1024 * 1024, "explorer split policy too large");
-                let sp: LargeFileSplitPolicyV2 =
-                    serde_json::from_slice(&bytes).context("parse explorer-split-policy-v2.json")?;
-                ensure!(sp.binding() == &binding, "explorer split policy binding mismatch");
-                sp
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                LargeFileSplitPolicyV2::off(binding.clone())
-            }
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        LargeFileSplitPolicyV2::off(binding.clone())
-    };
-
+    let split = if let Some(sp)=existing_split {
+        ensure!(sp.binding() == &binding, "explorer split policy binding mismatch");sp
+    } else { LargeFileSplitPolicyV2::off(binding.clone()) };
     Ok((
         root_canon,
         state_canon,
@@ -1930,13 +1930,7 @@ fn save_workspace_explorer_state(
             let key_ready = key_ready || (active_key &&
                 desktop.and_then(|request| request.wps_key_ready) == Some(true));
             save_storage_transforms(state_canon, &path, &doc, &options, &credentials, &saved_v1)?;
-            crate::cloud::write_verified_processor_snapshot(
-                state_canon,
-                saved_v1.clone(),
-                next_ctrl_gen,
-                key_ready,
-            )?;
-            atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
+            crate::workspace_policy_state::save_pair(state_canon,saved_v1.clone(),next_ctrl_gen,key_ready,Some(&next_v2))?;
             (scope_for_transform_backend(&backend), key_ready)
         }
         StorageBinding::DirectS3Route {
@@ -1950,23 +1944,11 @@ fn save_workspace_explorer_state(
             route.split = next_v2.clone();
             route.expected_split_revision = next_v2.revision();
             route.save_atomic(state_canon)?;
-            crate::cloud::write_verified_processor_snapshot(
-                state_canon,
-                saved_v1.clone(),
-                next_ctrl_gen,
-                key_ready,
-            )?;
-            atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
+            crate::workspace_policy_state::save_pair(state_canon,saved_v1.clone(),next_ctrl_gen,key_ready,Some(&next_v2))?;
             ("direct_s3_pack_split_route", key_ready)
         }
         StorageBinding::None | StorageBinding::Other => {
-            crate::cloud::write_verified_processor_snapshot(
-                state_canon,
-                saved_v1.clone(),
-                next_ctrl_gen,
-                false,
-            )?;
-            atomic_write_json(&state_canon.join(EXPLORER_SPLIT_POLICY_FILE), &next_v2)?;
+            crate::workspace_policy_state::save_pair(state_canon,saved_v1.clone(),next_ctrl_gen,false,Some(&next_v2))?;
             ("workspace_policy_saved", false)
         }
     };

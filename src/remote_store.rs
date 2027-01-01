@@ -538,10 +538,10 @@ pub(crate) fn s3_session_probe_path(p:&str)->bool{
 }
 async fn conditional_direct_s3_publish(op:&Operator,p:&str,source:&Path,
     desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool)->Result<Option<String>>{
-    conditional_direct_s3_publish_tracked(op,p,source,desired,prior,multipart,probe,&DirectDispatch::default()).await
+    conditional_direct_s3_publish_tracked(op,p,source,desired,prior,multipart,probe,&DirectDispatch::default(),None,None,None).await
 }
 async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
-    desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool,dispatch:&DirectDispatch)->Result<Option<String>>{
+    desired:&crate::ordinary_file::Identity,prior:Option<&str>,multipart:Multipart,probe:bool,dispatch:&DirectDispatch,held_source:Option<&crate::upload_source::StableUploadSource>,mut wire:Option<&mut(dyn Read+Send)>,remote_source:Option<(&str,&str)>)->Result<Option<String>>{
     checked_relative(p)?;
     let info=op.info();let caps=info.capability();
     let owned_archive=p.strip_prefix(".cloudsync-direct/bidirectional-archive/").is_some_and(|leaf|
@@ -556,13 +556,32 @@ async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
     let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(transport));
     let isolated=op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport));
     let result=async{
-        let held=File::open(source)?;
-        ensure!(held.metadata()?.len()==desired.size,"S3 source size changed");
-        let mut source=payload_read(&held)?;
+        let held=if wire.is_none()&&remote_source.is_none(){Some(match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?})}else{None};
+        let mut source=if let Some(held)=held.as_ref(){
+            ensure!(held.metadata()?.len()==desired.size,"S3 source size changed");Some(payload_read(held)?)
+        }else{None};
+        if let Some((path,tag))=remote_source{
+            ensure!(owned_archive&&remote_full_read::strong_etag(tag),"archive read requires original strong generation");
+            checked_relative(path)?;ensure!(path.starts_with("files/"),"archive read outside file scope");
+            let stat=isolated.stat(path).await?;
+            ensure!(stat.is_file()&&stat.content_length()==desired.size&&stat.etag()==Some(tag),"archive predecessor changed");
+        }
         let plan=multipart.for_size(desired.size)?;
         let metadata=if desired.size<=plan.part as u64 {
-            let data=read_small_publish_source(&mut source,desired.size).await?;
+            let data=if let Some((path,tag))=remote_source{
+                let result=if desired.size==0{isolated.read_with(path).if_match(tag).await?}
+                    else{isolated.read_with(path).if_match(tag).range(0..desired.size).await?};
+                ensure!(result.len() as u64==desired.size,"archive predecessor size changed");
+                result.to_vec()
+            }else if let Some(wire)=wire.as_deref_mut(){remote_store_parts::read_wire_small(wire,desired)?}else{
+                read_small_publish_source(source.as_mut().context("S3 source missing")?,desired.size).await?
+            };
             ensure!(crate::model::digest(&data)==desired.digest,"S3 source digest changed");
+            if let Some(s)=held_source{s.verify_unchanged()?;}
+            if let Some((path,tag))=remote_source{
+                let stat=isolated.stat(path).await?;
+                ensure!(stat.is_file()&&stat.content_length()==desired.size&&stat.etag()==Some(tag),"archive predecessor changed");
+            }
             let writer=isolated.write_with(p,data);
             dispatch.begin();
             match prior{Some(tag)=>writer.if_match(tag).await?,None=>writer.if_not_exists(true).await?}
@@ -571,11 +590,29 @@ async fn conditional_direct_s3_publish_tracked(op:&Operator,p:&str,source:&Path,
             let mut writer=match prior{Some(tag)=>writer.if_match(tag).await?,None=>writer.if_not_exists(true).await?};
             let transfer=async{
                 let mut buffer=vec![0u8;1024*1024];let mut remaining=desired.size;let mut digest=blake3::Hasher::new();
-                while let Some(n)=read_s3_publish_chunk(&mut source,&mut buffer,&mut remaining).await?{
-                    digest.update(&buffer[..n]);
-                    writer.write(bytes::Bytes::copy_from_slice(&buffer[..n])).await?;
+                while remaining>0{
+                    let n=if let Some((path,tag))=remote_source{
+                        let n=remaining.min(buffer.len() as u64) as usize;
+                        let start=desired.size-remaining;
+                        let chunk=isolated.read_with(path).if_match(tag).range(start..start+n as u64).await?;
+                        ensure!(chunk.len()==n,"short archive predecessor range");
+                        let mut offset=0usize;
+                        for part in chunk{buffer[offset..offset+part.len()].copy_from_slice(&part);offset+=part.len();}
+                        remaining-=n as u64;n
+                    }else if let Some(wire)=wire.as_deref_mut(){
+                        let n=remaining.min(buffer.len() as u64) as usize;
+                        wire.read_exact(&mut buffer[..n])?;remaining-=n as u64;n
+                    }else{read_s3_publish_chunk(source.as_mut().context("S3 source missing")?,&mut buffer,&mut remaining).await?
+                        .context("S3 truncated stream")?};
+                    digest.update(&buffer[..n]);writer.write(bytes::Bytes::copy_from_slice(&buffer[..n])).await?;
                 }
+                if let Some((path,tag))=remote_source{
+                    let stat=isolated.stat(path).await?;
+                    ensure!(stat.is_file()&&stat.content_length()==desired.size&&stat.etag()==Some(tag),"archive predecessor changed");
+                }else if let Some(wire)=wire.as_deref_mut(){let mut probe=[0u8;1];ensure!(wire.read(&mut probe)?==0,"S3 prepared wire grew");}
+                else{ensure!(read_s3_publish_chunk(source.as_mut().context("S3 source missing")?,&mut buffer,&mut remaining).await?.is_none(),"S3 source grew");}
                 ensure!(digest.finalize().to_hex().as_str()==desired.digest,"S3 multipart source digest changed");
+                if let Some(s)=held_source{s.verify_unchanged()?;}
                 // Uploading parts does not publish the object; completion can.
                 dispatch.begin();
                 Ok::<_,anyhow::Error>(writer.close().await?)
@@ -700,15 +737,7 @@ impl DirectDeleteLease {
 }
 #[cfg(windows)]
 pub(crate) fn direct_local_file_id(file:&File)->Result<String>{
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO};
-    let _=crate::managed_local_security::locked_id(file)?; // regular single-link, no reparse
-    let mut info:FILE_ID_INFO=unsafe{std::mem::zeroed()};
-    ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,
-        (&mut info as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
-        &&info.FileId.Identifier!=[0;16],"Direct physical file identity unavailable");
-    let id=info.FileId.Identifier.iter().map(|v|format!("{v:02x}")).collect::<String>();
-    Ok(format!("{:016x}:{id}",info.VolumeSerialNumber))
+    crate::managed_local_security::full_file_identity_handle(file)
 }
 #[cfg(windows)]
 pub(crate) fn direct_local_path_lease(root:&Path,p:&str)->Result<Option<(PathBuf,Vec<File>)>>{
@@ -792,7 +821,8 @@ impl DirectPublishedLease {
     }
 }
 #[cfg(windows)]
-fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<DirectPublishedLease>{
+fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,
+    held_source:Option<&crate::upload_source::StableUploadSource>, mut wire:Option<&mut dyn Read>)->Result<DirectPublishedLease>{
     let Some((dest,parents))=direct_local_path_lease(root,p)? else{bail!("Direct publish parent absent")};
     ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "Direct new target already exists or is unknown; no replacement");
@@ -803,11 +833,21 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
     let stage=crate::managed_local_security::open_move_io(&stage_path,true)?;
     let prepare=(||->Result<String>{
         let id=direct_local_file_id(&stage)?;
-        let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&File::open(source)?)?,&mut stage.writer(),expected.size)?;
-        ensure!(&actual==expected,"Direct source differs from staged identity");
+        let actual=if let Some(reader)=wire.as_mut(){
+            crate::ordinary_file::copy_checked(reader,&mut stage.writer(),expected.size)?
+        }else{
+            let input=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
+            crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&input)?,&mut stage.writer(),expected.size)?
+        };
+        if &actual!=expected{
+            if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            bail!("Direct source differs from staged identity")
+        }
+        if let Some(s)=held_source{s.verify_unchanged()?;}
         stage.sync_all()?;
         let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),expected.size)?;
         ensure!(&readback==expected&&direct_local_file_id(&stage)?==id,"Direct publication stage changed");
+        if let Some(s)=held_source{s.verify_unchanged()?;}
         Ok(id)
     })();
     let physical=match prepare{
@@ -834,7 +874,8 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
 // it never copies an old name then overwrites a potentially newer pathname.
 #[cfg(windows)]
 fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
-    prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
+    prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch,
+    held_source:Option<&crate::upload_source::StableUploadSource>,mut wire:Option<&mut dyn Read>)->Result<Option<DirectPublishedLease>>{
     checked_relative(p)?;
     ensure!(p.starts_with("files/")&&op_id.len()==32&&op_id.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
         "invalid Local peer replacement scope");
@@ -858,8 +899,24 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     let candidate=parent.join(format!(".cloudsync-upload-{op_id}-candidate"));
     let stage=crate::managed_local_security::open_move_io(&candidate,true)?;
     let physical=direct_local_file_id(&stage)?;
-    let actual=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&File::open(source)?)?,&mut stage.writer(),desired.size)?;
-    ensure!(&actual==desired,"Local peer staged source changed");
+    let prepare=(||->Result<_>{
+        let actual=if let Some(reader)=wire.as_mut(){
+            crate::ordinary_file::copy_checked(reader,&mut stage.writer(),desired.size)?
+        }else{
+            let source=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
+            crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&source)?,&mut stage.writer(),desired.size)?
+        };
+        if &actual!=desired{
+            if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+            bail!("Local peer staged source changed")
+        }
+        if let Some(s)=held_source{s.verify_unchanged()?;}
+        Ok(())
+    })();
+    if let Err(error)=prepare{
+        if crate::managed_local_security::delete_locked(&stage).is_err(){return Err(error.context("owned candidate retained"))}
+        return Err(error)
+    }
     stage.sync_all()?;
     let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),desired.size)?;
     ensure!(&readback==desired&&direct_local_file_id(&stage)?==physical,"Local peer publication stage changed");
@@ -873,6 +930,12 @@ fn direct_local_publish_replacement(root:&Path,p:&str,source:&Path,desired:&crat
     if actual_old!=prior.identity||direct_local_file_id(&old)?!=prior_physical{
         crate::managed_local_security::delete_locked(&stage)?;
         return Ok(None)
+    }
+    if let Some(s)=held_source{
+        if let Err(error)=s.verify_unchanged(){
+            crate::managed_local_security::delete_locked(&stage)?;
+            return Err(error.into())
+        }
     }
     // Both no-replace moves use exclusively held files. If interrupted,
     // candidate and predecessor remain recoverable; never overwrite a recreated target.
@@ -926,16 +989,44 @@ impl Store {
         if let Self::Local(root)=self {
             checked_relative(p)?;
             if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
-            return Ok(Some(direct_local_publish_new(root,p,source,expected,dispatch)?))
+            return Ok(Some(direct_local_publish_new(root,p,source,expected,dispatch,None,None)?))
         }
         let _=(p,source,expected,dispatch);
+        Ok(None)
+    }
+    pub(crate) fn direct_publish_local_new_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
+        #[cfg(windows)]
+        if let Self::Local(root)=self{
+            checked_relative(p)?;
+            if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
+            return Ok(Some(direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),None)?))
+        }
+        let _=(p,source,expected,dispatch);
+        Ok(None)
+    }
+    pub(crate) fn direct_publish_local_new_wire(&self,p:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,wire:&mut dyn Read)->Result<Option<DirectPublishedLease>>{
+        #[cfg(windows)]
+        if let Self::Local(root)=self{
+            checked_relative(p)?;
+            if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
+            return Ok(Some(direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),Some(wire))?));
+        }
+        let _=(p,source,expected,dispatch,wire);
         Ok(None)
     }
     #[cfg(windows)]
     pub(crate) fn direct_publish_local_peer_replacement(&self,p:&str,source:&Path,desired:&crate::ordinary_file::Identity,
         prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
         let Self::Local(root)=self else{bail!("Local peer replacement requires Local backend")};
-        direct_local_publish_replacement(root,p,source,desired,prior,op_id,dispatch)
+        direct_local_publish_replacement(root,p,source,desired,prior,op_id,dispatch,None,None)
+    }
+    #[cfg(windows)]
+    pub(crate) fn direct_publish_local_peer_replacement_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,desired:&crate::ordinary_file::Identity,
+        prior:&DirectRemoteObservation,op_id:&str,dispatch:&DirectDispatch,wire:Option<&mut dyn Read>)->Result<Option<DirectPublishedLease>>{
+        let Self::Local(root)=self else{bail!("Local peer replacement requires Local backend")};
+        direct_local_publish_replacement(root,p,source.path(),desired,prior,op_id,dispatch,Some(source),wire)
     }
     #[cfg(windows)]
     pub(crate) fn local_peer_replacement_archive(&self,op_id:&str)->Result<Option<crate::ordinary_file::Identity>>{
@@ -1563,13 +1654,14 @@ impl Ftp{
     /// drops the possibly desynchronized control connection and retries once
     /// with a fresh session (STOR truncates the staging object, so a retry
     /// is safe before it is renamed into place).
-    fn upload(&self,path:&str,source:&Path,mut progress:Option<&mut crate::transfer::FileProgress>)->Result<crate::ordinary_file::Identity>{
-        let size=fs::metadata(source)?.len();
+    fn upload(&self,path:&str,source:&Path,mut progress:Option<&mut crate::transfer::FileProgress>,
+        held_source:Option<&crate::upload_source::StableUploadSource>)->Result<crate::ordinary_file::Identity>{
+        let size=match held_source{Some(s)=>s.len(),None=>fs::metadata(source)?.len()};
         let mut guard=cloudsync_transfer_io::wait(self.connection.lock());
         for attempt in 0..2{
             let result=(||->Result<crate::ordinary_file::Identity>{
                 let mut c=match guard.take(){Some(c)=>c,None=>self.connect()?};
-                let file=File::open(source)?;
+                let file=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
                 let mut reader=FtpUploadReader::new(cloudsync_transfer_io::file::Reader::new(&file,0)?,size);
                 let sent=c.put_file(path,&mut reader,progress.as_deref_mut())?;
                 let identity=reader.finish(sent)?;
@@ -2001,12 +2093,23 @@ impl Store{
         Ok(())
     }
     pub(crate) fn create_s3_addition(&self,p:&str,source:&Path,size:u64)->Result<()>{
+        self.create_s3_addition_inner(p,source,size,None)
+    }
+    pub(crate) fn create_s3_addition_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,expected:&crate::ordinary_file::Identity)->Result<()>{
+        self.create_s3_addition_inner(p,source.path(),expected.size,Some((source,expected)))
+    }
+    fn create_s3_addition_inner(&self,p:&str,source:&Path,size:u64,checked:Option<(&crate::upload_source::StableUploadSource,&crate::ordinary_file::Identity)>)->Result<()>{
         self.qualify_s3_addition(size)?;
         checked_relative(p)?;
         ensure!(p.starts_with("files/"),"invalid Direct S3 creation target");
         let Self::Remote{op,runtime,..}=self else{bail!("S3 unavailable")};
         cloudsync_transfer_io::wait_on(&runtime, async{
-            let data=read_small_publish_source(payload_read(&File::open(source)?)?,size).await?;
+            let file=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
+            let data=read_small_publish_source(payload_read(&file)?,size).await?;
+            if let Some((held,wanted))=checked{
+                if !(crate::model::digest(&data)==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                held.verify_unchanged()?;
+            }
             op.write_with(p,data).if_not_exists(true).await?;
             Ok::<_,anyhow::Error>(())
         })
@@ -2113,7 +2216,21 @@ impl Store{
         desired:&crate::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch)->Result<Option<String>>{
         ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
         let Self::Remote{op,runtime,multipart:Some(multipart),..}=self else{bail!("S3 conditional publication unavailable")};
-        cloudsync_transfer_io::wait_on(&runtime, conditional_direct_s3_publish_tracked(op,p,source,desired,prior,*multipart,false,dispatch))
+        cloudsync_transfer_io::wait_on(&runtime, conditional_direct_s3_publish_tracked(op,p,source,desired,prior,*multipart,false,dispatch,None,None,None))
+    }
+    pub(crate) fn direct_s3_conditional_publish_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
+        desired:&crate::ordinary_file::Identity,prior:Option<&str>,dispatch:&DirectDispatch,wire:Option<&mut(dyn Read+Send)>)->Result<Option<String>>{
+        ensure!(self.supports_direct_s3_conditional_publish(prior,desired.size),"S3 endpoint conditional semantics not qualified; preserve objects");
+        let Self::Remote{op,runtime,multipart:Some(multipart),..}=self else{bail!("S3 conditional publication unavailable")};
+        source.verify_unchanged()?;
+        cloudsync_transfer_io::wait_on(&runtime,conditional_direct_s3_publish_tracked(op,p,source.path(),desired,prior,*multipart,false,dispatch,Some(source),wire,None))
+    }
+    pub(crate) fn direct_s3_archive_stream(&self,p:&str,remote_source:&str,observed:&DirectRemoteObservation)->Result<Option<String>>{
+        let tag=observed.strong_etag.as_deref().context("archive requires exact original S3 generation")?;
+        ensure!(self.supports_direct_s3_conditional_publish(None,observed.identity.size),"S3 archive route unqualified");
+        let Self::Remote{op,runtime,multipart:Some(multipart),..}=self else{bail!("S3 archive unavailable")};
+        cloudsync_transfer_io::wait_on(runtime,conditional_direct_s3_publish_tracked(op,p,Path::new(""),&observed.identity,None,*multipart,false,
+            &DirectDispatch::default(),None,None,Some((remote_source,tag))))
     }
     pub(crate) fn verify_direct_s3_receipt(&self,p:&str,desired:&crate::ordinary_file::Identity,tag:&str)->Result<DirectRemoteObservation>{
         let Self::Remote{op,runtime,..}=self else{bail!("S3 receipt verification unavailable")};
@@ -2144,6 +2261,18 @@ impl Store{
         self.direct_webdav_finish(stage,before_move)
     }
     pub(crate) fn direct_webdav_stage(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
+        self.direct_webdav_stage_inner(p,source,expected,overwrite,None,None)
+    }
+    pub(crate) fn direct_webdav_stage_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,overwrite:bool)->Result<DirectWebdavStage>{
+        self.direct_webdav_stage_inner(p,source.path(),expected,overwrite,Some(source),None)
+    }
+    pub(crate) fn direct_webdav_stage_wire(&self,p:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,overwrite:bool,wire:Box<dyn Read+Send>)->Result<DirectWebdavStage>{
+        self.direct_webdav_stage_inner(p,source.path(),expected,overwrite,Some(source),Some(wire))
+    }
+    fn direct_webdav_stage_inner(&self,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,overwrite:bool,
+        held_source:Option<&crate::upload_source::StableUploadSource>,wire:Option<Box<dyn Read+Send>>)->Result<DirectWebdavStage>{
         let Self::Remote{op,runtime,webdav_empty:Some(session),..}=self else{bail!("Direct WebDAV authenticated stage unavailable")};
         ensure!(op.info().scheme()=="webdav"&&op.info().capability().rename,"Direct WebDAV MOVE unavailable");
         checked_relative(p)?;let (parent,_)=p.rsplit_once('/').context("Direct WebDAV target parent missing")?;
@@ -2155,17 +2284,41 @@ impl Store{
                 Ok(_)=>bail!("Direct WebDAV stage already exists; preserve stage"),
                 Err(e)=>return Err(e.into()),
             }
-            let f=File::open(source)?;
-            let size=f.metadata()?.len();ensure!(size==expected.size,"Direct WebDAV stage source changed");
+            let size=expected.size;
+            if let Some(mut wire)=wire{
+                if size<=8*1024*1024{
+                    let data=remote_store_parts::read_wire_small(wire.as_mut(),expected)?;
+                    if let Some(s)=held_source{s.verify_unchanged()?;}
+                    op.write(&stage,data).await?;
+                }else{
+                    let digest=session.stage_wire_put(&stage,wire,size).await?;
+                    ensure!(digest==expected.digest,"Direct WebDAV prepared wire differs");
+                }
+            }else{
+            let f=match held_source{Some(s)=>s.open_reader()?,None=>File::open(source)?};
+            if f.metadata()?.len()!=size{
+                if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                bail!("Direct WebDAV stage source changed")
+            }
             if size<=8*1024*1024{
                 let data=read_small_publish_source(payload_read(&f)?,size).await?;ensure!(data.len() as u64==size,"Direct WebDAV stage source changed");
+                if crate::model::digest(&data)!=expected.digest{
+                    if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    bail!("Direct WebDAV source differs before stage")
+                }
+                if let Some(s)=held_source{s.verify_unchanged()?;}
                 op.write(&stage,data).await?;
             }else{
                 let digest=session.stage_large_put(&stage,f,size).await?;
-                ensure!(digest==expected.digest,"Direct WebDAV stage source digest changed");
+                if digest!=expected.digest{
+                    if held_source.is_some(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    bail!("Direct WebDAV stage source digest changed")
+                }
+            }
             }
             let observed=remote_full_read::copy_observed(op,&stage,size,&mut std::io::sink()).await?;
             ensure!(observed.digest==expected.digest,"Direct WebDAV staged readback differs; preserve stage");
+            if let Some(s)=held_source{s.verify_unchanged()?;}
             // Diagnostic evidence, NOT a condition on the first ordinary
             // write and never proof permitting unqualified recovery replay.
             let prior=match op.stat(p).await{
@@ -2231,7 +2384,22 @@ impl Store{
         self.publish_tracked_observed(p,source,dispatch,None)
     }
     pub(crate) fn publish_tracked_observed(&self,p:&str,source:&Path,dispatch:&DirectDispatch,
-        mut progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
+        progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
+        self.publish_tracked_observed_inner(p,source,dispatch,progress,None)
+    }
+    // An ordinary Direct source is not an immutable local spool. Every
+    // candidate-producing route validates the transmitted logical/wire digest
+    // and rechecks the shared held source BEFORE replacement/finish.
+    pub(crate) fn publish_direct_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,
+        progress:Option<&mut crate::transfer::FileProgress>)->Result<()>{
+        if !(source.len()==expected.size){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+        source.verify_unchanged()?;
+        self.publish_tracked_observed_inner(p,source.path(),dispatch,progress,Some((source,expected)))
+    }
+    fn publish_tracked_observed_inner(&self,p:&str,source:&Path,dispatch:&DirectDispatch,
+        mut progress:Option<&mut crate::transfer::FileProgress>,
+        checked:Option<(&crate::upload_source::StableUploadSource,&crate::ordinary_file::Identity)>)->Result<()>{
         checked_relative(p)?;
         if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
         let name=match p.rsplit_once('/'){Some((d,_))=>format!("{d}/.cloudsync-upload-{}",crate::model::new_id()),None=>format!(".cloudsync-upload-{}",crate::model::new_id())};
@@ -2240,21 +2408,32 @@ impl Store{
                 let dest=local_path(root,p)?;
                 let parent=dest.parent().context("storage path has no parent")?;
                 let tmp=tempfile::NamedTempFile::new_in(parent)?;
-                let mut reader=cloudsync_transfer_io::file::input(&File::open(source)?)?;
+                let input=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
+                let mut reader=cloudsync_transfer_io::file::input(&input)?;
                 let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
-                if let Some(meter)=progress.as_deref_mut(){
+                if let Some((held,wanted))=checked{
+                    let actual=if let Some(meter)=progress.as_deref_mut(){
+                        crate::ordinary_file::copy_checked(&mut reader,&mut meter.writer(&mut output),wanted.size)?
+                    }else{
+                        crate::ordinary_file::copy_checked(&mut reader,&mut output,wanted.size)?
+                    };
+                    if !(&actual==wanted){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    held.verify_unchanged()?;
+                }else if let Some(meter)=progress.as_deref_mut(){
                     std::io::copy(&mut reader,&mut meter.writer(&mut output))?;
                 }else{
                     std::io::copy(&mut reader,&mut output)?;
                 }
                 drop((reader,output));
                 tmp.as_file().sync_all()?;
+                if let Some((held,_))=checked{held.verify_unchanged()?;}
                 dispatch.begin();
                 tmp.persist(&dest).map_err(|e|e.error)?;
                 crate::model::sync_dir(parent)?;
                 Ok(())
             }
             Self::Sftp(s)=>{
+                ensure!(checked.is_none(),"Direct SFTP requires identity-bound owned stage route");
                 let result=(||->Result<()>{
                     let mut f=s.session.create(&s.path(&name))?;
                     let mut reader=cloudsync_transfer_io::file::input(&File::open(source)?)?;
@@ -2270,25 +2449,37 @@ impl Store{
                 result
             }
             Self::Ftp(ftp)=>{
-                let expected=ftp.upload(&name,source,progress.as_deref_mut())?;
+                let expected=ftp.upload(&name,source,progress.as_deref_mut(),checked.map(|(held,_)|held))?;
+                if let Some((held,wanted))=checked{
+                    if !(&expected==wanted){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    held.verify_unchanged()?;
+                }
                 let observed=ftp.copy_full_checked(&name,expected.size,&mut std::io::sink());
-                publish_verified_ftp_stage(&expected,observed,||{dispatch.begin();ftp.rename(&name,p)})
+                publish_verified_ftp_stage(&expected,observed,||{
+                    if let Some((held,_))=checked{held.verify_unchanged()?;}
+                    dispatch.begin();ftp.rename(&name,p)
+                })
             }
-            Self::GoogleDrive(d)=>d.store_publish(p,source),
-            Self::OneDrive(d)=>d.store_publish(p,source),
+            Self::GoogleDrive(d)=>{ensure!(checked.is_none(),"Direct checked publication unsupported by Google Drive route");d.store_publish(p,source)}
+            Self::OneDrive(d)=>{ensure!(checked.is_none(),"Direct checked publication unsupported by OneDrive route");d.store_publish(p,source)}
             Self::Remote{op,runtime,multipart,webdav_empty,..}=>{
                 let cap=op.info().capability();
                 // S3 object replacement is atomic on completion of PUT/multipart.
                 // WebDAV and FTP use a staging object followed by a server rename.
                 let dest=if !cap.rename{ensure!(cap.copy,"storage cannot publish safely");p}else{&name};
                 let result=cloudsync_transfer_io::wait_on(&runtime, async{
-                    let held=File::open(source)?;
+                    let held=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
                     let size=held.metadata()?.len();
+                    if let Some((_,wanted))=checked{ensure!(size==wanted.size,"Direct remote source size changed");}
                     let mut f=payload_read(&held)?;
                     let upload=multipart.map(|v|v.for_size(size)).transpose()?;
                     let threshold=upload.map_or(8*1024*1024,|v|v.part) as u64;
                     if size<=threshold{
                         let data=read_small_publish_source(&mut f,size).await?;
+                        if let Some((held,wanted))=checked{
+                            if !(crate::model::digest(&data)==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                            held.verify_unchanged()?;
+                        }
                         op.write(dest,data).await?;
                     }else if op.info().scheme()=="webdav"{
                         ensure!(cap.rename&&dest==name,"WebDAV large-file staging requires rename support");
@@ -2299,6 +2490,10 @@ impl Store{
                             Err(error)=>return Err(anyhow::Error::from(error).context("WebDAV stage absence not confirmed"))
                         }
                         let digest=session.stage_large_put(&name,held,size).await.with_context(||format!("WebDAV large staging PUT: {name}"))?;
+                        if let Some((held,wanted))=checked{
+                            if !(digest==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                            held.verify_unchanged()?;
+                        }
                         let mut sink=std::io::sink();
                         let received=remote_full_read::copy(op,&name,size,&mut sink).await.with_context(||format!("WebDAV large staging readback: {name}"))?;
                         ensure!(received==digest,"WebDAV staged file readback differs; preserve stage and old target: {name}");
@@ -2309,11 +2504,17 @@ impl Store{
                         }else{op.writer(dest).await?};
                         let transfer=async{
                             let mut buf=vec![0u8;1024*1024];
-                            if upload.is_some(){
+                            if upload.is_some()||checked.is_some(){
                                 let mut remaining=size;
+                                let mut digest=checked.map(|_|blake3::Hasher::new());
                                 while let Some(n)=read_s3_publish_chunk(&mut f,&mut buf,&mut remaining).await?{
+                                    if let Some(hash)=digest.as_mut(){hash.update(&buf[..n]);}
                                     w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;
                                     if let Some(meter)=progress.as_deref_mut(){meter.position(size-remaining);}
+                                }
+                                if let Some((held,wanted))=checked{
+                                    if !(digest.expect("checked source hasher").finalize().to_hex().as_str()==wanted.digest){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                                    held.verify_unchanged()?;
                                 }
                             }else{
                                 loop{let n=f.read(&mut buf).await?;if n==0{break}w.write(bytes::Bytes::copy_from_slice(&buf[..n])).await?;}
@@ -2331,7 +2532,10 @@ impl Store{
                     }
                     Ok::<(),anyhow::Error>(())
                 }).and_then(|_|{
-                    if cap.rename{cloudsync_transfer_io::wait_on(&runtime, op.rename(&name,p))?;Ok(())}
+                    if cap.rename{
+                        if let Some((held,_))=checked{held.verify_unchanged()?;}
+                        cloudsync_transfer_io::wait_on(&runtime, op.rename(&name,p))?;Ok(())
+                    }
                     else{Ok(())}
                 });
                 // Only remove the staging object once publish succeeded. On a
@@ -2342,11 +2546,12 @@ impl Store{
         }
     }
     pub fn put_bytes(&self,p:&str,data:&[u8])->Result<()>{
-        let f=tempfile::NamedTempFile::new()?;
-        cloudsync_transfer_io::file::Writer::new(f.as_file(),0)?.write_all(data)?;
-        self.publish(p,f.path())
+        // The borrowed byte API is retained. No input file is created.
+        self.publish_parts(p,&[bytes::Bytes::copy_from_slice(data)])
     }
 }
+#[path="remote_store_parts.rs"]
+mod remote_store_parts;
 
 #[path="storage_lock.rs"]
 mod storage_lock;
@@ -3036,6 +3241,100 @@ pub(crate) struct DirectRemoteObservation{
 }
 
 const S3_CONDITIONAL_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
+// A Direct decode plan needs the same remote generation constraints as
+// ordinary verified download, but bounded pull-based reads instead of a
+// whole object spool. A Local peer holds the original shared source guard.
+// Remote read capabilities are qualified once, per object, not each block.
+pub(crate) struct DirectDecodeRanges<'a>{
+    store:&'a Store,path:String,expected:DirectRemoteObservation,
+    local:Option<crate::upload_source::StableUploadSource>,
+    remote:Option<(Operator,Arc<tokio::runtime::Runtime>)>,
+}
+impl DirectDecodeRanges<'_>{
+    pub(crate) fn stat(&self)->Result<Option<Stat>>{
+        self.store.sftp_validate_mapped_relative(&self.path)?;
+        let stamp=if let Some(held)=&self.local{
+            held.verify_unchanged()?;
+            let file=held.open_reader()?;
+            #[cfg(windows)]
+            ensure!(Some(direct_local_file_id(&file)?)==self.expected.local_file_id,
+                "remote content changed during download: Local generation");
+            let meta=file.metadata()?;
+            let modified=meta.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string());
+            Some(Stat{file:meta.is_file(),size:meta.len(),modified})
+        }else if let Some((op,runtime))=&self.remote{
+            let meta=match cloudsync_transfer_io::wait_on(runtime,op.stat(&self.path)){
+                Ok(meta)=>meta,Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+            };
+            if let Some(tag)=self.expected.strong_etag.as_deref(){
+                ensure!(meta.etag().filter(|t|remote_full_read::strong_etag(t))==Some(tag),
+                    "remote strong ETag changed during download: {}",self.path);
+            }
+            Some(Stat{file:meta.is_file(),size:meta.content_length(),modified:meta.last_modified().map(|v|v.to_string())})
+        }else{self.store.stat(&self.path)?};
+        if let Some(s)=&stamp{
+            ensure!(s.file&&s.size==self.expected.identity.size,"remote file size changed after download: {}",self.path);
+            if let Some(prior)=&self.expected.modified{
+                ensure!(s.modified.as_ref()==Some(prior),"remote content changed during download: metadata differs");
+            }
+        }
+        Ok(stamp)
+    }
+    pub(crate) fn fetch(&self,offset:u64,len:u64)->Result<Vec<u8>>{
+        ensure!(len<=S3_CONDITIONAL_RANGE_CHUNK&&offset.checked_add(len).is_some_and(|end|end<=self.expected.identity.size),
+            "invalid Direct decode range");
+        if len==0{return Ok(Vec::new())}
+        let bytes=if let Some(held)=&self.local{
+            let file=held.open_reader()?;
+            let reader=cloudsync_transfer_io::file::Reader::new(&file,0)?;
+            let b=cloudsync_transfer_io::wait(reader.read_exact_at(offset,len as usize))?;
+            held.verify_unchanged()?;b
+        }else if let Some((op,runtime))=&self.remote{
+            let end=offset+len;
+            let b=if let Some(tag)=self.expected.strong_etag.as_deref().filter(|_|op.info().capability().read_with_if_match){
+                cloudsync_transfer_io::wait_on(runtime,async{op.read_with(&self.path).if_match(tag).range(offset..end).await}).map_err(|e|if e.kind()==ErrorKind::ConditionNotMatch{anyhow::Error::new(e).context("remote strong ETag changed during download")}else{e.into()})?
+            }else{
+                cloudsync_transfer_io::wait_on(runtime,async{op.read_with(&self.path).range(offset..end).await})?
+            };
+            b.to_vec()
+        }else{
+            self.store.sftp_validate_mapped_relative(&self.path)?;
+            self.store.read(&self.path,offset,len)?
+        };
+        ensure!(bytes.len() as u64==len,"remote content changed during download: short bounded range");
+        Ok(bytes)
+    }
+}
+impl Store{
+    pub(crate) fn prepare_direct_decode_ranges<'a>(&'a self,path:&str,expected:&DirectRemoteObservation)->Result<DirectDecodeRanges<'a>>{
+        checked_relative(path)?;
+        self.sftp_validate_mapped_relative(path)?;
+        let local=match self{
+            Self::Local(root)=>Some(crate::upload_source::StableUploadSource::open(&local_path(root,path)?)?),
+            _=>None,
+        };
+        let remote=match self{
+            Self::Remote{op,runtime,..}=>{
+                let isolated=if op.info().scheme()=="s3"{s3_direct_isolated_reader(op)?}else{op.clone()};
+                Some((isolated,runtime.clone()))
+            }
+            _=>None,
+        };
+        let ranges=DirectDecodeRanges{store:self,path:path.to_owned(),expected:expected.clone(),local,remote};
+        ranges.stat()?.context("remote file disappeared after download")?;
+        Ok(ranges)
+    }
+}
+fn s3_direct_isolated_reader(op:&Operator)->Result<Operator>{
+    let http=reqwest013::Client::builder()
+        .no_proxy().redirect(reqwest013::redirect::Policy::none())
+        .retry(reqwest013::retry::never())
+        .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(60))
+        .http1_only().build()?;
+    let transport=opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
+    Ok(op.clone().with_context(opendal::OperationContext::new().with_http_transport(transport)))
+}
+
 
 /// Conditional S3 reader that verifies pre/post `stat` metadata and, when the
 /// object has a strong ETag, reads through bounded `If-Match` + `Range` (206
@@ -3075,19 +3374,7 @@ async fn s3_copy_conditional_observed(
         return Ok(obs);
     }
     let tag = strong.as_deref().unwrap();
-    let http = reqwest013::Client::builder()
-        .no_proxy()
-        .redirect(reqwest013::redirect::Policy::none())
-        .retry(reqwest013::retry::never())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
-        .http1_only()
-        .build()?;
-    let transport =
-        opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(http));
-    let isolated = op
-        .clone()
-        .with_context(opendal::OperationContext::new().with_http_transport(transport));
+    let isolated=s3_direct_isolated_reader(op)?;
     let parallel = size > S3_CONDITIONAL_RANGE_CHUNK && crate::transfer::threads_for(size)>1;
     let mut offset = if parallel {size} else {0};
     let mut hash = if parallel {

@@ -117,6 +117,13 @@
 #include "shell_mount_target.h"
 #include "child_pipe_iocp.h"
 #include "process_runner.h"
+#include "workspace_desktop_shortcut.h"
+#include "shell_decision_snapshot.h"
+#include "shell_activation.h"
+#include "incompressible_extensions.h"
+#include "wps_deletion_intent.h"
+#include "wps_existing_edit_contract.h"
+#include "wps_deletion_display.h"
 
 extern "C" {
 HRESULT __stdcall MddBootstrapInitialize2(UINT32,PCWSTR,PACKAGE_VERSION,UINT32) noexcept;
@@ -140,7 +147,9 @@ using namespace Microsoft::UI::Xaml::Media;
 #include "webdav_move_notice.h"
 #include "s3_publication_notice.h"
 #include "workspace_name_syntax.h"
+#include "workspace_entry_route.h"
 #include "workspace_name_reuse.h"
+#include "workspace_jump_list.h"
 #include "workspace_profile_cleanup.h"
 #include "workspace_reconnect_guard.h"
 #include "launch_path_snapshot.h"
@@ -159,9 +168,7 @@ using namespace Microsoft::UI::Xaml::Media;
 extern "C" int32_t cs_lock_verified_update(const wchar_t*,const wchar_t*,const uint8_t*,HANDLE*);
 namespace fs=std::filesystem;
 namespace {
-#include "shell_decision_snapshot.h"
-#include "shell_activation.h"
-namespace activation = cloudsync::shell_activation;
+namespace activation = ::cloudsync::shell_activation;
 std::wstring local_app_data(){
     wchar_t buffer[32768];auto n=GetEnvironmentVariableW(L"LOCALAPPDATA",buffer,32768);
     if(!n||n>=32768)throw std::runtime_error("LOCALAPPDATA unavailable");
@@ -245,6 +252,9 @@ ULONG_PTR processor_message(){
     return shellProcessorToggle?activation::toggle|shellProcessorToggle:activation::policy;
 }
 bool shellOpenRequested=false,managedLocalSetupRequested=false,managedPackedSetupRequested=false,workspaceChooserRequested=false,workspaceBackgroundRequested=false,workspacePendingRecoveryRequested=false,freshWorkspaceSetupRequested=false,newWorkspaceNameRequested=false;std::wstring freshWorkspaceRoot,freshWorkspaceIndex;
+bool workspaceEntryRequested=false,workspaceCreateEntryRequested=false,workspaceManageEntryRequested=false;
+std::wstring requestedWorkspaceGeneration,runtimeWorkspaceGeneration;
+std::mutex workspaceGenerationMutex;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
 #endif
@@ -282,6 +292,29 @@ std::wstring workspace_label(std::wstring const& id){
 }
 std::wstring workspace_caption(){
     return profileId==L"default"?L"CloudSync":L"CloudSync "+workspace_label(profileId);
+}
+// A shortcut is an optional shell convenience, not workspace metadata. Never
+// let shell policy, security software or a redirected Desktop fail creation.
+void create_workspace_desktop_entry_best_effort(std::wstring const& id) noexcept {
+#if !defined(CLOUDSYNC_FIRST_USE_TESTS) && !defined(CLOUDSYNC_RECOVERY_UI_TEST) && !defined(CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER)
+    try {
+        if(baseSettings==L"Software\\CloudSync\\Desktop"&&smokeDirectory.empty()){
+            auto generation=cloudsync::workspace_entry_route::ensure_generation(profile_key(id),id==L"default");
+            if(generation)workspace_desktop_shortcut::create_best_effort(baseSettings,id,workspace_label(id),executable_dir()/L"CloudSyncDesktop.exe",*generation);
+        }
+    }catch(...){}
+#endif
+}
+void remove_workspace_desktop_entry_best_effort(std::wstring const& id,
+                                              std::optional<std::wstring> generation={}) noexcept {
+#if !defined(CLOUDSYNC_FIRST_USE_TESTS) && !defined(CLOUDSYNC_RECOVERY_UI_TEST) && !defined(CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER)
+    try {
+        if(baseSettings==L"Software\\CloudSync\\Desktop"&&smokeDirectory.empty()){
+            if(!generation)generation=cloudsync::workspace_entry_route::read_generation(profile_key(id));
+            if(generation)workspace_desktop_shortcut::remove_best_effort(baseSettings,id,*generation);
+        }
+    }catch(...){}
+#endif
 }
 enum class WorkspaceRetireStatus{unknown,active,retired,retired_pending,unregistered};
 WorkspaceRetireStatus query_workspace_retirement(std::wstring const& id) noexcept;
@@ -343,6 +376,33 @@ void open_packed_marker2_profile(std::wstring const& id,bool setup){
     if(reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr,L"open",exe.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL))<=32)throw std::runtime_error("Cannot open marker2 workspace profile");
 }
 bool profile_exists(std::wstring const& id){HKEY key{};auto status=RegOpenKeyExW(HKEY_CURRENT_USER,profile_key(id).c_str(),0,KEY_READ,&key);if(status==ERROR_SUCCESS)RegCloseKey(key);return status==ERROR_SUCCESS;}
+bool existing_workspace_entry(std::wstring const& id,std::wstring const& generation) noexcept{
+    try{return workspace_name_ui::valid_syntax(id)&&
+        ::cloudsync::workspace_entry_route::matches_generation(profile_key(id),generation,id==L"default");}
+    catch(...){return false;}
+}
+void capture_workspace_entry_generation() noexcept{
+    // Keep the process's incarnation immutable: a forced removal followed
+    // by name reuse must never let a still-running old process adopt it.
+    try{
+        std::lock_guard lock(workspaceGenerationMutex);
+        if(!runtimeWorkspaceGeneration.empty()||!smokeDirectory.empty()||workspaceEntryRequested)return;
+        if(auto generation=::cloudsync::workspace_entry_route::ensure_generation(profile_key(profileId),profileId==L"default"))
+            runtimeWorkspaceGeneration=std::move(*generation);
+    }catch(...){}
+}
+bool runtime_workspace_generation_matches(std::wstring const& value) noexcept{
+    try{std::lock_guard lock(workspaceGenerationMutex);return !value.empty()&&value==runtimeWorkspaceGeneration;}catch(...){return false;}
+}
+int workspace_entry_unavailable(bool activationFailed=false){
+    modern_dialog::alert(nullptr,L"CloudSync",
+        ui::chinese()?L"暂时无法打开工作区":L"Workspace temporarily unavailable",
+        activationFailed?
+            (ui::chinese()?L"现有工作区窗口未确认打开。请检查当前 CloudSync 窗口后重试；未启动重复实例。":L"The existing workspace window did not confirm activation. Check the current CloudSync window before trying again; no duplicate instance was started."):
+            (ui::chinese()?L"此快捷方式指向的工作区不存在、已移除或状态无法确认。未创建新工作区。":L"The workspace referenced by this shortcut no longer exists, was removed, or cannot be verified. No new workspace was created."),
+        modern_dialog::icon::warning);
+    return 1;
+}
 // These auxiliary windows are activated by exact caption. Keep the immutable
 // ID for disambiguation, but put the recognizable display name first.
 std::wstring auxiliary_workspace_caption(){
@@ -397,6 +457,9 @@ void save_setting(wchar_t const* name,std::wstring const& value){
     if(RegCreateKeyExW(HKEY_CURRENT_USER,settingsKey,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)!=ERROR_SUCCESS)throw std::runtime_error("cannot save settings");
     auto e=RegSetValueExW(key,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),static_cast<DWORD>((value.size()+1)*sizeof(wchar_t)));
     RegCloseKey(key);if(e!=ERROR_SUCCESS)throw std::runtime_error("cannot save settings");
+    if(!value.empty()&&(wcscmp(name,L"Root")==0||wcscmp(name,L"State")==0||
+        wcscmp(name,L"ManagedLocalManualV1")==0||wcscmp(name,L"ManagedPackedMarker2V1")==0))
+        capture_workspace_entry_generation();
 }
 constexpr wchar_t keyPurposePrefix[]=L"CloudSync.ContentKey.v1|";
 void save_secret(std::wstring const& secret,const wchar_t* name=L"Token",const wchar_t* purpose=L"CloudSync"){
@@ -1480,23 +1543,42 @@ void startup_setting(bool enabled){
 }
 // Keep legacy numeric call-site values stable. Unknown errors are retry/attention,
 // never a permanent permission failure or a conflict unless reported explicitly.
-constexpr int state_icon_count=7;
-constexpr int state_synced=0,state_syncing=1,state_error=2,state_offline=3,state_paused=4,state_permanent_error=5,state_conflict=6;
-bool state_stops_transfer(int state){return state==state_error||state==state_permanent_error||state==state_conflict;}
-HICON make_state_icon(int state,int dim,bool /*overlay*/=false){
-    if(dim<8||dim>64||state<0||state>=state_icon_count)return nullptr;
-    constexpr int resources[]={227,225,224,228,226,222,223};
+constexpr int state_icon_count=8;
+constexpr int state_synced=0,state_syncing=1,state_error=2,state_offline=3,state_paused=4,state_permanent_error=5,state_conflict=6,state_waiting=7;
+bool state_stops_transfer(int state){return state==state_error||state==state_permanent_error||state==state_conflict||state==state_waiting;}
+HICON make_state_icon(int state,int dim){
+    if(dim<8||dim>256||state<0||state>=state_icon_count)return nullptr;
+    constexpr int resources[]={227,225,224,228,226,222,223,224};
     return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(resources[state]),IMAGE_ICON,dim,dim,LR_DEFAULTCOLOR));
 }
 HICON make_cloud_icon(int state,UINT dpi=0){
     if(!dpi)dpi=GetDpiForSystem();if(!dpi)dpi=96;
     int dim=std::clamp(GetSystemMetricsForDpi(SM_CXSMICON,dpi),16,64);
-    return make_state_icon(state,dim,false);
+    return make_state_icon(state,dim);
 }
-HICON make_overlay_icon(int state,UINT dpi=0){
-    if(!dpi)dpi=GetDpiForSystem();if(!dpi)dpi=96;
-    int dim=std::clamp(GetSystemMetricsForDpi(SM_CXSMICON,dpi),16,32);
-    return make_state_icon(state,dim,true);
+HICON state_window_icon(int state,int dim){
+    // WM_SETICON borrows the handle until replacement/window destruction.
+    // Retain a bounded process-lifetime cache keyed by state AND pixel size:
+    // LR_SHARED can return a cached resource at a different requested size.
+    // The UI thread owns this cache; Windows reclaims the handles at exit.
+    static std::map<std::pair<int,int>,HICON> icons;
+    auto key=std::pair{state,dim};
+    if(auto it=icons.find(key);it!=icons.end())return it->second;
+    if(auto icon=make_state_icon(state,dim)){icons.emplace(key,icon);return icon;}
+    return nullptr;
+}
+bool apply_state_window_icon(HWND window,int state){
+    if(!window)return false;
+    UINT dpi=GetDpiForWindow(window);if(!dpi)dpi=96;
+    auto smallIcon=state_window_icon(state,std::clamp(GetSystemMetricsForDpi(SM_CXSMICON,dpi),16,256));
+    auto bigIcon=state_window_icon(state,std::clamp(GetSystemMetricsForDpi(SM_CXICON,dpi),32,256));
+    if(!smallIcon||!bigIcon)return false;
+    for(auto [kind,icon]:{std::pair{ICON_SMALL,smallIcon},std::pair{ICON_BIG,bigIcon}}){
+        if(reinterpret_cast<HICON>(SendMessageW(window,WM_GETICON,kind,0))!=icon)
+            SendMessageW(window,WM_SETICON,kind,reinterpret_cast<LPARAM>(icon));
+    }
+    return reinterpret_cast<HICON>(SendMessageW(window,WM_GETICON,ICON_SMALL,0))==smallIcon&&
+           reinterpret_cast<HICON>(SendMessageW(window,WM_GETICON,ICON_BIG,0))==bigIcon;
 }
 
 // ---- Cloud drive mount and storage-capacity helpers -----------------------
@@ -2297,6 +2379,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     HWND trayWindow=nullptr;
     activation::Inbox shellInbox;
     activation::Ready shellReady;
+    HWND workspaceEntryHost=nullptr;
+    activation::Inbox workspaceEntryInbox;
+    activation::Ready workspaceEntryReady;
+    bool workspaceEntryAuxiliary=false;
+    HWND chooserEntryHost=nullptr;
+    activation::Inbox chooserEntryInbox;
+    activation::Ready chooserEntryReady;
+    std::function<void(bool)> chooserEntryFocus;
     HICON trayIcon=nullptr;
     com_ptr<ITaskbarList3> taskbarList;
     enum class TransferDirection{Unknown,Upload,Download,Hydrate,Dehydrate};
@@ -2323,10 +2413,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     bool testTaskbarIntermediateApplied=false,testTaskbarUnknownApplied=false,testTaskbarCleared=false,testTransferStartZero=false;
     uint64_t testTransferMaxDone=0,testTransferIncreases=0;
 #endif
-    HICON overlayIcons[state_icon_count]{};
-    int overlayIconState=-1;
+    int taskbarIconState=-1;
     UINT taskbarCreated=0;
-    bool trayAdded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
+    bool trayAdded=false,lastTrayUpdateSucceeded=false,panelVisible=false,settingsVisible=false,quitting=false,restart=false,menuOpen=false,paused=false,wasError=false,wasBusy=false,smoke=false;
     int iconState=-1; int panelStatusState=state_offline,pendingSyncErrorState=state_error; std::wstring panelStatusTitle=L"Not connected",panelStatusDetail=L"Connect to start syncing your files."; bool syncSummaryKnown=false; uint64_t syncSummaryFiles=0,syncSummaryBytes=0;
     wps_startup_ui::State wpsStartup;
     std::wstring directFirstUseFailure;bool directMoveStartupHold=false,pendingMoveReason=false,pendingS3Reason=false;
@@ -3005,7 +3094,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             ToolTipService::SetToolTip(settingsSyncStatus,nullptr);
             settingsSyncStatus.Opacity(isErrorOrWarning?1.0:0.76);
             if(panelStatusState==state_permanent_error)settingsSyncStatus.Foreground(critical_brush(settings_theme()));
-            else if(panelStatusState==state_conflict||panelStatusState==state_error)settingsSyncStatus.Foreground(warning_brush(settings_theme()));
+            else if(panelStatusState==state_conflict||panelStatusState==state_error||panelStatusState==state_waiting)settingsSyncStatus.Foreground(warning_brush(settings_theme()));
             else settingsSyncStatus.ClearValue(TextBlock::ForegroundProperty());
         }
         update_settings_status_infobar();
@@ -3408,13 +3497,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             open_notification_review_surface(action,true);
         }
     }
-    static wchar_t const* taskbar_overlay_description(int icon){
+    static wchar_t const* taskbar_state_description(int icon){
         switch(icon){
             case state_synced:return L"CloudSync: Synced";
             case state_syncing:return L"CloudSync: Syncing";
             case state_error:return L"CloudSync: Sync interrupted";
             case state_permanent_error:return L"CloudSync: Action required";
             case state_conflict:return L"CloudSync: Sync conflict";
+            case state_waiting:return L"CloudSync: Waiting for files";
             case state_paused:return L"CloudSync: Paused";
             default:return L"CloudSync: Offline";
         }
@@ -3425,19 +3515,22 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         check_hresult(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,__uuidof(ITaskbarList3),reinterpret_cast<void**>(list.put())));
         check_hresult(list->HrInit());taskbarList=list;
     }
-    void record_taskbar_overlay_result(int icon,HRESULT result){overlayIconState=SUCCEEDED(result)?icon:-1;}
-    void apply_taskbar_overlay(int icon){
-        overlayIconState=-1;
+    void apply_taskbar_state_icon(int icon){
+        taskbarIconState=-1;
         if(icon<0||icon>=state_icon_count)icon=state_offline;
         if(!settings)return;
         try{
+            // Replace the taskbar's main window icon with the same cloud used
+            // by the tray. A second miniature overlay hides the status glyph.
+            // Keep SetProgressState/Value independent of this visual change.
+            if(apply_state_window_icon(hwnd(settings),icon))taskbarIconState=icon;
             ensure_taskbar_list();
-            if(!taskbarList)return;
-            if(!overlayIcons[icon])overlayIcons[icon]=make_overlay_icon(icon);
-            if(overlayIcons[icon]){
-                auto description=icon==state_conflict&&panelStatusTitle==L"Synchronization complete with retained folders"?std::wstring(ui::chinese()?L"CloudSync：":L"CloudSync: ")+ui::tr(panelStatusTitle):ui::tr(std::wstring(taskbar_overlay_description(icon)));
-                record_taskbar_overlay_result(icon,taskbarList->SetOverlayIcon(hwnd(settings),overlayIcons[icon],description.c_str()));
-                // Applied state records only successful HRESULT above.
+            if(taskbarList){
+                taskbarList->SetOverlayIcon(hwnd(settings),nullptr,nullptr);
+                // Keep the localized semantic description on the thumbnail
+                // even though the former overlay is intentionally removed.
+                auto description=icon==state_conflict&&panelStatusTitle==L"Synchronization complete with retained folders"?std::wstring(ui::chinese()?L"CloudSync：":L"CloudSync: ")+ui::tr(panelStatusTitle):ui::tr(std::wstring(taskbar_state_description(icon)));
+                taskbarList->SetThumbnailTooltip(hwnd(settings),description.c_str());
             }
         }catch(...){}
     }
@@ -3516,7 +3609,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 " taskbar_flag="+taskbar_flag_name(taskbarProgressFlag)+
                 " taskbar_done="+std::to_string(taskbarProgressDone)+
                 " taskbar_total="+std::to_string(taskbarProgressTotal)+
-                " taskbar_overlay="+std::to_string(overlayIconState));
+                " taskbar_icon="+std::to_string(taskbarIconState)+" taskbar_overlay=-1");
         }catch(...){}
     }
     void apply_taskbar_progress(){
@@ -3848,15 +3941,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void release_taskbar_state(){
         try{if(taskbarList&&settings){taskbarList->SetProgressState(hwnd(settings),TBPF_NOPROGRESS);taskbarList->SetOverlayIcon(hwnd(settings),nullptr,nullptr);}}catch(...){}
-        for(auto& icon:overlayIcons){if(icon){DestroyIcon(icon);icon=nullptr;}}
-        overlayIconState=-1;taskbarProgressFlag=TBPF_NOPROGRESS;taskbarProgressDone=0;taskbarProgressTotal=0;taskbarList=nullptr;
+        taskbarIconState=-1;taskbarProgressFlag=TBPF_NOPROGRESS;taskbarProgressDone=0;taskbarProgressTotal=0;taskbarList=nullptr;
     }
     void tray_update(int icon,hstring const& title){
         if(!trayAdded)return;
         if(icon<0||icon>=state_icon_count)icon=state_offline;
-        if(iconState!=icon){auto next=make_cloud_icon(icon);if(next){if(trayIcon)DestroyIcon(trayIcon);trayIcon=next;}iconState=icon;}
+        if(iconState!=icon){auto next=make_cloud_icon(icon);if(next){if(trayIcon)DestroyIcon(trayIcon);trayIcon=next;iconState=icon;}}
         NOTIFYICONDATAW n{};n.cbSize=sizeof(n);n.hWnd=trayWindow;n.uID=1;n.uFlags=NIF_TIP|NIF_SHOWTIP|NIF_ICON;n.hIcon=trayIcon;
-        std::wstring tip=workspace_caption()+L" — "+std::wstring(title);wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);Shell_NotifyIconW(NIM_MODIFY,&n);
+        std::wstring tip=workspace_caption()+L" — "+std::wstring(title);wcsncpy_s(n.szTip,tip.c_str(),_TRUNCATE);lastTrayUpdateSucceeded=Shell_NotifyIconW(NIM_MODIFY,&n)!=FALSE;
     }
     void render_sync_summary(){if(!summary)return;summary.Visibility(syncSummaryKnown?Visibility::Visible:Visibility::Collapsed);if(syncSummaryKnown)summary.Text(hstring((connectedWorkspaceMode==1?ui::tr(L"Indexed: "):std::wstring{})+std::to_wstring(syncSummaryFiles)+ui::tr(std::wstring(syncSummaryFiles==1?L" file · ":L" files · "))+size_text(syncSummaryBytes)));else summary.Text(ui::htr(child?L"Checking files…":L"No workspace connected"));} bool sftp_identity_held() const{return child&&sftpIdentityHoldChild==child;} bool sync_protectively_held()const{return sftp_identity_held()||(child&&webdavMoveHoldChild==child);} bool pause_action_enabled() const{
         return child&&!sync_protectively_held()&&!connection_transition()&&panelStatusTitle!=L"Disconnecting"&&pauseTransition==PauseTransition::Idle&&
@@ -3938,7 +4030,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void apply_panel_status_icon_theme(){
         if(!statusIcon)return;
         const auto theme=panel_theme();
-        statusIcon.Foreground(panelStatusState==state_permanent_error?critical_brush(theme):(panelStatusState==state_conflict||panelStatusState==state_error)?warning_brush(theme):panelStatusState==state_paused||panelStatusState==state_offline?subdued_brush(theme):panelStatusState==state_syncing?accent_brush(theme):success_brush(theme));
+        statusIcon.Foreground(panelStatusState==state_permanent_error?critical_brush(theme):(panelStatusState==state_conflict||panelStatusState==state_error||panelStatusState==state_waiting)?warning_brush(theme):panelStatusState==state_paused||panelStatusState==state_offline?subdued_brush(theme):panelStatusState==state_syncing?accent_brush(theme):success_brush(theme));
     }
     void update_status(hstring const& title,hstring const& description,bool busy,int icon=0,
                        sync_recovery::Issue issue=sync_recovery::Issue::Unknown){
@@ -3955,9 +4047,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Automation::AutomationProperties::SetLiveSetting(detail,icon==state_permanent_error||icon==state_conflict?Automation::Peers::AutomationLiveSetting::Assertive:Automation::Peers::AutomationLiveSetting::Polite);
         progress.IsActive(busy);
         progress.Visibility(busy?Visibility::Visible:Visibility::Collapsed);statusIcon.Visibility(busy?Visibility::Collapsed:Visibility::Visible);
-        statusIcon.Glyph(icon==state_permanent_error?L"\uE711":(icon==state_conflict||icon==state_error)?L"\uE7BA":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":icon==state_syncing?L"\uE895":L"\uE73E");
+        statusIcon.Glyph(icon==state_permanent_error?L"\uE711":(icon==state_conflict||icon==state_error||icon==state_waiting)?L"\uE7BA":icon==state_paused?L"\uE769":icon==state_offline?L"\uE753":icon==state_syncing?L"\uE895":L"\uE73E");
         apply_panel_status_icon_theme();
-        wasBusy=busy;refresh_panel_sync_action();conflict_decision_sync_from_app();refresh_recovery_button();tray_update(icon,hstring(shownTitle));apply_taskbar_overlay(icon);request_transfer_render();
+        wasBusy=busy;refresh_panel_sync_action();conflict_decision_sync_from_app();refresh_recovery_button();tray_update(icon,hstring(shownTitle));apply_taskbar_state_icon(icon);request_transfer_render();
     }
     void report_operation_error(std::wstring const& message,bool synchronizationStartup){
         add_log(message);
@@ -4584,6 +4676,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             throw std::runtime_error("A previous Direct setup completed. Restart to review its remaining setup marker before changing Direct settings.");
         // Applying unrelated settings must not rewrite another profile's global Windows startup command.
         const bool autostartChanged=profile_autostart(profileId)!=autostart.IsOn();
+        const bool creatingWorkspace=!savedWorkspaceConfigured&&!wizardActive;
         try{save_setting(L"Mode",std::to_wstring(selectedMode));save_setting(L"StorageConfig",std::wstring(storageConfig.Text()));save_setting(L"NativeCloud",nativeCloudPreference?L"1":L"0");
         save_setting(L"RepositoryLabel",std::wstring(repositoryLabel.Text()));save_setting(L"RemoteCheck",std::to_wstring(validatedRemoteCheck));
         save_setting(L"DirectInitialize",initializeDirect.IsOn()?L"1":L"0");save_setting(L"DirectMtime",checkMtime.IsOn()?L"1":L"0");save_setting(L"DirectDelete",deleteRemote.IsOn()?L"1":L"0");
@@ -4626,6 +4719,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }
         if(autostartChanged)startup_setting(autostart.IsOn());savedWorkspaceMode=selectedMode;savedWorkspaceConfigured=!root.Text().empty();render_workspace_overview();refresh_preprocessors_page();}catch(hresult_error const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(e.message()))));}catch(std::exception const& e){throw std::runtime_error(to_string(hstring(ui::tr(L"Some settings may already have been saved. Review them before retrying. ")+std::wstring(to_hstring(e.what())))));}
+        if(creatingWorkspace&&savedWorkspaceConfigured)create_workspace_desktop_entry_best_effort(profileId);
     }
     void spawn_agent(fs::path const& exe,std::wstring cmd,std::wstring& secret,std::wstring password={},std::wstring const& storage={},HANDLE* stopSlot=nullptr,HANDLE* advisorySlot=nullptr){
         struct Wipe {std::wstring& value;~Wipe(){SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));}};
@@ -5646,6 +5740,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     void finish_workspace_retire_confirmed(){
         workspaceRetiredConfirmed=true;workspaceRetirementUncertain=false;
         try{save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetiredV1",L"1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementRecoveryV1");}catch(...){}
+        remove_workspace_desktop_entry_best_effort(profileId);
         workspaceRetireButton.Visibility(Visibility::Collapsed);if(connect)connect.IsEnabled(false);if(apply)apply.IsEnabled(false);
         // The chooser is a separate process outside the volatile smoke registry.
         if(smoke)return;
@@ -5971,7 +6066,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         finish_quit_request();
     }
     void finish_quit_request(){
-        quitting=true;quitStartedAt=std::chrono::steady_clock::now();refresh_quit_instance();restart=false;hide_panel();if(settings)settings.AppWindow().Hide();settingsVisible=false;
+        quitting=true;close_workspace_entry_host();quitStartedAt=std::chrono::steady_clock::now();refresh_quit_instance();restart=false;hide_panel();if(settings)settings.AppWindow().Hide();settingsVisible=false;
         cloudPreviewRequest++;
         if(cloudServer)request_cloud_media_stop();
         if(child)return;
@@ -6355,7 +6450,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(!wpsUnstructuredNotice){wpsUnstructuredNotice=true;add_log(ui::chinese()?L"WPS 提供了未分类诊断，原始细节不显示。":L"WPS supplied an unclassified diagnostic; raw details are not displayed.");}
     }
     static bool is_csae_protocol_line(std::string const& line) noexcept{
-        return line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||
+        return line=="SYNC START"||line=="SYNC OK"||line=="SYNC DEFERRED"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||
                line.starts_with("SYNC STATUS ")||line.starts_with("SYNC ERROR")||
                line.starts_with("SYNC SUMMARY ")||line.starts_with("ACTIVITY ")||
                line.starts_with("TRANSFER ")||line.starts_with("STARTUP ERROR ")||
@@ -6373,6 +6468,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto ev=std::wstring(obj.GetNamedString(L"event",L""));
                     if(ev==L"sync_start")handle_line("SYNC START",advisoryAuthority);
                     else if(ev==L"sync_ok")handle_line("SYNC OK",advisoryAuthority);
+                    else if(ev==L"sync_deferred")handle_line("SYNC DEFERRED",advisoryAuthority);
                     else if(ev==L"sync_paused")handle_line("SYNC PAUSED",advisoryAuthority);
                     else if(ev==L"sync_resumed")handle_line("SYNC RESUMED",advisoryAuthority);
                     else if(ev==L"auto_repair")handle_line("AUTO REPAIR "+frame.payload_utf8,advisoryAuthority);
@@ -6542,12 +6638,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // An internal SFTP reconnect does not re-emit statvfs. Do not keep
         // presenting the previous connection's snapshot after a sync failure.
         if(child&&connectedWorkspaceMode==1&&capacityConnection.kind==CapacityConnection::Kind::SftpVolume&&line.starts_with("SYNC ERROR"))clear_sftp_volume_capacity();
-        if(advisoryAuthority&&(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
+        if(advisoryAuthority&&(line=="SYNC OK"||line=="SYNC DEFERRED"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
            line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR"))){
             nativeAdvisoryV2.authoritative_end(*advisoryAuthority);
             sync_advisory_v2_transfers();
         }
-        if(line=="SYNC OK"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
+        if(line=="SYNC OK"||line=="SYNC DEFERRED"||line.starts_with("SYNC ERROR")||line=="SYNC PAUSED"||
            line=="SYNC RESUMED"||line=="DETACH START"||line=="DETACH OK"||line.starts_with("DETACH ERROR")){
             if(nativeSyncActivity.clear())
                 try{request_transfer_render();}catch(...){/* advisory UI must not consume the authoritative terminal line */}
@@ -6556,7 +6652,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         // Auxiliary lines have early returns below: invalidate before dispatch.
         if(!line.starts_with("SYNC STATUS ")&&!line.starts_with("SYNC ERROR")){pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false;}
         if(agentExit.consume(line))return;
-        if(sync_protectively_held()&&(line=="SYNC START"||line=="SYNC OK"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||line.starts_with("SYNC ERROR")||line.starts_with("SYNC STATUS "))){
+        if(sync_protectively_held()&&(line=="SYNC START"||line=="SYNC OK"||line=="SYNC DEFERRED"||line=="SYNC PAUSED"||line=="SYNC RESUMED"||line.starts_with("SYNC ERROR")||line.starts_with("SYNC STATUS "))){
             if(line.starts_with("SYNC ERROR"))add_log(to_hstring(line).c_str());
             pendingSyncErrorState=state_error;pendingMoveReason=false;pendingS3Reason=false; // Discard any classification while this child is held.
             return; // The current Direct child has entered protective HOLD; disconnect/exit still handled normally.
@@ -6710,6 +6806,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     setupWizard->first_sync_started(firstWizardRetryHoldChild==child&&connectedWorkspaceMode==0&&activeCloud&&
                         !quitting&&!restart&&!detaching);
             }
+            return;
+        }
+        if(line=="SYNC DEFERRED"){
+            // File-local deferral ends this pass, not the workspace. Never
+            // run completion/recovery-notification paths or expose stale bytes.
+            clear_protected_missing_pass();
+            clear_current_transfers();
+            if(quitting||restart||paused||pauseTransition!=PauseTransition::Idle||detaching||
+               panelStatusTitle==L"Disconnecting"){flush_transfer_render();emit_f1_metrics_trace("sync-deferred-suppressed");return;}
+            update_status(L"Waiting for files",L"Some files are in use or changing. Sync will retry automatically.",false,state_waiting);
+            wasError=false;
+            flush_transfer_render();
+            emit_f1_metrics_trace("sync-deferred");
+            if(child&&setupWizard&&setupWizard->waiting_for_reconnect())
+                setupWizard->first_sync_phase(ui::tr(L"Some files are in use or changing. Sync will retry automatically."));
             return;
         }
         if(line=="SYNC OK"){lastAgentErrorLine.clear();
@@ -7319,7 +7430,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             else ShowWindow(sw,SW_SHOW);
             SetForegroundWindow(sw);
         }
-        settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_processor_policy_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
+        settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_processor_policy_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_state_icon(panelStatusState);render_current_transfers();
     }
     void show_drive_settings(){
         if(quitting)return;
@@ -7445,7 +7556,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(self){
             if(msg==WM_QUERYENDSESSION){if(!self->quitting&&self->child)try{self->request(L"stop.request");}catch(...){}return TRUE;}
             if(self->quitting||self->rebuilding)return DefWindowProcW(h,msg,w,l);
-            if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();self->apply_taskbar_overlay(self->panelStatusState);self->apply_taskbar_progress();return 0;}
+            if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();self->apply_taskbar_state_icon(self->panelStatusState);self->apply_taskbar_progress();return 0;}
             if(msg==cs_notice::action_message){
                 if(l==0&&!self->quitting){
                     self->safe([self,w]{self->open_notification_review_surface(static_cast<cs_notice::Action>(w),true);});
@@ -10702,6 +10813,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else{
             try{save_setting(L"SetupWizardCompleted",L"1");recorded=true;RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardSkipped");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"SetupWizardPendingWps");}catch(...){}
         }
+        if(recorded&&!wizardOriginal.configured&&!guardedRetryUnconfirmed)create_workspace_desktop_entry_best_effort(profileId);
         refresh_storage_summary();refresh_wps_card();update_mode_cards();
         if(guardedRetryUnconfirmed){
             const std::wstring warning=ui::chinese()?L"首轮同步已完成，但无法确认设置记录或自动重连。重启前请检查设置，如有需要请手动连接。":
@@ -12846,7 +12958,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         for(auto const& toggle:{remember,initializeDirect,checkMtime,deleteRemote,cloud})toggle.Toggled(refreshConnect);
         workspaceConnectReady=true;refresh_workspace_connect_action();
         trace("settings: set content");settings.Content(wizardRoot);navigation.SelectedIndex(0);
-        apply_window_icon(settings);
+        apply_taskbar_state_icon(panelStatusState);
         auto settingsWin=settings;
         auto applySettingsTheme=[weak=get_weak(),settingsWin](ElementTheme theme){
             auto self=weak.get();if(!self||self->quitting||self->rebuilding||self->settings!=settingsWin)return;
@@ -15016,12 +15128,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     throw std::runtime_error("storage capacity or Cloud drive Chinese localization is missing");
             }
             for(int iconIndex=0;iconIndex<state_icon_count;++iconIndex){
-                for(int dim:{16,20,24,32}){
-                    auto tray=make_state_icon(iconIndex,dim,false);if(!tray)throw std::runtime_error("state icon generation failed");
-                    auto overlay=make_state_icon(iconIndex,dim,true);if(!overlay)throw std::runtime_error("overlay icon generation failed");
-                    DestroyIcon(tray);DestroyIcon(overlay);
+                for(int dim:{16,20,24,28,32,40,48,64,128,256}){
+                    auto tray=make_state_icon(iconIndex,dim);if(!tray)throw std::runtime_error("state icon generation failed");
+                    DestroyIcon(tray);
                 }
-                if(ui::tr(std::wstring(taskbar_overlay_description(iconIndex))).empty())throw std::runtime_error("taskbar overlay description missing");
+                apply_taskbar_state_icon(iconIndex);
+                if(taskbarIconState!=iconIndex)throw std::runtime_error("taskbar main icon was not applied");
             }
             handle_line(R"(SYNC STATUS {"state":"permanent-error"})");
             handle_line("SYNC ERROR access denied");
@@ -15103,12 +15215,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(settingsOperationMessage!=L"Synthetic operation success")throw std::runtime_error("sync interruption discarded unrelated feedback");
             settings_message(L"Setup complete. CloudSync is connected.",1);
             handle_line("SYNC ERROR temporary");if(!settingsOperationMessage.empty()||settingsStatusKind!=0)throw std::runtime_error("sync interruption retained stale setup success");
-            record_taskbar_overlay_result(state_paused,E_FAIL);if(overlayIconState!=-1)throw std::runtime_error("failed overlay HRESULT was treated as applied");
-            record_taskbar_overlay_result(state_paused,S_OK);if(overlayIconState!=state_paused)throw std::runtime_error("successful overlay HRESULT was not recorded");
             settings_message(L"",0);handle_line("SYNC START");handle_line("SYNC OK");
-            apply_taskbar_overlay(state_paused);
-            if(!taskbarList||overlayIconState!=state_paused)throw std::runtime_error("taskbar overlay helper is unavailable");
-            apply_taskbar_overlay(state_offline);
+            apply_taskbar_state_icon(state_paused);
+            if(!taskbarList||taskbarIconState!=state_paused)throw std::runtime_error("taskbar main icon helper is unavailable");
+            apply_taskbar_state_icon(state_offline);
+            if(taskbarIconState!=state_offline)throw std::runtime_error("taskbar main icon did not change to offline");
             {
                 using Issue=search_readiness_ui::Issue;
                 const bool cn=ui::chinese();const auto savedSearch=searchReadiness;
@@ -16008,7 +16119,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 }
                 trace("wizard smoke: completed");
             }
-            report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar overlay, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
+            report("PASS: settings navigation, disconnect persistence, pending detach, notification activation, activity center, real layout, event rendering, WPS 365 panel, wizard layout, cookie hygiene, scope guard, Files-On-Demand option, FOD registration guard, conflict policy, taskbar main status icon, compact tray panel, general setup wizard (all modes, first-run, validation, cancel/skip, wrap/complete, real local server connect, zh/en)");
             smokePassed=true;
         }catch(hresult_error const& e){report("FAIL: "+to_string(e.message()));}
         catch(std::exception const& e){report(std::string("FAIL: ")+e.what());}
@@ -16084,6 +16195,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 vec.push_back(std::move(p));
             };
             const auto pKey=profile_key(targetProfileId);
+            // Capture the existing generation before clearing its registry
+            // record; no new generation is created by deletion.
+            const auto shortcutGeneration=cloudsync::workspace_entry_route::read_generation(pKey);
             addUnique(rootPaths,read_profile_reg_string_best_effort(pKey,L"Root"));
             addUnique(rootPaths,read_profile_reg_string_best_effort(pKey,L"RegisteredRoot"));
             addUnique(statePaths,read_profile_reg_string_best_effort(pKey,L"State"));
@@ -16209,6 +16323,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 
             // 7. Refresh Windows startup registration best-effort.
             try{startup_setting(false);}catch(...){}
+            // Only remove the shell convenience once the existing force-removal
+            // path has actually removed the profile, not on a partial failure.
+            if(shortcutGeneration){
+                workspace_reuse::Key remaining;
+                const auto opened=RegOpenKeyExW(HKEY_CURRENT_USER,pKey.c_str(),0,KEY_QUERY_VALUE,&remaining.handle);
+                const bool removed=opened==ERROR_FILE_NOT_FOUND||opened==ERROR_PATH_NOT_FOUND||
+                    (opened==ERROR_SUCCESS&&targetProfileId==L"default"&&
+                     RegQueryValueExW(remaining.handle,cloudsync::workspace_entry_route::generation_value,nullptr,nullptr,nullptr,nullptr)==ERROR_FILE_NOT_FOUND&&
+                     RegQueryValueExW(remaining.handle,L"Root",nullptr,nullptr,nullptr,nullptr)==ERROR_FILE_NOT_FOUND);
+                if(removed)remove_workspace_desktop_entry_best_effort(targetProfileId,shortcutGeneration);
+            }
         }catch(...){}
     }
     static ContentDialog build_force_remove_dialog(FrameworkElement const& rootEl,std::wstring const& targetProfileId,CheckBox& confirmCheck,CheckBox& deleteLocalCheck){
@@ -16740,6 +16865,102 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             }
         }
     }
+    // Profile and chooser entry hosts use the existing bounded binary
+    // activation transport, but their requests are separate from path/shell
+    // commands. The immutable process generation is checked before ACK, and
+    // the current profile is checked again before raising a window.
+    static LRESULT CALLBACK workspace_entry_proc(HWND h,UINT msg,WPARAM w,LPARAM l){
+        if(msg==WM_NCCREATE)
+            SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
+        auto self=reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if(self&&!self->quitting){
+            if(msg==WM_COPYDATA){
+                auto wire=reinterpret_cast<COPYDATASTRUCT const*>(l);
+                try{
+                    auto request=activation::Request::decode(wire);
+                    if(!request||request->op!=activation::workspace_entry||
+                       !runtime_workspace_generation_matches(request->path))return FALSE;
+                    return self->workspaceEntryInbox.accept(h,wire,activation::Inbox::Target::workspace);
+                }catch(...){return FALSE;}
+            }
+            if(msg==activation::drain){
+                if(auto request=self->workspaceEntryInbox.pop();request&&
+                   existing_workspace_entry(profileId,request->path)&&runtime_workspace_generation_matches(request->path)){
+                    self->safe([self]{
+                        if(!self->settings||self->quitting)return;
+                        if(!self->workspaceEntryAuxiliary){self->show_settings(0);return;}
+                        // Managed Local and Data Pack are already dedicated
+                        // workspace windows; never invoke ordinary sync UI.
+                        auto window=hwnd(self->settings);
+                        if(IsIconic(window))ShowWindow(window,SW_RESTORE);
+                        else ShowWindow(window,SW_SHOW);
+                        SetForegroundWindow(window);self->settings.Activate();
+                    });
+                }
+                return 0;
+            }
+        }
+        return DefWindowProcW(h,msg,w,l);
+    }
+    void close_workspace_entry_host() noexcept{
+        workspaceEntryReady.reset();
+        if(workspaceEntryHost){
+            SetWindowLongPtrW(workspaceEntryHost,GWLP_USERDATA,0);
+            DestroyWindow(workspaceEntryHost);workspaceEntryHost=nullptr;
+        }
+    }
+    void create_workspace_entry_host(bool auxiliary=false) noexcept{
+        if(!smokeDirectory.empty()||workspaceEntryHost)return;
+        // Auxiliary support must not prevent a legitimate workspace launch
+        // when a shell host or optional generation cannot be initialized.
+        try{
+            workspaceEntryAuxiliary=auxiliary;
+            WNDCLASSW wc{};wc.lpfnWndProc=workspace_entry_proc;wc.hInstance=GetModuleHandleW(nullptr);
+            wc.lpszClassName=activation::entry_host_class;
+            if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return;
+            workspaceEntryHost=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,profile_title().c_str(),
+                WS_OVERLAPPED,0,0,0,0,nullptr,nullptr,wc.hInstance,this);
+            if(!workspaceEntryHost)return;
+            workspaceEntryReady.signal(activation::entry_ready_id(profileId));
+            if(auxiliary&&settings)
+                settings.Closed([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get())self->close_workspace_entry_host();});
+        }catch(...){close_workspace_entry_host();}
+    }
+    // The chooser has no sync tray. A separate, untranslated host identifies
+    // the one existing chooser process; the synchronous sender only enqueues
+    // a bounded command, never calls WinUI or creates a workspace.
+    static LRESULT CALLBACK chooser_entry_proc(HWND h,UINT msg,WPARAM w,LPARAM l){
+        if(msg==WM_NCCREATE)
+            SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams));
+        auto self=reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if(self&&!self->quitting){
+            if(msg==WM_COPYDATA)
+                return self->chooserEntryInbox.accept(h,reinterpret_cast<COPYDATASTRUCT const*>(l),activation::Inbox::Target::chooser);
+            if(msg==activation::drain){
+                if(auto request=self->chooserEntryInbox.pop();request&&self->chooserEntryFocus)
+                    self->safe([self,create=request->op==activation::chooser_create]{self->chooserEntryFocus(create);});
+                return 0;
+            }
+        }
+        return DefWindowProcW(h,msg,w,l);
+    }
+    void create_chooser_entry_host(){
+        WNDCLASSW wc{};wc.lpfnWndProc=chooser_entry_proc;wc.hInstance=GetModuleHandleW(nullptr);
+        wc.lpszClassName=activation::chooser_host_class;
+        if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)
+            throw std::runtime_error("Cannot register workspace chooser entry host");
+        chooserEntryHost=CreateWindowExW(WS_EX_TOOLWINDOW,wc.lpszClassName,activation::chooser_host_title,
+            WS_OVERLAPPED,0,0,0,0,nullptr,nullptr,wc.hInstance,this);
+        if(!chooserEntryHost)throw std::runtime_error("Cannot create workspace chooser entry host");
+        chooserEntryReady.signal(activation::chooser_ready_id);
+    }
+    void close_chooser_entry_host() noexcept{
+        chooserEntryReady.reset();chooserEntryFocus={};
+        if(chooserEntryHost){
+            SetWindowLongPtrW(chooserEntryHost,GWLP_USERDATA,0);
+            DestroyWindow(chooserEntryHost);chooserEntryHost=nullptr;
+        }
+    }
     void open_workspace_chooser(){
         settings=Window();settings.Title(hstring(ui::chinese()?L"CloudSync 工作区":L"CloudSync workspaces"));settings.SystemBackdrop(MicaBackdrop());fit_settings(settings,660,720,true);auto chooser=std::make_shared<ChooserState>();auto weakApp=get_weak();settings.AppWindow().Closing([chooser](auto&&,auto const& e){if(chooser->busy)e.Cancel(true);});settings.Closed([weakApp,chooser](auto&&,auto&&){chooser->closed.store(true);if(auto self=weakApp.get())self->quitting=true;Application::Current().Exit();});
         auto body=StackPanel();body.Padding({20,18,20,20});body.Spacing(12);body.HorizontalAlignment(HorizontalAlignment::Stretch);body.MaxWidth(800);
@@ -16943,6 +17164,33 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         refresh_chooser_actions(chooser);
         settings.Activate();
         populate_workspace_chooser(list,pendingView,pendingCard,emptySavedHint,cleanup,retired,feedback,chooser);
+        if(!smokeCleanup){
+            chooserEntryFocus=[weakApp,chooser](bool create){
+                auto self=weakApp.get();
+                if(!self||self->quitting||!self->settings)return;
+                auto window=hwnd(self->settings);
+                if(IsIconic(window))ShowWindow(window,SW_RESTORE);
+                else ShowWindow(window,SW_SHOW);
+                SetForegroundWindow(window);self->settings.Activate();
+                // Never submit the form or displace an in-flight action.
+                if(chooser->busy)return;
+                if(create){
+                    if(auto box=chooser->name.get()){box.StartBringIntoView();box.Focus(FocusState::Programmatic);}
+                }else if(auto saved=chooser->list.get();saved&&saved.Visibility()==Visibility::Visible){
+                    saved.StartBringIntoView();saved.Focus(FocusState::Programmatic);
+                }
+            };
+            // Entry integration is optional; an unavailable host cannot
+            // prevent ordinary chooser use or its cold-start create focus.
+            try{create_chooser_entry_host();}
+            catch(...){trace("chooser: optional entry host unavailable");}
+            settings.Closed([weakApp](auto&&,auto&&){if(auto self=weakApp.get())self->close_chooser_entry_host();});
+            if(workspaceCreateEntryRequested)
+                settings.DispatcherQueue().TryEnqueue([weakApp]{
+                    if(auto self=weakApp.get();self&&!self->quitting&&self->chooserEntryFocus)
+                        self->chooserEntryFocus(true);
+                });
+        }
         if(smokeCleanup)smoke_cleanup_chooser(cleanup,retired,chooser);
     }
     winrt::fire_and_forget finish_pending_keep_local(Button finish,Button back,TextBlock status){
@@ -16969,6 +17217,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(ipcQuiesce!=desktop_ipc::retirement_quiesce_result::ready){finish.IsEnabled(true);status.Text(hstring(ui::chinese()?L"未开始下载或完成移除：本地通信未确认停止。工作区保持待处理。":L"No download or finish started: desktop IPC is not confirmed stopped. Workspace remains pending."));co_return;}
         if(confirmed||finalState==WorkspaceRetireStatus::retired){
             try{save_setting(L"Autostart",L"0");save_setting(L"WorkspaceRetiredV1",L"1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementPendingV1");RegDeleteKeyValueW(HKEY_CURRENT_USER,settingsKey,L"WorkspaceRetirementRecoveryV1");flush_direct_setup_settings();}catch(...){}
+            remove_workspace_desktop_entry_best_effort(id);
             status.Text(hstring(confirmed?(ui::chinese()?L"剩余文件保留并完成移除，远端未修改。":L"Remaining files kept and removal completed; remote unchanged."):(ui::chinese()?L"已确认完成移除，详细结果未确认。请检查本地文件。":L"Removal completed; detailed result unconfirmed. Inspect local files.")));
         }else status.Text(hstring(ui::chinese()?L"未确认完成，工作区继续停用。不自动重试；请确认原配置和剩余文件。":L"Completion unconfirmed; workspace stays inactive. No automatic retry. Review original configuration and remaining files."));
     }
@@ -17087,6 +17336,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
 #ifdef CLOUDSYNC_RECOVERY_UI_TEST
 #include "../tests/sync_recovery_ui.h"
+#include "../tests/status_cloud_icon_ui.h"
 #endif
     void OnLaunched(LaunchActivatedEventArgs const&){
       try{
@@ -17096,6 +17346,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #ifdef CLOUDSYNC_RECOVERY_UI_TEST
         smoke=!smokeDirectory.empty()&&profileId.starts_with(L"smoke-");
         if(!smoke)throw std::runtime_error("Recovery UI test is not isolated");
+        if(std::wstring_view(GetCommandLineW()).find(L"--smoke-status-icons-only")!=std::wstring_view::npos){smoke_status_cloud_icons();return;}
         smoke_sync_recovery();return;
 #endif
         if(smokeAccountFieldsOnly){
@@ -17115,8 +17366,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             settings.Activate();smoke_retry_notice_only();return;
         }
         if(workspacePendingRecoveryRequested){open_pending_recovery_window();return;}if(workspaceChooserRequested){open_workspace_chooser();return;}
-        if(managedPackedSetupRequested||packed_marker2_blocks_ordinary(profileId)){open_managed_packed_window();return;}
-        if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){open_managed_window();return;}
+        if(managedPackedSetupRequested||packed_marker2_blocks_ordinary(profileId)){open_managed_packed_window();create_workspace_entry_host(true);return;}
+        if(managedLocalSetupRequested||profile_is_managed_manual(profileId)){open_managed_window();create_workspace_entry_host(true);return;}
         require_known_profile_mode();
         smoke=!smokeDirectory.empty();
         bool pauseRestartRequested=false;
@@ -17143,7 +17394,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         smoke=smoke||firstUseTest||firstUseFailure||firstUseResume||firstUseWps||firstUseWpsDiagnostic||firstUsePause||firstUseWebdav||firstUseFtps||firstUseSftp||ordinaryPreviewTest||ordinaryLocalFixture||managedLocalFixture||managedLauncherTestRequested||webdavCaStorageTest||pauseRestartRequested;
 #endif
         capacity.state=L"disconnected";
-        build_panel();trace("panel built");build_settings();trace("settings built");create_tray();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
+        build_panel();trace("panel built");build_settings();trace("settings built");create_tray();create_workspace_entry_host();trace("tray ready");update_status(L"Not connected",L"Connect to start syncing your files.",false,3);
         timer=settings.DispatcherQueue().CreateTimer();timer.Interval(std::chrono::milliseconds(250));
         timer.Tick([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&self->needs_agent_poll())self->poll();});
         timer.Start();nextUpdateCheck=unix_time()+10;
@@ -17349,7 +17600,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             struct StopKeyServer {~StopKeyServer(){desktop_ipc::shutdown();}} stopKeyServer;
             return processor_keys::fixture(smokeDirectory);
         }
-        if(args.size()!=1||args[0]!=L"--smoke-sync-recovery-only")return 64;
+        if(args.size()!=1||(args[0]!=L"--smoke-sync-recovery-only"&&args[0]!=L"--smoke-status-icons-only"))return 64;
         isolation.initialize();
         if(smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
         ui::set_language(L"zh-CN");
@@ -17366,6 +17617,18 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
 #endif
         auto has=[&](std::wstring const& v){return std::find(args.begin(),args.end(),v)!=args.end();};
         auto value=[&](std::wstring const& v){auto i=std::find(args.begin(),args.end(),v);return i!=args.end()&&++i!=args.end()?*i:std::wstring{};};
+        using EntryKind=::cloudsync::workspace_entry_route::Kind;
+        const auto entry=::cloudsync::workspace_entry_route::parse(args);
+        if(entry.kind==EntryKind::invalid)return 64;
+        workspaceEntryRequested=entry.kind==EntryKind::workspace;
+        workspaceCreateEntryRequested=entry.kind==EntryKind::create;
+        workspaceManageEntryRequested=entry.kind==EntryKind::manage;
+        if(workspaceEntryRequested){
+            // Exact existing identity is required before any profile access,
+            // other flag dispatch, registry repair or startup side effects.
+            requestedWorkspaceGeneration=entry.generation;
+            if(!existing_workspace_entry(entry.id,entry.generation))return workspace_entry_unavailable();
+        }
         // Validate before profile access, shell dispatch, single-instance forwarding
         // or any other switch. A diagnostic must never launch the normal UI.
         const bool spaceProbe=has(L"--wps-probe-space"); const bool probe=spaceProbe||has(L"--wps-probe-folder");
@@ -17527,7 +17790,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 try{isolation.seed_retired_workspace();}catch(...){trace("smoke: replacement fixture failed");return 1;}
             }
         }
-        workspaceChooserRequested=smokeCleanup||has(L"--workspace-chooser");workspaceBackgroundRequested=has(L"--background");workspacePendingRecoveryRequested=has(L"--workspace-retired-recovery");if(workspacePendingRecoveryRequested&&(args.size()!=3||args[0]!=L"--profile"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--workspace-retired-recovery"))return 1;
+        workspaceChooserRequested=smokeCleanup||has(L"--workspace-chooser")||workspaceCreateEntryRequested;workspaceBackgroundRequested=has(L"--background");workspacePendingRecoveryRequested=has(L"--workspace-retired-recovery");if(workspacePendingRecoveryRequested&&(args.size()!=3||args[0]!=L"--profile"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--workspace-retired-recovery"))return 1;
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
@@ -17855,7 +18118,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     }else if(!workspaceChooserRequested){
         try{
             auto state=query_workspace_retirement(profileId);
-            if(profile_retired_marker(profileId)||profile_retirement_pending(profileId)||state==WorkspaceRetireStatus::retired||state==WorkspaceRetireStatus::retired_pending){if(workspaceBackgroundRequested)return 0;workspaceChooserRequested=true;}
+            if(profile_retired_marker(profileId)||profile_retirement_pending(profileId)||state==WorkspaceRetireStatus::retired||state==WorkspaceRetireStatus::retired_pending){if(workspaceEntryRequested)return workspace_entry_unavailable();if(workspaceBackgroundRequested)return 0;workspaceChooserRequested=true;}
             else if(state==WorkspaceRetireStatus::unknown){trace("startup: paired retirement status unknown");if(smoke)return 1;modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"暂时无法打开工作区":L"Workspace temporarily unavailable",ui::chinese()?L"无法确认工作区退役状态，请确认配套 CLI。":L"Cannot confirm workspace retirement status with the paired CLI.",modern_dialog::icon::warning);return 1;}
         }catch(...){return historySelection.empty()?1:historyFailure();}
     }
@@ -17870,6 +18133,25 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
     auto mutexName=smokeCleanup?L"Local\\CloudSync.Desktop.SmokeChooser."+profileId:workspaceChooserRequested?std::wstring(L"Local\\CloudSync.Desktop.WorkspaceChooser"):workspacePendingRecoveryRequested?L"Local\\CloudSync.Desktop.PendingRecovery."+profileId:L"Local\\CloudSync.Desktop.Profile."+profileId;HANDLE instance=CreateMutexW(nullptr,TRUE,mutexName.c_str());
     if(!instance){if(presence)CloseHandle(presence);return historySelection.empty()?1:historyFailure();}
     if(GetLastError()==ERROR_ALREADY_EXISTS){
+        if(workspaceEntryRequested){
+            const bool valid=existing_workspace_entry(profileId,requestedWorkspaceGeneration);
+            auto result=valid?activation::deliver(
+                activation::await_start(activation::entry_ready_id(profileId),profile_title(),activation::entry_host_class),
+                activation::Request{activation::workspace_entry,requestedWorkspaceGeneration}):activation::Outcome{activation::Status::Invalid};
+            CloseHandle(instance);if(presence)CloseHandle(presence);
+            // No legacy title fallback or new process: that would bypass the
+            // receiver's immutable generation and could activate a stale ID.
+            return result.accepted()?0:workspace_entry_unavailable(valid);
+        }
+        if(workspaceCreateEntryRequested||workspaceManageEntryRequested){
+            auto result=activation::deliver(
+                activation::await_start(activation::chooser_ready_id,activation::chooser_host_title,activation::chooser_host_class),
+                activation::Request{workspaceCreateEntryRequested?activation::chooser_create:activation::chooser_manage,std::wstring{}});
+            if(result.accepted()){CloseHandle(instance);if(presence)CloseHandle(presence);return 0;}
+            if(workspaceCreateEntryRequested){CloseHandle(instance);if(presence)CloseHandle(presence);return workspace_entry_unavailable(true);}
+            // The old, bare --workspace-chooser command remains compatible
+            // with installations predating the focus-specific chooser host.
+        }
         if(auto request=requested_shell_action();request&&!workspacePendingRecoveryRequested&&
            !workspaceChooserRequested&&!managedPackedSetupRequested&&!packed_marker2_blocks_ordinary(profileId)&&
            (!profile_is_managed_manual(profileId)||request->op!=activation::open)){
@@ -17886,14 +18168,37 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             PostMessageW(h,WM_APP+43,0,0);
         }CloseHandle(instance);if(presence)CloseHandle(presence);return smoke?1:0;
     }
+    if(workspaceEntryRequested){
+        if(!existing_workspace_entry(profileId,requestedWorkspaceGeneration)){
+            ReleaseMutex(instance);CloseHandle(instance);if(presence)CloseHandle(presence);
+            return workspace_entry_unavailable();
+        }
+        // Cold launch is the ordinary --profile flow (including its existing
+        // automatic/manual connection policy); only a relay raises settings.
+        {std::lock_guard lock(workspaceGenerationMutex);runtimeWorkspaceGeneration=requestedWorkspaceGeneration;}
+    }else if(!workspaceChooserRequested&&!workspacePendingRecoveryRequested&&!smoke){
+        capture_workspace_entry_generation();
+    }
     if((freshWorkspaceSetupRequested||newWorkspaceNameRequested)&&(!strictly_absent_workspace_name(profileId)||query_workspace_retirement(profileId)!=WorkspaceRetireStatus::unregistered)){CloseHandle(instance);if(presence)CloseHandle(presence);modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"工作区名称不可用":L"Workspace name unavailable",ui::chinese()?L"新工作区名称已变化，未开始设置。请选择其他名称。":L"The new workspace name changed; setup did not start. Choose a different name.",modern_dialog::icon::warning);return 1;}
     int result=0;
     try{
         configure_shared_webview2_user_data_folder();
+        // All normal product windows share the installed shortcut and Jump List
+        // identity. Isolated fixtures must never publish into the user's list.
+        ::cloudsync::workspace_jump_list::Lifecycle workspaceJumpList;
+        bool jumpListEnabled=false;
+#if !defined(CLOUDSYNC_ISOLATED_FIRST_USE_RUNNER) && !defined(CLOUDSYNC_FIRST_USE_TESTS) && !defined(CLOUDSYNC_RECOVERY_UI_TEST)
+        if(!smoke&&!smokeCleanup&&baseSettings==L"Software\\CloudSync\\Desktop"){
+            jumpListEnabled=SUCCEEDED(SetCurrentProcessExplicitAppUserModelID(::cloudsync::workspace_jump_list::app_id));
+            if(!jumpListEnabled)trace("main: Jump List AppUserModelID unavailable");
+        }
+#endif
         trace("main: initialize apartment");
         PACKAGE_VERSION minVersion{};
         check_hresult(MddBootstrapInitialize2(0x00010008,L"",minVersion,0x0010));
+        if(jumpListEnabled)workspaceJumpList.start(baseSettings,workspaceChooserRequested?baseSettings:profile_key(profileId),executable_dir()/L"CloudSyncDesktop.exe");
         trace("main: runtime initialized");Application::Start([](auto&&){trace("main: application start");make<App>();});trace("main: application stopped");
+        workspaceJumpList.stop();
         MddBootstrapShutdown();
     }catch(hresult_error const& e){trace("main HRESULT: "+to_string(e.message()));if(!smoke)modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"无法启动 CloudSync":L"Could not start CloudSync",e.message().c_str(),modern_dialog::icon::error);result=1;}
     catch(std::exception const& e){trace(std::string("main error: ")+e.what());if(!smoke){auto msg=widen_text(e.what());modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"无法启动 CloudSync":L"Could not start CloudSync",msg.c_str(),modern_dialog::icon::error);}result=1;}

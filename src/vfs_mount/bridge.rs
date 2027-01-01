@@ -215,11 +215,9 @@ impl BridgeCore {
         }
         Ok((logical_rel.to_owned(), full))
     }
-    /// Download and decode a transformed object via shared `WorkspaceTransforms`
-    /// (or unconditionally for self-describing `CSCOMP\0\x01` / `RCLONE\0\0`)
-    /// using IOCP temp files (`cloudsync_transfer_io::file`). Returns `Ok(None)`
-    /// when the object is plain.
-    fn decode_to_temp(&self, rel: &str, full: &str, stat: &Stat) -> Result<Option<(tempfile::NamedTempFile, u64)>, ApiError> {
+    /// Validate one transformed wire stream without raw/decoded temporary files.
+    /// The returned proof enables a bounded, exact second decoder pass.
+    fn decode_plan(&self, rel: &str, full: &str, stat: &Stat) -> Result<Option<crate::store_stream_decode::StoreDecodePlan>, ApiError> {
         if !stat.file || stat.size == 0 {
             return Ok(None);
         }
@@ -252,39 +250,37 @@ impl BridgeCore {
         if !need_check {
             return Ok(None);
         }
-        let raw_tmp = tempfile::Builder::new().prefix("cloudsync-vfs-raw-").suffix(".part").tempfile().map_err(|e| ApiError::internal(e.into()))?;
-        {
-            let mut out = cloudsync_transfer_io::file::Writer::new(raw_tmp.as_file(), 0).map_err(|e| ApiError::internal(e.into()))?;
-            let mut offset = 0u64;
-            while offset < stat.size {
-                let want = COPY_CHUNK.min(stat.size - offset);
-                let chunk = self.with_store(|s| s.read(full, offset, want).map_err(ApiError::internal))?;
-                if chunk.is_empty() { break; }
-                offset += chunk.len() as u64;
-                out.write_all(&chunk).map_err(|e| ApiError::internal(e.into()))?;
+        let result=crate::store_stream_decode::plan_decode(
+            stat,|p,n|self.wire_read(full,p,n),||self.wire_stat(full),0,0,&mut std::io::sink(),
+            |reader,out|crate::storage_transforms::decode_any_reader_bounded(
+                self.transforms.as_deref(),rel,None,reader,stat.size,out));
+        self.decode_result(rel,result).map(Some)
+    }
+    fn wire_read(&self,full:&str,pos:u64,len:u64)->Result<Vec<u8>>{
+        self.with_store(|s|s.read(full,pos,len).map_err(ApiError::internal))
+            .map_err(|e|anyhow!(e.message))
+    }
+    fn wire_stat(&self,full:&str)->Result<Option<Stat>>{
+        self.with_store(|s|s.stat_dir_or_file(full).map_err(ApiError::internal))
+            .map_err(|e|anyhow!(e.message))
+    }
+    fn decode_result<T>(&self,rel:&str,result:Result<T>)->Result<T,ApiError>{
+        result.map_err(|err|{
+            if let Some(kind)=crate::storage_transforms::classify_decrypt_failure(&err){
+                crate::storage_transforms::report_decrypt_error(None,rel,kind,true);
             }
-            out.flush().map_err(|e| ApiError::internal(e.into()))?;
-        }
-        let dec_tmp = tempfile::Builder::new().prefix("cloudsync-vfs-dec-").suffix(".part").tempfile().map_err(|e| ApiError::internal(e.into()))?;
-        let (decoded_len, codec) = match crate::storage_transforms::decode_any_file(
-            self.transforms.as_deref(),
-            rel,
-            None,
-            raw_tmp.path(),
-            dec_tmp.path(),
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
-                    crate::storage_transforms::report_decrypt_error(None, rel, kind, true);
-                }
-                return Err(ApiError::internal(err));
-            }
-        };
-        if codec == "plain" {
-            return Ok(None);
-        }
-        Ok(Some((dec_tmp, decoded_len)))
+            ApiError::internal(err)
+        })
+    }
+    fn replay_decode<W:std::io::Write>(
+        &self,rel:&str,full:&str,plan:&crate::store_stream_decode::StoreDecodePlan,
+        offset:u64,len:u64,out:&mut W,
+    )->Result<(),ApiError>{
+        let result=plan.replay(
+            |p,n|self.wire_read(full,p,n),||self.wire_stat(full),offset,len,out,
+            |reader,output|crate::storage_transforms::decode_any_reader_bounded(
+                self.transforms.as_deref(),rel,None,reader,plan.wire_len(),output));
+        self.decode_result(rel,result)
     }
     fn logical_file_size(&self, rel: &str, full: &str, stat: &Stat) -> Result<u64, ApiError> {
         if !stat.file || stat.size == 0 {
@@ -317,8 +313,12 @@ impl BridgeCore {
                 return Ok(sz);
             }
         }
-        let sz = match self.decode_to_temp(rel, full, stat)? {
-            Some((_, decoded_len)) => decoded_len,
+        let sz = match self.decode_plan(rel, full, stat)? {
+            Some(plan) => {
+                plan.verify_wire(|p,n|self.wire_read(full,p,n),||self.wire_stat(full))
+                    .map_err(ApiError::internal)?;
+                plan.logical_len()
+            }
             None => stat.size,
         };
         if let Ok(mut cache) = self.decoded_sizes.lock() {
@@ -504,7 +504,7 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
     let raw = q.get("path").map(String::as_str).unwrap_or("").to_string();
     let offset: u64 = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
     let requested: Option<u64> = q.get("length").and_then(|v| v.parse().ok());
-    let (full, len, decoded_tmp) = run_store(core.clone(), {
+    let (full, len, decoded) = run_store(core.clone(), {
         let raw = raw.clone();
         move |core| {
             let rel = validate_rel(&raw)?;
@@ -516,13 +516,12 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
             if !stat.file {
                 return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{raw} is a directory")));
             }
-            if let Some((dec_tmp, decoded_len)) = core.decode_to_temp(&effective, &full, &stat)? {
-                if offset >= decoded_len {
-                    return Ok((full, 0, Some(dec_tmp)));
-                }
-                let remaining = decoded_len - offset;
-                let len = requested.unwrap_or(remaining).min(remaining);
-                return Ok((full, len, Some(dec_tmp)));
+            if let Some(plan) = core.decode_plan(&effective, &full, &stat)? {
+                let decoded_len=plan.logical_len();
+                let len=if offset>=decoded_len{0}else{
+                    let remaining=decoded_len-offset;requested.unwrap_or(remaining).min(remaining)
+                };
+                return Ok((full,len,Some((effective,plan))));
             }
             if offset >= stat.size {
                 return Ok((full, 0, None));
@@ -539,21 +538,75 @@ async fn read_handler(State(core): State<AppState>, headers: HeaderMap, Query(q)
         response.headers_mut().insert("Content-Length", "0".parse().unwrap());
         return Ok(response);
     }
-    if let Some(dec_tmp) = decoded_tmp {
-        let data = crate::transfer::dispatch::spawn(move || -> Result<Vec<u8>, ApiError> {
-            use std::io::Read as _;
-            let mut r = cloudsync_transfer_io::file::Reader::new(dec_tmp.as_file(), offset)
-                .map_err(|e| ApiError::internal(e.into()))?;
-            let mut buf = vec![0u8; usize::try_from(len).map_err(|e| ApiError::internal(e.into()))?];
-            r.read_exact(&mut buf).map_err(|e| ApiError::internal(e.into()))?;
-            Ok(buf)
-        })
-        .await
-        .map_err(|e| ApiError::internal(anyhow!("decoded read task failed: {e}")))??;
-        let actual_len = data.len();
-        let mut response = Body::from(data).into_response();
-        response.headers_mut().insert("Content-Type", "application/octet-stream".parse().unwrap());
-        response.headers_mut().insert("Content-Length", actual_len.to_string().parse().unwrap());
+    if let Some((effective,plan))=decoded{
+        if len<=READ_STREAM_THRESHOLD{
+            let data=run_store(core,move|core|{
+                let mut data=Vec::new();
+                core.replay_decode(&effective,&full,&plan,offset,len,&mut data)?;
+                Ok(data)
+            }).await?;
+            let mut response=Body::from(data).into_response();
+            response.headers_mut().insert("Content-Type","application/octet-stream".parse().unwrap());
+            response.headers_mut().insert("Content-Length",len.to_string().parse().unwrap());
+            return Ok(response);
+        }
+        // First pass already validated every wire block and decoded EOF.
+        // Second pass can emit its independently verified matching blocks
+        // progressively. SFTP visitor locks are scoped to one range read;
+        // no storage mutex is held across the bounded channel backpressure.
+        struct ChannelWriter{
+            tx:tokio::sync::mpsc::Sender<std::io::Result<bytes::Bytes>>,
+            pending:Option<bytes::Bytes>,
+        }
+        impl ChannelWriter{
+            fn send_pending(&mut self)->std::io::Result<()>{
+                if let Some(bytes)=self.pending.take(){
+                    cloudsync_transfer_io::wait(self.tx.send(Ok(bytes)))
+                        .map_err(|_|std::io::Error::new(std::io::ErrorKind::BrokenPipe,"bridge client disconnected"))?;
+                }
+                Ok(())
+            }
+        }
+        impl std::io::Write for ChannelWriter{
+            fn write(&mut self,data:&[u8])->std::io::Result<usize>{
+                if data.is_empty(){return Ok(0)}
+                self.send_pending()?;
+                self.pending=Some(bytes::Bytes::copy_from_slice(data));
+                Ok(data.len())
+            }
+            // Keep the final nonempty chunk private until *all* logical/wire
+            // proof and trailing stat checks succeed. Otherwise a Content-
+            // Length response could report success before seeing late error.
+            fn flush(&mut self)->std::io::Result<()>{Ok(())}
+        }
+        let (tx,rx)=tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(2);
+        let stream_core=core.clone();
+        crate::transfer::dispatch::spawn(move||{
+            let mut out=std::io::BufWriter::with_capacity(1024*1024,ChannelWriter{tx:tx.clone(),pending:None});
+            let result=stream_core.replay_decode(&effective,&full,&plan,offset,len,&mut out);
+            let completion=match result{
+                Ok(())=>match out.into_inner(){
+                    Ok(mut channel)=>channel.send_pending(),
+                    Err(err)=>{
+                        let failure=std::io::Error::new(err.error().kind(),err.error().to_string());
+                        let _=err.into_inner().into_parts();Err(failure)
+                    },
+                },
+                Err(err)=>{
+                    // Discard the final (and any unflushed) bytes on failed
+                    // replay, so Content-Length cannot complete falsely.
+                    let _=out.into_parts();
+                    Err(std::io::Error::other(err.message))
+                }
+            };
+            if let Err(err)=completion{
+                let _=cloudsync_transfer_io::wait(tx.send(Err(err)));
+            }
+        });
+        let body=Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+        let mut response=body.into_response();
+        response.headers_mut().insert("Content-Type","application/octet-stream".parse().unwrap());
+        response.headers_mut().insert("Content-Length",len.to_string().parse().unwrap());
         return Ok(response);
     }
     if len <= READ_STREAM_THRESHOLD {
@@ -709,170 +762,98 @@ fn parent_and_name(p: &str) -> (String, String) {
     }
 }
 
-/// Stream one backend object into a local temp file, then publish it to `to`.
-/// The read is chunked (8 MiB) so objects larger than Store's 128 MiB single
-/// `read` limit (and larger than memory) are handled, and `to` is only touched
-/// after every source byte was copied successfully and synced to disk.
-fn copy_file_stream(store: &Store, from: &str, to: &str) -> Result<()> {
-    let stat = store.stat(from)?.with_context(|| format!("source not found: {from}"))?;
-    ensure!(stat.file, "copy source {from} is not a file");
-    let tmp = tempfile::Builder::new().prefix("cloudsync-vfs-copy-").suffix(".part").tempfile()?;
-    let mut output = cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?;
-    let mut offset: u64 = 0;
-    while offset < stat.size {
-        let len = COPY_CHUNK.min(stat.size - offset);
-        let chunk = store.read(from, offset, len).with_context(|| format!("read {from} at offset {offset}"))?;
-        ensure!(chunk.len() as u64 == len, "short read while copying {from} at offset {offset}");
-        output.write_all(&chunk).context("write copy temp")?;
-        offset += len;
+/// Native-only rename. A capability gap or ambiguous acknowledgement never
+/// escalates to copy/delete or removing an existing target tree. File
+/// readback is a complete bounded digest, not merely equal stat length.
+fn rename_store(store:&Store,old_full:&str,new_full:&str)->Result<()>{
+    if old_full==new_full{return Ok(())}
+    store.check_serve_path(old_full)?;store.check_serve_path(new_full)?;
+    let old=store.stat_dir_or_file(old_full)?.context("rename source not found")?;
+    let new=store.stat_dir_or_file(new_full)?;
+    ensure!(new.as_ref().is_none_or(|n|n.file==old.file),"cannot replace different object kind");
+    let case_only=old_full.eq_ignore_ascii_case(new_full);
+    let (old_parent,_)=parent_and_name(old_full);
+    let (new_parent,_)=parent_and_name(new_full);
+    let same_alias=case_only&&old_parent.eq_ignore_ascii_case(&new_parent)&&{
+        let listed=store.list(&old_parent)?;
+        listed.iter().any(|p|p.trim_end_matches('/')==old_full)&&!listed.iter().any(|p|p.trim_end_matches('/')==new_full)
+    };
+    if !old.file{
+        ensure!(new.is_none()||same_alias,"cannot replace existing directory without qualified atomic replacement");
+        ensure!(!new_full.to_ascii_lowercase().starts_with(&(old_full.to_ascii_lowercase()+"/")),"cannot move directory into itself");
     }
-    drop(output);
-    tmp.as_file().sync_all().context("sync copy temp")?;
-    let path = tmp.into_temp_path();
-    store.publish(to, &path).with_context(|| format!("publish copied object to {to}"))
-}
-
-/// After a case-only rename on a possibly case-insensitive backend, delete the
-/// old spelling only when the parent listing proves both names exist as
-/// separate entries (otherwise deleting "old" could delete the new object).
-fn remove_old_after_case_rename(store: &Store, old: &str, new: &str) -> Result<()> {
-    let (old_parent, old_name) = parent_and_name(old);
-    let (_, new_name) = parent_and_name(new);
-    if old_name == new_name {
-        return Ok(());
+    let proof=if old.file{Some(store.copy_full_checked(old_full,old.size,&mut std::io::sink())?)}else{None};
+    ensure!(store.stat_dir_or_file(old_full)?.as_ref()==Some(&old)&&store.stat_dir_or_file(new_full)?==new,
+        "rename names changed before native operation");
+    ensure!(store.serve_native_move(old_full,new_full)?,"native rename unavailable; source and target preserved");
+    // A post-native error is an uncertain result, not authority for a second
+    // move, fallback copy or deletion.
+    let actual=store.stat_dir_or_file(new_full)?.context("native rename target not confirmed")?;
+    ensure!(actual.file==old.file,"native rename target kind differs");
+    if let Some(expected)=proof{
+        ensure!(store.copy_full_checked(new_full,expected.size,&mut std::io::sink())?==expected,"native rename target content differs");
     }
-    let listed = store.list(&old_parent)?;
-    let old_present = listed.iter().any(|p| p.trim_end_matches('/') == old);
-    let new_present = listed.iter().any(|p| p.trim_end_matches('/') == new);
-    if old_present && new_present {
-        match store.stat_dir_or_file(old)? {
-            Some(s) if s.file => store.delete_file(old)?,
-            Some(_) => store.delete_dir(old)?,
-            None => {}
-        }
+    if case_only{
+        let listed=store.list(&new_parent)?;
+        ensure!(listed.iter().any(|p|p.trim_end_matches('/')==new_full)&&!listed.iter().any(|p|p.trim_end_matches('/')==old_full),
+            "native case-only rename spelling not confirmed");
+    }else{
+        ensure!(store.stat_dir_or_file(old_full)?.is_none(),"native rename old name still present");
     }
     Ok(())
 }
-
-fn copy_tree(store: &Store, from: &str, to: &str, depth: usize) -> Result<()> {
-    if depth > 64 {
-        bail!("directory nesting exceeds 64 levels");
-    }
-    let stat = store.stat_dir_or_file(from)?.with_context(|| format!("source vanished: {from}"))?;
-    if stat.file {
-        return copy_file_stream(store, from, to);
-    }
-    store.mkdir(to)?;
-    for child in store.list(from)? {
-        let name = entry_name(&child);
-        if name.is_empty() {
-            continue;
-        }
-        copy_tree(store, &child, &format!("{to}/{name}"), depth + 1)?;
-    }
-    Ok(())
-}
-
-/// Rename by streaming copy + delete. Files are copied into a local temp file
-/// and published only after a complete read; an existing destination file stays
-/// intact until that publish succeeds. When replacing an existing directory,
-/// the source tree is first staged into a sibling temp directory, so the old
-/// destination remains intact until the staged copy is complete.
-fn rename_store(store: &Store, old_full: &str, new_full: &str) -> Result<()> {
-    let old_stat = store.stat_dir_or_file(old_full)?.with_context(|| format!("source not found: {old_full}"))?;
-    let case_only = old_full.eq_ignore_ascii_case(new_full);
-    let new_stat = store.stat_dir_or_file(new_full)?;
-    if old_stat.file {
-        if let Some(ns) = &new_stat {
-            if !ns.file {
-                bail!("cannot replace a directory with a file: {new_full}");
-            }
-            if case_only {
-                // Same object on case-insensitive backends; publish overwrites it.
-            }
-            // Destination file is intentionally NOT deleted first: publish
-            // replaces it only after the complete new object is durable.
-        }
-        copy_file_stream(store, old_full, new_full)?;
-        if case_only {
-            remove_old_after_case_rename(store, old_full, new_full)?;
-        } else {
-            store.delete_file(old_full)?;
-        }
-        return Ok(());
-    }
-    // Directory source.
-    if new_stat.as_ref().is_some_and(|ns| ns.file) {
-        bail!("cannot replace a file with a directory: {new_full}");
-    }
-    if new_stat.is_some() && !case_only {
-        // Stage the complete source tree next to the target, keeping the
-        // target untouched while the source is being read.
-        let (parent, _) = parent_and_name(new_full);
-        let staged = if parent.is_empty() {
-            format!(".cloudsync-rename-{}", uuid::Uuid::new_v4().simple())
-        } else {
-            format!("{parent}/.cloudsync-rename-{}", uuid::Uuid::new_v4().simple())
-        };
-        copy_tree(store, old_full, &staged, 0).with_context(|| format!("stage directory copy for rename to {new_full}"))?;
-        // Target is still intact here. Swap it with the staged copy.
-        let swap = (|| -> Result<()> {
-            store.delete_dir(new_full)?;
-            copy_tree(store, &staged, new_full, 0)?;
-            Ok(())
-        })();
-        if let Err(e) = swap {
-            // Keep the staged tree for manual recovery and report its path.
-            bail!("directory replace of {new_full} failed after staging at {staged}; target may be partially replaced: {e:#}");
-        }
-        let _ = store.delete_dir(&staged);
-        if case_only {
-            remove_old_after_case_rename(store, old_full, new_full)?;
-        } else {
-            store.delete_dir(old_full)?;
-        }
-        return Ok(());
-    }
-    // No destination (or case-only rename): copy directly, then remove source.
-    copy_tree(store, old_full, new_full, 0)?;
-    if case_only {
-        remove_old_after_case_rename(store, old_full, new_full)?;
-    } else {
-        store.delete_dir(old_full)?;
-    }
-    Ok(())
-}
-
 async fn rename_handler(State(core): State<AppState>, headers: HeaderMap, Json(req): Json<RenameReq>) -> Result<Json<Value>, ApiError> {
     check_auth(&headers, &core)?;
     core.ensure_writable()?;
-    let old_raw = req.old.clone();
-    let new_raw = req.new.clone();
-    let old_full = core.full(&old_raw)?;
-    let new_full = core.full(&new_raw)?;
-    if old_full == core.prefix {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "cannot rename the mounted root"));
-    }
-    if old_full == new_full {
-        return Ok(Json(json!({"ok": true})));
-    }
-    let result = run_store(core, move |core| {
-        core.with_store(|store| match rename_store(store, &old_full, &new_full) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                let status = if msg.contains("not found") || msg.contains("vanished") {
-                    StatusCode::NOT_FOUND
-                } else if msg.contains("cannot replace") {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                };
-                Err(ApiError::new(status, msg))
+    let old_rel=validate_rel(&req.old)?;
+    let new_rel=validate_rel(&req.new)?;
+    if old_rel.is_empty(){return Err(ApiError::new(StatusCode::FORBIDDEN,"cannot rename mounted root"));}
+    if old_rel==new_rel{return Ok(Json(json!({"ok": true})))}
+    let result=run_store(core,move|core|{
+        let old_raw=core.full(&old_rel)?;
+        let direct=core.with_store(|s|s.stat_dir_or_file(&old_raw).map_err(ApiError::internal))?;
+        // Resolve an actual mapped file but never dereference a .strm target;
+        // the user's rename concerns the link itself. Direct directory wins.
+        let old_full=if direct.as_ref().is_some_and(|s|!s.file){old_raw}
+            else{core.resolve_stored_full_for_read(&old_rel)?.1};
+        let source=core.with_store(|s|s.stat_dir_or_file(&old_full).map_err(ApiError::internal))?
+            .ok_or_else(||ApiError::new(StatusCode::NOT_FOUND,"rename source not found"))?;
+        let new_full=if source.file{core.full(&core.map_stored_rel(&new_rel)?)?}else{core.full(&new_rel)?};
+        if new_full==old_full{return Err(ApiError::new(StatusCode::CONFLICT,"logical rename maps to the same physical path"));}
+        let (_,observed_new)=core.resolve_stored_full_for_read(&new_rel)?;
+        if !observed_new.eq_ignore_ascii_case(&new_full)
+            &&core.with_store(|s|s.stat_dir_or_file(&observed_new).map_err(ApiError::internal))?.is_some(){
+            return Err(ApiError::new(StatusCode::CONFLICT,"cannot replace a differently mapped existing target"));
+        }
+        // Legacy unframed compression can be interpreted via path policy.
+        // Never silently change logical bytes on a native rename across such
+        // a rule; self-describing streams retain their actual codec.
+        if source.file&&source.size>=4{
+            if let Some(tx)=core.transforms.as_ref(){
+                let old_codec=tx.codec_tag_for_path(&old_rel).map_err(ApiError::internal)?;
+                let new_codec=tx.codec_tag_for_path(&new_rel).map_err(ApiError::internal)?;
+                if old_codec!=new_codec{
+                    let head=core.wire_read(&old_full,0,source.size.min(32)).map_err(ApiError::internal)?;
+                    if head.starts_with(&[0x1f,0x8b])||head.starts_with(&[0x28,0xb5,0x2f,0xfd]){
+                        return Err(ApiError::new(StatusCode::CONFLICT,"legacy compression path policy changes on rename"));
+                    }
+                }
             }
-        })
-    })
-    .await;
+        }
+        core.with_store(|store|match rename_store(store,&old_full,&new_full){
+            Ok(())=>Ok(()),
+            Err(e)=>{
+                let msg=format!("{e:#}");
+                let status=if msg.contains("not found")||msg.contains("vanished"){StatusCode::NOT_FOUND}
+                    else if msg.contains("cannot replace")||msg.contains("cannot move"){StatusCode::CONFLICT}
+                    else if msg.contains("native rename unavailable"){StatusCode::NOT_IMPLEMENTED}
+                    else{StatusCode::INTERNAL_SERVER_ERROR};
+                Err(ApiError::new(status,msg))
+            }
+        })?;
+        if let Ok(mut cache)=core.decoded_sizes.lock(){cache.clear();}
+        Ok(())
+    }).await;
     result?;
     Ok(Json(json!({"ok": true})))
 }
@@ -982,55 +963,37 @@ mod tests {
     }
 
     #[test]
-    fn rename_file_streams_large_objects_and_preserves_target_on_missing_source() {
-        let (store, dir) = local_store();
-        // Larger than Store's 128 MiB single read limit: must be streamed in
-        // COPY_CHUNK pieces. Sparse source keeps creation cheap; publish writes
-        // the real bytes.
-        let big = 129 * 1024 * 1024u64;
-        let src = dir.join("files/big.bin");
-        {
-            let f = std::fs::File::create(&src).unwrap();
-            f.set_len(big).unwrap();
+    fn native_rename_large_file_and_preserve_missing_source_target(){
+        let (store, dir)=local_store();let src=dir.join("files/big.bin");let target=dir.join("files/target.bin");
+        let mut f=std::fs::File::create(&src).unwrap();let mut bytes=vec![0;1024*1024];let mut seed=0x51ab_37d9u32;
+        for _ in 0..512 {for b in &mut bytes{seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;*b=seed as u8;}f.write_all(&bytes).unwrap();}
+        f.sync_all().unwrap();drop(f);
+        let before=crate::model::file_key(&src,&std::fs::metadata(&src).unwrap());
+        std::fs::write(&target,b"old target").unwrap();rename_store(&store,"big.bin","target.bin").unwrap();
+        assert_eq!(crate::model::file_key(&target,&std::fs::metadata(&target).unwrap()),before);
+        assert_eq!(std::fs::metadata(&target).unwrap().len(),512*1024*1024);assert!(!src.exists());
+        assert!(rename_store(&store,"missing.bin","target.bin").is_err());
+        assert_eq!(std::fs::metadata(&target).unwrap().len(),512*1024*1024);
+        #[cfg(windows)]{
+            rename_store(&store,"target.bin","Target.bin").unwrap();
+            let listing=store.list("").unwrap();assert!(listing.iter().any(|p|p=="Target.bin"));assert!(!listing.iter().any(|p|p=="target.bin"));
         }
-        let target = dir.join("files/target.bin");
-        std::fs::write(&target, b"old target content").unwrap();
-        copy_file_stream(&store, "big.bin", "target.bin").unwrap();
-        assert_eq!(std::fs::metadata(&target).unwrap().len(), big);
-        assert_eq!(std::fs::metadata(&src).unwrap().len(), big);
-        let _ = std::fs::remove_file(&target);
-        let _ = std::fs::remove_file(&src);
-
-        // Missing source leaves an existing target untouched.
-        std::fs::write(&target, b"keep me").unwrap();
-        assert!(copy_file_stream(&store, "missing.bin", "target.bin").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
-
-        // A tiny rename still works end to end (copy + delete source).
-        std::fs::write(dir.join("files/a.txt"), b"alpha").unwrap();
-        rename_store(&store, "a.txt", "b.txt").unwrap();
-        assert_eq!(std::fs::read(dir.join("files/b.txt")).unwrap(), b"alpha");
-        assert!(!dir.join("files/a.txt").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rename_directory_preserves_existing_target_until_staged() {
-        let (store, dir) = local_store();
+    fn native_rename_directory_hold_existing_and_move_absent(){
+        let (store,dir)=local_store();
         std::fs::create_dir_all(dir.join("files/src/sub")).unwrap();
-        std::fs::write(dir.join("files/src/a.txt"), b"new a").unwrap();
-        std::fs::write(dir.join("files/src/sub/b.txt"), b"new b").unwrap();
-        std::fs::create_dir_all(dir.join("files/dst")).unwrap();
-        std::fs::write(dir.join("files/dst/old.txt"), b"old").unwrap();
-        rename_store(&store, "src", "dst").unwrap();
-        assert!(!dir.join("files/src").exists());
-        assert_eq!(std::fs::read(dir.join("files/dst/a.txt")).unwrap(), b"new a");
-        assert_eq!(std::fs::read(dir.join("files/dst/sub/b.txt")).unwrap(), b"new b");
-        assert!(!dir.join("files/dst/old.txt").exists());
-        // Staging directory is cleaned up.
-        let leftovers: Vec<_> = std::fs::read_dir(dir.join("files")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with(".cloudsync-rename-")).collect();
-        assert!(leftovers.is_empty(), "leftover staged dirs: {leftovers:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(dir.join("files/src/a.txt"),b"new a").unwrap();std::fs::write(dir.join("files/src/sub/b.txt"),b"new b").unwrap();
+        std::fs::create_dir_all(dir.join("files/dst")).unwrap();std::fs::write(dir.join("files/dst/old.txt"),b"old").unwrap();
+        assert!(rename_store(&store,"src","dst").is_err());
+        assert_eq!(std::fs::read(dir.join("files/src/a.txt")).unwrap(),b"new a");assert_eq!(std::fs::read(dir.join("files/dst/old.txt")).unwrap(),b"old");
+        rename_store(&store,"src","new").unwrap();assert!(!dir.join("files/src").exists());
+        assert_eq!(std::fs::read(dir.join("files/new/sub/b.txt")).unwrap(),b"new b");
+        assert_eq!(std::fs::read(dir.join("files/dst/old.txt")).unwrap(),b"old");
+        assert_eq!(std::fs::read_dir(dir.join("files")).unwrap().count(),2);
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1073,11 +1036,16 @@ mod tests {
         assert_eq!(core.logical_file_size("tool.exe", &resolved_full, &st).unwrap(), plain.len() as u64);
 
         // Decoded read matches exact plaintext
-        let (dec_tmp, dec_len) = core.decode_to_temp("tool.exe", &resolved_full, &st).unwrap().unwrap();
-        assert_eq!(dec_len as usize, plain.len());
-        assert_eq!(std::fs::read(dec_tmp.path()).unwrap(), plain);
+        let plan=core.decode_plan("tool.exe",&resolved_full,&st).unwrap().unwrap();
+        assert_eq!(plan.logical_len() as usize,plain.len());
+        let mut decoded=Vec::new();
+        core.replay_decode("tool.exe",&resolved_full,&plan,0,plain.len() as u64,&mut decoded).unwrap();
+        assert_eq!(decoded,plain);
 
-        // In-root `.strm` resolves cleanly
+        // A .strma payload must never be interpreted as an in-mount root.
+        std::fs::write(dir.join("files/native.strma"), b"/tool.exe.clsy\n").unwrap();
+        assert_eq!(core.resolve_strm("native.strma").unwrap(), "native.strma");
+        // In-root .strm resolves cleanly
         std::fs::write(dir.join("files/link.strm"), b"/tool.exe.clsy\n").unwrap();
         assert_eq!(core.resolve_strm("link.strm").unwrap(), "tool.exe.clsy");
 

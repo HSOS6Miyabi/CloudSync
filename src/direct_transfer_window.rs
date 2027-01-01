@@ -6,7 +6,7 @@ use crate::transfer::FileBatches;
 
 type Job = (String, Entry, Entry);
 enum Receipt {
-    Move(Box<DirectWebdavStage>),
+    Move(Box<DirectWebdavStage>, DirectUploadInput),
     Ready(Stat, Option<DirectPublishedLease>),
 }
 
@@ -37,20 +37,37 @@ impl Direct {
         pool: &mut FileBatches,
         queue: &mut Vec<Job>,
         rules: &Rules,
+        deferred:&mut bool,
     ) -> Result<()> {
         if queue.is_empty() {
             return Ok(());
         }
         if queue.len() == 1 {
             let (path, new, old) = queue.remove(0);
-            return self.apply_measured(&path, &new, &old, rules, None);
+            return match self.classify_publication_result(self.apply_measured(&path,&new,&old,rules,None)){
+                Err(error) if crate::upload_source::is_deferred(error.as_ref())=>{*deferred=true;Ok(())}
+                result=>result
+            };
         }
         let jobs = std::mem::take(queue);
+        // Admission failures are per-file. Keep the original pending row,
+        // but let qualified neighbors reach their own transport/commit.
+        let mut qualified=Vec::with_capacity(jobs.len());
+        let mut held=Vec::with_capacity(jobs.len());
+        for (p,e,old) in jobs{
+            match self.source_for_upload(&p,&e,false){
+                Ok(source)=>{qualified.push((p,e,old));held.push(source);}
+                Err(error) if crate::upload_source::is_deferred(error.as_ref())=>{*deferred=true;}
+                Err(error)=>return Err(error)
+            }
+        }
+        let jobs=qualified;
+        if jobs.is_empty(){return Ok(())}
         let additions = self.mode.discovers();
         let mut sources = Vec::with_capacity(jobs.len());
         let mut witnesses = Vec::new();
         let targets: Vec<_> = jobs.iter().map(|(p, _, _)| Self::remote_path(p)).collect();
-        for ((p, e, old), dest) in jobs.iter().zip(&targets) {
+        for (((p,e,old),dest),source) in jobs.iter().zip(&targets).zip(held) {
             // No raw source or prior logical hash may enter this route when
             // a codec or previously encoded wire witness is required.
             ensure!(self.plain_file_batch_eligible(p)?, "Direct batch requires plaintext source and predecessor: {p}");
@@ -74,7 +91,6 @@ impl Direct {
                     "Direct additions destination occupied: {p}"
                 );
             }
-            let source = self.verified_source(p, e)?;
             if self.store.is_s3() {
                 if additions {
                     self.store.qualify_s3_addition(e.size)?;
@@ -123,20 +139,16 @@ impl Direct {
                 digest: e.hash.clone(),
             };
             if store.is_webdav() {
-                return Ok(Receipt::Move(Box::new(store.direct_webdav_stage(
-                    dest,
-                    source.path(),
-                    &expected,
-                    !additions,
-                )?)));
+                let stage=store.direct_webdav_stage_checked(dest,&source.held,&expected,!additions)?;
+                return Ok(Receipt::Move(Box::new(stage),source));
             }
             if store.is_s3() && additions {
-                store.create_s3_addition(dest, source.path(), e.size)?;
+                store.create_s3_addition_checked(dest, &source.held, &expected)?;
             } else {
                 let dispatch = Default::default();
                 if !old.exists() {
                     if let Some(lease) =
-                        store.direct_publish_local_new(dest, source.path(), &expected, &dispatch)?
+                        store.direct_publish_local_new_checked(dest, &source.held, &expected, &dispatch)?
                     {
                         return Ok(Receipt::Ready(
                             lease.baseline_stamp(&expected)?,
@@ -144,7 +156,7 @@ impl Direct {
                         ));
                     }
                 }
-                store.publish_tracked_observed(dest, source.path(), &dispatch, Some(meter))?;
+                store.publish_direct_checked(dest, &source.held, &expected, &dispatch, Some(meter))?;
             }
             let stamp = if store.is_s3() {
                 store.direct_s3_published_stamp(dest, &expected)?
@@ -162,7 +174,8 @@ impl Direct {
             let s3 = attempts.next();
             let result = (|| -> Result<()> {
                 let (stamp, lease, moved, attempt) = match receipt? {
-                    Receipt::Move(stage) => {
+                    Receipt::Move(stage, source) => {
+                        source.held.verify_unchanged()?;
                         let (attempt, published) =
                             self.store.direct_webdav_finish(*stage, |w| {
                                 direct_webdav_move::begin(&self.db.db, p, old, e, w)
@@ -183,7 +196,9 @@ impl Direct {
                 self.commit_publication(p, e, old, stamp, None, lease, moved, attempt, s3, None)
             })();
             if let Err(error) = result {
-                failure.get_or_insert(error);
+                let safe_deferred=crate::upload_source::is_deferred(error.as_ref())&&
+                    !self.store.is_s3()&&(!self.store.is_webdav()||direct_webdav_move::gate(&self.db.db).is_ok());
+                if safe_deferred{*deferred=true;}else{failure.get_or_insert(error);}
             } else {
                 meter.complete();
             }

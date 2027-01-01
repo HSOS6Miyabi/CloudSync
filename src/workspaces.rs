@@ -669,7 +669,14 @@ impl Registry{
         let _lock=self.lock()?;
         let previous=self.list_unlocked()?.into_iter().find(|r|r.profile==profile);
         let record=self.prepare_registration(profile,root,state,"onedrive",false)?;
-        let fresh=!record.state.join("onedrive-v1.json").try_exists()?;
+        // Either existing authority (including a damaged/dangling object) is
+        // not a new workspace. The OD owner validates it under the lease.
+        let exists=|name:&str|->Result<bool>{
+            match fs::symlink_metadata(record.state.join(name)){
+                Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())
+            }
+        };
+        let fresh=!exists(crate::onedrive::SQLITE_INDEX_NAME)?&&!exists("onedrive-v1.json")?;
         if let Some(old)=previous.filter(|r|r.mode=="onedrive"){
             ensure!(!fresh&&old.root_id==record.root_id&&old.state_id==record.state_id,
                 "OneDrive profile lost its index or workspace binding");

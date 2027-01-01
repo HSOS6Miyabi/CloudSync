@@ -148,6 +148,33 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Exact bytes sent to the server, accumulated once per logical range.
+/// This also works when the source is a single-run transform stream which
+/// cannot be reopened or regenerated after its final packet.
+pub(super) struct SentHashes {
+    pub(super) blake3: blake3::Hasher,
+    quick_xor: QuickXorHash,
+    sha256: protocol_digest::Sha256,
+    sha1: protocol_digest::Sha1,
+}
+impl SentHashes {
+    pub(super) fn new() -> Self {
+        Self { blake3: blake3::Hasher::new(), quick_xor: QuickXorHash::new(), sha256: protocol_digest::Sha256::new(), sha1: protocol_digest::Sha1::new() }
+    }
+    pub(super) fn update(&mut self, bytes: &[u8], track_blake3: bool) {
+        if track_blake3 { self.blake3.update(bytes); }
+        self.quick_xor.update(bytes);
+        self.sha256.update(bytes);
+        self.sha1.update(bytes);
+    }
+    pub(super) fn verify(self, expected: &FileHashes) -> Result<()> {
+        if let Some(hash) = &expected.quick_xor { ensure!(self.quick_xor.finalize_base64() == *hash, "OneDrive quickXorHash verification failed"); }
+        if let Some(hash) = &expected.sha256 { ensure!(hex_lower(&self.sha256.finalize()) == *hash, "OneDrive sha256Hash verification failed"); }
+        if let Some(hash) = &expected.sha1 { ensure!(hex_lower(&self.sha1.finalize()) == *hash, "OneDrive sha1Hash verification failed"); }
+        Ok(())
+    }
+}
+
 /// Computes only the native Graph hashes present on an item and verifies them
 /// in a single streaming pass.
 pub(super) struct Verifier<'a> {
@@ -343,6 +370,20 @@ mod tests {
         assert!(FileHashes::parse(&json!({"file": {"hashes": {"quickXorHash": "not-20-bytes"}}})).is_err());
         assert!(FileHashes::parse(&json!({"file": {"hashes": {"sha256Hash": "abcd"}}})).is_err());
         assert!(FileHashes::parse(&json!({"file": {"hashes": {"sha1Hash": "zzzz"}}})).is_err());
+    }
+
+    #[test]
+    fn sent_receipt_hashes_exact_blocks_with_optional_wire_blake3_reuse() {
+        let payload = b"immutable planned payload".repeat(10_000);
+        let expected = FileHashes::parse(&json!({"file":{"hashes":compute_all(&payload)}})).unwrap();
+        for track in [true, false] {
+            let mut sent = SentHashes::new();
+            for block in payload.chunks(777) { sent.update(block, track); }
+            assert_eq!(sent.blake3.finalize(), if track { blake3::hash(&payload) } else { blake3::hash(b"") });
+            sent.verify(&expected).unwrap();
+        }
+        let mut wrong = SentHashes::new(); wrong.update(b"different bytes", true);
+        assert!(wrong.verify(&expected).is_err());
     }
 
     #[test]

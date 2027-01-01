@@ -5,10 +5,6 @@
       <path d="M 120.84 425.73 A 102.46 102.46 0 0 1 88.33 226.11 A 135.16 135.16 0 0 1 335.15 143.14 A 104.64 104.64 0 0 1 454.35 249.13 A 98.1 98.1 0 0 1 395.52 425.73 Z"/>
     </clipPath>
 
-    <filter id="sync-shadow-sm" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="5" stdDeviation="3" flood-color="#031F4F" flood-opacity="0.40"/>
-    </filter>
-
     <linearGradient id="sm-back" x1="270" y1="110" x2="472" y2="416" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#1474D6"/>
       <stop offset="100%" stop-color="#083D8B"/>
@@ -39,12 +35,5 @@
     <circle cx="223.3" cy="219.03" r="161.16" fill="url(#sm-crown)"/>
     <path d="M 80 444 C 142 316, 266 236, 428 220 C 484 216, 514 274, 508 358 L 508 444 Z" fill="url(#sm-front)"/>
     <path d="M 120.84 425.73 A 102.46 102.46 0 0 1 88.33 226.11 A 135.16 135.16 0 0 1 335.15 143.14 A 104.64 104.64 0 0 1 454.35 249.13 A 98.1 98.1 0 0 1 395.52 425.73 Z" stroke="url(#sm-rim)" stroke-width="10" stroke-linejoin="round" fill="none"/>
-  </g>
-
-  <g filter="url(#sync-shadow-sm)" stroke="#FFFFFF" stroke-width="25" stroke-linecap="round" stroke-linejoin="round" fill="none">
-    <path d="M 186.14 282.58 A 72 72 0 0 1 306.02 248.21"/>
-    <path d="M 268.99 256.76 L 306.02 248.21 L 301.38 210.49"/>
-    <path d="M 325.86 317.42 A 72 72 0 0 1 205.98 351.79"/>
-    <path d="M 243.01 343.24 L 205.98 351.79 L 210.62 389.51"/>
   </g>
 </svg>

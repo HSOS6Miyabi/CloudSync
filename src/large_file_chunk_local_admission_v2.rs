@@ -3,7 +3,8 @@
 //! Catalog attachment, remote backend, existing file overwrite or cleanup.
 use super::*;
 use crate::{
-    large_file_chunk_decode_v2::read_verified_logical,
+    large_file_chunk_decode_v2::{read_verified_logical,v3_direct_raw_eligible},
+    large_file_chunk_read_v2::verify_wire_to_sink,
     large_file_chunk_local::RootLease,
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, SEALED_V2_MAX,
@@ -271,12 +272,13 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
             .size
             .checked_add(manifest.base.sidecar.as_ref().map_or(0, |r| r.size))
             .context("V2 Local decode quota wire")?;
-        let decode_need = original_wire
+        let direct_raw = v3_direct_raw_eligible(&manifest);
+        let decode_need = if direct_raw { 128 * 1024 + sealed.len() as u64 } else { original_wire
             .checked_mul(3)
             .and_then(|n| n.checked_add(manifest.base.logical_size.checked_mul(2)?))
             .and_then(|n| n.checked_add(128 * 1024))
             .and_then(|n| n.checked_add(sealed.len() as u64))
-            .context("V2 Local decode quota overflow")?;
+            .context("V2 Local decode quota overflow")? };
         ensure!(
             max_decode_stage_bytes > 0
                 && max_decode_stage_bytes <= 8 * 1024 * 1024 * 1024
@@ -446,6 +448,13 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
             "V2 Local candidate sealed immutable readback"
         );
         decode_root.verify()?;
+        let (logical_size, logical_digest) = if direct_raw {
+            // Authenticated Raw wire identity equals logical identity. Use
+            // actual immutable readback and all declared marker/wire hashes.
+            verify_wire_to_sink(&object, codec, &read_seal, expected,
+                crate::large_file_chunk_manifest_v2::WireRoleV2::Data, limits, private_decode_root)?;
+            (manifest.base.logical_size, manifest.base.logical_digest.clone())
+        } else {
         let mut logical = read_verified_logical(
             &object,
             codec,
@@ -473,6 +482,8 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
                 && logical_digest == manifest.base.logical_digest,
             "V2 Local candidate logical readback differs"
         );
+            (logical_size, logical_digest)
+        };
         catalog_guard()?;
         // Reopen final opaque immutable files only after the actual Local
         // readback decoder; require the same original physical identities.

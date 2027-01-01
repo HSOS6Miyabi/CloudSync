@@ -7,6 +7,8 @@ pub use wps365_sdk::model::{
     digest, has_reserved_dot_segment, is_reserved_dot_segment, valid_hash, valid_path, Entry, WORK,
 };
 #[path="ordinary_root_claim.rs"] pub(crate) mod ordinary_root_claim;
+#[cfg(windows)] #[path="workspace_shell_decoration.rs"] mod workspace_shell_decoration;
+#[cfg(windows)] pub(crate) use workspace_shell_decoration::verify_owned_work_ini;
 
 pub const MAX_CHUNK: usize = 1024 * 1024;
 pub type Entries = BTreeMap<String, Entry>;
@@ -22,7 +24,9 @@ fn ordinary_directory(p:&Path)->Result<fs::Metadata>{
     ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid local metadata directory");
     #[cfg(windows)]{
         use std::os::windows::fs::MetadataExt;
-        ensure!(m.file_attributes()&0x400==0,"local metadata directory must not be a reparse point");
+        let attrs=m.file_attributes();
+        ensure!(attrs&(0x1000|0x40000|0x400000)==0,"local metadata directory must be resident");
+        ensure!(attrs&0x400==0||(crate::cloud::path_is_work_or_child(p)&&crate::cloud::is_local_excluded_path(p)),"local metadata directory must not be a reparse point");
     }
     Ok(m)
 }
@@ -58,7 +62,9 @@ fn internal_marker(state:&Path,allow_create:bool)->Result<()>{
             ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==INTERNAL_MARKER_CONTENT.len() as u64,"invalid internal index owner marker");
             #[cfg(windows)]{
                 use std::os::windows::fs::MetadataExt;
-                ensure!(m.file_attributes()&0x400==0,"invalid internal index owner marker reparse point");
+                let attrs=m.file_attributes();
+                ensure!(attrs&(0x1000|0x40000|0x400000)==0,"invalid internal index owner marker offline");
+                ensure!(attrs&0x400==0||(crate::cloud::path_is_work_or_child(&marker)&&crate::cloud::is_local_excluded_path(&marker)),"invalid internal index owner marker reparse point");
             }
             ensure!(fs::read(&marker)?==INTERNAL_MARKER_CONTENT,"invalid internal index owner marker");
         },
@@ -173,7 +179,7 @@ pub(crate) fn verify_direct_fresh_state(root:&Path,state:&Path,allow_empty_lock_
         if name==std::ffi::OsStr::new("instance.lock"){
             let m=fs::symlink_metadata(entry.path())?;
             ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0,"unexpected Direct instance lock; retained");
-            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"unexpected Direct instance lock; retained");}
+            #[cfg(windows)] {use std::os::windows::fs::MetadataExt;let attrs=m.file_attributes();ensure!(attrs&(0x1000|0x40000|0x400000)==0,"unexpected Direct instance lock; retained");ensure!(attrs&0x400==0||(internal&&crate::cloud::is_local_excluded_path(&entry.path())),"unexpected Direct instance lock; retained");}
             saw_lock=true;continue;
         }
         ensure!(!internal&&!direct_reserved_neighbor(&name),"Direct index missing from nonempty historical state; original retained");
@@ -226,8 +232,10 @@ impl Workspace {
             &&ordinary_handle_identity(&state_lease,true)?==crate::managed_local_security::identity(state,true)?
             &&ordinary_handle_identity(&work_lease,true)?==crate::managed_local_security::identity(&work,true)?
             &&!identity.is_empty()&&!work_identity.is_empty(),"processor draft workspace changed");
-        Ok(Self{root:root.to_owned(),state:state.to_owned(),work,identity,work_identity,
-            internal_state_identity:None,_locks:Some(std::sync::Arc::new(locks))})
+        let workspace=Self{root:root.to_owned(),state:state.to_owned(),work,identity,work_identity,
+            internal_state_identity:None,_locks:Some(std::sync::Arc::new(locks))};
+        workspace.decorate_index_folder();
+        Ok(workspace)
     }
     #[cfg(windows)]
     pub(crate) fn processor_draft_lock_names(&self)->Result<(File,File)>{
@@ -273,7 +281,10 @@ impl Workspace {
             Ok(f)
         }
         let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?)))};
-        Ok(Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks})
+        let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};
+        #[cfg(windows)]
+        if !shared{workspace.decorate_index_folder();}
+        Ok(workspace)
     }
     #[cfg(windows)]
     pub(crate) fn open_existing_wps_seed_only(root:&Path,state:&Path)->Result<(Self,WpsSessionCacheOwner)>{
@@ -353,6 +364,14 @@ impl Workspace {
         owner.verify()?;Ok(owner)
     }
     pub(crate) fn root_identity(&self)->&str{&self.identity}
+    #[cfg(windows)]
+    fn decorate_index_folder(&self){
+        // Cosmetic only, strictly after both existing owner locks and
+        // physical Workspace identities. Never turn a failed decoration
+        // into a provider/synchronization failure or a new owner claim.
+        let _=self.require_exclusive_owner().and_then(|_|
+            workspace_shell_decoration::decorate_claimed_work(&self.root,&self.work,&self.work_identity));
+    }
     pub(crate) fn require_exclusive_owner(&self)->Result<()>{
         ensure!(self._locks.is_some(),"exclusive workspace owner required; shared reader cannot recover");
         self.verify()
@@ -399,7 +418,8 @@ impl Workspace {
     }
     pub fn inspect_content(&self,name:&str,old:Option<&Entry>,force:bool,catalog:bool,verify_root:bool)->Result<(Entry,Option<Manifest>)>{
         let Some(p)=self.checked_path(name,verify_root,true)? else{return Ok((Entry::default(),None));};
-        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some((_,_,entry))=crate::links::read_symlink_strm_for_rel(&self.root,name)?{return Ok((entry,None));}return Ok((Entry::default(),None));},Err(e)=>return Err(e.into())};
+        let m=match fs::symlink_metadata(&p){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{if let Some((_,_,entry))=crate::links::read_symlink_strm_for_rel(&self.root,name)?{let mf=catalog.then(||Manifest::for_link(&entry));return Ok((entry,mf));}return Ok((Entry::default(),None));},Err(e)=>return Err(e.into())};
+        ensure!(!m.file_type().is_symlink(),"inspect symbolic link by its projected name");
         let key=file_key(&p,&m);
         if m.is_dir(){return Ok((Entry{file_key:key,..Entry::directory()},None));}
         let cloud=crate::cloud::is_placeholder(&p);
@@ -419,8 +439,33 @@ impl Workspace {
                 }
             }
         }
-        let file=File::open(&p)?;
-        let before=file.metadata()?;
+        // The normal scanner and every provider hash actual bytes through
+        // the same shared-readable version fence as uploads. No extra file
+        // snapshot, no PID enumeration, and no re-reading the content merely
+        // to validate identity. A partial/foreign cloud placeholder is not
+        // an ordinary local file; scanning must not silently recall it.
+        use crate::upload_source::{StableUploadSource,UploadSourceError};
+        // The leaf was present in the initial observation. A subsequent
+        // NotFound at any source-fence step is an observed race, not absence.
+        let changed_if_missing=|e:UploadSourceError|match e{
+            UploadSourceError::Io(io) if io.kind()==std::io::ErrorKind::NotFound=>UploadSourceError::Changed,
+            other=>other,
+        };
+        let source=if cloud {
+            StableUploadSource::open_qualified_resident_placeholder(&p,&self.root).map_err(changed_if_missing)?
+        }else{
+            match StableUploadSource::open(&p){
+                Err(UploadSourceError::Changed) if crate::links::is_approved_hardlink(&p,&self.root)=>
+                    StableUploadSource::open_approved_hardlink(&p,&self.root).map_err(changed_if_missing)?,
+                Err(UploadSourceError::Io(e)) if e.kind()==std::io::ErrorKind::NotFound=>
+                    return Err(UploadSourceError::Changed.into()),
+                other=>other?,
+            }
+        };
+        if source.len()!=m.len()||source.modified_ns()!=modified||source.legacy_file_key()!=key {
+            return Err(UploadSourceError::Changed.into());
+        }
+        let file=source.open_reader().map_err(changed_if_missing)?;
         let mut input=cloudsync_transfer_io::file::input(&file)?;
         let (n,hash,content)=if catalog{
             let mf=manifest(&mut input)?;
@@ -430,9 +475,10 @@ impl Workspace {
             let n=std::io::copy(&mut input,&mut h)?;
             (n,h.finalize().to_hex().to_string(),None)
         };
-        let after=file.metadata()?;
-        let current=fs::metadata(&p)?;
-        ensure!(n==before.len()&&after.len()==n&&mtime(&before)==mtime(&after)&&mtime(&after)==mtime(&current)&&file_key(&p,&current)==key,"file changed while reading");
+        drop(input);
+        drop(file);
+        source.verify_unchanged().map_err(changed_if_missing)?;
+        if n!=source.len(){return Err(UploadSourceError::Changed.into());}
         Ok((Entry{kind:"file".into(),hash,size:n,modified,file_key:key,..Entry::default()},content))
     }
     pub fn scan(&self,old:&Entries,force:bool)->Result<Entries>{self.scan_content(old,force,false,&mut |_|Ok(()))}
@@ -442,13 +488,46 @@ impl Workspace {
     pub fn scan_each_filtered(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str)->bool)->Result<()>{
         self.scan_each_filtered_typed(force,lookup,visit,|path,_|include(path))
     }
-    pub fn scan_each_filtered_typed(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)->Result<()>{
+    pub fn scan_each_filtered_typed(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)->Result<()>{
+        self.scan_each_filtered_guarded(force,lookup,visit,include,|_,_,error|Err(error))
+    }
+    /// Observe independent paths while returning an explicit hold for a
+    /// known, transient file-local fault. No path absent from the callback
+    /// can be considered missing without consulting the returned hold map.
+    pub fn scan_each_filtered_deferred(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)
+        ->Result<BTreeMap<String,crate::upload_source::UploadSourceError>>{
+        let mut deferred=BTreeMap::new();
+        self.scan_each_filtered_guarded(force,lookup,visit,include,|name,path,error|{
+            let Some(reason)=crate::upload_source::scan_deferred(path,error.as_ref())else{return Err(error)};
+            deferred.insert(name,reason);Ok(())
+        })?;
+        Ok(deferred)
+    }
+    fn scan_each_filtered_guarded(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool,
+        mut defer:impl FnMut(String,&Path,anyhow::Error)->Result<()>)->Result<()>{
         self.verify()?;
         let mut stack = vec![self.root.clone()];
         let mut seen_dirs = std::collections::HashSet::new();
+        let changed=||anyhow::Error::from(crate::upload_source::UploadSourceError::Changed);
+        let nested_error=|error:std::io::Error|if error.kind()==std::io::ErrorKind::NotFound{changed()}else{error.into()};
         while let Some(dir) = stack.pop() {
-            for item in fs::read_dir(&dir)? {
-                let item = item?;
+            let items=match fs::read_dir(&dir){
+                Ok(items)=>items,
+                Err(error) if dir!=self.root=>{
+                    let name=dir.strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+                    defer(name,&dir,nested_error(error))?;continue;
+                }
+                Err(error)=>return Err(error.into()),
+            };
+            for item in items {
+                let item=match item{
+                    Ok(item)=>item,
+                    Err(error) if dir!=self.root=>{
+                        let name=dir.strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
+                        defer(name,&dir,nested_error(error))?;break;
+                    }
+                    Err(error)=>return Err(error.into()),
+                };
                 let full = item.path();
                 let fname = item.file_name();
                 if dir == self.root && fname.to_string_lossy().eq_ignore_ascii_case(WORK) {
@@ -456,12 +535,30 @@ impl Workspace {
                 }
                 let name = full.strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\', "/");
                 ensure!(valid_path(&name), "unsupported path: {name}");
-                let md = fs::symlink_metadata(&full)?;
-                // Project local symbolic links as OpenList-compatible `.strm` entries.
+                let md=match fs::symlink_metadata(&full){
+                    Ok(md)=>md,
+                    Err(error)=>{
+                        if include(&name,false)||include(&name,true) {
+                            defer(name,&full,nested_error(error))?;
+                        }
+                        continue;
+                    }
+                };
+                // Project local symbolic links as relative .strm or native absolute .strma entries.
                 if md.file_type().is_symlink() {
-                    if let Some((strm_rel, _bytes, strm_entry)) = crate::links::inspect_symlink_as_strm(&full, &name, &self.root)? {
+                    let projected=match crate::links::inspect_symlink_as_strm(&full,&name,&self.root){
+                        Ok(projected)=>projected,
+                        Err(error)=>{
+                            // Both logical projections can represent this
+                            // physical link; an unreadable one is not absence.
+                            defer(name,&full,error)?;
+                            continue;
+                        }
+                    };
+                    if let Some((strm_rel, _bytes, strm_entry)) = projected {
                         if include(&strm_rel, false) {
-                            visit(strm_rel, strm_entry, None)?;
+                            let mf = Manifest::for_link(&strm_entry);
+                            visit(strm_rel, strm_entry, Some(mf))?;
                         }
                         continue;
                     }
@@ -473,7 +570,10 @@ impl Workspace {
                 }
                 if is_dir {
                     let key = if approved_junc {
-                        let tmd = fs::metadata(&full)?;
+                        let tmd=match fs::metadata(&full){
+                            Ok(md)=>md,
+                            Err(error)=>{defer(name,&full,nested_error(error))?;continue;}
+                        };
                         file_key(&full, &tmd)
                     } else {
                         file_key(&full, &md)
@@ -486,9 +586,11 @@ impl Workspace {
                     continue;
                 }
                 let old = if force { None } else { lookup(&name)? };
-                let (e, m) = self.inspect_content(&name, old.as_ref(), force, true, false)?;
-                ensure!(e.exists(), "entry changed during scan");
-                visit(name, e, m)?;
+                match self.inspect_content(&name,old.as_ref(),force,true,false){
+                    Ok((e,m)) if e.exists()=>visit(name,e,m)?,
+                    Ok(_)=>defer(name,&full,changed())?,
+                    Err(error)=>defer(name,&full,error)?,
+                }
             }
         }
         self.verify()
@@ -501,8 +603,15 @@ impl Workspace {
             let d=d?;
             let name=d.path().strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
             ensure!(valid_path(&name),"unsupported path: {name}");
+            let (name,e,m)=if d.file_type().is_symlink(){
+                let (logical,_,entry)=crate::links::inspect_symlink_as_strm(d.path(),&name,&self.root)?.context("link changed during scan")?;
+                let mf=catalog.then(||Manifest::for_link(&entry));
+                (logical,entry,mf)
+            }else{
+                let (e,m)=self.inspect_content(&name,old.get(&name),force,catalog,false)?;
+                (name,e,m)
+            };
             ensure!(folded.insert(name.to_lowercase()),"case collision: {name}");
-            let (e,m)=self.inspect_content(&name,old.get(&name),force,catalog,false)?;
             if let Some(m)=m{record(m)?;}
             ensure!(e.exists(),"entry changed during scan");
             out.insert(name,e);
@@ -524,6 +633,11 @@ pub struct Chunk {pub offset:u64,pub len:u32,pub hash:String}
 #[derive(Debug,Clone,Default,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Manifest {pub size:u64,pub hash:String,pub chunks:Vec<Chunk>}
 impl Manifest {
+    // Projected text fits in one chunk. Reuse its verified content digest.
+    pub(crate) fn for_link(e:&Entry)->Self{
+        const { assert!(crate::links::MAX_STRM_BYTES < MIN_CHUNK as u64); }
+        Self{size:e.size,hash:e.hash.clone(),chunks:vec![Chunk{offset:0,len:e.size as u32,hash:e.hash.clone()}]}
+    }
     pub fn valid(&self)->bool{
         let mut at=0u64;
         for c in &self.chunks{
@@ -1089,10 +1203,138 @@ impl Workspace {
         ensure!(fresh_server_restore_history_scope_matches(a),"fresh server restore history scope changed");
         self.apply_inner(a,true)
     }
+    /// Verify exactly the visible destination of a validated, still-pending
+    /// Apply. Publishing with hard_link intentionally retains the private
+    /// stage until the journal is durably settled. This is an internal pair,
+    /// not an approval for normal workspace user hardlinks or scanning.
+    pub(crate) fn inspect_apply_destination(&self,a:&Apply)->Result<Entry>{
+        self.verify()?;
+        let dest=self.path(&a.path)?;
+        if a.new.kind!="file"||a.stage.is_empty(){
+            return self.inspect(&a.path,None,true)
+        }
+        let stage_name=&a.stage;
+        // These are the existing private stage contracts of the journal
+        // writers; a lexical path from an untrusted/unknown journal cannot
+        // qualify the alias. Client downloads additionally bind path+hash.
+        if !known_apply_stage(a)||!a.new.valid(){return self.inspect(&a.path,None,true)}
+        let stage=self.work.join(stage_name);
+        // Ordinary pre-apply path or recovery after stage cleanup: preserve
+        // existing inspection rules. Only a same-object pair may use the
+        // private reader, and a third link is NEVER accepted.
+        let stage_meta=match fs::symlink_metadata(&stage){
+            Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return self.inspect(&a.path,None,true),
+            Err(e)=>return Err(e.into()),
+        };
+        let dest_meta=match fs::symlink_metadata(&dest){
+            Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return self.inspect(&a.path,None,true),
+            Err(e)=>return Err(e.into()),
+        };
+        if !stage_meta.is_file()||stage_meta.file_type().is_symlink()||!dest_meta.is_file()||dest_meta.file_type().is_symlink(){
+            return self.inspect(&a.path,None,true)
+        }
+        let stage_key=file_key(&stage,&stage_meta);
+        let dest_key=file_key(&dest,&dest_meta);
+        if stage_key.is_empty()||stage_key!=dest_key{return self.inspect(&a.path,None,true)}
+        ensure!(stage.parent()==Some(self.work.as_path())&&stage!=dest,"Apply stage name mismatch");
+        // The caller checked a durable, exact Apply intent before invoking
+        // this function. Bind the source reader to the exact same stage inode
+        // at open, every fresh read handle and the final verification.
+        let expected_size=a.new.size;
+        let scope_stage=stage.clone();
+        let scope_dest=dest.clone();
+        let source=cloudsync_transfer_io::source::StableSource::open_special(&dest,
+            cloudsync_transfer_io::source::SpecialKind::ApprovedHardlink,
+            move |held,path,size|{
+                use cloudsync_transfer_io::source::UploadSourceError;
+                if path!=scope_dest||size!=expected_size{return Err(UploadSourceError::Changed)}
+                let witness=open_apply_alias_name(&scope_stage).map_err(UploadSourceError::from)?;
+                let visible=open_apply_alias_name(path).map_err(UploadSourceError::from)?;
+                let held_id=apply_alias_id(held).map_err(UploadSourceError::from)?;
+                if apply_alias_id(&witness).map_err(UploadSourceError::from)?!=held_id
+                    ||apply_alias_id(&visible).map_err(UploadSourceError::from)?!=held_id {
+                    return Err(UploadSourceError::Changed)
+                }
+                Ok(())
+            })?;
+        if source.len()!=expected_size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+        let file=source.open_reader()?;
+        let mut reader=cloudsync_transfer_io::file::input(&file)?.take(expected_size.saturating_add(1));
+        let mut hash=blake3::Hasher::new();
+        let count=std::io::copy(&mut reader,&mut hash)?;
+        source.verify_unchanged()?;
+        self.verify()?;
+        if count!=expected_size||hash.finalize().to_hex().as_str()!=a.new.hash{
+            return Err(crate::upload_source::UploadSourceError::Changed.into())
+        }
+        Ok(Entry{kind:"file".into(),size:count,hash:a.new.hash.clone(),modified:source.modified_ns(),
+            file_key:source.legacy_file_key().to_owned(),..Entry::default()})
+    }
+    /// Clear only the exact journal-owned stage alias after successful
+    /// publication, while the journal is still durable. A cleanup failure
+    /// leaves recovery intent intact; never blindly unlink a substituted
+    /// private name or treat a third hardlink as ours.
+    pub(crate) fn cleanup_apply_stage_alias(&self,a:&Apply)->Result<()>{
+        self.verify()?;
+        ensure!(a.new.kind=="file"&&a.new.valid()&&known_apply_stage(a),"invalid Apply stage cleanup");
+        let dest=self.path(&a.path)?;
+        let stage=self.work.join(&a.stage);
+        ensure!(stage.parent()==Some(self.work.as_path())&&stage!=dest,"Apply stage cleanup outside owner");
+        let visible=open_apply_alias_name(&dest)?;
+        #[cfg(windows)]
+        let witness={
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_READ_ATTRIBUTES,FILE_READ_DATA,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+            fs::OpenOptions::new().access_mode(DELETE|FILE_READ_ATTRIBUTES|FILE_READ_DATA)
+                .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(&stage)?
+        };
+        #[cfg(not(windows))]
+        let witness=open_apply_alias_name(&stage)?;
+        let id=apply_alias_id(&witness)?;
+        ensure!(apply_alias_id(&visible)?==id,"Apply stage/destination identity differs");
+        let mut input=cloudsync_transfer_io::file::input(&witness)?.take(a.new.size.saturating_add(1));
+        let mut h=blake3::Hasher::new();
+        let n=std::io::copy(&mut input,&mut h)?;
+        ensure!(n==a.new.size&&h.finalize().to_hex().as_str()==a.new.hash,"Apply cleanup content changed");
+        drop(input);
+        self.verify()?;
+        let stage_now=open_apply_alias_name(&stage)?;
+        let dest_now=open_apply_alias_name(&dest)?;
+        ensure!(apply_alias_id(&witness)?==id&&apply_alias_id(&stage_now)?==id
+            &&apply_alias_id(&dest_now)?==id,"Apply stage alias changed before cleanup");
+        #[cfg(windows)]
+        {
+            // Delete the opened name, not a second path lookup. The DELETE
+            // handle shares read/write/delete; a conflicting open defers the
+            // cleanup without clearing the journal or blocking other apps.
+            crate::managed_local_security::locked_path_matches(&witness,&stage)?;
+            crate::managed_local_security::delete_locked(&witness)?;
+        }
+        #[cfg(unix)]
+        {
+            // POSIX unlink is by name. The instance lease and checked private
+            // work directory bind this journal name; keep both file witnesses
+            // live and check identity immediately before unlink.
+            fs::remove_file(&stage)?;
+        }
+        #[cfg(not(any(windows,unix)))] anyhow::bail!("Apply cleanup not supported");
+        drop(stage_now);drop(dest_now);drop(visible);drop(witness);
+        match fs::symlink_metadata(&stage){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Ok(_)=>anyhow::bail!("Apply stage cleanup not completed; retain journal"),
+            Err(e)=>return Err(e.into())
+        }
+        sync_dir(&self.work)?;
+        // Journal still exists. If this verification fails, recovery can
+        // retry with the now single-linked visible destination.
+        ensure!(self.inspect(&a.path,None,true)?.same(&a.new),"Apply destination differs after cleanup");
+        Ok(())
+    }
     fn apply_inner(&self,a:&Apply,native_private_history:bool)->Result<()>{
         #[cfg(not(windows))] let _=native_private_history;
         let p=self.path(&a.path)?;
-        let before=self.inspect(&a.path,None,true)?;
+        let before=self.inspect_apply_destination(a)?;
         let backup=self.work.join(&a.backup);
         let stage=self.work.join(&a.stage);
         let history=crate::storage::independent_history_id(&a.backup).map(|id|self.work.join(format!("retired-{id}")));
@@ -1144,6 +1386,55 @@ impl Workspace {
         else if a.new.exists(){bail!("unsupported entry");}
         sync_dir(p.parent().unwrap())?;Ok(())
     }
+}
+fn known_apply_stage(a:&Apply)->bool{
+    let stage=&a.stage;
+    stage.strip_prefix("google-drive-download-").is_some_and(|v|v.len()==32&&v.bytes().all(|b|b.is_ascii_alphanumeric()))
+        ||stage==&format!("download-{}",digest(format!("{}\0{}",a.path,a.new.hash).as_bytes()))
+        ||stage.strip_prefix("publish-").is_some_and(valid_hash)
+        ||stage.strip_prefix("upload-").is_some_and(valid_hash)
+        ||stage.strip_prefix("restore-").is_some_and(|v|v.len()==32&&v.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()))
+}
+// Internal Apply stage witness; shared access does not block other writers/
+// deleters. The actual reader has the StableSource identity fence. Verify
+// exactly two ordinary links and full Windows FILE_ID (not just path text).
+fn open_apply_alias_name(path:&Path)->std::io::Result<File>{
+    let m=fs::symlink_metadata(path)?;
+    if !m.is_file()||m.file_type().is_symlink(){return Err(std::io::Error::other("Apply alias not ordinary"))}
+    let mut o=fs::OpenOptions::new();o.read(true);
+    #[cfg(windows)]{
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+        o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE);
+    }
+    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;o.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
+    o.open(path)
+}
+fn apply_alias_id(f:&File)->std::io::Result<(u64,[u8;16])>{
+    let invalid=||std::io::Error::new(std::io::ErrorKind::InvalidData,"Apply alias must be an ordinary exactly-two-link inode");
+    #[cfg(windows)]{
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,GetFileInformationByHandleEx,BY_HANDLE_FILE_INFORMATION,FILE_ID_INFO,FileIdInfo};
+        let mut link:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
+        let mut id:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+        let h=f.as_raw_handle() as _;
+        if unsafe{GetFileInformationByHandle(h,&mut link)}==0||
+            unsafe{GetFileInformationByHandleEx(h,FileIdInfo,(&mut id as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}==0{
+            return Err(std::io::Error::last_os_error())
+        }
+        if link.nNumberOfLinks!=2||link.dwFileAttributes&(0x10|0x40|0x400|0x1000|0x40000|0x100000|0x400000)!=0
+            ||id.VolumeSerialNumber==0||id.FileId.Identifier==[0;16]{return Err(invalid())}
+        Ok((id.VolumeSerialNumber,id.FileId.Identifier))
+    }
+    #[cfg(unix)]{
+        use std::os::unix::fs::MetadataExt;
+        let m=f.metadata()?;
+        if !m.is_file()||m.nlink()!=2||m.ino()==0{return Err(invalid())}
+        let mut id=[0u8;16];id[..8].copy_from_slice(&m.ino().to_le_bytes());
+        Ok((m.dev(),id))
+    }
+    #[cfg(not(any(windows,unix)))]{let _=f;Err(invalid())}
 }
 #[cfg(any(windows,test))]
 fn fresh_server_restore_history_scope_matches(a:&Apply)->bool{
@@ -1328,7 +1619,9 @@ pub(crate) fn ordinary_handle_identity(file:&File,directory:bool)->Result<String
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
     let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
     ensure!(unsafe{GetFileInformationByHandle(file.as_raw_handle() as _,&mut info)}!=0 &&
-        info.dwFileAttributes&0x400==0 && ((info.dwFileAttributes&0x10)!=0)==directory &&
+        info.dwFileAttributes&(0x1000|0x40000|0x400000)==0 &&
+        (info.dwFileAttributes&0x400==0 || crate::cloud::is_local_excluded_handle(file)) &&
+        ((info.dwFileAttributes&0x10)!=0)==directory &&
         (directory||info.nNumberOfLinks==1)&&info.dwVolumeSerialNumber!=0&&
         (info.nFileIndexHigh!=0||info.nFileIndexLow!=0),"ordinary handle identity unavailable");
     Ok(format!("{:08x}:{:08x}{:08x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))

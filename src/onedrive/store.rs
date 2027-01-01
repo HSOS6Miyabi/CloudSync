@@ -4,7 +4,6 @@ use super::{http, validate_name, Drive, Item};
 use crate::{ordinary_file::Identity, remote_store::Stat};
 use anyhow::{ensure, Context, Result};
 use std::{
-    fs::File,
     io::{self, Write},
     path::Path,
 };
@@ -48,8 +47,7 @@ impl Drive {
         if write {
             let name = format!(".cloudsync-connection-test-{}", crate::model::new_id());
             let bytes = b"CloudSync storage connection test";
-            let mut source = super::upload::UploadSource::create_temp(&std::env::temp_dir())?;
-            source.writer()?.write_all(bytes)?;
+            let mut source = super::upload::UploadSource::from_projection(bytes::Bytes::from_static(bytes));
             // Never clean up by name. A failed creation or ambiguous response
             // must not remove an unrelated file that happens to occupy it.
             let created = self.upload(&self.root_id, &name, None, &mut source)?;
@@ -162,6 +160,19 @@ impl Drive {
     }
 
     pub(crate) fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
+        let held=crate::upload_source::StableUploadSource::open(source)?;
+        let file=held.open_reader()?;
+        let identity=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),held.len())?;
+        ensure!(identity.size==held.len(),"OneDrive source length changed");
+        held.verify_unchanged()?;
+        self.store_publish_source(path,super::upload::UploadSource::from_stable(held,identity.digest))
+    }
+
+    pub(crate) fn store_publish_parts(&self,path:&str,parts:&[bytes::Bytes])->Result<()>{
+        self.store_publish_source(path,super::upload::UploadSource::from_parts(parts)?)
+    }
+
+    fn store_publish_source(&self,path:&str,mut source:super::upload::UploadSource)->Result<()>{
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         validate_name(name)?;
         let parent_id = if parent.is_empty() {
@@ -180,7 +191,6 @@ impl Drive {
                 "ambiguous OneDrive destination"
             );
         }
-        let mut source = super::upload::UploadSource::from_file(File::open(source)?);
         self.upload(&parent_id, name, prior.as_ref(), &mut source)?;
         Ok(())
     }

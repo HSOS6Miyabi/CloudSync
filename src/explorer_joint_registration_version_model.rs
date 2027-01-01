@@ -74,7 +74,7 @@ fn vector_shape(version:Version,resources:&[Resource])->VectorShape{
    if id<=previous{return VectorShape::Reject}
    previous=id;
    let valid=match (id,icon){
-      (1,202|231)|(2,232|233)|(3,241)|(4,242)|(5,243)|(6,244)=>true,
+      (1,202|231)|(2,232|233|239)|(3,241)|(4,242)|(5,243)|(6,244)=>true,
       (7,245)=>version==Version::V3,
       _=>false,
    };

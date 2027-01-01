@@ -205,7 +205,7 @@ impl Authority for BatchAuthority {
 }
 struct BatchSource {
     path: PathBuf,
-    file: File,
+    file: ResidentSource,
     witness: SourceWitness,
 }
 impl BatchSource {
@@ -224,6 +224,7 @@ impl BatchSource {
         Ok(b)
     }
     fn check(&self) -> Result<()> {
+        self.file.verify()?;
         security::locked_path_matches(&self.file, &self.path)?;
         let m = self.file.metadata()?;
         ensure!(

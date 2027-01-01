@@ -1785,7 +1785,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
 
     bool rule_compression_skipped() const {
         if (!ruleKind || !rulePath) return false;
-        return ruleKind.SelectedIndex() == 1 && cloudsync::is_high_entropy_file_path(std::wstring(rulePath.Text()));
+        return ruleKind.SelectedIndex() == 1 && ::cloudsync::is_high_entropy_file_path(std::wstring(rulePath.Text()));
     }
 
     void update_rule_compression_availability() {

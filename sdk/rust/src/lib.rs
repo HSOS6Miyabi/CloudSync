@@ -183,7 +183,7 @@ pub use transform::{
     NameEncryptionMode, RcloneCompressedParts, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata,
     SelfDescribingKind, Transform, TransformConfig, TransformConfigV2, TransformEffectiveV2,
     TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2, TransformRulePatchV2,
-    TransformV2, COMPRESS_MAX_RATIO, COMPRESS_MIN_BYTES, CS_COMP_CODEC_GZIP, CS_COMP_CODEC_ZSTD,
+    TransformV2, StreamingUploadPlan, PreparedStreamingUpload, PreparedBlake3StreamingUpload, COMPRESS_MAX_RATIO, COMPRESS_MIN_BYTES, CS_COMP_CODEC_GZIP, CS_COMP_CODEC_ZSTD,
     CS_COMP_HEADER_SIZE, CS_COMP_MAGIC, HIGH_ENTROPY_EXTENSIONS, SHANNON_ENTROPY_MAX_BITS,
     decode_self_describing_file, is_high_entropy_extension, probe_file_self_describing_header,
     probe_self_describing_header, sample_file_entropy, shannon_entropy_bits,

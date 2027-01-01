@@ -195,13 +195,14 @@ pub(crate) fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
         && data.role==WireRoleV2::Data && data.original==r.data
         && data.parts.len()>=2 && data.parts.iter().all(|p| p.bytes>0)
 }
+enum RawWireRead<'a>{Staged(VerifiedWireV2<'a>),Direct(crate::large_file_chunk_read_v2::VerifiedDirectWireV2<'a>)}
 pub(crate) struct VerifiedRawLogicalV2<'a> {
-    wire: VerifiedWireV2<'a>,
+    wire: RawWireRead<'a>,
     len: u64,
     digest: [u8;32],
 }
 impl Read for VerifiedRawLogicalV2<'_> {
-    fn read(&mut self, out:&mut[u8])->io::Result<usize>{self.wire.read(out)}
+    fn read(&mut self, out:&mut[u8])->io::Result<usize>{match &mut self.wire{RawWireRead::Staged(r)=>r.read(out),RawWireRead::Direct(r)=>r.read(out)}}
 }
 /// Private V3 adapter only; old read_verified_logical returns the exact same
 /// existing type and still uses its decoder. No public SDK contract change.
@@ -238,6 +239,13 @@ pub(crate) fn read_verified_v3_raw_logical<'a>(
     let manifest=codec.open(sealed,expected,limits)?;
     ensure!(v3_direct_raw_eligible(&manifest),"V3 direct Raw layout not admitted");
     let r=&manifest.base;
+    if store.supports_held_immutable_read(){
+        let need=128u64.checked_mul(1024).and_then(|n|n.checked_add(sealed.len() as u64)).context("direct private quota overflow")?;
+        ensure!(max_private_operation_bytes>0&&max_private_operation_bytes<=PRIVATE_OPERATION_MAX&&need<=max_private_operation_bytes,"direct private quota unavailable");
+        let wire=crate::large_file_chunk_read_v2::read_verified_direct_wire_v2(store,codec,sealed,expected,WireRoleV2::Data,limits,private_stage_root,current)?;
+        let digest=*blake3::Hash::from_hex(&r.logical_digest)?.as_bytes();
+        return Ok(VerifiedRawLogicalV2{wire:RawWireRead::Direct(wire),len:r.logical_size,digest});
+    }
     let need=r.logical_size.checked_add(128*1024)
         .and_then(|n|n.checked_add(u64::try_from(sealed.len()).ok()?))
         .context("V3 direct Raw private quota overflow")?;
@@ -257,7 +265,7 @@ pub(crate) fn read_verified_v3_raw_logical<'a>(
     wire.verify_readback_and_rewind(current)?;
     root.verify()?;parent.verify()?;allowed(store,expected)?;current()?;
     let digest=*blake3::Hash::from_hex(&r.logical_digest)?.as_bytes();
-    Ok(VerifiedRawLogicalV2{wire,len:r.logical_size,digest})
+    Ok(VerifiedRawLogicalV2{wire:RawWireRead::Staged(wire),len:r.logical_size,digest})
 }
 
 fn nonce() -> Result<String> {

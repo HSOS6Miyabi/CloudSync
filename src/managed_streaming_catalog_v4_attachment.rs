@@ -280,7 +280,8 @@ impl<'a, A: Authority> FirstStore<'a, A> {
         exact_names(&self.path.join(DIRS[1]),&[])?;exact_names(&self.path.join(DIRS[2]),&[])?;
         let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
         ensure!(source.canonicalize()?==source,"V4 selected source canonical");
-        let mut source_file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+        let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+        let mut source_file=source_guard.open_reader()?;
         security::private_file_locked(&source_file)?;security::locked_path_matches(&source_file,&source)?;
         let source_id=security::locked_id(&source_file)?;let source_meta=source_file.metadata()?;v4_resident_metadata(&source_meta)?;
         let source_bytes=source_meta.len();
@@ -296,7 +297,7 @@ impl<'a, A: Authority> FirstStore<'a, A> {
             storage_id:storage_id.clone(),source_id:source_id.clone(),source_bytes,source_digest:source_digest.clone(),
             workspace_id:security::identity(workspace,true)?,journal_id:security::identity(journal_root,true)?,
             repository_id:self.root_id.clone(),writer_id:self.lock_id.clone(),route:route.clone(),transform:transform.clone(),content_key_tag:content_key.map(|k|k.key_tag.clone())};
-        let scope_check=||->Result<()>{
+        let scope_check=||->Result<()>{source_guard.verify_unchanged()?;
             self.guard()?;current()?;workspace_lease.verify()?;journal_lease.verify()?;scratch_lease.verify()?;
             security::private_file_locked(&source_file)?;security::locked_path_matches(&source_file,&source)?;
             v4_resident_metadata(&security::ordinary(&source,false)?)?;let held_meta=source_file.metadata()?;v4_resident_metadata(&held_meta)?;
@@ -433,8 +434,9 @@ impl<'a, A: Authority> FirstStore<'a, A> {
             |row,selection,prior,group,sealed,baseline_digest,verify|{
                 let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 layout selected source canonical");
-                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
-                let check_source=|f:&File|->Result<()>{
+                let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                let mut file=source_guard.open_reader()?;
+                let check_source=|f:&File|->Result<()>{source_guard.verify_unchanged()?;
                     workspace_lease.verify()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                     ensure!(security::identity(workspace,true)?==workspace_id&&security::locked_id(f)?==selection.source_id&&
@@ -650,7 +652,7 @@ mod tests {
         let actual=store.export_attach_selected_first(&key,route.clone(),1,&workspace,"sample.bin",&logical_id,
             &journal,&scratch,transform.clone(),Some(&content),&codec,current,fault)?;
         assert_eq!(actual,if fault==0{FirstCommitV4::CommittedPhysicalHead}else{FirstCommitV4::UncertainAfterAttempt});
-        assert_eq!(fs::read(scratch.join("readback.bin"))?,body);
+        assert!(!scratch.join("readback.bin").exists(),"candidate verification must not write a logical scratch copy");
         let manifest=codec.open(&fs::read(journal.join("manifest.v4"))?,LargeScaleLimits::standard_large())?;
         use crate::large_file_streaming_chunk::WireSplitOutcome;
         assert_eq!(manifest.logical_blake3,hash(&body));

@@ -7,6 +7,7 @@ mod http;
 mod items;
 mod local;
 mod state;
+pub(crate) use state::SQLITE_INDEX_NAME;
 mod store;
 mod sync;
 mod upload;

@@ -77,9 +77,29 @@ struct RestorePendingV1{request:RestoreQuery,pending:Pending}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaggedRestorePending{restore_pending_v1:RestorePendingV1}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerCreatePendingV2{intent:crate::server::server_single_stage::NewCreateIntent,pending:Pending}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedServerCreatePending{server_create_single_stage_v2:ServerCreatePendingV2}
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum PendingRecord{Restore(TaggedRestorePending),Ordinary(Pending)}
+enum PendingRecord{
+    #[cfg(windows)]
+    ServerCreate(TaggedServerCreatePending),
+    Restore(TaggedRestorePending),Ordinary(Pending)
+}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerCreateReceiptV2{intent:crate::server::server_single_stage::NewCreateIntent,mutation:Mutation}
+#[cfg(windows)]
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaggedServerCreateReceipt{server_create_single_stage_v2:ServerCreateReceiptV2}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoreReceiptV1{request:RestoreQuery,mutation:Mutation}
@@ -285,7 +305,9 @@ impl Index{
             ensure!(before.is_file()&&!before.file_type().is_symlink(),"shared index is not an existing ordinary file");
             #[cfg(windows)]{
                 use std::os::windows::fs::MetadataExt;
-                ensure!(before.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0,"shared index requires resident ordinary file");
+                let attrs=before.file_attributes();
+                ensure!(attrs&(0x1000|0x40000|0x400000)==0,"shared index requires resident ordinary file");
+                ensure!(attrs&0x400==0||(crate::cloud::path_is_work_or_child(path)&&crate::cloud::is_local_excluded_path(path)),"shared index requires resident ordinary file");
             }
             let identity=file_key(path,&before);
             ensure!(!identity.is_empty(),"shared index physical identity unavailable");
@@ -588,10 +610,42 @@ impl Index{
     }
     pub fn receipt(&self,m:&Mutation)->Result<Option<Entry>>{
         let row:Option<(String,String)>=self.db.query_row("SELECT mutation,entry FROM receipts WHERE id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        if let Some((a,b))=row{ensure!(a==json(m)?,"operation identifier reused");return Ok(Some(serde_json::from_str(&b)?))}Ok(None)
+        if let Some((a,b))=row{
+            if a==json(m)?{return Ok(Some(serde_json::from_str(&b)?))}
+            #[cfg(windows)]
+            if let Ok(tag)=serde_json::from_str::<TaggedServerCreateReceipt>(&a){
+                ensure!(json(&tag)?==a,"unrecognized v2 create receipt encoding");
+                let saved=tag.server_create_single_stage_v2;
+                ensure!(json(&saved.mutation)?==json(m)?,"operation identifier reused");
+                saved.intent.validate_receipt(m)?;
+                let entry:Entry=serde_json::from_str(&b)?;
+                ensure!(entry.valid()&&entry.same(&m.entry)&&entry.file_key.is_empty()&&entry.revision>=m.basis&&entry.revision<=self.seq()?,
+                    "v2 create receipt metadata differs");
+                return Ok(Some(entry))
+            }
+            anyhow::bail!("operation identifier reused")
+        }
+        Ok(None)
     }
-    // Typed receipts inhabit the existing namespace. Ordinary receipt() still
-    // compares the full naked Mutation JSON and rejects every typed envelope.
+    #[cfg(windows)]
+    pub(crate) fn server_create_receipt(&self,id:&str)->Result<bool>{
+        ensure!(valid_hash(id),"invalid v2 receipt identity");
+        let row:Option<String>=self.db.query_row("SELECT mutation FROM receipts WHERE id=?1",[id],|r|r.get(0)).optional()?;
+        let Some(row)=row else{return Ok(false)};
+        if let Ok(tag)=serde_json::from_str::<TaggedServerCreateReceipt>(&row){
+            ensure!(json(&tag)?==row&&tag.server_create_single_stage_v2.mutation.id==id,"invalid v2 create receipt");
+            tag.server_create_single_stage_v2.intent.validate_receipt(&tag.server_create_single_stage_v2.mutation)?;
+            return Ok(true)
+        }
+        let ordinary=serde_json::from_str::<Mutation>(&row).ok()
+            .is_some_and(|m|m.id==id&&json(&m).ok().as_deref()==Some(row.as_str()));
+        let restore=serde_json::from_str::<TaggedRestoreReceipt>(&row).ok()
+            .is_some_and(|tag|tag.restore_receipt_v1.mutation.id==id&&json(&tag).ok().as_deref()==Some(row.as_str()));
+        ensure!(ordinary||restore,"unrecognized receipt; preserve possibly recreated upload stage");
+        Ok(false)
+    }
+    // Tagged restore receipts inhabit the existing namespace. Ordinary receipt()
+    // accepts only the exact native mutation or its explicit verified v2-create envelope.
     pub(crate) fn restore_receipt(&self,q:&RestoreQuery)->Result<Option<(String,Entry)>>{
         q.validate(&self.epoch()?)?;
         let row:Option<(String,String)>=self.db.query_row(
@@ -625,10 +679,27 @@ impl Index{
         Ok(())
     }
     pub fn prepare(&self,p:&Pending)->Result<()>{
+        ensure!(!p.apply.stage.starts_with("single-stage-v2-"),"v2 creation requires typed pending binding");
         let t=self.db.unchecked_transaction()?;
         Self::verify_ordinary_pending(&t,p)?;
         Self::create_pending(&t,&json(p)?)?;
         t.commit()?;Ok(())
+    }
+    #[cfg(windows)]
+    pub(crate) fn prepare_server_create(&self,p:&Pending,intent:&crate::server::server_single_stage::NewCreateIntent)->Result<()>{
+        let mode:String=self.db.query_row("PRAGMA journal_mode",[],|r|r.get(0))?;
+        let synchronous:i64=self.db.query_row("PRAGMA synchronous",[],|r|r.get(0))?;
+        ensure!(self.db.path().is_some_and(|path|!path.is_empty())&&self.db.is_autocommit()&&
+            synchronous>=2&&matches!(mode.as_str(),"delete"|"truncate"|"persist"|"wal"),
+            "v2 Server create requires a durable FULL journal");
+        intent.validate(p)?;
+        let t=self.db.unchecked_transaction()?;
+        Self::verify_ordinary_pending(&t,p)?;
+        Self::create_pending(&t,&json(&TaggedServerCreatePending{
+            server_create_single_stage_v2:ServerCreatePendingV2{intent:intent.clone(),pending:p.clone()}
+        })?)?;
+        t.commit()?;
+        Ok(())
     }
     pub(crate) fn prepare_restore(&self,p:&Pending,q:&RestoreQuery)->Result<()>{
         let t=self.db.unchecked_transaction()?;
@@ -657,18 +728,30 @@ impl Index{
         let record:PendingRecord=serde_json::from_str(&raw)
             .context("unrecognized pending operation; preserve staged data")?;
         match &record{
+            #[cfg(windows)]
+            PendingRecord::ServerCreate(tag)=>{
+                ensure!(json(tag)?==raw,"unrecognized v2 Server creation journal encoding");
+                let v=&tag.server_create_single_stage_v2;
+                Self::verify_ordinary_pending(db,&v.pending)?;
+                v.intent.validate(&v.pending)?;
+            }
             PendingRecord::Restore(tag)=>{
                 ensure!(json(tag)?==raw,"unrecognized restore journal encoding; preserve staged data");
                 let v=&tag.restore_pending_v1;
                 v.request.validate(&meta(db,"epoch")?.context("missing epoch")?)?;
                 v.request.verify_pending(&v.pending)?;
             }
-            PendingRecord::Ordinary(p)=>Self::verify_ordinary_pending(db,p)?,
+            PendingRecord::Ordinary(p)=>{
+                ensure!(!p.apply.stage.starts_with("single-stage-v2-"),"unbound v2 creation pending; preserve stage");
+                Self::verify_ordinary_pending(db,p)?
+            },
         }
         Ok(Some((raw,record)))
     }
     pub fn pending(&self)->Result<Option<Pending>>{
         Ok(Self::pending_record(&self.db)?.map(|(_,p)|match p{
+            #[cfg(windows)]
+            PendingRecord::ServerCreate(v)=>v.server_create_single_stage_v2.pending,
             PendingRecord::Restore(v)=>v.restore_pending_v1.pending,
             PendingRecord::Ordinary(p)=>p,
         }))
@@ -679,6 +762,17 @@ impl Index{
     fn pending_binding_at_finish(db:&Connection,p:&Pending,expected:Option<&RestoreQuery>)->Result<(String,Option<String>)>{
         let(raw,record)=Self::pending_record(db)?.context("pending journal missing before commit")?;
         let tagged=match record{
+            #[cfg(windows)]
+            PendingRecord::ServerCreate(v)=>{
+                ensure!(expected.is_none(),"v2 creation cannot settle a restore");
+                let v=v.server_create_single_stage_v2;
+                ensure!(json(&v.pending)?==json(p)?,"v2 creation journal changed before commit");
+                v.intent.validate(p)?;
+                let mutation=p.mutation.as_ref().context("v2 create mutation missing")?.clone();
+                Some(json(&TaggedServerCreateReceipt{
+                    server_create_single_stage_v2:ServerCreateReceiptV2{intent:v.intent,mutation}
+                })?)
+            }
             PendingRecord::Restore(v)=>{
                 let v=v.restore_pending_v1;
                 let q=expected.context("ordinary commit cannot finish a tagged restore")?;
@@ -717,6 +811,13 @@ impl Index{
         // the literal raw record observed before filesystem replay.
         let(raw,tagged)=Self::pending_binding_at_finish(&t,p,q)?;
         ensure!(expected_raw.is_none_or(|v|v==raw),"pending recovery journal changed before commit");
+        #[cfg(windows)]
+        let server_create_lease=match Self::pending_record(&t)?.context("pending journal missing before commit")?.1{
+            PendingRecord::ServerCreate(v)=>{
+                Some(crate::server::server_single_stage::verify_new_create(w,p,&v.server_create_single_stage_v2.intent,&e)?)
+            }
+            _=>None
+        };
         if let Some(q)=q{
             ensure!(e.same(&q.verify_pending(p)?.entry),"restored content differs before acknowledgement");
         }else if let Some(m)=&p.mutation{
@@ -754,7 +855,11 @@ impl Index{
                 .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
                 .open(w.path(&p.apply.path)?).is_err());
         }
+        #[cfg(windows)]
+        if let Some(lease)=server_create_lease.as_ref(){lease.verify(w)?;}
         t.commit()?;
+        #[cfg(windows)]
+        drop(server_create_lease);
         #[cfg(windows)]
         drop(_ordinary_publish_lease);
         Ok(e)
@@ -799,7 +904,26 @@ impl Index{
         let pending=Self::pending_record(&self.db)?;
         crate::moves::recover(w,self)?;
         if let Some((raw,record))=pending{
+            #[cfg(windows)]
+            let record=match record{
+                PendingRecord::ServerCreate(v)=>{
+                    let v=v.server_create_single_stage_v2;
+                    let p=v.pending;
+                    // This exact typed route never enters legacy hardlink/
+                    // generic competing-writer settlement or cleanup.
+                    let t=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let (saved,_)=Self::pending_binding_at_finish(&t,&p,None)?;
+                    ensure!(saved==raw,"v2 creation journal changed before recovery");
+                    crate::server::server_single_stage::apply_new_create(w,&p,&v.intent)?;
+                    t.commit()?;
+                    self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,None,Some(&raw))?;
+                    return Ok(())
+                }
+                other=>other
+            };
             let (p,restore)=match record{
+                #[cfg(windows)]
+                PendingRecord::ServerCreate(_)=>unreachable!("handled v2 creation above"),
                 PendingRecord::Restore(r)=>(r.restore_pending_v1.pending,Some(r.restore_pending_v1.request)),
                 PendingRecord::Ordinary(p)=>(p,None),
             };
@@ -824,11 +948,14 @@ impl Index{
             if let Err(err)=applied{
                 let path=w.path(&p.apply.path)?;
                 let backup=w.work.join(&p.apply.backup);
-                let mut current=w.inspect(&p.apply.path,None,true)?;
+                // The exact bound Apply above is the only authority for an
+                // internal stage/destination pair. Do not classify that
+                // expected temporary second link as a competing user edit.
+                let mut current=w.inspect_apply_destination(&p.apply)?;
                 if !current.exists()&&backup.is_file(){
                     w.independent_history_copy(&backup,&path,&p.apply.old,false,false)?;
                     sync_dir(path.parent().unwrap())?;
-                    current=w.inspect(&p.apply.path,None,true)?;
+                    current=w.inspect_apply_destination(&p.apply)?;
                 }
                 if current.same(&p.apply.new){return Err(err);}
                 if !current.exists()&&p.apply.old.exists(){return Err(err);}
@@ -895,7 +1022,7 @@ impl Index{
             // finish transaction, which independently rechecks exact raw
             // identity and content before acknowledging; no blind clearing.
             t.commit()?;
-            self.finish_pending(&p,w.inspect(&p.apply.path,None,true)?,w,restore.as_ref(),Some(&raw))?;
+            self.finish_pending(&p,w.inspect_apply_destination(&p.apply)?,w,restore.as_ref(),Some(&raw))?;
             // A restarted native independent publication has no durable
             // physical identity for its stage. In particular apply's
             // already-visible fast path need not inspect that pathname.

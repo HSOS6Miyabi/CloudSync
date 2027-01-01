@@ -5,7 +5,7 @@ edition = "2021"
 license-file = "LICENSE"
 
 [workspace]
-members = ["sdk/rust", "sdk/transfer-io", "sdk/protocol-digest"]
+members = ["sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
 exclude = ["sdk/vendor/md-5"]
 default-members = ["."]
 resolver = "2"
@@ -68,6 +68,7 @@ walkdir = "2"
 zstd = "0.13"
 wps365-sdk = { path = "sdk/rust" }
 cloudsync-transfer-io = { path = "sdk/transfer-io" }
+cloudsync-workspace-state = { path = "sdk/workspace-state" }
 s3s = "0.17"
 reqsign-core = "3.3.4"
 reqsign-aws-v4 = "3.5.0"
@@ -79,11 +80,12 @@ time = { version = "0.3", features = ["parsing"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_Globalization", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_Globalization", "Win32_UI_Shell"] }
 openssh-sftp-client = { version = "=0.15.12", default-features = false }
 
 [build-dependencies]
 cc = "1"
+blake3 = "1.8"
 
 [dev-dependencies]
 # Synchronous HTTP belongs only to test peers, never the worker graph.

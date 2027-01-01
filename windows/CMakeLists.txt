@@ -64,14 +64,16 @@ set(ASSET_DIR "${CMAKE_CURRENT_BINARY_DIR}/assets")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-large-file-split-icon.ps1"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-index-folder-icon.ps1"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-master.png"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-small.png")
 set(CLOUDSYNC_ASSETS_NEEDED TRUE)
-if(EXISTS "${ASSET_DIR}/cloudsync.ico" AND EXISTS "${ASSET_DIR}/wizard.bmp")
+if(EXISTS "${ASSET_DIR}/cloudsync.ico" AND EXISTS "${ASSET_DIR}/wizard.bmp" AND EXISTS "${ASSET_DIR}/index-folder.ico")
     set(CLOUDSYNC_ASSETS_NEEDED FALSE)
     foreach(ASSET_DEP
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-assets.ps1"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-large-file-split-icon.ps1"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/make-index-folder-icon.ps1"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-master.png"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/cloudsync-icon-small.png")
         if(EXISTS "${ASSET_DEP}" AND "${ASSET_DEP}" IS_NEWER_THAN "${ASSET_DIR}/cloudsync.ico")
@@ -431,6 +433,24 @@ add_custom_command(TARGET CloudSyncNotificationLiveTest POST_BUILD COMMAND "${CM
 
 # Uses only an isolated HKCU test key and synthetic retirement responses.
 add_executable(CloudSyncWorkspaceNameReuseTest EXCLUDE_FROM_ALL ../tests/workspace_name_reuse.cpp)
+add_executable(CloudSyncWorkspaceDesktopShortcutTest EXCLUDE_FROM_ALL workspace_desktop_shortcut_test.cpp)
+target_link_libraries(CloudSyncWorkspaceDesktopShortcutTest PRIVATE ole32 shell32 advapi32 uuid)
+add_executable(CloudSyncJumpListContractTest EXCLUDE_FROM_ALL jump_list_contract_test.cpp)
+target_compile_features(CloudSyncJumpListContractTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncJumpListContractTest PRIVATE /utf-8 /W4)
+target_link_libraries(CloudSyncJumpListContractTest PRIVATE ole32 shell32 uuid)
+add_executable(CloudSyncWorkspaceJumpListLifecycleTest EXCLUDE_FROM_ALL workspace_jump_list_lifecycle_test.cpp)
+target_compile_features(CloudSyncWorkspaceJumpListLifecycleTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncWorkspaceJumpListLifecycleTest PRIVATE /utf-8 /W4 /WX)
+target_link_libraries(CloudSyncWorkspaceJumpListLifecycleTest PRIVATE ole32 shell32 advapi32 user32 uuid)
+add_executable(CloudSyncWorkspaceEntryRouteTest EXCLUDE_FROM_ALL ../tests/workspace_entry_route.cpp)
+target_compile_features(CloudSyncWorkspaceEntryRouteTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncWorkspaceEntryRouteTest PRIVATE /utf-8 /W4 /WX /UNDEBUG)
+target_link_libraries(CloudSyncWorkspaceEntryRouteTest PRIVATE advapi32 ole32 user32)
+add_executable(CloudSyncShellActivationTest EXCLUDE_FROM_ALL ../tests/shell_activation.cpp)
+target_compile_features(CloudSyncShellActivationTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncShellActivationTest PRIVATE /utf-8 /W4 /UNDEBUG)
+target_link_libraries(CloudSyncShellActivationTest PRIVATE user32 advapi32 ole32)
 add_executable(CloudSyncWpsExistingEditContractTest EXCLUDE_FROM_ALL ../tests/wps_existing_edit_contract.cpp)
 target_compile_features(CloudSyncWpsExistingEditContractTest PRIVATE cxx_std_20)
 target_compile_options(CloudSyncWpsExistingEditContractTest PRIVATE /utf-8)

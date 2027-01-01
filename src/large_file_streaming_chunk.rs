@@ -646,6 +646,8 @@ struct StagedPartJournalEntry {
     offset_in_wire: u64,
     bytes: u64,
     blake3: String,
+    #[serde(default)]
+    stage_file_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -679,6 +681,8 @@ struct RecoverableIntentJournal {
     transform_fingerprint: String,
     actual_compress_mode: Option<u8>,
     split_mode: LargeSplitMode,
+    #[serde(default)]
+    data_nonce: Option<[u8;24]>,
     data_role: StagedRoleJournal,
     sidecar_role: Option<StagedRoleJournal>,
 }
@@ -706,10 +710,10 @@ pub(crate) fn v4_resident_attributes(attributes:u32)->bool{
 pub(crate) fn v4_resident_metadata(meta:&fs::Metadata)->Result<()>{
     ensure!(v4_resident_attributes(meta.file_attributes()),"V4 selected source is reparse, offline or recall-required");Ok(())
 }
-fn open_held_source(path: &Path, max_bytes: u64) -> Result<(File, String, u64)> {
+fn open_held_source(path: &Path, max_bytes: u64) -> Result<(crate::upload_source::StableUploadSource,File, String, u64)> {
     open_held_source_checked(path,max_bytes,false)
 }
-fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Result<(File,String,u64)>{
+fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Result<(crate::upload_source::StableUploadSource,File,String,u64)>{
     let named=security::ordinary(path, false)?;
     if require_resident{v4_resident_metadata(&named)?;}
     security::local_ntfs(path)?;
@@ -718,11 +722,8 @@ fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Res
         "source path must be canonical: {}",
         path.display()
     );
-    let f = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|if require_resident{0x00100000}else{0})
-        .open(path)?;
+    let source_guard = crate::upload_source::StableUploadSource::open(path)?;
+    let f = source_guard.open_reader()?;
     let id = security::locked_id(&f)?;
     let held=f.metadata()?;if require_resident{v4_resident_metadata(&held)?;security::locked_path_matches(&f,path)?;}
     let len = held.len();
@@ -730,7 +731,18 @@ fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Res
         len <= max_bytes,
         "source size {len} exceeds max_logical_bytes {max_bytes}"
     );
-    Ok((f, id, len))
+    source_guard.verify_unchanged()?;
+    Ok((source_guard, f, id, len))
+}
+
+struct LogicalDigestReader<'a>{source:&'a mut File,hash:blake3::Hasher,total:u64,cap:u64}
+impl Read for LogicalDigestReader<'_>{
+    fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+        let n=self.source.read(out)?;
+        self.total=self.total.checked_add(n as u64).ok_or_else(||io::Error::other("logical read size overflow"))?;
+        if self.total>self.cap{return Err(io::Error::other("logical source grew"))}
+        self.hash.update(&out[..n]);Ok(n)
+    }
 }
 
 fn hash_file_streaming(file: &mut File, expected_len: u64) -> Result<String> {
@@ -999,11 +1011,7 @@ impl<'a> StreamingPartSlicer<'a> {
         let rel = self.part_relative_path(idx, outcome)?;
         let stage_name = format!("{}-part-{idx:05}.part", self.role_tag);
         let stage_path = self.staged_dir.join(&stage_name);
-        let f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&stage_path)?;
+        let f=security::open_move_locked(&stage_path,true)?;
         self.current_file = Some((f, stage_name, rel));
         self.current_part_offset = self.whole_written - self.current_part_written;
         self.current_b3 = blake3::Hasher::new();
@@ -1016,6 +1024,7 @@ impl<'a> StreamingPartSlicer<'a> {
         };
         f.flush()?;
         f.sync_all()?;
+        let stage_file_id=security::locked_id(&f)?;
         drop(f);
         let blake3 = if self.current_part_written == self.expected_wire_bytes {
             self.whole_b3.finalize()
@@ -1029,6 +1038,7 @@ impl<'a> StreamingPartSlicer<'a> {
             offset_in_wire: self.current_part_offset,
             bytes: self.current_part_written,
             blake3,
+            stage_file_id:Some(stage_file_id),
         };
         let receipt_path = self
             .staged_dir
@@ -1290,33 +1300,68 @@ fn check_destination_collisions(
     Ok(None)
 }
 
-fn copy_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expected_b3: &str, buf: &mut [u8]) -> Result<String> {
-    let mut reader = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(src)?;
-    let mut writer = security::open_move_locked(dst, true)?;
-    let mut b3 = blake3::Hasher::new();
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(buf)?;
-        if n == 0 {
-            break;
-        }
-        total += n as u64;
-        ensure!(total <= expected_bytes, "staged part copy exceeded size");
-        b3.update(&buf[..n]);
-        writer.write_all(&buf[..n])?;
+fn promote_staged_file_create_new(src: &Path, dst: &Path, expected_bytes: u64, expected_b3: &str, buf: &mut [u8]) -> Result<String> {
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists,"streaming destination exists").into());
     }
-    ensure!(
-        total == expected_bytes && b3.finalize().to_hex().as_str() == expected_b3,
-        "staged part copy integrity mismatch"
-    );
-    writer.flush()?;
-    writer.sync_all()?;
-    let id = security::locked_id(&writer)?;
+    // This is our already generated stage, not the user's source. Retain
+    // exact owned file identity across a same-volume no-replace rename.
+    let mut reader=security::open_move_locked(src,false)?;
+    security::locked_path_matches(&reader,src)?;
+    let id=security::locked_id(&reader)?;
+    let mut b3=blake3::Hasher::new();
+    let mut total=0u64;
+    loop {
+        let n=reader.read(buf)?;
+        if n==0 { break; }
+        total=total.checked_add(n as u64).context("stage extent overflow")?;
+        ensure!(total<=expected_bytes,"staged part exceeded size");
+        b3.update(&buf[..n]);
+    }
+    ensure!(total==expected_bytes && b3.finalize().to_hex().as_str()==expected_b3,
+        "staged part integrity mismatch");
+    // Stage was synced at generation; reopened move handle has read+delete only.
+    security::rename_locked(&reader,dst)?;
+    ensure!(security::locked_id(&reader)?==id,"promoted stage identity changed");
+    drop(reader);
+    // Reopen the actual destination independently; no duplicate byte write.
+    ensure!(verify_existing_file_digests(dst,expected_bytes,expected_b3,buf)?.as_deref()==Some(id.as_str()),
+        "promoted final immutable readback differs");
     Ok(id)
+}
+
+/// Delete only exact operation-owned part/receipt leaves; an unknown entry or
+/// changed FileID is retained for review. No recursive directory sweep.
+fn clean_owned_stream_stage(staged:&Path,data:&StagedRoleJournal,side:Option<&StagedRoleJournal>)->Result<()>{
+    match fs::symlink_metadata(staged){Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into()),Ok(_)=>{}}
+    let dir_id=security::identity(staged,true)?;
+    let lease=crate::model::ordinary_directory_lease(staged)?;
+    let check=||->Result<()>{ensure!(security::identity(staged,true)?==dir_id,"stage cleanup directory identity changed");Ok(())};
+    for (tag,role) in std::iter::once(("data",data)).chain(side.map(|r|("sidecar",r))){
+        for part in &role.parts{
+            check()?;
+            ensure!(Path::new(&part.stage_filename).file_name().and_then(|v|v.to_str())==Some(part.stage_filename.as_str()),"stage cleanup path");
+            let child=staged.join(&part.stage_filename);
+            if fs::symlink_metadata(&child).is_ok(){
+                if let Some(id)=&part.stage_file_id{
+                    let held=security::open_move_locked(&child,false)?;
+                    ensure!(security::locked_id(&held)?==*id,"stage cleanup physical identity");
+                    security::locked_path_matches(&held,&child)?;
+                    security::delete_locked(&held)?;
+                }else{bail!("legacy stage physical identity not pinned")}
+            }
+            let receipt=staged.join(format!("{tag}-part-{:05}.receipt.json",part.index));
+            if fs::symlink_metadata(&receipt).is_ok(){
+                let mut held=security::open_move_locked(&receipt,false)?;
+                let expected=serde_json::to_vec(part)?;
+                let mut bytes=Vec::new();(&mut held).take(expected.len() as u64+1).read_to_end(&mut bytes)?;
+                ensure!(bytes==expected,"stage cleanup receipt differs");
+                security::locked_path_matches(&held,&receipt)?;security::delete_locked(&held)?;
+            }
+        }
+    }
+    check()?;drop(lease);check()?;fs::remove_dir(staged)?;
+    Ok(())
 }
 
 fn publish_role_from_journal(
@@ -1369,16 +1414,16 @@ fn publish_role_from_journal(
                 existing_id
             } else {
                 if fs::symlink_metadata(&dst).is_ok() {
-                    security::ordinary(&dst, false)?;
-                    fs::remove_file(&dst)?;
+                    // Do not erase an occupied/torn result after its only stage was promoted.
+                    return Ok(Err((idx,Some(part.relative_path.clone()))));
                 }
-                let id = copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3, &mut io_buf)?;
+                let id = promote_staged_file_create_new(&src, &dst, part.bytes, &part.blake3, &mut io_buf)?;
                 sent_parts += 1;
                 sent_bytes += part.bytes;
                 id
             }
         } else {
-            match copy_staged_file_create_new(&src, &dst, part.bytes, &part.blake3, &mut io_buf) {
+            match promote_staged_file_create_new(&src, &dst, part.bytes, &part.blake3, &mut io_buf) {
                 Ok(id) => {
                     sent_parts += 1;
                     sent_bytes += part.bytes;
@@ -1601,18 +1646,23 @@ fn export_large_streaming_impl(
         "destination_root and journal_root must be disjoint"
     );
 
-    let (mut source_file, source_id, source_bytes) =
+    let (source_guard,mut source_file, source_id, source_bytes) =
         open_held_source_checked(source_path,limits.max_logical_bytes,proposal.is_some()||zstd_stage.is_some())?;
 
-    // Conservative disk precheck: staged parts + destination parts + reserve
+    // Atomic promotion cannot cross volumes. Do not generate a duplicate
+    // journal-stage payload and silently fall back to a copy.
+    let dest_identity = security::identity(&dest_root,true)?;
+    let journal_identity = security::identity(&journal_dir,true)?;
+    ensure!(dest_identity.split(':').next()==journal_identity.split(':').next(),
+        "streaming export requires same-volume journal staging");
+    // Generated parts are promoted (not copied); reserve one final extent.
     let approx_wire = if transform.encrypt {
         RcloneCrypt::encrypted_size(source_bytes)
     } else {
         source_bytes
     };
     let required_free = approx_wire
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(limits.reserve_free_disk_bytes))
+        .checked_add(limits.reserve_free_disk_bytes)
         .context("disk space requirement overflow")?;
     ensure!(
         fs2::available_space(&dest_root)? >= required_free
@@ -1630,8 +1680,7 @@ fn export_large_streaming_impl(
     // With no transform the locked source bytes go directly to the slicer.
     // Its exact-length receipt is also the logical receipt. Reopening on
     // resume still requires a fresh hash against the persisted intent.
-    let mut source_digests = if zstd_stage.is_none()
-        && (transform.compress != CompressModeV2::Off || !transform.encrypt) {
+    let mut source_digests = if zstd_stage.is_none() {
         None
     } else {
         let digests = hash_file_streaming(&mut source_file, source_bytes)?;
@@ -1702,7 +1751,10 @@ fn export_large_streaming_impl(
         source_file.seek(SeekFrom::Start(0))?;
         if transform.encrypt {
             let ck = content_key.unwrap();
-            let written = ck.crypt.encrypt(&mut source_file, &mut slicer)?;
+            let mut logical=LogicalDigestReader{source:&mut source_file,hash:blake3::Hasher::new(),total:0,cap:source_bytes};
+            let written = ck.crypt.encrypt(&mut logical, &mut slicer)?;
+            ensure!(logical.total==source_bytes,"encrypted source extent changed");
+            source_digests=Some(logical.hash.finalize().to_hex().to_string());
             ensure!(written == wire_len, "encrypted wire length mismatch");
         } else {
             let mut buf = vec![0u8; IO_BUF_BYTES];
@@ -1721,28 +1773,27 @@ fn export_large_streaming_impl(
         peak_rss = peak_rss.max(p_rss);
         (None, role, None)
     } else {
-        let compress_stage_dir = op_dir.join("compress-tmp");
-        fs::create_dir(&compress_stage_dir)?;
+        // Measure adaptive compression into a bounded sink; no plaintext
+        // compressed object ever exists in a staging directory.
         let sdk_limits = DecodeStageLimits {
             max_plain: limits.max_logical_bytes,
             max_stored: limits.max_wire_bytes,
             max_metadata: limits.max_sidecar_bytes,
         };
         source_file.seek(SeekFrom::Start(0))?;
-        // First export of this locked handle has no prior logical digest.
-        // Compute it inline with compression rather than pre-reading the file.
-        let pair = transform::encode_new_large_to_private_stage(
+        // First measure the stable source and exact selected wire recipe.
+        // The actual replay checks both logical and compressed digests.
+        let pair = transform::plan_new_large_rclone_pair(
             logical_name,
             &mut source_file,
             source_bytes,
             transform.compress,
             transform.compression_level,
             sdk_limits,
-            &compress_stage_dir,
         )?;
         source_digests = Some(pair.metadata_struct.blake3.clone().context("missing logical BLAKE3")?);
         let stored_digest = pair.data_blake3;
-        peak_extra_stage_disk = pair.data_len;
+        peak_extra_stage_disk = 0;
         peak_rss = peak_rss.max(ProcessMemorySnapshot::capture().peak_working_set_bytes);
 
         let actual_mode = pair.metadata_struct.mode;
@@ -1765,28 +1816,12 @@ fn export_large_streaming_impl(
             limits,
         )?;
         data_slicer.standalone = manifest_seal.is_none();
-        let mut compressed_reader = File::open(pair.data_path())?;
-        if transform.encrypt {
-            let ck = content_key.unwrap();
-            let written = ck.crypt.encrypt(&mut compressed_reader, &mut data_slicer)?;
-            ensure!(written == data_wire_len, "encrypted compressed data length mismatch");
-        } else {
-            let mut buf = vec![0u8; IO_BUF_BYTES];
-            loop {
-                let n = compressed_reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                data_slicer.write_all(&buf[..n])?;
-            }
-        }
-        drop(compressed_reader);
-        let sidecar_plain = pair.metadata.clone();
-        let sidecar_base = pair.metadata_name.clone();
-        // Drop `pair` immediately so the temporary compressed stage is freed before publication!
-        drop(pair);
-        let _ = fs::remove_dir(&compress_stage_dir);
-
+        source_guard.verify_unchanged()?;
+        let wrote=pair.write_data(&mut source_file,&mut data_slicer,content_key.map(|ck|ck.crypt))?;
+        ensure!(wrote==data_wire_len,"large pair replay wire length differs");
+        source_guard.verify_unchanged()?;
+        let sidecar_plain=pair.metadata;
+        let sidecar_base=pair.metadata_name;
         let (d_role, p_rss1) = data_slicer.finish()?;
         if !transform.encrypt {
             ensure!(d_role.wire_blake3 == blake3::Hash::from(stored_digest).to_hex().as_str(),
@@ -1831,7 +1866,15 @@ fn export_large_streaming_impl(
         "source mutated during streaming chunk preparation"
     );
 
+    source_guard.verify_unchanged()?;
     let source_b3 = source_digests.unwrap_or_else(|| data_role.wire_blake3.clone());
+    let data_nonce=if transform.encrypt{
+        let first=data_role.parts.first().context("encrypted data stage missing")?;
+        let mut f=File::open(staged_dir.join(&first.stage_filename))?;
+        let mut header=[0u8;32];f.read_exact(&mut header)?;
+        ensure!(&header[..8]==b"RCLONE\0\0","encrypted stage header differs");
+        Some(header[8..].try_into().expect("24-byte public nonce"))
+    }else{None};
     let intent = RecoverableIntentJournal {
         proposal_id: proposal_id.clone(),
         logical_name: logical_name.to_owned(),
@@ -1842,6 +1885,7 @@ fn export_large_streaming_impl(
         transform_fingerprint: transform.fingerprint(content_key.map(|k| k.key_tag.as_str())),
         actual_compress_mode,
         split_mode: split_mode.clone(),
+        data_nonce,
         data_role: data_role.clone(),
         sidecar_role: sidecar_role.clone(),
     };
@@ -1858,13 +1902,25 @@ fn export_large_streaming_impl(
     if let Some(conflict) =
         check_destination_collisions(&dest_root, &data_role, sidecar_role.as_ref())?
     {
-        let _ = fs::remove_dir_all(&op_dir);
+        if clean_owned_stream_stage(&staged_dir,&data_role,sidecar_role.as_ref()).is_ok(){
+            // This operation never published data; remove the exact matching
+            // intent and at most its now-empty private operation directory.
+            if let Ok(mut f)=security::open_move_locked(&intent_path,false){
+                if let Ok(expected)=serde_json::to_vec_pretty(&intent){
+                    let mut actual=Vec::new();
+                    if (&mut f).take(expected.len() as u64+1).read_to_end(&mut actual).is_ok()&&actual==expected
+                        &&security::locked_path_matches(&f,&intent_path).is_ok(){let _=security::delete_locked(&f);}
+                }
+            }
+            let _=fs::remove_dir(&op_dir);
+        }
         return Ok(ExportOutcome::TargetOccupiedCollisionHold {
             conflicting_relative_path: conflict,
         });
     }
 
     let total_data_parts = data_role.parts.len();
+    source_guard.verify_unchanged()?;
     let (data_desc, reused_p, reused_b, sent_p, sent_b) =
         match publish_role_from_journal(&dest_root, &staged_dir, &data_role, false, false, fault)? {
             Ok(ok) => ok,
@@ -1917,6 +1973,7 @@ fn export_large_streaming_impl(
         None
     };
 
+    source_guard.verify_unchanged()?;
     let sealed_manifest_v4 = if let Some((binding, repo_id, codec)) = manifest_seal {
         let m4 = LargeChunkManifestV4 {
             version: MANIFEST_V4_VERSION,
@@ -1939,7 +1996,7 @@ fn export_large_streaming_impl(
     };
 
     // Clean up journal stage after confirmed commit and save compact commit receipt
-    let _ = fs::remove_dir_all(&staged_dir);
+    let _=clean_owned_stream_stage(&staged_dir,&data_role,sidecar_role.as_ref());
     let mem_after = ProcessMemorySnapshot::capture();
     peak_rss = peak_rss.max(mem_after.peak_working_set_bytes);
     let telemetry = OperationTelemetry {
@@ -1990,6 +2047,90 @@ fn export_large_streaming_impl(
     Ok(ExportOutcome::Committed(receipt))
 }
 
+/// A recovery replay captures only the missing/torn member's range. The rest
+/// of the wire is hashed and discarded, never reconstructed on disk.
+struct RecoveryRangeWriter<'a> {
+    out:&'a mut File, start:u64, end:u64, total:u64, whole:blake3::Hasher,
+    part:blake3::Hasher, captured:u64, cap:u64,
+}
+impl Write for RecoveryRangeWriter<'_>{
+    fn write(&mut self,b:&[u8])->io::Result<usize>{
+        let next=self.total.checked_add(b.len() as u64).ok_or_else(||io::Error::other("recovery wire extent overflow"))?;
+        if next>self.cap{return Err(io::Error::other("recovery wire exceeded original extent"))}
+        self.whole.update(b);
+        let lo=self.start.max(self.total);let hi=self.end.min(next);
+        if lo<hi{let bytes=&b[(lo-self.total) as usize..(hi-self.total) as usize];
+            self.out.write_all(bytes)?;self.part.update(bytes);self.captured+=bytes.len() as u64;}
+        self.total=next;Ok(b.len())
+    }
+    fn flush(&mut self)->io::Result<()>{self.out.flush()}
+}
+fn regenerate_recovery_data_member(
+    dest_root:&Path,staged_dir:&Path,intent:&RecoverableIntentJournal,source:&mut File,
+    source_guard:&crate::upload_source::StableUploadSource,content_key:Option<&ContentKeyMaterial<'_>>,
+    limits:LargeScaleLimits,
+)->Result<Option<String>>{
+    let role=&intent.data_role;let mut buf=vec![0u8;IO_BUF_BYTES];
+    for part in &role.parts{
+        ensure!(Path::new(&part.stage_filename).file_name().and_then(|v|v.to_str())==Some(part.stage_filename.as_str())
+            && valid_path(&part.relative_path),"recovery journal part path");
+        let stage=staged_dir.join(&part.stage_filename);let final_path=dest_root.join(&part.relative_path);
+        if verify_existing_file_digests(&final_path,part.bytes,&part.blake3,&mut buf)?.is_some(){continue}
+        let stage_valid=verify_existing_file_digests(&stage,part.bytes,&part.blake3,&mut buf)?.is_some();
+        let stage_exists=fs::symlink_metadata(&stage).is_ok();let final_exists=fs::symlink_metadata(&final_path).is_ok();
+        // Existing stage from older journals can still be reused when final is
+        // absent. A torn occupied destination needs a real pinned stage ID;
+        // do not delete or overwrite an unrelated file just because of its name.
+        if stage_valid&&!final_exists{continue}
+        if stage_exists&&final_exists{return Ok(Some(part.relative_path.clone()))}
+        source_guard.verify_unchanged()?;
+        let mut file=if final_exists||stage_exists{
+            let Some(want)=part.stage_file_id.as_ref() else{return Ok(Some(part.relative_path.clone()))};
+            let path=if final_exists{&final_path}else{&stage};
+            use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE};
+            security::ordinary(path,false)?;
+            let held=OpenOptions::new().read(true).write(true).access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE)
+                .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+            if security::locked_id(&held)?!=*want{return Ok(Some(part.relative_path.clone()))}
+            security::locked_path_matches(&held,path)?;
+            if final_exists{security::rename_locked(&held,&stage)?;}
+            held
+        }else{security::open_move_locked(&stage,true)?};
+        // Only the journal-owned, exactly identified failed member (not the
+        // user's logical source) is repaired in place. Interruption retains
+        // the same member identity for another qualified retry.
+        file.set_len(0)?;file.seek(SeekFrom::Start(0))?;
+        let end=part.offset_in_wire.checked_add(part.bytes).context("recovery range overflow")?;
+        ensure!(end<=role.wire_bytes,"recovery range outside wire");
+        let mut writer=RecoveryRangeWriter{out:&mut file,start:part.offset_in_wire,end,total:0,
+            whole:blake3::Hasher::new(),part:blake3::Hasher::new(),captured:0,cap:role.wire_bytes};
+        source.seek(SeekFrom::Start(0))?;
+        if intent.transform.compress==CompressModeV2::Off{
+            if let Some(key)=content_key{
+                let nonce=intent.data_nonce.context("legacy encrypted journal lacks exact nonce; hold")?;
+                key.crypt.encrypt_with_nonce(&mut *source,&mut writer,nonce)?;
+            }else{io::copy(&mut *source,&mut writer)?;}
+        }else{
+            let sdk_limits=DecodeStageLimits{max_plain:limits.max_logical_bytes,max_stored:limits.max_wire_bytes,max_metadata:limits.max_sidecar_bytes};
+            let plan=transform::plan_new_large_rclone_pair(&intent.logical_name,&mut *source,intent.source_bytes,
+                intent.transform.compress,intent.transform.compression_level,sdk_limits)?;
+            ensure!(Some(plan.metadata_struct.mode)==intent.actual_compress_mode&&plan.metadata_struct.blake3.as_deref()==Some(intent.source_blake3.as_str()),
+                "recovery replay recipe differs");
+            let nonce=if content_key.is_some(){Some(intent.data_nonce.context("legacy encrypted journal lacks exact nonce; hold")?)}else{None};
+            plan.write_data_replay(&mut *source,&mut writer,content_key.map(|k|k.crypt),nonce)?;
+        }
+        writer.flush()?;
+        ensure!(writer.total==role.wire_bytes&&writer.captured==part.bytes
+            &&writer.whole.finalize().to_hex().as_str()==role.wire_blake3
+            &&writer.part.finalize().to_hex().as_str()==part.blake3,"recovery member replay differs");
+        drop(writer);file.sync_all()?;security::locked_path_matches(&file,&stage)?;
+        source_guard.verify_unchanged()?;drop(file);
+        ensure!(verify_existing_file_digests(&stage,part.bytes,&part.blake3,&mut buf)?.is_some(),
+            "regenerated member actual readback differs");
+    }
+    Ok(None)
+}
+
 /// Resume an interrupted recoverable export after crash / network / process stop.
 /// Re-verifies source identity (`Win32 file_id` + `BLAKE3`) and reuses all intact
 /// destination parts verified by full `BLAKE3`, retransmitting only
@@ -2023,7 +2164,7 @@ pub fn resume_large_streaming_recoverable(
         "resume key or transform configuration does not match journaled intent"
     );
 
-    let (mut source_file, cur_id, cur_len) = match open_held_source(source_path, limits.max_logical_bytes)
+    let (source_guard,mut source_file, cur_id, cur_len) = match open_held_source(source_path, limits.max_logical_bytes)
     {
         Ok(v) => v,
         Err(e) => {
@@ -2044,6 +2185,10 @@ pub fn resume_large_streaming_recoverable(
         });
     }
 
+    if let Some(conflict)=regenerate_recovery_data_member(&dest_root,&staged_dir,&intent,&mut source_file,&source_guard,content_key,limits)?{
+        return Ok(ExportOutcome::TargetOccupiedCollisionHold{conflicting_relative_path:conflict});
+    }
+    source_guard.verify_unchanged()?;
     let (data_desc, reused_p, reused_b, sent_p, sent_b) = match publish_role_from_journal(
         &dest_root,
         &staged_dir,
@@ -2082,6 +2227,7 @@ pub fn resume_large_streaming_recoverable(
         None
     };
 
+    source_guard.verify_unchanged()?;
     let sealed_manifest_v4 = if let Some((binding, repo_id, codec)) = manifest_seal {
         let m4 = LargeChunkManifestV4 {
             version: MANIFEST_V4_VERSION,
@@ -2103,7 +2249,7 @@ pub fn resume_large_streaming_recoverable(
         None
     };
 
-    let _ = fs::remove_dir_all(&staged_dir);
+    let _=clean_owned_stream_stage(&staged_dir,&intent.data_role,intent.sidecar_role.as_ref());
     let mem_after = ProcessMemorySnapshot::capture();
     let peak_rss = mem_before
         .peak_working_set_bytes
@@ -2742,6 +2888,49 @@ pub fn import_large_streaming_logical(
     sealed_manifest_v4: Option<(&[u8], &LargeChunkManifestCodecV4)>,
     limits: LargeScaleLimits,
 ) -> Result<ImportReceipt> {
+    let (facts, output) = import_large_streaming_impl(physical_root,logical_name,Some(output_path),transform,
+        content_key,split_mode,expected_logical_bytes,expected_logical_blake3,sealed_manifest_v4,limits)?;
+    let (output_path,output_win32_file_id)=output.context("published logical output absent")?;
+    Ok(ImportReceipt{output_path,output_win32_file_id,
+        logical_name:facts.logical_name,logical_bytes:facts.logical_bytes,logical_blake3:facts.logical_blake3,
+        actual_compress_mode:facts.actual_compress_mode,data_wire_name:facts.data_wire_name,
+        data_wire_bytes:facts.data_wire_bytes,data_wire_blake3:facts.data_wire_blake3,
+        data_parts_count:facts.data_parts_count,marker_count:facts.marker_count,sidecar_members_count:facts.sidecar_members_count,
+        physical_members_total:facts.physical_members_total,physical_members:facts.physical_members,telemetry:facts.telemetry})
+}
+
+/// Independent actual member/decoded logical observation; no local logical
+/// output was created. Kept separate from public ImportReceipt intentionally.
+pub(crate) struct LogicalImportObservation {
+    pub logical_name:String, pub logical_bytes:u64, pub logical_blake3:String,
+    pub actual_compress_mode:Option<u8>, pub data_wire_name:String, pub data_wire_bytes:u64, pub data_wire_blake3:String,
+    pub data_parts_count:usize, pub marker_count:usize, pub sidecar_members_count:usize,
+    pub physical_members_total:usize, pub physical_members:Vec<PhysicalMemberRecord>,
+    pub telemetry:OperationTelemetry,
+}
+pub(crate) fn verify_large_streaming_logical(
+    physical_root:&Path,logical_name:&str,transform:CombinedTransformSpec,content_key:Option<&ContentKeyMaterial<'_>>,
+    split_mode:&LargeSplitMode,expected_logical_bytes:u64,expected_logical_blake3:&str,
+    sealed_manifest_v4:(&[u8],&LargeChunkManifestCodecV4),limits:LargeScaleLimits,
+)->Result<LogicalImportObservation>{
+    let (facts,output)=import_large_streaming_impl(physical_root,logical_name,None,transform,content_key,
+        split_mode,Some(expected_logical_bytes),Some(expected_logical_blake3),Some(sealed_manifest_v4),limits)?;
+    ensure!(output.is_none(),"verification unexpectedly produced output");
+    Ok(facts)
+}
+
+fn import_large_streaming_impl(
+    physical_root: &Path,
+    logical_name: &str,
+    output_path: Option<&Path>,
+    transform: CombinedTransformSpec,
+    content_key: Option<&ContentKeyMaterial<'_>>,
+    split_mode: &LargeSplitMode,
+    expected_logical_bytes: Option<u64>,
+    expected_logical_blake3: Option<&str>,
+    sealed_manifest_v4: Option<(&[u8], &LargeChunkManifestCodecV4)>,
+    limits: LargeScaleLimits,
+) -> Result<(LogicalImportObservation,Option<(PathBuf,String)>)> {
     let started = Instant::now();
     let mem_before = ProcessMemorySnapshot::capture();
     let mut peak_rss = mem_before.peak_working_set_bytes;
@@ -2764,6 +2953,7 @@ pub fn import_large_streaming_logical(
     }
 
     let root = ensure_ordinary_dir(physical_root)?;
+    let output_paths = if let Some(output_path)=output_path {
     let out_parent = ensure_ordinary_dir(
         output_path
             .parent()
@@ -2780,6 +2970,8 @@ pub fn import_large_streaming_logical(
         out_full.display()
     );
 
+        Some((out_parent,out_full))
+    } else {None};
     let opened_manifest = if let Some((raw, codec)) = sealed_manifest_v4 {
         let m = codec.open(raw, limits)?;
         ensure!(
@@ -2948,6 +3140,7 @@ pub fn import_large_streaming_logical(
         pinned_logical_size.expect("sidecar provides logical size")
     };
 
+    if let Some((out_parent,_))=&output_paths {
     ensure!(
         fs2::available_space(&out_parent)?
             >= final_expected_logical
@@ -2956,20 +3149,20 @@ pub fn import_large_streaming_logical(
         "insufficient free space for logical output + reserve"
     );
 
+    }
     let data_parts_count = data_disc.plan.parts().len();
     let marker_count = data_disc.marker_records.len();
     let data_markers = data_disc.marker_records.clone();
     let mut data_reader = SequentialWireGroupReader::new(&root, data_disc, false, opened_manifest.is_some());
 
     // Stage into temporary unclaimed filename in `out_parent`, rename/keep only after 100% verification!
-    let tmp_out = out_parent.join(format!(
-        ".cs-p5-unclaimed-{}-{}",
-        std::process::id(),
-        &random_proposal_id()?[..16]
-    ));
+    let tmp_out = if let Some((parent,_))=&output_paths {
+        Some(parent.join(format!(".cs-p5-unclaimed-{}-{}",std::process::id(),&random_proposal_id()?[..16])))
+    }else{None};
     let stream_res = (|| -> Result<(String, String)> {
-        let mut out_file = security::open_move_locked(&tmp_out, true)?;
-
+        let mut out_file=tmp_out.as_ref().map(|p|security::open_move_locked(p,true)).transpose()?;
+        let mut null=io::sink();
+        let out: &mut dyn Write=match out_file.as_mut(){Some(file)=>file,None=>&mut null};
         let legacy_md5 = sidecar_bytes.as_ref()
             .and_then(|(_, meta)| meta.md5.as_deref()).filter(|s| !s.is_empty());
         let pinned = expected_logical_blake3
@@ -2982,7 +3175,7 @@ pub fn import_large_streaming_logical(
         } else {
             LogicalSource::Independent { legacy_md5: legacy_md5.is_some() }
         };
-        let mut sink = LogicalVerifyWriter::new(&mut out_file, final_expected_logical, source);
+        let mut sink = LogicalVerifyWriter::new(out, final_expected_logical, source);
         let mut decoded = None;
         if let Some((side_meta_bytes, _)) = &sidecar_bytes {
             // Note: For foreign files where BLAKE3 wasn't known prior to reading,
@@ -3090,23 +3283,22 @@ pub fn import_large_streaming_logical(
                 "decoded digests differ from authenticated V4 manifest"
             );
         }
-        out_file.sync_all()?;
+        if let Some(out_file)=out_file {out_file.sync_all()?;}
         Ok((log_b3, wire_b3))
     })();
 
     let (log_b3, wire_b3) = match stream_res {
         Ok(ok) => ok,
         Err(err) => {
-            let _ = fs::remove_file(&tmp_out);
+            if let Some(tmp)=&tmp_out {let _ = fs::remove_file(tmp);}
             return Err(err);
         }
     };
 
-    if let Err(e) = security::move_no_replace(&tmp_out, &out_full) {
-        let _ = fs::remove_file(&tmp_out);
-        return Err(e);
-    }
-    let out_id = security::identity(&out_full, false)?;
+    let output=if let (Some(tmp),Some((_,out_full)))=(&tmp_out,output_paths){
+        if let Err(e)=security::move_no_replace(tmp,&out_full){let _=fs::remove_file(tmp);return Err(e);}
+        let id=security::identity(&out_full,false)?;Some((out_full,id))
+    }else{None};
 
     let mut all_members = Vec::with_capacity(
         data_reader.part_records.len() + data_markers.len() + sidecar_members.len(),
@@ -3128,9 +3320,7 @@ pub fn import_large_streaming_logical(
         peak_extra_stage_disk_bytes: 0,
     };
 
-    Ok(ImportReceipt {
-        output_path: out_full,
-        output_win32_file_id: out_id,
+    Ok((LogicalImportObservation {
         logical_name: logical_name.to_owned(),
         logical_bytes: final_expected_logical,
         logical_blake3: log_b3,
@@ -3144,7 +3334,7 @@ pub fn import_large_streaming_logical(
         physical_members_total: all_members.len(),
         physical_members: all_members,
         telemetry,
-    })
+    },output))
 }
 
 /// Zero-spill streaming inverse pipeline (`Reassemble -> Decrypt -> Decompress`)
@@ -3697,6 +3887,54 @@ impl Read for MixedCompressibleLargeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn actual_atomic_promoted_torn_recovery(size:u64)->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let dest=root.join("dest");let journal=root.join("journal");
+        security::create_private(&dest)?;security::create_private(&journal)?;
+        let source=root.join("synthetic.bin");let mut file=security::create_owned_staging_file(&source)?;
+        let block=(0..(1024*1024)).map(|n|(n%251) as u8).collect::<Vec<_>>();
+        let mut remain=size;let mut h=blake3::Hasher::new();
+        while remain>0{let n=remain.min(block.len() as u64) as usize;file.write_all(&block[..n])?;h.update(&block[..n]);remain-=n as u64;}
+        file.sync_all()?;drop(file);let expected=h.finalize().to_hex().to_string();
+        let key=RcloneCrypt::new("synthetic fixture key",Some("fixture salt"))?;
+        let material=ContentKeyMaterial::new(1,&key,"synthetic fixture key",Some("fixture salt"));
+        let spec=CombinedTransformSpec::crypt_only(1);
+        let part_bytes=if size>128*1024*1024{16*1024*1024}else{8*1024*1024};
+        let split=LargeSplitMode::Explicit(LargeSplitConfig{format:ExternalChunkFormat::rclone_default(Some("atomic".into())),
+            threshold_bytes:part_bytes,part_bytes});
+        let binding=Binding::new("local","synthetic-recovery","private-fixture").map_err(|_|anyhow::anyhow!("fixture binding"))?;
+        let repo="a".repeat(64);let params=PublicParameters::generate(1)?;
+        let codec=LargeChunkManifestCodecV4::new("synthetic fixture key",&params,&binding,&repo)?;
+        let limits=LargeScaleLimits::standard_large();
+        let outcome=export_large_streaming_recoverable(&source,"synthetic.bin",&dest,&journal,spec.clone(),
+            Some(&material),&split,limits,Some((&binding,&repo,&codec)),FaultInjection::InterruptAfterDataParts(3))?;
+        let ExportOutcome::InterruptedPending{journal_op_dir:op,total_data_parts,..}=outcome else{anyhow::bail!("expected interrupted fixture")};
+        let intent:RecoverableIntentJournal=serde_json::from_slice(&fs::read(op.join("intent.json"))?)?;
+        assert!(intent.data_nonce.is_some());
+        for part in intent.data_role.parts.iter().take(3){
+            assert!(!op.join("staged").join(&part.stage_filename).exists(),"promoted duplicate stage remains");
+            assert_eq!(security::identity(&dest.join(&part.relative_path),false)?,*part.stage_file_id.as_ref().unwrap());
+        }
+        let torn=dest.join(&intent.data_role.parts[1].relative_path);let pinned=security::identity(&torn,false)?;
+        fs::write(&torn,b"torn synthetic fixture")?;
+        let outcome=resume_large_streaming_recoverable(&source,&dest,&op,Some(&material),limits,Some((&binding,&repo,&codec)))?;
+        let ExportOutcome::Committed(receipt)=outcome else{anyhow::bail!("qualified torn part recovery not committed")};
+        assert_eq!(receipt.reused_data_parts,2);
+        assert_eq!(receipt.retransmitted_data_parts,total_data_parts-2);
+        assert_eq!(security::identity(&torn,false)?,pinned,"repair must preserve journal-owned inode");
+        assert!(!op.join("staged").exists());
+        let verified=verify_large_streaming_logical(&dest,"synthetic.bin",spec,Some(&material),&split,size,&expected,
+            (receipt.sealed_manifest_v4.as_deref().context("missing fixture manifest")?,&codec),limits)?;
+        assert_eq!(verified.logical_blake3,expected);assert_eq!(verified.logical_bytes,size);
+        println!("actual NTFS zero-copy promotion/recovery fixture bytes={size} reused={} regenerated/retransmitted={} no residual stage",receipt.reused_data_parts,receipt.retransmitted_data_parts);
+        Ok(())
+    }
+    #[test]
+    fn managed_atomic_promotion_torn_crypt_member_actual()->Result<()>{actual_atomic_promoted_torn_recovery(32*1024*1024+17)}
+    #[test]
+    #[ignore="explicit production-size synthetic NTFS acceptance"]
+    fn managed_atomic_promotion_torn_crypt_member_512m_actual()->Result<()>{actual_atomic_promoted_torn_recovery(512*1024*1024+17)}
 
     #[test]
     fn standalone_marker_uses_the_stream_digest_and_no_legacy_checksums() -> Result<()> {

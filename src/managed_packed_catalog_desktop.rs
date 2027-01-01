@@ -7,7 +7,7 @@
 //! V1 `ManagedLocalRepository`. Never writes a 1-record pack or falls back to
 //! Raw upload for singletons. Never physically deletes immutable packs.
 use super::*;
-use super::cli::{open_resident_source, resident};
+use super::cli::{open_resident_source, resident, ResidentSource};
 use crate::repository_key_codec::{pack_binding, DataPackKeySuite, KeySuite, PublicParameters};
 use std::os::windows::fs::MetadataExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1228,7 +1228,7 @@ struct ResidentObserved {
     folder_id: String,
     recipe: FolderRecipe,
     full_path: PathBuf,
-    file: File,
+    file: ResidentSource,
     physical_id: String,
     bytes: u64,
     digest: String,
@@ -1249,6 +1249,7 @@ impl ResidentObserved {
         Ok(buf)
     }
     fn recheck_meta(&self) -> Result<()> {
+        self.file.verify()?;
         security::locked_path_matches(&self.file, &self.full_path)?;
         let m = self.file.metadata()?;
         ensure!(

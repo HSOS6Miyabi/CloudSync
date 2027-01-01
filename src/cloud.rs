@@ -16,13 +16,13 @@ pub enum ShellSyncState {
 pub(crate) enum ShellFeedbackState {
     Legacy(ShellSyncState), RepresentationPending, Included, ResolvedBoth,
     RetryWarning, ResolvedError, ResolvedWarning, VerifiedCurrent, OutsideScope, VerifiedDirectory,
-    DecryptError,
+    DecryptError, WaitingUpload, ResolvedWaitingUpload,
 }
 impl ShellFeedbackState {
     pub(crate) fn native_code(self)->i32{
         match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5,Self::ResolvedBoth=>6,
             Self::RetryWarning=>7,Self::ResolvedError=>8,Self::ResolvedWarning=>9,Self::VerifiedCurrent=>10,Self::OutsideScope=>11,Self::VerifiedDirectory=>12,
-            Self::DecryptError=>13 }
+            Self::DecryptError=>13,Self::WaitingUpload=>14,Self::ResolvedWaitingUpload=>15 }
     }
     pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
         if !success { None }
@@ -39,6 +39,11 @@ pub(crate) fn shell_feedback_status(_:&Path,_:ShellFeedbackState){}
 pub fn shell_clear_warning(p:&Path){shell_feedback_status(p,ShellFeedbackState::ResolvedWarning);}
 pub(crate) fn shell_decrypt_error(p:&Path){shell_feedback_status(p,ShellFeedbackState::DecryptError);}
 pub(crate) fn shell_clear_decrypt_error(p:&Path){shell_feedback_status(p,ShellFeedbackState::ResolvedError);}
+// A verified external file-use observation is neither a failure nor a
+// conflict. Only its own disappearance may clear the waiting-upload badge.
+// Do not reuse ResolvedWarning/VerifiedCurrent, which own other state.
+pub(crate) fn shell_waiting_upload(p:&Path){shell_feedback_status(p,ShellFeedbackState::WaitingUpload);}
+pub(crate) fn shell_clear_waiting_upload(p:&Path){shell_feedback_status(p,ShellFeedbackState::ResolvedWaitingUpload);}
 #[cfg(test)]
 mod shell_feedback_tests {
     use super::{ShellFeedbackState as S,ShellSyncState as Legacy};
@@ -62,6 +67,8 @@ mod shell_feedback_tests {
         assert_eq!(S::ResolvedWarning.native_code(),9);
         assert_eq!(S::VerifiedDirectory.native_code(),12);
         assert_eq!(S::DecryptError.native_code(),13);
+        assert_eq!(S::WaitingUpload.native_code(),14);
+        assert_eq!(S::ResolvedWaitingUpload.native_code(),15);
     }
 }
 #[cfg(not(windows))]
@@ -268,6 +275,14 @@ impl PendingAuditScheduler{
         self.backoff_secs=(next.saturating_mul(2)).min(300);
     }
 }
+#[cfg(not(windows))]
+pub(crate) fn path_is_work_or_child(_:&Path)->bool{false}
+#[cfg(not(windows))]
+pub(crate) fn is_local_excluded_handle(_:&std::fs::File)->bool{false}
+#[cfg(not(windows))]
+pub(crate) fn is_local_excluded_path(_:&Path)->bool{false}
+#[cfg(not(windows))]
+pub(crate) fn exclude_internal_work_dir(_:&Path)->u32{0}
 #[cfg(not(windows))]
 pub fn probe_pending_status(_:&Path,_:bool)->PendingProbe{PendingProbe::default()}
 #[cfg(not(windows))]

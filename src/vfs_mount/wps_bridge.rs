@@ -28,9 +28,9 @@
 //! by [`run_wps`] yield on HTTP and file completions. File contents are read with
 //! `read_range_with_size` in <= 4 MiB pieces (signed URL Range requests, never a
 //! whole-object download for ordinary files). Writes are streamed to a local
-//! temp file first and then uploaded with `upload_file` (new object or an
-//! update tied to the current `fver`/`fsha`; the SDK re-checks for version
-//! conflicts before commit).
+//! temp file first (the virtual mounted file's own write stream), then
+//! that same source is uploaded directly without another plaintext or wire
+//! file image. SDK verifies real stream digest and source before commit.
 //!
 //! The bridge keeps a short-lived per-directory `path -> WpsFile` cache. A
 //! stale read/upload/rename (404, version conflict, ...) invalidates the cache,
@@ -114,7 +114,44 @@ impl SdkOps {
     fn new(client: WpsClient) -> Self {
         Self { client, logical_sizes: Mutex::new(HashMap::new()) }
     }
+
+    fn upload_live_mount_source(&self,group_id:i64,parent_id:i64,relative:&str,name:&str,source:&Path,existing:Option<&WpsFile>)->Result<Option<WpsFile>>{
+        use protocol_digest::Digest;
+        use std::io::Read;
+        // This is the finalized original virtual write stage, not a file
+        // copied in anticipation of uploading. No second payload stage.
+        let stable=Arc::new(crate::upload_source::StableUploadSource::open(source)?);
+        let file=stable.open_reader()?;
+        let mut reader=cloudsync_transfer_io::file::Reader::new(&file,0)?;
+        let mut b=vec![0u8;1024*1024];let mut hash=blake3::Hasher::new();let mut sha1=protocol_digest::Sha1::new();let mut len=0u64;
+        loop{let n=reader.read(&mut b)?;if n==0{break}len=len.checked_add(n as u64).context("mount upload length overflow")?;ensure!(len<=stable.len(),"mount upload source grew");hash.update(&b[..n]);sha1.update(&b[..n]);}
+        drop(reader);stable.verify_unchanged()?;
+        ensure!(len==stable.len(),"mount upload source shortened");
+        let hash=hash.finalize().to_hex().to_string();
+        let sha1=sha1.finalize().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let opener={let stable=stable.clone();Arc::new(move||Ok(stable.open_reader()?))};
+        let verify=||Ok(stable.verify_unchanged()?);
+        let result=self.client.upload_ordinary_live_source_observed_with_codec(group_id,parent_id,relative,name,&file,len,&hash,&sha1,existing,None,false,&verify,opener,false);
+        let (outcome,_)=match result{
+            Ok(outcome)=>outcome,
+            Err(e) if wps365_sdk::client::is_unpublished_upload_error(&e)||wps365_sdk::client::is_pre_upload_ticket_fault(&e)=>return Err(e),
+            Err(e)=>return Err(e.context(MountUploadOutcomeUnknown)),
+        };
+        stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(len,blake3::Hash::from_hex(&hash)?)).map_err(anyhow::Error::from).context(MountUploadOutcomeUnknown)?;
+        let hint=outcome.commit_identity_hint.context(MountUploadOutcomeUnknown)?;
+        let committed=outcome.file.context(MountUploadOutcomeUnknown)?;
+        ensure!(committed.id>0&&committed.fver>0&&committed.id==hint.file_id&&committed.fver==hint.version,
+            MountUploadOutcomeUnknown);
+        let stored_sha1=if outcome.stored_sha1.is_empty(){sha1.as_str()}else{outcome.stored_sha1.as_str()};
+        self.client.verify_and_settle_positive_block_receipt(group_id,parent_id,name,outcome.stored_size,stored_sha1,hint.file_id,hint.version).context(MountUploadOutcomeUnknown)?;
+        Ok(Some(committed))
+    }
 }
+
+#[derive(Debug)]
+struct MountUploadOutcomeUnknown;
+impl std::fmt::Display for MountUploadOutcomeUnknown{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("WPS mount upload commit or source verification unresolved; do not replay")}}
+impl std::error::Error for MountUploadOutcomeUnknown{}
 
 impl WpsMountOps for SdkOps {
     fn list_spaces(&self) -> Result<Vec<WpsSpace>> {
@@ -155,13 +192,10 @@ impl WpsMountOps for SdkOps {
         self.client.create_folder(group_id, parent_id, name)
     }
     fn upload_file(&self, group_id: i64, parent_id: i64, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
-        self.client.upload_file(group_id, parent_id, name, source, existing)
+        self.upload_live_mount_source(group_id,parent_id,name,name,source,existing)
     }
     fn upload_file_for_path(&self, group_id: i64, parent_id: i64, rel_path: &str, name: &str, source: &Path, existing: Option<&WpsFile>) -> Result<Option<WpsFile>> {
-        if self.client.transform_policy().is_some() {
-            return self.client.upload_file_for_path_with_stats(group_id, parent_id, rel_path, name, source, existing).map(|o| o.file);
-        }
-        self.client.upload_file(group_id, parent_id, name, source, existing)
+        self.upload_live_mount_source(group_id,parent_id,rel_path,name,source,existing)
     }
     fn rename(&self, group_id: i64, file_id: i64, new_name: &str) -> Result<()> {
         self.client.rename(group_id, file_id, new_name)
@@ -242,6 +276,11 @@ fn find_api_error(err: &anyhow::Error) -> Option<&wps365_sdk::ApiError> {
 }
 
 fn classify_wps_error(err: &anyhow::Error) -> StatusCode {
+    // A response may have been lost after commit. The mutation retry loop
+    // treats 404/409 as refresh-and-retry, so classify this typed outcome
+    // before parsing any nested provider status/text.
+    if err.is::<MountUploadOutcomeUnknown>(){return StatusCode::INTERNAL_SERVER_ERROR;}
+    if err.is::<crate::upload_source::UploadSourceError>(){return StatusCode::LOCKED;}
     let text = format!("{err:#}");
     let lower = text.to_ascii_lowercase();
     let api = find_api_error(err);
@@ -271,6 +310,16 @@ fn classify_wps_error(err: &anyhow::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+#[cfg(test)]
+#[test]
+fn real_mount_upload_unknown_result_never_maps_to_mutation_retry(){
+    let error=anyhow!("provider returned 404 not found").context(MountUploadOutcomeUnknown);
+    assert_eq!(classify_wps_error(&error),StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!status_is_retryable_mutation(classify_wps_error(&error)));
+    let busy=anyhow::Error::new(crate::upload_source::UploadSourceError::Busy);
+    assert_eq!(classify_wps_error(&busy),StatusCode::LOCKED);
+    assert!(!status_is_retryable_mutation(classify_wps_error(&busy)));
+}
 fn retryable(status: StatusCode) -> bool {
     matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT | StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -1534,6 +1583,9 @@ pub fn start(config_path: &Path, remote_path: &str, state_dir: Option<&Path>, re
             )
         },
     ).context("initialize WPS session for remote mount (configured cookie, saved state, or NWAFU auto-login)")?;
+    if let Some(state)=state_dir{
+        if let Some(proof)=crate::workspace_policy_state::owned_state_scope_supplier(state)?{client.set_state_journal_local_excluded_proof(proof)?;}
+    }
     let ops: Arc<dyn WpsMountOps> = Arc::new(SdkOps::new(client));
     let core = Arc::new(WpsBridgeCore::new(ops, &config, remote_path, read_only).context("resolve WPS mount root")?);
     spawn_bridge(core)

@@ -21,10 +21,6 @@
     </filter>
 
     <!-- Crisp subtle float shadow for the frosted-white sync emblem -->
-    <filter id="sync-shadow" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#042861" flood-opacity="0.36"/>
-      <feDropShadow dx="0" dy="2" stdDeviation="1.5" flood-color="#031D4A" flood-opacity="0.22"/>
-    </filter>
 
     <!-- Back-right deep cobalt-indigo lobe -->
     <linearGradient id="grad-back-right" x1="276" y1="142" x2="462" y2="398" gradientUnits="userSpaceOnUse">
@@ -65,7 +61,7 @@
       <stop offset="100%" stop-color="#0078D4" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Subtle optical contrast anchor behind sync emblem (keeps center deep, calm, legible) -->
+    <!-- Subtle optical contrast anchor in the central cloud volume -->
     <radialGradient id="grad-center-anchor" cx="256" cy="298" r="118" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#084EA6" stop-opacity="0.22"/>
       <stop offset="65%" stop-color="#0A5EC0" stop-opacity="0.08"/>
@@ -85,13 +81,6 @@
       <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.74"/>
       <stop offset="76%" stop-color="#B8F5FF" stop-opacity="0.40"/>
       <stop offset="100%" stop-color="#50E6FF" stop-opacity="0"/>
-    </linearGradient>
-
-    <!-- Luminous frosted-white gradient for the sync emblem -->
-    <linearGradient id="grad-sync" x1="196" y1="224" x2="316" y2="368" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="65%" stop-color="#F5FDFF"/>
-      <stop offset="100%" stop-color="#E2F7FF"/>
     </linearGradient>
   </defs>
 
@@ -119,7 +108,7 @@
       <!-- Top-left atmospheric acrylic highlight -->
       <path d="M 132 406 A 94 94 0 0 1 102 222.91 A 124 124 0 0 1 327.71 151.07 A 96 96 0 0 1 437.98 243.98 A 90 90 0 0 1 384 406 Z" fill="url(#grad-sunlight)"/>
 
-      <!-- Subtle optical contrast anchor behind center emblem -->
+      <!-- Subtle optical contrast anchor in the cloud center -->
       <circle cx="256" cy="298" r="118" fill="url(#grad-center-anchor)"/>
 
       <!-- Grounding bottom ceramic shading -->
@@ -128,13 +117,5 @@
       <!-- Crisp top glass specular rim -->
       <path d="M 43.64 280.04 A 94 94 0 0 1 102 222.91 A 124 124 0 0 1 327.71 151.07 A 96 96 0 0 1 437.98 243.98" stroke="url(#grad-top-rim)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
     </g>
-  </g>
-
-  <!-- Integrated Luminous Bidirectional Sync Emblem -->
-  <g filter="url(#sync-shadow)" stroke="url(#grad-sync)" stroke-width="17" stroke-linecap="round" stroke-linejoin="round" fill="none">
-    <path d="M 192.56 277.81 A 66 66 0 0 1 311.97 261.03"/>
-    <path d="M 281.99 259.98 L 311.97 261.03 L 315.11 231.19"/>
-    <path d="M 319.44 314.19 A 66 66 0 0 1 200.03 330.97"/>
-    <path d="M 230.01 332.02 L 200.03 330.97 L 196.89 360.81"/>
   </g>
 </svg>

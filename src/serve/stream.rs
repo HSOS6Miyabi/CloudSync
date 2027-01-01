@@ -258,6 +258,7 @@ impl Backend {
                 let guard = direct
                     .then(|| s.lock(".cloudsync-direct/write.lock"))
                     .transpose()?;
+                ensure!(pp.raw_upload_route(s,&target)?,DestinationChanged);
                 rule.check_with_preprocess(s, &target, &pp)?;
                 Ok(PublicationLease { remote: guard, writer: Some(writer) })
             })
@@ -295,7 +296,14 @@ async fn write(
 ) -> Result<Stat> {
     let new = rule.new_only();
     db.verify_target(p.clone(), new).await?;
-    if db.3.preprocess.active() {
+    let pp_preflight=db.3.preprocess.clone();
+    let raw_target=p.clone();
+    let raw_route=db.call(move|store|{
+        let raw=pp_preflight.raw_upload_route(store,&raw_target)?;
+        if raw{if let Some((parent,_))=raw_target.rsplit_once('/'){store.mkdir(parent)?;}}
+        Ok(raw)
+    }).await?;
+    if !raw_route {
         let (std_file, tmp_path) = tempfile::NamedTempFile::new()?.into_parts();
         let mut file = cloudsync_transfer_io::file::StageWriter::new(std_file)?;
         let mut buf = vec![0u8; BLOCK];
@@ -346,10 +354,12 @@ async fn write(
             }
             commit.await?;
             file.finish()?;
+            let pp=db.3.preprocess.clone();
             return db
                 .write(move |s| {
                     let target = local_path(&root, &p)?;
-                    rule.check(s, &p)?;
+                    ensure!(pp.raw_upload_route(s,&p)?,DestinationChanged);
+                    rule.check_with_preprocess(s,&p,&pp)?;
                     if new {
                         path.persist_noclobber(&target)?
                     } else {
@@ -462,8 +472,10 @@ async fn write(
                 commit.await?;
                 let from = tmp.clone();
                 let dest = p.clone();
+                let pp=db.3.preprocess.clone();
                 db.write(move |s| {
-                    rule.check(s, &dest)?;
+                    ensure!(pp.raw_upload_route(s,&dest)?,DestinationChanged);
+                    rule.check_with_preprocess(s,&dest,&pp)?;
                     ensure!(s.serve_native_move(&from, &dest)?, "no safe move");
                     s.stat(&dest)?.context("missing published file")
                 })

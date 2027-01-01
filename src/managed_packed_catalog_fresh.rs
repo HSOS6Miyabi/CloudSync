@@ -57,6 +57,7 @@ impl<S:PackStore,F:Fn()->Result<()>> PackStore for FencedPackStore<'_,S,F>{
     fn permits_selected_record_v1(&self,e:&Entry,p:&PackInfo)->bool{(self.fence)().is_ok()&&self.base.permits_selected_record_v1(e,p)}
     fn may_rebuild_index(&self,c:&immutable_pack::PackClass)->bool{(self.fence)().is_ok()&&self.base.may_rebuild_index(c)}
     fn create_immutable(&self,p:&PackInfo,path:&Path)->Result<()>{(self.fence)()?;self.base.create_immutable(p,path)?;(self.fence)()}
+    fn create_immutable_stage(&self,stage:&immutable_pack::Stage)->Result<()>{(self.fence)()?;self.base.create_immutable_stage(stage)?;(self.fence)()}
     fn read_range(&self,p:&PackInfo,o:u64,n:u64)->Result<Vec<u8>>{(self.fence)()?;let v=self.base.read_range(p,o,n)?;(self.fence)()?;Ok(v)}
     fn publish_manifest(&self,g:u64,wire:&[u8])->Result<()>{(self.fence)()?;self.base.publish_manifest(g,wire)?;(self.fence)()}
     fn read_manifest(&self,g:u64)->Result<Vec<u8>>{(self.fence)()?;let v=self.base.read_manifest(g)?;(self.fence)()?;Ok(v)}
@@ -187,9 +188,17 @@ mod tests {
             let make=|id:&str,bytes:&[u8]|immutable_pack::prepare_scoped(id.to_owned(),hash(bytes),1,1,binding.clone(),hash(b"dir"),Placement{parent_id:hash(b"parent"),temperature:1},Domain::Data,Format::Gzip,true,Some(1),bytes,&codec);
             let (stages,entries)=PackBuilder::new(root.join("stage"),immutable_pack::DEFAULT_DATA_TARGET)?.build(Domain::Data,&[make(&hash(b"one"),&one)?,make(&hash(b"two"),two)?],GroupMode::Directory,&codec)?;
             assert_eq!(stages.len(),1);let proposal=hash(b"first proposal");
+            let staged_path=stages[0].path().to_owned();let staged_id=security::identity(&staged_path,false)?;
+            let immutable_path=root.join("packs").join(&stages[0].info().id);
             let result=session.attach_first(&sources,&codec,&proposal,&stages,entries.clone(),true,fault)?;
             assert_eq!(result,if fault!=0{FirstStatus::RetainedUnknown}else{FirstStatus::VerifiedBaseline});assert_eq!(session.base.latest_pack()?,1);
-            assert!(session.attach_first(&sources,&codec,&proposal,&stages,entries,true,0).is_err());drop(session);
+            // The final pack must be the same NTFS file, not a byte-identical
+            // duplicate. Both successful and ambiguous commit paths release
+            // the local operation stage without removing the immutable name.
+            assert_eq!(security::identity(&immutable_path,false)?,staged_id);
+            assert!(session.attach_first(&sources,&codec,&proposal,&stages,entries,true,0).is_err());drop(stages);
+            assert!(!staged_path.exists());assert_eq!(security::identity(&immutable_path,false)?,staged_id);
+            assert_eq!(fs::read_dir(root.join("stage"))?.count(),0);drop(session);
             let session=FreshPackedCatalog::open(&root,b,&g.repo,&g,&key)?;
             let selected=SelectedOwner{session:&session,path:"Docs/one.bin".into(),id:hash(b"one")};
             if fault!=0{assert_eq!(session.inspect()?,if fault==1{FirstStatus::RetainedUnknown}else{FirstStatus::CatalogCommittedBaselineUnknown});assert_eq!(repository::latest(&session.catalog_dir())?,if fault==1{0}else{1});assert!(absent(&session.baseline_path()).is_ok());assert!(selected.current_selected().is_err());}

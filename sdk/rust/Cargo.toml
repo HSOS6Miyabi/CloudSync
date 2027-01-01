@@ -19,6 +19,7 @@ base64 = "0.22"
 blake3 = "1.8"
 bytes = "1"
 cloudsync-transfer-io = { path = "../transfer-io" }
+cloudsync-workspace-state = { path = "../workspace-state" }
 futures-util = "0.3"
 tokio = { version = "1", features = ["net"] }
 getrandom = "0.4"

@@ -903,7 +903,7 @@ fn commit_dav_put_stage(
     }
     #[cfg(not(windows))]
     s.w.apply(&pending.apply)?;
-    let observed = s.w.inspect(&mutation.path, None, true)?;
+    let observed = s.w.inspect_apply_destination(&pending.apply)?;
     let committed = db.finish(&pending, observed, &s.w)?;
     ensure!(
         db.pending()?.is_none(),

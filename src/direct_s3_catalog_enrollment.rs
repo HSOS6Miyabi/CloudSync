@@ -153,7 +153,14 @@ impl LockLayout{
         ensure!(self.work.path==root.path.join(model::WORK)
             &&lock_id(&self.work_lock,&self.work.path.join("instance.lock"))?==self.work_lock_id
             &&lock_id(&self.state_lock,&state.path.join("instance.lock"))?==self.state_lock_id,"enrollment lock owner changed");
-        exact_names(&self.work.path,&["instance.lock"])
+        // Legacy drafts may have only the original lock. A new cosmetic
+        // entry is valid only after exact owned bytes/attributes/resource
+        // validation; no other unknown/recovery file becomes admissible.
+        if model::verify_owned_work_ini(&self.work.path)?{
+            exact_names(&self.work.path,&["instance.lock","desktop.ini"])
+        }else{
+            exact_names(&self.work.path,&["instance.lock"])
+        }
     }
     fn verify(&self,root:&DirectoryFence,state:&DirectoryFence,intent_exists:bool,db_exists:bool)->Result<()>{
         self.verify_locks(root,state)?;
@@ -417,6 +424,20 @@ mod tests{
         fs::write(&cfg,config)?;witness.verify()?;drop(witness);
         // A stopped observer must reject an actual shared-domain owner and
         // retain all existing files. No ordinary Store/Index is opened.
+        let presentation=root.join(model::WORK).join("desktop.ini");
+        let exact_presentation=fs::read(&presentation)?;
+        assert!(model::verify_owned_work_ini(&root.join(model::WORK))?);
+        {
+            let mut f=OpenOptions::new().write(true).open(&presentation)?;
+            f.seek(SeekFrom::End(0))?;f.write_all(&[b'X',0])?;f.sync_all()?;
+        }
+        assert!(requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true).is_err(),
+            "foreign extra Shell settings were treated as owned metadata");
+        assert!(fs::read(&presentation)?.ends_with(&[b'X',0]),"unknown presentation bytes changed");
+        {
+            let mut f=OpenOptions::new().write(true).open(&presentation)?;
+            f.write_all(&exact_presentation)?;f.set_len(exact_presentation.len() as u64)?;f.sync_all()?;
+        }
         let active=model::Workspace::open(&root,&state)?;
         assert!(requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true).is_err());
         drop(active);
@@ -428,7 +449,7 @@ mod tests{
         let witness=requalify_existing_local_draft(&root,&state,&cfg,&status.scope_digest,true)?;
         witness.verify()?;drop(witness);
         assert_eq!(saved,(fs::read(&db)?,fs::read(&intent)?,security::identity(&db,false)?,security::identity(&intent,false)?,security::identity(&lock,false)?,security::identity(&work_lock,false)?));
-        assert_eq!(fs::read_dir(&state)?.count(),3);assert_eq!(fs::read_dir(root.join(model::WORK))?.count(),1);
+        assert_eq!(fs::read_dir(&state)?.count(),3);assert!(model::verify_owned_work_ini(&root.join(model::WORK))?);assert_eq!(fs::read_dir(root.join(model::WORK))?.count(),2);
         Ok(())
     }
     #[test]
@@ -481,7 +502,7 @@ mod tests{
         assert!(run(&interrupted_root,&interrupted_state,&cfg,false,true).is_err());
         assert_eq!(saved,(security::identity(&a,false)?,security::identity(&b,false)?));
         assert_eq!(fs::read_dir(&interrupted_state)?.count(),2);
-        assert_eq!(fs::read_dir(interrupted_root.join(model::WORK))?.count(),1);
+        assert!(model::verify_owned_work_ini(&interrupted_root.join(model::WORK))?);assert_eq!(fs::read_dir(interrupted_root.join(model::WORK))?.count(),2);
         assert!(!interrupted_state.join(LEAF).exists()&&!interrupted_state.join("direct.db").exists());
         // An ordinary preflight can finish before our acquisition. Its next
         // existing Workspace::open still has to acquire exactly the same lock
@@ -563,7 +584,7 @@ mod tests{
         let wrong=wrong_state.join(LEAF);let mut f=security::create_direct_s3_enrollment_child(&wrong)?;
         f.write_all(&bytes)?;f.sync_all()?;drop(f);
         assert!(run(&root,&wrong_state,&cfg,false,true).is_err());
-        assert_eq!(fs::read_dir(root.join(model::WORK))?.count(),1);
+        assert!(model::verify_owned_work_ini(&root.join(model::WORK))?);assert_eq!(fs::read_dir(root.join(model::WORK))?.count(),2);
         // The persisted zero-length lock FID, not merely its name/contents,
         // is part of the exact local scope.
         let lock=state.join("instance.lock");let original_lock_id=security::identity(&lock,false)?;

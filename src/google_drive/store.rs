@@ -4,7 +4,7 @@
 use super::{
     format_system_time_rfc3339,
     http::{Client, RetryPolicy},
-    media::{open_ordinary_file, transfer},
+    media::transfer,
     Item, Scope,
 };
 use crate::{model::valid_path, ordinary_file::Identity, remote_store::Stat};
@@ -257,6 +257,24 @@ impl Drive {
     }
 
     pub(crate) fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
+        let held=crate::upload_source::StableUploadSource::open(source)?;
+        let file=held.open_reader()?;
+        let metadata=file.metadata()?;
+        let modified_time=metadata.modified().ok().and_then(format_system_time_rfc3339);
+        let identity=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),held.len())?;
+        ensure!(identity.size==held.len(),"Google Drive source length changed");
+        held.verify_unchanged()?;
+        let size=identity.size;
+        self.store_publish_source(path,super::writes::UploadSource::from_stable(held,identity.digest),size,modified_time.as_deref())
+    }
+
+    pub(crate) fn store_publish_parts(&self,path:&str,parts:&[bytes::Bytes])->Result<()>{
+        let source=super::writes::UploadSource::from_parts(parts)?;
+        let size=source.size()?;
+        self.store_publish_source(path,source,size,None)
+    }
+
+    fn store_publish_source(&self,path:&str,source:super::writes::UploadSource,size:u64,modified_time:Option<&str>)->Result<()>{
         ensure!(valid_path(path), "invalid Google Drive publication path");
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         let dir = self
@@ -276,14 +294,6 @@ impl Drive {
         } else {
             self.client.generate_id()?
         };
-        let file = open_ordinary_file(source)?;
-        let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "expected a regular upload source");
-        let modified_time = metadata.modified().ok().and_then(format_system_time_rfc3339);
-        let stage = super::writes::UploadSource::create_temp(&std::env::temp_dir())?;
-        let mut out = stage.writer()?;
-        let hashes = transfer(file, &mut out, metadata.len())?;
-        drop(out);
         self.verify_path(parent, &dir)?;
         ensure!(
             self.client.child(&self.scope, &dir.id, name)? == prior,
@@ -294,14 +304,10 @@ impl Drive {
             &dir.id,
             name,
             prior.as_ref(),
-            stage,
-            metadata.len(),
-            modified_time.as_deref(),
+            source,
+            size,
+            modified_time,
         )?;
-        ensure!(
-            hashes.matches(&uploaded),
-            "Google Drive upload checksum mismatch"
-        );
         self.verify_path(path, &uploaded)
     }
 

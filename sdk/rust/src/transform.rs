@@ -1118,6 +1118,11 @@ macro_rules! transform_forward_methods {
         pub(crate) fn engine(&self)->&TransformEngine{&self.engine}
         pub fn active(&self)->bool{self.engine.active()}
         pub fn encode_reader<R:Read,W:Write>(&self,input:R,output:W)->Result<u64>{self.engine.encode_reader(input,output)}
+        /// Known length allows a CSCOMP header to be written before streaming
+        /// its body, eliminating the historical compression intermediate.
+        /// Callers must supply a stable/verified source and a private final
+        /// destination; only successful completion authorizes publication.
+        pub fn encode_reader_known_len<R:Read,W:Write>(&self,input:R,plain_len:u64,output:W)->Result<u64>{self.engine.encode_reader_known_len(input,plain_len,output)}
         pub fn decode_reader<R:Read,W:Write>(&self,input:R,output:W)->Result<u64>{self.engine.decode_reader(input,output)}
         pub fn decode_reader_bounded<R:Read,W:Write>(&self,input:R,stored_len:u64,output:W,intermediate:Option<&mut File>,budget:BoundedDecodeBudget)->Result<u64>{
             self.engine.decode_reader_bounded(input,stored_len,output,intermediate,budget)
@@ -1151,12 +1156,432 @@ impl TransformV2 {
     }
     pub fn config(&self)->&TransformConfigV2{&self.config}
     transform_forward_methods!();
+    /// Plan a bounded-memory, no-spool upload from a re-openable verified
+    /// source. The opener must revalidate the same physical source and must
+    /// not deny other applications sharing. The consumer must exhaust the
+    /// stream (including one EOF probe) and revalidate source identity before
+    /// publishing its remote transaction. Never replay a consumed plan.
+    pub fn plan_streaming_upload(
+        &self, relative_path:Option<&str>, plain_len:u64, expected_plain_blake3:&str,
+        open:impl Fn()->Result<File>+Send+Sync+'static,
+    )->Result<Option<StreamingUploadPlan>>{
+        self.engine.plan_streaming_upload(relative_path,plain_len,expected_plain_blake3,std::sync::Arc::new(open))
+    }
+    /// Explicit controlled policy (not adaptive): always use the configured
+    /// codec, even for incompressible input. No change to the envelope format.
+    pub fn plan_streaming_upload_exact(&self,plain_len:u64,expected_plain_blake3:&str,open:impl Fn()->Result<File>+Send+Sync+'static)->Result<Option<StreamingUploadPlan>>{
+        self.engine.plan_streaming_upload_mode(None,plain_len,expected_plain_blake3,std::sync::Arc::new(open),false)
+    }
+    /// Bounded generated metadata (e.g. link projection), not a user file.
+    /// Produces the final tiny wire object directly in memory without staging.
+    pub fn encode_adaptive_generated_bytes(&self,path:Option<&str>,bytes:&[u8])->Result<Option<(Vec<u8>,&'static str)>>{
+        ensure!(bytes.len()<=64*1024,"generated upload metadata exceeds 64KiB");
+        let mut mode=CompressModeV2::Off;let mut compressed=Vec::new();
+        if self.engine.compress!=CompressModeV2::Off&&should_attempt_compression_for_bytes(path,bytes){
+            let codec=self.engine.compress;
+            compressed.extend_from_slice(&CsCompHeader{codec,original_len:bytes.len() as u64}.encode());
+            match codec{CompressModeV2::Gzip=>{gzip_compress(bytes,&mut compressed,self.engine.level)?;},CompressModeV2::Zstd=>{zstd_compress(bytes,&mut compressed,self.engine.level)?;},CompressModeV2::Off=>unreachable!()}
+            if compressed.len()<bytes.len()&&compressed.len() as f64<=bytes.len() as f64*COMPRESS_MAX_RATIO{mode=codec;}
+        }
+        if mode==CompressModeV2::Off&&self.engine.crypt.is_none(){return Ok(None)}
+        if let Some(crypt)=&self.engine.crypt{
+            let input=if mode==CompressModeV2::Off{bytes}else{&compressed};let mut output=Vec::new();crypt.encrypt(input,&mut output)?;
+            return Ok(Some((output,match mode{CompressModeV2::Gzip=>"gzip+crypt",CompressModeV2::Zstd=>"zstd+crypt",CompressModeV2::Off=>"crypt"})))
+        }
+        Ok(Some((compressed,match mode{CompressModeV2::Gzip=>"gzip",CompressModeV2::Zstd=>"zstd",CompressModeV2::Off=>unreachable!()})))
+    }
 }
 impl From<CompressMode> for CompressModeV2 {
     fn from(value:CompressMode)->Self{match value{CompressMode::Off=>Self::Off,CompressMode::Gzip=>Self::Gzip}}
 }
 #[derive(Clone)]
 pub(crate) struct TransformEngine{compress:CompressModeV2,level:u32,crypt:Option<RcloneCrypt>}
+// This upload API is additive: legacy callers retain their exact API/format.
+// Neither preparation nor consumption of the new plan creates a payload file.
+pub(crate) type StreamOpener=std::sync::Arc<dyn Fn()->Result<File>+Send+Sync>;
+type UploadReader=Box<dyn Read+Send>;
+pub struct StreamingUploadPlan{
+    open:StreamOpener, plain_len:u64, digest:blake3::Hash,
+    compression:CompressModeV2, level:u32, crypt:Option<RcloneCrypt>,
+    precrypt_len:u64, len:u64, tag:&'static str,
+}
+impl StreamingUploadPlan{
+    pub fn wire_len(&self)->u64{self.len}
+    pub fn codec(&self)->&'static str{self.tag}
+    pub fn start(self)->Result<UploadReader>{
+        let mut stream=stream_compressed(&self.open,self.plain_len,self.digest,self.compression,self.level)?;
+        if let Some(crypt)=self.crypt{
+            // Fresh nonce for this single consuming stream, never regenerated
+            // from a potentially changed source for range retry.
+            stream=Box::new(CryptUploadReader::new(stream,crypt)?);
+        }
+        Ok(Box::new(ExactWireReader{inner:stream,remaining:self.len,finished:false,failed:false}))
+    }
+    /// For protocols that require the complete stored checksums *before*
+    /// accepting a single byte. Prepare the wire identity without storing
+    /// the wire payload. Retain only content proofs of bounded pre-encryption
+    /// groups. The second pass is allowed to reuse a nonce exclusively for
+    /// byte-identical groups; drift aborts BEFORE encrypting a changed group.
+    pub fn prepare_replay(self,need_sha256:bool,need_md5:bool)->Result<PreparedStreamingUpload>{
+        self.prepare_replay_receipt(true,need_sha256,need_md5)
+    }
+    /// Transports with no predeclared external checksum requirement should
+    /// not pay for protocol hashes merely to establish their wire identity.
+    pub fn prepare_replay_blake3_only(self)->Result<PreparedBlake3StreamingUpload>{
+        self.prepare_replay_receipt(false,false,false).map(PreparedBlake3StreamingUpload)
+    }
+    fn prepare_replay_receipt(self,need_sha1:bool,need_sha256:bool,need_md5:bool)->Result<PreparedStreamingUpload>{
+        use protocol_digest::Digest;
+        let group_size=replay_group_size(self.precrypt_len)?;
+        let proofs=std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let source=stream_compressed(&self.open,self.plain_len,self.digest,self.compression,self.level)?;
+        let mut stream:UploadReader=Box::new(ProofGroupReader::record(source,proofs.clone(),group_size));
+        let nonce=if let Some(crypt)=self.crypt.clone(){
+            let mut nonce=[0u8;24];getrandom::fill(&mut nonce).map_err(|e|anyhow::anyhow!("generate upload nonce: {e}"))?;
+            stream=Box::new(CryptUploadReader::with_nonce(stream,crypt,nonce));Some(nonce)
+        }else{None};
+        let mut wire=ExactWireReader{inner:stream,remaining:self.len,finished:false,failed:false};
+        let mut b3=blake3::Hasher::new();let mut sha1=need_sha1.then(protocol_digest::Sha1::new);
+        let mut sha256=need_sha256.then(protocol_digest::Sha256::new);let mut md5=need_md5.then(protocol_digest::Md5::new);
+        let mut buf=vec![0u8;128*1024];loop{let n=wire.read(&mut buf)?;if n==0{break}let data=&buf[..n];b3.update(data);if let Some(v)=&mut sha1{v.update(data)}if let Some(v)=&mut sha256{v.update(data)}if let Some(v)=&mut md5{v.update(data)}}
+        drop(wire);
+        let proofs=std::sync::Arc::try_unwrap(proofs).map_err(|_|anyhow::anyhow!("upload proof ownership lost"))?.into_inner().map_err(|_|anyhow::anyhow!("upload proof poisoned"))?;
+        Ok(PreparedStreamingUpload{plan:self,nonce,proofs,group_size,wire_blake3:b3.finalize(),wire_sha1:sha1.map(|v|hex::encode(v.finalize())).unwrap_or_default(),wire_sha256:sha256.map(|v|hex::encode(v.finalize())),wire_md5:md5.map(|v|hex::encode(v.finalize()))})
+    }
+}
+
+const REPLAY_PROOF_GROUP:usize=1024*1024;
+const REPLAY_PROOF_GROUP_MAX:usize=64*1024*1024;
+const REPLAY_PROOF_MAX_GROUPS:usize=262144; // proof metadata ~9 MiB, not payload
+fn replay_group_size(precrypt_len:u64)->Result<usize>{
+    let align=CRYPT_BLOCK_DATA_SIZE as u64;
+    let requested=precrypt_len.div_ceil(REPLAY_PROOF_MAX_GROUPS as u64).max(REPLAY_PROOF_GROUP as u64);
+    let rounded=requested.div_ceil(align).checked_mul(align).context("predeclared upload proof size overflow")?;
+    ensure!(rounded<=REPLAY_PROOF_GROUP_MAX as u64,"predeclared upload proof size exceeds 16 TiB supported bound");
+    Ok(rounded as usize)
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct ReplayGroup{size:u32,digest:blake3::Hash}
+enum GroupProofMode{Record(std::sync::Arc<std::sync::Mutex<Vec<ReplayGroup>>>),Check(Vec<ReplayGroup>)}
+struct ProofGroupReader{inner:UploadReader,proof:GroupProofMode,index:usize,group_size:usize,pending:std::io::Cursor<Vec<u8>>,finished:bool,failed:bool}
+impl ProofGroupReader{
+    fn record(inner:UploadReader,proof:std::sync::Arc<std::sync::Mutex<Vec<ReplayGroup>>>,group_size:usize)->Self{Self{inner,proof:GroupProofMode::Record(proof),index:0,group_size,pending:std::io::Cursor::new(Vec::new()),finished:false,failed:false}}
+    fn check(inner:UploadReader,proof:Vec<ReplayGroup>,group_size:usize)->Self{Self{inner,proof:GroupProofMode::Check(proof),index:0,group_size,pending:std::io::Cursor::new(Vec::new()),finished:false,failed:false}}
+}
+impl Read for ProofGroupReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}if self.failed{return Err(stream_error("replay proof already failed"))}
+        let result=(||{
+            let n=self.pending.read(out)?;if n!=0{return Ok(n)}if self.finished{return Ok(0)}
+            let mut group=std::mem::take(self.pending.get_mut());group.resize(self.group_size,0);let n=read_full(&mut self.inner,&mut group)?;
+            if n==0{
+                if matches!(&self.proof,GroupProofMode::Check(p) if self.index!=p.len()){return Err(stream_error("wire proof truncated"))}
+                self.finished=true;return Ok(0)
+            }
+            if self.index>=REPLAY_PROOF_MAX_GROUPS{return Err(stream_error("predeclared upload proof budget exceeded"))}
+            group.truncate(n);let record=ReplayGroup{size:n as u32,digest:blake3::hash(&group)};
+            match &mut self.proof{
+                GroupProofMode::Record(table)=>table.lock().map_err(|_|stream_error("upload proof poisoned"))?.push(record),
+                GroupProofMode::Check(table)=>if table.get(self.index)!=Some(&record){return Err(stream_error("pre-encryption replay group changed; nonce reuse refused"))},
+            }
+            self.index+=1;self.pending=std::io::Cursor::new(group);self.pending.read(out)
+        })();if result.is_err(){self.failed=true}result
+    }
+}
+
+pub struct PreparedStreamingUpload{
+    plan:StreamingUploadPlan,nonce:Option<[u8;24]>,proofs:Vec<ReplayGroup>,group_size:usize,wire_blake3:blake3::Hash,
+    wire_sha1:String,wire_sha256:Option<String>,wire_md5:Option<String>,
+}
+impl PreparedStreamingUpload{
+    /// Logical content identity already verified during bounded preparation;
+    /// independent of compression/crypt representations and fresh nonce.
+    pub fn logical_blake3(&self)->blake3::Hash{self.plan.digest}
+    pub fn logical_len(&self)->u64{self.plan.plain_len}
+    pub fn wire_len(&self)->u64{self.plan.len}
+    pub fn codec(&self)->&'static str{self.plan.tag}
+    pub fn wire_blake3(&self)->blake3::Hash{self.wire_blake3}
+    pub fn wire_sha1(&self)->&str{&self.wire_sha1}
+    pub fn wire_sha256(&self)->Option<&str>{self.wire_sha256.as_deref()}
+    pub fn wire_md5(&self)->Option<&str>{self.wire_md5.as_deref()}
+    /// Single second pass. In-range network retries retain already-generated
+    /// chunks, not this plan or a mutable source re-encryption.
+    pub fn start(self)->Result<UploadReader>{
+        let source=stream_compressed(&self.plan.open,self.plan.plain_len,self.plan.digest,self.plan.compression,self.plan.level)?;
+        let mut stream:UploadReader=Box::new(ProofGroupReader::check(source,self.proofs,self.group_size));
+        if let Some(crypt)=self.plan.crypt{stream=Box::new(CryptUploadReader::with_nonce(stream,crypt,self.nonce.context("missing replay nonce")?));}
+        Ok(Box::new(ExactWireReader{inner:stream,remaining:self.plan.len,finished:false,failed:false}))
+    }
+}
+
+/// Strong internal identity only; protocol checksums are instead calculated
+/// where required by the actual transport in its own streaming pass.
+pub struct PreparedBlake3StreamingUpload(PreparedStreamingUpload);
+impl PreparedBlake3StreamingUpload{
+    pub fn logical_blake3(&self)->blake3::Hash{self.0.logical_blake3()}
+    pub fn logical_len(&self)->u64{self.0.logical_len()}
+    pub fn wire_len(&self)->u64{self.0.wire_len()}
+    pub fn codec(&self)->&'static str{self.0.codec()}
+    pub fn wire_blake3(&self)->blake3::Hash{self.0.wire_blake3()}
+    pub fn start(self)->Result<UploadReader>{self.0.start()}
+}
+
+fn stream_error(s:impl std::fmt::Display)->std::io::Error{std::io::Error::other(s.to_string())}
+fn local_source_read_error(error:std::io::Error)->std::io::Error{
+    cloudsync_transfer_io::source::deferred_error(&error).map(std::io::Error::from).unwrap_or(error)
+}
+fn logical_source_changed()->std::io::Error{cloudsync_transfer_io::source::UploadSourceError::Changed.into()}
+
+/// Check the bytes that actually flow into the encoder; metadata checks alone
+/// cannot prove a concurrently edited file's content. Never yield success at
+/// EOF until exact expected count and digest have been verified.
+struct ExactPlainReader{inner:payload::Reader,remaining:u64,digest:blake3::Hash,hash:blake3::Hasher,finished:bool,failed:bool}
+impl Read for ExactPlainReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}
+        if self.failed{return Err(stream_error("upload source already failed"))}
+        if self.finished{return Ok(0)}
+        let result=(||{
+            let limit=(out.len() as u64).min(self.remaining) as usize;
+            let n=if limit==0{0}else{self.inner.read(&mut out[..limit]).map_err(local_source_read_error)?};
+            if n==0&&self.remaining!=0{return Err(logical_source_changed())}
+            self.hash.update(&out[..n]);self.remaining-=n as u64;
+            if self.remaining==0{
+                let mut probe=[0u8;1];
+                if self.inner.read(&mut probe).map_err(local_source_read_error)?!=0||self.hash.finalize()!=self.digest{return Err(logical_source_changed())}
+                self.finished=true;
+            }
+            Ok(n)
+        })();
+        if result.is_err(){self.failed=true}result
+    }
+}
+fn plain_reader(open:&StreamOpener,len:u64,digest:blake3::Hash)->Result<UploadReader>{
+    let f=open()?;if f.metadata()?.len()!=len{return Err(cloudsync_transfer_io::source::UploadSourceError::Changed.into())}
+    Ok(Box::new(ExactPlainReader{inner:payload::Reader::new(&f,0)?,remaining:len,digest,hash:blake3::Hasher::new(),finished:false,failed:false}))
+}
+
+// The gzip framing is identical to gzip_compress: bounded 1MiB independent
+// deflate blocks, one header/trailer, no complete compressed object in RAM.
+struct GzipUploadReader{inner:UploadReader,len:u64,read:u64,level:u32,crc:Option<crc32fast::Hasher>,pending:std::io::Cursor<Vec<u8>>,done:bool}
+impl Read for GzipUploadReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}
+        let n=self.pending.read(out)?;if n!=0{return Ok(n)}if self.done{return Ok(0)}
+        let mut buf=vec![0u8;GZIP_BLOCK_SIZE];let n=read_full(&mut self.inner,&mut buf)?;
+        self.read=self.read.checked_add(n as u64).ok_or_else(||stream_error("gzip input size overflow"))?;
+        let last=self.read==self.len;
+        if self.read>self.len || (!last&&n!=GZIP_BLOCK_SIZE){return Err(stream_error("gzip input changed"))}
+        if last{let mut probe=[0u8;1];if self.inner.read(&mut probe)?!=0{return Err(stream_error("gzip input grew"))}}
+        self.crc.as_mut().ok_or_else(||stream_error("gzip finished"))?.update(&buf[..n]);
+        let mut encoder=DeflateEncoder::new(Vec::new(),Compression::new(self.level));encoder.write_all(&buf[..n])?;
+        let mut frame=if last{encoder.finish()?}else{encoder.flush_finish()?};
+        if last{frame.extend_from_slice(&self.crc.take().unwrap().finalize().to_le_bytes());frame.extend_from_slice(&(self.read as u32).to_le_bytes());self.done=true;}
+        self.pending=std::io::Cursor::new(frame);self.pending.read(out)
+    }
+}
+
+// Feed a streaming zstd encoder in bounded blocks and drain its output after
+// each write. Keeping one encoder preserves a single checksummed frame and
+// existing high-level window/pledged-source settings.
+struct ZstdUploadReader{inner:UploadReader,encoder:Option<zstd::stream::write::Encoder<'static,Vec<u8>>>,pending:std::io::Cursor<Vec<u8>>}
+impl Read for ZstdUploadReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}
+        loop{
+            let n=self.pending.read(out)?;if n!=0{return Ok(n)}
+            let Some(encoder)=self.encoder.as_mut() else{return Ok(0)};
+            let mut block=[0u8;128*1024];let n=self.inner.read(&mut block)?;
+            let data=if n==0{self.encoder.take().unwrap().finish()?}else{encoder.write_all(&block[..n])?;std::mem::take(encoder.get_mut())};
+            self.pending=std::io::Cursor::new(data);
+        }
+    }
+}
+fn stream_compressed(open:&StreamOpener,len:u64,digest:blake3::Hash,mode:CompressModeV2,level:u32)->Result<UploadReader>{
+    let plain=plain_reader(open,len,digest)?;
+    let body:UploadReader=match mode{
+        CompressModeV2::Off=>return Ok(plain),
+        CompressModeV2::Gzip=>Box::new(GzipUploadReader{inner:plain,len,read:0,level,crc:Some(crc32fast::Hasher::new()),pending:std::io::Cursor::new(gzip_header(level).to_vec()),done:false}),
+        CompressModeV2::Zstd=>{
+            let mut encoder=zstd::stream::write::Encoder::new(Vec::new(),level as i32)?;
+            if level>9{encoder.window_log(RCLONE_ZSTD_MAX_WINDOW_LOG)?;encoder.set_pledged_src_size((len<=ZSTD_BLOCK_SIZE as u64).then_some(len))?;}
+            encoder.include_checksum(true)?;
+            Box::new(ZstdUploadReader{inner:plain,encoder:Some(encoder),pending:std::io::Cursor::new(Vec::new())})
+        }
+    };
+    Ok(Box::new(std::io::Cursor::new(CsCompHeader{codec:mode,original_len:len}.encode()).chain(body)))
+}
+
+struct CryptUploadReader{inner:UploadReader,crypt:RcloneCrypt,nonce:[u8;24],pending:std::io::Cursor<Vec<u8>>,done:bool}
+impl CryptUploadReader{
+    fn new(inner:UploadReader,crypt:RcloneCrypt)->Result<Self>{
+        let mut nonce=[0u8;24];getrandom::fill(&mut nonce).map_err(|e|anyhow::anyhow!("generate upload nonce: {e}"))?;
+        Ok(Self::with_nonce(inner,crypt,nonce))
+    }
+    fn with_nonce(inner:UploadReader,crypt:RcloneCrypt,nonce:[u8;24])->Self{
+        let mut header=CRYPT_MAGIC.to_vec();header.extend_from_slice(&nonce);
+        Self{inner,crypt,nonce,pending:std::io::Cursor::new(header),done:false}
+    }
+}
+
+/// A pull decoder for private, not-yet-published destinations. Every frame
+/// is authenticated before exposing its plaintext; the consumer must finish
+/// the stream and verify the outer stored length/digest before publication.
+struct CryptDecodeReader<'a,R>{inner:R,crypt:&'a RcloneCrypt,nonce:[u8;24],pending:std::io::Cursor<Vec<u8>>,remaining_budget:u64,done:bool,failed:bool}
+impl<'a,R:Read> CryptDecodeReader<'a,R>{
+    fn new(mut inner:R,crypt:&'a RcloneCrypt,limit:u64)->Result<Self>{
+        let mut header=[0u8;CRYPT_HEADER_SIZE];let n=read_full(&mut inner,&mut header)?;
+        ensure!(n==CRYPT_HEADER_SIZE&&&header[..CRYPT_MAGIC.len()]==CRYPT_MAGIC,"invalid rclone crypt header");
+        Ok(Self{inner,crypt,nonce:header[CRYPT_MAGIC.len()..].try_into().expect("nonce length"),pending:std::io::Cursor::new(Vec::new()),remaining_budget:limit,done:false,failed:false})
+    }
+}
+
+// Push counterpart for writing a known-length transform directly to its
+// eventual final stage. A crypt frame is bounded to 64KiB and only the final
+// explicit finish emits a short frame; compressor flushes never split blocks.
+struct CryptStreamWriter<'a,W>{crypt:&'a RcloneCrypt,output:W,nonce:[u8;24],pending:Vec<u8>,written:u64}
+impl<'a,W:Write> CryptStreamWriter<'a,W>{
+    fn new(crypt:&'a RcloneCrypt,output:W)->Result<Self>{
+        let mut nonce=[0u8;24];getrandom::fill(&mut nonce).map_err(|e|anyhow::anyhow!("generate transform nonce: {e}"))?;
+        Self::with_nonce(crypt,output,nonce)
+    }
+    fn with_nonce(crypt:&'a RcloneCrypt,mut output:W,nonce:[u8;24])->Result<Self>{
+        output.write_all(CRYPT_MAGIC)?;output.write_all(&nonce)?;
+        Ok(Self{crypt,output,nonce,pending:Vec::with_capacity(CRYPT_BLOCK_DATA_SIZE),written:CRYPT_HEADER_SIZE as u64})
+    }
+    fn emit(&mut self)->std::io::Result<()>{
+        if self.pending.is_empty(){return Ok(())}
+        let tag=self.crypt.cipher.encrypt_in_place_detached(Nonce::from_slice(&self.nonce),&[],&mut self.pending).map_err(|_|stream_error("transform encryption failed"))?;
+        self.output.write_all(tag.as_slice())?;self.output.write_all(&self.pending)?;
+        self.written=self.written.checked_add((self.pending.len()+CRYPT_BLOCK_OVERHEAD) as u64).ok_or_else(||stream_error("transform wire length overflow"))?;
+        increment_nonce(&mut self.nonce);self.pending.clear();Ok(())
+    }
+    fn finish(mut self)->Result<u64>{self.emit()?;self.output.flush()?;Ok(self.written)}
+}
+impl<W:Write> Write for CryptStreamWriter<'_,W>{
+    fn write(&mut self,mut input:&[u8])->std::io::Result<usize>{let len=input.len();while !input.is_empty(){let n=input.len().min(CRYPT_BLOCK_DATA_SIZE-self.pending.len());self.pending.extend_from_slice(&input[..n]);input=&input[n..];if self.pending.len()==CRYPT_BLOCK_DATA_SIZE{self.emit()?}}Ok(len)}
+    fn flush(&mut self)->std::io::Result<()>{self.output.flush()}
+}
+
+fn write_known_compression<R:Read,W:Write>(mode:CompressModeV2,level:u32,input:R,len:u64,mut output:W)->Result<u64>{
+    let mut exact=ExactStoredReader{input,remaining:len,ended:false};
+    let mut count=0u64;
+    // Count the actual emitted wire bytes without buffering them.
+    let mut counting=CountingOutput{output:&mut output,count:&mut count};
+    if mode==CompressModeV2::Off{ensure!(std::io::copy(&mut exact,&mut counting)?==len,"plain transform length changed");}
+    else{
+        counting.write_all(&CsCompHeader{codec:mode,original_len:len}.encode())?;
+        let plain=match mode{CompressModeV2::Gzip=>gzip_compress(&mut exact,&mut counting,level)?.0,CompressModeV2::Zstd=>zstd_compress(&mut exact,&mut counting,level)?,CompressModeV2::Off=>unreachable!()};
+        ensure!(plain==len,"compressed input length changed");
+    }
+    exact.finish()?;counting.flush()?;Ok(count)
+}
+struct CountingOutput<'a,W>{output:W,count:&'a mut u64}
+impl<W:Write> Write for CountingOutput<'_,W>{
+    fn write(&mut self,b:&[u8])->std::io::Result<usize>{let n=self.output.write(b)?;if n>b.len(){return Err(stream_error("invalid transform write count"))}*self.count=self.count.checked_add(n as u64).ok_or_else(||stream_error("transform size overflow"))?;Ok(n)}
+    fn flush(&mut self)->std::io::Result<()>{self.output.flush()}
+}
+impl<R:Read> Read for CryptDecodeReader<'_,R>{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}if self.failed{return Err(stream_error("decrypt stream already failed"))}
+        let result=(||{
+            let n=self.pending.read(out)?;if n!=0{return Ok(n)}if self.done{return Ok(0)}
+            let mut frame=vec![0u8;CRYPT_BLOCK_SIZE];let n=read_full(&mut self.inner,&mut frame)?;
+            if n==0{self.done=true;return Ok(0)}
+            let plain=self.crypt.open_block_in_place(&self.nonce,&mut frame[..n]).map_err(stream_error)?;
+            if plain.len() as u64>self.remaining_budget{return Err(stream_error("bounded decrypted stream exceeds budget"))}
+            self.remaining_budget-=plain.len() as u64;increment_nonce(&mut self.nonce);
+            if n<CRYPT_BLOCK_SIZE{let mut probe=[0u8;1];if self.inner.read(&mut probe)?!=0{return Err(stream_error("trailing encrypted content"))}self.done=true;}
+            self.pending=std::io::Cursor::new(plain.to_vec());self.pending.read(out)
+        })();if result.is_err(){self.failed=true}result
+    }
+}
+impl Read for CryptUploadReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}
+        let n=self.pending.read(out)?;if n!=0{return Ok(n)}if self.done{return Ok(0)}
+        let mut frame=vec![0u8;CRYPT_BLOCK_SIZE];let n=read_full(&mut self.inner,&mut frame[CRYPT_BLOCK_OVERHEAD..])?;
+        if n==0{self.done=true;return Ok(0)}
+        let tag=self.crypt.cipher.encrypt_in_place_detached(Nonce::from_slice(&self.nonce),&[],&mut frame[CRYPT_BLOCK_OVERHEAD..CRYPT_BLOCK_OVERHEAD+n]).map_err(|_|stream_error("upload encryption failed"))?;
+        frame[..CRYPT_BLOCK_OVERHEAD].copy_from_slice(tag.as_slice());frame.truncate(CRYPT_BLOCK_OVERHEAD+n);
+        increment_nonce(&mut self.nonce);self.pending=std::io::Cursor::new(frame);self.pending.read(out)
+    }
+}
+
+/// Verify the count from the sizing pass on the actual encoder pass, and
+/// require an EOF probe even for the empty payload. Errors poison completion.
+struct ExactWireReader{inner:UploadReader,remaining:u64,finished:bool,failed:bool}
+impl Read for ExactWireReader{
+    fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
+        if out.is_empty(){return Ok(0)}if self.failed{return Err(stream_error("wire stream already failed"))}if self.finished{return Ok(0)}
+        let result=(||{
+            let len=(out.len() as u64).min(self.remaining) as usize;
+            let n=if len==0{0}else{self.inner.read(&mut out[..len])?};
+            if n==0&&self.remaining!=0{return Err(stream_error("wire stream shortened"))}
+            self.remaining-=n as u64;
+            if self.remaining==0{let mut probe=[0u8;1];if self.inner.read(&mut probe)?!=0{return Err(stream_error("wire stream grew"))}self.finished=true;}
+            Ok(n)
+        })();if result.is_err(){self.failed=true}result
+    }
+}
+
+#[cfg(test)]
+mod streaming_upload_tests{
+    use super::*;
+    #[test]
+    fn streaming_upload_replay_group_boundaries_are_aligned_and_bounded()->Result<()> {
+        let gib=1024u64.pow(3);let tib=1024*gib;
+        assert_eq!(replay_group_size(0)?,REPLAY_PROOF_GROUP);
+        assert_eq!(replay_group_size(256*gib)?,REPLAY_PROOF_GROUP);
+        assert_eq!(replay_group_size(256*gib+1)?,REPLAY_PROOF_GROUP+CRYPT_BLOCK_DATA_SIZE);
+        let group=replay_group_size(5*tib)?;assert_eq!(group%CRYPT_BLOCK_DATA_SIZE,0);assert!(group<=REPLAY_PROOF_GROUP_MAX);assert!((5*tib).div_ceil(group as u64)<=REPLAY_PROOF_MAX_GROUPS as u64);
+        assert_eq!(replay_group_size(16*tib)?,REPLAY_PROOF_GROUP_MAX);assert!(replay_group_size(16*tib+1).is_err());Ok(())
+    }
+    #[test]
+    fn streaming_upload_wire_matches_legacy_and_creates_no_spool()->Result<()> {
+        let d=tempfile::tempdir()?;let path=d.path().join("source.txt");
+        let mut data=vec![b'X';GZIP_BLOCK_SIZE*2+17];data[10000]=b'Y';
+        std::fs::write(&path,&data)?;let hash=blake3::hash(&data).to_hex().to_string();
+        for (mode,crypt,level) in [(CompressModeV2::Gzip,false,6),(CompressModeV2::Zstd,false,6),(CompressModeV2::Zstd,false,12),(CompressModeV2::Off,true,6),(CompressModeV2::Gzip,true,6),(CompressModeV2::Zstd,true,12)]{
+            let t=TransformV2::new(TransformConfigV2{compress:mode,encrypt:crypt,crypt_password:"synthetic".into(),crypt_password2:None,gzip_level:level})?;
+            let p=path.clone();let plan=t.plan_streaming_upload(Some("source.txt"),data.len() as u64,&hash,move||Ok(File::open(&p)?))?.unwrap();
+            let len=plan.wire_len();let mut reader=plan.start()?;let mut wire=Vec::new();reader.read_to_end(&mut wire)?;assert_eq!(wire.len() as u64,len);
+            let mut probe=[0u8;1];assert_eq!(reader.read(&mut probe)?,0);
+            assert_eq!(t.decode_bytes(&wire)?,data);
+            if !crypt {let (legacy,legacy_len,_)=t.encode_to_temp_adaptive(Some("source.txt"),&path,d.path())?.unwrap();assert_eq!(legacy_len,len);assert_eq!(std::fs::read(legacy.path())?,wire);}
+            assert_eq!(std::fs::read_dir(d.path())?.count(),1);
+        }
+        Ok(())
+    }
+    #[test]
+    fn streaming_upload_same_len_changed_source_never_reaches_success()->Result<()> {
+        let d=tempfile::tempdir()?;let path=d.path().join("source.txt");let data=vec![b'A';GZIP_BLOCK_SIZE+23];
+        std::fs::write(&path,&data)?;let hash=blake3::hash(&data).to_hex().to_string();
+        let t=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Gzip,encrypt:true,crypt_password:"synthetic".into(),crypt_password2:None,gzip_level:6})?;
+        let p=path.clone();let plan=t.plan_streaming_upload(Some("source.txt"),data.len() as u64,&hash,move||Ok(File::open(&p)?))?.unwrap();
+        let mut changed=data;changed[0]=b'B';std::fs::write(&path,changed)?;
+        let mut reader=plan.start()?;assert!(std::io::copy(&mut reader,&mut std::io::sink()).is_err());assert!(reader.read(&mut [0u8;1]).is_err());
+        assert_eq!(std::fs::read_dir(d.path())?.count(),1);Ok(())
+    }
+    #[test]
+    fn streaming_upload_predeclared_wire_identity_and_nonce_guard()->Result<()> {
+        use protocol_digest::Digest;
+        let d=tempfile::tempdir()?;let path=d.path().join("source.txt");let data=vec![b'Q';GZIP_BLOCK_SIZE*2+19];
+        std::fs::write(&path,&data)?;let expected=blake3::hash(&data).to_hex().to_string();
+        let t=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Off,encrypt:true,crypt_password:"synthetic proof".into(),crypt_password2:None,gzip_level:6})?;
+        let make=||{let p=path.clone();t.plan_streaming_upload(Some("source.txt"),data.len() as u64,&expected,move||Ok(File::open(&p)?))};
+        let prepared=make()?.unwrap().prepare_replay(true,true)?;let b3=prepared.wire_blake3();let sha1=prepared.wire_sha1().to_owned();let sha256=prepared.wire_sha256().unwrap().to_owned();let md5=prepared.wire_md5().unwrap().to_owned();
+        let mut wire=Vec::new();prepared.start()?.read_to_end(&mut wire)?;assert_eq!(blake3::hash(&wire),b3);assert_eq!(hex::encode(protocol_digest::Sha1::digest(&wire)),sha1);assert_eq!(hex::encode(protocol_digest::Sha256::digest(&wire)),sha256);assert_eq!(hex::encode(protocol_digest::Md5::digest(&wire)),md5);assert_eq!(t.decode_bytes(&wire)?,data);
+        let prepared=make()?.unwrap().prepare_replay_blake3_only()?;assert!(prepared.0.wire_sha1.is_empty()&&prepared.0.wire_sha256.is_none()&&prepared.0.wire_md5.is_none());let expected=prepared.wire_blake3();let mut wire=Vec::new();prepared.start()?.read_to_end(&mut wire)?;assert_eq!(blake3::hash(&wire),expected);assert_eq!(t.decode_bytes(&wire)?,data);
+        let prepared=make()?.unwrap().prepare_replay(false,false)?;let mut changed=data.clone();changed[REPLAY_PROOF_GROUP+7]=b'Z';std::fs::write(&path,changed)?;
+        let mut reader=prepared.start()?;let mut prefix=Vec::new();assert!(reader.read_to_end(&mut prefix).is_err());
+        // A different second group is rejected before any of its plaintext
+        // gets encrypted with the first pass's nonce schedule.
+        assert!(prefix.len()<=RcloneCrypt::encrypted_size(REPLAY_PROOF_GROUP as u64) as usize);
+        assert_eq!(std::fs::read_dir(d.path())?.count(),1);Ok(())
+    }
+}
+
 impl TransformEngine{
     fn new(compress:CompressModeV2,level:u32,encrypt:bool,password:&str,salt:Option<&str>)->Result<Self>{
         ensure!(valid_compression_level(compress,level),"invalid compression level for {compress:?}");
@@ -1167,6 +1592,38 @@ impl TransformEngine{
         Ok(Self{compress,level,crypt})
     }
     fn active(&self)->bool{self.crypt.is_some()||self.compress!=CompressModeV2::Off}
+    fn encode_reader_known_len<R:Read,W:Write>(&self,input:R,len:u64,output:W)->Result<u64>{
+        if let Some(crypt)=&self.crypt{
+            let mut writer=CryptStreamWriter::new(crypt,output)?;
+            write_known_compression(self.compress,self.level,input,len,&mut writer)?;
+            writer.finish()
+        }else{write_known_compression(self.compress,self.level,input,len,output)}
+    }
+    pub(crate) fn plan_streaming_upload(&self,path:Option<&str>,plain_len:u64,expected:&str,open:StreamOpener)->Result<Option<StreamingUploadPlan>>{
+        self.plan_streaming_upload_mode(path,plain_len,expected,open,true)
+    }
+    fn plan_streaming_upload_mode(&self,path:Option<&str>,plain_len:u64,expected:&str,open:StreamOpener,adaptive:bool)->Result<Option<StreamingUploadPlan>>{
+        if !self.active(){return Ok(None)}
+        let digest=blake3::Hash::from_hex(expected).context("invalid expected upload BLAKE3")?;
+        let mut mode=CompressModeV2::Off;let mut len=plain_len;
+        if self.compress!=CompressModeV2::Off{
+            let f=open()?;ensure!(f.metadata()?.len()==plain_len,"upload source size changed");
+            if !adaptive||should_attempt_compression_for_file(path,&f,plain_len)?{
+                drop(f);
+                let mut reader=stream_compressed(&open,plain_len,digest,self.compress,self.level)?;
+                let compressed=std::io::copy(&mut reader,&mut std::io::sink())?;
+                if !adaptive||(compressed<plain_len&&(compressed as f64)<=plain_len as f64*COMPRESS_MAX_RATIO){mode=self.compress;len=compressed;}
+            }
+        }
+        if mode==CompressModeV2::Off&&self.crypt.is_none(){return Ok(None)}
+        let tag=match (mode,self.crypt.is_some()){
+            (CompressModeV2::Off,true)=>"crypt",(CompressModeV2::Gzip,true)=>"gzip+crypt",(CompressModeV2::Zstd,true)=>"zstd+crypt",
+            (CompressModeV2::Gzip,false)=>"gzip",(CompressModeV2::Zstd,false)=>"zstd",_=>"plain",
+        };
+        let precrypt_len=len;
+        if self.crypt.is_some(){let overhead=len.div_ceil(CRYPT_BLOCK_DATA_SIZE as u64).checked_mul(CRYPT_BLOCK_OVERHEAD as u64).context("encrypted upload size overflow")?;len=len.checked_add(overhead).and_then(|n|n.checked_add(CRYPT_HEADER_SIZE as u64)).context("encrypted upload size overflow")?;}
+        Ok(Some(StreamingUploadPlan{open,plain_len,digest,compression:mode,level:self.level,crypt:self.crypt.clone(),precrypt_len,len,tag}))
+    }
     /// Encrypt-then/after-compress one reader into a writer.
     ///
     /// Order is fixed: compress first, encrypt second. Returns stored bytes.
@@ -1239,10 +1696,11 @@ impl TransformEngine{
     /// Bounded one-object decode for caller-owned private staging, not rclone
     /// two-object layout. Caller first independently validates stored digest
     /// and exact length; all published targets remain outside this method.
-    /// A decrypt+compress path needs an empty caller-owned intermediate File.
-    /// No internally selected temporary directory or anonymous spill is used.
+    /// The legacy optional intermediate must be empty if supplied, but is
+    /// no longer populated. Decrypt+decompress streams authenticated blocks
+    /// directly into the bounded private final destination.
     pub fn decode_reader_bounded<R:Read,W:Write>(
-        &self,input:R,stored_len:u64,output:W,mut intermediate:Option<&mut File>,budget:BoundedDecodeBudget,
+        &self,input:R,stored_len:u64,output:W,intermediate:Option<&mut File>,budget:BoundedDecodeBudget,
     )->Result<u64>{
         budget.validate(stored_len)?;
         let mut stored=ExactStoredReader{input,remaining:stored_len,ended:false};
@@ -1255,23 +1713,11 @@ impl TransformEngine{
                 ensure!(count==bounded.written,"bounded decrypt length mismatch");
                 return Ok(count)
             }
-            let spill=intermediate.take().context("bounded decrypt/decompress requires an owned intermediate file")?;
-            ensure!(spill.metadata()?.len()==0,"bounded transform intermediate must be new and empty");
-            let decrypted={
-                let mut bounded=BoundedOutput::new(payload::Writer::new(spill, 0)?,budget.max_intermediate_bytes.min(available));
-                let n=crypt.decrypt(&mut stored,&mut bounded)?;
-                ensure!(n==bounded.written,"bounded intermediate length mismatch");
-                n
-            };
-            stored.finish()?;
-            ensure!(spill.metadata()?.len()==decrypted,"bounded intermediate length changed");
-            spill.sync_all()?;
-            let remain=available.checked_sub(decrypted).context("bounded transform peak exceeded")?;
-            let mut verified_spill=ExactStoredReader{input:payload::input(spill)?,remaining:decrypted,ended:false};
-            let n=decode_compression_bounded(self.compress,&mut verified_spill,output,
-                budget.max_decoded_bytes.min(remain),budget.max_zstd_window_log)?;
-            verified_spill.finish()?;
-            ensure!(spill.metadata()?.len()==decrypted,"bounded intermediate length changed");
+            if let Some(spill)=intermediate{ensure!(spill.metadata()?.len()==0,"bounded transform intermediate must be new and empty");}
+            let mut decrypted=CryptDecodeReader::new(&mut stored,crypt,budget.max_intermediate_bytes)?;
+            let n=decode_compression_bounded(self.compress,&mut decrypted,output,budget.max_decoded_bytes.min(available),budget.max_zstd_window_log)?;
+            let mut probe=[0u8;1];ensure!(decrypted.read(&mut probe)?==0,"unconsumed decrypted transform data");
+            drop(decrypted);stored.finish()?;
             Ok(n)
         }else{
             let n=decode_compression_bounded(self.compress,&mut stored,output,
@@ -1294,7 +1740,7 @@ impl TransformEngine{
     /// Encode `input` bytes into a new `Vec<u8>` (convenience for small data).
     pub fn encode_bytes(&self, input: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.encode_reader(input, &mut out)?;
+        self.encode_reader_known_len(input,input.len() as u64,&mut out)?;
         Ok(out)
     }
 
@@ -1311,7 +1757,7 @@ impl TransformEngine{
     pub fn encode_file(&self, src: &Path, dst: &Path) -> Result<u64> {
         let input = File::open(src).with_context(|| format!("open transform input {}", src.display()))?;
         let output = File::create(dst).with_context(|| format!("create transform output {}", dst.display()))?;
-        let written = self.encode_reader(payload::input(&input)?, payload::Writer::new(&output, 0)?).with_context(|| format!("encode {} -> {}", src.display(), dst.display()))?;
+        let written = self.encode_reader_known_len(payload::input(&input)?,input.metadata()?.len(),payload::Writer::new(&output, 0)?).with_context(|| format!("encode {} -> {}", src.display(), dst.display()))?;
         output.sync_all().with_context(|| format!("sync transform output {}", dst.display()))?;
         Ok(written)
     }
@@ -1331,7 +1777,7 @@ impl TransformEngine{
     pub fn encode_to_temp(&self, src: &Path, work: &Path) -> Result<(tempfile::NamedTempFile, u64)> {
         let temp = tempfile::NamedTempFile::new_in(work).with_context(|| format!("create transform staging file in {}", work.display()))?;
         let input = File::open(src).with_context(|| format!("open transform input {}", src.display()))?;
-        let written = self.encode_reader(payload::input(&input)?, payload::Writer::new(temp.as_file(), 0)?).with_context(|| format!("transform {}", src.display()))?;
+        let written = self.encode_reader_known_len(payload::input(&input)?,input.metadata()?.len(),payload::Writer::new(temp.as_file(), 0)?).with_context(|| format!("transform {}", src.display()))?;
         temp.as_file().sync_all().context("sync transform staging file")?;
         Ok((temp, written))
     }
@@ -1631,7 +2077,11 @@ pub struct ExpectedLogical{pub len:u64,pub blake3:[u8;32]}
 /// A successful object is still a private temporary file; the caller must use
 /// its verified conditional publication protocol, not blindly replace a file.
 pub struct VerifiedDecoded{stage:tempfile::NamedTempFile,expected:ExpectedLogical}
-impl VerifiedDecoded{pub fn path(&self)->&Path{self.stage.path()}pub fn len(&self)->u64{self.expected.len}pub fn is_empty(&self)->bool{self.expected.len==0}pub fn digest(&self)->[u8;32]{self.expected.blake3}}
+impl VerifiedDecoded{pub fn path(&self)->&Path{self.stage.path()}pub fn len(&self)->u64{self.expected.len}pub fn is_empty(&self)->bool{self.expected.len==0}pub fn digest(&self)->[u8;32]{self.expected.blake3}
+ /// Transfer the owned verified temporary name to a no-copy publisher.
+ /// Caller must revalidate identity, bytes and scope after reopening.
+ pub fn into_temp_path(self)->tempfile::TempPath{self.stage.into_temp_path()}
+}
 struct StageDigest<W>{out:W,hash:blake3::Hasher,md5:Option<protocol_digest::Md5>,total:u64,limit:u64}
 impl<W> StageDigest<W> {
     fn new(out: W, limit: u64, sidecar_md5: &str) -> Self {
@@ -1646,16 +2096,24 @@ impl<W> StageDigest<W> {
         }
     }
 
-    fn verify(&self, expected: ExpectedLogical, meta: &RcloneObjectMetadata) -> Result<[u8; 32]> {
-        let digest = *self.hash.finalize().as_bytes();
-        ensure!(self.total == expected.len && digest == expected.blake3,
-                "logical file length or strong BLAKE3 digest mismatch");
-        if let Some(legacy) = &self.md5 {
+    fn verify_observed(&self, meta: &RcloneObjectMetadata) -> Result<[u8;32]> {
+        let digest=*self.hash.finalize().as_bytes();
+        ensure!(self.total==u64::try_from(meta.size).context("invalid sidecar logical size")?,
+            "logical file length differs from sidecar");
+        meta.validate_digest(Some(&digest))?;
+        if let Some(legacy)=&self.md5{
             use protocol_digest::Digest;
-            let actual = ::hex::encode(legacy.clone().finalize());
-            ensure!(meta.md5.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&actual)),
-                    "rclone pair MD5 mismatch");
+            let actual=::hex::encode(legacy.clone().finalize());
+            ensure!(meta.md5.as_deref().is_some_and(|s|s.eq_ignore_ascii_case(&actual)),"rclone pair MD5 mismatch");
         }
+        // Historical raw/gzip empty MD5 is a structurally verified observed
+        // BLAKE3, NOT an independent authenticated expected digest.
+        Ok(digest)
+    }
+    fn verify(&self, expected: ExpectedLogical, meta: &RcloneObjectMetadata) -> Result<[u8;32]> {
+        let digest=self.verify_observed(meta)?;
+        ensure!(self.total==expected.len&&digest==expected.blake3,
+            "logical file length or strong BLAKE3 digest mismatch");
         Ok(digest)
     }
 }
@@ -1746,7 +2204,7 @@ pub struct StagedRclonePair{
  data:tempfile::NamedTempFile,pub data_name:String,pub metadata_name:String,
  pub metadata:Vec<u8>,pub metadata_struct:RcloneObjectMetadata,pub data_len:u64,pub data_blake3:[u8;32],
 }
-impl StagedRclonePair{pub fn data_path(&self)->&Path{self.data.path()}}
+impl StagedRclonePair{pub fn data_path(&self)->&Path{self.data.path()} pub fn data_file(&self)->&std::fs::File{self.data.as_file()} pub fn disarm_data_cleanup(&mut self){self.data.disable_cleanup(true);} pub fn into_owned_data_temp(self)->tempfile::NamedTempFile{self.data}}
 struct InputDigest<R>{source:R,hash:blake3::Hasher,total:u64,len:u64,expected:Option<[u8;32]>}
 impl<R:Read> Read for InputDigest<R>{
  fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
@@ -1814,6 +2272,58 @@ fn encode_seekable_zstd_to_stage<R:Read,W:Write>(mut input:R,mut out:W,level:u32
 pub fn encode_rclone_pair_to_private_stage<R:Read+std::io::Seek>(name:&str,source:R,expected:ExpectedLogical,mode:CompressMode,level:u32,limits:DecodeStageLimits,stage_dir:&Path)->Result<StagedRclonePair>{encode_rclone_pair_to_private_stage_v2(name,source,expected,mode.into(),level,limits,stage_dir)}
 pub fn encode_rclone_pair_to_private_stage_v2<R:Read+std::io::Seek>(name:&str,source:R,expected:ExpectedLogical,mode:CompressModeV2,level:u32,limits:DecodeStageLimits,stage_dir:&Path)->Result<StagedRclonePair>{encode_rclone_pair_stage_inner(name,source,expected,mode,level,limits,stage_dir,u32::MAX)}
 fn encode_rclone_pair_stage_inner<R:Read+std::io::Seek>(name:&str,mut source:R,expected:ExpectedLogical,mode:CompressModeV2,level:u32,limits:DecodeStageLimits,stage_dir:&Path,zstd_offset_limit:u32)->Result<StagedRclonePair>{
+ encode_rclone_pair_stage_with_factory(name,&mut source,expected,mode,level,limits,stage_dir,zstd_offset_limit,None,|dir|Ok(tempfile::NamedTempFile::new_in(dir)?))
+}
+/// Additive encoder entry for an owner-controlled private generated-output
+/// stage. The SDK's ordinary staged contract and wire format remain unchanged.
+pub fn encode_rclone_pair_to_private_stage_v2_with_factory<R:Read+std::io::Seek,F:FnMut(&Path)->Result<tempfile::NamedTempFile>>(name:&str,source:R,expected:ExpectedLogical,mode:CompressModeV2,level:u32,limits:DecodeStageLimits,stage_dir:&Path,factory:F)->Result<StagedRclonePair>{
+ encode_rclone_pair_stage_with_factory(name,source,expected,mode,level,limits,stage_dir,u32::MAX,None,factory)
+}
+/// Additive private-stage encoder with a streaming rclone crypt output. Data
+/// path, length and digest describe the actual encrypted stored data; pair
+/// names/metadata still describe the inner compatible rclone compress layout.
+pub fn encode_rclone_pair_crypt_to_private_stage_v2_with_factory<R:Read+std::io::Seek,F:FnMut(&Path)->Result<tempfile::NamedTempFile>>(
+    name:&str, source:R, expected:ExpectedLogical, mode:CompressModeV2, level:u32,
+    limits:DecodeStageLimits, stage_dir:&Path, crypt:&RcloneCrypt, factory:F,
+)->Result<StagedRclonePair>{
+    encode_rclone_pair_stage_with_factory(name,source,expected,mode,level,limits,stage_dir,u32::MAX,Some(crypt),factory)
+}
+
+fn encode_pair_attempt<R:Read,W:Write>(reader:&mut InputDigest<R>,out:W,expected:ExpectedLogical,mode:CompressModeV2,
+    level:u32,limits:DecodeStageLimits,zstd_offset_limit:u32)
+    ->Result<(bool,Option<RcloneGzipMetadata>,Option<RcloneZstdMetadata>,u64,[u8;32])>{
+    let mut writer=LimitedStored::new(out,limits.max_stored,mode!=CompressModeV2::Off);
+    let mut representable=true;
+    let (gzip,zstd)=match mode{
+        CompressModeV2::Off=>{std::io::copy(reader,&mut writer)?;(None,None)},
+        CompressModeV2::Gzip=>{let(size,index)=gzip_compress(reader,&mut writer,level)?;ensure!(size==expected.len,"gzip source size changed");
+            (Some(RcloneGzipMetadata{block_size:GZIP_BLOCK_SIZE,size:expected.len as i64,block_data:Some(index)}),None)},
+        CompressModeV2::Zstd=>match encode_seekable_zstd_to_stage(reader,&mut writer,level,limits.max_metadata,zstd_offset_limit)?{
+            Some(index)=>(None,Some(RcloneZstdMetadata{block_size:ZSTD_BLOCK_SIZE,size:expected.len as i64,block_data:Some(index)})),
+            None=>{representable=false;(None,None)}
+        },
+    };
+    writer.flush()?;
+    Ok((representable,gzip,zstd,writer.total,writer.digest(expected)))
+}
+fn write_pair_attempt<R:Read>(reader:&mut InputDigest<R>,stage:&tempfile::NamedTempFile,expected:ExpectedLogical,
+    mode:CompressModeV2,level:u32,limits:DecodeStageLimits,zstd_offset_limit:u32,crypt:Option<&RcloneCrypt>)
+    ->Result<(bool,Option<RcloneGzipMetadata>,Option<RcloneZstdMetadata>,u64,u64,[u8;32],[u8;32])>{
+    if let Some(crypt)=crypt{
+        let mut wire=LimitedStored::new(payload::Writer::new(stage.as_file(),0)?,limits.max_stored,true);
+        let mut enc=CryptStreamWriter::new(crypt,&mut wire)?;
+        let (ok,gzip,zstd,plain_size,plain_hash)=encode_pair_attempt(reader,&mut enc,expected,mode,level,limits,zstd_offset_limit)?;
+        let cipher_size=enc.finish()?;
+        ensure!(cipher_size==wire.total && cipher_size==RcloneCrypt::encrypted_size(plain_size),"encrypted pair extent differs");
+        wire.flush()?;
+        Ok((ok,gzip,zstd,plain_size,wire.total,wire.digest(expected),plain_hash))
+    }else{
+        let (ok,gzip,zstd,size,hash)=encode_pair_attempt(reader,payload::Writer::new(stage.as_file(),0)?,expected,mode,level,limits,zstd_offset_limit)?;
+        Ok((ok,gzip,zstd,size,size,hash,hash))
+    }
+}
+
+fn encode_rclone_pair_stage_with_factory<R:Read+std::io::Seek,F:FnMut(&Path)->Result<tempfile::NamedTempFile>>(name:&str,mut source:R,expected:ExpectedLogical,mode:CompressModeV2,level:u32,limits:DecodeStageLimits,stage_dir:&Path,zstd_offset_limit:u32,crypt:Option<&RcloneCrypt>,mut factory:F)->Result<StagedRclonePair>{
  use std::io::SeekFrom;
  ensure!(!name.is_empty()&&!name.contains(['/', '\\', '\0'])&&expected.len<=limits.max_plain&&expected.len<=i64::MAX as u64,"invalid logical name or resource size");
  ensure!(valid_compression_level(mode,level),"invalid compression level for {mode:?}");
@@ -1824,28 +2334,35 @@ fn encode_rclone_pair_stage_inner<R:Read+std::io::Seek>(name:&str,mut source:R,e
  // size before calling it. For other codecs this is also a metadata budget.
  let blocks=expected.len.div_ceil(GZIP_BLOCK_SIZE as u64).max(1);
  if mode!=CompressModeV2::Off{ensure!(blocks<=limits.max_metadata as u64,"compression metadata exceeds caller limit");}
- let mut stage=tempfile::NamedTempFile::new_in(stage_dir)?;
- let mut reader=InputDigest::new(&mut source,expected);let mut writer=LimitedStored::new(payload::Writer::new(stage.as_file(), 0)?,limits.max_stored,mode!=CompressModeV2::Off);
- let mut representable=true;let (mut gzip,mut zstd)=match mode{
-  CompressModeV2::Off=>{std::io::copy(&mut reader,&mut writer)?;(None,None)},
-  CompressModeV2::Gzip=>{let(size,index)=gzip_compress(&mut reader,&mut writer,level)?;ensure!(size==expected.len,"gzip source size changed");(Some(RcloneGzipMetadata{block_size:GZIP_BLOCK_SIZE,size:expected.len as i64,block_data:Some(index)}),None)},
-  CompressModeV2::Zstd=>{match encode_seekable_zstd_to_stage(&mut reader,&mut writer,level,limits.max_metadata,zstd_offset_limit)?{Some(index)=>(None,Some(RcloneZstdMetadata{block_size:ZSTD_BLOCK_SIZE,size:expected.len as i64,block_data:Some(index)})),None=>{representable=false;(None,None)}}},
- };
- if representable{reader.verify()?;}drop(reader);writer.flush()?;let mut size=writer.total;let mut hash=writer.digest(expected);drop(writer);
- let useful=representable&&mode!=CompressModeV2::Off&&expected.len>0&&(expected.len as f64)/(size.max(1) as f64)>RCLONE_COMPRESS_MIN_RATIO;
- let actual=if useful{match mode{CompressModeV2::Gzip=>RCLONE_COMPRESS_MODE_GZIP,CompressModeV2::Zstd=>RCLONE_COMPRESS_MODE_ZSTD,CompressModeV2::Off=>unreachable!()}}
- else{
-  if mode!=CompressModeV2::Off{
-   // The second read is deliberate: no raw duplicate is kept in memory or on
-   // disk for compressible files, and a changed source cannot be published.
-   source.seek(SeekFrom::Start(0))?;let raw=tempfile::NamedTempFile::new_in(stage_dir)?;
-   let mut fresh=InputDigest::new(&mut source,expected);let mut raw_writer=LimitedStored::new(payload::Writer::new(raw.as_file(), 0)?,limits.max_stored,false);
-   std::io::copy(&mut fresh,&mut raw_writer)?;fresh.verify()?;raw_writer.flush()?;
-   size=raw_writer.total;hash=raw_writer.digest(expected);drop(raw_writer);drop(fresh);stage=raw;
-  }
-  if mode==CompressModeV2::Gzip{gzip=Some(RcloneGzipMetadata{block_size:0,size:0,block_data:None});}
-  if mode==CompressModeV2::Zstd{zstd=Some(RcloneZstdMetadata{block_size:0,size:0,block_data:None});}
-  RCLONE_COMPRESS_MODE_UNCOMPRESSED
+ // Measure the adaptive compressed candidate into a bounded hash sink before
+ // allocating any generated output file. Rewind and write only the chosen
+ // compatible representation; the actual replay must independently match.
+ let measured=if mode!=CompressModeV2::Off{
+    let mut reader=InputDigest::new(&mut source,expected);
+    let attempt=encode_pair_attempt(&mut reader,std::io::sink(),expected,mode,level,limits,zstd_offset_limit)?;
+    if attempt.0{reader.verify()?;}
+    Some(attempt)
+ }else{None};
+ let useful=measured.as_ref().is_some_and(|(ok,_,_,size,_)|*ok&&expected.len>0&&(expected.len as f64)/((*size).max(1) as f64)>RCLONE_COMPRESS_MIN_RATIO);
+ let selected=if useful{mode}else{CompressModeV2::Off};
+ source.seek(SeekFrom::Start(0))?;
+ let stage=factory(stage_dir)?;
+ let mut reader=InputDigest::new(&mut source,expected);
+ let (ok,mut gzip,mut zstd,plain_size,size,hash,plain_hash)=write_pair_attempt(
+    &mut reader,&stage,expected,selected,level,limits,zstd_offset_limit,crypt)?;
+ reader.verify()?;
+ ensure!(ok,"selected pair encoding not representable");
+ if useful{
+    let (_,_,_,want_size,want_hash)=measured.context("missing compression measurement")?;
+    ensure!(plain_size==want_size&&plain_hash==want_hash,"compressed replay changed");
+ }else{
+    if mode==CompressModeV2::Gzip{gzip=Some(RcloneGzipMetadata{block_size:0,size:0,block_data:None});}
+    if mode==CompressModeV2::Zstd{zstd=Some(RcloneZstdMetadata{block_size:0,size:0,block_data:None});}
+ }
+ let actual=match selected{
+    CompressModeV2::Off=>RCLONE_COMPRESS_MODE_UNCOMPRESSED,
+    CompressModeV2::Gzip=>RCLONE_COMPRESS_MODE_GZIP,
+    CompressModeV2::Zstd=>RCLONE_COMPRESS_MODE_ZSTD,
  };
  let meta=RcloneObjectMetadata{mode:actual,size:expected.len as i64,blake3:Some(blake3::Hash::from(expected.blake3).to_hex().to_string()),md5:None,mime_type:mime_guess::from_path(name).first_or_octet_stream().essence_str().to_owned(),gzip,zstd:zstd.map(serde_json::to_value).transpose()?};
  let metadata=serde_json::to_vec(&meta)?;ensure!(metadata.len()<=limits.max_metadata,"rclone sidecar exceeds caller limit");
@@ -1853,6 +2370,59 @@ fn encode_rclone_pair_stage_inner<R:Read+std::io::Seek>(name:&str,mut source:R,e
  Ok(StagedRclonePair{data:stage,data_name,metadata_name:format!("{name}.json"),metadata,metadata_struct:meta,data_len:size,data_blake3:hash})
 }
 
+
+#[cfg(test)]
+mod managed_pair_no_duplicate_tests {
+ use super::*;
+ #[test]
+ fn managed_encrypted_pair_only_one_generated_stage_and_exact_replay() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let body=b"synthetic cloudsync test; no actual user data".repeat(15000);
+    let expected=ExpectedLogical{len:body.len() as u64,blake3:*blake3::hash(&body).as_bytes()};
+    let limits=DecodeStageLimits{max_plain:16*1024*1024,max_stored:16*1024*1024,max_metadata:65536};
+    let key=RcloneCrypt::new("test fixture only",Some("fixture salt"))?;
+    for mode in [CompressModeV2::Gzip,CompressModeV2::Zstd]{
+        let mut creates=0;
+        let pair=encode_rclone_pair_crypt_to_private_stage_v2_with_factory("fixture.bin",std::io::Cursor::new(&body),
+            expected,mode,3,limits,dir.path(),&key,|p|{creates+=1;Ok(tempfile::NamedTempFile::new_in(p)?)})?;
+        assert_eq!(creates,1);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(),1);
+        let encrypted=std::fs::read(pair.data_path())?;
+        assert_eq!(encrypted.len() as u64,pair.data_len);
+        assert_eq!(blake3::hash(&encrypted).as_bytes(),&pair.data_blake3);
+        let mut decoded=Vec::new();
+        let plaintext_bytes=RcloneCrypt::plaintext_size(pair.data_len)?;
+        let dec=key.decrypt_stream(std::io::Cursor::new(&encrypted))?;
+        let (size,hash)=decode_rclone_pair_streaming_with_receipt(&pair.data_name,dec,plaintext_bytes,&pair.metadata,expected,limits,&mut decoded)?;
+        assert_eq!(size,expected.len);assert_eq!(hash,expected.blake3);assert_eq!(decoded,body);
+        drop(pair);assert_eq!(std::fs::read_dir(dir.path())?.count(),0);
+        let plan=plan_new_large_rclone_pair("fixture.bin",std::io::Cursor::new(&body),expected.len,mode,3,limits)?;
+        let mut wire=Vec::new();let count=plan.write_data(std::io::Cursor::new(&body),&mut wire,Some(&key))?;
+        assert_eq!(count,wire.len() as u64);
+        let mut decoded=Vec::new();
+        let (size,hash)=decode_rclone_pair_streaming_with_receipt(&plan.data_name,key.decrypt_stream(std::io::Cursor::new(&wire))?,
+            plan.data_len,&plan.metadata,expected,limits,&mut decoded)?;
+        assert_eq!(size,expected.len);assert_eq!(hash,expected.blake3);assert_eq!(decoded,body);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(),0);
+    }
+    // Incompressible candidate is measured to sink and rejected without
+    // allocating a full compressed candidate file or encrypting it to disk.
+    let mut rng=0x123456789abcdef0u64;let raw=(0..1024*1024).map(|_|{
+        rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;rng as u8
+    }).collect::<Vec<_>>();
+    let raw_expected=ExpectedLogical{len:raw.len() as u64,blake3:*blake3::hash(&raw).as_bytes()};
+    for mode in [CompressModeV2::Gzip,CompressModeV2::Zstd]{
+        let mut creates=0;
+        let pair=encode_rclone_pair_crypt_to_private_stage_v2_with_factory("random.bin",std::io::Cursor::new(&raw),
+            raw_expected,mode,3,limits,dir.path(),&key,|p|{creates+=1;Ok(tempfile::NamedTempFile::new_in(p)?)})?;
+        assert_eq!(creates,1);assert_eq!(pair.metadata_struct.mode,RCLONE_COMPRESS_MODE_UNCOMPRESSED);
+        assert_eq!(pair.data_len,RcloneCrypt::encrypted_size(raw_expected.len));
+        let mut plain=Vec::new();key.decrypt(std::fs::File::open(pair.data_path())?,&mut plain)?;
+        assert_eq!(plain,raw);drop(pair);assert_eq!(std::fs::read_dir(dir.path())?.count(),0);
+    }
+    Ok(())
+ }
+}
 
 #[cfg(test)]
 mod stream_encode_offset_tests{

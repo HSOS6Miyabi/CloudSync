@@ -425,8 +425,7 @@ inline bool create_entity_link_into_workspace(
 //   1. Parent-relative (`Video`) when inside `linkPath.parent_path()`
 //   2. Sync-root-relative (`/kuake_open/Video`) when inside `syncRoot`
 //      (leading `/` ALWAYS means sync root, never OS root)
-//   3. `file:///` URI ONLY when outside `syncRoot` / cross-volume
-//      (e.g. `file:///C:/Users/Kenvix/Downloads`).
+//   3. Native absolute .strma text outside syncRoot.
 inline std::wstring format_strm_target(fs::path const& linkPath, fs::path const& targetPath, fs::path const& syncRoot) {
     std::error_code ec;
     auto resolved = fs::weakly_canonical(targetPath, ec);
@@ -446,9 +445,7 @@ inline std::wstring format_strm_target(fs::path const& linkPath, fs::path const&
             return relToParent;
         return relToRoot.empty() ? L"/" : (L"/" + relToRoot);
     }
-    if (resS.rfind(L"//", 0) == 0) return L"file:" + resS;
-    if (!resS.empty() && resS.front() == L'/') return L"file://" + resS;
-    return L"file:///" + resS;
+    return strip_ext_prefix(resolved.native());
 }
 
 inline bool create_symlink_into_workspace(
@@ -608,8 +605,8 @@ inline bool handle_shell_link_command(
         if (check_existing_entity_link(sourcePath, existing)) {
             std::wstring where = !existing.linkPath.empty() ? existing.linkPath : wide_from_utf8(existing.tag.relPath);
             std::wstring body = zh
-                ? (L"此项目已通过目录链接或硬链接加入同步区：\n" + where + L"\n\n同一份实体只能存在一个实体链接。是否改为创建软链接（.strm 快捷方式）？")
-                : (L"This item is already linked into CloudSync:\n" + where + L"\n\nOnly one entity link is allowed per file or folder. Create a symbolic link (.strm) instead?");
+                ? (L"此项目已通过目录链接或硬链接加入同步区：\n" + where + L"\n\n同一份实体只能存在一个实体链接。是否改为创建软链接（.strm 或 .strma 快捷方式）？")
+                : (L"This item is already linked into CloudSync:\n" + where + L"\n\nOnly one entity link is allowed per file or folder. Create a symbolic link (.strm or .strma) instead?");
             int choice = show_modern_task_dialog(owner, L"CloudSync",
                 zh ? L"该项目已在同步区中" : L"Already linked in CloudSync",
                 body,
@@ -667,8 +664,9 @@ inline bool handle_shell_link_command(
         std::wstring strm;
         if (create_symlink_into_workspace(dest, sourcePath, targetRoot, strm, err)) {
             successOut = true;
-            messageOut = zh ? (L"已创建软链接（云端 .strm 目标：" + strm + L"）。")
-                            : (L"Symbolic link created (cloud .strm target: " + strm + L").");
+            const std::wstring ext = fs::path(strm).is_absolute() ? L".strma" : L".strm";
+            messageOut = zh ? (L"已创建软链接（云端 " + ext + L" 目标：" + strm + L"）。")
+                            : (L"Symbolic link created (cloud " + ext + L" target: " + strm + L").");
         } else {
             messageOut = zh ? (L"创建软链接失败：" + err) : (L"Failed to create symbolic link: " + err);
         }

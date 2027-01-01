@@ -15,7 +15,18 @@ function New-SplitGlyph([int]$Size){
         $graphics.Clear([Drawing.Color]::Transparent)
         $graphics.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias
         $graphics.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-        $graphics.ScaleTransform([single]($scale/24.0),[single]($scale/24.0))
+        if($Size -ge 64){
+            # The reviewed outline's stroke extends .5..23.5 in the
+            # 24-unit viewBox. Original large frames left a whole blank
+            # 1/2/5px edge. Fit that geometry isotropically and keep just
+            # half a raster pixel for its antialiased stroke.
+            $margin=[single](23.0*0.5/($Size-1))
+            $fit=[single]($scale/(23.0+2*$margin))
+            $graphics.ScaleTransform($fit,$fit)
+            $graphics.TranslateTransform([single](-0.5+$margin),[single](-0.5+$margin))
+        }else{
+            $graphics.ScaleTransform([single]($scale/24.0),[single]($scale/24.0))
+        }
         $pen=[Drawing.Pen]::new([Drawing.ColorTranslator]::FromHtml('#627FAD'),[single]2.0)
         $pen.StartCap=[Drawing.Drawing2D.LineCap]::Round
         $pen.EndCap=[Drawing.Drawing2D.LineCap]::Round

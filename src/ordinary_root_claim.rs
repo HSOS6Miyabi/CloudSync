@@ -63,7 +63,12 @@ impl RootClaims{
         for spec in specs{held.push(HeldRoot::acquire(spec)?);}
         // On any error, files in local Vec and current held item drop, releasing
         // only acquired locks. Never unlink a lock file or another owner's data.
-        let claim=Self{held};claim.verify()?;Ok(claim)
+        let claim=Self{held};claim.verify()?;
+        #[cfg(windows)]
+        for h in &claim.held{
+            let _=super::workspace_shell_decoration::decorate_claimed_work(&h.spec.canonical,&h.work,&h.work_id);
+        }
+        Ok(claim)
     }
     pub(crate) fn verify(&self)->Result<()>{for h in &self.held{h.verify()?;}Ok(())}
 }

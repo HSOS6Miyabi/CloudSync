@@ -14,7 +14,8 @@ using cloudsync::shell_activation::Inbox;
 using cloudsync::shell_activation::Outcome;
 using cloudsync::shell_activation::Request;
 using cloudsync::shell_activation::Status;
-struct ChildState { Inbox inbox; HANDLE ack=nullptr, slow=nullptr; std::wstring record; unsigned count=0; };
+struct ChildState { Inbox inbox; HANDLE ack=nullptr, slow=nullptr; std::wstring record; unsigned count=0;
+    Inbox::Target target=Inbox::Target::shell;std::wstring generation; };
 ChildState* active=nullptr;
 constexpr DWORD delay_ms=320;
 
@@ -26,7 +27,13 @@ std::wstring quote(std::wstring const& s){std::wstring r=L"\"";for(auto c:s){if(
 
 LRESULT CALLBACK window_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     if(active&&msg==WM_COPYDATA){
-        auto result=active->inbox.accept(hwnd,reinterpret_cast<COPYDATASTRUCT*>(lp));
+        auto wire=reinterpret_cast<COPYDATASTRUCT*>(lp);
+        if(active->target==Inbox::Target::workspace){
+            auto request=Request::decode(wire);
+            if(!request||request->op!=cloudsync::shell_activation::workspace_entry||
+               request->path!=active->generation)return FALSE;
+        }
+        auto result=active->inbox.accept(hwnd,wire,active->target);
         // Sleep only after Inbox has copied the marshalled payload and posted its drain.
         if(WaitForSingleObject(active->slow,0)==WAIT_OBJECT_0){ResetEvent(active->slow);Sleep(delay_ms);}
         return result;
@@ -46,11 +53,18 @@ LRESULT CALLBACK window_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
 
 std::wstring exe_path(){std::wstring p(32768,L'\0');auto n=GetModuleFileNameW(nullptr,p.data(),static_cast<DWORD>(p.size()));require(n&&n<p.size(),"cannot read executable path");p.resize(n);return p;}
 int child(std::wstring const& profile,std::wstring const& title,std::wstring const& ack_name,
-          std::wstring const& slow_name,std::wstring const& record){
-    ChildState s;s.record=record;s.ack=OpenEventW(EVENT_MODIFY_STATE,FALSE,ack_name.c_str());s.slow=OpenEventW(EVENT_MODIFY_STATE|SYNCHRONIZE,FALSE,slow_name.c_str());if(!s.ack||!s.slow)return 21;active=&s;
-    Sleep(280);WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=window_proc;wc.lpszClassName=cloudsync::shell_activation::host_class;if(!RegisterClassW(&wc))return 22;
+          std::wstring const& slow_name,std::wstring const& record,Inbox::Target target=Inbox::Target::shell,
+          std::wstring generation={}){
+    using namespace cloudsync::shell_activation;
+    ChildState s;s.record=record;s.target=target;s.generation=std::move(generation);
+    s.ack=OpenEventW(EVENT_MODIFY_STATE,FALSE,ack_name.c_str());s.slow=OpenEventW(EVENT_MODIFY_STATE|SYNCHRONIZE,FALSE,slow_name.c_str());if(!s.ack||!s.slow)return 21;active=&s;
+    auto mutexName=L"Local\\CloudSync.EntryFixture."+profile;
+    HANDLE owner=CreateMutexW(nullptr,TRUE,mutexName.c_str());if(!owner||GetLastError()==ERROR_ALREADY_EXISTS)return 24;
+    Sleep(280);WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=window_proc;
+    wc.lpszClassName=target==Inbox::Target::workspace?entry_host_class:target==Inbox::Target::chooser?chooser_host_class:host_class;
+    if(!RegisterClassW(&wc))return 22;
     HWND h=CreateWindowExW(0,wc.lpszClassName,title.c_str(),WS_POPUP,0,0,0,0,nullptr,nullptr,wc.hInstance,nullptr);if(!h)return 23;
-    cloudsync::shell_activation::Ready ready;ready.signal(profile);MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}ready.reset();CloseHandle(s.ack);CloseHandle(s.slow);active=nullptr;return 0;
+    Ready ready;ready.signal(profile);MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}ready.reset();CloseHandle(s.ack);CloseHandle(s.slow);ReleaseMutex(owner);CloseHandle(owner);active=nullptr;return 0;
 }
 std::vector<std::string> records(std::filesystem::path const& p){std::ifstream in(p,std::ios::binary);std::vector<std::string> v;std::string s;while(std::getline(in,s))v.push_back(s);return v;}
 unsigned long long record_op(std::string const& s){auto i=s.find('|');require(i!=s.npos,"bad record");return std::stoull(s.substr(i+1));}
@@ -91,6 +105,55 @@ int parent(){
     require(PostMessageW(host,WM_CLOSE,0,0)!=FALSE,"could not close child host");require(WaitForSingleObject(cleanup.process.hProcess,5000)==WAIT_OBJECT_0,"child did not exit normally");DWORD code=99;require(GetExitCodeProcess(cleanup.process.hProcess,&code)&&code==0,"child returned an error");
     std::cout<<"PASS: isolated cross-process WM_COPYDATA; startup race, "<<count<<" owned deliveries, validation, replies, timeout no-replay\n";return 0;
 }
+int entry_parent(Inbox::Target target){
+    using namespace cloudsync::shell_activation;
+    const auto id=token(),generation=token(),profile=L"entry-fixture-"+id,title=L"CloudSync.EntryFixture."+id;
+    const auto ack_name=L"Local\\CloudSync.EntryFixture.Ack."+id,slow_name=L"Local\\CloudSync.EntryFixture.Slow."+id;
+    const auto dir=std::filesystem::temp_directory_path()/(L"CloudSync-EntryFixture-"+id);require(std::filesystem::create_directory(dir),"private entry fixture folder");
+    const auto record=dir/L"received.txt";ParentCleanup cleanup;cleanup.dir=dir;cleanup.record=record;
+    cleanup.ack=CreateEventW(nullptr,TRUE,FALSE,ack_name.c_str());cleanup.slow=CreateEventW(nullptr,TRUE,FALSE,slow_name.c_str());require(cleanup.ack&&cleanup.slow,"entry events");
+    const auto exe=exe_path();const auto role=target==Inbox::Target::workspace?L"workspace":L"chooser";
+    std::wstring command=quote(exe)+L" --child "+quote(profile)+L" "+quote(title)+L" "+quote(ack_name)+L" "+quote(slow_name)+L" "+quote(record.wstring())+L" "+role+L" "+generation;
+    STARTUPINFOW si{};si.cb=sizeof(si);
+    require(CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&cleanup.process)!=FALSE,"launch private entry host");
+    const auto cls=target==Inbox::Target::workspace?entry_host_class:chooser_host_class;
+    HWND host=await_start(profile,title,cls);cleanup.host=host;
+    require(host!=nullptr&&find(title)==nullptr,"dedicated entry host class");
+    DWORD pid=0;require(GetWindowThreadProcessId(host,&pid)&&pid==cleanup.process.dwProcessId,"exact child host");
+    const auto mutexName=L"Local\\CloudSync.EntryFixture."+profile;
+    HANDLE contender=CreateMutexW(nullptr,TRUE,mutexName.c_str());
+    const bool existing=contender&&GetLastError()==ERROR_ALREADY_EXISTS;
+    if(contender)CloseHandle(contender);
+    require(existing,"single owner mutex won by cold-start host");
+    size_t count=0;
+    auto send=[&](Request req){
+        ResetEvent(cleanup.ack);require(deliver(host,req).accepted(),"entry ack");
+        require(WaitForSingleObject(cleanup.ack,3000)==WAIT_OBJECT_0,"entry drained");
+        auto rows=records(record);require(rows.size()==++count&&record_op(rows.back())==req.op&&record_path(rows.back())==ascii(req.path),"exact entry receipt");
+    };
+    if(target==Inbox::Target::workspace){
+        auto stale=generation;stale[0]=stale[0]==L'0'?L'1':L'0';
+        require(deliver(host,Request{workspace_entry,stale}).status==Status::Refused,"stale same-ID generation not acknowledged");
+        require(deliver(host,Request{chooser_create,L""}).status==Status::Refused,"not a chooser host");
+        send(Request{workspace_entry,generation});
+    }else{
+        require(deliver(host,Request{workspace_entry,generation}).status==Status::Refused,"not a workspace host");
+        send(Request{chooser_manage,L""});send(Request{chooser_create,L""});
+    }
+    require(PostMessageW(host,WM_CLOSE,0,0)!=FALSE,"close entry fixture");
+    require(WaitForSingleObject(cleanup.process.hProcess,5000)==WAIT_OBJECT_0,"natural entry fixture exit");
+    DWORD code=99;require(GetExitCodeProcess(cleanup.process.hProcess,&code)&&code==0,"entry fixture exit code");
+    std::cout<<"PASS: isolated "<<ascii(role)<<" one-owner mutex, exact entry host, "<<count<<" acknowledged activation(s)\n";
+    return 0;
+}
 }
 
-int wmain(int argc,wchar_t** argv){try{if(argc==7&&std::wstring(argv[1])==L"--child")return child(argv[2],argv[3],argv[4],argv[5],argv[6]);if(argc!=1)fail("unexpected arguments");return parent();}catch(std::exception const& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}
+int wmain(int argc,wchar_t** argv){try{
+    if(argc==7&&std::wstring(argv[1])==L"--child")return child(argv[2],argv[3],argv[4],argv[5],argv[6]);
+    if(argc==9&&std::wstring(argv[1])==L"--child")return child(argv[2],argv[3],argv[4],argv[5],argv[6],
+        std::wstring(argv[7])==L"workspace"?Inbox::Target::workspace:Inbox::Target::chooser,argv[8]);
+    if(argc!=1)fail("unexpected arguments");
+    if(parent())return 1;
+    if(entry_parent(Inbox::Target::workspace))return 1;
+    return entry_parent(Inbox::Target::chooser);
+}catch(std::exception const& e){std::cerr<<"FAIL: "<<e.what()<<'\n';return 1;}}

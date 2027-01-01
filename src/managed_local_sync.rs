@@ -82,7 +82,9 @@
  #[derive(Clone,Debug)]struct FileAnchor{path:String,logical_id:String,local_id:Option<String>,digest:String,size:u64}
  #[derive(Clone,Debug,Serialize,Deserialize)]struct Upload{path:String,logical_id:String,proposal:String,expected:u64,content:Snapshot,#[serde(default,skip_serializing_if="Option::is_none")]local_id:Option<String>,#[serde(default,skip_serializing_if="Option::is_none")]recipe:Option<crate::processor_policy::ManagedWriteRecipe>}
  #[derive(Clone,Debug,Serialize,Deserialize)]struct Pending{op:String,path:String,before:Snapshot,after:Snapshot,remote_id:String,#[serde(default,skip_serializing_if="Option::is_none")]acl:Option<AclPending>}
- #[derive(Clone,Debug,Serialize,Deserialize)]struct AclPending{fingerprint:String,original_id:String,stage_id:Option<String>,parent_id:String,#[serde(default)]same_parent:bool}
+ #[derive(Clone,Debug,Serialize,Deserialize)]struct AclPending{fingerprint:String,original_id:String,stage_id:Option<String>,parent_id:String,#[serde(default)]same_parent:bool,#[serde(default,skip_serializing_if="Option::is_none")]history_move:Option<HistoryMovePlan>}
+ #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]enum HistoryMovePhase{Planned,PublishDispatched,NewVerified}
+ #[derive(Clone,Debug,Serialize,Deserialize)]struct HistoryMovePlan{version:u8,phase:HistoryMovePhase,old_full_id:String,stage_full_id:Option<String>,history_parent_id:String,history_parent_acl:String,workspace_parent_acl:String,acl:security::HistoryAclTransition}
  struct IndexDb{root:PathBuf,root_id:String,history_id:String,db:Connection,_lock:std::fs::File,scope_epoch:Option<[u8;16]>}
  #[cfg_attr(test,derive(Clone))]
  #[derive(Default,Debug,Serialize)]pub struct SyncReport{pub uploaded:usize,pub downloaded:usize,pub local_updates:usize,pub adopted:usize,pub local_directories:usize,pub remote_directories:usize,pub conflicts:Vec<String>,pub deferred:Vec<String>,pub conflict_proposals:BTreeMap<String,String>}
@@ -205,8 +207,8 @@
  }
  // A one-shot, exact-path test-only observation seam. Normal builds read the
  // same authorized source, and tests not arming it do the same.
- #[derive(Clone,Copy,PartialEq,Eq)]
- enum ReplacementRenamePhase{Quarantine,Publish,RecoverOriginal}
+ #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+ enum ReplacementRenamePhase{Quarantine,Publish,RecoverOriginal,BeforeOldMove,AfterHistoryAcl,AfterHistoryArchive}
  #[cfg(test)]
  std::thread_local!{
   static FIXTURE_UPLOAD_OBSERVATION:std::cell::RefCell<Option<(String,Seen)>>=std::cell::RefCell::new(None);
@@ -245,6 +247,13 @@
         security::acl_fingerprint(&f.retained)?==a.fingerprint&&security::acl_fingerprint(dest)?==a.fingerprint&&
         identity_path(&f.retained)?==r.after.identity()&&identity_path(dest)?==r.after.identity()&&absent(&f.candidate),
         "fixture same-byte substitution not established");
+   },
+   AckRacePhase::AfterAcquire if a.history_move.is_some()=>{
+    crate::moves::rename_no_replace(dest,&f.retained)?;
+    crate::moves::rename_no_replace(&f.candidate,dest)?;
+    ensure!(security::identity(&f.retained,false)?==f.expected_id&&security::identity(dest,false)?==f.candidate_id&&
+        identity_path(&f.retained)?==r.after.identity()&&identity_path(dest)?==r.after.identity()&&absent(&f.candidate),
+        "fixture shared same-byte substitution not established");
    },
    AckRacePhase::AfterAcquire=>{
     // Use the existing native no-replace operation, not a forced unlock or
@@ -353,20 +362,19 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let local=read_seen(&self.authority,&r.path);let archive=db.archive(r);let missing_archive=fs::symlink_metadata(&archive).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
    if local==Seen::File(r.after.identity()){let _history=self.lock_history(db,r)?;if self.finish_sync(db,&r.path)?{return Ok(true)}}
    if local==Seen::File(r.before.identity()){if !missing_archive{let _history=self.lock_history(db,r)?;}db.clear_pending(&r.path)?;return Ok(true)}
-   if local==Seen::Missing&&!missing_archive{
-    let mut source=self.lock_history(db,r)?;let fingerprint=security::acl_fingerprint_handle(&source)?;let stage=stage_dir(&self.state)?;let copy=stage.path().join("restored.bin");let mut out=if security::acl_is_protected(&source)?{security::create_private_replacement_locked(&source,&copy)?}else{security::open_move_locked(&copy,true)?};if security::acl_fingerprint_handle(&out)?!=fingerprint{security::delete_locked(&out)?;return Ok(false)}let n=std::io::copy(&mut (&mut source).take(r.before.size+1),&mut out)?;out.sync_all()?;ensure!(n==r.before.size&&Self::locked_digest(&mut out,r.before.size)?==r.before.identity(),"archived recovery copy integrity");drop(out);let dest=workspace_target(&self.authority,&r.path,true)?;self.authority.work_ok()?;fs::hard_link(&copy,&dest)?;drop(stage);let mut restored=security::private_archive_locked(&dest)?;ensure!(security::acl_fingerprint_handle(&restored)?==fingerprint&&Self::locked_digest(&mut restored,r.before.size)?==r.before.identity(),"restored history identity changed");drop(restored);db.clear_pending(&r.path)?;return Ok(true)
-   }Ok(false)
+   // Legacy archive is evidence only; missing target remains HOLD.
+   Ok(false)
   }
-  fn remote_replace(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str)->Result<bool>{
-   ensure!(read_seen(&self.authority,path)==Seen::File(old.clone()),"local file changed before replacement");let stage=stage_dir(&self.state)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
-   let value=object.read_current(remote_id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
-   ensure!(value.len()==new.size&&blake3::Hash::from_bytes(value.digest()).to_hex().as_str()==new.digest,"remote file changed before replacement");
-   let source=managed_decoded_source(&stage,&value)?;source.check_binding()?;self.remote_replace_inherited(db,path,old,new,remote_id,source.path(),false)
-  }
+   fn remote_replace(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str)->Result<bool>{
+    ensure!(read_seen(&self.authority,path)==Seen::File(old.clone()),"local file changed before replacement");let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+    self.remote_replace_from(db,path,old,new,remote_id,false,|output|{
+      let value=object.read_current_into(remote_id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),output)?;
+      ensure!(value.len==new.size&&blake3::Hash::from_bytes(value.blake3).to_hex().as_str()==new.digest,"remote file changed before replacement");Ok(())
+    })
+   }
   fn inherited_paths(&self,_db:&IndexDb,r:&Pending)->Result<(PathBuf,PathBuf,PathBuf)>{self.authority.work_ok()?;ensure!(valid_path(&r.path)&&!reserved(&r.path),"unsafe replacement path");let parts:Vec<_>=r.path.split('/').collect();let mut dest=self.profile.workspace.clone();for part in &parts[..parts.len()-1]{dest.push(part);security::ordinary(&dest,true)?;safe_workspace_canonical(&self.authority,&dest)?;}dest.push(parts.last().context("replacement leaf")?);let parent=dest.parent().context("replacement parent")?;let a=r.acl.as_ref().context("missing ACL transaction")?;ensure!(a.same_parent,"older ACL transaction retained for explicit recovery");ensure!(security::identity(parent,true)?==a.parent_id,"replacement parent changed");let stage=parent.join(format!(".cloudsync-managed-stage-{}.tmp",r.op));let quarantine=parent.join(format!(".cloudsync-managed-quarantine-{}.tmp",r.op));Ok((dest,stage,quarantine))}
   fn locked_digest(f:&mut std::fs::File,max:u64)->Result<Identity>{use std::io::{Seek,SeekFrom};f.seek(SeekFrom::Start(0))?;let mut h=blake3::Hasher::new();let mut n=0;let mut buf=[0u8;65536];loop{let k=f.read(&mut buf)?;if k==0{break}n+=k as u64;ensure!(n<=max,"locked size bound");h.update(&buf[..k]);}Ok(Identity{digest:h.finalize().to_hex().to_string(),size:n})}
   fn lock_history(&self,db:&IndexDb,r:&Pending)->Result<std::fs::File>{use std::io::{Seek,SeekFrom};db.check_history_dirs()?;let mut file=security::private_archive_locked(&db.archive(r))?;db.check_history_dirs()?;ensure!(Self::locked_digest(&mut file,r.before.size)?==r.before.identity(),"history integrity mismatch");file.seek(SeekFrom::Start(0))?;Ok(file)}
-  fn verified_history(&self,db:&IndexDb,r:&Pending,old:&mut std::fs::File)->Result<()>{use std::io::{Seek,SeekFrom};let archive=db.archive(r);let private=stage_dir(&self.state)?;let copy=private.path().join("history-copy");let mut out=security::create_managed_history_copy_child(&copy)?;let copied_id=security::locked_id(&out)?;old.seek(SeekFrom::Start(0))?;let n=std::io::copy(&mut old.take(r.before.size+1),&mut out)?;out.sync_all()?;ensure!(n==r.before.size&&Self::locked_digest(&mut out,r.before.size)?==r.before.identity()&&security::locked_id(&out)?==copied_id,"private history copy mismatch");security::private_file_locked(&out)?;db.check_history_dirs()?;let _parent=security::hold_managed_operation_directory(archive.parent().context("history parent")?)?;db.check_history_dirs()?;security::rename_locked(&out,&archive)?;security::private_file_locked(&out)?;ensure!(security::locked_id(&out)?==copied_id,"private history publication identity changed");drop(out);drop(private);let history=self.lock_history(db,r)?;ensure!(security::locked_id(&history)?==copied_id,"private history reopened identity changed");Ok(())}
   fn check_locked(f:&mut std::fs::File,id:&str,acl:&str,content:&Snapshot)->Result<()>{ensure!(security::locked_id(f)?==id&&security::acl_fingerprint_handle(f)?==acl&&Self::locked_digest(f,content.size)?==content.identity(),"locked replacement identity mismatch");Ok(())}
   fn ack_parent(&self,r:&Pending,dest:&Path)->Result<security::ReplacementAckParentLease>{
    let a=r.acl.as_ref().context("ACL transaction")?;
@@ -374,7 +382,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    security::ReplacementAckParentLease::open(&self.authority.workspace,&self.authority.workspace_id,dest,&a.parent_id)
   }
   fn complete_acl_pending(&self,db:&mut IndexDb,r:&Pending,parents:security::ReplacementAckParentLease,
-      mut next:std::fs::File,history:std::fs::File,mut old:Option<std::fs::File>)->Result<bool>{
+      source:&crate::upload_source::StableUploadSource,mut next:std::fs::File,history:std::fs::File,mut old:Option<std::fs::File>)->Result<bool>{
    let a=r.acl.as_ref().context("ACL transaction")?;
    let id=a.stage_id.as_deref().context("stage identity")?;
    let(dest,stage,quarantine)=self.inherited_paths(db,r)?;
@@ -389,6 +397,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
     parents.verify_leaf(&dest,&next)?;Self::check_locked(&mut next,id,&a.fingerprint,&r.after)?;
    }
    history_parents.verify_leaf(&archive,&history)?;
+   source.verify_unchanged()?;
    ensure!(fs::symlink_metadata(&stage).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unexpected surviving stage");
    if let Some(file)=old.as_mut(){
     parents.verify_leaf(&quarantine,file)?;
@@ -400,32 +409,190 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    self.authority.work_ok()?;db.check_history_dirs()?;
    parents.verify_leaf(&dest,&next)?;
    history_parents.verify_leaf(&archive,&history)?;
+   source.verify_unchanged()?;
    // Recheck identity/ACL after cleanup, while both content handles and all
    // narrow ancestor handles remain alive through the exact baseline commit.
    require_ack_identity(id,&a.fingerprint,&security::locked_id(&next)?,&security::acl_fingerprint_handle(&next)?)?;
    db.save(&r.path,Some((&r.remote_id,&r.after.identity(),id)))?;
    drop(next);drop(history);drop(parents);drop(history_parents);Ok(true)
   }
-  fn recover_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;let(dest,stage,quarantine)=self.inherited_paths(db,r)?;let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+  fn recover_acl_pending(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{let a=r.acl.as_ref().context("ACL transaction")?;if a.history_move.is_some(){return self.recover_history_move(db,r)}let(dest,stage,quarantine)=self.inherited_paths(db,r)?;let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
    let old_at_dest=if missing(&dest){false}else{security::identity(&dest,false).is_ok_and(|id|id==a.original_id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.before.identity())};
    let new_at_dest=if let Some(id)=a.stage_id.as_deref(){!missing(&dest)&&security::identity(&dest,false).is_ok_and(|x|x==id)&&security::acl_fingerprint(&dest).is_ok_and(|x|x==a.fingerprint)&&identity_path(&dest).is_ok_and(|x|x==r.after.identity())}else{false};
    if new_at_dest{ensure!(missing(&stage),"unexpected surviving stage");
     #[cfg(test)] fixture_held_ack_race(AckRacePhase::BeforeAcquire,r,&dest)?;
-    let parents=self.ack_parent(r,&dest)?;let next=parents.open_recovery_leaf(&dest)?;let history=self.lock_history(db,r)?;let old=if missing(&quarantine){None}else{Some(security::open_move_locked(&quarantine,false)?)};return self.complete_acl_pending(db,r,parents,next,history,old)}
+    let parents=self.ack_parent(r,&dest)?;let source=crate::upload_source::StableUploadSource::open(&dest)?;let next=source.open_reader()?;parents.verify_leaf(&dest,&next)?;source.verify_unchanged()?;let history=self.lock_history(db,r)?;let old=if missing(&quarantine){None}else{Some(security::open_move_locked(&quarantine,false)?)};return self.complete_acl_pending(db,r,parents,&source,next,history,old)}
    if missing(&dest)&&!missing(&quarantine){let mut old=security::open_move_locked(&quarantine,false)?;Self::check_locked(&mut old,&a.original_id,&a.fingerprint,&r.before)?;self.authority.work_ok()?;replacement_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&dest)?;drop(old);}else if !old_at_dest||!missing(&quarantine){return Ok(false)}
    if !missing(&stage){let Some(id)=a.stage_id.as_deref()else{return Ok(false)};let mut file=security::open_move_locked(&stage,false)?;if Self::check_locked(&mut file,id,&a.fingerprint,&r.after).is_err(){return Ok(false)}security::delete_locked(&file)?;drop(file);}
    db.clear_pending(&r.path)?;Ok(true)
   }
-  fn remote_replace_inherited(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str,source_path:&Path,stop_after_move:bool)->Result<bool>{security::private_file(source_path)?;let dest=workspace_target(&self.authority,path,false)?;let private_original=security::private_file(&dest).is_ok();let mut original=security::open_move_locked(&dest,false)?;let original_id=security::locked_id(&original)?;let fingerprint=security::acl_fingerprint_handle(&original)?;ensure!(Self::locked_digest(&mut original,old.size)?==*old,"original changed before replacement");let parent_id=security::identity(dest.parent().context("replacement parent")?,true)?;
-   let mut r=Pending{op:random_id()?,path:path.to_owned(),before:old.clone().into(),after:new.clone().into(),remote_id:remote_id.to_owned(),acl:Some(AclPending{fingerprint,original_id,stage_id:None,parent_id,same_parent:true})};let(dest,stage,quarantine)=self.inherited_paths(db,&r)?;ensure!(!stage.exists()&&!quarantine.exists(),"replacement namespace collision");db.save_pending(&r)?;
-   // Protected private siblings use the exact source descriptor; unprotected
-   // siblings inherit from the same parent. Both are locked, empty, and must
-   // match the original fingerprint before any verified bytes are copied.
-   let mut next=if private_original&&security::acl_is_protected(&original)?{security::create_private_replacement_locked(&original,&stage)?}else{security::open_move_locked(&stage,true)?};let prior=r.clone();let a=r.acl.as_mut().context("ACL transaction")?;if security::acl_fingerprint_handle(&next)?!=a.fingerprint{security::delete_locked(&next)?;drop(next);db.clear_pending(path)?;return Ok(false)}a.stage_id=Some(security::locked_id(&next)?);db.update_pending(&prior,&r)?;self.verified_history(db,&r,&mut original)?;
-   let src=security::open_regular_read(source_path)?;let n=std::io::copy(&mut src.take(new.size+1),&mut next)?;next.sync_all()?;ensure!(n==new.size,"replacement length mismatch");let a=r.acl.as_ref().context("ACL transaction")?;Self::check_locked(&mut next,a.stage_id.as_deref().context("stage id")?,&a.fingerprint,&r.after)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;let _=self.inherited_paths(db,&r)?;self.authority.work_ok()?;replacement_rename(path,ReplacementRenamePhase::Quarantine,&original,&quarantine)?;Self::check_locked(&mut original,&a.original_id,&a.fingerprint,&r.before)?;
+   #[cfg(test)] fn remote_replace_inherited(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str,source_path:&Path,stop_after_move:bool)->Result<bool>{security::private_file(source_path)?;self.remote_replace_from(db,path,old,new,remote_id,stop_after_move,|next|{let src=security::open_regular_read(source_path)?;let n=std::io::copy(&mut src.take(new.size+1),next)?;ensure!(n==new.size,"replacement length mismatch");Ok(())})}
+  #[cfg(test)]
+  fn fixture_history_phase(path:&str,phase:ReplacementRenamePhase)->Result<()>{
+   if FIXTURE_POST_RENAME_UNKNOWN.with(|slot|{let mut v=slot.borrow_mut();if v.as_ref().is_some_and(|(p,x)|p==path&&*x==phase){v.take();true}else{false}}){return Err(anyhow::Error::new(security::LockedRenameIssue::PostconditionUnconfirmed).context(format!("fixture history move interruption at {:?}",phase)))}
+   Ok(())
+  }
+  fn history_check(f:&mut std::fs::File,id:&str,full:&str,acl:&str,content:&Snapshot)->Result<()>{
+   ensure!(security::full_file_identity_handle(f)?==full,"history full identity mismatch");
+   Self::check_locked(f,id,acl,content)?;
+   ensure!(security::full_file_identity_handle(f)?==full,"history full identity changed");Ok(())
+  }
+  fn history_parent(path:&Path,id:&str,acl:&str)->Result<std::fs::File>{
+   let p=path.parent().context("history parent")?;
+   let f=security::wps_replace_directory_lease(p)?;
+   ensure!(security::identity(p,true)?==id&&security::wps_replace_directory_acl(&f)?==acl,"history parent changed");Ok(f)
+  }
+  fn history_rename(&self,path:&str,phase:ReplacementRenamePhase,f:&std::fs::File,to:&Path,parent:&std::fs::File,id:&str,full:&str,acl:&str,parent_id:&str,parent_acl:&str)->Result<()>{
+   ensure!(security::full_file_identity_handle(f)?==full,"history native generation changed");
+   self.authority.work_ok()?;
+   security::rename_into_verified_directory(f,parent,to.file_name().context("history leaf")?,id,acl,parent_id,Some(parent_acl))?;
+   security::locked_path_matches(f,to)?;
+   ensure!(security::full_file_identity_handle(f)?==full&&security::identity(to.parent().context("history parent")?,true)?==parent_id,"history rename postcondition unconfirmed");
+   #[cfg(test)] if FIXTURE_POST_RENAME_UNKNOWN.with(|slot|{let mut v=slot.borrow_mut();if v.as_ref().is_some_and(|(p,x)|p==path&&*x==phase){v.take();true}else{false}}){return Err(anyhow::Error::new(security::LockedRenameIssue::PostconditionUnconfirmed).context("fixture after verified rename"))}
+   let _=(path,phase);Ok(())
+  }
+  fn history_plan<'a>(r:&'a Pending,db:&IndexDb)->Result<(&'a AclPending,&'a HistoryMovePlan)>{
+   let a=r.acl.as_ref().context("history pending ACL")?;
+   let h=a.history_move.as_ref().context("history plan missing")?;
+   let valid_full=|s:&str|s.split_once(':').is_some_and(|(v,i)|v.len()==16&&i.len()==32&&v.bytes().chain(i.bytes()).all(|x|x.is_ascii_digit()||matches!(x,b'a'..=b'f')));
+   ensure!(h.version==1&&h.history_parent_id==db.history_id&&h.acl.original_acl==a.fingerprint&&valid_full(&h.old_full_id)&&h.stage_full_id.as_deref().is_none_or(valid_full)&&a.stage_id.is_some()==h.stage_full_id.is_some()&&h.stage_full_id.as_deref()!=Some(h.old_full_id.as_str()),"invalid history plan");
+   Ok((a,h))
+  }
+  fn complete_history_move(&self,db:&mut IndexDb,r:&Pending,source:&crate::upload_source::StableUploadSource,mut next:std::fs::File,mut old:Option<std::fs::File>)->Result<bool>{
+   let(a,h)=Self::history_plan(r,db)?;
+   ensure!(h.phase!=HistoryMovePhase::Planned,"new publication not dispatched");
+   let(dest,stage,quarantine)=self.inherited_paths(db,r)?;
+   let archive=db.archive(r);
+   let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+   ensure!(missing(&stage),"unexpected surviving stage");
+   let parents=self.ack_parent(r,&dest)?;
+   let history_parents=security::ReplacementAckParentLease::open(&db.root,&db.root_id,&archive,&db.history_id)?;
+   let history_parent=Self::history_parent(&archive,&h.history_parent_id,&h.history_parent_acl)?;
+   let id=a.stage_id.as_deref().context("stage id")?;
+   let full=h.stage_full_id.as_deref().context("native stage id")?;
+   parents.verify_leaf(&dest,&next)?;Self::history_check(&mut next,id,full,&a.fingerprint,&r.after)?;
+   #[cfg(test)] if fixture_held_ack_race(AckRacePhase::AfterAcquire,r,&dest)?{parents.verify_leaf(&dest,&next)?;Self::history_check(&mut next,id,full,&a.fingerprint,&r.after)?;}
+   source.verify_unchanged()?;
+   // New verified durable BEFORE changing the old DACL.
+   let mut current=r.clone();
+   if h.phase==HistoryMovePhase::PublishDispatched{
+    current.acl.as_mut().unwrap().history_move.as_mut().unwrap().phase=HistoryMovePhase::NewVerified;
+    db.update_pending(r,&current)?;
+   }
+   let mut history=if missing(&archive){
+    let mut f=match old.take(){Some(f)=>f,None=>security::open_history_move_file(&quarantine)?};
+    parents.verify_leaf(&quarantine,&f)?;
+    let acl=security::acl_fingerprint_handle(&f)?;
+    ensure!(acl==h.acl.original_acl||acl==h.acl.archive_acl,"quarantine ACL changed");
+    Self::history_check(&mut f,&a.original_id,&h.old_full_id,&acl,&r.before)?;
+    parents.verify_leaf(&dest,&next)?;Self::history_check(&mut next,id,full,&a.fingerprint,&r.after)?;
+    source.verify_unchanged()?;
+    let old_gate=cloudsync_transfer_io::source::StableSource::open(&quarantine)?;old_gate.verify_unchanged()?;drop(old_gate);
+    security::history_acl_apply(&f,&h.acl)?;
+    #[cfg(test)] Self::fixture_history_phase(&r.path,ReplacementRenamePhase::AfterHistoryAcl)?;
+    Self::history_check(&mut f,&a.original_id,&h.old_full_id,&h.acl.archive_acl,&r.before)?;
+    db.check_history_dirs()?;
+    security::rename_into_verified_directory(&f,&history_parent,archive.file_name().context("history leaf")?,&a.original_id,&h.acl.archive_acl,&h.history_parent_id,Some(&h.history_parent_acl))?;
+    #[cfg(test)] Self::fixture_history_phase(&r.path,ReplacementRenamePhase::AfterHistoryArchive)?;
+    f
+   }else{
+    ensure!(old.is_none()&&missing(&quarantine),"archive collision or surviving quarantine");
+    security::open_history_move_file(&archive)?
+   };
+   history_parents.verify_leaf(&archive,&history)?;
+   let archive_generation=cloudsync_transfer_io::source::StableSource::open(&archive)?;
+   security::history_acl_verify(&history,&h.acl)?;
+   Self::history_check(&mut history,&a.original_id,&h.old_full_id,&h.acl.archive_acl,&r.before)?;
+   ensure!(missing(&quarantine)&&missing(&stage),"history move cleanup unconfirmed");
+   db.check_history_dirs()?;self.authority.work_ok()?;
+   parents.verify_leaf(&dest,&next)?;Self::history_check(&mut next,id,full,&a.fingerprint,&r.after)?;
+   history_parents.verify_leaf(&archive,&history)?;
+   source.verify_unchanged()?;archive_generation.verify_unchanged()?;db.save(&r.path,Some((&r.remote_id,&r.after.identity(),id)))?;Ok(true)
+  }
+  fn recover_history_move(&self,db:&mut IndexDb,r:&Pending)->Result<bool>{
+   let(a,h)=Self::history_plan(r,db)?;
+   let(dest,stage,quarantine)=self.inherited_paths(db,r)?;
+   let archive=db.archive(r);
+   let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+   db.check_history_dirs()?;
+   if h.phase!=HistoryMovePhase::Planned{
+    if missing(&dest)||!missing(&stage){return Ok(false)}
+    #[cfg(test)] fixture_held_ack_race(AckRacePhase::BeforeAcquire,r,&dest)?;
+    let source=crate::upload_source::StableUploadSource::open(&dest)?;
+    let next=source.open_reader()?;source.verify_unchanged()?;
+    return self.complete_history_move(db,r,&source,next,None)
+   }
+   ensure!(missing(&archive),"undispatched history archive collision");
+   let parent=Self::history_parent(&dest,&a.parent_id,&h.workspace_parent_acl)?;
+   let parents=self.ack_parent(r,&dest)?;
+   if missing(&dest)&&!missing(&quarantine){
+    let mut old=security::open_history_move_file(&quarantine)?;
+    parents.verify_leaf(&quarantine,&old)?;
+    Self::history_check(&mut old,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
+    self.history_rename(&r.path,ReplacementRenamePhase::RecoverOriginal,&old,&dest,&parent,&a.original_id,&h.old_full_id,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+   }else if !missing(&dest)&&missing(&quarantine){
+    let stable=crate::upload_source::StableUploadSource::open(&dest)?;
+    let mut old=stable.open_reader()?;
+    Self::history_check(&mut old,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
+    stable.verify_unchanged()?;
+   }else{return Ok(false)}
+   if !missing(&stage){
+    let mut f=security::open_move_locked(&stage,false)?;
+    Self::history_check(&mut f,a.stage_id.as_deref().context("stage id")?,h.stage_full_id.as_deref().context("stage native id")?,&a.fingerprint,&r.after)?;
+    security::delete_locked(&f)?;drop(f);
+   }
+   ensure!(missing(&stage)&&missing(&quarantine),"rollback cleanup unconfirmed");
+   db.clear_pending(&r.path)?;Ok(true)
+  }
+  fn remote_replace_from(&self,db:&mut IndexDb,path:&str,old:&Identity,new:&Identity,remote_id:&str,stop_after_move:bool,write_next:impl FnOnce(&mut std::fs::File)->Result<()>)->Result<bool>{
+   let dest=workspace_target(&self.authority,path,false)?;
+   let stable=crate::upload_source::StableUploadSource::open(&dest)?;
+   let private_original=security::private_file(&dest).is_ok();
+   let mut original=security::open_history_move_file(&dest)?;
+   let original_id=security::locked_id(&original)?;
+   let old_full_id=security::full_file_identity_handle(&original)?;
+   let acl=security::history_acl_plan(&original)?;
+   let fingerprint=acl.original_acl.clone();
+   ensure!(Self::locked_digest(&mut original,old.size)?==*old,"original changed before replacement");
+   stable.verify_unchanged()?;
+   let parent_path=dest.parent().context("replacement parent")?;
+   let parent_id=security::identity(parent_path,true)?;
+   let workspace_parent_acl=security::wps_replace_directory_acl(&security::wps_replace_directory_lease(parent_path)?)?;
+   db.check_history_dirs()?;
+   let history_parent_acl=security::wps_replace_directory_acl(&security::wps_replace_directory_lease(&db.root.join("history"))?)?;
+   ensure!(original_id.split(':').next()==db.history_id.split(':').next(),"history must remain on same volume");
+   let mut r=Pending{op:random_id()?,path:path.to_owned(),before:old.clone().into(),after:new.clone().into(),remote_id:remote_id.to_owned(),acl:Some(AclPending{fingerprint,original_id,stage_id:None,parent_id,same_parent:true,history_move:Some(HistoryMovePlan{version:1,phase:HistoryMovePhase::Planned,old_full_id,stage_full_id:None,history_parent_id:db.history_id.clone(),history_parent_acl,workspace_parent_acl,acl})})};
+   let(dest,stage,quarantine)=self.inherited_paths(db,&r)?;
+   let missing=|p:&Path|fs::symlink_metadata(p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound);
+   ensure!(missing(&stage)&&missing(&quarantine)&&missing(&db.archive(&r)),"history namespace collision");
+   db.save_pending(&r)?;
+   let mut next=if private_original&&security::acl_is_protected(&original)?{security::create_private_replacement_locked(&original,&stage)?}else{security::open_move_locked(&stage,true)?};
+   let prior=r.clone();let a=r.acl.as_mut().context("ACL transaction")?;
+   if security::acl_fingerprint_handle(&next)?!=a.fingerprint{security::delete_locked(&next)?;drop(next);db.clear_pending(path)?;return Ok(false)}
+   a.stage_id=Some(security::locked_id(&next)?);a.history_move.as_mut().unwrap().stage_full_id=Some(security::full_file_identity_handle(&next)?);
+   db.update_pending(&prior,&r)?;
+   drop(original);drop(stable);write_next(&mut next)?;next.sync_all()?;
+   let(a,h)=Self::history_plan(&r,db)?;
+   Self::history_check(&mut next,a.stage_id.as_deref().context("stage id")?,h.stage_full_id.as_deref().context("stage native id")?,&a.fingerprint,&r.after)?;
+   let stable=crate::upload_source::StableUploadSource::open(&dest)?;
+   let mut original=security::open_history_move_file(&dest)?;
+   Self::history_check(&mut original,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
+   let parent=Self::history_parent(&dest,&a.parent_id,&h.workspace_parent_acl)?;
+   let parents=self.ack_parent(&r,&dest)?;
+   parents.verify_leaf(&dest,&original)?;parents.verify_leaf(&stage,&next)?;
+   db.check_history_dirs()?;ensure!(missing(&db.archive(&r))&&missing(&quarantine),"history namespace changed");
+   stable.verify_unchanged()?;
+   #[cfg(test)] Self::fixture_history_phase(path,ReplacementRenamePhase::BeforeOldMove)?;
+   self.history_rename(path,ReplacementRenamePhase::Quarantine,&original,&quarantine,&parent,&a.original_id,&h.old_full_id,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+   drop(stable);Self::history_check(&mut original,&a.original_id,&h.old_full_id,&a.fingerprint,&r.before)?;
    if stop_after_move{return Ok(false)}
-   replacement_rename(path,ReplacementRenamePhase::Publish,&next,&dest)?;
-   let parents=self.ack_parent(&r,&dest)?;let history=self.lock_history(db,&r)?;self.complete_acl_pending(db,&r,parents,next,history,Some(original))
+   let prior=r.clone();r.acl.as_mut().unwrap().history_move.as_mut().unwrap().phase=HistoryMovePhase::PublishDispatched;
+   db.update_pending(&prior,&r)?;
+   let(a,h)=Self::history_plan(&r,db)?;
+   self.history_rename(path,ReplacementRenamePhase::Publish,&next,&dest,&parent,a.stage_id.as_deref().context("stage id")?,h.stage_full_id.as_deref().context("stage native id")?,&a.fingerprint,&a.parent_id,&h.workspace_parent_acl)?;
+   // Exclusive stage handle ceases as soon as user-visible publication succeeds.
+   drop(next);let source=crate::upload_source::StableUploadSource::open(&dest)?;let next=source.open_reader()?;
+   self.complete_history_move(db,&r,&source,next,Some(original))
   }
   fn try_upload(&self,r:&Upload,fence:Option<&dyn Fn()->Result<()>>)->Result<Option<PutOutcome>>{
    if let Some(check)=fence{check()?;}
@@ -441,7 +608,9 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(r.recipe.is_some(),"legacy pending upload has no frozen recipe or exact candidate; retain outbox");
    if !pending_source_matches(r,upload_observation(&self.authority,&r.path),||upload_identity(self,&r.path))?{return Ok(None)}
    let source=workspace_target(&self.authority,&r.path,false)?;
-   let prep=streaming_object::prepare_stream_at_level(p.public.binding.clone(),&r.path,security::open_regular_read(&source)?,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
+   let source=crate::upload_source::StableUploadSource::open(&source)?;
+   let wire_dir=if recipe.requested==crate::logical_object::StreamMode::Raw&&!recipe.content_crypt{stage.path().to_owned()}else{object.catalog_wire_stage_dir(&r.logical_id,&r.path,&r.proposal,limits().max_stored)?};
+   let prep=streaming_object::prepare_stream_from_stable_source(p.public.binding.clone(),&r.path,source,content,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),&wire_dir,recipe.compression_level)?;
    if let Some(check)=fence{check()?;}
    Ok(Some(object.put_catalog(r.expected,&r.logical_id,&r.path,&r.proposal,&prep,content_key,&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?))
   }
@@ -742,7 +911,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      fence(&db)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
      let decoded=object.read_current(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
      ensure!(decoded.len()==admitted.size&&blake3::Hash::from_bytes(decoded.digest()).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");
-     let mut held=None;{let check=||fence(&db);materialize_inner(&self.authority,path,&decoded,&stage,Some(&check),Some(&mut held))?;}
+     let mut held=None;{let check=||fence(&db);materialize_inner(&self.authority,path,decoded,&stage,Some(&check),Some(&mut held))?;}
      let held=held.context("selected download publication identity unknown; inspect, no replay")?;ensure!(local_id_for(self,path,false)?==held,"selected download published identity changed");
      *published.borrow_mut()=Some(held.clone());fence(&db)?;
      let expected=remote_identity(&admitted);ensure!(read_seen(&self.authority,path)==Seen::File(expected.clone())&&local_id_for(self,path,false)?==held,"selected download published identity/content changed; retain file, no replay");fence(&db)?;
@@ -858,7 +1027,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      }
    }else{None};
    for(r,status)in db.uploads()?{blocked.insert(key(&r.path));if status=="conflict"{if self.finish_sync(&mut db,&r.path)?{db.clear_upload(&r)?;report.adopted+=1}else{report.conflicts.push(r.path.clone());report.conflict_proposals.insert(r.path.clone(),r.proposal.clone());}}else if self.process_upload(&mut db,&r,&mut report).is_err(){report.deferred.push(r.path.clone());}}
-   for r in db.pendings()?{match self.recover_pending(&mut db,&r){Ok(true)=>{},Err(e) if e.downcast_ref::<security::LockedRenameIssue>().is_some()=>{blocked.insert(key(&r.path));report.deferred.push(r.path.clone());},_=>{blocked.insert(key(&r.path));report.conflicts.push(r.path.clone());}}}
+   for r in db.pendings()?{match self.recover_pending(&mut db,&r){Ok(true)=>{},Err(e) if e.downcast_ref::<security::LockedRenameIssue>().is_some()||crate::upload_source::is_deferred(e.as_ref())=>{blocked.insert(key(&r.path));report.deferred.push(r.path.clone());},_=>{blocked.insert(key(&r.path));report.conflicts.push(r.path.clone());}}}
    let(local_files,local_dirs)=scan(self)?;let current=self.sync_catalog()?;
    #[cfg(test)]
    if let Some((files,dirs,generation,ids))=&scoped_fixture_inventory{
@@ -1029,6 +1198,8 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   #[cfg(test)]
   pub fn fixture_sync_post_rename_unknown(&self,path:&str,published:bool)->Result<serde_json::Value>{self.fixture_sync_rename_phase_unknown(path,if published{ReplacementRenamePhase::Publish}else{ReplacementRenamePhase::Quarantine})}
   #[cfg(test)]
+  pub fn fixture_sync_history_move_phase(&self,path:&str,phase:&str)->Result<serde_json::Value>{let phase=match phase{"before-old"=>ReplacementRenamePhase::BeforeOldMove,"after-acl"=>ReplacementRenamePhase::AfterHistoryAcl,"after-archive"=>ReplacementRenamePhase::AfterHistoryArchive,_=>anyhow::bail!("unknown fixture history phase")};self.fixture_sync_rename_phase_unknown(path,phase)}
+  #[cfg(test)]
   pub fn fixture_sync_recovery_rename_unknown(&self,path:&str)->Result<serde_json::Value>{self.fixture_sync_rename_phase_unknown(path,ReplacementRenamePhase::RecoverOriginal)}
   #[cfg(test)]
   fn fixture_sync_rename_phase_unknown(&self,path:&str,phase:ReplacementRenamePhase)->Result<serde_json::Value>{
@@ -1071,14 +1242,23 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    FIXTURE_HELD_ACK_RACE.with(|slot|{slot.replace(Some(HeldAckRaceFixture{phase,dest,retained,candidate,candidate_id:candidate_id.clone(),expected_id:expected_id.clone()}));});
    let result=self.recover_pending(&mut db,r);
    ensure!(FIXTURE_HELD_ACK_RACE.with(|slot|slot.borrow_mut().take().is_none()),"fixture did not reach exact acknowledgement boundary");
-   if before{
+   if before||a.history_move.is_some(){
     let e=result.err().context("fixture different-generation recovery falsely acknowledged")?;
-    ensure!(format!("{e:#}").contains("locked replacement identity mismatch"),"fixture did not reach actual exact-witness rejection");
+    let msg=format!("{e:#}");ensure!(msg.contains("locked replacement identity mismatch")||msg.contains("history full identity mismatch")||msg.contains("locked path identity changed"),"fixture did not reach actual exact-witness rejection: {msg}");
    }else{ensure!(result?,"fixture exact held recovery refused");}
    Ok(serde_json::json!({"before":before,"expected_id":expected_id,"candidate_id":candidate_id}))
   }
   pub fn fixture_recover_pending_only(&self)->Result<()>{let mut db=IndexDb::open(self)?;let pendings=db.pendings()?;ensure!(pendings.len()==1,"fixture needs one pending");ensure!(self.recover_pending(&mut db,&pendings[0])?,"fixture recovery failed");Ok(())}
-  pub fn fixture_interrupt_inherited_update(&self,path:&str)->Result<()>{let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;let c=self.sync_catalog()?;let f=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&f);ensure!(old!=new,"fixture update required");let stage=stage_dir(&self.state)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let value=object.read_current(&f.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;let source=managed_decoded_source(&stage,&value)?;source.check_binding()?;ensure!(!self.remote_replace_inherited(&mut db,path,&old,&new,&f.id,source.path(),true)?,"fixture interruption");let dest=workspace_target(&self.authority,path,false)?;ensure!(!dest.exists(),"fixture expected moved source");Ok(())}
+  pub fn fixture_interrupt_inherited_update(&self,path:&str)->Result<()>{
+   let mut db=IndexDb::open(self)?;let old=db.base(path)?.context("fixture baseline")?;
+   let c=self.sync_catalog()?;let f=c.file_by_path(path).context("fixture remote")?;let new=remote_identity(&f);ensure!(old!=new,"fixture update required");
+   let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+   ensure!(!self.remote_replace_from(&mut db,path,&old,&new,&f.id,true,|output|{
+      let value=object.read_current_into(&f.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),output)?;
+      ensure!(value.len==new.size&&blake3::Hash::from_bytes(value.blake3).to_hex().as_str()==new.digest,"fixture remote changed");Ok(())
+   })?,"fixture interruption");
+   let dest=workspace_target(&self.authority,path,false)?;ensure!(!dest.exists(),"fixture expected moved source");Ok(())
+  }
   pub fn fixture_interrupt_managed_update(&self,path:&str)->Result<()>{self.fixture_interrupt_inherited_update(path)}
   pub fn fixture_interrupt_legacy_update(&self,path:&str)->Result<()>{
    let db=IndexDb::open(self)?;let old=db.base(path)?.context("missing fixture baseline")?;
@@ -1279,7 +1459,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(decoded.len()==admitted.size&&blake3::Hash::from_bytes(decoded.digest()).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");
    // Existing materializer, with a test-only exact pre-rename callback.
    // No known/unknown publication retry, rollback, or baseline clear.
-   let mut held_id=None;{let check=||fence(&db);materialize_inner(&self.authority,path,&decoded,&stage,Some(&check),Some(&mut held_id))?;}
+   let mut held_id=None;{let check=||fence(&db);materialize_inner(&self.authority,path,decoded,&stage,Some(&check),Some(&mut held_id))?;}
    let held_id=held_id.context("selected materialization held FileID missing")?;ensure!(local_id_for(self,path,false)?==held_id,"selected download published path identity changed");
    *published.borrow_mut()=Some(held_id.clone());fence(&db)?;
    // A different actual FileID must not be adopted even for matching bytes.

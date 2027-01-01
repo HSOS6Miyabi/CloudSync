@@ -182,6 +182,7 @@ pub(crate) fn worker_reference(index:&impl AuthorizedPreviewIndex,t:&PreviewTick
   fn permits_binding(&self,b:&str)->bool{self.check().is_ok()&&self.store.permits_binding(b)}
   fn may_rebuild_index(&self,c:&PackClass)->bool{self.check().is_ok()&&self.store.may_rebuild_index(c)}
   fn create_immutable(&self,p:&PackInfo,source:&Path)->Result<()>{self.check()?;self.store.create_immutable(p,source)}
+  fn create_immutable_stage(&self,stage:&immutable_pack::Stage)->Result<()>{self.check()?;self.store.create_immutable_stage(stage)}
   fn read_range(&self,p:&PackInfo,o:u64,n:u64)->Result<Vec<u8>>{self.check()?;self.store.read_range(p,o,n)}
   fn publish_manifest(&self,expected:u64,sealed:&[u8])->Result<()>{self.check()?;self.store.publish_manifest(expected,sealed)}
   fn read_manifest(&self,g:u64)->Result<Vec<u8>>{self.check()?;self.store.read_manifest(g)}
@@ -190,12 +191,24 @@ pub(crate) fn worker_reference(index:&impl AuthorizedPreviewIndex,t:&PreviewTick
 /// source; it must not hydrate placeholders or use a provider URL. Default denies.
 pub trait HydratedSource{
  fn open_complete_local(&self,_ticket:&PreviewTicket)->Result<Box<dyn Read>>{anyhow::bail!("fully local source unavailable")}
+ /// Explicit trusted in-process renderer input; no path-based plugin may
+ /// obtain this lease. Default denies, preserving all native isolation rules.
+ fn open_complete_stable_builtin(&self,_ticket:&PreviewTicket)->Result<crate::upload_source::StableUploadSource>{
+  anyhow::bail!("stable builtin preview source unavailable")
+ }
 }
 pub struct RenderedBytes{pub bytes:Vec<u8>,pub mime:String}
 /// The app supplies a fixed restricted local renderer, never request-controlled
 /// handler configuration. The input path is a verified private temporary copy.
 pub trait TrustedRenderer{
  fn render_private(&self,input:&Path,max_edge:u32)->Result<RenderedBytes>;
+ /// Only a fixed in-process ordinary image renderer can opt in. Never hand
+ /// this live user object/path to an external/native renderer process.
+ fn supports_stable_builtin(&self)->bool{false}
+ fn render_stable_builtin(&self,_input:&std::fs::File,_extension:&str,_max_edge:u32)->Result<RenderedBytes>{
+  anyhow::bail!("stable builtin image renderer unavailable")
+ }
+
  #[cfg(all(windows,feature="resident-preview-worker"))]
  fn needs_readonly_stage(&self)->bool{false}
   #[cfg(all(windows,feature="resident-preview-worker"))]
@@ -320,6 +333,28 @@ pub fn render_verified(index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,
  let m=fs::symlink_metadata(stage_dir)?;ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid preview private staging directory");
  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"preview staging reparse point");}
  let ext=renderer_extension(&c.relative_path)?;
+ if renderer.supports_stable_builtin(){
+  ensure!(required_worker.is_none(),"native worker cannot receive a live source object");
+  #[cfg(all(windows,feature="resident-preview-worker"))]
+  ensure!(!renderer.needs_readonly_stage()&&required_publication.is_none(),"native renderer requires its private readonly stage");
+  // Complete identity before and after the trusted in-process decode.
+  // Positional readers use the same qualified physical object; source
+  // sharing remains noninterfering and content changes fail closed.
+  let stable=source.open_complete_stable_builtin(ticket)?;
+  ensure!(stable.len()==c.source.size,"stable builtin preview source size changed");
+  let held=stable.open_reader()?;
+  let (n,h)=read_source_digest(cloudsync_transfer_io::file::Reader::new(&held,0)?,std::io::sink(),c.source.size)?;
+  ensure!(n==c.source.size&&h.to_hex().as_str().eq_ignore_ascii_case(&c.source.hash),"stable builtin preview version changed");
+  stable.verify_unchanged()?;recheck(index,ticket)?;recheck_worker(index,ticket,None)?;
+  let output=renderer.render_stable_builtin(&held,ext,c.max_edge)?;
+  stable.verify_unchanged()?;
+  let after=read_source_digest(cloudsync_transfer_io::file::Reader::new(&held,0)?,std::io::sink(),c.source.size)?;
+  ensure!(after==(n,h),"stable builtin preview source changed during render");
+  stable.verify_unchanged()?;
+  let(width,height)=image_size(&output.bytes,&output.mime,c.max_edge)?;
+  recheck(index,ticket)?;recheck_worker(index,ticket,None)?;
+  return Ok(RenderedPreview{identity:source_identity(ticket)?,worker_reference:None,preview:Preview{bytes:output.bytes,mime:output.mime,width,height,source:Source::Local,version:c.source.clone()}})
+ }
  let private=PrivateRenderStage::create(stage_dir)?;
  let suffix=format!(".{ext}");let mut input=private.create_input(&suffix)?;
  let (n,h)={
@@ -434,6 +469,7 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
   fn permits_binding(&self,b:&str)->bool{self.check().is_ok()&&self.store.permits_binding(b)}
   fn may_rebuild_index(&self,c:&PackClass)->bool{self.check().is_ok()&&self.store.may_rebuild_index(c)}
   fn create_immutable(&self,p:&PackInfo,s:&Path)->Result<()>{self.check()?;self.store.create_immutable(p,s)}
+  fn create_immutable_stage(&self,stage:&immutable_pack::Stage)->Result<()>{self.check()?;self.store.create_immutable_stage(stage)}
   fn read_range(&self,p:&PackInfo,o:u64,n:u64)->Result<Vec<u8>>{self.check()?;self.store.read_range(p,o,n)}
   fn publish_manifest(&self,g:u64,b:&[u8])->Result<()>{self.check()?;self.store.publish_manifest(g,b)}
   fn read_manifest(&self,g:u64)->Result<Vec<u8>>{self.check()?;self.store.read_manifest(g)}
@@ -809,6 +845,47 @@ mod real_local_preview_batch_tests {
  fn png_fixture(seed:u8)->Result<Vec<u8>>{
   let src=image::RgbaImage::from_fn(128,128,|x,y|image::Rgba([(x as u8).wrapping_add(seed),y as u8,seed,255]));
   let mut out=Cursor::new(Vec::new());image::DynamicImage::ImageRgba8(src).write_to(&mut out,image::ImageFormat::Png)?;Ok(out.into_inner())
+ }
+
+ #[test]
+ fn builtin_preview_uses_stable_original_without_private_payload_copy()->Result<()>{
+  let tmp=tempfile::tempdir()?;let root=tmp.path().canonicalize()?;
+  let source_path=root.join("source.png");let stage=root.join("stage");
+  security::create_private(&stage)?;
+  let bytes=png_fixture(17)?;fs::write(&source_path,&bytes)?;
+  let profile=ProfileBinding{profile:"builtin-stable".into(),root_identity:"synthetic-root".into()};
+  let digest=hash(&bytes);
+  let c=CurrentPreview{profile:profile.clone(),relative_path:"source.png".into(),binding_id:hash(b"binding"),directory_id:hash(b"dir"),parent_id:hash(b"parent"),logical_id:hash(b"logical"),content_version:hash(b"version"),source:Version{modified:"1".into(),size:bytes.len() as u64,hash:digest.clone()},policy_revision:1,key_version:1,renderer_version:1,max_edge:64,self_hosted:true};
+  let index=FixtureIndex{contexts:BTreeMap::from([("source.png".into(),c)])};
+  let ticket=capture(&index,&profile,"source.png")?;
+  struct DirectSource(PathBuf);
+  impl HydratedSource for DirectSource{
+   fn open_complete_stable_builtin(&self,_:&PreviewTicket)->Result<crate::upload_source::StableUploadSource>{
+    Ok(crate::upload_source::StableUploadSource::open(&self.0)?)
+   }
+  }
+  struct DirectRenderer{mutate:Option<PathBuf>}
+  impl TrustedRenderer for DirectRenderer{
+   fn render_private(&self,_:&Path,_:u32)->Result<RenderedBytes>{anyhow::bail!("private stage forbidden in builtin fixture")}
+   fn supports_stable_builtin(&self)->bool{true}
+   fn render_stable_builtin(&self,file:&std::fs::File,ext:&str,edge:u32)->Result<RenderedBytes>{
+    let mut held=file.try_clone()?;use std::io::{Seek,SeekFrom};
+    held.seek(SeekFrom::Start(0))?;
+    let decoded=image::ImageReader::with_format(std::io::BufReader::new(held),image::ImageFormat::from_extension(ext).unwrap()).decode()?;
+    let mut out=Cursor::new(Vec::new());decoded.thumbnail(edge,edge).write_to(&mut out,image::ImageFormat::Png)?;
+    if let Some(path)=self.mutate.as_ref(){fs::write(path,b"synthetic changed original")?;}
+    Ok(RenderedBytes{bytes:out.into_inner(),mime:"image/png".into()})
+   }
+  }
+  let source=DirectSource(source_path.clone());
+  let rendered=render_verified(&index,&ticket,&source,&DirectRenderer{mutate:None},bytes.len() as u64,&stage)?;
+  assert_eq!(rendered.preview().width,64);assert_eq!(rendered.preview().height,64);
+  assert_eq!(hash(&fs::read(&source_path)?),digest);
+  assert_eq!(fs::read_dir(&stage)?.count(),0);
+  assert!(render_verified(&index,&ticket,&source,&DirectRenderer{mutate:Some(source_path.clone())},bytes.len() as u64,&stage).is_err());
+  assert_eq!(fs::read_dir(&stage)?.count(),0);
+  assert_eq!(fs::read(&source_path)?,b"synthetic changed original");
+  Ok(())
  }
 
  #[test]

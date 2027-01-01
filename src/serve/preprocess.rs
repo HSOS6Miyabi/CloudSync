@@ -4,7 +4,7 @@
 //! - Per-path policy: `wps365_sdk::transform::TransformPolicyV2`
 //! - Compression (rclone two-object pairs & single streams):
 //!   `wps365_sdk::transform::{compress_rclone_parts, compress_rclone_zstd_parts,
-//!   decompress_rclone_parts_bounded, parse_rclone_compress_data_name,
+//!   decode_rclone_pair_streaming_observed, parse_rclone_compress_data_name,
 //!   rclone_compress_original_size, RcloneObjectMetadata, TransformV2, CompressModeV2}`
 //! - Content & filename encryption:
 //!   `wps365_sdk::transform::{RcloneCrypt, RcloneNameCipher, NameEncryptionMode, NameEncoding}`
@@ -16,10 +16,7 @@
 //! `backend` / `Store` operations with zero overhead.
 
 use super::backend::{children as raw_children, stat as raw_stat, transfer as raw_transfer};
-#[cfg(windows)]
-use crate::cloud::{load_verified_explorer_processor_policy, EXPLORER_PROCESSOR_POLICY_FILE};
-#[cfg(not(windows))]
-const EXPLORER_PROCESSOR_POLICY_FILE: &str = "explorer-processor-policy.json";
+use crate::workspace_policy_state::load_verified_explorer_processor_policy;
 use crate::direct_s3_host_catalog_contract::Catalog;
 use crate::direct_s3_host_catalog_sqlite;
 use crate::direct_s3_processor_route::{DirectS3RouteConfig, DIRECT_S3_ROUTE_CONFIG_FILE};
@@ -29,14 +26,14 @@ use crate::remote_store::{Config, Stat, Store};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use cloudsync_transfer_io::file::{input, Reader, Writer};
+use cloudsync_transfer_io::file::{input, Writer};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use wps365_sdk::transform::{
-    self, compress_rclone_parts, compress_rclone_zstd_parts, decompress_rclone_parts_bounded,
+    self, compress_rclone_parts, compress_rclone_zstd_parts,
     parse_rclone_compress_data_name, rclone_compress_original_size, CompressModeV2,
     NameEncryptionMode, NameEncoding, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata,
     TransformConfigV2, TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2,
@@ -53,8 +50,6 @@ use crate::large_file_streaming_chunk::{
 
 const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAIR_PLAIN_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 16;
-const MAX_CACHE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const DEFAULT_SPLIT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_SPLIT_PART_BYTES: u64 = 8 * 1024 * 1024;
 const OPENLIST_PREFIX: &str = "[openlist_chunk]";
@@ -167,72 +162,6 @@ impl SplitMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CacheKey {
-    phys_path: String,
-    size: u64,
-    modified: Option<String>,
-}
-
-struct CachedPlaintext {
-    file: Arc<tempfile::NamedTempFile>,
-    len: u64,
-    last_used: u64,
-}
-
-#[derive(Default)]
-struct DecodeCache {
-    entries: HashMap<CacheKey, CachedPlaintext>,
-    total_bytes: u64,
-    clock: u64,
-}
-
-impl DecodeCache {
-    fn lookup(&mut self, key: &CacheKey) -> Option<(Arc<tempfile::NamedTempFile>, u64)> {
-        self.clock = self.clock.wrapping_add(1);
-        let entry = self.entries.get_mut(key)?;
-        entry.last_used = self.clock;
-        Some((entry.file.clone(), entry.len))
-    }
-
-    fn insert(&mut self, key: CacheKey, file: tempfile::NamedTempFile, len: u64) {
-        if len > MAX_CACHE_TOTAL_BYTES {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len);
-        }
-        while (self.entries.len() >= MAX_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(len) > MAX_CACHE_TOTAL_BYTES)
-            && !self.entries.is_empty()
-        {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
-                if let Some(evicted) = self.entries.remove(&k) {
-                    self.total_bytes = self.total_bytes.saturating_sub(evicted.len);
-                }
-            } else {
-                break;
-            }
-        }
-        self.clock = self.clock.wrapping_add(1);
-        let tick = self.clock;
-        self.total_bytes = self.total_bytes.saturating_add(len);
-        self.entries.insert(
-            key,
-            CachedPlaintext {
-                file: Arc::new(file),
-                len,
-                last_used: tick,
-            },
-        );
-    }
-}
-
 /// Read-only view of a packed/split entry discovered in a `direct-s3-catalog` SQLite DB.
 #[derive(Clone, Debug)]
 struct CatalogEntryMeta {
@@ -266,7 +195,6 @@ struct Inner {
     v4_limits: LargeScaleLimits,
     catalog_entries: BTreeMap<String, CatalogEntryMeta>,
     catalog_db_present: bool,
-    cache: Mutex<DecodeCache>,
 }
 
 impl fmt::Debug for Inner {
@@ -329,6 +257,7 @@ enum PhysicalMatch {
     V4Manifest {
         manifest_path: String,
         manifest_stat: Stat,
+        manifest_sealed_hash: blake3::Hash,
         manifest: LargeChunkManifestV4,
     },
     /// Read-only entry from a `direct-s3-catalog` SQLite DB.
@@ -361,7 +290,6 @@ impl Preprocessor {
             v4_limits: LargeScaleLimits::standard_large(),
             catalog_entries: BTreeMap::new(),
             catalog_db_present: false,
-            cache: Mutex::new(DecodeCache::default()),
         }))
     }
 
@@ -519,7 +447,6 @@ impl Preprocessor {
                 policy_source = Some(p.display().to_string());
             }
         } else if let Some(ref sd) = opts.state_dir {
-            #[cfg(windows)]
             if let Some(explorer_cfg) = load_verified_explorer_processor_policy(sd)? {
                 apply_processor_policy(
                     &explorer_cfg.policy,
@@ -531,24 +458,7 @@ impl Preprocessor {
                     &mut pack_enabled,
                     &mut rules,
                 );
-                policy_source = Some(sd.join(EXPLORER_PROCESSOR_POLICY_FILE).display().to_string());
-            }
-            #[cfg(not(windows))]
-            {
-                let p = sd.join(EXPLORER_PROCESSOR_POLICY_FILE);
-                if p.is_file() {
-                    apply_processor_policy_file(
-                        &p,
-                        &mut default_encrypt,
-                        &mut default_compress,
-                        &mut write_levels,
-                        &mut name_mode,
-                        &mut name_encoding,
-                        &mut pack_enabled,
-                        &mut rules,
-                    )?;
-                    policy_source = Some(p.display().to_string());
-                }
+                policy_source = Some(sd.join(cloudsync_workspace_state::DATABASE_FILE).display().to_string());
             }
             if let Some(rc) = DirectS3RouteConfig::load_if_present(sd)? {
                 loaded_route_cfg = Some(rc);
@@ -756,7 +666,6 @@ impl Preprocessor {
             v4_limits,
             catalog_entries,
             catalog_db_present,
-            cache: Mutex::new(DecodeCache::default()),
         })))
     }
 
@@ -769,6 +678,11 @@ impl Preprocessor {
     }
 
     pub fn is_transformed_path(&self, logical_path: &str) -> bool {
+        // DAV/S3 direct file reads and redirects bypass logical resolution.
+        // A projected name may have no corresponding physical file at all.
+        if crate::links::strm_logical_name(logical_path).is_some() {
+            return true;
+        }
         if !self.0.active {
             return false;
         }
@@ -784,6 +698,34 @@ impl Preprocessor {
             return self.0.default_encrypt || self.0.default_compress != CompressModeV2::Off;
         }
         self.effective_for_rel(rel).active()
+    }
+
+    /// A globally active naming/read preprocessor does not imply that every
+    /// write needs a replayable ingress file. Native body streaming is safe
+    /// only when this particular logical path has no transformed/aliased
+    /// physical target and the final physical spelling is exactly unchanged.
+    pub(super) fn raw_upload_route(&self,store:&Store,full_path:&str)->Result<bool>{
+        if !self.active(){return Ok(true)}
+        if crate::links::strm_logical_name(full_path).is_some()||
+            self.0.name_mode!=NameEncryptionMode::Off||self.0.split_mode!=SplitMode::Off||
+            self.0.pack_enabled||self.0.catalog_db_present{return Ok(false)}
+        let rel=self.rel_path(full_path);
+        if rel.is_empty()||self.effective_for_rel(rel).active(){return Ok(false)}
+        let (parent,leaf,_)=self.resolve_phys_parent_and_leaf(store,full_path)?;
+        let mapped=self.0.ext_rules.stored(&leaf,crate::processor_policy::NameMode::Plain)?;
+        if join_child(&parent,&mapped)!=full_path{return Ok(false)}
+        match self.resolve_physical_entry(store,full_path)?{
+            None=>Ok(true),
+            Some(PhysicalMatch::Single{phys_path,stat,is_rclone_crypt_bin})=>{
+                if phys_path!=full_path||!stat.file||is_rclone_crypt_bin{return Ok(false)}
+                if stat.size>=wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64{
+                    let head=store.read(&phys_path,0,stat.size.min(CRYPT_HEADER_SIZE as u64))?;
+                    if !matches!(transform::probe_self_describing_header(&head),transform::SelfDescribingKind::Plain){return Ok(false)}
+                }
+                Ok(true)
+            }
+            _=>Ok(false),
+        }
     }
 
     /// Never emits passwords, salts, keys, or derived key material.
@@ -981,7 +923,10 @@ impl Preprocessor {
             if !st.file || st.size == 0 || st.size > crate::links::MAX_STRM_BYTES {
                 return None;
             }
-            let bytes = store.read(&full, 0, st.size).ok()?;
+            let bytes = match super::backend::link_text(store, &full).ok()? {
+                Some(bytes) => bytes,
+                None => store.read(&full, 0, st.size).ok()?,
+            };
             String::from_utf8(bytes).ok()
         });
         match resolved {
@@ -1032,6 +977,8 @@ impl Preprocessor {
                     }
                 }
             }
+            // Dotfile decoding can reveal a temporary upload name after raw filtering.
+            entries.retain(|(name, _)| !super::backend::temporary(name));
             return Ok(entries);
         }
         let rel_dir = self.rel_path(full_dir).to_owned();
@@ -1278,7 +1225,7 @@ impl Preprocessor {
                         }
                     } else if eff.encrypt && eff.compress != CompressModeV2::Off {
                         logical_leaf = base;
-                        if let Ok(plain_sz) = self.decoded_size_cached(store, &full_p, &st, eff) {
+                        if let Ok(plain_sz) = self.decoded_size_verified(store, &full_p, &st, eff) {
                             st.size = plain_sz;
                         }
                     }
@@ -1294,7 +1241,7 @@ impl Preprocessor {
                             st.size = plain_sz;
                         }
                     } else if eff.active() {
-                        if let Ok(plain_sz) = self.decoded_size_cached(store, &full_p, &st, eff) {
+                        if let Ok(plain_sz) = self.decoded_size_verified(store, &full_p, &st, eff) {
                             st.size = plain_sz;
                         }
                     }
@@ -1311,7 +1258,7 @@ impl Preprocessor {
                         st.size = plain_sz;
                     }
                 } else if eff.active() {
-                    if let Ok(plain_sz) = self.decoded_size_cached(store, &full_p, &st, eff) {
+                    if let Ok(plain_sz) = self.decoded_size_verified(store, &full_p, &st, eff) {
                         st.size = plain_sz;
                     }
                 }
@@ -1369,7 +1316,7 @@ impl Preprocessor {
             }
         }
 
-        Ok(logical_map.into_iter().collect())
+        Ok(logical_map.into_iter().filter(|(name, _)| !super::backend::temporary(name)).collect())
     }
 
     fn resolve_physical_entry(
@@ -1391,18 +1338,15 @@ impl Preprocessor {
             for suf in V4_MANIFEST_SUFFIXES {
                 let candidate_leaf = format!("{logical_leaf}{suf}");
                 let candidate = join_child(&phys_parent, &candidate_leaf);
-                if let Ok(Some(st)) = raw_stat(store, &candidate) {
-                    if st.file {
-                        if let Ok(raw) = store.read_all(&candidate) {
-                            if let Ok(manifest) = codec.open(&raw, self.0.v4_limits) {
-                                return Ok(Some(PhysicalMatch::V4Manifest {
-                                    manifest_path: candidate,
-                                    manifest_stat: st,
-                                    manifest,
-                                }));
-                            }
-                        }
-                    }
+                if let Some(st)=raw_stat(store,&candidate)?{
+                    ensure!(st.file&&st.size>0&&st.size<=RcloneCrypt::encrypted_size(self.0.v4_limits.max_manifest_bytes as u64),
+                        "V4 manifest candidate extent invalid");
+                    let raw=store.read(&candidate,0,st.size)?;
+                    let manifest=codec.open(&raw,self.0.v4_limits)?;
+                    ensure!(raw_stat(store,&candidate)?.as_ref()==Some(&st),"V4 manifest candidate changed");
+                    return Ok(Some(PhysicalMatch::V4Manifest{
+                        manifest_path:candidate,manifest_stat:st,manifest_sealed_hash:blake3::hash(&raw),manifest,
+                    }));
                 }
             }
         }
@@ -1755,7 +1699,7 @@ impl Preprocessor {
                             stat.size = plain_sz;
                         }
                     } else if eff.active() {
-                        if let Ok(plain_sz) = self.decoded_size_cached(store, &phys_path, &stat, eff)
+                        if let Ok(plain_sz) = self.decoded_size_verified(store, &phys_path, &stat, eff)
                         {
                             stat.size = plain_sz;
                         }
@@ -1772,75 +1716,44 @@ impl Preprocessor {
         }
     }
 
-    fn cached_slice(&self, key: &CacheKey, pos: u64, len: u64) -> Result<Option<Bytes>> {
-        // Keep the file alive through eviction, but never suspend with the cache locked.
-        let hit = self.0.cache.lock().unwrap_or_else(|e| e.into_inner()).lookup(key);
-        let Some((file, size)) = hit else { return Ok(None) };
-        ensure!(pos.checked_add(len).is_some_and(|end| end <= size), "range beyond decoded plaintext length");
-        let mut buf = vec![0u8; usize::try_from(len)?];
-        Reader::new(file.as_file(), pos)?.read_exact(&mut buf)?;
-        Ok(Some(Bytes::from(buf)))
-    }
-
-    fn decoded_size_cached(
+    fn decoded_size_verified(
         &self,
         store: &Store,
         phys_path: &str,
         st: &Stat,
         eff: wps365_sdk::transform::TransformEffectiveV2,
     ) -> Result<u64> {
-        let key = CacheKey {
-            phys_path: phys_path.to_owned(),
-            size: st.size,
-            modified: st.modified.clone(),
-        };
-        if let Some(entry) = self
-            .0
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(&key)
-        {
-            return Ok(entry.len);
-        }
-        let (file, len) = self.decode_single_to_temp(store, phys_path, st, eff)?;
-        self.0
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, file, len);
-        Ok(len)
+        // Single-object sizes no longer depend on full decoded disk cache.
+        // Verify the actual first-pass wire proof before accepting its size.
+        let plan=self.plan_single_decode(store,phys_path,st,eff,0,0,&mut std::io::sink())?;
+        plan.verify_wire(|p,n|store.read(phys_path,p,n),||raw_stat(store,phys_path))?;
+        Ok(plan.logical_len())
     }
 
-    fn decode_single_to_temp(
-        &self,
-        store: &Store,
-        phys_path: &str,
-        st: &Stat,
-        eff: wps365_sdk::transform::TransformEffectiveV2,
-    ) -> Result<(tempfile::NamedTempFile, u64)> {
-        let raw_file = tempfile::NamedTempFile::new()?;
-        let mut output = Writer::new(raw_file.as_file(), 0)?;
-        let mut pos = 0u64;
-        while pos < st.size {
-            let n = (st.size - pos).min(4 << 20);
-            let chunk = store.read(phys_path, pos, n)?;
-            ensure!(chunk.len() as u64 == n, "short storage read");
-            output.write_all(&chunk)?;
-            pos += n;
-        }
-        drop(output);
+    fn plan_single_decode<W:Write>(
+        &self,store:&Store,phys_path:&str,st:&Stat,
+        eff:wps365_sdk::transform::TransformEffectiveV2,
+        pos:u64,len:u64,out:&mut W,
+    )->Result<crate::store_stream_decode::StoreDecodePlan>{
+        store.check_serve_path(phys_path)?;
+        let expected_legacy=eff.active().then_some(eff);
+        let budget=crate::store_stream_decode::stream_decode_budget(st.size);
+        crate::store_stream_decode::plan_decode(
+            st,|p,n|store.read(phys_path,p,n),||raw_stat(store,phys_path),pos,len,out,
+            |reader,output|transform::decode_self_describing_reader_bounded(reader,st.size,output,self.0.crypt.as_ref(),expected_legacy,budget))
+    }
 
-        let out_file = tempfile::NamedTempFile::new()?;
-        let expected_legacy = eff.active().then_some(eff);
-        let (decoded_len, _detected) = transform::decode_self_describing_file(
-            raw_file.path(),
-            out_file.path(),
-            self.0.crypt.as_ref(),
-            expected_legacy,
-        )?;
-        Ok((out_file, decoded_len))
+    fn decode_single_range(
+        &self,store:&Store,phys_path:&str,st:&Stat,
+        eff:wps365_sdk::transform::TransformEffectiveV2,pos:u64,len:u64,
+    )->Result<Bytes>{
+        ensure!(len<=crate::store_stream_decode::MAX_PRIVATE_RANGE,"transformed logical range exceeds bounded memory limit");
+        let end=pos.checked_add(len).context("range overflow")?;
+        let mut data=Vec::new();
+        let plan=self.plan_single_decode(store,phys_path,st,eff,pos,len,&mut data)?;
+        ensure!(end<=plan.logical_len()&&data.len() as u64==len,"range beyond decoded plaintext");
+        plan.verify_wire(|p,n|store.read(phys_path,p,n),||raw_stat(store,phys_path))?;
+        Ok(Bytes::from(data))
     }
 
     pub fn read_logical_range(
@@ -1863,6 +1776,11 @@ impl Preprocessor {
     ) -> Result<Bytes> {
         let full_path_owned = self.resolve_strm_full(store, full_path);
         let full_path = full_path_owned.as_str();
+        if let Some(bytes) = super::backend::link_text(store, full_path)? {
+            let end = pos.checked_add(len).context("invalid link range")?;
+            ensure!(end <= bytes.len() as u64, "short link read");
+            return Ok(Bytes::from(bytes).slice(pos as usize..end as usize));
+        }
         if !self.0.active {
             store.check_serve_path(full_path)?;
             let mut target_path = full_path.to_owned();
@@ -1895,12 +1813,7 @@ impl Preprocessor {
                     if let Ok(head) = store.read(&target_path, 0, wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64) {
                         if wps365_sdk::transform::CsCompHeader::parse(&head).is_some() {
                             let eff = wps365_sdk::transform::TransformEffectiveV2::default();
-                            let (tmp, decoded_len) = self.decode_single_to_temp(store, &target_path, &st, eff)?;
-                            let end = pos.checked_add(len).context("range overflow")?;
-                            ensure!(end <= decoded_len, "range beyond decoded plaintext");
-                            let mut buf = vec![0u8; usize::try_from(len)?];
-                            Reader::new(tmp.as_file(), pos)?.read_exact(&mut buf)?;
-                            return Ok(Bytes::from(buf));
+                            return self.decode_single_range(store,&target_path,&st,eff,pos,len);
                         }
                     }
                 }
@@ -1935,40 +1848,27 @@ impl Preprocessor {
                 meta_path,
                 plain_size,
             } => {
-                let key = CacheKey {
-                    phys_path: data_path.clone(),
-                    size: data_stat.size,
-                    modified: data_stat.modified.clone(),
-                };
-                if let Some(slice) = self.cached_slice(&key, pos, len)? {
-                    return Ok(slice);
-                }
-                let meta_bytes = store.read_all(&meta_path)?;
-                let data_bytes = store.read_all(&data_path)?;
-                let plain = decompress_rclone_parts_bounded(
-                    &data_name,
-                    &data_bytes,
-                    &meta_bytes,
-                    MAX_PAIR_PLAIN_BYTES,
-                    MAX_SIDECAR_BYTES,
-                )?;
-                ensure!(
-                    plain.len() as u64 == plain_size,
-                    "rclone compress pair decoded length mismatch"
-                );
-                let tmp = tempfile::NamedTempFile::new()?;
-                Writer::new(tmp.as_file(), 0)?.write_all(&plain)?;
-                let end = pos
-                    .checked_add(len)
-                    .context("range overflow")?;
-                ensure!(end <= plain.len() as u64, "range beyond decoded plaintext");
-                let slice = Bytes::copy_from_slice(&plain[pos as usize..end as usize]);
-                self.0
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, tmp, plain.len() as u64);
-                Ok(slice)
+                ensure!(len<=crate::store_stream_decode::MAX_PRIVATE_RANGE,"rclone pair range exceeds bounded memory limit");
+                let end=pos.checked_add(len).context("range overflow")?;
+                ensure!(end<=plain_size,"range beyond rclone plaintext");
+                store.check_serve_path(&data_path)?;store.check_serve_path(&meta_path)?;
+                let meta_stat=raw_stat(store,&meta_path)?.context("missing rclone sidecar")?;
+                ensure!(meta_stat.file&&meta_stat.size<=MAX_SIDECAR_BYTES as u64,"rclone sidecar extent exceeds limit");
+                let meta_bytes=store.read(&meta_path,0,meta_stat.size)?;
+                let limits=transform::DecodeStageLimits{max_plain:plain_size,max_stored:data_stat.size,max_metadata:MAX_SIDECAR_BYTES};
+                let mut slice=Vec::new();
+                let plan=crate::store_stream_decode::plan_decode(
+                    &data_stat,|p,n|store.read(&data_path,p,n),||raw_stat(store,&data_path),pos,len,&mut slice,
+                    |reader,output|{
+                        let (n,_observed)=transform::decode_rclone_pair_streaming_observed(
+                            &data_name,reader,data_stat.size,&meta_bytes,plain_size,limits,output)?;
+                        Ok((n,"rclone-pair"))
+                    })?;
+                ensure!(plan.logical_len()==plain_size&&slice.len() as u64==len,"rclone decoded extent mismatch");
+                plan.verify_wire(|p,n|store.read(&data_path,p,n),||raw_stat(store,&data_path))?;
+                ensure!(raw_stat(store,&meta_path)?.as_ref()==Some(&meta_stat)
+                    &&store.read(&meta_path,0,meta_stat.size)?==meta_bytes,"rclone sidecar changed");
+                Ok(Bytes::from(slice))
             }
             PhysicalMatch::SplitParts { part_paths, marker, .. } => {
                 let data = read_range_from_parts(store, &part_paths, pos, len)?;
@@ -1979,96 +1879,11 @@ impl Preprocessor {
                 read_range_from_parts(store, &part_paths, pos, len)
             }
             #[cfg(windows)]
-            PhysicalMatch::V4Manifest {
-                manifest_path,
-                manifest_stat,
-                manifest,
-            } => {
-                let key = CacheKey {
-                    phys_path: manifest_path.clone(),
-                    size: manifest_stat.size,
-                    modified: manifest_stat.modified.clone(),
-                };
-                if let Some(slice) = self.cached_slice(&key, pos, len)? {
-                    return Ok(slice);
-                }
-                let parent = manifest_path
-                    .rsplit_once('/')
-                    .map_or("", |(p, _)| p);
-                // Reassemble data wire stream into a temporary file, then decrypt/decompress.
-                let data_wire = tempfile::NamedTempFile::new()?;
-                let mut output = Writer::new(data_wire.as_file(), 0)?;
-                for member in &manifest.data_group.members {
-                    if !matches!(
-                        member.role,
-                        crate::large_file_streaming_chunk::PhysicalMemberRole::DataChunk
-                            | crate::large_file_streaming_chunk::PhysicalMemberRole::DataPlain
-                    ) {
-                        continue;
-                    }
-                    let m_leaf = member
-                        .relative_path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&member.relative_path);
-                    let mp = join_child(parent, m_leaf);
-                    let ms = raw_stat(store, &mp)?.context("missing V4 data part")?;
-                    let mut mpos = 0u64;
-                    while mpos < ms.size {
-                        let n = (ms.size - mpos).min(4 << 20);
-                        let b = store.read(&mp, mpos, n)?;
-                        ensure!(b.len() as u64 == n, "short V4 data read");
-                        output.write_all(&b)?;
-                        mpos += n;
-                    }
-                }
-                drop(output);
-
-                let out_tmp = tempfile::NamedTempFile::new()?;
-                let decoded_len = if manifest.transform.encrypt {
-                    let crypt = self.require_crypt()?;
-                    if manifest.transform.compress != CompressModeV2::Off {
-                        let dec = tempfile::NamedTempFile::new()?;
-                        crypt.decrypt(input(data_wire.as_file())?, &mut Writer::new(dec.as_file(), 0)?)?;
-                        match manifest.transform.compress {
-                            CompressModeV2::Gzip => {
-                                transform::gzip_decompress(input(dec.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
-                            }
-                            CompressModeV2::Zstd => {
-                                transform::zstd_decompress(input(dec.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
-                            }
-                            CompressModeV2::Off => unreachable!(),
-                        }
-                    } else {
-                        crypt.decrypt(input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
-                    }
-                } else {
-                    match manifest.transform.compress {
-                        CompressModeV2::Gzip => {
-                            transform::gzip_decompress(input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
-                        }
-                        CompressModeV2::Zstd => {
-                            transform::zstd_decompress(input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
-                        }
-                        CompressModeV2::Off => {
-                            std::io::copy(&mut input(data_wire.as_file())?, &mut Writer::new(out_tmp.as_file(), 0)?)?
-                        }
-                    }
-                };
-                ensure!(
-                    decoded_len == manifest.logical_bytes,
-                    "V4 decoded length mismatch"
-                );
-                let end = pos.checked_add(len).context("range overflow")?;
-                ensure!(end <= decoded_len, "range beyond V4 plaintext");
-                let mut buf = vec![0u8; usize::try_from(len)?];
-                Reader::new(out_tmp.as_file(), pos)?.read_exact(&mut buf)?;
-                self.0
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, out_tmp, decoded_len);
-                Ok(Bytes::from(buf))
+            PhysicalMatch::V4Manifest {manifest_path,manifest_stat,manifest_sealed_hash,manifest}=>{
+                let codec=self.0.v4_manifest_codec.as_ref().context("V4 manifest codec missing")?;
+                let result=super::v4_stream_decode::decode_v4_range(
+                    store,&manifest_path,&manifest_stat,manifest_sealed_hash,&manifest,codec,self.0.v4_limits,self.0.crypt.as_ref(),pos,len)?;
+                Ok(Bytes::from(result))
             }
             PhysicalMatch::Single {
                 phys_path,
@@ -2091,26 +1906,7 @@ impl Preprocessor {
                         return Ok(store.read(&phys_path, pos, len)?.into());
                     }
                 }
-                let key = CacheKey {
-                    phys_path: phys_path.clone(),
-                    size: stat.size,
-                    modified: stat.modified.clone(),
-                };
-                if let Some(slice) = self.cached_slice(&key, pos, len)? {
-                    return Ok(slice);
-                }
-                let (tmp, decoded_len) =
-                    self.decode_single_to_temp(store, &phys_path, &stat, eff)?;
-                let end = pos.checked_add(len).context("range overflow")?;
-                ensure!(end <= decoded_len, "range beyond decoded plaintext");
-                let mut buf = vec![0u8; usize::try_from(len)?];
-                Reader::new(tmp.as_file(), pos)?.read_exact(&mut buf)?;
-                self.0
-                    .cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, tmp, decoded_len);
-                Ok(Bytes::from(buf))
+                self.decode_single_range(store,&phys_path,&stat,eff,pos,len)
             }
         }
     }
@@ -2180,7 +1976,6 @@ impl Preprocessor {
             let meta_path = join_child(&phys_parent, &parts.metadata_name);
             store.put_bytes(&data_path, &parts.data)?;
             store.put_bytes(&meta_path, &parts.metadata)?;
-            self.invalidate_prefix(&data_path);
             return Ok(());
         }
 
@@ -2235,7 +2030,6 @@ impl Preprocessor {
                     } else {
                         store.publish(&target_full, comp_spool.path())?;
                     }
-                    self.invalidate_prefix(&target_full);
                     return Ok(());
                 }
             }
@@ -2244,13 +2038,11 @@ impl Preprocessor {
                 let src_file = input(&std::fs::File::open(src)?)?;
                 crypt.encrypt(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
                 store.publish(&target_full, tmp.path())?;
-                self.invalidate_prefix(&target_full);
                 return Ok(());
             }
         }
 
         store.publish(&target_full, src)?;
-        self.invalidate_prefix(&target_full);
         Ok(())
     }
 
@@ -2360,7 +2152,6 @@ impl Preprocessor {
             } => {
                 store.delete_file(&data_path)?;
                 store.delete_file(&meta_path)?;
-                self.invalidate_prefix(&data_path);
                 Ok(())
             }
             PhysicalMatch::SplitParts {
@@ -2378,29 +2169,11 @@ impl Preprocessor {
             }
             PhysicalMatch::OpenListFolder { folder_path, .. } => store.delete_dir(&folder_path),
             #[cfg(windows)]
-            PhysicalMatch::V4Manifest {
-                manifest_path,
-                manifest,
-                ..
-            } => {
-                let parent = manifest_path.rsplit_once('/').map_or("", |(p, _)| p);
-                for m in &manifest.data_group.members {
-                    let m_leaf = m.relative_path.rsplit('/').next().unwrap_or(&m.relative_path);
-                    let _ = store.delete_file(&join_child(parent, m_leaf));
-                }
-                if let Some(ref sg) = manifest.sidecar_group {
-                    for m in &sg.members {
-                        let m_leaf = m.relative_path.rsplit('/').next().unwrap_or(&m.relative_path);
-                        let _ = store.delete_file(&join_child(parent, m_leaf));
-                    }
-                }
-                store.delete_file(&manifest_path)?;
-                self.invalidate_prefix(&manifest_path);
-                Ok(())
-            }
+            PhysicalMatch::V4Manifest { .. } => bail!(
+                "V4 deletion held: exact member identity and qualified native deletion required; original manifest and members preserved"
+            ),
             PhysicalMatch::Single { phys_path, .. } => {
                 store.delete_file(&phys_path)?;
-                self.invalidate_prefix(&phys_path);
                 Ok(())
             }
         }
@@ -2450,7 +2223,6 @@ impl Preprocessor {
                 let new_meta = join_child(&to_parent, &format!("{to_leaf}.json"));
                 raw_transfer(store, &data_path, &new_data, moving)?;
                 raw_transfer(store, &meta_path, &new_meta, moving)?;
-                self.invalidate_prefix(&data_path);
                 Ok(())
             }
             PhysicalMatch::SplitParts {
@@ -2496,7 +2268,6 @@ impl Preprocessor {
                 };
                 let dest_full = join_child(&to_parent, &dest_leaf);
                 raw_transfer(store, &phys_path, &dest_full, moving)?;
-                self.invalidate_prefix(&phys_path);
                 Ok(())
             }
         }
@@ -2519,20 +2290,7 @@ impl Preprocessor {
         store.direct_remove_empty_dir(&phys)
     }
 
-    fn invalidate_prefix(&self, phys_path: &str) {
-        let mut cache = self.0.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let removed: Vec<CacheKey> = cache
-            .entries
-            .keys()
-            .filter(|k| k.phys_path == phys_path)
-            .cloned()
-            .collect();
-        for k in removed {
-            if let Some(v) = cache.entries.remove(&k) {
-                cache.total_bytes = cache.total_bytes.saturating_sub(v.len);
-            }
-        }
-    }
+
 }
 
 fn join_child(parent: &str, leaf: &str) -> String {
@@ -2910,6 +2668,23 @@ mod tests {
             .into(),
             credentials: Default::default(),
         }
+    }
+
+    #[test]
+    fn global_default_preprocessor_ordinary_native_ingress_routes_only_exact_paths()->Result<()>{
+        let tmp=tempfile::tempdir()?;let mut cfg=local_cfg(tmp.path());let store=cfg.open()?;
+        let pp=Preprocessor::load(&cfg,&PreprocessOptions::default(),&store,"")?;
+        assert!(pp.active());assert!(pp.raw_upload_route(&store,"regular.dat")?);
+        store.put_bytes("regular.dat",b"plain")?;assert!(pp.raw_upload_route(&store,"regular.dat")?);
+        assert!(!pp.raw_upload_route(&store,".gitignore")?);
+        assert!(!pp.raw_upload_route(&store,"literal.clsy")?);
+        store.put_bytes("alias.exe.clsy",b"old mapped")?;
+        assert!(!pp.raw_upload_route(&store,"alias.exe")?);
+        cfg.options.insert("extension_rules".into(),"exe".into());
+        let mapped=Preprocessor::load(&cfg,&PreprocessOptions::default(),&store,"")?;
+        assert!(!mapped.raw_upload_route(&store,"new.exe")?);
+        assert!(mapped.raw_upload_route(&store,"fresh.txt")?);
+        Ok(())
     }
 
     #[test]
@@ -3394,9 +3169,14 @@ mod tests {
         let slice = pp.read_logical_range(&store, "large.dat", 300, 777)?;
         assert_eq!(slice.as_ref(), &plaintext[300..1077]);
 
-        // Delete removes manifest and both parts.
-        pp.delete_logical(&store, "large.dat")?;
-        assert!(raw_children(&store, "")?.is_empty());
+        // No qualified conditional multi-member deletion: preserve every object.
+        assert!(pp.delete_logical(&store, "large.dat").is_err());
+        assert_eq!(store.read("large.dat.part1", 0, part1.len() as u64)?, part1);
+        assert_eq!(store.read("large.dat.part2", 0, part2.len() as u64)?, part2);
+        assert_eq!(store.read("large.dat.v4manifest", 0, sealed.len() as u64)?, sealed);
+        let mut corrupt = part2.to_vec(); corrupt[0] ^= 1;
+        store.put_bytes("large.dat.part2", &corrupt)?;
+        assert!(pp.read_logical_range(&store, "large.dat", 300, 777).is_err());
         Ok(())
     }
 
@@ -3412,7 +3192,7 @@ mod tests {
             root.join("Links/openlist_url.strm"),
             b"https://pan.example.com:8443/d/kuake_open/Video/%E7%94%B5%E5%BD%B1%2001.mkv?sign=1\n",
         )?;
-        std::fs::write(root.join("Links/external.strm"), b"F:/KenvixPrivateData\n")?;
+        std::fs::write(root.join("Links/external.strma"), b"/mnt/100%20literal\n")?;
         std::fs::write(root.join("Links/loop1.strm"), b"loop2.strm\n")?;
         std::fs::write(root.join("Links/loop2.strm"), b"loop1.strm\n")?;
 
@@ -3424,6 +3204,24 @@ mod tests {
         let store = cfg.open()?;
         let pp = Preprocessor::disabled();
 
+        assert!(pp.is_transformed_path("Links/abs_root.strm"));
+        assert!(pp.is_transformed_path("Links/external.strma"));
+        // A projected link is readable as text, never as the external file.
+        let outside = dir.path().join("100%20 outside");
+        std::fs::write(&outside, b"not served")?;
+        let link = root.join("Links/physical");
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&outside, &link);
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&outside, &link);
+        if created.as_ref().err().and_then(|e| e.raw_os_error()) != Some(1314) {
+            created?;
+            let name = "Links/physical.strma";
+            let expected = format!("{}\n", outside.display());
+            assert!(pp.list_logical(&store, "Links")?.iter().any(|(p, _)| p == name));
+            assert_eq!(pp.stat_logical(&store, name)?.unwrap().size, expected.len() as u64);
+            assert_eq!(pp.read_logical_range(&store, name, 0, expected.len() as u64)?.as_ref(), expected.as_bytes());
+        }
         // Directory .strm resolves cleanly
         let list = pp.list_logical(&store, "Links/abs_root.strm")?;
         assert_eq!(list.len(), 1);
@@ -3437,8 +3235,9 @@ mod tests {
         assert_eq!(bytes.as_ref(), b"strm");
 
         // External absolute path & cycles NEVER escape root (served as raw .strm metadata)
-        let ext = pp.stat_logical(&store, "Links/external.strm")?.unwrap();
-        assert!(ext.file && ext.size == 21);
+        let ext = pp.stat_logical(&store, "Links/external.strma")?.unwrap();
+        assert!(ext.file && ext.size == 19);
+        assert_eq!(pp.read_logical_range(&store, "Links/external.strma", 5, 6)?.as_ref(), b"100%20");
         let cyc = pp.stat_logical(&store, "Links/loop1.strm")?.unwrap();
         assert!(cyc.file && cyc.size == 11);
         Ok(())

@@ -197,8 +197,29 @@ fn prepare_scoped_before_raw_copy_reduction(id:String,source_version:String,logi
  }
 }
 
-pub struct Stage{info:PackInfo,path:PathBuf}
-impl Stage{pub fn info(&self)->&PackInfo{&self.info} pub fn path(&self)->&Path{&self.path}}
+// A generated pack is an operation-owned temporary object, not a second
+// persistent repository. Retain the original handle and let the owner drop
+// the one stage on both success and ordinary error. The immutable repository
+// name is independently promoted/verified by PackStore.
+pub struct Stage{info:PackInfo,file:Option<tempfile::NamedTempFile>}
+impl Stage{
+ pub fn info(&self)->&PackInfo{&self.info}
+ pub fn path(&self)->&Path{self.file.as_ref().expect("owned pack stage").path()}
+ pub(crate) fn file(&self)->&File{self.file.as_ref().expect("owned pack stage").as_file()}
+}
+ #[cfg(windows)]
+ impl Drop for Stage{fn drop(&mut self){if let Some(file)=self.file.take(){crate::managed_local_security::close_owned_generated_temp(file);}}}
+fn new_pack_stage(dir:&Path)->Result<tempfile::NamedTempFile>{
+ #[cfg(windows)]{
+  // Explicit current-user ownership, inherited DACL, normal sharing. This is
+  // our generated stage, never an upload source owned by another program.
+  let path=std::path::absolute(dir)?.join(format!("pack-{}.tmp",uuid::Uuid::new_v4().simple()));
+  let file=crate::managed_local_security::create_owned_staging_file(&path)?;
+  let temp=tempfile::TempPath::try_from_path(path)?;
+  Ok(tempfile::NamedTempFile::from_parts(file,temp))
+ }
+ #[cfg(not(windows))]{Ok(tempfile::NamedTempFile::new_in(dir)?)}
+}
 pub struct PackBuilder{target:usize,hard:usize,dir:PathBuf,directory_data_small_test:bool}
 impl PackBuilder{
  /// Actual supported writer targets; configuration callers should use this
@@ -225,7 +246,7 @@ impl PackBuilder{
   let class=PackClass::from_record(&records[0],mode);ensure!(codec.authenticated_index(&class),"missing authenticated pack index codec");let mut seen_dirs=BTreeSet::new();let mut previous=None;let mut per_dir=BTreeMap::<String,usize>::new();
   for r in records{ensure!(class.matches(&r.identity,&r.placement),"pack authorization/policy/key/domain/placement boundary mismatch");if previous.as_ref()!=Some(&r.identity.directory_id){ensure!(seen_dirs.insert(r.identity.directory_id.clone()),"noncontiguous directory group");previous=Some(r.identity.directory_id.clone());}let bytes=per_dir.entry(r.identity.directory_id.clone()).or_default();*bytes=bytes.checked_add(r.bytes.len()).context("directory size overflow")?;}
   if let GroupMode::SmallSiblings{max_dir_bytes}=mode{ensure!(max_dir_bytes>0&&max_dir_bytes<=self.target/4&&per_dir.values().all(|n|*n<=max_dir_bytes),"siblings are not tiny");}
-  let mut stages=vec![];let mut entries=vec![];let mut stage=tempfile::NamedTempFile::new_in(&self.dir)?;let mut hasher=blake3::Hasher::new();let mut pos=0usize;let mut pending=vec![];let mut header_estimate=256usize;
+  let mut stages=vec![];let mut entries=vec![];let mut stage=new_pack_stage(&self.dir)?;let mut hasher=blake3::Hasher::new();let mut pos=0usize;let mut pending=vec![];let mut header_estimate=256usize;
   let finish=|mut stage:tempfile::NamedTempFile,mut hasher:blake3::Hasher,pos:usize,pending:&mut Vec<Entry>,stages:&mut Vec<Stage>,entries:&mut Vec<Entry>|->Result<()>{
    if pending.is_empty(){return Ok(())}
    let header=serde_json::to_vec(&Footer{version:1,domain:group,class:class.clone(),payload_len:pos as u64,entries:pending.clone()})?;
@@ -235,9 +256,8 @@ impl PackBuilder{
    let total=pos.checked_add(sealed.len()).and_then(|n|n.checked_add(trailer.len())).context("pack size overflow")?;ensure!(total<=self.hard,"footer pushes pack beyond hard limit");
    stage.write_all(&sealed)?;stage.write_all(&trailer)?;hasher.update(&sealed);hasher.update(&trailer);
    stage.as_file().sync_all()?;let id=hasher.finalize().to_hex().to_string();let info=PackInfo{domain:group,class:class.clone(),id:id.clone(),len:total as u64,payload_len:pos as u64};
-   let destination=self.dir.join(format!("{id}.pack"));stage.persist_noclobber(&destination).map_err(|e|e.error)?;
    for mut e in pending.drain(..){e.pack_id=id.clone();entries.push(e)}
-   stages.push(Stage{info,path:destination});Ok(())
+   #[cfg(windows)] stage.disable_cleanup(true); stages.push(Stage{info,file:Some(stage)});Ok(())
   };
   for r in records{
    ensure!(r.identity.domain==group,"pack domains must not mix");
@@ -246,7 +266,7 @@ impl PackBuilder{
    let added=serde_json::to_vec(&sample)?.len()+2;
    if !pending.is_empty()&&(header_estimate+added>MIB||pos.checked_add(r.bytes.len()).and_then(|n|n.checked_add(header_estimate+added+4096+12)).context("pack overflow")?>self.target){
     finish(stage,hasher,pos,&mut pending,&mut stages,&mut entries)?;
-    stage=tempfile::NamedTempFile::new_in(&self.dir)?;hasher=blake3::Hasher::new();pos=0;header_estimate=256;
+    stage=new_pack_stage(&self.dir)?;hasher=blake3::Hasher::new();pos=0;header_estimate=256;
    }
    sample.offset=pos as u64;stage.write_all(&r.bytes)?;hasher.update(&r.bytes);pos+=r.bytes.len();
    pending.push(sample);header_estimate+=added;
@@ -269,6 +289,10 @@ pub trait PackStore{
  /// Needed to reconstruct all records in a pack, not just an individual selected path.
  fn may_rebuild_index(&self,_class:&PackClass)->bool{false}
  fn create_immutable(&self,p:&PackInfo,source:&Path)->Result<()>;
+ /// Additive capability: private builder-produced stage ownership permits a
+ /// local adapter to publish the existing bytes without another whole copy.
+ /// Remote/other adapters retain their established upload contract by default.
+ fn create_immutable_stage(&self,stage:&Stage)->Result<()>{self.create_immutable(stage.info(),stage.path())}
  fn read_range(&self,p:&PackInfo,offset:u64,len:u64)->Result<Vec<u8>>;
  /// Accepts sealed bytes only. A production adapter must use verified atomic CAS.
  fn publish_manifest(&self,expected:u64,sealed:&[u8])->Result<()>;
@@ -397,7 +421,7 @@ pub fn append_generation(store:&impl PackStore,old:&Manifest,new_packs:&[Stage],
  for p in new_packs{ensure!(p.info.class.binding_id==old.binding_id&&!next.packs.contains_key(&p.info.id),"pack ID or binding mismatch");next.packs.insert(p.info.id.clone(),p.info.clone());}
  let mut touched=BTreeSet::new();let new_ids:BTreeSet<&str>=new_packs.iter().map(|p|p.info.id.as_str()).collect();
  for e in new_entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");let tuple=(e.identity.logical_id.clone(),e.identity.domain);let k=record_key(&tuple.0,tuple.1);ensure!(touched.insert(tuple),"duplicate logical record");ensure!(!old.tombstones.contains_key(&k),"tombstoned logical identity cannot be reused by offline update");let expected=old.entries.get(&k).map_or(1,|prev|prev.identity.logical_revision.checked_add(1).unwrap_or(0));ensure!(expected>0&&e.identity.logical_revision==expected,"stale logical revision");ensure!(new_ids.contains(e.pack_id.as_str()),"new record must reference a new immutable pack");let info=next.packs.get(&e.pack_id).context("missing pack")?;ensure!(info.domain==e.identity.domain&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=info.payload_len),"invalid packed record");next.entries.insert(k,e);}
- for p in new_packs{store.create_immutable(&p.info,&p.path)?;let recovered=rebuild_index(store,&p.info,codec)?;for e in recovered{ensure!(next.entries.get(&record_key(&e.identity.logical_id,e.identity.domain))==Some(&e),"published manifest disagrees with authenticated pack footer");}}
+ for p in new_packs{store.create_immutable_stage(p)?;let recovered=rebuild_index(store,&p.info,codec)?;for e in recovered{ensure!(next.entries.get(&record_key(&e.identity.logical_id,e.identity.domain))==Some(&e),"published manifest disagrees with authenticated pack footer");}}
  for (id,domain) in touched{read_entry(store,&next,&id,domain,codec)?;}
  commit(store,old.generation,&next,codec)?;Ok(next)
 }
@@ -413,7 +437,7 @@ pub(crate) fn replace_with_relocated_sibling(store:&impl PackStore,old:&Manifest
  ensure!(sibling.identity==b.identity&&sibling.placement==b.placement&&sibling.stored_len==b.stored_len&&sibling.stored_digest==b.stored_digest,"replacement sibling must retain exact logical revision and wire bytes");
  ensure!(store.permits_selected_record_v1(a,ap)&&store.permits_selected_record_v1(b,bp)&&store.permits(&ci.binding_id,&ci.directory_id)&&store.permits(&si.binding_id,&si.directory_id),"replacement record scope denied");
  let mut next=old.clone();next.generation=old.generation.checked_add(1).context("replacement generation overflow")?;next.packs.insert(stage.info.id.clone(),stage.info.clone());next.entries.insert(ck,changed.clone());next.entries.insert(sk,sibling.clone());validate_manifest(&next)?;
- store.create_immutable(&stage.info,&stage.path)?;let recovered=rebuild_index(store,&stage.info,codec)?;
+ store.create_immutable_stage(stage)?;let recovered=rebuild_index(store,&stage.info,codec)?;
  ensure!(recovered.len()==2&&recovered.iter().any(|e|e==changed)&&recovered.iter().any(|e|e==sibling),"replacement exact footer census differs");
  read_entry(store,&next,&ci.logical_id,Domain::Data,codec)?;read_entry(store,&next,&si.logical_id,Domain::Data,codec)?;
  commit(store,old.generation,&next,codec)?;Ok(next)
@@ -438,7 +462,7 @@ pub fn relocate_generation(store:&impl PackStore,old:&Manifest,packs:&[Stage],en
   ensure!(moved.insert(k.clone())&&prior.identity==e.identity&&prior.stored_len==e.stored_len&&prior.stored_digest==e.stored_digest,"relocation must retain exact logical revision and bytes");
   next.entries.insert(k,e);
  }
- for p in packs{store.create_immutable(&p.info,&p.path)?;let recovered=rebuild_index(store,&p.info,codec)?;
+ for p in packs{store.create_immutable_stage(p)?;let recovered=rebuild_index(store,&p.info,codec)?;
   for e in recovered{let k=record_key(&e.identity.logical_id,e.identity.domain);ensure!(moved.contains(&k)&&next.entries.get(&k)==Some(&e),"footer mismatch");let b=store.read_range(&p.info,e.offset,e.stored_len)?;ensure!(b.len() as u64==e.stored_len&&hash(&b)==e.stored_digest,"relocated bytes mismatch");}
  }
  commit(store,old.generation,&next,codec)?;Ok(next)
@@ -779,7 +803,7 @@ impl PackStore for FaultStore<'_>{
  for (e,r) in entries.iter().zip(&records){assert_eq!(e.identity,r.identity);assert_eq!(e.placement,r.placement);assert_eq!(e.stored_len,r.bytes.len() as u64);assert_eq!(e.stored_digest,hash(&r.bytes));}
  assert_eq!(packs[0].info.payload_len,(records[0].bytes.len()+records[1].bytes.len()) as u64);assert_eq!(packs[1].info.payload_len,records[2].bytes.len() as u64);
  // The split's in-memory entries must match the actual independently written payload, not only the originating descriptors.
- for p in &packs{let bytes=fs::read(&p.path).unwrap();assert_eq!(bytes.len() as u64,p.info.len);assert_eq!(hash(&bytes),p.info.id);let mut end=0u64;
+ for p in &packs{let bytes=fs::read(p.path()).unwrap();assert_eq!(bytes.len() as u64,p.info.len);assert_eq!(hash(&bytes),p.info.id);let mut end=0u64;
   for (e,r) in entries.iter().zip(&records).filter(|(e,_)|e.pack_id==p.info.id){assert_eq!(e.offset,end);let stop=e.offset.checked_add(e.stored_len).unwrap();assert!(stop<=p.info.payload_len);let stored=&bytes[e.offset as usize..stop as usize];assert_eq!(stored,r.bytes.as_slice());assert_eq!(hash(stored),e.stored_digest);end=stop;}
   assert_eq!(end,p.info.payload_len);
  }
@@ -1154,7 +1178,7 @@ fn standard_s3_conditional_preview_same_head_race_and_cold_read(){
     let scope=S3PreviewNamespace{owner_incarnation:hash(nonce.as_bytes()),remote_epoch:hash(b"fixture epoch"),binding_id:m1.binding_id.clone(),operator_name:a.info().name(),operator_root:a.info().root(),head:None};
     let owner=FixtureOwner{scope:scope.clone(),next:m1.clone()};let cas=S3PreviewCas::open(&a,&rt,&owner).unwrap();
     // All immutable pack creations use actual native no-clobber + conditional digest readback.
-    for p in &p1{let bytes=fs::read(&p.path).unwrap();cas.create_pack(&p.info.id,&bytes).unwrap();cas.create_pack(&p.info.id,&bytes).unwrap();}
+    for p in &p1{let bytes=fs::read(p.path()).unwrap();cas.create_pack(&p.info.id,&bytes).unwrap();cas.create_pack(&p.info.id,&bytes).unwrap();}
     assert_eq!(cas.cas_head(0,&sealed1,&codec).unwrap(),S3PreviewCasOutcome::WrittenAwaitingAuthoritativeReadback);
     let before=rt.block_on(b.stat(&head)).unwrap();let etag=before.etag().unwrap().to_owned();
     assert_eq!(object_read(&rt,&b,&head,&etag,0,sealed1.len() as u64).unwrap(),sealed1);
@@ -1163,8 +1187,8 @@ fn standard_s3_conditional_preview_same_head_race_and_cold_read(){
     let mut scope1=scope.clone();scope1.head=Some(S3PreviewHead{generation:1,etag:etag.clone(),sealed_digest:hash(&sealed1),sealed_len:sealed1.len() as u64});
     let oa=FixtureOwner{scope:scope1.clone(),next:ma.clone()};let ob=FixtureOwner{scope:scope1,next:mb.clone()};
     let ca=S3PreviewCas::open(&a,&rt,&oa).unwrap();let cb=S3PreviewCas::open(&b,&rt,&ob).unwrap();
-    for p in &pa{ca.create_pack(&p.info.id,&fs::read(&p.path).unwrap()).unwrap();}
-    for p in &pb{cb.create_pack(&p.info.id,&fs::read(&p.path).unwrap()).unwrap();}
+    for p in &pa{ca.create_pack(&p.info.id,&fs::read(p.path()).unwrap()).unwrap();}
+    for p in &pb{cb.create_pack(&p.info.id,&fs::read(p.path()).unwrap()).unwrap();}
     // Test the actual provider's native atomic condition independently of the
     // production helper's pre-read check: concurrent independent requests use
     // one already observed ETag, two valid independently sealed next manifests.

@@ -132,12 +132,13 @@ impl<A:Authority> FirstStore<'_,A>{
                 "V4 successor current selected owner changed");Ok(())};
         let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
         ensure!(source.canonicalize()?==source,"V4 successor named selected source");
-        let mut source_file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+        let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+        let mut source_file=source_guard.open_reader()?;
         let source_id=security::locked_id(&source_file)?;let source_bytes=source_file.metadata()?.len();
         ensure!(source_id==old.selected.source_id,"V4 successor same selected physical file required");
         let mut limits=LargeScaleLimits::standard_large();limits.max_data_parts=60;
         ensure!(source_bytes<=limits.max_logical_bytes,"V4 successor source bound");
-        let source_check=|f:&File|->Result<()>{history()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+        let source_check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;history()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
             v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
             ensure!(security::locked_id(f)?==source_id&&meta.len()==source_bytes,"V4 successor source identity/extent changed");Ok(())};
         source_check(&source_file)?;
@@ -401,8 +402,9 @@ impl<A:Authority> FirstStore<'_,A>{
             current,|ctx,verify|{
                 let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 generation2 current source canonical");
-                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
-                let check_source=|f:&File|->Result<()>{
+                let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                let mut file=source_guard.open_reader()?;
+                let check_source=|f:&File|->Result<()>{source_guard.verify_unchanged()?;
                     workspace_lease.verify()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                     ensure!(security::identity(workspace,true)?==workspace_id&&security::locked_id(f)?==ctx.selected.source_id&&

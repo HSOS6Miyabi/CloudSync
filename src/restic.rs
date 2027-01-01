@@ -16,8 +16,13 @@ struct Backend{
     remove_allowed:bool,
     health:Arc<restic_lock::Health>,
 }
-fn err(e:anyhow::Error)->Box<rc::RusticError>{rc::RusticError::new(rc::ErrorKind::Backend,e.to_string())}
-fn ioerr(e:std::io::Error)->Box<rc::RusticError>{rc::RusticError::with_source(rc::ErrorKind::InputOutput,"Could not read source file",e)}
+fn err(e:anyhow::Error)->Box<rc::RusticError>{
+    // anyhow's normal boxed conversion preserves its backtrace allocation
+    // but can erase a downcastable concrete root from std::error::Error.
+    // Rustic's Error chain must expose the real typed wait, not text.
+    let message=e.to_string();
+    rc::RusticError::with_source(rc::ErrorKind::Backend,message,e.reallocate_into_boxed_dyn_error_without_backtrace())
+}
 fn object(t:FileType,id:&Id)->String{
     let hex=id.to_hex();
     match t{
@@ -86,12 +91,10 @@ impl WriteBackend for Backend{
                     return Ok(())
                 }
             }
-            let f=tempfile::NamedTempFile::new()?;
-            let mut output=cloudsync_transfer_io::file::Writer::new(f.as_file(),0)?;
-            for part in content.slice(){output.write_all(part)?;}
-            output.flush()?;
-            drop(output);
-            self.store.publish(&path,f.path())
+            // Rustic already owns immutable encrypted pack chunks in memory.
+            // Send them to the destination publication boundary directly: a
+            // full intermediate file in system TEMP would be redundant.
+            self.store.publish_parts(&path,content.slice())
         })().map_err(err)
     }
     fn remove(&self,t:FileType,id:&Id,_:bool)->rc::RusticResult<()>{
@@ -561,21 +564,79 @@ pub fn check(config:&Config,password:&str,read_data:bool)->Result<()>{
 
 // The upstream archiver can continue past an unreadable source entry. Record
 // every source failure and delay snapshot publication until the pass completes.
-type SourceOpen=<LocalSource as ReadSource>::Open;
 type SourceIter=<LocalSource as ReadSource>::Iter;
 type SourceReader=std::io::BufReader<cloudsync_transfer_io::file::Reader>;
 #[derive(Default)]
-struct Verification{failed:AtomicBool,files:AtomicU64}
+struct Verification{
+    failed:AtomicBool,deferred:AtomicBool,hard:AtomicBool,files:AtomicU64,
+    local_sources:AtomicU64,local_proofs:Mutex<Vec<LocalContentProof>>,
+}
+// A receipt is only compact per-file metadata; no open source handles or
+// payload copies survive the archiver's bounded reader lifetime.
+struct LocalContentProof{
+    path:PathBuf,root:PathBuf,token:crate::upload_source::SourceGenerationToken,
+    consumed:crate::upload_source::ActualConsumedContent,
+}
+fn open_local_backup_source(path:&Path,root:&Path)->Result<crate::upload_source::StableUploadSource>{
+    Ok(if crate::cloud::is_placeholder(path){
+        crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(path,root)?
+    }else if crate::links::is_approved_hardlink(path,root){
+        crate::upload_source::StableUploadSource::open_approved_hardlink(path,root)?
+    }else{crate::upload_source::StableUploadSource::open(path)?})
+}
+impl Verification{
+    fn record(&self,error:&(dyn std::error::Error+'static)){
+        self.failed.store(true,Ordering::Relaxed);
+        if crate::upload_source::is_deferred(error){self.deferred.store(true,Ordering::Relaxed);}
+        else{self.hard.store(true,Ordering::Relaxed);}
+    }
+    fn hard(&self){self.failed.store(true,Ordering::Relaxed);self.hard.store(true,Ordering::Relaxed);}
+    fn verify_local_content(&self,require_all:bool)->Result<()>{
+        let proofs=std::mem::take(&mut *self.local_proofs.lock().map_err(|_|anyhow::anyhow!("source proof queue unavailable"))?);
+        if require_all{
+            ensure!(proofs.len() as u64==self.local_sources.load(Ordering::Relaxed),
+                "incremental local source was not consumed; snapshot publication refused");
+        }
+        // The independent second read is necessary when Rustic has no
+        // trusted logical source digest. Native stamps alone miss repeated
+        // writes through shared mmap handles. Never replay this unverified
+        // logical body from an intermediary file.
+        for proof in proofs{
+            let renewed=open_local_backup_source(&proof.path,&proof.root)?;
+            renewed.verify_generation_content(&proof.token,proof.consumed.digest())?;
+            crate::upload_source::scan_resolved(&proof.path,renewed.legacy_file_key(),renewed.len());
+        }
+        Ok(())
+    }
+}
 struct CheckedSource{inner:LocalSource,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>,preserved:Option<Arc<tempfile::TempPath>>}
 struct CheckedIter{inner:SourceIter,root:PathBuf,rules:Rules,verify:Arc<Verification>,session:Option<SharedSession>}
-enum OpenKind{Local(SourceOpen),Reference(SharedSession,Reference)}
+enum OpenKind{Local,Reference(SharedSession,Reference)}
 enum ReaderKind{Local(SourceReader),Reference(SharedSession,Reference)}
-struct CheckedOpen{inner:OpenKind,path:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,verify:Arc<Verification>}
-struct CheckedReader{inner:ReaderKind,path:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,read:u64,verify:Arc<Verification>}
+struct CheckedOpen{inner:OpenKind,path:PathBuf,root:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,verify:Arc<Verification>}
+struct CheckedReader{inner:ReaderKind,held:Option<crate::upload_source::StableUploadSource>,
+    path:PathBuf,root:PathBuf,size:u64,stamp:Option<std::time::SystemTime>,key:String,read:u64,
+    consumed:Option<crate::upload_source::ContentProofObserver>,verify:Arc<Verification>}
 impl Read for CheckedReader{
     fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
         let result=match &mut self.inner{
-            ReaderKind::Local(r)=>r.read(buf),
+            ReaderKind::Local(r)=>{
+                if buf.is_empty(){return Ok(0)}
+                if self.read==self.size{
+                    let mut extra=[0u8;1];
+                    match r.read(&mut extra){
+                        Ok(0)=>Ok(0),
+                        Ok(_)=>Err(crate::upload_source::UploadSourceError::Changed.into()),
+                        Err(e)=>Err(e)
+                    }
+                }else{
+                    let want=(self.size-self.read).min(buf.len() as u64) as usize;
+                    match r.read(&mut buf[..want]){
+                        Ok(0)=>Err(crate::upload_source::UploadSourceError::Changed.into()),
+                        result=>result
+                    }
+                }
+            },
             ReaderKind::Reference(session,r)=>{
                 let len=(r.size.saturating_sub(self.read)).min(buf.len() as u64).min(4*1024*1024) as usize;
                 if len==0{return Ok(0)}
@@ -587,8 +648,20 @@ impl Read for CheckedReader{
             }
         };
         match result{
-            Ok(n)=>{self.read+=n as u64;Ok(n)}
-            Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);Err(e)}
+            Ok(n)=>{
+                if let Some(proof)=self.consumed.as_mut(){
+                    if let Err(e)=proof.observe(&buf[..n]){
+                        self.verify.record(&e);return Err(e.into())
+                    }
+                }
+                self.read+=n as u64;Ok(n)
+            }
+            Err(e)=>{
+                let e=if self.held.is_some(){
+                    crate::upload_source::scan_deferred(&self.path,&e).map(std::io::Error::from).unwrap_or(e)
+                }else{e};
+                self.verify.record(&e);Err(e)
+            }
         }
     }
 }
@@ -596,19 +669,52 @@ impl Drop for CheckedReader{
     fn drop(&mut self){
         let good=self.stamp.is_none_or(|stamp|fs::symlink_metadata(&self.path).ok().is_some_and(|m|
             m.is_file()&&m.len()==self.size&&m.modified().ok()==Some(stamp)&&model::file_key(&self.path,&m)==self.key));
-        if !good||self.read!=self.size{self.verify.failed.store(true,Ordering::Relaxed);}
+        if let Some(held)=self.held.as_ref(){
+            if !good{self.verify.record(&crate::upload_source::UploadSourceError::Changed);}
+            match held.verify_unchanged(){
+                Ok(()) if good&&self.read==self.size=>{
+                    let result=(||->Result<()>{
+                        let token=held.generation_token()?;
+                        let consumed=self.consumed.take().context("missing actual local reader proof")?.finish()?;
+                        self.verify.local_proofs.lock().map_err(|_|anyhow::anyhow!("source proof queue unavailable"))?
+                            .push(LocalContentProof{path:self.path.clone(),root:self.root.clone(),token,consumed});
+                        Ok(())
+                    })();
+                    if let Err(e)=result{self.verify.record(e.as_ref());}
+                },
+                Ok(())=>{},
+                Err(error)=>self.verify.record(&error),
+            }
+        }else if !good{self.verify.hard();}
+        if self.read!=self.size{
+            // An early drop may result from an unrelated write/network error,
+            // not proof of a source change. Preserve an already observed
+            // typed source error without inventing one from abandonment.
+            if !self.verify.deferred.load(Ordering::Relaxed){self.verify.hard();}
+        }
     }
 }
 impl ReadSourceOpen for CheckedOpen{
     type Reader=CheckedReader;
     fn open(self)->rc::RusticResult<Self::Reader>{
-        let inner=match self.inner{
-            OpenKind::Local(v)=>ReaderKind::Local(v.open()
-                .and_then(|file|cloudsync_transfer_io::file::input(&file).map_err(ioerr))
-                .map_err(|e|{self.verify.failed.store(true,Ordering::Relaxed);e})?),
-            OpenKind::Reference(session,r)=>ReaderKind::Reference(session,r),
+        let (inner,held)=match self.inner{
+            OpenKind::Local=>{
+                let result=(||->Result<_>{
+                    let held=open_local_backup_source(&self.path,&self.root)?;
+                    if held.len()!=self.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    let file=held.open_reader()?;
+                    let meta=file.metadata()?;
+                    if !self.stamp.is_none_or(|stamp|meta.modified().ok()==Some(stamp))
+                        ||model::file_key(&self.path,&meta)!=self.key{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    let input=cloudsync_transfer_io::file::input(&file)?;
+                    Ok((ReaderKind::Local(input),Some(held)))
+                })();
+                result.map_err(|e|{self.verify.record(e.as_ref());err(e)})?
+            }
+            OpenKind::Reference(session,r)=>(ReaderKind::Reference(session,r),None),
         };
-        Ok(CheckedReader{inner,path:self.path,size:self.size,stamp:self.stamp,key:self.key,read:0,verify:self.verify})
+        let consumed=held.as_ref().map(|_|crate::upload_source::ContentProofObserver::new(self.size));
+        Ok(CheckedReader{inner,held,path:self.path,root:self.root,size:self.size,stamp:self.stamp,key:self.key,read:0,consumed,verify:self.verify})
     }
 }
 impl Iterator for CheckedIter{
@@ -616,7 +722,7 @@ impl Iterator for CheckedIter{
     fn next(&mut self)->Option<Self::Item>{
         loop{
             let mut item=match self.inner.next()?{
-                Ok(v)=>v,Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e));}
+                Ok(v)=>v,Err(e)=>{self.verify.record(e.as_ref());return Some(Err(e));}
             };
             let result=(||->Result<Option<ReadSourceEntry<CheckedOpen>>>{
                 let rel=item.path.strip_prefix(&self.root)?.to_str().context("invalid source path")?.replace('\\',"/");
@@ -640,16 +746,16 @@ impl Iterator for CheckedIter{
                 }
                 let open=if item.node.is_file(){
                     let m=fs::symlink_metadata(&item.path)?;
-                    ensure!(m.is_file()&&m.len()==item.node.meta.size,"source file changed");
-                    let inner=match remote{Some(r)=>r,None=>OpenKind::Local(item.open.context("missing source reader")?)};
-                    Some(CheckedOpen{inner,path:item.path.clone(),size:m.len(),stamp:Some(m.modified()?),key:model::file_key(&item.path,&m),verify:self.verify.clone()})
+                    if !m.is_file()||m.len()!=item.node.meta.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                    let inner=match remote{Some(r)=>r,None=>{item.open.context("missing source reader")?;OpenKind::Local}};
+                    Some(CheckedOpen{inner,path:item.path.clone(),root:self.root.clone(),size:m.len(),stamp:Some(m.modified()?),key:model::file_key(&item.path,&m),verify:self.verify.clone()})
                 }else{None};
                 Ok(Some(ReadSourceEntry{path:item.path,node:item.node,open}))
             })();
             match result{
                 Ok(Some(item))=>return Some(Ok(item)),
                 Ok(None)=>continue,
-                Err(e)=>{self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(err(e)));}
+                Err(e)=>{self.verify.record(e.as_ref());return Some(Err(err(e)));}
             }
         }
     }
@@ -715,14 +821,14 @@ impl Iterator for PreservedIter{
             let open=if let Some(raw)=reference{
                 let r:Reference=serde_json::from_str(&raw)?;
                 let size=r.size;
-                Some(CheckedOpen{inner:OpenKind::Reference(self.session.clone(),r),path:path.clone(),size,stamp:None,key:String::new(),verify:self.verify.clone()})
+                Some(CheckedOpen{inner:OpenKind::Reference(self.session.clone(),r),path:path.clone(),root:self.root.clone(),size,stamp:None,key:String::new(),verify:self.verify.clone()})
             }else{None};
             Ok(Some(ReadSourceEntry{path,node,open}))
         })();
         match result{
             Ok(Some(v))=>Some(Ok(v)),
             Ok(None)=>{self.finished=true;None},
-            Err(e)=>{self.finished=true;self.verify.failed.store(true,Ordering::Relaxed);Some(Err(err(e)))}
+            Err(e)=>{self.finished=true;self.verify.record(e.as_ref());Some(Err(err(e)))}
         }
     }
 }
@@ -735,7 +841,7 @@ struct MergedIter{
 impl Iterator for MergedIter{
     type Item=SourceItem;
     fn next(&mut self)->Option<Self::Item>{
-        if let Some(e)=self.initial_error.take(){self.verify.failed.store(true,Ordering::Relaxed);return Some(Err(e))}
+        if let Some(e)=self.initial_error.take(){self.verify.record(e.as_ref());return Some(Err(e))}
         let result=if let Some(remote)=&mut self.preserved{
             match(self.local.peek(),remote.peek()){
                 (Some(Err(_)),_)=>self.local.next(),
@@ -747,14 +853,19 @@ impl Iterator for MergedIter{
                         let l=self.local.next().unwrap().unwrap();
                         let r=remote.next().unwrap().unwrap();
                         if l.node.is_dir()&&r.node.is_dir(){Some(Ok(l))}
-                        else{self.verify.failed.store(true,Ordering::Relaxed);Some(Err(err(anyhow::anyhow!("local path conflicts with a preserved excluded entry: {}",l.path.display()))))}
+                        else{self.verify.hard();Some(Err(err(anyhow::anyhow!("local path conflicts with a preserved excluded entry: {}",l.path.display()))))}
                     }
                 },
                 (None,_)=>remote.next(),
                 (_,None)=>self.local.next(),
             }
         }else{self.local.next()};
-        if let Some(Ok(v))=&result{if !v.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}}
+        if let Some(Ok(v))=&result{
+            if !v.node.is_dir(){self.verify.files.fetch_add(1,Ordering::Relaxed);}
+            if v.open.as_ref().is_some_and(|open|matches!(open.inner,OpenKind::Local)){
+                self.verify.local_sources.fetch_add(1,Ordering::Relaxed);
+            }
+        }
         result
     }
 }
@@ -846,10 +957,18 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());sn.command=Some("CloudSync workspace backup".into());
     let snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
     w.verify()?;
+    if verify.deferred.load(Ordering::Relaxed)&&!verify.hard.load(Ordering::Relaxed){
+        return Err(crate::upload_source::UploadSourceError::Changed.into())
+    }
     ensure!(!verify.failed.load(Ordering::Relaxed),"source changed or could not be read; snapshot was not published");
     if let Some(summary)=&snap.summary{
         ensure!(summary.total_files_processed==verify.files.load(Ordering::Relaxed),"incomplete snapshot; publication refused");
     }
+    // Only actually streamed local files have a consumed proof in full
+    // scans; existing metadata-parent reuse and clean references retain
+    // their independent prior-version semantics. Incremental explicitly
+    // dirty sources forbid metadata-only reuse (see delta).
+    verify.verify_local_content(false)?;
     let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
     if let Some((p,b))=publication{
         verify_head()?;native.verify()?;
@@ -959,7 +1078,11 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
                 }
                 changes::complete(&db)?;Ok(())
             })();
-            match result{Ok(())=>{crate::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},Err(error)=>crate::sync_protocol::emit_sync_error(&format!("{error:#}"))}
+            match result{
+                Ok(())=>{crate::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},
+                Err(error) if crate::upload_source::is_deferred(error.as_ref())=>crate::sync_protocol::emit_sync_deferred(),
+                Err(error)=>crate::sync_protocol::emit_sync_error(&format!("{error:#}"))
+            }
         }
         rx.wait(Duration::from_secs(1));
     }
@@ -968,6 +1091,65 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn consumed_local_reader_proof_rejects_same_metadata_mixed_stream()->Result<()>{
+        use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+        use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{
+            CreateFileMappingW,MapViewOfFile,FlushViewOfFile,UnmapViewOfFile,PAGE_READWRITE,FILE_MAP_WRITE}};
+        // 512MiB production-like read, exactly one synthetic source file.
+        const M:usize=1024*1024;const LEN:usize=512*M;
+        let dir=tempfile::tempdir()?;let path=dir.path().join("source.bin");
+        let mut writer=fs::OpenOptions::new().create_new(true).read(true).write(true).share_mode(7).open(&path)?;
+        let block=vec![b'A';M];
+        for _ in 0..LEN/M{writer.write_all(&block)?;}writer.sync_all()?;
+        let mapping=unsafe{CreateFileMappingW(writer.as_raw_handle() as _,std::ptr::null(),PAGE_READWRITE,0,0,std::ptr::null())};
+        ensure!(!mapping.is_null(),"fixture map failed");
+        let view=unsafe{MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,LEN)};
+        ensure!(!view.Value.is_null(),"fixture view failed");
+        struct MapGuard(windows_sys::Win32::Foundation::HANDLE,windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS);
+        impl Drop for MapGuard{fn drop(&mut self){unsafe{UnmapViewOfFile(self.1);CloseHandle(self.0);}}}
+        let _mapped=MapGuard(mapping,view);
+        // Establish active mmap/write generation before opening the reader.
+        unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'B',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture flush");}
+        let verification=Arc::new(Verification::default());
+        verification.local_sources.store(1,Ordering::Relaxed);
+        let metadata=fs::symlink_metadata(&path)?;
+        let open=CheckedOpen{inner:OpenKind::Local,path:path.clone(),root:dir.path().to_owned(),
+            size:LEN as u64,stamp:Some(metadata.modified()?),key:model::file_key(&path,&metadata),verify:verification.clone()};
+        let mut reader=open.open()?;
+        let mut input=vec![0u8;M];
+        for _ in 0..LEN/M/2{reader.read_exact(&mut input)?;}
+        unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'C',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture flush changed");}
+        for _ in LEN/M/2..LEN/M{reader.read_exact(&mut input)?;}
+        assert_eq!(reader.read(&mut input)?,0);drop(reader);
+        // If the OS happens to report changed metadata, the first guard
+        // already refused; otherwise the real consumed/reopened B3 must.
+        if !verification.failed.load(Ordering::Relaxed){
+            assert_eq!(metadata.modified()?,fs::symlink_metadata(&path)?.modified()?);
+            let error=verification.verify_local_content(true).unwrap_err();
+            assert!(crate::upload_source::is_deferred(error.as_ref()));
+            println!("RESTIC-MMAP-PROOF exact same metadata, actual independent BLAKE3 rejected mixed body");
+        }else{
+            assert!(verification.deferred.load(Ordering::Relaxed));
+            println!("RESTIC-MMAP-PROOF native metadata/identity guard deferred before final digest");
+        }
+        assert_eq!(dir.path().read_dir()?.count(),1);
+        Ok(())
+    }
+    #[test]
+    fn source_deferral_survives_rustic_error_and_does_not_mask_corruption(){
+        let verification=Verification::default();
+        let pending=err(crate::upload_source::UploadSourceError::Busy.into());
+        assert!(crate::upload_source::is_deferred(pending.as_ref()));
+        verification.record(pending.as_ref());
+        assert!(verification.failed.load(Ordering::Relaxed)&&verification.deferred.load(Ordering::Relaxed));
+        assert!(!verification.hard.load(Ordering::Relaxed));
+        let unrelated=err(anyhow::anyhow!("synthetic repository structure failure"));
+        assert!(!crate::upload_source::is_deferred(unrelated.as_ref()));
+        verification.record(unrelated.as_ref());
+        assert!(verification.hard.load(Ordering::Relaxed));
+    }
     #[test]
     fn repository_names_are_independent_of_workspace_restrictions(){
         for p in [".cloudsync-work/item","source/CON","source/name:with-colon","source/name\\with-backslash","source/trailing."]{

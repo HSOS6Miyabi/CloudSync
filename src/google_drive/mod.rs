@@ -448,7 +448,7 @@ impl Drive {
                 let mut result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = result {
-                    if once || auto_retries >= 3 {
+                    if once || auto_retries >= 3 || crate::upload_source::is_deferred(e.as_ref()) {
                         break;
                     }
                     let delay = match auto_repair.plan(e) {
@@ -559,6 +559,13 @@ impl Drive {
                                 }
                             }
                         }
+                    }
+                    Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                        if once { return Err(e); }
+                        last_error = false;
+                        backoff.record_ok();
+                        auto_repair.record_ok();
+                        sync_protocol::emit_sync_deferred();
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {

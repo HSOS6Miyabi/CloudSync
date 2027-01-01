@@ -436,6 +436,57 @@ impl Fixture {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn occupied_leaf_defers_without_false_delete_and_healthy_upload_continues() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new("personal")?;
+    f.remote().put("busy", "busy.bin", b"original");
+    let mut sync = f.open(true)?;
+    sync.set_deletions(true, true);
+    sync.sync_once()?;
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(f.root.join("busy.bin"))?;
+    fs::write(f.root.join("healthy.bin"), b"healthy new bytes")?;
+    let pending = sync.sync_once().expect_err("the occupied leaf must remain pending");
+    assert!(crate::upload_source::is_deferred(pending.as_ref()));
+    {
+        let graph = f.remote();
+        assert_eq!(graph.files["busy"].1, b"original");
+        assert_eq!(graph.delete_requests, 0);
+        let healthy = graph.child("root", "healthy.bin").expect("healthy upload completes while busy leaf is deferred");
+        assert_eq!(graph.files[healthy["id"].as_str().unwrap()].1, b"healthy new bytes");
+    }
+    drop(lock);
+    sync.sync_once()?;
+    assert_eq!(f.remote().files["busy"].1, b"original");
+    assert_eq!(fs::read(f.root.join("busy.bin"))?, b"original");
+    Ok(())
+}
+
+#[test]
+fn transformed_graph_upload_roundtrips_exact_wire_bytes_without_source_copy() -> Result<()> {
+    use wps365_sdk::transform::{CompressModeV2, TransformConfigV2, TransformV2};
+    let mut f = Fixture::new("personal")?;
+    f.config.options.insert("transform_compress".into(), "gzip".into());
+    f.config.options.insert("transform_encrypt".into(), "true".into());
+    f.config.options.insert("transform_crypt_password".into(), "synthetic-graph-password".into());
+    let payload = b"synthetic payload for native Graph transform".repeat(10_000);
+    fs::write(f.root.join("payload.txt"), &payload)?;
+    f.open(true)?.sync_once()?;
+    let wire = {
+        let graph = f.remote();
+        let item = graph.child("root", "payload.txt").expect("transformed object");
+        graph.files[item["id"].as_str().unwrap()].1.clone()
+    };
+    assert!(wire.starts_with(wps365_sdk::transform::CRYPT_MAGIC));
+    assert!(wire.len() < payload.len());
+    let tx = TransformV2::new(TransformConfigV2 { encrypt:true, compress:CompressModeV2::Gzip,
+        crypt_password:"synthetic-graph-password".into(), ..TransformConfigV2::default() })?;
+    assert_eq!(tx.decode_bytes(&wire)?, payload);
+    assert_eq!(fs::read(f.root.join("payload.txt"))?, payload);
+    Ok(())
+}
+
 #[test]
 fn personal_delta_survives_reopen_rename_update_and_tombstone() -> Result<()> {
     let f = Fixture::new("personal")?;
@@ -786,7 +837,7 @@ fn replaced_tracked_directory_cannot_recycle_children() -> Result<()> {
     f.remote().put_in("dir", "a", "a.txt", b"first");
     f.remote().put_in("dir", "b", "b.txt", b"second");
     f.open(true)?.sync_once()?;
-    let index = f.state.join("onedrive-v1.json");
+    let index = f.state.join(super::SQLITE_INDEX_NAME);
     let checkpoint = fs::read(&index)?;
     let dir = f.root.join("reports");
     let original = f._tmp.path().join("retained");

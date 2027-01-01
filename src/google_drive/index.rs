@@ -518,14 +518,16 @@ impl Index {
         w.apply(&a)
             .context("Drive local apply unresolved, retained for recovery")?;
         ensure!(
-            w.inspect(&a.path, None, true)?.same(&a.new),
+            w.inspect_apply_destination(&a)?.same(&a.new),
             "Drive destination changed during apply"
         );
+        if staged {
+            w.cleanup_apply_stage_alias(&a)?;
+        }
+        // Cleanup is now known durable. If SQL fails here, a restart can
+        // verify the single-link destination and finish without reapplying.
         self.0
             .execute("DELETE FROM journal WHERE singleton=1", [])?;
-        if staged {
-            fs::remove_file(stage)?;
-        }
         Ok(())
     }
 }
@@ -662,6 +664,67 @@ mod tests {
         db.recover_apply(&w)?;
         assert!(!dest.exists());
         assert_eq!(fs::read(w.work.join(&a.backup))?, b"new");
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_private_apply_alias_requires_exact_two_links_and_content() -> Result<()> {
+        let (tmp,w,scope)=fixture()?;
+        let dest=w.root.join("file");
+        let a=Apply{path:"file".into(),old:Entry::default(),
+            new:Entry{kind:"file".into(),size:3,hash:model::digest(b"new"),..Entry::default()},
+            stage:format!("google-drive-download-{}",new_id()),backup:format!("drive-backup-{}",new_id())};
+        let stage=w.work.join(&a.stage);
+        fs::write(&stage,b"new")?;
+        let db=Index::open(&w,&scope,"account")?;
+        db.set_apply(&a)?;
+        // Interrupted precisely after the hardlink publication, before
+        // clearing the journal/stage. User-facing scanner still refuses it.
+        fs::hard_link(&stage,&dest)?;
+        assert!(w.inspect("file",None,true).is_err());
+        let three=tmp.path().join("foreign");
+        fs::hard_link(&dest,&three)?;
+        assert!(db.recover_apply(&w).is_err());
+        assert!(stage.is_file()&&dest.is_file()&&three.is_file());
+        fs::remove_file(&three)?;
+        // Same physical ID and two links are not a substitute for content.
+        fs::write(&stage,b"bad")?;
+        assert!(db.recover_apply(&w).is_err());
+        assert_eq!(fs::read(&dest)?,b"bad");
+        fs::write(&stage,b"new")?;
+        db.recover_apply(&w)?;
+        assert_eq!(fs::read(&dest)?,b"new");
+        assert!(!stage.exists());
+        assert!(w.inspect("file",None,true)?.same(&a.new));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_cleanup_share_failure_retains_journal_for_restart() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE};
+        let (_tmp,w,scope)=fixture()?;
+        let dest=w.root.join("file");
+        let a=Apply{path:"file".into(),old:Entry::default(),
+            new:Entry{kind:"file".into(),size:3,hash:model::digest(b"new"),..Entry::default()},
+            stage:format!("google-drive-download-{}",new_id()),backup:format!("drive-backup-{}",new_id())};
+        let stage=w.work.join(&a.stage);
+        fs::write(&stage,b"new")?;
+        let db=Index::open(&w,&scope,"account")?;
+        db.set_apply(&a)?;
+        fs::hard_link(&stage,&dest)?;
+        let blocker=fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).open(&stage)?;
+        assert!(db.recover_apply(&w).is_err());
+        assert!(stage.is_file()&&dest.is_file());
+        assert_eq!(db.0.query_row("SELECT count(*) FROM journal",[],|r|r.get::<_,i64>(0))?,1);
+        drop(blocker);drop(db);
+        let db=Index::open(&w,&scope,"account")?;
+        db.recover_apply(&w)?;
+        assert!(!stage.exists());
+        assert_eq!(fs::read(&dest)?,b"new");
+        assert_eq!(db.0.query_row("SELECT count(*) FROM journal",[],|r|r.get::<_,i64>(0))?,0);
         Ok(())
     }
 

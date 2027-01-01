@@ -301,6 +301,7 @@ void packed_m2_store_new_profile(
         RegDeleteValueW(key, packedM2GrantValueName);
         throw std::runtime_error("Cannot save marker2 profile record");
     }
+    create_workspace_desktop_entry_best_effort(profileId);
 }
 
 PackedM2ExecOutput packed_m2_invoke_cli(
@@ -430,15 +431,18 @@ std::wstring packed_m2_window_title() {
 }
 
 void packed_m2_tray_update(int iconIdx, std::wstring const& tipSuffix) {
-    if (!packedM2TrayRegistered || !packedM2TrayHwnd) return;
     if (iconIdx < 0 || iconIdx >= state_icon_count) iconIdx = state_offline;
+    // The Marker2 status surface uses the same full window cloud as the
+    // ordinary sync agent, even if the system has not registered its tray yet.
+    apply_taskbar_state_icon(iconIdx);
+    if (!packedM2TrayRegistered || !packedM2TrayHwnd) return;
     if (packedM2TrayIconState != iconIdx) {
         auto next = make_cloud_icon(iconIdx);
         if (next) {
             if (packedM2TrayHicon) DestroyIcon(packedM2TrayHicon);
             packedM2TrayHicon = next;
+            packedM2TrayIconState = iconIdx;
         }
-        packedM2TrayIconState = iconIdx;
     }
     NOTIFYICONDATAW n{};
     n.cbSize = sizeof(n);
@@ -1358,7 +1362,7 @@ winrt::fire_and_forget packed_m2_submit_setup() {
 
 void packed_m2_bind_window_chrome(FrameworkElement const& content) {
     if (!settings || !content) return;
-    apply_window_icon(settings);
+    apply_taskbar_state_icon(packedM2TrayIconState < 0 ? state_offline : packedM2TrayIconState);
     apply_title_theme(settings, content.ActualTheme());
     auto weak = get_weak();
     content.ActualThemeChanged([weak](FrameworkElement const& el, auto&&) {

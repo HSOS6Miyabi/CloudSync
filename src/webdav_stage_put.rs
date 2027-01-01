@@ -21,6 +21,50 @@ impl EmptyCollection {
         file: std::fs::File,
         size: u64,
     ) -> Result<String> {
+        let before = file.metadata()?;
+        let source_check = file;
+        let file = crate::remote_store::payload_read(&source_check)?;
+        ensure!(
+            before.is_file() && before.len() == size && size > 0,
+            "invalid staged PUT source length"
+        );
+        let stream=ReaderStream::with_capacity(file.take(size),64*1024);
+        let digest=self.stage_put_stream(stage,stream,size).await?;
+        let after = source_check.metadata()?;
+        ensure!(
+            after.len() == before.len() && after.modified()? == before.modified()?,
+            "WebDAV staged PUT source changed; preserve source and stage"
+        );
+        Ok(digest)
+    }
+
+    pub(in crate::remote_store) async fn stage_parts_put(&self,stage:&str,parts:&[bytes::Bytes],size:u64)->Result<String>{
+        let stream=futures_util::stream::iter(parts.to_vec().into_iter().map(Ok::<_,std::io::Error>));
+        self.stage_put_stream(stage,stream,size).await
+    }
+
+    pub(in crate::remote_store) async fn stage_wire_put(&self,stage:&str,reader:Box<dyn std::io::Read+Send>,size:u64)->Result<String>{
+        let stream=futures_util::stream::try_unfold((reader,size),|(mut reader,remaining)|async move{
+            if remaining==0{
+                let mut probe=[0u8;1];
+                if reader.read(&mut probe)?!=0{return Err(std::io::Error::other("prepared wire exceeds length"))}
+                return Ok(None)
+            }
+            let count=remaining.min(128*1024) as usize;
+            let mut chunk=vec![0u8;count];reader.read_exact(&mut chunk)?;
+            // HTTP may stop polling at Content-Length. Verify EOF on
+            // the actual last chunk before allowing it to leave.
+            if remaining==count as u64{
+                let mut probe=[0u8;1];
+                if reader.read(&mut probe)?!=0{return Err(std::io::Error::other("prepared wire exceeds length"))}
+            }
+            Ok::<_,std::io::Error>(Some((bytes::Bytes::from(chunk),(reader,remaining-count as u64))))
+        });
+        self.stage_put_stream(stage,stream,size).await
+    }
+
+    async fn stage_put_stream(&self,stage:&str,stream:impl futures_util::Stream<Item=std::io::Result<bytes::Bytes>> + Send + 'static,
+        size:u64)->Result<String>{
         checked_relative(stage)?;
         let leaf = stage.rsplit('/').next().context("missing staging name")?;
         let suffix = leaf
@@ -32,13 +76,6 @@ impl EmptyCollection {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid staging identity"
-        );
-        let before = file.metadata()?;
-        let source_check = file;
-        let file = crate::remote_store::payload_read(&source_check)?;
-        ensure!(
-            before.is_file() && before.len() == size && size > 0,
-            "invalid staged PUT source length"
         );
         let mut url = self.base.clone();
         {
@@ -54,7 +91,7 @@ impl EmptyCollection {
         let observe = witness.clone();
         // ReaderStream provides bounded buffers; the Body is not cloneable
         // or collected into memory. Never send more than declared length.
-        let body = ReaderStream::with_capacity(file.take(size), 64 * 1024).map(move |item| {
+        let body = stream.map(move |item| {
             let bytes = item?;
             let mut w = observe
                 .lock()
@@ -113,11 +150,6 @@ impl EmptyCollection {
                 "WebDAV staged PUT response exceeds bound; preserve stage"
             );
         }
-        let after = source_check.metadata()?;
-        ensure!(
-            after.len() == before.len() && after.modified()? == before.modified()?,
-            "WebDAV staged PUT source changed; preserve source and stage"
-        );
         let w = witness
             .lock()
             .map_err(|_| anyhow::anyhow!("WebDAV staging witness unavailable"))?;

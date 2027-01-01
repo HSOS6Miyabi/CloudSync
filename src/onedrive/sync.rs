@@ -64,7 +64,7 @@ fn upload_file(
     disk: &Local,
     drive: &Drive,
     remote: &Remote,
-    work: &Path,
+    _work: &Path,
     transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
     path: &str,
     entry: &Entry,
@@ -75,32 +75,23 @@ fn upload_file(
     let mut progress_size = entry.size;
     if let Some(tx) = transforms {
         if tx.active_for_path(path)? {
-            let plain_tmp = tempfile::NamedTempFile::new_in(work)?;
-            {
-                let mut reader = file.reader_at(0)?;
-                let mut writer = cloudsync_transfer_io::file::Writer::new(plain_tmp.as_file(), 0)?;
-                use std::io::{Read, Write};
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let n = reader.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    writer.write_all(&buf[..n])?;
+            if let Some((held, digest)) = file.stable() {
+                if let Some((wire, size, codec)) = tx.stream_upload_for_path(path, held.clone(), digest)? {
+                    file = super::upload::UploadSource::from_stream(wire, Some(held));
+                    stored_codec = Some(codec.to_string());
+                    stored_size = Some(size);
+                    progress_size = size;
                 }
-                writer.flush()?;
-            }
-            if let Some((enc_stage, wire_size, codec)) = tx.encode_for_path(path, plain_tmp.path(), work)? {
-                let mut encoded = super::upload::UploadSource::create_temp(work)?;
-                {
-                    let mut out = encoded.writer()?;
-                    copy_via_iocp(enc_stage.as_file(), &mut *out)?;
+            } else if let Some(bytes) = file.projection() {
+                // Generated link text is bounded and stays in memory.
+                if let Some((encoded, codec)) = tx.encode_generated_for_path(path, bytes)? {
+                    let size = encoded.len() as u64;
+                    file = super::upload::UploadSource::from_projection(bytes::Bytes::from(encoded));
+                    stored_codec = Some(codec.to_string());
+                    stored_size = Some(size);
+                    progress_size = size;
                 }
-                file = encoded;
-                stored_codec = Some(codec.to_string());
-                stored_size = Some(wire_size);
-                progress_size = wire_size;
-            }
+            } else { anyhow::bail!("OneDrive upload has no qualified transform source"); }
         }
     }
     let mut progress = crate::transfer::FileProgress::start(
@@ -114,7 +105,9 @@ fn upload_file(
         parent_id(drive, remote, path)?, &name, remote.get(path), &mut file,
         &mut |position| progress.position(position),
     ).with_context(|| format!("upload {path}"))?;
-    disk.verify_file(path, entry)?;
+    // The native held source was verified at final commit and receipt. Only
+    // generated projections lack a held on-disk payload identity.
+    if file.projection().is_some() { disk.verify_file(path, entry)?; }
     progress.complete();
     Ok((item, stored_codec, stored_size))
 }
@@ -703,7 +696,7 @@ impl Sync {
                 let mut outcome = self.sync_review(&mut review);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = outcome {
-                    if once || auto_retries >= 3 {
+                    if once || auto_retries >= 3 || crate::upload_source::is_deferred(e.as_ref()) {
                         break;
                     }
                     let delay = match auto_repair.plan(e) {
@@ -768,6 +761,15 @@ impl Sync {
                                 );
                             }
                         }
+                    }
+                    Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                        if once { return Err(e); }
+                        // The pass made all possible healthy progress. A local
+                        // file still waiting for its owner is not a sync error.
+                        last_error = false;
+                        backoff.record_ok();
+                        auto_repair.record_ok();
+                        sync_protocol::emit_sync_deferred();
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {
@@ -867,7 +869,19 @@ impl Sync {
         if let Some(prior) = prior {
             old.extend(prior.review_base.clone());
         }
-        let mut local = self.local.scan_included(&rules)?;
+        let (mut local, scan_deferred) = self.local.scan_included_deferred(&rules)?;
+        let scan_incomplete = !scan_deferred.is_empty();
+        let mut scan_holds = crate::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
+        let mut first_scan_deferred = scan_deferred.into_values().next().map(anyhow::Error::from);
+        // A remote resync may discard every old baseline and a remote move
+        // may relocate the very occupied item. Keep the previous cursor/tree
+        // on such ambiguous structural passes instead of inventing absence.
+        if scan_incomplete {
+            let old_by_id: HashMap<_,_> = old.iter().map(|(p,o)|(o.id.as_str(),p.as_str())).collect();
+            if snapshot.resync_upload || remote.iter().any(|(p,r)| old_by_id.get(r.id.as_str()).is_some_and(|before| *before != p.as_str())) {
+                return Err(first_scan_deferred.take().expect("scan is incomplete"));
+            }
+        }
         // An unmounted volume can leave an empty directory at the same path.
         // Check the committed identities before a resync can clear the baseline.
         for (path, tracked) in self.state.baseline.iter().filter(|(_, e)| e.folder) {
@@ -879,6 +893,35 @@ impl Sync {
             }
         }
         let mut baseline = self.state.baseline.clone();
+        if scan_incomplete {
+            // Without a complete local census, don't convert a local rename
+            // into a fresh upload + old-name deletion. Hold both known ends.
+            let prior_by_key: HashMap<_,_> = baseline.iter().filter(|(_,e)| !e.local_id.is_empty())
+                .map(|(p,e)|(e.local_id.as_str(),p.as_str())).collect();
+            for (path, entry) in &local {
+                if let Some(&prior_path) = prior_by_key.get(entry.local_id.as_str()) {
+                    if prior_path != path.as_str() {
+                        scan_holds.insert(path);
+                        scan_holds.insert(prior_path);
+                    }
+                }
+            }
+            // Missing-side propagation is not authorized by an incomplete
+            // scan. Keep existing rows regardless of which side is missing.
+            for path in baseline.keys() {
+                if !local.contains_key(path) || !remote.contains_key(path) { scan_holds.insert(path); }
+            }
+            // A healthy sibling may depend on creating a not-yet-synced
+            // ancestor of an occupied leaf. Hold that entire new subtree
+            // rather than failing the pass later on the missing parent ID.
+            for (path, entry) in &local {
+                if entry.folder && !remote.contains_key(path) && scan_holds.related(path) { scan_holds.insert(path); }
+            }
+            for (path, item) in &remote {
+                if item.folder && !local.contains_key(path) && scan_holds.related(path) { scan_holds.insert(path); }
+            }
+        }
+        let held_by_scan = |path: &str| scan_holds.related(path);
         if snapshot.resync_upload {
             // Graph requests that all divergent local copies be preserved,
             // even those equal to the previously committed baseline.
@@ -918,6 +961,7 @@ impl Sync {
             let Some(&to) = by_id.get(item.id.as_str()) else {
                 continue;
             };
+            if held_by_scan(from) || held_by_scan(to) { continue; }
             let to_lower = to.to_lowercase();
             let same_case_slot = from.to_lowercase() == to_lower;
             if from == to
@@ -972,7 +1016,7 @@ impl Sync {
 
         // Keep the remote identity (and version history) when the same
         // filesystem object has moved. Equal bytes alone are insufficient.
-        if !snapshot.resync_upload {
+        if !snapshot.resync_upload && !scan_incomplete {
             let mut protected = HashSet::new();
             for (path, _) in &ignored {
                 let mut parent = split(path).0;
@@ -1005,6 +1049,7 @@ impl Sync {
         let mut decisions = BTreeMap::new();
         if review.active() {
             for path in &paths {
+                if held_by_scan(path) { continue; }
                 if local.contains_key(path) { continue; }
                 if let Some(choice) = review.ancestor(path) {
                     decisions.insert(path.clone(),choice);
@@ -1034,6 +1079,10 @@ impl Sync {
         // A directory may disappear only if every descendant also disappears.
         // A concurrent addition or edit keeps its ancestors alive.
         for path in paths.iter().rev() {
+            if held_by_scan(path) {
+                required.insert(split(path).0.to_owned());
+                continue;
+            }
             let l = local.get(path);
             let r = remote.get(path);
             let prev = baseline.get(path);
@@ -1196,12 +1245,25 @@ impl Sync {
         let file_limit=crate::transfer::limits().files;
         let mut pass_mutated = false;
         let mut first_isolated_err: Option<anyhow::Error> = None;
+        let mut first_deferred: Option<anyhow::Error> = first_scan_deferred;
         let mut isolated_count = 0usize;
         const MAX_ISOLATED: usize = 64;
         while let Some(path)=remaining.next(){
+            if held_by_scan(path) {
+                if let Some(prev) = baseline.get(path) {
+                    next.insert(path.clone(), prev.clone());
+                    if remote.get(path).is_none() {
+                        persisted_retained_remote_missing.insert(path.clone());
+                    } else if let Some(prior_item) = old.get(path) {
+                        snapshot.review_base.insert(path.clone(), prior_item.clone());
+                    }
+                }
+                continue;
+            }
             // Reconciliation and directory effects are barriers. Only plain
             // uploads/downloads can run together, each on a distinct leaf.
             let direction=|p:&str|->Option<bool>{
+                if held_by_scan(p) { return None; }
                 if retire.contains(p)||recycle.contains(p)||drop_baseline.contains(p)||retain_local_missing.contains(p)
                     ||retain_remote_missing.contains(p)||decisions.contains_key(p){return None;}
                 let left=local.get(p);
@@ -1264,6 +1326,19 @@ impl Sync {
                             pass_mutated = true;
                             sync_protocol::emit_activity(p,action,ItemKind::File,entry.size,now_unix_secs());
                             next.insert(p.to_owned(),entry);
+                        }
+                        Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                            if first_deferred.is_none() { first_deferred = Some(e); }
+                            if let Some(prev) = baseline.get(p) {
+                                next.insert(p.to_owned(), prev.clone());
+                                if remote.get(p).is_none() {
+                                    persisted_retained_remote_missing.insert(p.to_owned());
+                                } else if let Some(prior_item) = old.get(p) {
+                                    // Same size is not same remote revision.
+                                    // Keep the actual comparison base for retry.
+                                    snapshot.review_base.insert(p.to_owned(), prior_item.clone());
+                                }
+                            }
                         }
                         Err(e) if isolated_count < MAX_ISOLATED && crate::sync_autorepair::is_isolatable_local_file_error(&e) => {
                             isolated_count += 1;
@@ -1390,7 +1465,7 @@ impl Sync {
                     previous.cloned().unwrap_or_else(|| entry.clone())
                 }
                 (Some(entry), _) if r.is_none() || unchanged || choice==Some(Choice::Local) => {
-                    let (item, codec, wire_size) = upload_file(
+                    let result = upload_file(
                         &self.local,
                         &self.drive,
                         &remote,
@@ -1398,7 +1473,23 @@ impl Sync {
                         self.transforms.as_ref(),
                         path,
                         entry,
-                    )?;
+                    );
+                    let (item, codec, wire_size) = match result {
+                        Ok(value) => value,
+                        Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                            if first_deferred.is_none() { first_deferred = Some(e); }
+                            if let Some(prev) = previous {
+                                next.insert(path.clone(), prev.clone());
+                                if remote.get(path).is_none() {
+                                    persisted_retained_remote_missing.insert(path.clone());
+                                } else if let Some(prior_item) = old.get(path) {
+                                    snapshot.review_base.insert(path.clone(), prior_item.clone());
+                                }
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
                     remote.insert(path.clone(), item);
                     pass_mutated = true;
                     sync_protocol::emit_activity(
@@ -1531,6 +1622,13 @@ impl Sync {
             }
             self.state.commit(snapshot, next)?;
             return Err(err);
+        }
+        if let Some(deferred) = first_deferred {
+            if pass_mutated { self.badges_dirty = true; }
+            // Healthy baseline updates are durable, deferred entries keep
+            // their old identity and transform jobs are not completed.
+            self.state.commit(snapshot, next)?;
+            return Err(deferred);
         }
         if pass_mutated || !self.active_reconcile_jobs.is_empty() {
             self.badges_dirty = true;

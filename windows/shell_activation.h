@@ -7,15 +7,25 @@
 #include <string>
 #include <utility>
 #include "shell_decision_snapshot.h"
+#include "workspace_entry_route.h"
 
 namespace cloudsync::shell_activation {
 inline constexpr ULONG_PTR history=0x43534831, mount=0x43534832, open=0x43534834,
                            policy=0x43534835, resolve=0x43534836, reconcile=0x43534837,
                            free_space=0x43534838, download_device=0x43534839, always_keep=0x4353483a,
                            exclude_batch=0x4353483b, include_batch=0x4353483c,
+                           chooser_manage=0x4353483d, chooser_create=0x4353483e,
+                           workspace_entry=0x4353483f,
                            toggle=0x43534a00;
 inline constexpr UINT drain=WM_APP+91;
 inline constexpr wchar_t host_class[]=L"CloudSync.NotificationHost";
+inline constexpr wchar_t chooser_host_class[]=L"CloudSync.WorkspaceChooser.EntryHost";
+inline constexpr wchar_t chooser_host_title[]=L"CloudSync.WorkspaceChooser.Entry";
+inline constexpr wchar_t chooser_ready_id[]=L"@workspace-chooser";
+inline constexpr wchar_t entry_host_class[]=L"CloudSync.Workspace.EntryHost";
+inline std::wstring entry_ready_id(std::wstring const& profile){return L"@workspace-entry:"+profile;}
+constexpr bool is_chooser(ULONG_PTR op){return op==chooser_manage||op==chooser_create;}
+constexpr bool empty_payload(ULONG_PTR op){return op==open||is_chooser(op);}
 constexpr bool valid_switch(unsigned code){
     auto bit=code&shell_decisions::AllProcessors;
     return bit&&!(bit&(bit-1))&&(code==bit||code==(128u|bit));
@@ -52,7 +62,9 @@ struct Request {
                std::filesystem::path(p).is_absolute();
     }
     bool valid() const {
-        if(op==open)return path.empty()&&paths.empty();
+        if(empty_payload(op))return path.empty()&&paths.empty();
+        if(op==workspace_entry)return paths.size()==1&&paths.front()==path&&
+            workspace_entry_route::valid_generation(path);
         if(op!=history&&op!=mount&&op!=policy&&op!=resolve&&op!=reconcile&&
            !is_hydration(op)&&!is_exclusion_batch(op)&&!is_toggle(op))return false;
         auto list=all_paths();
@@ -73,9 +85,9 @@ struct Request {
     }
     static std::optional<Request> decode(COPYDATASTRUCT const* wire){
         if(!wire)return {};
-        if(wire->dwData==open){
+        if(empty_payload(wire->dwData)){
             if(wire->cbData||wire->lpData)return {};
-            return Request{open,std::wstring{}};
+            return Request{wire->dwData,std::wstring{}};
         }
         if(!wire->lpData||wire->cbData<2*sizeof(wchar_t)||wire->cbData>max_wire_bytes||
            wire->cbData%sizeof(wchar_t))return {};
@@ -102,11 +114,15 @@ struct Request {
 class Inbox {
     std::deque<Request> pending;
 public:
-    LRESULT accept(HWND host,COPYDATASTRUCT const* wire) noexcept {
+    enum class Target { shell, chooser, workspace };
+    LRESULT accept(HWND host,COPYDATASTRUCT const* wire,Target target=Target::shell) noexcept {
         try{
             if(pending.size()>=32)return FALSE;
             auto request=Request::decode(wire);
-            if(!request)return FALSE;
+            // An otherwise valid command is still wrong for the other host.
+            if(!request||
+                (is_chooser(request->op)!=(target==Target::chooser))||
+                ((request->op==workspace_entry)!=(target==Target::workspace)))return FALSE;
             pending.push_back(std::move(*request));
             if(!PostMessageW(host,drain,0,0)){pending.pop_back();return FALSE;}
             return TRUE;
@@ -142,16 +158,16 @@ struct Ready {
         if(event)SetEvent(event);
     }
 };
-inline HWND find(std::wstring const& title){
-    return FindWindowW(host_class,title.c_str());
+inline HWND find(std::wstring const& title,wchar_t const* windowClass=host_class){
+    return FindWindowW(windowClass,title.c_str());
 }
-inline HWND await_start(std::wstring const& profile,std::wstring const& title){
-    if(auto host=find(title))return host;
+inline HWND await_start(std::wstring const& profile,std::wstring const& title,wchar_t const* windowClass=host_class){
+    if(auto host=find(title,windowClass))return host;
     // A second click can race the first launch between acquiring the instance
     // mutex and creating the tray. Only the transient helper waits.
     HANDLE event=CreateEventW(nullptr,TRUE,FALSE,event_name(profile).c_str());
     if(event){WaitForSingleObject(event,3500);CloseHandle(event);}
-    return find(title);
+    return find(title,windowClass);
 }
 inline bool same_image(DWORD pid){
     if(pid==GetCurrentProcessId())return true;

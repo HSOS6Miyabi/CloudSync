@@ -16,7 +16,7 @@ const MAX_ROWS: usize = 8192;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 use wps365_sdk::transform::RcloneCrypt;
 use crate::large_file_streaming_chunk::{
-    CombinedTransformSpec, ExportOutcome, ExportReceipt, ImportReceipt,
+    CombinedTransformSpec, ExportOutcome, ExportReceipt, ImportReceipt, LogicalImportObservation,
     LargeChunkManifestCodecV4, LargeChunkManifestV4, LargeSplitMode,
     PhysicalMemberRecord, PhysicalMemberRole, WireGroupDescriptorV4,
 };
@@ -326,6 +326,24 @@ fn project_p5_observations(route: &StreamingRouteV4, expected_binding: &Binding,
     export: &ExportReceipt, manifest: &LargeChunkManifestV4, import: &ImportReceipt,
     sealed: &[u8]) -> Result<StreamingLayoutV4>
 {
+    let facts=LogicalImportObservation{
+        logical_name:import.logical_name.clone(),logical_bytes:import.logical_bytes,logical_blake3:import.logical_blake3.clone(),
+        actual_compress_mode:import.actual_compress_mode,data_wire_name:import.data_wire_name.clone(),
+        data_wire_bytes:import.data_wire_bytes,data_wire_blake3:import.data_wire_blake3.clone(),
+        data_parts_count:import.data_parts_count,marker_count:import.marker_count,sidecar_members_count:import.sidecar_members_count,
+        physical_members_total:import.physical_members_total,physical_members:import.physical_members.clone(),telemetry:import.telemetry,
+    };
+    project_p5_observations_inner(route,expected_binding,expected_repo,expected_path,expected_logical_id,
+        expected_logical_bytes,expected_logical_digest,expected_transform,export,manifest,&facts,
+        Some(&import.output_win32_file_id),sealed)
+}
+
+fn project_p5_observations_inner(route: &StreamingRouteV4, expected_binding: &Binding,
+    expected_repo: &str, expected_path: &str, expected_logical_id: &str,
+    expected_logical_bytes: u64, expected_logical_digest: &str, expected_transform: &CombinedTransformSpec,
+    export: &ExportReceipt, manifest: &LargeChunkManifestV4, import: &LogicalImportObservation, output_id: Option<&str>,
+    sealed: &[u8]) -> Result<StreamingLayoutV4>
+{
     let cfg = route.explicit()?;
     let limits = LargeScaleLimits::standard_large();
     ensure!(valid_path(expected_path) && expected_path.is_ascii() && !expected_path.contains('/') &&
@@ -381,8 +399,7 @@ fn project_p5_observations(route: &StreamingRouteV4, expected_binding: &Binding,
         manifest.sidecar_group.as_ref().map_or(0, |g| g.members.len()) &&
         import.marker_count == data.metadata_members as usize &&
         import.data_parts_count == manifest.data_group.members.len() - import.marker_count &&
-        file_identity(&import.output_win32_file_id) &&
-        !actual_members.iter().any(|m| m.win32_file_id == import.output_win32_file_id),
+        output_id.is_none_or(|id| file_identity(id) && !actual_members.iter().any(|m| m.win32_file_id == id)),
         "P5 independent complete member census mismatch");
     let total = actual_members.iter().try_fold(0u64, |n, m| n.checked_add(m.bytes).context("P5 member sum overflow"))?;
     ensure!(total == export.physical_bytes_total, "P5 physical extent mismatch");
@@ -390,8 +407,13 @@ fn project_p5_observations(route: &StreamingRouteV4, expected_binding: &Binding,
     let seal_digest = blake3::hash(sealed).to_hex().to_string();
     // Telemetry, timing, source/output path and transfer retry statistics are
     // deliberately excluded from this deterministic semantic evidence digest.
-    let terminal = evidence_digest("CS/V4 historical P5 export+import semantic evidence v1",
-        &(manifest, &seal_digest, &physical, total, &import.output_win32_file_id))?;
+    let terminal = if let Some(id)=output_id {
+        evidence_digest("CS/V4 historical P5 export+import semantic evidence v1",
+            &(manifest,&seal_digest,&physical,total,id))?
+    } else {
+        evidence_digest("CS/V4 P5 export+stream-verification semantic evidence v2",
+            &(manifest,&seal_digest,&physical,total,&import.logical_blake3))?
+    };
     Ok(StreamingLayoutV4 { proposal_id: manifest.proposal_id.clone(),
         storage_id: storage_id(expected_logical_id, &manifest.proposal_id),
         logical_bytes: manifest.logical_bytes, logical_digest: manifest.logical_blake3.clone(),
@@ -412,6 +434,18 @@ fn candidate_from_p5_outcome(route: &StreamingRouteV4, binding: &Binding,
     project_p5_observations(route, binding, repo_id, path, logical_id, logical_bytes, logical_digest,
         transform, export, &manifest, independent_readback, sealed)
 }
+/// This receipt is created only by an actual bounded import-to-sink pass.
+/// Historical physical-output evidence remains in its original hash domain.
+fn candidate_from_p5_verification(route:&StreamingRouteV4,binding:&Binding,repo_id:&str,path:&str,
+    logical_id:&str,logical_bytes:u64,logical_digest:&str,transform:&CombinedTransformSpec,
+    outcome:&ExportOutcome,observation:&LogicalImportObservation,codec:&LargeChunkManifestCodecV4)->Result<StreamingLayoutV4>{
+    let export=committed_receipt(outcome)?;
+    let sealed=export.sealed_manifest_v4.as_deref().context("P5 committed receipt has no sealed manifest")?;
+    let manifest=codec.open(sealed,LargeScaleLimits::standard_large())?;
+    project_p5_observations_inner(route,binding,repo_id,path,logical_id,logical_bytes,logical_digest,
+        transform,export,&manifest,observation,None,sealed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -45,6 +45,25 @@ pub(super) fn time(st: &Stat) -> SystemTime {
         .map(Into::into)
         .unwrap_or(UNIX_EPOCH)
 }
+// A local OS link has a virtual sibling name only. Validate the parent with
+// the normal store checks, then inspect the leaf without dereferencing it.
+pub(super) fn link_text(s: &Store, p: &str) -> Result<Option<Vec<u8>>> {
+    let Store::Local(root) = s else { return Ok(None) };
+    let Some(stem) = crate::links::strm_logical_name(p) else { return Ok(None) };
+    let literal = crate::remote_store::local_path(root, p)?;
+    if literal.try_exists()? { return Ok(None); }
+    let link = root.join(stem);
+    match std::fs::symlink_metadata(&link) {
+        Ok(m) if m.file_type().is_symlink() => {
+            let (name, bytes) = crate::links::project_link_text(&link, stem, root)?;
+            Ok((name == p).then_some(bytes))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn stat(s: &Store, p: &str) -> Result<Option<Stat>> {
     if p.is_empty() {
         return Ok(Some(Stat {
@@ -54,6 +73,9 @@ pub(super) fn stat(s: &Store, p: &str) -> Result<Option<Stat>> {
         }));
     }
     s.check_serve_path(p)?;
+    if let Some(bytes) = link_text(s, p)? {
+        return Ok(Some(Stat { file: true, size: bytes.len() as u64, modified: None }));
+    }
     s.stat_dir_or_file(p)
 }
 pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
@@ -80,9 +102,14 @@ pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            if !metadata.is_file() && !metadata.is_dir() {
+            if metadata.file_type().is_symlink() {
+                let (name, bytes) = crate::links::project_link_text(&entry.path(), &child, root)?;
+                if valid(&name) && !temporary(&name) && std::fs::symlink_metadata(root.join(&name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                    out.push((name, Stat { file: true, size: bytes.len() as u64, modified: None }));
+                }
                 continue;
             }
+            if !metadata.is_file() && !metadata.is_dir() { continue; }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
@@ -97,35 +124,9 @@ pub(super) fn children(s: &Store, p: &str) -> Result<Vec<(String, Stat)>> {
                                 out.push((child, Stat { file: false, size: 0, modified }));
                             }
                         }
-                    } else if metadata.file_type().is_symlink() {
-                        if let Ok(Some((strm_rel, strm_bytes, _))) =
-                            crate::links::inspect_symlink_as_strm(&child_fs, &child, root)
-                        {
-                            if valid(&strm_rel) && !temporary(&strm_rel) && !out.iter().any(|(k, _)| k == &strm_rel) {
-                                let modified = metadata.modified().ok()
-                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                                    .map(|t| t.as_nanos().to_string());
-                                out.push((strm_rel, Stat { file: true, size: strm_bytes.len() as u64, modified }));
-                            }
-                        }
                     }
                     continue;
                 }
-            }
-            #[cfg(not(windows))]
-            if metadata.file_type().is_symlink() {
-                let child_fs = entry.path();
-                if let Ok(Some((strm_rel, strm_bytes, _))) =
-                    crate::links::inspect_symlink_as_strm(&child_fs, &child, root)
-                {
-                    if valid(&strm_rel) && !temporary(&strm_rel) && !out.iter().any(|(k, _)| k == &strm_rel) {
-                        let modified = metadata.modified().ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|t| t.as_nanos().to_string());
-                        out.push((strm_rel, Stat { file: true, size: strm_bytes.len() as u64, modified }));
-                    }
-                }
-                continue;
             }
             let modified = metadata.modified().ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -191,7 +192,7 @@ impl Backend {
     pub async fn read(&self, p: String, pos: u64, len: u64, verifier: super::preprocess::SplitVerifier) -> Result<bytes::Bytes> {
         let pp = self.3.preprocess.clone();
         self.call(move |s| {
-            if pp.active() {
+            if pp.active() || crate::links::strm_logical_name(&p).is_some() {
                 let b = pp.read_stream_range(s, &p, pos, len, &verifier)?;
                 ensure!(b.len() as u64 == len, "short read");
                 return Ok(b);

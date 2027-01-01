@@ -6,7 +6,7 @@ use rusqlite::{params,Connection,OptionalExtension};
 use std::{fs,io,path::{Path,PathBuf}};
 use crate::{model, moves::rename_no_replace, ordinary_file::{copy_checked,StagingArea,Identity}, ordinary_reconcile::{plan,DeletePolicy,Plan,Seen,Side}};
 #[derive(Debug)]struct Pending{op:String,path:String,dest:Side,revision:u64,before:Option<Identity>,after:Option<Identity>}
-pub struct LocalPair{review:crate::sync_decision::Review,left:PathBuf,right:PathBuf,state:PathBuf,db:Connection,limit:u64,left_id:String,right_id:String,state_id:String,_lock:fs::File,_root_claims:model::ordinary_root_claim::RootClaims}
+pub struct LocalPair{review:crate::sync_decision::Review,left:PathBuf,right:PathBuf,state:PathBuf,db:Connection,limit:u64,left_id:String,right_id:String,state_id:String,_lock:fs::File,_root_claims:model::ordinary_root_claim::RootClaims,source_deferred:std::cell::Cell<bool>}
 fn ordinary_dir(path:&Path)->Result<()>{
  let md=fs::symlink_metadata(path)?;ensure!(md.is_dir()&&!md.file_type().is_symlink(),"ordinary directory required");
  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(md.file_attributes()&0x400==0,"reparse directory");}
@@ -86,7 +86,7 @@ impl LocalPair{
   if let Some(old)=old{ensure!(old==binding,"state belongs to another physical pair")}else{db.execute("INSERT INTO meta VALUES('binding',?1)",[binding])?;}
   for dir in ["history","stages"]{let p=state.join(dir);if !p.exists(){fs::create_dir(&p)?;}ordinary_dir(&p)?;}
   let state_id=model::file_key(&state,&fs::metadata(&state)?);ensure!(!state_id.is_empty(),"missing index directory identity");
-  Ok(Self{review:Default::default(),left,right,state,db,limit,left_id:id_l,right_id:id_r,state_id,_lock:lock,_root_claims:root_claims})
+  Ok(Self{review:Default::default(),left,right,state,db,limit,left_id:id_l,right_id:id_r,state_id,_lock:lock,_root_claims:root_claims,source_deferred:std::cell::Cell::new(false)})
  }
  fn verify_roots(&self)->Result<()>{self._root_claims.verify()?;for (p,id) in [(&self.left,&self.left_id),(&self.right,&self.right_id),(&self.state,&self.state_id)]{ordinary_dir(p)?;ensure!(p.canonicalize()?==*p&&model::file_key(p,&fs::metadata(p)?)==*id,"physical pair/index replaced");}for name in ["history","stages"]{ordinary_dir(&self.state.join(name))?;}Ok(())}
  pub fn set_paused(&self,paused:bool)->Result<()> {self.db.execute("INSERT INTO meta VALUES('paused',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[if paused{"1"}else{"0"}])?;Ok(())}
@@ -112,16 +112,31 @@ impl LocalPair{
  }
  fn seen_path(&self,p:&Path)->Seen{
   match fs::symlink_metadata(p){
-   Err(e) if e.kind()==io::ErrorKind::NotFound=>Seen::Missing,Err(_)=>Seen::Unknown,
+   Err(e) if e.kind()==io::ErrorKind::NotFound=>Seen::Missing,
+   Err(e)=>{self.note_scan_deferred(p,&e);Seen::Unknown},
    Ok(m)=>{
     if !m.is_file()||m.file_type().is_symlink(){return Seen::Unknown}
     #[cfg(windows)]{use std::os::windows::fs::MetadataExt;if m.file_attributes()&0x400!=0{return Seen::Unknown}}
     let result=(||->Result<Identity>{ensure!(m.len()<=self.limit,"file exceeds budget");let f=fs::File::open(p)?;
          let v=copy_checked(&mut cloudsync_transfer_io::file::input(&f)?,&mut io::sink(),self.limit)?;
          let after=f.metadata()?;ensure!(v.size==m.len()&&after.len()==m.len()&&after.modified()?==m.modified()?,"file changed while observing");Ok(v)})();
-    result.map_or(Seen::Unknown,Seen::File)
+    match result{
+      Ok(v)=>{
+        if (p.starts_with(&self.left)||p.starts_with(&self.right))&&crate::upload_source::has_waiting_scan(p){
+          let key=model::file_key(p,&m);crate::upload_source::scan_resolved(p,&key,v.size);
+        }
+        Seen::File(v)
+      },
+      Err(e)=>{self.note_scan_deferred(p,e.as_ref());Seen::Unknown}
+    }
    }
   }
+ }
+ fn note_scan_deferred(&self,p:&Path,e:&(dyn std::error::Error+'static)){
+   // An internal history object's I/O is not the user source waiting state.
+   if (p.starts_with(&self.left)||p.starts_with(&self.right))&&crate::upload_source::scan_deferred(p,e).is_some(){
+       self.source_deferred.set(true);
+   }
  }
  fn seen(&self,s:Side,p:&str)->Seen{self.path(s,p,false).map_or(Seen::Unknown,|x|self.seen_path(&x))}
  fn baseline(&self,p:&str)->Result<Option<Identity>>{
@@ -170,6 +185,14 @@ impl LocalPair{
   self.sync_scoped_path(path,selected,revision,deletes,&|_|true)
  }
  fn sync_scoped_path(&mut self,path:&str,selected:bool,revision:u64,deletes:&DeletePolicy,included:&impl Fn(&str)->bool)->Result<Plan>{
+  match self.sync_scoped_path_inner(path,selected,revision,deletes,included){
+    Err(e) if crate::upload_source::is_deferred(e.as_ref())=>{
+        self.source_deferred.set(true);Ok(Plan::Deferred)
+    },
+    other=>other,
+  }
+ }
+ fn sync_scoped_path_inner(&mut self,path:&str,selected:bool,revision:u64,deletes:&DeletePolicy,included:&impl Fn(&str)->bool)->Result<Plan>{
   self.verify_roots()?;ensure!(model::valid_path(path),"invalid sync path");
   if self.paused()?{return Ok(Plan::Deferred)}
   if !selected{
@@ -237,6 +260,10 @@ impl LocalPair{
   }else{ensure!(self.seen(source,path)==Seen::Missing,"source no longer missing");None};
   self.save_pending(&r)?;
   self.verify_roots()?;let target=self.path(dest,path,prepared.is_some()&&r.before.is_none())?;
+  // Verify the source again before the first destructive target-side action.
+  // The final-stage publication checks it once more; a late edit leaves the
+  // existing pending recovery/old-target archive intact, never a false success.
+  if let Some(candidate)=prepared.as_ref(){candidate.verify_source()?;}
   if let Some(old)=&r.before{
    ensure!(self.seen_path(&target)==Seen::File(old.clone()),"destination changed before archive");
    let archive=self.archive(&r);rename_no_replace(&target,&archive)?;
@@ -649,6 +676,7 @@ impl LocalPair{
  }
  fn output_once(&mut self,selection:&crate::allow_roots::Selection,revision:u64,deletes:&DeletePolicy)->Result<()>{
     crate::sync_protocol::emit_sync_start();
+    self.source_deferred.set(false);
     let scope=|p:&str|selection.classify(p,false).unwrap_or(crate::allow_roots::Scope::Exclude);
     let report=self.sync_tree(&scope,revision,deletes)?;
     let (files,bytes):(u64,u64)=self.db.query_row("SELECT COUNT(*),COALESCE(SUM(size),0) FROM baseline",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -659,7 +687,9 @@ impl LocalPair{
     let extra=serde_json::json!({"ordinary_mode":"visible-local","files_applied":report.files_applied,"directories_created":report.dirs_created,"directories_removed":report.dirs_removed,"ordinary_conflicts":report.conflicts,"ordinary_deferred":report.deferred});
     self.review.summary(files,bytes,Some(&extra));
     ensure!(report.conflicts==0,"ordinary synchronization has unresolved conflicts; both versions preserved");
-    crate::sync_protocol::emit_sync_ok();Ok(())
+    if self.source_deferred.get(){crate::sync_protocol::emit_sync_deferred();}
+    else{crate::sync_protocol::emit_sync_ok();}
+    Ok(())
  }
 }
 pub fn run_ordinary_local(options:OrdinaryLocalOptions)->Result<()>{

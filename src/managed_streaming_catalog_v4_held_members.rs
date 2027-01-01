@@ -245,13 +245,25 @@ pub(crate) fn with_observed_first_candidate<T>(path:&Path,route:&StreamingRouteV
     output:&Path,content_key:Option<&ContentKeyMaterial<'_>>,
     commit:impl FnOnce(&StreamingCatalogWireV4,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
     let held=HeldP5Members::acquire(path,route,binding,repo,logical_path,expected_bytes,expected_digest,transform,outcome,codec)?;
-    let(observed,output_file,output_root,output_id)=held.observe_import(route,logical_id,output,codec,content_key)?;
+        // The caller holds exact immutable members across admission. Independently
+    // decode all content into a bounded hash sink; a scratch logical copy is
+    // neither an actual destination nor necessary for this proof.
+    let scratch=RootLease::open(output.parent().context("P5 proof scratch parent")?)?;
+    ensure!(fs::symlink_metadata(output).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"P5 proof output occupied");
+    held.verify()?;scratch.verify()?;
+    let m=&held.manifest;
+    let facts=crate::large_file_streaming_chunk::verify_large_streaming_logical(
+        &held.path,&m.logical_name,m.transform.clone(),content_key,&m.split_mode,m.logical_bytes,
+        &m.logical_blake3,(held.sealed,codec),LargeScaleLimits::standard_large())?;
+    let observed=candidate_from_p5_verification(route,binding,repo,logical_path,logical_id,expected_bytes,
+        expected_digest,transform,outcome,&facts,codec)?;
+    held.verify()?;scratch.verify()?;
     let mut candidate=StreamingCatalogWireV4::fresh(route.clone(),binding.clone(),repo.to_owned(),revision)?;
     candidate.generation=1;
     candidate.entries.push(EntryV4{logical_id:logical_id.to_owned(),path:logical_path.to_owned(),object_generation:1,
         prior_catalog_generation:0,committed_catalog_generation:1,layout:EntryLayoutV4::StreamingV4{observed}});
     candidate.canonical_wire()?;
-    let check=||->Result<()>{held.verify()?;held_output_check(&output_file,output,&output_root,&output_id,expected_bytes)};
+    let check=||->Result<()>{held.verify()?;scratch.verify()};
     check()?;let value=commit(&candidate,&check)?;check()?;Ok(value)
 }
 #[cfg(test)]
@@ -306,7 +318,7 @@ mod tests {
                 assert_eq!(row.proposal_id,expected_proposal);assert_eq!(row.storage_id,storage_id(&row.logical_id,&expected_proposal));
                 verify()?;Ok(row)
             })?;
-        assert_eq!(row.logical_digest,expected);
+        assert_eq!(row.logical_digest,expected);assert!(!second.exists(),"candidate verify must not materialize logical output");
         let held=HeldP5Members::acquire(&dest,&route,&binding,&repo,"sample.bin",bytes,&expected,&transform,&outcome,&codec)?;
         // A separate unexpected own fixture leaf invalidates the whole census.
         let extra=dest.join("extra.bin");let mut extra_file=OpenOptions::new().write(true).create_new(true).open(&extra)?;

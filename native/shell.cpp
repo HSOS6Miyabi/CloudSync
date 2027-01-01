@@ -1905,14 +1905,101 @@ extern "C" int32_t cs_shell_processor_badges(const wchar_t* path,uint32_t mask){
         return notify_property_update(item.get(),path,true);
     }catch(...){return shell_exception_code();}
 }
+namespace {
+// Private status 14/15 is a separate display fact. Never touch CF transfer
+// flags, byte progress, primary warning/error properties or a Joint V3 vector.
+// The Joint V3 owner publishes its own complete authenticated vector.
+HRESULT update_legacy_upload_busy(IShellItem2* item,const wchar_t* path,bool busy,UINT32 flags){
+    const DWORD attrs=GetFileAttributesW(path);
+    if(attrs==INVALID_FILE_ATTRIBUTES||(attrs&FILE_ATTRIBUTE_DIRECTORY))return S_FALSE;
+    const bool is_link=shell_link_name(path);
+    std::wstring ownerFqid;
+    if(is_link?!owned_cloudsync_link_item(item,ownerFqid):!owned_diagnostic_item(item))return S_FALSE;
+    std::lock_guard guard(badge_fence(path));
+    CloudSyncBadges existing;
+    if(!read_cloudsync_badges(item,existing))return S_FALSE;
+    const std::wstring icon=processor_badge_icon_resource(239);
+    // Old CLI/Desktop pairings may not yet include the additive resource.
+    // Existing legacy status functionality must continue in that case.
+    if(busy){
+        const auto comma=icon.rfind(L',');
+        if(comma==std::wstring::npos)return S_FALSE;
+        const auto modulePath=icon.substr(0,comma);
+        const HMODULE resourceModule=LoadLibraryExW(modulePath.c_str(),nullptr,
+            LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if(!resourceModule)return S_FALSE;
+        const bool hasResource=FindResourceW(resourceModule,MAKEINTRESOURCEW(239),MAKEINTRESOURCEW(14))!=nullptr;
+        FreeLibrary(resourceModule);
+        if(!hasResource)return S_FALSE;
+    }
+    const auto isBusy=[&](const CloudSyncBadgeEntry& e){
+        return e.id==2&&_wcsicmp(e.icon.c_str(),icon.c_str())==0&&
+            (e.label==L"Waiting for file lock to be released"||
+             e.label==L"\u7B49\u5F85\u6587\u4EF6\u9501\u91CA\u653E");
+    };
+    std::vector<CloudSyncBadgeEntry> desired;
+    bool already=false;
+    for(const auto& row:existing.non_processor){
+        // Joint V3 logical scope and processor IDs belong exclusively to its
+        // verified writer; do not author or clear any part of that vector.
+        if(row.id==1||(row.id>=3&&row.id<=7))return S_FALSE;
+        if(row.id==2){
+            if(!isBusy(row))return S_FALSE;
+            already=true;
+            if(!busy)continue;
+        }
+        desired.push_back(row);
+    }
+    for(const auto& row:existing.processor)desired.push_back(row);
+    if(busy&&(flags&(STS_EXCLUDED|STS_HASERROR|STS_HASWARNING)))return S_FALSE;
+    if(already==busy)return S_OK;
+    if(busy){
+        const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+        desired.push_back({2,zh?L"\u7B49\u5F85\u6587\u4EF6\u9501\u91CA\u653E":L"Waiting for file lock to be released",icon});
+    }
+    // A busy file may deny the WinRT StorageFile metadata open as well.
+    // Use the existing ownership-checked extrinsic property writer as a
+    // fallback; it does not read or lock the file's data stream.
+    bool wroteWinRT=false;
+    if(!is_link){
+        try{
+            auto storage=winrt::Windows::Storage::StorageFile::GetFileFromPathAsync(shell_path(path)).get();
+            if(storage){
+                std::vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty> props;
+                for(const auto& e:desired){
+                    winrt::Windows::Storage::Provider::StorageProviderItemProperty prop;
+                    prop.Id(e.id);prop.Value(e.label);prop.IconResource(e.icon);props.push_back(prop);
+                }
+                auto view=winrt::single_threaded_vector<winrt::Windows::Storage::Provider::StorageProviderItemProperty>(std::move(props)).GetView();
+                winrt::Windows::Storage::Provider::StorageProviderItemProperties::SetAsync(storage,view).get();
+                wroteWinRT=true;
+            }
+        }catch(winrt::hresult_error const&){}
+    }
+    if(!wroteWinRT){
+        std::vector<std::pair<std::wstring,std::pair<std::wstring,std::wstring>>> entries;
+        for(const auto& e:desired)entries.emplace_back(std::to_wstring(e.id),std::make_pair(e.label,e.icon));
+        write_link_custom_states(item,entries);
+    }
+    item->Update(nullptr);
+    CloudSyncBadges observed;
+    if(!read_cloudsync_badges(item,observed))return S_FALSE;
+    return std::any_of(observed.non_processor.begin(),observed.non_processor.end(),isBusy)==busy?S_OK:S_FALSE;
+}
+}
 extern "C" int32_t cs_shell_sync_status(const wchar_t* path,int state){
     try{
         if(!path||!*path)return E_INVALIDARG;
-        if(state<0||state>13)return E_INVALIDARG;
+        if(state<0||state>15)return E_INVALIDARG;
         PropertyApartment apartment;
         winrt::com_ptr<IShellItem2> item;
         auto store=volatile_properties(path,&item);
         const UINT32 before=existing_sync_flags(store.get());
+        if(state==14||state==15){
+            const HRESULT result=update_legacy_upload_busy(item.get(),path,state==14,before);
+            if(result!=S_OK)return result;
+            return notify_property_update(item.get(),path,false);
+        }
         const UINT32 after=feedback_flags(before,state);
         if(state==12&&before==after){
             // A stale byte vector can outlive STS_TRANSFERRING. Do not

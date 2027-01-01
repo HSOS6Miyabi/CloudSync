@@ -105,6 +105,12 @@ bool map_joint_v3_property_entry(uint8_t prop_id,uint16_t icon_id,std::wstring c
         out.IconResource(module+L",-245");
         return true;
     }
+    if(prop_id==2&&icon_id==239){
+        out.Id(2);
+        out.Value(L"Waiting for file lock to be released / \u7B49\u5F85\u6587\u4EF6\u9501\u91CA\u653E");
+        out.IconResource(module+L",-239");
+        return true;
+    }
     return map_joint_property_entry(prop_id,icon_id,module,out);
 }
 
@@ -116,6 +122,7 @@ bool expected_joint_v3_state_tuple(int id,std::wstring const& value,std::wstring
         {1,231,L"Excluded from sync / \u5DF2\u6392\u9664\u540C\u6B65"},
         {2,232,L"Sync failed / \u540C\u6B65\u5931\u8D25"},
         {2,233,L"Sync conflict / \u540C\u6B65\u51B2\u7A81"},
+        {2,239,L"Waiting for file lock to be released / \u7B49\u5F85\u6587\u4EF6\u9501\u91CA\u653E"},
         {3,241,L"Encryption enabled / \u5DF2\u542F\u7528\u52A0\u5BC6"},
         {4,242,L"Compression enabled / \u5DF2\u542F\u7528\u538B\u7F29"},
         {5,243,L"Packing enabled / \u5DF2\u542F\u7528\u6253\u5305"},
@@ -143,7 +150,7 @@ int canonical_joint_v3_id(std::wstring const& raw,int prior){
 bool joint_v3_known_tuple(uint8_t prop_id,uint16_t icon_id){
     switch(prop_id){
         case 1: return icon_id==202||icon_id==231;
-        case 2: return icon_id==232||icon_id==233;
+        case 2: return icon_id==232||icon_id==233||icon_id==239;
         case 3: return icon_id==241;
         case 4: return icon_id==242;
         case 5: return icon_id==243;
@@ -166,6 +173,7 @@ bool validate_joint_v3_vector_shape(const uint8_t* prop_ids,const uint16_t* icon
         if(pid<=prev||pid<1||pid>7||!joint_v3_known_tuple(pid,iid))return false;
         if(pid==1&&iid==231&&i!=0)return false;
         prev=pid;
+        if(iid==239&&(pid!=2||is_directory))return false;
         if(pid==5){
             if(is_directory||iid!=243)return false;
             has_pack=true;
@@ -194,6 +202,7 @@ bool validate_joint_v3_readback_vector_shape(const uint8_t* prop_ids,const uint1
             if(iid==231&&count>1)return false;
             if(iid!=202&&iid!=231)return false;
         }
+        if(iid==239&&(pid!=2||is_directory))return false;
         if(pid==5){
             if(is_directory||iid!=243)return false;
             has_pack=true;
@@ -555,6 +564,7 @@ extern "C" int32_t cs_shell_publish_joint_v3_vector(
         auto properties=winrt::single_threaded_vector<StorageProviderItemProperty>();
         for(uint32_t k=0;k<count;++k){
             StorageProviderItemProperty prop;
+            if(icon_ids[k]==239&&!FindResourceW(icons.image.value,MAKEINTRESOURCEW(239),MAKEINTRESOURCEW(14)))return S_FALSE;
             if(!map_joint_v3_property_entry(prop_ids[k],icon_ids[k],icons.module,prop))return E_INVALIDARG;
             // Display projection only: omit Included ID1 (resource 202) while
             // retaining full logical scope validation, CF exclusion checks,

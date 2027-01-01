@@ -260,11 +260,15 @@ impl Drop for OwnedStageFile{
  fn drop(&mut self){drop(self.file.take());let _=fs::remove_file(&self.path);}
 }
 fn create_verified(dst:&Path,source:&Path,hash:&str,size:u64,cap:u64,guard:impl Fn()->Result<()>)->Result<()>{
+ create_verified_with(dst,hash,size,cap,guard,|stage|digest_copy(source,size,stage))
+}
+fn create_verified_with(dst:&Path,hash:&str,size:u64,cap:u64,guard:impl Fn()->Result<()>,produce:impl FnOnce(&mut dyn Write)->Result<(String,u64)>)->Result<()>{
  ensure!(opaque(hash)&&size<=cap,"invalid immutable reference");guard()?;let parent=dst.parent().context("parent")?;
  #[cfg(windows)] let mut stage=OwnedStageFile::new_in(parent)?;
  #[cfg(not(windows))] let mut stage=tempfile::Builder::new().prefix(".staging-").tempfile_in(parent)?;
- ensure!(digest_copy(source,size,&mut stage)?==(hash.to_owned(),size),"source integrity");stage.as_file().sync_all()?;
+ ensure!(produce(&mut stage)?==(hash.to_owned(),size),"source integrity");stage.as_file().sync_all()?;
  ensure!(digest_copy(stage.path(),size,&mut std::io::sink())?==(hash.to_owned(),size),"stage integrity");guard()?;
+ #[cfg(windows)] crate::managed_local_security::clear_owned_generated_temp_attribute(stage.as_file())?;
  match fs::hard_link(stage.path(),dst){Ok(())=>{},Err(e)if e.kind()==std::io::ErrorKind::AlreadyExists=>{},Err(e)=>return Err(e.into())}
  drop(stage);
  guard()?;ensure!(digest_copy(dst,size,&mut std::io::sink())?==(hash.to_owned(),size),"immutable collision");sync_parent(parent)
@@ -331,7 +335,66 @@ impl<A:Authority> StreamingObjectStore for LocalLogical<'_,'_,A>{
  fn permits(&self,b:&Binding,p:&str)->bool{b==&self.repo.marker.binding&&p==self.path&&self.check().is_ok()}
  fn conditional_publication(&self)->bool{!self.historical&&self.check().is_ok()}
  fn create_immutable_file(&self,r:&ObjectRef,source:&Path)->Result<()>{ensure!(!self.historical,"historical access is read only");let dst=self.ref_path(r)?;create_verified(&dst,source,&r.id,r.size,self.max_object,||self.check())}
+ fn create_immutable_stable(&self,r:&ObjectRef,source:&crate::upload_source::StableUploadSource)->Result<()>{
+  ensure!(!self.historical&&source.len()==r.size,"historical access or stable source size mismatch");let dst=self.ref_path(r)?;
+  create_verified_with(&dst,&r.id,r.size,self.max_object,||{self.check()?;source.verify_unchanged()?;Ok(())},|stage|{
+   let mut reader=source.open_reader()?;let mut output=stage;
+   let identity=crate::ordinary_file::copy_checked(&mut reader,&mut output,r.size)?;
+   drop(reader);source.verify_unchanged()?;Ok((identity.digest,identity.size))
+  })
+ }
+ fn create_immutable_prepared(&self,r:&ObjectRef,source:&Path,file:&File)->Result<()>{
+  ensure!(!self.historical,"historical access is read only");let dst=self.ref_path(r)?;
+  #[cfg(windows)] if source.parent()==Some(self.di[1].as_path()){
+   use crate::managed_local_security as sec;
+   let parent=crate::large_file_chunk_local::RootLease::open(&self.repo.root)?;
+   sec::private_file_locked(file)?;sec::locked_path_matches(file,source)?;let identity=sec::locked_id(file)?;
+   ensure!(digest_copy(source,r.size,&mut std::io::sink())?==(r.id.clone(),r.size),"prepared wire integrity");
+   self.check()?;parent.verify()?;sec::locked_path_matches(file,source)?;sec::clear_owned_generated_temp_attribute(file)?;
+   let linked=match sec::move_no_replace(source,&dst){Ok(())=>true,Err(e)if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AlreadyExists)=>false,Err(e)=>return Err(e)};
+   let actual=sec::open_regular_read(&dst)?;sec::private_file_locked(&actual)?;sec::locked_path_matches(&actual,&dst)?;
+   if linked{ensure!(sec::locked_id(&actual)?==identity,"wire promotion identity mismatch");}
+   ensure!(digest_copy(&dst,r.size,&mut std::io::sink())?==(r.id.clone(),r.size),"immutable collision");self.check()?;parent.verify()?;sec::locked_path_matches(&actual,&dst)?;
+   return sync_parent(&self.di[1]);
+  }
+  self.create_immutable_file(r,source)
+ }
  fn read_immutable(&self,r:&ObjectRef,out:&mut dyn Write)->Result<u64>{let p=self.ref_path(r)?;let(data,n)=digest_copy(&p,r.size,out)?;ensure!(data==r.id&&n==r.size,"immutable integrity");self.check()?;TELEMETRY_ORIGINAL_BYTES.fetch_add(n,std::sync::atomic::Ordering::SeqCst);Ok(n)}
+ #[cfg(windows)]
+ fn supports_held_immutable_read(&self)->bool{true}
+ #[cfg(windows)]
+ fn open_held_immutable_read(&self,r:&ObjectRef)->Result<File>{
+  use std::os::windows::fs::OpenOptionsExt;
+  use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+  use crate::managed_local_security as sec;
+  let path=self.ref_path(r)?;let before=sec::identity(&path,false)?;
+  let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+  sec::private_file_locked(&file)?;sec::locked_path_matches(&file,&path)?;
+  ensure!(sec::locked_id(&file)?==before&&file.metadata()?.len()==r.size,"local held immutable identity/extent");
+  self.check()?;Ok(file)
+ }
+ fn decode_record_direct_to(&self,r:&crate::logical_object::Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<bool>{
+  if matches!(r.layout,crate::logical_object::Layout::LegacySingle{..}){return Ok(false)}
+  ensure!(self.permits(&r.binding,&r.logical_path),"direct wire verification scope revoked");
+  let p=self.ref_path(&r.data)?;let original=id(&p)?;
+  #[cfg(windows)] let file=crate::managed_local_security::open_regular_read(&p)?;
+  #[cfg(not(windows))] let file=File::open(&p)?;
+  let mut bytes=r.data.size;
+  match r.layout{
+   crate::logical_object::Layout::CompatibleSingle=>crate::streaming_object::verify_single_wire_reader_to(&file,r,key,limits,out)?,
+   crate::logical_object::Layout::CompatiblePair{..}=>{
+    let reference=r.sidecar.as_ref().context("missing sidecar")?;let side=self.ref_path(reference)?;let side_id=id(&side)?;
+    #[cfg(windows)] let side_file=crate::managed_local_security::open_regular_read(&side)?;
+    #[cfg(not(windows))] let side_file=File::open(&side)?;
+    crate::streaming_object::verify_pair_wire_readers_to(&file,&side_file,r,key,limits,out)?;
+    ensure!(id(&side)?==side_id,"direct sidecar immutable readback replaced");
+    bytes=bytes.checked_add(reference.size).context("pair telemetry overflow")?;
+   },
+   _=>unreachable!(),
+  }
+  ensure!(id(&p)?==original,"direct immutable readback replaced");self.check()?;
+  TELEMETRY_ORIGINAL_BYTES.fetch_add(bytes,std::sync::atomic::Ordering::SeqCst);Ok(true)
+ }
  fn read_generation(&self,n:u64,limit:usize)->Result<Vec<u8>>{self.check()?;ensure!(n>0,"invalid generation");read_bytes(&gen(&self.di[2],n),limit.min(MANIFEST_MAX))}
  fn publish_generation(&self,expected:u64,sealed:&[u8])->Result<()>{ensure!(!self.historical,"historical access is read only");publish(&self.di[2],expected,sealed,MANIFEST_MAX,||self.check())}
 }
@@ -341,6 +404,38 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
  fn permits(&self,b:&str,d:&str)->bool{self.permits_binding(b)&&opaque(d)}
  fn may_rebuild_index(&self,c:&PackClass)->bool{c.directory_id.as_ref().is_some_and(|d|self.permits(&c.binding_id,d))}
  fn create_immutable(&self,p:&PackInfo,source:&Path)->Result<()>{ensure!(self.may_rebuild_index(&p.class)&&p.domain==p.class.domain&&opaque(&p.id)&&p.payload_len<=p.len,"pack unauthorized");create_verified(&self.root.join("packs").join(&p.id),source,&p.id,p.len,PACK_MAX,||self.pack_guard())}
+ fn create_immutable_stage(&self,stage:&crate::immutable_pack::Stage)->Result<()>{
+  let p=stage.info();
+  ensure!(self.may_rebuild_index(&p.class)&&p.domain==p.class.domain&&opaque(&p.id)&&p.payload_len<=p.len&&p.len<=PACK_MAX,"pack unauthorized");
+  #[cfg(windows)]{
+   // Stage is an owned, sealed pack produced by PackBuilder; never apply this
+   // to a user file or a caller-supplied path. Same repository stage/packs are
+   // the same private NTFS volume, so rename existing bytes no-clobber.
+   let source_dir=self.root.join("stage");
+   if stage.path().parent()==Some(source_dir.as_path()){
+    use crate::managed_local_security as sec;
+    let parent=self.root.join("packs");let dst=parent.join(&p.id);
+    let source_root=crate::large_file_chunk_local::RootLease::open(&source_dir)?;
+    let dest_root=crate::large_file_chunk_local::RootLease::open(&self.root)?;
+    let f=stage.file();sec::private_file_locked(f)?;sec::locked_path_matches(f,stage.path())?;
+    let identity=sec::locked_id(f)?;
+    ensure!(digest_copy(stage.path(),p.len,&mut std::io::sink())?==(p.id.clone(),p.len),"prepared pack integrity");
+    self.pack_guard()?;source_root.verify()?;dest_root.verify()?;sec::locked_path_matches(f,stage.path())?;sec::clear_owned_generated_temp_attribute(f)?;
+    let linked=match sec::move_no_replace(stage.path(),&dst){Ok(())=>true,Err(e)if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AlreadyExists)=>false,Err(e)=>return Err(e)};
+    // Independently reopen/read back the exact immutable destination, even if
+    // it already existed or the atomic move succeeded. No second file is
+    // written and no namespace is committed on a mismatched proof.
+    let held=sec::open_regular_read(&dst)?;sec::private_file_locked(&held)?;sec::locked_path_matches(&held,&dst)?;
+    if linked{ensure!(sec::locked_id(&held)?==identity,"published pack inode differs from stage");}
+    ensure!(digest_copy(&dst,p.len,&mut std::io::sink())?==(p.id.clone(),p.len),"immutable pack collision");
+    self.pack_guard()?;source_root.verify()?;dest_root.verify()?;sec::locked_path_matches(&held,&dst)?;
+    return sync_parent(&parent)
+   }
+  }
+  // External staging/volumes still need the actual final repository write;
+  // retain the established verified adapter contract there.
+  self.create_immutable(p,stage.path())
+ }
  fn read_range(&self,p:&PackInfo,off:u64,len:u64)->Result<Vec<u8>>{
   TELEMETRY_PACK_RANGE_REQS.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
   #[cfg(all(test,windows))]
@@ -501,20 +596,28 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
   }
   /// Each candidate has a distinct immutable storage namespace. A catalog race
   /// never overwrites either candidate. Receipt is durable before visibility CAS.
+  // Generated final wire bytes belong in the already authenticated candidate
+  // object's own directory. The caller must admit the original source first;
+  // an unsuccessful preparation never publishes a generation or receipt.
+  pub(crate) fn catalog_wire_stage_dir(&self,id:&str,path:&str,proposal:&str,max_object:u64)->Result<PathBuf>{
+   ensure!(opaque(id)&&opaque(proposal)&&valid_path(path)&&self.path_granted(id,path),"wire stage scope");
+   let object=self.logical_access(id,&store_id(id,proposal),path,path,true,max_object,false)?;
+   object.check()?;Ok(object.di[1].clone())
+  }
   pub fn put_catalog(&self,expected:u64,id:&str,path:&str,proposal:&str,prepared:&PreparedStream,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,stage:&Path)->Result<PutOutcome>{
    self.catalog_guard(key)?;ensure!(opaque(id)&&opaque(proposal)&&valid_path(path)&&self.path_granted(id,path),"put scope");
    let mut next=self.read_catalog(expected,key)?;ensure!(!next.tombstones.contains_key(id)&&!next.dirs.contains_key(id)&&!next.deleted_dirs.contains_key(id),"deleted or directory identity cannot be reused");
    if let Some(old)=next.files.get(id){ensure!(old.path==path,"put path differs from catalog");}
-   let r=prepared.record();ensure!(r.binding==self.marker.binding&&r.logical_path==path,"prepared object identity mismatch");
+   prepared.verify_source()?;let r=prepared.record();ensure!(r.binding==self.marker.binding&&r.logical_path==path,"prepared object identity mismatch");
    let storage=store_id(id,proposal);let object=self.logical_access(id,&storage,path,path,true,limits.max_stored,false)?;
    let m=publish_stream(&object,prepared,0,content_key,mk,limits,stage)?;
    let live=Live{path:path.to_owned(),anchor:Anchor{logical_id:id.to_owned(),proposal_id:proposal.to_owned(),storage_id:storage,origin_path:path.to_owned(),logical_size:r.logical_size,logical_digest:r.logical_digest.clone(),manifest_digest:digest_manifest(&m)?}};
    let receipt=Receipt{version:1,binding:self.marker.binding.clone(),repo_id:self.marker.repo_id.clone(),proposal_id:proposal.to_owned(),expected,candidate:live.clone()};
-   self.publish_receipt(&receipt,key)?;next.files.insert(id.to_owned(),live);next.generation=expected.checked_add(1).context("catalog overflow")?;
+   self.publish_receipt(&receipt,key)?;prepared.verify_source()?;next.files.insert(id.to_owned(),live);next.generation=expected.checked_add(1).context("catalog overflow")?;
    // Invalid path collisions keep the candidate receipt without exposing it.
    if next.validate(&self.marker).is_err(){return Ok(PutOutcome::ConflictRetained{proposal_id:proposal.to_owned(),current_generation:self.catalog_latest(key)?})}
    ensure!(self.path_granted(id,path),"put scope revoked");
-   match self.commit_catalog(expected,&next,key,||{ensure!(self.path_granted(id,path),"put scope revoked");Ok(())}){Ok(())=>Ok(PutOutcome::Committed{catalog_generation:next.generation,proposal_id:proposal.to_owned()}),Err(e)=>{let g=self.catalog_latest(key)?;if g>expected{Ok(PutOutcome::ConflictRetained{proposal_id:proposal.to_owned(),current_generation:g})}else{Err(e)}}}
+   match self.commit_catalog(expected,&next,key,||{ensure!(self.path_granted(id,path),"put scope revoked");prepared.verify_source()?;Ok(())}){Ok(())=>Ok(PutOutcome::Committed{catalog_generation:next.generation,proposal_id:proposal.to_owned()}),Err(e)=>{let g=self.catalog_latest(key)?;if g>expected{Ok(PutOutcome::ConflictRetained{proposal_id:proposal.to_owned(),current_generation:g})}else{Err(e)}}}
   }
   /// Returns the committed snapshot; an exact replay may return an older
   /// generation. Use catalog_latest for current view, never revive tombstones.
@@ -569,6 +672,18 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
    let g=self.catalog_latest(key)?;let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no current file")?;ensure!(live.path==path,"current path mismatch");
    let v=self.read_live(live,false,content_key,mk,key,limits,stage)?;ensure!(self.catalog_latest(key)?==g&&self.path_granted(id,path),"catalog changed during current read");Ok(v)
   }
+   /// Decode to the already owned final publication stage. No intermediate
+   /// decoded file is created. Caller checks that stage independently before
+   /// publishing it; this method preserves the exact catalog/manifest fences.
+   pub(crate) fn read_current_into(&self,id:&str,path:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
+    let g=self.catalog_latest(key)?;let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no current file")?;ensure!(live.path==path,"current path mismatch");
+    self.catalog_guard(key)?;let a=&live.anchor;ensure!(live_valid(&a.logical_id,live),"invalid live anchor");
+    let object=self.logical_access(&a.logical_id,&a.storage_id,&a.origin_path,&live.path,false,limits.max_stored,false)?;
+    let m=mk.open(&object.read_generation(1,MANIFEST_MAX)?,1)?;ensure!(m.generation==1&&m.record.logical_path==a.origin_path&&m.record.binding==self.marker.binding&&m.record.logical_size==a.logical_size&&m.record.logical_digest==a.logical_digest&&digest_manifest(&m)?==a.manifest_digest,"catalog anchor integrity");
+    let verified=crate::streaming_object::decode_record_to_owned_output(&object,&m.record,content_key,limits,out)?;
+    ensure!(verified.len==a.logical_size&&blake3::Hash::from_bytes(verified.blake3).to_hex().as_str()==a.logical_digest,"catalog logical integrity");
+    object.check()?;self.catalog_guard(key)?;ensure!(self.catalog_latest(key)?==g&&self.path_granted(id,path),"catalog changed during direct read");Ok(verified)
+   }
   pub fn read_history(&self,g:u64,id:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,stage:&Path)->Result<VerifiedObject>{
    let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no historical file")?;self.read_live(live,true,content_key,mk,key,limits,stage)
   }

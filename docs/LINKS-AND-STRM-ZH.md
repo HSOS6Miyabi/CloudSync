@@ -1,4 +1,4 @@
-# 目录链接、硬链接与 OpenList 兼容 `.strm` 软链接
+# 目录链接、硬链接与 `.strm` / `.strma` 软链接
 
 CloudSync 在公共层 [src/links.rs](../src/links.rs) 与桌面层 [windows/shell_links.h](../windows/shell_links.h) 提供统一的链接语义，默认覆盖全部适用存储驱动以及 `serve` / WinFsp `mount`：
 
@@ -8,7 +8,7 @@ CloudSync 在公共层 [src/links.rs](../src/links.rs) 与桌面层 [windows/she
 | --- | --- | --- | --- |
 | **目录链接（NTFS Junction）** | 将外部目录内容**直接加入同步**（递归上传/同步目录内文件） | 同一份物理实体只能存在**一份**目录链接 | 在同步区内移动目录链接等价于**递归移动远端文件夹**（保留对象 ID，不重复上传） |
 | **硬链接（Hard Link）** | 将同卷外部普通文件**直接加入同步** | 同一份物理实体只能存在**一份**硬链接 | 同步区内移动/重命名同步远端文件 |
-| **软链接（Symbolic Link / `.strm`）** | 在云端保存为一个 **OpenList 兼容的 `.strm` 快捷方式文件**，**不**把目标实体内容当成普通文件上传 | 无数量限制（可指向同一目标创建多份） | 移动软链接仅移动 `.strm` 文件本身 |
+| **软链接** | 仅同步链接文本，根内用 `.strm`，根外用 `.strma` | 可重复指向同一目标 | 移动后重新判断目标位置与格式 |
 
 ## 2. 唯一性校验与 NTFS 扩展属性（`CS.LINK`）
 
@@ -18,22 +18,22 @@ CloudSync 在公共层 [src/links.rs](../src/links.rs) 与桌面层 [windows/she
 - **O(1) 查重与自愈**：再次尝试为同一实体创建目录链接/硬链接时直接通过扩展属性拦截，并弹出**现代对话框**询问是否**「改为创建软链接」**。若原链接已被删除或替换，自动清理过期标记并允许重新创建。
 - **安全边界**：未打标（非 CloudSync 创建）的重解析点和硬链接**仍然严格拒绝**；`.cloudsync-work`、索引、状态、锁和配置文件路径永远禁止放宽。目录链接会校验目标不能是同步根目录或其祖先，防止无限递归。
 
-## 3. OpenList 兼容 `.strm` 格式与 URL 自动处理
+## 3. 软链接文本格式
 
-CloudSync 生成的 `.strm` 文件**不带 HTTP URL 前缀**，并遵循**非必要不使用绝对路径**原则（统一 `/` 分隔）：
+以文件后缀区分两种含义。生成时写入一行 UTF-8 文本，末尾附加 LF。根据解析后的目标位置选择格式，创建链接时传入绝对路径也遵循相同规则。
 
-| 优先级 | 场景 | `.strm` 文件名示例 | 文件内容示例 | 说明 |
-| --- | --- | --- | --- | --- |
-| 1 | 位于链接所在父目录内 | `Video.strm` | `Video` | 优先使用相对路径（即使创建时传入的是绝对路径也会自动相对化） |
-| 2 | 位于同步根目录内（跨子目录） | `Video.strm` | `/kuake_open/Video` | **`/` 始终表示当前同步根目录，绝不表示系统根目录** |
-| 3 | 跨磁盘 / 位于同步根目录之外（无法相对化） | `Downloads.strm` | `file:///C:/Users/Kenvix/Downloads` | 仅在无法相对化时使用 `file:///` 绝对路径（Linux/POSIX 为 `file:///mnt/data/Video`，UNC 为 `file://server/share/path`） |
+| 目标位置 | 云端文件 | 文本示例 |
+| --- | --- | --- |
+| 链接父目录下，优先父相对 | `Video.strm` | `电影 01/100%20.mkv` |
+| 同步根内的其他位置 | `Video.strm` | `/媒体/电影 01.mkv` |
+| 同步根外，Windows | `Video.strma` | `D:\媒体\电影 01.mkv` 或 `\\server\share\电影.mkv` |
+| 同步根外，POSIX | `Video.strma` | `/mnt/媒体/电影 01.mkv` |
 
-**兼容读取规则**：
-
-- **旧版裸盘符绝对路径**：读取时仍向下兼容 `F:/KenvixPrivateData`、`D:\Videos\clip.mp4` 等不带 `file:///` 的写法；新生成的 `.strm` 统一使用 `file:///`。
-- **OpenList 生成的 URL 式 `.strm`**：解析任何以 `http://` 或 `https://` 开头的 `.strm`（无论域名是 `localhost` 还是自定义域名/IP/端口）时，自动剥离 `<scheme>://<host[:port]>` 及可选的 `/d/` 或 `/p/` 前缀，并按需执行 UTF-8 URL 解码（例如 `https://pan.example.com:8443/d/kuake_open/Video/%E7%94%B5%E5%BD%B1%2001.mkv?sign=1` → `kuake_open/Video/电影 01.mkv`）。
-- 严格校验 `..` 与空段，防止路径穿越。
-- **`serve` 与 `mount`**：在目录浏览、`stat`、`read`/Range 流式下载中自动解析指向根目录内的 `.strm`（最多 8 跳，带环路检测）；指向根目录外的绝对路径（如 `file:///C:/...` 或 `file:///mnt/...`）**绝不在服务端文件系统上打开**，仅返回原始 `.strm` 元数据/文本，防止越界读取。
+- **自建 .strm** 只把 `\` 换成 `/`。开头的 `/` 表示同步根。普通路径读写均不做 URL 编解码，中文、空格、`%20`、`%2F`、`#` 和 `?` 保留字面含义。
+- **外部 OpenList URL** 仅在检测到 HTTP(S) URL 时，移除来源、查询参数、片段和可选的 `/d/` 或 `/p/` 前缀，对路径执行一次 UTF-8 百分号解码。例如 `https://pan.example/d/电影%2001/%2520.mkv?sign=1` 对应根内的 `电影 01/%20.mkv`。拒绝路径穿越，不向 URL 发起请求。
+- **.strma** 只存本机绝对路径。Windows 使用 `\`，POSIX 使用 `/`，不转换分隔符，不做 URL 编解码。它不具备跨主机可移植性，也不承诺 OpenList 兼容。
+- **不向后兼容**。旧文件 URI、裸盘符及 UNC 绝对路径不再作为 `.strm` 目标解析，不自动迁移。需从本机软链接重新生成。
+- **Serve 与 Mount** 只跟随根内 `.strm`，最多 8 跳并检测环路。`.strma` 始终按文本列出、统计和分段读取，绝不打开其指向的本机目标。
 
 ## 4. Windows 开发者模式检测与引导
 
@@ -41,7 +41,7 @@ Windows 普通权限创建原生软链接需要开启「开发者模式」（`HK
 
 - 通过右键创建软链接时，CloudSync 自动检测上述条件。
 - 若未开启，弹出**现代对话框**引导用户开启，提供**「打开开发者设置」**（`ms-settings:developers`）、**「已开启，重试」**与**「取消」**。
-- 下载远端 `.strm` 时，若本机允许免特权软链接且目标存在则尽量物化为 OS 软链接，否则安全保留 `.strm` 文件，不中断同步。
+- 本地物化辅助函数按后缀解析目标，权限不足、目标不存在或名称被占用时保留文本。同步下载不会自动跟随根外目标。
 
 ## 5. 资源管理器右键菜单
 
@@ -58,9 +58,11 @@ Windows 普通权限创建原生软链接需要开启「开发者模式」（`HK
 
 ## 6. 跨驱动支持范围
 
-| 驱动 / 组件 | 已批准目录链接 / 硬链接 | 软链接 `.strm` 投影与解析 | 透明前处理 / `.clsy` 扩展名映射 | 验收状态 |
+验收状态列保留既有回执，不代表新格式已完成全部实盘验证。原生客户端与服务端也通过共享扫描与分块清单传输链接文本。
+
+| 驱动 / 组件 | 已批准目录链接 / 硬链接 | 软链接 `.strm` / `.strma` 投影与解析 | 透明前处理 / `.clsy` 扩展名映射 | 验收状态 |
 | --- | --- | --- | --- | --- |
-| **共享核心 (`src/links.rs`)** | `CS.LINK` EA + 回退注册表 + 查重/自愈/环路防护 + 与 C++ 一致的 FNV-1a `workspace_id` | 相对优先（父相对 → `/同步根` → 跨卷/根外才用 `file:///`）+ 兼容旧裸盘符与任意域名 `http(s)://` 自动去前缀/URL 解码/原始 `..` 拦截 + 8 跳环路防护 | `src/storage_transforms.rs` + `src/extension_rules.rs`（默认 `.clsy`） | `links::tests`、`storage_transforms`、`extension_rules` 通过 |
+| **共享核心 (`src/links.rs`)** | `CS.LINK` EA + 回退注册表 + 查重/自愈/环路防护 + 与 C++ 一致的 FNV-1a `workspace_id` | 根内纯路径、根外原生绝对路径。只有 HTTP(S) URL 解码一次 | `src/storage_transforms.rs` + `src/extension_rules.rs`（默认 `.clsy`） | `links::tests`、`storage_transforms`、`extension_rules` 通过 |
 | **WPS 365** | 经 `src/model.rs` 公共扫描接入 | 经 `src/model.rs` + `snapshot_local` 物化上传接入 | 动态前处理 + 简写 `.clsy` + 纯扩展名 dotfile | `wps_mock` + 非实盘/实盘 CFAPI 复测通过 |
 | **OneDrive** | `src/onedrive/local.rs`（`hold_directory` + `open_approved_hardlink`） | `src/onedrive/local.rs`（`scan_included` + `verify_file` + `stage`） | 动态前处理 + 扩展名映射 | `onedrive` 单测/线缆测试通过（线上账号待办） |
 | **Google Drive** | `src/google_drive/sync.rs` + `media.rs`（批准祖先/硬链接） | `src/google_drive/sync.rs` + `media.rs`（`read_local`） | 动态前处理 + 扩展名映射 | `google_drive` 单测/线缆测试通过（线上账号待办） |

@@ -424,26 +424,29 @@ impl Keys{
       let old=object.read_catalog(expected,&k.catalog)?;let id=old.file_by_path(&path).map(|x|x.id).map_or_else(random_id,Ok)?;
       let canonical=old.path(&id).unwrap_or(&path);
       let (recipe,active_rev)=self.active_write_recipe(canonical,&id)?;let content_key=k.content_for_write_recipe(&p.public,&recipe,active_rev)?;
-      let bytes=digest_file(&source,DATA_LIMIT)?;let stage=stage_dir(&state)?;
-      let prep=streaming_object::prepare_stream_at_level(p.public.binding.clone(),canonical,security::open_regular_read(&source)?,bytes,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
-      let proposal=random_id()?;let result=object.put_catalog(expected,&id,canonical,&proposal,&prep,content_key,&k.manifest,&k.catalog,limits(),stage.path())?;
+      let source=crate::upload_source::StableUploadSource::open(&source)?;
+      let mut reader=source.open_reader()?;let identity=crate::ordinary_file::copy_checked(&mut reader,&mut std::io::sink(),DATA_LIMIT)?;drop(reader);source.verify_unchanged()?;
+      let bytes=ExpectedLogical{len:identity.size,blake3:*blake3::Hash::from_hex(&identity.digest)?.as_bytes()};let stage=stage_dir(&state)?;
+      let proposal=random_id()?;let wire_dir=if recipe.requested==crate::logical_object::StreamMode::Raw&&!recipe.content_crypt{stage.path().to_owned()}else{object.catalog_wire_stage_dir(&id,canonical,&proposal,limits().max_stored)?};
+      let prep=streaming_object::prepare_stream_from_stable_source(p.public.binding.clone(),canonical,source,bytes,recipe.requested,recipe.naming,recipe.content_crypt,content_key,recipe.key_version,recipe.policy_revision,limits(),&wire_dir,recipe.compression_level)?;
+      let result=object.put_catalog(expected,&id,canonical,&proposal,&prep,content_key,&k.manifest,&k.catalog,limits(),stage.path())?;
       if matches!(result,PutOutcome::Committed{..}){self.refresh_active_processor_pointer()?;}
       Ok(match result{PutOutcome::Committed{catalog_generation,proposal_id}=>serde_json::json!({"status":"committed","id":id,"proposal":proposal_id,"generation":catalog_generation}),PutOutcome::ConflictRetained{proposal_id,current_generation}=>serde_json::json!({"status":"conflict_retained","id":id,"proposal":proposal_id,"generation":current_generation})})
      },
      Action::Get{path}=>{
       ensure!(valid_path(&path)&&!reserved_index(&path),"invalid or reserved managed get path");let f=current.file_by_path(&path).context("file not found")?;let stage=stage_dir(&state)?;
-      let v=object.read_current(&f.id,&f.path,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;materialize(&a,&f.path,&v,&stage)?;
-      Ok(serde_json::json!({"status":"materialized","id":f.id,"path":f.path,"size":v.len(),"generation":g}))
+       let v=object.read_current(&f.id,&f.path,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;let size=v.len();materialize(&a,&f.path,v,&stage)?;
+       Ok(serde_json::json!({"status":"materialized","id":f.id,"path":f.path,"size":size,"generation":g}))
      },
      Action::History{generation,id,output}=>{
       ensure!(opaque(&id)&&valid_path(&output)&&!reserved_index(&output)&&generation>0,"invalid or reserved history request");let stage=stage_dir(&state)?;
-      let v=object.read_history(generation,&id,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;materialize(&a,&output,&v,&stage)?;
-      Ok(serde_json::json!({"status":"history_materialized","id":id,"path":output,"size":v.len(),"generation":generation}))
+       let v=object.read_history(generation,&id,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;let size=v.len();materialize(&a,&output,v,&stage)?;
+       Ok(serde_json::json!({"status":"history_materialized","id":id,"path":output,"size":size,"generation":generation}))
      },
      Action::Proposal{id,output}=>{
       ensure!(opaque(&id)&&valid_path(&output)&&!reserved_index(&output),"invalid or reserved proposal request");let stage=stage_dir(&state)?;
-      let v=object.read_proposal(&id,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;materialize(&a,&output,&v,&stage)?;
-      Ok(serde_json::json!({"status":"proposal_materialized","proposal":id,"path":output,"size":v.len()}))
+       let v=object.read_proposal(&id,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;let size=v.len();materialize(&a,&output,v,&stage)?;
+       Ok(serde_json::json!({"status":"proposal_materialized","proposal":id,"path":output,"size":size}))
      },
      Action::MakeDirectory{path,expected}=>{
       ensure!(valid_path(&path)&&!reserved_index(&path)&&expected>0,"invalid or reserved directory request");let id=random_id()?;let next=object.create_directory(expected,&id,&path,&k.catalog)?;
@@ -477,10 +480,10 @@ impl Keys{
   let mut n=0u64;let mut h=blake3::Hasher::new();let mut buf=[0u8;65536];loop{let k=f.read(&mut buf)?;if k==0{break}n=n.checked_add(k as u64).context("local size overflow")?;ensure!(n<=max,"local object exceeds limit");h.update(&buf[..k]);}
   ensure!(n==m.len()&&security::identity(path,false)?==before,"local source changed");Ok(ExpectedLogical{len:n,blake3:*h.finalize().as_bytes()})
  }
- // The decoder's temp file is process-owned but Windows elevated default
- // ownership can differ from TokenUser. Keep an authenticated held source;
- // only if its private-owner proof fails, create a fresh explicitly owned
- // copy in this exact managed operation. The SDK's contract is unchanged.
+ // Decode directly into the only private final candidate. Owner or identity
+ // mismatch is a deferred/rejected publication, not permission to duplicate
+ // the decoded data. The consuming publication releases the decoder handle
+ // and reacquires the exact same physical object before its no-clobber move.
  struct ManagedDecodedSource { path:PathBuf, file:fs::File,id:String,expected:ExpectedLogical,exclusive:bool }
  impl ManagedDecodedSource{
   fn path(&self)->&Path{&self.path}
@@ -506,24 +509,14 @@ impl Keys{
  fn qualify_managed_decoded(stage:&ManagedStage,source:&Path,expected:ExpectedLogical,for_publication:bool)->Result<ManagedDecodedSource>{
   ensure!(source.parent()==Some(stage.path())&&source.file_name().is_some(),"decoded source outside managed operation");
   security::private_dir(stage.path())?;
-  let mut input=security::open_regular_read(source)?;let id=security::locked_id(&input)?;
-  ensure!(security::identity(source,false)?==id,"decoded source identity mismatch");
-  let owner_matches=security::managed_decoded_input_owner(&input,source)?;
-  if !for_publication&&owner_matches{
-   let mut result=ManagedDecodedSource{path:source.to_owned(),file:input,id,expected,exclusive:false};result.check()?;return Ok(result)
-  }
-  let owned=stage.path().join("verified-decoded-copy");ensure!(source!=owned,"decoded copy collision");
-  let mut out=security::create_managed_decoded_copy_child(&owned,for_publication)?;let out_id=security::locked_id(&out)?;
-  let n=std::io::copy(&mut (&mut input).take(expected.len.checked_add(1).context("decoded source bound")?),&mut out)?;
-  out.sync_all()?;
-
-  ensure!(n==expected.len&&security::locked_id(&input)?==id&&security::identity(source,false)?==id,"managed decoded input changed");
-  let mut result=ManagedDecodedSource{path:owned,file:out,id:out_id,expected,exclusive:for_publication};result.check()?;Ok(result)
+   let input=if for_publication{security::open_managed_decoded_for_publication(source)?}else{security::open_regular_read(source)?};let id=security::locked_id(&input)?;
+   ensure!(security::managed_decoded_input_owner(&input,source)?,"decoded source owner mismatch; no copy fallback");
+   let mut result=ManagedDecodedSource{path:source.to_owned(),file:input,id,expected,exclusive:for_publication};result.check()?;Ok(result)
  }
- fn materialize(a:&ProfileAuthority,path:&str,v:&VerifiedObject,stage:&ManagedStage)->Result<()>{
+  fn materialize(a:&ProfileAuthority,path:&str,v:VerifiedObject,stage:&ManagedStage)->Result<()>{
   materialize_inner(a,path,v,stage,None,None)
  }
- fn materialize_inner(a:&ProfileAuthority,path:&str,v:&VerifiedObject,stage:&ManagedStage,fence:Option<&dyn Fn()->Result<()>>,published_id:Option<&mut Option<String>>)->Result<()>{
+  fn materialize_inner(a:&ProfileAuthority,path:&str,v:VerifiedObject,stage:&ManagedStage,fence:Option<&dyn Fn()->Result<()>>,published_id:Option<&mut Option<String>>)->Result<()>{
   ensure!(fence.is_some()==published_id.is_some(),"selected fresh materialization witness mismatch");
   if let Some(check)=fence{check()?;}
   let create_parent=fence.is_none();
@@ -534,20 +527,25 @@ impl Keys{
     let source=digest_file(v.path(),expected.len)?;ensure!(source.len==expected.len&&source.blake3==expected.blake3,"private source integrity");let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");return Ok(())},
    Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())
   }
-  // The original decoder handle permits write/delete sharing. Do not publish
-  // by a path-based hard link. Copy authenticated bytes to our exclusive
-  // new object, then publish that exact held handle without replacement.
-  // Retain the observed physical parent across the potentially long copy.
-  // Do not lock the workspace ancestry for the duration of that copy.
+   // Retain the verified decoder's exact physical ID while transferring its
+   // temporary name, not its bytes. Reopen only that owned private candidate;
+   // verify full content and ACL before the final no-replace handle rename.
   let parent=target.parent().context("materialization parent")?;
   let parent_id=security::identity(parent,true)?;
-  let mut qualified=qualify_managed_decoded(stage,v.path(),expected,true)?;
+   let original_id=security::identity(v.path(),false)?;
+   let mut owned=v.into_temp_path();
+   let mut qualified=qualify_managed_decoded(stage,owned.as_ref(),expected,true)?;
+   ensure!(qualified.id==original_id,"decoded candidate replaced before publication");
   let parents=security::ReplacementAckParentLease::open(&a.workspace,&a.workspace_id,&target,&parent_id)?;
   a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");
   ensure!(workspace_target(a,path,false)?==target,"materialization path changed");
   qualified.check_binding()?;
   if let Some(check)=fence{check()?;ensure!(fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"selected fresh materialization destination changed");qualified.check_binding()?;}
-  security::rename_locked(&qualified.file,&target)?;
+   // The rename may move the old name even if its postcondition cannot be
+   // confirmed. The private operation owns cleanup; a TempPath must not
+   // delete a different object that later appears at the vacated name.
+   owned.disable_cleanup(true);
+   security::rename_locked(&qualified.file,&target)?;
   parents.verify_leaf(&target,&qualified.file)?;qualified.path=target;qualified.check_binding()?;
   // Record the exact still-held published leaf identity, not a reopened
   // pathname. The selected fixture must match this before baseline commit.
@@ -597,7 +595,8 @@ fn generated_managed_decoded_source_retains_verified_owner_and_bytes()->Result<(
  let fixture=tempfile::tempdir()?;let state=fixture.path().canonicalize()?.join("state");
  security::create_private(&state)?;security::create_private(&state.join("stage"))?;
  let stage=stage_dir(&state)?;let bytes=b"synthetic decoded payload";
- let mut raw=tempfile::NamedTempFile::new_in(stage.path())?;raw.write_all(bytes)?;raw.as_file().sync_all()?;
+ let name=stage.path().join(format!("wire-{}.tmp",uuid::Uuid::new_v4().simple()));let file=security::create_owned_staging_file(&name)?;
+ let mut raw=tempfile::NamedTempFile::from_parts(file,tempfile::TempPath::try_from_path(name)?);raw.write_all(bytes)?;raw.as_file().sync_all()?;
  let original_id=security::identity(raw.path(),false)?;let owner_matches=security::private_file(raw.path()).is_ok();
  let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
  let source=qualify_managed_decoded(&stage,raw.path(),expected,false)?;
@@ -606,12 +605,13 @@ fn generated_managed_decoded_source_retains_verified_owner_and_bytes()->Result<(
  assert_eq!(security::private_file(raw.path()).is_ok(),owner_matches);
  assert_eq!(fs::read(raw.path())?,bytes);
  drop(source);drop(raw);drop(stage);
- let stage=stage_dir(&state)?;let mut raw=tempfile::NamedTempFile::new_in(stage.path())?;
+ let stage=stage_dir(&state)?;let name=stage.path().join(format!("wire-{}.tmp",uuid::Uuid::new_v4().simple()));let file=security::create_owned_staging_file(&name)?;
+ let mut raw=tempfile::NamedTempFile::from_parts(file,tempfile::TempPath::try_from_path(name)?);
  raw.write_all(bytes)?;raw.as_file().sync_all()?;
  let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
  let raw_id=security::identity(raw.path(),false)?;
- let mut publication=qualify_managed_decoded(&stage,raw.path(),expected,true)?;
- assert_ne!(publication.id,raw_id);assert!(publication.exclusive);
+ let raw=raw.into_temp_path();let mut publication=qualify_managed_decoded(&stage,raw.as_ref(),expected,true)?;
+ assert_eq!(publication.id,raw_id);assert!(publication.exclusive);assert!(!stage.path().join("verified-decoded-copy").exists());
  let target=state.join("materialized");let occupied=state.join("occupied");fs::write(&occupied,b"not replaced")?;
  assert!(security::rename_locked(&publication.file,&occupied).is_err());
  publication.check_binding()?;
@@ -644,9 +644,10 @@ fn managed_materialization_holds_all_target_ancestors_and_rejects_changed_genera
  let outer=workspace.join("outer");let parent=outer.join("inner");fs::create_dir_all(&parent)?;
  let target=parent.join("materialized");let parent_id=security::identity(&parent,true)?;
  let stage=stage_dir(&state)?;let bytes=b"synthetic nested publication";
- let mut raw=tempfile::NamedTempFile::new_in(stage.path())?;raw.write_all(bytes)?;raw.as_file().sync_all()?;
+ let name=stage.path().join(format!("wire-{}.tmp",uuid::Uuid::new_v4().simple()));let file=security::create_owned_staging_file(&name)?;
+ let mut raw=tempfile::NamedTempFile::from_parts(file,tempfile::TempPath::try_from_path(name)?);raw.write_all(bytes)?;raw.as_file().sync_all()?;
  let expected=ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
- let mut publication=qualify_managed_decoded(&stage,raw.path(),expected,true)?;
+ let raw=raw.into_temp_path();let mut publication=qualify_managed_decoded(&stage,raw.as_ref(),expected,true)?;
  let old=workspace.join("old-outer");fs::rename(&outer,&old)?;fs::create_dir_all(&parent)?;
  let next_parent_id=security::identity(&parent,true)?;assert_ne!(parent_id,next_parent_id);
  assert!(security::ReplacementAckParentLease::open(&workspace,&root_id,&target,&parent_id).is_err());

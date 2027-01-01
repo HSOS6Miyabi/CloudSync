@@ -135,6 +135,82 @@ fn explorer_volatile_five_status_and_progress_roundtrip() {
 }
 
 #[test]
+fn explorer_waiting_upload_from_actual_shared_read_conflict() {
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
+        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
+        || std::env::var("CLOUDSYNC_WAITING_UPLOAD_TEST").as_deref() != Ok("1")
+    { return; }
+    use cloudsync::upload_source::{StableUploadSource, UploadSourceError};
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt, time::Duration};
+    // A valid companion resource is required for this *actual* readback test.
+    let icon=std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").expect("exact test icon module path required");
+    let expected_icon_module=PathBuf::from(&icon).canonicalize().expect("exact test icon module");
+    assert!(expected_icon_module.is_file());
+    let mut temp=cloud::sync_root_tempdir("shell-waiting-upload-").unwrap();
+    temp.disable_cleanup(true);
+    let root=temp.path().join("workspace");fs::create_dir(&root).unwrap();
+    let root=root.canonicalize().unwrap();
+    // On assertion failure still attempt to unregister only this synthetic root.
+    struct Cleanup(Option<PathBuf>);
+    impl Drop for Cleanup { fn drop(&mut self){ if let Some(root)=&self.0 {let _=cloud::unregister(root);} } }
+    let mut cleanup=Cleanup(Some(root.clone()));
+    let provider=cloud::Provider::start(&root,"http://127.0.0.1:9".into(),"shell-waiting-upload-test-token".into()).unwrap();
+    assert!(cloud::owned_root(&root).unwrap()&&cloud::explorer_registered(&root).unwrap());
+    let file=root.join("busy.bin");
+    let conflict=root.join("independent-conflict.bin");
+    fs::write(&file,b"isolated waiting upload").unwrap();
+    fs::write(&conflict,b"isolated conflict").unwrap();
+    let waiting=|p:&std::path::Path|cloud::shell_read_item_properties(p).unwrap().custom_states.iter().any(|entry|
+        entry.id==2&&entry.icon_reference.rsplit_once(',').is_some_and(|(module,resource)|
+            resource=="-239"&&PathBuf::from(module).canonicalize().ok().as_ref()==Some(&expected_icon_module))&&
+        (entry.value=="Waiting for file lock to be released"||entry.value=="等待文件锁释放"));
+    let until=|p:&std::path::Path,desired:bool|{
+        for _ in 0..30 {
+            if waiting(p)==desired{return true}
+            thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    let flags_before=cloud::shell_read_sync_flags(&file).unwrap();
+    {
+        // This is an actual incompatible data-sharing handle, not a fake
+        // PID observation. Close it before the shell property readback.
+        let blocker=OpenOptions::new().read(true).write(true).share_mode(0).open(&file).unwrap();
+        assert!(matches!(StableUploadSource::open(&file),Err(UploadSourceError::Busy)));
+        drop(blocker);
+    }
+    assert!(until(&file,true),"actual readback lacks resource 239");
+    assert_eq!(cloud::shell_read_sync_flags(&file).unwrap(),flags_before,"busy modified independent CF flags");
+    let reader=StableUploadSource::open(&file).unwrap();
+    let read=reader.open_reader();assert!(read.is_ok(),"reader after clearing owned waiting badge: {read:?}");
+    assert!(until(&file,false),"admitted shared source left stale 239");
+    assert!(!cloud::shell_read_item_properties(&file).unwrap().custom_states.iter()
+        .any(|entry|entry.id==2&&entry.icon_reference.ends_with(",-239")),
+        "stale resource 239 still present under another module spelling");
+    assert_eq!(fs::read(&file).unwrap(),b"isolated waiting upload");
+    cloud::shell_sync_status(&conflict,cloud::ShellSyncState::Conflict);
+    let prior_conflict=cloud::shell_read_item_properties(&conflict).unwrap();
+    let prior_conflict_flags=cloud::shell_read_sync_flags(&conflict).unwrap().expect("actual conflict flag absent");
+    assert_ne!(prior_conflict_flags&0x80,0,"actual independent conflict was not established");
+    {
+        let blocker=OpenOptions::new().read(true).write(true).share_mode(0).open(&conflict).unwrap();
+        assert!(matches!(StableUploadSource::open(&conflict),Err(UploadSourceError::Busy)));
+        drop(blocker);
+    }
+    assert!(!waiting(&conflict),"waiting replaced independent conflict");
+    assert!(StableUploadSource::open(&conflict).is_ok());
+    let after_conflict=cloud::shell_read_item_properties(&conflict).unwrap();
+    assert_eq!(after_conflict.sync_transfer_status,prior_conflict.sync_transfer_status);
+    assert_eq!(after_conflict.custom_states,prior_conflict.custom_states);
+    assert_eq!(cloud::shell_read_sync_flags(&conflict).unwrap(),Some(prior_conflict_flags));
+    println!("actual_EX=Busy actual_239_readback=present resolved_239=absent independent_conflict_flags=0x{prior_conflict_flags:X} preserved");
+    drop(reader);drop(provider);
+    cloud::unregister(&root).unwrap();
+    assert!(!cloud::owned_root(&root).unwrap()&&!cloud::explorer_registered(&root).unwrap());
+    cleanup.0=None;temp.disable_cleanup(false);
+}
+
+#[test]
 fn sync_root_dual_query_by_id_and_folder_persists_across_disconnect_and_clears_on_unregister() {
     if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
         || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")

@@ -3,7 +3,7 @@
 //!
 //! Uses `cloudsync_transfer_io::file` (IOCP overlapped I/O on Windows) and never
 //! locks an existing workspace against switching compression/encryption rules.
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -293,6 +293,47 @@ impl WorkspaceTransforms {
         tx.encode_to_temp_adaptive(Some(relative_path), src, work)
     }
 
+    /// Plan and consume the exact held ordinary-file bytes without materializing
+    /// a plaintext or encoded file. Producer completion verifies the scanned
+    /// plaintext digest; the transport retains at most one retry window.
+    pub(crate) fn stream_upload_for_path(
+        &self, relative_path: &str,
+        source: std::sync::Arc<crate::upload_source::StableUploadSource>, expected_digest: &str,
+    ) -> Result<Option<(UploadWire, u64, &'static str)>> {
+        Ok(self.prepare_upload_for_path(relative_path, source, expected_digest)?
+            .map(|(wire, size, codec, _)| (wire, size, codec)))
+    }
+
+    /// For backends whose durable intent must pin a wire hash before dispatch.
+    /// The SDK's prepared replay validates each bounded plaintext proof before
+    /// reusing the pre-pass nonce; only the one replay is actually transmitted.
+    pub(crate) fn prepare_upload_for_path(
+        &self, relative_path: &str,
+        source: std::sync::Arc<crate::upload_source::StableUploadSource>, expected_digest: &str,
+    ) -> Result<Option<(UploadWire, u64, &'static str, String)>> {
+        let result = (|| -> Result<Option<(UploadWire, u64, &'static str, String)>> {
+            let Some(tx) = self.policy.transform_for_path(relative_path)? else { return Ok(None); };
+            let len = source.len();
+            let opener = source.clone();
+            let Some(plan) = tx.plan_streaming_upload(Some(relative_path), len, expected_digest,
+                move || Ok(opener.open_reader()?))? else { return Ok(None); };
+            let prepared = plan.prepare_replay_blake3_only()?;
+            let size = prepared.wire_len();
+            let codec = prepared.codec();
+            let digest = prepared.wire_blake3();
+            Ok(Some((UploadWire::new(prepared.start()?, size).with_expected_blake3(digest), size, codec, digest.to_hex().to_string())))
+        })();
+        result.map_err(|error| match crate::upload_source::scan_deferred(source.path(), error.as_ref()) {
+            Some(deferred) => deferred.into(), None => error,
+        })
+    }
+
+    pub(crate) fn encode_generated_for_path(&self, relative_path: &str, bytes: &[u8]) -> Result<Option<(Vec<u8>, &'static str)>> {
+        ensure!(bytes.len() <= 64 * 1024, "generated projection exceeds 64 KiB");
+        let Some(tx) = self.policy.transform_for_path(relative_path)? else { return Ok(None); };
+        tx.encode_adaptive_generated_bytes(Some(relative_path), bytes)
+    }
+
     /// Decode `src` into `dst` using self-describing headers (`RCLONE\0\0`,
     /// `CSCOMP\0\x01`) unconditionally, falling back to `recorded_codec` or
     /// path policy only for legacy unframed objects.
@@ -327,10 +368,197 @@ pub(crate) fn decode_any_file(
     wps365_sdk::transform::decode_self_describing_file(src, dst, None, expected_legacy)
 }
 
+// Shared Store streaming decode path. The caller's private range or pinned
+// replay handles integrity and publication; no temporary file is created.
+pub(crate) fn decode_any_reader_bounded<R:std::io::Read,W:std::io::Write>(
+    transforms: Option<&WorkspaceTransforms>, relative_path: &str,
+    recorded_codec: Option<&str>, reader:R,stored_len:u64,output:W,
+) -> Result<(u64,&'static str)>{
+    decode_any_reader_with_logical_limit(transforms,relative_path,recorded_codec,reader,stored_len,output,None)
+}
+/// Shared decode budget can be tightened by a caller's existing qualified
+/// logical-file size policy; apply it during actual streaming, not after an
+/// unbounded expansion into a sink or destination. Unrestricted callers keep
+/// their existing shared semantics.
+pub(crate) fn decode_any_reader_with_logical_limit<R:std::io::Read,W:std::io::Write>(
+    transforms:Option<&WorkspaceTransforms>,relative_path:&str,recorded_codec:Option<&str>,
+    reader:R,stored_len:u64,output:W,logical_limit:Option<u64>,
+)->Result<(u64,&'static str)>{
+    let mut budget=crate::store_stream_decode::stream_decode_budget(stored_len);
+    if let Some(limit)=logical_limit{budget.max_decoded_bytes=budget.max_decoded_bytes.min(limit);}
+    if let Some(tx)=transforms{
+        return tx.policy.decode_auto_reader_bounded(Some(relative_path),recorded_codec,reader,stored_len,output,budget);
+    }
+    let expected_legacy=recorded_codec.filter(|t|!t.is_empty()&&*t!="auto"&&*t!="plain").and_then(TransformEffectiveV2::from_codec_tag);
+    wps365_sdk::transform::decode_self_describing_reader_bounded(reader,stored_len,output,None,expected_legacy,budget)
+}
+
+#[cfg(test)]
+#[test]
+fn shared_decode_logical_limit_rejects_expansion_before_excess_output()->Result<()>{
+    use wps365_sdk::transform::CsCompHeader;
+    let plain=vec![b'Q';128*1024];
+    let mut wire=CsCompHeader{codec:CompressModeV2::Zstd,original_len:plain.len() as u64}.encode().to_vec();
+    wire.extend(zstd::stream::encode_all(&plain[..],3)?);
+    let mut bounded=Vec::new();
+    let limit=64*1024;
+    assert!(decode_any_reader_with_logical_limit(None,"owned.bin",None,&wire[..],wire.len() as u64,&mut bounded,Some(limit)).is_err());
+    assert!(bounded.len() as u64<=limit);
+    let mut exact=Vec::new();
+    let (len,_)=decode_any_reader_with_logical_limit(None,"owned.bin",None,&wire[..],wire.len() as u64,&mut exact,Some(plain.len() as u64))?;
+    assert_eq!(len,plain.len() as u64);assert_eq!(exact,plain);
+    let mut old=Vec::new();decode_any_reader_bounded(None,"owned.bin",None,&wire[..],wire.len() as u64,&mut old)?;
+    assert_eq!(old,plain);Ok(())
+}
+
 /// Small persistent hint map recording remote paths discovered (via on-demand
 /// hydration header probe) to carry `CSCOMP\0\x01` or `RCLONE\0\0` headers so
 /// the next sync pass downloads & decodes them cleanly as materialized files.
 pub(crate) const DISCOVERED_CODECS_FILE: &str = "discovered-codecs.json";
+
+/// Single-run wire stream with one bounded retry window. A backend may retry
+/// the last request or resume from an acknowledged prefix inside that window,
+/// but may not regenerate an earlier encrypted range from a mutable source.
+/// The final range is never released until the producer's authenticated EOF.
+pub(crate) struct UploadWire {
+    reader: Box<dyn std::io::Read + Send>,
+    len: u64,
+    position: u64,
+    last_start: u64,
+    last: Vec<u8>,
+    finished: bool,
+    drive_hashes: Option<(protocol_digest::Sha256, protocol_digest::Md5)>,
+    expected_blake3: Option<blake3::Hash>,
+    actual_blake3: blake3::Hasher,
+}
+impl UploadWire {
+    pub(crate) fn from_parts(parts: &[bytes::Bytes]) -> Result<Self> {
+        struct Parts { chunks: Vec<bytes::Bytes>, index: usize, offset: usize }
+        impl std::io::Read for Parts {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let mut done = 0;
+                while done < out.len() && self.index < self.chunks.len() {
+                    let chunk = &self.chunks[self.index];
+                    let count = (chunk.len() - self.offset).min(out.len() - done);
+                    out[done..done + count].copy_from_slice(&chunk[self.offset..self.offset + count]);
+                    done += count;
+                    self.offset += count;
+                    if self.offset == chunk.len() { self.index += 1; self.offset = 0; }
+                }
+                Ok(done)
+            }
+        }
+        let len = parts.iter().try_fold(0u64, |n, part| n.checked_add(part.len() as u64)).context("wire parts size overflow")?;
+        let mut planned = blake3::Hasher::new();
+        for part in parts { planned.update(part); }
+        Ok(Self::new(Box::new(Parts { chunks: parts.to_vec(), index: 0, offset: 0 }), len).with_expected_blake3(planned.finalize()))
+    }
+    fn new(reader: Box<dyn std::io::Read + Send>, len: u64) -> Self {
+        Self { reader, len, position: 0, last_start: 0, last: Vec::new(), finished: false,
+            drive_hashes: None, expected_blake3: None, actual_blake3: blake3::Hasher::new() }
+    }
+    fn with_expected_blake3(mut self, expected: blake3::Hash) -> Self {
+        self.expected_blake3 = Some(expected);
+        self
+    }
+    pub(crate) fn with_drive_hashes(mut self) -> Self {
+        use protocol_digest::Digest;
+        self.drive_hashes = Some((protocol_digest::Sha256::new(), protocol_digest::Md5::new()));
+        self
+    }
+    pub(crate) fn len(&self) -> u64 { self.len }
+    pub(crate) fn read_at(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
+        use protocol_digest::Digest;
+        use std::io::Read;
+        ensure!(out.len() <= 64 * 1024 * 1024, "wire retry window exceeds 64 MiB");
+        if out.is_empty() && self.len != 0 { return Ok(()); }
+        let end = offset.checked_add(out.len() as u64).context("wire range overflow")?;
+        ensure!(end >= self.position && end <= self.len && offset >= self.last_start && offset <= self.position,
+            "wire retry outside bounded replay window");
+        let existing = (self.position - offset).min(out.len() as u64) as usize;
+        let start = (offset - self.last_start) as usize;
+        ensure!(start.checked_add(existing).is_some_and(|n| n <= self.last.len()), "wire replay window invalid");
+        out[..existing].copy_from_slice(&self.last[start..start + existing]);
+        if existing < out.len() {
+            self.reader.read_exact(&mut out[existing..])?;
+            if self.expected_blake3.is_some() { self.actual_blake3.update(&out[existing..]); }
+            if let Some((sha256, md5)) = &mut self.drive_hashes {
+                sha256.update(&out[existing..]); md5.update(&out[existing..]);
+            }
+            self.position = end;
+        }
+        if end == self.len && !self.finished {
+            let mut eof = [0u8; 1];
+            ensure!(self.reader.read(&mut eof)? == 0, "wire producer exceeds planned length");
+            ensure!(self.expected_blake3.is_none_or(|expected| expected == self.actual_blake3.finalize()),
+                "wire producer bytes differ from planned BLAKE3");
+            self.finished = true;
+        }
+        // Keep only the most recent request, including exact bytes reused on
+        // a partial acknowledgement. No disk spool or unbounded replay log.
+        self.last.clear();
+        self.last.extend_from_slice(out);
+        self.last_start = offset;
+        Ok(())
+    }
+    pub(crate) fn verify_complete(&self) -> Result<()> {
+        ensure!(self.finished && self.position == self.len, "wire producer not verified complete");
+        ensure!(self.expected_blake3.is_none_or(|expected| expected == self.actual_blake3.finalize()),
+            "wire producer bytes differ from planned BLAKE3");
+        Ok(())
+    }
+    pub(crate) fn verified_blake3(&self) -> Result<blake3::Hash> {
+        self.verify_complete()?;
+        ensure!(self.expected_blake3.is_some(), "wire stream has no planned BLAKE3");
+        Ok(self.actual_blake3.finalize())
+    }
+    pub(crate) fn verify_drive_hashes(&self, sha256: Option<&str>, md5: Option<&str>) -> Result<()> {
+        use protocol_digest::Digest;
+        self.verify_complete()?;
+        ensure!(sha256.is_some() || md5.is_some(), "Google Drive upload returned no content checksum");
+        let (sent_sha, sent_md5) = self.drive_hashes.as_ref().context("Google Drive wire hashes were not enabled")?;
+        if let Some(expected) = sha256 { ensure!(hex::encode(sent_sha.clone().finalize()).eq_ignore_ascii_case(expected), "Google Drive wire SHA256 mismatch"); }
+        if let Some(expected) = md5 { ensure!(hex::encode(sent_md5.clone().finalize()).eq_ignore_ascii_case(expected), "Google Drive wire MD5 mismatch"); }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod upload_wire_tests {
+    use super::*;
+    #[test]
+    fn bounded_wire_parts_replay_partial_ack_and_exact_eof() -> Result<()> {
+        let parts = [bytes::Bytes::from_static(b"abc"), bytes::Bytes::new(), bytes::Bytes::from_static(b"defghi")];
+        let mut wire = UploadWire::from_parts(&parts)?.with_drive_hashes();
+        let mut chunk = [0; 4];
+        wire.read_at(0, &mut chunk)?;
+        assert_eq!(&chunk, b"abcd");
+        wire.read_at(2, &mut chunk)?;
+        assert_eq!(&chunk, b"cdef");
+        assert!(wire.read_at(0, &mut chunk).is_err());
+        wire.read_at(6, &mut chunk[..3])?;
+        assert_eq!(&chunk[..3], b"ghi");
+        wire.verify_complete()?;
+        assert_eq!(wire.verified_blake3()?, blake3::hash(b"abcdefghi"));
+        wire.verify_drive_hashes(Some("19cc02f26df43cc571bc9ed7b0c4d29224a3ec229529221725ef76d021c8326f"), None)?;
+        Ok(())
+    }
+    #[test]
+    fn wire_never_releases_final_range_without_exact_eof() -> Result<()> {
+        let mut wire = UploadWire::new(Box::new(std::io::Cursor::new(b"extra")), 4);
+        assert!(wire.read_at(0, &mut [0; 4]).is_err());
+        assert!(wire.verify_complete().is_err());
+        let mut wire = UploadWire::new(Box::new(std::io::Cursor::new(b"short")), 6);
+        assert!(wire.read_at(0, &mut [0; 6]).is_err());
+        let mut wire = UploadWire::new(Box::new(std::io::repeat(0)), 64 * 1024 * 1024 + 1);
+        assert!(wire.read_at(0, &mut vec![0; 64 * 1024 * 1024 + 1]).is_err());
+        let mut wire = UploadWire::new(Box::new(std::io::Cursor::new(b"wrong")), 5)
+            .with_expected_blake3(blake3::hash(b"right"));
+        assert!(wire.read_at(0, &mut [0; 5]).is_err());
+        assert!(wire.verify_complete().is_err());
+        Ok(())
+    }
+}
 
 pub(crate) struct DiscoveredCodecs;
 

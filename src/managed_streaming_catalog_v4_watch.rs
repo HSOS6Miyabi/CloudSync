@@ -70,20 +70,20 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
         Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation))),
         Ok(_)=>{}
     }
-    let opened=(||->Result<File>{
+    let opened=(||->Result<(crate::upload_source::StableUploadSource,File)>{
         v4_resident_metadata(&security::ordinary(&source,false)?)?;
         ensure!(source.canonicalize()?==source,"V4 watch canonical source");
-        let file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+        let source_guard=crate::upload_source::StableUploadSource::open(&source)?;let file=source_guard.open_reader()?;
         security::private_file_locked(&file)?;security::locked_path_matches(&file,&source)?;
-        v4_resident_metadata(&file.metadata()?)?;Ok(file)
+        v4_resident_metadata(&file.metadata()?)?;Ok((source_guard,file))
     })();
-    let mut file=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
+    let (source_guard,mut file)=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
     let id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
     if head.source_id.as_deref().is_some_and(|old|old!=id){
         return Ok(event(poll,PollStatus::SourceIdentityConflict,Some(head.generation)))
     }
     ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 watch source size bound");
-    let check=|f:&File|->Result<()>{owner.current()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+    let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;owner.current()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
         v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
         ensure!(security::locked_id(f)?==id&&meta.len()==bytes,"V4 watch held selected source changed");Ok(())};
     check(&file)?;
@@ -96,7 +96,7 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
         while left>0{let n=left.min(buf.len() as u64) as usize;file.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
         ensure!(file.read(&mut [0])?==0,"V4 watch source EOF");check(&file)?;Some(h.finalize().to_hex().to_string())
     }else{None};
-    // The outer no-write/no-delete held source remains live across all actual
+    // The outer non-interfering stable source observation remains live across all actual
     // inner routes, including their independent source reopen and full proof.
     let result=match head.generation{
         0=>{
@@ -179,14 +179,14 @@ fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCod
         Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation))),
         Ok(_)=>{}
     }
-    let opened=(||->Result<File>{
+    let opened=(||->Result<(crate::upload_source::StableUploadSource,File)>{
         v4_resident_metadata(&security::ordinary(&source,false)?)?;
         ensure!(source.canonicalize()?==source,"V4 ordinary canonical source");
-        let file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+        let source_guard=crate::upload_source::StableUploadSource::open(&source)?;let file=source_guard.open_reader()?;
         security::private_file_locked(&file)?;security::locked_path_matches(&file,&source)?;
-        v4_resident_metadata(&file.metadata()?)?;Ok(file)
+        v4_resident_metadata(&file.metadata()?)?;Ok((source_guard,file))
     })();
-    let mut file=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
+    let (source_guard,mut file)=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
     let id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
     if head.source_id.as_deref().is_some_and(|old|old!=id){
         return Ok(event(poll,PollStatus::SourceIdentityConflict,Some(head.generation)));
@@ -194,7 +194,7 @@ fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCod
     if bytes>LargeScaleLimits::standard_large().max_logical_bytes{
         return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)));
     }
-    let check=|f:&File|->Result<()>{
+    let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;
         owner.current()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
         v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
         ensure!(security::locked_id(f)?==id&&meta.len()==bytes,"V4 ordinary held selected source changed");Ok(())

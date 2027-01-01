@@ -40,8 +40,10 @@ extern "C"{
     fn cs_is_cloud(p:*const u16)->i32;
     fn cs_query(p:*const u16,b:*mut u8,cap:u32,len:*mut u32,state:*mut i32,size:*mut u64,on_disk:*mut u64,pinned:*mut i32)->i32;
     fn cs_local_data_available(p:*const u16)->i32;
-    fn cs_cache_policy(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
+        fn cs_cache_policy(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
     fn cs_mark_local_outside(root:*const u16,p:*const u16,volume:u64,file:u64)->i32;
+    fn cs_is_local_excluded_handle(raw_handle:*mut c_void)->i32;
+    fn cs_mark_work_item_excluded(root:*const u16,p:*const u16)->i32;
     fn cs_exclusion_pin(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
     fn cs_provider_status(p:*mut c_void,status:i32)->i32;
     fn cs_provider_search_maintenance(p:*mut c_void,advice:*mut i32)->i32;
@@ -248,10 +250,116 @@ pub fn probe_pending_status(p:&Path,is_sync_root:bool)->crate::cloud::PendingPro
         shell_provider_pending:(shell_mask&8)!=0,
     }
 }
+pub(crate) fn path_is_work_or_child(path:&Path)->bool{
+    path.components().any(|c|matches!(c,std::path::Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)))
+}
+pub(crate) fn is_local_excluded_handle(file:&std::fs::File)->bool{
+    use std::os::windows::io::AsRawHandle;
+    unsafe{cs_is_local_excluded_handle(file.as_raw_handle() as _)==0}
+}
+pub(crate) fn is_local_excluded_path(path:&Path)->bool{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,
+    };
+    let Ok(file)=std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL)
+        .open(path)
+    else{return false;};
+    is_local_excluded_handle(&file)
+}
+fn is_shared_state_metadata(name:&str)->bool{
+    matches!(name,"state.db"|"state.db-wal"|"state.db-shm"|"state.db-journal"|".cloudsync-state-v1")
+}
+fn is_persistent_work_file(name:&str)->bool{
+    let low=name.to_ascii_lowercase();
+    low=="instance.lock"
+        ||low.ends_with(".lock")
+        ||low.ends_with(".json")
+        ||low.ends_with(".db")
+        ||low.ends_with(".db-wal")
+        ||low.ends_with(".db-shm")
+        ||low.ends_with(".db-journal")
+        ||low.ends_with(".txt")
+}
+/// Mark `<root>/.cloudsync-work` and its persistent metadata subdirectories/files
+/// as local-only `CloudSync.Excluded` placeholders so Explorer displays the
+/// excluded badge instead of a stuck syncing icon. Transient staging/hardlink
+/// files are never converted.
+pub(crate) fn exclude_internal_work_dir(root:&Path)->u32{
+    use std::os::windows::fs::MetadataExt;
+    if !owned_root(root).unwrap_or(false){return 0;}
+    let work=root.join(crate::model::WORK);
+    let Ok(wm)=std::fs::symlink_metadata(&work) else{return 0;};
+    if !wm.is_dir()||wm.file_type().is_symlink()||((wm.file_attributes()&0x400)!=0&&!is_local_excluded_path(&work)){
+        return 0;
+    }
+    const MAX_TARGETS:usize=128;
+    let mut targets=vec![work.clone()];
+    if let Ok(entries)=std::fs::read_dir(&work){
+        for entry in entries.flatten(){
+            if targets.len()>=MAX_TARGETS{break;}
+            let p=entry.path();
+            let Ok(m)=std::fs::symlink_metadata(&p) else{continue;};
+            if m.file_type().is_symlink(){continue;}
+            if (m.file_attributes()&0x400)!=0&&!is_local_excluded_path(&p){continue;}
+            let name=entry.file_name().to_string_lossy().into_owned();
+            if m.is_dir(){
+                targets.push(p.clone());
+                if name.eq_ignore_ascii_case(crate::model::INTERNAL_INDEX){
+                    if let Ok(children)=std::fs::read_dir(&p){
+                        for child in children.flatten(){
+                            if targets.len()>=MAX_TARGETS{break;}
+                            let cp=child.path();
+                            let Ok(cm)=std::fs::symlink_metadata(&cp) else{continue;};
+                            if cm.file_type().is_symlink(){continue;}
+                            if (cm.file_attributes()&0x400)!=0&&!is_local_excluded_path(&cp){continue;}
+                            let cname=child.file_name().to_string_lossy().into_owned();
+                            if cname.to_ascii_lowercase().ends_with(".tmp"){continue;}
+                            // Shared authority names qualify only inside the exact
+                            // current owned index, not a work-like directory name.
+                            if is_shared_state_metadata(&cname){
+                                let owned_index=crate::model::prepare_state_directory(root,&p,false)
+                                    .ok().is_some_and(|(actual,internal)|internal&&actual==p);
+                                if !owned_index||!cm.is_file(){continue;}
+                            }
+                            if cm.is_dir()||cm.is_file(){
+                                targets.push(cp);
+                            }
+                        }
+                    }
+                }
+            }else if m.is_file()&&is_persistent_work_file(&name)&&!is_shared_state_metadata(&name){
+                targets.push(p);
+            }
+        }
+    }
+    let root_w=wide(root);
+    let mut updated=0u32;
+    for item in targets{
+        if is_local_excluded_path(&item)&&!probe_pending_status(&item,false).is_pending(){
+            continue;
+        }
+        let item_hr=unsafe{cs_mark_work_item_excluded(root_w.as_ptr(),wide(&item).as_ptr())};
+        if item_hr>=0{
+            shell_feedback_status(&item,crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded));
+            updated=updated.saturating_add(1);
+        }
+    }
+    if updated>0{
+        notify_sync_result(&work);
+        notify_sync_result(root);
+    }
+    updated
+}
 /// O(1) check on the sync root and selected top-level folders (or up to 64
 /// immediate top-level children when `selected_dirs` is empty).
 /// Returns `None` immediately when every probed path reports clean/synced.
 pub fn root_or_selected_pending(root:&Path,selected_dirs:&[std::path::PathBuf])->Option<Vec<(std::path::PathBuf,crate::cloud::PendingProbe)>>{
+    let _=exclude_internal_work_dir(root);
     let mut pending=Vec::new();
     let root_probe=probe_pending_status(root,true);
     if root_probe.is_pending(){pending.push((root.to_path_buf(),root_probe));}
@@ -441,6 +549,20 @@ fn query(p:&Path)->Result<Option<(Vec<u8>,bool)>>{
     Ok(details(p)?.map(|d|(d.identity,d.state==1&&d.pin!=3)))
 }
 pub fn placeholder_on_disk_bytes(p:&Path)->Result<Option<u64>>{Ok(details(p)?.map(|d|d.on_disk))}
+/// A local upload may consume only a fully resident placeholder with a
+/// CloudSync file identity, not a namespace/projection marker, foreign
+/// provider's item or a placeholder that requires recall. The upload source
+/// guard also checks exact native identity, root ownership and occupancy.
+pub(crate) fn qualified_resident_upload_placeholder(p:&Path,expected_size:u64)->Result<bool>{
+    if !is_placeholder(p){return Ok(false)}
+    let Some(d)=details(p)? else{return Ok(false)};
+    if !(0..=4).contains(&d.pin)||d.pin==PIN_EXCLUDED||d.identity==EXCLUDED_ID||
+        directory_marker(&d.identity)||d.size!=expected_size||d.on_disk!=expected_size{return Ok(false)}
+    let owned=parse_resident_hash(&d.identity).is_some()||parse(&d.identity).is_ok()||
+        parse_wps(&d.identity).is_ok()||parse_restic(&d.identity).is_ok();
+    if !owned{return Ok(false)}
+    local_thumbnail_available(p)
+}
 pub(crate) fn synced_directory_marker(p:&Path)->Result<bool>{
     Ok(is_placeholder(p) && details(p)?.is_some_and(|d|d.pin!=3 && directory_marker(&d.identity)))
 }
@@ -1681,8 +1803,9 @@ impl Provider{
             return Err(err);
         }
         connection_checkpoint("ready");
-        provider_search_maintenance(ptr);
+                provider_search_maintenance(ptr);
         provider_explorer_health(ptr,true);
+        let _=exclude_internal_work_dir(root);
         Ok(Self{ptr,directories:Default::default(),startup_feedback:std::cell::Cell::new(true),_net:Some(net),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
@@ -2154,8 +2277,9 @@ impl ResticCloud{
             return Err(err);
         }
         connection_checkpoint("ready");
-        provider_search_maintenance(ptr);
+                provider_search_maintenance(ptr);
         provider_explorer_health(ptr,true);
+        let _=exclude_internal_work_dir(root);
         Ok(Self{ptr,directories:Default::default(),_session:Some(context),_machine_witness:machine_witness})
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
@@ -2372,8 +2496,9 @@ impl WpsCloud{
         connection_checkpoint("scope");
         (provider.scope,provider.scope_root)=start_selection_scope(root,provider._machine_witness.clone());
         connection_checkpoint("ready");
-        provider_search_maintenance(ptr);
+                provider_search_maintenance(ptr);
         provider_explorer_health(ptr,true);
+        let _=exclude_internal_work_dir(root);
         Ok(provider)
     }
     pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
@@ -2925,6 +3050,18 @@ mod pin_reconcile_tests{
         assert!(mark_resident_synced(&pdf_file, &pdf_entry)?);
         assert!(is_resident_placeholder(&zstd_file));
         assert!(is_resident_placeholder(&pdf_file));
+        // Real, fully resident Cloud Filter leaves still have reparse tags.
+        // Generic ordinary upload admission refuses them; the specialized
+        // path binds this owned root and consumes bytes without any recall.
+        {
+            use std::io::Read;
+            assert!(crate::upload_source::StableUploadSource::open(&zstd_file).is_err());
+            let source=crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&zstd_file,&root)?;
+            assert_eq!(source.legacy_file_key(),file_id(&zstd_file)?);
+            let mut reader=source.open_reader()?;let mut actual=Vec::new();reader.read_to_end(&mut actual)?;
+            source.verify_unchanged()?;
+            assert_eq!(actual,zstd_bytes);
+        }
         assert_eq!(resident_placeholder_clean_hash(&zstd_file, zstd_entry.size)?.as_deref(), Some(zstd_entry.hash.as_str()));
         assert_eq!(details(&zstd_file)?.unwrap().state, 1, "resident placeholder must be CF_IN_SYNC_STATE_IN_SYNC");
         let initial_d = details(&zstd_file)?.unwrap();
@@ -2977,6 +3114,13 @@ mod pin_reconcile_tests{
         let edited = b"<template><div>edited locally</div></template>\n";
         std::fs::write(&zstd_file, edited)?;
         assert!(resident_placeholder_clean_hash(&zstd_file, edited.len() as u64)?.is_none(), "edited resident placeholder must not return stale hash");
+        {
+            use std::io::Read;
+            let source=crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&zstd_file,&root)?;
+            let mut reader=source.open_reader()?;let mut actual=Vec::new();reader.read_to_end(&mut actual)?;
+            source.verify_unchanged()?;
+            assert_eq!(actual,edited);
+        }
         let edited_entry = make_entry(&zstd_file, edited)?;
         assert!(mark_resident_synced(&zstd_file, &edited_entry)?);
         assert_eq!(resident_placeholder_clean_hash(&zstd_file, edited_entry.size)?.as_deref(), Some(edited_entry.hash.as_str()));
@@ -3171,12 +3315,73 @@ mod pin_reconcile_tests{
         assert!(rem_free.ok);
         assert_eq!(rem_free.already_ok, 1);
 
-        provider.disconnect()?;
+                provider.disconnect()?;
         drop(provider);
         let _ = std::fs::remove_file(&remote_file);
         revert_tree(&root, false)?;
         ensure_plain_tree(&root)?;
         unregister(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn work_dir_excluded_placeholder_preserves_workspace_open_verify_and_detach() -> Result<()> {
+        expose_placeholders()?;
+        let dir = sync_root_tempdir("cs-work-excluded-")?;
+        let root_raw = dir.path().join("root");
+        std::fs::create_dir_all(&root_raw)?;
+        let root = std::fs::canonicalize(&root_raw)?;
+        let state = root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        let w = crate::model::Workspace::open(&root, &state)?;
+        let db = crate::index::Index::open(&state.join("index.db"), &root)?;
+        let transient_tmp = w.work.join("publish-0123456789abcdef.tmp");
+        let transient_stage = w.work.join("publish-0123456789abcdef");
+        std::fs::write(&transient_tmp, b"staging-tmp")?;
+        std::fs::write(&transient_stage, b"staging-body")?;
+
+        let mut provider = Provider::start(&root, "http://127.0.0.1:9".into(), String::new())?;
+        let excluded_items = [
+            w.work.clone(),
+            w.work.join("instance.lock"),
+            state.clone(),
+            state.join("instance.lock"),
+            state.join(".cloudsync-index-v1"),
+            state.join("index.db"),
+        ];
+        for p in &excluded_items {
+            assert!(is_local_excluded_path(p), "expected local excluded placeholder: {}", p.display());
+            let d = details(p)?.expect("placeholder details missing");
+            assert_eq!(d.pin, PIN_EXCLUDED, "expected PIN_EXCLUDED on {}", p.display());
+            assert!(!probe_pending_status(p, false).is_pending(), "expected non-pending on {}", p.display());
+            let props = shell_read_item_properties(p)?;
+            assert_eq!(props.sync_transfer_status.unwrap_or(0) & 0x127, 0x100, "expected STS_EXCLUDED on {}", p.display());
+            assert!(props.custom_states.iter().any(|cs| cs.id == 9001), "expected custom state 9001 on {}", p.display());
+        }
+        assert!(!is_placeholder(&transient_tmp), "transient .tmp must remain plain file");
+        assert!(!is_placeholder(&transient_stage), "transient publish-* stage must remain plain file");
+
+        w.verify()?;
+        let _ro = crate::index::Index::open_shared_readonly(&state.join("index.db"), &w)?;
+        drop(_ro);
+        let _shared = crate::model::Workspace::open_shared(&root, &state)?;
+        drop(_shared);
+        let _ = crate::managed_local_security::ordinary(&w.work, true)?;
+        let _ = crate::managed_local_security::ordinary(&w.state, true)?;
+        hide_local_directory(&w.work)?;
+
+        // Active Workspace + Index open must still allow hydrate/revert/unregister cleanly.
+        hydrate_tree(&root)?;
+        provider.disconnect()?;
+        drop(provider);
+        revert_tree(&root, false)?;
+        ensure_plain_tree(&root)?;
+        unregister(&root)?;
+
+        // Reopen Workspace after detach to verify metadata and locks remained intact.
+        drop(db);
+        drop(w);
+        let w2 = crate::model::Workspace::open(&root, &state)?;
+        w2.verify()?;
         Ok(())
     }
 }

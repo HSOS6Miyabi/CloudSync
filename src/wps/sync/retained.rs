@@ -5,6 +5,10 @@
 use super::*;
 
 const RESTORE_KEY: &str = "restore_missing_directories_v1";
+pub(super) fn has_active(db:&Connection)->Result<bool>{
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)",[RESTORE_KEY],|r|r.get(0))?)
+}
+
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

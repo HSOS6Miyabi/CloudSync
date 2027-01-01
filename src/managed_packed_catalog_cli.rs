@@ -12,23 +12,24 @@ fn fresh_id()->Result<String>{let mut b=[0u8;32];getrandom::fill(&mut b).map_err
 fn master()->Result<zeroize::Zeroizing<String>>{let m=zeroize::Zeroizing::new(std::env::var("CLOUDSYNC_MANAGED_MASTER").map_err(|_|anyhow::anyhow!("managed shared master required"))?);std::env::remove_var("CLOUDSYNC_MANAGED_MASTER");ensure!(!m.is_empty()&&m.len()<=1024,"invalid shared master");Ok(m)}
 fn disjoint(a:&Path,b:&Path)->bool{!a.starts_with(b)&&!b.starts_with(a)}
 pub(super) fn resident(meta:&fs::Metadata)->bool {meta.is_file()&&meta.file_attributes()&(0x400|0x1000|0x40000|0x400000)==0}
-pub(super) fn open_resident_source(path:&Path)->Result<File>{
-    open_resident_source_with_share(path,0)
-}
-pub(super) fn open_resident_source_for_layout(path:&Path)->Result<File>{
-    // A retained read-only layout proof permits another reader of this same
-    // resident file, but still denies every byte writer and rename/delete.
-    open_resident_source_with_share(path,windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-}
-fn open_resident_source_with_share(path:&Path,share:u32)->Result<File>{
-    // Exact held ordinary source, no-recall and no-reparse even if attributes
-    // drift between the initial observation and the open.
+pub(super) struct ResidentSource{guard:crate::upload_source::StableUploadSource,file:File}
+impl ResidentSource{pub(super) fn verify(&self)->Result<()>{self.guard.verify_unchanged()?;Ok(())}}
+impl std::ops::Deref for ResidentSource{type Target=File;fn deref(&self)->&File{&self.file}}
+impl Read for &ResidentSource{fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{let n=(&self.file).read(out)?;if n==0&&!out.is_empty(){self.guard.verify_unchanged()?;}Ok(n)}}
+impl Seek for &ResidentSource{fn seek(&mut self,pos:SeekFrom)->std::io::Result<u64>{self.guard.verify_unchanged()?;(&self.file).seek(pos)}}
+impl Read for ResidentSource{fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{(&*self).read(out)}}
+impl Seek for ResidentSource{fn seek(&mut self,pos:SeekFrom)->std::io::Result<u64>{(&*self).seek(pos)}}
+pub(super) fn open_resident_source(path:&Path)->Result<ResidentSource>{
+    // Do not take a write/delete-denying or exclusive source lock. Admission
+    // defers busy or uncertain files, and the held shared version is rechecked
+    // around every explicit source fence.
     ensure!(resident(&fs::symlink_metadata(path)?),"packed source is not resident");
     let before=security::identity(path,false)?;
-    let f=fs::OpenOptions::new().read(true).share_mode(share).custom_flags(0x00200000|0x00100000).open(path)?;
+    let guard=crate::upload_source::StableUploadSource::open(path)?;let f=guard.open_reader()?;
     security::private_file_locked(&f)?;security::locked_path_matches(&f,path)?;
-    ensure!(resident(&f.metadata()?)&&security::locked_id(&f)?==before,"packed source identity changed");Ok(f)
+    ensure!(resident(&f.metadata()?)&&security::locked_id(&f)?==before,"packed source identity changed");guard.verify_unchanged()?;Ok(ResidentSource{guard,file:f})
 }
+pub(super) fn open_resident_source_for_layout(path:&Path)->Result<ResidentSource>{open_resident_source(path)}
 fn valid_leaf(s:&str)->bool{valid_path(s)&&s.is_ascii()&&!s.contains('/')&&!s.contains('\\')&&!s.to_ascii_lowercase().starts_with(".cloudsync")&&!crate::local_apply_contract::reserved(s)}
 fn exact_selection(paths:&[String])->Result<()>{ensure!(paths.len()==2&&paths.iter().all(|s|valid_leaf(s))&&paths[0].to_ascii_lowercase()!=paths[1].to_ascii_lowercase(),"packed manual requires two distinct ordinary root leaf names");Ok(())}
 fn workspace_current(root:&Path)->Result<()>{for e in fs::read_dir(root)?{let name=e?.file_name();let s=name.to_str().context("packed workspace name unavailable")?;ensure!(!s.to_ascii_lowercase().starts_with(".cloudsync"),"existing sync workspace marker; explicit fresh workspace required");}Ok(())}
@@ -59,7 +60,7 @@ impl Authority for CliAuthority {
     fn fresh_packed_data_catalog(&self,b:&Binding,r:&str,p:&Path)->bool{self.root(b,r,p)}
     fn object(&self,b:&Binding,id:&str,path:&str)->bool{b==&self.binding&&self.selected.iter().any(|(p,i)|p==path&&i==id)&&self.current().is_ok()}
 }
-struct HeldSources<'a>{authority:&'a CliAuthority,files:RefCell<Vec<(String,String,PathBuf,File)>>}
+struct HeldSources<'a>{authority:&'a CliAuthority,files:RefCell<Vec<(String,String,PathBuf,ResidentSource)>>}
 impl HeldSources<'_>{
     fn observe_data(&self)->Result<Vec<(SourceWitness,Vec<u8>)>>{self.authority.current()?;let mut result=Vec::new();for(logical,path,physical,f)in self.files.borrow_mut().iter_mut(){let id=security::locked_id(f)?;security::locked_path_matches(f,physical)?;let meta=f.metadata()?;let len=meta.len();ensure!(resident(&meta)&&len<=immutable_pack::MAX_RECORD as u64,"packed source not resident or too large");f.seek(SeekFrom::Start(0))?;let mut data=Vec::new();(&mut *f).take(len+1).read_to_end(&mut data)?;security::locked_path_matches(f,physical)?;ensure!(security::locked_id(f)?==id&&data.len() as u64==len&&f.metadata()?.len()==len&&resident(&f.metadata()?),"packed source identity changed");result.push((SourceWitness{logical_id:logical.clone(),path:path.clone(),physical_id:id,bytes:len,digest:hash(&data)},data));}self.authority.current()?;Ok(result)}
 }

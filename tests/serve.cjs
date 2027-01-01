@@ -60,6 +60,30 @@ async function run() {
     await request('GET', scratch, 404)
     assert.deepEqual(JSON.parse(await request('GET', '/api/list', 200)), [])
     await request('DELETE', scratch, 204, token)
+    // Exercise the HTTP read path as well as the logical stat/list layer.
+    const share = path.join(root, 'public')
+    const literal = '电影 %20%2F'
+    fs.writeFileSync(path.join(share, literal), 'literal target')
+    fs.writeFileSync(path.join(share, 'literal.strm'), literal + '\n')
+    fs.writeFileSync(path.join(share, 'url.strm'), 'https://example.org/d/' + encodeURIComponent(literal) + '\n')
+    for (const name of ['literal.strm', 'url.strm']) {
+      assert.equal(await request('GET', '/dav/' + name, 200), 'literal target')
+      fs.unlinkSync(path.join(share, name))
+    }
+    fs.unlinkSync(path.join(share, literal))
+    const outside = path.join(dir, 'outside %20')
+    fs.writeFileSync(outside, 'do not serve')
+    const link = path.join(share, 'outside')
+    try {
+      fs.symlinkSync(outside, link, 'file')
+    } catch (e) {
+      if (process.platform !== 'win32' || e.code !== 'EPERM') throw e
+    }
+    if (fs.existsSync(link)) {
+      assert.equal(await request('GET', '/dav/outside.strma', 200), outside + '\n')
+      assert.equal(await request('GET', '/dav/outside.strma', 206, null, { Range: 'bytes=-4' }), '%20\n')
+      fs.unlinkSync(link)
+    }
     await request('MKCOL', '/dav/sub', 201, token)
     await request('PUT', '/dav/file', 201, token, {}, 'abcdef')
     await request('PUT', '/dav/file', 412, token, { 'If-None-Match': '*' }, 'oops')

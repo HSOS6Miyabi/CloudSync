@@ -20,10 +20,13 @@
 
 - **【强制】硬件加速与内存对齐**　x64 以 **AVX2** 为最低要求，安装器预检不通过须在启动任何产品程序前拒装。Explorer 不重复探测硬件，ARM64 单独编译。涉及批量字节、哈希、压缩、图像、位图和大块复制时，核查 AVX2/AVX-512、BMI1/2、POPCNT、LZCNT/TZCNT、AES-NI/VAES、PCLMULQDQ/VPCLMULQDQ、CRC32、SHA-NI 与非临时存储（`vmovntdq` / `_mm256_stream_si256`）。矩阵与点积另查 Intel AMX、VNNI 和 Arm SME。适用的热点必须启用加速，额外扩展按能力分派。向量热循环必须保证对齐（AVX2 32 B、AVX-512 64 B），处理头尾和错位输入。无法对齐或未采用加速，必须给出具体约束和验证依据。区分源码、产物和实机执行，保留等价性、基准和回归证据。[指令集与性能验收](docs/CPU-ACCELERATION-ZH.md)
 
-- 用户举例默认覆盖全部适用存储驱动，共享功能公共化，按能力声明实现协议差异；不得擅改公共 SDK、远端格式、持久化语义或用户默认行为。[后端接入](docs/ADDING_A_STORAGE_BACKEND.md#需求范围与共享实现) · [代码维护](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md)
+- **软链接格式**　所有适用驱动共用 [链接协议](docs/LINKS-AND-STRM-ZH.md) 和 `src/links.rs`。根内 `.strm` 只将 `\` 换成 `/`，普通路径禁止 URL 编解码，仅外部 HTTP(S) URL 的路径解码一次。根外 `.strma` 使用本机绝对路径，保留原生分隔符。禁止恢复旧绝对路径兼容或在 Serve / Mount 跟随 `.strma`。
+- 用户举例默认覆盖全部适用存储驱动，共享功能公共化，按能力声明实现协议差异；不得擅改公共 SDK、远端格式、持久化语义或用户默认行为。2027-01-01 用户明确批准内部业务状态迁移到共享 state.db + 既有可重建索引，无旧 JSON 运行兼容；严谨迁入并保护未确认提交证据，外部 SDK/协议契约不因此改变。[后端接入](docs/ADDING_A_STORAGE_BACKEND.md#需求范围与共享实现) · [代码维护](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md)
 - 所有文件与分块并发用有界异步任务，网络共享 Tokio、Windows 文件 IOCP；禁止线程模拟 I/O 或取消落盘确认来通过测试。[I/O 与共享实现](docs/MAINTAINER-DETAILED-RULES-ZH.md#io-硬性要求) · [传输静态检查](tests/transfer-io-policy.ps1)
+- **【P0 强制】禁止任何文件操作产生整文件二次复制，包括上传、预处理**：所有后端共用非干扰源读取与有界分块/流式管线，禁止整文件快照、归档或变换中间副本。采用激进乐观策略：共享读取成功即继续，目录或只读打开、无法判定的占用不能单独阻断上传；仅真实共享冲突、实际写入/身份内容变化等证据触发延期或中止，并显示等待状态。不得持有阻止其他程序打开或使用原文件的排他锁；完整性及提交前验证不得省略，未知提交不得错误确认或重传，不擅删既有恢复证据。[上传与缓存维护](docs/UPLOAD-STAGING-AND-WORKSPACE-CACHE-ZH.md)
 - 桌面热路径与事件使用共享二进制 IPC，管道失败不得回退为拉起 CLI 解析 stdout。[IPC 契约](docs/desktop-ipc.md) · [架构细节](docs/MAINTAINER-DETAILED-RULES-ZH.md#核心架构原则一句话版)
 - Windows 有有效 WinUI 3 上下文用 ContentDialog，否则 TaskDialog；通知只用现代交互式 ToastGeneric，实际可见 UI 与系统进度必须分别验收。[Windows 交互规则](docs/MAINTAINER-DETAILED-RULES-ZH.md#windows-通知和交互红线) · [V14 故障与验收](docs/WINDOWS-CLOUD-RECOVERY-V14-ZH.md)
+- **【强制】所有图标禁止外部白边和额外透明边界/留白**：应用、任务栏、托盘、Explorer、安装器与各平台资源一律适用。按每档实际像素尺寸紧贴有效轮廓绘制，不能以缩放插值制造白色 halo；非矩形图形保留自身轮廓的透明区域，不人为增加 padding。检查实际 ICO/PNG 每帧 alpha、有效边界及浅色/深色 Shell 实尺效果。[图标资源验收](docs/WINDOWS-STATUS-CLOUD-ICONS-ZH.md)
 - 删除、覆盖、远端提交、权限、身份与同步根必须按有效证据复核；不明结果不得重放或强制注销。安装器、CFAPI、WinUI 与密钥约束见[不可触碰的红线](docs/MAINTAINER-DETAILED-RULES-ZH.md#不可触碰的红线)。
 - 先检查当前工作树并保留他人改动，记录真实回执范围。实机与模拟验收不混称；修改契约/入口时同步更新专题文档及本索引，实现在易踩坑处写明不变量、原因、所有权和恢复边界。
 
@@ -32,21 +35,25 @@
 | 你要做什么 | 必读文档 |
 |---|---|
 | **普通权限崩溃、转储、右键无响应、密钥备份、范围外快捷方式、系统下载进度和同步根检查** | [0.1.4 Windows 故障与验收](docs/WINDOWS-CLOUD-RECOVERY-V14-ZH.md) · [安装后普通权限启动](docs/WINDOWS-INSTALLER-USER-LAUNCH-ZH.md) · [外层安装清单验收（待验证）](docs/WINDOWS-INSTALLER-MANIFEST-VERIFICATION-ZH.md) |
-| **目录链接、硬链接、OpenList `.strm` 软链接与同步区外右键菜单** | [目录链接与 `.strm` 软链接](docs/LINKS-AND-STRM-ZH.md) |
+| **目录链接、硬链接、软链接与同步区外右键菜单** | [目录链接与 `.strm` / `.strma` 软链接](docs/LINKS-AND-STRM-ZH.md) |
 | **目录蓝箭头、版本历史、压缩等级、挂载菜单和媒体服务启动** | [0.1.3–0.1.4 桌面修复与复测](docs/DESKTOP-RECOVERY-V13-ZH.md) |
 | **代码维护、模块职责与渐进重构** | [代码维护优先级](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md) |
+| **应用品牌、任务栏与托盘状态云图标** | [状态云图标与 Windows 句柄契约](docs/WINDOWS-STATUS-CLOUD-ICONS-ZH.md) · [内部索引目录装饰](docs/WINDOWS-INDEX-FOLDER-PRESENTATION-ZH.md) |
+| **工作区桌面快捷方式、启动路由与任务栏入口** | [桌面快捷方式生命周期](docs/WINDOWS-WORKSPACE-DESKTOP-SHORTCUTS-ZH.md) |
 | **Rust/Java SDK 公共接口、会话缓存兼容与回归** | [Rust SDK 契约](sdk/rust/README.md) · [Java SDK 契约](sdk/java/README.md) · [本轮 SDK 回归范围](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md#sdk-单元回归与启动代码后续变化) |
-| **预处理策略、编码布局与受管同步事务** | [存储策略维护指南](docs/STORAGE-POLICY-MAINTAINER-ZH.md) |
+| **预处理策略、编码布局与受管同步事务** | [存储策略维护指南](docs/STORAGE-POLICY-MAINTAINER-ZH.md) · [受管工作区流式 staging](docs/MANAGED-LOCAL-STREAMING-STAGES-ZH.md) |
 | **传输 I/O、协程调度、降并发、扩展名映射、旧文件启动恢复** | [共享传输与启动修复](docs/TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md) |
+| **调查上传重复整文件落盘、内部工作目录和归档回收** | [P0 公共 I/O 与驱动适配边界](docs/SHARED-UPLOAD-AND-IO-BOUNDARIES-ZH.md) · [跨驱动上传与状态架构](docs/CROSS-DRIVER-UPLOAD-STATE-ARCHITECTURE-ZH.md) · [公共扫描与源完整性](docs/CLIENT-PARTIAL-CENSUS-SOURCE-FENCE-ZH.md) · [上传 staging 与工作区内部缓存](docs/UPLOAD-STAGING-AND-WORKSPACE-CACHE-ZH.md) · [WPS 无复制](docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md) · [OD/GD 流式上传](docs/OD-GD-STREAMING-UPLOAD-ZH.md) · [Direct/Restic 共享流式源](docs/DIRECT-RESTIC-SOURCE-STREAMING-ZH.md) · [Server 单阶段待实现设计](docs/CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md) · [Server 共享状态库](docs/SERVER-UPLOAD-STATE-DB-V2-ZH.md) |
 | **大文件或 EXE 报错、分块 409、上传进度、旧文件蓝箭头** | [故障阶段、复测与公共接口](docs/WPS-EXE-AND-SHARED-PROGRESS-V11-ZH.md) |
-| **接手项目、选择构建和验收范围** | [综合交接](docs/HANDOFF-ZH.md) · [构建验证](docs/build-verification.md) · [维护注意事项](docs/MAINTENANCE_AND_GOTCHAS.md) |
+| **接手项目、选择构建和验收范围** | [综合交接](docs/HANDOFF-ZH.md) · [构建验证](docs/build-verification.md) · [原生缓存内容签名](docs/NATIVE-ARCHIVE-CONTENT-CACHE-ZH.md) · [维护注意事项](docs/MAINTENANCE_AND_GOTCHAS.md) |
 | **调整并发、查询各驱动能力、排查启动蓝箭头/按需活动/父目录图标或动态菜单** | [设置、传输矩阵、验收与待办](docs/TRANSFER-AND-EXPLORER-V9-ZH.md) · [桌面能力事件](docs/desktop-ipc.md#shared-transfer-and-shell-events) |
 | **修改 IPC、预处理、选择性同步或缩略图** | [IPC](docs/desktop-ipc.md) · [大文件预处理](docs/LARGE-FILE-STREAMING-CHUNK-P5-CONTRACT-ZH.md) · [选择性同步](docs/MANAGED-ACTIVE-SELECTION-ENTRY-CONTRACT.md) · [缩略图](docs/windows-cloud-thumbnails.md) |
+| **工作区任务栏 Jump List、Shell 启动与应用身份** | [工作区 Jump List 生命周期](docs/WINDOWS-WORKSPACE-JUMP-LIST-ZH.md) |
 | **排查 WPS 上传卡在 100%、重启提示待核对、Explorer 蓝箭头或重复通知** | [排障与验收速查](docs/WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md) · [WPS 同步](docs/wps-sync.md) · [Explorer 验收边界](docs/windows-explorer-status-acceptance-zh.md) |
 | **修改处理按钮、合并提问、冲突下拉框或删除确认** | [处理按钮与批量确认](docs/SYNC-ONE-CLICK-RECOVERY-ZH.md) · [事件与选择协议](docs/desktop-ipc.md#shared-desktop-decisions) · [驱动范围及待办](docs/SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办) |
 | **新增或改造存储后端**（Rust 核心 + 二进制 IPC + WinUI 3 + 验收清单） | [docs/ADDING_A_STORAGE_BACKEND.md](docs/ADDING_A_STORAGE_BACKEND.md) |
 | **查看 2026-12-30 数据安全与同步死锁审计报告** | [docs/AUDIT-CRITICAL-FIXES-20261230-ZH.md](docs/AUDIT-CRITICAL-FIXES-20261230-ZH.md) |
-| **使用或维护 `cloudsync serve`，扩展 Linux WebUI 同步盘** | [当前 Serve](docs/serve.md) · [Linux 接手范围、接口草案、TODO 与验收](docs/SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md) |
+| **使用或维护 `cloudsync serve`，扩展 Linux WebUI 同步盘** | [当前 Serve](docs/serve.md) · [Serve/VFS 共用无复制流式路径](docs/SERVE-VFS-STREAMING-NO-COPY-ZH.md) · [Linux 接手范围、接口草案、TODO 与验收](docs/SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md) |
 | **核查 CI 测试环境前提与流程** | [.github/workflows/ci.yml](.github/workflows/ci.yml)、[tests/hosted-core-temp.ps1](tests/hosted-core-temp.ps1) |
 
 ## 常用速查

@@ -59,14 +59,20 @@ impl Entry {
         file.rewind()?;
         let before = file.metadata()?;
         ensure!(before.is_file(), "expected ordinary file");
-        let id = copy_checked(file, out, before.len())?;
+        let id = match copy_checked(file, out, before.len()) {
+            Ok(id) => id,
+            Err(error) => {
+                if file.metadata().ok().is_some_and(|after| after.len() != before.len()
+                    || after.modified().ok() != before.modified().ok()) {
+                    return Err(crate::upload_source::UploadSourceError::Changed.into());
+                }
+                return Err(error);
+            }
+        };
         let after = file.metadata()?;
-        ensure!(
-            id.size == before.len()
-                && after.len() == id.size
-                && before.modified()? == after.modified()?,
-            "file changed while reading"
-        );
+        if id.size != before.len() || after.len() != id.size || before.modified()? != after.modified()? {
+            return Err(crate::upload_source::UploadSourceError::Changed.into());
+        }
         #[cfg(windows)]
         let local_id = crate::model::ordinary_handle_identity(file, false)?;
         #[cfg(not(windows))]
@@ -119,10 +125,10 @@ fn open_approved_hardlink(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_READ};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_NO_RECALL, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE};
         options
             .custom_flags(FILE_FLAG_OPEN_NO_RECALL)
-            .share_mode(FILE_SHARE_READ);
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path)?;
     let m = file.metadata()?;
@@ -154,11 +160,11 @@ fn read_file(path: &Path) -> Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE,
         };
         options
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL)
-            .share_mode(FILE_SHARE_READ);
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path)?;
     #[cfg(windows)]
@@ -319,8 +325,19 @@ impl Local {
         &self,
         rules: &crate::exclusions::Rules,
     ) -> Result<BTreeMap<String, Entry>> {
+        let (entries, deferred) = self.scan_included_deferred(rules)?;
+        if let Some((_, error)) = deferred.into_iter().next() { return Err(error.into()); }
+        Ok(entries)
+    }
+
+    /// A denied/read-changing leaf is not an absent leaf. The sync planner
+    /// consumes this separate set and guards structural actions accordingly.
+    pub(super) fn scan_included_deferred(
+        &self, rules: &crate::exclusions::Rules,
+    ) -> Result<(BTreeMap<String, Entry>, BTreeMap<String, crate::upload_source::UploadSourceError>)> {
         self.verify()?;
         let mut entries = BTreeMap::new();
+        let mut deferred = BTreeMap::new();
         let mut pending = vec![String::new()];
         while let Some(parent) = pending.pop() {
             let dir = if parent.is_empty() {
@@ -348,7 +365,7 @@ impl Local {
                 // published to OneDrive. Do not traverse directories or links
                 // that happen to have one of these names.
                 if (name.eq_ignore_ascii_case("desktop.ini") || name.starts_with("~$"))
-                    && ordinary(&child.path())?.is_file()
+                    && child.file_type()?.is_file()
                 {
                     continue;
                 }
@@ -368,13 +385,21 @@ impl Local {
                     continue;
                 }
                 let child_path = child.path();
-                if let Some((strm_rel, strm_bytes, strm_entry)) =
-                    crate::links::inspect_symlink_as_strm(&child_path, &path, &self.root.path)?
-                {
+                let projection = match crate::links::inspect_symlink_as_strm(&child_path, &path, &self.root.path) {
+                    Ok(value) => value,
+                    Err(error) if child.file_type().ok().is_some_and(|kind| kind.is_file()) => {
+                        match crate::upload_source::scan_deferred(&child_path, error.as_ref()) {
+                            Some(waiting) => { deferred.insert(path, waiting); continue; }
+                            None => return Err(error),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some((strm_rel, strm_bytes, strm_entry)) = projection {
                     if !rules.excludes(&strm_rel) {
                         ensure!(
                             !entries.contains_key(&strm_rel),
-                            "OneDrive symlink .strm collision at {strm_rel}"
+                            "OneDrive symlink projection collision at {strm_rel}"
                         );
                         entries.insert(
                             strm_rel,
@@ -392,7 +417,19 @@ impl Local {
                 }
                 let approved_junction = crate::links::is_approved_junction(&child_path, &self.root.path);
                 let approved_hardlink = !approved_junction && crate::links::is_approved_hardlink(&child_path, &self.root.path);
-                let entry = if approved_junction || ordinary(&child_path)?.is_dir() {
+                let is_dir = if approved_junction { true } else {
+                    match ordinary(&child_path) {
+                        Ok(metadata) => metadata.is_dir(),
+                        Err(error) if child.file_type().ok().is_some_and(|kind| kind.is_file()) => {
+                            match crate::upload_source::scan_deferred(&child_path, error.as_ref()) {
+                                Some(waiting) => { deferred.insert(path, waiting); continue; }
+                                None => return Err(error),
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                };
+                let entry = if is_dir {
                     pending.push(path.clone());
                     let m = fs::metadata(&child_path)?;
                     Entry {
@@ -403,29 +440,58 @@ impl Local {
                         stored_codec: None,
                         stored_size: None,
                     }
-                } else if approved_hardlink {
-                    let file = fs::File::open(&child_path).with_context(|| format!("open approved hardlink {path}"))?;
-                    let m = file.metadata()?;
-                    let mut reader = cloudsync_transfer_io::file::Reader::new(&file, 0)?;
-                    let id = copy_checked(&mut reader, &mut io::sink(), m.len())?;
-                    Entry {
-                        local_id: file_key(&child_path, &m),
-                        folder: false,
-                        hash: id.digest,
-                        size: id.size,
-                        stored_codec: None,
-                        stored_size: None,
-                    }
                 } else {
-                    let mut file =
-                        read_file(&child_path).with_context(|| format!("open {path}"))?;
-                    Entry::read(&mut file, &mut io::sink())?
+                    let result = (|| -> Result<Entry> {
+                        if approved_hardlink {
+                            let file = open_approved_hardlink(&child_path).with_context(|| format!("open approved hardlink {path}"))?;
+                            let m = file.metadata()?;
+                            let mut reader = cloudsync_transfer_io::file::Reader::new(&file, 0)?;
+                            let id = match copy_checked(&mut reader, &mut io::sink(), m.len()) {
+                                Ok(id) => id,
+                                Err(error) => {
+                                    if file.metadata().ok().is_some_and(|after| after.len() != m.len()
+                                        || after.modified().ok() != m.modified().ok()) {
+                                        return Err(crate::upload_source::UploadSourceError::Changed.into());
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            let after = file.metadata()?;
+                            if id.size != m.len() || after.len() != id.size || after.modified()? != m.modified()? {
+                                return Err(crate::upload_source::UploadSourceError::Changed.into());
+                            }
+                            Ok(Entry { local_id: file_key(&child_path, &m), folder: false, hash: id.digest,
+                                size: id.size, stored_codec: None, stored_size: None })
+                        } else {
+                            let mut file = read_file(&child_path).with_context(|| format!("open {path}"))?;
+                            Entry::read(&mut file, &mut io::sink())
+                        }
+                    })();
+                    match result {
+                        Ok(entry) => entry,
+                        Err(error) => match crate::upload_source::scan_deferred(&child_path, error.as_ref()) {
+                            Some(waiting) => { deferred.insert(path, waiting); continue; }
+                            None => return Err(error),
+                        }
+                    }
                 };
+                if !entry.folder && !approved_hardlink {
+                    // The historic OneDrive key uses padded hexadecimal IDs;
+                    // shared source admission exposes the legacy unpadded key.
+                    #[cfg(windows)]
+                    if let Some((volume, object)) = entry.local_id.split_once(':') {
+                        if let (Ok(volume), Ok(object)) = (u64::from_str_radix(volume, 16), u64::from_str_radix(object, 16)) {
+                            crate::upload_source::scan_resolved(&child_path, &format!("{volume:x}:{object:x}"), entry.size);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    crate::upload_source::scan_resolved(&child_path, &entry.local_id, entry.size);
+                }
                 entries.insert(path, entry);
             }
         }
         self.verify()?;
-        Ok(entries)
+        Ok((entries, deferred))
     }
 
     pub(super) fn directory(&self, path: &str) -> Result<Entry> {
@@ -451,7 +517,7 @@ impl Local {
                 stored_codec: None,
                 stored_size: None,
             };
-            ensure!(actual == *expected, "local symlink .strm changed: {path}");
+            ensure!(actual == *expected, "local symlink projection changed: {path}");
             return Ok(());
         }
         let source = self.target(path)?;
@@ -468,6 +534,8 @@ impl Local {
     }
 
     pub(super) fn stage(&self, path: &str, expected: &Entry) -> Result<super::upload::UploadSource> {
+        ensure!(!expected.folder && expected.hash.len() == 64 && expected.hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid OneDrive upload intent");
         if let Some((_, bytes, strm_entry)) =
             crate::links::read_symlink_strm_for_rel(&self.root.path, path)?
         {
@@ -479,32 +547,34 @@ impl Local {
                 stored_codec: None,
                 stored_size: None,
             };
-            ensure!(actual == *expected, "upload symlink .strm changed: {path}");
-            let mut stage = super::upload::UploadSource::create_temp(&self.work.path)?;
-            let mut out = stage.writer()?;
-            out.write_all(&bytes)?;
-            out.flush()?;
-            drop(out);
-            return Ok(stage);
+            ensure!(actual == *expected, "upload symlink projection changed: {path}");
+            ensure!(bytes.len() <= 64 * 1024, "generated link projection exceeds 64 KiB");
+            return Ok(super::upload::UploadSource::from_projection(bytes::Bytes::from(bytes)));
         }
         let source = self.target(path)?;
-        let mut file = if crate::links::is_approved_hardlink(&source.path, &self.root.path) {
-            open_approved_hardlink(&source.path)?
+        let held = if crate::links::is_approved_hardlink(&source.path, &self.root.path) {
+            crate::upload_source::StableUploadSource::open_approved_hardlink(&source.path, &self.root.path)?
         } else {
-            read_file(&source.path)?
+            crate::upload_source::StableUploadSource::open(&source.path)?
         };
-        let modified = file.metadata()?.modified().ok();
-        let mut stage = super::upload::UploadSource::create_temp(&self.work.path)?;
-        let mut out = stage.writer()?;
-        ensure!(
-            Entry::read(&mut file, &mut out)? == *expected,
-            "upload source changed: {path}"
-        );
-        drop(out);
-        if let Some(mtime) = modified {
-            let _ = stage.set_modified(mtime);
-        }
-        Ok(stage)
+        // The old OneDrive index used zero-padded hex volume/file ID whereas
+        // the shared legacy key is unpadded. Compare the same numeric identity.
+        #[cfg(windows)]
+        let same_key = {
+            fn parse(key: &str) -> Option<(u64, u64)> {
+                let (volume, object) = key.split_once(':')?;
+                Some((u64::from_str_radix(volume, 16).ok()?, u64::from_str_radix(object, 16).ok()?))
+            }
+            parse(held.legacy_file_key()).is_some_and(|key| Some(key) == parse(&expected.local_id))
+        };
+        #[cfg(not(windows))]
+        let same_key = held.legacy_file_key() == expected.local_id;
+        ensure!(!expected.folder && same_key && held.len() == expected.size,
+            "upload source identity changed: {path}");
+        // The real transmitted BLAKE3 (or SDK plaintext stream digest) proves
+        // scanned content at final commit. No duplicate preflight full hash.
+        held.verify_unchanged()?;
+        Ok(super::upload::UploadSource::from_stable(held, expected.hash.clone()))
     }
 
     pub(super) fn receive(
@@ -701,6 +771,50 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+
+    #[test]
+    fn strma_stage_preserves_native_link_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir(&root)?;
+        let target = dir.path().join("电影 %20%2F");
+        fs::write(&target, b"external target")?;
+        let link = root.join("video");
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+            if err.raw_os_error() == Some(1314) { return Ok(()); }
+            return Err(err.into());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)?;
+        let name = "video.strma";
+        let local = Local::open(&root)?;
+        let entries = local.scan()?;
+        local.verify_file(name, &entries[name])?;
+        let stage = local.stage(name, &entries[name])?;
+        assert_eq!(stage.projection().unwrap(), format!("{}\n", target.display()).as_bytes());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn occupied_scan_leaf_is_explicitly_deferred_not_absent() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let local = Local::open(dir.path())?;
+        fs::write(dir.path().join("healthy.bin"), b"healthy")?;
+        let occupied = dir.path().join("occupied.bin");
+        fs::write(&occupied, b"occupied")?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&occupied)?;
+        let (entries, deferred) = local.scan_included_deferred(&crate::exclusions::Rules::default())?;
+        assert!(entries.contains_key("healthy.bin"));
+        assert!(!entries.contains_key("occupied.bin"));
+        assert!(matches!(deferred.get("occupied.bin"), Some(crate::upload_source::UploadSourceError::Busy)));
+        drop(lock);
+        assert!(local.scan()?.contains_key("occupied.bin"));
+        Ok(())
+    }
+
     #[test]
     fn round_trip_retains_previous_versions_with_original_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -725,9 +839,7 @@ mod tests {
         let second = local.receive("docs/文档", Some(&first), None, |f| {
             Ok(f.write_all(b"next")?)
         })?;
-        let mut bytes = Vec::new();
-        staged.reader_at(0)?.read_to_end(&mut bytes)?;
-        assert_eq!(bytes, b"first");
+        assert!(staged.reader_at(0).is_err(), "replaced source must defer instead of retaining a copy");
         assert!(local.stage("docs/文档", &first).is_err());
         assert!(local.retire("docs", &local.directory("docs")?).is_err());
         local.rename("docs/文档", "docs/report", &second)?;

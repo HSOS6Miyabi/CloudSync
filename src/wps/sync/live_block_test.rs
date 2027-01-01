@@ -113,17 +113,8 @@ fn live_new_multipart_round_trip() -> Result<()> {
         hint.file_id > 0 && hint.version > 0 && upload.stored_size == SIZE,
         "invalid upload identity"
     );
-    let scope = serde_json::to_vec(&json!([group, parent, name, SIZE, sha1, hash]))?;
-    let receipt = state.join(format!(
-        "wps-block-session-b3-{}.json",
-        blake3::hash(&scope).to_hex()
-    ));
-    let parts = journal(
-        &receipt,
-        json!({"group_id":group,"parent_id":parent,"name":name,"size":SIZE,"sha1":sha1,"blake3":hash}),
-        hint.file_id,
-        hint.version,
-    )?;
+    let parts=client.observed_block_parts(&state,group,parent,&name,SIZE,&sha1,&hash,hint.file_id,hint.version)?;
+    ensure!(parts>=2,"provider returned a single part");
     {
         let samples = events.lock().unwrap();
         ensure!(

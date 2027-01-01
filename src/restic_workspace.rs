@@ -940,6 +940,9 @@ impl Mounted{
                                 }
                             }
                         }
+                        Err(e) if crate::upload_source::is_deferred(e.as_ref())=>{
+                            crate::sync_protocol::emit_sync_deferred();
+                        }
                         Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}
                     }
                 }

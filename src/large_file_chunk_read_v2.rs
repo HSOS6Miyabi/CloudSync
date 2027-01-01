@@ -240,6 +240,130 @@ fn permit(store: &dyn StreamingObjectStore, ctx: &ManifestContextV2) -> Result<(
     Ok(())
 }
 
+/// Independently verify actual immutable marker and ordered part bytes directly
+/// into a bounded hash sink, without a reconstructed logical or wire file.
+pub(crate) fn verify_wire_to_sink(
+    store: &impl StreamingObjectStore,
+    codec: &ChunkManifestCodecV2,
+    sealed: &[u8],
+    expected: &ManifestContextV2,
+    role: WireRoleV2,
+    limits: ManifestLimitsV2,
+    private_stage_root: &Path,
+) -> Result<()> {
+    permit(store, expected)?;
+    let manifest = codec.open(sealed, expected, limits)?;
+    let group = manifest.groups.iter().find(|g| g.role == role)
+        .context("requested split wire role absent")?;
+    let root = RootLease::open(private_stage_root)?;
+    let plan = group.plan(limits)?;
+    let out = io::sink();
+    // Verify actual metadata/hash markers before forwarding original wire.
+    for (marker, want) in group.markers.iter().zip(plan.markers()) {
+        root.verify()?;
+        permit(store, expected)?;
+        let reference = opaque_ref(&marker.id, marker.bytes);
+        let mut bytes = DigestBounded::new(Vec::new(), marker.bytes);
+        let reported = store.read_immutable(&reference, &mut bytes)?;
+        ensure!(
+            reported == marker.bytes,
+            "split marker reported extent differs"
+        );
+        let actual = bytes.finish(marker.bytes, &marker.id)?;
+        ensure!(actual == want.bytes, "split marker actual bytes differ");
+        permit(store, expected)?;
+    }
+    let mut whole =
+        DigestBounded::new(out, group.original.size).with_advertised(plan.hashes());
+    for part in &group.parts {
+        root.verify()?;
+        permit(store, expected)?;
+        ensure!(
+            whole.count == part.offset,
+            "split immutable part order differs"
+        );
+        let reference = opaque_ref(&part.id, part.bytes);
+        if group.parts.len() == 1 {
+            ensure!(part.bytes == group.original.size && part.id == group.original.id,
+                    "split single member differs from original");
+            let reported = store.read_immutable(&reference, &mut whole)?;
+            ensure!(reported == part.bytes, "split part reported extent differs");
+        } else {
+            let mut bounded = DigestBounded::new(&mut whole, part.bytes);
+            let reported = store.read_immutable(&reference, &mut bounded)?;
+            ensure!(reported == part.bytes, "split part reported extent differs");
+            bounded.finish(part.bytes, &part.id)?;
+        }
+        permit(store, expected)?;
+    }
+    whole.flush()?;
+    whole.finish(group.original.size, &group.original.id)?;
+    ensure!(plan.declared_blake3().is_none_or(|hash| blake3::Hash::from(hash).to_hex().as_str() == group.original.id),
+        "V2 split marker BLAKE3 differs from verified original");
+    root.verify()?;
+    permit(store, expected)
+}
+
+/// Complete authenticated part/marker readback, then replay the same internal
+/// immutable handles. Neither the preflight nor consumer reconstructs a disk file.
+pub(crate) struct VerifiedDirectWireV2<'a>{
+    store:&'a dyn StreamingObjectStore,ctx:ManifestContextV2,root:RootLease,
+    parts:Vec<(File,String,u64)>,index:usize,failed:bool,
+}
+impl Read for VerifiedDirectWireV2<'_>{
+    fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+        if self.failed{return Err(io::Error::other("direct wire retired"))}
+        if out.is_empty(){return Ok(0)}
+        let result=(||->Result<usize>{loop{
+            self.root.verify()?;permit(self.store,&self.ctx)?;
+            let Some((f,id,len))=self.parts.get_mut(self.index)else{return Ok(0)};
+            let check=|f:&File|->Result<()>{security::private_file_locked(f)?;
+                ensure!(security::locked_id(f)?==*id&&f.metadata()?.len()==*len,"direct immutable part changed");Ok(())};
+            check(f)?;let mut private=[0u8;64*1024];let cap=out.len().min(private.len());
+            let n=f.read(&mut private[..cap])?;
+            check(f)?;self.root.verify()?;permit(self.store,&self.ctx)?;
+            if n==0{self.index+=1;continue}
+            out[..n].copy_from_slice(&private[..n]);return Ok(n)
+        }})();
+        match result{Ok(n)=>Ok(n),Err(e)=>{self.failed=true;Err(io::Error::other(e.to_string()))}}
+    }
+}
+pub(crate) fn read_verified_direct_wire_v2<'a>(
+    store:&'a impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
+    expected:&ManifestContextV2,role:WireRoleV2,limits:ManifestLimitsV2,private_root:&Path,
+    current:&dyn Fn()->Result<()>,
+)->Result<VerifiedDirectWireV2<'a>>{
+    ensure!(store.supports_held_immutable_read(),"direct immutable proof unavailable");
+    current()?;permit(store,expected)?;
+    let manifest=codec.open(sealed,expected,limits)?;
+    let group=manifest.groups.iter().find(|g|g.role==role).context("split wire role absent")?;
+    let root=RootLease::open(private_root)?;let plan=group.plan(limits)?;
+    // Same exact marker and DigestBounded part/whole proof as staged adapter.
+    for (marker,want) in group.markers.iter().zip(plan.markers()){
+        current()?;root.verify()?;permit(store,expected)?;
+        let mut bytes=DigestBounded::new(Vec::new(),marker.bytes);
+        ensure!(store.read_immutable(&opaque_ref(&marker.id,marker.bytes),&mut bytes)?==marker.bytes,"direct marker extent");
+        ensure!(bytes.finish(marker.bytes,&marker.id)?==want.bytes,"direct marker differs");
+    }
+    let mut whole=DigestBounded::new(io::sink(),group.original.size).with_advertised(plan.hashes());
+    let mut parts=Vec::with_capacity(group.parts.len());
+    for part in &group.parts{
+        current()?;root.verify()?;permit(store,expected)?;
+        ensure!(whole.count==part.offset,"direct part offset");
+        let mut f=store.open_held_immutable_read(&opaque_ref(&part.id,part.bytes))?;
+        let id=security::locked_id(&f)?;
+        let mut bounded=DigestBounded::new(&mut whole,part.bytes);
+        ensure!(io::copy(&mut f,&mut bounded)?==part.bytes,"direct part extent");
+        bounded.finish(part.bytes,&part.id)?;
+        ensure!(security::locked_id(&f)?==id&&f.metadata()?.len()==part.bytes,"direct part changed");
+        f.seek(SeekFrom::Start(0))?;parts.push((f,id,part.bytes));current()?;
+    }
+    whole.finish(group.original.size,&group.original.id)?;
+    ensure!(plan.declared_blake3().is_none_or(|hash|blake3::Hash::from(hash).to_hex().as_str()==group.original.id),"direct marker digest differs");
+    root.verify()?;permit(store,expected)?;current()?;
+    Ok(VerifiedDirectWireV2{store,ctx:expected.clone(),root,parts,index:0,failed:false})
+}
+
 /// Windows-only first adapter: create the private unclaimed file internally
 /// under an exact canonical private NTFS stage root held through readback.
 /// Failures return no handle; an incomplete owned private file may remain.

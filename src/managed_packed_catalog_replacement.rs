@@ -617,7 +617,7 @@ mod tests {
         }
     }
     struct Sources {
-        files: std::cell::RefCell<Vec<(String, String, PathBuf, File)>>,
+        files: std::cell::RefCell<Vec<(String, String, PathBuf, cli::ResidentSource)>>,
         scope: std::cell::RefCell<Option<ReplacementScope>>,
     }
     impl FreshSourceOwner for Sources {

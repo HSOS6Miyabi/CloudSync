@@ -98,8 +98,8 @@ Source: "{#StageDir}\crt\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
 [Icons]
-Name: "{autoprograms}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"; AppUserModelID: "CloudSync.Desktop"
+Name: "{autodesktop}\CloudSync"; Filename: "{app}\CloudSyncDesktop.exe"; WorkingDir: "{app}"; Tasks: desktopicon; AppUserModelID: "CloudSync.Desktop"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "CloudSync"; Flags: uninsdeletevalue

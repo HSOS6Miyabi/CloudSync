@@ -10,6 +10,8 @@ enum Plan {
     Send {
         m: Mutation,
         source: PathBuf,
+        projected: Option<Vec<u8>>,
+        held: Option<crate::upload_source::StableUploadSource>,
         mf: Manifest,
         missing: Vec<usize>,
         cloud_batch: Option<Arc<CloudTransferBatch>>,
@@ -51,6 +53,8 @@ impl Link<'_> {
             Plan::Send {
                 m,
                 source,
+                projected,
+                held,
                 mf,
                 missing,
                 cloud_batch,
@@ -75,7 +79,10 @@ impl Link<'_> {
                     |n| {
                         let i = missing[n];
                         let c = mf.chunks.get(i).context("invalid missing chunk")?;
-                        let b = read_chunk(&mut File::open(source)?, c)?;
+                        let b = match projected {
+                            Some(text) => text.clone(),
+                            None => read_chunk(&mut held.as_ref().context("missing checked upload source")?.open_reader()?, c)?,
+                        };
                         let compressed = zstd::bulk::compress(&b, 1)?;
                         let req = http
                             .put(&url)
@@ -194,11 +201,28 @@ impl Client {
         if e.kind != "file" {
             return Ok(Plan::Metadata(m));
         }
-        let source = self.w.path(source)?;
+        let physical = self.w.path(source)?;
+        let link = crate::links::read_symlink_strm_for_rel(&self.w.root, source)?;
+        let source = physical;
         check_watch_interrupt(interrupt)?;
-        let mf = match crate::catalog::manifest_for(&self.db.db, &e.hash)? {
-            Some(m) => m,
-            None => manifest(cloudsync_transfer_io::file::input(&File::open(&source)?)?)?,
+        let (mf, projected, held) = match link {
+            Some((_, bytes, entry)) => (Manifest::for_link(&entry), Some(bytes), None),
+            None => {
+                let held=if self.cloud.is_some()&&crate::cloud::is_placeholder(&source){
+                    crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&source,&self.w.root)?
+                }else if crate::links::is_approved_hardlink(&source,&self.w.root){
+                    crate::upload_source::StableUploadSource::open_approved_hardlink(&source,&self.w.root)?
+                }else{
+                    crate::upload_source::StableUploadSource::open(&source)?
+                };
+                ensure!(held.len()==e.size,"local file changed");
+                let mf = match crate::catalog::manifest_for(&self.db.db, &e.hash)? {
+                    Some(m) => m,
+                    None => manifest(cloudsync_transfer_io::file::input(&held.open_reader()?)?)?,
+                };
+                held.verify_unchanged()?;
+                (mf, None, Some(held))
+            }
         };
         ensure!(mf.entry().same(e), "local file changed");
         crate::catalog::store(&self.db.db, std::slice::from_ref(&mf))?;
@@ -221,6 +245,8 @@ impl Client {
         Ok(Plan::Send {
             m,
             source,
+            projected,
+            held,
             mf,
             missing: missing.missing,
             cloud_batch,
@@ -233,8 +259,9 @@ impl Client {
         plan: Plan,
         interrupt: Interrupt<'_>,
     ) -> Result<Entry> {
-        let m = match plan {
-            Plan::Send { m, .. } | Plan::Metadata(m) => m,
+        let (m, held) = match plan {
+            Plan::Send { m, held, .. } => (m,held),
+            Plan::Metadata(m) => (m,None),
             Plan::Committed(entry) => return Ok(entry),
             _ => anyhow::bail!("unexpected download plan"),
         };
@@ -247,6 +274,7 @@ impl Client {
                 "missing local name reappeared before commit"
             );
         }
+        if let Some(source)=held.as_ref(){source.verify_unchanged()?;}
         let out: Entry = self.post("/v1/commit", &m)?;
         ensure!(out.same(e), "commit mismatch");
         Ok(out)
@@ -404,6 +432,13 @@ impl Client {
         }
         #[cfg(not(windows))]
         self.w.apply(&op.apply)?;
+        // Apply has a live durable journal. The visible file may still
+        // share exactly two names with the verified private stage until
+        // settlement; this is not an approval for ordinary user hardlinks.
+        // Validate actual content without replacing the remote revision
+        // or other existing acknowledgement fields with a local Entry.
+        let observed=self.w.inspect_apply_destination(&op.apply)?;
+        ensure!(observed.same(e),"downloaded content differs before acknowledgement");
         self.db.finish(&op, e.clone(), &self.w)?;
         if !stage.is_empty() {
             let _ = fs::remove_file(self.w.work.join(stage));

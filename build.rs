@@ -1,35 +1,98 @@
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::ffi::OsStr;
 
-fn latest_mtime(paths: &[&str]) -> Option<SystemTime> {
-    let mut latest = None;
-    for p in paths {
-        let m = std::fs::metadata(p).ok()?.modified().ok()?;
-        latest = Some(match latest {
-            None => m,
-            Some(cur) if m > cur => m,
-            Some(cur) => cur,
-        });
+fn framed(h:&mut blake3::Hasher,bytes:&[u8]){
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+fn framed_os(h:&mut blake3::Hasher,value:&OsStr){framed(h,value.as_encoded_bytes());}
+fn archive_path(out_dir:&Path,lib_name:&str)->Option<PathBuf>{
+    let msvc=out_dir.join(format!("{lib_name}.lib"));
+    let unix=out_dir.join(format!("lib{lib_name}.a"));
+    [msvc,unix].into_iter().find(|path|path.is_file())
+}
+fn native_stamp(out_dir:&Path,lib_name:&str)->PathBuf{
+    out_dir.join(format!("{lib_name}.native-source-v1"))
+}
+/// Cargo can share build-dir with another checkout; timestamps alone are
+/// not proof that an archive was produced from this source. Bind the exact
+/// declared inputs and effective compiler/archiver command environments.
+/// Do not include unrelated process environment, and never log its values.
+fn native_input_key(build:&cc::Build,lib_name:&str,inputs:&[&str])->Option<String>{
+    let mut h=blake3::Hasher::new();
+    framed(&mut h,b"CloudSync.native-source.v1");
+    framed(&mut h,lib_name.as_bytes());
+    // Bind the actual checkout because native debug/source paths are part
+    // of the artifact contract. No trusting even a newer foreign archive.
+    framed_os(&mut h,std::env::current_dir().ok()?.as_os_str());
+    for input in inputs{
+        framed(&mut h,input.as_bytes());
+        framed(&mut h,&std::fs::read(input).ok()?);
     }
-    latest
+    for key in ["TARGET","HOST","OPT_LEVEL","DEBUG","PROFILE","CARGO_CFG_TARGET_ARCH",
+                "CARGO_CFG_TARGET_ENV","CARGO_CFG_TARGET_FEATURE","CARGO_ENCODED_RUSTFLAGS",
+                "WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir","VCToolsVersion",
+                "INCLUDE","LIB","LIBPATH","CL","_CL_","CPPFLAGS","CFLAGS","CXXFLAGS","ARFLAGS","CC","CXX","AR"] {
+        framed(&mut h,key.as_bytes());
+        match std::env::var_os(key){
+            Some(value)=>{framed(&mut h,b"some");framed_os(&mut h,&value);}
+            None=>framed(&mut h,b"none"),
+        }
+    }
+    let compiler=build.try_get_compiler().ok()?;
+    let compiler_cmd=compiler.to_command();
+    let archive_cmd=build.try_get_archiver().ok()?;
+    for command in [&compiler_cmd,&archive_cmd]{
+        framed_os(&mut h,command.get_program());
+        for arg in command.get_args(){framed_os(&mut h,arg);}
+        framed(&mut h,b"command-env");
+        for (name,value) in command.get_envs(){
+            // Cargo's jobserver HANDLE/token string is different for each
+            // invocation; it schedules workers but cannot alter codegen.
+            // Hashing it would defeat every legitimate same-content hit.
+            if name==OsStr::new("CARGO_MAKEFLAGS"){continue;}
+            framed_os(&mut h,name);
+            match value{Some(v)=>{framed(&mut h,b"some");framed_os(&mut h,v);},None=>framed(&mut h,b"none")}
+        }
+        // A tool may be replaced in-place between SDK/compiler updates.
+        // Include the real path metadata when available, in addition to
+        // effective PATH/INCLUDE/LIB and command arguments.
+        if let Ok(meta)=std::fs::metadata(command.get_program()){
+            framed(&mut h,&meta.len().to_le_bytes());
+            if let Ok(modified)=meta.modified(){
+                if let Ok(time)=modified.duration_since(std::time::UNIX_EPOCH){
+                    framed(&mut h,&time.as_nanos().to_le_bytes());
+                }
+            }
+        }
+    }
+    Some(h.finalize().to_hex().to_string())
 }
-
-fn archive_up_to_date(out_dir: &Path, lib_name: &str, inputs: &[&str]) -> bool {
-    let archive = out_dir.join(format!("{lib_name}.lib"));
-    let alt_archive = out_dir.join(format!("lib{lib_name}.a"));
-    let built = std::fs::metadata(&archive)
-        .or_else(|_| std::fs::metadata(&alt_archive))
-        .ok()
-        .and_then(|m| m.modified().ok());
-    let Some(built_mtime) = built else {
-        return false;
-    };
-    let Some(newest_input) = latest_mtime(inputs) else {
-        return false;
-    };
-    built_mtime >= newest_input
+fn archive_digest(out_dir:&Path,lib_name:&str)->Option<String>{
+    let archive=archive_path(out_dir,lib_name)?;
+    let mut input=std::fs::File::open(archive).ok()?;
+    let mut hash=blake3::Hasher::new();
+    std::io::copy(&mut input,&mut hash).ok()?;
+    Some(hash.finalize().to_hex().to_string())
 }
-
+fn archive_up_to_date(out_dir:&Path,lib_name:&str,key:&str)->bool{
+    let stamp=native_stamp(out_dir,lib_name);
+    let Ok(text)=std::fs::read_to_string(stamp) else{return false};
+    let mut fields=text.split_whitespace();
+    // Rehash the actual cached archive once on admission: a shared-cache
+    // replacement cannot borrow another archive's valid content receipt.
+    match (fields.next(),fields.next(),fields.next()){
+        (Some(input),Some(expected),None) if input==key=>
+            archive_digest(out_dir,lib_name).as_deref()==Some(expected),
+        _=>false,
+    }
+}
+fn write_native_stamp(out_dir:&Path,lib_name:&str,key:&str){
+    let Some(digest)=archive_digest(out_dir,lib_name) else{return};
+    // Written only after successful compilation. A missing or torn receipt
+    // causes a safe rebuild next time, never reuse by mtime.
+    let _=std::fs::write(native_stamp(out_dir,lib_name),format!("{key} {digest}\n"));
+}
 fn base_build() -> cc::Build {
     let mut build = cc::Build::new();
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
@@ -71,16 +134,25 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
     for input in &all_inputs {
         println!("cargo:rerun-if-changed={input}");
     }
-    if archive_up_to_date(out_dir, lib_name, &all_inputs) {
-        println!("cargo:rustc-link-search=native={}", out_dir.display());
-        println!("cargo:rustc-link-lib=static={lib_name}");
-        return;
-    }
     let mut build = base_build();
     for src in sources {
         build.file(src);
     }
+    let key=native_input_key(&build,lib_name,&all_inputs);
+    if key.as_deref().is_some_and(|key|archive_up_to_date(out_dir,lib_name,key)) {
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static={lib_name}");
+        return;
+    }
     build.compile(lib_name);
+    if let Some(key)=key.as_deref(){
+        // A concurrent source edit between the prehash and compiling is a
+        // different native build, not a valid cache result. Independently
+        // fence the inputs after compilation before publishing its receipt.
+        assert_eq!(native_input_key(&build,lib_name,&all_inputs).as_deref(),Some(key),
+            "native inputs changed during compilation of {lib_name}; rerun the build");
+        write_native_stamp(out_dir,lib_name,key);
+    }
 }
 
 fn native_blake3() {

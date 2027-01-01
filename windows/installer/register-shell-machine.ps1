@@ -1,12 +1,13 @@
 param([Parameter(Mandatory=$true)][string]$InstallDirectory,
       [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$ShellGeneration,
       [Parameter(Mandatory=$true)][ValidateSet('x64','arm64')][string]$Architecture,
-      [switch]$Preflight,[switch]$Remove,[switch]$Existing)
+      [switch]$Preflight,[switch]$Remove,[switch]$Existing,[switch]$StampOwnedShortcutIdentity)
 $ErrorActionPreference='Stop'
+if($StampOwnedShortcutIdentity -and ($Preflight -or $Remove)){throw 'Shortcut identity stamping is a distinct post-install action'}
 . (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Machine install requires administrator'}
-if($Preflight -or $Remove){
+if($Preflight -or $Remove -or $StampOwnedShortcutIdentity){
   $active=@(Get-Process -Name 'CloudSyncDesktop','CloudSyncShellHost','cloudsync','cloudsync-mount-helper' -ErrorAction SilentlyContinue)
   if($active.Count){throw 'A CloudSync process is active; close CloudSync normally before machine maintenance'}
 }
@@ -74,10 +75,79 @@ $shortcutPaths=@((Join-Path ([Environment]::GetFolderPath([Environment+SpecialFo
 $ownedShortcuts=@()
 foreach($path in $shortcutPaths){
   try{$item=Get-Item -LiteralPath $path -Force -ErrorAction Stop}catch [System.Management.Automation.ItemNotFoundException]{continue}
-  if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $Existing -and -not $Remove)){throw 'Unexpected common CloudSync shortcut'}
+  if($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (-not $Existing -and -not $Remove -and -not $StampOwnedShortcutIdentity)){throw 'Unexpected common CloudSync shortcut'}
   Assert-MachineProtected $path $false
   $shell=New-Object -ComObject WScript.Shell
   try{$link=$shell.CreateShortcut($path);try{if(-not [string]::Equals($link.TargetPath,(Join-Path $base 'CloudSyncDesktop.exe'),[StringComparison]::OrdinalIgnoreCase) -or $link.Arguments){throw 'Unknown common CloudSync shortcut target'};$ownedShortcuts+= $path}finally{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link)}}finally{[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell)}
+}
+if($StampOwnedShortcutIdentity){
+  # Called only after normal VerifyMachineRoot/VerifyShellGeneration and
+  # ConfigureMachineShell, and after CreateShellLink. The protected, fixed
+  # common shortcut paths and exact target/empty arguments were checked above.
+  # Never touch a user's taskbar pin or overwrite a different explicit AppID.
+  $source=@'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class CsOwnedShortcutAppId {
+    [StructLayout(LayoutKind.Sequential)] struct Key { public Guid fmtid; public uint pid; }
+    // PROPVARIANT's largest union member is 16 bytes on the supported x64/ARM64
+    // installer, beginning at offset 8. Use the full layout for GetValue.
+    [StructLayout(LayoutKind.Explicit, Size=24)] struct Variant {
+        [FieldOffset(0)] public ushort vt;
+        [FieldOffset(8)] public IntPtr str;
+    }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface Store {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out Key key);
+        [PreserveSig] int GetValue(ref Key key, out Variant value);
+        [PreserveSig] int SetValue(ref Key key, ref Variant value);
+        [PreserveSig] int Commit();
+    }
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref Variant v);
+    static Key AppId() { return new Key {fmtid=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),pid=5}; }
+    static object Open(string path,uint mode) {
+        object link=Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046")));
+        try { ((IPersistFile)link).Load(path,(int)mode); return link; }
+        catch { Marshal.FinalReleaseComObject(link); throw; }
+    }
+    static string Read(Store store) {
+        Key key=AppId(); Variant value;
+        Marshal.ThrowExceptionForHR(store.GetValue(ref key,out value));
+        try {
+            if(value.vt==0 || value.vt==1) return null;
+            if(value.vt!=31 || value.str==IntPtr.Zero) throw new InvalidOperationException("Unexpected shortcut AppUserModelID type");
+            return Marshal.PtrToStringUni(value.str);
+        } finally { PropVariantClear(ref value); }
+    }
+    public static string ReadAppId(string path) {
+        object link=Open(path,0); try { return Read((Store)link); } finally { Marshal.FinalReleaseComObject(link); }
+    }
+    public static void Stamp(string path) {
+        const string expected="CloudSync.Desktop";
+        object link=Open(path,2);
+        try {
+            Store store=(Store)link; string old=Read(store);
+            if(old==expected) return;
+            if(!String.IsNullOrEmpty(old)) throw new InvalidOperationException("Different explicit AppUserModelID; leave shortcut unchanged");
+            Key key=AppId(); Variant value=new Variant {vt=31,str=Marshal.StringToCoTaskMemUni(expected)};
+            try { Marshal.ThrowExceptionForHR(store.SetValue(ref key,ref value)); }
+            finally { PropVariantClear(ref value); }
+            Marshal.ThrowExceptionForHR(store.Commit());
+            ((IPersistFile)link).Save(path,true);
+        } finally { Marshal.FinalReleaseComObject(link); }
+        if(ReadAppId(path)!=expected) throw new InvalidOperationException("Shortcut AppUserModelID readback mismatch");
+    }
+}
+'@
+  Add-Type -TypeDefinition $source -ErrorAction Stop
+  foreach($path in $ownedShortcuts){
+    Assert-MachineProtected $path $false
+    [CsOwnedShortcutAppId]::Stamp($path)
+  }
+  $machine.Dispose()
+  return
 }
 $allowedGenerations=@($ShellGeneration)
 $finalizerResidue=$false

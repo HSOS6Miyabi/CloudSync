@@ -128,6 +128,7 @@ pub(in super::super::super) struct SelectedSourceV3<F> {
     state_lease: RootLease,
     lock: File,
     source: File,
+    source_guard: crate::upload_source::StableUploadSource,
     source_path: PathBuf,
     pending: PendingV3,
     pending_file: HeldBlob,
@@ -175,11 +176,8 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         absent(&pending_path)?;
         let source_path = workspace.join(&ctx.logical_path);
         security::ordinary(&source_path, false)?;
-        let mut source = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .custom_flags(0x00200000)
-            .open(&source_path)?;
+        let source_guard=crate::upload_source::StableUploadSource::open(&source_path)?;
+        let mut source=source_guard.open_reader()?;
         security::private_file_locked(&source)?;
         security::locked_path_matches(&source, &source_path)?;
         let source_id = security::locked_id(&source)?;
@@ -189,6 +187,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             "V3 first typed Raw split extent"
         );
         let logical_digest = source_digest(&mut source, size)?;
+        source_guard.verify_unchanged()?;
         let pending = PendingV3 {
             version: 3,
             context: ctx.clone(),
@@ -216,6 +215,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             state_lease,
             lock,
             source,
+            source_guard,
             source_path,
             pending,
             pending_file,
@@ -234,6 +234,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         result
     }
     fn verify_inner(&self) -> Result<()> {
+        self.source_guard.verify_identity_only()?;
         self.workspace_lease.verify()?;
         self.state_lease.verify()?;
         ensure!(
@@ -269,6 +270,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
     }
     fn exact_pending_inner(&mut self, key: &CatalogKey) -> Result<()> {
         self.verify()?;
+        self.source_guard.verify_unchanged()?;
         let wire = self.pending_file.read(&self.state_lease)?;
         ensure!(
             key.open::<PendingV3>(PENDING_DOMAIN, &self.pending.context.proposal_id, &wire)?
@@ -280,7 +282,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             hash == self.pending.logical_digest,
             "V3 held source bytes changed"
         );
-        self.verify()
+        self.source_guard.verify_unchanged()?;self.verify()
     }
     /// Real streaming Raw preparation from the held exact source. The returned
     /// private prepared components remain grant-bound to this pending scope.
@@ -293,10 +295,9 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         quota: u64,
     ) -> Result<PreparedChunkV2<'s>> {
         self.verify()?;
-        let mut source = self.source.try_clone()?;
-        source.seek(SeekFrom::Start(0))?;
+        let source=crate::upload_source::StableUploadSource::open(&self.source_path)?;
         let ctx = &self.pending.context;
-        let p = streaming_object::prepare_stream(
+        let p = streaming_object::prepare_stream_from_stable_source(
             ctx.binding.clone(),
             &ctx.logical_path,
             source,
@@ -316,6 +317,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
                 max_metadata: 256 * 1024,
             },
             source_stage,
+            0,
         )?;
         self.verify()?;
         prepare_verified_chunks(

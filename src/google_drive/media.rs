@@ -145,22 +145,25 @@ fn verify_ordinary_ancestors(w: &Workspace, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn write_projected_link(bytes: &[u8], entry: Entry, expected: &Entry, mut dst: impl Write) -> Result<Hashes> {
+    ensure!(expected.valid() && entry.same(expected), "local Google Drive symlink projection changed");
+    // The projection already hashed this immutable buffer. Only Drive's
+    // remote checksum fields require additional digests.
+    dst.write_all(bytes)?;
+    Ok(Hashes {
+        entry: Entry { kind: "file".into(), size: entry.size, hash: entry.hash, ..Entry::default() },
+        sha256: ::hex::encode(Sha256::digest(bytes)),
+        md5: ::hex::encode(Md5::digest(bytes)),
+    })
+}
+
 fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> Result<Hashes> {
     ensure!(
         expected.kind == "file" && expected.valid(),
         "expected an ordinary local file"
     );
     if let Some((_, bytes, strm_entry)) = crate::links::read_symlink_strm_for_rel(&w.root, path)? {
-        ensure!(
-            strm_entry.same(expected),
-            "local Google Drive symlink .strm changed"
-        );
-        let hashes = transfer(&bytes[..], dst, strm_entry.size)?;
-        ensure!(
-            hashes.entry.same(expected),
-            "local Google Drive symlink .strm content changed during transfer"
-        );
-        return Ok(hashes);
+        return write_projected_link(&bytes, strm_entry, expected, dst);
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
@@ -206,18 +209,35 @@ pub(super) fn hashes(w: &Workspace, path: &str, expected: &Entry) -> Result<Hash
     read_local(w, path, expected, io::sink())
 }
 
-/// Send an immutable snapshot, so a writer cannot change the request mid-stream.
+/// Hold the actual regular source with permissive sharing. Both preparation
+/// and the committing transport check identity and content without a copy.
 pub(super) fn snapshot(
     w: &Workspace,
     path: &str,
     expected: &Entry,
-) -> Result<(super::writes::UploadSource, Hashes)> {
+) -> Result<(super::writes::UploadSource, Option<Hashes>)> {
     w.verify()?;
-    let stage = super::writes::UploadSource::create_temp(&w.work)?;
-    let mut out = stage.writer()?;
-    let hashes = read_local(w, path, expected, &mut out)?;
-    drop(out);
-    Ok((stage, hashes))
+    ensure!(expected.kind == "file" && expected.valid(), "expected an ordinary local file");
+    // Link projections are newly generated content, not a file snapshot.
+    if let Some((_, bytes, entry)) = crate::links::read_symlink_strm_for_rel(&w.root, path)? {
+        ensure!(bytes.len() <= 64 * 1024, "generated link projection exceeds 64 KiB");
+        let hashes = write_projected_link(&bytes, entry, expected, io::sink())?;
+        return Ok((super::writes::UploadSource::from_projection(bytes::Bytes::from(bytes)), Some(hashes)));
+    }
+    let target = w.path(path)?;
+    verify_ordinary_ancestors(w, &target)?;
+    let held = if crate::links::is_approved_hardlink(&target, &w.root) {
+        crate::upload_source::StableUploadSource::open_approved_hardlink(&target, &w.root)?
+    } else {
+        crate::upload_source::StableUploadSource::open(&target)?
+    };
+    ensure!(held.len() == expected.size && held.modified_ns() == expected.modified
+        && !expected.file_key.is_empty() && held.legacy_file_key() == expected.file_key,
+        "Google Drive source identity changed");
+    // No second scan/hash. The transport's exact committing bytes establish
+    // the expected BLAKE3 and native SHA256/MD5 in the same pass.
+    held.verify_unchanged()?;
+    Ok((super::writes::UploadSource::from_stable(held, expected.hash.clone()), None))
 }
 
 pub(super) fn hash_file(path: &Path) -> Result<Hashes> {
@@ -228,55 +248,25 @@ pub(super) fn hash_file(path: &Path) -> Result<Hashes> {
 }
 
 pub(super) fn encode_snapshot(
-    w: &Workspace,
+    _w: &Workspace,
     transforms: &crate::storage_transforms::WorkspaceTransforms,
     path: &str,
     source: &super::writes::UploadSource,
     plain_size: u64,
-) -> Result<Option<(super::writes::UploadSource, Hashes, &'static str)>> {
+) -> Result<Option<(super::writes::UploadSource, u64, Option<Hashes>, &'static str)>> {
     if !transforms.active_for_path(path)? {
         return Ok(None);
     }
-    let plain_tmp = tempfile::NamedTempFile::new_in(&w.work)?;
-    {
-        let mut reader = source.reader_at(0)?;
-        let mut writer = cloudsync_transfer_io::file::Writer::new(plain_tmp.as_file(), 0)?;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-        }
-        writer.flush()?;
+    if let Some((held, digest)) = source.stable() {
+        return Ok(transforms.stream_upload_for_path(path, held.clone(), digest)?
+            .map(|(wire, size, codec)| (super::writes::UploadSource::from_stream(wire, Some(held)), size, None, codec)));
     }
-    let _ = plain_size;
-    let Some((enc_stage, wire_size, codec)) =
-        transforms.encode_for_path(path, plain_tmp.path(), &w.work)?
-    else {
-        return Ok(None);
-    };
-    let wire_hashes = hash_file(enc_stage.path())?;
-    ensure!(
-        wire_hashes.entry.size == wire_size,
-        "encoded Google Drive stage size mismatch"
-    );
-    let upload = super::writes::UploadSource::create_temp(&w.work)?;
-    {
-        let mut reader = cloudsync_transfer_io::file::Reader::new(enc_stage.as_file(), 0)?;
-        let mut writer = upload.writer()?;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            writer.write_all(&buf[..n])?;
-        }
-        writer.flush()?;
-    }
-    Ok(Some((upload, wire_hashes, codec)))
+    let bytes = source.projection().context("Google Drive upload has no qualified transform source")?;
+    ensure!(bytes.len() as u64 == plain_size, "generated projection size changed");
+    let Some((encoded, codec)) = transforms.encode_generated_for_path(path, bytes)? else { return Ok(None); };
+    let wire_size = encoded.len() as u64;
+    let wire_hashes = transfer(&encoded[..], io::sink(), wire_size)?;
+    Ok(Some((super::writes::UploadSource::from_projection(bytes::Bytes::from(encoded)), wire_size, Some(wire_hashes), codec)))
 }
 
 pub(super) fn decode_stage_unconfigured(
@@ -521,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_stays_stable_after_local_edit_and_rejects_stale_scan() -> Result<()> {
+    fn held_upload_allows_local_edit_and_rejects_stale_scan() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("root");
         std::fs::create_dir(&root)?;
@@ -531,10 +521,11 @@ mod tests {
         std::fs::write(&file, &original)?;
         let expected = w.inspect("example.bin", None, true)?;
         let (stage, _) = snapshot(&w, "example.bin", &expected)?;
+        let mut exact = vec![0; original.len()];
+        stage.read_block(0, &mut exact)?;
+        assert_eq!(exact, original);
         std::fs::write(&file, vec![0xcd; original.len()])?;
-        let mut copied = Vec::new();
-        stage.reader_at(0)?.read_to_end(&mut copied)?;
-        assert_eq!(copied, original);
+        assert!(stage.reader_at(0).is_err(), "edited ordinary source must be deferred, not copied");
         assert!(snapshot(&w, "example.bin", &expected).is_err());
         Ok(())
     }
@@ -576,13 +567,39 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    fn strma_stage_preserves_native_link_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir(&root)?;
+        let target = dir.path().join("电影 %20%2F");
+        fs::write(&target, b"external target")?;
+        let link = root.join("video");
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
+            if err.raw_os_error() == Some(1314) { return Ok(()); }
+            return Err(err.into());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)?;
+        let name = "video.strma";
+        let w = Workspace::open(&root, &dir.path().join("state"))?;
+        let entry = w.inspect(name, None, true)?;
+        let (stage, hashes) = snapshot(&w, name, &entry)?;
+        assert!(hashes.unwrap().entry.same(&entry));
+        assert_eq!(stage.projection().unwrap(), format!("{}\n", target.display()).as_bytes());
+        Ok(())
+    }
+
     #[test]
     fn encode_decode_stage_and_record_codec_roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("root");
         fs::create_dir(&root)?;
         let w = Workspace::open(&root, &dir.path().join("state"))?;
-        let plain = b"google drive dynamic transform payload";
+        // Compression is skipped below 5% savings. Exercise both codecs.
+        let plain = &b"google drive dynamic transform payload".repeat(32)[..];
         fs::write(root.join("note.txt"), plain)?;
         let local = w.inspect("note.txt", None, true)?;
         let (src, _) = snapshot(&w, "note.txt", &local)?;
@@ -597,23 +614,28 @@ mod tests {
             &std::collections::BTreeMap::new(),
         )?
         .unwrap();
-        let (enc, wire_hashes, codec) = encode_snapshot(&w, &tx, "note.txt", &src, local.size)?.unwrap();
+        let (enc, wire_size, wire_hashes, codec) = encode_snapshot(&w, &tx, "note.txt", &src, local.size)?.unwrap();
+        assert!(wire_hashes.is_none(), "ordinary transform should use verified stream receipt");
         assert_eq!(codec, "zstd+crypt");
 
         let wire_leaf = format!("google-drive-download-{}", "a".repeat(32));
         let wire_path = w.work.join(&wire_leaf);
         {
-            let mut r = enc.reader_at(0)?;
             let mut out = File::create(&wire_path)?;
-            let mut buf = Vec::new();
-            r.read_to_end(&mut buf)?;
-            out.write_all(&buf)?;
+            let mut offset = 0;
+            let mut buf = vec![0; 64 * 1024];
+            while offset < wire_size {
+                let n = (wire_size - offset).min(buf.len() as u64) as usize;
+                enc.read_block(offset, &mut buf[..n])?;
+                out.write_all(&buf[..n])?;
+                offset += n as u64;
+            }
             out.sync_all()?;
         }
         assert_ne!(fs::read(&wire_path)?, plain);
         let item: Item = serde_json::from_value(serde_json::json!({
             "id": "gd1", "name": "note.txt", "mimeType": "text/plain", "version": "1",
-            "trashed": false, "parents": ["root"], "size": wire_hashes.entry.size.to_string(),
+            "trashed": false, "parents": ["root"], "size": wire_size.to_string(),
         }))?;
         let (dec_stage, dec_entry, detected) = decode_stage(
             &w,

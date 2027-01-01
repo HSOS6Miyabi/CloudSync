@@ -1,4 +1,4 @@
-//! Shared directory-junction, hard-link, and OpenList-compatible `.strm`
+//! Shared directory-junction, hard-link, and `.strm` / `.strma`
 //! symbolic-link support across CloudSync storage drivers, `serve`, and `mount`.
 //!
 //! Security model:
@@ -8,9 +8,7 @@
 //!   support EAs) AND bound to the active workspace root are admitted.
 //! - `.cloudsync-work`, index, state, lock, and config paths are NEVER relaxed.
 //! - Symbolic links are NOT uploaded as target bytes; they are projected as
-//!   OpenList-compatible `.strm` files using root-relative (`/kuake_open/Video`),
-//!   parent-relative (`Video`), or absolute forward-slash (`F:/KenvixPrivateData`)
-//!   paths when cross-volume.
+//!   relative .strm or native absolute .strma text, never a file URI.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -20,6 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub const EA_NAME: &str = "CS.LINK";
 pub const STRM_EXT: &str = ".strm";
+pub const STRMA_EXT: &str = ".strma";
 pub const MAX_STRM_BYTES: u64 = 16 * 1024;
 pub const MAX_STRM_HOPS: usize = 8;
 
@@ -51,9 +50,16 @@ pub fn is_strm_name(name: &str) -> bool {
         && bytes[bytes.len() - STRM_EXT.len()..].eq_ignore_ascii_case(STRM_EXT.as_bytes())
 }
 
-/// Returns the logical stem without trailing `.strm`, if present.
+pub fn is_strma_name(name: &str) -> bool {
+    name.as_bytes().get(name.len().saturating_sub(STRMA_EXT.len())..)
+        .is_some_and(|tail| name.len() > STRMA_EXT.len() && tail.eq_ignore_ascii_case(STRMA_EXT.as_bytes()))
+}
+
+/// Both forms are link metadata, but only .strm is eligible for server resolution.
 pub fn strm_logical_name(name: &str) -> Option<&str> {
-    is_strm_name(name).then(|| &name[..name.len() - STRM_EXT.len()])
+    let ext = if is_strma_name(name) { STRMA_EXT } else if is_strm_name(name) { STRM_EXT } else { return None };
+    let stem = &name[..name.len() - ext.len()];
+    (!matches!(stem.rsplit('/').next()?, "" | "." | "..")).then_some(stem)
 }
 
 fn strip_extended_prefix(raw: &str) -> String {
@@ -89,14 +95,6 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn is_windows_drive_abs(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && (b[2] == b'/' || b[2] == b'\\')
-}
-
 fn same_path_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
     let r = root.trim_end_matches('/');
     if r.is_empty() {
@@ -124,56 +122,60 @@ fn validate_rel_segments(rel: &str) -> Result<()> {
     ensure!(!rel.contains('\0'), ".strm path contains NUL");
     for seg in rel.split('/') {
         ensure!(
-            !seg.is_empty() && seg != "." && seg != "..",
+            !seg.contains(':') && !seg.is_empty() && seg != "." && seg != "..",
             "invalid .strm path segment in {rel:?}"
         );
     }
     Ok(())
 }
 
-/// Format a symbolic link target as an OpenList-compatible `.strm` path.
-/// Never emits an absolute path when the target can be relativized:
-/// 1. Parent-relative (`Video` or `sub/Video`) when inside `link_path.parent()`
-///    (even if `raw_target` was originally supplied as an absolute path).
-/// 2. Sync-root-relative (`/kuake_open/Video`) when inside `sync_root`;
-///    leading `/` ALWAYS means the sync root, never the OS filesystem root.
-/// 3. `file:///` URI ONLY when the target cannot be relativized to `sync_root`
-///    (outside sync root / cross-volume), e.g. `file:///C:/Users/Kenvix/Downloads`,
-///    `file:///mnt/data/Video`, or `file://server/share/path`.
-pub fn format_strm_target(link_path: &Path, raw_target: &Path, sync_root: &Path) -> Result<String> {
-    let raw_str = strip_extended_prefix(&raw_target.to_string_lossy()).replace('\\', "/");
-    let raw_is_abs = raw_target.is_absolute() || is_windows_drive_abs(&raw_str) || raw_str.starts_with('/');
+/// Decide the suffix and payload together. A leading slash alone cannot
+/// distinguish an OpenList root from a POSIX filesystem root.
+fn project_target(link_path: &Path, raw_target: &Path, sync_root: &Path) -> Result<(&'static str, String)> {
     let parent = link_path.parent().context("symlink has no parent directory")?;
-    let resolved = if raw_is_abs {
-        normalize_lexical(Path::new(&raw_str))
-    } else {
-        normalize_lexical(&parent.join(raw_target))
+    raw_target.to_str().context("non-UTF-8 symbolic link target")?;
+    let resolved = normalize_lexical(&parent.join(raw_target));
+    let root = normalize_lexical(sync_root);
+    let parent = normalize_lexical(parent);
+    let native = resolved.to_str().context("non-UTF-8 symbolic link path")?;
+    ensure!(!native.chars().any(char::is_control), "invalid link target");
+    let relative = |base: &Path| -> Option<&str> {
+        #[cfg(windows)]
+        {
+            let prefix = base.to_str()?.trim_end_matches('\\');
+            let head = native.get(..prefix.len())?;
+            if !head.eq_ignore_ascii_case(prefix) { return None; }
+            let tail = &native[prefix.len()..];
+            if tail.is_empty() { Some("") } else { tail.strip_prefix('\\') }
+        }
+        #[cfg(not(windows))]
+        { resolved.strip_prefix(base).ok()?.to_str() }
     };
-    let root_norm = normalize_lexical(sync_root);
-    let parent_norm = normalize_lexical(parent);
-
-    let resolved_s = to_forward_slashes(&resolved);
-    let root_s = to_forward_slashes(&root_norm);
-    let parent_s = to_forward_slashes(&parent_norm);
-
-    if let Some(rel_to_root) = same_path_prefix(&resolved_s, &root_s) {
-        if let Some(rel_to_parent) = same_path_prefix(&resolved_s, &parent_s) {
-            if !rel_to_parent.is_empty() {
-                return Ok(rel_to_parent.to_owned());
-            }
-        }
-        if rel_to_root.is_empty() {
-            return Ok("/".to_owned());
-        }
-        return Ok(format!("/{rel_to_root}"));
+    if let Some(root_rel) = relative(&root) {
+        let text = match relative(&parent).filter(|p| !p.is_empty()) {
+            Some(rel) => rel.to_owned(),
+            None => format!("/{root_rel}"),
+        };
+        return Ok((STRM_EXT, text.replace('\\', "/")));
     }
-    if resolved_s.starts_with("//") {
-        Ok(format!("file:{resolved_s}"))
-    } else if resolved_s.starts_with('/') {
-        Ok(format!("file://{resolved_s}"))
-    } else {
-        Ok(format!("file:///{resolved_s}"))
-    }
+    ensure!(resolved.is_absolute(), "expected native absolute symlink target");
+    Ok((STRMA_EXT, native.to_owned()))
+}
+
+pub fn format_strm_target(link_path: &Path, raw_target: &Path, sync_root: &Path) -> Result<String> {
+    Ok(project_target(link_path, raw_target, sync_root)?.1)
+}
+
+/// Only local materialization may interpret an absolute link. Never trim
+/// spaces, decode percent sequences or rewrite native separators here.
+pub fn parse_link_target(name: &str, content: &str) -> Result<StrmTarget> {
+    if is_strm_name(name) { return parse_strm_target(content); }
+    ensure!(is_strma_name(name), "unknown symlink extension");
+    let text = content.strip_suffix("\r\n").or_else(|| content.strip_suffix('\n')).unwrap_or(content);
+    ensure!(!text.chars().any(char::is_control) && Path::new(text).is_absolute(), "invalid native absolute link");
+    #[cfg(windows)]
+    ensure!(!text.contains('/'), "non-native absolute link");
+    Ok(StrmTarget::AbsolutePath(PathBuf::from(text)))
 }
 
 /// Parse OpenList-compatible `.strm` content (UTF-8, optional BOM, first non-empty line).
@@ -181,15 +183,15 @@ pub fn parse_strm_target(content: &str) -> Result<StrmTarget> {
     let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
     let line = stripped
         .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.trim().is_empty())
         .context("empty .strm content")?;
     ensure!(
         !line.contains('\0') && !line.bytes().any(|b| b < 0x20 || b == 0x7f),
         "control character in .strm target"
     );
-    let lower = line.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if line.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || line.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         // CloudSync-generated .strm files never include a URL prefix.
         // For OpenList/third-party URLs (any scheme http/https, any host/port),
         // reject raw `..` segments BEFORE `Url::parse` normalizes them away,
@@ -229,33 +231,9 @@ pub fn parse_strm_target(content: &str) -> Result<StrmTarget> {
         }
         return Ok(StrmTarget::Url(line.to_owned()));
     }
-    if lower.starts_with("file://") {
-        let rest = &line[7..];
-        let decoded = percent_encoding::percent_decode_str(rest)
-            .decode_utf8()
-            .context("invalid UTF-8 percent-encoding in file:// .strm target")?;
-        let norm = decoded.replace('\\', "/");
-        ensure!(
-            !norm.is_empty() && !norm.contains('\0') && !norm.bytes().any(|b| b < 0x20 || b == 0x7f),
-            "invalid file:// .strm target"
-        );
-        if let Some(after_slash) = norm.strip_prefix('/') {
-            if is_windows_drive_abs(after_slash) {
-                return Ok(StrmTarget::AbsolutePath(PathBuf::from(after_slash)));
-            }
-            ensure!(!after_slash.is_empty(), "empty file:// .strm path");
-            return Ok(StrmTarget::AbsolutePath(PathBuf::from(norm)));
-        }
-        if is_windows_drive_abs(&norm) {
-            return Ok(StrmTarget::AbsolutePath(PathBuf::from(norm)));
-        }
-        return Ok(StrmTarget::AbsolutePath(PathBuf::from(format!("//{norm}"))));
-    }
     let normalized = line.replace('\\', "/");
-    // Backwards compatibility for legacy bare Windows drive paths (e.g. F:/..., D:\...).
-    if is_windows_drive_abs(&normalized) {
-        return Ok(StrmTarget::AbsolutePath(PathBuf::from(normalized)));
-    }
+    ensure!(!normalized.starts_with("//") && !line.starts_with('\\'), "invalid .strm root");
+    if normalized == "/" { return Ok(StrmTarget::SyncRootRelative(String::new())); }
     // Leading `/` ALWAYS means sync-root-relative, never OS filesystem root.
     if let Some(rest) = normalized.strip_prefix('/') {
         let trimmed = rest.trim_matches('/');
@@ -301,13 +279,13 @@ pub fn resolve_strm_rel_in_root(strm_rel_path: &str, target: &StrmTarget) -> Opt
     }
 }
 
-/// Return the physical `.strm` filename for a symlink and reject literal `.strm` names.
-pub fn symlink_strm_rel_path(rel_path: &str) -> String {
-    if is_strm_name(rel_path) {
-        rel_path.to_owned()
-    } else {
-        format!("{rel_path}{STRM_EXT}")
-    }
+/// Serve needs only the text. Do not compute a transfer digest or open the target.
+pub(crate) fn project_link_text(full: &Path, rel: &str, root: &Path) -> Result<(String, Vec<u8>)> {
+    let target = fs::read_link(full).with_context(|| format!("read symlink {}", full.display()))?;
+    let (ext, mut text) = project_target(full, &target, root)?;
+    text.push('\n');
+    ensure!(text.len() as u64 <= MAX_STRM_BYTES, "link text too long");
+    Ok((format!("{rel}{ext}"), text.into_bytes()))
 }
 
 /// Inspect a local symbolic link and project it as `(strm_rel_path, strm_bytes, Entry)`.
@@ -321,9 +299,18 @@ pub fn inspect_symlink_as_strm(
     if !meta.file_type().is_symlink() {
         return Ok(None);
     }
-    let raw_target = fs::read_link(full_path).with_context(|| format!("read symlink {}", full_path.display()))?;
-    let formatted = format_strm_target(full_path, &raw_target, sync_root)?;
-    let bytes = format!("{formatted}\n").into_bytes();
+    inspect_link_metadata(full_path, rel_path, sync_root, meta)
+}
+
+fn inspect_link_metadata(
+    full_path: &Path, rel_path: &str, sync_root: &Path, meta: fs::Metadata,
+) -> Result<Option<(String, Vec<u8>, crate::model::Entry)>> {
+    let (name, bytes) = project_link_text(full_path, rel_path, sync_root)?;
+    match fs::symlink_metadata(sync_root.join(&name)) {
+        Ok(_) => bail!("symbolic link projection conflicts with {name}"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let modified = meta
         .modified()
         .ok()
@@ -338,25 +325,20 @@ pub fn inspect_symlink_as_strm(
         file_key: crate::model::file_key(full_path, &meta),
         ..crate::model::Entry::default()
     };
-    Ok(Some((symlink_strm_rel_path(rel_path), bytes, entry)))
+    Ok(Some((name, bytes, entry)))
 }
 
-/// If `rel_path` ends with `.strm` and no literal `.strm` file exists on disk,
-/// check whether the stem path under `root` is a local OS symbolic link and
-/// return its projected `(stem_path, strm_bytes, Entry)`.
+/// Revalidate the suffix after reading the link: a retarget can change its format.
 pub fn read_symlink_strm_for_rel(
     root: &Path,
     rel_path: &str,
 ) -> Result<Option<(PathBuf, Vec<u8>, crate::model::Entry)>> {
-    if !is_strm_name(rel_path) {
-        return Ok(None);
+    let Some(stem) = strm_logical_name(rel_path) else { return Ok(None); };
+    match fs::symlink_metadata(root.join(rel_path)) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    if fs::symlink_metadata(root.join(rel_path)).is_ok() {
-        return Ok(None);
-    }
-    let Some(stem) = strm_logical_name(rel_path) else {
-        return Ok(None);
-    };
     let stem_path = root.join(stem);
     let meta = match fs::symlink_metadata(&stem_path) {
         Ok(m) => m,
@@ -366,9 +348,10 @@ pub fn read_symlink_strm_for_rel(
     if !meta.file_type().is_symlink() {
         return Ok(None);
     }
-    let Some((_, bytes, entry)) = inspect_symlink_as_strm(&stem_path, stem, root)? else {
+    let Some((projected, bytes, entry)) = inspect_link_metadata(&stem_path, stem, root, meta)? else {
         return Ok(None);
     };
+    if !projected.eq_ignore_ascii_case(rel_path) { return Ok(None); }
     Ok(Some((stem_path, bytes, entry)))
 }
 
@@ -1074,7 +1057,7 @@ pub fn can_create_unprivileged_symlink() -> bool {
 }
 
 /// Create a symbolic link at `link_path` targeting `target_path`, returning the
-/// OpenList-compatible `.strm` representation.
+/// projected .strm or .strma text.
 pub fn create_symlink_relativized(
     link_path: &Path,
     target_path: &Path,
@@ -1089,9 +1072,9 @@ pub fn create_symlink_relativized(
     Ok(strm)
 }
 
-/// Best-effort materialization of a downloaded `.strm` file into a local OS
+/// Best-effort materialization of a downloaded .strm or .strma file into a local OS
 /// symlink when it encodes a local target AND Developer Mode / privilege permits.
-/// Returns `Ok(true)` if materialized as a symlink, `Ok(false)` if kept as `.strm`.
+/// Returns `Ok(true)` if materialized as a symlink, `Ok(false)` if kept as text.
 pub fn materialize_strm_as_symlink(
     strm_dest: &Path,
     content: &str,
@@ -1100,7 +1083,8 @@ pub fn materialize_strm_as_symlink(
     if !can_create_unprivileged_symlink() {
         return Ok(false);
     }
-    let Ok(target) = parse_strm_target(content) else {
+    let Some(name) = strm_dest.file_name().and_then(|n| n.to_str()) else { return Ok(false); };
+    let Ok(target) = parse_link_target(name, content) else {
         return Ok(false);
     };
     let resolved_target = match target {
@@ -1115,9 +1099,6 @@ pub fn materialize_strm_as_symlink(
     if !resolved_target.exists() {
         return Ok(false);
     }
-    let Some(name) = strm_dest.file_name().and_then(|n| n.to_str()) else {
-        return Ok(false);
-    };
     let Some(stem) = strm_logical_name(name) else {
         return Ok(false);
     };
@@ -1156,12 +1137,92 @@ mod tests {
     }
 
     #[test]
+    fn strma_projection_preserves_native_text_and_literal_percent() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        fs::create_dir(&root)?;
+        let link = root.join("video");
+        let outside = temp.path().join("电影 %20%2F#1");
+        let (ext, text) = project_target(&link, &outside, &root)?;
+        assert_eq!(ext, ".strma");
+        assert_eq!(text, outside.to_str().unwrap());
+        let parsed = parse_link_target("video.STRMA", &format!("{text}\n"))?;
+        assert_eq!(parsed, StrmTarget::AbsolutePath(outside.clone()));
+        assert_eq!(resolve_strm_rel_in_root("video.strma", &parsed), None);
+        assert!(resolve_strm_chain("video.strma", |_| panic!("absolute link followed")).is_none());
+        assert!(parse_link_target("video.strma", "relative").is_err());
+        assert!(parse_link_target("video.strma", "https://example.org/video").is_err());
+        assert!(parse_link_target("video.strma", &format!("{text}\nextra")).is_err());
+        let literal = "电影 %20%2F#1";
+        let (ext, rel) = project_target(&link, &root.join(literal), &root)?;
+        assert_eq!(ext, ".strm");
+        assert_eq!(rel, literal);
+        assert_eq!(parse_strm_target(&rel)?, StrmTarget::ParentRelative(literal.into()));
+        assert_eq!(parse_strm_target("https://example.org/d/one%20two%2520")?,
+            StrmTarget::SyncRootRelative("one two%20".into()));
+        #[cfg(windows)]
+        for native in [r"Z:\My Docs\100%20", r"\\server\share\100%20"] {
+            let (ext, text) = project_target(&link, Path::new(native), &root)?;
+            assert_eq!((ext, text.as_str()), (STRMA_EXT, native));
+        }
+        #[cfg(unix)]
+        assert_eq!(project_target(&link, Path::new(r"/data/a\b%20"), &root)?.1, r"/data/a\b%20");
+        Ok(())
+    }
+
+    #[test]
+    fn strma_scan_and_reread_agree_on_suffix() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("ws");
+        fs::create_dir(&root)?;
+        let target = tmp.path().join("external %20");
+        fs::write(&target, b"never read target bytes")?;
+        let path = root.join("clip");
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, &path) {
+            if e.raw_os_error() == Some(1314) { return Ok(()); }
+            return Err(e.into());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path)?;
+        let (name, bytes, entry) = inspect_symlink_as_strm(&path, "clip", &root)?.unwrap();
+        assert_eq!(name, "clip.strma");
+        assert_eq!(bytes, format!("{}\n", target.display()).as_bytes());
+        let (_, again, observed) = read_symlink_strm_for_rel(&root, &name)?.unwrap();
+        assert_eq!(again, bytes);
+        assert_eq!(entry.hash, observed.hash);
+        assert!(read_symlink_strm_for_rel(&root, "clip.strm")?.is_none());
+        let ws = crate::model::Workspace::open(&root, &tmp.path().join("state"))?;
+        let mut manifests = Vec::new();
+        let scan = ws.scan_content(&Default::default(), true, true, &mut |m| { manifests.push(m); Ok(()) })?;
+        assert_eq!(scan[&name].hash, entry.hash);
+        assert!(!scan.contains_key("clip"));
+        assert_eq!(manifests, [crate::model::manifest(bytes.as_slice())?]);
+        assert!(ws.inspect("clip", None, true).is_err());
+        let db = crate::index::Index::open(&ws.state.join("index.db"), &ws.root)?;
+        crate::clientdb::configure_rules(&db, &Default::default())?;
+        crate::clientdb::observe(&ws, &db, crate::observer::Scan::Full(true))?;
+        assert_eq!(crate::clientdb::entry(&db.db, 2, &name)?.hash, entry.hash);
+        fs::remove_file(&path)?;
+        crate::clientdb::observe(&ws, &db, crate::observer::Scan::Paths(BTreeMap::from([("clip".into(), true)])))?;
+        assert!(!crate::clientdb::entry(&db.db, 2, &name)?.exists());
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &path)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path)?;
+        fs::write(root.join(&name), b"literal")?;
+        assert!(read_symlink_strm_for_rel(&root, &name)?.is_none());
+        assert!(ws.scan(&Default::default(), true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn strm_format_and_parse_cover_all_three_examples_and_url() -> Result<()> {
-        let root = Path::new(r"F:\CloudSync");
+        let root = Path::new("/CloudSync");
         // 1. Inside sync root, outside link parent -> /kuake_open/Video
         let s1 = format_strm_target(
-            Path::new(r"F:\CloudSync\Links\Video.strm"),
-            Path::new(r"F:\CloudSync\kuake_open\Video"),
+            Path::new("/CloudSync/Links/Video.strm"),
+            Path::new("/CloudSync/kuake_open/Video"),
             root,
         )?;
         assert_eq!(s1, "/kuake_open/Video");
@@ -1173,14 +1234,14 @@ mod tests {
 
         // 2. Inside link parent -> Video (even when supplied as an absolute path!)
         let s2 = format_strm_target(
-            Path::new(r"F:\CloudSync\Media\Video.strm"),
+            Path::new("/CloudSync/Media/Video.strm"),
             Path::new("Video"),
             root,
         )?;
         assert_eq!(s2, "Video");
         let s2_from_abs = format_strm_target(
-            Path::new(r"F:\CloudSync\Media\Video.strm"),
-            Path::new(r"F:\CloudSync\Media\Video"),
+            Path::new("/CloudSync/Media/Video.strm"),
+            Path::new("/CloudSync/Media/Video"),
             root,
         )?;
         assert_eq!(s2_from_abs, "Video");
@@ -1190,64 +1251,10 @@ mod tests {
             Some("Media/Video".into())
         );
 
-        // 3. Cross-disk / outside sync root -> file:/// URI (never ambiguous with /)
-        let s3 = format_strm_target(
-            Path::new(r"E:\Sync\KenvixPrivateData.strm"),
-            Path::new(r"F:\KenvixPrivateData"),
-            Path::new(r"E:\Sync"),
-        )?;
-        assert_eq!(s3, "file:///F:/KenvixPrivateData");
-        assert_eq!(
-            parse_strm_target(&format!("\u{feff}{s3}\r\n"))?,
-            StrmTarget::AbsolutePath(PathBuf::from("F:/KenvixPrivateData"))
-        );
-        assert_eq!(
-            resolve_strm_rel_in_root("KenvixPrivateData.strm", &parse_strm_target(&s3)?),
-            None
-        );
-
-        let s3_dl = format_strm_target(
-            Path::new(r"E:\Sync\Downloads.strm"),
-            Path::new(r"C:\Users\Kenvix\Downloads"),
-            Path::new(r"E:\Sync"),
-        )?;
-        assert_eq!(s3_dl, "file:///C:/Users/Kenvix/Downloads");
-        assert_eq!(
-            parse_strm_target("file:///C:/Users/My%20Docs/Downloads")?,
-            StrmTarget::AbsolutePath(PathBuf::from("C:/Users/My Docs/Downloads"))
-        );
-
-        // POSIX absolute path -> file:///mnt/data/Video (leading / stays sync-root-relative!)
-        assert_eq!(
-            format_strm_target(
-                Path::new("/home/user/Sync/vid.strm"),
-                Path::new("/mnt/data/Video"),
-                Path::new("/home/user/Sync"),
-            )?,
-            "file:///mnt/data/Video"
-        );
-        assert_eq!(
-            parse_strm_target("file:///mnt/data/Video")?,
-            StrmTarget::AbsolutePath(PathBuf::from("/mnt/data/Video"))
-        );
-        assert_eq!(
-            resolve_strm_rel_in_root("vid.strm", &parse_strm_target("file:///mnt/data/Video")?),
-            None
-        );
-        // UNC path -> file://server/share/vid
-        assert_eq!(
-            parse_strm_target("file://server/share/vid")?,
-            StrmTarget::AbsolutePath(PathBuf::from("//server/share/vid"))
-        );
-        // Legacy bare Windows drive paths remain readable for backward compatibility.
-        assert_eq!(
-            parse_strm_target("F:/KenvixPrivateData")?,
-            StrmTarget::AbsolutePath(PathBuf::from("F:/KenvixPrivateData"))
-        );
-        assert_eq!(
-            parse_strm_target(r"D:\Videos\clip.mp4")?,
-            StrmTarget::AbsolutePath(PathBuf::from("D:/Videos/clip.mp4"))
-        );
+        for invalid in [r"F:\Videos", "F:/Videos", "//host/share/video", r"\\host\share\video", "other://host/video"] {
+            assert!(parse_strm_target(invalid).is_err());
+        }
+        assert_eq!(parse_strm_target("/")?, StrmTarget::SyncRootRelative(String::new()));
 
         // 4. OpenList HTTP/HTTPS URL auto-stripping & percent-decoding (any host/port)
         assert_eq!(
@@ -1350,16 +1357,16 @@ mod tests {
         assert_eq!(same_path_prefix("D:/中文目录/a", "D:/中"), None);
 
         let strm_rel = format_strm_target(
-            Path::new("D:/同步根/新建文件夹/Video.strm"),
-            Path::new("D:/同步根/新建文件夹/Video"),
-            Path::new("D:/同步根"),
+            Path::new("/同步根/新建文件夹/Video.strm"),
+            Path::new("/同步根/新建文件夹/Video"),
+            Path::new("/同步根"),
         )?;
         assert_eq!(strm_rel, "Video");
 
         let strm_root = format_strm_target(
-            Path::new("D:/同步根/新建文件夹/Video.strm"),
-            Path::new("D:/同步根/中文目录/子目录"),
-            Path::new("D:/同步根"),
+            Path::new("/同步根/新建文件夹/Video.strm"),
+            Path::new("/同步根/中文目录/子目录"),
+            Path::new("/同步根"),
         )?;
         assert_eq!(strm_root, "/中文目录/子目录");
 

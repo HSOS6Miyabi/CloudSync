@@ -9,6 +9,7 @@ mod desktop;
 mod native;
 mod parts;
 mod preprocess;
+#[cfg(windows)] mod v4_stream_decode;
 mod s3;
 mod share;
 mod stream;

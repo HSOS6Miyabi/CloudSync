@@ -497,6 +497,11 @@ impl WpsSync {
         if !exact {
             return Ok(false);
         }
+        if metadata_only_upload_revision(&self.db,&revision.id)?{
+            let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{}",revision.id)],|r|r.get(0))?;
+            let receipt:serde_json::Value=serde_json::from_str(&raw)?;
+            return Ok(receipt["metadata_only"]==true&&receipt["revision"]["id"]==revision.id&&receipt["revision"]["hash"]==revision.hash&&receipt["revision"]["size"]==revision.size&&receipt["sha1"].as_str().is_some_and(|sha|sha.eq_ignore_ascii_case(&node.fsha)));
+        }
         let archive = self.upload_archive_path(revision)?;
         let file = crate::managed_local_security::private_archive_io(&archive)?;
         let digest = recovery_exclusive(&file, revision.size)?;
@@ -626,9 +631,8 @@ impl WpsSync {
         remote: &BTreeMap<String, RemoteNode>,
         requested: bool,
     ) -> Result<BlockCheck> {
-        use crate::managed_local_security::{open_move_io, rename_locked};
-        use std::io::Read;
-        use wps365_sdk::client::{block_journal_name, inspect_block_journal, BlockPublication};
+        use protocol_digest::Digest;
+        use wps365_sdk::client::BlockPublication;
         let rev = &row.revision;
         if row.expected_id != 0 || row.expected_version != 0 || rev.size < 20 * 1024 * 1024
             || !row.attempt()?.is_some_and(|a| a.receipt.is_none())
@@ -643,28 +647,21 @@ impl WpsSync {
         self.w.verify()?;
         let archive_path = self.upload_archive_path(rev)?;
         let archive = crate::managed_local_security::private_archive_io(&archive_path)?;
-        let bytes = recovery_exclusive(&archive, rev.size)?;
-        wps365_sdk::client::check_legacy_block_sessions(&self.w.state, row.group, row.parent, &row.name, rev.size, &bytes.sha1)?;
+        // The archive is a pre-P0 real recovery object. Read exact original
+        // SHA256 in the same bounded proof pass only for legacy scope matching.
+        let mut old_sha=protocol_digest::Sha256::new();
+        let bytes=recovery_input(&archive,archive.reader(),rev.size,Some(&mut old_sha))?;
         ensure!(bytes.blake3 == rev.hash && bytes.size == rev.size, "WPS block recovery archive changed");
-        let name = block_journal_name(row.group, row.parent, &row.name, rev.size, &bytes.sha1, &bytes.blake3)?;
-        let path = self.w.state.join(name);
-        let saved = path.with_extension(format!("unpublished-{}.json", rev.id));
-        let retired = match fs::symlink_metadata(&path) {
-            Ok(_) => false,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !requested || !saved.try_exists()? { return Ok(BlockCheck::Ordinary); }
-                true
-            }
-            Err(e) => return Err(e.into()),
+        let archived_sha256=::hex::encode(old_sha.finalize());
+        let Some(receipt)=self.client.imported_block_receipt_for_recovery(&self.w.state,row.group,row.parent,&row.name,
+            rev.size,&bytes.sha1,&bytes.blake3,&archived_sha256,&rev.id)? else {
+            return Ok(BlockCheck::Ordinary)
         };
-        let journal = open_move_io(if retired { &saved } else { &path }, false)?;
-        // Reject an older session for another create of the same contents.
-        ensure!(journal.metadata()?.created()? >= archive.metadata()?.created()?,
-            "WPS block evidence predates this upload");
-        let mut contents = Vec::new();
-        journal.reader().take(16 * 1024 * 1024 + 1).read_to_end(&mut contents)?;
-        let phase = inspect_block_journal(&contents, row.group, row.parent, &row.name,
-            rev.size, &bytes.sha1, &bytes.blake3)?;
+        let archive_created_ns:i64=archive.metadata()?.created()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos().try_into()?;
+        ensure!(receipt.created_ns.is_some_and(|ns|ns>=archive_created_ns),"WPS imported block evidence predates this upload");
+        let phase=receipt.publication;
+        let retired=receipt.already_retired;
+        if retired&&!requested{return Ok(BlockCheck::Ordinary)}
         if let Some(node) = live {
             if let BlockPublication::ResponseIdentity(id, version) = phase {
                 ensure!((node.id, node.fver) == (id, version), "WPS block receipt version changed");
@@ -677,8 +674,7 @@ impl WpsSync {
         }
         ensure!(requested && phase == BlockPublication::BeforeCommit
             && self.remote_parent_for(&row.path, local, remote)? == (row.group, row.parent)
-            && exact_baseline_raw(&self.db, &row.path)?.is_none()
-            && !self.w.state.join("wps-block-cache.json").try_exists()?,
+            && exact_baseline_raw(&self.db, &row.path)?.is_none(),
             "WPS block publication remains uncertain");
         let fresh = self.client.observe_reviewed_children(row.group, row.parent)?;
         ensure!(fresh.iter().all(|item| item.fname.to_lowercase() != row.name.to_lowercase()
@@ -701,9 +697,11 @@ impl WpsSync {
         tx.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",
             params![format!("unpublished_upload_v1_{}", rev.id), serde_json::to_string(row)?])?;
         UploadAttempt::forget(&tx, &rev.id)?;
-        // A failed commit of this transaction can find the archived receipt
-        // again by the same revision ID. Both old artifacts remain available.
-        if !retired { rename_locked(&journal, &saved)?; }
+        // state.db preserves the exact original imported receipt plus its
+        // revision-ID anchor before this baseline transaction commits.
+        // A crash between the databases re-finds the same anchor; never
+        // manufacture another .unpublished file or reuse remote credentials.
+        self.client.retire_imported_block_receipt_for_host(&self.w.state,&receipt,&rev.id)?;
         tx.commit()?;
         Ok(BlockCheck::Replan)
     }
@@ -809,6 +807,98 @@ impl WpsSync {
     /// `ordinary_commit_metadata_supported()` is false for the whole client),
     /// when a local pending file was edited/deleted, or when an explicit user
     /// click requests verification of an absent/mismatched remote target.
+    // New no-copy uploads may only settle from an actual commit identity,
+    // a fresh exact provider checksum and an independently rechecked, unchanged
+    // source. Never retry an unconfirmed submission or infer a missing receipt.
+    #[cfg(windows)]
+    fn reconcile_metadata_only_upload(&mut self,row:&Pending,entry:&Entry,target:&Path,remote:&BTreeMap<String,RemoteNode>)->Result<()>{
+        ensure!(metadata_only_upload_revision(&self.db,&row.revision.id)?&&row.matches_local(entry),
+            "WPS metadata-only upload has no qualified unchanged clear source; HOLD");
+        let attempt=row.attempt()?.context("WPS metadata-only source marker absent")?;
+        let receipt=attempt.receipt.context("WPS metadata-only original commit receipt absent; HOLD")?;
+        ensure!(!attempt.file_key.is_empty()&&attempt.file_key==entry.file_key&&receipt.sha1.len()==40&&receipt.sha1.bytes().all(|b|b.is_ascii_hexdigit()),"WPS metadata-only receipt invalid");
+        let node=remote.get(&row.path).context("WPS metadata-only remote target unavailable")?;
+        let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_wire_v2_{}",row.revision.id)],|r|r.get(0))?;
+        let wire:serde_json::Value=serde_json::from_str(&raw)?;
+        let stored_size=wire["size"].as_u64().context("metadata-only stored size unavailable")?;
+        let codec=wire["codec"].as_str().filter(|c|matches!(*c,"plain"|"gzip"|"zstd"|"crypt"|"gzip+crypt"|"zstd+crypt")).context("metadata-only stored codec unavailable")?;
+        ensure!(wire["revision_id"]==row.revision.id&&wire["group"]==row.group&&wire["parent"]==row.parent&&wire["name"]==row.name&&wire["file_id"]==receipt.file_id&&wire["version"]==receipt.version&&wire["sha1"].as_str().is_some_and(|v|v.eq_ignore_ascii_case(&receipt.sha1))&&
+            node.kind=="file"&&!node.is_root&&node.group_id==row.group&&node.parent_id==row.parent&&node.remote_name==row.name&&node.id==receipt.file_id&&node.fver==receipt.version&&node.size==stored_size&&(node.fsha.eq_ignore_ascii_case(&receipt.sha1)||(codec=="plain"&&node.fsha.is_empty()))&&
+            match(row.expected_id,row.expected_version){(0,0)=>true,(id,v)=>id==node.id&&v>0&&node.fver>v},
+            "WPS metadata-only remote identity/checksum not exact; HOLD");
+        let prior=exact_baseline_raw(&self.db,&row.path)?;
+        let prior_base:Option<Baseline>=prior.as_deref().map(serde_json::from_str).transpose()?;
+        ensure!(prior_base.as_ref()==self.baseline.get(&row.path)&&match prior_base.as_ref(){
+            None=>row.expected_id==0&&row.expected_version==0,
+            Some(base)=>base.kind=="file"&&base.group_id==row.group&&base.parent_id==row.parent&&base.remote_name==row.name&&base.remote_id==row.expected_id&&base.fver==row.expected_version,
+        },"WPS metadata-only prior identity changed");
+        // A STRM/STRMA logical projection has no ordinary file at its
+        // remote-facing name. Independently regenerate and compare its
+        // bounded representation instead of requiring a nonexistent archive.
+        let root=self.w.root.clone();
+        let projection=crate::links::read_symlink_strm_for_rel(&root,&row.path)?;
+        let stable=if projection.is_some(){None}else{
+            Some(if self.provider.is_some()&&cloud::is_placeholder(target)&&cloud::wps_identity_at(target)?.is_some(){
+                crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(target,&root)?
+            }else if crate::links::is_approved_hardlink(target,&root){
+                crate::upload_source::StableUploadSource::open_approved_hardlink(target,&root)?
+            }else{crate::upload_source::StableUploadSource::open(target)?})
+        };
+        if let Some(stable)=stable.as_ref(){
+            let file=stable.open_reader()?;
+            let proof=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::Reader::new(&file,0)?,&mut std::io::sink(),row.revision.size)?;
+            ensure!(proof.size==row.revision.size&&proof.digest==row.revision.hash&&stable.legacy_file_key()==entry.file_key,
+                "WPS metadata-only source bytes or physical identity changed");
+        }
+        let verify_source=||->Result<()> {
+            if let Some(stable)=stable.as_ref(){stable.verify_unchanged()?;}
+            else {
+                let Some((_,bytes,current))=crate::links::read_symlink_strm_for_rel(&root,&row.path)? else{
+                    bail!("WPS metadata-only generated source disappeared")
+                };
+                ensure!(current.file_key==entry.file_key&&current.hash==row.revision.hash&&current.size==row.revision.size&&
+                    projection.as_ref().is_some_and(|(_,expected,_)|expected==&bytes),"WPS metadata-only generated source changed");
+            }
+            Ok(())
+        };
+        verify_source()?;
+        self.client.check_bound_sync_session()?;
+        let fresh=self.client.observe_upload_metadata_exact(row.group,row.parent,node.id,Duration::from_secs(15))?;
+        ensure!(fresh.file_id==node.id&&fresh.version==node.fver&&fresh.group_id==row.group&&fresh.parent_id==Some(row.parent)&&
+            fresh.name.as_deref()==Some(row.name.as_str())&&fresh.kind.as_deref()==Some("file")&&fresh.deleted==Some(false)&&fresh.size==Some(stored_size)&&
+            fresh.mtime==Some(node.mtime)&&fresh.sha1.as_deref().is_none_or(|sha|sha.is_empty()||sha.eq_ignore_ascii_case(&receipt.sha1)),"WPS metadata-only remote observation changed");
+        // Provider may omit a checksum on a real positive receipt. For raw
+        // bytes the logical BLAKE3 is also the wire BLAKE3. Read the exact
+        // remote version into a digest sink, never a second local file.
+        if node.fsha.is_empty()||fresh.sha1.as_deref().is_none_or(str::is_empty){
+            ensure!(codec=="plain"&&stored_size==row.revision.size&&
+                self.client.current_version_matches_bytes(&fresh,stored_size,&row.revision.hash,&receipt.sha1)?,
+                "WPS metadata-only missing stored checksum lacks exact wire proof; HOLD");
+        }
+        verify_source()?;self.w.verify()?;self.client.check_bound_sync_session()?;
+        if let Some(stable)=stable.as_ref(){
+            // Recovery sends no actual source body. Re-read before opening
+            // the short baseline transaction; metadata/USN alone cannot
+            // prove a same-length mapped writer left its bytes unchanged.
+            stable.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(row.revision.size,blake3::Hash::from_hex(&row.revision.hash)?))?;
+        }
+        let mut base=Baseline::from_parts(entry,&node.as_file(),node.parent_id);
+        base.stored_codec=Some(codec.into());
+        base.upload_revision=Some(row.revision.clone());
+        let tx=self.db.transaction()?;
+        ensure!(exact_baseline_raw(&tx,&row.path)?==prior&&metadata_only_upload_revision(&tx,&row.revision.id)?,
+            "WPS metadata-only settlement changed");
+        let changed=tx.execute("UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3 AND path=?4 AND group_id=?5 AND parent_id=?6 AND remote_name=?7 AND expected_id=?8 AND expected_ver=?9 AND hash=?10 AND size=?11 AND confirmed_id IS NULL AND confirmed_ver IS NULL AND EXISTS(SELECT 1 FROM wps_meta WHERE key=?12 AND value=?13)",
+        params![node.id,node.fver,row.revision.id,row.path,row.group,row.parent,row.name,row.expected_id,row.expected_version,row.revision.hash,row.revision.size,UploadAttempt::key(&row.revision.id),row.attempt])?;
+        ensure!(changed==1,"WPS metadata-only original attempt changed");
+        UploadAttempt::forget(&tx,&row.revision.id)?;
+        tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET data=excluded.data",params![row.path,serde_json::to_string(&base)?])?;
+        verify_source()?;tx.commit()?;self.baseline.insert(row.path.clone(),base);
+        if let Err(e)=self.client.settle_confirmed_block_receipt(row.group,row.parent,&row.name,stored_size,&receipt.sha1,node.id,node.fver){eprintln!("WPS durable block receipt retained: {e:#}");}
+        if let Err(e)=self.retire_metadata_upload_source_journal(&row.revision.id){eprintln!("WPS metadata witness retained: {e:#}");}
+        Ok(())
+    }
+
     #[cfg(windows)]
     fn recheck_one_upload_flexible(
         &mut self,
@@ -1010,6 +1100,21 @@ impl WpsSync {
                 .as_ref()
                 .and_then(|entry| explorer.failure_witness(&target, Some(&entry.file_key)));
 
+            if metadata_only_upload_revision(&self.db,&row.revision.id)? {
+                #[cfg(windows)] {
+                    if same_content && !recycle.retain_baseline(path) {
+                        if let Some(entry)=entry_opt.as_ref(){
+                            match self.reconcile_metadata_only_upload(row,entry,&target,remote){
+                                Ok(())=>{Self::activity(path,"wps-upload-verified",crate::sync_protocol::ItemKind::File,entry.size);continue;},
+                                Err(error)=>{first_failure.get_or_insert(error);}
+                            }
+                        }
+                    }
+                }
+                // Legacy paths expect an actual archive and can replan block
+                // attempts. This metadata-only record must never use them.
+                continue;
+            }
             #[cfg(windows)]
             let mut strict_check = check;
             #[cfg(windows)]

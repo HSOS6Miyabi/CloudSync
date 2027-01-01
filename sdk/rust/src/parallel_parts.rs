@@ -12,6 +12,7 @@ pub(super) struct Session<'a> {
 pub(super) struct Source {
     pub input: cloudsync_transfer_io::file::Source,
     pub md5: [u8; 16],
+    pub blake3: blake3::Hash,
 }
 
 // Keep control cookies scoped to control requests. Each signed storage URL
@@ -76,7 +77,7 @@ impl Session<'_> {
         before_body: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let Source { input, md5: digest } = source;
+        let Source { input, md5: digest, blake3: expected_hash } = source;
         let md5_hex = hex(&digest);
         let md5_b64 = STANDARD.encode(digest);
         let ticket = self.owner.upload_control_once(
@@ -102,11 +103,14 @@ impl Session<'_> {
             bytes: 0, md5: protocol_digest::Md5::new(), failed: false,
         }));
         let evidence=proof.clone();
+        let actual_hash=Arc::new(Mutex::new(blake3::Hasher::new()));
+        let hash_evidence=actual_hash.clone();
         let meter=cloudsync_transfer_io::PartProgress::new(1);
         let events=meter.clone();
         let body=reqwest::Body::wrap_stream(input.stream(len,move|bytes,end|{
             let mut state=evidence.lock().map_err(|_|std::io::Error::other("WPS block proof unavailable"))?;
             state.md5.update(bytes);
+            hash_evidence.lock().map_err(|_|std::io::Error::other("WPS part hash unavailable"))?.update(bytes);
             state.bytes=end;
             events.advance(0,end);
             Ok(())
@@ -125,7 +129,8 @@ impl Session<'_> {
             return Err(UploadFault::storage("part-send", response).into());
         }
         ensure!(proof.try_lock().is_ok_and(|p| !p.failed && p.bytes == len
-            && hex(&p.md5.clone().finalize()) == md5_hex), "WPS block actual part bytes differ");
+            && hex(&p.md5.clone().finalize()) == md5_hex)
+            && actual_hash.try_lock().is_ok_and(|h|h.finalize()==expected_hash), "WPS block actual part bytes differ");
         // A successful HTTP status is insufficient until the actual source
         // length/digest, part receipt and complete bounded response agree.
         let result=receipt(ticket,part,&md5_hex,response.status().as_u16(),response.headers())?;

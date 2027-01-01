@@ -66,6 +66,7 @@ struct ScannedSide<T> {
     dirs: BTreeSet<String>,
     traverse_dirs: BTreeSet<String>,
     guarded: BTreeSet<String>,
+    source_deferred:bool,
 }
 
 impl<T> Default for ScannedSide<T> {
@@ -75,6 +76,7 @@ impl<T> Default for ScannedSide<T> {
             dirs: BTreeSet::new(),
             traverse_dirs: BTreeSet::new(),
             guarded: BTreeSet::new(),
+            source_deferred:false,
         }
     }
 }
@@ -366,17 +368,17 @@ fn inspect_local_file_exact(path: &Path) -> Result<Option<LocalObserved>> {
     ensure!(meta.is_file(), "non-regular local entry: {}", path.display());
     let len = meta.len();
     ensure!(len <= MAX_BIDIR_FILE_BYTES, "local file exceeds bidirectional limit");
-    let f = File::open(path)?;
+    let held=crate::upload_source::StableUploadSource::open(path)?;
+    if held.len()!=len{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+    let f=held.open_reader()?;
     #[cfg(windows)]
     let file_id = crate::remote_store::direct_local_file_id(&f).ok();
     #[cfg(not(windows))]
     let file_id = None;
     let identity = crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&f)?, &mut std::io::sink(), len)?;
-    ensure!(
-        identity.size == len && f.metadata()?.len() == len,
-        "local file changed while hashing: {}",
-        path.display()
-    );
+    if identity.size!=len||f.metadata()?.len()!=len{return Err(crate::upload_source::UploadSourceError::Changed.into())}
+    held.verify_unchanged()?;
+    crate::upload_source::scan_resolved(path,held.legacy_file_key(),identity.size);
     Ok(Some(LocalObserved { identity, file_id }))
 }
 
@@ -491,6 +493,7 @@ enum PullOutcome {
 }
 
 fn is_concurrent_remote_read_drift(err: &anyhow::Error) -> bool {
+    if crate::upload_source::is_deferred(err.as_ref()){return true}
     for cause in err.chain() {
         if let Some(oe) = cause.downcast_ref::<opendal::Error>() {
             if matches!(
@@ -510,6 +513,9 @@ fn is_concurrent_remote_read_drift(err: &anyhow::Error) -> bool {
             || msg.contains("storage file missing")
             || msg.contains("SFTP object changed during verified read")
             || msg.contains("Local storage file length changed while reading")
+            || msg.contains("transformed storage object changed")
+            || msg.contains("transformed wire generation changed")
+            || msg.contains("transformed plaintext replay differs")
         {
             return true;
         }
@@ -1266,15 +1272,25 @@ impl Direct {
                     walk(root, &full, &logical, rules, out)?;
                 } else if meta.is_file() {
                     if scope == Scope::Include {
-                        let obs = if approved_hardlink {
-                            let f = fs::File::open(&full)?;
-                            let m = f.metadata()?;
-                            let mut r = cloudsync_transfer_io::file::Reader::new(&f, 0)?;
-                            let id = crate::ordinary_file::copy_checked(&mut r, &mut std::io::sink(), m.len())?;
-                            Some(LocalObserved { identity: id, file_id: Some(model::file_key(&full, &m)) })
-                        } else { inspect_local_file_exact(&full)? };
-                        if let Some(obs) = obs {
-                            out.files.insert(logical, obs);
+                        let obs:Result<Option<LocalObserved>>=if approved_hardlink{
+                            (||{
+                                let held=crate::upload_source::StableUploadSource::open_approved_hardlink(&full,root)?;
+                                let f=held.open_reader()?;let m=f.metadata()?;
+                                let mut r=cloudsync_transfer_io::file::Reader::new(&f,0)?;
+                                let id=crate::ordinary_file::copy_checked(&mut r,&mut std::io::sink(),held.len())?;
+                                if id.size!=held.len(){return Err(crate::upload_source::UploadSourceError::Changed.into())}
+                                held.verify_unchanged()?;
+                                crate::upload_source::scan_resolved(&full,held.legacy_file_key(),id.size);
+                                Ok(Some(LocalObserved{identity:id,file_id:Some(model::file_key(&full,&m))}))
+                            })()
+                        }else{inspect_local_file_exact(&full)};
+                        match obs{
+                            Ok(Some(obs))=>{out.files.insert(logical,obs);}
+                            Ok(None)=>{out.guarded.insert(logical);out.source_deferred=true;}
+                            Err(error) if crate::upload_source::scan_deferred(&full,error.as_ref()).is_some()=>{
+                                out.guarded.insert(logical);out.source_deferred=true;
+                            }
+                            Err(error)=>return Err(error)
                         }
                     } else {
                         out.guarded.insert(logical);
@@ -1435,62 +1451,51 @@ impl Direct {
         };
         let recorded_transform = self.load_bidir_transform(remote_source_path)?;
         let recorded_codec = recorded_transform.as_ref().map(|(c, _)| c.as_str());
-        let needs_decode = self.transforms.is_some()
-            || recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain");
         let remote_key = Self::remote_file_path(remote_source_path)?;
-
-        let (decoded_stage_tmp, decoded_wire_meta, target_identity) = if needs_decode {
-            let Some(tx) = self.transforms.as_ref() else {
-                let lp = self.w.path(path).ok();
-                crate::storage_transforms::report_decrypt_error(
-                    lp.as_deref(),
-                    path,
-                    crate::storage_transforms::DecryptFailureKind::MissingKey,
-                    false,
-                );
-                anyhow::bail!(
-                    "cannot pull transformed Direct file {path} ({}) without configured preprocessor key",
-                    recorded_codec.unwrap_or("unknown")
-                );
-            };
-            let wire_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-            {
-                let mut output = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
-                self.store.read_direct_verified(&remote_key, remote_obs, &mut output)?;
-                output.flush()?;
-            }
-            let dec_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-            let (dec_size, detected) = match tx.decode_to_file(
-                remote_source_path,
-                recorded_codec,
-                wire_tmp.path(),
-                dec_tmp.path(),
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
-                        let lp = self.w.path(path).ok();
-                        crate::storage_transforms::report_decrypt_error(
-                            lp.as_deref(),
-                            path,
-                            kind,
-                            false,
-                        );
+        // Check header against the prior content observation. Self-describing
+        // CSCOMP needs decoding even without a configured transform policy.
+        // The actual staged plain body repeats the header check before commit.
+        let prepared=(||->Result<_>{
+            let reader=self.store.prepare_direct_decode_ranges(&remote_key,remote_obs)?;
+            let stored=reader.stat()?.context("remote file disappeared after download")?;
+            let head=reader.fetch(0,stored.size.min(wps365_sdk::transform::CRYPT_HEADER_SIZE as u64))?;
+            Ok((reader,stored,head))
+        })();
+        let (reader,stored,head)=match prepared{
+            Ok(v)=>v,Err(e) if is_concurrent_remote_read_drift(&e)=>return Ok(PullOutcome::ConcurrentRemoteDrift),
+            Err(e)=>return Err(e),
+        };
+        let needs_decode=self.transforms.is_some()
+            ||recorded_codec.is_some_and(|c|!c.is_empty()&&c!="plain")
+            ||!matches!(wps365_sdk::transform::probe_self_describing_header(&head),
+                wps365_sdk::transform::SelfDescribingKind::Plain);
+        let decode=|r:&mut dyn std::io::Read,w:&mut dyn std::io::Write|
+            crate::storage_transforms::decode_any_reader_with_logical_limit(
+                self.transforms.as_ref(),remote_source_path,recorded_codec,r,stored.size,w,Some(MAX_BIDIR_FILE_BYTES));
+        let plan=if needs_decode{
+            let result=crate::store_stream_decode::plan_decode(&stored,
+                |pos,len|reader.fetch(pos,len),||reader.stat(),0,0,&mut std::io::sink(),decode);
+            let plan=match result{
+                Ok(plan)=>plan,
+                Err(error)=>{
+                    if let Some(kind)=crate::storage_transforms::classify_decrypt_failure(&error){
+                        let lp=self.w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(lp.as_deref(),path,kind,false);
                     }
-                    return Err(err);
+                    if is_concurrent_remote_read_drift(&error){return Ok(PullOutcome::ConcurrentRemoteDrift)}
+                    return Err(error)
                 }
             };
-            let dec_id = Self::hash_staged_iocp(dec_tmp.path(), dec_size)?;
-            let wmeta = if detected != "plain" {
-                Some((detected.to_string(), remote_obs.identity.clone()))
-            } else {
-                None
-            };
-            (Some(dec_tmp), wmeta, dec_id)
-        } else {
-            (None, None, remote_obs.identity.clone())
-        };
-
+            if plan.wire_len()!=remote_obs.identity.size||plan.wire_digest().to_hex().as_str()!=remote_obs.identity.digest{
+                return Ok(PullOutcome::ConcurrentRemoteDrift)
+            }
+            Some(plan)
+        }else{None};
+        let target_identity=plan.as_ref().map(|plan|Identity{
+            size:plan.logical_len(),digest:plan.logical_digest().to_hex().to_string(),
+        }).unwrap_or_else(||remote_obs.identity.clone());
+        let decoded_wire_meta=plan.as_ref().filter(|p|p.codec()!="plain")
+            .map(|p|(p.codec().to_owned(),remote_obs.identity.clone()));
         let op_id = self.record_journal_begin(
             path,
             action,
@@ -1509,107 +1514,43 @@ impl Direct {
             .create_new(true)
             .open(&stage_path)?;
 
-        let mut decoded_wire_meta = decoded_wire_meta;
-        let mut target_identity = target_identity;
         let downloaded = (|| -> Result<DirectRemoteObservation> {
-            let mut obs = remote_obs.clone();
-            if let Some(dec_tmp) = decoded_stage_tmp.as_ref() {
-                let mut reader = cloudsync_transfer_io::file::Reader::new(dec_tmp.as_file(), 0)?;
-                #[cfg(windows)]
-                let mut output = stage_file.writer();
-                #[cfg(not(windows))]
-                let mut output = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
-                let copied = crate::ordinary_file::copy_checked(&mut reader, &mut output, target_identity.size)?;
-                ensure!(copied == target_identity, "decoded stage copy mismatch: {path}");
-                drop(output);
-                obs.identity = target_identity.clone();
-            } else {
-                #[cfg(windows)]
-                let mut output = stage_file.writer();
-                #[cfg(not(windows))]
-                let mut output = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
-                obs = self
-                    .store
-                    .read_direct_verified(&remote_key, remote_obs, &mut output)?;
-                drop(output);
+            let mut obs=remote_obs.clone();
+            #[cfg(windows)]
+            let mut output=stage_file.writer();
+            #[cfg(not(windows))]
+            let mut output=cloudsync_transfer_io::file::Writer::new(&stage_file,0)?;
+            if let Some(plan)=plan.as_ref(){
+                plan.replay(|pos,len|reader.fetch(pos,len),||reader.stat(),
+                    0,plan.logical_len(),&mut output,decode)?;
+                obs.identity=target_identity.clone();
+            }else{
+                obs=self.store.read_direct_verified(&remote_key,remote_obs,&mut output)?;
             }
-            stage_file.sync_all()?;
-            if decoded_stage_tmp.is_none() {
+            drop(output);stage_file.sync_all()?;
+            if plan.is_none(){
                 use std::io::Read;
                 #[cfg(windows)]
-                let mut probe = stage_file.reader();
+                let mut probe=stage_file.reader();
                 #[cfg(not(windows))]
-                let mut probe = cloudsync_transfer_io::file::Reader::new(&stage_file, 0)?;
-                let mut head = [0u8; wps365_sdk::transform::CRYPT_HEADER_SIZE];
-                let mut filled = 0usize;
-                while filled < head.len() {
-                    match probe.read(&mut head[filled..]) {
-                        Ok(0) => break,
-                        Ok(n) => filled += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                let mut probe=cloudsync_transfer_io::file::Reader::new(&stage_file,0)?;
+                let mut head=[0u8;wps365_sdk::transform::CRYPT_HEADER_SIZE];
+                let mut filled=0;
+                while filled<head.len(){
+                    match probe.read(&mut head[filled..]){
+                        Ok(0)=>break,Ok(n)=>filled+=n,
+                        Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+                        Err(e)=>return Err(e.into()),
                     }
                 }
-                drop(probe);
-                match wps365_sdk::transform::probe_self_describing_header(&head[..filled]) {
-                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
-                        let lp = self.w.path(path).ok();
-                        crate::storage_transforms::report_decrypt_error(
-                            lp.as_deref(),
-                            path,
-                            crate::storage_transforms::DecryptFailureKind::MissingKey,
-                            false,
-                        );
-                        anyhow::bail!("encrypted Direct file {path} requires decryption key");
-                    }
-                    wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
-                        let wire_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-                        {
-                            #[cfg(windows)]
-                            let mut r = stage_file.reader();
-                            #[cfg(not(windows))]
-                            let mut r = cloudsync_transfer_io::file::Reader::new(&stage_file, 0)?;
-                            let mut w = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
-                            std::io::copy(&mut r, &mut w)?;
-                            std::io::Write::flush(&mut w)?;
-                        }
-                        let dec_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-                        let (dec_size, detected) = crate::storage_transforms::decode_any_file(
-                            None,
-                            remote_source_path,
-                            None,
-                            wire_tmp.path(),
-                            dec_tmp.path(),
-                        )?;
-                        let dec_id = Self::hash_staged_iocp(dec_tmp.path(), dec_size)?;
-                        stage_file.set_len(0)?;
-                        {
-                            let mut r = cloudsync_transfer_io::file::Reader::new(dec_tmp.as_file(), 0)?;
-                            #[cfg(windows)]
-                            let mut w = stage_file.writer();
-                            #[cfg(not(windows))]
-                            let mut w = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
-                            let copied = crate::ordinary_file::copy_checked(&mut r, &mut w, dec_id.size)?;
-                            ensure!(copied == dec_id, "decoded CSCOMP stage copy mismatch: {path}");
-                            drop(w);
-                        }
-                        stage_file.sync_all()?;
-                        let dec_sqlite_size = i64::try_from(dec_id.size).context("decoded CSCOMP size exceeds SQLite INTEGER")?;
-                        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
-                        ensure!(
-                            tx.execute(
-                                "UPDATE direct_bidirectional_journal_v1 SET target_size=?2, target_digest=?3 WHERE op_id=?1 AND state='PENDING'",
-                                params![&op_id, dec_sqlite_size, &dec_id.digest],
-                            )? == 1,
-                            "Direct CSCOMP pull journal update failed"
-                        );
-                        tx.commit()?;
-                        target_identity = dec_id.clone();
-                        obs.identity = dec_id;
-                        decoded_wire_meta = Some((detected.to_string(), remote_obs.identity.clone()));
-                    }
-                    wps365_sdk::transform::SelfDescribingKind::Plain => {}
-                }
+                // A late self-describing header must never overwrite a live
+                // file with wire bytes or trigger two local full spools.
+                // A changed probe is a concurrent generation; the next scan
+                // will plan the correct logical identity.
+                ensure!(matches!(wps365_sdk::transform::probe_self_describing_header(&head[..filled]),
+                    wps365_sdk::transform::SelfDescribingKind::Plain),
+                    "remote content changed during download: header drift");
+                reader.stat()?.context("remote file disappeared after download")?;
             }
             #[cfg(windows)]
             let mut input = stage_file.reader();
@@ -1842,16 +1783,9 @@ impl Direct {
             }
             Store::Remote { .. } => {
                 self.ensure_remote_ancestors(&archive_key, false)?;
-                let tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-                self.store
-                    .read_direct_verified(remote_key, live_remote, &mut cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?)?;
-                tmp.as_file().sync_all()?;
-                if self.store.is_s3(){
-                    if let Some(tag)=self.store.direct_s3_conditional_publish(&archive_key,tmp.path(),&live_remote.identity,None,&DirectDispatch::default())?{
-                        self.store.verify_direct_s3_receipt(&archive_key,&live_remote.identity,&tag)?;
-                    }
-                }else{
-                    self.store.publish(&archive_key,tmp.path())?;
+                ensure!(self.store.is_s3(),"Direct remote archive stream route unavailable; preserve predecessor");
+                if let Some(tag)=self.store.direct_s3_archive_stream(&archive_key,remote_key,live_remote)?{
+                    self.store.verify_direct_s3_receipt(&archive_key,&live_remote.identity,&tag)?;
                 }
             }
             Store::Ftp(_) => {
@@ -1899,15 +1833,14 @@ impl Direct {
             hash: local_obs.identity.digest.clone(),
             ..Entry::default()
         };
-        let mut snapshot = self.verified_source(path, &entry)?;
+        let mut snapshot = self.source_for_upload(path, &entry,false)?;
         let mut wire_entry = entry.clone();
         let mut wire_identity = local_obs.identity.clone();
         let mut wire_meta: Option<(String, Identity)> = None;
         if let Some(tx) = &self.transforms {
-            if let Some((enc_stage, wire_size, codec)) =
-                tx.encode_for_path(path, snapshot.path(), &self.w.work)?
-            {
-                let wid = Self::hash_staged_iocp(enc_stage.path(), wire_size)?;
+            if let Some((codec,wid))=snapshot.prepare_wire(tx,path,&entry)?{
+                ensure!(self.store.is_s3()||self.store.is_webdav()||matches!(&self.store,Store::Local(_)|Store::Ftp(_)),
+                    "Direct conditional prepared wire route not qualified; preserve source and remote predecessor");
                 wire_entry = Entry {
                     kind: "file".into(),
                     size: wid.size,
@@ -1915,8 +1848,7 @@ impl Direct {
                     ..entry.clone()
                 };
                 wire_identity = wid.clone();
-                wire_meta = Some((codec.to_string(), wid));
-                snapshot = enc_stage;
+                wire_meta = Some((codec, wid));
             }
         }
         let (action, aux) = match action_override {
@@ -1974,9 +1906,13 @@ impl Direct {
             // Preserve the original scan generation, not a refreshed identity
             // after another program may have replaced the peer pathname.
             let publication=if let Some(prior)=observed_remote{
-                self.store.direct_publish_local_peer_replacement(&remote_key,snapshot.path(),&wire_identity,prior,&op_id,&dispatch).map_err(failed)?
+                snapshot.held.verify_unchanged().map_err(|e|failed(e.into()))?;
+                self.store.direct_publish_local_peer_replacement_checked(&remote_key,&snapshot.held,&wire_identity,prior,&op_id,&dispatch,
+                    snapshot.wire.as_mut().map(|wire|wire as &mut dyn std::io::Read)).map_err(failed)?
             }else{
-                self.store.direct_publish_local_new(&remote_key,snapshot.path(),&wire_identity,&dispatch).map_err(failed)?
+                if let Some(wire)=snapshot.wire.as_mut(){
+                    self.store.direct_publish_local_new_wire(&remote_key,&snapshot.held,&wire_identity,&dispatch,wire).map_err(failed)?
+                }else{self.store.direct_publish_local_new_checked(&remote_key,&snapshot.held,&wire_identity,&dispatch).map_err(failed)?}
             };
             let Some(lease)=publication else{
                 conflict()?;
@@ -1995,7 +1931,7 @@ impl Direct {
         let mut webdav_published = None;
         let mut s3_receipt=None;
         if expected_remote.is_none() {
-            if let Some(src_logical) = sftp_copy_source {
+            if let Some(src_logical) = sftp_copy_source.filter(|_|snapshot.wire.is_none()) {
                 let src_key = Self::remote_file_path(src_logical)?;
                 if self.store.sftp_server_side_copy_verified(
                     &src_key,
@@ -2036,18 +1972,17 @@ impl Direct {
                 if !self.store.direct_webdav_supported() {
                     return Err(failed(anyhow::anyhow!("Direct WebDAV MOVE scope unavailable")));
                 }
-                let publish_res = self.store.direct_webdav_publish(
-                    &remote_key,
-                    snapshot.path(),
-                    &wire_identity,
-                    false,
-                    |w| {
+                let stage=if let Some(wire)=snapshot.wire.take(){self.store.direct_webdav_stage_wire(&remote_key,&snapshot.held,&wire_identity,false,Box::new(wire))}
+                    else{self.store.direct_webdav_stage_checked(&remote_key,&snapshot.held,&wire_identity,false)};
+                let publish_res = stage.and_then(|stage| {
+                      snapshot.held.verify_unchanged()?;
+                      self.store.direct_webdav_finish(stage, |w| {
                         let attempt = direct_webdav_move::begin_bidirectional_with_wire(
                             &self.db.db, path, &op_id, action, aux, expected_remote, &entry, &wire_entry, w)?;
                         dispatch.begin();
                         Ok(attempt)
-                    },
-                );
+                      })
+                    });
                 let (attempt, published) = match publish_res {
                     Ok(v) => v,
                     Err(e) => {
@@ -2066,7 +2001,8 @@ impl Direct {
                 webdav_attempt = Some(attempt);
                 webdav_published = Some(published);
             } else if self.store.is_s3(){
-                s3_receipt=self.store.direct_s3_conditional_publish(&remote_key,snapshot.path(),&wire_identity,s3_prior,&dispatch).map_err(failed)?;
+                snapshot.held.verify_unchanged().map_err(|e|failed(e.into()))?;
+                s3_receipt=self.store.direct_s3_conditional_publish_checked(&remote_key,&snapshot.held,&wire_identity,s3_prior,&dispatch,snapshot.wire.as_mut().map(|wire|wire as &mut(dyn std::io::Read+Send))).map_err(failed)?;
                 if s3_receipt.is_none(){
                     conflict()?;
                     println!("SYNC CONFLICT {}",serde_json::json!({"path":path,"kind":"s3_precondition_changed","resolution":"preserved_both"}));
@@ -2074,7 +2010,7 @@ impl Direct {
                 }
             } else {
                 let _lease =
-                    self.publish_owned_file(&remote_key, snapshot.path(), &old_entry, &wire_entry, &dispatch, progress.as_mut()).map_err(failed)?;
+                    self.publish_owned_file(&remote_key, &mut snapshot, &old_entry, &wire_entry, &dispatch, progress.as_mut()).map_err(failed)?;
             }
         }
 
@@ -2203,6 +2139,16 @@ impl Direct {
         Ok(true)
     }
 
+    fn bidir_source_wait(&self,path:&str,error:&anyhow::Error)->Result<bool>{
+        if !crate::upload_source::is_deferred(error.as_ref()){return Ok(false)}
+        direct_webdav_move::gate(&self.db.db)?;
+        direct_s3_publication::gate(&self.db.db)?;
+        // A pending operation at this exact path means actual publication
+        // may already have occurred. Do not claim a safe source-only wait.
+        ensure!(!self.db.db.query_row("SELECT EXISTS(SELECT 1 FROM direct_bidirectional_journal_v1 WHERE path=?1 AND state='PENDING')",[path],|row|row.get::<_,bool>(0))?,
+            "Direct bidirectional mutation remains unresolved; preserve pending operation");
+        Ok(true)
+    }
     pub(super) fn sync_bidirectional_pass(
         &mut self,
         rules: &Rules,
@@ -2221,6 +2167,7 @@ impl Direct {
         let (recovered_ops, mut conflict_paths) = self.recover_bidirectional_journal()?;
 
         let local_scan = self.scan_local_bidirectional(rules)?;
+        let mut source_deferred=local_scan.source_deferred;
 
         // Load baseline rows
         let mut base_files = BTreeMap::<String, BaselineRow>::new();
@@ -2316,6 +2263,7 @@ impl Direct {
 
         let mut remove_reviewed_dirs = BTreeSet::new();
         for dir in &all_dirs {
+            if source_deferred&&base_dirs.contains(dir)&&(!local_scan.dirs.contains(dir)||!remote_scan.dirs.contains(dir)){continue;}
             if rules.excludes(dir)
                 || is_guarded(&deferred_prefixes, dir)
                 || is_guarded(&conflict_paths, dir)
@@ -2393,7 +2341,7 @@ impl Direct {
 
         let mut claimed_new_local = BTreeSet::<String>::new();
         for (old_p, base) in &base_files {
-            if rules.excludes(old_p)
+            if source_deferred||rules.excludes(old_p)
                 || is_guarded(&deferred_prefixes, old_p)
                 || is_guarded(&conflict_paths, old_p)
             {
@@ -2412,13 +2360,16 @@ impl Direct {
                         || local_scan.files[new_p].file_id!=base.local_file_id) { continue; }
                     if claimed_new_local.insert(new_p.to_owned()) {
                         let local_new_obs = &local_scan.files[new_p];
-                        let (ok, sftp_copied) = self.push_local_to_remote(
-                            new_p,
-                            local_new_obs,
-                            None,
-                            Some(old_p),
-                            Some(("RENAME_TO_REMOTE", old_p)),
-                        )?;
+                        let (ok,sftp_copied)=match self.push_local_to_remote(
+                            new_p,local_new_obs,None,Some(old_p),Some(("RENAME_TO_REMOTE",old_p)),
+                        ){
+                            Ok(value)=>value,
+                            Err(error) if self.bidir_source_wait(new_p,&error)?=>{
+                                source_deferred=true;deferred_prefixes.insert(old_p.clone());deferred_prefixes.insert(new_p.into());
+                                continue
+                            }
+                            Err(error)=>return Err(error)
+                        };
                         if sftp_copied {
                             sftp_server_copies += 1;
                         }
@@ -2469,7 +2420,7 @@ impl Direct {
 
         let mut claimed_new_remote = BTreeSet::<String>::new();
         for (old_p, base) in &base_files {
-            if handled_files.contains(old_p)
+            if source_deferred||handled_files.contains(old_p)
                 || rules.excludes(old_p)
                 || is_guarded(&deferred_prefixes, old_p)
                 || is_guarded(&conflict_paths, old_p)
@@ -2573,6 +2524,9 @@ impl Direct {
                 },
                 None => Seen::Missing,
             };
+            // A missing old name can be a held new rename destination.
+            // Do not derive any absence action from an incomplete census.
+            if source_deferred&&base.is_some()&&(left==Seen::Missing||right==Seen::Missing){continue;}
             let mut plan=ordinary_reconcile::plan(base.as_ref(), &left, &right, &delete_policy);
             let mut reviewed_edit=false;
             if self.review.active() && remote_scan.files.contains_key(&p) &&
@@ -2707,8 +2661,13 @@ impl Direct {
                     let previous=remote_scan.files.get(&p);
                     let expected_wire=expected.as_ref().map(|e|transform_map.get(&p).filter(|_|base.as_ref()==Some(e)).map(|(_,w)|w).unwrap_or(e));
                     ensure!(previous.map(|o|&o.identity)==expected_wire,"push plan remote observation mismatch");
-                    let (ok, sftp_copied) =
-                        self.push_local_to_remote(&p, l, previous, sftp_donor, None)?;
+                    let (ok,sftp_copied)=match self.push_local_to_remote(&p,l,previous,sftp_donor,None){
+                        Ok(value)=>value,
+                        Err(error) if self.bidir_source_wait(&p,&error)?=>{
+                            source_deferred=true;deferred_prefixes.insert(p.clone());continue
+                        }
+                        Err(error)=>return Err(error)
+                    };
                     if sftp_copied {
                         sftp_server_copies += 1;
                     }
@@ -2786,24 +2745,24 @@ impl Direct {
                                     let copy_local =
                                         inspect_local_file_exact(&self.w.path(&copy_rel)?)?
                                             .context("local conflict copy missing")?;
-                                    let (pushed_copy, copied_sftp) = self.push_local_to_remote(
-                                        &copy_rel,
-                                        &copy_local,
-                                        None,
-                                        Some(&p),
-                                        None,
-                                    )?;
+                                    let (pushed_copy,copied_sftp)=match self.push_local_to_remote(&copy_rel,&copy_local,None,Some(&p),None){
+                                        Ok(value)=>value,
+                                        Err(error) if self.bidir_source_wait(&copy_rel,&error)?=>{
+                                            source_deferred=true;deferred_prefixes.insert(p.clone());continue
+                                        }
+                                        Err(error)=>return Err(error)
+                                    };
                                     if copied_sftp {
                                         sftp_server_copies += 1;
                                     }
                                     // 2. Converge primary path `p` to local version `l`
-                                    let (pushed_main, _) = self.push_local_to_remote(
-                                        &p,
-                                        l,
-                                        Some(r),
-                                        None,
-                                        None,
-                                    )?;
+                                    let (pushed_main,_)=match self.push_local_to_remote(&p,l,Some(r),None,None){
+                                        Ok(value)=>value,
+                                        Err(error) if self.bidir_source_wait(&p,&error)?=>{
+                                            source_deferred=true;deferred_prefixes.insert(p.clone());continue
+                                        }
+                                        Err(error)=>return Err(error)
+                                    };
                                     if pushed_copy && pushed_main {
                                         applied += 2;
                                         println!(
@@ -2842,7 +2801,7 @@ impl Direct {
         // Deepest-first non-recursive empty directory cleanup for tracked baseline directories
         all_dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
         for dir in all_dirs {
-            if !base_dirs.contains(&dir)
+            if source_deferred||!base_dirs.contains(&dir)
                 || rules.excludes(&dir)
                 || is_guarded(&deferred_prefixes, &dir)
                 || is_guarded(&conflict_paths, &dir)
@@ -2958,15 +2917,18 @@ impl Direct {
                     if !crate::storage_transforms::codec_mismatch(recorded_codec, desired) {
                         continue;
                     }
-                    if let Ok((true, _)) = self.push_local_to_remote(p, l_obs, Some(r_obs), None, None) {
-                        applied += 1;
+                    match self.push_local_to_remote(p,l_obs,Some(r_obs),None,None){
+                        Ok((true,_))=>applied+=1,
+                        Err(error) if self.bidir_source_wait(p,&error)?=>{source_deferred=true;},
+                        _=>{}
                     }
                 }
-                let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.w.state, &jobs);
+                if !source_deferred{let _=crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.w.state,&jobs);}
             }
         }
 
-        self.publish_indexes("post-shards", timing)?;
+        self.publish_indexes("post-shards",timing)?;
+        if source_deferred{return Err(crate::upload_source::UploadSourceError::Changed.into())}
         Ok((
             applied,
             conflict_paths.len(),
@@ -4345,4 +4307,70 @@ mod tests {
         assert_eq!(fs::read(root_a.join("b.txt"))?, plain_b);
         Ok(())
     }
+    // Proposed test insertion into direct_bidirectional::tests after shared
+    // StoreDecodePlan caller landing. Real Local backend 512MiB, no user files.
+    #[test]
+    fn direct_transformed_pull_512mib_uses_only_final_private_inode()->Result<()>{
+        use std::io::{Read,Write};
+        use std::sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}};
+        use std::time::Duration;
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path().join("root");let state=tmp.path().join("state");let peer=tmp.path().join("peer");
+        for p in [&root,&state,&peer]{fs::create_dir_all(p)?;}
+        const M:usize=1024*1024;const LEN:u64=512*M as u64;
+        let source=root.join("large.bin");
+        let mut f=fs::OpenOptions::new().write(true).create_new(true).open(&source)?;
+        let mut expected=blake3::Hasher::new();
+        let mut block=vec![0u8;M];let mut prng=0x238582fa_6cd94b13u64;
+        for _ in 0..512{
+            // Mixed entropy: sizeable real wire despite compressible stripes.
+            for (i,byte) in block.iter_mut().enumerate(){
+                if i/4096%2==0{*byte=b'B';}
+                else{prng^=prng<<13;prng^=prng>>7;prng^=prng<<17;*byte=prng as u8;}
+            }
+            f.write_all(&block)?;expected.update(&block);
+        }
+        f.sync_all()?;drop(f);let expected=expected.finalize().to_hex().to_string();
+        let mut cfg=local_cfg(&peer);
+        cfg.options.insert("transform_compress".into(),"zstd".into());
+        cfg.options.insert("transform_encrypt".into(),"true".into());
+        cfg.options.insert("transform_crypt_password".into(),"direct-large-owned-fixture-key".into());
+        let mut d=open_bidir(&root,&state,&cfg,true,BidirectionalOptions::default())?;
+        d.sync(true)?;
+        let obs=d.store.observe_direct_verified("files/large.bin",MAX_BIDIR_FILE_BYTES)?.context("fixture remote absent")?;
+        assert!(obs.identity.size>64*M as u64,"fixture wire unexpectedly tiny");
+        let mut wire=File::open(peer.join("files/large.bin"))?;
+        let mut magic=[0u8;8];wire.read_exact(&mut magic)?;assert_eq!(&magic,wps365_sdk::transform::CRYPT_MAGIC);
+        drop(wire);
+        fs::remove_file(&source)?; // exact synthetic old local source only
+        let rules=d.read_rules()?;
+        let baseline:std::collections::BTreeSet<_>=fs::read_dir(&d.w.work)?.filter_map(|e|e.ok().map(|e|e.file_name())).collect();
+        let stop=Arc::new(AtomicBool::new(false));let peak_bytes=Arc::new(AtomicU64::new(0));let peak_large_files=Arc::new(AtomicU64::new(0));
+        let work=d.w.work.clone();let stop_reader=stop.clone();let peak_b=peak_bytes.clone();let peak_f=peak_large_files.clone();
+        let monitor=std::thread::spawn(move||{
+            while !stop_reader.load(Ordering::Acquire){
+                if let Ok(entries)=fs::read_dir(&work){
+                    let mut bytes=0u64;let mut count=0u64;
+                    for e in entries.flatten(){
+                        if baseline.contains(&e.file_name()){continue}
+                        if let Ok(m)=e.metadata(){
+                            if m.is_file()&&m.len()>M as u64{bytes=bytes.saturating_add(m.len());count+=1;}
+                        }
+                    }
+                    peak_b.fetch_max(bytes,Ordering::Relaxed);peak_f.fetch_max(count,Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        });
+        let pull=d.pull_remote_to_local("large.bin",&obs,None,&rules,&BTreeSet::new(),&BTreeSet::new(),None);
+        stop.store(true,Ordering::Release);monitor.join().map_err(|_|anyhow::anyhow!("fixture monitor panicked"))?;
+        assert_eq!(pull?,PullOutcome::Applied);
+        let actual=crate::ordinary_file::copy_checked(&mut File::open(&source)?,&mut std::io::sink(),LEN)?;
+        assert_eq!(actual.size,LEN);assert_eq!(actual.digest,expected);
+        let peak=peak_bytes.load(Ordering::Relaxed);let files=peak_large_files.load(Ordering::Relaxed);
+        assert!(peak>0&&peak<=LEN&&files==1,"observed extra full spool: peak={peak},files={files}");
+        println!("DIRECT-512-PULL wire={} logical={} peak-private={} max-large-files={}",obs.identity.size,LEN,peak,files);
+        Ok(())
+    }
+
 }

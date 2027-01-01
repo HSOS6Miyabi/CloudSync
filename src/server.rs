@@ -332,7 +332,8 @@ pub struct Server{
     dav:DavHandler,
     dav_locks:Box<MemLs>,
     manifests:Arc<Mutex<HashMap<String,Manifest>>>,
-    upload_manifests:Arc<Mutex<HashMap<String,Arc<Upload>>>>,
+    upload_manifests:Arc<Mutex<HashMap<String,(String,i64,Arc<Upload>)>>>,
+    upload_state:Option<Arc<server_upload_state::UploadState>>,
     sketch:Arc<Mutex<Option<crate::sketch::SketchCache>>>,
     storage:Arc<crate::storage::Policy>,
     history_list_plan:crate::storage::HistoryListPlan,
@@ -451,6 +452,7 @@ fn expired_upload_description(raw:&[u8],id:&str)->Result<()>{
         &&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"upload description identity differs");
     Ok(())
 }
+#[cfg(test)]
 fn qualify_expired_upload_description(w:&Workspace,path:&Path,id:&str,seconds:u64)->Result<()>{
     use std::io::Read;
     let expected=format!("upload-{id}.json");
@@ -927,21 +929,20 @@ fn shared_full_refresh_preserves_owner_expired_uploads(){
     let (expired,data,info)=prepare("item.bin",b"ordinary uncommitted expired bytes",b"fixture expired upload");
     let (fresh,fresh_data,fresh_info)=prepare("neighbor.bin",b"ordinary uncommitted fresh bytes",b"fixture fresh upload");
     let aged=SystemTime::now().checked_sub(Duration::from_secs(2*86400)).unwrap();
-    for path in [&data,&info]{
-        assert!(path.parent()==Some(owner.w.work.as_path()));
-        let m=fs::symlink_metadata(path).unwrap();assert!(m.is_file()&&!m.file_type().is_symlink());
-        OpenOptions::new().write(true).open(path).unwrap().set_times(FileTimes::new().set_modified(aged)).unwrap();
-    }
+    assert!(data.parent()==Some(owner.w.work.as_path()));
+    let m=fs::symlink_metadata(&data).unwrap();assert!(m.is_file()&&!m.file_type().is_symlink());
+    OpenOptions::new().write(true).open(&data).unwrap().set_times(FileTimes::new().set_modified(aged)).unwrap();
+    info.set_modified(aged).unwrap();
     let threshold=policy.staging_days*86400;
-    assert!(crate::storage::old_enough(&data,threshold)&&crate::storage::old_enough(&info,threshold));
-    assert!(!crate::storage::old_enough(&fresh_data,threshold)&&!crate::storage::old_enough(&fresh_info,threshold));
-    let aged_bytes=(fs::read(&data).unwrap(),fs::read(&info).unwrap());
-    let fresh_bytes=(fs::read(&fresh_data).unwrap(),fs::read(&fresh_info).unwrap());
+    assert!(crate::storage::old_enough(&data,threshold)&&info.old_enough(threshold));
+    assert!(!crate::storage::old_enough(&fresh_data,threshold)&&!fresh_info.old_enough(threshold));
+    let aged_bytes=(fs::read(&data).unwrap(),info.read().unwrap());
+    let fresh_bytes=(fs::read(&fresh_data).unwrap(),fresh_info.read().unwrap());
     let verify_common=||{
         assert_eq!(fs::read(root.join("item.bin")).unwrap(),old);
         assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),neighbor);
         assert_eq!(fs::read(&fresh_data).unwrap(),fresh_bytes.0);
-        assert_eq!(fs::read(&fresh_info).unwrap(),fresh_bytes.1);
+        assert_eq!(fresh_info.read().unwrap(),fresh_bytes.1);
         let db=owner.db.lock().unwrap();assert!(db.pending().unwrap().is_none());
         assert!(db.receipt(&expired).unwrap().is_none()&&db.receipt(&fresh).unwrap().is_none());
         assert!(crate::storage::list(&db,None,None,16).unwrap().is_empty());
@@ -949,7 +950,7 @@ fn shared_full_refresh_preserves_owner_expired_uploads(){
     };
     let verify_expired=||{
         assert_eq!(fs::read(&data).unwrap(),aged_bytes.0);
-        assert_eq!(fs::read(&info).unwrap(),aged_bytes.1);
+        assert_eq!(info.read().unwrap(),aged_bytes.1);
         assert!(owner.upload_manifests.lock().unwrap().contains_key(&expired.id));
         verify_common();
     };
@@ -961,7 +962,7 @@ fn shared_full_refresh_preserves_owner_expired_uploads(){
     drop(shared);
     owner.refresh(true).unwrap();
     assert!(matches!(fs::symlink_metadata(&data),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
-    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert!(!info.exists());
     assert!(!owner.upload_manifests.lock().unwrap().contains_key(&expired.id));
     verify_common();
 }
@@ -996,7 +997,7 @@ fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_remov
         let info=server.upload_info(&mutation.id).unwrap();
         verify_manifest(&data,&upload.manifest).unwrap();
         OpenOptions::new().write(true).open(&data).unwrap().sync_all().unwrap();
-        assert!(crate::storage::old_enough(&data,0)&&crate::storage::old_enough(&info,0));
+        assert!(crate::storage::old_enough(&data,0)&&info.old_enough(0));
         (mutation,data,info)
     };
     let new_bytes=b"ordinary complete replacement from staged upload";
@@ -1015,13 +1016,13 @@ fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_remov
         db.prepare(&pending).unwrap();
     }
     assert_eq!(server.db.lock().unwrap().pending().unwrap().unwrap().mutation.unwrap().id,mutation.id);
-    let old_info=fs::read(&info).unwrap();
+    let old_info=info.read().unwrap();
     let old_data=fs::read(&data).unwrap();
     assert!(server.upload_manifests.lock().unwrap().contains_key(&mutation.id));
     // Call the exact normal per-upload cleanup implementation after the
     // stale scan and commit interleaving. Pending data/info/cache must stay.
     server.cleanup_expired_upload(&mutation.id,0).unwrap();
-    assert_eq!(fs::read(&info).unwrap(),old_info);
+    assert_eq!(info.read().unwrap(),old_info);
     assert_eq!(fs::read(&data).unwrap(),old_data);
     assert!(server.upload_manifests.lock().unwrap().contains_key(&mutation.id));
     assert!(server.db.lock().unwrap().receipt(&mutation).unwrap().is_none());
@@ -1043,14 +1044,33 @@ fn expired_upload_cleanup_rechecks_pending_after_upload_lock_before_expiry_remov
 
 // Only the unpublished same-parent temporary file belongs to this attempt.
 // Never replace or clean an existing final description on error.
-fn publish_upload_description(work:&Path,info:&Path,write:impl FnOnce(&mut File)->Result<()>)->Result<()>{
-    ensure!(info.parent()==Some(work),"upload description parent differs");
-    let mut temp=tempfile::Builder::new().prefix("meta-").tempfile_in(work)?;
-    write(temp.as_file_mut())?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(info).map_err(|e|e.error)?;
-    sync_dir(work)?;
-    Ok(())
+#[cfg(test)]
+struct UploadInfoFixture{state:Arc<server_upload_state::UploadState>,id:String}
+#[cfg(test)]
+impl UploadInfoFixture{
+    fn exists(&self)->bool{self.state.get(&self.id).expect("fixture metadata lookup").is_some()}
+    fn read(&self)->Result<Vec<u8>>{
+        Ok(self.state.fixture_connection()?.query_row("SELECT descriptor FROM server_upload_intents WHERE id=?1",[&self.id],|r|r.get(0))?)
+    }
+    fn create(&self,raw:&[u8])->Result<()>{
+        // Tests deliberately inject malformed JSON and wrong IDs as well.
+        // Actual application reads must never trust those rows.
+        let touched=i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs())?;
+        self.state.fixture_connection()?.execute("INSERT INTO server_upload_intents(id,descriptor,digest,touched) VALUES (?1,?2,?3,?4)",
+            (&self.id,raw,digest(raw),touched))?;Ok(())
+    }
+    fn old_enough(&self,seconds:u64)->bool{
+        self.state.get(&self.id).ok().flatten().is_some_and(|meta|
+            server_upload_state::UploadState::is_expired(&meta,seconds).unwrap_or(false))
+    }
+    fn set_modified(&self,time:std::time::SystemTime)->Result<()>{
+        let touched=i64::try_from(time.duration_since(std::time::UNIX_EPOCH)?.as_secs())?;
+        ensure!(self.state.fixture_connection()?.execute("UPDATE server_upload_intents SET touched=?2 WHERE id=?1",(&self.id,touched))?==1,"fixture metadata disappeared");Ok(())
+    }
+}
+#[cfg(test)]
+fn publish_upload_description(_work:&Path,info:&UploadInfoFixture,write:impl FnOnce(&mut Vec<u8>)->Result<()>)->Result<()>{
+    let mut raw=Vec::new();write(&mut raw)?;info.create(&raw)
 }
 impl Server{
     pub fn open(root:&Path,state:&Path,token:String)->Result<Self>{Self::open_with_policy(root,state,token,crate::storage::Policy::default())}
@@ -1075,6 +1095,7 @@ impl Server{
         ensure!(token.len()>=16,"token must contain at least 16 characters");
         let startup=std::time::Instant::now();
         let w=if shared_workspace{Workspace::open_shared(root,state).context(crate::index::SharedIndexUnavailable)?}else{Workspace::open(root,state)?};
+        let upload_state=if shared_workspace{None}else{Some(Arc::new(server_upload_state::UploadState::open(&w)?))};
         let path=w.state.join("index.db");
         let (db,shared_index,shared_sidecars,wps_memory,startup_observer)=if wps_memory_mode{
             let (db,view)=WpsMemoryView::open(&w,retry).context(crate::index::SharedIndexUnavailable)?;
@@ -1110,7 +1131,7 @@ impl Server{
         let (notice,_)=watch::channel(db.seq()?);
         let dav_locks=MemLs::new();
         let dav=DavHandler::builder().filesystem(Box::new(crate::davfs::WorkspaceFs::new(w.clone()))).locksystem(dav_locks.clone()).strip_prefix("/dav").hide_symlinks(true).build_handler();
-        Ok(Self{w,shared_workspace,shared_index,shared_sidecars:Arc::new(shared_sidecars),wps_memory,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
+        Ok(Self{w,shared_workspace,shared_index,shared_sidecars:Arc::new(shared_sidecars),wps_memory,document_indexer:None,wps_media:None,managed_preview:None,managed_thumbnail_budget:None,db:Arc::new(Mutex::new(db)),token:Arc::new(token),notice,writes:Arc::new(AsyncMutex::new(())),uploads:Arc::new((0..128).map(|_|RwLock::new(())).collect()),dav,dav_locks,manifests:Default::default(),upload_manifests:Default::default(),upload_state,sketch:Default::default(),storage:Arc::new(storage),history_list_plan,staging_gate:Arc::new(Mutex::new(())),startup_observer:Arc::new(Mutex::new(startup_observer))})
     }
     pub(crate) fn read_index<T>(&self,read:impl FnOnce(&Index)->Result<T>)->Result<T>{
         let db=self.db.lock().unwrap();
@@ -1338,8 +1359,11 @@ impl Server{
         if let Some(m)=self.manifests.lock().unwrap().get(hash).cloned(){return Ok(m);}
         let persisted=self.read_index(|db|crate::catalog::manifest_for(&db.db,hash))?;
         let m=if let Some(m)=persisted{m}else{
-            let file=File::open(self.w.path(path)?)?;
-            let m=manifest(cloudsync_transfer_io::file::input(&file)?)?;
+            let physical=self.w.path(path)?;
+            let m=match crate::links::read_symlink_strm_for_rel(&self.w.root,path)?{
+                Some((_,_,entry))=>Manifest::for_link(&entry),
+                None=>manifest(cloudsync_transfer_io::file::input(&File::open(physical)?)?)?,
+            };
             ensure!(m.hash==hash&&m.size==e.size,"file changed");
             if !self.shared_workspace{crate::catalog::store(&self.db.lock().unwrap().db,std::slice::from_ref(&m))?;}m
         };
@@ -1361,7 +1385,14 @@ impl Server{
         Ok(old)
     }
     fn upload_path(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}")))}
-    fn upload_info(&self,id:&str)->Result<std::path::PathBuf>{ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("upload-{id}.json")))}
+    fn upload_state(&self)->Result<&server_upload_state::UploadState>{
+        self.upload_state.as_deref().context("shared server cannot mutate upload authority")
+    }
+    #[cfg(test)]
+    fn upload_info(&self,id:&str)->Result<UploadInfoFixture>{
+        ensure!(valid_hash(id),"invalid upload ID");
+        Ok(UploadInfoFixture{state:self.upload_state.as_ref().context("fixture upload state absent")?.clone(),id:id.to_owned()})
+    }
     fn upload_publish_path(&self,id:&str)->Result<std::path::PathBuf>{
         ensure!(valid_hash(id),"invalid upload ID");Ok(self.w.work.join(format!("publish-{id}")))
     }
@@ -1393,51 +1424,71 @@ impl Server{
         let n=u8::from_str_radix(&id[..2],16)? as usize;
         Ok(&self.uploads[n%self.uploads.len()])
     }
-    fn remember_upload(&self,u:Arc<Upload>){
+    fn remember_upload(&self,u:Arc<Upload>,digest:String,data_version:i64){
         let mut cache=self.upload_manifests.lock().unwrap();
-        let chunks:usize=cache.values().map(|v|v.manifest.chunks.len()).sum();
+        let chunks:usize=cache.values().map(|(_,_,v)|v.manifest.chunks.len()).sum();
         if cache.len()>=128||chunks.saturating_add(u.manifest.chunks.len())>262144{cache.clear();}
-        if u.manifest.chunks.len()<=262144{cache.insert(u.mutation.id.clone(),u);}
+        if u.manifest.chunks.len()<=262144{cache.insert(u.mutation.id.clone(),(digest,data_version,u));}
     }
-    fn load_upload(&self,id:&str)->Result<Arc<Upload>>{
-        if let Some(u)=self.upload_manifests.lock().unwrap().get(id).cloned(){return Ok(u);}
-        let u:Arc<Upload>=Arc::new(serde_json::from_reader(File::open(self.upload_info(id)?)?)?);
-        ensure!(u.mutation.id==id&&u.manifest.valid()&&u.manifest.entry().same(&u.mutation.entry),"invalid stored upload");
-        self.remember_upload(u.clone());Ok(u)
+    fn load_upload(&self,id:&str)->Result<(Arc<Upload>,server_upload_state::Metadata)>{
+        let state=self.upload_state()?;
+        let meta=state.get(id)?.context("upload stage description absent; retain")?;
+        ensure!(meta.ready&&meta.owner.is_some(),"upload stage binding not ready; retain");
+        if let Some((digest,version,u))=self.upload_manifests.lock().unwrap().get(id).cloned(){
+            ensure!(digest==meta.digest,"cached upload generation changed; retain");
+            if version==meta.data_version{return Ok((u,meta))}
+        }
+        let raw=state.raw(id,&meta.digest)?;
+        let u:Arc<Upload>=Arc::new(serde_json::from_slice(&raw)?);
+        self.remember_upload(u.clone(),meta.digest.clone(),meta.data_version);Ok((u,meta))
     }
     fn cleanup_uploads(&self)->Result<()>{
-        let pending=self.db.lock().unwrap().pending()?;
         let seconds=self.storage.staging_days*86400;
-        for e in fs::read_dir(&self.w.work)?{
-            let e=e?;let name=e.file_name();let Some(name)=name.to_str()else{continue;};
-            let Some(id)=name.strip_prefix("upload-").and_then(|v|v.strip_suffix(".json"))else{continue;};
-            if !valid_hash(id){continue;}
-            if pending.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){continue;}
-            self.cleanup_expired_upload(id,seconds)?;
+        let state=self.upload_state()?;
+        let cutoff=server_upload_state::UploadState::expiry_cutoff(seconds)?;
+        let mut after=(i64::MIN,String::new());
+        loop{
+            let page=state.expired_page(cutoff,&after)?;
+            if page.is_empty(){break}
+            for (touched,id) in page{
+                if valid_hash(&id){self.cleanup_expired_upload(&id,seconds)?;}else{eprintln!("Invalid Server upload metadata ID retained");}
+                after=(touched,id);
+            }
         }
         Ok(())
     }
     fn cleanup_expired_upload(&self,id:&str,seconds:u64)->Result<()>{
         let _upload=self.upload_lock(id)?.write().unwrap();
-        // The initial scan's pending snapshot can be stale after waiting for
-        // a commit holding this upload lock. Recheck the durable journal under
-        // the same upload -> DB lock order as prepare/commit/chunk handlers.
-        // A failed commit may retain its pending stage for recovery.
-        if self.db.lock().unwrap().pending()?.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){
-            return Ok(());
+        let state=self.upload_state()?;
+        let Some(meta)=state.get(id)? else{return Ok(())};
+        if !server_upload_state::UploadState::is_expired(&meta,seconds)?{return Ok(())}
+        // Malformed/foreign DB evidence never gives deletion authority.
+        if state.raw(id,&meta.digest).is_err(){return Ok(())}
+        let data=self.upload_path(id)?;
+        {
+            let db=self.db.lock().unwrap();
+            if db.pending()?.as_ref().is_some_and(|p|p.mutation.as_ref().is_some_and(|m|m.id==id)){return Ok(())}
+            #[cfg(windows)]
+            if db.server_create_receipt(id)?{
+                // Native move consumed the exact stage. Never unlink a
+                // subsequent generation, even if its contents match.
+                if committed_stage_presence(&self.w,&data).is_ok_and(|exists|!exists){state.clear(id,&meta.digest)?;}
+                return Ok(())
+            }
         }
-        // A retained or unqualified publish candidate protects the original
-        // upload even after competing-writer recovery clears the pending row.
-        if self.require_no_upload_publish_candidate(id).is_err(){return Ok(());}
-        let info=self.upload_info(id)?;let data=self.upload_path(id)?;
-        // Name absence must be qualified without following links. An existing
-        // unsupported stage object is not an absent upload, regardless of age.
-        if qualify_expired_upload_description(&self.w,&info,id,seconds).is_ok()
-            &&expired_upload_cleanup(
-            committed_stage_presence(&self.w,&data),||crate::storage::old_enough(&data,seconds),
-            ||fs::remove_file(&data),||fs::remove_file(&info)){
-            self.upload_manifests.lock().unwrap().remove(id);
-        }
+        if self.require_no_upload_publish_candidate(id).is_err(){return Ok(())}
+        let clear=match committed_stage_presence(&self.w,&data){
+            Ok(false)=>true,
+            Ok(true) if crate::storage::old_enough(&data,seconds)=>{
+                match &meta.owner{
+                    Some(owner)=>server_upload_state::remove_owned_stage(&self.w,&data,owner).is_ok()
+                        &&committed_stage_presence(&self.w,&data).is_ok_and(|exists|!exists),
+                    None=>false,
+                }
+            },
+            _=>false,
+        };
+        if clear{state.clear(id,&meta.digest)?;self.upload_manifests.lock().unwrap().remove(id);}
         Ok(())
     }
     // A competing commit can complete after validate_mutation releases db.
@@ -1469,24 +1520,22 @@ impl Server{
         crate::storage::check_live(&db,&self.storage,old.size,u.manifest.size)?;drop(db);
         let reservation=self.staging_gate.lock().unwrap();
         let stage=self.upload_path(&u.mutation.id)?;
-        let info=self.upload_info(&u.mutation.id)?;
-        let known=committed_stage_presence(&self.w,&info)?;
+        let state=self.upload_state()?;
+        let prior=state.get(&u.mutation.id)?;
         let present=committed_stage_presence(&self.w,&stage)?;
-        // Normal prepare publishes the exact description before stage creation.
-        // A stage without that description cannot be adopted by a later request.
-        ensure!(!present||known,"upload stage has no qualified description; retained");
-        if known{
-            let prior:Upload=serde_json::from_reader(File::open(&info)?)?;
-            ensure!(serde_json::to_vec(&prior)?==serde_json::to_vec(&u)?,"upload identity reused");
-        }
-        // Reserve from the same held ordinary stage whose size we will change.
+        // An unbound stage is not owned simply because a matching name or
+        // previous descriptor exists. Preserve it after crash before bind.
+        ensure!(present==prior.as_ref().is_some_and(|m|m.owner.is_some()),
+            "upload stage absent or lacks durable binding; retained");
         let existing=if present{Some(ScopedUploadStage::open(&self.w,&stage,true,false)?)}else{None};
+        if let Some(f)=&existing{prior.as_ref().and_then(|m|m.owner.as_ref()).context("missing stage binding")?.verify(&f.file)?;}
         let previous=match &existing{Some(f)=>f.file.metadata()?.len(),None=>0};
         crate::storage::check_stage(&self.w,&self.storage,previous,u.manifest.size)?;
-        if !known{
-            publish_upload_description(&self.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
-        }
+        let meta=state.reserve(&u)?;
         let mut stage=match existing{Some(f)=>f,None=>ScopedUploadStage::open(&self.w,&stage,true,true)?};
+        let owner=server_upload_state::StageOwner::from_handle(&stage.file)?;
+        if meta.owner.is_none(){state.bind(&u.mutation.id,&meta.digest,&owner)?;}
+        else{ensure!(meta.owner.as_ref()==Some(&owner),"upload stage generation changed; retain");}
         stage.verify(&self.w)?;stage.file.set_len(u.manifest.size)?;drop(reservation);
         let f=&mut stage.file;
         let mut reused=HashMap::new();
@@ -1511,14 +1560,15 @@ impl Server{
             missing.push(i);
         }
         f.set_len(u.manifest.size)?;f.sync_all()?;stage.verify(&self.w)?;sync_dir(&self.w.work)?;
-        self.remember_upload(Arc::new(u));
+        owner.verify(&stage.file)?;
+        state.ready(&u.mutation.id,&meta.digest,&owner)?;
+        self.remember_upload(Arc::new(u),meta.digest,meta.data_version);
         Ok(Missing{missing,committed:None})
     }
     fn accept_chunk(&self,id:&str,index:usize,body:&[u8],compressed:bool)->Result<()>{
         self.w.require_exclusive_owner()?;
         let _upload=self.upload_lock(id)?.read().unwrap();
-        ensure!(committed_stage_presence(&self.w,&self.upload_info(id)?)?,"upload stage description absent; retain");
-        let u=self.load_upload(id)?;
+        let (u,meta)=self.load_upload(id)?;
         {
             let db=self.db.lock().unwrap();
             let pending=db.pending()?.is_some_and(|p|p.mutation.is_some_and(|m|m.id==id));
@@ -1531,9 +1581,12 @@ impl Server{
         let mut stage=ScopedUploadStage::open(&self.w,&self.upload_path(id)?,false,false)?;
         ensure!(stage.file.metadata()?.len()==u.manifest.size,"upload stage length changed; retain");
         stage.verify(&self.w)?;
+        let owner=meta.owner.as_ref().context("upload stage binding missing")?;
+        owner.verify(&stage.file)?;
         write_chunk(&mut stage.file,c,&data)?;
         ensure!(stage.file.metadata()?.len()==u.manifest.size,"upload stage length changed; retain");
-        stage.verify(&self.w)
+        stage.verify(&self.w)?;owner.verify(&stage.file)?;
+        self.upload_state()?.touch(id,&meta.digest)
     }
     fn restore_target(&self,q:&RestoreQuery)->Result<String>{
         self.w.verify()?;
@@ -1579,10 +1632,44 @@ impl Server{
         if let Some(e)=db.receipt(&m)?{return Ok(e);}
         let old=self.validate_mutation(&m,&db)?;
         crate::storage::check_live(&db,&self.storage,old.size,m.entry.size)?;
+        #[cfg(windows)]
+        if m.entry.kind=="file"&&!old.exists(){
+            let (u,meta)=self.load_upload(&m.id)?;
+            ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
+            self.require_no_upload_publish_candidate(&m.id)?;
+            let source=self.upload_path(&m.id)?;
+            let stage=ScopedUploadStage::open(&self.w,&source,true,false)?;
+            meta.owner.as_ref().context("upload stage binding missing")?.verify(&stage.file)?;
+            stage.file.sync_all()?;stage.verify(&self.w)?;drop(stage);
+            let p=Pending{apply:Apply{path:m.path.clone(),old:old.clone(),new:m.entry.clone(),
+                stage:format!("single-stage-v2-{}",m.id),backup:String::new()},mutation:Some(m.clone())};
+            let intent=server_single_stage::prepare_new_create(&self.w,&p,&u.manifest,meta.owner.as_ref())?;
+            crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
+            db.prepare_server_create(&p,&intent)?;
+            server_single_stage::apply_new_create(&self.w,&p,&intent)?;
+            let entry=db.finish(&p,self.w.inspect(&m.path,None,true)?,&self.w)?;
+            // The single stage inode was consumed. Never unlink a pathname
+            // which a different process may have subsequently recreated.
+            if committed_stage_presence(&self.w,&source).is_ok_and(|exists|!exists){
+                let _=self.upload_state()?.clear(&m.id,&meta.digest);
+            }
+            self.upload_manifests.lock().unwrap().remove(&m.id);
+            self.notice.send_replace(db.seq()?);
+            return Ok(entry.wire())
+        }
+        // The no-extra-copy issuance gate is deliberately not a default
+        // product regression for existing unqualified replacement routes.
+        // A release claiming all Server mutations are v2 must enforce it.
+        if m.entry.kind=="file"&&std::env::var_os("CLOUDSYNC_SERVER_REQUIRE_SINGLE_STAGE_V2").is_some(){
+            anyhow::bail!("Server single-stage replacement/this platform not yet qualified; preserve previous version and original upload");
+        }
         let stage=if m.entry.kind=="file"{
-            let u=self.load_upload(&m.id)?;
+            let (u,meta)=self.load_upload(&m.id)?;
             ensure!(serde_json::to_vec(&m)?==serde_json::to_vec(&u.mutation)?,"upload differs from mutation");
             let path=self.upload_path(&m.id)?;
+            let held=ScopedUploadStage::open(&self.w,&path,true,false)?;
+            meta.owner.as_ref().context("upload stage binding missing")?.verify(&held.file)?;
+            held.verify(&self.w)?;drop(held);
             verify_manifest(&path,&u.manifest)?;
             OpenOptions::new().write(true).open(&path)?.sync_all()?;
             crate::catalog::store(&db.db,std::slice::from_ref(&u.manifest))?;
@@ -1598,7 +1685,7 @@ impl Server{
         }else{self.w.apply(&p.apply)?;}
         #[cfg(not(windows))]
         self.w.apply(&p.apply)?;
-        let e=db.finish(&p,self.w.inspect(&m.path,None,true)?,&self.w)?;
+        let e=db.finish(&p,self.w.inspect_apply_destination(&p.apply)?,&self.w)?;
         if !stage.is_empty(){
             let candidate=self.w.work.join(&stage);
             // A lost cleanup leaves the candidate and original descriptor
@@ -1606,15 +1693,20 @@ impl Server{
             let candidate_cleared=match committed_stage_presence(&self.w,&candidate){
                 Ok(false)=>true,Ok(true)=>fs::remove_file(&candidate).is_ok(),Err(_)=>false,
             };
-            let data=self.upload_path(&m.id)?;let info=self.upload_info(&m.id)?;
-            // Same validated upload id and existing upload lock. A failed
-            // data removal must not lose the descriptor used by expiry scan.
-            if candidate_cleared{let _=committed_upload_cleanup(committed_stage_presence(&self.w,&data),
-                ||fs::remove_file(&data),||{
-                    match committed_stage_presence(&self.w,&info){
-                        Ok(true)=>fs::remove_file(&info),Ok(false)=>Ok(()),Err(e)=>Err(e)
-                    }
-                });}
+            let data=self.upload_path(&m.id)?;
+            // Data cleanup cannot infer durable ownership from a pathname.
+            if candidate_cleared{
+                if let Ok(Some(meta))=self.upload_state()?.get(&m.id){
+                    let cleared=match committed_stage_presence(&self.w,&data){
+                        Ok(false)=>true,
+                        Ok(true)=>meta.owner.as_ref().is_some_and(|owner|
+                            server_upload_state::remove_owned_stage(&self.w,&data,owner).is_ok())
+                            &&committed_stage_presence(&self.w,&data).is_ok_and(|exists|!exists),
+                        Err(_)=>false,
+                    };
+                    if cleared{let _=self.upload_state()?.clear(&m.id,&meta.digest);}
+                }
+            }
             // Keep the existing committed cache-release/receipt behavior.
             self.upload_manifests.lock().unwrap().remove(&m.id);
         }
@@ -1719,7 +1811,14 @@ async fn chunk(State(s):State<Server>,Query(q):Query<ChunkQuery>,headers:HeaderM
         ensure!(q.len>0&&q.len as usize<=MAX_CHUNK&&valid_hash(&q.chunk_hash),"invalid chunk range");
         let (path,e)=s.read_index(|db|db.resolve_file(&q.path,&q.hash,q.object_id.as_deref()))?;
         ensure!(q.offset.checked_add(q.len as u64).is_some_and(|n|n<=e.size),"version unavailable");
-        let b=read_chunk(&mut File::open(s.w.path(&path)?)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?;
+        let physical=s.w.path(&path)?;
+        let b=match crate::links::read_symlink_strm_for_rel(&s.w.root,&path)?{
+            Some((_,text,entry))=>{
+                ensure!(entry.same(&e)&&q.offset==0&&q.len as u64==entry.size&&entry.hash==q.chunk_hash,"link changed or invalid chunk");
+                text
+            }
+            None=>read_chunk(&mut File::open(physical)?,&Chunk{offset:q.offset,len:q.len,hash:q.chunk_hash})?,
+        };
         if compress&&b.len()>=1024{
             let z=zstd::bulk::compress(&b,1)?;
             if z.len()+64<b.len(){return Ok((z,true));}
@@ -2120,7 +2219,7 @@ fn upload_description_private_write_failure_preserves_owned_resume_and_existing_
         Err(Error::new(ErrorKind::Interrupted,"synthetic metadata write failure").into())
     }).unwrap_err();
     assert_eq!(error.downcast_ref::<Error>().unwrap().kind(),ErrorKind::Interrupted);
-    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==ErrorKind::NotFound));
+    assert!(!info.exists());
     assert_eq!(private_temp_count(),prior);
     assert_eq!(fs::read(root.join("item.bin")).unwrap(),old);
     assert!(!owner.upload_path(&change.id).unwrap().exists());
@@ -2128,15 +2227,15 @@ fn upload_description_private_write_failure_preserves_owned_resume_and_existing_
         assert!(db.pending().unwrap().is_none());assert!(db.receipt(&change).unwrap().is_none());}
     let first=owner.prepare_upload(u.clone()).unwrap();
     assert!(first.committed.is_none());
-    let saved=fs::read(&info).unwrap();assert_eq!(saved,serde_json::to_vec(&u).unwrap());
+    let saved=info.read().unwrap();assert_eq!(saved,serde_json::to_vec(&u).unwrap());
     // Even direct helper use cannot overwrite this actual existing descriptor.
     assert!(publish_upload_description(&owner.w.work,&info,|f|{
         f.write_all(b"ordinary different fixture")?;Ok(())
     }).is_err());
-    assert_eq!(fs::read(&info).unwrap(),saved);assert_eq!(private_temp_count(),prior);
+    assert_eq!(info.read().unwrap(),saved);assert_eq!(private_temp_count(),prior);
     let again=owner.prepare_upload(u.clone()).unwrap();
     assert!(again.committed.is_none());assert_eq!(again.missing,first.missing);
-    assert_eq!(fs::read(&info).unwrap(),saved);
+    assert_eq!(info.read().unwrap(),saved);
     for i in again.missing{
         let c=&manifest.chunks[i];owner.accept_chunk(&change.id,i,&new[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();
     }
@@ -2167,7 +2266,7 @@ fn independent_upload_publish_fault_windows_retain_original_and_refuse_replay(){
         let u=Upload{mutation:m.clone(),manifest};let missing=server.prepare_upload(u.clone()).unwrap();
         for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false).unwrap();}
         let original=server.upload_path(&m.id).unwrap();let candidate=server.upload_publish_path(&m.id).unwrap();
-        let description=server.upload_info(&m.id).unwrap();let info=fs::read(&description).unwrap();
+        let description=server.upload_info(&m.id).unwrap();let info=description.read().unwrap();
         let original_id=file_key(&original,&fs::metadata(&original).unwrap());assert!(!original_id.is_empty());
         if quota_only{
             assert!(server.commit_mutation(m.clone()).is_err());
@@ -2212,7 +2311,7 @@ fn independent_upload_publish_fault_windows_retain_original_and_refuse_replay(){
         }
         assert!(server.prepare_upload(u.clone()).is_err());assert!(server.accept_chunk(&m.id,0,desired,false).is_err());
         server.cleanup_expired_upload(&m.id,0).unwrap();
-        assert_eq!(fs::read(&original).unwrap(),desired);assert_eq!(fs::read(&description).unwrap(),info);
+        assert_eq!(fs::read(&original).unwrap(),desired);assert_eq!(description.read().unwrap(),info);
         assert_eq!(fs::read(&candidate).unwrap(),b"edited");assert_eq!(fs::read(root.join("neighbor.bin")).unwrap(),b"neighbor");
         assert_eq!(file_key(&original,&fs::metadata(&original).unwrap()),original_id);
     }
@@ -2257,7 +2356,7 @@ fn committed_upload_cleanup_keeps_description_until_data_is_cleared(){
     let result=owner.commit_mutation(change.clone()).unwrap();
     let data=owner.upload_path(&change.id).unwrap();let info=owner.upload_info(&change.id).unwrap();
     assert!(matches!(fs::symlink_metadata(&data),Err(e) if e.kind()==ErrorKind::NotFound));
-    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==ErrorKind::NotFound));
+    assert!(!info.exists());
     assert_eq!(owner.commit_mutation(change.clone()).unwrap(),result);
     assert_eq!(fs::read(root.join("item.bin")).unwrap(),new);
     let db=owner.db.lock().unwrap();assert_eq!(db.seq().unwrap(),seq0+1);assert!(db.pending().unwrap().is_none());
@@ -2517,11 +2616,11 @@ fn ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write()->Res
     // Model an ordinary interruption after the description was durably
     // published but before the first stage file was created. No foreign path.
     publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
-    let description=fs::read(&info)?;
+    let description=info.read()?;
     assert!(!stage.exists());
     let initial=server.prepare_upload(u.clone())?;
     assert_eq!(initial.missing,vec![0,1]);assert!(initial.committed.is_none());
-    assert_eq!(fs::read(&info)?,description);
+    assert_eq!(info.read()?,description);
     let identity=file_key(&stage,&fs::metadata(&stage)?);
     assert!(!identity.is_empty());
     server.accept_chunk(id,0,a,false)?;
@@ -2536,7 +2635,7 @@ fn ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write()->Res
     assert!(server.accept_chunk(id,1,b,false).is_err());
     assert_eq!(fs::read(&stage)?,prior);
     assert_eq!(file_key(&stage,&fs::metadata(&stage)?),identity);
-    assert_eq!(fs::read(&info)?,description);
+    assert_eq!(info.read()?,description);
     let resumed=server.prepare_upload(u.clone())?;
     assert_eq!(resumed.missing,vec![1]);assert!(resumed.committed.is_none());
     let resized=fs::read(&stage)?;
@@ -2547,7 +2646,7 @@ fn ordinary_upload_stage_interrupted_size_resumes_without_bad_chunk_write()->Res
     assert!(server.accept_chunk(id,1,&wrong,false).is_err());
     assert_eq!(fs::read(&stage)?,resized);
     assert_eq!(file_key(&stage,&fs::metadata(&stage)?),identity);
-    assert_eq!(fs::read(&info)?,description);
+    assert_eq!(info.read()?,description);
     server.accept_chunk(id,1,b,false)?;
     assert_eq!(fs::read(&stage)?,data);
     assert!(server.prepare_upload(u.clone())?.missing.is_empty());
@@ -2589,7 +2688,7 @@ fn ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_e
         }
         let original=server.upload_path(&mutation.id)?;let info=server.upload_info(&mutation.id)?;
         verify_manifest(&original,&u.manifest)?;
-        let info_raw=fs::read(&info)?;
+        let info_raw=info.read()?;
         let original_id=file_key(&original,&fs::metadata(&original)?);
         assert!(!original_id.is_empty());
         let stage_name=if independent{
@@ -2612,7 +2711,7 @@ fn ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_e
             assert_eq!(fs::read(&original)?,desired);
             assert_eq!(file_key(&original,&fs::metadata(&original)?),original_id);
             assert_eq!(fs::read(&stage)?,desired);
-            assert_eq!(fs::read(&info)?,info_raw);
+            assert_eq!(info.read()?,info_raw);
             assert_eq!(fs::read(&backup)?,b"unqualified occupied backup fixture");
             Ok(())
         };
@@ -2663,9 +2762,9 @@ fn expired_upload_cleanup_retains_malformed_or_foreign_ordinary_description()->R
         let raw=if malformed{b"{broken ordinary description".to_vec()}else{
             serde_json::to_vec(&Upload{mutation:Mutation{id:digest(b"other operation"),path:"file.bin".into(),epoch:epoch.clone(),basis:0,entry:manifest.entry()},manifest:manifest.clone()})?
         };
-        fs::write(&info,&raw)?;fs::write(&stage,b"owned unpublished bytes")?;
+        info.create(&raw)?;fs::write(&stage,b"owned unpublished bytes")?;
         server.cleanup_expired_upload(&id,0)?;
-        assert_eq!(fs::read(&info)?,raw);assert_eq!(fs::read(&stage)?,b"owned unpublished bytes");
+        assert_eq!(info.read()?,raw);assert_eq!(fs::read(&stage)?,b"owned unpublished bytes");
         assert!(server.db.lock().unwrap().pending()?.is_none());
     }
     drop(server);
@@ -2692,37 +2791,40 @@ fn expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry()->Res
     assert_eq!(missing.missing,vec![0]);
     server.accept_chunk(&u.mutation.id,0,b"owned upload bytes",false)?;
     let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
-    assert!(crate::storage::old_enough(&stage,0)&&crate::storage::old_enough(&info,0));
+    assert!(crate::storage::old_enough(&stage,0)&&info.old_enough(0));
     server.cleanup_expired_upload(&u.mutation.id,0)?;
     assert!(matches!(fs::symlink_metadata(&stage),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
-    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert!(!info.exists());
     // A positively missing stage is still eligible to clear its descriptor.
     let u=make("absent")?;
     let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
     publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
-    assert!(crate::storage::old_enough(&info,0));
+    assert!(info.old_enough(0));
     assert!(matches!(committed_stage_presence(&server.w,&stage),Ok(false)));
     server.cleanup_expired_upload(&u.mutation.id,0)?;
-    assert!(matches!(fs::symlink_metadata(&info),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+    assert!(!info.exists());
     // An unsupported object at the stage name must preserve its descriptor.
     let u=make("unknown-stage")?;
     let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
     publish_upload_description(&server.w.work,&info,|f|{serde_json::to_writer(f,&u)?;Ok(())})?;
     fs::create_dir(&stage)?;fs::write(stage.join("sentinel"),b"owned unknown stage entry")?;
-    let info_raw=fs::read(&info)?;
-    assert!(crate::storage::old_enough(&info,0)&&committed_stage_presence(&server.w,&stage).is_err());
+    let info_raw=info.read()?;
+    assert!(info.old_enough(0)&&committed_stage_presence(&server.w,&stage).is_err());
     server.cleanup_expired_upload(&u.mutation.id,0)?;
-    assert_eq!(fs::read(&info)?,info_raw);
+    assert_eq!(info.read()?,info_raw);
     assert_eq!(fs::read(stage.join("sentinel"))?,b"owned unknown stage entry");
     // An unsupported description object must not authorize data deletion.
     let u=make("unknown-info")?;
     let stage=server.upload_path(&u.mutation.id)?;let info=server.upload_info(&u.mutation.id)?;
-    fs::create_dir(&info)?;fs::write(info.join("sentinel"),b"owned unknown description entry")?;
+    // Foreign legacy sidecar names no longer authorize or block any
+    // metadata transaction; neither they nor their unknown data are removed.
+    let legacy=server.w.work.join(format!("upload-{}.json",u.mutation.id));
+    fs::create_dir(&legacy)?;fs::write(legacy.join("sentinel"),b"owned unknown description entry")?;
     fs::write(&stage,b"owned unrelated stage bytes")?;
-    assert!(committed_stage_presence(&server.w,&info).is_err());
+    assert!(!info.exists());
     server.cleanup_expired_upload(&u.mutation.id,0)?;
     assert_eq!(fs::read(&stage)?,b"owned unrelated stage bytes");
-    assert_eq!(fs::read(info.join("sentinel"))?,b"owned unknown description entry");
+    assert_eq!(fs::read(legacy.join("sentinel"))?,b"owned unknown description entry");
     #[cfg(unix)] {
         // A normal private dangling symlink fixture never names any external
         // path or existing file. Its name exists but referent does not.
@@ -2732,13 +2834,13 @@ fn expired_upload_cleanup_qualifies_ordinary_stage_presence_before_expiry()->Res
         let missing=t.path().join("never-created-owned-target");
         assert!(matches!(fs::symlink_metadata(&missing),Err(e) if e.kind()==std::io::ErrorKind::NotFound));
         std::os::unix::fs::symlink(&missing,&stage)?;
-        let info_raw=fs::read(&info)?;
-        assert!(crate::storage::old_enough(&info,0));
+        let info_raw=info.read()?;
+        assert!(info.old_enough(0));
         assert!(committed_stage_presence(&server.w,&stage).is_err());
         server.cleanup_expired_upload(&u.mutation.id,0)?;
         assert!(fs::symlink_metadata(&stage)?.file_type().is_symlink());
         assert_eq!(fs::read_link(&stage)?,missing);
-        assert_eq!(fs::read(&info)?,info_raw);
+        assert_eq!(info.read()?,info_raw);
     }
     assert_eq!(fs::read(root.join("neighbor.bin"))?,b"owned unrelated content");
     assert!(server.db.lock().unwrap().pending()?.is_none());
@@ -2774,7 +2876,7 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
     }
     let original=server.upload_path(&mutation.id)?;let info=server.upload_info(&mutation.id)?;
     let candidate=server.upload_publish_path(&mutation.id)?;
-    let info_raw=fs::read(&info)?;
+    let info_raw=info.read()?;
     let original_id=file_key(&original,&fs::metadata(&original)?);
     assert!(!original_id.is_empty());
     let ack={
@@ -2786,7 +2888,7 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
         let p=Pending{apply:Apply{path:mutation.path.clone(),old,new:mutation.entry.clone(),
             stage,backup:format!("retired-{}",new_id())},mutation:Some(mutation.clone())};
         db.prepare(&p)?;server.w.apply(&p.apply)?;
-        db.finish(&p,server.w.inspect(&mutation.path,None,true)?,&server.w)?;
+        db.finish(&p,server.w.inspect_apply_destination(&p.apply)?,&server.w)?;
         assert!(db.pending()?.is_none());assert_eq!(db.seq()?,seq+1);
         db.receipt(&mutation)?.context("owned receipt not committed")?
     };
@@ -2794,7 +2896,7 @@ fn committed_upload_receipt_reopen_retains_uncleared_stage_and_refuses_late_chun
     assert!(!candidate_id.is_empty()&&candidate_id!=original_id);
     let check_files=||->Result<()> {
         assert_eq!(fs::read(&live)?,data);assert_eq!(fs::read(&original)?,data);
-        assert_eq!(fs::read(&candidate)?,data);assert_eq!(fs::read(&info)?,info_raw);
+        assert_eq!(fs::read(&candidate)?,data);assert_eq!(info.read()?,info_raw);
         assert_eq!(file_key(&original,&fs::metadata(&original)?),original_id);
         assert_eq!(file_key(&candidate,&fs::metadata(&candidate)?),candidate_id);
         assert_eq!(file_key(&live,&fs::metadata(&live)?),candidate_id);
@@ -2843,7 +2945,7 @@ fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Resul
         let u=Upload{mutation:m.clone(),manifest};
         let missing=server.prepare_upload(u.clone())?;
         for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
-        let original=server.upload_path(&m.id)?;let info=server.upload_info(&m.id)?;let info_raw=fs::read(&info)?;
+        let original=server.upload_path(&m.id)?;let info=server.upload_info(&m.id)?;let info_raw=info.read()?;
         let _upload=server.upload_lock(&m.id)?.write().unwrap();
         let mut db=server.db.lock().unwrap();
         let stage=server.prepare_independent_upload_publish(&u)?;
@@ -2877,7 +2979,7 @@ fn ordinary_pending_history_metadata_collision_prevents_acknowledgement()->Resul
         let actual:(String,String,i64,i64)=db.db.query_row("SELECT path,entry,created,size FROM history WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         ensure!(actual==(path.to_owned(),raw,19,size),"existing history metadata changed");
         ensure!(fs::read(&live)?==desired&&fs::read(&archive)?==before&&file_key(&live,&fs::symlink_metadata(&live)?)==live_key&&file_key(&archive,&fs::symlink_metadata(&archive)?)==history_key&&fs::read(&neighbor)?==b"owned neighbor","history record changed live/archive or neighbor");
-        ensure!(fs::read(&candidate)?==desired&&fs::read(&original)?==desired&&fs::read(&info)?==info_raw,"history record changed original or candidate stage");
+        ensure!(fs::read(&candidate)?==desired&&fs::read(&original)?==desired&&info.read()?==info_raw,"history record changed original or candidate stage");
         drop(db);drop(_upload);drop(server);t.disable_cleanup(false);
     }
     Ok(())
@@ -3007,13 +3109,13 @@ fn ordinary_server_fresh_private_history_preserves_owned_old_and_collision()->Re
             let archive_id=security::identity(&archive,false)?;
             let stage=server.w.work.join(&stage_name);let stage_id=security::identity(&stage,false)?;
             let original=server.upload_path(&m.id)?;let upload_id=security::identity(&original,false)?;
-            let info=server.upload_info(&m.id)?;let info_raw=fs::read(&info)?;
+            let info=server.upload_info(&m.id)?;let info_raw=info.read()?;
             let p=Pending{apply:Apply{path:m.path.clone(),old:old.clone(),new:m.entry.clone(),stage:stage_name,backup:backup.clone()},mutation:Some(m.clone())};
             db.prepare(&p)?;let pending_raw=serde_json::to_vec(&p)?;
             ensure!(server.w.apply_fresh_server_upload(&p.apply,&m.id).is_err(),"occupied history accepted");
             ensure!(fs::read(&live)?==before&&security::identity(&live,false)?==old_id&&security::acl_fingerprint(&live)?==old_acl,"failed history changed old live object");
             ensure!(fs::read(&archive)?==b"owned occupied history sentinel"&&security::identity(&archive,false)?==archive_id&&fs::symlink_metadata(server.w.work.join(&backup)).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"failed history changed occupied archive or moved old object");
-            ensure!(fs::read(&stage)?==desired&&security::identity(&stage,false)?==stage_id&&fs::read(&original)?==desired&&security::identity(&original,false)?==upload_id&&fs::read(&info)?==info_raw,"failed history changed upload candidates");
+            ensure!(fs::read(&stage)?==desired&&security::identity(&stage,false)?==stage_id&&fs::read(&original)?==desired&&security::identity(&original,false)?==upload_id&&info.read()?==info_raw,"failed history changed upload candidates");
             ensure!(serde_json::to_vec(&db.pending()?.context("pending history missing")?)?==pending_raw&&db.seq()?==seq&&db.entry("item.bin")?==old&&db.receipt(&m)?.is_none(),"failed history changed pending baseline");
         }
         ensure!(fs::read(&neighbor)?==b"owned unrelated neighbor","history changed neighbor");
@@ -3325,7 +3427,7 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
     let missing=server.prepare_upload(u.clone())?;
     for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&payload[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
     let original=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
-    let info=server.upload_info(&m.id)?;let info_raw=fs::read(&info)?;
+    let info=server.upload_info(&m.id)?;let info_raw=info.read()?;
     let original_id=file_key(&original,&fs::symlink_metadata(&original)?);
     let held=ScopedUploadStage::open(&server.w,&original,true,false)?;
     let fingerprint=secure::acl_fingerprint_handle(&held.file)?;
@@ -3333,7 +3435,7 @@ fn ordinary_upload_fresh_owner_preserves_inherited_acl_and_existing_stage()->Res
     ensure!(ScopedUploadStage::open(&server.w,&original,true,true).is_err(),"fresh upload overwrote existing stage");
     let parallel=ScopedUploadStage::open(&server.w,&original,true,false)?;parallel.verify(&server.w)?;drop(parallel);drop(held);
     let resumed=server.prepare_upload(u.clone())?;ensure!(resumed.missing.is_empty(),"fresh upload did not resume");
-    ensure!(file_key(&original,&fs::symlink_metadata(&original)?)==original_id&&fs::read(&original)?==payload&&fs::read(&info)?==info_raw,"existing stage changed");
+    ensure!(file_key(&original,&fs::symlink_metadata(&original)?)==original_id&&fs::read(&original)?==payload&&info.read()?==info_raw,"existing stage changed");
     {
         let _upload=server.upload_lock(&m.id)?.write().unwrap();let db=server.db.lock().unwrap();
         server.prepare_independent_upload_publish(&u)?;
@@ -3394,7 +3496,7 @@ fn recovered_native_publish_receipt_retains_unqualified_candidate_and_original()
         let missing=server.prepare_upload(u.clone())?;
         for i in missing.missing{let c=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&payload[c.offset as usize..c.offset as usize+c.len as usize],false)?;}
         let original=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
-        let description=server.upload_info(&m.id)?;let info=fs::read(&description)?;
+        let description=server.upload_info(&m.id)?;let info=description.read()?;
         let original_id=file_key(&original,&fs::symlink_metadata(&original)?);
         let retained_alias=server.w.work.join("owned-retained-candidate-fixture");
         {
@@ -3440,7 +3542,7 @@ fn recovered_native_publish_receipt_retains_unqualified_candidate_and_original()
         assert_eq!(file_key(&candidate,&fs::symlink_metadata(&candidate)?),observed_stage_id);
         assert_eq!(fs::read(&original)?,payload);
         assert_eq!(file_key(&original,&fs::symlink_metadata(&original)?),original_id);
-        assert_eq!(fs::read(&description)?,info);
+        assert_eq!(description.read()?,info);
         assert_eq!(fs::read(&live)?,payload);
         assert_eq!(file_key(&live,&fs::symlink_metadata(&live)?),live_id);
         assert_eq!(fs::read(&neighbor)?,b"owned neighboring fixture");
@@ -3488,7 +3590,7 @@ fn ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change()->
     let stage=server.upload_path(&loser.mutation.id)?;let info=server.upload_info(&loser.mutation.id)?;
     let mut witness=None;
     let err=server.prepare_upload_with_basis_hook(loser.clone(),||{
-        witness=Some((file_key(&stage,&fs::symlink_metadata(&stage)?),fs::read(&stage)?,fs::read(&info)?));
+        witness=Some((file_key(&stage,&fs::symlink_metadata(&stage)?),fs::read(&stage)?,info.read()?));
         server.commit_mutation(winner.mutation.clone())?;
         Ok(())
     }).err().context("stale basis unexpectedly prepared")?;
@@ -3496,7 +3598,7 @@ fn ordinary_upload_basis_read_race_classifies_only_confirmed_revision_change()->
     let (stage_id,stage_bytes,info_bytes)=witness.context("race hook not reached")?;
     assert!(!stage_id.is_empty());
     assert_eq!(file_key(&stage,&fs::symlink_metadata(&stage)?),stage_id);
-    assert_eq!(fs::read(&stage)?,stage_bytes);assert_eq!(fs::read(&info)?,info_bytes);
+    assert_eq!(fs::read(&stage)?,stage_bytes);assert_eq!(info.read()?,info_bytes);
     assert_eq!(fs::read(&live)?,winner_bytes);
     {
         let db=server.db.lock().unwrap();
@@ -3569,5 +3671,187 @@ fn ordinary_quota_accounting_mismatch_rejects_before_reservation()->Result<()>{
     let err=crate::storage::check_stage(&owner.w,&policy,9,3).err().context("inconsistent stage usage admitted")?;
     ensure!(err.to_string()=="staging usage accounting differs; retain existing data","wrong stage guard error");
     ensure!(fs::read(&stage)?==b"12345678"&&fs::read(root.join("item.bin"))?==old&&fs::read(&neighbor)?==b"keep","fixture data changed");
+    Ok(())
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn server_v2_absent_create_commit_and_fault_recovery_never_copy_or_adopt()->Result<()>{
+    for mode in 0..4{
+        let t=tempfile::tempdir()?;
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;
+        let desired=b"owned v2 synthetic upload bytes";
+        let manifest=manifest(&desired[..])?;
+        // A whole second data candidate would exceed this exact quota.
+        let policy=crate::storage::Policy{staging_bytes:desired.len() as u64,..Default::default()};
+        let server=Server::open_with_policy(&root,&state,"single-stage-v2-fixture".into(),policy.clone())?;
+        let (old,seq,epoch)={let db=server.db.lock().unwrap();(db.entry("new.bin")?,db.seq()?,db.epoch()?)};
+        assert!(!old.exists());
+        let m=Mutation{id:digest(format!("owned v2 native upload {mode}").as_bytes()),path:"new.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+        let u=Upload{mutation:m.clone(),manifest};
+        let missing=server.prepare_upload(u.clone())?;
+        for i in missing.missing{
+            let part=&u.manifest.chunks[i];server.accept_chunk(&m.id,i,&desired[part.offset as usize..part.offset as usize+part.len as usize],false)?;
+        }
+        let original=server.upload_path(&m.id)?;
+        let candidate=server.upload_publish_path(&m.id)?;
+        let target=root.join("new.bin");
+        let physical=crate::managed_local_security::identity(&original,false)?;
+        let acl=crate::managed_local_security::acl_fingerprint(&original)?;
+        if mode==0{
+            let committed=server.commit_mutation(m.clone())?;
+            let db=server.db.lock().unwrap();
+            assert_eq!(db.receipt(&m)?,Some(committed));assert!(db.server_create_receipt(&m.id)?);
+            assert!(db.pending()?.is_none());assert_eq!(db.seq()?,seq+1);
+            assert!(!original.exists()&&!candidate.exists());
+            assert_eq!(crate::managed_local_security::identity(&target,false)?,physical);
+            assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);
+            assert_eq!(fs::read(&target)?,desired);
+            continue
+        }
+        let p=Pending{apply:Apply{path:m.path.clone(),old,new:m.entry.clone(),stage:format!("single-stage-v2-{}",m.id),backup:String::new()},mutation:Some(m.clone())};
+        let owner=server.upload_state()?.get(&u.mutation.id)?.context("fixture stage binding missing")?;
+        let intent=server_single_stage::prepare_new_create(&server.w,&p,&u.manifest,owner.owner.as_ref())?;
+        {
+            let db=server.db.lock().unwrap();
+            db.prepare_server_create(&p,&intent)?;
+            assert!(db.pending()?.is_some());assert!(db.receipt(&m)?.is_none());
+        }
+        assert!(original.exists()&&!candidate.exists());
+        if mode==2{
+            server_single_stage::apply_new_create(&server.w,&p,&intent)?;
+            assert!(!original.exists()&&!candidate.exists());
+            assert_eq!(crate::managed_local_security::identity(&target,false)?,physical);
+        }
+        if mode==3{
+            // Same bytes at a different physical generation cannot authorize
+            // a receipt or overwrite. The original upload stays present.
+            crate::managed_local_security::fixture_write_owned_file(&target,desired)?;
+            let foreign=crate::managed_local_security::identity(&target,false)?;
+            assert_ne!(foreign,physical);
+            let mut db=server.db.lock().unwrap();
+            assert!(db.recover(&server.w).is_err());
+            assert!(db.pending()?.is_some());assert!(db.receipt(&m)?.is_none());
+            assert_eq!(crate::managed_local_security::identity(&target,false)?,foreign);
+            assert_eq!(crate::managed_local_security::identity(&original,false)?,physical);
+            assert_eq!(fs::read(&original)?,desired);assert!(!candidate.exists());
+            continue
+        }
+        // Real restart from the tagged intent before move, or after
+        // the move but before receipt/index commit.
+        drop(server);
+        let reopened=Server::open_with_policy(&root,&state,"single-stage-v2-fixture".into(),policy)?;
+        let db=reopened.db.lock().unwrap();
+        assert!(db.pending()?.is_none());assert!(db.receipt(&m)?.is_some());assert!(db.server_create_receipt(&m.id)?);
+        assert_eq!(db.seq()?,seq+1);assert!(!original.exists()&&!candidate.exists());
+        assert_eq!(crate::managed_local_security::identity(&target,false)?,physical);
+        assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);
+        assert_eq!(fs::read(&target)?,desired);
+    }
+    Ok(())
+}
+
+#[cfg(all(windows,test))]
+#[test]
+fn server_v2_fresh_create_512mib_exact_quota_same_inode()->Result<()>{
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;
+    let client_source=t.path().join("synthetic-client.bin");
+    let mut file=File::create(&client_source)?;
+    let mut block=vec![0u8;1024*1024];let mut seed=0x8c44d961u32;
+    for _ in 0..512{
+        for chunk in block.chunks_exact_mut(4){
+            seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;chunk.copy_from_slice(&seed.to_le_bytes());
+        }
+        std::io::Write::write_all(&mut file,&block)?;
+    }
+    file.sync_all()?;drop(file);
+    let manifest=manifest(cloudsync_transfer_io::file::input(&File::open(&client_source)?)?)?;
+    assert_eq!(manifest.size,512*1024*1024);
+    let server=Server::open_with_policy(&root,&state,"v2-real-size-fixture".into(),
+        crate::storage::Policy{staging_bytes:manifest.size,..Default::default()})?;
+    let (old,epoch)={let db=server.db.lock().unwrap();(db.entry("new.bin")?,db.epoch()?)};
+    let m=Mutation{id:digest(b"v2 production-sized synthetic upload"),path:"new.bin".into(),epoch,basis:old.revision,entry:manifest.entry()};
+    let u=Upload{mutation:m.clone(),manifest};
+    let missing=server.prepare_upload(u.clone())?;
+    let mut client=File::open(&client_source)?;
+    for i in missing.missing{
+        let bytes=read_chunk(&mut client,&u.manifest.chunks[i])?;
+        server.accept_chunk(&m.id,i,&bytes,false)?;
+    }
+    drop(client);
+    let stage=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
+    let id=crate::managed_local_security::identity(&stage,false)?;
+    let acl=crate::managed_local_security::acl_fingerprint(&stage)?;
+    let ack=server.commit_mutation(m.clone())?;
+    assert_eq!(ack.hash,u.manifest.hash);
+    let target=root.join("new.bin");
+    assert_eq!(crate::managed_local_security::identity(&target,false)?,id);
+    assert_eq!(crate::managed_local_security::acl_fingerprint(&target)?,acl);
+    verify_manifest(&target,&u.manifest)?;
+    assert!(!stage.exists()&&!candidate.exists());
+    let db=server.db.lock().unwrap();
+    assert!(db.server_create_receipt(&m.id)?&&db.pending()?.is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[path="server_single_stage.rs"]
+pub(crate) mod server_single_stage;
+
+#[path="server_upload_state.rs"]
+mod server_upload_state;
+#[cfg(all(test,windows))]
+#[test]
+fn server_upload_state_db_reservation_and_foreign_generation_hold()->Result<()>{
+    assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    fs::create_dir(&root)?;
+    let open=||Server::open(&root,&state,"server-state-db-generation-fixture".into());
+    let server=open()?;
+    let bytes=b"exact same body cannot authorize a foreign stage";
+    let manifest=manifest(&bytes[..])?;
+    let mutation=Mutation{id:digest(b"state-db-owned-generation"),path:"file.bin".into(),
+        epoch:server.db.lock().unwrap().epoch()?,basis:0,entry:manifest.entry()};
+    let upload=Upload{mutation:mutation.clone(),manifest};
+    // Crash before physical CREATE_NEW. Resume exact reservation after reopen.
+    let meta=server.upload_state()?.reserve(&upload)?;
+    assert!(!meta.ready&&meta.owner.is_none());
+    let stage=server.upload_path(&mutation.id)?;
+    assert!(!stage.exists());
+    assert!(state.join("state.db").exists()||server.w.state.join("state.db").exists());
+    assert!(!server.w.work.join(format!("upload-{}.json",mutation.id)).exists());
+    drop(server);
+    let server=open()?;
+    // Crash after creation but before binding: same bytes do not authorize.
+    fs::write(&stage,bytes)?;
+    let foreign=server_upload_state::StageOwner::from_handle(&File::open(&stage)?)?;
+    assert!(server.prepare_upload(upload.clone()).is_err());
+    server.cleanup_expired_upload(&mutation.id,0)?;
+    foreign.verify(&File::open(&stage)?)?;
+    assert!(server.upload_state()?.get(&mutation.id)?.is_some());
+    // Remove only this fixture-created foreign leaf, then resume reservation.
+    fs::remove_file(&stage)?;
+    let missing=server.prepare_upload(upload.clone())?;
+    for i in missing.missing{
+        let c=&upload.manifest.chunks[i];
+        server.accept_chunk(&mutation.id,i,&bytes[c.offset as usize..c.offset as usize+c.len as usize],false)?;
+    }
+    let owner=server.upload_state()?.get(&mutation.id)?.context("missing DB binding")?.owner.context("unbound DB stage")?;
+    owner.verify(&File::open(&stage)?)?;
+    let old=server.w.work.join("owned-generation-fixture-previous");
+    fs::rename(&stage,&old)?;fs::write(&stage,bytes)?;
+    let replacement=server_upload_state::StageOwner::from_handle(&File::open(&stage)?)?;
+    assert_ne!(owner,replacement);
+    assert!(server.prepare_upload(upload.clone()).is_err());
+    assert!(server.accept_chunk(&mutation.id,0,bytes,false).is_err());
+    assert!(server.commit_mutation(mutation.clone()).is_err());
+    server.cleanup_expired_upload(&mutation.id,0)?;
+    replacement.verify(&File::open(&stage)?)?;
+    owner.verify(&File::open(&old)?)?;
+    assert!(!root.join("file.bin").exists());
+    assert!(server.db.lock().unwrap().receipt(&mutation)?.is_none());
+    assert!(server.upload_state()?.get(&mutation.id)?.is_some());
     Ok(())
 }

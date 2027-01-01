@@ -1,7 +1,7 @@
 //! Graph content publication. Session URLs are capabilities and must never
 //! receive Graph authorization or appear in diagnostics.
 use super::{
-    format_rfc3339, hashes::Verifier, http, segment, system_time_to_unix, validate_name, Drive,
+    format_rfc3339, hashes::SentHashes, http, segment, system_time_to_unix, validate_name, Drive,
     Item,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -10,7 +10,7 @@ use cloudsync_transfer_io::http::Response;
 use reqwest::{header, Method, StatusCode};
 use serde_json::{json, Value};
 use std::{
-    fs::{File, Metadata},
+    fs::Metadata,
     io::{Read, Seek},
     time::Duration,
 };
@@ -22,12 +22,79 @@ const SIMPLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
 const CHUNK: u64 = 32 * 320 * 1024;
 
 pub(super) enum UploadSource {
-    File(File),
-    #[cfg(windows)]
+    Stable(std::sync::Arc<crate::upload_source::StableUploadSource>, String),
+    Projection(Bytes),
+    Streaming(std::sync::Mutex<crate::storage_transforms::UploadWire>, Option<std::sync::Arc<crate::upload_source::StableUploadSource>>),
+    #[cfg(test)]
+    File(std::fs::File),
+    #[cfg(all(test, windows))]
     Exclusive(cloudsync_transfer_io::file::Exclusive),
 }
 
 impl UploadSource {
+    pub(super) fn from_stable(source: crate::upload_source::StableUploadSource, expected_digest: String) -> Self {
+        Self::Stable(std::sync::Arc::new(source), expected_digest)
+    }
+    pub(super) fn from_stream(wire: crate::storage_transforms::UploadWire, source: Option<std::sync::Arc<crate::upload_source::StableUploadSource>>) -> Self {
+        Self::Streaming(std::sync::Mutex::new(wire), source)
+    }
+    pub(super) fn from_parts(parts: &[Bytes]) -> Result<Self> {
+        Ok(Self::from_stream(crate::storage_transforms::UploadWire::from_parts(parts)?, None))
+    }
+    pub(super) fn from_projection(bytes: Bytes) -> Self { Self::Projection(bytes) }
+    pub(super) fn projection(&self) -> Option<&[u8]> {
+        if let Self::Projection(bytes) = self { Some(bytes) } else { None }
+    }
+    fn stream_digest(&self) -> Result<Option<blake3::Hash>> {
+        if let Self::Streaming(wire, _) = self {
+            return Ok(Some(wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.verified_blake3()?));
+        }
+        Ok(None)
+    }
+    fn track_sent_blake3(&self) -> bool { !matches!(self, Self::Streaming(..)) }
+    pub(super) fn stable(&self) -> Option<(std::sync::Arc<crate::upload_source::StableUploadSource>, &str)> {
+        if let Self::Stable(source, digest) = self { Some((source.clone(), digest)) } else { None }
+    }
+    pub(super) fn size(&self) -> Result<u64> {
+        if let Self::Projection(bytes) = self { return Ok(bytes.len() as u64); }
+        if let Self::Streaming(wire, _) = self { return Ok(wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.len()); }
+        Ok(self.metadata()?.len())
+    }
+    fn source_metadata(&self) -> Result<Option<Metadata>> {
+        if matches!(self, Self::Streaming(_, None) | Self::Projection(_)) { return Ok(None); }
+        Ok(Some(self.metadata()?))
+    }
+    fn verify_held(&self) -> Result<()> {
+        if let Self::Stable(source, _) | Self::Streaming(_, Some(source)) = self { source.verify_unchanged()?; }
+        Ok(())
+    }
+    fn verify_sent(&self, hasher: &blake3::Hasher) -> Result<()> {
+        self.verify_held()?;
+        if let Self::Stable(_, expected) = self {
+            if hasher.finalize().to_hex().as_str() != expected {
+                return Err(crate::upload_source::UploadSourceError::Changed.into());
+            }
+        }
+        if let Self::Projection(bytes) = self {
+            ensure!(hasher.finalize() == blake3::hash(bytes), "OneDrive generated wire BLAKE3 mismatch");
+        }
+        if let Self::Streaming(wire, _) = self { wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.verify_complete()?; }
+        Ok(())
+    }
+    fn local_read_failure(&self, error: anyhow::Error) -> anyhow::Error {
+        let held = match self {
+            Self::Stable(source, _) | Self::Streaming(_, Some(source)) => source,
+            _ => return error,
+        };
+        if matches!(self, Self::Stable(..)) && error.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
+            return crate::upload_source::UploadSourceError::Changed.into();
+        }
+        match crate::upload_source::scan_deferred(held.path(), error.as_ref()) {
+            Some(deferred) => deferred.into(), None => error,
+        }
+    }
+    #[cfg(test)]
     pub(super) fn create_temp(dir: &std::path::Path) -> Result<Self> {
         #[cfg(windows)]
         {
@@ -42,28 +109,37 @@ impl UploadSource {
         }
     }
 
-    pub(super) fn from_file(file: File) -> Self {
-        Self::File(file)
-    }
-
     pub(super) fn metadata(&self) -> std::io::Result<Metadata> {
         match self {
+            Self::Projection(_) => Err(std::io::Error::other("generated projection has no file metadata")),
+            Self::Streaming(_, Some(s)) => s.open_reader().map_err(std::io::Error::from)?.metadata(),
+            Self::Streaming(_, None) => Err(std::io::Error::other("wire stream has no file metadata")),
+            Self::Stable(s, _) => s.open_reader().map_err(std::io::Error::from)?.metadata(),
+            #[cfg(test)]
             Self::File(f) => f.metadata(),
-            #[cfg(windows)]
+            #[cfg(all(test, windows))]
             Self::Exclusive(e) => e.metadata(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn set_modified(&self, time: std::time::SystemTime) -> std::io::Result<()> {
         match self {
+            Self::Projection(_) => Err(std::io::Error::other("generated projection is read-only")),
+            Self::Streaming(..) => Err(std::io::Error::other("wire stream is read-only")),
+            Self::Stable(_, _) => Err(std::io::Error::other("held upload source is read-only")),
             Self::File(f) => f.set_modified(time),
             #[cfg(windows)]
             Self::Exclusive(e) => e.set_modified(time),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn writer(&mut self) -> std::io::Result<Box<dyn std::io::Write + '_>> {
         match self {
+            Self::Projection(_) => Err(std::io::Error::other("generated projection is read-only")),
+            Self::Streaming(..) => Err(std::io::Error::other("wire stream is read-only")),
+            Self::Stable(_, _) => Err(std::io::Error::other("held upload source is read-only")),
             Self::File(f) => Ok(Box::new(f)),
             #[cfg(windows)]
             Self::Exclusive(e) => Ok(Box::new(e.writer())),
@@ -72,22 +148,22 @@ impl UploadSource {
 
     pub(super) fn reader_at(&self, at: u64) -> std::io::Result<cloudsync_transfer_io::file::Reader> {
         match self {
+            Self::Projection(_) => Err(std::io::Error::other("generated projection is in memory")),
+            Self::Streaming(..) => Err(std::io::Error::other("wire stream is sequential")),
+            Self::Stable(s, _) => cloudsync_transfer_io::file::Reader::new(&s.open_reader().map_err(std::io::Error::from)?, at),
+            #[cfg(test)]
             Self::File(f) => cloudsync_transfer_io::file::Reader::new(f, at),
-            #[cfg(windows)]
+            #[cfg(all(test, windows))]
             Self::Exclusive(e) => Ok(e.reader().at_offset(at)),
         }
-    }
-
-    fn input(&self) -> std::io::Result<std::io::BufReader<cloudsync_transfer_io::file::Reader>> {
-        Ok(std::io::BufReader::with_capacity(
-            128 * 1024,
-            self.reader_at(0)?,
-        ))
     }
 
     #[cfg(test)]
     fn set_len(&self, len: u64) -> std::io::Result<()> {
         match self {
+            Self::Projection(_) => Err(std::io::Error::other("generated projection is read-only")),
+            Self::Streaming(..) => Err(std::io::Error::other("wire stream is read-only")),
+            Self::Stable(_, _) => Err(std::io::Error::other("held upload source is read-only")),
             Self::File(f) => f.set_len(len),
             #[cfg(windows)]
             Self::Exclusive(e) => e.set_len(len),
@@ -98,6 +174,9 @@ impl UploadSource {
     fn write_all_at(&mut self, at: u64, data: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         match self {
+            Self::Projection(_) => Err(std::io::Error::other("generated projection is read-only")),
+            Self::Streaming(..) => Err(std::io::Error::other("wire stream is read-only")),
+            Self::Stable(_, _) => Err(std::io::Error::other("held upload source is read-only")),
             Self::File(f) => {
                 let mut w = cloudsync_transfer_io::file::Writer::new(f, at)?;
                 let mut left = data;
@@ -129,17 +208,30 @@ impl UploadSource {
 
 fn read_block(file: &UploadSource, offset: u64, size: u64) -> Result<Bytes> {
     let mut data = vec![0; size.min(CHUNK) as usize];
-    file.reader_at(offset)?.read_exact(&mut data)?;
+    let result = (|| -> Result<()> { if let UploadSource::Projection(bytes) = file {
+        let off = usize::try_from(offset)?;
+        let end = off.checked_add(data.len()).context("projection range overflow")?;
+        data.copy_from_slice(bytes.get(off..end).context("projection range exceeds bytes")?);
+    } else if let UploadSource::Streaming(wire, _) = file {
+        wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.read_at(offset, &mut data)?;
+    } else {
+        file.reader_at(offset)?.read_exact(&mut data)?;
+    } Ok(()) })();
+    result.map_err(|error| file.local_read_failure(error))?;
     Ok(data.into())
 }
 
 fn check_source(file: &UploadSource, before: &Metadata) -> Result<()> {
+    file.verify_held()?;
     let after = file.metadata()?;
-    ensure!(
-        after.len() == before.len() && after.modified()? == before.modified()?,
-        "OneDrive upload source changed"
-    );
+    if after.len() != before.len() || after.modified()? != before.modified()? {
+        return Err(crate::upload_source::UploadSourceError::Changed.into());
+    }
     Ok(())
+}
+
+fn check_source_optional(file: &UploadSource, before: Option<&Metadata>) -> Result<()> {
+    if let Some(before) = before { check_source(file, before) } else { file.verify_held() }
 }
 
 fn response_json(response: Response) -> Result<Value> {
@@ -204,11 +296,10 @@ impl Drive {
     ) -> Result<Item> {
         validate_name(name)?;
         ensure!(!parent_id.is_empty(), "missing OneDrive upload parent");
-        let before = file.metadata()?;
-        ensure!(before.is_file(), "OneDrive upload requires a regular file");
-        let local_mtime = before
-            .modified()
-            .ok()
+        let before = file.source_metadata()?;
+        ensure!(before.as_ref().is_none_or(|m| m.is_file()), "OneDrive upload requires a regular file");
+        let size = file.size()?;
+        let local_mtime = before.as_ref().and_then(|m| m.modified().ok())
             .and_then(system_time_to_unix)
             .and_then(|secs| format_rfc3339(secs).ok().map(|rfc| (secs, rfc)));
         let target = match existing {
@@ -226,11 +317,14 @@ impl Drive {
             }
             None => format!("{}:/{}:", self.item_url(parent_id), segment(name)),
         };
-        let simple = before.len() <= SIMPLE_UPLOAD_LIMIT;
+        let simple = size <= SIMPLE_UPLOAD_LIMIT;
+        let mut sent = SentHashes::new();
         let response = if simple {
-            let bytes = read_block(file, 0, before.len())?;
+            let bytes = read_block(file, 0, size)?;
+            sent.update(&bytes, file.track_sent_blake3());
+            file.verify_sent(&sent.blake3)?;
             self.check_upload_target(existing)?;
-            check_source(file, &before)?;
+            check_source_optional(file, before.as_ref())?;
             // Content PUT defaults to replacing a namesake. Opt out explicitly,
             // including for empty files which have no uploadable byte ranges.
             let url = if existing.is_some() {
@@ -289,7 +383,7 @@ impl Drive {
             );
             drop(session);
             self.http.validate_external(signed.as_str())?;
-            match self.upload_fragments(signed.as_str(), file, &before, existing, progress) {
+            match self.upload_fragments(signed.as_str(), file, before.as_ref(), size, existing, progress, &mut sent) {
                 Ok(response) => response,
                 Err(err) => {
                     // Cancel only this private session, never the target item.
@@ -309,7 +403,7 @@ impl Drive {
                 && item.id != parent_id
                 && item.parent_id == parent_id
                 && item.name == name
-                && item.size == before.len()
+                && item.size == size
                 && existing.is_none_or(|old| item.id == old.id),
             "OneDrive upload returned a different item or size"
         );
@@ -326,20 +420,17 @@ impl Drive {
                 }
             }
         }
-        if item.hashes.any() {
-            Verifier::verify_reader(&item.hashes, file.input()?)?;
-        }
+        let sent_digest = file.stream_digest()?.unwrap_or_else(|| sent.blake3.finalize());
+        sent.verify(&item.hashes)?;
         if verify {
             let mut remote = blake3::Hasher::new();
             self.download(&item, 0, item.size, &mut remote)?;
-            let mut source = blake3::Hasher::new();
-            std::io::copy(&mut file.input()?, &mut source)?;
             ensure!(
-                source.finalize() == remote.finalize(),
+                sent_digest == remote.finalize(),
                 "OneDrive upload readback differs"
             );
         }
-        check_source(file, &before)?;
+        check_source_optional(file, before.as_ref())?;
         Ok(item)
     }
 
@@ -347,15 +438,18 @@ impl Drive {
         &self,
         signed: &str,
         file: &mut UploadSource,
-        before: &Metadata,
+        before: Option<&Metadata>,
+        total: u64,
         existing: Option<&Item>,
         progress: &mut dyn FnMut(u64),
+        sent: &mut SentHashes,
     ) -> Result<Response> {
-        let total = before.len();
         let mut offset = 0;
         while offset < total {
             let data = read_block(file, offset, total - offset)?;
             let next = offset + data.len() as u64;
+            sent.update(&data, file.track_sent_blake3());
+            if next == total { file.verify_sent(&sent.blake3)?; }
             let range = format!("bytes {offset}-{}/{total}", next - 1);
             let mut retries = 0;
             loop {
@@ -363,7 +457,8 @@ impl Drive {
                     // If-Match applies to session creation. Recheck the
                     // revision immediately before the auto-committing PUT.
                     self.check_upload_target(existing)?;
-                    check_source(file, before)?;
+                    check_source_optional(file, before)?;
+                    file.verify_sent(&sent.blake3)?;
                 }
                 let result = self.http.external(Method::PUT, signed, |r| {
                     r.header(header::CONTENT_RANGE, &range)
@@ -419,6 +514,22 @@ mod tests {
     use super::*;
 
     use std::io::Write;
+
+    #[test]
+    fn held_source_rejects_wrong_transmitted_digest_without_snapshot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("ordinary.bin");
+        std::fs::write(&p, b"source")?;
+        let stable = crate::upload_source::StableUploadSource::open(&p)?;
+        let source = UploadSource::from_stable(stable, blake3::hash(b"source").to_hex().to_string());
+        let bytes = read_block(&source, 0, 6)?;
+        let mut exact = blake3::Hasher::new(); exact.update(&bytes);
+        source.verify_sent(&exact)?;
+        let mut wrong = blake3::Hasher::new(); wrong.update(b"change");
+        assert!(source.verify_sent(&wrong).is_err());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 
     fn fixture_item(tag: &str) -> Value {
         json!({

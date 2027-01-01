@@ -550,6 +550,95 @@ fn peek_header<R: Read>(mut reader: R, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
+fn detected_auto_compression(
+    head: &[u8],
+    expected_legacy: Option<TransformEffectiveV2>,
+) -> Result<CompressModeV2> {
+    if let Some(hdr) = CsCompHeader::parse(head) {
+        return Ok(hdr.codec);
+    }
+    // A malformed reserved envelope is evidence of damage, not raw content.
+    // This tightened check belongs to the new verified-stream API; the
+    // existing standalone File API retains its historical behavior below.
+    ensure!(!head.starts_with(CS_COMP_MAGIC), "malformed CSCOMP envelope");
+    Ok(match expected_legacy.map(|v| v.compress) {
+        Some(CompressModeV2::Gzip) if head.starts_with(&[0x1f, 0x8b]) => CompressModeV2::Gzip,
+        Some(CompressModeV2::Zstd) if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) => CompressModeV2::Zstd,
+        _ => CompressModeV2::Off,
+    })
+}
+
+/// Shared self-describing verified-stream decoder for a caller-owned private
+/// sink (final unpublished file, bounded range sink, or digest/count sink).
+/// No stored or decrypted intermediate file is created. Unlike a public
+/// destination-path operation, a private sink may contain partial output on
+/// failure: callers must not expose it until this function and their source
+/// identity/digest/final publication gates have all succeeded.
+///
+/// The exact stored byte extent is mandatory. CSCOMP is detected regardless
+/// of configuration; genuine raw gzip/zstd content remains raw unless the
+/// caller explicitly supplied the matching legacy codec. A reserved malformed
+/// header, missing/wrong crypt key, truncated/trailing data, or budget violation
+/// fails closed. A configured legacy codec is a detection hint, not evidence
+/// that a raw file was required to be encrypted; a caller with recorded
+/// encrypted-object authority must additionally require the returned codec.
+pub fn decode_self_describing_reader_bounded<R: Read, W: Write>(
+    input: R,
+    stored_len: u64,
+    output: W,
+    crypt: Option<&RcloneCrypt>,
+    expected_legacy: Option<TransformEffectiveV2>,
+    budget: BoundedDecodeBudget,
+) -> Result<(u64, &'static str)> {
+    budget.validate(stored_len)?;
+    let output_cap = budget.max_decoded_bytes.min(budget.max_peak_bytes - stored_len);
+    let mut stored = ExactStoredReader { input, remaining: stored_len, ended: false };
+    let mut outer_head = [0u8; CRYPT_HEADER_SIZE];
+    let outer_len = peek_header(&mut stored, &mut outer_head)?;
+    let is_crypt = outer_head[..outer_len].starts_with(CRYPT_MAGIC);
+    let (written, mode) = if is_crypt {
+        let crypt = crypt.context("encrypted object detected but no crypt key is configured")?;
+        // Reuse the authenticated bounded 64KiB frame decoder. The exact
+        // inner wire length is derived from ciphertext framing; no speculative
+        // gzip/crypt file and no reading or writing a physical temporary file.
+        let inner_size = RcloneCrypt::plaintext_size(stored_len)?;
+        let replay = std::io::Cursor::new(&outer_head[..outer_len]).chain(&mut stored);
+        let mut decrypted = CryptDecodeReader::new(replay, crypt, inner_size)?;
+        let mut inner_head = [0u8; CS_COMP_HEADER_SIZE];
+        let inner_len = peek_header(&mut decrypted, &mut inner_head)?;
+        let mode = detected_auto_compression(&inner_head[..inner_len], expected_legacy)?;
+        if mode != CompressModeV2::Off {
+            // This is a decoded compressed byte-count budget, not allocated
+            // temporary storage. The stream retains only a bounded frame.
+            ensure!(inner_size <= budget.max_intermediate_bytes, "decrypted compressed stream exceeds budget");
+        } else {
+            ensure!(inner_size <= output_cap, "decrypted logical stream exceeds budget");
+        }
+        let replay = std::io::Cursor::new(&inner_head[..inner_len]).chain(&mut decrypted);
+        let n = decode_compression_bounded(mode, replay, output, output_cap, budget.max_zstd_window_log)?;
+        let mut extra = [0u8; 1];
+        ensure!(decrypted.read(&mut extra)? == 0 && decrypted.remaining_budget == 0,
+            "decrypted transform extent or EOF differs");
+        drop(decrypted);
+        (n, mode)
+    } else {
+        let mode = detected_auto_compression(&outer_head[..outer_len], expected_legacy)?;
+        let replay = std::io::Cursor::new(&outer_head[..outer_len]).chain(&mut stored);
+        let n = decode_compression_bounded(mode, replay, output, output_cap, budget.max_zstd_window_log)?;
+        (n, mode)
+    };
+    stored.finish()?;
+    let tag = match (is_crypt, mode) {
+        (false, CompressModeV2::Off) => "plain",
+        (false, CompressModeV2::Gzip) => "gzip",
+        (false, CompressModeV2::Zstd) => "zstd",
+        (true, CompressModeV2::Off) => "crypt",
+        (true, CompressModeV2::Gzip) => "gzip+crypt",
+        (true, CompressModeV2::Zstd) => "zstd+crypt",
+    };
+    Ok((written, tag))
+}
+
 /// Fully self-describing standalone file decoder used across all storage drivers.
 ///
 /// Order of detection:
@@ -702,6 +791,104 @@ pub fn probe_file_self_describing_header(path: &Path) -> SelfDescribingKind {
 #[cfg(test)]
 mod transform_entropy_tests {
     use super::*;
+
+    fn streaming_auto_budget(stored: usize) -> BoundedDecodeBudget {
+        BoundedDecodeBudget {
+            max_cipher_bytes: stored as u64 + 8,
+            max_decoded_bytes: 2 << 20,
+            max_intermediate_bytes: 2 << 20,
+            max_peak_bytes: stored as u64 + (2 << 20),
+            max_zstd_window_log: 27,
+        }
+    }
+
+    #[test]
+    fn verified_auto_reader_keeps_raw_gzip_and_decodes_explicit_legacy() -> Result<()> {
+        let plain = b"real legacy gzip bytes".repeat(300);
+        let mut gzip = Vec::new();
+        gzip_compress(plain.as_slice(), &mut gzip, 6)?;
+        let mut out = Vec::new();
+        let budget = streaming_auto_budget(gzip.len());
+        assert_eq!(decode_self_describing_reader_bounded(gzip.as_slice(), gzip.len() as u64,
+            &mut out, None, None, budget)?, (gzip.len() as u64, "plain"));
+        assert_eq!(out, gzip);
+        out.clear();
+        let expected = TransformEffectiveV2 { encrypt: false, compress: CompressModeV2::Gzip };
+        assert_eq!(decode_self_describing_reader_bounded(gzip.as_slice(), gzip.len() as u64,
+            &mut out, None, Some(expected), budget)?, (plain.len() as u64, "gzip"));
+        assert_eq!(out, plain);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_auto_reader_streams_cscomp_and_crypt_without_intermediate() -> Result<()> {
+        let mut plain = Vec::with_capacity(300_000);
+        // Incompressible fixture crosses several authenticated 64KiB frames
+        // even inside a gzip/zstd stream, exercising nested reader boundaries.
+        let mut random=0x3b3b_72f0_54ad_a1b9u64;
+        for _ in 0..300_000 {random^=random<<13;random^=random>>7;random^=random<<17;plain.push(random as u8);}
+        let crypt = RcloneCrypt::new("synthetic-auto-stream-key", None)?;
+        for (mode, plain_tag, crypt_tag) in [
+            (CompressModeV2::Gzip, "gzip", "gzip+crypt"),
+            (CompressModeV2::Zstd, "zstd", "zstd+crypt"),
+        ] {
+            let mut body = CsCompHeader { codec: mode, original_len: plain.len() as u64 }.encode().to_vec();
+            match mode {
+                CompressModeV2::Gzip => { gzip_compress(plain.as_slice(), &mut body, 6)?; }
+                CompressModeV2::Zstd => { zstd_compress(plain.as_slice(), &mut body, 3)?; }
+                CompressModeV2::Off => unreachable!(),
+            }
+            let mut out = Vec::new();
+            assert_eq!(decode_self_describing_reader_bounded(body.as_slice(), body.len() as u64,
+                &mut out, None, None, streaming_auto_budget(body.len()))?, (plain.len() as u64, plain_tag));
+            assert_eq!(out, plain);
+            let mut encrypted = Vec::new();
+            crypt.encrypt(body.as_slice(), &mut encrypted)?;
+            assert!(encrypted.len()>3*CRYPT_BLOCK_SIZE);
+            out.clear();
+            let budget = streaming_auto_budget(encrypted.len());
+            assert_eq!(decode_self_describing_reader_bounded(encrypted.as_slice(), encrypted.len() as u64,
+                &mut out, Some(&crypt), None, budget)?, (plain.len() as u64, crypt_tag));
+            assert_eq!(out, plain);
+            let mut low = budget;
+            low.max_intermediate_bytes = (body.len() - 1) as u64;
+            assert!(decode_self_describing_reader_bounded(encrypted.as_slice(), encrypted.len() as u64,
+                &mut Vec::new(), Some(&crypt), None, low).is_err());
+        }
+        let mut encrypted = Vec::new();
+        crypt.encrypt(plain.as_slice(), &mut encrypted)?;
+        let mut out = Vec::new();
+        let mut budget = streaming_auto_budget(encrypted.len());
+        budget.max_intermediate_bytes = 0; // crypt-only has no intermediate
+        assert_eq!(decode_self_describing_reader_bounded(encrypted.as_slice(), encrypted.len() as u64,
+            &mut out, Some(&crypt), None, budget)?, (plain.len() as u64, "crypt"));
+        assert_eq!(out, plain);
+        assert!(decode_self_describing_reader_bounded(encrypted.as_slice(), encrypted.len() as u64,
+            &mut Vec::new(), None, None, budget).is_err());
+        *encrypted.last_mut().unwrap() ^= 1;
+        assert!(decode_self_describing_reader_bounded(encrypted.as_slice(), encrypted.len() as u64,
+            &mut Vec::new(), Some(&crypt), None, budget).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_auto_reader_rejects_truncated_trailing_and_malformed_envelopes() -> Result<()> {
+        let raw = b"synthetic raw bytes";
+        let budget = streaming_auto_budget(raw.len());
+        assert!(decode_self_describing_reader_bounded(raw.as_slice(), raw.len() as u64 - 1,
+            &mut Vec::new(), None, None, budget).is_err());
+        assert!(decode_self_describing_reader_bounded(raw.as_slice(), raw.len() as u64 + 1,
+            &mut Vec::new(), None, None, budget).is_err());
+        let mut malformed = CS_COMP_MAGIC.to_vec(); malformed.extend_from_slice(&[0; 3]);
+        assert!(decode_self_describing_reader_bounded(malformed.as_slice(), malformed.len() as u64,
+            &mut Vec::new(), None, None, streaming_auto_budget(malformed.len())).is_err());
+        let mut gzip = CsCompHeader { codec: CompressModeV2::Gzip, original_len: raw.len() as u64 }.encode().to_vec();
+        gzip_compress(raw.as_slice(), &mut gzip, 6)?;
+        gzip.extend_from_slice(b"trailing");
+        assert!(decode_self_describing_reader_bounded(gzip.as_slice(), gzip.len() as u64,
+            &mut Vec::new(), None, None, streaming_auto_budget(gzip.len())).is_err());
+        Ok(())
+    }
 
     #[test]
     fn high_entropy_extension_list_is_strictly_sorted_and_unique() {

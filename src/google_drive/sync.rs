@@ -288,6 +288,10 @@ pub(super) fn sync_with_review_and_transforms(
     let due_reconcile_jobs =
         crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&w.state)
             .unwrap_or_default();
+    let (local, scan_deferred) = scan(w)?;
+    let scan_incomplete = !scan_deferred.is_empty();
+    let mut scan_holds = crate::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
+    let mut first_scan_deferred = scan_deferred.into_values().next().map(anyhow::Error::from);
     let mut pass = Pass {
         review,
         w,
@@ -299,7 +303,7 @@ pub(super) fn sync_with_review_and_transforms(
         delete_local,
         delete_remote,
         remote,
-        local: scan(w)?,
+        local,
         pending: BTreeMap::new(),
         due_reconcile_jobs,
     };
@@ -308,9 +312,34 @@ pub(super) fn sync_with_review_and_transforms(
     loop {
         let base = pass.index.load()?;
         pass.pending = pass.index.pending()?;
-        pass.prune_uncreated_reservations()?;
+        if !scan_incomplete { pass.prune_uncreated_reservations()?; }
+        if scan_incomplete {
+            let prior_ids: HashMap<_,_> = base.iter().map(|(p,row)|(row.remote.id.as_str(),p.as_str())).collect();
+            if pass.remote.iter().any(|(p,item)| prior_ids.get(item.id.as_str()).is_some_and(|old| *old != p.as_str())) {
+                return Err(first_scan_deferred.take().expect("scan is incomplete"));
+            }
+            let prior_keys: HashMap<_,_> = base.iter().filter(|(_,row)| !row.local.file_key.is_empty())
+                .map(|(p,row)|(row.local.file_key.as_str(),p.as_str())).collect();
+            for (path, entry) in &pass.local {
+                if let Some(&prior_path) = prior_keys.get(entry.file_key.as_str()) {
+                    if prior_path != path.as_str() {
+                        scan_holds.insert(path); scan_holds.insert(prior_path);
+                    }
+                }
+            }
+            for path in base.keys() {
+                if !pass.local.contains_key(path) || !pass.remote.contains_key(path) { scan_holds.insert(path); }
+            }
+            for (path, entry) in &pass.local {
+                if entry.kind == "dir" && !pass.remote.contains_key(path) && scan_holds.related(path) { scan_holds.insert(path); }
+            }
+            for (path, item) in &pass.remote {
+                if item.folder() && !pass.local.contains_key(path) && scan_holds.related(path) { scan_holds.insert(path); }
+            }
+        }
+        let held_by_scan = |path: &str| scan_holds.related(path);
         let paths = pass.names(&base)?;
-        if pass.relocate_one(&base)? {
+        if !scan_incomplete && pass.relocate_one(&base)? {
             continue;
         }
         let policy = ThreeWayDeletePolicy {
@@ -323,8 +352,11 @@ pub(super) fn sync_with_review_and_transforms(
         let mut queue=paths.into_iter().peekable();
         let mut pool=crate::transfer::FileBatches::default();
         let limit=crate::transfer::limits().files;
+        let mut first_deferred: Option<anyhow::Error> = first_scan_deferred.take();
         while let Some(path)=queue.next(){
+            if held_by_scan(&path) { continue; }
             let independent=|p:&str|{
+                if held_by_scan(p) { return None; }
                 if pass.rules.excludes(p)||retained.iter().any(|folder|under(p,folder))
                     ||reupload_roots.iter().any(|root|under(p,root)){return None;}
                 pass.ordinary_direction(p,base.get(p))
@@ -335,7 +367,9 @@ pub(super) fn sync_with_review_and_transforms(
                     let Some(direction)=queue.peek().and_then(|p|independent(p)) else{break};
                     batch.push((queue.next().expect("peeked file"),direction));
                 }
-                pass.transfer_batch(batch,&mut pool)?;
+                if let Some(error) = pass.transfer_batch(batch,&mut pool)? {
+                    if first_deferred.is_none() { first_deferred = Some(error); }
+                }
                 continue;
             }
             if pass.rules.excludes(&path) || retained.iter().any(|p| under(&path, p)) {
@@ -469,10 +503,19 @@ pub(super) fn sync_with_review_and_transforms(
                     }
                 }
             }
-            pass.reconcile(&path, row)
-                .with_context(|| format!("Google Drive sync at {path}"))?;
+            match pass.reconcile(&path, row).with_context(|| format!("Google Drive sync at {path}")) {
+                Ok(()) => {},
+                Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                    if first_deferred.is_none() { first_deferred = Some(e); }
+                }
+                Err(e) => return Err(e),
+            }
         }
         w.verify()?;
+        // Per-file successful writes already own durable index receipts. Do
+        // not advance the delta cursor or finish transform jobs while an
+        // unresolved source still needs its old baseline on the next pass.
+        if let Some(error) = first_deferred { return Err(error); }
         if let Some(token) = next_token {
             pass.index
                 .save_change_state(&token, next_inc_passes, &wire_tree(&pass.remote)?)?;
@@ -495,9 +538,31 @@ pub(super) fn sync_with_review_and_transforms(
     }
 }
 
-fn scan(w: &Workspace) -> Result<Entries> {
+#[cfg(all(test,windows))]
+#[test]
+fn occupied_scan_leaf_is_explicitly_deferred_not_absent() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("root");
+    fs::create_dir(&root)?;
+    let w = Workspace::open(&root, &temp.path().join("state"))?;
+    fs::write(root.join("healthy.bin"), b"healthy")?;
+    let occupied = root.join("occupied.bin");
+    fs::write(&occupied, b"occupied")?;
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&occupied)?;
+    let (entries, deferred) = scan(&w)?;
+    assert!(entries.contains_key("healthy.bin"));
+    assert!(!entries.contains_key("occupied.bin"));
+    assert!(matches!(deferred.get("occupied.bin"), Some(crate::upload_source::UploadSourceError::Busy)));
+    drop(lock);
+    assert!(scan(&w)?.0.contains_key("occupied.bin"));
+    Ok(())
+}
+
+fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source::UploadSourceError>)> {
     w.verify()?;
     let mut entries = Entries::new();
+    let mut deferred = BTreeMap::new();
     let mut stack = vec![w.root.clone()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -516,14 +581,23 @@ fn scan(w: &Workspace) -> Result<Entries> {
                 model::valid_path(&path),
                 "unsupported local Google Drive path"
             );
-            let md = fs::symlink_metadata(&full)?;
+            let md = match fs::symlink_metadata(&full) {
+                Ok(metadata) => metadata,
+                Err(error) if entry.file_type().ok().is_some_and(|kind| kind.is_file()) => {
+                    match crate::upload_source::scan_deferred(&full, &error) {
+                        Some(waiting) => { deferred.insert(path, waiting); continue; }
+                        None => return Err(error.into()),
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            };
             if md.file_type().is_symlink() {
                 if let Some((strm_rel, _bytes, strm_entry)) =
                     crate::links::inspect_symlink_as_strm(&full, &path, &w.root)?
                 {
                     ensure!(
                         !entries.contains_key(&strm_rel),
-                        "Google Drive symlink .strm collision at {strm_rel}"
+                        "Google Drive symlink projection collision at {strm_rel}"
                     );
                     entries.insert(strm_rel, strm_entry);
                     continue;
@@ -557,35 +631,70 @@ fn scan(w: &Workspace) -> Result<Entries> {
                 );
             }
             if approved_hardlink {
-                let f = fs::File::open(&full)?;
-                let target_md = f.metadata()?;
-                let mut reader = cloudsync_transfer_io::file::Reader::new(&f, 0)?;
-                let id = crate::ordinary_file::copy_checked(&mut reader, &mut std::io::sink(), target_md.len())?;
-                entries.insert(
-                    path,
-                    Entry {
+                let result = (|| -> Result<Entry> {
+                    let f = fs::File::open(&full)?;
+                    let target_md = f.metadata()?;
+                    let mut reader = cloudsync_transfer_io::file::Reader::new(&f, 0)?;
+                    let id = match crate::ordinary_file::copy_checked(&mut reader, &mut std::io::sink(), target_md.len()) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            if f.metadata().ok().is_some_and(|after| after.len() != target_md.len()
+                                || after.modified().ok() != target_md.modified().ok()) {
+                                return Err(crate::upload_source::UploadSourceError::Changed.into());
+                            }
+                            return Err(error);
+                        }
+                    };
+                    let after = f.metadata()?;
+                    if after.len() != id.size || target_md.modified()? != after.modified()? {
+                        return Err(crate::upload_source::UploadSourceError::Changed.into());
+                    }
+                    let modified = target_md.modified()?.duration_since(UNIX_EPOCH).ok()
+                        .map(|d|d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default();
+                    Ok(Entry {
                         kind: "file".into(),
                         size: id.size,
                         hash: id.digest,
+                        modified,
                         file_key: model::file_key(&full, &target_md),
                         ..Entry::default()
-                    },
-                );
+                    })
+                })();
+                match result {
+                    Ok(entry) => { entries.insert(path, entry); }
+                    Err(error) => match crate::upload_source::scan_deferred(&full, error.as_ref()) {
+                        Some(waiting) => { deferred.insert(path, waiting); }
+                        None => return Err(error),
+                    }
+                }
                 continue;
             }
-            let item = w.inspect(&path, None, true)?;
+            let item = match w.inspect(&path, None, true) {
+                Ok(item) => item,
+                Err(error) if md.is_file() => match crate::upload_source::scan_deferred(&full, error.as_ref()) {
+                    Some(waiting) => { deferred.insert(path, waiting); continue; }
+                    None => return Err(error),
+                },
+                Err(error) => return Err(error),
+            };
+            if md.is_file() && (!item.exists() || item.file_key.is_empty()) {
+                deferred.insert(path, crate::upload_source::UploadSourceError::Changed);
+                continue;
+            }
             ensure!(
                 item.exists() && !item.file_key.is_empty(),
                 "local entry changed during scan"
             );
             if md.is_dir() {
                 stack.push(full);
+            } else {
+                crate::upload_source::scan_resolved(&full, &item.file_key, item.size);
             }
             entries.insert(path, item);
         }
     }
     w.verify()?;
-    Ok(entries)
+    Ok((entries, deferred))
 }
 
 struct RemoteView<'a>{
@@ -657,22 +766,26 @@ impl RemoteView<'_>{
         let existing=self.remote.get(&path);
         if let Some(id)=upload_id{
             let (mut source,mut hashes)=media::snapshot(w,&path,&local)?;
+            let mut upload_size=local.size;
             let mut stored_codec=None;
             if let Some(tx)=self.transforms{
-                if let Some((enc,wire_hashes,codec))=media::encode_snapshot(w,tx,&path,&source,local.size)?{
+                if let Some((enc,wire_size,wire_hashes,codec))=media::encode_snapshot(w,tx,&path,&source,local.size)?{
                     source=enc;
                     hashes=wire_hashes;
+                    upload_size=wire_size;
                     stored_codec=Some(codec.to_string());
                 }
             }
-            let upload_size=hashes.entry.size;
             let parent=self.check_child(&path,existing)?;
-            ensure!(w.inspect(&path,None,true)?==local,"local source changed before upload");
+            source.verify_held()?;
+            if source.projection().is_some() {
+                ensure!(w.inspect(&path,None,true)?==local,"local projection changed before upload");
+            }
             let modified=format_rfc3339(local.modified);
             let mut progress=crate::transfer::FileProgress::start(&w.root,&path,true,upload_size,Some(&local.file_key));
             let result=self.client.upload_observed(&id,&parent,&upload_name(&path,existing)?,existing,source,upload_size,modified.as_deref(),
                 &mut |done|progress.position(done))?;
-            ensure!(hashes.matches(&result),"Google Drive upload checksum mismatch");
+            ensure!(hashes.as_ref().is_none_or(|h| h.matches(&result)),"Google Drive upload checksum mismatch");
             self.check_child(&path,Some(&result))?;
             Ok((path,local,result,stored_codec,None,progress))
         }else{
@@ -830,7 +943,7 @@ impl Pass<'_> {
         }
     }
 
-    fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut crate::transfer::FileBatches)->Result<()>{
+    fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut crate::transfer::FileBatches)->Result<Option<anyhow::Error>>{
         let mut jobs=Vec::with_capacity(batch.len());
         for (path,upload) in batch{
             let id=if upload{Some(self.reserve_id(&path,self.remote.get(&path))?)}else{None};
@@ -842,8 +955,16 @@ impl Pass<'_> {
         let view=self.view();
         let w=self.w;
         let results=pool.run(jobs,|(p,e,id,codec)|view.transfer(w,p,e,id,codec))?;
+        let mut first_deferred = None;
         for result in results{
-            let (path,entry,item,stored_codec,stage,progress)=result?;
+            let (path,entry,item,stored_codec,stage,progress)=match result {
+                Ok(value) => value,
+                Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                    if first_deferred.is_none() { first_deferred = Some(e); }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let (local,kind)=if let Some(stage)=stage{
                 let old=self.local.get(&path).cloned().unwrap_or_default();
                 self.check_child(&path,Some(&item))?;
@@ -857,7 +978,7 @@ impl Pass<'_> {
             self.local.insert(path.clone(),local);
             self.remote.insert(path,item);
         }
-        Ok(())
+        Ok(first_deferred)
     }
 
 
@@ -948,16 +1069,18 @@ impl Pass<'_> {
         let mut stored_codec = None;
         let snapshot = if local.kind == "file" {
             let (mut source, mut hashes) = media::snapshot(self.w, path, local)?;
+            let mut upload_size = local.size;
             if let Some(tx) = self.transforms {
-                if let Some((enc, wire_hashes, codec)) =
+                if let Some((enc, wire_size, wire_hashes, codec)) =
                     media::encode_snapshot(self.w, tx, path, &source, local.size)?
                 {
                     source = enc;
                     hashes = wire_hashes;
+                    upload_size = wire_size;
                     stored_codec = Some(codec.to_string());
                 }
             }
-            Some((source, hashes))
+            Some((source, upload_size, hashes))
         } else {
             None
         };
@@ -967,13 +1090,16 @@ impl Pass<'_> {
         } else {
             self.check_child(path, existing)?
         };
-        ensure!(
-            self.w.inspect(path, None, true)? == *local,
-            "local source changed before upload"
-        );
+        if let Some((source, _, _)) = &snapshot {
+            source.verify_held()?;
+            if source.projection().is_some() {
+                ensure!(self.w.inspect(path, None, true)? == *local, "local projection changed before upload");
+            }
+        } else {
+            ensure!(self.w.inspect(path, None, true)? == *local, "local directory changed before upload");
+        }
         let mut progress = None;
-        let result = if let Some((source, hashes)) = snapshot {
-            let upload_size = hashes.entry.size;
+        let result = if let Some((source, upload_size, hashes)) = snapshot {
             let modified_time = format_rfc3339(local.modified);
             let mut transfer = crate::transfer::FileProgress::start(
                 &self.w.root, path, true, upload_size, Some(&local.file_key),
@@ -990,7 +1116,7 @@ impl Pass<'_> {
             )?;
             progress = Some(transfer);
             ensure!(
-                hashes.matches(&uploaded),
+                hashes.as_ref().is_none_or(|h| h.matches(&uploaded)),
                 "Google Drive upload checksum mismatch"
             );
             uploaded

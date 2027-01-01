@@ -132,6 +132,7 @@ void managed_store_new(managed_local_manual::Record const& record,std::wstring c
     if(disposition!=REG_CREATED_NEW_KEY)throw std::runtime_error("Managed profile name is already in use");
     if(RegSetValueExW(key,managedMasterName,0,REG_BINARY,protectedKey.data(),static_cast<DWORD>(protectedKey.size()))!=ERROR_SUCCESS)throw std::runtime_error("Cannot save protected master key");
     if(RegSetValueExW(key,managedRecordName,0,REG_SZ,reinterpret_cast<const BYTE*>(json.c_str()),static_cast<DWORD>((json.size()+1)*sizeof(wchar_t)))!=ERROR_SUCCESS){RegDeleteValueW(key,managedMasterName);throw std::runtime_error("Cannot save managed configuration");}
+    create_workspace_desktop_entry_best_effort(profileId);
 }
 std::optional<std::wstring> managed_cached_master(managed_local_manual::Record const& record){
     DWORD bytes=0;if(RegGetValueW(HKEY_CURRENT_USER,settingsKey,managedMasterName,RRF_RT_REG_BINARY,nullptr,nullptr,&bytes)!=ERROR_SUCCESS||!bytes||bytes>131072)return {};

@@ -67,6 +67,7 @@ pub fn init(db:&Connection)->Result<()>{
         CREATE TABLE IF NOT EXISTS client_pending(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_cache_requests(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_cloud_remark(path TEXT PRIMARY KEY) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS client_scan_deferred(path TEXT PRIMARY KEY) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS client_move_origins(path TEXT PRIMARY KEY,file_key TEXT NOT NULL) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS client_file_key ON client_entries(scope,json_extract(entry,'$.file_key'));
         CREATE INDEX IF NOT EXISTS client_object_id ON client_entries(scope,json_extract(entry,'$.object_id'));
@@ -281,8 +282,30 @@ pub fn observe(w:&Workspace,db:&Index,mode:Scan)->Result<()>{
     observe_filtered(w,db,mode,&crate::exclusions::Rules::default())
 }
 pub fn observe_filtered(w:&Workspace,db:&Index,mode:Scan,rules:&crate::exclusions::Rules)->Result<()>{
+    observe_filtered_deferred(w,db,mode,rules).map(|_|())
+}
+/// File-local holds survive the pass and process restart; a later sharing
+/// release need not generate a change-journal event. Never settle them solely
+/// because a watcher reports Unchanged.
+pub fn source_deferrals(db:&Index)->Result<bool>{
+    Ok(db.db.query_row("SELECT EXISTS(SELECT 1 FROM client_scan_deferred)",[],|r|r.get(0))?)
+}
+pub fn source_deferral_related(db:&Index,path:&str)->Result<bool>{
+    let folded=path.to_lowercase();
+    Ok(db.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM client_scan_deferred d
+        WHERE ?1='' OR d.path=?1 OR (d.path>=?1||'/' AND d.path<?1||'0')
+            OR (?1>=d.path||'/' AND ?1<d.path||'0'))")?.query_row([folded],|r|r.get(0))?)
+}
+pub fn observe_filtered_deferred(w:&Workspace,db:&Index,mode:Scan,rules:&crate::exclusions::Rules)
+    ->Result<BTreeMap<String,crate::upload_source::UploadSourceError>>{
+    // A release may emit no watcher event. On an otherwise unchanged
+    // pass, re-observe the entire namespace but force bytes only for the
+    // held paths; do not hash every healthy unchanged sibling on each retry.
+    let mode=if source_deferrals(db)?{
+        match mode{Scan::Unchanged|Scan::Full(false)=>Scan::Full(false),_=>Scan::Full(true)}
+    }else{mode};
     match mode{
-        Scan::Unchanged=>w.verify(),
+        Scan::Unchanged=>{w.verify()?;Ok(BTreeMap::new())},
         Scan::Full(force)=>observe_inner(w,db,None,force,rules),
         // A structural change to a traversal-only ancestor can affect any
         // selected descendant. Re-observe the scoped tree without hashing
@@ -291,7 +314,8 @@ pub fn observe_filtered(w:&Workspace,db:&Index,mode:Scan,rules:&crate::exclusion
         Scan::Paths(paths)=>observe_inner(w,db,Some(paths),true,rules).or_else(|_|observe_inner(w,db,None,true,rules)),
     }
 }
-fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,force:bool,rules:&crate::exclusions::Rules)->Result<()>{
+fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,force:bool,rules:&crate::exclusions::Rules)
+    ->Result<BTreeMap<String,crate::upload_source::UploadSourceError>>{
     w.verify()?;
     let t=db.db.unchecked_transaction()?;
     t.execute_batch("
@@ -299,11 +323,34 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
         CREATE TEMP TABLE observed_stage(path TEXT PRIMARY KEY,folded TEXT UNIQUE NOT NULL,entry TEXT NOT NULL) WITHOUT ROWID;
         CREATE TEMP TABLE observed_remove(path TEXT PRIMARY KEY) WITHOUT ROWID;
     ")?;
+    let prior_deferred:BTreeSet<String>={
+        let mut q=t.prepare("SELECT path FROM client_scan_deferred")?;
+        let rows=q.query_map([],|r|r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut deferred=BTreeMap::new();
     {
         let mut put=t.prepare_cached("INSERT INTO observed_stage VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET folded=excluded.folded,entry=excluded.entry")?;
         let mut batch=catalog::Batch::default();
         let mut record=|p:String,e:Entry,m:Option<Manifest>|->Result<()>{
             ensure!(valid_path(&p)&&e.exists()&&e.valid(),"invalid observation");
+            // Only the common tracker can clear a previous real sharing
+            // conflict; it reopens the exact physical key/size with shared
+            // read and does nothing for untracked paths or projected links.
+            if e.kind=="file"&&!e.file_key.is_empty(){
+                // valid_path was checked above and the scanner already
+                // validated scope. Do not repeat an entire parent metadata
+                // walk for every healthy file merely to check this tracker.
+                let path=w.root.join(&p);
+                if prior_deferred.contains(&p.to_lowercase()){
+                    // A previous process may have published a real legacy
+                    // clock. Exact persistent path plus native property
+                    // readback and physical source validation are required.
+                    crate::upload_source::resolve_observed_waiting(&path,&e.file_key,e.size);
+                }else{
+                    crate::upload_source::scan_resolved(&path,&e.file_key,e.size);
+                }
+            }
             put.execute(params![p,p.to_lowercase(),serde_json::to_string(&e)?])?;
             if let Some(m)=m{batch.add(m,&mut |v|catalog::store_in(&t,v))?;}Ok(())
         };
@@ -314,7 +361,28 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                 if rules.excludes(&p){continue;}
                 if p.match_indices('/').any(|(i,_)|covered.contains(&p[..i])){continue;}
                 let old=entry(&t,2,&p)?;
-                let (e,m)=w.inspect_content(&p,Some(&old),force,true,false)?;
+                let (e,m)=match w.inspect_content(&p,Some(&old),force,true,false){
+                    Ok(observed)=>observed,
+                    Err(error)=>{
+                        let Some(reason)=crate::upload_source::scan_deferred(&w.root.join(&p),error.as_ref())else{return Err(error)};
+                        deferred.insert(p,reason);continue;
+                    }
+                };
+                // The watcher reports a removed OS link by its physical name.
+                // Only retire a projection if no real sibling owns that name.
+                if !old.exists() {
+                    for ext in [crate::links::STRM_EXT, crate::links::STRMA_EXT] {
+                        let logical = format!("{p}{ext}");
+                        if rules.excludes(&logical) || !entry(&t,2,&logical)?.exists() { continue; }
+                        match std::fs::symlink_metadata(w.path(&logical)?) {
+                            Ok(_) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                t.prepare_cached("INSERT OR IGNORE INTO observed_remove VALUES(?1)")?.execute([logical])?;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                }
                 let subtree=!e.exists()||e.kind=="dir"&&(structural||old.kind!="dir")||old.kind=="dir"&&e.kind!="dir";
                 if subtree{
                     let (lo,hi)=prefix_bounds(&p);
@@ -330,19 +398,93 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
                         !d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)&&d.path().strip_prefix(&w.root).ok().and_then(|p|p.to_str()).is_none_or(|p|rules.may_scan(&p.replace('\\',"/"),d.file_type().is_dir()))
                     }){
                         let d=d?;let n=d.path().strip_prefix(&w.root)?.to_str().context("unsupported local path")?.replace('\\',"/");
-                        let old=entry(&t,2,&n)?;let (e,m)=w.inspect_content(&n,Some(&old),force,true,false)?;
-                        ensure!(e.exists(),"directory changed during observation");
-                        record(n,e,m)?;
+                        let old=entry(&t,2,&n)?;
+                        match w.inspect_content(&n,Some(&old),force,true,false){
+                            Ok((e,m)) if e.exists()=>record(n,e,m)?,
+                            Ok(_)=>{deferred.insert(n,crate::upload_source::UploadSourceError::Changed);},
+                            Err(error)=>{
+                                let Some(reason)=crate::upload_source::scan_deferred(d.path(),error.as_ref())else{return Err(error)};
+                                deferred.insert(n,reason);
+                            }
+                        }
                     }
                 }
             }
         }else{
-            w.scan_each_filtered_typed(force,|p|{let e=entry(&t,2,p)?;Ok(e.exists().then_some(e))},&mut record,|p,is_dir|rules.may_scan(p,is_dir))?;
+            deferred=w.scan_each_filtered_deferred(force,|p|{
+                let folded=p.to_lowercase();
+                // Never use a cached digest for an exact/ancestor held
+                // leaf: a resolved lock or changed source needs a physical
+                // shared read after the previous indeterminate observation.
+                if prior_deferred.contains(&folded)||folded.match_indices('/').any(|(i,_)|prior_deferred.contains(&folded[..i])) {
+                    return Ok(None);
+                }
+                let e=entry(&t,2,p)?;Ok(e.exists().then_some(e))
+            },&mut record,|p,is_dir|rules.may_scan(p,is_dir))?;
             t.execute("INSERT INTO observed_remove SELECT path FROM client_entries WHERE scope=2 AND NOT EXISTS(SELECT 1 FROM observed_stage s WHERE s.path=client_entries.path)",[])?;
         }
         drop(record);batch.flush(&mut |v|catalog::store_in(&t,v))?;
     }
     w.verify()?;
+    // Existing deferrals force a full scan at admission, so a successful
+    // transaction can replace the durable hold set atomically. A failed scan
+    // rolls back the previous hold set and every observation together.
+    t.execute("DELETE FROM client_scan_deferred",[])?;
+    for p in deferred.keys(){
+        t.prepare_cached("INSERT OR IGNORE INTO client_scan_deferred VALUES(?1)")?.execute([p.to_lowercase()])?;
+        // A physical OS link may have an already indexed logical projection.
+        // Retain both potential projections only when actually known.
+        for ext in [crate::links::STRM_EXT,crate::links::STRMA_EXT]{
+            let alias=format!("{p}{ext}");
+            t.prepare_cached("INSERT OR IGNORE INTO client_scan_deferred SELECT cloudsync_fold(path) FROM client_entries WHERE cloudsync_fold(path)=?1")?.execute([alias.to_lowercase()])?;
+        }
+    }
+    if !deferred.is_empty(){
+        // Preserve confirmed missing old endpoints too: a hidden new
+        // destination may be a rename, and a remote edit at its old name
+        // must not create an unrelated replacement in this partial pass.
+        // A directory still present, a scoped-out existing file, or a
+        // healthy same-name observation is not such an endpoint.
+        let candidates:Vec<String>={
+            let mut q=t.prepare("SELECT r.path FROM observed_remove r
+              WHERE NOT EXISTS(SELECT 1 FROM observed_stage s WHERE s.folded=cloudsync_fold(r.path))
+                AND NOT cloudsync_excluded(r.path)")?;
+            let rows=q.query_map([],|r|r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for p in candidates{
+            ensure!(valid_path(&p),"invalid previous observation path");
+            // Respect the already-established workspace path/symlink
+            // policy. An unsafe or unsupported old namespace is not
+            // confirmation of absence and must not be probed outside it.
+            let Ok(path)=w.path(&p) else{continue};
+            if matches!(std::fs::symlink_metadata(&path),Err(e) if e.kind()==std::io::ErrorKind::NotFound){
+                t.prepare_cached("INSERT OR IGNORE INTO client_scan_deferred VALUES(?1)")?.execute([p.to_lowercase()])?;
+            }
+        }
+        t.execute_batch("
+            -- The unreadable new name might be the destination of a rename.
+            -- Never infer source deletion/move origins from a partial census.
+            DELETE FROM observed_remove;
+            -- A directory/file replacement or case-only rename cannot be
+            -- represented alongside the old retained namespace. Hold that
+            -- whole structural root until the complete retry instead of
+            -- inserting contradictory scope-2 descendants or an old spelling.
+            INSERT OR IGNORE INTO client_scan_deferred
+              SELECT s.folded FROM observed_stage s JOIN client_entries e
+                ON e.scope=2 AND cloudsync_fold(e.path)=s.folded
+              WHERE e.path<>s.path OR (json_extract(e.entry,'$.kind')<>json_extract(s.entry,'$.kind')
+                AND (json_extract(e.entry,'$.kind')='dir' OR json_extract(s.entry,'$.kind')='dir'));
+            -- Do not replace a held old entry, a held subtree, or collide with
+            -- an old spelling retained because the case-only rename is not yet
+            -- part of a complete namespace census.
+            DELETE FROM observed_stage WHERE EXISTS(
+                SELECT 1 FROM client_scan_deferred d WHERE observed_stage.folded=d.path
+                OR (observed_stage.folded>=d.path||'/' AND observed_stage.folded<d.path||'0'))
+             OR EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2
+                AND cloudsync_fold(e.path)=observed_stage.folded AND e.path<>observed_stage.path);
+        ")?;
+    }
     t.execute_batch("
         DELETE FROM observed_remove WHERE path IN (SELECT path FROM observed_stage);
         INSERT OR IGNORE INTO client_move_origins
@@ -360,7 +502,7 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
           ON CONFLICT(path) DO UPDATE SET file_hash=excluded.file_hash WHERE content_paths.file_hash<>excluded.file_hash;
         DROP TABLE observed_stage;DROP TABLE observed_remove;
     ")?;
-    t.commit()?;Ok(())
+    t.commit()?;Ok(deferred)
 }
 pub fn begin_moves(db:&Index)->Result<()>{
     db.db.execute_batch("DROP TABLE IF EXISTS temp.handled_moves;CREATE TEMP TABLE handled_moves(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;Ok(())
@@ -398,6 +540,9 @@ const REMOTE_MOVE_CANDIDATES: &str = "
       AND NOT EXISTS(SELECT 1 FROM client_entries x WHERE x.scope=1 AND json_extract(x.entry,'$.object_id')=json_extract(b.entry,'$.object_id') LIMIT 1 OFFSET 1)
     ORDER BY p.path LIMIT 512";
 pub fn move_candidates(db:&Index,local:bool,after:&str)->Result<Vec<(String,String)>>{
+    // A missing old name could be the unreadable destination's rename
+    // origin. Do not pair any structural move using that incomplete census.
+    if source_deferrals(db)?{return Ok(Vec::new());}
     let sql=if local{LOCAL_MOVE_CANDIDATES}else{REMOTE_MOVE_CANDIDATES};
     let mut q=db.db.prepare_cached(sql)?;let rows=q.query_map([after],|r|Ok((r.get(0)?,r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -420,6 +565,7 @@ pub fn move_intersects_rules(db:&Index,from:&str,to:&str)->Result<bool>{
         .query_row(params![lo,hi,to,from],|r|r.get(0))?)
 }
 pub fn clean_move(db:&Index,unchanged:i64,moved:i64,source:&str,destination:&str)->Result<bool>{
+    if source_deferrals(db)?{return Ok(false);}
     if crate::moves::validate_paths(source,destination).is_err(){return Ok(false);}
     let base=tree_digest(db,0,source,false)?;
     if base.0==0||!entry(&db.db,0,source)?.exists()||!entry(&db.db,unchanged,source)?.exists()||!entry(&db.db,moved,destination)?.exists(){return Ok(false);}
@@ -456,13 +602,21 @@ pub fn prepare(db:&Index)->Result<()>{
         CREATE TEMP TABLE sync_protected_roots(path TEXT PRIMARY KEY) WITHOUT ROWID;
         INSERT INTO sync_protected_roots SELECT p.path FROM sync_plan p
           WHERE lk<>rk AND (bk='dir' OR (lk='dir' AND rk='file') OR (lk='file' AND rk='dir'))
-          AND (cloudsync_overlap(p.path) OR EXISTS(
+          AND (cloudsync_overlap(p.path) OR EXISTS(SELECT 1 FROM client_scan_deferred) OR EXISTS(
             SELECT 1 FROM client_entries e WHERE e.scope IN(0,1,2)
               AND cloudsync_fold(e.path)>=cloudsync_fold(p.path)||'/'
               AND cloudsync_fold(e.path)<cloudsync_fold(p.path)||'0'
               AND cloudsync_excluded(e.path)));
         DELETE FROM sync_plan WHERE EXISTS(SELECT 1 FROM sync_protected_roots r
           WHERE sync_plan.path=r.path OR (sync_plan.path>=r.path||'/' AND sync_plan.path<r.path||'0'));
+        -- Held observations are neither absent nor safe stale upload input.
+        -- Only independent paths progress; any baseline absence is withheld
+        -- until the complete, forced retry confirms the namespace.
+        DELETE FROM sync_plan WHERE EXISTS(SELECT 1 FROM client_scan_deferred d
+          WHERE cloudsync_fold(sync_plan.path)=d.path
+             OR (cloudsync_fold(sync_plan.path)>=d.path||'/' AND cloudsync_fold(sync_plan.path)<d.path||'0')
+             OR (d.path>=cloudsync_fold(sync_plan.path)||'/' AND d.path<cloudsync_fold(sync_plan.path)||'0'))
+          OR (lk='' AND bk<>'' AND EXISTS(SELECT 1 FROM client_scan_deferred));
         CREATE TEMP TABLE sync_dirs(path TEXT PRIMARY KEY,preserve INTEGER NOT NULL) WITHOUT ROWID;
         CREATE TEMP TABLE conflict_dirs(path TEXT PRIMARY KEY) WITHOUT ROWID;
     ")?;
@@ -525,7 +679,11 @@ pub fn work(db:&Index)->Result<Vec<(String,Option<Side>)>>{
 pub fn done(db:&Index,p:&str)->Result<()>{db.db.prepare_cached("DELETE FROM sync_plan WHERE path=?1")?.execute([p])?;Ok(())}
 pub fn settle(db:&Index)->Result<()>{
     let t=db.db.unchecked_transaction()?;
-    t.execute("DELETE FROM client_pending WHERE (path IN(SELECT path FROM client_comparison WHERE lb AND rb AND br=rr) AND path NOT IN(SELECT path FROM client_cloud_remark)) OR cloudsync_excluded(path)",[])?;
+    t.execute("DELETE FROM client_pending WHERE ((path IN(SELECT path FROM client_comparison WHERE lb AND rb AND br=rr) AND path NOT IN(SELECT path FROM client_cloud_remark)) OR cloudsync_excluded(path))
+       AND NOT EXISTS(SELECT 1 FROM client_scan_deferred d
+          WHERE cloudsync_fold(client_pending.path)=d.path
+             OR (cloudsync_fold(client_pending.path)>=d.path||'/' AND cloudsync_fold(client_pending.path)<d.path||'0')
+             OR (d.path>=cloudsync_fold(client_pending.path)||'/' AND d.path<cloudsync_fold(client_pending.path)||'0'))",[])?;
     t.execute("DELETE FROM client_move_origins WHERE NOT EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=0 AND e.path=client_move_origins.path) OR EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=client_move_origins.path)",[])?;
     t.commit()?;Ok(())
 }
@@ -726,5 +884,89 @@ mod selection_scope_observation_tests {
         assert_eq!(fs::read(root.join("parent/selected/deeper/a.txt")).unwrap(), b"selected");
         assert_eq!(fs::read(root.join("parent/unselected/b.txt")).unwrap(), b"retained sibling");
         assert_eq!(fs::read(root.join("elsewhere/c.txt")).unwrap(), b"retained other");
+    }
+}
+
+#[cfg(all(test,windows))]
+mod deferred_source_observation_tests {
+    use super::*;
+    use crate::{exclusions::Rules,upload_source::UploadSourceError};
+    use std::{fs,os::windows::fs::OpenOptionsExt};
+
+    #[test]
+    fn real_windows_shared_read_conflict_is_not_missing_and_healthy_paths_progress() {
+        for full in [true,false] {
+            let t=tempfile::tempdir().unwrap();
+            let root=t.path().join("root");let state=t.path().join("state");
+            fs::create_dir_all(root.join("docs")).unwrap();
+            fs::write(root.join("docs/a-busy.bin"),b"old payload").unwrap();
+            fs::write(root.join("docs/z-healthy.bin"),b"old healthy").unwrap();
+            fs::write(root.join("docs/w-remote-healthy.bin"),b"old remote sibling").unwrap();
+            fs::write(root.join("old-name.bin"),b"previous remote").unwrap();
+            let w=Workspace::open(&root,&state).unwrap();
+            let db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+            let rules=Rules::default();
+            assert!(observe_filtered_deferred(&w,&db,Scan::Full(true),&rules).unwrap().is_empty());
+            let baseline=db.client_state().unwrap().observed;
+            db.save_remote(&Entries::new(),&baseline,"fixture-epoch",1).unwrap();
+            for(p,e)in &baseline{db.save_base(p,e).unwrap();}
+            settle(&db).unwrap();
+            let old=entry(&db.db,2,"docs/a-busy.bin").unwrap();
+            fs::write(root.join("docs/a-busy.bin"),b"new payload!").unwrap();
+            fs::write(root.join("docs/z-healthy.bin"),b"new healthy!").unwrap();
+            fs::rename(root.join("old-name.bin"),root.join("a-new-blocked.bin")).unwrap();
+            let exclusive=|p:&str|fs::OpenOptions::new().read(true).write(true).share_mode(0).open(root.join(p)).unwrap();
+            let blocked=exclusive("docs/a-busy.bin");
+            let blocked_new=exclusive("a-new-blocked.bin");
+            let mode=if full{Scan::Full(true)}else{Scan::Paths(BTreeMap::from([
+                ("docs/a-busy.bin".into(),false),("docs/z-healthy.bin".into(),false),
+                ("old-name.bin".into(),true),("a-new-blocked.bin".into(),true),
+            ]))};
+            let held=observe_filtered_deferred(&w,&db,mode,&rules).unwrap();
+            assert!(matches!(held.get("docs/a-busy.bin"),Some(UploadSourceError::Busy)));
+            assert!(matches!(held.get("a-new-blocked.bin"),Some(UploadSourceError::Busy)));
+            assert!(source_deferrals(&db).unwrap());
+            assert!(source_deferral_related(&db,"DOCS").unwrap());
+            assert!(source_deferral_related(&db,"OLD-NAME.BIN").unwrap(),"actual missing old rename endpoint was not retained");
+            assert!(!source_deferral_related(&db,"docs/w-remote-healthy.bin").unwrap());
+            assert!(source_deferral_related(&db,"docs/A-BUSY.BIN/child").unwrap());
+            assert!(!source_deferral_related(&db,"docs/z-healthy.bin").unwrap());
+            assert_eq!(entry(&db.db,2,"docs/a-busy.bin").unwrap(),old);
+            assert_eq!(entry(&db.db,2,"old-name.bin").unwrap(),baseline["old-name.bin"]);
+            assert!(!entry(&db.db,2,"a-new-blocked.bin").unwrap().exists());
+            assert_eq!(entry(&db.db,2,"docs/z-healthy.bin").unwrap().hash,digest(b"new healthy!"));
+            let stored:String=db.db.query_row("SELECT file_hash FROM content_paths WHERE path='docs/a-busy.bin'",[],|r|r.get(0)).unwrap();
+            assert_eq!(stored,old.hash,"partial scan discarded old manifest identity");
+            assert!(move_candidates(&db,true,"").unwrap().is_empty());
+            // The remote-side revision concurrently edits the physically
+            // absent old name *and* an independent healthy sibling. No
+            // download may recreate the old name while its rename could
+            // be the unreadable new endpoint. Unrelated download proceeds.
+            let mut later_remote=baseline.clone();
+            for (name,bytes) in [("old-name.bin",&b"remote edited old-name"[..]),("docs/w-remote-healthy.bin",&b"remote edited healthy"[..])]{
+                let e=later_remote.get_mut(name).unwrap();
+                e.hash=digest(bytes);e.size=bytes.len() as u64;
+            }
+            db.save_remote(&baseline,&later_remote,"fixture-epoch",2).unwrap();
+            prepare(&db).unwrap();
+            let planned=work(&db).unwrap().into_iter().map(|(p,_)|p).collect::<Vec<_>>();
+            assert!(planned.iter().any(|p|p=="docs/z-healthy.bin"));
+            assert!(planned.iter().any(|p|p=="docs/w-remote-healthy.bin"),"remote healthy sibling was wrongly held");
+            for p in ["docs/a-busy.bin","a-new-blocked.bin","old-name.bin"]{
+                assert!(!planned.iter().any(|x|x==p),"unsafe partial plan {p}");
+            }
+            settle(&db).unwrap();
+            assert!(source_deferrals(&db).unwrap());
+            drop(blocked);drop(blocked_new);
+            // Actual compatible read-only handle is not a deferral. No new
+            // filesystem notification is required to retry a durable hold.
+            let reader=fs::OpenOptions::new().read(true).share_mode(7).open(root.join("docs/a-busy.bin")).unwrap();
+            let held=observe_filtered_deferred(&w,&db,Scan::Unchanged,&rules).unwrap();
+            assert!(held.is_empty()&&!source_deferrals(&db).unwrap());
+            assert_eq!(entry(&db.db,2,"docs/a-busy.bin").unwrap().hash,digest(b"new payload!"));
+            assert_eq!(entry(&db.db,2,"a-new-blocked.bin").unwrap().hash,digest(b"previous remote"));
+            assert!(!entry(&db.db,2,"old-name.bin").unwrap().exists());
+            drop(reader);
+        }
     }
 }

@@ -83,27 +83,51 @@ struct Member {
     path: PathBuf,
     id: String,
     file: File,
+    // Raw source-backed slices are immutable-by-proof, not by denying writes.
+    // Generated metadata/encoded components have a distinct owned stage.
+    source: Option<(std::sync::Arc<crate::upload_source::StableUploadSource>,u64)>,
 }
 impl Member {
     fn check(&self, root: &RootLease) -> Result<()> {
         root.verify()?;
         security::private_file_locked(&self.file)?;
+        let len=if let Some((source,offset))=&self.source{
+            source.verify_identity_only()?;
+            ensure!(offset.checked_add(self.reference.size).is_some_and(|end|end<=source.len()),"V2 source slice bound changed");source.len()
+        }else{self.reference.size};
         ensure!(
             security::locked_id(&self.file)? == self.id
-                && self.file.metadata()?.len() == self.reference.size,
+                && self.file.metadata()?.len() == len,
             "V2 prepared member identity changed"
         );
         security::locked_path_matches(&self.file, &self.path)
+    }
+    fn rewind(&mut self)->Result<()>{self.file.seek(SeekFrom::Start(self.source.as_ref().map_or(0,|x|x.1)))?;Ok(())}
+    fn read_bounded(&mut self,out:&mut[u8])->Result<usize>{
+        let start=self.source.as_ref().map_or(0,|x|x.1);
+        let used=self.file.stream_position()?.checked_sub(start).context("V2 member cursor before range")?;
+        let remaining=self.reference.size.checked_sub(used).context("V2 member cursor beyond range")?;
+        let cap=out.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        if cap==0{return Ok(0)}
+        Ok(self.file.read(&mut out[..cap])?)
+    }
+}
+impl Drop for Member {
+    fn drop(&mut self){
+        // Source slices never own the user's original. Delete only a generated
+        // operation member through the exact existing DELETE-capable handle.
+        if self.source.is_none()&&security::locked_id(&self.file).is_ok_and(|id|id==self.id)&&security::locked_path_matches(&self.file,&self.path).is_ok(){let _=security::delete_locked(&self.file);}
     }
 }
 fn member_file(root: &Path) -> Result<(PathBuf, File, String)> {
     let path = root.join(format!(".cloudsync-v2-member-{}", nonce()?));
     let file = security::open_move_locked(&path, true)?;
-    security::private_file_locked(&file)?;
-    let id = security::locked_id(&file)?;
-    security::locked_path_matches(&file, &path)?;
+    let checked=(||->Result<String>{security::private_file_locked(&file)?;let id=security::locked_id(&file)?;security::locked_path_matches(&file,&path)?;Ok(id)})();
+    let id=match checked{Ok(id)=>id,Err(e)=>{let _=security::delete_locked(&file);return Err(e)}};
     Ok((path, file, id))
 }
+struct StageDirCleanup{path:PathBuf,id:String}
+impl Drop for StageDirCleanup{fn drop(&mut self){if security::identity(&self.path,true).is_ok_and(|x|x==self.id){let _=std::fs::remove_dir(&self.path);}}}
 struct HeldOriginal<'a> {
     input: PreparedWireSourceV2<'a>,
 }
@@ -120,6 +144,7 @@ impl HeldOriginal<'_> {
             input.check()
         };
         check(&self.input)?;
+        self.input.verify_available()?;
         let reference = self.input.reference().clone();
         self.input.rewind()?;
         let mut hash = blake3::Hasher::new();
@@ -142,7 +167,7 @@ impl HeldOriginal<'_> {
             total == reference.size && hash.finalize().to_hex().as_str() == reference.id,
             "V2 original changed during preparation"
         );
-        check(&self.input)
+        self.input.verify_available()?;check(&self.input)
     }
 }
 fn verify_member_bytes(
@@ -153,13 +178,13 @@ fn verify_member_bytes(
 ) -> Result<()> {
     member.check(root)?;
     permit(store, ctx)?;
-    member.file.seek(SeekFrom::Start(0))?;
+    member.rewind()?;
     let mut h = blake3::Hasher::new();
     let mut n = 0u64;
     let mut buf = [0u8; BUFFER];
     loop {
         permit(store, ctx)?;
-        let count = member.file.read(&mut buf)?;
+        let count = member.read_bounded(&mut buf)?;
         permit(store, ctx)?;
         if count == 0 {
             break;
@@ -174,7 +199,7 @@ fn verify_member_bytes(
         n == member.reference.size && h.finalize().to_hex().as_str() == member.reference.id,
         "V2 prepared member actual readback differs"
     );
-    member.file.seek(SeekFrom::Start(0))?;
+    member.rewind()?;
     member.check(root)?;
     permit(store, ctx)
 }
@@ -246,15 +271,18 @@ fn prepare_group<'a>(
         input.check()
     };
     check(&input)?;
+    input.verify_available()?;
     let mut total = 0u64;
     let mut whole = WholeHash::new(plan.hashes());
     let mut buf = [0u8; BUFFER];
     let single_part = group.parts.len() == 1;
+    let raw_source=if role==WireRoleV2::Data{if let Some(source)=prepared.direct_raw_source(){source.verify_unchanged()?;Some(std::sync::Arc::new(crate::upload_source::StableUploadSource::open(source.path())?))}else{None}}else{None};
     for (index, part) in group.parts.iter_mut().enumerate() {
         check(&input)?;
         stage.verify()?;
         ensure!(part.offset == total, "V2 physical member order");
-        let (path, mut file, id) = member_file(stage_path)?;
+        let (path,file,id,source)=if let Some(source)=&raw_source{let file=source.open_reader()?;let id=security::locked_id(&file)?;(source.path().to_owned(),file,id,Some((source.clone(),part.offset)))}else{let (path,file,id)=member_file(stage_path)?;(path,file,id,None)};
+        let mut member=Member{key:PreparedMemberKeyV2{role,kind:PreparedMemberKindV2::DataPart,index},reference:opaque(String::new(),part.bytes),path,id,file,source};
         let mut h = (!single_part).then(blake3::Hasher::new);
         let mut remaining = part.bytes;
         while remaining > 0 {
@@ -262,7 +290,7 @@ fn prepare_group<'a>(
             let take = usize::try_from(remaining.min(BUFFER as u64))?;
             input.read_exact(&mut buf[..take])?;
             check(&input)?;
-            file.write_all(&buf[..take])?;
+            if member.source.is_none(){member.file.write_all(&buf[..take])?;}
             whole.update(&buf[..take]);
             if let Some(part_hash) = &mut h { part_hash.update(&buf[..take]); }
             remaining -= take as u64;
@@ -271,7 +299,7 @@ fn prepare_group<'a>(
                 .context("V2 prepared wire overflow")?;
             permit(store, ctx)?;
         }
-        file.sync_all()?;
+        if member.source.is_none(){member.file.sync_all()?;}
         // One part spans the original. Both the independent staging readback
         // below and whole.finish must match that same pinned identity.
         let part_id = match h {
@@ -281,18 +309,8 @@ fn prepare_group<'a>(
                 reference.id.clone()
             }
         };
-        let mut member = Member {
-            key: PreparedMemberKeyV2 {
-                role,
-                kind: PreparedMemberKindV2::DataPart,
-                index,
-            },
-            reference: opaque(part_id.clone(), part.bytes),
-            path,
-            id,
-            file,
-        };
-        verify_member_bytes(&mut member, stage, store, ctx)?;
+        member.reference=opaque(part_id.clone(),part.bytes);
+        if member.source.is_some(){member.check(stage)?;}else{verify_member_bytes(&mut member, stage, store, ctx)?;}
         part.id = part_id;
         members.push(member);
     }
@@ -315,10 +333,7 @@ fn prepare_group<'a>(
         // verify_member_bytes independently checks the file after sync_all.
         ensure!(marker.path == exact.path && marker.bytes == exact.bytes.len() as u64,
                 "V2 marker name or extent differs");
-        let (path, mut file, id) = member_file(stage_path)?;
-        permit(store, ctx)?;
-        file.write_all(&exact.bytes)?;
-        file.sync_all()?;
+        let (path, file, id) = member_file(stage_path)?;
         let mut member = Member {
             key: PreparedMemberKeyV2 {
                 role,
@@ -329,11 +344,15 @@ fn prepare_group<'a>(
             path,
             id,
             file,
+            source:None,
         };
+        permit(store, ctx)?;
+        member.file.write_all(&exact.bytes)?;
+        member.file.sync_all()?;
         verify_member_bytes(&mut member, stage, store, ctx)?;
         members.push(member);
     }
-    check(&input)?;
+    input.verify_available()?;check(&input)?;
     Ok(HeldOriginal { input })
 }
 
@@ -342,10 +361,13 @@ fn prepare_group<'a>(
 pub(crate) struct PreparedChunkV2<'a> {
     store: &'a dyn StreamingObjectStore,
     ctx: ManifestContextV2,
-    root: RootLease,
     manifest: ChunkManifestV2,
     sealed: Vec<u8>,
+    // Destruction order matters: owned members first, held directory root
+    // second, exact empty directory cleanup last, never recursive cleanup.
     members: Vec<Member>,
+    root: RootLease,
+    _cleanup:StageDirCleanup,
     failed: bool,
 }
 impl PreparedChunkV2<'_> {
@@ -364,6 +386,7 @@ impl PreparedChunkV2<'_> {
     pub(crate) fn manifest_snapshot(&mut self) -> Result<(ChunkManifestV2, Vec<u8>)> {
         let result = (|| -> Result<_> {
             self.check()?;
+            if let Some((source,_))=self.members.iter().find_map(|m|m.source.as_ref()){source.verify_unchanged()?;}
             for m in &self.members {
                 m.check(&self.root)?;
             }
@@ -394,7 +417,8 @@ impl<'a> PreparedChunkV2<'a> {
                 .position(|m| m.key == key)
                 .context("V2 unknown prepared member")?;
             self.check_member(index)?;
-            self.members[index].file.seek(SeekFrom::Start(0))?;
+            if let Some((source,_))=&self.members[index].source{source.verify_unchanged()?;}
+            self.members[index].rewind()?;
             self.check_member(index)?;
             Ok(index)
         })();
@@ -427,9 +451,8 @@ impl Read for PreparedMemberReadV2<'_, '_> {
             self.owner.check_member(self.index)?;
             let mut private = [0u8; BUFFER];
             let take = out.len().min(private.len());
-            let n = self.owner.members[self.index]
-                .file
-                .read(&mut private[..take])?;
+            let n = self.owner.members[self.index].read_bounded(&mut private[..take])?;
+            if n==0&&!out.is_empty(){if let Some((source,_))=&self.owner.members[self.index].source{source.verify_unchanged()?;}}
             self.owner.check_member(self.index)?;
             out[..n].copy_from_slice(&private[..n]);
             Ok(n)
@@ -449,7 +472,8 @@ impl Read for PreparedMemberReadV2<'_, '_> {
 /// Preflight both plans and complete structural/byte bounds before creating
 /// any destination stage. Original PreparedStream, exact generated private
 /// source root and separate canonical private destination remain independent.
-/// Any partial group remains private and unclaimed; no cleanup authority.
+/// Only exact operation-owned temporary members are cleaned on ordinary drop;
+/// no generated candidate/remote receipt or foreign path is deleted.
 pub(crate) fn prepare_verified_chunks<'a>(
     store: &'a impl StreamingObjectStore,
     prepared: &PreparedStream,
@@ -489,7 +513,7 @@ pub(crate) fn prepare_verified_chunks<'a>(
         group
             .parts
             .iter()
-            .map(|p| p.bytes)
+            .map(|p| if group.role==WireRoleV2::Data&&prepared.direct_raw_source().is_some(){0}else{p.bytes})
             .chain(group.markers.iter().map(|m| m.bytes))
             .try_fold(sum, |n, b| {
                 n.checked_add(b)
@@ -519,6 +543,7 @@ pub(crate) fn prepare_verified_chunks<'a>(
     permit(store, ctx)?;
     let stage_path = private_stage_root.join(format!(".cloudsync-v2-group-{}", nonce()?));
     security::create_private(&stage_path)?;
+    let cleanup=StageDirCleanup{path:stage_path.clone(),id:security::identity(&stage_path,true)?};
     let stage = RootLease::open(&stage_path)?;
     let mut members = Vec::new();
     let mut originals = Vec::new();
@@ -567,6 +592,7 @@ pub(crate) fn prepare_verified_chunks<'a>(
         manifest,
         sealed,
         members,
+        _cleanup:cleanup,
         failed: false,
     })
 }
@@ -879,6 +905,20 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn private_v2_owned_stage_cleanup_retains_unknown_leaf_or_reoccupied_dir()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let group=private(&root.join("owned-group"))?;let id=security::identity(&group,true)?;
+        let cleanup=StageDirCleanup{path:group.clone(),id};
+        let unknown=group.join("unknown-external-leaf");fs::write(&unknown,b"fixture sentinel")?;
+        drop(cleanup);assert_eq!(fs::read(&unknown)?,b"fixture sentinel");
+        let old=private(&root.join("old-group"))?;let id=security::identity(&old,true)?;
+        let cleanup=StageDirCleanup{path:old.clone(),id:id.clone()};
+        let retained=root.join("retained-old-group");fs::rename(&old,&retained)?;
+        security::create_private(&old)?;let new_id=security::identity(&old,true)?;assert_ne!(new_id,id);
+        drop(cleanup);assert_eq!(security::identity(&old,true)?,new_id);assert_eq!(security::identity(&retained,true)?,id);
+        Ok(())
+    }
+    #[test]
     fn private_v2_preparation_rejects_quota_mismatch_partial_and_live_revocation() -> Result<()> {
         let owned = tempfile::tempdir()?;
         let (source, target) = roots(owned.path())?;
@@ -921,7 +961,8 @@ mod tests {
             QUOTA
         )
         .is_err());
-        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        // All failed members in this exact fresh operation are owned and must be cleaned.
+        assert_eq!(fs::read_dir(&target)?.count(), 0);
         let partial_target = private(&owned.path().join("partial-target"))?;
         let partial = Grant {
             revoke_on_member_in: Some(partial_target.clone()),
@@ -943,8 +984,7 @@ mod tests {
         .is_err());
         assert!(!partial.allowed.get());
         let entries = fs::read_dir(&partial_target)?.collect::<io::Result<Vec<_>>>()?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(fs::read_dir(entries[0].path())?.count(), 1);
+        assert!(entries.is_empty(),"revoked owned partial member must not leak a stage");
         // Intentionally mutate only our generated synthetic source after
         // preparation; exact original recorded digest must no longer admit it.
         let corrupt = prepared(&c, &source, StreamMode::Raw, None)?;

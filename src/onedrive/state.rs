@@ -1,13 +1,14 @@
 //! A delta cursor is meaningful only together with the exact tree and the
-//! reconciled local baseline. Replace all three in a single durable file.
+//! reconciled local baseline. Commit all three in one SQLite generation.
+mod sqlite;
+pub(crate) const SQLITE_INDEX_NAME: &str = sqlite::DB;
 use super::{delta::Snapshot, local::Entry, Drive};
-use crate::model::{file_key, proposed_path, sync_dir, valid_hash, valid_path, Workspace};
+use crate::model::{file_key, proposed_path, valid_hash, valid_path, Workspace};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -128,6 +129,7 @@ fn directory_id(path: &Path) -> Result<String> {
 }
 
 fn check_layout(path: &Path, initialize: bool) -> Result<()> {
+    let _authority = sqlite::authority(path, initialize)?;
     let mut present = false;
     for child in fs::read_dir(path)? {
         let child = child?;
@@ -141,7 +143,14 @@ fn check_layout(path: &Path, initialize: bool) -> Result<()> {
             _ => ordinary(&child.path(), false)?,
         };
         match name {
-            INDEX => present = true,
+            INDEX | sqlite::DB => present = true,
+            "onedrive-v2.sqlite-journal" | "onedrive-v2.sqlite-wal" | "onedrive-v2.sqlite-shm" => (),
+            // Generic state.db ownership/shape validation is performed in its opener.
+            "state.db" | "state.db-journal" | "state.db-wal" | "state.db-shm"
+            | ".cloudsync-state-v1" => (),
+            n if (n.starts_with(".cloudsync-state-init-")||n.starts_with(".cloudsync-state-witness-stage-"))&&n.ends_with(".tmp") => (),
+            n if ["explorer-processor-policy.json.retired-","explorer-split-policy-v2.json.retired-"]
+                .iter().any(|prefix|n.strip_prefix(prefix).is_some_and(valid_hash)) => (),
             TOKEN_CACHE => (),
             "instance.lock" if m.len() == 0 => (),
             "pause.request"
@@ -285,102 +294,38 @@ impl State {
             #[cfg(windows)]
             _lease,
         };
-        if initialize {
-            // Establish ownership even if the first network pass is interrupted.
-            owner.publish(None, &owner.baseline, true)?;
-        } else {
-            type Saved = (String, (Binding, Option<Snapshot>, Baseline));
-            let load_and_verify = |p: &Path| -> Result<(Binding, Option<Snapshot>, Baseline)> {
-                let file = open_state_file(p)?;
-                let (digest, data): Saved =
-                    serde_json::from_reader(BufReader::new(file)).context("invalid OneDrive index")?;
-                ensure!(checksum(&data)? == digest, "damaged OneDrive index");
-                let (saved, snapshot, baseline) = data;
-                ensure!(
-                    saved == owner.binding,
-                    "OneDrive drive, remote folder or local root changed"
-                );
-                match &snapshot {
-                    Some(s) => validate(root_id, s, &baseline)?,
-                    None => ensure!(baseline.is_empty(), "OneDrive baseline lacks a cursor"),
-                }
-                Ok((saved, snapshot, baseline))
-            };
-            let primary = state.join(INDEX);
-            let backup = state.join("onedrive-v1.last-good.json");
-            let (_saved, snapshot, baseline) = match load_and_verify(&primary) {
-                Ok(ok) => ok,
-                Err(primary_err) => {
-                    let _ = crate::db_recovery::quarantine_file(&state, &primary, false);
-                    if backup.is_file() {
-                        match load_and_verify(&backup) {
-                            Ok(recovered) => {
-                                crate::sync_protocol::emit_auto_repair(
-                                    "onedrive-index",
-                                    "restored-last-good-backup",
-                                    true,
-                                    "restored onedrive-v1.last-good.json",
-                                );
-                                let _ = fs::copy(&backup, &primary);
-                                recovered
-                            }
-                            Err(_) => return Err(primary_err),
-                        }
-                    } else {
-                        return Err(primary_err);
-                    }
-                }
-            };
-            owner.snapshot = snapshot;
-            owner.baseline = baseline;
+        // Once SQLite exists it is the only live index; never fall back to
+        // a stale legacy JSON on an error. Legacy migration is an admitted
+        // one-time operation under the same real Workspace owner lease.
+        match sqlite::authority(&state,initialize)? {
+            sqlite::Authority::Fresh => sqlite::initialize_fresh(&owner)?,
+            sqlite::Authority::Legacy => sqlite::migrate(&owner)?,
+            sqlite::Authority::Sqlite => {}
         }
+        let (snapshot,baseline)=sqlite::load(&owner)?;
+        owner.snapshot=snapshot;
+        owner.baseline=baseline;
         Ok(owner)
     }
 
-    fn publish(
-        &self,
-        snapshot: Option<&Snapshot>,
-        baseline: &Baseline,
-        initialize: bool,
-    ) -> Result<()> {
-        let state = &self.workspace.state;
+    fn verify_state_directory(&self)->Result<()> {
         self.workspace.verify()?;
-        ensure!(
-            directory_id(state)? == self.state_id,
-            "OneDrive state directory replaced"
-        );
-        check_layout(state, initialize)?;
-        let mut stage = tempfile::Builder::new().prefix(TEMP).tempfile_in(state)?;
-        let data = (&self.binding, snapshot, baseline);
-        // Single-pass JSON serialization: serialize once, hash the exact wire
-        // bytes, then write the identical `(digest, data)` JSON array tuple.
-        let payload = serde_json::to_vec(&data)?;
-        let digest = crate::model::digest(&payload);
-        let mut out = BufWriter::new(stage.as_file_mut());
-        out.write_all(b"[")?;
-        serde_json::to_writer(&mut out, &digest)?;
-        out.write_all(b",")?;
-        out.write_all(&payload)?;
-        out.write_all(b"]")?;
-        out.flush()?;
-        drop(out);
-        stage.as_file().sync_all()?;
-        let dest = state.join(INDEX);
-        if !initialize && self.snapshot.is_some() && dest.is_file() {
-            let _ = fs::copy(&dest, state.join("onedrive-v1.last-good.json"));
-        }
-        if initialize {
-            stage.persist_noclobber(dest)
-        } else {
-            stage.persist(dest)
-        }
-        .map_err(|e| e.error)?;
-        sync_dir(state)
+        ensure!(directory_id(&self.workspace.state)?==self.state_id,
+            "OneDrive state directory replaced");
+        check_layout(&self.workspace.state,false).or_else(|e|{
+            // New explicitly-authorized initialization has no authority yet.
+            // Only the initializer checks fresh layout. Do not swallow a layout
+            // error when either authority exists or when unknown entries exist.
+            if sqlite::authority(&self.workspace.state,true).ok()==Some(sqlite::Authority::Fresh)
+                && self.snapshot.is_none() && self.baseline.is_empty() {
+                    check_layout(&self.workspace.state,true)
+            }else{Err(e)}
+        })
     }
 
     pub(super) fn commit(&mut self, snapshot: Snapshot, baseline: Baseline) -> Result<()> {
         validate(&self.binding.root_id, &snapshot, &baseline)?;
-        self.publish(Some(&snapshot), &baseline, false)?;
+        sqlite::commit(self,&snapshot,&baseline)?;
         self.snapshot = Some(snapshot);
         self.baseline = baseline;
         Ok(())
@@ -486,14 +431,16 @@ mod tests {
         assert!(owner.commit(snap("new"), bad).is_err());
         drop(owner);
         assert_eq!(open(false)?.snapshot.unwrap().cursor, "old");
-        let file = state.join(INDEX);
-        fs::write(&file, fs::read_to_string(&file)?.replace("old", "new"))?;
+        let file = state.join(sqlite::DB);
+        let db=rusqlite::Connection::open(&file)?;
+        db.execute("UPDATE snapshot SET cursor='new' WHERE singleton=1",[])?;
+        drop(db);
         assert!(open(false).is_err());
         Ok(())
     }
 
     #[test]
-    fn check_layout_allows_recovery_files_and_restores_last_good_backup() -> Result<()> {
+    fn check_layout_allows_recovery_files_but_never_falls_back_from_sqlite() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("files");
         let state = dir.path().join("state");
@@ -508,7 +455,7 @@ mod tests {
             retained_remote_missing: std::collections::BTreeSet::new(),
         };
         owner.commit(snap.clone(), Baseline::new())?;
-        // Write a second commit so `onedrive-v1.last-good.json` is populated.
+        // A subsequent generation must be durable in the SQL authority.
         let mut snap2 = snap;
         snap2.cursor = "cursor-lkg-2".into();
         owner.commit(snap2, Baseline::new())?;
@@ -523,10 +470,70 @@ mod tests {
         fs::create_dir_all(state.join("work"))?;
         check_layout(&state, false)?;
 
-        // Truncate primary index -> must auto-restore from `onedrive-v1.last-good.json`.
-        fs::write(state.join(INDEX), b"{truncated")?;
-        let recovered = State::bind(&root, &state, "drive-1", "root-1", false)?;
-        assert_eq!(recovered.snapshot.unwrap().cursor, "cursor-lkg");
+        // Create a correctly checksummed old generation and independent LKG.
+        // The current SQL index remains the sole authority even if damaged.
+        let binding=Binding{root:root.canonicalize()?,local_id:directory_id(&root)?,
+            drive_id:"drive-1".into(),root_id:"root-1".into()};
+        let stale=Snapshot{cursor:"cursor-lkg".into(),items:BTreeMap::new(),
+            logical_names:BTreeMap::new(),review_base:BTreeMap::new(),resync_upload:false,
+            retained_remote_missing:Default::default()};
+        let data=(&binding,Some(stale),Baseline::new());
+        let bytes=serde_json::to_vec(&(checksum(&data)?,&data))?;
+        fs::write(state.join(INDEX),&bytes)?;
+        fs::write(state.join("onedrive-v1.last-good.json"),&bytes)?;
+        assert_eq!(State::bind(&root,&state,"drive-1","root-1",false)?.snapshot.unwrap().cursor,"cursor-lkg-2");
+        fs::write(state.join(sqlite::DB),b"not a SQLite database")?;
+        assert!(State::bind(&root,&state,"drive-1","root-1",false).is_err());
+        assert_eq!(fs::read(state.join(INDEX))?,bytes);
+        assert_eq!(fs::read(state.join("onedrive-v1.last-good.json"))?,bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_sqlite_migration_preserves_snapshot_and_is_idempotent() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().join("files");let state=dir.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let binding=Binding{root:root.canonicalize()?,local_id:directory_id(&root)?,
+            drive_id:"drive-1".into(),root_id:"root-1".into()};
+        let remote=|id:&str,name:&str,size:u64,etag:&str| super::super::Item{
+            id:id.into(),parent_id:"root-1".into(),name:name.into(),etag:etag.into(),
+            ctag:None,folder:false,size,modified:1,hashes:Default::default()};
+        let snapshot=Snapshot{cursor:"legacy-opaque".into(),
+            items:BTreeMap::from([("r1".into(),remote("r1","a.txt",10,"e1")),
+                ("r2".into(),remote("r2","b.txt",47,"e2"))]),
+            logical_names:BTreeMap::new(),
+            review_base:BTreeMap::from([("b.txt".into(),remote("r2","b.txt",45,"e1"))]),
+            resync_upload:true,retained_remote_missing:std::collections::BTreeSet::from(["old.txt".into()])};
+        let entry=|id:&str,size:u64,stored_size:Option<u64>|Entry{
+            local_id:id.into(),folder:false,hash:"a".repeat(64),size,
+            stored_codec:stored_size.map(|_|"zstd+crypt".into()),stored_size};
+        let baseline=Baseline::from([("a.txt".into(),entry("a",10,None)),
+            ("b.txt".into(),entry("b",20,Some(45))),("old.txt".into(),entry("old",3,None))]);
+        let data=(&binding,Some(snapshot),baseline);
+        let expected=checksum(&data)?;
+        let bytes=serde_json::to_vec(&(&expected,&data))?;
+        fs::write(state.join(INDEX),&bytes)?;
+        for _ in 0..2{
+            let owner=State::bind(&root,&state,"drive-1","root-1",false)?;
+            assert_eq!(owner.snapshot.as_ref().unwrap().cursor,"legacy-opaque");
+            assert!(owner.snapshot.as_ref().unwrap().resync_upload);
+            assert_eq!(owner.baseline["b.txt"].stored_size,Some(45));
+            assert_eq!(checksum(&(&owner.binding,&owner.snapshot,&owner.baseline))?,expected);
+            assert_eq!(fs::read(state.join(INDEX))?,bytes);
+            assert!(state.join(sqlite::DB).is_file());
+        }
+        Ok(())
+    }
+    #[test]
+    fn corrupt_legacy_does_not_create_new_sqlite() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let root=dir.path().join("files");let state=dir.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        fs::write(state.join(INDEX),b"invalid legacy")?;
+        assert!(State::bind(&root,&state,"drive-1","root-1",false).is_err());
+        assert!(!state.join(sqlite::DB).exists());
+        assert_eq!(fs::read(state.join(INDEX))?,b"invalid legacy");
         Ok(())
     }
 

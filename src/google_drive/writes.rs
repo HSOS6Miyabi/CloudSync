@@ -15,8 +15,8 @@ use reqwest::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use protocol_digest::Digest;
 use std::{
-    fs::File,
     io::{self, Read},
 };
 
@@ -101,13 +101,138 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 #[derive(Clone)]
+pub(super) struct NativeSent {
+    sha256: protocol_digest::Sha256,
+    md5: protocol_digest::Md5,
+}
+
+#[derive(Default)]
+pub(super) struct StableReceipt {
+    native: Option<NativeSent>,
+    // The HTTP layer intentionally redacts transport exception details. Retain
+    // only actual local typed evidence when a streaming request body aborts.
+    deferred: Option<crate::upload_source::UploadSourceError>,
+}
+impl NativeSent {
+    fn new() -> Self { Self { sha256: protocol_digest::Sha256::new(), md5: protocol_digest::Md5::new() } }
+    fn update(&mut self, data: &[u8]) { self.sha256.update(data); self.md5.update(data); }
+    fn verify(self, item: &Item) -> Result<()> {
+        ensure!(item.sha256_checksum.is_some() || item.md5_checksum.is_some(), "Google Drive upload returned no content checksum");
+        if let Some(expected) = &item.sha256_checksum { ensure!(hex::encode(self.sha256.finalize()).eq_ignore_ascii_case(expected), "Google Drive wire SHA256 mismatch"); }
+        if let Some(expected) = &item.md5_checksum { ensure!(hex::encode(self.md5.finalize()).eq_ignore_ascii_case(expected), "Google Drive wire MD5 mismatch"); }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub(super) enum UploadSource {
-    File(std::sync::Arc<File>),
-    #[cfg(windows)]
+    Stable(std::sync::Arc<crate::upload_source::StableUploadSource>, String, std::sync::Arc<std::sync::Mutex<StableReceipt>>),
+    Projection(bytes::Bytes),
+    Streaming(std::sync::Arc<std::sync::Mutex<crate::storage_transforms::UploadWire>>, Option<std::sync::Arc<crate::upload_source::StableUploadSource>>),
+    #[cfg(test)]
+    File(std::sync::Arc<std::fs::File>),
+    #[cfg(all(test, windows))]
     Exclusive(std::sync::Arc<cloudsync_transfer_io::file::Exclusive>),
 }
 
 impl UploadSource {
+    pub(super) fn from_stable(source: crate::upload_source::StableUploadSource, expected_digest: String) -> Self {
+        Self::Stable(std::sync::Arc::new(source), expected_digest, std::sync::Arc::new(std::sync::Mutex::new(StableReceipt::default())))
+    }
+    pub(super) fn from_stream(wire: crate::storage_transforms::UploadWire, source: Option<std::sync::Arc<crate::upload_source::StableUploadSource>>) -> Self {
+        Self::Streaming(std::sync::Arc::new(std::sync::Mutex::new(wire.with_drive_hashes())), source)
+    }
+    pub(super) fn from_parts(parts: &[bytes::Bytes]) -> Result<Self> {
+        Ok(Self::from_stream(crate::storage_transforms::UploadWire::from_parts(parts)?, None))
+    }
+    pub(super) fn from_projection(bytes: bytes::Bytes) -> Self { Self::Projection(bytes) }
+    pub(super) fn projection(&self) -> Option<&[u8]> {
+        if let Self::Projection(bytes) = self { Some(bytes) } else { None }
+    }
+    pub(super) fn stable(&self) -> Option<(std::sync::Arc<crate::upload_source::StableUploadSource>, &str)> {
+        if let Self::Stable(source, digest, _) = self { Some((source.clone(), digest)) } else { None }
+    }
+    pub(super) fn size(&self) -> Result<u64> {
+        if let Self::Projection(bytes) = self { return Ok(bytes.len() as u64); }
+        if let Self::Streaming(wire, _) = self { return Ok(wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.len()); }
+        Ok(self.metadata()?.len())
+    }
+    pub(super) fn read_block(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        let result = (|| -> Result<()> { if let Self::Projection(bytes) = self {
+            let off = usize::try_from(offset)?;
+            let end = off.checked_add(out.len()).context("projection range overflow")?;
+            out.copy_from_slice(bytes.get(off..end).context("projection range exceeds bytes")?);
+        } else if let Self::Streaming(wire, _) = self {
+            wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.read_at(offset, out)?;
+        } else { self.reader_at(offset)?.read_exact(out)?; } Ok(()) })();
+        result.map_err(|error| self.local_read_failure(error))
+    }
+    fn verify_wire_receipt(&self, item: &Item) -> Result<()> {
+        if let Self::Stable(_, _, receipt) = self {
+            receipt.lock().map_err(|_| anyhow::anyhow!("native wire receipt unavailable"))?
+                .native.clone().context("native wire transfer incomplete")?.verify(item)?;
+        }
+        if let Self::Streaming(wire, _) = self {
+            wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?
+                .verify_drive_hashes(item.sha256_checksum.as_deref(), item.md5_checksum.as_deref())?;
+        }
+        Ok(())
+    }
+    fn finish_native_sent(&self, sent: &NativeSent) -> Result<()> {
+        if let Self::Stable(_, _, receipt) = self {
+            receipt.lock().map_err(|_| anyhow::anyhow!("native wire receipt unavailable"))?.native = Some(sent.clone());
+        }
+        Ok(())
+    }
+    fn reset_stable_receipt(&self) -> Result<()> {
+        if let Self::Stable(_, _, receipt) = self {
+            *receipt.lock().map_err(|_| anyhow::anyhow!("native wire receipt unavailable"))? = StableReceipt::default();
+        }
+        Ok(())
+    }
+    fn take_deferred(&self) -> Option<crate::upload_source::UploadSourceError> {
+        if let Self::Stable(_, _, receipt) = self { receipt.lock().ok()?.deferred.take() } else { None }
+    }
+    fn local_read_failure(&self, error: anyhow::Error) -> anyhow::Error {
+        use crate::upload_source::UploadSourceError;
+        let held = match self {
+            Self::Stable(source, _, _) | Self::Streaming(_, Some(source)) => source,
+            _ => return error,
+        };
+        let definite_eof = matches!(self, Self::Stable(..)) && error.downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof);
+        let deferred = if definite_eof { Some(UploadSourceError::Changed) }
+            else { crate::upload_source::scan_deferred(held.path(), error.as_ref()) };
+        let Some(deferred) = deferred else { return error; };
+        if let Self::Stable(_, _, receipt) = self {
+            let typed_copy = match &deferred {
+                UploadSourceError::Busy => Some(UploadSourceError::Busy),
+                UploadSourceError::Changed => Some(UploadSourceError::Changed),
+                UploadSourceError::Unknown(reason) => Some(UploadSourceError::Unknown(reason.clone())),
+                UploadSourceError::Io(_) => None,
+            };
+            if let Ok(mut state) = receipt.lock() { state.deferred = typed_copy; }
+        }
+        deferred.into()
+    }
+    pub(super) fn verify_held(&self) -> Result<()> {
+        if let Self::Stable(source, _, _) | Self::Streaming(_, Some(source)) = self { source.verify_unchanged()?; }
+        Ok(())
+    }
+    fn verify_sent(&self, hasher: &blake3::Hasher) -> Result<()> {
+        self.verify_held()?;
+        if let Self::Stable(_, expected, _) = self {
+            if hasher.finalize().to_hex().as_str() != expected {
+                return Err(crate::upload_source::UploadSourceError::Changed.into());
+            }
+        }
+        if let Self::Projection(bytes) = self {
+            ensure!(hasher.finalize() == blake3::hash(bytes), "Google Drive generated wire BLAKE3 mismatch");
+        }
+        if let Self::Streaming(wire, _) = self { wire.lock().map_err(|_| anyhow::anyhow!("wire stream unavailable"))?.verify_complete()?; }
+        Ok(())
+    }
+    #[cfg(test)]
     pub(super) fn create_temp(dir: &std::path::Path) -> Result<Self> {
         #[cfg(windows)]
         {
@@ -124,14 +249,23 @@ impl UploadSource {
 
     pub(super) fn metadata(&self) -> io::Result<std::fs::Metadata> {
         match self {
+            Self::Projection(_) => Err(io::Error::other("generated projection has no file metadata")),
+            Self::Streaming(_, Some(s)) => s.open_reader().map_err(io::Error::from)?.metadata(),
+            Self::Streaming(_, None) => Err(io::Error::other("wire stream has no file metadata")),
+            Self::Stable(s, _, _) => s.open_reader().map_err(io::Error::from)?.metadata(),
+            #[cfg(test)]
             Self::File(f) => f.metadata(),
-            #[cfg(windows)]
+            #[cfg(all(test, windows))]
             Self::Exclusive(e) => e.metadata(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn writer(&self) -> io::Result<Box<dyn io::Write + '_>> {
         match self {
+            Self::Projection(_) => Err(io::Error::other("generated projection is read-only")),
+            Self::Streaming(..) => Err(io::Error::other("wire stream is read-only")),
+            Self::Stable(..) => Err(io::Error::other("held upload source is read-only")),
             Self::File(f) => Ok(Box::new(cloudsync_transfer_io::file::Writer::new(f, 0)?)),
             #[cfg(windows)]
             Self::Exclusive(e) => Ok(Box::new(e.writer())),
@@ -140,8 +274,12 @@ impl UploadSource {
 
     pub(super) fn reader_at(&self, at: u64) -> io::Result<cloudsync_transfer_io::file::Reader> {
         match self {
+            Self::Projection(_) => Err(io::Error::other("generated projection is in memory")),
+            Self::Streaming(..) => Err(io::Error::other("wire stream is sequential")),
+            Self::Stable(s, _, _) => cloudsync_transfer_io::file::Reader::new(&s.open_reader().map_err(io::Error::from)?, at),
+            #[cfg(test)]
             Self::File(f) => cloudsync_transfer_io::file::Reader::new(f, at),
-            #[cfg(windows)]
+            #[cfg(all(test, windows))]
             Self::Exclusive(e) => Ok(e.reader().at_offset(at)),
         }
     }
@@ -151,34 +289,84 @@ impl UploadSource {
         length: u64,
     ) -> io::Result<futures_util::stream::BoxStream<'static, io::Result<bytes::Bytes>>> {
         use futures_util::{stream, StreamExt};
-        let reader = self.reader_at(0)?;
-        let s = stream::try_unfold((self, reader, 0u64), move |(held, reader, pos)| async move {
+        if let Self::Projection(bytes) = &self {
+            if bytes.len() as u64 != length { return Err(io::Error::other("projection size changed")); }
+            let mut sent = blake3::Hasher::new(); sent.update(bytes);
+            self.verify_sent(&sent).map_err(io::Error::other)?;
+            let bytes = bytes.clone();
+            return Ok(stream::once(async move { Ok(bytes) }).boxed());
+        }
+        self.reset_stable_receipt().map_err(io::Error::other)?;
+        let reader = self.reader_at(0).map_err(|e|io::Error::other(self.local_read_failure(e.into())))?;
+        let s = stream::try_unfold((self, reader, 0u64, blake3::Hasher::new(), NativeSent::new()), move |(held, reader, pos, mut sent, mut native)| async move {
             if pos >= length {
+                held.verify_sent(&sent).map_err(|e|io::Error::other(held.local_read_failure(e)))?;
+                held.finish_native_sent(&native).map_err(io::Error::other)?;
                 return Ok(None);
             }
             let want = (length - pos).min(64 * 1024) as usize;
-            let chunk = bytes::Bytes::from(reader.read_at(pos, want).await?);
+            let chunk = bytes::Bytes::from(reader.read_at(pos, want).await
+                .map_err(|e|io::Error::other(held.local_read_failure(e.into())))?);
             if chunk.is_empty() {
-                return Err(io::Error::new(
+                return Err(io::Error::other(held.local_read_failure(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "short upload source",
-                ));
+                ).into())));
             }
             let end = pos + chunk.len() as u64;
-            Ok(Some((chunk, (held, reader, end))))
+            sent.update(&chunk);
+            if matches!(&held, Self::Stable(..)) { native.update(&chunk); }
+            // Do not emit the last payload block if the streamed bytes or
+            // source identity no longer match the planned upload.
+            if end == length {
+                held.verify_sent(&sent).map_err(|e|io::Error::other(held.local_read_failure(e)))?;
+                held.finish_native_sent(&native).map_err(io::Error::other)?;
+            }
+            Ok(Some((chunk, (held, reader, end, sent, native))))
         })
         .boxed();
         Ok(s)
     }
 }
 
+#[cfg(test)]
+#[test]
+fn held_source_stream_checks_digest_before_last_chunk() -> Result<()> {
+    use futures_util::TryStreamExt;
+    let dir = tempfile::tempdir()?;
+    let p = dir.path().join("ordinary.bin");
+    std::fs::write(&p, b"source")?;
+    let make = |expected: &[u8]| -> Result<UploadSource> {
+        Ok(UploadSource::from_stable(crate::upload_source::StableUploadSource::open(&p)?,
+            blake3::hash(expected).to_hex().to_string()))
+    };
+    let source = make(b"source")?;
+    let mut exact = source.clone().stream_from_zero(6)?;
+    assert_eq!(cloudsync_transfer_io::wait(exact.try_next())?.unwrap().as_ref(), b"source");
+    assert!(cloudsync_transfer_io::wait(exact.try_next())?.is_none());
+    let mut receipt: Item = serde_json::from_value(json!({
+        "id":"fixture", "name":"ordinary.bin", "mimeType":"application/octet-stream",
+        "version":"1", "trashed":false, "parents":["root"], "size":"6",
+        "sha256Checksum":hex::encode(protocol_digest::Sha256::digest(b"source")),
+        "md5Checksum":hex::encode(protocol_digest::Md5::digest(b"source"))
+    }))?;
+    source.verify_wire_receipt(&receipt)?;
+    receipt.sha256_checksum = Some("00".repeat(32));
+    assert!(source.verify_wire_receipt(&receipt).is_err());
+    let mut wrong = make(b"change")?.stream_from_zero(6)?;
+    assert!(cloudsync_transfer_io::wait(wrong.try_next()).is_err());
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
 /// Streams through `source` with O(1) memory and an overlap window so a
 /// boundary straddling a read chunk edge cannot escape detection.
 fn file_contains_bytes(source: &UploadSource, size: u64, needle: &[u8]) -> Result<bool> {
+    if let Some(bytes) = source.projection() { return Ok(contains_bytes(bytes, needle)); }
     if needle.is_empty() || size < needle.len() as u64 {
         return Ok(false);
     }
-    let mut source = source.reader_at(0)?;
+    let mut reader = source.reader_at(0).map_err(|e|source.local_read_failure(e.into()))?;
     let overlap = needle.len() - 1;
     let finder = memchr::memmem::Finder::new(needle);
     // Search starts at the carried suffix. Keep that origin cache-line
@@ -191,11 +379,12 @@ fn file_contains_bytes(source: &UploadSource, size: u64, needle: &[u8]) -> Resul
     let mut left = size;
     while left > 0 {
         let want = (left as usize).min(BOUNDARY_SCAN_CHUNK);
-        let n = match source.read(&mut buf[carried..carried + want]) {
-            Ok(0) => bail!("upload source truncated during boundary scan"),
+        let n = match reader.read(&mut buf[carried..carried + want]) {
+            Ok(0) => return Err(source.local_read_failure(io::Error::new(io::ErrorKind::UnexpectedEof,
+                "upload source truncated during boundary scan").into())),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(source.local_read_failure(e.into())),
         };
         left -= n as u64;
         let total = carried + n;
@@ -288,7 +477,7 @@ fn multipart_with(
 ) -> Result<(String, Body)> {
     check_mime(mime)?;
     ensure!(
-        source.metadata()?.len() == size,
+        source.size()? == size,
         "upload source size changed"
     );
     let metadata_json = serde_json::to_string(metadata)?;
@@ -444,7 +633,7 @@ impl Client {
     ) -> Result<Item> {
         check_mime(mime)?;
         ensure!(
-            source.metadata()?.len() == size,
+            source.size()? == size,
             "upload source size changed"
         );
         let init_route = match existing {
@@ -501,9 +690,14 @@ impl Client {
         let mut offset: u64 = 0;
         let mut retries: usize = 0;
         let mut buf = vec![0u8; (size as usize).min(chunk_size)];
+        let mut accepted = blake3::Hasher::new();
+        let mut native_accepted = NativeSent::new();
 
         // Handle 0-byte edge case if ever routed through resumable.
         if size == 0 {
+            source.read_block(0, &mut [])?;
+            source.verify_sent(&accepted)?;
+            source.finish_native_sent(&native_accepted)?;
             let req = self
                 .session_request(Method::PUT, session_uri)?
                 .header(CONTENT_TYPE, mime)
@@ -528,7 +722,15 @@ impl Client {
             progress(offset);
             let len = (chunk_size as u64).min(size - offset) as usize;
             let end = offset + len as u64 - 1;
-            source.reader_at(offset)?.read_exact(&mut buf[..len])?;
+            source.read_block(offset, &mut buf[..len])?;
+            if end + 1 == size {
+                let mut candidate = accepted.clone();
+                if !matches!(source, UploadSource::Streaming(..)) { candidate.update(&buf[..len]); }
+                source.verify_sent(&candidate)?;
+                let mut native = native_accepted.clone();
+                if matches!(source, UploadSource::Stable(..)) { native.update(&buf[..len]); }
+                source.finish_native_sent(&native)?;
+            }
             let req = self
                 .session_request(Method::PUT, session_uri)?
                 .header(CONTENT_TYPE, mime)
@@ -540,6 +742,8 @@ impl Client {
                 Ok(resp) => {
                     let status = resp.status();
                     if status == StatusCode::OK || status == StatusCode::CREATED {
+                        ensure!(end + 1 == size, "premature Google Drive upload completion");
+                        source.verify_held()?;
                         return json(resp);
                     }
                     if status == StatusCode::UNAUTHORIZED {
@@ -547,11 +751,15 @@ impl Client {
                     }
                     if status == StatusCode::PERMANENT_REDIRECT {
                         let next = parse_committed_range(resp.headers(), size)?;
+                        ensure!(next >= offset, "Google Drive upload position went backwards");
                         ensure!(
                             next < size,
                             "Google Drive returned 308 Resume Incomplete after final byte"
                         );
                         if next > offset {
+                            ensure!(next <= end + 1, "Google Drive acknowledged unsent bytes");
+                            if !matches!(source, UploadSource::Streaming(..)) { accepted.update(&buf[..(next - offset) as usize]); }
+                            if matches!(source, UploadSource::Stable(..)) { native_accepted.update(&buf[..(next - offset) as usize]); }
                             offset = next;
                             retries = 0;
                             continue;
@@ -593,15 +801,23 @@ impl Client {
             cloudsync_transfer_io::sleep(self.backoff_delay(retries - 1, retry_after));
             loop {
                 match self.probe_resumable_status(session_uri, size)? {
-                    ProbeResult::Complete(item) => return Ok(item),
+                    ProbeResult::Complete(item) => {
+                        ensure!(end + 1 == size, "premature Google Drive upload completion");
+                        source.verify_held()?;
+                        return Ok(item);
+                    }
                     ProbeResult::ResumeAt(next) => {
                         ensure!(
                             next < size,
                             "Google Drive resumable status returned full offset without completion"
                         );
                         if next > offset {
+                            ensure!(next <= end + 1, "Google Drive acknowledged unsent bytes");
+                            if !matches!(source, UploadSource::Streaming(..)) { accepted.update(&buf[..(next - offset) as usize]); }
+                            if matches!(source, UploadSource::Stable(..)) { native_accepted.update(&buf[..(next - offset) as usize]); }
                             retries = 0;
                         }
+                        ensure!(next >= offset, "Google Drive upload position went backwards");
                         offset = next;
                         break;
                     }
@@ -673,8 +889,8 @@ impl Client {
             Some(item) => self.prepare_patch(item)?,
             None => None,
         };
-        let uploaded: Item = if size > self.resumable_threshold() {
-            self.upload_resumable(existing, etag.as_deref(), &metadata, mime, source, size, progress)?
+        let uploaded: Item = if size > self.resumable_threshold() || matches!(&source, UploadSource::Streaming(..)) {
+            self.upload_resumable(existing, etag.as_deref(), &metadata, mime, source.clone(), size, progress)?
         } else {
             let route = match existing {
                 Some(item) => format!("/upload/drive/v3/files/{}", item.id),
@@ -685,7 +901,7 @@ impl Client {
             } else {
                 Method::POST
             };
-            let response = self.send_with_retry(RetryPolicy::Write, || {
+            let result = self.send_with_retry(RetryPolicy::Write, || {
                 let handle = source.clone();
                 let (content_type, body) = multipart(handle, size, &metadata, mime)?;
                 let mut req = self
@@ -699,9 +915,18 @@ impl Client {
                     req = req.header(IF_MATCH, tag);
                 }
                 Ok(req)
-            })?;
+            });
+            let response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(deferred) = source.take_deferred() { return Err(deferred.into()); }
+                    return Err(error);
+                }
+            };
             json(response)?
         };
+        source.verify_held()?;
+        source.verify_wire_receipt(&uploaded)?;
         verify_location(&uploaded, id, parent, name)?;
         verify_revision(&uploaded, existing)?;
         ensure!(

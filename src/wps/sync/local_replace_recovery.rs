@@ -175,6 +175,7 @@ fn selected_revision(db:&Connection,r:&Record)->Result<(Option<UploadRevision>,&
         (Some(UploadRevision{id,hash:f.hash.clone(),size:f.size}),"confirmed_archive")
     }else{(None,"exact_no_matching_revision")};
     if let Some(u)=&revision{
+        ensure!(!metadata_only_upload_revision(db,&u.id)?,"metadata-only upload has no physical archive; replacement recovery requires explicit reconciliation");
         ensure!(u.id.len()==32&&u.id.bytes().all(|b|b.is_ascii_hexdigit())&&u.hash==f.hash&&u.size==f.size,
             "WPS upload history identity invalid");
         let exact:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM main.wps_upload_revision

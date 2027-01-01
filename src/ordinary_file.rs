@@ -3,26 +3,31 @@
 //! a partially-read object or overwrites a local destination.
 use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
 use anyhow::{bail,ensure,Context,Result};
+use crate::upload_source::StableUploadSource;
 #[derive(Debug,Clone,PartialEq,Eq,Hash)]
 pub struct Identity{pub size:u64,pub digest:String}
-fn fingerprint(f:&File)->Result<(u64,std::time::SystemTime)>{
-    let m=f.metadata()?; ensure!(m.is_file(),"ordinary files only"); Ok((m.len(),m.modified()?))
-}
 fn ordinary(p:&Path)->Result<()>{
     let m=fs::symlink_metadata(p)?;
     ensure!(m.is_file()&&!m.file_type().is_symlink(),"not an ordinary local file");
     #[cfg(windows)] {use std::os::windows::fs::MetadataExt; ensure!(m.file_attributes()&0x400==0,"reparse file requires provider-specific hydration");}
     Ok(())
 }
-pub struct Stage{path:PathBuf,id:Identity}
+pub struct Stage{path:PathBuf,id:Identity,source:Option<StableUploadSource>}
 impl Stage{
     pub fn identity(&self)->&Identity{&self.id}
+    /// A local-source stage keeps its original identity admitted through the
+    /// publication boundary. Received provider bytes have no local user source.
+    pub(crate) fn verify_source(&self)->Result<()>{
+        if let Some(source)=&self.source{source.verify_unchanged()?;}
+        Ok(())
+    }
     /// Writes only to an unpublished candidate sink; caller must not expose it before Ok.
     pub fn read_verified(&self,writer:&mut impl Write)->Result<()>{
+        self.verify_source()?;
         ordinary(&self.path)?;
         let mut reader=cloudsync_transfer_io::file::input(&File::open(&self.path)?)?;
         let actual=copy_checked(&mut reader,writer,self.id.size)?;
-        ensure!(actual==self.id,"stage changed"); Ok(())
+        ensure!(actual==self.id,"stage changed"); self.verify_source()
     }
 }
 impl Drop for Stage{fn drop(&mut self){let _=fs::remove_file(&self.path);}}
@@ -43,24 +48,25 @@ impl StagingArea{
         Ok((this,file))
     }
     pub fn snapshot(&self,source:&Path,limit:u64)->Result<Stage>{
-        ordinary(source)?;
-        let src=File::open(source)?; let before=fingerprint(&src)?;
-        ensure!(before.0<=limit,"source exceeds transfer budget");
+        // This local candidate is the sole future destination inode, never a
+        // second source snapshot followed by another destination copy. The
+        // shared guard admits compatible shared reads and denies no sharing.
+        let source=StableUploadSource::open(source)?;
+        ensure!(source.len()<=limit,"source exceeds transfer budget");
+        let src=source.open_reader()?;
         let (path,out)=self.stage_file()?;
         let result=(||{
             let identity=copy_checked(&mut cloudsync_transfer_io::file::input(&src)?,&mut cloudsync_transfer_io::file::Writer::new(&out,0)?,limit)?;
-            ensure!(identity.size==before.0&&fingerprint(&src)?==before,"source changed during snapshot");
-            out.sync_all()?; let now=fs::metadata(source)?;
-            ensure!((now.len(),now.modified()?)==before,"source path changed during snapshot");
-            // Re-read actual source; a same-size timestamp-coarse edit cannot
-            // silently substitute a different version between scan and snapshot.
-            ordinary(source)?;
-            let mut check=cloudsync_transfer_io::file::input(&File::open(source)?)?;
-            ensure!(copy_checked(&mut check,&mut io::sink(),limit)?==identity,"source bytes changed during snapshot");
+            ensure!(identity.size==source.len(),"source changed during stage");
+            out.sync_all()?;
+            // The actual streamed BLAKE3 is compared to the planned identity
+            // by callers. Native identity/ChangeTime checks avoid hashing the
+            // same source a second time just to prove this read.
+            source.verify_unchanged()?;
             Ok(identity)
         })();
-        drop(out);
-        match result {Ok(id)=>Ok(Stage{path,id}),Err(err)=>{let _=fs::remove_file(&path);Err(err)}}
+        drop(out);drop(src);
+        match result {Ok(id)=>Ok(Stage{path,id,source:Some(source)}),Err(err)=>{let _=fs::remove_file(&path);Err(err)}}
     }
     pub fn receive(&self,input:&mut impl Read,expected:&Identity,limit:u64)->Result<Stage>{
         ensure!(expected.size<=limit&&valid_digest(&expected.digest),"invalid committed object identity");
@@ -71,7 +77,7 @@ impl StagingArea{
             out.sync_all()?; Ok(actual)
         })();
         drop(out);
-        match result{Ok(id)=>Ok(Stage{path,id}),Err(err)=>{let _=fs::remove_file(&path);Err(err)}}
+        match result{Ok(id)=>Ok(Stage{path,id,source:None}),Err(err)=>{let _=fs::remove_file(&path);Err(err)}}
     }
     // Destination must be an exact independently authorized ordinary local
     // directory, established by the caller's root/scope guard. Preserve any
@@ -83,6 +89,7 @@ impl StagingArea{
         ensure!(md.is_dir()&&!md.file_type().is_symlink(),"untrusted destination parent");
         #[cfg(windows)] {use std::os::windows::fs::MetadataExt; ensure!(md.file_attributes()&0x400==0,"reparse destination parent");}
         stage.read_verified(&mut io::sink())?;
+        stage.verify_source()?;
         fs::hard_link(&stage.path,dest)?;
         Ok(())
     }
@@ -111,6 +118,17 @@ fn fixture()->tempfile::TempDir{tempfile::tempdir().unwrap()}
  fs::write(&src,b"modify later").unwrap();assert_eq!(fs::read(&dest).unwrap(),bytes);
  let conflict=area.snapshot(&src,16*1024*1024).unwrap(); assert!(area.publish_new(conflict,&dest).is_err());
  assert_eq!(fs::read(&dest).unwrap(),bytes);
+ assert_eq!(fs::read_dir(root.path().join("stage")).unwrap().count(),0);
+}
+#[cfg(windows)]
+#[test]fn source_changed_after_stage_is_not_published(){
+ let root=fixture();let src=root.path().join("original");let area=StagingArea::create(&root.path().join("stage")).unwrap();
+ fs::write(&src,b"original").unwrap();
+ let staged=area.snapshot(&src,1024).unwrap();
+ // Non-interfering source handle must permit the external-style edit.
+ fs::write(&src,b"modified").unwrap();
+ let dest=root.path().join("result");assert!(area.publish_new(staged,&dest).is_err());
+ assert!(!dest.exists());assert_eq!(fs::read(&src).unwrap(),b"modified");
  assert_eq!(fs::read_dir(root.path().join("stage")).unwrap().count(),0);
 }
 #[test]fn reject_truncated_corrupt_or_oversized_before_local_publication(){

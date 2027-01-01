@@ -63,6 +63,7 @@ pub const ID1_INCLUDED_RESOURCE: (u8, u16) = (1, 202);
 pub const ID1_EXCLUDED_RESOURCE: (u8, u16) = (1, 231);
 pub const ID2_FAILED_RESOURCE: (u8, u16) = (2, 232);
 pub const ID2_CONFLICT_RESOURCE: (u8, u16) = (2, 233);
+pub const ID2_WAITING_UPLOAD_RESOURCE: (u8, u16) = (2, 239);
 pub const ID3_CRYPT_RESOURCE: (u8, u16) = (3, 241);
 pub const ID4_COMPRESS_RESOURCE: (u8, u16) = (4, 242);
 pub const ID5_PACK_RESOURCE: (u8, u16) = (5, 243);
@@ -244,6 +245,7 @@ pub fn expected_v3_label(prop_id: u8, icon_id: u16) -> Option<&'static str> {
         (1, 231) => Some("Excluded from sync / 已排除同步"),
         (2, 232) => Some("Sync failed / 同步失败"),
         (2, 233) => Some("Sync conflict / 同步冲突"),
+        (2, 239) => Some("Waiting for file lock to be released / 等待文件锁释放"),
         (3, 241) => Some("Encryption enabled / 已启用加密"),
         (4, 242) => Some("Compression enabled / 已启用压缩"),
         (5, 243) => Some("Packing enabled / 已启用打包"),
@@ -444,6 +446,7 @@ pub enum JointV3SyncHealth {
     Healthy,
     Failed,
     Conflict,
+    WaitingUpload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,6 +553,7 @@ pub fn compose_v3_property_vector(
         JointV3SyncHealth::Healthy => {}
         JointV3SyncHealth::Failed => out.push(ID2_FAILED_RESOURCE),
         JointV3SyncHealth::Conflict => out.push(ID2_CONFLICT_RESOURCE),
+        JointV3SyncHealth::WaitingUpload => out.push(ID2_WAITING_UPLOAD_RESOURCE),
     }
 
     let crypt = layout_crypt.unwrap_or(policy.crypt_configured);
@@ -2760,6 +2764,7 @@ impl JointV3RootOwner {
             JointV3SyncHealth::Healthy => "",
             JointV3SyncHealth::Failed => ":failed",
             JointV3SyncHealth::Conflict => ":conflict",
+            JointV3SyncHealth::WaitingUpload => ":waiting-upload",
         };
         let policy_marker = blake3::hash(
             format!(

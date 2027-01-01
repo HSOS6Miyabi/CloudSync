@@ -277,6 +277,32 @@ static_assert(sizeof(resident_synced_prefix_v1)==sizeof(resident_synced_prefix_v
 static bool is_local_exclusion_id(const void* id,uint32_t len) noexcept{
     return id&&len==sizeof(local_exclusion_marker)-1&&memcmp(id,local_exclusion_marker,len)==0;
 }
+static bool path_is_under_work_dir(const wchar_t* path) noexcept{
+    if(!path||!*path)return false;
+    const wchar_t* p=path;
+    while(*p){
+        while(*p==L'\\'||*p==L'/')++p;
+        if(!*p)break;
+        const wchar_t* start=p;
+        while(*p&&*p!=L'\\'&&*p!=L'/')++p;
+        const size_t len=static_cast<size_t>(p-start);
+        if(len==15&&_wcsnicmp(start,L".cloudsync-work",15)==0)return true;
+    }
+    return false;
+}
+static bool is_local_excluded_handle(HANDLE h) noexcept{
+    if(!h||h==INVALID_HANDLE_VALUE)return false;
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if(!GetFileInformationByHandleEx(h,FileAttributeTagInfo,&tag,sizeof(tag)))return false;
+    if(tag.FileAttributes&(FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))return false;
+    const auto state=CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes,tag.ReparseTag);
+    if(state==CF_PLACEHOLDER_STATE_INVALID||!(state&CF_PLACEHOLDER_STATE_PLACEHOLDER))return false;
+    if(state&(CF_PLACEHOLDER_STATE_PARTIAL|CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK|CF_PLACEHOLDER_STATE_SYNC_ROOT))return false;
+    std::vector<uint8_t> buf;
+    CF_PLACEHOLDER_STANDARD_INFO* info=nullptr;
+    if(FAILED(standard_info(h,buf,info))||!info)return false;
+    return is_local_exclusion_id(info->FileIdentity,info->FileIdentityLength)&&info->PinState==CF_PIN_STATE_EXCLUDED;
+}
 static bool has_resident_prefix_and_hex(const void* id,uint32_t len,const char* prefix) noexcept{
     if(!id||len!=resident_synced_len)return false;
     const auto* bytes=static_cast<const uint8_t*>(id);
@@ -1001,6 +1027,60 @@ int32_t cs_mark_local_outside(const wchar_t* root,const wchar_t* path,uint64_t v
             hr=CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
             return hr;
         }
+                if(!is_local_exclusion_id(prior->FileIdentity,prior->FileIdentityLength))return S_FALSE;
+        if(prior->PinState==CF_PIN_STATE_EXCLUDED)return S_OK;
+        hr=CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
+        if(SUCCEEDED(hr))refresh.changed=true;
+        return hr;
+    }catch(...){return E_OUTOFMEMORY;}
+}
+int32_t cs_is_local_excluded_handle(void* raw_handle){
+    if(!raw_handle||raw_handle==INVALID_HANDLE_VALUE)return S_FALSE;
+    try{
+        return is_local_excluded_handle(static_cast<HANDLE>(raw_handle))?S_OK:S_FALSE;
+    }catch(...){return S_FALSE;}
+}
+// Mark reserved `.cloudsync-work` metadata directories and persistent files as
+// local-only `CloudSync.Excluded` placeholders while allowing concurrent opens
+// (active `instance.lock`, SQLite DB/WAL). Never mutates symlinks, junctions,
+// remote/resident placeholders, or files outside `.cloudsync-work`.
+int32_t cs_mark_work_item_excluded(const wchar_t* root,const wchar_t* path){
+    if(!root||!path||!path_is_under_work_dir(path))return E_INVALIDARG;
+    try{
+        ShellRefresh refresh(path);
+        auto rootHandle=open(root,FILE_READ_ATTRIBUTES,sharing);
+        if(!rootHandle)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION parent{};
+        if(!GetFileInformationByHandle(rootHandle,&parent))return HRESULT_FROM_WIN32(GetLastError());
+        const auto rootId=(uint64_t(parent.nFileIndexHigh)<<32)|parent.nFileIndexLow;
+        if(!(parent.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return S_FALSE;
+        Handle h(CreateFileW(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr));
+        if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        BY_HANDLE_FILE_INFORMATION item{};
+        if(!GetFileInformationByHandle(h,&item))return HRESULT_FROM_WIN32(GetLastError());
+        const auto itemId=(uint64_t(item.nFileIndexHigh)<<32)|item.nFileIndexLow;
+        const bool isDir=(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        if(item.dwVolumeSerialNumber!=parent.dwVolumeSerialNumber||itemId==rootId||
+           (!isDir&&item.nNumberOfLinks!=1)||
+           (item.dwFileAttributes&(FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_RECALL_ON_OPEN|
+           FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS|FILE_ATTRIBUTE_ENCRYPTED)))return S_FALSE;
+        std::vector<uint8_t> data(8192);DWORD used=0;
+        auto hr=CfGetSyncRootInfoByHandle(h,CF_SYNC_ROOT_INFO_STANDARD,data.data(),static_cast<DWORD>(data.size()),&used);
+        if(FAILED(hr))return hr;
+        if(used<offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)||used>data.size())return S_FALSE;
+        auto info=reinterpret_cast<const CF_SYNC_ROOT_STANDARD_INFO*>(data.data());
+        cs_registration::Identity joint{};
+        if(uint64_t(info->SyncRootFileId.QuadPart)!=rootId||
+           info->SyncRootIdentityLength>used-offsetof(CF_SYNC_ROOT_STANDARD_INFO,SyncRootIdentity)||
+           (!cs_registration::is_legacy(info->SyncRootIdentity,info->SyncRootIdentityLength)&&
+            !cs_registration::decode(info->SyncRootIdentity,info->SyncRootIdentityLength,parent,joint)))return S_FALSE;
+        if(!(item.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+            return mark_local_excluded(h,isDir,refresh);
+        if(!placeholder(h))return S_FALSE;
+        std::vector<uint8_t> buffer;CF_PLACEHOLDER_STANDARD_INFO* prior=nullptr;
+        hr=standard_info(h,buffer,prior);if(FAILED(hr))return hr;
         if(!is_local_exclusion_id(prior->FileIdentity,prior->FileIdentityLength))return S_FALSE;
         if(prior->PinState==CF_PIN_STATE_EXCLUDED)return S_OK;
         hr=CfSetPinState(h,CF_PIN_STATE_EXCLUDED,CF_SET_PIN_FLAG_NONE,nullptr);
@@ -1255,11 +1335,12 @@ int32_t cs_reidentify(const wchar_t* path,const uint8_t* old,uint32_t oldlen,con
     return hr;
 }
 int32_t cs_hide_local_directory(const wchar_t* path){
-    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE);
+    auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE);
     if(!h)return HRESULT_FROM_WIN32(GetLastError());
     FILE_BASIC_INFO info{};
     if(!GetFileInformationByHandleEx(h,FileBasicInfo,&info,sizeof(info)))return HRESULT_FROM_WIN32(GetLastError());
-    if(!(info.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))return E_INVALIDARG;
+    if(!(info.FileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+       ((info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&!is_local_excluded_handle(h)))return E_INVALIDARG;
     if(info.FileAttributes&FILE_ATTRIBUTE_HIDDEN)return S_OK;
     info.FileAttributes|=FILE_ATTRIBUTE_HIDDEN;
     return SetFileInformationByHandle(h,FileBasicInfo,&info,sizeof(info))?S_OK:HRESULT_FROM_WIN32(GetLastError());
@@ -1448,10 +1529,19 @@ static HRESULT revert_eligibility(HANDLE h,int allow_hydration){
 // offline file. Probe the actual exclusive open without converting data.
 // cs_revert repeats the check because the probe does not reserve the file.
 int32_t cs_check_local_revert(const wchar_t* path){
+    bool work_excluded=false;
     {
-        auto h=open(path,FILE_READ_ATTRIBUTES,sharing);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        auto h=open(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE);if(!h)return HRESULT_FROM_WIN32(GetLastError());
         auto eligible=revert_eligibility(h,0);
         if(eligible!=S_OK)return eligible;
+        work_excluded=path_is_under_work_dir(path)&&is_local_excluded_handle(h);
+    }
+    if(work_excluded){
+        Handle h(CreateFileW(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr));
+        if(!h)return HRESULT_FROM_WIN32(GetLastError());
+        return revert_eligibility(h,0);
     }
     auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
     return revert_eligibility(h,0);
@@ -1500,7 +1590,25 @@ int32_t cs_pin_conflict_exact(const wchar_t* path,uint64_t volume,uint64_t file,
 }
 int32_t cs_revert(const wchar_t* path,int allow_hydration){
     ShellRefresh refresh(path);
-    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);if(!h)return HRESULT_FROM_WIN32(GetLastError());
+    auto h=open(path,GENERIC_READ|GENERIC_WRITE,0);
+    if(!h){
+        const DWORD openErr=GetLastError();
+        if(!path_is_under_work_dir(path))return HRESULT_FROM_WIN32(openErr);
+        Handle probe(CreateFileW(path,FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr));
+        if(!probe||!is_local_excluded_handle(probe))return HRESULT_FROM_WIN32(openErr);
+        Handle shared(CreateFileW(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL,nullptr));
+        if(!shared)return HRESULT_FROM_WIN32(GetLastError());
+        if(!is_local_excluded_handle(shared))return HRESULT_FROM_WIN32(ERROR_RETRY);
+        auto eligible=revert_eligibility(shared,0);
+        if(eligible!=S_OK)return eligible;
+        auto hr=CfRevertPlaceholder(shared,CF_REVERT_FLAG_NONE,nullptr);
+        if(SUCCEEDED(hr))refresh.changed=true;
+        return hr;
+    }
     auto eligible=revert_eligibility(h,allow_hydration);
     if(eligible!=S_OK)return eligible;
     auto hr=CfRevertPlaceholder(h,CF_REVERT_FLAG_NONE,nullptr);

@@ -309,7 +309,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
         let receipt = verify(&a, &bytes, &hash)?;
         if large {
             stage = "stage=pair-block-journal";
-            probe_block::verify_upload(&a.w.state, group, parent, &name, &bytes, &hash, receipt)?;
+            probe_block::verify_upload(&a.client,&a.w.state, group, parent, &name, &bytes, &hash, receipt)?;
         }
         drop(a);
         stage = "stage=pair-download";

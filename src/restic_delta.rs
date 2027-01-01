@@ -131,16 +131,23 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     }
     let mut snapshot_options=SnapshotOptions::default();snapshot_options.label=Some(label.into());snapshot_options.host=Some(label.into());snapshot_options.command=Some("CloudSync incremental workspace backup".into());
     let mut partial=snapshot_options.to_snapshot()?;
+    let verification=Arc::new(Verification::default());
     let partial_tree=if sources.is_empty(){None}else{
         let mut options=BackupOptions::default();options.no_scan=true;options.as_path=Some(PathBuf::from("workspace"));
-        options.parent_opts.parents=vec![base.into()];
+        // Explicit changed paths may have the same native size/mtime
+        // after repeated mapped writes. Never let Rustic skip the body
+        // on metadata alone for a dirty local source. Existing clean
+        // placeholders remain references, never locally hydrated.
+        options.parent_opts.force=true;
         options.excludes.iglobs.push(format!("!{}",model::WORK));
         for path in rules.literals(){options.excludes.iglobs.push(format!("!/{}",escape_glob(path)));}
         for path in rules.globs(){options.excludes.iglobs.push(if path.contains('/'){format!("!/{path}")}else{format!("!{path}")});}
         let source=LocalSource::new(LocalSourceSaveOptions::default(),&options.excludes,&LocalSourceFilterOptions::default(),&sources)?;
-        let verification=Arc::new(Verification::default());
         let source=CheckedSource{inner:source,root:w.root.clone(),rules:rules.clone(),verify:verification.clone(),session:Some(session),preserved:None};
         partial=repo.archive(&options,&source,partial,std::slice::from_ref(&w.root))?;
+        if verification.deferred.load(Ordering::Relaxed)&&!verification.hard.load(Ordering::Relaxed){
+            return Err(crate::upload_source::UploadSourceError::Changed.into())
+        }
         ensure!(!verification.failed.load(Ordering::Relaxed),"changed source could not be read consistently");
         if let Some(summary)=&partial.summary{ensure!(summary.total_files_processed==verification.files.load(Ordering::Relaxed),"incomplete incremental archive");}
         pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
@@ -152,6 +159,9 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     let mut merger=Merger{repo:&refreshed,writer:&mut writer,rules:&rules};
     let tree=merger.directory(Some(original.tree),partial_tree,&plan,"")?;
     writer.finish()?;
+    // Verify the actual local streams even if the candidate tree equals
+    // its parent, otherwise the watcher would acknowledge a missed change.
+    verification.verify_local_content(true)?;
     if tree==original.tree{return Ok(None)}
     partial.tree=tree;partial.parent=Some(original.id);partial.paths=original.paths.clone();
     refreshed.save_snapshots(vec![partial.clone()])?;
@@ -202,6 +212,35 @@ mod tests {
             let result=std::process::Command::new("restic").args(["-r",config.options["root"].as_str(),"check","--read-data"]).env("RESTIC_PASSWORD",password).output().unwrap();
             assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn blocked_delta_source_keeps_complete_old_snapshot_and_retries_release()->Result<()>{
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp=tempfile::tempdir()?;let root=temp.path().join("root");let state=temp.path().join("state");
+        fs::create_dir(&root)?;
+        fs::write(root.join("a-held"),b"old a")?;
+        fs::write(root.join("z-healthy"),b"old z")?;
+        let config=Config{backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().context("fixture repo")?.into())]),credentials:Default::default()};
+        let password="owned-source-deferral-fixture";init(&config,password)?;
+        let first=backup(&root,&state,&config,password,"held-delta")?.context("initial snapshot absent")?;
+        let session=Arc::new(Mutex::new(Session::open(&config,password,None)?));
+        let w=Workspace::open(&root,&state)?;
+        fs::write(root.join("a-held"),b"new a source")?;fs::write(root.join("z-healthy"),b"new z source")?;
+        let unavailable=fs::OpenOptions::new().read(true).share_mode(0).open(root.join("a-held"))?;
+        let paths=BTreeMap::from([("a-held".into(),false),("z-healthy".into(),false)]);
+        let error=backup_changed(&w,&config,"held-delta",session.clone(),&first.id,&paths).err().context("incomplete source snapshot must not publish")?;
+        ensure!(crate::upload_source::is_deferred(error.as_ref()),"native source wait was converted to hard error: {error:#}");
+        let next=Session::reopen(&session,&config,None)?;
+        assert_eq!(next.latest("held-delta")?.as_deref(),Some(first.id.as_str()));
+        assert_eq!(next.read_range(&first.id,"workspace/a-held",0,5)?,b"old a");
+        drop(unavailable);*session.lock().unwrap()=next;
+        let second=backup_changed(&w,&config,"held-delta",session.clone(),&first.id,&paths)?.context("released sources not backed up")?;
+        acknowledge_publication(&w,&second.id)?;
+        let after=Session::reopen(&session,&config,None)?;
+        assert_eq!(after.read_range(&second.id,"workspace/a-held",0,12)?,b"new a source");
+        assert_eq!(after.read_range(&second.id,"workspace/z-healthy",0,12)?,b"new z source");
+        Ok(())
     }
     #[test]
     fn incremental_archive_preserves_version_one_repository_format(){

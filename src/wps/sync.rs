@@ -418,6 +418,7 @@ struct PassReport {
     conflicts: conflict_review::Batch,
     blocking_paths: BTreeSet<String>,
     retry_paths: BTreeSet<String>,
+    scan_deferred_paths: BTreeSet<String>,
     resolved_conflicts: usize,
     filtered_directories: BTreeSet<String>,
     ask_missing: bool,
@@ -2459,6 +2460,28 @@ fn deferred_planner_directory_topology(base:Option<&Baseline>,node:Option<&Remot
     b.group_id>0&&b.remote_id>0&&b.parent_id>=0&&!b.remote_name.is_empty()&&
     b.group_id==n.group_id&&b.remote_id==n.id&&b.parent_id==n.parent_id&&b.remote_name==n.remote_name)
 }
+// An incomplete local scan never proves absence. Protect an exact held
+// path, its entire unknown subtree, and ancestors whose topology could
+// mutate it; do not withhold independent sibling file transfers.
+fn scan_hold_intersects(held:&BTreeSet<String>,path:&str)->bool{
+    if held.is_empty(){return false}
+    let fold=|value:&str| if cfg!(windows){value.to_lowercase()}else{value.to_owned()};
+    let path=fold(path);
+    held.iter().any(|name|{
+        let name=fold(name);
+        path==name || path.strip_prefix(&name).is_some_and(|tail|tail.starts_with('/'))
+            || name.strip_prefix(&path).is_some_and(|tail|tail.starts_with('/'))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn scan_deferred_paths_protect_only_exact_subtree_ancestors_and_aliases(){
+    let held=BTreeSet::from(["Root/dir/held".into(),"Root/dir/held.strm".into(),"Root/dir/held.strma".into()]);
+    for path in ["Root","Root/dir","Root/dir/held","Root/dir/held/child","Root/dir/held.strm","Root/dir/held.strma"]{assert!(scan_hold_intersects(&held,path),"{path}");}
+    for path in ["Root/other","Root/dir/held2","Root/dir/sibling","Root/dir/held.strmb"]{assert!(!scan_hold_intersects(&held,path),"{path}");}
+    #[cfg(windows)] assert!(scan_hold_intersects(&held,"root/DIR/HELD"));
+}
 fn planner_path_skipped(skip:&BTreeSet<String>,path:&str)->bool{
  if skip.is_empty(){return false}
  if skip.contains(path){return true}
@@ -2485,16 +2508,44 @@ fn ensure_pending_file_rename_clear(db:&Connection,old_path:&str,old_group:i64,o
 
 // Read only. A pending observation, including a partially populated confirmation,
 // cannot manufacture original-commit provenance or be hidden by older history.
+// New upload receipts carry only source/attempt evidence, never a whole-file
+// local history payload. Old revisions lacking this explicit marker continue
+// to require their original private archives.
+fn metadata_only_upload_revision(db:&Connection,id:&str)->Result<bool>{
+    let present:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='wps_meta')",[],|r|r.get(0))?;
+    if !present{return Ok(false)}
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)",[format!("upload_source_v2_{id}")],|r|r.get(0))?)
+}
+
 fn confirmed_upload_history_id(db:&Connection,path:&str,group:i64,parent:i64,name:&str,hash:&str,size:u64,remote_id:i64,remote_version:i64)->Result<Option<String>>{
  ensure!(group>0&&parent>=0&&remote_id>0&&remote_version>0,"invalid observed upload identity");
  let unresolved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND hash=?5 AND size=?6 AND (confirmed_id IS NULL OR confirmed_ver IS NULL) AND (expected_id=0 OR expected_id=?7) AND expected_ver<?8)",params![path,group,parent,name,hash,size,remote_id,remote_version],|v|v.get(0))?;
  ensure!(!unresolved,"Observed bytes match a pending upload revision; original commit is unverified, retain pending and archive for recovery");
- Ok(db.query_row("SELECT id FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND hash=?5 AND size=?6 AND confirmed_id=?7 AND confirmed_ver>0 AND confirmed_ver<=?8 ORDER BY confirmed_ver DESC,id LIMIT 1",params![path,group,parent,name,hash,size,remote_id,remote_version],|v|v.get(0)).optional()?)
+ let mut st=db.prepare("SELECT id FROM wps_upload_revision WHERE path=?1 AND group_id=?2 AND parent_id=?3 AND remote_name=?4 AND hash=?5 AND size=?6 AND confirmed_id=?7 AND confirmed_ver>0 AND confirmed_ver<=?8 ORDER BY confirmed_ver DESC,id")?;
+ let mut rows=st.query(params![path,group,parent,name,hash,size,remote_id,remote_version])?;
+ while let Some(row)=rows.next()?{let id:String=row.get(0)?;if !metadata_only_upload_revision(db,&id)?{return Ok(Some(id))}}
+ Ok(None)
 }
 
 #[cfg(test)]
 mod ordinary_upload_provenance_tests{
  use super::*;
+ #[test]
+ fn metadata_only_confirmed_receipt_cannot_masquerade_as_legacy_archive(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+    CREATE TABLE wps_upload_revision(id TEXT PRIMARY KEY,path TEXT NOT NULL,group_id INTEGER NOT NULL,parent_id INTEGER NOT NULL,remote_name TEXT NOT NULL,expected_id INTEGER NOT NULL,expected_ver INTEGER NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,confirmed_id INTEGER,confirmed_ver INTEGER);
+    INSERT INTO wps_upload_revision VALUES('old','root/file',1,2,'file',3,1,'hash',7,3,2);
+    INSERT INTO wps_upload_revision VALUES('new','root/file',1,2,'file',3,2,'hash',7,3,3);
+    INSERT INTO wps_meta VALUES('upload_source_v2_new','metadata-only');").unwrap();
+  assert!(metadata_only_upload_revision(&db,"new").unwrap());
+  assert!(!metadata_only_upload_revision(&db,"old").unwrap());
+  assert_eq!(confirmed_upload_history_id(&db,"root/file",1,2,"file","hash",7,3,3).unwrap(),Some("old".into()));
+  db.execute("DELETE FROM wps_upload_revision WHERE id='old'",[]).unwrap();
+  assert_eq!(confirmed_upload_history_id(&db,"root/file",1,2,"file","hash",7,3,3).unwrap(),None);
+  db.execute("UPDATE wps_upload_revision SET confirmed_id=NULL,confirmed_ver=NULL WHERE id='new'",[]).unwrap();
+  assert!(confirmed_upload_history_id(&db,"root/file",1,2,"file","hash",7,3,3).is_err());
+ }
  #[test]
  fn unresolved_upload_target_blocks_new_version_new_bytes_and_alias_but_not_unrelated(){
   let db=Connection::open_in_memory().unwrap();
@@ -2739,6 +2790,7 @@ pub enum OwnedSyncFixture<'a> {
     RemoteDeleteArmFailure,
     RemoteDeleteSettlementFailure,
     Transform(&'a Config),
+    LargeTransform(&'a Config),
     Reported,
     ReportedSecond,
 }
@@ -2877,6 +2929,7 @@ impl WpsSync {
         };
         let client=match mode {
             OwnedSyncFixture::Transform(settings)=>WpsClient::from_owned_transformed_fixture(listener,settings)?,
+            OwnedSyncFixture::LargeTransform(settings)=>WpsClient::from_owned_large_transformed_fixture(listener,settings)?,
             OwnedSyncFixture::ReportedSecond=>WpsClient::from_owned_second_fixture(listener)?,
             OwnedSyncFixture::OrdinaryNoRapid=>WpsClient::from_owned_loopback_fixture_with_rapid(listener,false)?,
             _=>WpsClient::from_owned_loopback_fixture(listener)?,
@@ -2994,6 +3047,13 @@ impl WpsSync {
                 )
             })?
         });
+        // Existing owned internal index may already carry Cloud Filter local
+        // exclusion tags. Standalone/external paths return None and stay strict.
+        if !seed_only_ephemeral {
+            if let Some(proof)=crate::workspace_policy_state::owned_state_scope_supplier(&w.state)?{
+                client.set_state_journal_local_excluded_proof(proof)?;
+            }
+        }
         let transforms_active = client.transform_active();
         ensure!(!track_original_recovery||!transforms_active,"WPS first original tracking requires ordinary untransformed content");
         ensure!(!seed_only_ephemeral||!transforms_active,"saved-seed test requires ordinary untransformed bytes");
@@ -3064,8 +3124,9 @@ impl WpsSync {
                 true,
                 ||{
                     let has_rev_hist=w.state.join("wps-upload-history-v1").read_dir().ok().is_some_and(|mut d|d.next().is_some());
-                    let has_block_cache=w.state.join("wps-block-cache.json").is_file();
-                    if has_rev_hist||has_block_cache{
+                    let has_source_journal=match w.state.join("wps-upload-source-v2").read_dir(){Ok(mut d)=>d.next().is_some(),Err(e)=>e.kind()!=std::io::ErrorKind::NotFound};
+                    let has_block_evidence=client.durable_block_evidence_for_rebuild(&w.state).unwrap_or(true);
+                    if has_rev_hist||has_source_journal||has_block_evidence{
                         crate::db_recovery::RebuildSafety::HoldFailClosed("pending WPS upload/block journal files exist")
                     }else{
                         crate::db_recovery::RebuildSafety::SafeNonDeletingRebuild
@@ -3302,6 +3363,13 @@ impl WpsSync {
             cloud::revert_tree(&w.root, false)?;
             cloud::ensure_plain_tree(&w.root)?;
             cloud::unregister(&w.root)?;
+        }
+        // Newly registered CFAPI root can become local-excluded only after
+        // provider startup. Refresh the exact owner proof before first upload.
+        if !seed_only_ephemeral&&provider.is_some(){
+            if let Some(proof)=crate::workspace_policy_state::owned_state_scope_supplier(&w.state)?{
+                client.set_state_journal_local_excluded_proof(proof)?;
+            }
         }
         if seed_only_scope.is_none(){
             if reporting { crate::sync_protocol::connection_checkpoint("capabilities"); }
@@ -3920,7 +3988,7 @@ impl WpsSync {
         Ok(())
     }
 
-    fn scan_local(&self, rules: &Rules) -> Result<BTreeMap<String, Entry>> {
+    fn scan_local(&self, rules: &Rules) -> Result<(BTreeMap<String, Entry>,BTreeMap<String,crate::upload_source::UploadSourceError>)> {
         let prefixes: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
         let _shell_results=self.seed_only_scope.is_none().then(||rules.publish_shell_scope(&self.w.state,Some(&prefixes)));
         for prefix in &prefixes {
@@ -3946,23 +4014,24 @@ impl WpsSync {
             .map(|(path, base)| (path.clone(), base.local_entry())).collect();
         let mut out = BTreeMap::new();
         let old_lookup = std::mem::take(&mut old);
-        self.w.scan_each_filtered(
+        let deferred=self.w.scan_each_filtered_deferred(
             false,
             |name| Ok(old_lookup.get(name).cloned()),
             |name, entry, _| {
                 if is_root(&prefixes, &name) {
                     return Ok(());
                 }
+                if entry.kind=="file"{crate::upload_source::scan_resolved(&self.w.path(&name)?,&entry.file_key,entry.size);}
                 out.insert(name, entry);
                 Ok(())
             },
-            |name| self.is_synced_path(rules,name),
+            |name,_| self.is_synced_path(rules,name),
         )?;
         #[cfg(windows)]
         if let Some(provider)=self.provider.as_ref(){
-            provider.finish_scope_moves(&self.w,&out);
+            if deferred.is_empty(){provider.finish_scope_moves(&self.w,&out);}
         }
-        Ok(out)
+        Ok((out,deferred))
     }
 
     fn subtree_remote_changed(&self, prefix: &str, remote: &BTreeMap<String, RemoteNode>) -> bool {
@@ -4390,6 +4459,7 @@ impl WpsSync {
         }
 
         for path in paths {
+            if scan_hold_intersects(&report.scan_deferred_paths,&path){continue}
             if planner_path_skipped(&skip,&path){
                 continue;
             }
@@ -4830,23 +4900,7 @@ impl WpsSync {
     /// real content is computed while the read callback hydrates the file.
     fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64,Option<SeedOnlyHeldOriginal>)> {
         use protocol_digest::Digest;
-        if self.seed_only_scope.is_none() {
-            if let Some((_, bytes, strm_entry)) = crate::links::read_symlink_strm_for_rel(&self.w.root, path)? {
-                ensure!(
-                    strm_entry.size == entry.size && strm_entry.hash == entry.hash,
-                    "local symlink .strm changed while staging: {path}"
-                );
-                let temp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-                let mut output = cloudsync_transfer_io::file::Writer::new(temp.as_file(), 0)?;
-                use std::io::Write;
-                output.write_all(&bytes)?;
-                output.flush()?;
-                let mut sha1 = protocol_digest::Sha1::new();
-                sha1.update(&bytes);
-                let sha1 = sha1.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
-                return Ok((temp, strm_entry.hash, sha1, strm_entry.size, None));
-            }
-        }
+        ensure!(self.seed_only_scope.is_some(),"ordinary WPS upload may not create a full-source snapshot");
         let source = self.w.path(path)?;
         let placeholder = entry.kind == "file"
             && wps_placeholder_at(&source, path).ok().flatten().is_some_and(|id| id.hash() == entry.hash && id.size == entry.size);
@@ -4912,63 +4966,57 @@ impl WpsSync {
         #[cfg(windows)] let mut f=crate::managed_local_security::private_archive_io(&p)?.reader();
         #[cfg(not(windows))] let mut f={let md=fs::symlink_metadata(&p)?;ensure!(md.is_file()&&!md.file_type().is_symlink(),"unsafe upload archive");cloudsync_transfer_io::file::input(&fs::File::open(&p)?)?};
         let got=crate::ordinary_file::copy_checked(&mut f,out,r.size)?;ensure!(got.digest==r.hash&&got.size==r.size,"upload archive changed");Ok(())}
-    fn stage_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,source:Option<&Path>,held_stage:Option<&mut fs::File>,hash:&str,size:u64)->Result<UploadRevision>{
-        ensure!(model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid upload revision");let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
-        if let Some(prior)=pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?{
-            self.read_upload_revision(&prior,&mut std::io::sink())?;
-            // Explicit single-revision recovery for legacy drive-root creates.
-            // Never infer permission to replay from a missing listing alone.
-            if self.seed_only_scope.is_none() && existing.is_none() && parent_id==0 && group_id>0
-                && self.client.plain_block_recovery_enabled() && size>=20*1024*1024
-                && prior.size==size && prior.hash==hash && prior.id.len()==32
-                && std::env::var("CLOUDSYNC_WPS_RECOVER_ROOT_BLOCK_REVISION").as_deref()==Ok(prior.id.as_str())
-            {
-                let exact:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND path=?2 AND group_id=?3 AND parent_id=0 AND remote_name=?4 AND expected_id=0 AND expected_ver=0 AND confirmed_id IS NULL AND confirmed_ver IS NULL)",
-                    params![prior.id,path,group_id,remote_name],|r|r.get(0))?;
-                ensure!(exact && !self.baseline.contains_key(path),"WPS block recovery scope changed");
-                let children=self.client.list_children(group_id,0)?;
-                ensure!(children.iter().all(|f|f.fname.to_lowercase()!=remote_name.to_lowercase() &&
-                    safe_segment(&f.fname,f.id).to_lowercase()!=remote_name.to_lowercase()),"WPS block recovery target occupied");
-                // Single-use even across crashes. SDK separately requires a
-                // create_new block journal before any network mutation.
-                UploadAttempt::claim_block_recovery(&mut self.db,&prior,file_key)?;
-                return Ok(prior);
-            }
-            if self.seed_only_scope.is_none(){
-                return Err(super::startup::reconciliation_required("A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved."));
-            }
-            bail!("A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved.")
+    // Ordinary writes retain the small attempt metadata, not a local copy of
+    // uploaded plaintext. The immutable v1 archive is available only to old
+    // revisions and the narrowly scoped synthetic seed-only fixture.
+    fn stage_metadata_upload_revision(&mut self,path:&str,file_key:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,hash:&str,sha1:&str,size:u64)->Result<UploadRevision>{
+        ensure!(self.seed_only_scope.is_none()&&model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64&&sha1.len()==40&&sha1.bytes().all(|b|b.is_ascii_hexdigit()),"invalid metadata-only upload revision");
+        let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
+        ensure!(pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?.is_none(),"A previous upload remains unconfirmed. Reconcile its stored revision before any retry; pending evidence preserved.");
+        self.w.verify()?;
+        let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};
+        let key=format!("upload_source_v2_{}",r.id);
+        let evidence=serde_json::json!({"schema":"wps-upload-source-v2","revision":r,"path":path,"file_key":file_key,"group_id":group_id,"parent_id":parent_id,"remote_name":remote_name,"expected_id":expected_id,"expected_ver":expected_ver,"sha1":sha1,"metadata_only":true});
+        let bytes=serde_json::to_vec(&evidence)?;
+        // A durable, tiny, owner-private witness precedes the database row.
+        // If sqlite is lost, rebuilding must HOLD rather than blindly retry.
+        let dir=self.w.state.join("wps-upload-source-v2");
+        if !dir.exists(){
+            #[cfg(windows)] crate::managed_local_security::create_private(&dir)?;
+            #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;fs::DirBuilder::new().mode(0o700).create(&dir)?;}
+            #[cfg(not(any(windows,unix)))] bail!("private upload journal unavailable");
         }
-        if self.seed_only_scope.is_some(){self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchivePublication;}
-        let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};let p=self.upload_archive_path(&r)?;
-        if let Some(input)=held_stage{
-            ensure!(self.seed_only_scope.is_some()&&source.is_none()&&input.metadata()?.len()==size&&self.seed_only_upload_archive.is_none(),"saved-seed held archive stage unavailable");
-            #[cfg(windows)]
-            {
-                self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
-                self.seed_only_upload_archive=Some(seed_only_publish_held_archive(input,&p,hash,size)?);
-            }
-            #[cfg(not(windows))]
-            bail!("saved-seed held archive unsupported");
-        }else{
-            ensure!(self.seed_only_scope.is_none(),"saved-seed archive must use held stage");
-            #[cfg(windows)] let mut t=tempfile::Builder::new().make_in(p.parent().context("archive parent")?,crate::managed_local_security::create_wps_upload_archive_child)?;
-            #[cfg(not(windows))] let mut t=tempfile::NamedTempFile::new_in(p.parent().context("archive parent")?)?;
-            let held=fs::File::open(source.context("upload archive source unavailable")?)?;
-            let mut input=cloudsync_transfer_io::file::Reader::new(&held,0)?;
-            let mut output=cloudsync_transfer_io::file::Writer::new(t.as_file(),0)?;
-            let got=crate::ordinary_file::copy_checked(&mut input,&mut output,size)?;
-            drop(output);
-            ensure!(got.digest==hash&&got.size==size,"upload source changed before archiving");t.as_file().sync_all()?;
-            #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
-            t.persist_noclobber(&p).map_err(|e|anyhow!("publish private upload history: {}",e.error))?;self.read_upload_revision(&r,&mut std::io::sink())?;
-        }
-        if self.seed_only_scope.is_some(){self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchiveInsert;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Unknown;}
+        let md=fs::symlink_metadata(&dir)?;
+        ensure!(md.is_dir()&&!md.file_type().is_symlink()&&dir.canonicalize()?==dir,"unsafe upload source journal");
+        #[cfg(windows)] crate::managed_local_security::private_dir(&dir)?;
+        #[cfg(unix)] {use std::os::unix::fs::PermissionsExt;ensure!(md.permissions().mode()&0o077==0,"upload source journal not private");}
+        #[cfg(windows)] let mut journal=tempfile::Builder::new().make_in(&dir,crate::managed_local_security::create_wps_upload_archive_child)?;
+        #[cfg(not(windows))] let mut journal=tempfile::NamedTempFile::new_in(&dir)?;
+        use std::io::Write;
+        journal.write_all(&bytes)?;journal.as_file().sync_all()?;
+        journal.persist_noclobber(dir.join(format!("{}.json",r.id))).map_err(|e|e.error)?;
         let tx=self.db.transaction()?;
         tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;
-        if self.seed_only_scope.is_none(){UploadAttempt::stage(&tx,&r,file_key)?;}
-        tx.commit()?;
-        if self.seed_only_scope.is_some(){self.seed_only_diag_revision=SeedOnlyRevisionObservation::Pending;}
+        tx.execute("INSERT INTO wps_meta(key,value) VALUES(?1,?2)",params![key,serde_json::to_string(&evidence)?])?;
+        UploadAttempt::stage(&tx,&r,file_key)?;tx.commit()?;
+        Ok(r)
+    }
+    fn stage_seed_upload_revision(&mut self,path:&str,group_id:i64,parent_id:i64,remote_name:&str,existing:Option<&RemoteNode>,input:&mut fs::File,hash:&str,size:u64)->Result<UploadRevision>{
+        ensure!(self.seed_only_scope.is_some()&&model::valid_path(path)&&crate::ordinary_file::valid_digest(hash)&&size<=i64::MAX as u64,"invalid saved-seed revision");
+        let expected_id=existing.map_or(0,|n|n.id);let expected_ver=existing.map_or(0,|n|n.fver);
+        ensure!(pending_upload_revision_for_target(&self.db,path,group_id,parent_id,remote_name,expected_id)?.is_none(),"A previous upload remains unconfirmed. Reconcile its stored revision before any retry; local history is preserved.");
+        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchivePublication;
+        let r=UploadRevision{id:uuid::Uuid::new_v4().simple().to_string(),hash:hash.into(),size};let p=self.upload_archive_path(&r)?;
+        ensure!(input.metadata()?.len()==size&&self.seed_only_upload_archive.is_none(),"saved-seed held archive stage unavailable");
+        #[cfg(windows)] {
+            self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
+            self.seed_only_upload_archive=Some(seed_only_publish_held_archive(input,&p,hash,size)?);
+        }
+        #[cfg(not(windows))] bail!("saved-seed held archive unsupported");
+        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::ArchiveInsert;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Unknown;
+        let tx=self.db.transaction()?;
+        tx.execute("INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![r.id,path,group_id,parent_id,remote_name,expected_id,expected_ver,r.hash,r.size])?;
+        tx.commit()?;self.seed_only_diag_revision=SeedOnlyRevisionObservation::Pending;
         Ok(r)
     }
     fn verify_seed_only_upload_archive(&mut self,r:&UploadRevision)->Result<()>{
@@ -4976,14 +5024,39 @@ impl WpsSync {
         #[cfg(windows)] self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.verify()?;
         self.seed_only_upload_archive.as_mut().context("saved-seed held upload archive unavailable")?.verify(&p,&r.hash,r.size)
     }
+    // Retire only this new private *metadata* witness after a known-unpublished
+    // transaction or baseline publication. No old .revision file is touched.
+    // Failure retains evidence; no pathname-only delete can erase a substitute.
+    fn retire_metadata_upload_source_journal(&self,id:&str)->Result<()>{
+        ensure!(id.len()==32&&id.bytes().all(|b|b.is_ascii_hexdigit()),"invalid metadata upload witness identity");
+        let raw:String=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")],|r|r.get(0))?;
+        ensure!(raw.len()<=64*1024,"metadata upload witness unexpectedly large");
+        self.w.verify()?;let dir=self.w.state.join("wps-upload-source-v2");let p=dir.join(format!("{id}.json"));
+        #[cfg(windows)]{
+            use std::io::Read;use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_GENERIC_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+            crate::managed_local_security::private_dir(&dir)?;
+            match fs::symlink_metadata(&p){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into()),Ok(_)=>{}}
+            let mut f=fs::OpenOptions::new().access_mode(FILE_GENERIC_READ|DELETE).share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p)?;
+            crate::managed_local_security::private_file_locked(&f)?;crate::managed_local_security::locked_path_matches(&f,&p)?;
+            ensure!(f.metadata()?.len()==raw.len() as u64,"metadata witness length differs");
+            let mut bytes=Vec::new();(&mut f).take(raw.len() as u64+1).read_to_end(&mut bytes)?;
+            ensure!(bytes==raw.as_bytes(),"metadata witness bytes differ");
+            crate::managed_local_security::delete_locked(&f)?;
+        }
+        #[cfg(not(windows))]{let _=p;/* retain witness until qualified handle disposition is available */}
+        Ok(())
+    }
     fn discard_untransmitted_upload_revision(&self, r: &UploadRevision) {
         let Ok(tx) = self.db.unchecked_transaction() else {return};
         if !matches!(tx.execute(
             "DELETE FROM wps_upload_revision WHERE id=?1 AND hash=?2 AND size=?3 AND confirmed_id IS NULL AND confirmed_ver IS NULL",
             params![r.id, r.hash, r.size],
         ),Ok(1)) || UploadAttempt::forget(&tx,&r.id).is_err() || tx.commit().is_err() {return;}
-        if let Ok(path) = self.upload_archive_path(r) {
-            let _ = fs::remove_file(path);
+        match metadata_only_upload_revision(&self.db,&r.id){
+            Ok(true)=>{if let Err(e)=self.retire_metadata_upload_source_journal(&r.id){eprintln!("WPS metadata witness retained: {e:#}");}},
+            Ok(false)=>{if let Ok(path) = self.upload_archive_path(r) {let _ = fs::remove_file(path);}},
+            Err(_)=>{} // uncertain storage class is never interpreted as a removable legacy archive
         }
     }
     fn confirm_upload_revision(&mut self,r:&UploadRevision,group_id:i64,file_id:i64,version:i64)->Result<()>{
@@ -5000,9 +5073,23 @@ impl WpsSync {
     // An observed equal-byte remote object is not evidence of the original upload
     // receipt. A pending row must stay unconfirmed until separately qualified
     // recovered-observation provenance is available; never silently re-upload.
+    fn adopt_metadata_only_upload_revision(&self,path:&str,local:&Entry,remote:&RemoteNode)->Result<Option<UploadRevision>>{
+        let mut st=self.db.prepare("SELECT r.id,m.value FROM wps_upload_revision r JOIN wps_meta m ON m.key='upload_source_v2_'||r.id WHERE r.path=?1 AND r.group_id=?2 AND r.parent_id=?3 AND r.remote_name=?4 AND r.hash=?5 AND r.size=?6 AND r.confirmed_id=?7 AND r.confirmed_ver=?8 ORDER BY r.id")?;
+        let mut rows=st.query(params![path,remote.group_id,remote.parent_id,remote.remote_name,local.hash,local.size,remote.id,remote.fver])?;
+        let Some(row)=rows.next()? else{return Ok(None)};
+        let id:String=row.get(0)?;let raw:String=row.get(1)?;let receipt:serde_json::Value=serde_json::from_str(&raw)?;
+        ensure!(rows.next()?.is_none(),"ambiguous metadata-only upload history");
+        ensure!(receipt["metadata_only"]==true&&receipt["revision"]["id"]==id&&receipt["revision"]["hash"]==local.hash&&receipt["revision"]["size"]==local.size,
+            "metadata-only upload receipt mismatch");
+        let wire:Option<String>=self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_wire_v2_{id}")],|r|r.get(0)).optional()?;
+        let Some(wire)=wire else{return Ok(None)};let wire:serde_json::Value=serde_json::from_str(&wire)?;
+        if wire["revision_id"]!=id||wire["file_id"]!=remote.id||wire["version"]!=remote.fver||wire["group"]!=remote.group_id||wire["parent"]!=remote.parent_id||wire["name"]!=remote.remote_name||
+            wire["size"]!=remote.size||remote.fsha.is_empty()||!wire["sha1"].as_str().is_some_and(|sha|sha.eq_ignore_ascii_case(&remote.fsha)){return Ok(None)}
+        Ok(Some(UploadRevision{id,hash:local.hash.clone(),size:local.size}))
+    }
     fn adopt_observed_upload_revision(&self,path:&str,local:&Entry,remote:&RemoteNode)->Result<Option<UploadRevision>>{
         let row=confirmed_upload_history_id(&self.db,path,remote.group_id,remote.parent_id,&remote.remote_name,&local.hash,local.size,remote.id,remote.fver)?;
-        let Some(id)=row else{return Ok(None)};let r=UploadRevision{id,hash:local.hash.clone(),size:local.size};self.read_upload_revision(&r,&mut std::io::sink())?;
+        let Some(id)=row else{return self.adopt_metadata_only_upload_revision(path,local,remote)};let r=UploadRevision{id,hash:local.hash.clone(),size:local.size};self.read_upload_revision(&r,&mut std::io::sink())?;
         Ok(Some(r))
     }
     // Local-only retained copies are outside selected remote roots and any normal
@@ -5036,7 +5123,16 @@ impl WpsSync {
         let (parent,name)=split_parent(path);let (stem,suffix)=split_extension(name);let segment=format!("{stem} (conflict copy upload {}){suffix}",r.id);let segment=if segment.encode_utf16().count()>240{format!("conflict copy upload {}.revision",r.id)}else{segment};let copy=if parent.is_empty(){format!(".cloudsync-retained/{segment}")}else{format!(".cloudsync-retained/{parent}/{segment}")};ensure!(model::valid_path(&copy),"cannot name retained upload revision");
         self.retained_upload_root()?;let dest=self.w.path(&copy)?;let dir=dest.parent().context("retained upload parent")?;fs::create_dir_all(dir)?;let dest=self.w.path(&copy)?;
         if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
-        ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;self.read_upload_revision(r,&mut t)?;t.as_file().sync_all()?;
+        ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");
+        // Metadata-only uploads never had a durable payload copy. Existing
+        // download/replacement callers expect the original path and identity
+        // to remain until their own atomic publication. Moving that source here
+        // breaks that contract; never create an extra whole-file backup instead.
+        // A qualified existing visible conflict copy was already accepted above.
+        ensure!(!metadata_only_upload_revision(&self.db,&r.id)?,"Prior metadata-only upload must be preserved by a qualified atomic conflict move before replacement; HOLD without overwriting local source");
+        let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;
+        self.read_upload_revision(r,&mut t)?;
+        t.as_file().sync_all()?;
         #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
         t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",crate::sync_protocol::ItemKind::File,r.size);if self.provider.is_some(){super::explorer_progress::terminal_feedback(&dest,cloud::ShellSyncState::Conflict);}Ok(())
     }
@@ -5099,7 +5195,7 @@ impl WpsSync {
                 }
             }
         };
-        if needs_readback {
+        if needs_readback && !metadata_only_upload_revision(&self.db,&revision.id)? {
             UploadAttempt::track_receipt(&self.db,revision,&local.file_key,hint,stored_sha1,false)?;
         }
         self.verify_ordinary_upload_bytes(current,needs_readback,None,stored_size,stored_sha1,source_path,local,revision)
@@ -5108,7 +5204,14 @@ impl WpsSync {
     fn verify_ordinary_upload_bytes(&self,mut current:wps365_sdk::client::CommitMetadataObservation,
         needs_readback:bool,pending_prior:Option<(i64,i64,i64)>,stored_size:u64,stored_sha1:&str,source_path:&Path,
         local:&Entry,revision:&UploadRevision)->Result<(WpsFile,Option<OrdinaryCommitReadLease>)>{
-        let held=if needs_readback {
+        let metadata_readback=needs_readback&&metadata_only_upload_revision(&self.db,&revision.id)?;
+        if metadata_readback {
+            // Existing exact-version comparison streams the remote object to
+            // an in-memory digest sink, not another local full-file copy.
+            ensure!(stored_size==revision.size&&!self.client.transform_active()&&self.client.current_version_matches_bytes(&current,stored_size,&revision.hash,stored_sha1)?,
+                "WPS metadata-only upload independent content readback unavailable or differs; preserve pending");
+        }
+        let held=if needs_readback&&!metadata_readback {
             #[cfg(windows)]{
                 // This fallback proves current bytes only. No fixed file-size cap:
                 // its maximum is this exact known file and the measured work-volume
@@ -6857,7 +6960,7 @@ impl WpsSync {
             self.reconcile_pin_states();
         }
         if let Some(provider) = &self.provider {
-            provider.status(if result.is_ok() { 0 } else { 2 });
+            provider.status(if result.is_ok() { 0 } else if result.as_ref().err().is_some_and(|e|wps_upload_is_deferred(e)){1}else{2});
         }
         result.map(|()| (count, local_retained_count))
     }
@@ -6897,10 +7000,28 @@ impl WpsSync {
         // interpreted as remote deletions.
         let mut remote=if self.seed_only_scope.is_some(){self.seed_only_snapshot()?}else{self.remote_snapshot(&rules, &mut report.filtered_directories).context("enumerate WPS drive")?};
         let mut observed = live.begin(report.ask_missing && self.options.delete_remote);
-        let mut local = self.scan_local(&rules).context("scan local WPS workspace")?;
-        live.snapshot(&mut observed, &local, &self.baseline);
+        let (mut local,scan_deferred) = self.scan_local(&rules).context("scan local WPS workspace")?;
+        let mut scan_error:Option<anyhow::Error>=None;
+        for (name,error) in scan_deferred{
+            report.scan_deferred_paths.insert(name.clone());
+            // A temporarily unreadable symbolic link can project as either
+            // logical extension; protect both names, never infer deletion.
+            report.scan_deferred_paths.insert(format!("{name}.strm"));
+            report.scan_deferred_paths.insert(format!("{name}.strma"));
+            report.retry_paths.insert(name.clone());report.protect_ancestors(&name);
+            if scan_error.is_none(){scan_error=Some(anyhow::Error::from(error).context(format!("WPS local scan deferred: {name}")));}
+        }
+        let complete_scan=scan_error.is_none();
+        if complete_scan{live.snapshot(&mut observed, &local, &self.baseline);}
+        // A reviewed destructive or recovery transaction needs a complete
+        // snapshot; do not consume intent or synthesize absent receipts.
+        if !complete_scan && (self.seed_only_scope.is_some() || delete_intent.is_some() || recycle.active() ||
+            original_tombstones || retained::has_active(&self.db)? || remote_original_receipt::has_receipts(&self.db)? ||
+            !requested.targets.is_empty() || !requested.removals.is_empty() || !requested.uploads.is_empty()){
+            return Err(scan_error.take().expect("deferred scan"));
+        }
         #[cfg(debug_assertions)]
-        probe_pair::check_snapshot(&local, &remote, &self.baseline)?;
+        if complete_scan{probe_pair::check_snapshot(&local, &remote, &self.baseline)?;}
         let delete_pending=if let Some(intent)=&delete_intent{
             intent.reconcile(self,&rules,&remote,&mut recycle)?
         }else{false};
@@ -6911,14 +7032,16 @@ impl WpsSync {
                 return Err(super::startup::reconciliation_required("WPS returned original verified and baseline restored; start a fresh observation before ordinary sync"));
             }
         }
-        remote_original_receipt::protect_returned(&self.db,&self.baseline,&local,&remote,&mut recycle)?;
-        recycle.project_current(&local,&remote)?;
-        recycle.seal_topology(&self.baseline,&local,&remote,&self.roots)?;
+        if complete_scan {
+            remote_original_receipt::protect_returned(&self.db,&self.baseline,&local,&remote,&mut recycle)?;
+            recycle.project_current(&local,&remote)?;
+            recycle.seal_topology(&self.baseline,&local,&remote,&self.roots)?;
+        }
         // Active intent must first protect current aliases and unproved parent
         // topology; no excluded old baseline may be pruned before this seal.
         // Absent/empty exact journal retains original earlier pruning order.
         if delete_intent.is_some()||original_tombstones||recycle.active(){self.prune_unsynced_baseline(&rules,&recycle)?;}
-        let recovering = if self.seed_only_scope.is_none() {
+        let recovering = if complete_scan&&self.seed_only_scope.is_none() {
             retained::prepare(&self.db, &requested.targets, &self.baseline, &remote, &local)?
         } else {
             BTreeSet::new()
@@ -6941,20 +7064,20 @@ impl WpsSync {
             report.refresh_after_repair = true;
             return Ok(());
         }
-        let recheck_failure=if self.seed_only_scope.is_none() {
+        let recheck_failure=if complete_scan&&self.seed_only_scope.is_none() {
             let failure=self.recheck_pending_uploads(&mut local,&remote,&recycle,&requested.uploads)?;
             if recovering.is_empty() {
                 self.reconcile_file_renames(&mut local,&mut remote,&mut recycle,report.ask_missing).context("reconcile WPS renames")?;
             }
             failure
         }else{None};
-        if !observed.is_empty() && recovering.is_empty() && !delete_pending && delete_intent.is_none()
+        if complete_scan && !observed.is_empty() && recovering.is_empty() && !delete_pending && delete_intent.is_none()
             && !recycle.active() && !original_tombstones && !self.track_original_recovery
             && !remote_original_receipt::has_receipts(&self.db)? {
             self.propagate_observed_removals(observed, &mut remote, &local, &report.filtered_directories, &rules)?;
         }
         #[cfg(windows)]
-        if self.seed_only_scope.is_none() && recovering.is_empty() && !recycle.active()
+        if complete_scan && self.seed_only_scope.is_none() && recovering.is_empty() && !recycle.active()
             && !delete_pending && delete_intent.is_none() && !original_tombstones {
             self.rebind_detached_copies(&local,&remote,&rules)?;
         }
@@ -6974,13 +7097,13 @@ impl WpsSync {
             self.load_due_reconcile_paths(&rules);
             self.plan(&local,&remote,&recycle,report,local_retained_decision).context("plan WPS actions")?
         };
-        if report.ask_missing && recovering.is_empty() && self.seed_only_scope.is_none() {
+        if complete_scan && report.ask_missing && recovering.is_empty() && self.seed_only_scope.is_none() {
             self.review_file_conflicts(&mut actions,&local,&remote,report,decision)?;
         }
         #[cfg(debug_assertions)]
         probe_pair::check_plan(&actions)?;
         #[cfg(windows)]
-        if self.seed_only_scope.is_none() && recovering.is_empty() && !recycle.active() && !delete_pending {
+        if complete_scan && self.seed_only_scope.is_none() && recovering.is_empty() && !recycle.active() && !delete_pending {
             self.refresh_startup_items(&mut local,&remote,&actions,report,&rules)?;
         }
         // Only planned data transfers contribute bytes. Directory metadata,
@@ -7006,6 +7129,7 @@ impl WpsSync {
             }
         }
         let mut failed: Option<anyhow::Error> = None;
+        let mut first_deferred:Option<anyhow::Error>=scan_error;
         let mut isolated_file_errors = 0usize;
         const MAX_ISOLATED_FILE_ERRORS: usize = 64;
         // File transport is independent. Namespace, reviewed decisions and
@@ -7047,7 +7171,7 @@ impl WpsSync {
             // A file-scoped upload error must not starve the
             // independent file transfers in this plan. Stop destructive or
             // topology-changing work until the next full snapshot.
-            if failed.is_some() && !matches!(action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}) {
+            if (failed.is_some()||first_deferred.is_some()) && !matches!(action,Action::UploadNew{..}|Action::UpdateFile{..}|Action::DownloadFile{..}) {
                 continue;
             }
             ensure!(!recycle.retain_baseline(action.path()),"WPS recycle shield rejected stale planned action");
@@ -7116,6 +7240,19 @@ impl WpsSync {
             let held_upload=result.is_err() && self.seed_only_scope.is_none() && unchanged_upload_path.is_some()
                 && self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE path=?1
                     AND (confirmed_id IS NULL OR confirmed_ver IS NULL))",[&action_path],|r|r.get::<_,bool>(0)).unwrap_or(false);
+            // An admitted user file can become busy or change while reading.
+            // No actual commit-armed/pending ambiguity is classified as
+            // deferred. Keep the prior baseline and protect its ancestors.
+            if !held_upload&&unchanged_upload_path.is_some()&&result.as_ref().err().is_some_and(|e|wps_upload_is_deferred(e)){
+                let error=result.err().expect("deferred upload");
+                explorer.finish(&target,false,None);
+                report.retry_paths.insert(action_path.clone());report.protect_ancestors(&action_path);
+                if error.downcast_ref::<crate::upload_source::UploadSourceError>().is_some_and(|e|matches!(e,crate::upload_source::UploadSourceError::Busy)){
+                    crate::upload_source::mark_waiting(&target);
+                }
+                if first_deferred.is_none(){first_deferred=Some(error.context(format!("WPS source upload deferred: {action_path}")));}
+                continue;
+            }
             let result=result.map_err(|error| if held_upload {
                 error.context(super::startup::Fault{stage:super::startup::Stage::Synchronization,
                     code:super::startup::Code::ReconciliationRequired,metadata_type:None})
@@ -7241,7 +7378,7 @@ impl WpsSync {
         if pass_mutated || !self.active_reconcile_jobs.is_empty() {
             self.badges_dirty = true;
         }
-        if let Some(error) = failed {
+        if let Some(error) = failed.or(first_deferred) {
             #[cfg(windows)]
             {
                 for remaining in queue {
@@ -7487,7 +7624,7 @@ impl WpsSync {
                 let mut outcome = self.sync_with_report(Some(&mut repair), &mut live);
                 let mut auto_retries = 0u32;
                 while let Err(ref error) = outcome {
-                    if auto_retries >= 3 {
+                    if auto_retries >= 3 || (wps_upload_is_deferred(&error)&&!error.downcast_ref::<super::startup::Fault>().is_some_and(|f|f.code==super::startup::Code::ReconciliationRequired)) {
                         break;
                     }
                     let decision = auto_repair.plan(error);
@@ -7556,6 +7693,11 @@ impl WpsSync {
                         if first_clean {
                             let _ = self.audit_pending_sync_root(true);
                         }
+                    }
+                    Err(error) if wps_upload_is_deferred(&error)&&!error.downcast_ref::<super::startup::Fault>().is_some_and(|f|f.code==super::startup::Code::ReconciliationRequired)=>{
+                        // Not a repair fault, not a successful/clean whole pass.
+                        event_cursor=None;consecutive_errors=0;
+                        crate::sync_protocol::emit_sync_deferred();
                     }
                     Err(error) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
@@ -7710,6 +7852,10 @@ impl WpsSync {
             }
         }
     }
+}
+
+fn wps_upload_is_deferred(error:&anyhow::Error)->bool{
+    crate::upload_source::is_deferred(error.as_ref())||wps365_sdk::client::is_allocation_retry_deferred(error)
 }
 
 fn wps_retry_wait(interval: Duration, consecutive_errors: u32) -> Duration {

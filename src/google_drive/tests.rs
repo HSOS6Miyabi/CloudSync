@@ -653,6 +653,81 @@ impl Fixture {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn occupied_leaf_defers_without_false_delete_and_healthy_upload_continues() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Fixture::new();
+    f.drive().insert("busy", ROOT, "busy.bin", Some(b"original"));
+    f.pass(true, true)?;
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(f.root.join("busy.bin"))?;
+    fs::write(f.root.join("healthy.bin"), b"healthy new bytes")?;
+    let pending = f.pass(true, true).expect_err("the occupied leaf must remain pending");
+    assert!(crate::upload_source::is_deferred(pending.as_ref()));
+    {
+        let drive = f.drive();
+        assert_eq!(drive.content["busy"], b"original");
+        assert_eq!(drive.files["busy"]["trashed"], false);
+        let id = drive.id("healthy.bin");
+        assert_eq!(drive.content[&id], b"healthy new bytes");
+    }
+    drop(lock);
+    f.pass(true,true)?;
+    assert_eq!(f.drive().content["busy"], b"original");
+    assert_eq!(fs::read(f.root.join("busy.bin"))?, b"original");
+    Ok(())
+}
+
+#[test]
+fn transformed_drive_resumable_replays_partial_ack_and_decodes_exact_bytes() -> Result<()> {
+    use wps365_sdk::transform::{TransformConfigV2, TransformV2};
+    let mut f = Fixture::new();
+    f.client.set_resumable_params(1024, 1024);
+    f.drive().partial_commit_cap = Some(600);
+    f.drive().faults.push_back(InjectedFault {
+        path_prefix:"/upload/drive/v3/resumable/".into(), method:Some(Method::PUT),
+        status:StatusCode::SERVICE_UNAVAILABLE, headers:vec![("retry-after".into(),"0".into())], body:String::new(),
+    });
+    let payload: Vec<u8> = (0..3500u32).map(|n| (n%251) as u8).collect();
+    fs::write(f.root.join("payload.bin"), &payload)?;
+    let options = std::collections::BTreeMap::from([
+        ("transform_encrypt".into(),"true".into()),
+        ("transform_crypt_password".into(),"synthetic-drive-password".into()),
+    ]);
+    let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(&options, &Default::default())?.unwrap();
+    let w = Workspace::open(&f.root,&f.temp.path().join("state"))?;
+    let scope = Scope { root_id:ROOT.to_owned(), drive_id:None };
+    super::sync::sync_with_review_and_transforms(&f.client,&w,&scope,ACCOUNT,Some(&transforms),false,false,
+        &mut crate::sync_decision::Review::default())?;
+    let wire = {
+        let drive = f.drive();
+        assert_eq!(drive.resumable_inits,1);
+        assert!(drive.resumable_puts>=4);
+        assert_eq!(drive.resumable_probes,1);
+        drive.content[&drive.id("payload.bin")].clone()
+    };
+    assert!(wire.starts_with(wps365_sdk::transform::CRYPT_MAGIC));
+    let tx=TransformV2::new(TransformConfigV2 {encrypt:true,crypt_password:"synthetic-drive-password".into(),..Default::default()})?;
+    assert_eq!(tx.decode_bytes(&wire)?,payload);
+    assert_eq!(fs::read(f.root.join("payload.bin"))?,payload);
+    Ok(())
+}
+
+#[test]
+fn multipart_local_digest_failure_preserves_typed_deferred_across_redaction() -> Result<()> {
+    let f = Fixture::new();
+    let local = f.root.join("planned.bin");
+    fs::write(&local,b"actual")?;
+    let held = crate::upload_source::StableUploadSource::open(&local)?;
+    let source = super::writes::UploadSource::from_stable(held,blake3::hash(b"stale!").to_hex().to_string());
+    let id = f.client.generate_id()?;
+    let result = f.client.upload(&id,ROOT,"planned.bin",None,source,6,None);
+    let error = result.expect_err("wrong source digest must stop multipart before completion");
+    assert!(crate::upload_source::is_deferred(error.as_ref()), "typed local evidence survives redacted HTTP failure");
+    assert!(!f.drive().files.contains_key(&id));
+    Ok(())
+}
+
 #[test]
 fn folders_binary_transfers_and_updates_keep_ids_across_restarts() -> Result<()> {
     let f = Fixture::new();

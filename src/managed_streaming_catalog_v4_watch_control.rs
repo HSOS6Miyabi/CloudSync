@@ -414,9 +414,10 @@ impl<'a> Control<'a>{
                         let source=p.workspace.join(&p.selected);
                         v4_resident_metadata(&security::ordinary(&source,false)?)?;
                         ensure!(source.canonicalize()?==source,"V4 rearm original source canonical");
-                        let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                        let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                        let mut file=source_guard.open_reader()?;
                         let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
-                        let check=|f:&File|->Result<()>{self.guard()?;verify()?;members()?;
+                        let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;self.guard()?;verify()?;members()?;
                             security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                             v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                             ensure!(security::locked_id(f)?==source_id&&source_id==selected.source_id&&meta.len()==bytes,
@@ -467,9 +468,10 @@ impl<'a> Control<'a>{
                 verify()?;ensure!(data.generation==generation&&data.logical_id==p.logical_id,"V4 later rearm exact current data proof");
                 let source=p.workspace.join(&p.selected);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 later rearm original source canonical");
-                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                let mut file=source_guard.open_reader()?;
                 let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
-                let check=|f:&File|->Result<()>{self.guard()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;self.guard()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                     ensure!(security::locked_id(f)?==source_id&&data.source_id==source_id&&meta.len()==bytes,
                         "V4 later rearm original source identity/extent changed");Ok(())};
@@ -515,10 +517,11 @@ impl<'a> Control<'a>{
         if inspected.generation==0{
             let source=p.workspace.join(&p.selected);v4_resident_metadata(&security::ordinary(&source,false)?)?;
             ensure!(source.canonicalize()?==source,"V4 ordinary rearm genesis source canonical");
-            let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+            let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+            let mut file=source_guard.open_reader()?;
             let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
             ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 ordinary rearm source extent");
-            let check=|f:&File|->Result<()>{self.guard()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+            let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;self.guard()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                 v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                 ensure!(security::locked_id(f)?==source_id&&meta.len()==bytes,"V4 ordinary rearm source changed");Ok(())};
             check(&file)?;
@@ -540,10 +543,11 @@ impl<'a> Control<'a>{
                 verify()?;ensure!(data.generation==inspected.generation&&data.logical_id==p.logical_id,"V4 ordinary rearm data witness mismatch");
                 let source=p.workspace.join(&p.selected);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 ordinary rearm original source canonical");
-                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                let mut file=source_guard.open_reader()?;
                 let source_id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
                 ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 ordinary rearm source size bound");
-                let check=|f:&File|->Result<()>{self.guard()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
+                let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;self.guard()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                     ensure!(security::locked_id(f)?==source_id&&data.source_id==source_id&&meta.len()==bytes,
                         "V4 ordinary rearm original source identity/extent changed");Ok(())};

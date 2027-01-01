@@ -403,9 +403,10 @@ impl<A:Authority> FirstStore<'_,A>{
                 let old=history.current()?;ensure!(old.core.generation==2&&history.member_count.checked_add(MAX_GROUP_MEMBERS).is_some_and(|n|n<=MAX_HELD_HISTORY_MEMBERS),"V4 chain third history budget");
                 let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 chain third selected source canonical");
-                let mut source_file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                let mut source_file=source_guard.open_reader()?;
                 let bytes=source_file.metadata()?.len();ensure!(bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 chain third source bound");
-                let check=|file:&File|->Result<()>{
+                let check=|file:&File|->Result<()>{source_guard.verify_unchanged()?;
                     ws.verify()?;scratch.verify()?;verify()?;
                     security::private_file_locked(file)?;security::locked_path_matches(file,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=file.metadata()?;v4_resident_metadata(&meta)?;
@@ -743,14 +744,15 @@ impl<A:Authority> FirstStore<'_,A>{
                     let anchor=history.current()?;
                     let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                     ensure!(source.canonicalize()?==source,"V4 chain selected source canonical");
-                    let mut sf=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                    let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                    let mut sf=source_guard.open_reader()?;
                     security::private_file_locked(&sf)?;security::locked_path_matches(&sf,&source)?;
                     let sid=security::locked_id(&sf)?;let sbytes=sf.metadata()?.len();v4_resident_metadata(&sf.metadata()?)?;
                     ensure!(sbytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 chain source bound");
                     let mut h=blake3::Hasher::new();let mut buf=vec![0;64*1024];let mut left=sbytes;
                     while left>0{let n=left.min(buf.len() as u64) as usize;sf.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
                     ensure!(sf.read(&mut [0])?==0,"V4 chain source EOF");
-                    let sdigest=h.finalize().to_hex().to_string();verify()?;
+                    source_guard.verify_unchanged()?;let sdigest=h.finalize().to_hex().to_string();verify()?;
                     let obs=admission::classify_advance(history,&inv,2,&anchor.core.catalog.digest,&anchor.baseline.digest,&sid,sbytes,&sdigest)?;
                     Ok((obs,history.retained_members()))
                 })?;
@@ -842,10 +844,11 @@ impl<A:Authority> FirstStore<'_,A>{
                     let previous=checked.current()?;
                     let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                     ensure!(source.canonicalize()?==source,"V4 chain selected source canonical");
-                    let mut source_file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
+                    let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                    let mut source_file=source_guard.open_reader()?;
                     let source_bytes=source_file.metadata()?.len();
                     ensure!(source_bytes<=LargeScaleLimits::standard_large().max_logical_bytes,"V4 chain source bound");
-                    let check_source=|f:&File|->Result<()>{
+                    let check_source=|f:&File|->Result<()>{source_guard.verify_unchanged()?;
                         prior_verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                         v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                         ensure!(security::locked_id(f)?==previous.core.scope.source_file_id&&meta.len()==source_bytes&&
@@ -1217,8 +1220,9 @@ impl<A:Authority> FirstStore<'_,A>{
                 let manifest=*manifests.last().context("V4 chain current manifest")?;
                 let source=workspace.join(logical_path);v4_resident_metadata(&security::ordinary(&source,false)?)?;
                 ensure!(source.canonicalize()?==source,"V4 chain current source canonical");
-                let mut file=fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00300000).open(&source)?;
-                let check_source=|f:&File|->Result<()>{
+                let source_guard=crate::upload_source::StableUploadSource::open(&source)?;
+                let mut file=source_guard.open_reader()?;
+                let check_source=|f:&File|->Result<()>{source_guard.verify_unchanged()?;
                     workspace_lease.verify()?;verify()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
                     v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
                     ensure!(security::identity(workspace,true)?==workspace_id&&

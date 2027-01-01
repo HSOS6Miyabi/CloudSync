@@ -477,14 +477,32 @@ impl HydratedSource for LocalInstanceASource {
         let file = File::open(&full).with_context(|| format!("open local source {}", full.display()))?;
         Ok(Box::new(payload::input(&file)?))
     }
+    fn open_complete_stable_builtin(&self,ticket:&PreviewTicket)->Result<crate::upload_source::StableUploadSource>{
+        let rel=ticket.request().path;
+        let full=self.root.join(rel.replace('/',std::path::MAIN_SEPARATOR_STR));
+        if crate::cloud::is_placeholder(&full){
+            // This admission requires an actually fully resident, matching
+            // CloudSync placeholder; it must never recall online content.
+            crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&full,&self.root).map_err(Into::into)
+        }else if crate::links::is_approved_hardlink(&full,&self.root){
+            crate::upload_source::StableUploadSource::open_approved_hardlink(&full,&self.root).map_err(Into::into)
+        }else{
+            crate::upload_source::StableUploadSource::open(&full).map_err(Into::into)
+        }
+    }
 }
 
 struct BuiltinImagePreviewRenderer;
 impl TrustedRenderer for BuiltinImagePreviewRenderer {
+    fn supports_stable_builtin(&self)->bool{true}
     fn render_private(&self, input: &Path, max_edge: u32) -> Result<RenderedBytes> {
-        let file = File::open(input)?;
-        let reader = BufReader::with_capacity(128 * 1024, controlled_path_policy::ProofStream::new(&file)?);
-        let img = image::ImageReader::with_format(reader, image::ImageFormat::from_path(input)?)
+        let file=File::open(input)?;
+        self.render_stable_builtin(&file,input.extension().and_then(|v|v.to_str()).context("preview source extension")?,max_edge)
+    }
+    fn render_stable_builtin(&self,file:&File,extension:&str,max_edge:u32)->Result<RenderedBytes>{
+        let reader = BufReader::with_capacity(128 * 1024, controlled_path_policy::ProofStream::new(file)?);
+        let format=image::ImageFormat::from_extension(extension).context("unsupported builtin preview image extension")?;
+        let img = image::ImageReader::with_format(reader, format)
             .decode().context("decode private image for thumbnail")?;
         let thumb = img.thumbnail(max_edge, max_edge);
         let mut buf = Cursor::new(Vec::new());
@@ -503,9 +521,29 @@ struct LocalStagingPackStore {
     manifests: RefCell<BTreeMap<u64, Vec<u8>>>,
 }
 
+// Create only owned, protected private staging directories. Existing
+// unprotected objects are held, not chmodded/re-owned or treated as ours.
+fn ensure_preview_private_stage(path:&Path)->Result<()>{
+    #[cfg(windows)] {
+        use crate::managed_local_security as sec;
+        match fs::symlink_metadata(path){
+            Ok(_)=>sec::private_dir(path)?,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>sec::create_private(path)?,
+            Err(e)=>return Err(e.into()),
+        }
+        sec::private_dir(path)?;
+    }
+    #[cfg(not(windows))] {
+        fs::create_dir_all(path)?;
+        let metadata=fs::symlink_metadata(path)?;
+        ensure!(metadata.is_dir()&&!metadata.file_type().is_symlink(),"preview stage is not an ordinary directory");
+    }
+    Ok(())
+}
 impl LocalStagingPackStore {
     fn new(binding_id: &str, dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir)?;
+        ensure_preview_private_stage(dir.parent().context("preview store parent")?)?;
+        ensure_preview_private_stage(&dir)?;
         Ok(Self {
             binding_id: binding_id.to_owned(),
             dir,
@@ -533,20 +571,70 @@ impl PackStore for LocalStagingPackStore {
     fn may_rebuild_index(&self, class: &PackClass) -> bool {
         class.domain == Domain::Preview && class.binding_id == self.binding_id
     }
-    fn create_immutable(&self, p: &PackInfo, source: &Path) -> Result<()> {
-        ensure!(p.domain == Domain::Preview, "staging store permits Domain::Preview only");
-        let dest = self.dir.join(format!("pack-{}.pack", p.id));
-        let source = File::open(source)?;
-        let mut input = payload::input(&source)?;
-        let target = File::create(&dest)?;
-        let mut output = payload::Writer::new(&target, 0)?;
-        target.set_permissions(source.metadata()?.permissions())?;
-        let copied = std::io::copy(&mut input, &mut output)?;
-        output.flush()?;
-        ensure!(copied == p.len, "staged pack size mismatch");
-        self.packs
-            .borrow_mut()
-            .insert(p.id.clone(), (p.clone(), dest));
+    fn create_immutable(&self, _p: &PackInfo, _source: &Path) -> Result<()> {
+        // This private upload staging store must receive a builder-owned
+        // Stage, not an arbitrary path that would require a full copy.
+        bail!("preview upload requires an owned generated pack stage")
+    }
+    fn create_immutable_stage(&self, stage:&immutable_pack::Stage) -> Result<()> {
+        let p=stage.info();
+        ensure!(p.domain == Domain::Preview && p.class.domain==Domain::Preview
+            && p.class.binding_id==self.binding_id && p.id.len()==64
+            && p.id.bytes().all(|b|b.is_ascii_hexdigit()), "staging store permits qualified Domain::Preview only");
+        let root=self.dir.parent().context("preview staging parent")?.canonicalize()?;
+        let dest_dir=self.dir.canonicalize()?;
+        let source_root=stage.path().parent().context("preview pack parent")?.canonicalize()?;
+        ensure!(source_root==root&&dest_dir.parent()==Some(root.as_path()),"preview builder stage is outside its private root");
+        let dest=dest_dir.join(format!("pack-{}.pack",p.id));
+        let f=stage.file();
+        let (n,hash,_)=digest_payload(f)?;
+        ensure!(n==p.len&&hash==p.id,"generated preview pack identity differs");
+        #[cfg(windows)]{
+            use crate::managed_local_security as sec;
+            let src_root=crate::large_file_chunk_local::RootLease::open(&root)?;
+            let dst_root=crate::large_file_chunk_local::RootLease::open(&dest_dir)?;
+            sec::private_file_locked(f)?;sec::locked_path_matches(f,stage.path())?;
+            let id=sec::locked_id(f)?;
+            src_root.verify()?;dst_root.verify()?;sec::locked_path_matches(f,stage.path())?;
+            sec::clear_owned_generated_temp_attribute(f)?;
+            // Win32 same-volume no-replace move preserves the generated inode.
+            // The Stage destructor is identity-bound at the old name, so it
+            // cannot delete the moved object or a subsequent replacement.
+            let moved=match sec::move_no_replace(stage.path(),&dest){
+                Ok(())=>true,
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::AlreadyExists)=>false,
+                Err(e)=>return Err(e),
+            };
+            let held=sec::open_regular_read(&dest)?;
+            sec::private_file_locked(&held)?;sec::locked_path_matches(&held,&dest)?;
+            if moved{ensure!(sec::locked_id(&held)?==id,"preview pack move changed physical identity");}
+            let (n,hash,_)=digest_payload(&held)?;
+            ensure!(n==p.len&&hash==p.id,"immutable preview pack collision");
+            src_root.verify()?;dst_root.verify()?;sec::locked_path_matches(&held,&dest)?;
+        }
+        #[cfg(unix)]{
+            use std::os::unix::fs::MetadataExt;
+            // The generated inode already contains the sole complete payload.
+            // An atomic no-clobber hardlink adds a name only; Stage drop
+            // unlinks the original name without deleting this destination.
+            let linked=match fs::hard_link(stage.path(),&dest){
+                Ok(())=>true,
+                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>false,
+                Err(e)=>return Err(e.into()),
+            };
+            let md=fs::symlink_metadata(&dest)?;
+            ensure!(md.is_file()&&!md.file_type().is_symlink(),"preview stage destination invalid");
+            let held=File::open(&dest)?;
+            let actual=held.metadata()?;
+            ensure!(md.dev()==actual.dev()&&md.ino()==actual.ino(),"preview stage path replaced");
+            if linked{let source=f.metadata()?;ensure!(source.dev()==actual.dev()&&source.ino()==actual.ino(),"preview stage inode differs");}
+            let (n,hash,_)=digest_payload(&held)?;
+            ensure!(n==p.len&&hash==p.id,"immutable preview pack collision");
+        }
+        #[cfg(not(any(windows,unix)))] bail!("preview no-copy stage publication unavailable");
+        let mut packs=self.packs.borrow_mut();
+        ensure!(!packs.contains_key(&p.id),"duplicate preview stage identity");
+        packs.insert(p.id.clone(),(p.clone(),dest));
         Ok(())
     }
     fn read_range(&self, p: &PackInfo, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -606,6 +694,7 @@ fn prepare_wps_clients(
             .credentials
             .retain(|k, _| !k.starts_with("transform_"));
         let client = WpsClient::from_config(&raw_cfg, Some(st))?;
+        if let Some(proof)=crate::workspace_policy_state::owned_state_scope_supplier(st)?{client.set_state_journal_local_excluded_proof(proof)?;}
         ensure!(!client.transform_active(), "preview wire client must be untransformed");
         Some(client)
     } else {
@@ -1191,8 +1280,11 @@ pub fn publish_preview_pack_to_wps(
         items: catalog_items,
     };
 
-    let stage_root = state_dir.join("preview-publish-stage");
-    fs::create_dir_all(&stage_root)?;
+    // Prior unprotected staging roots cannot be admitted as a private
+    // authority. Leave them intact; newly created protected v2 stage is sole
+    // authority for new uploads (no copied payload or in-place ACL rewrite).
+    let stage_root = state_dir.join("preview-publish-stage-v2");
+    ensure_preview_private_stage(&stage_root)?;
     let store = LocalStagingPackStore::new(&binding_id, stage_root.join("store"))?;
     if let Some(prior_bytes) = prior_sealed_manifest {
         store
@@ -1255,8 +1347,6 @@ pub fn publish_preview_pack_to_wps(
     let pack_remote_name = format!("pack-{}.pack", pack_info.id);
     let manifest_b3 = blake3_hex(&sealed_manifest_bytes);
     let manifest_remote_name = format!("manifest-g{new_gen}-{}.manifest", &manifest_b3[..24]);
-    let manifest_stage_path = stage_root.join(&manifest_remote_name);
-    write_payload(&manifest_stage_path, &sealed_manifest_bytes)?;
 
     let _ = writer.upload_file_observed_with_stats(
         group_id,
@@ -1265,13 +1355,7 @@ pub fn publish_preview_pack_to_wps(
         staged_pack_path,
         None,
     )?;
-    let _ = writer.upload_file_observed_with_stats(
-        group_id,
-        object_folder_id,
-        &manifest_remote_name,
-        &manifest_stage_path,
-        None,
-    )?;
+    writer.upload_bytes(group_id,object_folder_id,&manifest_remote_name,&sealed_manifest_bytes)?;
 
     let (_, _, obj_children) = owner.observe_directory_children_v2(group_id, object_folder_id)?;
     let remote_pack = obj_children
@@ -1322,16 +1406,8 @@ pub fn publish_preview_pack_to_wps(
     let head_name = head_body.proposed_name();
     let sealed_head_bytes = append_only_heads::seal_proposal(codec.head_mac_key(), head_body)?;
     let head_digest = blake3_hex(&sealed_head_bytes);
-    let head_stage_path = stage_root.join(&head_name);
-    write_payload(&head_stage_path, &sealed_head_bytes)?;
 
-    let _ = writer.upload_file_observed_with_stats(
-        group_id,
-        head_folder_id,
-        &head_name,
-        &head_stage_path,
-        None,
-    )?;
+    writer.upload_bytes(group_id,head_folder_id,&head_name,&sealed_head_bytes)?;
 
     let (_, _, head_children) = owner.observe_directory_children_v2(group_id, head_folder_id)?;
     let remote_head = head_children
@@ -1456,15 +1532,7 @@ pub fn inject_competing_preview_head(
     let head_name = competing_body.proposed_name();
     let sealed = append_only_heads::seal_proposal(codec.head_mac_key(), competing_body)?;
     let competing_digest = blake3_hex(&sealed);
-    let tmp = state_dir.join(&head_name);
-    write_payload(&tmp, &sealed)?;
-    let _ = writer.upload_file_observed_with_stats(
-        group_id,
-        catalog.head_folder_id,
-        &head_name,
-        &tmp,
-        None,
-    )?;
+    writer.upload_bytes(group_id,catalog.head_folder_id,&head_name,&sealed)?;
 
     let after = observe_heads_metadata_only_two_rounds(
         &owner,
@@ -3063,6 +3131,39 @@ pub fn run_cli(cmd: WpsControlledP5Command) -> Result<()> {
 mod tests {
     use super::*;
     use crate::immutable_pack::{Format, GroupMode, PackBuilder, Placement};
+
+    #[cfg(any(windows,unix))]
+    #[test]
+    fn preview_upload_staging_moves_generated_pack_without_payload_copy()->Result<()>{
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path().join("private-pack-stage");
+        #[cfg(windows)] crate::managed_local_security::create_private(&root)?;
+        #[cfg(unix)] fs::create_dir(&root)?;
+        let binding=blake3_hex(b"preview-upload-no-copy-binding");
+        let codec=WpsPreviewPackCodec::derive("synthetic-preview-test",&blake3_hex(b"salt"),&binding,1)?;
+        let record=immutable_pack::prepare_scoped(blake3_hex(b"logical"),blake3_hex(b"source"),1,1,
+            binding.clone(),blake3_hex(b"dir"),Placement{parent_id:blake3_hex(b"parent"),temperature:1},
+            Domain::Preview,Format::Raw,true,Some(1),b"owned generated synthetic preview",&codec)?;
+        let (mut stages,_)=PackBuilder::new(root.clone(),immutable_pack::DEFAULT_PREVIEW_SOFT)?
+            .build(Domain::Preview,&[record],GroupMode::Directory,&codec)?;
+        assert_eq!(stages.len(),1);
+        let stage=stages.pop().unwrap();let old=stage.path().to_owned();
+        let expected=stage.info().clone();
+        #[cfg(windows)] let identity=crate::managed_local_security::locked_id(stage.file())?;
+        #[cfg(unix)] let identity={use std::os::unix::fs::MetadataExt;let m=stage.file().metadata()?;(m.dev(),m.ino())};
+        let store=LocalStagingPackStore::new(&binding,root.join("store"))?;
+        store.create_immutable_stage(&stage)?;
+        let dest=store.packs.borrow()[&expected.id].1.clone();
+        let observed=File::open(&dest)?;
+        #[cfg(windows)] {assert_eq!(crate::managed_local_security::locked_id(&observed)?,identity);assert!(!old.exists());}
+        #[cfg(unix)] {use std::os::unix::fs::MetadataExt;let m=observed.metadata()?;assert_eq!((m.dev(),m.ino()),identity);}
+        assert_eq!(digest_payload(&observed)?.0,expected.len);
+        assert_eq!(digest_payload(&observed)?.1,expected.id);
+        drop(observed);drop(stage);
+        assert!(!old.exists());assert!(dest.exists());
+        assert_eq!(fs::read_dir(root.join("store"))?.count(),1);
+        Ok(())
+    }
 
     #[test]
     fn preview_codec_strictly_isolates_domain_preview_and_forbids_domain_data() -> Result<()> {

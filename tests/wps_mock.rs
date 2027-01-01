@@ -3893,9 +3893,10 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     let crypt = RcloneCrypt::new("pipeline-password", Some("pipeline-salt")).unwrap();
     let mut inner = Vec::new();
     crypt.decrypt(&node.content[..], &mut inner).unwrap();
-    assert_eq!(&inner[..2], &[0x1f, 0x8b], "after decrypting, the stored body must be gzip (compress first)");
+    let compressed=if inner.starts_with(b"CSCOMP\0\x01"){&inner[24..]}else{&inner[..]};
+    assert_eq!(&compressed[..2], &[0x1f, 0x8b], "after decrypting, the stored body must be gzip (compress first)");
     let mut recovered = Vec::new();
-    gzip_decompress(&inner[..], &mut recovered).unwrap();
+    gzip_decompress(compressed, &mut recovered).unwrap();
     assert_eq!(recovered, plain);
 
     // Baseline: local identity is plaintext, remote identity is the stored ciphertext.
@@ -6785,26 +6786,27 @@ fn synthetic_block_bytes(size: usize, salt: u8) -> Vec<u8> {
     (0..size).map(|i| ((i.wrapping_mul(37) + i / 97 + salt as usize) % 251) as u8).collect()
 }
 
-#[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
-fn truncate_owned_block_journal_at_ticket_arm(state: &Path) -> (PathBuf, Vec<u8>) {
-    let path = fs::read_dir(state).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.path())
-        .find(|path| path.file_name().and_then(|v| v.to_str()).is_some_and(|name|
-            name.starts_with("wps-block-session-") && name.ends_with(".json")))
-        .expect("active block journal from interrupted fixture upload");
-    let bytes = fs::read(&path).unwrap();
-    let mut end = 0usize;
-    let mut ticket_arm_end = None;
-    for line in bytes.split_inclusive(|b| *b == b'\n') {
-        let record: Value = serde_json::from_slice(line).expect("complete append-only block journal row");
-        let phase = record["phase"].as_str().unwrap();
-        end += line.len();
-        if phase == "part-ticket-armed" && record["next_part"].as_u64() == Some(2) { ticket_arm_end = Some(end); }
+// Read-only receipt inspection in synthetic owned-loopback state. Never
+// truncate an actual commit-armed receipt to manufacture replay permission.
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn owned_fixture_block_receipt(state:&Path,name:&str)->(String,Vec<u8>,wps365_sdk::client::BlockPublication){
+    let db=rusqlite::Connection::open_with_flags(state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (id,disposition,group,parent,size,sha,b3,next_seq,event_bytes):(String,String,i64,i64,u64,String,String,i64,i64)=db.query_row(
+        "SELECT a.id,a.disposition,t.group_id,t.parent_id,a.wire_size,a.wire_sha1,a.wire_b3,a.next_seq,a.event_bytes FROM wps_block_attempt a JOIN wps_block_target t ON t.id=a.target_id WHERE a.name=?1",
+        [name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).unwrap();
+    let mut q=db.prepare("SELECT seq,phase,record FROM wps_block_event WHERE attempt_id=?1 ORDER BY seq").unwrap();
+    let rows=q.query_map([&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Vec<u8>>(2)?))).unwrap();
+    let mut raw=Vec::new();let mut seq=0;
+    for row in rows{
+        let (n,phase,line)=row.unwrap();
+        let v:Value=serde_json::from_slice(&line).unwrap();
+        assert_eq!(n,seq);assert_eq!(v["phase"],phase);assert_eq!(v["sequence"],seq);
+        raw.extend_from_slice(&line);seq+=1;
     }
-    let cut = ticket_arm_end.expect("second part-ticket-armed journal row");
-    fs::write(&path, &bytes[..cut]).expect("restore the exact pre-ticket interruption prefix");
-    (path, bytes[..cut].to_vec())
+    assert_eq!(seq,next_seq);assert_eq!(raw.len() as i64,event_bytes);
+    let parsed=wps365_sdk::client::inspect_block_journal(&raw,group,parent,name,size,&sha,&b3).unwrap();
+    (disposition,raw,parsed)
 }
-
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_large_block_upload_splits_merges_and_commits_siblings() {
@@ -7027,177 +7029,77 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
 #[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
 #[test]
 fn owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item() {
-    use cloudsync::sync_protocol::EventKind;
-    const TEST: &str = "owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item";
-    if !wps_repair_pipe::child(TEST) { return; }
-    let h = Harness::empty();
-    let missing_id = h.server.fixture_add_file(ROOT_ID, "missing-by-verify.txt", b"remote item waits for a decision");
-    let mut initial = owned_block_sync(&h);
-    sync_ok(&h, &mut initial);
-    drop(initial);
-    let large = synthetic_block_bytes(21_309 * 1024, 97);
-    h.write_local("Root/a-large.exe", &large);
-    state_lock(&h.server.state).commit_disconnect_before_apply_once = Some("a-large.exe".into());
-
-    let mut interrupted = owned_block_sync(&h);
-    assert!(interrupted.sync(false).is_err(), "final commit request must disconnect before apply");
-    assert!(h.server.child(ROOT_ID, "a-large.exe").is_none());
-    assert!(h.server.commits().is_empty());
-    {
-        let st = state_lock(&h.server.state);
-        assert_eq!(st.block_part_uploads.len(), 2);
-        assert_eq!(st.block_merge_uploads.len(), 1);
-        assert_eq!(st.commit_bodies.len(), 1);
-    }
-    drop(interrupted);
-    let (journal, prefix) = truncate_owned_block_journal_at_ticket_arm(&h.state);
-    assert!(journal.exists());
-    let last = prefix.split(|b| *b == b'\n').filter(|line| !line.is_empty()).last().unwrap();
-    let last: Value = serde_json::from_slice(last).unwrap();
-    assert_eq!(last["phase"], "part-ticket-armed");
-    assert_eq!(last["next_part"], 2);
+    const TEST:&str="owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item";
+    if !wps_repair_pipe::child(TEST){return;}
+    let h=Harness::empty();
+    let missing_id=h.server.fixture_add_file(ROOT_ID,"missing-by-verify.txt",b"remote item waits for a decision");
+    let mut initial=owned_block_sync(&h);sync_ok(&h,&mut initial);drop(initial);
+    let large=synthetic_block_bytes(21_309*1024,97);
+    h.write_local("Root/a-large.exe",&large);
+    state_lock(&h.server.state).commit_disconnect_before_apply_once=Some("a-large.exe".into());
+    let mut interrupted=owned_block_sync(&h);assert!(interrupted.sync(false).is_err());drop(interrupted);
+    let before=owned_fixture_block_receipt(&h.state,"a-large.exe");
+    assert_eq!(before.0,"active");
+    assert_eq!(before.2,wps365_sdk::client::BlockPublication::CommitAttempted);
     fs::remove_file(h.root.join("Root/missing-by-verify.txt")).unwrap();
-
-    let mut watcher = owned_block_sync(&h);
-    let state = h.server.state.clone();
-    let root = h.root.clone();
-    let expected_large_size = large.len();
-    let mut verify_id = None;
-    let mut saw_offer = false;
-    let mut clicked = false;
-    wps_repair_pipe::watch_with_timeout(&mut watcher, &h.state, Duration::from_secs(180), move |kind, value| {
-        match kind {
-            EventKind::ProviderNotice if value["code"] == "repair-held-v1" && !clicked => {
-                let offer = &value["payload"];
-                assert_eq!(offer["count"], 1);
-                assert_eq!(offer["uploads"], 1);
-                assert_eq!(offer["items"][0]["path"], "Root/missing-by-verify.txt");
-                assert_eq!(offer["items"][0]["file"], true);
-                verify_id = Some(offer["verify"].as_str().expect("dedicated upload Verify event").to_owned());
-                assert_eq!(verify_id.as_deref().unwrap().len(), 32);
-                saw_offer = true;
+    let mut watcher=owned_block_sync(&h);
+    let state=h.server.state.clone();let mut verify=None;let mut clicked=false;
+    use cloudsync::sync_protocol::EventKind;
+    wps_repair_pipe::watch_with_timeout(&mut watcher,&h.state,Duration::from_secs(180),move|kind,value|{
+        match kind{
+            EventKind::ProviderNotice if value["code"]=="repair-held-v1"&&!clicked=>{
+                let offer=&value["payload"];assert_eq!(offer["count"],1);assert_eq!(offer["uploads"],1);
+                verify=Some(offer["verify"].as_str().expect("real Verify offer").to_owned());
             }
-            EventKind::SyncError if saw_offer && !clicked => {
-                assert!(matches!(value["category"].as_str(), Some("upload-commit-pending" | "upload-metadata-mismatch")), "unexpected recovery event {value}");
-                assert_eq!(value["state"], "permanent-error", "upload recovery must be visibly held {value}");
-                let st = state_lock(&state);
-                assert!(st.nodes.values().all(|n| n.name != "a-large.exe"), "uncommitted large object must be absent before Verify");
-                assert!(st.commits.is_empty(), "no business commit may precede Verify");
-                assert_eq!(st.block_part_uploads.len(), 2, "the historical attempt completed both parts before its commit disconnect");
-                drop(st);
-                wps_repair_pipe::signal("Verify", verify_id.as_deref().unwrap());
-                clicked = true;
+            EventKind::SyncError if !clicked&&verify.is_some()=>{
+                assert!(state_lock(&state).commits.is_empty());
+                wps_repair_pipe::signal("Verify",verify.as_deref().unwrap());clicked=true;
             }
-            EventKind::SyncLifecycle if value["event"] == "sync_ok" && clicked => {
-                assert!(!root.join("Root/missing-by-verify.txt").exists(), "Verify must not restore the separate missing item");
-                let st = state_lock(&state);
-                assert!(st.nodes.values().any(|n| n.name == "missing-by-verify.txt"), "Verify must leave the remote missing-item target intact");
-                assert_eq!(st.nodes.values().find(|n| n.name == "a-large.exe").map(|n| n.content.len()), Some(expected_large_size));
-                assert!(st.delete_requests.is_empty(), "Verify must not delete missing items");
-                return true;
+            EventKind::SyncError|EventKind::SyncLifecycle if clicked=>{
+                let st=state_lock(&state);assert!(st.commits.is_empty());assert_eq!(st.block_create_bodies.len(),1);
+                if kind==EventKind::SyncError||value["event"]=="sync_ok"{return true;}
             }
-            _ => {}
-        }
-        false
+            _=>{}
+        }false
     });
+    assert_eq!(owned_fixture_block_receipt(&h.state,"a-large.exe"),before);
+    let st=state_lock(&h.server.state);
+    assert!(st.commits.is_empty());assert_eq!(st.block_create_bodies.len(),1);
+    assert_eq!(st.block_part_uploads.len(),2);assert_eq!(st.block_merge_uploads.len(),1);
+    assert!(st.delete_requests.is_empty());assert!(st.protocol_errors.is_empty());drop(st);
     assert!(!h.root.join("Root/missing-by-verify.txt").exists());
-    assert_eq!(h.server.child(ROOT_ID, "missing-by-verify.txt").unwrap().id, missing_id);
-    assert_eq!(h.server.child(ROOT_ID, "a-large.exe").unwrap().content, large);
-    assert_eq!(h.server.commits().iter().filter(|c| c.name == "a-large.exe").count(), 1);
-    let st = state_lock(&h.server.state);
-    assert_eq!(st.block_create_bodies.len(), 2, "Verify allows re-upload only after exact pre-commit evidence and target absence");
-    assert_eq!(st.block_part_uploads.len(), 4);
-    assert_eq!(st.block_merge_uploads.len(), 2);
-    assert_eq!(st.commits.len(), 1);
-    assert!(st.delete_requests.is_empty() && st.protocol_errors.is_empty());
+    assert_eq!(h.server.child(ROOT_ID,"missing-by-verify.txt").unwrap().id,missing_id);
+    assert!(h.server.child(ROOT_ID,"a-large.exe").is_none());
 }
 
 #[cfg(all(windows, feature="owned-wps-loopback-fixture"))]
 #[test]
-fn owned_loopback_legacy_precommit_block_journal_verify_retries_from_original_pending() {
-    use cloudsync::sync_protocol::EventKind;
-    const TEST: &str = "owned_loopback_legacy_precommit_block_journal_verify_retries_from_original_pending";
-    if !wps_repair_pipe::child(TEST) { return; }
-    let h = Harness::empty();
-    let large = synthetic_block_bytes(21_309 * 1024, 131);
-    let large_sha1 = sha1_hex(&large);
-    let expected_size = large.len();
-    h.write_local("Root/a-large.exe", &large);
-    state_lock(&h.server.state).commit_disconnect_before_apply_once = Some("a-large.exe".into());
-    let mut interrupted = owned_block_sync(&h);
-    assert!(interrupted.sync(false).is_err(), "final commit request must disconnect before apply");
-    assert!(h.server.child(ROOT_ID, "a-large.exe").is_none());
-    assert!(h.server.commits().is_empty());
-    drop(interrupted);
-    let (journal, prefix) = truncate_owned_block_journal_at_ticket_arm(&h.state);
-    let last = prefix.split(|b| *b == b'\n').filter(|line| !line.is_empty()).last().unwrap();
-    let last: Value = serde_json::from_slice(last).unwrap();
-    assert_eq!(last["phase"], "part-ticket-armed");
-    assert_eq!(last["next_part"], 2);
-    assert!(journal.exists());
-    let mut watcher = owned_block_sync(&h);
-    let state = h.server.state.clone();
-    let state_path = h.state.clone();
-    let root = h.root.clone();
-    let mut verify_id = None;
-    let mut saw_offer = false;
-    let mut clicked = false;
-    wps_repair_pipe::watch_with_timeout(&mut watcher, &h.state, Duration::from_secs(180), move |kind, value| {
-        match kind {
-            EventKind::ProviderNotice if value["code"] == "repair-held-v1" && !clicked => {
-                let offer = &value["payload"];
-                assert_eq!(offer["count"], 0);
-                assert_eq!(offer["uploads"], 1);
-                verify_id = Some(offer["verify"].as_str().expect("dedicated upload Verify event").to_owned());
-                saw_offer = true;
-            }
-            EventKind::SyncError if saw_offer && !clicked => {
-                assert!(matches!(value["category"].as_str(), Some("upload-commit-pending" | "upload-metadata-mismatch")), "unexpected recovery event {value}");
-                assert_eq!(value["state"], "permanent-error", "upload recovery must be visibly held {value}");
-                let st = state_lock(&state);
-                assert!(st.nodes.values().all(|n| n.name != "a-large.exe"));
-                assert!(st.commits.is_empty());
-                assert_eq!(st.block_create_bodies.len(), 1);
-                assert_eq!(st.block_part_uploads.len(), 2);
-                assert_eq!(st.block_merge_uploads.len(), 1);
-                drop(st);
-
-                let db = rusqlite::Connection::open(state_path.join("wps-sync.db")).unwrap();
-                let row: (String, String, i64, i64, String, i64) = db.query_row(
-                    "SELECT id,path,expected_id,expected_ver,hash,size FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",
-                    [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap();
-                assert_eq!(row.1, "Root/a-large.exe");
-                assert_eq!((row.2,row.3),(0,0), "the pre-commit journal retains the original new-file pending revision");
-                assert_eq!(row.5 as usize, expected_size);
-                let archived = fs::read(state_path.join("wps-upload-history-v1").join(format!("{}.revision", row.0))).unwrap();
-                assert_eq!(sha1_hex(&archived), large_sha1, "the original private archive is intact");
-                let attempt: Value = serde_json::from_str(&db.query_row::<String,_,_>(
-                    "SELECT value FROM wps_meta WHERE key=?1", [format!("upload_attempt_v1_{}", row.0)], |r| r.get(0)).unwrap()).unwrap();
-                assert!(attempt["receipt"].is_null(), "there is no positive commit receipt to trust");
-                wps_repair_pipe::signal("Verify", verify_id.as_deref().unwrap());
-                clicked = true;
-            }
-            EventKind::SyncLifecycle if value["event"] == "sync_ok" && clicked => {
-                assert!(root.join("Root/a-large.exe").is_file());
-                let st = state_lock(&state);
-                assert_eq!(st.nodes.values().find(|n| n.name == "a-large.exe").map(|n| n.content.len()), Some(expected_size));
-                return true;
-            }
-            _ => {}
-        }
-        false
-    });
-    assert_eq!(h.server.child(ROOT_ID, "a-large.exe").unwrap().content, large);
-    assert_eq!(h.server.commits().iter().filter(|c| c.name == "a-large.exe").count(), 1);
-    assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 2, "one failed pre-apply request plus one verified retry");
-    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    let pending: i64 = db.query_row("SELECT count(*) FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL", [], |r| r.get(0)).unwrap();
-    assert_eq!(pending, 0, "Verify settles the old pre-commit pending after a fresh successful block upload");
-    let st = state_lock(&h.server.state);
-    assert_eq!(st.block_create_bodies.len(), 2);
-    assert_eq!(st.block_part_uploads.len(), 4);
-    assert_eq!(st.block_merge_uploads.len(), 2);
-    assert!(st.protocol_errors.is_empty());
+fn owned_loopback_commit_armed_original_pending_never_retries_or_rearchives() {
+    let h=Harness::empty();
+    let large=synthetic_block_bytes(21_309*1024,131);
+    h.write_local("Root/a-large.exe",&large);
+    state_lock(&h.server.state).commit_disconnect_before_apply_once=Some("a-large.exe".into());
+    let mut interrupted=owned_block_sync(&h);assert!(interrupted.sync(false).is_err());drop(interrupted);
+    let before=owned_fixture_block_receipt(&h.state,"a-large.exe");
+    assert_eq!(before.0,"active");
+    assert_eq!(before.2,wps365_sdk::client::BlockPublication::CommitAttempted);
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let (id,hash):(String,String)=db.query_row("SELECT id,hash FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(blake3::hash(&large).to_hex().as_str(),hash);
+    assert!(!h.state.join("wps-upload-history-v1").join(format!("{id}.revision")).exists());
+    for _ in 0..2{
+        let mut restarted=owned_block_sync(&h);
+        assert!(restarted.sync(false).is_err());drop(restarted);
+        assert_eq!(owned_fixture_block_receipt(&h.state,"a-large.exe"),before);
+        assert_eq!(h.read_local("Root/a-large.exe"),large);
+        assert!(h.server.child(ROOT_ID,"a-large.exe").is_none());
+        let pending:i64=db.query_row("SELECT count(*) FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NULL AND confirmed_ver IS NULL",[&id],|r|r.get(0)).unwrap();
+        assert_eq!(pending,1);
+    }
+    let st=state_lock(&h.server.state);
+    assert!(st.commits.is_empty());assert_eq!(st.block_create_bodies.len(),1);
+    assert_eq!(st.block_part_uploads.len(),2);assert_eq!(st.block_merge_uploads.len(),1);
+    assert_eq!(st.commit_bodies.len(),1);assert!(st.protocol_errors.is_empty());
 }
 
 #[cfg(feature="owned-wps-loopback-fixture")]
@@ -7536,11 +7438,9 @@ fn owned_loopback_parallel_block_part_disconnect_never_merges_or_commits() {
     assert!(st.protocol_errors.is_empty());
     drop(st);
 
-    let journal_path = fs::read_dir(&h.state).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.path())
-        .find(|path| path.file_name().and_then(|value| value.to_str()).is_some_and(|name|
-            name.starts_with("wps-block-session-") && name.ends_with(".json")))
-        .expect("interrupted multipart upload retains its private evidence journal");
-    let journal = fs::read(&journal_path).unwrap();
+    let (disposition,journal,publication)=owned_fixture_block_receipt(&h.state,"interrupted-block.exe");
+    assert_eq!(disposition,"known_unpublished");
+    assert_eq!(publication,wps365_sdk::client::BlockPublication::BeforeCommit);
     let mut records = Vec::new();
     for line in journal.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
         records.push(serde_json::from_slice::<Value>(line).expect("complete durable block journal record"));
@@ -8555,4 +8455,180 @@ fn owned_loopback_plain_upload_no_fsha_and_flexible_verify_with_transforms() {
         )
         .unwrap();
     assert!(archived.contains("verified_unpublished"), "archive provenance missing: {archived}");
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+struct UploadScratchWitness {
+    stop:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    peak:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    worker:Option<std::thread::JoinHandle<()>>
+}
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+impl UploadScratchWitness{
+    fn start(h:&Harness)->Self{
+        use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+        let stop=std::sync::Arc::new(AtomicBool::new(false));let peak=std::sync::Arc::new(AtomicU64::new(0));
+        let (signal,result)=(stop.clone(),peak.clone());let dirs=[h.state.clone(),h.root.join(cloudsync::model::WORK)];
+        let worker=std::thread::spawn(move||{
+            while !signal.load(Ordering::Acquire){
+                for dir in &dirs{for item in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten(){
+                    if item.file_type().is_file(){if let Ok(m)=item.metadata(){result.fetch_max(m.len(),Ordering::Relaxed);}}
+                }}
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        Self{stop,peak,worker:Some(worker)}
+    }
+    fn finish(mut self)->u64{self.stop.store(true,std::sync::atomic::Ordering::Release);self.worker.take().unwrap().join().unwrap();self.peak.load(std::sync::atomic::Ordering::Acquire)}
+}
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+impl Drop for UploadScratchWitness{
+    fn drop(&mut self){self.stop.store(true,std::sync::atomic::Ordering::Release);if let Some(w)=self.worker.take(){let _=w.join();}}
+}
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn wps_busy_scan_does_not_delete_held_item_or_starve_healthy_upload() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h=Harness::new();
+    let mut sync=h.open_upload();sync_ok(&h,&mut sync);
+    let held_name="Root/hello.txt";let healthy_name="Root/healthy-independent.txt";
+    let before=h.server.child(ROOT_ID,"hello.txt").unwrap();
+    let edited=b"changed local source held by other file opener";
+    let healthy=b"independent healthy local source";
+    h.write_local(held_name,edited);h.write_local(healthy_name,healthy);
+    let held=fs::OpenOptions::new().read(true).share_mode(0).open(h.root.join(held_name)).unwrap();
+    let prior=baseline_rows(&h.state)[held_name].clone();
+    let removed=h.server.delete_requests().len();
+    let failure=sync.sync(false).expect_err("occupied source must defer");
+    assert!(format!("{failure:#}").contains("deferred"),"{failure:#}");
+    assert_eq!(baseline_rows(&h.state)[held_name],prior);
+    assert_eq!(h.server.child(ROOT_ID,"hello.txt").unwrap().content,before.content);
+    assert_eq!(h.server.child(ROOT_ID,"healthy-independent.txt").unwrap().content,healthy);
+    assert_eq!(h.server.delete_requests().len(),removed);
+    drop(held);
+    sync_ok(&h,&mut sync);
+    assert_eq!(h.server.child(ROOT_ID,"hello.txt").unwrap().content,edited);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn wps_generated_projection_checks_live_link_guard_before_commit() {
+    let h=Harness::empty();
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let client=WpsClient::from_owned_loopback_fixture_with_rapid(&h.server.fixture_listener,false).unwrap();
+    let bytes=b"relative/target.xyz\n";
+    let hash=blake3::hash(bytes).to_hex().to_string();let sha=sha1_hex(bytes);
+    let calls=std::cell::Cell::new(0usize);
+    let verify=|| -> anyhow::Result<()> {
+        let count=calls.get()+1;calls.set(count);
+        anyhow::ensure!(count<3,"synthetic link retarget before final commit");
+        Ok(())
+    };
+    let err=client.upload_generated_memory_observed_with_codec(GROUP_ID,ROOT_ID,"link.strm","link.strm",bytes,&hash,&sha,None,None,&verify).unwrap_err();
+    assert_eq!(calls.get(),3);
+    assert!(wps365_sdk::client::is_unpublished_upload_error(&err));
+    assert!(h.server.commits().is_empty());assert!(h.server.child(ROOT_ID,"link.strm").is_none());
+    let (out,codec)=client.upload_generated_memory_observed_with_codec(GROUP_ID,ROOT_ID,"other.strm","other.strm",bytes,&hash,&sha,None,None,&||Ok(())).unwrap();
+    assert_eq!(codec,"plain");assert!(out.commit_identity_hint.is_some());
+    assert_eq!(h.server.child(ROOT_ID,"other.strm").unwrap().content,bytes);
+    assert_eq!(h.server.commits().len(),1);
+}
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn wps_sdk_public_hardlink_path_and_memory_upload_remain_compatible() {
+    let h=Harness::empty();
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let client=WpsClient::from_owned_loopback_fixture_with_rapid(&h.server.fixture_listener,false).unwrap();
+    let first=h.temp.path().join("legacy-sdk-source.bin");
+    let second=h.temp.path().join("legacy-sdk-hardlink.bin");
+    let bytes=b"public caller hardlink source, one physical object";
+    fs::write(&first,bytes).unwrap();
+    fs::hard_link(&first,&second).unwrap();
+    let outcome=client.upload_file_observed_with_stats(GROUP_ID,ROOT_ID,"legacy-hardlink.bin",&second,None).unwrap();
+    assert!(outcome.commit_identity_hint.is_some());
+    assert_eq!(h.server.child(ROOT_ID,"legacy-hardlink.bin").unwrap().content,bytes);
+    assert_eq!(fs::read(first).unwrap(),bytes);assert_eq!(fs::read(second).unwrap(),bytes);
+    let memory=b"public caller memory source, no disk stage needed";
+    client.upload_bytes(GROUP_ID,ROOT_ID,"legacy-memory.bin",memory).unwrap();
+    assert_eq!(h.server.child(ROOT_ID,"legacy-memory.bin").unwrap().content,memory);
+    assert_eq!(h.server.commits().len(),2);
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn wps_live_upload_no_plain_or_wire_snapshot_512mib() {
+    // Actual ordinary host-to-loopback WPS multipart upload, no real account.
+    let h=Harness::new();
+    state_lock(&h.server.state).block_max_parts=64;
+    let mut sync=h.open_upload();
+    sync_ok(&h,&mut sync);
+    let path="Root/live-no-copy-512mib.bin";
+    let mut data=vec![0u8;512*1024*1024];
+    // Distinct deterministic blocks; no external payload or real user data.
+    for (i,chunk) in data.chunks_mut(1024*1024).enumerate(){
+        chunk.fill((i%251) as u8);
+    }
+    let expected=blake3::hash(&data);
+    h.write_local(path,&data);
+    let witness=UploadScratchWitness::start(&h);
+    sync_ok(&h,&mut sync);
+    let peak=witness.finish();eprintln!("512MiB no-copy scratch max file bytes={peak}");assert!(peak<8*1024*1024,"full-size scratch observed");
+    let remote=h.server.remote_tree(ROOT_ID,"Root");
+    assert_eq!(remote.get(path).map(|b|blake3::hash(b)),Some(expected));
+    assert_eq!(blake3::hash(&h.read_local(path)),expected);
+    let history=h.state.join("wps-upload-history-v1");
+    assert!(!history.exists()||fs::read_dir(&history).unwrap().all(|entry|entry.unwrap().path().extension().and_then(|x|x.to_str())!=Some("revision")),
+        "ordinary upload created an obsolete full-file archive");
+    let receipt=baseline_rows(&h.state)[path]["upload_revision"].clone();
+    let id=receipt["id"].as_str().expect("metadata-only upload identity");
+    let journal=h.state.join("wps-upload-source-v2").join(format!("{id}.json"));
+    assert!(!journal.exists(),"completed metadata journal was not retired");
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")],|r|r.get(0)).unwrap();
+    assert!(raw.len()<16*1024,"upload metadata receipt became payload");
+    let value:Value=serde_json::from_str(&raw).unwrap();
+    assert_eq!(value["metadata_only"],true);
+    assert_eq!(value["revision"]["size"],data.len() as u64);
+    assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
+fn wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib() {
+    use wps365_sdk::transform::{gzip_decompress,RcloneCrypt,CRYPT_MAGIC};
+    let h=Harness::empty();
+    state_lock(&h.server.state).block_max_parts=64;
+    let mut config=h.config.clone();
+    config.options.insert("transform_encrypt".into(),"true".into());
+    config.options.insert("transform_compress".into(),"gzip".into());
+    config.options.insert("transform_crypt_password".into(),"synthetic-no-copy-password".into());
+    config.options.insert("transform_crypt_password2".into(),"synthetic-no-copy-salt".into());
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut up=WpsSync::open_owned_sync_fixture(&h.temp,&h.server.fixture_listener,OwnedSyncFixture::LargeTransform(&config)).unwrap();
+    let path="Root/live-transform-no-copy-512mib.txt";
+    let mut plain=vec![0u8;512*1024*1024];let mut random=0xd1b54a32d192ed03u64;
+    for (i,chunk) in plain.chunks_mut(1024*1024).enumerate(){
+        if i%2==1{for cell in chunk.chunks_exact_mut(8){random^=random<<13;random^=random>>7;random^=random<<17;cell.copy_from_slice(&random.to_le_bytes());}}
+    }
+    let plain=plain.as_slice();
+    let expected=blake3::hash(plain);
+    h.write_local(path,plain);
+    let witness=UploadScratchWitness::start(&h);
+    sync_ok(&h,&mut up);
+    let peak=witness.finish();eprintln!("512MiB transformed scratch max file bytes={peak}");assert!(peak<8*1024*1024,"full-size transformed scratch observed");
+    let node=h.server.child(ROOT_ID,"live-transform-no-copy-512mib.txt").expect("transformed object committed");
+    assert!(node.content.starts_with(CRYPT_MAGIC));
+    let crypt=RcloneCrypt::new("synthetic-no-copy-password",Some("synthetic-no-copy-salt")).unwrap();
+    let mut inner=Vec::new();crypt.decrypt(&node.content[..],&mut inner).unwrap();
+    assert_eq!(&inner[..8],b"CSCOMP\0\x01");
+    assert_eq!(&inner[24..26],&[0x1f,0x8b]);
+    let mut recovered=Vec::new();gzip_decompress(&inner[24..],&mut recovered).unwrap();
+    assert_eq!(recovered.len(),plain.len());assert_eq!(blake3::hash(&recovered),expected);
+    let base=&baseline_rows(&h.state)[path];
+    assert_eq!(base["size"],plain.len() as u64);assert_eq!(base["fsha"],sha1_hex(&node.content));
+    let history=h.state.join("wps-upload-history-v1");
+    assert!(!history.exists()||fs::read_dir(&history).unwrap().all(|entry|entry.unwrap().path().extension().and_then(|x|x.to_str())!=Some("revision")));
+    assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
 }

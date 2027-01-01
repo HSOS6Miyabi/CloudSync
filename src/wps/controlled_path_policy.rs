@@ -309,6 +309,7 @@ impl ControlledConfig {
     fn open_raw_wire_client(&self, state: &Path) -> Result<WpsClient> {
         let client = WpsClient::from_config(&self.raw_wire_config, Some(state))
             .map_err(|_| anyhow!("controlled WPS raw wire transport unavailable"))?;
+        if let Some(proof)=crate::workspace_policy_state::owned_state_scope_supplier(state)?{client.set_state_journal_local_excluded_proof(proof)?;}
         ensure!(!client.transform_active(), "raw wire transport must not have global transform enabled");
         Ok(client)
     }
@@ -726,7 +727,7 @@ pub fn init_controlled_space(storage: &Path, state: &Path) -> Result<ControlledI
 }
 
 /// Upload or update one file under its explicit per-path `TransformPolicyV2`,
-/// durably arming `wps_upload_revision` + `.revision` archive beforehand,
+/// durably arming `wps_upload_revision` + bounded source/wire digest metadata beforehand,
 /// verifying independent cold wire readback (`BLAKE3` + `SHA-1`), and committing
 /// `PathPolicyReceipt` atomically. Returns `Hold` on any pending unconfirmed
 /// upload or concurrent remote edit by another client.
@@ -757,6 +758,16 @@ pub fn upload_controlled_file(
             observed_remote_version: None,
         });
     }
+
+    // Qualify the real source before the first possible remote mutation.
+    // The stable reader neither excludes other Windows opens nor owns a
+    // duplicate payload. Any change or ambiguous source is a HOLD/error.
+    let source = std::sync::Arc::new(cloudsync_transfer_io::source::StableSource::open_caller_path(source_file)?);
+    let clear_file = source.open_reader()?;
+    let clear_len = source.len();
+    ensure!(clear_len <= MAX_CONTROLLED_FILE_BYTES, "controlled source file exceeds P5 bound");
+    let clear_id = StreamIdentity::observe(&mut ProofStream::new(&clear_file)?, clear_len)?;
+    source.verify_unchanged()?;
 
     let raw_client = ctrl.open_raw_wire_client(state)?;
     let (leaf_parent_id, parent_stamps, leaf_children) =
@@ -831,64 +842,41 @@ pub fn upload_controlled_file(
         (None, None) => {}
     }
 
-    // Read clear source from held handle and stage wire payload according to per-path policy.
-    let clear_file = File::open(source_file).context("open controlled source file")?;
-    let clear_len = clear_file.metadata()?.len();
-    ensure!(clear_len <= MAX_CONTROLLED_FILE_BYTES, "controlled source file exceeds P5 stage bound");
-    let clear_id = StreamIdentity::observe(&mut ProofStream::new(&clear_file)?, clear_len)?;
-
+    // Explicit controlled policy must not substitute adaptive compression.
+    // The plan pins all stored bytes, but stores only small digest metadata.
     let effective = ctrl.policy.resolve(projected_path)?;
-    let stage_root = stage_dir(state);
-    fs::create_dir_all(&stage_root)?;
-    let wire_stage_path = stage_root.join(format!("wire-{}.stage", uuid::Uuid::new_v4().simple()));
-    let (wire_id, wire_magic) = {
-        let wire_file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&wire_stage_path)?;
-        let mut input = payload::input(&clear_file)?;
-        let mut output = payload::Writer::new(&wire_file, 0)?;
-        if let Some(transform) = ctrl.policy.transform_for_path(projected_path)? {
-            transform.encode_reader(&mut input, &mut output)?;
-        } else {
-            let copied = std::io::copy(&mut input, &mut output)?;
-            ensure!(copied == clear_len, "raw stage copy extent mismatch");
-        }
-        output.flush()?;
-        drop(output);
-        wire_file.sync_all()?;
-        let wire_len = wire_file.metadata()?.len();
-        let wid = StreamIdentity::observe(&mut ProofStream::new(&wire_file)?, wire_len)?;
-        let wmagic = has_rclone_magic(&wire_file)?;
-        (wid, wmagic)
+    let prepared = if let Some(transform) = ctrl.policy.transform_for_path(projected_path)? {
+        let source = source.clone();
+        transform.plan_streaming_upload_exact(clear_len, clear_id.blake3(), move || Ok(source.open_reader()?))?
+            .map(|plan| plan.prepare_replay(true,true)).transpose()?
+    } else {
+        None
     };
-    if effective.encrypt {
-        ensure!(wire_magic, "encrypted wire stage missing RCLONE\\0\\0 header");
-    } else if !effective.active() {
-        ensure!(wire_id == clear_id && !wire_magic, "raw wire stage differs from clear source");
-    }
+    let (wire_id, wire_magic) = if let Some(prepared) = prepared.as_ref() {
+        (StreamIdentity::new_checked(prepared.wire_len(), prepared.wire_blake3().to_hex().to_string(), prepared.wire_sha1().to_owned())?, effective.encrypt)
+    } else {
+        ensure!(!effective.active(), "active controlled policy emitted no stored stream");
+        (clear_id.clone(), has_rclone_magic(&clear_file)?)
+    };
+    ensure!(effective.encrypt == wire_magic, "controlled source wire header differs from policy");
+    source.verify_unchanged()?;
 
-    // Persist durable upload revision + clear archive BEFORE issuing any network write.
+    // Arm only metadata before the ticket. Old .revision objects remain
+    // untouched for legacy reconciliation; new operations never create one.
     let revision_id = format!("rev-{}", uuid::Uuid::new_v4().simple());
-    let archive_path = archive_dir(state).join(format!("{revision_id}.revision"));
-    {
-        let archive = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&archive_path)?;
-        let mut output = payload::Writer::new(&archive, 0)?;
-        let copied = std::io::copy(&mut payload::input(&clear_file)?, &mut output)?;
-        ensure!(copied == clear_len, "clear archive extent mismatch");
-        output.flush()?;
-        drop(output);
-        archive.sync_all()?;
-    }
+    let source_proof = serde_json::json!({
+        "schema": 2, "kind": "controlled_live_source", "source": source.path(),
+        "file_key": source.legacy_file_key(), "modified_ns": source.modified_ns(),
+        "clear_size": clear_id.size(), "clear_blake3": clear_id.blake3(), "clear_sha1": clear_id.sha1(),
+        "wire_size": wire_id.size(), "wire_blake3": wire_id.blake3(), "wire_sha1": wire_id.sha1(),
+        "wire_magic": wire_magic,
+    });
     let (expected_id, expected_ver) = match &prior_receipt {
         Some((_, prior)) => (prior.remote().file_id, prior.remote().version),
         None => (0i64, 0i64),
     };
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
         "INSERT INTO main.wps_upload_revision(
             id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,NULL)",
@@ -905,8 +893,11 @@ pub fn upload_controlled_file(
         ],
     )?;
 
+    tx.execute("INSERT INTO main.wps_meta(key,value) VALUES(?1,?2)",
+        params![format!("controlled_live_upload_v2_{revision_id}"), serde_json::to_string(&source_proof)?])?;
+    tx.commit()?;
+
     if fault == UploadFaultMode::AbortAfterDurableArmBeforeUpload {
-        let _ = fs::remove_file(&wire_stage_path);
         return Ok(ControlledOutcome::SimulatedFaultArmed {
             fault,
             path: projected_path.to_owned(),
@@ -916,15 +907,31 @@ pub fn upload_controlled_file(
         });
     }
 
-    let upload_res = raw_client.upload_file_observed_with_stats(
-        ctrl.group,
-        leaf_parent_id,
-        leaf_name,
-        &wire_stage_path,
-        remote_leaf,
-    );
-    let _ = fs::remove_file(&wire_stage_path);
-    let upload_out = upload_res?;
+    let verify = || -> Result<()> { source.verify_unchanged()?; Ok(()) };
+    let upload_out = if let Some(prepared) = prepared {
+        raw_client.upload_controlled_prepared_stream(ctrl.group, leaf_parent_id, leaf_name, &clear_file, prepared, remote_leaf, &verify)?
+    } else {
+        let source_open = source.clone();
+        raw_client.upload_ordinary_live_source_observed_with_codec(
+            ctrl.group, leaf_parent_id, projected_path, leaf_name, &clear_file,
+            clear_id.size(), clear_id.blake3(), clear_id.sha1(), remote_leaf, None, false,
+            &verify, std::sync::Arc::new(move || Ok(source_open.open_reader()?)), false)?.0
+    };
+    // A source/exact positive response is mandatory. Keep the pending
+    // metadata record on any unproven outcome; never retry the mutation.
+    let positive = upload_out.commit_identity_hint.as_ref().context("controlled upload positive commit identity unavailable")?;
+    ensure!(positive.file_id > 0 && positive.version > 0, "controlled commit identity invalid");
+    let remote_result = upload_out.file.as_ref().context("controlled upload result identity missing")?;
+    ensure!(remote_result.id == positive.file_id && remote_result.fver == positive.version,
+        "controlled result differs from positive commit identity");
+    ensure!(upload_out.stored_size == wire_id.size() &&
+        (upload_out.stored_sha1.is_empty() || upload_out.stored_sha1 == wire_id.sha1()),
+        "controlled upload outcome stored identity differs");
+    conn.execute("INSERT INTO main.wps_meta(key,value) VALUES(?1,?2)",params![
+        format!("controlled_live_commit_v2_{revision_id}"),
+        serde_json::to_string(&serde_json::json!({"id":positive.file_id,"version":positive.version}))?
+    ])?;
+    source.verify_unchanged()?;
 
     if fault == UploadFaultMode::AbortAfterRemoteUploadBeforeConfirm {
         return Ok(ControlledOutcome::SimulatedFaultArmed {
@@ -945,15 +952,18 @@ pub fn upload_controlled_file(
     let current_stamp =
         remote_stamp_from_wps_file(ctrl.group, leaf_parent_id, committed_file, refreshed_parents)?;
 
-    // Independent cold wire download from WPS to prove real stored wire digests.
-    let cold_download = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
-    let cold_wire = StreamIdentity::observe(&mut ProofStream::new(cold_download.file.as_file())?, current_stamp.stored_size)?;
-    ensure!(
-        cold_wire == wire_id,
-        "independent cold WPS wire readback differs from staged wire digest"
-    );
-    let cold_magic = has_rclone_magic(cold_download.file.as_file())?;
-    ensure!(cold_magic == wire_magic, "independent cold wire header differs");
+    // Cold remote readback goes to a bounded digest sink, never to a
+    // second stored wire payload. Header identity follows the exact hash.
+    ensure!(current_stamp.file_id == positive.file_id && current_stamp.version == positive.version
+        && current_stamp.stored_size == wire_id.size() && current_stamp.stored_sha1 == wire_id.sha1(),
+        "controlled remote listing differs from positive exact wire identity");
+    let metadata = raw_client.observe_upload_metadata_exact(ctrl.group, leaf_parent_id, current_stamp.file_id, std::time::Duration::from_secs(90))?;
+    ensure!(metadata.version == current_stamp.version &&
+        raw_client.current_version_matches_bytes(&metadata, wire_id.size(), wire_id.blake3(), wire_id.sha1())?,
+        "independent cold WPS wire readback differs from prepared digest");
+    source.verify_no_body_content(cloudsync_transfer_io::source::ContentDigest::new(clear_id.size(),blake3::Hash::from_hex(clear_id.blake3())?))?;
+    let cold_wire = wire_id;
+    let cold_magic = wire_magic;
 
     let receipt = PathPolicyReceipt::candidate(
         binding,
@@ -994,6 +1004,9 @@ pub fn upload_controlled_file(
         tx.commit()?;
     }
 
+    if let Err(e)=raw_client.settle_confirmed_block_receipt(ctrl.group,leaf_parent_id,leaf_name,receipt.wire().size(),receipt.wire().sha1(),current_stamp.file_id,current_stamp.version){
+        eprintln!("WPS controlled block receipt retained: {e:#}");
+    }
     Ok(ControlledOutcome::Committed {
         result: receipt_to_view(&receipt, &revision_id, cold_magic),
     })
@@ -1298,84 +1311,20 @@ pub fn move_controlled_file(
             })
         }
         MoveMode::ExplicitReencodeAcrossPolicy => {
-            ensure!(
-                from_effective != to_effective,
-                "explicit re-encode move requires distinct source and target effective policies"
-            );
-            let stage_root = stage_dir(state);
-            fs::create_dir_all(&stage_root)?;
-            let verified_clear_path =
-                stage_root.join(format!("reencode-clear-{}.stage", uuid::Uuid::new_v4().simple()));
-            let read_out = read_controlled_file(storage, state, from_path, &verified_clear_path)?;
-            let ControlledOutcome::Committed { result: read_report } = read_out else {
-                let _ = fs::remove_file(&verified_clear_path);
-                bail!("cross-policy move aborted because verified source readback did not commit");
-            };
-            ensure!(
-                read_report.clear_verified && read_report.wire_verified,
-                "cross-policy source stream was not doubly verified"
-            );
-
-            let upload_res = upload_controlled_file(
-                storage,
-                state,
-                to_path,
-                &verified_clear_path,
-                UploadFaultMode::None,
-            );
-            let _ = fs::remove_file(&verified_clear_path);
-            let upload_out = upload_res?;
-            let ControlledOutcome::Committed { result: target_view } = upload_out else {
-                return Ok(upload_out);
-            };
-            ensure!(
-                target_view.clear_blake3 == old_receipt.clear().blake3()
-                    && target_view.clear_sha1 == old_receipt.clear().sha1()
-                    && target_view.clear_size == old_receipt.clear().size(),
-                "re-encoded target logical clear digest differs from source"
-            );
-
-            // Re-verify both remote stamps, delete old remote object once acknowledged,
-            // verify old object absence in terminal parent listing, and retire old baseline.
-            let raw_client = ctrl.open_raw_wire_client(state)?;
-            raw_client.delete_node(ctrl.group, from_stamp.file_id)?;
-            let mut source_absent = false;
-            for _ in 0..10 {
-                if raw_client.single_delete_parent_observed_absent(
-                    ctrl.group,
-                    from_stamp.parent_id,
-                    from_stamp.file_id,
-                )? {
-                    source_absent = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(300));
-            }
-            ensure!(
-                source_absent,
-                "retired cross-policy source object still present in parent listing"
-            );
-
-            let (to_parent_id, to_parents, to_children) =
-                observe_or_create_parent_chain(&owner, None, &scope, &to_dirs)?;
-            let target_live = find_unique_live_leaf(&to_children, to_leaf)?
-                .context("re-encoded target missing during source retirement")?;
-            let target_stamp =
-                remote_stamp_from_wps_file(ctrl.group, to_parent_id, target_live, to_parents)?;
-            {
-                let mut tx = conn.transaction()?;
-                provenance::retire_source_after_cross_policy_reencode(
-                    &mut tx,
-                    &scope,
-                    &ctrl.policy,
-                    from_path,
-                    &from_stamp,
-                    to_path,
-                    &target_stamp,
-                )?;
-                tx.commit()?;
-            }
-            Ok(ControlledOutcome::Committed { result: target_view })
+            ensure!(from_effective != to_effective,
+                "explicit re-encode move requires distinct source and target effective policies");
+            // The former implementation downloaded a complete clear stage.
+            // Until a source-version-pinned remote decoder/replay producer is
+            // available, never create that temporary upload payload or delete
+            // the authoritative original object.
+            Ok(ControlledOutcome::Hold {
+                reason: HoldReason::MissingOrDriftedProvenanceReceipt,
+                path: from_path.to_owned(),
+                detail: "P0 no-copy policy: remote re-encode streaming source not yet qualified; original retained".into(),
+                pending_revision: None,
+                observed_remote_id: Some(from_stamp.file_id),
+                observed_remote_version: Some(from_stamp.version),
+            })
         }
     }
 }
@@ -1439,6 +1388,77 @@ pub fn inspect_or_reconcile_reopen(
         pending[0].clone();
     ensure!(group_id == ctrl.group && expected_id == 0, "reconcile supports pending first-upload revisions");
 
+    let metadata_only: Option<String> = conn.query_row(
+        "SELECT value FROM main.wps_meta WHERE key=?1",
+        [format!("controlled_live_upload_v2_{rev_id}")], |r| r.get(0)).optional()?;
+    if let Some(raw) = metadata_only {
+        let held_report=|status:&str,remote_present:bool| ControlledReconcileReport {
+            pending_count: pending.len(), status: status.into(),
+            revision_id: Some(rev_id.clone()), path: Some(path.clone()), remote_present,
+            wire_and_logical_verified: false, settled: false, receipt: None,
+        };
+        let positive: Option<String> = conn.query_row(
+            "SELECT value FROM main.wps_meta WHERE key=?1",
+            [format!("controlled_live_commit_v2_{rev_id}")], |r| r.get(0)).optional()?;
+        let Some(positive) = positive else {
+            return Ok(held_report("hold_metadata_only_live_source_no_positive_commit_no_auto_replay",false));
+        };
+        // This metadata does not replace an archive. Require both the
+        // unchanged original source and the exact positive remote identity,
+        // plus actual cold wire equality; no new ticket or payload copy.
+        let proof: serde_json::Value = serde_json::from_str(&raw)?;
+        let positive: serde_json::Value = serde_json::from_str(&positive)?;
+        let string=|key:&str| -> Result<&str> { proof.get(key).and_then(|v|v.as_str()).with_context(||format!("missing controlled source proof {key}")) };
+        let number=|key:&str| -> Result<u64> { proof.get(key).and_then(|v|v.as_u64()).with_context(||format!("missing controlled source proof {key}")) };
+        ensure!(number("schema")?==2 && string("kind")?=="controlled_live_source" && number("clear_size")?==expected_size && string("clear_blake3")?==expected_hash,"controlled metadata arm differs from pending revision");
+        let clear_id=StreamIdentity::new_checked(expected_size,expected_hash.clone(),string("clear_sha1")?.to_owned())?;
+        let wire_id=StreamIdentity::new_checked(number("wire_size")?,string("wire_blake3")?.to_owned(),string("wire_sha1")?.to_owned())?;
+        let wire_magic=proof.get("wire_magic").and_then(|v|v.as_bool()).context("controlled metadata wire header absent")?;
+        ensure!(wire_magic==ctrl.policy.resolve(&path)?.encrypt,"controlled metadata wire policy drift");
+        let Ok(source)=cloudsync_transfer_io::source::StableSource::open_caller_path(Path::new(string("source")?)) else {
+            return Ok(held_report("hold_metadata_only_live_source_unavailable",false));
+        };
+        if source.legacy_file_key()!=string("file_key")? || source.modified_ns()!=number("modified_ns")? || source.len()!=expected_size {
+            return Ok(held_report("hold_metadata_only_live_source_changed",false));
+        }
+        let observed_clear=StreamIdentity::observe(&mut ProofStream::new(&source.open_reader()?)?,expected_size)?;
+        if observed_clear!=clear_id || source.verify_unchanged().is_err() {
+            return Ok(held_report("hold_metadata_only_live_source_changed",false));
+        }
+        let (dir_segments,leaf_name)=split_projected_path(&scope,&path)?;
+        ensure!(leaf_name==remote_name,"pending controlled metadata leaf differs");
+        let (obs_parent,parent_stamps,children)=observe_or_create_parent_chain(&owner,None,&scope,&dir_segments)?;
+        ensure!(obs_parent==parent_id,"pending controlled metadata parent differs");
+        let Some(live_file)=find_unique_live_leaf(&children,&remote_name)? else {
+            return Ok(held_report("hold_metadata_only_remote_absent_no_auto_replay",false));
+        };
+        let stamp=remote_stamp_from_wps_file(ctrl.group,parent_id,live_file,parent_stamps)?;
+        if positive.get("id").and_then(|v|v.as_i64())!=Some(stamp.file_id) ||
+             positive.get("version").and_then(|v|v.as_i64())!=Some(stamp.version) ||
+             stamp.stored_size!=wire_id.size() || stamp.stored_sha1!=wire_id.sha1() {
+            return Ok(held_report("hold_metadata_only_remote_identity_changed",true));
+        }
+        let raw_client=ctrl.open_raw_wire_client(state)?;
+        let meta=raw_client.observe_upload_metadata_exact(ctrl.group,parent_id,stamp.file_id,std::time::Duration::from_secs(90))?;
+        if meta.version!=stamp.version || !raw_client.current_version_matches_bytes(&meta,wire_id.size(),wire_id.blake3(),wire_id.sha1())? ||
+            source.verify_unchanged().is_err() {
+            return Ok(held_report("hold_metadata_only_remote_or_source_changed",true));
+        }
+        let receipt=PathPolicyReceipt::candidate(binding,&scope,&ctrl.policy,&path,stamp.clone(),wire_id,clear_id)?;
+        if settle_verified {
+            let baseline_raw=build_baseline_json(&rev_id,&receipt)?;
+            let mut tx=conn.transaction()?;
+            provenance::confirm_first_receipt(&mut tx,&scope,&ctrl.policy,&path,&stamp,&rev_id,&baseline_raw,&receipt)?;
+            tx.commit()?;
+            if let Err(e)=raw_client.settle_confirmed_block_receipt(ctrl.group,parent_id,&remote_name,receipt.wire().size(),receipt.wire().sha1(),stamp.file_id,stamp.version){eprintln!("WPS controlled block receipt retained: {e:#}");}
+        }
+        return Ok(ControlledReconcileReport {
+            pending_count: pending.len()-usize::from(settle_verified),
+            status: if settle_verified {"reconciled_and_settled_without_reupload"} else {"hold_unconfirmed_remote_verified_awaiting_explicit_settle"}.into(),
+            revision_id: Some(rev_id.clone()), path: Some(path), remote_present:true,
+            wire_and_logical_verified:true, settled:settle_verified, receipt:Some(receipt_to_view(&receipt,&rev_id,wire_magic)),
+        });
+    }
     let archive_path = archive_dir(state).join(format!("{rev_id}.revision"));
     let archive_file = File::open(&archive_path).context("open retained .revision archive")?;
     let archive_clear = StreamIdentity::observe(&mut ProofStream::new(&archive_file)?, expected_size)?;
@@ -1768,7 +1788,7 @@ mod tests {
             .transform_for_path("Box/Vault/reencoded.txt")?
             .expect("vault transform active");
         let mut cipher_bytes = Vec::new();
-        transform.encode_reader(&mut std::io::Cursor::new(plain_bytes), &mut cipher_bytes)?;
+        transform.encode_reader_known_len(&mut std::io::Cursor::new(plain_bytes), plain_bytes.len() as u64, &mut cipher_bytes)?;
         assert_eq!(&cipher_bytes[..8], RCLONE_MAGIC);
         let wire_id = StreamIdentity::observe(
             &mut std::io::Cursor::new(cipher_bytes.as_slice()),
