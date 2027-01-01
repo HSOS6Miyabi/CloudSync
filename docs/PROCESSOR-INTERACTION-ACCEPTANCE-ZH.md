@@ -8,7 +8,7 @@
 
 ## 实际前处理器盘点与覆盖口径
 
-当前共同策略源以真实 src/processor_policy.rs 的 Effective 为准：content_crypt、name（Plain / StandardBase32 / StandardBase64，文件名编码不是内容加密；不得自动修改用户既有名称配置）、compress（Off / Gzip / Zstd）、pack（Experimental）、self_preview，并加入独立可调 history 与 recycle。大型 Split 是现有存储布局/实际传输能力，作为独立 fixture 维度；不要误把它当成另一个任意开关。按实际 effective/default/path override、真实 driver capabilities 及各自 scope owner 验证。Restic 为另一不可变 family（原生加密/快照等自身语义），不能把普通 CS 组合混入；原生文件历史与原生回收站能力分别观察，禁止根据供应商名字推测。
+当前共同策略源以真实 crates/base/src/processor_policy.rs 的 Effective 为准：content_crypt、name（Plain / StandardBase32 / StandardBase64，文件名编码不是内容加密；不得自动修改用户既有名称配置）、compress（Off / Gzip / Zstd）、pack（Experimental）、self_preview，并加入独立可调 history 与 recycle。大型 Split 是现有存储布局/实际传输能力，作为独立 fixture 维度；不要误把它当成另一个任意开关。按实际 effective/default/path override、真实 driver capabilities 及各自 scope owner 验证。Restic 为另一不可变 family（原生加密/快照等自身语义），不能把普通 CS 组合混入；原生文件历史与原生回收站能力分别观察，禁止根据供应商名字推测。
 
 先在共同纯策略表覆盖名义全笛卡儿组合：compression 3 × content_crypt 2 × name 3 × pack 2 × self_preview 2 × history 2 × recycle 4（native on/off、CS own on/off）= 576；额外 provider-default、native presence present/absent/unknown、actual capability qualified/advertised/unsupported/unknown、history native warning/confirmation、同一路径规则覆盖、可变开关/策略切换、缺密钥、不可变 family mismatch。生成每个 case 的确切合法/support/HOLD/非法预期，**实际不支持的组合不是 PASS**，证明拒绝才算 negative PASS。native/CS 自管只看实际选择与实际 scope，unsupported 默认 CS OFF，native present 默认 native，CS explicit 需实际独立资格；provider 强制 recycle 且无可靠 permanent bypass 的 off 明确限制。旧 origin 独立读/恢复/清理。
 

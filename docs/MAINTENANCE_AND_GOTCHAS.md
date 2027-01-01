@@ -12,9 +12,9 @@
 
 | 模块 | 核心导出符号与职责 |
 |---|---|
-| `src/sync_runtime.rs` | - `ControlFiles`：统一消费 `stop.request` / `sync.request` / `pause.request` / `detach.request`。内置 Windows `ERROR_SHARING_VIOLATION (32)` 重试（10 × 25 ms）、暂停期间保留 `sync.request`、`pause_requires_interrupt()` 读失败 fail-closed 中断。禁止裸调 `fs::remove_file(&stop)`。<br>- `RetryBackoff`：带上限指数退避（`record_ok` / `record_err` / `next_wait`）。<br>- `wait_until_next_pass` + `WaitConfig` + `WaitHooks`（`external_stop` / `poll_remote_hint` / `on_idle_tick` / `confirm_local_change`）：统一本地防抖监听、控制文件检查、远端变更提示与空闲维护。<br>- `classify_missing_side` + `ThreeWayDeletePolicy` + `MissingSideAction`：三向缺失/删除纯函数分类器，防止禁删时“僵尸复活”（`RetainBaselineNoResurrect`），双端缺失时清理陈旧基线（`ClearBothMissingBaseline`）。<br>- `parse_retry_after` / `parse_retry_after_at`（秒数与 RFC 9110 日期）与 `jittered_backoff`。 |
+| `crates/base/src/sync_runtime.rs` | - `ControlFiles`：统一消费 `stop.request` / `sync.request` / `pause.request` / `detach.request`。内置 Windows `ERROR_SHARING_VIOLATION (32)` 重试（10 × 25 ms）、暂停期间保留 `sync.request`、`pause_requires_interrupt()` 读失败 fail-closed 中断。禁止裸调 `fs::remove_file(&stop)`。<br>- `RetryBackoff`：带上限指数退避（`record_ok` / `record_err` / `next_wait`）。<br>- `wait_until_next_pass` + `WaitConfig` + `WaitHooks`（`external_stop` / `poll_remote_hint` / `on_idle_tick` / `confirm_local_change`）：统一本地防抖监听、控制文件检查、远端变更提示与空闲维护。<br>- `classify_missing_side` + `ThreeWayDeletePolicy` + `MissingSideAction`：三向缺失/删除纯函数分类器，防止禁删时“僵尸复活”（`RetainBaselineNoResurrect`），双端缺失时清理陈旧基线（`ClearBothMissingBaseline`）。<br>- `parse_retry_after` / `parse_retry_after_at`（秒数与 RFC 9110 日期）与 `jittered_backoff`。 |
 | `crates/base/src/sync_protocol.rs` | 守护进程 → 桌面端事件唯一真源：`CSAE` v1 二进制命名事件管道（`CLOUDSYNC_EVENT_PIPE` 启用时 fail-closed，失败严禁回退 `stdout`）；独立终端 CLI（未设 `CLOUDSYNC_EVENT_PIPE`）输出人类可读 `stdout`；含 `EventKind (1..=6)`、`ItemKind::{File, Dir}`、`EventSink`。 |
-| `src/workspace_paths.rs` | 路径规范化与重叠校验唯一真源：`strip_verbatim_prefix`（剥离 `\\?\UNC\` 与 `\\?\`）、`paths_overlap`（双向、组件级、Windows 大小写不敏感）、`is_reserved_internal_index`、`validate_ordinary_state_layout`（仅允许外部独立 `StateLayout::External` 或精确 `<root>/.cloudsync-work/index` 即 `StateLayout::ReservedInternal`）。 |
+| `crates/base/src/workspace_paths.rs` | 路径规范化与重叠校验唯一真源：`strip_verbatim_prefix`（剥离 `\\?\UNC\` 与 `\\?\`）、`paths_overlap`（双向、组件级、Windows 大小写不敏感）、`is_reserved_internal_index`、`validate_ordinary_state_layout`（仅允许外部独立 `StateLayout::External` 或精确 `<root>/.cloudsync-work/index` 即 `StateLayout::ReservedInternal`）。 |
 
 ### 1.2 C++ 共享原语（`windows/`，纯 Win32/C++20 + STL，零 WinUI 依赖）
 
@@ -91,13 +91,13 @@
 
 ## 3. Windows CFAPI 与跨驱动同步踩坑
 
-1. **CFAPI 不会为新建普通本地文件/目录派发通用回调**：必须接入 `src/observer.rs::Observer`（`ReadDirectoryChangesW`）+ `debounce_wakeup`（350–1500 ms），并在比较前剥离 `\\?\` / `\\?\UNC\` 驱动器前缀以稳定过滤 `.cloudsync-work`。
+1. **CFAPI 不会为新建普通本地文件/目录派发通用回调**：必须接入 `crates/base/src/observer.rs::Observer`（`ReadDirectoryChangesW`）+ `debounce_wakeup`（350–1500 ms），并在比较前剥离 `\\?\` / `\\?\UNC\` 驱动器前缀以稳定过滤 `.cloudsync-work`。
 2. **空目录卡蓝圈同步中（`🔄`）**：
    - `native/cloud.cpp::cs_mark_synced_directory` 必须以 `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` 打开目录（缺失 `FILE_SHARE_DELETE` 会与 Explorer 发生 `ERROR_SHARING_VIOLATION`）。
    - 新建远端目录、新建本地目录以及**已选定的顶层根文件夹本身**必须在 **Pass-1** 即调用 `mark_synced_directory`（不要依赖创建前的旧 snapshot）。
    - 判定是否跳过目录标记时必须用 `!rules.excludes(p)`，**严禁**在父目录上使用 `intersects`。
 3. **路径布局与 CFAPI 重解析点**：
-   - 所有普通工作区（WPS / Direct / Native / OD / GD / Restic）默认把状态目录放在 `<root>\.cloudsync-work\index`，必须经 `src/workspace_paths.rs` 放行，禁止另写 `disjoint()` 误拒。
+   - 所有普通工作区（WPS / Direct / Native / OD / GD / Restic）默认把状态目录放在 `<root>\.cloudsync-work\index`，必须经 `crates/base/src/workspace_paths.rs` 放行，禁止另写 `disjoint()` 误拒。
    - Cloud Filter 占位符自带 `FILE_ATTRIBUTE_REPARSE_POINT (0x400)`（标签掩码 `0x9000_001A`）；仅允许放行 Cloud Filter 标签，符号链接与 Junction 仍必须严格拒绝。
 4. **各驱动典型踩坑清单**：
    - **WPS 365**：

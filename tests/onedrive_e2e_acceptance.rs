@@ -1,14 +1,14 @@
 //! Offline end-to-end subprocess and public-API acceptance suite for OneDrive.
 //!
 //! Security boundary verified by this suite:
-//! - In `src/onedrive/mod.rs` and `src/onedrive/http.rs`, loopback `test_endpoint`
+//! - In `crates/drives/src/onedrive/mod.rs` and `crates/drives/src/onedrive/http.rs`, loopback `test_endpoint`
 //!   and inline `access_token` in `options` are gated strictly behind `#[cfg(test)]`
 //!   inside the `cloudsync` crate.
 //! - Neither the compiled `cloudsync.exe` binary nor integration tests linked
 //!   against `libcloudsync` enable `cfg(test)` inside `cloudsync`, so production
 //!   HTTPS enforcement (`https://graph.microsoft.com/v1.0`) is never weakened.
 //! - Protocol-level loopback Microsoft Graph sync/delta/upload/download flows live
-//!   in `src/onedrive/wire_tests.rs` (unit tests); this integration suite verifies
+//!   in `crates/drives/src/onedrive/wire_tests.rs` (unit tests); this integration suite verifies
 //!   every offline `cloudsync.exe` CLI contract, fail-closed security guard,
 //!   storage-usage JSON honesty, secret non-leakage, and public library validation.
 

@@ -1,6 +1,6 @@
 # 目录联结、硬链接与 `.strm` / `.strma` 软链接
 
-CloudSync 在公共层 [src/links.rs](../src/links.rs) 与桌面层 [windows/shell_links.h](../windows/shell_links.h) 提供统一的链接语义，默认覆盖全部适用存储驱动以及 `serve` / WinFsp `mount`：
+CloudSync 在公共层 [crates/base/src/links.rs](../crates/base/src/links.rs) 与桌面层 [windows/shell_links.h](../windows/shell_links.h) 提供统一的链接语义，默认覆盖全部适用存储驱动以及 `serve` / WinFsp `mount`：
 
 ## 1. 两种链接的语义区别
 
@@ -69,10 +69,10 @@ Windows 普通权限创建原生软链接需要开启「开发者模式」（`HK
 
 | 驱动 / 组件 | 已批准目录联结 / 硬链接 | 软链接 `.strm` / `.strma` 投影与解析 | 透明前处理 / `.clsy` 扩展名映射 | 验收状态 |
 | --- | --- | --- | --- | --- |
-| **共享核心 (`src/links.rs`)** | `CS.LINK` EA + 回退注册表 + 查重/自愈/环路防护 + 与 C++ 一致的 FNV-1a `workspace_id` | 根内纯路径、根外原生绝对路径。只有 HTTP(S) URL 解码一次 | `src/storage_transforms.rs` + `src/extension_rules.rs`（默认 `.clsy`） | `links::tests`、`storage_transforms`、`extension_rules` 通过 |
-| **WPS 365** | 经 `src/model.rs` 公共扫描接入 | 经 `src/model.rs` + `snapshot_local` 物化上传接入 | 动态前处理 + 简写 `.clsy` + 纯扩展名 dotfile | `wps_mock` + 非实盘/实盘 CFAPI 复测通过 |
-| **OneDrive** | `src/onedrive/local.rs`（`hold_directory` + `open_approved_hardlink`） | `src/onedrive/local.rs`（`scan_included` + `verify_file` + `stage`） | 动态前处理 + 扩展名映射 | `onedrive` 单测/线缆测试通过（线上账号待办） |
-| **Google Drive** | `src/google_drive/sync.rs` + `media.rs`（批准祖先/硬链接） | `src/google_drive/sync.rs` + `media.rs`（`read_local`） | 动态前处理 + 扩展名映射 | `google_drive` 单测/线缆测试通过（线上账号待办） |
-| **Direct（单向 / 双向）** | `src/model.rs` + `src/direct_bidirectional.rs`（`ensure_local_parents`） | `src/model.rs` + `src/direct.rs`（`verified_source`）+ `src/direct_bidirectional.rs` | 动态前处理（路径寻址后端 `supports_extension_map = false`） | `direct_bidirectional` 单测全通过（远端实盘待办） |
+| **共享核心 (`crates/base/src/links.rs`)** | `CS.LINK` EA + 回退注册表 + 查重/自愈/环路防护 + 与 C++ 一致的 FNV-1a `workspace_id` | 根内纯路径、根外原生绝对路径。只有 HTTP(S) URL 解码一次 | `crates/base/src/storage_transforms.rs` + `crates/base/src/extension_rules.rs`（默认 `.clsy`） | `links::tests`、`storage_transforms`、`extension_rules` 通过 |
+| **WPS 365** | 经 `crates/base/src/model.rs` 公共扫描接入 | 经 `crates/base/src/model.rs` + `snapshot_local` 物化上传接入 | 动态前处理 + 简写 `.clsy` + 纯扩展名 dotfile | `wps_mock` + 非实盘/实盘 CFAPI 复测通过 |
+| **OneDrive** | `crates/drives/src/onedrive/local.rs`（`hold_directory` + `open_approved_hardlink`） | `crates/drives/src/onedrive/local.rs`（`scan_included` + `verify_file` + `stage`） | 动态前处理 + 扩展名映射 | `onedrive` 单测/线缆测试通过（线上账号待办） |
+| **Google Drive** | `crates/drives/src/google_drive/sync.rs` + `media.rs`（批准祖先/硬链接） | `crates/drives/src/google_drive/sync.rs` + `media.rs`（`read_local`） | 动态前处理 + 扩展名映射 | `google_drive` 单测/线缆测试通过（线上账号待办） |
+| **Direct（单向 / 双向）** | `crates/base/src/model.rs` + `src/direct_bidirectional.rs`（`ensure_local_parents`） | `crates/base/src/model.rs` + `src/direct.rs`（`verified_source`）+ `src/direct_bidirectional.rs` | 动态前处理（路径寻址后端 `supports_extension_map = false`） | `direct_bidirectional` 单测全通过（远端实盘待办） |
 | **`cloudsync serve`** | `src/serve/backend.rs`（`Store::Local` 放行已批准目录联结） | `src/serve/backend.rs` 投影 + `src/serve/preprocess.rs`（`list`/`stat`/`read`） | 全阶段透明编解码 + V4 manifest 折叠修复 + `extension_rules`（`.clsy`） | `serve::preprocess` 单测 + `serve.cjs` + `serve_stream.cjs` 通过 |
 | **WinFsp `mount`（Direct & WPS）** | —（仅挂载后端） | `src/vfs_mount/bridge.rs`、`wps_bridge.rs`（`stat`/`list`/`read`） | Direct 桥接入 `WorkspaceTransforms`（IOCP 临时文件编解码 + 逻辑大小缓存）+ `.clsy`；WPS 桥接入 `.clsy` | `vfs_mount::bridge` 单测通过（实盘挂载与 OneDrive/GDrive 独立挂载桥待办） |

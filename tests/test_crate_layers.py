@@ -25,6 +25,16 @@ class Layers(unittest.TestCase):
             self.assertEqual(self.check(manifest("cloudsync"), manifest("wps365-sdk", "cloudsync", **case)),
                              ["wps365-sdk must not depend on cloudsync"], case)
 
+    def test_only_tests_may_enable_fixtures(self):
+        def engine(kind):
+            return {**manifest("cloudsync"), kind: {"cloudsync-base": {"path": "x", "features": ["test-fixtures"]}}}
+
+        refused = ["only dev-dependencies may enable the test fixtures of cloudsync-base"]
+        self.assertEqual(self.check(engine("dev-dependencies"), manifest("cloudsync-base")), [])
+        self.assertEqual(self.check(engine("dependencies"), manifest("cloudsync-base")), refused)
+        forwarded = {**manifest("cloudsync"), "features": {"x": ["cloudsync-base/test-fixtures"]}}
+        self.assertEqual(self.check(forwarded, manifest("cloudsync-base")), refused)
+
     def test_a_new_crate_needs_a_layer(self):
         self.assertEqual(len(self.check(manifest("cloudsync-new"))), 1)
 

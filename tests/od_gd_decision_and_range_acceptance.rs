@@ -16,8 +16,8 @@
 //!   fallback, native Google Docs export boundaries, and real Windows named-pipe
 //!   5-choice conflict & missing-item review live inside the crate unit test
 //!   suites:
-//!   - `src/onedrive/wire_tests.rs` (`onedrive::wire_tests::`)
-//!   - `src/google_drive/tests.rs` (`google_drive::tests::`)
+//!   - `crates/drives/src/onedrive/wire_tests.rs` (`onedrive::wire_tests::`)
+//!   - `crates/drives/src/google_drive/tests.rs` (`google_drive::tests::`)
 
 use anyhow::Result;
 use cloudsync::{

@@ -4,7 +4,7 @@
 
 ## 1. 预处理策略不是远端格式
 
-- src/processor_policy.rs 的 Policy 是**希望未来写入使用的规则**，不是已有对象的实际编码记录，也不是远端读写许可。根 Binding、授权范围和所需密钥独立检查；不得用策略开关变化重新解释已有远端字节。
+- crates/base/src/processor_policy.rs 的 Policy 是**希望未来写入使用的规则**，不是已有对象的实际编码记录，也不是远端读写许可。根 Binding、授权范围和所需密钥独立检查；不得用策略开关变化重新解释已有远端字节。
 - checked() 规范化逻辑路径并拒绝相同逻辑路径的重复规则，排序是持久化规范及 policy digest 的一部分。祖先规则总短于子路径；resolution 按广→窄对每个字段独立继承。名称、内容加密、压缩、打包、自托管预览等互相独立；子规则只改变压缩时，不清除祖先的其他字段。规则路径需要完整分隔符边界，data 不匹配 database；单文件规则不能影响同名目录的 compression_level 查询。公共 resolve 仍为文件语义。
 - compression_level 查最近显式算法，再按 WriteLevels 读取相应强度；不应把仅改其他字段的更窄规则当作算法覆盖。强度为编码器参数，与算法或内容格式不是一回事；只有显式证明的 level-only 修订可兼容已记录写入修订，禁止推广到算法、名称、密钥/加密、打包和范围变动。新写入才使用新强度，现有对象按实际格式读。
 - ManagedWriteRecipe 冻结 verified Binding/revision/digest、有效路径、压缩与内容加密等请求，刻意不赋予普通 external sidecar 两文件的原子提交能力。真实布局、range/manifest 和 committed actor 所有权必须另行验证。压缩→内容加密→分片顺序由实际 wire recipe 所约束；小文件 pack 与大文件 split 是不同机制，不能由开关推断 Explorer 实际 ID5/ID7。

@@ -27,7 +27,7 @@
 - Windows 桌面命令、同步事件和进度管道共用 [IOCP 接入规则](desktop-ipc.md#desktop-pipe-ownership-in-014)。禁止每路建线程、轮询窥读或借用临时缓冲区。同步代理先退出时，媒体服务、已排队事件和取消完成包仍须收尾。按工作区核对只读媒体快照，禁止另建写入索引。
 - 资源管理器进度复用 `transfer::explorer` 和 `transfer::FileProgress`。驱动只汇报真实字节与已核对结果。普通上传不得冒充 Cloud Files 取数，水合报告按活动 TransferKey 的存活 epoch 交接，禁止累加重叠范围或用 API 成功冒充系统进度视觉验收；列图标和进度条需在已注册的独立同步根截图复核。
 - 文件并行和单文件并行分开限制。按物理对象大小计算协程并发阶梯，分块按成员计，打包按整包计。未声明能力要说明原因，禁止静默把并行分片当成跨版本增量上传。上传回执和索引由协调者顺序结算。压力退让只影响后续任务。连续失败只提醒一次，永久修改参数必须由用户确认。
-- **透明前处理器随时可调、全驱动公共生效**。WPS、OneDrive、Google Drive、Direct（WebDAV/S3/FTP/FTPS/SFTP）、Serve 统一走 `src/storage_transforms.rs` 与 `TransformPolicyV2::decode_auto_file`；已同步工作区不锁定格式，通过按文件 `stored_codec` 与魔数自动识别解码兼容已有明文/旧密文文件。仅在已有加密文件且更换了加密密钥时拦截，防止数据无法解开。
+- **透明前处理器随时可调、全驱动公共生效**。WPS、OneDrive、Google Drive、Direct（WebDAV/S3/FTP/FTPS/SFTP）、Serve 统一走 `crates/base/src/storage_transforms.rs` 与 `TransformPolicyV2::decode_auto_file`；已同步工作区不锁定格式，通过按文件 `stored_codec` 与魔数自动识别解码兼容已有明文/旧密文文件。仅在已有加密文件且更换了加密密钥时拦截，防止数据无法解开。
 - 扩展名映射默认关闭，默认/示例用短后缀 `.clsy`（支持直接写扩展名如 `exe` 自动追加 `.clsy`，或显式 `exe=自定义后缀`，兼容旧配置 `=csy`），不得推荐与 C# 源码关联的 `.cs` 或冗长的默认后缀。安装器自动关联 `.clsy` 至 `CloudSyncDesktop.exe --restore-mapped-file`，安全去后缀且不覆盖同名文件，并通过仅携带单次随机令牌的 `ToastGeneric` 通知询问是否打开。仅按用户配置处理普通文件，目录、加密文件名和已经绑定的名称均需保护。保留物理名与逻辑名，按 ID 核验，禁止双重映射或覆盖同名对象。
 - 启动修复要早于无关上传。旧 FileID、占位符合成摘要、相同大小或进度 100% 都不能证明业务提交。只做状态修正时禁止上报新的上传活动。进度回调应合并，禁止按样本启动进程。后台 Windows 子进程检查 `STARTF_FORCEOFFFEEDBACK`。
 - **按成本选择一致性。** 图标、菜单、容量和中间进度允许短暂滞后。复用扫描或问题汇总的计算结果，按变更更新，移动时重算新旧位置和祖先。规则改变、事件断档或重启后再核对，禁止逐次刷新做全树扫描。删除、覆盖、权限、范围与最终提交在执行时按有效证据复核。
@@ -63,15 +63,15 @@
 | 启用按需文件后无法回读 | 核对注册根、目录占位符身份和私有读回目录 | 仅允许当前已验证的注册根。不得全局放行重解析点或强制注销同步根 |
 | `remote-directory-delete-hold` 或本地项目消失 | 先核对监听事件与删除设置。未观察到的消失在清点后合并提问，父目录含子项只问一次 | 不把消失当成同意。保护有变化或未选的内容，删除确认按当轮身份复核，结果不明只观察 |
 | 批量清单与操作不一致 | 核对 `repair-items-v1` 和 `repair-held-v1` 的会话、偏移、总数及首 20 项 | 最近活动仅为预览。清单收齐且收到终态后静默 5 秒，禁用旧通知和不完整选择 |
-| 文件两端都有更改 | 看 `src/sync_decision.rs` 与 `windows/sync_conflict_ui.h`。完整的 `conflict-held-v1` 和本轮统计一致才可决定 | 正文默认只看详情。逐文件比新旧，同秒或时间未知都保留。旧通知、改名后同名项和冲突副本均不授权覆盖 |
+| 文件两端都有更改 | 看 `crates/base/src/sync_decision.rs` 与 `windows/sync_conflict_ui.h`。完整的 `conflict-held-v1` 和本轮统计一致才可决定 | 正文默认只看详情。逐文件比新旧，同秒或时间未知都保留。旧通知、改名后同名项和冲突副本均不授权覆盖 |
 | 选择远端后 Explorer 仍在转圈 | 核对 WPS 按需目录、下载暂存文件的物理身份、提交后的基线和警告归属 | 保留原文件。只允许当前 WPS 注册根下已核对的目录，不能放宽普通文件替换规则或凭路径清除红叉 |
 | 新驱动接入 | 复用 `Review` 或 `Control<T>`，声明能否安全替换或删除，用原驱动提交并复核 | 不能套用 WPS 的删除语义。其他驱动实测列入待办，不能把编译成功记为验收通过 |
 | 每分钟重复通知 | 查 `NotificationThrottle` 与 `SYNC OK` | 连续失败按工作区和类别去重，别用标题变化、定时器或 `SYNC START` 重置 |
 
 ## 目录速览
 
-- `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`src/sync_runtime.rs`、`src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
-- `crates/` — 从引擎拆出的 workspace crate。`crates/base/`（`cloudsync-base`）是最底层，含事件协议 `sync_protocol.rs`、协调记录与分块格式。依赖方向由 `scripts/check_crate_layers.py` 检查，新增 crate 须在其中登记。
+- `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`crates/base/src/sync_runtime.rs`、`crates/base/src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
+- `crates/` — 从引擎拆出的 workspace crate。`crates/base/`（`cloudsync-base`）是最底层，含文件身份与普通文件访问 `model.rs`、事件协议 `sync_protocol.rs`、传输、策略、Explorer 与 CFAPI 基础调用和分块格式，并用 `crates/base/build.rs` 编译 `native/`。带 `#[doc(hidden)]` 的条目只供引擎内部的 crate 使用，不属于 `cloudsync` 的公共接口。`test-fixtures` 特性只能由 dev-dependencies 启用。`crates/drives/`（`cloudsync-drives`）是 OneDrive 与 Google Drive 同步引擎，只依赖 `cloudsync-base` 与 SDK，单独测试用 `cargo test -p cloudsync-drives`。依赖方向由 `scripts/check_crate_layers.py` 检查，新增 crate 须在其中登记。
 - `sdk/rust/` — `wps365-sdk` 与 `nwafu-captcha`（另含 `sdk/java/`、`sdk/captcha/`）。
 - `native/` — CFAPI 占位符桥接（`cloud.cpp`）、Explorer 状态列与更新通知（`shell.cpp`）、签名校验、Explorer 云端缩略图 COM 提供程序（`shell_thumbnail.cpp`）。
 - `windows/` — **WinUI 3 桌面端源码直接在此目录下**（`main.cpp`、`shell_command.cpp`、`desktop_ipc.h`、`binary_event_pipe.h`、`process_runner.h`、`provider_registry.h`、`ui_guards.h`、`ui_language.h`、`assets/make-assets.ps1`）。

@@ -1,0 +1,263 @@
+//! Storage configuration: its file format, recovery and fingerprints. Opening a
+//! store is `remote_store::OpenStore`, so that drivers can read a configuration
+//! without depending on every network client.
+use anyhow::{ensure,Context,Result};
+use serde::{Deserialize,Serialize};
+use std::{collections::BTreeMap,fs::{self,File},io::Read,path::Path};
+/// Index file of a OneDrive workspace. Startup repair looks for it by name.
+pub const ONEDRIVE_INDEX_NAME:&str="onedrive-v2.sqlite";
+const WEBDAV_OPTION_KEYS:[&str;3]=["http2_enabled","http3_enabled","http_strict"];
+pub fn initialize_tls(){
+    static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
+}
+#[derive(Clone,Serialize)]
+pub struct Config{
+    pub backend:String,
+    pub processor_family:crate::processor_family::ProcessorFamily,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub restic_native_compression:Option<i32>,
+    pub options:BTreeMap<String,String>,
+    pub credentials:BTreeMap<String,String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigWire{
+    backend:String,
+    processor_family:crate::processor_family::ProcessorFamily,
+    #[serde(default,deserialize_with="deserialize_native_compression")]
+    restic_native_compression:Option<i32>,
+    #[serde(default)] options:BTreeMap<String,String>,
+    #[serde(default)] credentials:BTreeMap<String,String>,
+}
+impl<'de> Deserialize<'de> for Config{
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
+        let wire=ConfigWire::deserialize(d)?;
+        let cfg=Self{backend:wire.backend,processor_family:wire.processor_family,
+            restic_native_compression:wire.restic_native_compression,options:wire.options,credentials:wire.credentials};
+        cfg.validate_processor_family().map_err(serde::de::Error::custom)?;
+        Ok(cfg)
+    }
+}
+fn deserialize_native_compression<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<i32>,D::Error>{
+    i32::deserialize(d).map(Some)
+}
+#[cfg(test)]
+#[test] fn processor_family_required_and_restic_transform_rejected()->Result<()>{
+    use crate::processor_family::ProcessorFamily;
+    let dir=tempfile::tempdir()?;let p=dir.path().join("storage.json");
+    let old=br#"{"backend":"local","options":{}}"#;fs::write(&p,old)?;
+    assert!(Config::read(&p).is_err());assert!(Config::read_or_recover(&p,Some(dir.path())).is_err());
+    assert_eq!(fs::read(&p)?,old);assert_eq!(fs::read_dir(dir.path())?.count(),1);
+    fs::write(&p,br#"{"backend":"local","processor_family":"cloudsync","options":{"transform_encrypt":"false"}}"#)?;
+    Config::read(&p)?.require_processor_family(ProcessorFamily::CloudSync)?;
+    assert!(Config::read(&p)?.require_processor_family(ProcessorFamily::Restic).is_err());
+    let invalid=br#"{"backend":"local","processor_family":"restic","options":{"transform_encrypt":"false"}}"#;
+    fs::write(&p,invalid)?;assert!(Config::read_or_recover(&p,Some(dir.path())).is_err());assert_eq!(fs::read(&p)?,invalid);
+    fs::write(&p,br#"{"backend":"local","processor_family":"restic"}"#)?;
+    Config::read(&p)?.require_processor_family(ProcessorFamily::Restic)?;
+    assert_eq!(Config::read(&p)?.restic_native_compression,None);
+    fs::write(&p,br#"{"backend":"local","processor_family":"restic","restic_native_compression":0}"#)?;
+    assert_eq!(Config::read(&p)?.restic_native_compression,Some(0));
+    for invalid in [
+        br#"{"backend":"local","processor_family":"cloudsync","restic_native_compression":0}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"cloudsync","restic_native_compression":null}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"restic","restic_native_compression":2147483647}"#.as_slice(),
+    ]{
+        assert!(serde_json::from_slice::<Config>(invalid).is_err());
+        fs::write(&p,invalid)?;assert!(Config::read_or_recover(&p,Some(dir.path())).is_err());assert_eq!(fs::read(&p)?,invalid);
+    }
+    fs::write(&p,br#"{"backend":"restic","processor_family":"restic"}"#)?;
+    assert!(Config::read(&p).is_err());Ok(())
+}
+// No installed SFTP provider issues a trusted server-enforced confinement
+// witness for ordinary Direct sync. Protocol metadata alone is insufficient.
+pub const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
+impl Config{
+    /// Family is persisted explicitly; the underlying transport is not the
+    /// processor. Validate before any workspace, credential or network access.
+    pub fn validate_processor_family(&self)->Result<()>{
+        use crate::processor_family::ProcessorFamily;
+        ensure!(self.backend!="restic","Restic is a processor family, not a storage driver");
+        if self.processor_family==ProcessorFamily::Restic{
+            if let Some(level)=self.restic_native_compression{
+                ensure!(zstd::compression_level_range().contains(&level),"unsupported native Restic compression level");
+            }
+            ensure!(!self.options.keys().chain(self.credentials.keys()).any(|k|k.starts_with("transform_")),
+                "Restic family cannot contain CloudSync transform settings");
+        }else{
+            ensure!(self.restic_native_compression.is_none(),"CloudSync family cannot contain Restic native compression");
+        }
+        Ok(())
+    }
+    pub fn require_processor_family(&self,expected:crate::processor_family::ProcessorFamily)->Result<()>{
+        self.validate_processor_family()?;
+        ensure!(self.processor_family==expected,"processor family differs from immutable workspace owner");
+        Ok(())
+    }
+    pub fn require_ordinary_direct_admission(&self)->Result<()>{
+        self.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        ensure!(self.backend!="sftp","{DIRECT_SFTP_CONFINEMENT_HOLD}");
+        Ok(())
+    }
+    pub fn read(p:&Path)->Result<Self>{
+        ensure!(fs::metadata(p)?.len()<=1024*1024,"storage configuration is too large");
+        let mut raw=Vec::new();
+        File::open(p)?.take(1024*1024+1).read_to_end(&mut raw)?;
+        ensure!(raw.len()<=1024*1024,"storage configuration is too large");
+        let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+        let cfg:Self=serde_json::from_slice(bytes)?;
+        cfg.validate_processor_family()?;
+        Ok(cfg)
+    }
+    /// Read a storage config with fail-closed recovery:
+    /// 1) Try normal BOM-tolerant `Config::read`.
+    /// 2) Missing, unreadable, or oversized (> 1 MiB) files NEVER fall back to
+    ///    LKG/backup copies — return the original error immediately.
+    /// 3) On JSON syntax / unknown-field / type error of a readable <= 1 MiB
+    ///    file, quarantine raw bytes, attempt scalar salvage (enforcing <= 1 MiB
+    ///    serialized output and fail-closed on non-object `credentials`), or
+    ///    restore newest valid `last-known-good-config.json` /
+    ///    `repaired-config-backup-*.json` from `state_dir`.
+    pub fn read_or_recover(p:&Path,state_dir:Option<&Path>)->Result<Self>{
+        match Self::read(p){
+            Ok(cfg)=>return Ok(cfg),
+            Err(orig_err)=>{
+                // Missing, unreadable, or oversized files are NOT evidence that
+                // falling back to a stale LKG config is safe.
+                let file=match File::open(p){
+                    Ok(f)=>f,
+                    Err(_)=>return Err(orig_err),
+                };
+                let mut raw=Vec::new();
+                if file.take(1024*1024+1).read_to_end(&mut raw).is_err() || raw.len()>1024*1024{
+                    return Err(orig_err);
+                }
+                let trimmed=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+                // Without the original explicit family there is no authority
+                // for selecting a backup or interpreting old mode/config.
+                let Ok(serde_json::Value::Object(original))=serde_json::from_slice::<serde_json::Value>(trimmed)else{return Err(orig_err)};
+                let Some(family)=original.get("processor_family").cloned().and_then(|v|serde_json::from_value::<crate::processor_family::ProcessorFamily>(v).ok())
+                    else{return Err(orig_err)};
+                // Restic settings must be exact. Never salvage away an
+                // incompatible ordinary transform or infer repository secrets.
+                if family==crate::processor_family::ProcessorFamily::Restic
+                    ||original.contains_key("restic_native_compression")
+                    ||original.get("backend").and_then(serde_json::Value::as_str)==Some("restic"){return Err(orig_err)}
+                if let Some(dir)=state_dir{
+                    let _=crate::db_recovery::quarantine_file(dir,p,false);
+                }
+                {
+                    let map=&original;
+                    if let Some(backend)=map.get("backend").and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()){
+                        let mut options=BTreeMap::new();
+                        if let Some(opts)=map.get("options").and_then(|v|v.as_object()){
+                            for (k,v) in opts{
+                                match v{
+                                    serde_json::Value::String(s)=>{options.insert(k.clone(),s.clone());}
+                                    serde_json::Value::Bool(b)=>{options.insert(k.clone(),b.to_string());}
+                                    serde_json::Value::Number(n)=>{options.insert(k.clone(),n.to_string());}
+                                    _=>{}
+                                }
+                            }
+                        }
+                        let mut credentials=BTreeMap::new();
+                        let creds_ok=match map.get("credentials"){
+                            None|Some(serde_json::Value::Null)=>true,
+                            Some(serde_json::Value::Object(cs))=>{
+                                let mut all_str=true;
+                                for (k,v) in cs{
+                                    if let Some(s)=v.as_str(){credentials.insert(k.clone(),s.to_owned());}
+                                    else{all_str=false;break;}
+                                }
+                                all_str
+                            }
+                            Some(_)=>false,
+                        };
+                        if creds_ok{
+                            let mut cfg=Config{backend:backend.to_owned(),processor_family:family,restic_native_compression:None,options,credentials};
+                            let within_limit=serde_json::to_vec(&cfg).is_ok_and(|b|b.len()<=1024*1024);
+                            if within_limit&&cfg.validate_processor_family().is_ok(){
+                                let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
+                                crate::sync_protocol::emit_auto_repair("config-recovery","salvaged-config-json",true,&cfg.backend);
+                                return Ok(cfg);
+                            }
+                        }
+                    }
+                }
+                if let Some(dir)=state_dir{
+                    let mut candidates=vec![dir.join("last-known-good-config.json")];
+                    candidates.extend(crate::sync_autorepair::config_backups(dir).into_iter().rev());
+                    for cand in candidates{
+                        if let Ok(cfg)=Self::read(&cand){
+                            if cfg.processor_family!=family{continue}
+                            crate::sync_protocol::emit_auto_repair("config-recovery","restored-lkg-config",true,&cfg.backend);
+                            return Ok(cfg);
+                        }
+                    }
+                }
+                Err(orig_err)
+            }
+        }
+    }
+    pub fn fingerprint(&self)->Result<String>{
+        let mut identity=self.clone();
+        // Repository creation policy does not change the transport identity.
+        identity.restic_native_compression=None;
+        identity.options.retain(|k,_|!k.starts_with("transform_"));
+        identity.credentials.retain(|k,_|!k.starts_with("transform_"));
+        for key in ["multipart_part_mib","multipart_concurrency"]{
+            if identity.backend=="s3"{identity.options.remove(key);}
+        }
+        if identity.backend=="webdav"{
+            for key in WEBDAV_OPTION_KEYS{
+                identity.options.remove(key);
+                identity.credentials.remove(key);
+            }
+        }
+        Ok(crate::model::digest(&serde_json::to_vec(&identity)?))
+    }
+    /// Identify the destination independently of credentials and transfer tuning.
+    pub fn destination_fingerprint(&self)->Result<String>{
+        let mut options=BTreeMap::new();
+        let mut credentials=BTreeMap::new();
+        if self.backend=="google-drive"{
+            // The "root" alias is account-relative. Only the native sync
+            // command resolves and binds that alias to a Google account.
+            let id=self.options.get("root_id").filter(|v|!v.is_empty()&&*v!="root")
+                .context("Google Drive shared storage requires an explicit folder ID")?;
+            options.insert("root_id",id);
+            if let Some(drive)=self.options.get("drive_id"){options.insert("drive_id",drive);}
+        }
+        if self.backend=="onedrive"{
+            // /me can silently change accounts when a token rotates. Generic
+            // stores need a stable target before opening a cache or a journal.
+            let id=self.options.get("drive_id").filter(|v|!v.trim().is_empty())
+                .context("OneDrive shared storage requires an explicit drive_id; use storage-test to discover it")?;
+            options.insert("drive_id",id);
+        }
+        for key in ["endpoint","root","bucket"]{
+            if let Some(value)=self.options.get(key){options.insert(key,value);}
+            if let Some(value)=self.credentials.get(key){credentials.insert(key,value);}
+        }
+        Ok(crate::model::digest(&serde_json::to_vec(&(&self.backend,options,credentials))?))
+    }
+}
+impl wps365_sdk::WpsConfig for Config {
+    fn backend(&self)->&str{&self.backend}
+    fn option(&self,key:&str)->Option<&str>{self.options.get(key).map(String::as_str)}
+    fn credential(&self,key:&str)->Option<&str>{self.credentials.get(key).map(String::as_str)}
+}
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
+pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
+#[derive(Debug,Clone,Copy)]
+pub enum SftpHostIdentityError{Unverified,Changed}
+impl std::fmt::Display for SftpHostIdentityError{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str(match self{
+            Self::Unverified=>"SSH host key verification failed",
+            Self::Changed=>"SFTP reconnect host identity changed; explicit revalidation is required",
+        })
+    }
+}
+impl std::error::Error for SftpHostIdentityError{}

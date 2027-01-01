@@ -496,47 +496,6 @@ jobs:
           cmake --build windows/build --config Release --target CloudSyncTests_agent
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir windows/build -C Release -L agent --no-tests=error --output-on-failure
-      - name: Launch WinUI 3 and validate the settings and activity center
-        id: screenshots
-        shell: pwsh
-        run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
-      - name: Reject unsupported WPS probes before desktop startup
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/wps-desktop-probe-routing.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Configuration Release
-      - name: Reject renamed workspace and index descendants before Direct initialization
-        shell: pwsh
-        run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
-      - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
-        shell: pwsh
-        env:
-          CS_RETIRE_RUNNER: ${{ runner.environment }}
-          CS_RETIRE_OPT_IN: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_retirement_ui && 'true' || 'false' }}
-        run: |
-          # Each test owns a fresh profile. Keep the process census serial.
-          foreach ($language in 'zh-CN', 'en-US') {
-            foreach ($mode in 'busy', 'idle', 'reuse', 'cleanup') {
-              Write-Host "Desktop retirement $language $mode"
-              $captureArgs=@()
-              if ($env:CS_RETIRE_OPT_IN -ceq 'true' -and $mode -in 'busy','idle') { $captureArgs+= '-CaptureRemoval' }
-              pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected $mode -Language $language @captureArgs
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            }
-          }
-      - name: Verify malformed Native preflight and idle retirement with the paired CLI
-        shell: pwsh
-        run: |
-          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyUnstarted
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Upload rendered Windows screenshots
-        if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: cloudsync-ui-screenshots-${{ matrix.arch }}
-          path: dist/ui-screenshots/*.png
-          # A failed launch is reported by its own step. Only a passed one must leave images.
-          if-no-files-found: ${{ steps.screenshots.outcome == 'success' && 'error' || 'warn' }}
       - if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
@@ -770,6 +729,73 @@ jobs:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
     uses: ./.github/workflows/nightly.yml
+  # Uses the portable package, so a failure here does not skip the installer jobs.
+  # A signed release still needs this job.
+  desktop-behavior:
+    needs: desktop
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        id: package
+        with:
+          name: cloudsync-desktop-${{ matrix.arch }}
+          path: windows/build/Release
+      - name: Launch WinUI 3 and validate the settings and activity center
+        id: screenshots
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: pwsh
+        run: ./tests/windows-desktop.ps1 -Architecture ${{ matrix.arch }} -CaptureScreenshots
+      - name: Reject unsupported WPS probes before desktop startup
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/wps-desktop-probe-routing.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Configuration Release
+      - name: Reject renamed workspace and index descendants before Direct initialization
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: pwsh
+        run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
+      - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: pwsh
+        env:
+          CS_RETIRE_RUNNER: ${{ runner.environment }}
+          CS_RETIRE_OPT_IN: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_retirement_ui && 'true' || 'false' }}
+        run: |
+          # Each test owns a fresh profile. Keep the process census serial.
+          foreach ($language in 'zh-CN', 'en-US') {
+            foreach ($mode in 'busy', 'idle', 'reuse', 'cleanup') {
+              Write-Host "Desktop retirement $language $mode"
+              $captureArgs=@()
+              if ($env:CS_RETIRE_OPT_IN -ceq 'true' -and $mode -in 'busy','idle') { $captureArgs+= '-CaptureRemoval' }
+              pwsh -NoProfile -File tests/workspace-retire-desktop.ps1 -Executable windows/build/Release/CloudSyncDesktop.exe -Expected $mode -Language $language @captureArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Verify malformed Native preflight and idle retirement with the paired CLI
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyUnstarted
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload rendered Windows screenshots
+        if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-ui-screenshots-${{ matrix.arch }}
+          path: dist/ui-screenshots/*.png
+          # A failed launch is reported by its own step. Only a passed one must leave images.
+          if-no-files-found: ${{ steps.screenshots.outcome == 'success' && 'error' || 'warn' }}
   signed-update:
     needs: desktop
     runs-on: ubuntu-latest
@@ -784,7 +810,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, linux-interop, macos-release, desktop]
+    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, linux-interop, macos-release, desktop, desktop-behavior]
     if: needs.tracked-sources.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20

@@ -1,12 +1,45 @@
-//! Lowest layer of the sync engine: event protocol, coordination records and
-//! wire formats that need neither a workspace, a store nor the desktop.
-pub mod deferred_scan_paths;
+//! Lowest layer of the sync engine: file identity, ordinary file access, policy,
+//! events, transfers and wire formats that need neither an index, a store client
+//! nor a sync driver. Items hidden from the documentation serve the engine crates
+//! and are not part of the public interface of `cloudsync`.
+#[doc(hidden)] pub mod deferred_scan_paths;
 pub mod large_file_chunk;
 pub mod snapshot_policy;
 pub mod storage_capability;
 pub mod remote_history;
 pub mod sync_coordinator;
 pub mod sync_protocol;
-pub mod trust_binding;
+#[doc(hidden)] pub mod trust_binding;
 #[cfg(windows)]
-pub mod windows_pipe;
+#[doc(hidden)] pub mod windows_pipe;
+pub mod model;
+#[doc(hidden)] pub mod cloud_native;
+#[doc(hidden)] pub mod platform;
+#[doc(hidden)] pub mod repository_reference;
+pub mod observer;
+pub mod transfer;
+pub mod upload_source;
+pub mod reconcile;
+#[doc(hidden)] pub mod history_id;
+#[doc(hidden)] pub mod rename;
+pub mod exclusions;
+pub mod allow_roots;
+pub mod processor_policy;
+pub mod processor_family;
+pub mod extension_rules;
+pub mod links;
+#[doc(hidden)] pub mod storage_transforms;
+#[doc(hidden)] pub mod store_stream_decode;
+pub mod logical_object;
+#[cfg(windows)] #[doc(hidden)] pub mod managed_local_security;
+#[doc(hidden)] pub mod local_apply_contract;
+#[cfg(windows)] #[doc(hidden)] pub mod local_apply_executor;
+#[cfg(windows)] #[doc(hidden)] pub mod local_apply_journal;
+#[doc(hidden)] pub mod storage_config;
+pub mod db_recovery;
+pub mod ordinary_file;
+pub mod ordinary_reconcile;
+pub mod workspace_paths;
+pub mod sync_autorepair;
+#[doc(hidden)] pub mod sync_decision;
+pub mod sync_runtime;

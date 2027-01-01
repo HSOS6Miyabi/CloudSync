@@ -4,9 +4,9 @@
 
 | 共同能力 | 共同所有者 | 不应由驱动重复实现 |
 |---|---|---|
-| 原文件读取及观测 | `cloudsync-transfer-io::source::StableSource`；核心 `src/upload_source.rs` 包装工作区/CFAPI/授权硬链接及 Shell | Windows 共享读写删除标志、文件身份证明、有效 USN 元数据、Linux 文件身份、实际共享错误分类 |
-| 安全扫描及重新尝试 | `src/model.rs` guarded census、`src/clientdb.rs` 持久延期、`src/deferred_scan_paths.rs` | 把不可读当缺失、按 PID 假阻塞、重复祖先/子树保护；真实 EX 和源变化不等同错误/删除 |
-| 流式上传/预处理 | SDK `TransformV2::plan_streaming_upload` / exact 策略 / PreparedStreamingUpload、PreparedBlake3StreamingUpload；核心 `src/storage_transforms.rs` | 明文 staging 复制、压缩加密临时全文、重复计算已验证摘要、相同 nonce 加密不同内容 |
+| 原文件读取及观测 | `cloudsync-transfer-io::source::StableSource`；核心 `crates/base/src/upload_source.rs` 包装工作区/CFAPI/授权硬链接及 Shell | Windows 共享读写删除标志、文件身份证明、有效 USN 元数据、Linux 文件身份、实际共享错误分类 |
+| 安全扫描及重新尝试 | `crates/base/src/model.rs` guarded census、`src/clientdb.rs` 持久延期、`src/deferred_scan_paths.rs` | 把不可读当缺失、按 PID 假阻塞、重复祖先/子树保护；真实 EX 和源变化不等同错误/删除 |
+| 流式上传/预处理 | SDK `TransformV2::plan_streaming_upload` / exact 策略 / PreparedStreamingUpload、PreparedBlake3StreamingUpload；核心 `crates/base/src/storage_transforms.rs` | 明文 staging 复制、压缩加密临时全文、重复计算已验证摘要、相同 nonce 加密不同内容 |
 | 有界请求与重试 | 核心 `storage_transforms` 共享 UploadWire / 分块 reader / Store 共享能力 | 自己实现所有文件缓存、对未知提交重放、为了旧路径接口创建全文临时文件 |
 | 身份、发布与恢复 | 共同 typed 源错误、实际 BLAKE3、受控私有 stage no-clobber/receipt 机制 | 无身份路径删除、缺失视作成功、真实数据变化忽略、把未知提交当未提交 |
 | 用户状态 | `crates/base/src/sync_protocol.rs` 的 `sync_deferred`；`src/cloud.rs` 和 Explorer 资源 239 | EX 特有等待图标、译文、伪造整个同步完成、擦除其它冲突/错误状态 |

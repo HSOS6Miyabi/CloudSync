@@ -1,6 +1,6 @@
 # 新增存储后端接入指南（Adding a Storage Backend）
 
-**接入前核对 [0.1.3–0.1.4 目录收尾和写入策略](DESKTOP-RECOVERY-V13-ZH.md)与 [0.1.2 传输约束](TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md)**　文件与分块分别限流，共用 `sdk/transfer-io` 的有界协程和 Tokio 网络。Windows 文件数据必须走重叠 I/O 与 IOCP。逐层检查第三方库、失败回退、取消后在途请求的收尾和线程数，禁止用 `tokio::fs`、阻塞池、Rayon 或每项一个线程模拟异步。接入退让时保留原提交边界。仅在能按对象身份双向解析名称、保留旧绑定并拒绝重名时开放 `supports_extension_map`，复用 `src/extension_rules.rs`。
+**接入前核对 [0.1.3–0.1.4 目录收尾和写入策略](DESKTOP-RECOVERY-V13-ZH.md)与 [0.1.2 传输约束](TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md)**　文件与分块分别限流，共用 `sdk/transfer-io` 的有界协程和 Tokio 网络。Windows 文件数据必须走重叠 I/O 与 IOCP。逐层检查第三方库、失败回退、取消后在途请求的收尾和线程数，禁止用 `tokio::fs`、阻塞池、Rayon 或每项一个线程模拟异步。接入退让时保留原提交边界。仅在能按对象身份双向解析名称、保留旧绑定并拒绝重名时开放 `supports_extension_map`，复用 `crates/base/src/extension_rules.rs`。
 
 **必查**　[共享传输和菜单能力](TRANSFER-AND-EXPLORER-V9-ZH.md)与[桌面协议](desktop-ipc.md#shared-transfer-and-shell-events)。必须先复用共享层，按当前工作区发布文件并发、上传方式、下载方式、作用域和处理器能力。若协议不支持并发，返回明确的限制原因。目录与删除、索引和回执必须保持安全的先后关系。界面不得按供应商品牌自行猜测能力。
 
@@ -25,8 +25,8 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 
 1. **通用对象/文件协议（S3 / WebDAV / SFTP / FTP / Local 变体）**
    - 接入 `src/remote_store/`，复用 `direct`（直连同步）与 `restic`（加密备份仓库）管线；仅需在 `Config`、连接测试 `storage-test` 与容量查询 `src/vfs_mount/capacity.rs` 中补充协议分支。
-2. **独立云盘 / 专有 API 后端（类比 `src/onedrive/`、`src/google_drive/`、`src/wps/`）**
-   - 在 `src/<backend>/` 建立独立模块，保留其原生特性（如 delta cursor、对象 ID 追踪、远端回收站语义、原生秒传/分片上传、OAuth/Cookie 刷新等），同时**组合复用** `src/sync_runtime.rs`、`crates/base/src/sync_protocol.rs`、`src/workspace_paths.rs`、`src/exclusions.rs` 等共享原语。
+2. **独立云盘 / 专有 API 后端（类比 `crates/drives/src/onedrive/`、`crates/drives/src/google_drive/`、`src/wps/`）**
+   - 在 `src/<backend>/` 建立独立模块，保留其原生特性（如 delta cursor、对象 ID 追踪、远端回收站语义、原生秒传/分片上传、OAuth/Cookie 刷新等），同时**组合复用** `crates/base/src/sync_runtime.rs`、`crates/base/src/sync_protocol.rs`、`crates/base/src/workspace_paths.rs`、`crates/base/src/exclusions.rs` 等共享原语。
 
 下文以**独立云盘/专有同步后端**为例展开全链路步骤（通用协议后端可跳过独立子命令与独立 `WorkspaceMode` 步骤）。
 
@@ -59,18 +59,18 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 
 严禁复制粘贴其他后端的轮询循环、控制文件读取或删除判断逻辑；必须直接组合以下共享模块：
 
-1. **路径与状态目录校验（`src/workspace_paths.rs`）**
+1. **路径与状态目录校验（`crates/base/src/workspace_paths.rs`）**
    - 启动时调用 `validate_ordinary_state_layout(&root_canon, &state_abs)`，确保状态目录与工作区完全分离（`StateLayout::External`）或位于唯一允许的 `<root>/.cloudsync-work/index`（`StateLayout::ReservedInternal`）。
    - 所有路径比较优先经过 `strip_verbatim_prefix` / `paths_overlap`，杜绝 Windows `\\?\` 前缀或大小写差异导致的误判。
-2. **控制文件与主等待循环（`src/sync_runtime.rs`）**
+2. **控制文件与主等待循环（`crates/base/src/sync_runtime.rs`）**
    - 用 `ControlFiles::new(&state_dir)` 统一处理 `stop.request`、`sync.request`、`pause.request`、`detach.request`（自动处理 Windows `ERROR_SHARING_VIOLATION` 重试及 pause fail-closed 中断）。
    - 用 `RetryBackoff` 管理连续失败退避，用 `parse_retry_after` + `jittered_backoff` 处理 HTTP `429`/`503` 限流。
    - 实现 `WaitHooks`（仅覆盖后端需要的钩子，如 `poll_remote_hint` 拉取远端事件游标、`on_idle_tick` 执行 CFAPI pin 状态维护），并调用 `wait_until_next_pass(&controls, paused, observer.as_ref(), &wake_rx, &wait_cfg, &mut hooks)`。
 3. **本地监听与排除规则**
-   - 必须挂载 `src/observer.rs::Observer`（Windows 下基于 `ReadDirectoryChangesW`），因为 CFAPI 不提供通用本地创建/修改回调。
+   - 必须挂载 `crates/base/src/observer.rs::Observer`（Windows 下基于 `ReadDirectoryChangesW`），因为 CFAPI 不提供通用本地创建/修改回调。
    - 选择性同步排除判断一律使用 `!rules.excludes(rel_path)`，**严禁**在父目录上使用 `intersects`。
 4. **删除安全与冲突保护**
-   - 桌面双向常驻端接入 [`sync_decision`](../src/sync_decision.rs)。在每轮观察前调用 `Review::begin(state, observer)`，传入覆盖相同同步根的实时监听器。仅在驱动允许同步删除、监听连续且重新核实原始对象与范围后使用一次性删除事件。离线消失、重命名和同名重建都不得自动删除。等待时轮询 `requested()`，按完整的本地、远端及原基线身份提交 `file` 或 `missing`，通过 `summary` 收口。需要专属审核数据的驱动可组合 `Control<T>`，参考 [WPS](../src/wps/sync/conflict_review.rs)。
+   - 桌面双向常驻端接入 [`sync_decision`](../crates/base/src/sync_decision.rs)。在每轮观察前调用 `Review::begin(state, observer)`，传入覆盖相同同步根的实时监听器。仅在驱动允许同步删除、监听连续且重新核实原始对象与范围后使用一次性删除事件。离线消失、重命名和同名重建都不得自动删除。等待时轮询 `requested()`，按完整的本地、远端及原基线身份提交 `file` 或 `missing`，通过 `summary` 收口。需要专属审核数据的驱动可组合 `Control<T>`，参考 [WPS](../src/wps/sync/conflict_review.rs)。
    - 桌面入口统一复用处理清单和现代交互式通知。通知必须携带可直接完成的动作，禁止经典气泡。删除按钮动态显示可处理的数量，受保护的行只影响自己。
    - 对未确认项保留基线、跳过受保护子树，允许无关项目继续。选择后以本轮新快照核对，并沿用驱动原来的写前校验、日志和回读。缺少条件写或不可核实目录范围时收窄选项。不得将超时、字节相同、旧通知或文本日志当成授权。[协议](desktop-ipc.md#shared-desktop-decisions) · [支持范围及新增用例](SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办)
    - 双向同步遇到基线存在但单侧/双侧缺失的条目时，**必须**调用 `classify_missing_side(had_baseline, has_local, has_remote, is_dir, is_empty_dir, policy)`：
@@ -145,7 +145,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 ### Rust 核心与协议
 - [ ] 使用本地 loopback mock（不依赖外网真实账号）覆盖：首次同步、增量上传/下载、冲突保留、重命名、限流 `Retry-After` 退避、断连重试。
 - [ ] 覆盖三向删除安全：`classify_missing_side` 禁止默认复活已删文件、双侧均删时清理陈旧基线、非空目录拒绝递归删除。
-- [ ] `src/workspace_paths.rs` 路径校验已接入，拒绝 `root == state`、嵌套路径及非法内部路径。
+- [ ] `crates/base/src/workspace_paths.rs` 路径校验已接入，拒绝 `root == state`、嵌套路径及非法内部路径。
 - [ ] `crates/base/src/sync_protocol.rs` `CSAE` v1 二进制事件帧（含断管不回退 `stdout`）与独立 CLI 输出均通过单测，`Activity` 包含 `kind: "file" | "dir"`，`stderr` 无协议事件混入。
 - [ ] `cloudsync storage-test`（只读与 `--write`）与 `cloudsync storage-usage`（诚实 `None` 配额）通过验证。
 - [ ] 所有凭据均通过环境变量引用 + `Zeroizing` 处理，日志与配置文件零明文泄露。
