@@ -1080,6 +1080,61 @@ fn native_existing_download_newer_remote_holds_receipt_but_healthy_sibling_uploa
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn native_existing_download_busy_projection_keeps_receipt_and_healthy_sibling()->Result<()>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
+    use cloudsync_base::owned_workspace_state::open_owned_workspace_state;
+    let f=Fixture::new();let path="busy-projection.bin";
+    f.drive().insert("busy-projection",ROOT,path,Some(b"original"));
+    f.pass(false,false)?;
+    f.drive().edit("busy-projection",b"confirmed downloaded version");
+    let scope=Scope{root_id:ROOT.into(),drive_id:None};
+    {
+        let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+        let index=super::index::Index::open(&w,&scope,ACCOUNT)?;
+        let binding=index.native_replacement_scope(&w)?;
+        let old=w.inspect(path,None,true)?;let prior=index.native_prior_raw(path)?.unwrap();
+        let item=f.client.get("busy-projection")?;
+        let(received,_,_,_)=super::native_replace::receive_existing(&f.client,&w,&scope,&binding,
+            path,&old,&item,Some(&prior),None,None,&||{
+                ensure!(f.client.get("busy-projection")?.same(&item),"fixture selected version changed");
+                ensure!(f.client.children(&scope,ROOT)?.iter().filter(|r|r.name==path&&r.same(&item)).count()==1,
+                    "fixture actual selected listing changed");
+                Ok(())
+            })?;
+        assert!(matches!(received,super::native_replace::Received::Pending(_)));
+    }
+    // Actual NTFS share violation at the short phase7 no-write fence:
+    // ordinary scans can still share this handle; projection cannot.
+    let held=fs::OpenOptions::new().write(true)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE).open(f.root.join(path))?;
+    fs::write(f.root.join("healthy-busy.bin"),b"independent sibling")?;
+    let(calls,writes)={let d=f.drive();(d.media_calls,d.writes)};
+    let error=f.pass(false,false).expect_err("busy native receipt must remain held");
+    assert!(error.is::<cloudsync_base::native_replacement_journal::PendingReplacementOverlap>(),"{error:#}");
+    {
+        let d=f.drive();
+        assert_eq!(d.media_calls,calls,"busy positive receipt must not replay download");
+        assert_eq!(d.writes,writes+1,"independent healthy sibling must still commit");
+        assert_eq!(d.content[&d.id("healthy-busy.bin")],b"independent sibling");
+    }
+    assert_eq!(fs::read(f.root.join(path))?,b"confirmed downloaded version");
+    {
+        let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+        let conn=open_owned_workspace_state(&w,false)?.unwrap();
+        assert_eq!(conn.query_row("SELECT phase FROM native_replacement_intent WHERE target=?1",[path],|r|r.get::<_,i64>(0))?,7);
+    }
+    drop(held);
+    f.pass(false,false)?;
+    assert_eq!(f.drive().media_calls,calls,"released exact receipt settles without payload replay");
+    let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+    let conn=open_owned_workspace_state(&w,false)?.unwrap();
+    assert_eq!(conn.query_row("SELECT phase FROM native_replacement_intent WHERE target=?1",[path],|r|r.get::<_,i64>(0))?,8);
+    Ok(())
+}
+
 #[test]
 fn multipart_local_digest_failure_preserves_typed_deferred_across_redaction() -> Result<()> {
     let f = Fixture::new();

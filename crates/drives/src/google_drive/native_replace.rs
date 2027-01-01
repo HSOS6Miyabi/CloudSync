@@ -11,6 +11,16 @@ use cloudsync_base::{
     transfer::FileProgress,
 };
 use serde_json::{json,Value};
+use cloudsync_base::upload_source::UploadSourceError;
+/// Only a positively classified file-local sharing violation may become a
+/// pending native HOLD; unknown identity, malformed authority or generic
+/// IO is never inferred recoverable from an error string.
+fn file_busy(e:&anyhow::Error)->bool{
+    matches!(e.downcast_ref::<UploadSourceError>(),Some(UploadSourceError::Busy))
+}
+fn stale_selected(e:&anyhow::Error)->bool{
+    e.is::<super::sync::SelectedChildVersionChanged>()
+}
 
 fn basis(scope:&Scope,item:&Item,prior:Option<&str>,old:&Entry)->Value{
     json!({"driver":"google-drive","scope":scope,"item":item,"prior":prior,"old":old})
@@ -36,17 +46,28 @@ impl PendingDownload{
     /// projection and the final old/new native proofs are both verified.
     pub(super) fn project(self,w:&Workspace,index:&Index,scope:&Scope,item:&Item,
         verify_remote:&impl Fn()->Result<()>)->Result<Entry>{
+        self.project_inner(w,index,scope,item,verify_remote,false)?.context("Drive native projection unexpectedly held")
+    }
+    fn project_inner(self,w:&Workspace,index:&Index,scope:&Scope,item:&Item,
+        verify_remote:&impl Fn()->Result<()>,startup_recovery:bool)->Result<Option<Entry>>{
         ensure!(index.native_replacement_scope(w)?==self.scope,"Drive native projection owner differs");
         let(saved,prior,_)=decode_basis(scope,&self.basis)?;
         ensure!(saved.same(item),"Drive native projection remote basis differs");
-        verify_remote()?;
+        if let Err(e)=verify_remote(){
+            if startup_recovery&&stale_selected(&e){return Ok(None);}
+            return Err(e)
+        }
         let conn=open_owned_workspace_state(w,false)?.context("Drive native state unavailable")?;
         let mut journal=ReplacementJournal::open_existing_module(conn,&self.scope)?.context("Drive native journal missing")?;
         let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&self.op,&self.target)?;
         ensure!(record.phase==Phase::Committed,"Drive native download not committed");
         let receipt=record.receipt.context("Drive native receipt missing")?;
         let owner=||w.require_exclusive_owner();
-        let held=record.intent.hold_download_projection(&receipt,w,&self.basis,&owner)?;
+        let held=match record.intent.hold_download_projection(&receipt,w,&self.basis,&owner){
+            Ok(held)=>held,
+            Err(e) if startup_recovery&&file_busy(&e)=>return Ok(None),
+            Err(e)=>return Err(e),
+        };
         let expected_size:u64=item.size.as_deref().context("Drive remote stored size missing")?.parse()?;
         ensure!(held.metadata().stored_bytes()==expected_size,"Drive native remote stored extent differs");
         let local=held.current().clone();
@@ -54,7 +75,7 @@ impl PendingDownload{
         let row=Record{local:local.clone(),remote:item.clone(),stored_codec};
         let digest=index.commit_native_projection(&self.target,prior.as_deref(),&row)?;
         journal.projected(&self.op,&receipt,&digest)?;
-        Ok(local)
+        Ok(Some(local))
     }
 }
 
@@ -147,15 +168,21 @@ pub(super) fn recover_one(w:&Workspace,index:&Index,scope:&Scope,op:&str,target:
         ensure!(index.native_prior_raw(target)?.as_deref()==prior.as_deref(),
             "Drive recovered native old baseline differs; retain");
     }
-    verify_remote(target,&item)?;
+    if let Err(e)=verify_remote(target,&item){
+        if stale_selected(&e){return Ok(None);}
+        return Err(e)
+    }
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
     let owner=||w.require_exclusive_owner();
     if record.phase!=Phase::Committed{
-        record.intent.recover(&mut journal,&owner,&mut |_|Ok(()))?;
+        if let Err(e)=record.intent.recover(&mut journal,&owner,&mut |_|Ok(())){
+            if file_busy(&e){return Ok(None);}
+            return Err(e)
+        }
     }
     drop(journal);
     let pending=PendingDownload{scope:scope_binding,op:op.into(),target:target.into(),basis:remote};
-    pending.project(w,index,scope,&item,&||verify_remote(target,&item)).map(Some)
+    pending.project_inner(w,index,scope,&item,&||verify_remote(target,&item),true)
 }
 
 /// Actual scoped pending census; aliases are metadata retained in the exact

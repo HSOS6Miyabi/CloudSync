@@ -309,8 +309,9 @@ pub(super) fn sync_with_review_and_transforms_mode(
             if active.phase>=0&&remote.get(&active.target).is_some_and(|item|item.same(&active.item)){
                 let recovered=super::native_replace::recover_one(w,&index,scope,&active.op,&active.target,
                     &|path,item|view.check_child(path,Some(item)).map(|_|()))?;
-                ensure!(recovered.is_some(),"Drive sealed native replacement recovery did not settle");
-                continue
+                if recovered.is_some(){continue;}
+                // Exact scoped native/file-local Busy or selected revision
+                // changed after inventory. Keep its actual aliases held.
             }
             native_held_paths.insert(active.target);
             native_old_keys.insert(active.old_key);
@@ -797,6 +798,18 @@ fn scan_with_native(w: &Workspace,native_scope:Option<&str>) -> Result<(Entries,
     Ok((entries, deferred))
 }
 
+/// Terminal, authenticated parent inventory contains the exact selected
+/// child identity/name but a different version. This is a scoped stale
+/// revision, never proof of a missing object or a provider-wide outage.
+#[derive(Debug)]
+pub(super) struct SelectedChildVersionChanged;
+impl std::fmt::Display for SelectedChildVersionChanged{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str("Google Drive path changed during sync")
+    }
+}
+impl std::error::Error for SelectedChildVersionChanged{}
+
 struct RemoteView<'a>{
     client:&'a Client,
     scope:&'a Scope,
@@ -855,6 +868,12 @@ impl RemoteView<'_>{
         // x.exe.csy and the encoded x.exe may coexist as distinct siblings.
         for child in self.client.children(self.scope, &parent)? {
             if child.name.to_lowercase() == folded {
+                if expected.is_some_and(|item|child.id==item.id&&child.name==item.name
+                    &&child.parents==item.parents&&child.drive_id==item.drive_id
+                    &&child.mime_type==item.mime_type&&!child.trashed&&!item.trashed
+                    &&child.version!=item.version){
+                    return Err(SelectedChildVersionChanged.into());
+                }
                 ensure!(expected.is_some_and(|item| child.same(item)),
                     "Google Drive path changed during sync");
                 matched = true;
