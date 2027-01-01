@@ -1937,9 +1937,16 @@ fn save_workspace_explorer_state(
     if let Some(request) = desktop {
         validate_desktop_edit(request, &storage_binding, cur_v1, &next_v1, cur_v2, &next_v2)?;
     }
+    // No provider-scoped, no-clobber native history move qualification is
+    // wired yet. Desired false stays compatible; do not silently enable a
+    // policy that would fall through to destructive ordinary overwrite.
+    ensure!(!next_v1.history_enabled(),"remote history activation requires qualified native move and owned history root");
     let policy_changed = cur_v1.default_effective() != next_v1.default_effective()
         || cur_v1.rules() != next_v1.rules()
-        || cur_v1.levels != next_v1.levels;
+        || cur_v1.levels != next_v1.levels
+        || cur_v1.history_enabled()!=next_v1.history_enabled()
+        || cur_v1.history_max_versions()!=next_v1.history_max_versions()
+        || cur_v1.history_strategy()!=next_v1.history_strategy();
     let next_v1_rev = if cur_v1.revision() == 0 || policy_changed {
         cur_v1
             .revision()
@@ -1957,6 +1964,9 @@ fn save_workspace_explorer_state(
             saved_v1.level_only_since = cur_v1.level_only_since;
         } else if cur_v1.levels != saved_v1.levels
             && cur_v1.default_effective() == saved_v1.default_effective()
+            && cur_v1.history_enabled()==saved_v1.history_enabled()
+            && cur_v1.history_max_versions()==saved_v1.history_max_versions()
+            && cur_v1.history_strategy()==saved_v1.history_strategy()
             && cur_v1.rules().iter().filter(active).eq(saved_v1.rules().iter().filter(active))
         {
             saved_v1.level_only_since = Some(cur_v1.level_only_since.unwrap_or(cur_v1.revision()));
