@@ -53,6 +53,7 @@
                 'remote_store::remote_store_parts::tests::local_direct_held_source_512mib_no_input_spool'
                 'server::server_single_stage::tests::v2_move_real_512mib_same_inode_no_second_stage'
                 'server::server_v2_fresh_create_512mib_exact_quota_same_inode'
+                'native_replacement::same_parent_replacement_tests::native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode'
                 'transform::pair_replay_no_spool_tests::actual_512mib_compatible_crypt_gzip_replay'
                 'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
             )
