@@ -4414,11 +4414,15 @@ impl WpsClient {
         Ok(value)
     }
     fn observe_commit_metadata_with_timeout(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration)->Result<CommitMetadataObservation>{
+        self.observe_commit_metadata_and_listing(group_id,file_id,scope_parent,timeout,false).map(|(meta,_)|meta)
+    }
+    fn observe_commit_metadata_and_listing(&self,group_id:i64,file_id:i64,scope_parent:Option<i64>,timeout:Duration,require_listing:bool)->Result<(CommitMetadataObservation,Option<String>)>{
         ensure!(group_id>0&&file_id>0&&scope_parent.is_none_or(|p|p>=0)&&!timeout.is_zero(),"WPS stable identity unavailable");
         let deadline=Instant::now().checked_add(timeout).context("WPS metadata deadline unavailable")?;
         let raw=self.commit_readonly_json(&format!("/api/v5/files/{file_id}/metadata"),&[("include".into(),"group".into())],timeout)?;
         let mut meta=decode_commit_metadata_exact(&raw,group_id,file_id)?;
-        if needs_commit_listing(&meta) {
+        let mut listing_sha=None;
+        if require_listing || needs_commit_listing(&meta) {
             // The requested parent selects a GET only. A missing parent must
             // be proved by the listing itself, including for a team root (0).
             let parent=scope_parent.or(meta.parent_id).context("WPS commit parent unavailable")?;
@@ -4434,9 +4438,29 @@ impl WpsClient {
                     None=>break,
                 }
             }
-            corroborate_commit_live(&mut meta,&collector.finish()?)?;
+            let listing=collector.finish()?;
+            if needs_commit_listing(&meta){corroborate_commit_live(&mut meta,&listing)?;}
+            if require_listing{
+                // This is the actual terminal parent listing, not a value
+                // filled by metadata. An absent SHA mandates independent
+                // upload readback even when the metadata itself has one.
+                let row=listing.files.iter().find(|r|r.id==meta.file_id)
+                    .context("WPS committed item missing from live listing")?;
+                ensure!(listing.group_id==meta.group_id&&Some(listing.parent_id)==meta.parent_id
+                    &&listing.files.iter().filter(|r|r.id==meta.file_id||r.fname==row.fname).count()==1
+                    &&row.id==meta.file_id&&row.groupid==meta.group_id&&Some(row.parentid)==meta.parent_id
+                    &&row.fver==meta.version&&meta.name.as_deref()==Some(row.fname.as_str())
+                    &&row.ftype=="file"&&meta.kind.as_deref()==Some("file")&&!row.deleted&&meta.deleted==Some(false)
+                    &&u64::try_from(row.fsize).ok()==meta.size&&row.mtime>0&&Some(row.mtime)==meta.mtime,
+                    "WPS committed item exact listing differs");
+                let valid_sha=|sha:&str|sha.len()==40&&sha.bytes().all(|c|c.is_ascii_hexdigit());
+                ensure!(row.fsha.is_empty()||(valid_sha(&row.fsha)
+                    &&meta.sha1.as_deref().is_none_or(|s|s.is_empty()||s.eq_ignore_ascii_case(&row.fsha))),
+                    "WPS committed item listing checksum contradicts metadata");
+                listing_sha=(!row.fsha.is_empty()).then(||row.fsha.clone());
+            }
         }
-        Ok(meta)
+        Ok((meta,listing_sha))
     }
     pub fn observe_commit_metadata_exact(&self,group_id:i64,file_id:i64)->Result<CommitMetadataObservation>{
         self.observe_commit_metadata_with_timeout(group_id,file_id,None,Duration::from_secs(90))
@@ -4445,6 +4469,12 @@ impl WpsClient {
     /// for the metadata request and all corroborating directory pages.
     pub fn observe_upload_metadata_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{
         self.observe_commit_metadata_with_timeout(group_id,file_id,Some(parent_id),timeout)
+    }
+    /// Qualify a new positive upload using its exact metadata and the actual
+    /// terminal selected parent listing in the same deadline. The returned
+    /// optional SHA is solely the listing's evidence, never metadata fill-in.
+    pub fn observe_upload_metadata_with_parent_checksum_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<(CommitMetadataObservation,Option<String>)>{
+        self.observe_commit_metadata_and_listing(group_id,file_id,Some(parent_id),timeout,true)
     }
     /// Verify WPS SHA-1 and the local BLAKE3 identity during the same bounded read.
     pub fn readback_commit_exact(&self,expected:&CommitMetadataObservation,work:&Path,expected_sha1:&str,expected_blake3:&str,budget:CommitReadbackBudget)->Result<CommitReadback>{

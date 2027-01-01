@@ -5479,10 +5479,13 @@ impl WpsSync {
         let deadline=Instant::now()+Duration::from_secs(30);
         let (current,needs_readback)=loop{
             let remaining=deadline.saturating_duration_since(Instant::now());
-            let observed=self.client.observe_upload_metadata_exact(group,parent,hint.file_id,remaining);
-            match observed.and_then(|meta|{
+            let observed=self.client.observe_upload_metadata_with_parent_checksum_exact(group,parent,hint.file_id,remaining);
+            match observed.and_then(|(meta,listing_sha)|{
                 let rb=current_upload_metadata_matches(hint,&meta,group,parent,name,stored_size,stored_sha1,expected)?;
-                Ok((meta,rb))
+                if let Some(sha)=listing_sha.as_deref(){
+                    ensure!(sha.eq_ignore_ascii_case(stored_sha1),"WPS positive upload listing checksum differs");
+                }
+                Ok((meta,rb||listing_sha.is_none()))
             }){
                 Ok(result)=>break result,
                 Err(error)=>{
@@ -7983,11 +7986,17 @@ impl WpsSync {
                     let file_failure=unchanged_upload_path.is_some() && self.seed_only_scope.is_none()
                         && (held_upload || wps365_sdk::client::is_unpublished_upload_error(&error))
                         && !wps365_sdk::client::is_auth_error(&error);
-                    let isolatable_item_error=is_file_transfer_action && self.seed_only_scope.is_none()
+                    // OwnUploadKept is raised by a qualified conflict as
+                    // well as a direct download. It is already a typed
+                    // per-file retention decision, not a namespace failure.
+                    // Ordinary independent siblings must continue; later
+                    // destructive/topology work remains barred by failed.
+                    let isolatable_item_error=self.seed_only_scope.is_none()
                         && !held_upload
                         && !wps365_sdk::client::is_auth_error(&error)
-                        && (own_upload_kept || (is_permanent || is_transient_local_race(&error))
-                            && isolated_file_errors < MAX_ISOLATED_FILE_ERRORS);
+                        && (own_upload_kept || (is_file_transfer_action
+                            && (is_permanent || is_transient_local_race(&error))
+                            && isolated_file_errors < MAX_ISOLATED_FILE_ERRORS));
                     if isolatable_item_error && !own_upload_kept {
                         isolated_file_errors += 1;
                     }
