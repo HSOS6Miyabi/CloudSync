@@ -1,3 +1,4 @@
+use cloudsync::remote_store::OpenStore;
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(target_feature = "avx2")))]
 compile_error!("CloudSync x64 requires AVX2. Build from the workspace without overriding .cargo/config.toml rustflags.");
 

@@ -2922,6 +2922,7 @@ fn load_readonly_catalog_entries(state_dir: &Path) -> Result<(BTreeMap<String, C
 
 #[cfg(test)]
 mod tests {
+    use crate::remote_store::OpenStore;
     use super::*;
     use crate::direct_s3_host_catalog_contract::HostSnapshot;
     use wps365_sdk::transform::NameEncryptionMode;

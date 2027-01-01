@@ -94,6 +94,7 @@ mod key_backup;
 pub mod range_tree;
 
 pub mod remote_store;
+pub(crate) mod storage_config;
 pub mod db_recovery;
 mod ssh_io;
 pub mod onedrive;

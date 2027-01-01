@@ -2,6 +2,7 @@
 //! pause/resume, crash journal recovery, and Local baseline + external protocol
 //! universal acceptance test entry.
 
+use cloudsync::remote_store::OpenStore;
 #[path = "w29_direct_support/mod.rs"]
 mod w29_direct_support;
 

@@ -1,5 +1,6 @@
 /* Explicit live qualification for the first owned local S3 fixture only.
    No ordinary sync activation, no fallback, no deletion/replay. */
+use crate::remote_store::OpenDirectStore;
 use super::*;
 use crate::allow_roots::Binding;
 use crate::remote_store::{Store,s3_data_pack_scope::Condition,direct_s3_pack_split::{s3_active_qualification_put_once,s3_active_qualification_get_full_once,s3_active_qualification_get_range_206_once,ConditionalPutOutcome,ConditionalReadError}};

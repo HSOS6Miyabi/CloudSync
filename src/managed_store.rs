@@ -84,6 +84,7 @@ impl ObjectStore for StoreProvider{
  }
 }
 #[cfg(test)]mod tests{
+ use crate::remote_store::OpenStore;
  use super::*;
  use crate::{ordinary_file::{StagingArea,coordinated},sync_coordinator::{Coordinator,ScopeAuthority}};
  struct Permit;

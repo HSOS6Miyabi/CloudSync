@@ -85,6 +85,7 @@ impl RemoteExecutor{
  }
 }
 #[cfg(test)]mod tests{
+ use crate::remote_store::OpenStore;
  use super::*;use crate::sync_coordinator::{CatalogAuthority,CatalogPager,DirectoryRequest,TypedPager,TypedEntry,ProviderVerifier};
  struct Permit;impl ScopeAuthority for Permit{fn permits(&self,s:&str,o:&str,_:Option<&str>,p:Option<&str>,_:&str)->bool{s=="tree"&&matches!(o,"A"|"B")&&p.is_none_or(|x|x.starts_with("selected/"))}}impl CatalogAuthority for Permit{fn policy_revision(&self,s:&str,o:&str)->Option<u64>{self.permits(s,o,None,None,"catalog").then_some(1)}}
  fn contract(store:Store,base:&Path){

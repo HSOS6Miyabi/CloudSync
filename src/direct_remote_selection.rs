@@ -2,6 +2,7 @@
 //! pagination (`continuation`), and revision-checked policy editor across
 //! Local, S3, WebDAV, and SFTP destinations (merging local + remote folders).
 
+use crate::remote_store::OpenDirectStore;
 use crate::allow_roots::{Binding, LocalPolicyStore, Outcome, Policy, Proposal, Selection};
 use crate::model::{self, Workspace};
 use crate::remote_store::{Config, Store};

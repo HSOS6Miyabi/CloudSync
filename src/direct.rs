@@ -1,4 +1,5 @@
 //! Client-owned, one-way file synchronization with sharded remote SQLite indexes.
+use crate::remote_store::OpenDirectStore;
 use crate::{clientdb,exclusions::Rules,index::Index,journal,model::{self,Entry,Workspace},observer::Scan,remote_store::{Config,Stat,Store},sync_protocol::{self,ItemKind},sync_runtime::ControlFiles};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,Connection,OptionalExtension};
@@ -1844,6 +1845,7 @@ impl Direct{
 }
 #[cfg(test)]
 mod tests{
+    use crate::remote_store::OpenDirectStore;
     #[test]
     fn direct_directory_protection_projection_matches_live_point_queries_and_rollback()->anyhow::Result<()>{
         use super::{DIRECT_DIRECTORY_PLAN_QUERY,DIRECT_PROTECTED_PATH_QUERY};

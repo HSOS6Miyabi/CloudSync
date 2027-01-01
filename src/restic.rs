@@ -1,4 +1,5 @@
 //! Native encrypted, deduplicated Restic repository operations.
+use crate::remote_store::OpenStore;
 use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Store},snapshot_policy::{Pending,Policy}};
 use crate::repository_reference::valid_repository_path;
 pub use crate::repository_reference::{FileVersion,Reference};
@@ -1087,6 +1088,7 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
 
 #[cfg(test)]
 mod tests{
+    use crate::remote_store::OpenStore;
     use super::*;
     #[cfg(windows)]
     #[test]

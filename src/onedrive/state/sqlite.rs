@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{BufReader, ErrorKind}, path::Path};
 
-pub(super) const DB: &str = "onedrive-v2.sqlite";
+pub(super) const DB: &str = crate::storage_config::ONEDRIVE_INDEX_NAME;
 pub(super) const MIGRATION: &str = ".onedrive-v1-stage-sqlite-migration-";
 const SCHEMA: &str = "
 CREATE TABLE authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding TEXT NOT NULL,

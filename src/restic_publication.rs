@@ -77,6 +77,7 @@ pub fn recover(w:&Workspace,config:&Config,label:&str,session:&SharedSession)->R
 
 #[cfg(test)]
 mod tests{
+    use crate::remote_store::OpenStore;
     use super::*;
     #[test]
     fn snapshot_publication_recovers_without_repeating_state_changes(){

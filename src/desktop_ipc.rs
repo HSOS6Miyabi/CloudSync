@@ -45,6 +45,7 @@
 //! are stripped from the server environment and never persisted on the server;
 //! any per-request transient secret is wrapped in `Zeroizing` and wiped on drop.
 
+use crate::remote_store::OpenStore;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};

@@ -1,3 +1,4 @@
+use crate::remote_store::OpenStore;
 use super::*;
 
 /// Persistent remote access records coordinate readers with destructive
@@ -58,6 +59,7 @@ pub fn unlock(config:&Config,all_clients_stopped:bool)->Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::remote_store::OpenStore;
     use super::*;
     const READER:&str="cloudsync/readers/0123456789abcdef0123456789abcdef.json";
     const STAGE:&str="cloudsync/readers/.cloudsync-upload-abcdef0123456789abcdef0123456789";

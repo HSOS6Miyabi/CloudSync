@@ -23,6 +23,7 @@
 
 #![cfg(windows)]
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::Body,

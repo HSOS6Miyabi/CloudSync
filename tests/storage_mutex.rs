@@ -1,3 +1,4 @@
+use cloudsync::remote_store::OpenStore;
 use cloudsync::remote_store::Config;
 use std::sync::{Arc,Barrier,atomic::{AtomicUsize,Ordering}};
 

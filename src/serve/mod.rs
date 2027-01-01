@@ -1,6 +1,7 @@
 //! A standalone HTTP gateway over the same storage drivers as Desktop,
 //! with optional preprocessing, streaming ZIP, revocable shares, inline
 //! preview/editing, search, thumbnails, and quota/info reporting.
+use crate::remote_store::OpenStore;
 mod backend;
 mod browser;
 mod dav;

@@ -156,6 +156,7 @@ pub(crate) fn restore(codec:&Codec,backend:&impl Backend,operation:&str,authoriz
 
 
 #[cfg(test)]mod mature_sftp_tests{
+ use crate::remote_store::OpenDirectStore;
  use super::*;
  use crate::remote_store::{Config,Store};
  use std::{path::PathBuf,cell::Cell};

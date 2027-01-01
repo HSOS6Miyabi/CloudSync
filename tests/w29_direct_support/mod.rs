@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::{bail, ensure, Context, Result};
 use cloudsync::model;
 use cloudsync::remote_store::{Config, Store};
