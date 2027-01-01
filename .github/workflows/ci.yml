@@ -67,22 +67,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-deps
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: check
+          args: --check --tests --features=
+          writer: 'true'
       - run: cargo check --locked --all-targets
   core:
     needs: [source-policy, compile-check]
     strategy:
       fail-fast: true
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+          args: --tests --features=
+          writer: 'true'
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
       - name: Compile all core test targets
@@ -97,6 +103,18 @@ jobs:
       - name: Core tests except separately gated owned fixtures
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core
+      # Uses real Registry::register instead of malformed Native CLI startup.
+      - name: Verify legitimate pre-open registrations retain and retire actual local data
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
+      - name: Run the scale tests at a small size
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Linux' }}
+        run: cargo test --locked --test scale --test client_scale -- --ignored --nocapture
+        env:
+          CLOUDSYNC_BENCH_RECORDS: '20000'
+          CLOUDSYNC_BENCH_FILES: '5000'
+          CLOUDSYNC_CLIENT_BENCH_FILES: '2000'
       - name: Verify owned fixtures with explicit USN-off
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         shell: pwsh
@@ -130,24 +148,27 @@ jobs:
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
       - name: Verify standalone WPS SDK state and one-attempt deletion
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: |
           cargo test --locked -p wps365-sdk --lib --features owned-wps-loopback-fixture sync:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --features owned-wps-loopback-fixture --test wps_mock -- sdk_syncer_ wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete --test-threads=1
       - name: Verify local recycle journal guards without invoking the Windows Shell
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: cargo test --locked --features owned-wps-recycle-fixture --lib recycle
-      - if: runner.os == 'Windows'
-        run: cargo test --test sync cloud_filter -- --nocapture
+      # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
+      - name: Verify native Cloud Filter synchronization
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        run: cargo test --locked --test sync cloud_filter -- --nocapture --test-threads=1
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
+          CLOUDSYNC_EXPLORER_TEST: ${{ runner.arch == 'ARM64' && '1' || '0' }}
       - name: Verify Restic Hydration on native Windows Cloud Files
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify WPS detach ownership, offline retries and request handling
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: cargo test --locked --test wps_cloud_files detach -- --nocapture --test-threads=1
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
@@ -156,13 +177,36 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
-      - if: runner.os == 'Windows'
+      - name: Verify NTFS journal replay with volume access
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: |
-          cargo test journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
+          cargo test --locked --lib journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --test sync ntfs_usn_ -- --nocapture
+          cargo test --locked --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
+      - name: Verify NTFS journal replay with limited access
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'ARM64' }}
+        run: cargo test --locked --test sync ntfs_usn_ -- --nocapture
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
+          CLOUDSYNC_USN_ACCESS: limited
+      - name: Verify native Windows 11 Explorer menu and availability status
+        id: explorer
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'ARM64' }}
+        shell: powershell
+        env:
+          OBSERVE_STATUS: ${{ inputs.observe_explorer_status }}
+        run: |
+          cargo build --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe -VerifyNativeStatusRefresh:($env:OBSERVE_STATUS -eq 'true')
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.explorer.outcome != 'skipped' }}
+        with:
+          name: cloudsync-explorer-windows11-arm64
+          path: dist/explorer-review/
+          if-no-files-found: warn
   linux-release:
     needs: [source-policy, compile-check]
     runs-on: ubuntu-latest
@@ -170,9 +214,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # A signed release is built without restored artifacts.
+      - uses: ./.github/actions/rust-deps
+        if: ${{ !inputs.sign_release }}
         with:
-          key: release
+          key: release-h3
+          args: --profile release --features webdav-http3
+          writer: 'true'
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities
@@ -194,9 +242,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # A signed release is built without restored artifacts.
+      - uses: ./.github/actions/rust-deps
+        if: ${{ !inputs.sign_release }}
         with:
-          key: release
+          key: release-h3
+          args: --profile release --features webdav-http3
+          writer: 'true'
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities
@@ -206,67 +258,6 @@ jobs:
           name: cloudsync-core-macos-latest
           path: target/release/cloudsync
           if-no-files-found: error
-  arm64-core:
-    needs: [source-policy, compile-check]
-    runs-on: windows-11-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-pc-windows-msvc-tests
-      # Later steps only run what this step built. When it fails they are skipped,
-      # so the compiler error is the one failure to read.
-      - name: Compile all core test targets
-        id: compile
-        run: cargo test --locked --target aarch64-pc-windows-msvc --all-targets --no-run
-      - name: Qualify Cloud Filter absence on hosted ARM64 core retirement volumes
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
-      # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
-      # here run one by one below, including when the other tests fail.
-      - name: Core tests except separately gated owned fixtures
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Core
-      - name: Verify owned fixtures with explicit USN-off
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite usn-off
-      - name: Verify exact owned WPS private child, history and recovery
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-private
-      - name: Verify exact owned preview plaintext and WPS upload archive
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite preview-archive
-      - name: Collect owned current-user creation diagnostic (not business acceptance)
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
-        shell: pwsh
-        run: ./tests/hosted-owner-diagnostic.ps1
-      - name: Verify exact owned storage quota restore fixture
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite storage-quota
-      - name: Verify four exact owned native transport fixtures
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite native-transport
-      - name: Verify exact owned storage history fixture with explicit USN-off
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite storage-history
-      - name: Verify exact owned WPS namespace rename and move
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.environment == 'github-hosted' }}
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
-      - run: cargo test --target aarch64-pc-windows-msvc --test sync cloud_filter -- --nocapture
-        env:
-          CLOUDSYNC_CFAPI_TEST: '1'
-          CLOUDSYNC_EXPLORER_TEST: '1'
   desktop:
     needs: [source-policy, compile-check]
     strategy:
@@ -288,17 +279,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      # A signed release is built without restored artifacts.
+      - uses: ./.github/actions/rust-deps
+        if: ${{ !inputs.sign_release }}
         with:
-          key: ${{ matrix.target }}
-      - uses: actions/cache@v4
+          key: release-h3
+          args: --profile release --features webdav-http3 --target ${{ matrix.target }}
+          writer: 'true'
+      - uses: ./.github/actions/configure-desktop
         with:
-          path: |
-            windows/.winapp
-            windows/build/winapp-tools
-          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
-      - name: Configure the desktop
-        run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
+          arch: ${{ matrix.cmake }}
+          cache: ${{ !inputs.sign_release }}
       - name: Build the desktop
         run: cmake --build windows/build --config Release --parallel
       - name: Verify x64 thumbnail SIMD parity and target baseline
@@ -358,9 +349,6 @@ jobs:
       - name: Reject renamed workspace and index descendants before Direct initialization
         shell: pwsh
         run: pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe -VerifyRenameOnly
-      - name: Qualify Cloud Filter absence on the desktop retirement volume
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite retirement-volume -Shipping -Target ${{ matrix.target }}
       - name: Verify isolated busy, idle, reuse and cleanup flows in both desktop languages
         shell: pwsh
         env:
@@ -377,11 +365,6 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
-      # Reuse the Release lib build of the volume qualification. This positive case
-      # uses real Registry::register instead of malformed Native CLI startup.
-      - name: Verify legitimate pre-open registrations retain and retire actual local data
-        shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement -Shipping -Target ${{ matrix.target }}
       - name: Verify malformed Native preflight and idle retirement with the paired CLI
         shell: pwsh
         run: |
@@ -474,74 +457,6 @@ jobs:
             dist/installer/CloudSync-Setup-*.exe
             dist/installer/CloudSync-Setup-*.exe.blake3
           if-no-files-found: error
-  ntfs-usn-arm64:
-    needs: [source-policy, compile-check]
-    runs-on: windows-11-arm
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-pc-windows-msvc-usn
-      - run: cargo test --test sync ntfs_usn_ -- --nocapture
-        env:
-          CLOUDSYNC_REQUIRE_USN_TEST: '1'
-          CLOUDSYNC_USN_ACCESS: limited
-  explorer:
-    needs: [source-policy, compile-check]
-    runs-on: windows-11-arm
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-pc-windows-msvc-explorer
-      - run: cargo test --test sync cloud_filter -- --nocapture --test-threads=1
-        env:
-          CLOUDSYNC_CFAPI_TEST: '1'
-          CLOUDSYNC_EXPLORER_TEST: '1'
-      - run: cargo build
-      - name: Verify native Windows 11 Explorer menu and availability status
-        id: explorer
-        shell: powershell
-        env:
-          OBSERVE_STATUS: ${{ inputs.observe_explorer_status }}
-        run: |
-          ./tests/windows-explorer.ps1 -Executable target/debug/cloudsync.exe -VerifyNativeStatusRefresh:($env:OBSERVE_STATUS -eq 'true')
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.explorer.outcome != 'skipped' }}
-        with:
-          name: cloudsync-explorer-windows11-arm64
-          path: dist/explorer-review/
-          if-no-files-found: warn
-  restic-cloud:
-    needs: [source-policy, compile-check]
-    runs-on: windows-11-arm
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: aarch64-pc-windows-msvc-explorer
-      - name: Compile the repository lifecycle tests
-        id: compile
-        run: cargo test --locked --target aarch64-pc-windows-msvc --lib --test restic_pause_reconnect --no-run
-      - name: Verify Restic Hydration on native Windows Cloud Files
-        shell: pwsh
-        run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
-      - name: Verify Restic Reconnect on native Windows Cloud Files
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        shell: pwsh
-        run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
   installer:
     needs: desktop
     strategy:
@@ -648,8 +563,30 @@ jobs:
           name: installer-smoke-evidence-${{ matrix.arch }}
           path: ${{ runner.temp }}/installer-smoke-evidence
           if-no-files-found: warn
+  storage-mutex-build:
+    needs: [source-policy, compile-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-deps
+        with:
+          key: dev
+          args: --tests --features=
+      - name: Build the lock exclusion test once for every protocol
+        run: |
+          set -o pipefail
+          exe=$(cargo test --locked --test storage_mutex --no-run --message-format=json-render-diagnostics |
+            jq -er 'select(.reason == "compiler-artifact" and .target.name == "storage_mutex") | .executable')
+          cp "$exe" storage_mutex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-mutex-test
+          path: storage_mutex
+          if-no-files-found: error
   storage-protocols:
-    needs: linux-release
+    needs: [linux-release, storage-mutex-build]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -662,41 +599,21 @@ jobs:
         with:
           name: cloudsync-core-ubuntu-latest
           path: target/release
-      - run: chmod +x target/release/cloudsync
+      - uses: actions/download-artifact@v4
+        with:
+          name: storage-mutex-test
+      - run: chmod +x target/release/cloudsync storage_mutex
       - run: |
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y rclone python3-venv
           python3 -m venv "$RUNNER_TEMP/protocol-tests"
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
-      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ${{ matrix.backend }}'
-  scale:
+      - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ./storage_mutex ${{ matrix.backend }}'
+  # A signed release must also pass the checks that other runs leave to the night.
+  nightly:
+    if: ${{ inputs.sign_release }}
     needs: [source-policy, compile-check]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --test scale --no-run
-      - name: Million-record index benchmark
-        run: /usr/bin/time -v cargo test --release --test scale million_record_streaming_index -- --ignored --nocapture
-      - name: Physical file-tree benchmark
-        env:
-          CLOUDSYNC_BENCH_FILES: '1000000'
-        run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture
-  client-scale:
-    needs: [source-policy, compile-check]
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --test client_scale --no-run
-      - name: Million-file client initial and incremental synchronization
-        env:
-          CLOUDSYNC_CLIENT_BENCH_FILES: '1000000'
-        run: /usr/bin/time -v cargo test --release --test client_scale million_file_client_initial_and_active_sync -- --ignored --nocapture
+    uses: ./.github/workflows/nightly.yml
   signed-update:
     needs: desktop
     runs-on: ubuntu-latest
@@ -711,7 +628,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [source-policy, core, arm64-core, linux-release, macos-release, desktop]
+    needs: [source-policy, core, linux-release, macos-release, desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

@@ -9,10 +9,11 @@
 param(
     [Parameter(Mandatory, ParameterSetName = 'Core')][switch]$Core,
     [Parameter(Mandatory, ParameterSetName = 'Suite')][string]$Suite,
-    # Defaults to the native triple on ARM64 runners, otherwise the Cargo host.
-    [string]$Target = ($IsWindows -and $env:RUNNER_ARCH -ceq 'ARM64' ? 'aarch64-pc-windows-msvc' : ''),
-    # Reuse the optimized build of the shipping agent.
+    # The optimized profile and features of the shipping agent, in the directory
+    # of its explicit target. Everything else uses the host build, so that one
+    # job never compiles the same crates into two directories.
     [Parameter(ParameterSetName = 'Suite')][switch]$Shipping,
+    [Parameter(ParameterSetName = 'Suite')][string]$Target,
     [switch]$List
 )
 $ErrorActionPreference = 'Stop'
@@ -70,7 +71,7 @@ function Test-FreshOwnerEvidence([string[]]$Output, [string]$Test) {
 function Invoke-ExactTest([hashtable]$Entry, [string]$Test) {
     if ($Entry.Runner) {
         $global:LASTEXITCODE = 0
-        try { & (Join-Path $PSScriptRoot $Entry.Runner) -Target $Target -Fixture $Test | Out-Host }
+        try { & (Join-Path $PSScriptRoot $Entry.Runner) -Fixture $Test | Out-Host }
         catch { return $_.Exception.Message }
         return
     }

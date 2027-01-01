@@ -1,0 +1,37 @@
+name: Configure the desktop build
+description: Run CMake for windows/ with the Windows App SDK restored from the cache.
+inputs:
+  arch:
+    description: CMake platform, x64 or ARM64
+    required: true
+  cache:
+    description: "'false' restores the SDK from its publisher, for signed builds."
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    # The SDK depends on the package list and the WinApp CLI release, not on the
+    # rest of CMakeLists.txt.
+    - id: key
+      shell: bash
+      run: |
+        cli=$(grep -o 'WinAppCli/releases/download/[^/]*' windows/CMakeLists.txt)
+        sdk=$(echo "$cli" | cat - windows/winapp.yaml | tr -d '\r' | sha256sum | cut -c1-16)
+        echo "value=windows-app-sdk-${{ inputs.arch }}-$sdk" >> "$GITHUB_OUTPUT"
+    - id: restore
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          windows/.winapp
+          windows/build/winapp-tools
+        key: ${{ steps.key.outputs.value }}
+    - shell: pwsh
+      run: cmake -S windows -B windows/build -A ${{ inputs.arch }}
+    - if: inputs.cache == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          windows/.winapp
+          windows/build/winapp-tools
+        key: ${{ steps.key.outputs.value }}

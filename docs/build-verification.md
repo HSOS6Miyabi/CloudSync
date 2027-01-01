@@ -14,10 +14,29 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 
 ## CI 结构与单独运行的用例
 
-- `tracked-sources` 最先运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。失败时其余构建不启动。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
-- `source-policy` 运行传输 I/O、经典通知和经典消息框三项静态检查，与桌面构建互不阻断。
+- 新推送会取消同一分支上尚未结束的旧运行。手动运行单独分组，签名发布不会被取消。
+- `tracked-sources`、`source-policy` 和 Linux 上的 `compile-check`（`cargo check --locked --all-targets`）是门禁，三项都通过后才启动各平台、桌面和打包任务。平台矩阵中一项失败，其余随即停止。
+- `tracked-sources` 运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
+- `source-policy` 运行传输 I/O、经典通知和经典消息框三项静态检查。
 - 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
 - 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core` 据此跳过，`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。加 `-List` 只输出名单，不运行测试。
+- `core` 在 Linux、macOS、Windows x64 和 Windows ARM64 上各编译一次，Cloud Filter、Explorer、USN、Restic 和退役卷检查都复用这次编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
+- `nightly.yml` 每晚运行百万级规模测试，以及退役卷夹具的 release 版本。签名发布会调用同一文件，全部通过后才能发布。
+
+### CI 缓存
+
+`.github/actions/rust-deps` 先恢复缓存，再用 `scripts/prewarm-deps.mjs` 补齐第三方依赖，最后才编译本仓库代码。依赖层一旦补齐，即使后面的编译或测试失败也会保存。依赖没有编译完时不保存，避免残缺缓存占住不可覆盖的键。
+
+| 键 | 内容 | 写入方 | 只读使用方 |
+|---|---|---|---|
+| `check` | `cargo check` 依赖，仅 Linux | `compile-check` | 无 |
+| `dev` | 开发和测试依赖，四个平台各一份 | `core` | `storage-mutex-build`、`arm64-cloud.yml`、`restic-interop.yml` |
+| `release-h3` | release 加 HTTP/3 依赖，四个平台各一份 | `linux-release`、`macos-release`、`desktop` | `nightly.yml` |
+| `windows-app-sdk-*` | WinApp CLI 与 Windows App SDK | 配置桌面的任务 | 同左 |
+
+- 实际的键还包含系统、CPU、工具链、编译变量、锁文件、清单和 `.cargo/config.toml` 的摘要。本仓库的 crate 和测试结果从不缓存。
+- 只有 main 写入，拉取请求只恢复。新增任务优先复用已有的键和参数，不要另建一份。
+- 签名发布的 `linux-release`、`macos-release` 和 `desktop` 不恢复任何缓存。
 - 检出换行由 `.gitattributes` 固定，PowerShell 脚本为 CRLF，其余文本为 LF。安装器脚本的长度和 BLAKE3 固定值按 CRLF 计算，不受本机 `core.autocrlf` 影响。
 
 ## Rust 第三方依赖预编译
@@ -32,7 +51,7 @@ cargo fast --target-dir target/candidate-02
 
 `cargo fast` 使用 `--locked --profile release-fast --features webdav-http3 --bins`。可执行文件分别放在各输出目录的 `release-fast` 下。它和 `cargo cached-build`、`cargo cached-test` 都把中间产物留在本工作区的 `target`，由 Cargo 根据源码、工具链、目标、特性和编译选项判断能否复用。保留该目录，清理候选包时只清理对应的输出目录。相同配置的并发构建可能等待同一把 Cargo 锁。要求完全隔离的任务继续用原生 `cargo build` 或 `cargo test` 和独立目录。
 
-其他配置按需选择一对命令。显式使用 `--target` 时两条命令都要带上相同的目标。预热支持 `--offline`、`-j` 和 `--json`，不带 HTTP/3 时传 `--features=`。
+其他配置按需选择一对命令。显式使用 `--target` 时两条命令都要带上相同的目标。预热支持 `--offline`、`-j` 和 `--json`，`--check` 为 `cargo check` 准备依赖，不带 HTTP/3 时传 `--features=`。
 
 ```powershell
 node scripts/prewarm-deps.mjs --profile dev

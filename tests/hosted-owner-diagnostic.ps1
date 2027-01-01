@@ -1,5 +1,5 @@
 # Collects fixed ownership booleans for files that the hosted user creates.
-# A diagnostic, not business acceptance. Used by both hosted Windows core jobs.
+# A diagnostic, not business acceptance. Used by the hosted Windows core jobs.
 $ErrorActionPreference = 'Stop'
 $env:CLOUDSYNC_OWN_OWNER_DIAGNOSTIC = '1'
 $env:CLOUDSYNC_USN_ACCESS = 'off'
@@ -7,11 +7,9 @@ if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hos
   throw 'Hosted Windows diagnostic scope not qualified'
 }
 $test = 'managed_local_security::platform::hosted_owner_diagnostic::hosted_created_fixture_owner_boolean_diagnostic'
-$target = @()
-if ($env:RUNNER_ARCH -ceq 'ARM64') { $target = @('--target','aarch64-pc-windows-msvc') }
-elseif ($env:RUNNER_ARCH -cne 'X64') { throw 'Unexpected diagnostic runner architecture' }
+if ($env:RUNNER_ARCH -cnotin 'X64','ARM64') { throw 'Unexpected diagnostic runner architecture' }
 $PSNativeCommandUseErrorActionPreference = $false
-$out = @(cargo test --locked @target --lib $test -- --ignored --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
+$out = @(cargo test --locked --lib $test -- --ignored --exact --nocapture --test-threads=1 2>&1 | ForEach-Object { $_.ToString() })
 $code = $LASTEXITCODE
 # Only fixed diagnostic booleans and count; never echo arbitrary
 # cargo/native error payload, user SIDs, ownership or ACL content.

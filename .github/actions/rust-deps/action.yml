@@ -1,0 +1,30 @@
+name: Rust dependencies
+description: >-
+  Restore the shared third-party layer and build what it lacks, before any
+  project crate is compiled. Jobs that name the same key and arguments share one entry.
+inputs:
+  key:
+    description: Shared cache key. One name per set of arguments.
+    required: true
+  args:
+    description: Arguments for scripts/prewarm-deps.mjs. They must match the build that follows.
+    required: true
+  writer:
+    description: "'true' in the one job that saves this key. Only main saves."
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    # The key also covers the OS, CPU, toolchain, compiler variables, lockfile,
+    # manifests and .cargo/config.toml. Project crates are never stored.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.key }}
+        save-if: ${{ inputs.writer == 'true' && github.ref == 'refs/heads/main' }}
+    - shell: bash
+      run: node scripts/prewarm-deps.mjs ${{ inputs.args }}
+    # An entry cannot be replaced, so a partial one would stay. rust-cache saves
+    # at the end of a failed job only with this variable: set it now that the
+    # layer is complete, whatever the project build does next.
+    - shell: bash
+      run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"

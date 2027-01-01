@@ -1,4 +1,4 @@
-param([ValidateSet('','aarch64-pc-windows-msvc')][string]$Target='',[string]$Fixture='')
+param([string]$Fixture='')
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Requires genuine disposable GitHub-hosted runner' }
 $suites=(Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'gated-fixtures.psd1')).Suites
@@ -52,9 +52,7 @@ Assert-OrdinaryAncestors $parent
 if(@(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Fixture parent not empty' }
 $test=$Fixture
 $binary=if($nativeTransport){'native_transport_receipt_candidate'}else{'storage'}
-$cargoArgs=@('test','--locked')
-if($Target) { $cargoArgs+=@('--target',$Target) }
-$cargoArgs+=@('--test',$binary,$test,'--','--exact','--nocapture','--test-threads=1')
+$cargoArgs=@('test','--locked','--test',$binary,$test,'--','--exact','--nocapture','--test-threads=1')
 $old=$env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT
 try {
     $env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT=$parent

@@ -25,13 +25,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: ./.github/actions/configure-desktop
         with:
-          path: |
-            windows/.winapp
-            windows/build/winapp-tools
-          key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
-      - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
+          arch: ${{ matrix.cmake }}
       - run: cmake --build windows/build --config Release --parallel
       - name: Exercise all synchronization modes and capture their settings
         id: screenshots

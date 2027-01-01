@@ -8,6 +8,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' }}
 permissions:
   contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
 jobs:
   source:
     runs-on: ubuntu-latest
@@ -42,9 +46,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-deps
         with:
-          key: ${{ matrix.target }}-explorer
+          key: dev
+          args: --tests --features=
       - name: Compile the lifecycle tests
         id: compile
         run: cargo test --locked --test sync --test shell_lifetime --no-run
