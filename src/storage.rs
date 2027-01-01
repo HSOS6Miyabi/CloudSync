@@ -397,6 +397,8 @@ pub fn check_live(db:&Index,policy:&Policy,removed:u64,added:u64)->Result<()>{
     Ok(())
 }
 fn stage_name(name:&str)->bool{
+    // An interrupted removal still occupies its bytes.
+    let name=name.strip_suffix(".removing").unwrap_or(name);
     name.strip_prefix("upload-").is_some_and(|s|valid_hash(s)||s.strip_suffix(".json").is_some_and(valid_hash))
         ||name.strip_prefix("publish-").is_some_and(valid_hash)
         ||name.strip_prefix("download-").is_some_and(valid_hash)

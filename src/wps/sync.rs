@@ -3431,6 +3431,7 @@ impl WpsSync {
             };
             out.original_tracking_lease=Some(recycle_restore::OriginalRestoreLease::retain(&out,file,identity)?);
         }
+        if !seed_only_ephemeral{if let Err(e)=out.retire_settled_upload_witnesses(){eprintln!("WPS metadata witnesses retained: {e:#}");}}
         Ok(out)
         })();
         drop(enter);
@@ -5074,7 +5075,30 @@ impl WpsSync {
             ensure!(bytes==raw.as_bytes(),"metadata witness bytes differ");
             crate::managed_local_security::delete_locked(&f)?;
         }
-        #[cfg(not(windows))]{let _=p;/* retain witness until qualified handle disposition is available */}
+        #[cfg(unix)]{
+            use std::{io::Read,os::unix::fs::MetadataExt};
+            let md=match fs::symlink_metadata(&dir){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),md=>md?};
+            ensure!(md.is_dir()&&md.mode()&0o077==0,"upload source journal not private");
+            crate::owned_removal::remove_verified(&p,|f|{
+                let mut bytes=Vec::new();f.take(raw.len() as u64+1).read_to_end(&mut bytes)?;
+                ensure!(bytes==raw.as_bytes(),"metadata witness bytes differ");self.w.verify()
+            })?;
+        }
+        Ok(())
+    }
+    /// A stop right after an upload was settled leaves its witness behind, and
+    /// one witness blocks rebuilding a damaged index. Finish only the settled.
+    fn retire_settled_upload_witnesses(&self)->Result<()>{
+        let entries=match fs::read_dir(self.w.state.join("wps-upload-source-v2")){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),entries=>entries?};
+        for entry in entries{
+            let name=entry?.file_name();let Some(name)=name.to_str()else{continue};
+            let Some(id)=name.strip_suffix(".removing").unwrap_or(name).strip_suffix(".json")else{continue};
+            let settled:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)
+                AND NOT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?2 AND (confirmed_id IS NULL OR confirmed_ver IS NULL))",
+                params![format!("upload_source_v2_{id}"),id],|r|r.get(0))?;
+            if settled{if let Err(e)=self.retire_metadata_upload_source_journal(id){eprintln!("WPS metadata witness retained: {e:#}");}}
+        }
         Ok(())
     }
     fn discard_untransmitted_upload_revision(&self, r: &UploadRevision) {

@@ -466,19 +466,23 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
     assert_eq!(staged.0,StatusCode::OK);
     let still_complete:Missing=serde_json::from_slice(&staged.1).unwrap();
     assert!(still_complete.missing.is_empty() && still_complete.committed.is_none());
-    // Publication needs a second allocation while the original stage is held.
+    // Publishing a new file needs a second allocation while its stage is held,
+    // unless Windows can publish the staged file itself.
     let commit_body=serde_json::to_vec(&reserve).unwrap();
     let (status,error)=request(&app,Method::POST,"/v1/commit",commit_body).await;
-    assert_eq!(status,StatusCode::CONFLICT);
-    assert!(String::from_utf8(error).unwrap().contains("staging storage quota exceeded"));
-    assert_eq!(work_bytes(&s),expected_artifacts);
-    assert_initial_ids();
-    drop(app);drop(s);
+    let (s,app)=if cfg!(windows)&&status==StatusCode::OK{(s,app)}else{
+        assert_eq!(status,StatusCode::CONFLICT);
+        assert!(String::from_utf8(error).unwrap().contains("staging storage quota exceeded"));
+        assert_eq!(work_bytes(&s),expected_artifacts);
+        assert_initial_ids();
+        drop(app);drop(s);
 
-    // Temporarily allow exactly one independent copy to complete the reserve.
-    let publish_policy=Policy{staging_bytes:2*data.size,..policy.clone()};
-    let s=Server::open_with_policy(&root,&state,TOKEN.into(),publish_policy).unwrap();
-    let app=s.router();
+        // Temporarily allow exactly one independent copy to complete the reserve.
+        let publish_policy=Policy{staging_bytes:2*data.size,..policy.clone()};
+        let s=Server::open_with_policy(&root,&state,TOKEN.into(),publish_policy).unwrap();
+        let app=s.router();
+        (s,app)
+    };
     let committed=request(&app,Method::POST,"/v1/commit",serde_json::to_vec(&reserve).unwrap()).await;
     assert_eq!(committed.0,StatusCode::OK,"{}",String::from_utf8_lossy(&committed.1));
     assert_eq!(fs::read(root.join(OCCUPIED)).unwrap(),allocation);

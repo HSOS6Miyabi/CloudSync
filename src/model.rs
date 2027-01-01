@@ -338,6 +338,15 @@ impl Workspace {
                 let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER)),"foreign index metadata appeared during family creation");
             }
         }
+        // A permissive umask leaves these folders writable by the group. Owned
+        // files are only removed from a folder nobody else can write to.
+        #[cfg(unix)] if !shared{for dir in [&work,&state]{
+            use std::os::unix::fs::{MetadataExt,PermissionsExt};
+            let m=fs::symlink_metadata(dir)?;
+            if m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022!=0{
+                fs::set_permissions(dir,fs::Permissions::from_mode(m.mode()&0o7755))?;
+            }
+        }}
         let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};
         #[cfg(windows)]
         if !shared{workspace.decorate_index_folder();}

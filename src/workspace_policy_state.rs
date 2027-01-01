@@ -206,22 +206,32 @@ fn retire_legacy(file:&fs::File,old:&Path,retired:&Path,physical:&str)->Result<(
     ensure!(crate::model::ordinary_handle_identity(file,false)?==physical,"retired physical identity changed");Ok(())
 }
 #[cfg(windows)]
-fn delete_legacy(file:&fs::File,retired:&Path,_physical:&str)->Result<()>{
+fn delete_legacy(file:&fs::File,retired:&Path,_physical:&str,_digest:&str)->Result<()>{
     crate::managed_local_security::locked_path_matches(file,retired)?;
     crate::managed_local_security::delete_locked(file)
 }
-/// POSIX renames and unlinks by name. The owner lease covers this directory;
-/// the name must still be the verified file, and a rename never replaces one.
+/// POSIX renames by name. The name must still be the verified file, and a
+/// rename never replaces one; another file moved by mistake goes back.
 #[cfg(not(windows))]
 fn retire_legacy(_file:&fs::File,old:&Path,retired:&Path,physical:&str)->Result<()>{
     ensure!(legacy_handle(old,None,false)?.1==physical,"legacy policy name identity changed");
     crate::moves::rename_no_replace(old,retired)?;
-    ensure!(legacy_handle(retired,None,false)?.1==physical,"retired physical identity changed");Ok(())
+    if !legacy_handle(retired,None,false).is_ok_and(|(_,id)|id==physical){
+        crate::moves::rename_no_replace(retired,old).context("another file replaced the legacy policy; both retained")?;
+        anyhow::bail!("another file replaced the legacy policy; retained");
+    }
+    Ok(())
 }
-#[cfg(not(windows))]
-fn delete_legacy(_file:&fs::File,retired:&Path,physical:&str)->Result<()>{
-    ensure!(legacy_handle(retired,None,false)?.1==physical,"retired physical identity changed");
-    fs::remove_file(retired)?;Ok(())
+#[cfg(unix)]
+fn delete_legacy(_file:&fs::File,retired:&Path,physical:&str,digest:&str)->Result<()>{remove_retired(retired,physical,digest)}
+#[cfg(unix)]
+fn remove_retired(retired:&Path,physical:&str,digest:&str)->Result<()>{
+    use std::os::unix::fs::MetadataExt;
+    crate::owned_removal::remove_verified(retired,|file|{
+        let m=file.metadata()?;ensure!(format!("{}:{}",m.dev(),m.ino())==physical,"retired physical identity changed");
+        let mut raw=Vec::new();file.take(MAX_BYTES+1).read_to_end(&mut raw)?;
+        ensure!(blake3::hash(&raw).to_hex().as_str()==digest,"retired receipt differs");Ok(())
+    })
 }
 fn settle_legacy(conn:&mut Connection,dir:&Path,proof:Option<&StateProof>)->Result<()>{
     // Never read old files repeatedly. The finite migration receipt tracks
@@ -261,11 +271,12 @@ fn settle_legacy(conn:&mut Connection,dir:&Path,proof:Option<&StateProof>)->Resu
             phase=1;
         }
         ensure!(phase==1&&!present(&old)?,"legacy active name reappeared");
+        #[cfg(unix)] if crate::owned_removal::interrupted(&retired){remove_retired(&retired,&physical,&digest)?;}
         if present(&retired)?{
             let (mut file,id)=legacy_handle(&retired,proof,true)?;
             let (_,actual)=read_legacy_exact(&mut file,&retired,&id,proof)?;
             ensure!(id==physical&&actual==digest&&!present(&old)?,"retired receipt differs");
-            delete_legacy(&file,&retired,&physical)?;drop(file);
+            delete_legacy(&file,&retired,&physical,&digest)?;drop(file);
             ensure!(!present(&retired)?,"legacy exact cleanup unconfirmed");
             crate::model::sync_dir(dir)?;
         }

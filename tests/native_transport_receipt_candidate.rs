@@ -722,7 +722,10 @@ async fn ordinary_native_two_clients_same_baseline_keep_both_conflicting_edits()
             if name==NAME{assert_eq!(e.object_id,baseline_id);}
             let mut matched=0;
             for (id,mutation,entry) in &receipts{
-                let m:Mutation=serde_json::from_str(mutation).unwrap();let ack:Entry=serde_json::from_str(entry).unwrap();
+                // A new file's receipt also records the stage that was published.
+                let raw:serde_json::Value=serde_json::from_str(mutation).unwrap();
+                let m:Mutation=serde_json::from_value(raw.pointer("/server_create_single_stage_v2/mutation").unwrap_or(&raw).clone()).unwrap();
+                let ack:Entry=serde_json::from_str(entry).unwrap();
                 if m.path==name&&ack.object_id==e.object_id&&ack.revision==e.revision{
                     assert_eq!(id,&m.id);assert!(m.entry.same(&e));assert_eq!(ack,e.wire());
                     assert_eq!(db.receipt(&m).unwrap(),Some(ack));matched+=1;
