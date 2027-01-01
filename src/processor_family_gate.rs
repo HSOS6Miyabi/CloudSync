@@ -91,6 +91,11 @@ impl FreshProcessorEnrollment{
 /// Opaque, issued only after actual shared state authority row and checked
 /// owner/config/registry agreement. Not a storage credential or permission.
 pub struct VerifiedProcessorFamily{binding:FamilyOwnerBinding,family:ProcessorFamily,created:bool,registry:Option<crate::workspaces::Registry>}
+impl crate::processor_family::VerifiedWorkspaceFamily for VerifiedProcessorFamily{
+    fn require_cloudsync(&self)->Result<()>{self.cloudsync().map(|_|())}
+    fn verify_workspace(&self,workspace:&crate::model::Workspace,config:&crate::remote_store::Config)->Result<()>{Self::verify_workspace(self,workspace,config)}
+    fn was_fresh_enrollment(&self)->bool{self.created}
+}
 impl std::fmt::Debug for VerifiedProcessorFamily{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("VerifiedProcessorFamily").field("family",&self.family).field("created",&self.created).finish_non_exhaustive()}}
 pub struct CloudSyncFamilyRoute<'a>(&'a VerifiedProcessorFamily);
 pub struct ResticFamilyRoute<'a>(&'a VerifiedProcessorFamily);

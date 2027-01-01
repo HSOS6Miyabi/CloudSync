@@ -359,12 +359,12 @@ impl Drive {
     }
     /// Production registered sync consumes the gate's exact acquired owner.
     pub fn run_owned_with_storage(
-        self,w:Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,config:&Config,
+        self,w:Workspace,verified:&dyn crate::processor_family::VerifiedWorkspaceFamily,config:&Config,
         storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,
     )->Result<()>{
         ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
         config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
-        verified.cloudsync()?;
+        verified.require_cloudsync()?;
         verified.verify_workspace(&w,config)?;
         self.verify_family_destination(config)?;
         // A genuine new enrollment is the only initialization permit. Once

@@ -466,11 +466,11 @@ impl Sync {
     /// family gate. A verified existing family cannot initialize a new index.
     pub fn with_owned_drive(
         workspace:crate::model::Workspace,
-        verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+        verified:&dyn crate::processor_family::VerifiedWorkspaceFamily,
         config:&Config,drive:Drive,initialize:bool,
     )->Result<Self>{
         config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
-        verified.cloudsync()?;
+        verified.require_cloudsync()?;
         verified.verify_workspace(&workspace,config)?;
         ensure!(initialize==verified.was_fresh_enrollment(),"OneDrive index initialize requires actual fresh family enrollment");
         drive.verify_family_destination(config)?;
