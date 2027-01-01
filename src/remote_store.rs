@@ -719,8 +719,15 @@ impl DirectPublishedLease {
 }
 #[cfg(windows)]
 fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch,
-    held_source:Option<&crate::upload_source::StableUploadSource>, mut wire:Option<&mut dyn Read>)->Result<DirectPublishedLease>{
+    held_source:Option<&crate::upload_source::StableUploadSource>, mut wire:Option<&mut dyn Read>, expected_parent:Option<&str>)->Result<DirectPublishedLease>{
     let Some((dest,parents))=direct_local_path_lease(root,p)? else{bail!("Direct publish parent absent")};
+    // A management publication must consume the actual preflight parent
+    // native identity, not merely reopen a same-named destination. These
+    // existing ancestor handles deny DELETE through final projection.
+    if let Some(expected)=expected_parent{
+        ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("Direct bound publish parent")?)?==expected,
+            "Direct bound publication parent changed");
+    }
     ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
         "Direct new target already exists or is unknown; no replacement");
     let parent=dest.parent().context("Direct publish parent")?;
@@ -886,10 +893,20 @@ impl Store {
         if let Self::Local(root)=self {
             checked_relative(p)?;
             if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
-            return Ok(Some(direct_local_publish_new(root,p,source,expected,dispatch,None,None)?))
+            return Ok(Some(direct_local_publish_new(root,p,source,expected,dispatch,None,None,None)?))
         }
         let _=(p,source,expected,dispatch);
         Ok(None)
+    }
+    /// Same final native stage and no-clobber move, conditioned on an
+    /// already verified real destination parent; never creates ancestors.
+    #[cfg(windows)]
+    pub(crate) fn direct_publish_local_new_bound_parent(&self,p:&str,parent_id:&str,source:&crate::upload_source::StableUploadSource,
+        expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<DirectPublishedLease>{
+        let Self::Local(root)=self else{bail!("actual bound Local publisher unavailable")};
+        checked_relative(p)?;
+        ensure!(!parent_id.is_empty(),"bound publication parent identity absent");
+        direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),None,Some(parent_id))
     }
     pub(crate) fn direct_publish_local_new_checked(&self,p:&str,source:&crate::upload_source::StableUploadSource,
         expected:&crate::ordinary_file::Identity,dispatch:&DirectDispatch)->Result<Option<DirectPublishedLease>>{
@@ -897,7 +914,7 @@ impl Store {
         if let Self::Local(root)=self{
             checked_relative(p)?;
             if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
-            return Ok(Some(direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),None)?))
+            return Ok(Some(direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),None,None)?))
         }
         let _=(p,source,expected,dispatch);
         Ok(None)
@@ -908,7 +925,7 @@ impl Store {
         if let Self::Local(root)=self{
             checked_relative(p)?;
             if let Some((parent,_))=p.rsplit_once('/'){self.mkdir(parent)?;}
-            return Ok(Some(direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),Some(wire))?));
+            return Ok(Some(direct_local_publish_new(root,p,source.path(),expected,dispatch,Some(source),Some(wire),None)?));
         }
         let _=(p,source,expected,dispatch,wire);
         Ok(None)
@@ -4581,4 +4598,28 @@ fn s3_parent_listing_error_is_not_absence()->Result<()>{
  assert!(result.is_err(),"unknown parent directory listing became false absence: {result:?}");
  assert!(parent_failures.load(Ordering::SeqCst)>0,"actual parent listing failure was not exercised");
  server.abort();Ok(())
+}
+#[cfg(all(test,windows))]
+#[test]
+fn bound_direct_publish_rejects_replaced_parent_before_staging()->Result<()>{
+    let d=tempfile::tempdir()?;
+    let root=d.path().join("remote");let data=d.path().join("source.bin");
+    fs::create_dir(&root)?;fs::create_dir(root.join("files"))?;
+    fs::write(&data,b"actual source")?;
+    let parent=crate::model::ordinary_directory_full_identity(&root.join("files"))?;
+    fs::rename(root.join("files"),root.join("old-files"))?;
+    fs::create_dir(root.join("files"))?;
+    fs::write(root.join("files/foreign"),b"foreign")?;
+    let store=Store::Local(root.clone());
+    let held=crate::upload_source::StableUploadSource::open(&data)?;
+    let expected=crate::ordinary_file::Identity{size:13,digest:blake3::hash(b"actual source").to_hex().to_string()};
+    assert!(store.direct_publish_local_new_bound_parent("files/target",&parent,&held,&expected,&DirectDispatch::default()).is_err());
+    assert_eq!(fs::read_dir(root.join("files"))?.count(),1);
+    let actual=crate::model::ordinary_directory_full_identity(&root.join("files"))?;
+    let lease=store.direct_publish_local_new_bound_parent("files/target",&actual,&held,&expected,&DirectDispatch::default())?;
+    assert_eq!(lease.baseline_stamp(&expected)?.size,13);
+    drop(lease);
+    assert_eq!(fs::read(root.join("files/target"))?,b"actual source");
+    assert_eq!(fs::read(root.join("files/foreign"))?,b"foreign");
+    Ok(())
 }
