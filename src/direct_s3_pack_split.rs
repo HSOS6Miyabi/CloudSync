@@ -2341,11 +2341,11 @@ impl DirectS3DataPackSession {
         let observed_prior = self.observe_remote_head_readonly()?;
         #[cfg(windows)]
         if self.active.is_some()||mutation.is_v2(){ensure!(observed_prior.is_none(),"active fresh Pack publication observed an existing head; HOLD without successor");}
-        let (prior_head, mut manifest, mut all_pack_etags) = match &observed_prior {
+        let (prior_head, prior_manifest, mut all_pack_etags) = match &observed_prior {
             None => (
                 None,
                 Manifest {
-                    generation: 1,
+                    generation: 0,
                     binding_id: self.binding_id.clone(),
                     entries: BTreeMap::new(),
                     packs: BTreeMap::new(),
@@ -2366,44 +2366,13 @@ impl DirectS3DataPackSession {
                     Some(&h.manifest.digest),
                 )
                 .map_err(|e| anyhow::anyhow!("read prior Data pack manifest failed: {e}"))?;
-                let mut m = s3_data_pack_scope::verify_manifest(&s, &h.manifest, &m_bytes, codec)?;
-                m.generation = h
-                    .manifest
-                    .generation
-                    .checked_add(1)
-                    .context("Data pack generation overflow")?;
+                let m=s3_data_pack_scope::verify_manifest(&s,&h.manifest,&m_bytes,codec)?;
                 (Some(h.clone()), m, h_wire.pack_etags.clone())
             }
         };
 
-        for st in &qualified_stages {
-            ensure!(
-                !manifest.packs.contains_key(&st.info().id),
-                "duplicate immutable pack id"
-            );
-            manifest
-                .packs
-                .insert(st.info().id.clone(), st.info().clone());
-        }
-        for e in &qualified_entries {
-            let k = format!("data:{}", e.identity.logical_id);
-            ensure!(
-                !manifest.tombstones.contains_key(&k),
-                "tombstoned logical record cannot be overwritten"
-            );
-            let expected_rev = manifest
-                .entries
-                .get(&k)
-                .map_or(1, |prev| prev.identity.logical_revision + 1);
-            ensure!(
-                e.identity.logical_revision == expected_rev,
-                "Data pack logical_revision mismatch (got {}, expected {})",
-                e.identity.logical_revision,
-                expected_rev
-            );
-            manifest.entries.insert(k, e.clone());
-        }
-        immutable_pack::validate_manifest(&manifest)?;
+        ensure!(qualified_entries.iter().all(|e|e.identity.domain==Domain::Data),"Direct S3 data-only membership");
+        let manifest=immutable_pack::plan_manifest_transition(&prior_manifest,qualified_stages.iter().map(|p|p.info()),qualified_entries.iter().map(immutable_pack::PackManifestEdit::Put))?;
         let sealed_manifest = codec.seal_manifest(&manifest)?;
         ensure!(
             !sealed_manifest.is_empty() && sealed_manifest.len() as u64 <= S3_PREVIEW_MANIFEST_MAX,
@@ -2853,16 +2822,8 @@ impl DirectS3DataPackSession {
     ) -> Result<ColdRecordReadReceipt> {
         ensure!(valid_hex64(logical_id), "invalid logical_id");
         let (op, _) = self.s3_parts()?;
-        let entry = manifest
-            .entries
-            .get(&format!("data:{logical_id}"))
-            .context("logical record absent in target generation manifest")?
-            .clone();
-        let pack = manifest
-            .packs
-            .get(&entry.pack_id)
-            .context("pack descriptor absent in target generation manifest")?
-            .clone();
+        let(entry,pack)=immutable_pack::select_manifest_member(manifest,logical_id,Domain::Data)?;
+        let entry=entry.clone();let pack=pack.clone();
         let pack_etag = pack_etags
             .get(&pack.id)
             .context("pack strong ETag absent for selected record")?
