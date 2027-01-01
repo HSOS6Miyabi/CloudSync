@@ -4,7 +4,7 @@ use super::{backend::Backend, stream::{Pipe, Publication}};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
-use md5::{Digest, Md5};
+use protocol_digest::{Digest, Md5};
 use rusqlite::{params, Connection, OptionalExtension};
 use s3s::dto::StreamingBlob;
 use std::{
@@ -370,7 +370,7 @@ impl Journal {
             "invalid upload"
         );
         file.finish()?;
-        let tag = format!("{digest:x}");
+        let tag = ::hex::encode(digest);
         let name = path.file_name().context("part staging path missing file name")?.to_string_lossy().into_owned();
         let persisted = path.keep()?;
         if let Err(e) = self.record(id, n, &tag, reservation.1, Some(&name)) {
@@ -535,13 +535,13 @@ impl Backend {
                 }
                 let digest = hash.finalize();
                 ensure!(
-                    length == part.len && format!("{digest:x}") == part.tag,
+                    length == part.len && ::hex::encode(digest) == part.tag,
                     "damaged part"
                 );
                 combined.update(digest);
             }
             let (rev, _) = pipe.finish(None).await?;
-            (format!("{:x}-{}", combined.finalize(), selected.len()), rev)
+            (format!("{}-{}", ::hex::encode(combined.finalize()), selected.len()), rev)
         };
         j.remove(&u.id)?;
         Ok(tag)

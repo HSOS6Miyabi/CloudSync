@@ -24,7 +24,7 @@ enum class FocusKind{Refresh,First,Next,Clear,Preview,Cancel,Breadcrumb,IncludeF
 struct FocusAnchor{FocusKind kind{FocusKind::Refresh};std::wstring path;std::optional<Context> observation;};
 inline std::optional<std::wstring> action_path_id(std::wstring_view prefix,std::wstring_view path){
     if(path.empty())return prefix==L"ManagedReviewBreadcrumb"?std::optional<std::wstring>(L"ManagedReviewBreadcrumbRoot"):std::nullopt;
-    if(!logical_path(path))return std::nullopt;auto bytes=utf8(path);if(!bytes)return std::nullopt;auto digest=proof::sha256(*bytes);if(!digest)return std::nullopt;
+    if(!logical_path(path))return std::nullopt;auto bytes=utf8(path);if(!bytes)return std::nullopt;auto digest=proof::blake3(*bytes);if(!digest)return std::nullopt;
     return std::wstring(prefix)+L"-"+std::wstring(digest->begin(),digest->end());
 }
 inline std::optional<std::wstring> focus_target_id(View const& v,FocusAnchor const& anchor){

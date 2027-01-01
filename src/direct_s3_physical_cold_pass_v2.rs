@@ -9,7 +9,7 @@ use crate::remote_store::direct_s3_pack_split::{verify_v2_current_group_on_store
 #[derive(Serialize)]
 pub(crate) struct ReadonlyV2SourceRow{
     pub layout:String,pub relative_path:String,pub logical_id:String,pub source_fid:String,pub bytes:u64,
-    pub blake3:String,pub sha256:String,pub md5:String,pub sha1:String,pub operation:String,pub repository_id:String,
+    pub blake3:String,pub operation:String,pub repository_id:String,
     pub head_etag:String,pub receipt_digest:String,
 }
 
@@ -86,12 +86,11 @@ impl ReadonlyS3ProcessorGrant{
             ensure!(proof.sources().len()==held_group.sources().len(),"v2 cold verified digest row census");
             for(row,source)in proof.sources().iter().zip(held_group.sources()){
                 let local=source.digests()?;
-                ensure!(row.logical_id==source.logical_id()&&row.bytes==local.bytes&&row.blake3==local.blake3
-                    &&row.sha256==local.sha256&&row.md5==local.md5&&row.sha1==local.sha1,
+                ensure!(row.logical_id==source.logical_id()&&row.bytes==local.bytes&&row.blake3==local.blake3,
                     "v2 cold verified digest row/source changed");
                 rows.push(ReadonlyV2SourceRow{layout:group.layout_kind().to_owned(),relative_path:source.relative().to_owned(),
                     logical_id:row.logical_id.clone(),source_fid:source.physical_id().to_owned(),bytes:row.bytes,
-                    blake3:row.blake3.clone(),sha256:row.sha256.clone(),md5:row.md5.clone(),sha1:row.sha1.clone(),
+                    blake3:row.blake3.clone(),
                     operation:proof.operation().to_owned(),repository_id:proof.repository_id().to_owned(),head_etag:head_etag.clone(),
                     receipt_digest:proof.receipt_digest().to_owned()});
             }

@@ -191,14 +191,14 @@ impl S3 for BucketStore {
             StreamingBlob::wrap(file.stream(len,|_,_|Ok(())))
         } else {
             StreamingBlob::wrap(futures_util::stream::try_unfold(
-                (self.db.clone(), p, range.start),
-                move |(db, p, pos)| async move {
+                (self.db.clone(), p, range.start, super::preprocess::SplitVerifier::default()),
+                move |(db, p, pos, verifier)| async move {
                     if pos >= end {
                         return Ok::<_, std::io::Error>(None);
                     }
                     let n = (end - pos).min(512 << 10);
-                    let data = db.read(p.clone(), pos, n).await.map_err(std::io::Error::other)?;
-                    Ok(Some((data, (db, p, pos + n))))
+                    let data = db.read(p.clone(), pos, n, verifier.clone()).await.map_err(std::io::Error::other)?;
+                    Ok(Some((data, (db, p, pos + n, verifier))))
                 },
             ))
         };

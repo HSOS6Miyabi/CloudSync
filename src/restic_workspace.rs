@@ -169,6 +169,89 @@ impl Mounted{
         let provider=ResticCloud::start_with_pause_hydration(&w.root,session.clone(),initial)?;
         Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository,pause_hydration,startup_attach_deferred:std::sync::atomic::AtomicBool::new(false)})
     }
+    #[cfg(windows)]
+    fn audit_pending_restic_root(&self,rules:&Rules,scheduler:&mut cloud::PendingAuditScheduler,force:bool)->cloud::PendingAuditOutcome{
+        let mut outcome=cloud::PendingAuditOutcome::default();
+        let now=Instant::now();
+        if !force&&!scheduler.should_run(now){return outcome;}
+        if !cloud::owned_root(&self.w.root).unwrap_or(false)||cloud::root_or_selected_pending(&self.w.root,&[]).is_none(){
+            scheduler.record_clean(now);
+            return outcome;
+        }
+        outcome.pending_detected=true;
+        let mut stack=vec![(String::new(),self.w.root.clone())];
+        let mut dirs_to_settle=Vec::new();
+        let mut blocked=std::collections::BTreeSet::new();
+        let mut visited=0usize;
+        const BUDGET:usize=4096;
+        while let Some((rel_dir,abs_dir))=stack.pop(){
+            if visited>=BUDGET{outcome.needs_resync=true;break;}
+            let Ok(entries)=fs::read_dir(&abs_dir) else{continue};
+            if !rel_dir.is_empty(){
+                if let Ok(dm)=fs::symlink_metadata(&abs_dir){
+                    if dm.is_dir()&&!dm.file_type().is_symlink()&&!rules.excludes(&rel_dir){
+                        let key=model::file_key(&abs_dir,&dm);
+                        if !key.is_empty(){dirs_to_settle.push((rel_dir.clone(),abs_dir.clone(),key));}
+                    }
+                }
+            }
+            for entry in entries.flatten(){
+                if visited>=BUDGET{outcome.needs_resync=true;break;}
+                visited+=1;
+                if entry.file_name().to_string_lossy().eq_ignore_ascii_case(model::WORK){continue;}
+                let path=entry.path();
+                let Some(rel)=path.strip_prefix(&self.w.root).ok().and_then(Path::to_str).map(|s|s.replace('\\',"/")) else{continue};
+                if !model::valid_path(&rel)||model::has_reserved_dot_segment(&rel){continue;}
+                let Ok(meta)=fs::symlink_metadata(&path) else{continue};
+                if meta.file_type().is_symlink(){continue;}
+                if rules.excludes(&rel){
+                    if cloud::probe_pending_status(&path,false).is_pending(){
+                        cloud::shell_feedback_status(&path,cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Excluded));
+                        outcome.healed_excluded=outcome.healed_excluded.saturating_add(1);
+                    }
+                    continue;
+                }
+                if meta.is_dir(){stack.push((rel,path));continue;}
+                if !meta.is_file()||!cloud::probe_pending_status(&path,false).is_pending(){continue;}
+                let row:Option<(String,Option<String>)>=self.db.db.query_row("SELECT kind,reference FROM restic_files WHERE path=?1",[&rel],|r|Ok((r.get(0)?,r.get(1)?))).ok();
+                let healed=match row{
+                    Some((k,Some(raw))) if k=="file"=>{
+                        if let Ok(Some(info))=cloud::restic_placeholder(&path){
+                            info.clean && cloud::refresh_verified_item(&path)
+                        }else if let Ok(reference)=serde_json::from_str::<crate::restic::Reference>(&raw){
+                            matches!(self.provider().mark(&path,&reference),Ok(true))
+                        }else{false}
+                    }
+                    _=>false,
+                };
+                if healed{
+                    outcome.healed_files=outcome.healed_files.saturating_add(1);
+                }else{
+                    outcome.needs_resync=true;
+                    let mut cur=rel.as_str();
+                    while let Some((parent,_))=cur.rsplit_once('/'){
+                        if !blocked.insert(parent.to_owned()){break;}
+                        cur=parent;
+                    }
+                }
+            }
+        }
+        dirs_to_settle.sort_by(|a,b|b.0.matches('/').count().cmp(&a.0.matches('/').count()));
+        for (rel_dir,abs_dir,key) in dirs_to_settle{
+            if blocked.contains(&rel_dir){continue;}
+            if self.provider().directories.force_settle(&rel_dir,&abs_dir,&key).is_ok(){
+                outcome.healed_dirs=outcome.healed_dirs.saturating_add(1);
+            }
+        }
+        if let Some(remaining)=cloud::root_or_selected_pending(&self.w.root,&[]){
+            outcome.remaining_pending=remaining.into_iter().map(|_|".".to_owned()).collect();
+            scheduler.record_unresolved(now);
+        }else{
+            scheduler.record_healed(now);
+        }
+        cloud::emit_pending_audit_notice("restic",&outcome);
+        outcome
+    }
     fn provider(&self)->&ResticCloud{self.provider.as_ref().expect("repository provider connected")}
     fn head(&self)->Result<Option<Head>>{
         let s:Option<String>=self.db.db.query_row("SELECT value FROM meta WHERE key='restic_head'",[],|r|r.get(0)).optional()?;
@@ -718,6 +801,8 @@ impl Mounted{
         let mut fallback_dirty=false;
         let mut pending=Pending::new(policy)?;
         let mut last_verify=Instant::now();let mut last_remote=Instant::now();let mut last_compact=Instant::now();let mut last_pins=Instant::now();
+        let mut pending_audit=cloud::PendingAuditScheduler::new();
+        let mut audit_startup_done=false;
         let mut rules=serde_json::to_string(&Rules::read(&self.w.state)?)?;
         pending.changed(Instant::now());
         if let Some(o)=&observer{let _=o.take(false);}
@@ -842,8 +927,28 @@ impl Mounted{
                     if !remote_check.is_zero(){if let Err(e)=self.refresh(){self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));rx.wait(Duration::from_secs(1));continue}}
                     pending.attempted(now);
                     match self.commit_changes(crate::backup_changes::pending(&self.db)?){
-                        Ok(())=>{crate::backup_changes::complete(&self.db)?;pending.completed();fallback_dirty=false;crate::sync_protocol::emit_sync_ok();}
+                        Ok(())=>{
+                            crate::backup_changes::complete(&self.db)?;
+                            pending.completed();
+                            fallback_dirty=false;
+                            crate::sync_protocol::emit_sync_ok();
+                            #[cfg(windows)]
+                            if !audit_startup_done{
+                                audit_startup_done=true;
+                                if let Ok(parsed_rules)=Rules::read(&self.w.state){
+                                    let _=self.audit_pending_restic_root(&parsed_rules,&mut pending_audit,true);
+                                }
+                            }
+                        }
                         Err(e)=>{self.provider().status(2);crate::sync_protocol::emit_sync_error(&format!("{e:#}"));}
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if !paused&&!restic_availability_deferred(&self.db.db)?&&pending_audit.should_run(Instant::now()){
+                if let Ok(parsed_rules)=Rules::read(&self.w.state){
+                    if self.audit_pending_restic_root(&parsed_rules,&mut pending_audit,false).needs_resync{
+                        pending.changed(Instant::now());
                     }
                 }
             }

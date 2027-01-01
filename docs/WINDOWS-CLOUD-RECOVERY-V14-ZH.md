@@ -2,6 +2,14 @@
 
 同时查阅 [0.1.3 的目录与文件历史排查](DESKTOP-RECOVERY-V13-ZH.md)、[安装后以普通用户身份启动](WINDOWS-INSTALLER-USER-LAUNCH-ZH.md)和 [IPC 协议](desktop-ipc.md)。
 
+## WPS 365 云端空间暂不可用
+
+当本地容量正常、远端报“无法读取容量查询配置”时，先核对桌面选中的工作区和常驻 IPC 进程使用的配置范围。命名工作区须使用自己的登录信息，不能回退到默认工作区。Shell 提前启动过查询进程时，选定工作区后也要重新绑定。详见 [IPC 生命周期](desktop-ipc.md#architecture-and-lifecycle)。
+
+容量查询只访问账户元数据，不加载文件压缩规则或内容密钥。同步传输仍须完整检查处理策略。回归时分别覆盖默认工作区、命名工作区、缺失登录引用、损坏的文件处理规则和 IPC 重连。核对云端总量和已用量来自同一配额范围，缺失时不显示假零或内部来源码。模拟接口结果与真实 WPS 企业账户验收分开记录。
+
+0.1.4 Windows x64 定向验证通过。临时命名工作区使用合成 DPAPI 登录引用，旧核心在配置范围错误或处理规则损坏时复现 `quota-config-invalid`。新桌面 IPC 与同工作区并行构建的 v14-fix12 核心配对后，未绑定时返回 `quota-credential`，绑定后两种配置均成功访问回环登录接口，按模拟数据返回 `wps-no-company`。独立 Rust 回环测试核对企业 42 的用户配额，总量 1000 字节、已用 250 字节。容量及 IPC 定向测试 13 项、双容量展示契约和 Windows IPC 冒烟均通过。未验证真实 WPS 账户、已安装客户端或实际窗口。
+
 ## 普通权限启动和转储
 
 用户报告 0.1.3 在启动或「保存并重新连接」时退出。最后一条界面消息是「正在准备按需文件」。普通权限能触发，管理员运行未触发。事件中的进程是 `cloudsync.exe`，退出码 3221226505 对应 `0xC0000409`。这是 Windows [快速失败](https://learn.microsoft.com/en-us/cpp/intrinsics/fastfail?view=msvc-170)的异常代码。判断原因需要异常参数、异常上下文和匹配的调用栈。仅凭 `ucrtbase.dll+0xa527e` 无法断言是访问被拒、缓冲区损坏或 WPS 登录失败。
@@ -434,3 +442,83 @@ Windows Search 延后、禁用、缺失、查询失败等继续显示具体原�
 - **已知测试说明**：`db_recovery::tests::stage2_repair_live_index_and_stage3_salvage_preserve_rows` 通过（1/1）；`open_or_recover_sqlite_recovers_corrupt_index_page_and_preserves_rows` 因 SQLite `PRAGMA quick_check(1)` 按规范跳过二级索引交叉校验而在断言 `!quick_check_ok(&rec.conn)` 失败（应改用 `PRAGMA integrity_check(1)` 验证索引损坏）；为保持已验证 `v14-fix8` 二进制时间戳与生产源码严格一致，本轮未再改动 `src/db_recovery.rs`。
 - **并行工作树说明**：本轮构建/验证期间另有 4 个非本轮文件（`src/cloud_cache_progress.rs`、`src/cloud_hydration.rs`、`src/sync_decision.rs`、`src/workspaces.rs`）被并行会话修改（已原样保留，未纳入本次提交）。
 - **尚未验证 / 待办**：未在本机安装覆盖或触碰 `F:` 同步盘；WPS、OneDrive、Google Drive、Direct（S3/WebDAV/FTP/FTPS/SFTP）真实远程账号实盘仍待验收。
+
+
+## 2027-01-01 `v14-fix12b` 完整回执（WPS Verify P0、Explorer 状态图标深度自愈与诊断 UI、预处理范围如实说明）
+
+未在本机安装安装包，未修改用户 `F:` / `C:\Program Files\CloudSync`；仅发布 `.blake3` 校验文件（无 `.sha256`）。
+
+| 交付项 | 内容与核验 |
+| --- | --- |
+| 安装包 | `target/p0-20261231/win-package-dist-shared-v14-fix12b/CloudSync-Setup-0.1.4-x64.exe`（262,034,279 字节，未签名），BLAKE3：`acaa5a62b7a4f33b04304770797ae498075de8366e0e09c3fe4f5dd3d50953e7`。暂存 `.pdb = 0`、测试程序 `= 0`，`RT_MANIFEST` 为 `level=requireAdministrator uiAccess=false`，`cloudsync.exe` 传输能力为 `H2, H3, explicit CA`。 |
+| 核心二进制 | `CloudSyncDesktop.exe`（10,202,624 字节，BLAKE3 `1cd90cb1827f5e8dd971bc67f64e5e7dbfbaa367a738e687808edb69dc8b22d9`）；`cloudsync.exe`（84,965,376 字节，BLAKE3 `7797cf971d6db55e65ffb715d25c004f2f98f3dbcd89a2a2c87d52b9ebf86e10`）；`CloudSyncShell.dll` / `CloudSyncShellHost.exe` / `CloudSyncThumbnail.dll` 与暂存目录逐字节 BLAKE3 一致。 |
+| Explorer 图标深度自愈与诊断入口 | 1) `native/cloud.cpp` 新增 `cs_query_provider_status` 并在 `cs_provider_explorer_health` 修正 `S_FALSE`（未拥有同步根）被误判为 `healthy` 的缺陷（改为 `provider_disconnected`），同时检测并清理 `CF_PROVIDER_STATUS_ERROR / DISCONNECTED / TERMINATED`；2) `native/shell.cpp` 新增 `fqid_matches_sync_root` / `query_shell_item_icon_projection`、`force_reregister`、`cs_shell_force_repair_sync_root`，实际修复时补发 `SHCNE_ASSOCCHANGED`，并扩展 `cs_shell_query_sync_root` 返回 `cf_provider_status`、`icon_resource_valid`、`shell_fqid`、`shell_provider_state` 与首个样本子项状态；3) `src/wps/sync.rs` 在按需文件启动失败降级时发出 `shell-icons-health-v1`（`provider_disconnected`）；4) `src/desktop_ipc.rs` 新增二进制 IPC 白名单 RPC `explorer-icon-diagnose` / `explorer-icon-repair`；5) `windows/main.cpp` 在「设置 → 同步与备份 → 按需文件」常驻「检查并修复状态图标」按钮及带「复制诊断详情」的 WinUI 3 `ContentDialog`。 |
+| 预处理范围如实说明 | 「压缩」与「内容加密」在全适用存储驱动均可随时修改。`大文件分块 (V2)`、`小文件打包`、`加密缩略图自托管` 属于多对象/目录索引变换，运行时同步目前仅在 **Direct S3 托管路由** 和 **受管理本地仓库** 完整接入；`windows/processor_policy_ui.h` 保持诚实禁用并补充两处内联说明与控件 Tooltip，避免出现静默不生效的开关。 |
+| 自动化验证（隔离/模拟/本机 CFAPI） | `wps_mock` **6/6 通过**（`owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_emit_progress` 4.70s、`owned_loopback_legacy_precommit_block_journal_verify_retries_from_original_pending` 7.29s、`owned_loopback_mixed_missing_and_block_verify_does_not_restore_missing_item` 6.93s、`owned_loopback_plain_upload_no_fsha_and_flexible_verify_with_transforms` 2.12s、`wps_dynamic_preprocessor_toggle_preserves_existing_files` 1.21s、`owned_loopback_reopen_with_transform_rules_and_options_valid` 0.74s）；真实 CFAPI `cloud::windows::pin_reconcile_tests::explorer_icon_registration_auto_repairs_when_shell_sync_root_vanishes` **1/1 通过**（3.75s）；`desktop_ipc::tests` **6/6 通过**（0.86s）；`google_drive::tests::stale_uncreated_reservation_and_local_retained_keep_or_exclude` **1/1 通过**（1.35s，修复测试内同一 `Mutex` 双重加锁）；`onedrive::wire_tests`（3 项关键用例）、`google_drive::tests::review_missing_item_restore_remove_and_protected_blocks`、`sync_decision::tests`（2/2）、`storage_transforms::tests`（6/6）、`direct_s3_publication::tests`（2/2）、`direct_webdav_move::tests`（7/7）、`onedrive_e2e_acceptance`（15/15）、`corruption_and_recovery`（6/6）、C++ 单元测试（`conflict_pending_decision_test`、`notification_payload`、`sync_recovery_guidance`）、静态检查（`no-classic-messageboxes.ps1`、`no-classic-notifications.ps1`、`windows-machine-installer-smoke.ps1 -SelfTest` 91/91）均通过。 |
+| 已知既有待处理项（未在本轮改动） | 1) `tests/transfer-io-policy.ps1` 命中既有并行模块 `src/serve/share.rs:195`（`rayon::spawn`）；2) `non_wps_drivers_decision_acceptance` 为 **4/9 通过、5/9 失败**，5 项均报 `src/direct_index_preflight.rs:274` 的 `Direct WAL committed recovery could not be verified; original retained.`（待专项排查）。 |
+| 未验证范围 | 尚未在用户实际机器上安装 `v14-fix12b`、点击「检查并修复状态图标」或核验用户机上 Explorer 状态列实际显示；OneDrive / Google Drive / Direct 远端真实账号联调仍为待办。 |
+
+## 2027-01-01 `v14-fix13b` 完整回执（预处理/跳过/排除常驻占位符 `CloudSync.Resident.v1` + 同步根 Pending 自核查自愈）
+
+> [!WARNING]
+> 首版 `win-package-dist-shared-v14-fix13` 打包命令漏传 `-GuiArtifactDirectory`，误从 `windows/build/Release`（2026/12/23）打入旧 GUI/Shell/Thumbnail 二进制，**已立即删除该错误包与旧暂存目录**。下方交付的 **`v14-fix13b`** 已显式使用 `-GuiArtifactDirectory target/p0-20261231/v14-fix12b-gui` 并通过全部 5 个二进制逐字节与 BLAKE3 溯源校验。未在本机安装，未触碰 `F:` / `C:\Program Files\CloudSync`。
+
+| 交付项 | 内容与核验 |
+| --- | --- |
+| 安装包 | `target/p0-20261231/win-package-dist-shared-v14-fix13b/CloudSync-Setup-0.1.4-x64.exe`（262,105,680 字节，未签名），BLAKE3：`e2641346b64bea12307c2e5cbae731b32aceaad6fb1e0de15c39b707811d3af5`（仅 `.blake3`）。暂存 `STAGE_PDB=0`、`STAGE_TEST_EXE=0`，外层清单 `level=requireAdministrator uiAccess=false`，`cloudsync.exe` 传输能力 `H2, H3, explicit CA`。 |
+| 5 大核心二进制溯源 | `CloudSyncDesktop.exe`（10,202,624 B，`1CD90CB1827F5E8DD971BC67F64E5E7DBFBAA367A738E687808EDB69DC8B22D9`）、`CloudSyncShell.dll`（180,736 B，`C6DA4CF0E39C31B548BBF64B74DB6BECB8E81B30980D5193C871879EBB586146`）、`CloudSyncShellHost.exe`（59,392 B，`2E5F89B2D5CDECFFD33911C14263FEF1FDDB13E9AA57584718B6A817BC5EF006`）、`CloudSyncThumbnail.dll`（154,624 B，`3CDEFF61E450189C34805995A4B14176B38AA0D71744928AC7EE1D7B7FFAFAD3`）、`cloudsync.exe`（85,147,648 B，`293489C533EF8F0B1A7038D8DF707DCA5E567EAE787F9DF59E30661A901CAFDC`），均 `match=True`。 |
+| 根因与公共修复 | 1) Windows 11 CFAPI 中任何非占位符普通文件永久显示 `STS_NEEDSUPLOAD`（蓝色双箭头 `🔄`）；旧代码对压缩/加密及预处理目录下的高熵跳过文件（如 `.pdf`）一律跳过占位符标记；2) 新增共享常驻已同步占位符 `CloudSync.Resident.v1:<blake3>`（`CF_CONVERT_FLAG_MARK_IN_SYNC \| CF_CONVERT_FLAG_ALWAYS_FULL` + `CF_PIN_STATE_PINNED`），并在 `notify_dehydrate`（返回 `STATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED` `0xC000CF20L`）、`cs_cache_async`、`reconcile_pin_states`（`cs_repin_resident`）实施双层防脱水；`cs_mark` 从常驻切回按需时先 revert 清除粘性 `ALWAYS_FULL`；`cs_revert_resident_exact` 独占句柄还原并保持 `mtime`/`file_key`；`cs_mark_local_outside` 支持将移出范围的常驻占位符转为 `CloudSync.Excluded`；3) `native/shell.cpp` 在 `cs_shell_processor_badges` 前置核对内核 `CF_PIN_STATE_EXCLUDED`，并在 `cs_shell_sync_status` 清除 `9016` 徽章时快照/恢复 `CF_IN_SYNC_STATE_IN_SYNC`；4) `src/model.rs` `inspect_content` 对干净常驻占位符复用缓存 BLAKE3，脏文件始终重算；`src/catalog.rs` 允许本地块复用读取常驻占位符；5) 共享 `PendingProbe` / `PendingAuditScheduler` / `audit_pending_generic` + `cs_probe_cf_pending` / `cs_shell_probe_pending`，首次启动同步成功及空闲轮询执行 O(1) 同步根与顶层子项 pending 探测（WPS、`Provider`、`ResticCloud`、`Direct`、`OneDrive`、`Google Drive` 全驱动接入）；检测到 pending 时仅下钻扫描并修复已验证干净项/排除项/目录状态，绝不伪造脏文件或未跟踪文件完成状态（改为 `needs_resync = true`）。 |
+| 全驱动对齐 | WPS（`src/wps/sync.rs`、`transfers.rs`、`media.rs`）全部 6 条生命周期接线（上传/下载/冲突/重命名/启动刷新/存量 retrofit + `path_effective_transformed` 识别高熵跳过）+ `audit_pending_sync_root`；`Provider`（`src/client.rs`）、`ResticCloud`（`src/restic_workspace.rs` `audit_pending_restic_root`）、`Direct`（`src/direct.rs` 真实 `direct_files`/`direct_bidirectional_baseline_v1` 查询 + `settle_synced_directory_now`）、`OneDrive`（`src/onedrive/sync.rs`）、`Google Drive`（`src/google_drive/mod.rs`）均已清除排除项残留预处理徽章并屏蔽高熵扩展名 `[><]`。 |
+| 自动化验证 | 真实 CFAPI `cloud::windows::pin_reconcile_tests` **6/6 通过**（10.24s，含新增 `resident_synced_placeholder_lifecycle_badges_dehydration_and_revert` 与 `resident_exclusion_outside_scope_and_pending_audit_auto_heal`）；`storage_transforms::tests` **6/6**、`direct_s3_publication::tests` **2/2**、`google_drive::tests::stale_uncreated_reservation_and_local_retained_keep_or_exclude` **1/1**、`onedrive_e2e_acceptance` **15/15**、`corruption_and_recovery` **6/6**、`no-classic-messageboxes.ps1` / `no-classic-notifications.ps1` / `windows-machine-installer-smoke.ps1 -SelfTest`（**91/91**）均通过。 |
+| `wps_mock` 说明 | **130/139 通过**；9 项失败均为既有预期/并行改动项（4 项断言旧 `ZSTD_MAGIC`/gzip `[31,139]` 而非新 `CSCOMP` `[67,83]` 头，1 项 `cookie_rotation` 顺序 `[201,203]` vs `[203,201]`，1 项 `delayed_commit_metadata`，1 项 `missing_intent_folder_lost_ack`，1 项 `recursive_local_directory_delete` 旧文案，1 项 `sdk_syncer_only_deletes`）。 |
+| `wps_cloud_files` 真实 CFAPI | **20/22 通过**（8 ignored）；2 项失败（`desktop_wps_detach_preflights_profile_and_index_before_hydration`、`wps_agent_run_handles_detach_request_and_restores_files`）均已确认 `placeholder_on_disk_bytes == Some(0)`（未触发水合），仅在 `mock.blob_requests().is_empty()` 失败——源于既有 `apply_create_placeholder` 的 32 字节 `probe_object_header` 跨设备头探测（`header_probes_left = 8`），与 `v14-fix13` 无关。 |
+| 未验证范围 | 尚未在用户机上安装 `v14-fix13b` 实测 `MoeTeam/新建文件夹 (2)` 绿勾与 `[><]` 显示；OneDrive / Google Drive / Direct 远端真实账号联调仍为待办。 |
+
+
+## 2027-01-01 `v14-fix14` 完整回执（常驻占位符去自动固定 `v2` + 多选并集右键菜单 + 水合操作 + 21 对 Win11 Fluent 2 菜单图标 + 现代菜单 100% 对齐）
+
+| 交付项 | 内容与核验 |
+| --- | --- |
+| 安装包 | `target/p0-20261231/win-package-dist-shared-v14-fix14/CloudSync-Setup-0.1.4-x64.exe`（262,541,013 字节，未签名），BLAKE3：`f61382b193d6976aaaa1a9bc85e57328e4ae1ffc54d00fc5ea9cfaa20caabeeb`（仅 `.blake3`，`DIST_SHA256_COUNT=0`）。暂存 `STAGE_PDB=0`、`STAGE_TEST_EXE=0`，外层清单 `level=requireAdministrator uiAccess=false`，`cloudsync.exe` 传输能力 `webdav_http2=true, webdav_http3=true, webdav_tls_ca=true`（`H2, H3, explicit CA`）。 |
+| 5 大核心二进制溯源（`match=True`） | `CloudSyncDesktop.exe`（10,723,328 B，BLAKE3 `3d2946eaec7b869c66929a257615bdb92c8b581955d3a9b44637afab29b56f58`）、`CloudSyncShell.dll`（214,528 B，BLAKE3 `8290b29141e97db797fb60e21ead7b928213ec42b613d1a8e7793cc770bcb351`）、`CloudSyncShellHost.exe`（59,392 B，BLAKE3 `265d595420d951e84cb2dc02ddbb3763336dccb2641abe0f54793f0292ae7624`）、`CloudSyncThumbnail.dll`（154,624 B，BLAKE3 `fbb6e172a9d2d0c3c5b8e137d6b0632448dcdecac3a099f2c3850ee04cda4e67`）、`cloudsync.exe`（85,209,600 B，BLAKE3 `6196537e8ffffd6672a313af806620ee1529c28696f81c006fbe74aa8f9318c2`）。打包显式传入 `-GuiArtifactDirectory target/p0-20261231/v14-fix14-gui` 并使用独立空暂存目录 `target/p0-20261231/pb-v14-fix14`。 |
+| 常驻占位符去自动固定（跨驱动公共） | `native/cloud.cpp` 与 `src/cloud_windows.rs` 新增 `CloudSync.Resident.v2:<64-hex-blake3>`（`CF_CONVERT_FLAG_MARK_IN_SYNC \| CF_CONVERT_FLAG_ALWAYS_FULL` + **`CF_PIN_STATE_UNSPECIFIED`**），呈现空心绿勾「已在此设备上可用」而非强制「始终保留在此设备上」（实心绿勾）。`reconcile_pin_states` 自动将旧版 `v1:` 自动固定项一次性迁移为 `v2:` + `CF_PIN_STATE_UNSPECIFIED`，同时保留用户在 `v2:` 上显式设置的 `CF_PIN_STATE_PINNED`。`cs_repin_resident` 仅将异常 `PIN_UNPINNED` 拉回 `CF_PIN_STATE_UNSPECIFIED`。 |
+| Explorer 多选并集与水合子菜单 | `windows/shell_command.cpp` 支持 1..N 个文件、文件夹及混合选择（`MultiSelectModel = "Player"`，突破 15 项限制），`RootMenuCommand::GetState` / `Command::GetState` 按所选项目取可用能力**并集**展示，执行时按工作区经 `--shell-batch-file` 批量下发（保留单项开关防反转校验）。子菜单新增分隔符及 `释放空间`、`下载到设备`、`始终保留到设备上`，经二进制 IPC `OP_CLI_JSON_RPC`（`shell-hydration` / `shell-exclude-batch`）调用跨驱动公共异步 CFAPI/IOCP 实现 `apply_shell_hydration_batch`（`src/cloud_windows.rs` 经 `src/cloud.rs` 导出，全适用存储驱动共享）。 |
+| Windows 11 现代菜单对齐与说明 | `windows/installer/modern-menu/AppxManifest-template.xml`、`ModernMenuManifest.ps1`、`build-shell-package.ps1`、`register-shell.ps1`、`register-shell-machine.ps1` 补齐 10 个 COM 类（`c41ee697-c171-4b53-bc66-d48830897a40`..`7a49`）、`desktop5`（`*`、`Directory`、`.lnk`）与 `desktop10`（`Drive`），`CloudSyncShell.dll` 实现 `IObjectWithSite` 并优先读取 `AppsUseLightTheme`（在 `dllhost.exe` 与 `explorer.exe` 下均可靠识别浅/深主题）。**说明**：未签名开发安装包默认注册经典 `HKLM` COM 菜单（`MultiSelectModel = 'Player'`）；签名发布包或开发者注册稀疏 MSIX 后，同一份 22 项（含 2 条分隔符）`CloudSyncShell.dll` 菜单原生进入 Windows 11 顶层现代右键菜单。 |
+
+### `v14-fix14` 21 对 Windows 11 Fluent 2 菜单图标资源表（零复用 `221–260` 状态/徽章图标）
+
+`windows/assets/make-assets.ps1`（`New-VerbIcon`）采用 Fluent 2 单线极简风格（浅色 `#1B1B1B` / 深色 `#F3F3F3`），42/42 个 `.ico` 在 `16–256 px` 全部 10 档尺寸通过 `Assert-ExplorerBounds`。
+
+| 浅色 ID | 深色 ID | 菜单项 / 语义 | 资源文件名 |
+| ---: | ---: | --- | --- |
+| `201` | `211` | 排除同步 | `verb-exclude-{light,dark}.ico` |
+| `202` | `212` | 移除手工同步排除 | `verb-include-{light,dark}.ico` |
+| `203` | `213` | 文件版本历史 | `verb-history-{light,dark}.ico` |
+| `204` | `214` | 挂载为 CloudSync 驱动器 | `verb-mount-{light,dark}.ico` |
+| `205` | `215` | 卸载 CloudSync 驱动器 | `verb-unmount-{light,dark}.ico` |
+| `206` | `216` | 打开 CloudSync | `verb-open-{light,dark}.ico` |
+| `207` | `217` | 将 CloudSync 固定到快速访问 | `verb-pin-{light,dark}.ico` |
+| `208` | `218` | 透明预处理策略… | `verb-preprocessor-{light,dark}.ico` |
+| `271` | `281` | 解决同步冲突 / 待处理项… | `verb-conflict-{light,dark}.ico` |
+| `272` | `282` | 立即一致化目录预处理 | `verb-reconcile-{light,dark}.ico` |
+| `273` | `283` | 释放空间 | `verb-free-space-{light,dark}.ico` |
+| `274` | `284` | 下载到设备 | `verb-download-device-{light,dark}.ico` |
+| `275` | `285` | 始终保留到设备上 | `verb-always-keep-{light,dark}.ico` |
+| `276` | `286` | 创建目录链接（Junction） | `verb-junction-{light,dark}.ico` |
+| `277` | `287` | 创建硬链接（纯文件选区） | `verb-hardlink-{light,dark}.ico` |
+| `278` | `288` | 创建软链接（`.strm`） | `verb-symlink-{light,dark}.ico` |
+| `291` | `301` | 启用/关闭压缩 | `verb-toggle-compress-{light,dark}.ico` |
+| `292` | `302` | 启用/关闭内容加密 | `verb-toggle-crypt-{light,dark}.ico` |
+| `293` | `303` | 启用/关闭分块 | `verb-toggle-split-{light,dark}.ico` |
+| `294` | `304` | 启用/关闭打包 | `verb-toggle-pack-{light,dark}.ico` |
+| `295` | `305` | 启用/关闭预览 | `verb-toggle-preview-{light,dark}.ico` |
+
+### `v14-fix14` 验证回执与未验证范围
+
+- **资源与静态契约**：`VERB_ICON_COUNT=42`（全部 42 个通过 16–256 px 边界检查）；`tests/windows-modern-menu-manifest.ps1` **57 项断言通过**；`tests/windows-machine-installer-smoke.ps1 -SelfTest` **91 项通过**；`tests/no-classic-messageboxes.ps1` 与 `tests/no-classic-notifications.ps1` 均通过。
+- **Shell COM 单元测试**：`CloudSyncShellTest.exe` `--titles-only`、`--processor-policy-only`、`--invoke-only` 与修复 `i==8` 多选提示文案后的 DEFAULT 模式全部通过（`DEFAULT_RC=0`，验证 22 个不重复图标 ID、零复用 `221–260`、`IObjectWithSite`、多选并集、两条分隔符、`rootFolder` 11 项启用以及单项开关防反转）。
+- **Rust 真实 CFAPI 与 IPC 测试**：
+  - `cargo cached-test --target-dir target/v14-fix13-build --lib cloud::windows::pin_reconcile_tests -- --nocapture`：**7/7 通过**（11.04s，`PIN_TEST_RC=0`），含 `shell_hydration_batch_free_download_always_keep_and_resident_guard`、`resident_synced_placeholder_lifecycle_badges_dehydration_and_revert`（验证 `CloudSync.Resident.v2:` 保持 `PIN_UNSPECIFIED`、`v1 -> v2` 自动迁移及显式固定保留）、`resident_exclusion_outside_scope_and_pending_audit_auto_heal`。
+  - `cargo cached-test --target-dir target/v14-fix13-build --lib desktop_ipc::tests -- --nocapture`：**6/6 通过**（0.48s，`IPC_TEST_RC=0`）。
+- **既有无关失败（未在本轮改动）**：`tests/transfer-io-policy.ps1`（既有 `src/serve/share.rs:195`）、`wps_cloud_files` 2/22（既有 32B `probe_object_header`）、`wps_mock` 9/139（既有头格式/预期差异）。
+- **未验证范围**：未在本机安装 `v14-fix14`，未触碰 `F:` 或用户同步目录；签名后稀疏 MSIX 顶层现代菜单实机视觉验收与 OneDrive / Google Drive / Direct 远端真实账号联调仍为待办。

@@ -1392,6 +1392,7 @@
   <div id="toast" hidden role="status"></div>
   <div id="drop" hidden>松开以上传文件或文件夹到当前目录</div>
   <script>
+    /* CLOUDSYNC_BLAKE3 */
     const $ = (id) => document.getElementById(id),
       SVG_NS = 'http://www.w3.org/2000/svg',
       icons = {
@@ -3755,16 +3756,14 @@
       async function fingerprint(piece) {
         if (!canPersist) return null
         const block = 4 * 1024 * 1024
-        let previous = new Uint8Array(32)
+        const hash = CloudSyncHash.blake3.create()
         for (let off = 0; off < piece.size; off += block) {
           if (signal.aborted) throw Error('已取消')
           const bytes = await piece.slice(off, off + block).arrayBuffer()
-          const windowBytes = new Uint8Array(32 + bytes.byteLength)
-          windowBytes.set(previous)
-          windowBytes.set(new Uint8Array(bytes), 32)
-          previous = new Uint8Array(await crypto.subtle.digest('SHA-256', windowBytes))
+          hash.update(new Uint8Array(bytes))
         }
-        return btoa(String.fromCharCode(...previous))
+        // Older untagged fingerprints must never authorize reuse of a part.
+        return 'blake3:' + btoa(String.fromCharCode(...hash.digest()))
       }
 
       const step = Math.max(16 * 1024 * 1024, Math.ceil(f.size / 10000))

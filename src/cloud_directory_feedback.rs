@@ -89,6 +89,15 @@ impl DirectoryFeedback {
         }
         Ok(())
     }
+
+    pub(crate) fn force_settle(&self, name: &str, path: &Path, key: &str) -> Result<()> {
+        if let Some((v, id)) = key.split_once(':') {
+            if let (Ok(v), Ok(id)) = (u64::from_str_radix(v, 16), u64::from_str_radix(id, 16)) {
+                self.refreshed.lock().unwrap_or_else(|e| e.into_inner()).remove(&(v, id));
+            }
+        }
+        self.settle(name, path, key)
+    }
 }
 
 #[cfg(test)]

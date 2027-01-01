@@ -95,7 +95,8 @@ public final class Wps365Path implements Path {
         Objects.requireNonNull(other, "other");
         if (!(other instanceof Wps365Path o)) return false;
         if (o.fs != fs) return false;
-        if (o.absolute && !absolute) return false;
+        // Prefixes must have the same root kind; relative names are not rooted prefixes.
+        if (o.absolute != absolute) return false;
         if (o.names.length > names.length) return false;
         for (int i = 0; i < o.names.length; i++) if (!names[i].equals(o.names[i])) return false;
         return true;
@@ -111,7 +112,8 @@ public final class Wps365Path implements Path {
         Objects.requireNonNull(other, "other");
         if (!(other instanceof Wps365Path o)) return false;
         if (o.fs != fs) return false;
-        if (o.absolute && !absolute) return false;
+        // An absolute suffix includes its root, so all names must match.
+        if (o.absolute && (!absolute || o.names.length != names.length)) return false;
         if (o.names.length > names.length) return false;
         int offset = names.length - o.names.length;
         for (int i = 0; i < o.names.length; i++) if (!names[offset + i].equals(o.names[i])) return false;

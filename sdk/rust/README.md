@@ -4,6 +4,14 @@ Reusable Rust SDK for WPS365 cloud-drive authentication, file operations, cloudp
 
 It is the WPS protocol implementation extracted from [CloudSync](../../README.md); CloudSync now depends on this crate instead of carrying its own copy. The SDK has no dependency on CloudSync internals: it exposes a small [`WpsConfig`](src/config.rs) trait (implemented for the SDK's own `Config`) so host applications can pass their existing configuration types.
 
+## Content identity change
+
+Keep the sibling [protocol-digest](../protocol-digest/) and [vendored MD5](../vendor/md-5/) directories when building the SDK from source. The SDK uses the same AWS-LC SHA dispatch and cached x64 BMI1 MD5 dispatch as the application. Standalone builds now require the native AWS-LC build toolchain. Test with `cargo test --locked -p wps365-sdk --test protocol_digests`. A protocol digest must have a named consumer. Reuse the result for the same verified byte stream.
+
+The digest after the WPS SHA-1 in `readback_commit_exact`, `block_journal_name` and `inspect_block_journal` now takes a BLAKE3 hex string. Read the verified digest from `CommitReadback.download.hash`. The `sha256` field was removed. Direct and rapid requests still supply their required WPS checksums. Non-rapid block uploads skip whole-file SHA-256 and MD5.
+
+Block receipts now use `wps-block-session-b3-<digest>.json` and `scope.blake3`. A matching legacy receipt or an unreadable legacy scope blocks another attempt until the owner reconciles the earlier operation.
+
 ## Features
 
 - **Client and session** — cookie-authenticated `WpsClient` with native `grant_token` renewal, automatic cookie rotation persisted to legacy unencrypted `state_dir/wps-session.json` only when a state directory is supplied, retry/backoff, and re-authentication on auth errors.
@@ -11,7 +19,7 @@ It is the WPS protocol implementation extracted from [CloudSync](../../README.md
 - **Cloudpush probe** — `cloudpush::auth_probe` performs the recovered native TCP Auth handshake with a fresh connector token.
 - **Two-way sync** — `Syncer` with a SQLite baseline, conflict policies (`copy`, `latest`, `local`, `remote`), independent local/remote delete switches and glob exclusions. See [`src/sync.rs`](src/sync.rs).
 - **Inspection** — `ops::inspect` and `ops::connection_test` back setup wizards without rotating a freshly entered session.
-- **Transparent compression and encryption** — opt-in, rclone/OpenList-compatible `compress` then `encrypt` pre-write stages on the upload/download path, with streaming 64 KiB crypt blocks, per-block authentication, gzip framing and rclone oracle tests. See [`src/transform.rs`](src/transform.rs) and the section below.
+- **Transparent compression and encryption** — opt-in CloudSync `compress` then rclone/OpenList-compatible `encrypt` pre-write stages on the upload/download path, with streaming 64 KiB crypt blocks, per-block authentication, gzip framing and rclone oracle tests. See [`src/transform.rs`](src/transform.rs) and the section below.
 - **NWAFU direct login** — `auth::nwafu::login` performs the official pure-HTTP NWAFU campus SSO flow (CAS password AES encryption, RFC 6238 TOTP, WPS SSO ticket exchange) and returns WPS cookies; `WpsClient` can also use configured NWAFU credentials to log in on demand and automatically fall back to a full re-login when session renewal fails.
 - **WPS native email/password login** — `auth::wps_email::login` runs the bundled browser helper (Geetest v4 solved by the helper) and returns WPS cookies without NWAFU SSO; `WpsClient` reuses `wps-session.json` keyed by email and invokes the helper once for the initial login and once after a failed `grant_token` renewal/auth error. See [Native WPS email/password login](#native-wps-emailpassword-login-and-automatic-re-login).
 
@@ -54,6 +62,10 @@ let config = Config::wps()
 `credentials.cookie` names an environment variable; the SDK reads it when constructing the client, so secrets need not be stored in configuration files. The `CLOUDSYNC_WPS_COOKIE` environment variable is also accepted as a fallback.
 
 ### Transparent compression and encryption
+
+**Breaking metadata change.** CloudSync's two-object compression writers store a lowercase `blake3` digest of plaintext. `RcloneObjectMetadata` exposes `blake3` and legacy `md5` as `Option<String>`. Read exactly one declared field and verify it. Legacy MD5 pairs remain readable, including historical empty raw/gzip digests. A new sidecar does not advertise an rclone MD5. Upgrade consumers before enabling new writes. Crypt and the WPS single-object framing are unchanged.
+
+Use `encode_new_large_to_private_stage` only for a stable new source without a previously known digest. Use the pinned encoder for an existing identity. `decode_rclone_pair_streaming_with_receipt` returns the verified byte count and BLAKE3 for the caller to reuse. See the [project hash rules and migration notes](../../docs/HASH-POLICY-ZH.md).
 
 The client can transparently **compress then encrypt** every uploaded object and
 **decrypt then decompress** every downloaded object. Both stages are off by
@@ -137,7 +149,7 @@ preserve all existing `WpsClient` and small-file stage APIs unchanged:
 - `transform::decode_rclone_pair_streaming(data_name, data, stored_len, metadata, expected, limits, out) -> Result<u64>` —
   single-pass forward `Read -> Write` decoder (requiring no `Seek` and zero
   temporary spill files) for `Mode 0`, `Mode 2`, and `Mode 4`, verifying exact
-  logical length, BLAKE3, sidecar MD5, Gzip block sums, and Zstd seek-table
+  logical length, BLAKE3, legacy MD5 when supplied, Gzip block sums, and Zstd seek-table
   frame descriptors/XXH64 checksums.
 - `transform::gzip_decompress_streaming(data, out) -> Result<u64>` — single-pass
   streaming Gzip decompressor verifying zero trailing unconsumed bytes for

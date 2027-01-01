@@ -8,7 +8,6 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -88,7 +87,10 @@ pub fn state_dir() -> PathBuf {
 pub fn normalize_mountpoint(raw: &str) -> Result<(String, bool)> {
     let s = raw.trim();
     anyhow::ensure!(!s.is_empty(), "mount point is empty; pass a free drive letter such as R: or a directory path");
-    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    // Preserve the UNC marker when removing verbatim spelling, so an
+    // unsupported network mount point cannot become an unrelated cwd path.
+    let stripped = crate::workspace_paths::strip_verbatim_prefix(Path::new(s));
+    let s = stripped.to_str().context("mount point is not representable")?;
     let b = s.as_bytes();
     if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
         let rest = &s[2..];
@@ -127,10 +129,7 @@ pub fn normalize_mountpoint(raw: &str) -> Result<(String, bool)> {
 }
 
 pub fn mount_id(normalized_mountpoint: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(normalized_mountpoint.to_ascii_lowercase().as_bytes());
-    let digest = h.finalize();
-    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    blake3::hash(normalized_mountpoint.to_ascii_lowercase().as_bytes()).to_hex()[..16].to_owned()
 }
 
 pub fn record_path(dir: &Path, id: &str) -> PathBuf {
@@ -159,6 +158,18 @@ pub fn remove_record(dir: &Path, id: &str) {
 }
 
 pub fn load_records(dir: &Path) -> Vec<MountRecord> {
+    named_records(dir).into_iter().map(|(_, record)| record).collect()
+}
+
+// An already running helper still owns its original registry filename.
+// Keep that ID for cleanup instead of deleting a new mount's record.
+pub(super) fn find_record_for(dir: &Path, mp: &str) -> Option<(String, MountRecord)> {
+    named_records(dir).into_iter()
+        .filter(|(_, r)| r.mountpoint.eq_ignore_ascii_case(mp))
+        .max_by_key(|(_, r)| (process_alive(r.pid), r.started_at))
+}
+
+fn named_records(dir: &Path) -> Vec<(String, MountRecord)> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else { return out };
     for entry in entries.flatten() {
@@ -166,16 +177,16 @@ pub fn load_records(dir: &Path) -> Vec<MountRecord> {
         if name == "state.json" || !name.ends_with(".json") {
             continue;
         }
-        let stem = name.trim_end_matches(".json");
+        let stem = name.strip_suffix(".json").unwrap();
         if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_hexdigit()) || stem.len() > 32 {
             continue;
         }
         let Ok(data) = fs::read(entry.path()) else { continue };
         if let Ok(record) = serde_json::from_slice::<MountRecord>(&data) {
-            out.push(record);
+            out.push((stem.to_owned(), record));
         }
     }
-    out.sort_by(|a, b| a.mountpoint.to_ascii_lowercase().cmp(&b.mountpoint.to_ascii_lowercase()));
+    out.sort_by_key(|(_, r)| r.mountpoint.to_ascii_lowercase());
     out
 }
 
@@ -333,6 +344,12 @@ mod tests {
         }
         assert!(normalize_mountpoint("").is_err());
         assert!(normalize_mountpoint("\\\\server\\share").is_err());
+        // Verbatim spelling does not make UNC a supported local mount point.
+        for spelling in ["UNC", "unc", "UnC"] {
+            let input = format!(r"\\?\{spelling}\server\share\目录");
+            let err = normalize_mountpoint(&input).unwrap_err();
+            assert!(err.to_string().contains("UNC path"), "{err}");
+        }
         assert!(normalize_mountpoint("R:relative").is_err());
         assert!(normalize_mountpoint("C:relative").is_err());
     }
@@ -354,10 +371,11 @@ mod tests {
     #[test]
     fn mount_ids_are_stable_and_case_insensitive() {
         assert_eq!(mount_id("R:"), mount_id("r:"));
+        assert_eq!(mount_id("ABC"), "6437b3ac38465133");
         let base = std::env::temp_dir().join(format!("cs-status-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
-        let rec = MountRecord {
+        let mut rec = MountRecord {
             mountpoint: "R:".into(), remote: "local:C:/x".into(), backend: "local".into(), state: "mounted".into(), pid: 0,
             network_mode: true, drive_type: None, volname: "CloudSync".into(), read_only: false, profile: "local".into(),
             cache_mode: "off".into(), cache_dir: String::new(), cache_max_size: "unlimited".into(), cache_max_age: "never".into(),
@@ -381,7 +399,24 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].state, "stale");
         assert!(base.join("state.json").is_file());
+        let old = "123456789abcdef0";
+        let cache = base.join("cache");
+        let old_dir = cache.join(old);
+        let current = cache.join(mount_id("R:")).to_string_lossy().into_owned();
+        let writes = old_dir.join("cloudsync-vfs-writes");
+        fs::create_dir_all(&writes).unwrap();
+        fs::write(writes.join("recovery.json"), b"preserve").unwrap();
+        rec.cache_dir = old_dir.to_string_lossy().into_owned();
         remove_record(&base, &mount_id("R:"));
+        let choose = |remote| super::super::recovery_cache_dir(&base, "r:", remote, "local", current.clone());
+        assert_eq!(choose(&rec.remote), current);
+        fs::write(record_path(&base, old), serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert_eq!(choose(&rec.remote), rec.cache_dir);
+        assert_eq!(choose("local:C:/other"), current);
+        assert_eq!(fs::read(writes.join("recovery.json")).unwrap(), b"preserve");
+        let (id, _) = find_record_for(&base, "r:").unwrap();
+        assert_eq!(id, old);
+        remove_record(&base, &id);
         assert!(load_records(&base).is_empty());
         let _ = fs::remove_dir_all(&base);
     }

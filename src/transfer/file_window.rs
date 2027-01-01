@@ -29,6 +29,8 @@ impl FileBatches {
         ensure!(jobs.len() <= limit, "file batch exceeds configured limit");
         let mut results = Vec::with_capacity(jobs.len());
         let mut jobs = jobs.into_iter();
+        // Re-evaluate transient backoff between batches. Already admitted
+        // jobs are not cancelled or restarted when the effective limit drops.
         while jobs.len() != 0 {
             let count = super::effective_files(limit).min(jobs.len());
             let outcomes = batch(jobs.by_ref().take(count).collect(), &run);
@@ -64,6 +66,8 @@ impl<K: Clone + PartialEq + Send + 'static, T: Send + 'static> FileWindow<K, T> 
     pub fn is_idle(&self) -> bool {
         self.active.is_empty()
     }
+    /// Scheduler admission uses the effective (temporarily reduced) limit
+    /// and provider-specific path/index independence, before reserving a key.
     pub fn accepts(&self, independent: impl Fn(&K) -> bool) -> bool {
         self.active.len() < super::effective_files(self.limit)
             && self.active.iter().all(independent)
@@ -79,7 +83,10 @@ impl<K: Clone + PartialEq + Send + 'static, T: Send + 'static> FileWindow<K, T> 
         self.enqueue(key, move |key| {
             let job = super::dispatch::service(move || task(run));
             Box::pin(async move {
-                let result = job.await.context("file transport task failed").and_then(|r| r);
+                let result = job
+                    .await
+                    .context("file transport task failed")
+                    .and_then(|r| r);
                 (key, result)
             })
         })
@@ -101,6 +108,9 @@ impl<K: Clone + PartialEq + Send + 'static, T: Send + 'static> FileWindow<K, T> 
         })
     }
 
+    // Keep a separate hard configured-cap and duplicate-key guard here.
+    // Temporary backoff may change after the owner has already admitted
+    // an independent job; it governs later admission, not orphaning it.
     fn enqueue(&mut self, key: K, start: impl FnOnce(K) -> Pending<K, T>) -> Result<()> {
         ensure!(
             self.active.len() < self.limit && !self.active.contains(&key),
@@ -118,6 +128,9 @@ impl<K: Clone + PartialEq + Send + 'static, T: Send + 'static> FileWindow<K, T> 
             .iter()
             .position(|k| k == &key)
             .context("unknown file transfer")?;
+        // Only a failed concurrent attempt is a file-parallelism signal.
+        // A serial transport error alone cannot establish pressure from
+        // parallel file admission.
         if self.active.len() > 1 {
             if let Err(error) = &outcome {
                 super::backoff::observe(error, super::backoff::Axis::Files);
@@ -131,6 +144,9 @@ impl<K: Clone + PartialEq + Send + 'static, T: Send + 'static> FileWindow<K, T> 
 impl<K, T> Drop for FileWindow<K, T> {
     fn drop(&mut self) {
         // The workspace may not start a new pass with requests still active.
+        // Drain accepted work even during unwinding: dropping the visitor
+        // does not prove remote cancellation. Outcomes discarded here are
+        // not a success receipt; the owner is responsible for reconciliation.
         if !self.pending.is_empty() {
             wait(async { while self.pending.next().await.is_some() {} });
         }

@@ -1,6 +1,7 @@
-param([Parameter(Mandatory=$true)][string]$InstallDirectory,[Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,[ValidateSet('Probe','BeginUpgrade','RetireFinalizerResidue','Complete','ProbeRemove','PrepareRemove','BeginRemove','CleanEmptyOwners','FinishRemove')][string]$Mode='Probe',[string]$SelectionSettingsReceiptPath,[string]$SelectionSettingsReceiptSHA,[string]$SelectionSettingsGuardSHA,[ValidateSet('x64','arm64')][string]$SelectionSettingsArchitecture='x64')
+param([Parameter(Mandatory=$true)][string]$InstallDirectory,[Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$Generation,[ValidateSet('Probe','BeginUpgrade','RetireFinalizerResidue','Complete','ProbeRemove','PrepareRemove','BeginRemove','CleanEmptyOwners','FinishRemove')][string]$Mode='Probe',[string]$SelectionSettingsReceiptPath,[string]$SelectionSettingsReceiptBlake3,[string]$SelectionSettingsGuardBlake3,[ValidateSet('x64','arm64')][string]$SelectionSettingsArchitecture='x64')
 $ErrorActionPreference='Stop'
-if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptSHA -or ($SelectionSettingsReceiptPath -and $Mode -ne 'Complete')){throw 'Invalid selection settings publication intent'}
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
+if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptBlake3 -or ($SelectionSettingsReceiptPath -and $Mode -ne 'Complete')){throw 'Invalid selection settings publication intent'}
 $admin=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $system=[Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $users=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
@@ -25,16 +26,6 @@ function New-FileAcl([bool]$Directory,[int]$UserMask){
   $a.AddAccessRule($r)
  }
  return $a
-}
-# Installer Windows PowerShell may not resolve Get-FileHash. Use the same
-# literal read-only file stream and SHA256 bytes, never retry or import a module.
-function Get-MachineRegistrationFileSha256([string]$Path){
-  $stream=[IO.File]::OpenRead($Path)
-  try {
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
-    finally { $sha.Dispose() }
-  } finally { $stream.Dispose() }
 }
 function Assert-FileAcl([string]$Path,[int]$UserMask){
  # Windows PowerShell may not resolve the ACL cmdlet under installer launch.
@@ -99,9 +90,9 @@ function Set-FileAcl([IO.FileInfo]$Item,[Security.AccessControl.FileSecurity]$Ac
 function Get-SelectionReceiptDirectory { return (Join-Path $install 'CompanionSettingsHostV1') }
 function Load-SelectionReceiptGuard {
  $p=Join-Path $PSScriptRoot 'selection-settings-package-guard.ps1'
- if($SelectionSettingsGuardSHA -cnotmatch '^[0-9a-fA-F]{64}$'){throw 'Selection receipt guard must be pinned by the installer'}
+ if($SelectionSettingsGuardBlake3 -cnotmatch '^[0-9a-fA-F]{64}$'){throw 'Selection receipt guard must be pinned by the installer'}
  $null=Assert-Ordinary $p $false
- if((Get-MachineRegistrationFileSha256 $p)-ine$SelectionSettingsGuardSHA){throw 'Selection receipt guard changed'}
+ if((Get-InstallerBlake3 -Path $p)-ine$SelectionSettingsGuardBlake3){throw 'Selection receipt guard changed'}
  return $p
 }
 function Open-SelectionOrdinary([string]$Path,[int]$Mask){
@@ -120,7 +111,7 @@ function Open-SelectionInstalledBinaries($Claims){
   $names=@{Desktop='CloudSyncDesktop.exe';Companion='cloudsync.exe';SettingsHost='CloudSyncSelectionSettings.exe';Bootstrap='Microsoft.WindowsAppRuntime.Bootstrap.dll'}
   foreach($k in 'Desktop','Companion','SettingsHost','Bootstrap'){
    $f=Open-SelectionInstalledBinary (Join-Path $install $names[$k]) 0x1200a9;$held.Add($f)
-   Assert-SelectionSettingsBinary $f $Claims[$k+'Sha256'] ([long]$Claims[$k+'Bytes']) $Claims.Architecture ($k-ceq'Bootstrap')
+   Assert-SelectionSettingsBinary $f $Claims[$k+'Blake3'] ([long]$Claims[$k+'Bytes']) $Claims.Architecture ($k-ceq'Bootstrap') ($Claims.Schema -ceq '1')
   }
   $ok=$true;return $held.ToArray()
  }finally{if(!$ok){foreach($f in $held){$f.Dispose()}}}
@@ -145,15 +136,15 @@ function Retire-SelectionSettingsReceipt {
  $path=Get-SelectionReceiptFile $dir
  $f=Open-SelectionOrdinary $path 0x120089;$held=@()
  try{
-  $h=[Security.Cryptography.SHA256]::Create();try{$pin=[BitConverter]::ToString($h.ComputeHash($f)).Replace('-','')}finally{$h.Dispose()}
+  $pin=Get-InstallerBlake3 -InputObject $f
   $f.Position=0;$arch=$SelectionSettingsArchitecture
-  $claims=Read-SelectionSettingsPair $f $pin $arch
+  $claims=Read-SelectionSettingsPair $f $pin $arch -Retiring
   $held=@(Open-SelectionInstalledBinaries $claims)
   Assert-ExclusiveAdmissionLock;$null=Get-SelectionReceiptFile $dir
  }finally{$f.Dispose();foreach($b in $held){$b.Dispose()}}
  # Protected root, same retained exclusive maintenance and exact prior bytes.
  # No recursive deletion, arbitrary path or unknown entry is allowed.
- if((Get-MachineRegistrationFileSha256 $path)-ine$pin){throw 'Selection receipt changed before retirement'}
+ if((Get-InstallerBlake3 -Path $path)-ine$pin){throw 'Selection receipt changed before retirement'}
  [IO.File]::Delete($path);[IO.Directory]::Delete($dir,$false)
 }
 function Publish-SelectionSettingsReceipt {
@@ -164,7 +155,7 @@ function Publish-SelectionSettingsReceipt {
  $null=Assert-Ordinary $SelectionSettingsReceiptPath $false
  $src=[IO.File]::Open($SelectionSettingsReceiptPath,'Open','Read','Read');$held=@()
  try{
-  $claims=Read-SelectionSettingsPair $src $SelectionSettingsReceiptSHA $arch
+  $claims=Read-SelectionSettingsPair $src $SelectionSettingsReceiptBlake3 $arch
   $held=@(Open-SelectionInstalledBinaries $claims)
   $dir=Get-SelectionReceiptDirectory;Assert-Absent $dir
   $null=[IO.Directory]::CreateDirectory($dir,(New-FileAcl $true 0x1200a9))
@@ -174,7 +165,7 @@ function Publish-SelectionSettingsReceipt {
   $out=[IO.FileStream]::new($path,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough,(New-FileAcl $false 0x120089))
   try{$src.Position=0;$src.CopyTo($out);$out.Flush($true)}finally{$out.Dispose()}
   $readback=Open-SelectionOrdinary $path 0x120089
-  try{$null=Read-SelectionSettingsPair $readback $SelectionSettingsReceiptSHA $arch;$null=Get-SelectionReceiptFile $dir}finally{$readback.Dispose()}
+  try{$null=Read-SelectionSettingsPair $readback $SelectionSettingsReceiptBlake3 $arch;$null=Get-SelectionReceiptFile $dir}finally{$readback.Dispose()}
  }finally{$src.Dispose();foreach($b in $held){$b.Dispose()}}
 }
 function Protect-OwnedMachineShortcuts {
@@ -417,7 +408,7 @@ try{
     }else{
       $null=Assert-Ordinary $old $true
       $manifest=Get-Item -LiteralPath (Join-Path $old 'shell-generation.manifest') -Force
-      if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $manifest.FullName)-ne$current){throw 'Owned machine generation manifest missing or changed'}
+      if($manifest.PSIsContainer -or ($manifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-OwnedGenerationHash $manifest.FullName (Test-LegacyGeneration $manifest.FullName))-ne$current){throw 'Owned machine generation manifest missing or changed'}
     }
     if($Mode -eq 'Probe'){Write-Output 'MACHINE_EXISTING_OWNED';return}
     if($Mode -eq 'ProbeRemove'){
@@ -458,7 +449,7 @@ try{
     if($hasActive -or ($hasPending -and $pending -cne $Generation)){throw 'Upgrade marker not in maintenance'}
     $new=Join-Path (Join-Path $install 'shell-generations') $Generation
     $newManifest=Get-Item -LiteralPath (Join-Path $new 'shell-generation.manifest') -Force
-    if($newManifest.PSIsContainer -or ($newManifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-MachineRegistrationFileSha256 $newManifest.FullName)-ne$Generation){throw 'Target generation manifest mismatch'}
+    if($newManifest.PSIsContainer -or ($newManifest.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-InstallerBlake3 -Path $newManifest.FullName)-ne$Generation){throw 'Target generation manifest mismatch'}
     Protect-OwnedMachineShortcuts
     if($SelectionSettingsReceiptPath){Assert-ExclusiveAdmissionLock;Publish-SelectionSettingsReceipt}
     $marker.SetValue('ShellGeneration',$Generation,[Microsoft.Win32.RegistryValueKind]::String)

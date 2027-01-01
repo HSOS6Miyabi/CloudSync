@@ -722,13 +722,15 @@ async fn stream_zip_response(db: &Backend, requested: Vec<String>, filename: &st
             let Ok(mut fh) = z.begin_file(&zip_name, mtime, size).await else {
                 return;
             };
+            let verifier = super::preprocess::SplitVerifier::default();
             let mut offset = 0u64;
             while offset < size {
                 let len = (size - offset).min(zip_stream::CHUNK_SIZE as u64);
                 let pp = db_stream.3.preprocess.clone();
                 let k = key.clone();
+                let proof = verifier.clone();
                 let chunk_res = db_stream
-                    .call(move |store| pp.read_logical_range(store, &k, offset, len))
+                    .call(move |store| pp.read_stream_range(store, &k, offset, len, &proof))
                     .await;
                 let Ok(bytes) = chunk_res else {
                     return;
@@ -781,12 +783,14 @@ async fn stream_file_response(
     tokio::spawn(async move {
         let mut offset = start;
         let mut left = length;
+        let verifier = super::preprocess::SplitVerifier::default();
         while left > 0 {
             let chunk = left.min(zip_stream::CHUNK_SIZE as u64);
             let pp = db_s.3.preprocess.clone();
             let k = key.clone();
+            let proof = verifier.clone();
             let res = db_s
-                .call(move |store| pp.read_logical_range(store, &k, offset, chunk))
+                .call(move |store| pp.read_stream_range(store, &k, offset, chunk, &proof))
                 .await;
             match res {
                 Ok(data) if !data.is_empty() => {
@@ -870,7 +874,7 @@ pub(super) async fn share_create_handler(app: &App, req: Request) -> Response {
         password: body.password,
         max_downloads: body.max_downloads,
         allow_zip: body.allow_zip,
-    }) {
+    }).await {
         Ok(created) => (Code::CREATED, Json(created)).into_response(),
         Err(_) => Code::BAD_REQUEST.into_response(),
     }
@@ -947,7 +951,7 @@ pub(super) async fn share_access_handler(
         }
     }
 
-    let view = match app.shares.authorize(token, pwd.as_deref(), false) {
+    let grant = match app.shares.authorize(token, pwd.as_deref()).await {
         Ok(v) => v,
         Err(err @ (share::ShareError::PasswordRequired | share::ShareError::WrongPassword)) => {
             if want_json {
@@ -967,6 +971,7 @@ pub(super) async fn share_access_handler(
         }
         Err(err) => return err.status().into_response(),
     };
+    let view = &grant.view;
 
     let Ok(sub_decoded) = percent_encoding::percent_decode_str(subpath_raw).decode_utf8() else {
         return Code::BAD_REQUEST.into_response();
@@ -996,7 +1001,7 @@ pub(super) async fn share_access_handler(
             if !view.allow_zip {
                 return Code::FORBIDDEN.into_response();
             }
-            if let Err(err) = app.shares.authorize(token, pwd.as_deref(), true) {
+            if let Err(err) = app.shares.consume(&grant) {
                 return err.status().into_response();
             }
             let name = target_rel
@@ -1064,7 +1069,7 @@ pub(super) async fn share_access_handler(
     let consume = method != axum::http::Method::HEAD
         && range.is_none_or(|(start, _)| start == 0);
     if consume {
-        if let Err(err) = app.shares.authorize(token, pwd.as_deref(), true) {
+        if let Err(err) = app.shares.consume(&grant) {
             return err.status().into_response();
         }
     }

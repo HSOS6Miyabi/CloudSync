@@ -2,7 +2,7 @@
 use aes256ctr_poly1305aes::{Aes256CtrPoly1305Aes, aead::{Aead, AeadInPlace, Nonce}};
 use anyhow::{ensure, Context, Result};
 use rustic_core::repofile::MasterKey;
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(super) struct Key(Zeroizing<[u8;64]>);
@@ -38,7 +38,7 @@ impl Key {
             .map_err(|_|anyhow::anyhow!("repository object authentication failed"))
     }
 }
-pub(super) fn hash(bytes:&[u8])->String { format!("{:x}",Sha256::digest(bytes)) }
+pub(super) fn hash(bytes:&[u8])->String { ::hex::encode(Sha256::digest(bytes)) }
 pub(super) fn raw_id(id:&str)->Result<[u8;32]> {
     ensure!(crate::model::valid_hash(id),"invalid repository object ID");
     let mut out=[0;32];

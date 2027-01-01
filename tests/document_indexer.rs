@@ -119,7 +119,7 @@ fn document_routes_require_authentication_and_current_version() {
 #[ignore = "requires the four exact owned PDF/MP4 synthetic reference files"]
 async fn resident_pdf_mp4_reference_thumbnail_route_denies_physical_replacement() {
     use axum::response::IntoResponse;
-    use sha2::{Digest,Sha256};
+    use protocol_digest::{Digest,Sha256};
     use std::{collections::{BTreeMap,HashMap},io::Read,time::Duration};
     assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
     fn pinned(var:&str,len:usize,hash:&str)->Vec<u8>{
@@ -128,7 +128,7 @@ async fn resident_pdf_mp4_reference_thumbnail_route_denies_physical_replacement(
         use std::os::windows::fs::MetadataExt;
         assert!(m.is_file()&&!m.file_type().is_symlink()&&m.file_attributes()&0x400==0&&m.len()==len as u64);
         let mut bytes=Vec::new();std::fs::File::open(path).unwrap().take(len as u64+1).read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes.len(),len);assert_eq!(format!("{:x}",Sha256::digest(&bytes)),hash);bytes
+        assert_eq!(bytes.len(),len);assert_eq!(::hex::encode(Sha256::digest(&bytes)),hash);bytes
     }
     let fixtures=[
         ("owned-pattern.pdf",pinned("CLOUDSYNC_REFERENCE_PDF",548,"2e1e39e3a17f5faeec16d04a3852ec9ee3cdd6f7f97f5d4e396b122a5f5a6350"),pinned("CLOUDSYNC_REFERENCE_PDF_PNG",788,"6066c3e7142fa84ef570e702cba9fbebd7c56de48a7bb3d416286635761cc687"),(254,205),(128,103)),

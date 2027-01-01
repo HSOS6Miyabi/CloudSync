@@ -250,7 +250,7 @@ fn base32_decode(secret: &str) -> Result<Vec<u8>> {
 }
 
 fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
-    use sha1::{Digest, Sha1};
+    use protocol_digest::{Digest, Sha1};
     let mut block = [0u8; 64];
     if key.len() > 64 {
         let digest = Sha1::digest(key);
@@ -496,6 +496,7 @@ fn solve_slider_captcha(session: &mut BrowserSession, config: &NwafuCaptchaConfi
 }
 
 /// Read the CAS login page's `var captchaSwitch = "1"|"2"` setting.
+#[cfg(test)]
 fn parse_captcha_switch(html: &str) -> Option<u32> {
     let re = Regex::new(r#"captchaSwitch\s*=\s*["']?(\d+)"#).ok()?;
     re.captures(html)?.get(1)?.as_str().parse().ok()

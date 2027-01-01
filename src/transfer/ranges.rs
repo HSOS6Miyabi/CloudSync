@@ -1,5 +1,8 @@
 //! Parallel transport, ordered consumption. Each worker gets an independent
 //! byte interval. Hashing, decoding and final publication stay with the owner.
+//! Generic reads use an absolute byte offset and a positive byte count for
+//! the half-open interval [start, start + len); consumption follows offset order.
+//! MIN_RANGE/MAX_RANGE bound the planned step, not the final short interval.
 use anyhow::{ensure, Result};
 use cloudsync_transfer_io::{batch, wait};
 
@@ -23,6 +26,9 @@ pub(crate) fn ordered_ranges<B: AsRef<[u8]> + Send>(
 
 /// Only read-only GETs may be repeated after the peer requests drain.
 /// The sockets share a reactor. Consumption and hashing remain ordered.
+/// A later invalid row or consumer error can follow earlier successful
+/// consumption, including within the same window. The consumer owns rollback
+/// or disposal of partial output; this is not a whole-stream retry boundary.
 pub(crate) fn ordered_async_ranges<F: std::future::Future<Output = Result<Vec<u8>>>>(
     start: u64,
     len: u64,
@@ -85,6 +91,8 @@ pub(crate) fn ordered_async_ranges<F: std::future::Future<Output = Result<Vec<u8
 }
 
 /// For adapters that must retain a transport receipt alongside each range.
+/// Validate the entire read window before consuming it. Earlier windows and
+/// earlier calls to the consumer may already have side effects on error.
 pub(crate) fn ordered_parts<B: AsRef<[u8]> + Send>(
     start: u64,
     len: u64,
@@ -116,8 +124,9 @@ pub(crate) fn ordered_parts<B: AsRef<[u8]> + Send>(
             ensure!(body.as_ref().len() == n, "partial response length differs");
             Ok::<_, anyhow::Error>(body)
         };
-        // Indexed collection preserves order. Stop before another window on
-        // any error, and drop the temporary result before a full-body retry.
+        // Indexed collection preserves order and validates all read results
+        // before consumption of this window. Only the caller can decide whether
+        // discarded or rolled-back output permits a full-body retry.
         let batch = batch((0..count).collect(), get)
             .into_iter()
             .collect::<Result<Vec<_>>>()
@@ -139,6 +148,8 @@ pub(crate) fn ordered_parts<B: AsRef<[u8]> + Send>(
 /// current revision and checks its digest before publishing the destination.
 /// Returning false means no bytes were delivered, so single-stream fallback
 /// is still safe even when the destination is a hash writer.
+/// Unlike the generic readers above, the HTTP request callback receives an
+/// absolute start and an inclusive end, matching the Range header.
 pub(crate) fn try_http_ranges(
     size: u64,
     request: impl Fn(u64, u64) -> Result<cloudsync_transfer_io::http::Response> + Sync,

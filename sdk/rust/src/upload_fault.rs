@@ -48,8 +48,22 @@ fn known_reason(code: &str) -> Option<&'static str> {
     })
 }
 
+// Shared transport-pressure defaults; control and signed storage endpoints
+// still have different authority. In particular a storage 401/403 must not
+// be promoted to a WPS account sign-in/permission diagnostic solely from HTTP.
+fn generic_http_reason(http: u16, rejected: &'static str) -> &'static str {
+    match http {
+        429 => "rate-limited",
+        500..=599 => "service-unavailable",
+        _ => rejected,
+    }
+}
+
 impl UploadFault {
     pub(super) fn control(stage: &'static str, http: u16, value: &Value) -> Self {
+        // The first recognized provider code wins; unknown or malformed
+        // fields are ignored. Retain only closed-vocabulary labels, never
+        // copy the raw response into this diagnostic.
         let reason = ["code", "error_code", "result", "error"]
             .into_iter()
             .find_map(|k| {
@@ -63,9 +77,7 @@ impl UploadFault {
         let reason = reason.unwrap_or(match http {
             401 => "sign-in",
             403 => "permission-denied",
-            429 => "rate-limited",
-            500..=599 => "service-unavailable",
-            _ => "control-rejected",
+            _ => generic_http_reason(http, "control-rejected"),
         });
         Self {
             stage,
@@ -77,6 +89,8 @@ impl UploadFault {
     pub(super) fn storage(stage: &'static str, response: cloudsync_transfer_io::http::Response) -> Self {
         let http = response.status().as_u16();
         let mut bytes = Vec::new();
+        // This is a best-effort bounded error sample, not a success receipt.
+        // Even a truncated/unreadable error body gets an HTTP fallback.
         let _ = response.take(32 * 1024).read_to_end(&mut bytes);
         Self::storage_bytes(stage, http, &bytes)
     }
@@ -85,11 +99,7 @@ impl UploadFault {
         let code = std::str::from_utf8(bytes)
             .ok()
             .and_then(|s| known_reason(&xml_tag(s, "Code")));
-        let reason = code.unwrap_or(match http {
-            429 => "rate-limited",
-            500..=599 => "service-unavailable",
-            _ => "storage-rejected",
-        });
+        let reason = code.unwrap_or(generic_http_reason(http, "storage-rejected"));
         Self {
             stage,
             http,
@@ -185,5 +195,23 @@ impl UploadFault {
         }
         let _ = part;
         seed_only_dynamic_transport_error(e).context(Self { stage, reason, http })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_http_fallback_keeps_endpoint_rejection_distinct() {
+        for rejected in ["control-rejected", "storage-rejected"] {
+            assert_eq!(generic_http_reason(429, rejected), "rate-limited");
+            for status in [500, 503, 599] {
+                assert_eq!(generic_http_reason(status, rejected), "service-unavailable");
+            }
+            for status in [0, 401, 403, 428, 430, 499, 600] {
+                assert_eq!(generic_http_reason(status, rejected), rejected);
+            }
+        }
     }
 }

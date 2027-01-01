@@ -1352,7 +1352,10 @@ public final class Wps365Client {
                 terminal = true;
                 break;
             }
-            if (offset > Integer.MAX_VALUE - pageSize) {
+            // The next request uses an int offset; reject out-of-range provider values
+            // as the same typed pagination error, not an unchecked conversion exception.
+            if (offset > Integer.MAX_VALUE - pageSize
+                    || (nextOffset != null && nextOffset > Integer.MAX_VALUE)) {
                 throw new WpsApiException(200, "invalidResponse", "WPS recycle pagination offset overflow");
             }
             offset = nextOffset != null && nextOffset > offset ? Math.toIntExact(nextOffset) : offset + pageSize;
@@ -1833,7 +1836,9 @@ public final class Wps365Client {
             try{
                 var attrs=Files.readAttributes(source,java.nio.file.attribute.BasicFileAttributes.class,java.nio.file.LinkOption.NOFOLLOW_LINKS);
                 if(HeldUploadSource.supportsIdentity(attrs)){
-                    try(HeldUploadSource held=HeldUploadSource.open(source,attrs)){
+                    boolean rapidLookup=enableRapidUpload&&existing==null;
+                    boolean needSha256=rapidLookup||existing!=null||attrs.size()<config.blockThresholdBytes();
+                    try(HeldUploadSource held=HeldUploadSource.open(source,attrs,rapidLookup,needSha256)){
                         return uploadHeld(groupId,parentId,name,held,existing);
                     }
                 }
@@ -1841,14 +1846,17 @@ public final class Wps365Client {
         }
         long size;
         Checksums.Digests digests;
+        boolean rapidLookup = enableRapidUpload && existing == null;
         try {
             if (source != null) {
                 if (!Files.isRegularFile(source)) throw new Wps365Exception("Upload source is not a regular file: " + source);
                 size = Files.size(source);
-                digests = Checksums.digest(source);
+                boolean needSha256 = rapidLookup || existing != null || size < config.blockThresholdBytes();
+                digests = Checksums.uploadDigests(source, rapidLookup, needSha256);
             } else {
                 size = content.length;
-                digests = Checksums.digest(content);
+                boolean needSha256 = rapidLookup || existing != null || size < config.blockThresholdBytes();
+                digests = Checksums.uploadDigests(content, rapidLookup, needSha256);
             }
         } catch (IOException e) {
             throw new Wps365Exception("Cannot read upload source: " + e.getMessage(), e);

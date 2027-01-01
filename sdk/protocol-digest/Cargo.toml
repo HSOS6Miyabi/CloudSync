@@ -1,0 +1,10 @@
+[package]
+name = "protocol-digest"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+publish = false
+
+[dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+md-5 = { version = "=0.11.0", path = "../vendor/md-5" }

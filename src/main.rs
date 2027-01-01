@@ -1,3 +1,6 @@
+#[cfg(all(target_arch = "x86_64", not(debug_assertions), not(target_feature = "avx2")))]
+compile_error!("CloudSync x64 requires AVX2. Build from the workspace without overriding .cargo/config.toml rustflags.");
+
 use anyhow::{ensure,Result};
 use clap::{Parser,Subcommand};
 use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode}};
@@ -480,7 +483,7 @@ enum ManagedPackedDataCommand{
     DesktopDaemon{#[arg(long)]interval_ms:Option<u64>,#[arg(long)]max_cycles:Option<u32>,#[arg(long,required=true)]execute:bool},
     /// Resolve an explicit marker2 Desktop delete hold, cross-rule move, tombstone restore, or retained head.
     DesktopResolve{#[arg(long,value_parser=["recover-missing","confirm-delete","restore-tombstone","approve-cross-move","reconcile-committed-head"])]action:String,#[arg(long)]target:String,#[arg(long,required=true)]execute:bool},
-    /// Independently cold-read and verify (BLAKE3 + SHA-256) a live or tombstoned record from Data Pack storage.
+    /// Independently cold-read and verify (BLAKE3) a live or tombstoned record from Data Pack storage.
     DesktopRead{#[arg(long)]path:String,#[arg(long)]output:PathBuf,#[arg(long)]generation:Option<u64>,#[arg(long)]from_tombstone:bool,#[arg(long,required=true)]execute:bool},
     /// Explicitly replace one changed selected file with one unchanged packed sibling.
     ReplacePair{#[arg(long)]changed:String,#[arg(long)]sibling:String,#[arg(long)]prior_catalog:String,#[arg(long)]prior_baseline:String,#[arg(long,required=true)]execute:bool},
@@ -523,8 +526,8 @@ enum ManagedLocalCommand{
     /// Confirm the exact reviewed stdin draft. Local immutable scope record only; no automatic sync.
     WorkspaceSelectionActiveConfirm{
         #[arg(long)]expected_revision:u64,
-        #[arg(long)]submitted_sha256:String,
-        #[arg(long)]review_sha256:String,
+        #[arg(long)]submitted_blake3:String,
+        #[arg(long)]review_blake3:String,
         /// Must be supplied explicitly for an All draft; never implies a sync.
         #[arg(long)]restore_all:bool,
         #[arg(long)]execute:bool,
@@ -1391,11 +1394,11 @@ fn run()->Result<()>{
                 let raw=managed_workspace_draft_bytes(std::io::stdin().lock())?;managed_workspace_draft_read(raw.as_slice())?;
                 cloudsync::managed_local_profile::ManagedSession::open(state)?.review_active_selection(&raw)?
             },
-            ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision,submitted_sha256,review_sha256,restore_all,execute}=>{
-                ensure!(*execute&&managed_workspace_digest(submitted_sha256)&&managed_workspace_digest(review_sha256),"explicit active selection confirmation hashes and execution required");
+            ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision,submitted_blake3,review_blake3,restore_all,execute}=>{
+                ensure!(*execute&&managed_workspace_digest(submitted_blake3)&&managed_workspace_digest(review_blake3),"explicit active selection confirmation hashes and execution required");
                 let raw=managed_workspace_draft_bytes(std::io::stdin().lock())?;let draft=managed_workspace_draft_read(raw.as_slice())?;
                 ensure!(matches!(&draft.selection,cloudsync::allow_roots::Selection::All)==*restore_all,"explicit restore-all confirmation must match draft");
-                cloudsync::managed_local_profile::ManagedSession::open(state)?.confirm_active_selection(&raw,*expected_revision,submitted_sha256,review_sha256,*restore_all)?
+                cloudsync::managed_local_profile::ManagedSession::open(state)?.confirm_active_selection(&raw,*expected_revision,submitted_blake3,review_blake3,*restore_all)?
             },
             ManagedLocalCommand::SelectedSyncFreshOnce{path,expected_revision,expected_generation,execute}=>{
                 ensure!(*execute&&*expected_revision>0,"explicit selected fresh sync execution and revision required");
@@ -2139,9 +2142,9 @@ fn managed_active_selection_cli_explicit_confirmation_and_restore(){
  let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-status"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveStatus,..}));
  let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-review"]).unwrap();assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveReview,..}));
  let raw="a".repeat(64);let proof="b".repeat(64);
- let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-sha256",&raw,"--review-sha256",&proof,"--restore-all","--execute"]).unwrap();
+ let a=Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-blake3",&raw,"--review-blake3",&proof,"--restore-all","--execute"]).unwrap();
  assert!(matches!(a.command,Command::ManagedLocal{command:ManagedLocalCommand::WorkspaceSelectionActiveConfirm{expected_revision:1,restore_all:true,execute:true,..},..}));
- assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-sha256",&raw,"--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-confirm","--expected-revision","1","--submitted-blake3",&raw,"--execute"]).is_err());
  assert!(Args::try_parse_from(["cloudsync","managed-local","--state","fixture","workspace-selection-active-review","--execute"]).is_err());
  });
 }

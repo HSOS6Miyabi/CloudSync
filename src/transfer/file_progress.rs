@@ -8,6 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Intermediate display refresh is deliberately coalesced; the first positive
+// position and the final byte position bypass this throttle.
+const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
+
 /// A failed, interrupted, or abandoned transfer drops its plan. The plan
 /// closes admission to callbacks and clears only its own display witnesses.
 #[must_use]
@@ -16,6 +20,10 @@ pub(crate) struct FileProgress {
     target: PathBuf,
     callback: Option<TransferProgress>,
     size: u64,
+    // Highest observed cumulative transfer position, including samples
+    // coalesced for the UI. The caller selects logical or stored/wire bytes
+    // and must use that same domain for size and every position. The high-
+    // water mark is separate from published time and does not assert commit.
     seen: u64,
     last: Instant,
 }
@@ -58,6 +66,9 @@ impl FileProgress {
         this
     }
 
+    /// Ignore repeated, regressing or out-of-bounds cumulative callbacks;
+    /// retries must not add bytes twice. Update the high-water mark even
+    /// when display feedback is unavailable or throttled.
     pub(crate) fn position(&mut self, done: u64) {
         if done > self.size || done <= self.seen {
             return;
@@ -65,13 +76,17 @@ impl FileProgress {
         let first = self.seen == 0;
         self.seen = done;
         if let Some(cb) = &self.callback {
-            if first || done == self.size || self.last.elapsed() >= Duration::from_millis(250) {
+            if first || done == self.size || self.last.elapsed() >= PROGRESS_UPDATE_INTERVAL {
                 cb(done, self.size);
                 self.last = Instant::now();
             }
         }
     }
 
+    /// Short-lived wrappers share this transfer's high-water mark; they do
+    /// not begin a new stream. Use for ordered, non-replayed writes only,
+    /// never report those same bytes separately through position(). A new
+    /// stream or replay requires an explicit progress accounting boundary.
     pub(crate) fn writer<'a, W: Write>(&'a mut self, inner: &'a mut W) -> impl Write + 'a {
         ProgressWriter {
             inner,
@@ -79,6 +94,9 @@ impl FileProgress {
         }
     }
 
+    /// Called only after the provider has verified the operation's outcome.
+    /// A byte callback reaching size (even at 100%) is not such proof.
+    /// On error, interruption or abandonment let Drop close the plan instead.
     pub(crate) fn complete(mut self) {
         if self.plan.is_some() {
             self.position(self.size);
@@ -95,6 +113,9 @@ struct ProgressWriter<'a, W> {
 }
 impl<W: Write> Write for ProgressWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        // Count only bytes the inner writer actually accepted, not the
+        // requested buffer length. Flush/durable publication remain the
+        // caller's responsibility; this updates display, not sync state.
         let n = self.inner.write(bytes)?;
         self.progress
             .position(self.progress.seen.saturating_add(n as u64));

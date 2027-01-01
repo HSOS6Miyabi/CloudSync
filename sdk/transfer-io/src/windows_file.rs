@@ -125,6 +125,11 @@ impl Port {
         let bytes = op.data.as_mut_ptr();
         let ptr = Box::into_raw(op);
         unsafe {
+            // One start must match one callback, including successful calls
+            // that complete synchronously on this overlapped handle. Only
+            // immediate non-pending failure has no callback and needs a
+            // balancing CancelThreadpoolIo; taking ptr back otherwise races
+            // a callback that may already have freed it.
             StartThreadpoolIo(self.io);
             let submitted = if write {
                 WriteFile(handle, bytes, len, ptr::null_mut(), ptr.cast())
@@ -153,6 +158,9 @@ impl Port {
         data: Vec<u8>,
         write: bool,
     ) -> Completion {
+        // Cancellation drops only the receiver. The submitted Operation owns
+        // the Vec and an Arc<Port> until its kernel completion, so cancellation
+        // cannot free the buffer or close the bound handle early.
         self.submit(at, data, write)?
             .await
             .map_err(|_| io::Error::other("file completion lost"))?

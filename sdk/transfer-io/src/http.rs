@@ -19,6 +19,10 @@ pub fn execute(client: &Client, request: Request) -> Result<Response, Error> {
     wait(async { client.execute(request).await.map(Response::from) })
 }
 
+// Select either the Read adapter or a consuming bytes/json/text accessor.
+// Read stores a partially consumed HTTP chunk in remainder; the consuming
+// accessors historically delegate directly to inner and do not prepend it.
+// Do not interleave these modes when validating a body or digest.
 #[derive(Debug)]
 pub struct Response {
     inner: reqwest::Response,
@@ -68,6 +72,8 @@ impl Read for Response {
             else {
                 return Ok(0);
             };
+            // Retain the rest of a transport chunk instead of throwing away
+            // bytes when a synchronous visitor asks for a smaller buffer.
             self.remainder = bytes;
         }
         let n = out.len().min(self.remainder.len());

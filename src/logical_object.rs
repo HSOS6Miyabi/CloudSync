@@ -2,7 +2,8 @@
 //! Not a streaming large-file implementation. No production backend or key provider is wired.
 //! Compatible wire names are recorded separately from opaque immutable object IDs;
 //! a mixed manifest-backed namespace is not itself a native rclone remote.
-use anyhow::{bail,ensure,Context,Result};
+use anyhow::{ensure,Context,Result};
+#[cfg(test)] use anyhow::bail;
 use serde::{Serialize,Deserialize};
 use std::io::Write;
 #[cfg(test)] use std::{fs,path::PathBuf};

@@ -134,7 +134,7 @@
 
 ### 怎样复现
 
-1. 准备隔离的 NTFS 临时目录，给测试进程设置 `TEMP`、`TMP`、`CLOUDSYNC_USN_ACCESS=off` 和 `RUSTFLAGS=--cfg reqwest_unstable`。按[本地环境说明](build-verification.md)准备编译器。
+1. 准备隔离的 NTFS 临时目录，给测试进程设置 `TEMP`、`TMP` 和 `CLOUDSYNC_USN_ACCESS=off`。按[本地环境说明](build-verification.md)准备编译器，使用仓库根目录的 Cargo 配置。
 2. 在 `cargo test --locked -p cloudsync --features owned-wps-loopback-fixture,webdav-http3` 后追加下列目标和过滤器。使用单线程。名称以 `owned_loopback_` 开头的测试需要本地模拟服务，禁止对着真实账号重放。
 3. 在独立临时目录中执行 Windows 按需文件用例，先 `--test wps_cloud_files --no-run` 构建测试专用程序。只对需要的精确单例设置 `CLOUDSYNC_CFAPI_TEST=1`，保持 `CLOUDSYNC_CFAPI_OBSERVE` 未设置。逐项使用 `--exact --nocapture --test-threads=1`。核对实际运行了测试体和子进程，确认注册与脱离。未设置环境变量时测试可能直接跳过。
 4. 仅在开发构建中显式指定 CMake 目标 `CloudSyncRecoveryUiTest`。以 `--smoke-sync-recovery-only` 启动隔离进程，等待进程退出，检查退出码和 trace 末尾的 PASS。发布包不得携带此程序、开发开关或回环服务功能。
@@ -153,3 +153,28 @@ windows_cloud::wps_fod_batch_conflict_keep_both_preserves_local_edit
 windows_cloud::wps_fod_batch_conflict_keep_local_updates_once
 windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans
 ```
+
+## 本地保留目录一键处理（`v14-fix10` · 全双端驱动公共契约）
+
+云端已删除某目录但本地仍残留内容（如已排除项、未确认子项、隐藏/重解析点或删除失败项）时，不再触发全局 `local-directory-delete-hold` 中断整个工作区，也不会再设置导致 Explorer 全盘隐藏状态图标的 `CF_PROVIDER_STATUS_ERROR`（`native/cloud.cpp` 已改为 `CF_PROVIDER_STATUS_IDLE`，逐项使用 `PKEY_LastSyncWarning = 0x80070179` 黄色警告三角并向上传播至父目录）。
+
+- **公共协议（`src/sync_decision.rs`）**：通过分页通知 `local-retained-items-v1` / `local-retained-v1` 与一次性 Win32 共享内存/事件（`Local\CloudSync-LocalRetained-Selection-<id>`、`Local\CloudSync-LocalRetained-Apply-<id>`）传递受限清单，支持 `count_local_dir_children`（标记符号链接/重解析点/隐藏/系统项为 `reparse-or-symlink`）、`move_dir_to_recycle_bin`（Windows `SHFileOperationW` `FOF_ALLOWUNDO`，拒绝受保护项）与 `exclude_local_dir`（复用 `exclusions::set_manual` 原子写入）。
+- **三个一键选项（WinUI `ContentDialog` & Explorer 右键）**：
+  1. **保留本地并重新上传**（掩码 `1`）：重建远端目录并重新上传保留内容；
+  2. **仅保留本地（加入排除）**（掩码 `3`）：原子写入手工排除规则并保留本地内容；
+  3. **移至系统回收站**（掩码 `2`）：仅对非受保护目录生效；含符号链接/重解析点/隐藏/系统项的目录在界面标注「已保护」并在批处理时自动跳过（保持 `0` Held）。
+- **共存规则**：当本地保留目录与待核对上传、缺失项同时存在时，`Fix::Verify` 优先作为主恢复按钮，同时保留「处理保留目录…」（`settingsLocalRetainedButton`）与「处理缺失项（N）」（`settingsMissingButton`）按钮并行可见，避免互相遮挡。
+- **WPS 规划与复核修复（`src/wps/sync.rs`）**：`plan()` 在发射 `Action::DeleteLocalDir` 时不再跳过自身子树（允许 Phase 3 先清理未变动的已同步子项，使真正变空的目录在 Phase 4 被安全移除）；`verify_remote_absence_for_local_delete` 向上回溯到父目录仍存在于远端（或为已选根）的最浅缺失祖先；非空或受保护目录仅按单路径记为 `retained_local_directory` 并在 Explorer 标黄警告，其余文件继续同步。
+- **覆盖驱动**：WPS（`src/wps/sync.rs`）、OneDrive（`src/onedrive/sync.rs`）、Google Drive（`src/google_drive/sync.rs`）、Direct 双向（`src/direct_bidirectional.rs`）统一接入；CloudSync Server（`src/client.rs`）现有 `remove_dir` 仅用于目录改文件的单层替换，不存在非空本地目录删除路径。
+
+
+
+## `v14-fix12b` 增量修复（WPS Verify P0、通知点击与卡片布局）
+
+- **WPS `Verify` 两处 P0 修复（`src/wps/sync/upload_confirmation.rs`）**：
+  1. `verify_remote_absent_for_pending`：未确认新文件上传的 `expected_id == 0`，旧代码直接调用 `observe_delete_target`（要求 `id > 0`）导致核对 100% 失败；现对 `id == 0` 改为通过最新父目录列表（`observe_reviewed_children` / `list_children`）确认无同名非删除项后再归档。
+  2. `recheck_pending_uploads`：将 `check_block_attempt` 前移到 `strict_eligible` 之前，确保远端目标缺失时仍能执行 `BlockCheck::Replan` 清理提交前分块日志；同时保留 `block_valid` 保护，未决的已提交分块上传在严格和灵活两条路径下均保持 fail-closed。
+- **通知激活与卡片布局（已合入 `v14-fix12` / `v14-fix12b`）**：
+  - `windows/desktop_notifications.h` 采用 8 槽最近令牌环并补充 `AllowSetForegroundWindow`，`windows/main.cpp` 激活时执行 `ShowWindow(SW_RESTORE/SW_SHOW)` 与 `SetForegroundWindow`，避免点击通知无反应。
+  - `windows/conflict_pending_decision_ui.h` 改为自适应换行 `Grid`，WPS 仅上传核对场景隐藏无关的本地替换按钮，主按钮聚焦「核对并清理记录…」，收到 `SYNC OK` 后及时重置旧横幅状态。
+- **自动化验证**：`wps_mock` 6/6、`conflict_pending_decision_test`、`notification_payload`、`sync_recovery_guidance`、`onedrive::wire_tests` 冲突五选一/缺失保护/保留目录、`google_drive::tests` 缺失保护/保留目录（`stale_uncreated_reservation_and_local_retained_keep_or_exclude` 已修复测试内 `Mutex` 双重加锁并通过）及 `sync_decision::tests` 2/2 均通过。

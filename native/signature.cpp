@@ -6,8 +6,7 @@
 #include <wincrypt.h>
 #include <cstdint>
 #include <cstring>
-#include <vector>
-#include <bcrypt.h>
+#include "cloudsync_blake3.h"
 
 extern "C" int32_t cs_trusted_signer(const wchar_t* path,uint8_t* hash,uint32_t length){
     if(!path||!hash||length!=32)return E_INVALIDARG;
@@ -36,35 +35,30 @@ extern "C" int32_t cs_trusted_signer(const wchar_t* path,uint8_t* hash,uint32_t 
 }
 
 
+// Compare a bounded file digest only. This is not publisher authorization.
+extern "C" int32_t cs_check_locked_blake3(HANDLE file,uint64_t length,const uint8_t* expected) noexcept {
+    if(!file||file==INVALID_HANDLE_VALUE||!expected)return E_INVALIDARG;
+    try {
+        const auto digest=cloudsync_blake3_file_hex(file,length);
+        if(digest.size()!=64||memcmp(expected,digest.data(),64)!=0)return TRUST_E_BAD_DIGEST;
+        return S_OK;
+    }catch(...){return E_FAIL;}
+}
+
 extern "C" int32_t cs_lock_verified_update(const wchar_t* desktop,const wchar_t* path,const uint8_t* expected,HANDLE* locked){
     if(!desktop||!path||!expected||!locked)return E_INVALIDARG;
     *locked=nullptr;
     HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
     if(file==INVALID_HANDLE_VALUE)return HRESULT_FROM_WIN32(GetLastError());
     HRESULT result=E_FAIL;
-    BCRYPT_ALG_HANDLE algorithm=nullptr;BCRYPT_HASH_HANDLE hash=nullptr;
-    std::vector<uint8_t> object;
     try{
         FILE_ATTRIBUTE_TAG_INFO info{};LARGE_INTEGER size{};
         if(!GetFileInformationByHandleEx(file,FileAttributeTagInfo,&info,sizeof info)||!GetFileSizeEx(file,&size))throw HRESULT_FROM_WIN32(GetLastError());
         if(info.FileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)||size.QuadPart<=0||size.QuadPart>512LL*1024*1024)throw E_INVALIDARG;
-        if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)throw E_FAIL;
-        DWORD bytes=0,n=0;
-        if(BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&bytes),sizeof bytes,&n,0)<0||bytes==0||bytes>1024*1024)throw E_FAIL;
-        object.resize(bytes);std::vector<uint8_t> buffer(128*1024);
-        if(BCryptCreateHash(algorithm,&hash,object.data(),bytes,nullptr,0,0)<0)throw E_FAIL;
-        DWORD read=0;uint8_t digest[32]{};
-        for(;;){
-            if(!ReadFile(file,buffer.data(),static_cast<DWORD>(buffer.size()),&read,nullptr))throw HRESULT_FROM_WIN32(GetLastError());
-            if(!read)break;
-            if(BCryptHashData(hash,buffer.data(),read,0)<0)throw E_FAIL;
-        }
-        if(BCryptFinishHash(hash,digest,32,0)<0)throw E_FAIL;
-        BCryptDestroyHash(hash);hash=nullptr;
-        constexpr char hex[]="0123456789abcdef";
-        for(size_t i=0;i<32;++i){
-            if(expected[2*i]!=hex[digest[i]>>4]||expected[2*i+1]!=hex[digest[i]&15])throw TRUST_E_BAD_DIGEST;
-        }
+        // The package digest and Windows signer identity are independent gates.
+        // Keep this exact handle locked through WinVerifyTrust and handoff.
+        const HRESULT check=cs_check_locked_blake3(file,static_cast<uint64_t>(size.QuadPart),expected);
+        if(FAILED(check))throw check;
         uint8_t installed[32]{},downloaded[32]{};
         auto r=cs_trusted_signer(desktop,installed,32);
         if(r!=0)throw static_cast<HRESULT>(r);
@@ -74,8 +68,6 @@ extern "C" int32_t cs_lock_verified_update(const wchar_t* desktop,const wchar_t*
         *locked=file;file=INVALID_HANDLE_VALUE;result=S_OK;
     }catch(HRESULT e){result=e;}
     catch(...){result=E_FAIL;}
-    if(hash)BCryptDestroyHash(hash);
-    if(algorithm)BCryptCloseAlgorithmProvider(algorithm,0);
     if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
     return result;
 }

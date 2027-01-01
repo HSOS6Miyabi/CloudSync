@@ -23,7 +23,6 @@ use crate::{
     processor_policy::{Effective, ManagedWriteRecipe, Policy},
     streaming_object::StreamingObjectStore,
 };
-use md5::{Digest, Md5};
 use std::{
     cell::{Cell, RefCell},
     io::{Seek, SeekFrom},
@@ -170,12 +169,11 @@ impl HeldSource {
         );
         Ok(())
     }
-    fn digests(&self) -> Result<(ExpectedLogical, String)> {
+    fn digest(&self) -> Result<ExpectedLogical> {
         self.live()?;
         let mut file = self.file.try_clone()?;
         file.seek(SeekFrom::Start(0))?;
         let mut strong = blake3::Hasher::new();
-        let mut md5 = Md5::new();
         let mut bytes = 0u64;
         let mut b = [0u8; 65536];
         loop {
@@ -188,17 +186,13 @@ impl HeldSource {
                 .context("fresh source length overflow")?;
             ensure!(bytes <= self.bytes, "fresh source extent");
             strong.update(&b[..n]);
-            md5.update(&b[..n]);
         }
         ensure!(bytes == self.bytes, "fresh source incomplete");
         self.live()?;
-        Ok((
-            ExpectedLogical {
-                len: bytes,
-                blake3: *strong.finalize().as_bytes(),
-            },
-            format!("{:x}", md5.finalize()),
-        ))
+        Ok(ExpectedLogical {
+            len: bytes,
+            blake3: *strong.finalize().as_bytes(),
+        })
     }
 }
 
@@ -645,7 +639,7 @@ fn export_after_open(
         part_profile,
         max_bytes,
     )?;
-    let (logical, md5) = authority.source.digests()?;
+    let logical = authority.source.digest()?;
     authority.check()?;
     let original_digest = logical.blake3;
     let original_len = logical.len;
@@ -685,11 +679,7 @@ fn export_after_open(
         start_from: 1,
         txn: Some(authority.ctx.proposal_id[..8].to_owned()),
         small_wrapper: false,
-        hashes: WireHashes {
-            md5: Some(md5),
-            sha1: None,
-            sha256: None,
-        },
+        hashes: WireHashes::default(),
     };
     let mut chunks = prepare_verified_chunks(
         &authority,

@@ -1712,6 +1712,8 @@ impl Client{
         let mut hydration=crate::pause_hydration::Controller::new(self.pause_hydration);
         let mut auto_repair=crate::sync_autorepair::AutoRepair::new("native",self.w.state.clone());
         let mut backoff=crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
+        let mut pending_audit=crate::cloud::PendingAuditScheduler::new();
+        let mut audit_startup_done=false;
         loop{
             if controls.take_stop()?{return Ok(());}
             let observation=hydration.refresh(&self.w.state,self.cloud.is_some(),|reject|match &self.cloud{Some(c)=>c.set_pause_hydration_reject(reject),None=>Ok(())})?;
@@ -1766,7 +1768,23 @@ impl Client{
                 }
             }
             match outcome{
-                Ok(true)=>{auto_repair.record_ok();backoff.record_ok();crate::sync_protocol::emit_sync_ok();}
+                Ok(true)=>{
+                    auto_repair.record_ok();
+                    backoff.record_ok();
+                    crate::sync_protocol::emit_sync_ok();
+                    #[cfg(windows)]
+                    if let Some(provider)=&self.cloud{
+                        if !audit_startup_done{
+                            audit_startup_done=true;
+                            let _=crate::cloud::audit_pending_generic(
+                                "cloudsync",&self.w.root,&self.exclusions,&mut pending_audit,true,
+                                |rel|crate::clientdb::entry(&self.db.db,0,rel).ok().filter(|e|e.exists()),
+                                |_|0,|_|0,
+                                |name,path,key|provider.directories.force_settle(name,path,key),
+                            );
+                        }
+                    }
+                }
                 Ok(false)=>{first=true;continue;}
                 Err(e)=>{
                     backoff.record_err();
@@ -1775,7 +1793,20 @@ impl Client{
                 },
             }
             let deadline=std::time::Instant::now()+backoff.next_wait(interval);
-            while std::time::Instant::now()<deadline&&!self.review.requested()&&!controls.stop_path().exists()&&!controls.sync_path().exists()&&matches!(pause_active(controls.pause_path()),Ok(false))&&!controls.detach_path().exists(){if wait_event(&mut rx){break;}}
+            while std::time::Instant::now()<deadline&&!self.review.requested()&&!controls.stop_path().exists()&&!controls.sync_path().exists()&&matches!(pause_active(controls.pause_path()),Ok(false))&&!controls.detach_path().exists(){
+                #[cfg(windows)]
+                if let Some(provider)=&self.cloud{
+                    if pending_audit.should_run(std::time::Instant::now()){
+                        if crate::cloud::audit_pending_generic(
+                            "cloudsync",&self.w.root,&self.exclusions,&mut pending_audit,false,
+                            |rel|crate::clientdb::entry(&self.db.db,0,rel).ok().filter(|e|e.exists()),
+                            |_|0,|_|0,
+                            |name,path,key|provider.directories.force_settle(name,path,key),
+                        ).needs_resync{break;}
+                    }
+                }
+                if wait_event(&mut rx){break;}
+            }
             cloudsync_transfer_io::sleep(Duration::from_millis(150));let _=rx.try_recv();
         }
     }

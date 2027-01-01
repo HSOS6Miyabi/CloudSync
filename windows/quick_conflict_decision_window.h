@@ -161,13 +161,15 @@ winrt::fire_and_forget open_quick_conflict_decision_window(std::wstring targetPa
 
     const bool files = can_review_files() && live_review_contains(targetPath, fileOffer.items);
     const bool missing = can_decide_missing() && live_review_contains(targetPath, restoreOffer.items);
-    if (files || missing) {
+    const bool localRetained = can_decide_local_retained() && live_review_contains(targetPath, localRetainedOffer.items);
+    if (files || missing || localRetained) {
         if (navigation) show_settings(0);
         else if (settings) settings.Activate();
         else co_return;
         // For a parent containing both types the page offers both actions.
-        if (files && !missing) review_file_conflicts();
-        else if (missing && !files) review_missing_decision();
+        if (files && !missing && !localRetained) review_file_conflicts();
+        else if (missing && !files && !localRetained) review_missing_decision();
+        else if (localRetained && !files && !missing) review_local_retained_decision();
         co_return;
     }
     if (current_recovery_fix() == sync_recovery::Fix::Verify) {

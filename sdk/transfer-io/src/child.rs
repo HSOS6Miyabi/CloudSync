@@ -52,6 +52,10 @@ async fn drain(mut stream: impl AsyncRead + Unpin, kept: &mut Vec<u8>, limit: us
     }
 }
 
+/// Keep at most limit bytes from each stream, while still draining both.
+/// A missing status means the direct child's wait exceeded the budget;
+/// neither its exit nor the bounded drain grace proves descendant shutdown
+/// or that every diagnostic byte was captured.
 pub async fn capture(mut command: Command, limit: usize, budget: Duration) -> io::Result<Capture> {
     #[cfg(windows)]
     let (out, err) = {

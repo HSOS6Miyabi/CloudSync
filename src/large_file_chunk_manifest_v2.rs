@@ -626,7 +626,7 @@ impl ChunkManifestCodecV2 {
 mod tests {
     use super::*;
     use crate::logical_object::StreamMode;
-    use md5::Digest as _;
+    use protocol_digest::Digest as _;
     fn context() -> ManifestContextV2 {
         ManifestContextV2 {
             binding: Binding::new("managed-local", "fixture", "fixture-root").unwrap(),
@@ -724,7 +724,7 @@ mod tests {
             txn: Some("abcd1234".into()),
             small_wrapper,
             hashes: chunk::WireHashes {
-                md5: Some(format!("{:x}", md5::Md5::digest(bytes))),
+                md5: Some(::hex::encode(protocol_digest::Md5::digest(bytes))),
                 ..Default::default()
             },
         }

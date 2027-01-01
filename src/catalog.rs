@@ -71,7 +71,7 @@ pub fn reuse(w:&Workspace,c:&Chunk,sources:Vec<(String,Chunk)>)->Option<Vec<u8>>
     for (p,source) in sources{
         let Ok(path)=w.path(&p)else{continue};
         // Do not turn a cache lookup into a Cloud Filter network download.
-        if crate::cloud::is_placeholder(&path){continue;}
+        if crate::cloud::is_placeholder(&path)&&!crate::cloud::is_resident_placeholder(&path){continue;}
         if let Ok(mut f)=File::open(path){if let Ok(b)=read_chunk(&mut f,&source){if b.len()==c.len as usize{return Some(b);}}}
     }
     None

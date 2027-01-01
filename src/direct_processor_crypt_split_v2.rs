@@ -40,10 +40,8 @@ pub(crate) fn supported_crypt_split_config(setting:SplitSettingV2,source_bytes:u
     ensure!(primary_parts>=2&&primary_parts<=limits.max_data_parts,"v2 crypt primary part count bound");
     let wire_name=format!("{leaf}.bin");
     let config=LargeSplitConfig{format:ExternalChunkFormat::rclone_default(None),threshold_bytes,part_bytes};config.validate(limits)?;
-    // Fixed dummy MD5 is only for the exact naming/metadata shape planner;
-    // the actual post-encryption primary digest/EOF is verified by P6.
     let plan=crate::large_file_chunk::plan_rclone(&wire_name,wire_bytes,part_bytes,&crate::large_file_chunk::RcloneFormat::default(),true,false,None,
-        crate::large_file_chunk::WireHashes{md5:Some("0".repeat(32)),..Default::default()},
+        crate::large_file_chunk::WireHashes::default(),
         crate::large_file_chunk::Limits{max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes})?;
     ensure!(plan.total()==wire_bytes&&plan.parts().len()==primary_parts as usize&&plan.markers().len()==1,"v2 crypt exact primary naming shape");
     Ok(Some((SplitWireRecipeV2{scheme:RECIPE_SCHEME.to_owned(),key_version:1,wire_name,wire_bytes,primary_parts},config)))

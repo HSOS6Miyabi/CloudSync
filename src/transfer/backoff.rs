@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Sliding quiet window: restart after each pressure report, not its first hit.
 const WINDOW: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,11 +47,14 @@ impl State {
     fn fail(&mut self, at: Instant, axis: Axis, count: usize) -> bool {
         self.expire(at);
         self.last = Some(at);
+        // Batch size contributes to the warning threshold; reduce admission by
+        // one step per report, not one step per failed request.
         self.hits = self.hits.saturating_add(count.min(255) as u8);
         match axis {
             Axis::Files => self.files = (self.files + 1).min(3),
             Axis::Parts => self.parts = (self.parts + 1).min(4),
-            // The adapter serializes writes in the affected session only.
+            // Presentation hint only; the adapter owns serial admission for
+            // the affected session.
             Axis::UploadParts => self.uploads = true,
         }
         let warn = !self.warned && self.hits >= 2;
@@ -116,6 +120,7 @@ pub(crate) fn pressure(axis: Axis, count: usize) {
     let advise = state.fail(now, axis, count);
     let limits = state.constrain(config);
     let uploads = state.uploads;
+    // Release scheduling state before sending an IPC presentation event.
     drop(state);
     if first || old != limits || before_uploads != uploads || advise {
         notify(limits, true, advise, uploads);
@@ -131,6 +136,12 @@ impl std::fmt::Display for NetworkPressure {
 }
 impl std::error::Error for NetworkPressure {}
 
+// Both HTTP client versions report these status codes as admission pressure.
+// This is not authorization to retry a mutation.
+fn is_pressure_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 502 | 503 | 504)
+}
+
 pub(crate) fn transient(error: &anyhow::Error) -> bool {
     use std::io::ErrorKind::*;
     error.chain().any(|cause| {
@@ -144,12 +155,12 @@ pub(crate) fn transient(error: &anyhow::Error) -> bool {
             || cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
                 e.is_timeout()
                     || e.status()
-                        .is_some_and(|s| matches!(s.as_u16(), 408 | 429 | 502 | 503 | 504))
+                        .is_some_and(|s| is_pressure_status(s.as_u16()))
             })
             || cause.downcast_ref::<reqwest013::Error>().is_some_and(|e| {
                 e.is_timeout()
                     || e.status()
-                        .is_some_and(|s| matches!(s.as_u16(), 408 | 429 | 502 | 503 | 504))
+                        .is_some_and(|s| is_pressure_status(s.as_u16()))
             })
             || cause
                 .downcast_ref::<opendal::Error>()
@@ -186,6 +197,16 @@ mod tests {
         assert_eq!(s.constrain(config), config);
         assert!(s.uploads);
     }
+    #[test]
+    fn http_pressure_status_policy_remains_exact() {
+        for code in [408, 429, 502, 503, 504] {
+            assert!(is_pressure_status(code), "expected pressure status {code}");
+        }
+        for code in [200, 401, 403, 409, 500, 507] {
+            assert!(!is_pressure_status(code), "unexpected pressure status {code}");
+        }
+    }
+
     #[test]
     fn local_rejection_and_auth_are_not_network_pressure() {
         assert!(!transient(

@@ -308,6 +308,7 @@ pub(super) fn sync_with_review_and_transforms(
     loop {
         let base = pass.index.load()?;
         pass.pending = pass.index.pending()?;
+        pass.prune_uncreated_reservations()?;
         let paths = pass.names(&base)?;
         if pass.relocate_one(&base)? {
             continue;
@@ -318,12 +319,14 @@ pub(super) fn sync_with_review_and_transforms(
             delete_empty_dirs: true,
         };
         let mut retained = Vec::<String>::new();
+        let mut reupload_roots = Vec::<String>::new();
         let mut queue=paths.into_iter().peekable();
         let mut pool=crate::transfer::FileBatches::default();
         let limit=crate::transfer::limits().files;
         while let Some(path)=queue.next(){
             let independent=|p:&str|{
-                if pass.rules.excludes(p)||retained.iter().any(|folder|under(p,folder)){return None;}
+                if pass.rules.excludes(p)||retained.iter().any(|folder|under(p,folder))
+                    ||reupload_roots.iter().any(|root|under(p,root)){return None;}
                 pass.ordinary_direction(p,base.get(p))
             };
             if let Some(upload)=independent(&path).filter(|_|limit>1){
@@ -339,6 +342,17 @@ pub(super) fn sync_with_review_and_transforms(
                 continue;
             }
             let row = base.get(&path);
+            if reupload_roots.iter().any(|root| under(&path, root))
+                && pass.local.contains_key(&path)
+                && !pass.remote.contains_key(&path)
+            {
+                if row.is_some() {
+                    pass.index.remove(&path)?;
+                }
+                pass.reconcile(&path, None)
+                    .with_context(|| format!("Google Drive re-upload retained item at {path}"))?;
+                continue;
+            }
             if pass.review.active() && !pass.local.contains_key(&path) {
                 if let (Some(prior), Some(item)) = (row, pass.remote.get(&path)) {
                     ensure!(prior.remote.id == item.id && prior.remote.folder() == item.folder()
@@ -398,6 +412,55 @@ pub(super) fn sync_with_review_and_transforms(
                             continue;
                         }
                         _ => {
+                            if has_local && !has_remote && !is_empty_dir && pass.review.active() {
+                                if let Ok(full) = w.path(&path) {
+                                    let (children, has_special) = crate::sync_decision::count_local_dir_children(&full);
+                                    let blocked = if has_special { "reparse-or-symlink" } else { "" };
+                                    let file_key = pass.local.get(&path).map(|e| e.file_key.as_str()).unwrap_or("");
+                                    if let Ok(info) = crate::sync_decision::LocalRetainedInfo::capture(
+                                        &(path.as_str(), file_key, &record.remote.id),
+                                        children,
+                                        false,
+                                        blocked,
+                                    ) {
+                                        if let Ok(choice) = pass.review.local_retained(&path, info) {
+                                            match choice {
+                                                crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
+                                                    #[cfg(windows)]
+                                                    crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                    pass.index.remove(&path)?;
+                                                    reupload_roots.push(path.clone());
+                                                    pass.reconcile(&path, None)
+                                                        .with_context(|| format!("Google Drive recreate retained folder at {path}"))?;
+                                                    continue;
+                                                }
+                                                crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
+                                                    crate::sync_decision::exclude_local_dir(&w.state, &path)?;
+                                                    #[cfg(windows)]
+                                                    crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                    for p in base.keys().filter(|p| under(p, &path)) {
+                                                        pass.index.remove(p)?;
+                                                    }
+                                                    retained.push(path);
+                                                    continue;
+                                                }
+                                                crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
+                                                    if crate::sync_decision::move_dir_to_recycle_bin(&w.root, &path, file_key).is_ok() {
+                                                        #[cfg(windows)]
+                                                        crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                        for p in base.keys().filter(|p| under(p, &path)) {
+                                                            pass.index.remove(p)?;
+                                                        }
+                                                        retained.push(path);
+                                                        continue;
+                                                    }
+                                                }
+                                                crate::sync_decision::LocalRetainedChoice::Hold => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             // Never derive recursive deletion from a missing non-empty folder,
                             // and never resurrect when deletion propagation is disabled.
                             retained.push(path);
@@ -624,7 +687,24 @@ impl RemoteView<'_>{
                 new=dec_entry;
                 if detected!="plain"{stored_codec=Some(detected.to_string());}
             }else if need_codec{
+                let lp=w.path(&path).ok();
+                crate::storage_transforms::report_decrypt_error(lp.as_deref(),&path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
                 anyhow::bail!("cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",recorded_codec.as_deref().unwrap_or("unknown"));
+            }else{
+                match wps365_sdk::transform::probe_file_self_describing_header(&stage.path){
+                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt=>{
+                        let lp=w.path(&path).ok();
+                        crate::storage_transforms::report_decrypt_error(lp.as_deref(),&path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
+                        anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::CsComp(_)=>{
+                        let (decoded,dec_entry,detected)=media::decode_stage_unconfigured(w,&path,item,stage)?;
+                        stage=decoded;
+                        new=dec_entry;
+                        if detected!="plain"{stored_codec=Some(detected.to_string());}
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::Plain=>{}
+                }
             }
             self.check_child(&path,Some(item))?;
             Ok((path,new,item.clone(),stored_codec,Some(stage),progress))
@@ -649,6 +729,25 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    fn prune_uncreated_reservations(&mut self) -> Result<()> {
+        let candidates: Vec<(String, String)> = self
+            .pending
+            .iter()
+            .filter(|(path, id)| {
+                self.remote.get(*path).is_some_and(|r| r.id != **id)
+                    || (!self.local.contains_key(*path) && !self.remote.contains_key(*path))
+            })
+            .map(|(p, id)| (p.clone(), id.clone()))
+            .collect();
+        for (path, id) in candidates {
+            if !self.client.exists_id(&id)? {
+                self.index.unreserve(&path, &id)?;
+                self.pending.remove(&path);
+            }
+        }
+        Ok(())
+    }
+
     fn names(&self, base: &Baseline) -> Result<BTreeSet<String>> {
         let mut paths = BTreeSet::new();
         let mut folded = BTreeSet::new();
@@ -939,10 +1038,30 @@ impl Pass<'_> {
                     stored_codec = Some(detected.to_string());
                 }
             } else if need_codec {
+                let lp = self.w.path(path).ok();
+                crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
                 anyhow::bail!(
                     "cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",
                     recorded_codec.unwrap_or("unknown")
                 );
+            } else {
+                match wps365_sdk::transform::probe_file_self_describing_header(&stage.path) {
+                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
+                        let lp = self.w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
+                        anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
+                        let (decoded, dec_entry, detected) =
+                            media::decode_stage_unconfigured(self.w, path, item, stage)?;
+                        stage = decoded;
+                        new = dec_entry;
+                        if detected != "plain" {
+                            stored_codec = Some(detected.to_string());
+                        }
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::Plain => {}
+                }
             }
             (Some(stage), new, Some(transfer))
         };
@@ -979,10 +1098,27 @@ impl Pass<'_> {
             stage = decoded;
             new = dec_entry;
         } else if need_codec {
+            let lp = self.w.path(path).ok();
+            crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
             anyhow::bail!(
                 "cannot decode transformed Google Drive conflict copy for {path} ({}) without configured preprocessor key",
                 recorded_codec.unwrap_or("unknown")
             );
+        } else {
+            match wps365_sdk::transform::probe_file_self_describing_header(&stage.path) {
+                wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
+                    let lp = self.w.path(path).ok();
+                    crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
+                    anyhow::bail!("encrypted Google Drive conflict copy for {path} requires decryption key");
+                }
+                wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
+                    let (decoded, dec_entry, _) =
+                        media::decode_stage_unconfigured(self.w, path, item, stage)?;
+                    stage = decoded;
+                    new = dec_entry;
+                }
+                wps365_sdk::transform::SelfDescribingKind::Plain => {}
+            }
         }
         self.check_child(path, Some(item))?;
         let saved = self.apply(&copy, &Entry::default(), new.clone(), Some(stage))?;
@@ -1142,7 +1278,7 @@ impl Pass<'_> {
                             stored_codec = codec;
                         } else {
                             let same = stored_codec.as_deref().is_none_or(|c| c.is_empty() || c == "plain")
-                                && self.transforms.is_none()
+                                && !self.transforms.is_some_and(|tx| tx.active_for_path(path).unwrap_or(true))
                                 && media::hashes(self.w, path, &local)?.matches(item);
                             if !same {
                                 let fp = self.w.root.join(path);

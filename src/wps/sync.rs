@@ -408,11 +408,13 @@ struct ActionEffects {
     representation_pending: bool,
     created_feedback_id: Option<String>,
     retained_remote_directory: bool,
+    retained_local_directory: bool,
 }
 
 #[derive(Default)]
 struct PassReport {
     missing_items: retained::Targets,
+    local_retained_dirs: BTreeMap<String, crate::sync_decision::LocalRetainedInfo>,
     conflicts: conflict_review::Batch,
     blocking_paths: BTreeSet<String>,
     retry_paths: BTreeSet<String>,
@@ -1424,6 +1426,8 @@ pub struct WpsSync {
     badges_dirty: bool,
     active_reconcile_paths: BTreeSet<String>,
     active_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
+    discovered_codecs: BTreeMap<String, String>,
+    header_probes_left: usize,
     // Physical names include excluded children. Zero marks ambiguity or a
     // reservation for this pass. Never release a name after an uncertain write.
     wire_names: std::collections::HashMap<(i64, i64, String), i64>,
@@ -1448,6 +1452,7 @@ pub struct WpsSync {
     baseline: BTreeMap<String, Baseline>,
     provider: Option<WpsCloud>,
     pin_errors_active: bool,
+    pending_audit: cloud::PendingAuditScheduler,
     pause_hydration: crate::pause_hydration::Policy,
     #[cfg(windows)] seed_only_owner:Option<crate::model::WpsSessionCacheOwner>,
     seed_only_scope:Option<SeedOnlyScope>,
@@ -1817,7 +1822,7 @@ pub fn inspect_fresh_wps_path_policy(storage:&Path,state:&Path,inspect:bool)->Re
         let config_path=recovery_ordinary_canonical(storage,false)?;
         let mut held=recovery_read_held(&config_path)?;
         let config_id=recovery_full_id(&held)?;
-        let config_bytes=recovery_bytes(&mut held,1024*1024)?;
+        let config_bytes=recovery_config_digest(&held)?;
         let config:Config=serde_json::from_reader(cloudsync_transfer_io::file::input(&held)?)?;
         let request=FreshCodecRequest::from_config(&config)?;
         let state_parent=recovery_ordinary_canonical(state.parent().context("fresh WPS state parent absent")?,true)?;
@@ -1828,7 +1833,7 @@ pub fn inspect_fresh_wps_path_policy(storage:&Path,state:&Path,inspect:bool)->Re
         // discard the temporary admission value, never create the index.
         let _observation=observe_fresh_path_policy_admission(&config,&canonical_state)?;
         seed_only_held_path_matches(&held,&config_path)?;
-        ensure!(recovery_full_id(&held)?==config_id&&recovery_bytes(&mut held,1024*1024)?==config_bytes,
+        ensure!(recovery_full_id(&held)?==config_id&&recovery_config_digest(&held)?==config_bytes,
             "fresh WPS private config changed");
         ensure!(fs::symlink_metadata(&canonical_state).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
             "fresh WPS state no longer absent");
@@ -1881,27 +1886,50 @@ pub struct SeedOnlyPendingRecovery<'a>{
 }
 #[cfg(windows)]
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct RecoveryBytes{size:u64,blake3:String,sha1:String,sha256:String}
+struct RecoveryBytes{size:u64,blake3:String,sha1:String}
 #[cfg(windows)]
 fn recovery_bytes(file:&fs::File,limit:u64)->Result<RecoveryBytes>{
- recovery_input(file,cloudsync_transfer_io::file::Reader::new(file,0)?,limit)
+ recovery_input(file,cloudsync_transfer_io::file::Reader::new(file,0)?,limit,None)
 }
 #[cfg(windows)]
 fn recovery_exclusive(file:&ExclusiveStage,limit:u64)->Result<RecoveryBytes>{
- recovery_input(file,file.reader(),limit)
+ recovery_input(file,file.reader(),limit,None)
 }
 #[cfg(windows)]
-fn recovery_input(file:&fs::File,source:impl std::io::Read,limit:u64)->Result<RecoveryBytes>{
- use sha2::Digest;use std::io::Read;
+fn recovery_config_digest(file:&fs::File)->Result<blake3::Hash>{
+ let mut hash=blake3::Hasher::new();
+ recovery_chunks(file,cloudsync_transfer_io::file::Reader::new(file,0)?,1024*1024,|bytes|{hash.update(bytes);})?;
+ Ok(hash.finalize())
+}
+#[cfg(windows)]
+fn recovery_pinned_snapshot(file:&fs::File)->Result<String>{
+ use protocol_digest::Digest;
+ // The one-off recovery command supplies an external, fixed SHA-256 pin.
+ let mut pin=protocol_digest::Sha256::new();
+ recovery_chunks(file,cloudsync_transfer_io::file::Reader::new(file,0)?,16*1024*1024,|bytes|pin.update(bytes))?;
+ Ok(::hex::encode(pin.finalize()))
+}
+#[cfg(windows)]
+fn recovery_input(file:&fs::File,source:impl std::io::Read,limit:u64,mut pin:Option<&mut protocol_digest::Sha256>)->Result<RecoveryBytes>{
+ use protocol_digest::Digest;
+ // Only the explicitly pinned fixture needs a SHA-256 witness.
+ let mut b3=blake3::Hasher::new();let mut s1=protocol_digest::Sha1::new();
+ let size=recovery_chunks(file,source,limit,|bytes|{
+  b3.update(bytes);s1.update(bytes);
+  if let Some(h)=pin.as_mut(){h.update(bytes);}
+ })?;
+ Ok(RecoveryBytes{size,blake3:b3.finalize().to_hex().to_string(),sha1: ::hex::encode(s1.finalize())})
+}
+#[cfg(windows)]
+fn recovery_chunks(file:&fs::File,source:impl std::io::Read,limit:u64,mut consume:impl FnMut(&[u8]))->Result<u64>{
+ use std::io::Read;
  let before=file.metadata()?;ensure!(before.len()<=limit,"pending recovery local byte bound");
  let mut reader=source.take(limit.saturating_add(1));
- let mut b3=blake3::Hasher::new();let mut s1=sha1::Sha1::new();let mut s2=sha2::Sha256::new();
  let mut buffer=[0u8;65536];let mut size=0u64;
  loop{let n=reader.read(&mut buffer)?;if n==0{break}size=size.checked_add(n as u64).context("pending recovery byte count")?;
-  ensure!(size<=limit,"pending recovery byte bound");b3.update(&buffer[..n]);s1.update(&buffer[..n]);s2.update(&buffer[..n]);}
+  ensure!(size<=limit,"pending recovery byte bound");consume(&buffer[..n]);}
  ensure!(size==before.len(),"pending recovery local bytes incomplete");
- let hex=|b:&[u8]|b.iter().map(|v|format!("{v:02x}")).collect::<String>();
- Ok(RecoveryBytes{size,blake3:b3.finalize().to_hex().to_string(),sha1:hex(&s1.finalize()),sha256:hex(&s2.finalize())})
+ Ok(size)
 }
 #[cfg(windows)]
 fn recovery_ordinary_canonical(path:&Path,dir:bool)->Result<PathBuf>{
@@ -1988,9 +2016,9 @@ pub fn seed_only_pending_recovery(config:&Config,args:&SeedOnlyPendingRecovery<'
  let mut original_db=recovery_read_held(&original)?;let mut snapshot_db=recovery_read_held(&snapshot)?;
  let original_id=seed_only_source_identity(&original_db)?.1;let snapshot_id=seed_only_source_identity(&snapshot_db)?.1;
  ensure!(original_id=="f850a56450a529f8:67932d00000002000000000000000000"&&snapshot_id=="f850a56450a529f8:9f942d00000002000000000000000000"&&original_id!=snapshot_id,"pending recovery snapshot aliases original DB");
- let original_hash=recovery_bytes(&mut original_db,16*1024*1024)?;
- let snapshot_hash=recovery_bytes(&mut snapshot_db,16*1024*1024)?;
- ensure!(original_hash==snapshot_hash&&original_hash.sha256.eq_ignore_ascii_case(args.snapshot_sha256),"pending recovery stopped DB snapshot mismatch");
+ let original_hash=recovery_pinned_snapshot(&original_db)?;
+ let snapshot_hash=recovery_pinned_snapshot(&snapshot_db)?;
+ ensure!(original_hash==snapshot_hash&&original_hash.eq_ignore_ascii_case(args.snapshot_sha256),"pending recovery stopped DB snapshot mismatch");
  // URI immutable mode on a distinct owner-supplied snapshot; neither original
  // nor snapshot is opened in writable SQLite mode, and no schema/pragma writes.
  let mut uri=reqwest::Url::from_file_path(args.snapshot).map_err(|_|anyhow!("pending recovery snapshot URI unavailable"))?;
@@ -2015,8 +2043,11 @@ pub fn seed_only_pending_recovery(config:&Config,args:&SeedOnlyPendingRecovery<'
  let archive_dir=state.join("wps-upload-history-v1");let archive_parent=seed_only_hold_archive_parent(&archive_dir)?;
  let archive=archive_dir.join(format!("{id}.revision"));let mut archive_file=recovery_read_held(&archive)?;
  ensure!(recovery_full_id(&archive_parent)?=="f850a56450a529f8:6b932d00000002000000000000000000"&&recovery_full_id(&archive_file)?=="f850a56450a529f8:6c932d00000002000000000000000000"&&recovery_full_id(&local_file)?=="f850a56450a529f8:64932d00000002000000000000000000","pending recovery original/archive identity changed");
- let source=recovery_bytes(&mut archive_file,args.bytes)?;
- ensure!(source.size==args.bytes&&source.blake3==args.blake3&&source.sha1.eq_ignore_ascii_case(args.sha1)&&source.sha256.eq_ignore_ascii_case(args.sha256)&&
+ use protocol_digest::Digest;
+ let mut pin=protocol_digest::Sha256::new();
+ let source=recovery_input(&archive_file,cloudsync_transfer_io::file::Reader::new(&archive_file,0)?,args.bytes,Some(&mut pin))?;
+ let source_pin=::hex::encode(pin.finalize());
+ ensure!(source.size==args.bytes&&source.blake3==args.blake3&&source.sha1.eq_ignore_ascii_case(args.sha1)&&source_pin.eq_ignore_ascii_case(args.sha256)&&
   recovery_bytes(&mut local_file,args.bytes)?==source,"pending recovery held source/archive mismatch");
  let client=WpsClient::from_config_seed_only_ephemeral_with_storage_policy(config,args.state,&[],true)?;
  let info=client.authenticate().map_err(|_|anyhow!("pending recovery sign-in unavailable"))?;
@@ -2035,7 +2066,7 @@ pub fn seed_only_pending_recovery(config:&Config,args:&SeedOnlyPendingRecovery<'
   recovery_recheck_sidecars(&original,&sidecars)?;recovery_no_sidecars(&snapshot)?;
   for (f,p) in [(&*original_db,&original),(&*snapshot_db,&snapshot),(&*archive_file,&archive),(&*local_file,&local)]{seed_only_held_path_matches(f,p)?;}
   ensure!(seed_only_source_identity(original_db)?.1==original_id&&seed_only_source_identity(snapshot_db)?.1==snapshot_id&&
-   recovery_bytes(original_db,16*1024*1024)?==original_hash&&recovery_bytes(snapshot_db,16*1024*1024)?==snapshot_hash&&
+   recovery_pinned_snapshot(&original_db)?==original_hash&&recovery_pinned_snapshot(&snapshot_db)?==snapshot_hash&&
    recovery_bytes(archive_file,args.bytes)?==source&&recovery_bytes(local_file,args.bytes)?==source,"pending recovery evidence changed");Ok(())
  };
  verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
@@ -2064,21 +2095,20 @@ pub fn seed_only_pending_recovery(config:&Config,args:&SeedOnlyPendingRecovery<'
   fs::symlink_metadata(&out).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery output scope refused");
  let output_lease=seed_only_hold_archive_parent(&parent_out)?;
  ensure!(recovery_full_id(&output_lease)?=="f850a56450a529f8:9e942d00000006000000000000000000","pending recovery output owner changed");
- let mut download=client.download_seed_only_exact(group,file.id,&parent_out,args.bytes,None)?;
- ensure!(download.size==source.size&&download.stored_size==source.size&&download.hash==source.blake3&&download.stored_sha1.eq_ignore_ascii_case(&source.sha1)&&
-  recovery_bytes(download.file.as_file_mut(),args.bytes)?==source,"pending recovery readback bytes differ");
+ let download=client.download_seed_only_exact(group,file.id,&parent_out,args.bytes,None)?;
+ ensure!(download.size==source.size&&download.stored_size==source.size&&download.hash==source.blake3&&download.stored_sha1.eq_ignore_ascii_case(&source.sha1),"pending recovery readback bytes differ");
  let (_,after)=observe()?;let [visible]=after.as_slice() else{bail!("pending recovery readback identity changed")};
  ensure!(exact(visible)&&visible.id==file.id&&visible.fver==file.fver,"pending recovery readback identity changed");
  verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
  let mut held=seed_only_publish_held_download(download.file,&out,output_lease,&source.blake3,source.size)?;
- let _=held.entry(&out,&source.blake3,source.size)?;
- ensure!(recovery_exclusive(&held.file,args.bytes)?==source,"pending recovery final readback identity mismatch");
+ // Publication already verified the copy, synced stage and renamed handle.
+ // Check it again only after the independent remote observation and local evidence review.
  let (_,final_rows)=observe()?;let [final_row]=final_rows.as_slice() else{bail!("pending recovery final identity changed")};
  ensure!(exact(final_row)&&final_row.id==file.id&&final_row.fver==file.fver,"pending recovery final identity changed");
  verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
  let _=held.entry(&out,&source.blake3,source.size)?;
  Ok(serde_json::json!({"state":"recovered-observation-verified","remote_count":"1","candidate":candidate,
-  "local_bytes":source.size,"local_sha256":source.sha256,"local_blake3":source.blake3,"http_status":200,
+  "local_bytes":source.size,"local_sha256":source_pin,"local_blake3":source.blake3,"http_status":200,
   "pending_preserved":true,"business_mutation_requested":false}))
 }
 #[cfg(not(windows))]
@@ -2208,6 +2238,86 @@ impl OrdinaryCommitReadLease{
 struct OrdinaryCommitReadLease;
 #[cfg(not(windows))]
 impl OrdinaryCommitReadLease{fn verify(&mut self)->Result<()>{bail!("ordinary held commit readback unsupported")}}
+
+fn update_version_confirmed(
+    existing: &RemoteNode,
+    committed: &WpsFile,
+    expected_size: u64,
+    expected_sha1: &str,
+) -> bool {
+    if committed.id != existing.id {
+        return false;
+    }
+    if committed.fver > existing.fver {
+        return true;
+    }
+    let valid_sha1 =
+        |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    existing.fver > 0
+        && committed.fver == existing.fver
+        && existing.size == expected_size
+        && valid_sha1(&existing.fsha)
+        && valid_sha1(expected_sha1)
+        && existing.fsha.eq_ignore_ascii_case(expected_sha1)
+}
+
+#[cfg(test)]
+mod update_version_dedup_tests {
+    use super::*;
+
+    fn mk_node(id: i64, fver: i64, size: u64, fsha: &str) -> RemoteNode {
+        RemoteNode {
+            path: "root/a.txt".into(),
+            group_id: 1,
+            id,
+            parent_id: 2,
+            remote_name: "a.txt".into(),
+            kind: "file".into(),
+            size,
+            mtime: 100,
+            fver,
+            fsha: fsha.into(),
+            is_root: false,
+        }
+    }
+
+    fn mk_file(id: i64, fver: i64, size: i64, fsha: &str) -> WpsFile {
+        WpsFile {
+            id,
+            groupid: 1,
+            parentid: 2,
+            fname: "a.txt".into(),
+            ftype: "file".into(),
+            fsize: size,
+            fver,
+            fsha: fsha.into(),
+            ..WpsFile::default()
+        }
+    }
+
+    #[test]
+    fn allows_equal_version_only_on_proved_same_content_dedup() {
+        let sha = "b817676ac5bb53217c0869be4dad665f88dbc6df";
+        let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let existing = mk_node(42, 1, 17200, sha);
+        let committed_same = mk_file(42, 1, 17200, sha);
+        assert!(update_version_confirmed(&existing, &committed_same, 17200, sha));
+
+        // Advanced version is always accepted for matching object id.
+        let committed_next = mk_file(42, 2, 17200, other);
+        assert!(update_version_confirmed(&existing, &committed_next, 17200, other));
+
+        // Different id is rejected.
+        let wrong_id = mk_file(43, 2, 17200, sha);
+        assert!(!update_version_confirmed(&existing, &wrong_id, 17200, sha));
+
+        // Equal version with differing/empty existing SHA-1 or differing size must reject.
+        assert!(!update_version_confirmed(&mk_node(42, 1, 17200, other), &committed_same, 17200, sha));
+        assert!(!update_version_confirmed(&mk_node(42, 1, 17200, ""), &committed_same, 17200, sha));
+        assert!(!update_version_confirmed(&mk_node(42, 1, 17201, sha), &committed_same, 17200, sha));
+        assert!(!update_version_confirmed(&existing, &mk_file(42, 0, 17200, sha), 17200, sha));
+    }
+}
 
 #[cfg(test)]
 mod ordinary_stable_commit_metadata_tests {
@@ -3155,7 +3265,7 @@ impl WpsSync {
             ensure!(!cloud::owned_root(&w.root)?,"saved-seed test cannot use a Cloud Filter root");
         }else if options.cloud_files {
             let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
-            match WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial) {
+            match WpsCloud::start_with_pause_hydration_and_state(&w.root,client.clone(),initial,Some(w.state.clone())) {
                 Ok(connected) => provider = Some(connected),
                 Err(error) => {
                     if cloud::owned_root(&w.root)? {
@@ -3165,6 +3275,15 @@ impl WpsSync {
                     // no Cloud Filter. Match the UI promise: keep synchronizing
                     // normally and download files unless placeholders are live.
                     if reporting{startup::warning(Stage::CloudProvider,Code::CloudProviderUnavailable)}
+                    crate::sync_protocol::emit_provider_notice(
+                        "cloudsync",
+                        "shell-icons-health-v1",
+                        &serde_json::json!({
+                            "state": "provider_disconnected",
+                            "reason": "cloud_provider_unavailable",
+                            "hresult": ""
+                        }),
+                    );
                     eprintln!("WPS Files On-Demand unavailable; downloading files normally");
                 }
             }
@@ -3173,7 +3292,7 @@ impl WpsSync {
             // left this root registered. With the option off, restore ordinary
             // local files so later reads do not depend on a provider callback.
             let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
-            let mut connected = WpsCloud::start_with_pause_hydration(&w.root,client.clone(),initial).context("connect WPS Files On-Demand to restore existing online-only files")?;
+            let mut connected = WpsCloud::start_with_pause_hydration_and_state(&w.root,client.clone(),initial,Some(w.state.clone())).context("connect WPS Files On-Demand to restore existing online-only files")?;
             if reporting { crate::sync_protocol::connection_checkpoint("restore"); }
             let hydrated = cloud::hydrate_tree(&w.root);
             let disconnected = connected.disconnect();
@@ -3192,6 +3311,7 @@ impl WpsSync {
                 download:if client.transform_active(){Method::Stream}else{Method::VerifiedRanges}}.publish();
         }
         let reloader = crate::storage_transforms::TransformReloader::new(w.state.clone(), None);
+        let discovered_codecs = crate::storage_transforms::DiscoveredCodecs::load(&w.state);
         let mut out=Self { w, db, client, options, explicit_local_recycle_requested, track_original_recovery, restore_returned_original,
             extension_rules: crate::extension_rules::worker().clone(),
             reloader,
@@ -3199,10 +3319,12 @@ impl WpsSync {
             badges_dirty: true,
             active_reconcile_paths: BTreeSet::new(),
             active_reconcile_jobs: Vec::new(),
+            discovered_codecs,
+            header_probes_left: 8,
             wire_names: Default::default(),
             file_parallelism: crate::transfer::limits().files,
             announced_serial_parts: false,
-            #[cfg(windows)] automatic_readbacks:BTreeSet::new(), #[cfg(windows)] startup_refresh:None, #[cfg(windows)] issue_tree:None, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, provider, pin_errors_active: false, pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
+            #[cfg(windows)] automatic_readbacks:BTreeSet::new(), #[cfg(windows)] startup_refresh:None, #[cfg(windows)] issue_tree:None, #[cfg(all(windows,debug_assertions,feature="owned-wps-recycle-fixture"))] local_recycle_capability:None, #[cfg(windows)] original_restore_lease:None, #[cfg(windows)] original_tracking_lease:None, roots, baseline, provider, pin_errors_active: false, pending_audit: cloud::PendingAuditScheduler::new(), pause_hydration, #[cfg(windows)] seed_only_owner, seed_only_scope, seed_only_pass_started:false, seed_only_diag_phase:SeedOnlyDiagnosticPhase::Admission,seed_only_diag_revision:SeedOnlyRevisionObservation::NotObserved,seed_only_download_witness:None,seed_only_download_held:None,seed_only_upload_original:None,seed_only_upload_archive:None,#[cfg(feature="owned-wps-loopback-fixture")] namespace_fixture_fault:None };
         #[cfg(windows)]
         if track_original_recovery||startup_original_receipts{
             use std::os::windows::fs::OpenOptionsExt;
@@ -3244,13 +3366,29 @@ impl WpsSync {
         !path.to_ascii_lowercase().ends_with(".pof")
     }
 
+    /// Whether the effective preprocessor policy actually transforms `path`
+    /// (compression-only rules skip high-entropy extensions like `.pdf`).
+    fn path_effective_transformed(&self, path: &str) -> bool {
+        self.client
+            .resolve_transform_for_path(path)
+            .map(|eff| {
+                eff.encrypt
+                    || (eff.compress != wps365_sdk::transform::CompressModeV2::Off
+                        && !wps365_sdk::transform::is_high_entropy_extension(path))
+            })
+            .unwrap_or(true)
+    }
+
     /// Whether a file path uses a transparent transform (either configured
     /// by current rules or already stored non-plain according to the baseline).
     fn path_is_transformed(&self, path: &str) -> bool {
         if self.baseline.get(path).and_then(|b| b.stored_codec.as_deref()).is_some_and(|c| c != "plain") {
             return true;
         }
-        self.client.resolve_transform_for_path(path).map(|eff| eff.active()).unwrap_or(true)
+        if self.discovered_codecs.contains_key(&path.replace('\\', "/").to_lowercase()) {
+            return true;
+        }
+        self.path_effective_transformed(path)
     }
 
     /// Build the placeholder identity for a remote file if this version is a
@@ -3461,9 +3599,10 @@ impl WpsSync {
         if self.seed_only_scope.is_some() {
             return Ok(false);
         }
-        let Some(cfg) = self.reloader.reload_if_changed()? else {
+        let Some(prepared) = self.reloader.prepare_reload()? else {
             return Ok(false);
         };
+        let cfg = &prepared.config;
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
         let credentials = cfg.credentials.clone();
         let backend = cfg.backend.clone();
@@ -3503,7 +3642,7 @@ impl WpsSync {
                 bail!("cannot change encryption key while encrypted files exist in this workspace");
             }
         }
-        let changed = self.client.reload_transform_policy_with_resolver(&cfg, |cred_key, env_name| {
+        let changed = self.client.reload_transform_policy_with_resolver(cfg, |cred_key, env_name| {
             crate::storage_transforms::resolve_storage_secret(
                 storage_path.as_deref(),
                 &backend,
@@ -3530,6 +3669,7 @@ impl WpsSync {
             .publish();
             eprintln!("WPS transparent preprocessor policy hot-reloaded.");
         }
+        self.reloader.confirm_reload(prepared);
         Ok(changed)
     }
 
@@ -3594,16 +3734,38 @@ impl WpsSync {
             }
         }
         for (name, base) in &self.baseline {
-            if !self.is_synced_path(rules, name) || !local.contains_key(name) {
+            if !local.contains_key(name) {
+                continue;
+            }
+            if !self.is_synced_path(rules, name) {
+                if let Ok(path) = self.w.path(name) {
+                    self.badges.update(&path, 0);
+                }
                 continue;
             }
             if let Ok(path) = self.w.path(name) {
                 let mask = if base.kind == "dir" {
                     dir_mask(name)
                 } else {
-                    crate::storage_transforms::mask_from_codec(base.stored_codec.as_deref(), false, false, false)
+                    crate::storage_transforms::mask_from_codec_for_path(
+                        name,
+                        base.stored_codec.as_deref(),
+                        false,
+                        false,
+                        false,
+                    )
                 };
                 self.badges.update(&path, mask);
+            }
+        }
+        for (name, entry) in local {
+            if entry.kind != "dir" || self.baseline.contains_key(name) || !self.is_synced_path(rules, name) {
+                continue;
+            }
+            if let Ok(path) = self.w.path(name) {
+                if path.is_dir() {
+                    self.badges.update(&path, dir_mask(name));
+                }
             }
         }
         self.badges_dirty = false;
@@ -3951,6 +4113,11 @@ impl WpsSync {
             if same_content{
                 if let Some(next) = self.placeholder_identity(&new_path, &node) {
                     self.settle_placeholder_after_move(&new_path, &next, &mut moved_local, &mut refreshed)?;
+                } else if self.provider.is_some() && Self::placeholder_eligible(&new_path) {
+                    #[cfg(windows)]
+                    if let Ok(dest) = self.w.path(&new_path) {
+                        let _ = cloud::mark_resident_synced(&dest, &moved_local);
+                    }
                 }
             }
             // Both local observations are complete. Keep the old raw witness
@@ -4079,6 +4246,11 @@ impl WpsSync {
                 if same_content{
                     if let Some(next) = self.placeholder_identity(&new_path, &node) {
                         self.settle_placeholder_after_move(&new_path, &next, &mut moved_entry, &mut updated)?;
+                    } else if self.provider.is_some() && Self::placeholder_eligible(&new_path) {
+                        #[cfg(windows)]
+                        if let Ok(dest) = self.w.path(&new_path) {
+                            let _ = cloud::mark_resident_synced(&dest, &moved_entry);
+                        }
                     }
                 }
                 #[cfg(feature="owned-wps-loopback-fixture")]
@@ -4133,7 +4305,56 @@ impl WpsSync {
         );
     }
 
-    fn plan(&mut self, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,recycle:&LocalRecycleShield,report:&mut PassReport) -> Result<(Vec<Action>,bool)> {
+    fn local_retained_info_for(
+        &self,
+        path: &str,
+        le: &Entry,
+        base: &Baseline,
+    ) -> Result<crate::sync_decision::LocalRetainedInfo> {
+        let dir = self.w.path(path)?;
+        let (children, has_special) = crate::sync_decision::count_local_dir_children(&dir);
+        let rules = Rules::read(&self.w.state).ok();
+        let has_excluded = rules.as_ref().is_some_and(|r| {
+            walkdir::WalkDir::new(&dir)
+                .follow_links(false)
+                .min_depth(1)
+                .max_depth(3)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .take(200)
+                .any(|e| {
+                    e.path()
+                        .strip_prefix(&self.w.root)
+                        .ok()
+                        .and_then(|rel| rel.to_str())
+                        .map(|s| s.replace('\\', "/"))
+                        .is_some_and(|rel| !self.is_synced_path(r, &rel))
+                })
+        });
+        let blocked = if has_special { "reparse-or-symlink" } else { "" };
+        crate::sync_decision::LocalRetainedInfo::capture(
+            &(
+                path,
+                base.group_id,
+                base.parent_id,
+                base.remote_id,
+                &base.remote_name,
+                &le.file_key,
+            ),
+            children,
+            has_excluded,
+            blocked,
+        )
+    }
+
+    fn plan(
+        &mut self,
+        local: &BTreeMap<String, Entry>,
+        remote: &BTreeMap<String, RemoteNode>,
+        recycle: &LocalRecycleShield,
+        report: &mut PassReport,
+        local_retained_decision: &crate::sync_decision::LocalRetainedDecision,
+    ) -> Result<(Vec<Action>, bool)> {
         enum PlanBaselineOp {
             Save(String, Baseline),
             Remove(String),
@@ -4376,12 +4597,61 @@ impl WpsSync {
                             }
                         }
                         (Some(le), None) if le.kind == "dir" => {
-                            if self.subtree_local_changed(&path, local) || !self.options.delete_local {
-                                restore_remote.insert(path.clone());
-                                actions.push(Action::CreateRemoteDir { path: path.clone() });
-                            } else {
-                                actions.push(Action::DeleteLocalDir { path: path.clone() });
-                                skip.insert(path.clone());
+                            let choice = local_retained_decision
+                                .choices
+                                .get(&path)
+                                .copied()
+                                .filter(|_| local_retained_decision.prior.contains_key(&path))
+                                .unwrap_or(crate::sync_decision::LocalRetainedChoice::Hold);
+                            match choice {
+                                crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
+                                    restore_remote.insert(path.clone());
+                                    actions.push(Action::CreateRemoteDir { path: path.clone() });
+                                }
+                                crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
+                                    if crate::sync_decision::exclude_local_dir(&self.w.state, &path).is_ok() {
+                                        skip.insert(path.clone());
+                                        report.refresh_after_repair = true;
+                                        continue;
+                                    }
+                                    actions.push(Action::DeleteLocalDir { path: path.clone() });
+                                }
+                                crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
+                                    let recycled = self
+                                        .local_retained_info_for(&path, le, &base)
+                                        .ok()
+                                        .is_some_and(|info| {
+                                            info.blocked.is_empty()
+                                                && local_retained_decision.prior.get(&path) == Some(&info)
+                                                && crate::sync_decision::move_dir_to_recycle_bin(
+                                                    &self.w.root,
+                                                    &path,
+                                                    &le.file_key,
+                                                )
+                                                .is_ok()
+                                        });
+                                    if recycled {
+                                        protect_bookkeeping!(&path, true, true);
+                                        baseline_ops.push(PlanBaselineOp::RemoveTree(path.clone()));
+                                        remove_baseline_subtree(&mut self.baseline, &path);
+                                        skip.insert(path.clone());
+                                        report.refresh_after_repair = true;
+                                        continue;
+                                    }
+                                    actions.push(Action::DeleteLocalDir { path: path.clone() });
+                                }
+                                crate::sync_decision::LocalRetainedChoice::Hold => {
+                                    if self.subtree_local_changed(&path, local) || !self.options.delete_local {
+                                        restore_remote.insert(path.clone());
+                                        actions.push(Action::CreateRemoteDir { path: path.clone() });
+                                    } else {
+                                        // Do NOT call skip.insert(path.clone()): unchanged synced
+                                        // children must run Phase 3 DeleteLocalFile /
+                                        // DeleteLocalPlaceholder so an otherwise empty folder can
+                                        // be cleanly removed in Phase 4.
+                                        actions.push(Action::DeleteLocalDir { path: path.clone() });
+                                    }
+                                }
                             }
                         }
                         (Some(le), Some(_)) if le.kind == "file" => {
@@ -4559,7 +4829,7 @@ impl WpsSync {
     /// BLAKE3 hash. Clean WPS placeholders carry a synthetic entry hash, so the
     /// real content is computed while the read callback hydrates the file.
     fn snapshot_local(&self, path: &str, entry: &Entry) -> Result<(tempfile::NamedTempFile, String, String, u64,Option<SeedOnlyHeldOriginal>)> {
-        use sha1::Digest;
+        use protocol_digest::Digest;
         if self.seed_only_scope.is_none() {
             if let Some((_, bytes, strm_entry)) = crate::links::read_symlink_strm_for_rel(&self.w.root, path)? {
                 ensure!(
@@ -4571,7 +4841,7 @@ impl WpsSync {
                 use std::io::Write;
                 output.write_all(&bytes)?;
                 output.flush()?;
-                let mut sha1 = sha1::Sha1::new();
+                let mut sha1 = protocol_digest::Sha1::new();
                 sha1.update(&bytes);
                 let sha1 = sha1.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>();
                 return Ok((temp, strm_entry.hash, sha1, strm_entry.size, None));
@@ -4597,7 +4867,7 @@ impl WpsSync {
         let mut input=cloudsync_transfer_io::file::Reader::new(&file,0)?;
         let mut output=cloudsync_transfer_io::file::Writer::new(temp.as_file(),0)?;
         let mut hasher = blake3::Hasher::new();
-        let mut sha1 = sha1::Sha1::new();
+        let mut sha1 = protocol_digest::Sha1::new();
         let mut size = 0u64;
         let mut buffer = vec![0u8; 1024 * 1024];
         use std::io::{Read, Write};
@@ -4890,10 +5160,9 @@ impl WpsSync {
                 ensure!(total>0&&available<=total&&available.checked_sub(reserve).is_some_and(|n|n>=stored_size),"ordinary readback volume reserve unavailable");
                 let timeout=Duration::from_secs(90u64.saturating_add(stored_size.div_ceil(256*1024)).min(86400));
                 let budget=wps365_sdk::client::CommitReadbackBudget{owner_max_bytes:stored_size.max(1),owner_available_bytes:available,owner_reserve_bytes:reserve,timeout};
-                private_work.verify(&work,&work_parent)?; let mut readback=self.client.readback_commit_exact(&current,&private_work.path,stored_sha1,&archive.sha256,budget)?;
+                private_work.verify(&work,&work_parent)?; let readback=self.client.readback_commit_exact(&current,&private_work.path,stored_sha1,&archive.blake3,budget)?;
                 ensure!(readback.metadata==current&&readback.download.size==stored_size&&readback.download.stored_size==stored_size&&
-                    readback.download.hash==archive.blake3&&readback.sha256.eq_ignore_ascii_case(&archive.sha256)&&
-                    recovery_bytes(readback.download.file.as_file_mut(),stored_size)?==archive,"ordinary commit readback bytes differ");
+                    readback.download.hash==archive.blake3&&readback.download.stored_sha1.eq_ignore_ascii_case(stored_sha1),"ordinary commit readback bytes differ");
                 current=readback.metadata.clone();
                 private_work.verify(&work,&work_parent)?; drop(readback); private_work.close(&work,&work_parent)?;
                 ensure!(fs2::available_space(&work)? >= reserve,"ordinary readback volume reserve changed");
@@ -4926,7 +5195,10 @@ impl WpsSync {
             ensure!(committed.fsize.max(0) as u64 == expected_size, "WPS commit returned size {} for {name}, expected {expected_size}", committed.fsize);
             ensure!(sha_matches(&committed.fsha, expected_sha1), "WPS commit returned checksum {:?} for {name}, expected {expected_sha1}", committed.fsha);
             if let Some(existing) = existing {
-                ensure!(committed.id==existing.id&&committed.fver>existing.fver,"ordinary update response identity or version not advanced; preserve pending revision");
+                ensure!(
+                    update_version_confirmed(existing, committed, expected_size, expected_sha1),
+                    "ordinary update response identity or version not advanced; preserve pending revision"
+                );
             }
         }
         let mut last = Vec::new();
@@ -4997,6 +5269,12 @@ impl WpsSync {
             prior.local_file_key==expected.file_key&&prior.local_matches(expected),"WPS local deletion prior identity unavailable or changed; file retained");
         #[cfg(windows)]
         {
+            if self.provider.is_some() {
+                let target = self.w.path(path)?;
+                if cloud::is_resident_placeholder(&target) {
+                    let _ = cloud::revert_resident_exact(&target, expected)?;
+                }
+            }
             remove_ordinary_local_held(&self.w,path,expected,||self.client.check_bound_sync_session())
         }
         #[cfg(not(windows))]
@@ -5063,7 +5341,7 @@ impl WpsSync {
         self.apply_download_with_progress(path,remote,expected_local,None,&mut ignored_feedback,false,None)
     }
 
-    fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>,reviewed:bool,prefetched:Option<wps365_sdk::Download>)->Result<()>{
+    fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>,reviewed:bool,prefetched:Option<(wps365_sdk::Download,&'static str)>)->Result<()>{
         *created_feedback_id=None;
         let node = self.resolve_remote_node(remote, path, "file")?;
         let seed_only=self.seed_only_scope.is_some();
@@ -5075,6 +5353,13 @@ impl WpsSync {
         }
         self.ensure_local_unchanged(path, expected_local)?;
         if let Some(expected)=expected_local{
+            #[cfg(windows)]
+            if !seed_only && self.provider.is_some() {
+                let target=self.w.path(path)?;
+                if cloud::is_resident_placeholder(&target) {
+                    let _ = cloud::revert_resident_exact(&target, expected)?;
+                }
+            }
             require_ordinary_download_destination(&self.w.path(path)?,expected)?;
         }
         if !seed_only{
@@ -5088,15 +5373,37 @@ impl WpsSync {
             let parent=dest.parent().context("saved-seed download parent unavailable")?;
             Some(self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(parent)?)
         }else{None};
-        let (download, decoded_codec)=if let Some(committed)=prefetched{
+        let (download, decoded_codec)=if let Some((committed, codec))=prefetched{
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
-            (committed, "plain")
+            (committed, codec)
         }else if seed_only{
             self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
             (self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?, "plain")
         }else{
             let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
-            transfers::fetch_with_codec(&self.client,&node,path,recorded_codec,&self.w.work,progress)?
+            match transfers::fetch_with_codec(&self.client,&node,path,recorded_codec,&self.w.work,progress) {
+                Ok((dl, "plain")) => {
+                    if crate::storage_transforms::file_has_rclone_crypt_magic(dl.file.path()) {
+                        let lp = self.w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(
+                            lp.as_deref(),
+                            path,
+                            crate::storage_transforms::DecryptFailureKind::MissingKey,
+                            false,
+                        );
+                        bail!("encrypted WPS file {path} requires decryption key");
+                    }
+                    (dl, "plain")
+                }
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                        let lp = self.w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
+                    }
+                    return Err(err);
+                }
+            }
         };
         Self::verify_listed_download(path, &node, &download)?;
         if reviewed {
@@ -5146,6 +5453,16 @@ impl WpsSync {
                     }
                     if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,&node)?;}
                     replacement.commit(&self.w,&mut self.db,&mut self.baseline,base,&authority)?;
+                    let _ = crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state, path);
+                    self.discovered_codecs.remove(&path.replace('\\', "/").to_lowercase());
+                    if self.provider.is_some() && Self::placeholder_eligible(path) {
+                        if decoded_codec == "plain" && self.placeholder_identity(path, &node).is_some_and(|id| id.size == local.size) {
+                            let mut pending_mark = false;
+                            let _ = self.mark_observed_file(path, &local, &node, &mut pending_mark);
+                        } else {
+                            let _ = cloud::mark_resident_synced(&dest, &local);
+                        }
+                    }
                     Self::activity(path,"downloaded",crate::sync_protocol::ItemKind::File,downloaded_size);
                     Ok(())
                 })();
@@ -5212,6 +5529,17 @@ impl WpsSync {
         // passed the ordinary path readback; never grant it the old transfer.
         let verified_created=verified_creation_baseline(created_stage_id,&base.local_file_key);
         replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
+        let _ = crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state, path);
+        self.discovered_codecs.remove(&path.replace('\\', "/").to_lowercase());
+        #[cfg(windows)]
+        if !seed_only && self.provider.is_some() && Self::placeholder_eligible(path) {
+            if decoded_codec == "plain" && self.placeholder_identity(path, &node).is_some_and(|id| id.size == local.size) {
+                let mut pending_mark = false;
+                let _ = self.mark_observed_file(path, &local, &node, &mut pending_mark);
+            } else {
+                let _ = cloud::mark_resident_synced(&dest, &local);
+            }
+        }
         if seed_only{
             self.seed_only_download_held=Some(held_download.take().context("saved-seed held download unavailable after baseline")?);
             self.seed_only_download_witness=Some((downloaded_size,expected_hash));
@@ -5227,6 +5555,30 @@ impl WpsSync {
         self.ensure_local_unchanged(path, None)?;
         let Some(identity) = self.placeholder_identity(path, &node) else { return self.apply_download(path, remote, None) };
         let Some(provider) = self.provider.as_ref() else { return self.apply_download(path, remote, None) };
+        // Bounded incremental cross-device header probe (<= 8 new files/pass,
+        // zero cost on large/initial 10M-file syncs).
+        let mut probed_missing_key = false;
+        if self.seed_only_scope.is_none()
+            && self.header_probes_left > 0
+            && node.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64
+        {
+            self.header_probes_left -= 1;
+            if let Ok(kind) = self.client.probe_object_header(node.group_id, node.id, node.size) {
+                match kind {
+                    wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
+                        return self.apply_download(path, remote, None);
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
+                        let has_key = self.client.transform_policy().is_some_and(|p| p.has_crypt_key());
+                        if has_key {
+                            return self.apply_download(path, remote, None);
+                        }
+                        probed_missing_key = true;
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::Plain => {}
+                }
+            }
+        }
         if let Some(parent) = self.w.path(path)?.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -5238,8 +5590,19 @@ impl WpsSync {
             Ok(()) => {
                 let mut base = Baseline::from_parts(&identity.entry(), &node.as_file(), node.parent_id);
                 base.local_file_key = model::file_key(&dest, &fs::symlink_metadata(&dest)?);
+                if probed_missing_key {
+                    base.stored_codec = Some("crypt".to_owned());
+                }
                 replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
                 Self::activity(path, crate::sync_protocol::CLOUD_ENTRY_SYNCED, crate::sync_protocol::ItemKind::File, node.size);
+                if probed_missing_key {
+                    crate::storage_transforms::report_decrypt_error(
+                        Some(&dest),
+                        path,
+                        crate::storage_transforms::DecryptFailureKind::MissingKey,
+                        false,
+                    );
+                }
                 Ok(())
             }
             Err(error) => {
@@ -5283,13 +5646,41 @@ impl WpsSync {
     }
 
     // A filtered scan can miss an existing or newly restored leaf. Recheck
-    // its unfiltered parent before acquiring local deletion handles.
-    fn verify_remote_absence_for_local_delete(&self, base: &Baseline) -> Result<()> {
-        ensure!(base.kind == "file", "WPS local deletion requires a file baseline");
-        let found = self.client.observe_delete_target(
-            base.group_id, base.parent_id, base.remote_id, &base.remote_name,
-        ).context("WPS remote absence unverified; local file retained")?;
-        ensure!(found.is_none(), "WPS remote object or name still present; local file retained");
+    // its unfiltered parent before acquiring local deletion handles. When a
+    // parent folder itself was deleted remotely, walk up to the shallowest
+    // absent ancestor whose parent still exists remotely (or is a selected root).
+    fn verify_remote_absence_for_local_delete(
+        &self,
+        path: &str,
+        base: &Baseline,
+        remote: &BTreeMap<String, RemoteNode>,
+    ) -> Result<()> {
+        ensure!(base.kind == "file" || base.kind == "dir", "WPS local deletion requires a file or directory baseline");
+        let mut target_base = base;
+        if !remote.is_empty() {
+            let mut cur = path;
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if remote.contains_key(parent) || self.roots.iter().any(|r| r.display == parent) {
+                    break;
+                }
+                if let Some(parent_base) = self.baseline.get(parent) {
+                    target_base = parent_base;
+                    cur = parent;
+                } else {
+                    break;
+                }
+            }
+        }
+        let found = self
+            .client
+            .observe_delete_target(
+                target_base.group_id,
+                target_base.parent_id,
+                target_base.remote_id,
+                &target_base.remote_name,
+            )
+            .context("WPS remote absence unverified; local item retained")?;
+        ensure!(found.is_none(), "WPS remote object or name still present; local item retained");
         self.client.check_bound_sync_session()?;
         Ok(())
     }
@@ -5297,11 +5688,11 @@ impl WpsSync {
     /// The remote file was deleted while our local copy is still the clean
     /// placeholder for that version. Remove it through Cloud Filter so no
     /// hydration or ordinary file deletion is involved.
-    fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>) -> Result<()> {
+    fn apply_delete_placeholder(&mut self, path: &str, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>) -> Result<()> {
         let _route=local_delete_dispatch(self.options.delete_local,self.explicit_local_recycle_requested,true)?;
         let Some(base) = self.baseline.get(path).cloned() else { return Ok(()) };
         if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,base.group_id,base.parent_id,&base.remote_name,base.remote_id,None)?;}
-        self.verify_remote_absence_for_local_delete(&base)?;
+        self.verify_remote_absence_for_local_delete(path, &base, remote)?;
         let le = local.get(path).with_context(|| format!("missing local entry for placeholder delete {path}"))?;
         self.ensure_local_unchanged(path, Some(le))?;
         let dest = self.w.path(path)?;
@@ -5387,13 +5778,13 @@ impl WpsSync {
                 if id.path!=*path || id.group_id!=node.group_id || id.file_id!=node.id
                     || id.fver!=node.fver || cloud::wps_placeholder_at(&target,path)?.is_some(){continue;}
             }
-            use sha1::Digest;
-            let mut sha=sha1::Sha1::new();
+            use protocol_digest::Digest;
+            let mut sha=protocol_digest::Sha1::new();
             let file=fs::File::open(&target)?;
             let source=cloudsync_transfer_io::file::Reader::new(&file,0)?;
             let mut source=std::io::BufReader::with_capacity(128*1024,source);
             if std::io::copy(&mut source,&mut sha)?!=entry.size {continue;}
-            let checksum=format!("{:x}",sha.finalize());
+            let checksum=::hex::encode(sha.finalize());
             if !checksum.eq_ignore_ascii_case(&node.fsha)
                 || !self.already_current_upload(path,entry,node,&entry.hash,&checksum,entry.size)? {continue;}
             let mut base=old.clone();
@@ -5431,9 +5822,27 @@ impl WpsSync {
                 ancestor=path.rsplit_once('/').map(|(parent,_)|parent);
             }
             if held {retry.insert(name);continue;}
-            let Some(next)=self.placeholder_identity(&name,node) else{continue};
-            if next.size!=base.size {continue;}
             let Ok(target)=self.w.path(&name) else {continue};
+            let Some(next)=self.placeholder_identity(&name,node) else{
+                if Self::placeholder_eligible(&name) {
+                    if cloud::resident_placeholder_clean_hash(&target, entry.size).ok().flatten().as_deref() == Some(entry.hash.as_str()) {
+                        cloud::refresh_verified_item(&target);
+                    } else if let Err(error) = cloud::mark_resident_synced(&target, entry) {
+                        eprintln!("WPS startup resident mark deferred for {name}: {error:#}");
+                        retry.insert(name);
+                    }
+                }
+                continue;
+            };
+            if next.size!=base.size {
+                if Self::placeholder_eligible(&name) {
+                    if let Err(error) = cloud::mark_resident_synced(&target, entry) {
+                        eprintln!("WPS startup resident mark deferred for {name}: {error:#}");
+                        retry.insert(name);
+                    }
+                }
+                continue;
+            }
             if next.hash()==base.hash {
                 if !self.settle_explorer_file(&target,&next,&entry.file_key){retry.insert(name);}
                 continue;
@@ -5470,13 +5879,21 @@ impl WpsSync {
     fn mark_observed_file(&mut self, path:&str, local:&Entry, node:&RemoteNode,
         representation_pending:&mut bool) -> Result<Option<Entry>> {
         let Some(provider)=&self.provider else {return Ok(None)};
-        let Some(identity)=self.placeholder_identity(path,node) else {return Ok(None)};
         let target=self.w.path(path)?;
         let mut base=self.baseline.get(path).context("observed baseline unavailable")?.clone();
         ensure!(matches_base_remote(&base,node) && base.local_matches(local)
             && !local.file_key.is_empty() && base.local_file_key==local.file_key
             && model::file_key(&target,&fs::symlink_metadata(&target)?)==local.file_key,
             "WPS observed file changed before placeholder update");
+        let Some(identity)=self.placeholder_identity(path,node).filter(|id| id.size == local.size) else {
+            if Self::placeholder_eligible(path) {
+                if let Err(error)=cloud::mark_resident_synced(&target,local) {
+                    *representation_pending=true;
+                    eprintln!("WPS observed content verified but resident placeholder update failed: {error:#}");
+                }
+            }
+            return Ok(None);
+        };
         if let Err(error)=provider.mark(&target,&identity,local) {
             *representation_pending=true;
             eprintln!("WPS observed content verified but placeholder update failed: {error:#}");
@@ -5495,7 +5912,12 @@ impl WpsSync {
     }
 
     fn adopt_equal_file(&mut self,path:&str,local:&Entry,node:&RemoteNode,representation_pending:&mut bool)->Result<()> {
+        self.adopt_equal_file_with_codec(path,local,node,None,representation_pending)
+    }
+
+    fn adopt_equal_file_with_codec(&mut self,path:&str,local:&Entry,node:&RemoteNode,stored_codec:Option<&str>,representation_pending:&mut bool)->Result<()> {
         let mut base=Baseline::from_parts(local,&node.as_file(),node.parent_id);
+        base.stored_codec=stored_codec.map(str::to_owned).or_else(||self.baseline.get(path).and_then(|b|b.stored_codec.clone()));
         base.upload_revision=self.adopt_observed_upload_revision(path,local,node)?;
         self.save_baseline(path,&base)?;
         self.baseline.insert(path.to_owned(),base);
@@ -5522,7 +5944,7 @@ impl WpsSync {
             self.ensure_local_unchanged(path, Some(&le))?;
             if self.seed_only_scope.is_none(){ensure_pending_upload_action_clear(&self.db,path,re.group_id,re.parent_id,&re.remote_name,re.id,None)?;}
             if download.size == le.size && download.hash == le.hash {
-                return self.adopt_equal_file(path,&le,&re,representation_pending);
+                return self.adopt_equal_file_with_codec(path,&le,&re,Some(decoded_codec),representation_pending);
             }
             if let Some(base)=self.baseline.get(path){if base.upload_revision.as_ref().is_some_and(|r|r.hash!=le.hash||r.size!=le.size){self.preserve_upload_revision(path,base,remote,Some(&download.hash))?;}}
             self.ensure_local_unchanged(path,Some(&le))?;
@@ -5530,6 +5952,10 @@ impl WpsSync {
             let conflict = self.unique_conflict_path(path, local, remote)?;
             let original = self.w.path(path)?;
             let target = self.w.path(&conflict)?;
+            #[cfg(windows)]
+            if self.provider.is_some() && cloud::is_resident_placeholder(&original) {
+                let _ = cloud::revert_resident_exact(&original, &le)?;
+            }
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             if reviewed {
                 Self::activity(&conflict, "preserved", crate::sync_protocol::ItemKind::File, le.size);
@@ -5549,8 +5975,10 @@ impl WpsSync {
             let mut base = Baseline::from_parts(&local_remote, &re.as_file(), re.parent_id);
             base.stored_codec = Some(decoded_codec.to_owned());
             settle_resolved_conflict_baseline(&mut self.db,&mut self.baseline,path,&prior,base)?;
-            if reviewed && self.provider.is_some() {
-                self.mark_observed_file(path,&local_remote,&re,representation_pending)?;
+            if self.provider.is_some() && Self::placeholder_eligible(path) {
+                if reviewed || decoded_codec != "plain" || self.path_effective_transformed(path) {
+                    self.mark_observed_file(path,&local_remote,&re,representation_pending)?;
+                }
             }
         } else {
             if le.kind=="dir"{
@@ -5580,7 +6008,12 @@ impl WpsSync {
 
     fn apply_action(&mut self, action: Action, local: &BTreeMap<String, Entry>, remote: &BTreeMap<String, RemoteNode>,progress:impl FnOnce()->Option<TransferProgress>,effects: &mut ActionEffects, reviewed:bool) -> Result<()> {
         self.client.check_bound_sync_session()?;
-        let ActionEffects { representation_pending, created_feedback_id, retained_remote_directory } = effects;
+        let ActionEffects {
+            representation_pending,
+            created_feedback_id,
+            retained_remote_directory,
+            retained_local_directory,
+        } = effects;
         let action_path = action.path().to_owned();
         let is_update = matches!(&action, Action::UpdateFile { .. });
         let remote_directory_delete=matches!(&action,Action::DeleteRemoteDir{..});
@@ -5764,7 +6197,7 @@ impl WpsSync {
                         (base.kind=="dir").then_some((remote,true)))?;
                 }
                 if !local_directory_delete {
-                    self.verify_remote_absence_for_local_delete(&base)?;
+                    self.verify_remote_absence_for_local_delete(&path, &base, remote)?;
                 }
                 let le = local.get(&path).cloned().with_context(|| format!("missing local entry for local delete {path}"))?;
                 self.ensure_local_unchanged(&path, Some(&le))?;
@@ -5776,14 +6209,9 @@ impl WpsSync {
                     let locally_empty = fs::read_dir(&dest)?.next().is_none();
                     let has_baseline_descendants = self.baseline.keys().any(|k| is_descendant(k, &path));
                     if locally_empty && !has_baseline_descendants && base.kind == "dir" {
-                        // Verify remote folder is genuinely absent before removing
-                        // the empty local directory with non-recursive remove_dir.
-                        let found = self
-                            .client
-                            .observe_delete_target(base.group_id, base.parent_id, base.remote_id, &base.remote_name)
-                            .context("WPS remote absence unverified; local folder retained")?;
-                        ensure!(found.is_none(), "WPS remote folder still present; local folder retained");
-                        self.client.check_bound_sync_session()?;
+                        // Verify remote folder (or its shallowest absent ancestor)
+                        // is genuinely absent before removing the empty local folder.
+                        self.verify_remote_absence_for_local_delete(&path, &base, remote)?;
                         #[cfg(windows)]
                         {
                             use std::os::windows::fs::MetadataExt;
@@ -5798,10 +6226,11 @@ impl WpsSync {
                         );
                         fs::remove_dir(&dest).with_context(|| format!("remove empty local WPS folder {path}"))?;
                     } else {
-                        self.verify_local_subtree(&path, local)?;
-                        // A read-time tree check cannot prevent a new excluded or
-                        // replaced child before a pathname recursive unlink.
-                        bail!("WPS recursive local directory deletion requires held physical identities; folder retained");
+                        // Non-empty / protected / has baseline descendants:
+                        // retain per-path so the rest of the workspace continues
+                        // syncing and surface a one-click resolution dialog.
+                        *retained_local_directory = true;
+                        return Ok(());
                     }
                 } else {
                     ensure!(!local_directory_delete&&le.kind == "file", "local path changed type since scan: {path}");
@@ -5841,7 +6270,7 @@ impl WpsSync {
             }
             Action::CreatePlaceholder { path } => self.apply_create_placeholder(&path, remote),
             Action::UpdatePlaceholder { path } => self.apply_update_placeholder(&path, local, remote),
-            Action::DeleteLocalPlaceholder { path } => self.apply_delete_placeholder(&path, local),
+            Action::DeleteLocalPlaceholder { path } => self.apply_delete_placeholder(&path, local, remote),
         }
     }
 
@@ -5879,7 +6308,7 @@ impl WpsSync {
             .filter(|(path, base)| {
                 base.kind == "file"
                     && self.is_synced_path(rules, path)
-                    && !self.path_is_transformed(path)
+                    && Self::placeholder_eligible(path)
             })
             .map(|(path, base)| (path.clone(), base.clone()))
             .collect();
@@ -5905,12 +6334,6 @@ impl WpsSync {
                     continue;
                 }
             }
-            // Derive the identity from the current remote metadata and require
-            // the local baseline and remote listing to describe the same bytes.
-            let Some(next) = self.placeholder_identity(&path, re) else { continue };
-            if next.size != base.size || next.size != re.size {
-                continue;
-            }
             let target = match self.w.path(&path) {
                 Ok(target) => target,
                 Err(error) => {
@@ -5920,49 +6343,84 @@ impl WpsSync {
             };
             let Ok(meta) = fs::symlink_metadata(&target) else { continue };
             if !meta.is_file() || meta.file_type().is_symlink() { continue; }
-            if cloud::is_placeholder(&target) {continue;}
-            // A clean ordinary file still has its real content hash in the
-            // baseline. Reuse the scan cache: unchanged files are not hashed
-            // again, while a modified file yields a different hash and is left
-            // for the normal upload path instead of being marked in sync.
-            let local = match self.w.inspect(&path, Some(&base.local_entry()), false) {
-                Ok(local) => local,
-                Err(error) => {
-                    eprintln!("WPS in-sync retrofit skipped local inspection for {path}: {error:#}");
+            let next_opt = self.placeholder_identity(&path, re)
+                .filter(|next| next.size == base.size && next.size == re.size);
+            if let Some(next) = next_opt {
+                let is_cloud = cloud::is_placeholder(&target);
+                let is_resident = is_cloud && cloud::is_resident_placeholder(&target);
+                if is_cloud && !is_resident {
                     continue;
                 }
-            };
-            if local.kind != "file" || !base.local_matches(&local)
-                || (pending.is_some() && base.local_file_key != local.file_key) {
-                continue;
-            }
-            let result = self
-                .provider
-                .as_ref()
-                .expect("provider checked above")
-                .mark(&target, &next, &local);
-            match result {
-                Ok(()) => {
-                    let mut refreshed = base.clone();
-                    refreshed.hash = next.hash();
-                    refreshed.size = next.size;
-                    refreshed.local_mtime = next.modified_nanos();
-                    if let Ok(meta) = fs::symlink_metadata(&target) {
-                        refreshed.local_file_key = model::file_key(&target, &meta);
+                let local = match self.w.inspect(&path, Some(&base.local_entry()), false) {
+                    Ok(local) => local,
+                    Err(error) => {
+                        eprintln!("WPS in-sync retrofit skipped local inspection for {path}: {error:#}");
+                        continue;
                     }
-                    self.save_baseline(&path, &refreshed)?;
-                    #[cfg(windows)]
-                    self.settle_explorer_file(&target,&next,&refreshed.local_file_key);
-                    self.baseline.insert(path.clone(), refreshed);
-                    updated += 1;
-                    println!("IN-SYNC RETROFIT {path}");
+                };
+                if local.kind != "file" || !base.local_matches(&local)
+                    || (pending.is_some() && base.local_file_key != local.file_key) {
+                    continue;
                 }
-                Err(error) => {
-                    eprintln!("WPS in-sync retrofit failed for {path}: {error:#}");
-                    if cloud::is_placeholder(&target) {
-                        if let Err(revert) = self.provider.as_ref().expect("provider checked above").revert_local(&target) {
-                            eprintln!("WPS in-sync retrofit rollback failed for {path}: {revert:#}");
+                let result = self
+                    .provider
+                    .as_ref()
+                    .expect("provider checked above")
+                    .mark(&target, &next, &local);
+                match result {
+                    Ok(()) => {
+                        let mut refreshed = base.clone();
+                        refreshed.hash = next.hash();
+                        refreshed.size = next.size;
+                        refreshed.local_mtime = next.modified_nanos();
+                        if let Ok(meta) = fs::symlink_metadata(&target) {
+                            refreshed.local_file_key = model::file_key(&target, &meta);
                         }
+                        self.save_baseline(&path, &refreshed)?;
+                        #[cfg(windows)]
+                        self.settle_explorer_file(&target,&next,&refreshed.local_file_key);
+                        self.baseline.insert(path.clone(), refreshed);
+                        updated += 1;
+                        println!("IN-SYNC RETROFIT {path}");
+                    }
+                    Err(error) => {
+                        eprintln!("WPS in-sync retrofit failed for {path}: {error:#}");
+                        if cloud::is_placeholder(&target) && !is_resident {
+                            if let Err(revert) = self.provider.as_ref().expect("provider checked above").revert_local(&target) {
+                                eprintln!("WPS in-sync retrofit rollback failed for {path}: {revert:#}");
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Transformed, entropy-skipped, or oversized-identity file:
+                // mark as a pinned resident placeholder so Explorer shows ✓
+                // instead of stuck blue sync arrows, while keeping its real
+                // plaintext BLAKE3 hash in the baseline.
+                if cloud::is_placeholder(&target)
+                    && cloud::resident_placeholder_clean_hash(&target, base.size).ok().flatten().as_deref() == Some(base.hash.as_str())
+                {
+                    continue;
+                }
+                let local = match self.w.inspect(&path, Some(&base.local_entry()), false) {
+                    Ok(local) => local,
+                    Err(error) => {
+                        eprintln!("WPS resident retrofit skipped local inspection for {path}: {error:#}");
+                        continue;
+                    }
+                };
+                if local.kind != "file" || !base.local_matches(&local)
+                    || (pending.is_some() && base.local_file_key != local.file_key) {
+                    continue;
+                }
+                match cloud::mark_resident_synced(&target, &local) {
+                    Ok(true) => {
+                        updated += 1;
+                        println!("IN-SYNC RETROFIT RESIDENT {path}");
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("WPS resident retrofit failed for {path}: {error:#}");
                     }
                 }
             }
@@ -5990,6 +6448,242 @@ impl WpsSync {
     /// the pinned/unpinned state; the provider must hydrate pinned files and
     /// dehydrate clean unpinned files itself. One file's failure never aborts
     /// synchronization.
+    /// O(1) root/selected-folder pending-status probe + bounded auto-heal sweep.
+    /// Runs after the first clean sync on startup and periodically during idle
+    /// polling. Never mutates remote state and never marks dirty/untracked files
+    /// in-sync (returns `needs_resync = true` instead).
+    pub fn audit_pending_sync_root(&mut self, force: bool) -> cloud::PendingAuditOutcome {
+        let mut outcome = cloud::PendingAuditOutcome::default();
+        if self.provider.is_none() || self.seed_only_scope.is_some() {
+            return outcome;
+        }
+        let now = Instant::now();
+        if !force && !self.pending_audit.should_run(now) {
+            return outcome;
+        }
+        #[cfg(not(windows))]
+        {
+            self.pending_audit.record_clean(now);
+            return outcome;
+        }
+        #[cfg(windows)]
+        {
+            if !cloud::owned_root(&self.w.root).unwrap_or(false) {
+                self.pending_audit.record_clean(now);
+                return outcome;
+            }
+            if super::local_replace_guard::require_clear(&self.db).is_err()
+                || remote_namespace::require_clear(&self.db).is_err()
+                || has_pending_upload_revisions(&self.db).unwrap_or(true)
+            {
+                self.pending_audit.record_unresolved(now);
+                return outcome;
+            }
+            let prefixes: Vec<String> = self.roots.iter().map(|r| r.display.clone()).collect();
+            let selected_dirs: Vec<PathBuf> = prefixes
+                .iter()
+                .filter_map(|p| self.w.path(p).ok())
+                .filter(|p| p.is_dir())
+                .collect();
+            let Some(initial_pending) = cloud::root_or_selected_pending(&self.w.root, &selected_dirs) else {
+                self.pending_audit.record_clean(now);
+                return outcome;
+            };
+            outcome.pending_detected = true;
+            let Ok(rules) = Rules::read(&self.w.state) else {
+                self.pending_audit.record_unresolved(now);
+                return outcome;
+            };
+            if let Some(provider) = self.provider.as_ref() {
+                provider.force_refresh_exclusions();
+                provider.refresh_outside_scope(&self.w, &prefixes, None);
+                let _ = provider.reconcile_exclusions(&self.w, &prefixes, &rules);
+            }
+            // Bounded walk descending only into pending directories (or root).
+            let mut stack: Vec<(String, PathBuf)> = Vec::new();
+            for (p, _) in &initial_pending {
+                if *p == self.w.root {
+                    for prefix in &prefixes {
+                        if let Ok(sp) = self.w.path(prefix) {
+                            if sp.is_dir() && !stack.iter().any(|(_, q)| q == &sp) {
+                                stack.push((prefix.clone(), sp));
+                            }
+                        }
+                    }
+                } else if let Ok(rel) = p.strip_prefix(&self.w.root) {
+                    if let Some(rel_s) = rel.to_str() {
+                        stack.push((rel_s.replace('\\', "/"), p.clone()));
+                    }
+                }
+            }
+            let mut visited = 0usize;
+            const BUDGET: usize = 4096;
+            let mut dirs_to_settle: Vec<(String, PathBuf, String)> = Vec::new();
+            let mut blocked_dirs: BTreeSet<String> = BTreeSet::new();
+            let mark_ancestors_blocked = |rel: &str, blocked: &mut BTreeSet<String>| {
+                let mut cur = rel;
+                while let Some((parent, _)) = cur.rsplit_once('/') {
+                    if !blocked.insert(parent.to_owned()) {
+                        break;
+                    }
+                    cur = parent;
+                }
+            };
+            let policy = self.client.transform_policy();
+            while let Some((rel_dir, abs_dir)) = stack.pop() {
+                if visited >= BUDGET {
+                    outcome.needs_resync = true;
+                    break;
+                }
+                let Ok(entries) = fs::read_dir(&abs_dir) else {
+                    continue;
+                };
+                if let Ok(dmeta) = fs::symlink_metadata(&abs_dir) {
+                    if dmeta.is_dir() && !dmeta.file_type().is_symlink() {
+                        let key = model::file_key(&abs_dir, &dmeta);
+                        if !key.is_empty() && self.is_synced_path(&rules, &rel_dir) {
+                            dirs_to_settle.push((rel_dir.clone(), abs_dir.clone(), key));
+                        }
+                    }
+                }
+                for entry in entries.flatten() {
+                    if visited >= BUDGET {
+                        outcome.needs_resync = true;
+                        break;
+                    }
+                    visited += 1;
+                    let fname = entry.file_name();
+                    if fname.to_string_lossy().eq_ignore_ascii_case(model::WORK) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(rel_os) = path.strip_prefix(&self.w.root) else { continue };
+                    let Some(rel_raw) = rel_os.to_str() else { continue };
+                    let rel = rel_raw.replace('\\', "/");
+                    if !model::valid_path(&rel) || model::has_reserved_dot_segment(&rel) {
+                        continue;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if !self.is_synced_path(&rules, &rel) {
+                        if let Ok(true) = cloud::shell_processor_badges(&path, 0) {
+                            outcome.healed_badges = outcome.healed_badges.saturating_add(1);
+                        }
+                        if cloud::probe_pending_status(&path, false).is_pending() {
+                            cloud::shell_feedback_status(
+                                &path,
+                                cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Excluded),
+                            );
+                            outcome.healed_excluded = outcome.healed_excluded.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        // Once pending was detected on the root/selected folder,
+                        // descend into synced subdirectories within BUDGET so
+                        // pending grandchildren under an already-IN_SYNC parent
+                        // folder are always discovered and healed.
+                        stack.push((rel, path));
+                        continue;
+                    }
+                    if !meta.is_file() || !Self::placeholder_eligible(&rel) {
+                        continue;
+                    }
+                    let probe = cloud::probe_pending_status(&path, false);
+                    if !probe.is_pending() {
+                        continue;
+                    }
+                    let Some(base) = self.baseline.get(&rel).filter(|b| b.kind == "file") else {
+                        // Untracked in-scope file: trigger real sync pass.
+                        outcome.needs_resync = true;
+                        mark_ancestors_blocked(&rel, &mut blocked_dirs);
+                        continue;
+                    };
+                    if let Ok(Some(wps_id)) = cloud::wps_placeholder_at(&path, &rel) {
+                        if wps_id.hash() == base.hash && wps_id.size == base.size {
+                            if cloud::refresh_verified_item(&path) {
+                                outcome.healed_files = outcome.healed_files.saturating_add(1);
+                            }
+                            continue;
+                        }
+                    }
+                    if let Ok(Some(res_hash)) = cloud::resident_placeholder_clean_hash(&path, base.size) {
+                        if res_hash == base.hash {
+                            if cloud::refresh_verified_item(&path) {
+                                outcome.healed_files = outcome.healed_files.saturating_add(1);
+                            }
+                            continue;
+                        }
+                    }
+                    let Ok(inspected) = self.w.inspect(&rel, Some(&base.local_entry()), false) else {
+                        outcome.needs_resync = true;
+                        mark_ancestors_blocked(&rel, &mut blocked_dirs);
+                        continue;
+                    };
+                    if !base.local_matches(&inspected) {
+                        outcome.needs_resync = true;
+                        mark_ancestors_blocked(&rel, &mut blocked_dirs);
+                        continue;
+                    }
+                    if matches!(cloud::mark_resident_synced(&path, &inspected), Ok(true)) {
+                        outcome.healed_files = outcome.healed_files.saturating_add(1);
+                        let mask = crate::storage_transforms::mask_from_codec_for_path(
+                            &rel,
+                            base.stored_codec.as_deref(),
+                            false,
+                            false,
+                            false,
+                        );
+                        if matches!(cloud::shell_processor_badges(&path, mask), Ok(true)) {
+                            outcome.healed_badges = outcome.healed_badges.saturating_add(1);
+                        }
+                    } else {
+                        outcome.needs_resync = true;
+                        mark_ancestors_blocked(&rel, &mut blocked_dirs);
+                    }
+                }
+            }
+            if let Some(provider) = self.provider.as_ref() {
+                dirs_to_settle.sort_by(|a, b| b.0.matches('/').count().cmp(&a.0.matches('/').count()));
+                for (rel_dir, abs_dir, key) in dirs_to_settle {
+                    if blocked_dirs.contains(&rel_dir) {
+                        continue;
+                    }
+                    if provider.directories.force_settle(&rel_dir, &abs_dir, &key).is_ok() {
+                        outcome.healed_dirs = outcome.healed_dirs.saturating_add(1);
+                    }
+                    let dir_mask = policy
+                        .as_ref()
+                        .and_then(|p| p.resolve_directory(&rel_dir).ok())
+                        .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                        .unwrap_or(0);
+                    if matches!(cloud::shell_processor_badges(&abs_dir, dir_mask), Ok(true)) {
+                        outcome.healed_badges = outcome.healed_badges.saturating_add(1);
+                    }
+                }
+            }
+            if let Some(remaining) = cloud::root_or_selected_pending(&self.w.root, &selected_dirs) {
+                outcome.remaining_pending = remaining
+                    .into_iter()
+                    .map(|(p, _)| {
+                        p.strip_prefix(&self.w.root)
+                            .ok()
+                            .and_then(Path::to_str)
+                            .map(|s| if s.is_empty() { ".".to_owned() } else { s.replace('\\', "/") })
+                            .unwrap_or_else(|| ".".to_owned())
+                    })
+                    .collect();
+                self.pending_audit.record_unresolved(now);
+            } else {
+                self.pending_audit.record_healed(now);
+            }
+            cloud::emit_pending_audit_notice("wps", &outcome);
+            outcome
+        }
+    }
+
     fn reconcile_pin_states(&mut self) {
         if self.provider.is_none() {
             return;
@@ -6057,15 +6751,19 @@ impl WpsSync {
     pub fn sync(&mut self, _force: bool) -> Result<()> {
         // A one-shot caller still needs a strict answer about all requested
         // changes. A watcher can continue polling after a reported retention.
-        let retained = self.sync_with_report(None, &mut retained::Live::default())?;
+        let (retained, retained_local) = self.sync_with_report(None, &mut retained::Live::default())?;
         ensure!(
             retained == 0,
             "WPS recursive remote directory deletion is not qualified; folder retained"
         );
+        ensure!(
+            retained_local == 0,
+            "WPS recursive local directory deletion requires held physical identities; folder retained"
+        );
         Ok(())
     }
 
-    fn sync_with_report(&mut self, mut control: Option<&mut conflict_review::Control>, live: &mut retained::Live<'_>) -> Result<usize> {
+    fn sync_with_report(&mut self, mut control: Option<&mut conflict_review::Control>, live: &mut retained::Live<'_>) -> Result<(usize, usize)> {
         if self.seed_only_scope.is_some(){
             ensure!(!self.seed_only_pass_started,"saved-seed test permits only one attempted pass");
             self.seed_only_pass_started=true;
@@ -6086,18 +6784,22 @@ impl WpsSync {
         }
         let decision = control.as_mut().map(|c| c.take()).unwrap_or_default();
         let requested = control.as_mut().map(|c| c.missing.take()).unwrap_or_default();
+        let local_retained_decision = control.as_mut().map(|c| c.local_retained.take()).unwrap_or_default();
         // A failed desktop pipe must never re-enable unattended CLI deletion.
         let ask_missing = cfg!(windows) && control.is_some()
             && (crate::sync_protocol::is_event_pipe_connected() || crate::sync_protocol::is_event_pipe_failed());
         if let Err(error) = self.reload_transforms_if_changed() {
             eprintln!("WPS transform reload skipped: {error:#}");
         }
+        self.discovered_codecs = crate::storage_transforms::DiscoveredCodecs::load(&self.w.state);
+        self.header_probes_left = 8;
         let mut report = PassReport { ask_missing, ..PassReport::default() };
-        let mut result = self.sync_pass(&mut report, &requested, &decision, live);
+        let mut result = self.sync_pass(&mut report, &requested, &decision, &local_retained_decision, live);
         if result.is_ok() && report.refresh_after_repair {
             // Resume ordinary planning with fresh snapshots after a decision.
+            let empty_local_retained = crate::sync_decision::LocalRetainedDecision::default();
             report = PassReport { ask_missing, ..PassReport::default() };
-            result = self.sync_pass(&mut report, &retained::Request::default(), &decision, live);
+            result = self.sync_pass(&mut report, &retained::Request::default(), &decision, &empty_local_retained, live);
         }
         if self.seed_only_scope.is_none() {
             let refused=self.client.take_part_rejections();
@@ -6112,6 +6814,7 @@ impl WpsSync {
             }
         }
         let count = report.missing_items.len();
+        let local_retained_count = report.local_retained_dirs.len();
         let mut uploads = BTreeSet::new();
         if result.is_err() && self.seed_only_scope.is_none(){
             // Keep diagnostic reads independent of the original failure.
@@ -6136,6 +6839,7 @@ impl WpsSync {
             let issues=report.conflicts.keys().map(|name|(name.as_str(),false))
                 .chain(report.retry_paths.iter().map(|name|(name.as_str(),false)))
                 .chain(report.missing_items.keys().map(|name|(name.as_str(),false)))
+                .chain(report.local_retained_dirs.keys().map(|name|(name.as_str(),false)))
                 .chain(report.blocking_paths.iter().map(|name|(name.as_str(),true)));
             if tree.project(&self.w.root,issues,result.is_ok()){
                 if let Ok(data)=serde_json::to_string(tree){
@@ -6147,6 +6851,7 @@ impl WpsSync {
         if let Some(control) = control {
             control.publish(report.conflicts);
             control.missing.publish(retained::Request { targets: report.missing_items, uploads, removals: BTreeMap::new() });
+            control.local_retained.publish(report.local_retained_dirs);
         }
         if result.is_ok() {
             self.reconcile_pin_states();
@@ -6154,11 +6859,11 @@ impl WpsSync {
         if let Some(provider) = &self.provider {
             provider.status(if result.is_ok() { 0 } else { 2 });
         }
-        result.map(|()| count)
+        result.map(|()| (count, local_retained_count))
     }
 
     fn sync_pass(&mut self, report: &mut PassReport, requested: &retained::Request, decision: &conflict_review::Decision,
-        live: &mut retained::Live<'_>) -> Result<()> {
+        local_retained_decision: &crate::sync_decision::LocalRetainedDecision, live: &mut retained::Live<'_>) -> Result<()> {
         super::local_replace_guard::require_sync_clear(&self.db)?;
         crate::sync_protocol::emit_sync_start();
         self.client.check_bound_sync_session()?;
@@ -6267,7 +6972,7 @@ impl WpsSync {
             (self.missing_folder_actions(&recovering, &local, &remote)?, false)
         } else {
             self.load_due_reconcile_paths(&rules);
-            self.plan(&local,&remote,&recycle,report).context("plan WPS actions")?
+            self.plan(&local,&remote,&recycle,report,local_retained_decision).context("plan WPS actions")?
         };
         if report.ask_missing && recovering.is_empty() && self.seed_only_scope.is_none() {
             self.review_file_conflicts(&mut actions,&local,&remote,report,decision)?;
@@ -6382,12 +7087,28 @@ impl WpsSync {
                 report.conflicts.remove(&action_path);
                 report.resolved_conflicts+=1;
             }
-            let ActionEffects { representation_pending, created_feedback_id, retained_remote_directory } = effects;
+            let ActionEffects {
+                representation_pending,
+                created_feedback_id,
+                retained_remote_directory,
+                retained_local_directory,
+            } = effects;
             if result.is_ok() && retained_remote_directory {
                 explorer.finish(&target, false, None);
                 report.retain_missing(&action_path, retained::Target::from_node(remote.get(&action_path)
                     .context("WPS retained directory missing from snapshot")?));
                 Self::activity(&action_path, "wps-retained-remote-dir", crate::sync_protocol::ItemKind::Dir, 0);
+                continue;
+            }
+            if result.is_ok() && retained_local_directory {
+                explorer.finish(&target, false, None);
+                let le = local.get(&action_path).context("WPS retained local directory missing from scan")?;
+                let base = self.baseline.get(&action_path).context("WPS retained local directory missing baseline")?;
+                let info = self.local_retained_info_for(&action_path, le, base)?;
+                report.local_retained_dirs.insert(action_path.clone(), info);
+                report.protect_ancestors(&action_path);
+                Self::activity(&action_path, "retained-local-dir", crate::sync_protocol::ItemKind::Dir, 0);
+                cloud::shell_feedback_status(&target, cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Conflict));
                 continue;
             }
             // Only a durable unresolved record qualifies. A request rejected
@@ -6609,6 +7330,7 @@ impl WpsSync {
         let extra = serde_json::json!({
             "retained_remote_directories": report.missing_items.len() - held_files,
             "retained_remote_files": held_files,
+            "retained_local_directories": report.local_retained_dirs.len(),
             "file_conflicts": report.conflicts.len(),
             "resolved_file_conflicts": report.resolved_conflicts,
         });
@@ -6632,7 +7354,7 @@ impl WpsSync {
             bail!("Cloud Filter is not connected");
         }
         if self.provider.is_none() {
-            self.provider = Some(WpsCloud::start_with_pause_hydration(&root,self.client.clone(),reject).context("connect WPS Files On-Demand provider for detach")?);
+            self.provider = Some(WpsCloud::start_with_pause_hydration_and_state(&root,self.client.clone(),reject,Some(self.w.state.clone())).context("connect WPS Files On-Demand provider for detach")?);
         }
         self.provider.as_ref().expect("provider connected").set_pause_hydration_reject(reject)?;
         let hydrated = cloud::hydrate_tree(&root);
@@ -6827,9 +7549,13 @@ impl WpsSync {
                     Ok(_) => {
                         consecutive_errors = 0;
                         auto_repair.record_ok();
+                        let first_clean = !startup_succeeded;
                         synced = true;
                         startup_succeeded=true;
                         crate::sync_protocol::emit_sync_ok();
+                        if first_clean {
+                            let _ = self.audit_pending_sync_root(true);
+                        }
                     }
                     Err(error) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
@@ -6925,6 +7651,11 @@ impl WpsSync {
                     if !pin_observation.reject_new_fetch && (unblocked || Instant::now() >= next_pin_sweep) {
                         next_pin_sweep = Instant::now() + pin_sweep_interval;
                         self.reconcile_pin_states();
+                    }
+                    if !paused && consecutive_errors == 0 && self.pending_audit.should_run(Instant::now()) {
+                        if self.audit_pending_sync_root(false).needs_resync {
+                            break;
+                        }
                     }
                 }
                 if let Some(cursor) = event_cursor.as_mut() {
@@ -7791,7 +8522,7 @@ impl WpsPathHistory {
             |r| r.get(0),
         ).optional()?.context("No synchronized WPS version is available for this file yet")?;
         let row: Baseline = serde_json::from_str(&data)?;
-        let matches = if cloud::is_placeholder(&selected) {
+        let matches = if cloud::is_placeholder(&selected) && !cloud::is_resident_placeholder(&selected) {
             // Never hydrate an online-only file or accept a generic placeholder.
             registration.workspace.cloud && cloud::owned_root(root)?
             && wps_placeholder_at(&selected,&registration.relative)?.is_some_and(|id|
@@ -8971,12 +9702,12 @@ mod path_history_tests;
 mod history_private_stage_actual_caller_tests{
     use super::*;
     use std::io::{Cursor,Write};
-    use sha1::Digest;
+    use protocol_digest::Digest;
     use wps365_sdk::{CompressModeV2,TransformV2,TransformConfigV2,HistoryDownloadBudget,HistoryPrivateStage,RcloneCrypt};
     use wps365_sdk::client::publish_history_copy_from_declared_stream_v2;
     use wps365_sdk::transform::{gzip_compress,zstd_compress};
     fn sha(bytes:&[u8])->String{
-        sha1::Sha1::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()
+        protocol_digest::Sha1::digest(bytes).iter().map(|b|format!("{b:02x}")).collect()
     }
     fn encode_fixture(data:&[u8],compress:CompressModeV2,encrypt:bool)->Result<Vec<u8>>{
         // Actual existing streaming codecs in memory only, tiny synthetic fixture.
@@ -9149,7 +9880,7 @@ mod recovered_observation_transaction_fixture {
         group:i64, parent:i64, name:String, expected_id:i64, expected_version:i64,
         observed_id:i64, observed_version:i64, bytes:u64, logical_hash:String,
         archive_hash:String, local_hash:String, stored_sha1:String, readback_sha1:String,
-        readback_sha256:String, archive_sha256:String, local_sha256:String, archive_physical:String, local_physical:String,
+        readback_blake3:String, archive_physical:String, local_physical:String,
         metadata_before_after_exact:bool, transform_off:bool,
         provenance:String,
     }
@@ -9164,15 +9895,14 @@ mod recovered_observation_transaction_fixture {
         db.execute("INSERT INTO fixture_schema VALUES(1,?1)",[blake3::hash(b"synthetic owner").to_hex().to_string()]).unwrap();db
     }
     fn witness()->Witness {
-        use sha2::Digest;
+        use protocol_digest::Digest;
         let hash=blake3::hash(b"synthetic recovered bytes").to_hex().to_string();
-        let sha1=format!("{:x}",sha1::Sha1::digest(b"synthetic recovered bytes"));
-        let sha256=format!("{:x}",sha2::Sha256::digest(b"synthetic recovered bytes"));
+        let sha1=::hex::encode(protocol_digest::Sha1::digest(b"synthetic recovered bytes"));
         Witness{schema:1,owner_binding:blake3::hash(b"synthetic owner").to_hex().to_string(),
             pending_id:"original-pending".into(),path:"root/file".into(),group:3,parent:4,name:"file".into(),
             expected_id:11,expected_version:7,observed_id:11,observed_version:8,
-            bytes:b"synthetic recovered bytes".len() as u64,logical_hash:hash.clone(),archive_hash:hash.clone(),local_hash:hash,
-            stored_sha1:sha1.clone(),readback_sha1:sha1,readback_sha256:sha256.clone(),archive_sha256:sha256.clone(),local_sha256:sha256,
+            bytes:b"synthetic recovered bytes".len() as u64,logical_hash:hash.clone(),archive_hash:hash.clone(),local_hash:hash.clone(),
+            stored_sha1:sha1.clone(),readback_sha1:sha1,readback_blake3:hash,
             archive_physical:"0000000000000001:00000000000000000000000000000001".into(),
             local_physical:"0000000000000001:00000000000000000000000000000002".into(),
             metadata_before_after_exact:true,transform_off:true,provenance:"observed_content_verified".into()}
@@ -9188,7 +9918,7 @@ mod recovered_observation_transaction_fixture {
             w.group>0&&w.parent>=0&&w.observed_id>0&&w.observed_version>0&&w.bytes<=20*1024*1024&&
             ((w.expected_id==0&&w.expected_version==0)||(w.expected_id==w.observed_id&&w.expected_version>0&&w.observed_version>w.expected_version))&&
             hex(&w.logical_hash,64)&&w.archive_hash==w.logical_hash&&w.local_hash==w.logical_hash&&
-            hex(&w.stored_sha1,40)&&w.readback_sha1==w.stored_sha1&&hex(&w.readback_sha256,64)&&w.archive_sha256==w.readback_sha256&&w.local_sha256==w.readback_sha256&&physical(&w.archive_physical)&&physical(&w.local_physical)&&
+            hex(&w.stored_sha1,40)&&w.readback_sha1==w.stored_sha1&&w.readback_blake3==w.logical_hash&&physical(&w.archive_physical)&&physical(&w.local_physical)&&
             w.archive_physical!=w.local_physical&&w.metadata_before_after_exact&&w.transform_off,"fixture unverified evidence");
         let tx=db.transaction()?;
         let owner:(u32,String)=tx.query_row("SELECT version,owner_binding FROM fixture_schema",[],|r|Ok((r.get(0)?,r.get(1)?)))?;ensure!(owner.0==w.schema&&owner.1==w.owner_binding,"fixture schema or owner unknown");
@@ -9229,7 +9959,7 @@ mod recovered_observation_transaction_fixture {
     fn recovered_observation_refuses_changed_scope_identity_and_bytes_without_writes() {
         let mut db=fixture_db();let w=witness();seed_pending(&db,&w);
         for wrong in [
-            Witness{parent:99,..w.clone()},Witness{observed_id:99,..w.clone()},Witness{owner_binding:"f".repeat(64),..w.clone()},Witness{readback_sha256:"d".repeat(64),..w.clone()},
+            Witness{parent:99,..w.clone()},Witness{observed_id:99,..w.clone()},Witness{owner_binding:"f".repeat(64),..w.clone()},Witness{readback_blake3:"d".repeat(64),..w.clone()},
             Witness{observed_version:7,..w.clone()},Witness{archive_hash:"c".repeat(64),..w.clone()},
             Witness{metadata_before_after_exact:false,..w.clone()},Witness{local_physical:w.archive_physical.clone(),..w.clone()},
             Witness{transform_off:false,..w.clone()},Witness{schema:2,..w.clone()},

@@ -5,14 +5,15 @@ param([Parameter(Mandatory)][int]$ServerPid,
       [Parameter(Mandatory)][long]$ServerBirth,
       [Parameter(Mandatory)][string]$FixtureReceipt,
       [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$ReceiptSHA)
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Disposable fixture only'}
 $receipt=Get-Item -LiteralPath $FixtureReceipt -Force
-if($receipt.PSIsContainer -or ($receipt.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-FileHash -LiteralPath $receipt.FullName).Hash -ine $ReceiptSHA){throw 'Fixture receipt mismatch'}
+if($receipt.PSIsContainer -or ($receipt.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-InstallerBlake3 -Path $receipt.FullName) -ine $ReceiptSHA){throw 'Fixture receipt mismatch'}
 $r=Get-Content -LiteralPath $receipt.FullName -Raw|ConvertFrom-Json
 $agent=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync\cloudsync.exe'
-if((Get-FileHash -LiteralPath $agent).Hash -cne $r.agentSha256){throw 'Actual installed agent changed'}
+if((Get-InstallerBlake3 -Path $agent) -cne $r.agentBlake3){throw 'Actual installed agent changed'}
 if($r.schema -ne 1 -or $r.pid -ne $ServerPid -or [long]$r.birth -ne $ServerBirth -or $r.agent -ine $agent -or $r.computer -cne $env:COMPUTERNAME -or $r.state -cne 'OWN_FIXTURE_SERVER_PRIVATE_CONSOLE'){throw 'Server receipt scope mismatch'}
 $server=Get-Process -Id $ServerPid -ErrorAction Stop
 try {

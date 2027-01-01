@@ -38,7 +38,6 @@ use opendal::{
 };
 use opendal_http_transport_reqwest::ReqwestTransport;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -74,12 +73,6 @@ fn read_staged_payload(path: &Path, expected: u64) -> Result<Vec<u8>> {
 
 fn hash_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
 }
 
 fn valid_hex64(s: &str) -> bool {
@@ -1583,6 +1576,8 @@ pub enum PackReopenStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColdRecordReadReceipt {
+    /// Verified by the record decoder before exposing plaintext.
+    pub logical_blake3: String,
     pub logical_id: String,
     pub generation: u64,
     pub pack_id: String,
@@ -2274,7 +2269,6 @@ impl DirectS3DataPackSession {
             let mut encoded_group = Vec::with_capacity(group.len());
             for item in &group {
                 id_to_path.insert(item.logical_id.clone(), item.relative_path.clone());
-                let source_ver = hash_bytes(&item.bytes);
                 let level = policy.map_or(6, |p| {
                     let n = p.compression_level(&item.relative_path, false);
                     use wps365_sdk::transform::{CompressModeV2, WriteLevels};
@@ -2286,7 +2280,7 @@ impl DirectS3DataPackSession {
                 });
                 let enc = immutable_pack::prepare_scoped_at_level(
                     item.logical_id.clone(),
-                    source_ver,
+                    None,
                     item.logical_revision,
                     item.policy_revision,
                     self.binding_id.clone(),
@@ -2714,7 +2708,7 @@ impl DirectS3DataPackSession {
             )?;
             ensure!(
                 cold.plaintext.len() as u64 == e.identity.plain_len
-                    && hash_bytes(&cold.plaintext) == e.identity.plain_digest,
+                    && cold.logical_blake3 == e.identity.plain_digest,
                 "post-commit 206 cold range verification failed for {}",
                 e.identity.logical_id
             );
@@ -2879,8 +2873,11 @@ impl DirectS3DataPackSession {
         let (stored_slice, wire_receipt) =
             execute_authorized_data_pack_range(&self.store, owner, &range_plan)?;
         let plaintext =
-            immutable_pack::decode_verified_data_record_range(&entry, &pack, &stored_slice, codec)?;
+            immutable_pack::decode_data_record_with_range_digest(
+                &entry, &pack, &stored_slice, &wire_receipt.blake3_digest, codec,
+            )?;
         Ok(ColdRecordReadReceipt {
+            logical_blake3: entry.identity.plain_digest,
             logical_id: logical_id.to_owned(),
             generation: target_seal.generation,
             pack_id: pack.id,
@@ -2920,7 +2917,6 @@ pub struct RemoteSplitMemberObject {
     pub s3_key: String,
     pub bytes: u64,
     pub blake3: String,
-    pub sha256: String,
     pub etag: String,
 }
 
@@ -2976,8 +2972,6 @@ pub struct CommittedSplitV4Receipt {
     pub logical_name: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
-    pub logical_md5: String,
     pub wire_bytes: u64,
     pub outcome: WireSplitOutcome,
     pub data_parts_count: usize,
@@ -3431,7 +3425,6 @@ impl DirectS3SplitV4Session {
                 s3_key: self.member_key(&export_receipt.proposal_id, idx, &m.blake3),
                 bytes: m.bytes,
                 blake3: m.blake3.clone(),
-                sha256: m.sha256.clone(),
                 etag: String::new(),
             });
         }
@@ -3465,8 +3458,7 @@ impl DirectS3SplitV4Session {
                 let bytes = read_staged_payload(&local_file, pm.bytes)?;
                 ensure!(
                     bytes.len() as u64 == pm.bytes
-                        && hash_bytes(&bytes) == pm.blake3
-                        && sha256_hex(&bytes) == pm.sha256,
+                        && hash_bytes(&bytes) == pm.blake3,
                     "staged split member '{}' digest drift",
                     pm.relative_path
                 );
@@ -3675,8 +3667,6 @@ impl DirectS3SplitV4Session {
             logical_name: logical_name.to_owned(),
             logical_bytes: export_receipt.logical_bytes,
             logical_blake3: export_receipt.logical_blake3,
-            logical_sha256: export_receipt.logical_sha256,
-            logical_md5: export_receipt.logical_md5,
             wire_bytes: export_receipt.data_group.wire_bytes,
             outcome: export_receipt.data_group.outcome,
             data_parts_count,
@@ -3763,7 +3753,6 @@ impl DirectS3SplitV4Session {
                 Some(&sp.blake3),
             )
             .map_err(|e| anyhow::anyhow!("Split V4 sidecar read failed: {e}"))?;
-            ensure!(sha256_hex(&b) == sp.sha256, "Split V4 sidecar SHA-256 mismatch");
             sidecar_wire_buf.extend_from_slice(&b);
         }
 
@@ -3777,7 +3766,6 @@ impl DirectS3SplitV4Session {
                 relative_path: m.relative_path.clone(),
                 bytes: m.bytes,
                 blake3: m.blake3.clone(),
-                sha256: m.sha256.clone(),
                 win32_file_id: format!("s3:{}", m.etag),
             })
             .collect();

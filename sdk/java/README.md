@@ -1,6 +1,6 @@
 # WPS 365 Java SDK
 
-Standalone, dependency-free Java 17+ library for WPS 365 file operations and
+Standalone Java 17+ library for WPS 365 file operations and
 folder synchronization, alongside CloudSync's Rust implementation. It lives
 entirely under `CloudSync/sdk/java`; no Rust/Go/OpenList files are touched.
 
@@ -50,10 +50,13 @@ no-dependency mock HTTP test suite.
 
 - JDK 17 or newer. The build uses `javac --release 17`, so the produced classes
   run on Java 17+.
-- No runtime or test dependencies. JSON, multipart, hashing, cookies and the
-  API client use only the JDK (`java.net.http`, `java.nio.file`, etc.).
+- The only runtime dependency is the pinned Apache Commons Codec 1.23.0 jar in
+  `lib/`, used for pure-Java BLAKE3 local content identities. It has no runtime
+  dependencies and its upstream license/notice are embedded in the jar.
+  JSON, multipart, cookies and the API client otherwise use the JDK.
 - Maven and Gradle were both checked on this host and are **not installed**;
-  the verified build is plain `javac` via [build.ps1](build.ps1).
+  the verified build is plain `javac` via [build.ps1](build.ps1); the pinned
+  BLAKE3 jar is already included, so builds do not fetch dependencies.
   `build.sh` is provided for Unix shells (Bash 4+) but was not executed on this
   Windows host because no `bash` was on PATH.
 
@@ -78,8 +81,8 @@ which is ignored by [.gitignore](.gitignore). Compiling tests and examples:
 
 ```powershell
 # what build.ps1 does (Windows classpath separator ';'; use ':' on Unix)
-java -cp "build/classes;build/test-classes" com.cloudsync.wps.AllTests
-java -cp "build/classes;build/example-classes" examples.DirectApiExample
+java -cp "build/classes;build/test-classes;lib/commons-codec-1.23.0.jar" com.cloudsync.wps.AllTests
+java -cp "build/classes;build/example-classes;lib/commons-codec-1.23.0.jar" examples.DirectApiExample
 ```
 
 ### Verification evidence (this workspace, 2026-12-22)
@@ -142,7 +145,7 @@ java -cp "build/classes;build/example-classes" examples.DirectApiExample
   PASS lines. The live session was used read-only; write operations were
   exercised against the mock server, not against the real account.
 
-The test suite is dependency-free: `AllTests` is a small self-contained runner
+The test suite has no test-framework dependency: `AllTests` is a small self-contained runner
 and `MockWpsServer` is an in-process `com.sun.net.httpserver.HttpServer` mock
 (`jdk.httpserver`, shipped with the JDK).
 
@@ -265,6 +268,14 @@ the same name and updates it through the versioned create/update path; pass an
 explicit `WpsFile existing` overload when you want stale-write protection
 against the snapshot you observed. Uploading a new file whose content already
 exists in WPS object storage can use the rapid-upload lookup/commit path.
+
+The recycle listing and single-shot recover paths use strict JSON lexical grammar
+(duplicate keys, number syntax, literal controls and Unicode escape syntax).
+Malformed successful HTTP replies are not accepted as complete observations; an
+unverified recover reply remains `recycleRecoverOutcomeUnverified` with no replay.
+Ordinary API calls and existing permissive `Json.parse` / `parseObject` behavior
+are unchanged. The pure grammar and fabricated loopback response tests cover
+both compatibility and the strict boundary.
 
 ### WPS native email/password login (browser helper)
 
@@ -728,6 +739,13 @@ NIO semantics worth knowing:
 - Names beginning with `.` are rejected for writes/deletes/rename with a
   `FileSystemException` (WPS hidden-name limitation); `.`/`..`/separators are
   rejected. Local `Path.normalize` resolves `..` before remote access.
+- Lexical `Path.startsWith` compares complete names and the same root kind:
+  `/a/b` starts with `/a`, not relative `a`. `Path.endsWith` accepts relative
+  suffixes (such as `b`), but an absolute suffix must match the full absolute
+  path: `/a/b` does not end with `/b` or `/`. Paths from different filesystem
+  instances never match. Keep these rules in sync with the pure, network-free
+  `WpsNioPathPrefixTest` (15 lexical checks, included in `AllTests`). No URI,
+  remote lookup, normalization or public API signature changes are involved.
 - No symlinks are modelled (`isSymbolicLink=false`); `setTimes`/`setAttribute`
   are unsupported; no `WatchService` (use `WpsFolderSync` or poll with
   `listFiles`/`getMetadata`). `Path.toFile()` is unsupported.
@@ -813,9 +831,12 @@ conflict), `CONFLICT_RESOLVED`, `SKIPPED`. Convenience counts:
 - Whole files are buffered in memory; no partial/resumable sync, bandwidth
   throttling, parallel transfers, or remote-change push events are implemented.
   WPS `cloudpush` is not integrated.
-- Local state (`entries`: remote `fver`/`sha1`/size + local `sha1`/mtime) is
-  JSON, written atomically. A corrupt state file fails closed for `TWO_WAY`
-  (fix/remove it explicitly) instead of silently treating everything as new.
+- Local state v2 (`entries`: remote `fver`/`sha1`/size + local BLAKE3/mtime) is
+  JSON, written atomically. Remote SHA-1 remains for WPS comparisons; local
+  content identity uses 256-bit BLAKE3. Version 1 state is read using its
+  existing SHA-1 baseline, then migrated to BLAKE3 when the local file can be
+  verified. A corrupt state file fails closed for `TWO_WAY` (fix/remove it
+  explicitly) instead of silently treating everything as new.
 - `KEEP_BOTH` conflict copies are ordinary synced files afterwards; they are
   uploaded even in mirror modes (the only upload performed by
   `DOWNLOAD_MIRROR`).

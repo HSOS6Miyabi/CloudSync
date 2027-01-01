@@ -121,7 +121,7 @@ Windows 的传输进度和状态列主图标是两条独立路径。只写传输
 在已初始化 MSVC x64 环境和上述临时目录的独立 PowerShell 中，从仓库根执行以下离线回归。这里的「离线」指 WPS 接口使用本机模拟服务，Cargo 首次还原依赖可能需要网络。
 
 ```powershell
-$env:RUSTFLAGS = '--cfg reqwest_unstable'
+# 在仓库根目录运行，保留 .cargo/config.toml 中的 reqwest_unstable 和 x64 AVX2。
 $env:CLOUDSYNC_USN_ACCESS = 'off'
 $env:CLOUDSYNC_CFAPI_TEST = '0'
 $features = 'owned-wps-loopback-fixture,webdav-http3'

@@ -188,11 +188,11 @@ impl Backend {
         })
         .await?
     }
-    pub async fn read(&self, p: String, pos: u64, len: u64) -> Result<bytes::Bytes> {
+    pub async fn read(&self, p: String, pos: u64, len: u64, verifier: super::preprocess::SplitVerifier) -> Result<bytes::Bytes> {
         let pp = self.3.preprocess.clone();
         self.call(move |s| {
             if pp.active() {
-                let b = pp.read_logical_range(s, &p, pos, len)?;
+                let b = pp.read_stream_range(s, &p, pos, len, &verifier)?;
                 ensure!(b.len() as u64 == len, "short read");
                 return Ok(b);
             }

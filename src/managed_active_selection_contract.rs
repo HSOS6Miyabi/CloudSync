@@ -3,7 +3,6 @@
 //! and backend authorization. No store writes, activation, CLI, or engine caller.
 use anyhow::{ensure,Result};
 use serde::{Serialize,Deserialize};
-use sha2::{Digest,Sha256};
 use crate::{allow_roots::Selection,managed_local_profile::{
   ManagedSession,ManagedWorkspaceContext,ManagedWorkspaceSelectionDraft,ManagedWorkspaceSelectionPreview,
 }};
@@ -12,7 +11,7 @@ pub(crate) const ACTIVE_RECORD_LIMIT:usize=INPUT_LIMIT+65536;
 pub(crate) const ACTIVE_REVISION_LIMIT:u64=4096;
 pub(crate) const ACTIVE_PREFIX:&str=".cloudsync-managed-active-selection-v1-";
 fn hex(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
-fn sha(raw:&[u8])->String{format!("{:x}",Sha256::digest(raw))}
+fn blake3_hex(raw:&[u8])->String{blake3::hash(raw).to_hex().to_string()}
 fn context_ok(c:&ManagedWorkspaceContext)->bool{
  c.schema==1&&c.catalog.schema==1&&c.catalog.generation>0&&hex(&c.catalog.profile_scope)&&hex(&c.local_inventory)
 }
@@ -41,8 +40,8 @@ pub(crate) struct ReviewReceipt{
  pub context:ManagedWorkspaceContext,
  pub active_revision:u64,
  pub prior_digest:Option<String>,
- pub submitted_sha256:String,
- pub review_sha256:String,
+ pub submitted_blake3:String,
+ pub review_blake3:String,
  pub intent:ActivationIntent,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -80,7 +79,7 @@ impl ReviewedScope{
     let active_revision=prior.map_or(0,|r|r.revision);let prior_digest=prior.map(|r|r.digest.clone());
     let review_bytes=serde_json::to_vec(&("CloudSync/managed-active-selection-review-v1",active_revision,&prior_digest,&preview))?;
     ensure!(review_bytes.len()<=ACTIVE_RECORD_LIMIT,"managed active review exceeds bound");
-    let receipt=ReviewReceipt{context:preview.context.clone(),active_revision,prior_digest,submitted_sha256:sha(submitted),review_sha256:sha(&review_bytes),intent};
+    let receipt=ReviewReceipt{context:preview.context.clone(),active_revision,prior_digest,submitted_blake3:blake3_hex(submitted),review_blake3:blake3_hex(&review_bytes),intent};
     Ok(Self{receipt,selection:canonical,preview})
  }
  pub(crate) fn receipt(&self)->&ReviewReceipt{&self.receipt}
@@ -97,8 +96,8 @@ impl ReviewedScope{
     let next=revision.checked_add(1).context("managed active revision overflow")?;
     ensure!(next<=ACTIVE_REVISION_LIMIT,"managed active revision bound");
     let mut candidate=ActiveSelectionRecord{schema:1,revision:next,reviewed:self.receipt.context.clone(),
-       selection:self.selection.clone(),intent:self.receipt.intent,submitted_sha256:self.receipt.submitted_sha256.clone(),
-       review_sha256:self.receipt.review_sha256.clone(),previous_digest:prior.map(|v|v.digest.clone()),digest:String::new()};
+       selection:self.selection.clone(),intent:self.receipt.intent,submitted_blake3:self.receipt.submitted_blake3.clone(),
+       review_blake3:self.receipt.review_blake3.clone(),previous_digest:prior.map(|v|v.digest.clone()),digest:String::new()};
     candidate.digest=candidate.digest_for()?;candidate.check_link(prior)?;
     Ok(candidate)
  }
@@ -112,21 +111,21 @@ pub(crate) struct ActiveSelectionRecord{
  reviewed:ManagedWorkspaceContext,
  selection:Selection,
  intent:ActivationIntent,
- submitted_sha256:String,
- review_sha256:String,
+ submitted_blake3:String,
+ review_blake3:String,
  previous_digest:Option<String>,
  digest:String,
 }
 impl ActiveSelectionRecord{
  fn digest_for(&self)->Result<String>{
    let raw=serde_json::to_vec(&("CloudSync/managed-active-selection-record-v1",self.schema,self.revision,&self.reviewed,
-       &self.selection,self.intent,&self.submitted_sha256,&self.review_sha256,&self.previous_digest))?;
+       &self.selection,self.intent,&self.submitted_blake3,&self.review_blake3,&self.previous_digest))?;
    ensure!(raw.len()<=ACTIVE_RECORD_LIMIT,"managed active record exceeds bound");
    Ok(blake3::hash(&raw).to_hex().to_string())
  }
  fn check_shape(&self)->Result<()>{
    ensure!(self.schema==1&&self.revision>0&&self.revision<=ACTIVE_REVISION_LIMIT&&context_ok(&self.reviewed)
-      &&hex(&self.submitted_sha256)&&hex(&self.review_sha256)&&hex(&self.digest)
+      &&hex(&self.submitted_blake3)&&hex(&self.review_blake3)&&hex(&self.digest)
       &&self.previous_digest.as_ref().is_none_or(|d|hex(d))&&(self.revision==1)==self.previous_digest.is_none()
       &&!(self.revision==1&&self.intent==ActivationIntent::RestoreAll),
       "invalid managed active selection record");
@@ -177,20 +176,22 @@ mod tests{
    let current=context('a',7,'b');let reviewed=review(current.clone(),Selection::Only(vec!["Shared/Child".into(),"SHARED".into()]),None)?;
    let confirm=ActivationConfirmation{expected_revision:0,receipt:reviewed.receipt().clone()};
    let first=reviewed.successor(&confirm,None)?;assert_eq!(first.revision(),1);assert_eq!(first.selection(),&Selection::Only(vec!["shared".into()]));
-   let mut wrong=confirm.clone();wrong.receipt.submitted_sha256="0".repeat(64);assert!(reviewed.successor(&wrong,None).is_err());
-   wrong=confirm.clone();wrong.receipt.review_sha256="0".repeat(64);assert!(reviewed.successor(&wrong,None).is_err());
+   let mut wrong=confirm.clone();wrong.receipt.submitted_blake3="0".repeat(64);assert!(reviewed.successor(&wrong,None).is_err());
+   wrong=confirm.clone();wrong.receipt.review_blake3="0".repeat(64);assert!(reviewed.successor(&wrong,None).is_err());
    wrong=confirm.clone();wrong.expected_revision=1;assert!(reviewed.successor(&wrong,None).is_err());
    assert!(reviewed.successor(&confirm,Some(&first)).is_err());
    let mut stale_revision=confirm.clone();stale_revision.expected_revision=1;assert!(reviewed.successor(&stale_revision,Some(&first)).is_err());
    let same_preview_new_revision=review(current.clone(),Selection::Only(vec!["Shared/Child".into(),"SHARED".into()]),Some(&first))?;
-   assert_eq!(reviewed.receipt().submitted_sha256,same_preview_new_revision.receipt().submitted_sha256);
-   assert_ne!(reviewed.receipt().review_sha256,same_preview_new_revision.receipt().review_sha256);
+   assert_eq!(reviewed.receipt().submitted_blake3,same_preview_new_revision.receipt().submitted_blake3);
+   assert_ne!(reviewed.receipt().review_blake3,same_preview_new_revision.receipt().review_blake3);
    assert!(same_preview_new_revision.successor(&stale_revision,Some(&first)).is_err());
    let newer=context('a',8,'c');assert!(first.same_local_profile(&newer));assert!(!first.same_local_profile(&context('d',8,'c')));
    let next_review=review(newer,Selection::All,Some(&first))?;let next_confirm=ActivationConfirmation{expected_revision:1,receipt:next_review.receipt().clone()};
    let second=next_review.successor(&next_confirm,Some(&first))?;assert_eq!(second.revision(),2);assert_eq!(second.selection(),&Selection::All);
    assert!(second.check_link(Some(&first)).is_ok()&&second.check_link(None).is_err());
    let bytes=serde_json::to_vec(&second)?;assert_eq!(ActiveSelectionRecord::decode_bounded(&bytes)?,second);
+   let obsolete=String::from_utf8(bytes)?.replace("submitted_blake3","submitted_sha256");
+   assert!(ActiveSelectionRecord::decode_bounded(obsolete.as_bytes()).is_err());
    let mut corrupt=second.clone();corrupt.selection=Selection::Only(vec!["elsewhere".into()]);assert!(ActiveSelectionRecord::decode_bounded(&serde_json::to_vec(&corrupt)?).is_err());
    let mut first_all=second.clone();first_all.revision=1;first_all.previous_digest=None;first_all.digest=first_all.digest_for()?;
    assert!(ActiveSelectionRecord::decode_bounded(&serde_json::to_vec(&first_all)?).is_err());

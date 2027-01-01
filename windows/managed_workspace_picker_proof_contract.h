@@ -2,9 +2,9 @@
 // Versioned authoritative backend-canonical observation contract. Separate
 // from the conservative old picker route; no native Unicode folding guesses.
 #include "managed_workspace_picker_contract.h"
-#include <bcrypt.h>
+#include "../native/cloudsync_blake3.h"
 #include <set>
-#pragma comment(lib,"bcrypt.lib")
+#include <memory>
 namespace managed_workspace_picker::proof {
 struct CanonicalRow {Row display;std::wstring key;};
 struct ProofPage {
@@ -15,16 +15,29 @@ struct ProofPage {
     bool selectionCommit{},syncedOrDeleted{};
 };
 struct Choice {std::wstring display,key;bool operator==(Choice const&)const=default;};
+// Preview, transport and confirmation share an immutable proof. Mutating
+// stdin invalidates the exact-byte comparison without rehashing every copy.
+struct SubmittedBody {
+    const std::string raw,digest;
+    explicit SubmittedBody(std::string bytes)
+        :raw(std::move(bytes)),digest(cloudsync_blake3_hex(
+            reinterpret_cast<const std::uint8_t*>(raw.data()),raw.size())){}
+};
+inline std::shared_ptr<const SubmittedBody> submitted_body(std::string raw){
+    if(raw.empty()||raw.size()>max_input)return {};
+    return std::make_shared<const SubmittedBody>(std::move(raw));
+}
 struct ProofRequest {
     Operation operation{};
     std::optional<Context> context;
     std::wstring parent,canonicalParent;
     std::uint32_t offset{},pageSize{128};
-    std::string stdinJson,submittedSha256;
+    std::string stdinJson;
+    std::shared_ptr<const SubmittedBody> body;
     std::vector<Choice> choices;
     std::vector<std::wstring> expectedRoots;
 };
-struct ProofPreview {Preview preview;std::string submittedSha256;};
+struct ProofPreview {Preview preview;std::string submittedBlake3;};
 inline std::optional<std::string> key_utf8(std::wstring_view s,bool root=false){
     if(s.empty())return root?std::optional<std::string>(std::string{}):std::nullopt;
     // Full lowercase can expand an original UTF-8 path. Keep the proof
@@ -56,28 +69,20 @@ inline std::optional<std::vector<std::wstring>> canonical_roots(std::vector<Choi
     for(auto& p:sorted)if(std::none_of(reduced.begin(),reduced.end(),[&](auto const& old){return covers(old,p.second);}))reduced.emplace_back(std::move(p.second));
     return reduced;
 }
-inline std::optional<std::string> sha256(std::string_view raw){
+inline std::optional<std::string> blake3(std::string_view raw){
     if(raw.size()>max_input)return std::nullopt;
-    BCRYPT_ALG_HANDLE algorithm{};
-    if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return std::nullopt;
-    struct Close{BCRYPT_ALG_HANDLE value;~Close(){BCryptCloseAlgorithmProvider(value,0);}} close{algorithm};
-    unsigned char digestBytes[32]{};
-    auto status=BCryptHash(algorithm,nullptr,0,reinterpret_cast<PUCHAR>(const_cast<char*>(raw.data())),static_cast<ULONG>(raw.size()),digestBytes,sizeof(digestBytes));
-    if(status<0)return std::nullopt;
-    constexpr char hex[]="0123456789abcdef";std::string result;result.reserve(64);
-    for(auto v:digestBytes){result.push_back(hex[v>>4]);result.push_back(hex[v&15]);}
-    return result;
+    return cloudsync_blake3_hex(reinterpret_cast<const std::uint8_t*>(raw.data()),raw.size());
 }
 inline bool request_valid(ProofRequest const& r){
     if(r.context&&!valid(*r.context))return false;
     if(r.operation==Operation::Tree){
         return logical_path(r.parent,true)&&key_utf8(r.canonicalParent,true)&&depth(r.parent)==depth(r.canonicalParent)
-          &&r.stdinJson.empty()&&r.submittedSha256.empty()&&r.choices.empty()&&r.expectedRoots.empty()
+          &&r.stdinJson.empty()&&!r.body&&r.choices.empty()&&r.expectedRoots.empty()
           &&r.offset<=offset_max&&r.pageSize>0&&r.pageSize<=page_max&&((r.parent.empty()&&!r.offset)||r.context.has_value());
     }
     if(!r.context||!r.parent.empty()||!r.canonicalParent.empty()||r.offset||r.stdinJson.empty()||r.stdinJson.size()>max_input)return false;
-    auto expected=canonical_roots(r.choices);auto hash=sha256(r.stdinJson);
-    return expected&&*expected==r.expectedRoots&&hash&&*hash==r.submittedSha256;
+    auto expected=canonical_roots(r.choices);
+    return expected&&*expected==r.expectedRoots&&r.body&&r.body->raw==r.stdinJson;
 }
 inline std::optional<std::vector<std::wstring>> arguments(ProofRequest const& r){
     if(!request_valid(r))return std::nullopt;
@@ -133,7 +138,7 @@ inline bool page_valid(ProofPage const& p,ProofRequest const& r){
 inline bool preview_valid(ProofPreview const& p,ProofRequest const& r){
     auto const& v=p.preview;
     return request_valid(r)&&r.operation==Operation::Preview&&r.context&&valid(v.context)&&v.context==*r.context
-      &&p.submittedSha256==r.submittedSha256&&v.canonicalRoots==r.expectedRoots&&!v.selectionCommit&&!v.syncedOrDeleted
+      &&p.submittedBlake3==r.body->digest&&v.canonicalRoots==r.expectedRoots&&!v.selectionCommit&&!v.syncedOrDeleted
       &&counts_valid(v.files,true)&&counts_valid(v.explicitDirectories,false);
 }
 inline constexpr std::size_t seen_bytes_max=16u*1024u*1024u;

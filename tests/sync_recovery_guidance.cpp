@@ -195,22 +195,52 @@ int main() {
     require(fix(Issue::Transforms,c)==Fix::Processors,"preprocessor entry missing");
     c.hasCopies=true;
     require(fix(Issue::Conflict,c)==Fix::KeepBoth,"preserved copies did not offer continuation");
+    LocalRetainedOffer lrOffer;
+    LocalRetainedPages lrPages;
+    LocalRetainedItem lrA{L"Root/kept-a",L"",0,true};
+    LocalRetainedItem lrB{L"Root/kept-b",L"reparse-or-symlink",0,false};
+    require(lrPages.start(id,0,1)&&lrPages.add(lrA,4),"first local retained page");
+    require(!lrPages.finish(lrOffer,id,2,id)&&!lrOffer.complete(),"partial local retained list was actionable");
+    require(lrPages.start(id,0,1)&&lrPages.add(lrA,4)&&lrPages.start(id,1,1)&&lrPages.add(lrB,2),"join local retained pages");
+    require(lrPages.finish(lrOffer,id,2,id)&&lrOffer.complete(),"complete local retained batch rejected");
+    require(lrOffer.items[0].can_recycle()&&!lrOffer.items[1].can_recycle(),"blocked local retained folder was recyclable");
+    require(lrOffer.recyclable_count()==1,"wrong recyclable count");
+    require(lrOffer.decision_mask({1,1},1)==std::vector<std::uint8_t>({1,1}),"keep-and-upload mask wrong");
+    require(lrOffer.decision_mask({1,1},3)==std::vector<std::uint8_t>({3,3}),"exclude mask wrong");
+    require(lrOffer.decision_mask({1,1},2)==std::vector<std::uint8_t>({2,0}),"recycle mask did not skip blocked folder");
+    require(lrOffer.decision_mask({0,1},2).empty(),"blocked-only recycle was accepted");
+    require(lrOffer.decision_mask({1,1},4).empty()&&lrOffer.decision_mask({1},1).empty(),"invalid local retained choice/size accepted");
+    require(lrOffer.question(true).find(L"2")!=std::wstring::npos,"missing local retained batch question");
+    c.connected=c.interactive=true;c.protectedHold=false;c.hasLocalRetained=true;c.wps=false;c.hasPendingUploads=false;
+    require(fix(Issue::LocalRetained,c)==Fix::LocalRetained,"local retained one-click fix missing");
+    c.wps=true;c.hasPendingUploads=true;
+    require(fix(Issue::LocalRetained,c)==Fix::Verify,"coexisting upload verify suppressed on local retained");
+    c.hasPendingUploads=false;
+    require(fix(Issue::LocalRetained,c)==Fix::LocalRetained,"local retained fix lost without pending uploads");
+    c.hasLocalRetained=false;c.hasMissing=true;
+    require(fix(Issue::LocalRetained,c)==Fix::Restore,"coexisting restore suppressed on local retained");
+    c.hasMissing=false;c.wps=false;
+    for(auto f:{Fix::Retry,Fix::Reconnect,Fix::Folder,Fix::Activity,Fix::Review})
+        require(is_generic_fallback(f),"fallback fix not classified as generic");
+    for(auto f:{Fix::Verify,Fix::Restore,Fix::LocalRetained,Fix::Inspect,Fix::SignIn,Fix::KeepBoth,Fix::CheckAccess})
+        require(!is_generic_fallback(f),"concrete disposal fix misclassified as generic");
     for(auto action:{Fix::Capacity,Fix::CheckAccess,Fix::Activity,Fix::Folder,Fix::Configure,Fix::Processors,Fix::Verify,Fix::Restore,Fix::Inspect,Fix::SignIn,Fix::Reconnect,
-                     Fix::Review,Fix::KeepBoth,Fix::Retry})
+                     Fix::Review,Fix::KeepBoth,Fix::Retry,Fix::LocalRetained})
         for(bool zh:{true,false})require(!fix_label(action,zh,2).empty(),"missing action label");
     AffectedItems items;
     for(int i=0;i<120;++i){
         items.add(items.missing,L"Root/docs");
         items.add(items.uploads,L"Root/image.jpg");
         items.add(items.conflicts,L"Root/copy.txt");
+        items.add(items.localRetained,L"Root/kept");
     }
-    require(items.missing.size()==1&&items.uploads.size()==1&&items.conflicts.size()==1,"duplicate items");
+    require(items.missing.size()==1&&items.uploads.size()==1&&items.conflicts.size()==1&&items.localRetained.size()==1,"duplicate items");
     items.add(items.missing,L"bad\npath");
     require(items.missing.size()==1,"invalid multiline path admitted");
     for(int i=0;i<250;++i)items.add(items.missing,L"Root/archive"+std::to_wstring(i));
     require(items.missing.size()==20,"affected paths not bounded");
     items.begin_pass();
-    require(items.missing.empty()&&items.uploads.empty()&&items.conflicts.empty(),"stale paths survived new pass");
+    require(items.missing.empty()&&items.uploads.empty()&&items.conflicts.empty()&&items.localRetained.empty(),"stale paths survived new pass");
     std::cout<<"sync recovery guidance passed\n";
     return 0;
 }

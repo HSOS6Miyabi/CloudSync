@@ -53,7 +53,12 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 
 fn strip_verbatim_str(raw: &str) -> Option<String> {
     let rest = raw.strip_prefix(r"\\?\")?;
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+    // Only inspect a complete UTF-8 prefix; a non-UNC suffix need not have an
+    // ASCII character boundary at byte four (for example an unusual Unicode path).
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+    {
         Some(format!(r"\\{}", &rest[4..]))
     } else {
         Some(rest.to_owned())
@@ -112,9 +117,7 @@ fn normalize_components(path: &Path, case_insensitive: bool) -> Vec<NormComponen
 }
 
 fn components_is_prefix(prefix: &[NormComponent], candidate: &[NormComponent]) -> bool {
-    !prefix.is_empty()
-        && prefix.len() <= candidate.len()
-        && prefix.iter().zip(candidate.iter()).all(|(a, b)| a == b)
+    !prefix.is_empty() && candidate.starts_with(prefix)
 }
 
 fn paths_overlap_with(a: &Path, b: &Path, case_insensitive: bool) -> bool {
@@ -125,6 +128,10 @@ fn paths_overlap_with(a: &Path, b: &Path, case_insensitive: bool) -> bool {
 
 /// Check whether two paths overlap in either direction (`a == b`, `a` inside
 /// `b`, or `b` inside `a`).
+///
+/// This is a lexical relationship check, not a filesystem identity proof.
+/// Callers admitting actual state/workspace directories must resolve and validate
+/// the paths at that boundary; this helper never follows links or opens files.
 ///
 /// Comparison is OS-aware and component-based:
 /// - On Windows, verbatim prefixes (`\\?\` / `\\?\UNC\`) are normalized away
@@ -223,6 +230,11 @@ mod tests {
 
     #[test]
     fn strip_verbatim_handles_local_unc_and_plain_paths() {
+        // Non-UNC suffixes need not have a UTF-8 character boundary at byte 4.
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\卷名\目录")),
+            PathBuf::from(r"卷名\目录")
+        );
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"\\?\C:\Users\Alice\Sync")),
             PathBuf::from(r"C:\Users\Alice\Sync")

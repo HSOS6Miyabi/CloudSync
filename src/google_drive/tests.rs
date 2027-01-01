@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs,
@@ -103,7 +103,7 @@ impl Drive {
     fn edit(&mut self, id: &str, data: &[u8]) {
         let meta = self.bump(id);
         meta["size"] = json!(data.len().to_string());
-        meta["sha256Checksum"] = json!(format!("{:x}", Sha256::digest(data)));
+        meta["sha256Checksum"] = json!(::hex::encode(Sha256::digest(data)));
         self.content.insert(id.into(), data.to_vec());
     }
 
@@ -1734,7 +1734,7 @@ fn multipage_files_and_changes_pagination_with_empty_intermediate_pages() -> Res
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let base = format!("http://{}", listener.local_addr()?);
 
-    let sha_hex = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let sha_hex = |b: &[u8]| ::hex::encode(Sha256::digest(b));
     let f1_data = b"alpha-page-1";
     let f2_data = b"beta-page-3";
     let f3_data = b"gamma-change-page-3";
@@ -1935,7 +1935,7 @@ fn parallel_range_download_overlapping_206_and_200_fallback_with_checksum() -> R
             .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
             .collect(),
     );
-    let sha = format!("{:x}", Sha256::digest(payload.as_ref()));
+    let sha = ::hex::encode(Sha256::digest(payload.as_ref()));
     let meta = json!({
         "id": "big1",
         "name": "big.bin",
@@ -2298,5 +2298,69 @@ fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
     assert_eq!(f.drive().files["chg"]["trashed"], false);
     assert_eq!(f.drive().files["dir"]["trashed"], false);
     assert_eq!(f.drive().files["child"]["trashed"], false);
+    Ok(())
+}
+
+#[test]
+fn stale_uncreated_reservation_and_local_retained_keep_or_exclude() -> Result<()> {
+    // 1. Stale uncreated `creates` reservation must not deadlock when a rival item takes the path.
+    #[cfg(windows)]
+    let session = crate::onedrive::wire_tests::test_pipe::acquire();
+    let f = Fixture::new();
+    {
+        let w = Workspace::open(&f.root, &f.temp.path().join("state"))?;
+        let scope = Scope {
+            root_id: ROOT.into(),
+            drive_id: None,
+        };
+        let index = super::index::Index::open(&w, &scope, ACCOUNT)?;
+        index.reserve("contested.txt", "never_created_id_123")?;
+    }
+    f.drive().insert("rival_id_456", ROOT, "contested.txt", Some(b"from-cloud"));
+    f.pass(false, false)?;
+    assert_eq!(fs::read(f.root.join("contested.txt"))?, b"from-cloud");
+    {
+        let w = Workspace::open(&f.root, &f.temp.path().join("state"))?;
+        let scope = Scope {
+            root_id: ROOT.into(),
+            drive_id: None,
+        };
+        let index = super::index::Index::open(&w, &scope, ACCOUNT)?;
+        assert!(index.pending()?.is_empty(), "stale uncreated reservation must be cleared");
+    }
+
+    // 2. LocalRetainedChoice::KeepAndUpload recreates the folder and re-uploads children cleanly.
+    #[cfg(windows)]
+    {
+        let f2 = Fixture::new();
+        f2.drive().insert("dir1", ROOT, "kept", None);
+        f2.drive().insert("f1", "dir1", "note.txt", Some(b"keep-me"));
+        f2.pass(false, false)?;
+        let prev_dir = f2.drive().files.remove("dir1");
+        let _ = f2.drive().files.remove("f1");
+        assert!(prev_dir.is_some());
+
+        use crate::onedrive::wire_tests::test_pipe;
+        let w = Workspace::open(&f2.root, &f2.temp.path().join("state"))?;
+        let scope = Scope {
+            root_id: ROOT.into(),
+            drive_id: None,
+        };
+        use crate::sync_decision::Review;
+        let mut review = Review::default();
+        session.clear();
+        review.begin(&w.root, &w.state, None);
+        sync::sync_with_review(&f2.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+        let offer = session.wait_notice("local-retained-v1", Duration::from_secs(5))?;
+        // 1 = KeepAndUpload
+        test_pipe::signal_local_retained(offer["apply"].as_str().unwrap(), &[1])?;
+        session.clear();
+        review.begin(&w.root, &w.state, None);
+        sync::sync_with_review(&f2.client, &w, &scope, ACCOUNT, false, false, &mut review)?;
+        let new_dir_id = f2.drive().id("kept");
+        assert_ne!(new_dir_id, "dir1");
+        let note_id = f2.drive().id("note.txt");
+        assert_eq!(f2.drive().content[&note_id], b"keep-me");
+    }
     Ok(())
 }

@@ -30,7 +30,7 @@ fn nonzero(v:&Token)->bool{*v!=[0;16]}
 struct ProjectionWitness {
     root:PhysicalId, root_path:String, parent_chain_digest:String,
     policy_digest:String, owner_epoch:Token, registration_generation:Token,
-    registry_fqid:String, module_file_id:String, module_sha256:String,
+    registry_fqid:String, module_file_id:String, module_blake3:String,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Claim {
@@ -87,7 +87,7 @@ impl Claim {
         for s in [&self.repo_id,&self.profile_digest,&self.baseline_digest,&self.catalog_digest,
             &self.pending_digest,&self.logical_id,&self.proposal_id,&self.storage_id,&self.logical_digest,
             &self.manifest_digest,&self.census_digest,&self.terminal_digest,&self.wire_digest,
-            &self.projection.parent_chain_digest,&self.projection.policy_digest,&self.projection.module_sha256]{
+            &self.projection.parent_chain_digest,&self.projection.policy_digest,&self.projection.module_blake3]{
             ensure!(digest(s),"V4 intent malformed digest");
         }
         Ok(())
@@ -97,7 +97,7 @@ impl Claim {
 struct RegistrationReadback {
     root:PhysicalId,generation:Token,fqid:String,
     registry_exact:bool, winrt_by_id_exact:bool, winrt_by_folder_exact:bool, cf_exact:bool,
-    definition_ids:[u8;7], module_file_id:String,module_sha256:String,
+    definition_ids:[u8;7], module_file_id:String,module_blake3:String,
 }
 impl RegistrationReadback {
     fn matches(&self,claim:&Claim)->bool{
@@ -105,7 +105,7 @@ impl RegistrationReadback {
         self.root==p.root&&self.generation==p.registration_generation&&self.fqid==p.registry_fqid&&
             self.registry_exact&&self.winrt_by_id_exact&&self.winrt_by_folder_exact&&self.cf_exact&&
             self.definition_ids==[1,2,3,4,5,6,7]&&
-            self.module_file_id==p.module_file_id&&self.module_sha256==p.module_sha256
+            self.module_file_id==p.module_file_id&&self.module_blake3==p.module_blake3
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -235,7 +235,7 @@ mod tests {
         let hash=||"a".repeat(64);
         let projection=ProjectionWitness{root:id(4),root_path:"synthetic-new-root".into(),
             parent_chain_digest:hash(),policy_digest:hash(),owner_epoch:[1;16],registration_generation:[2;16],
-            registry_fqid:"synthetic-FQID".into(),module_file_id:"synthetic-module".into(),module_sha256:hash()};
+            registry_fqid:"synthetic-FQID".into(),module_file_id:"synthetic-module".into(),module_blake3:hash()};
         let claim=Claim{source:id(1),workspace:id(2),repository:id(3),
             binding:crate::allow_roots::Binding::new("local","fixture","root").unwrap(),repo_id:hash(),
             profile_digest:hash(),baseline_digest:hash(),catalog_digest:hash(),pending_digest:hash(),
@@ -245,7 +245,7 @@ mod tests {
         let p=&claim.projection;
         let readback=RegistrationReadback{root:p.root.clone(),generation:p.registration_generation,fqid:p.registry_fqid.clone(),
             registry_exact:true,winrt_by_id_exact:true,winrt_by_folder_exact:true,cf_exact:true,
-            definition_ids:[1,2,3,4,5,6,7],module_file_id:p.module_file_id.clone(),module_sha256:p.module_sha256.clone()};
+            definition_ids:[1,2,3,4,5,6,7],module_file_id:p.module_file_id.clone(),module_blake3:p.module_blake3.clone()};
         (Record::prepared([3;16],claim.clone()).unwrap(),FakeOwner{current:claim,readback})
     }
     struct EmptyMemory { current:Option<Record> }

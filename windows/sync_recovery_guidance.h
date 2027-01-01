@@ -524,7 +524,96 @@ struct MissingPrompt {
     }
 };
 
-enum class Fix { None, Restore, Verify, Inspect, Retry, Reconnect, SignIn, KeepBoth, Review, Capacity, Configure, Processors, Folder, Activity, CheckAccess };
+struct LocalRetainedItem {
+    std::wstring path,blocked;
+    unsigned children=0;
+    bool hasExcluded=false;
+    bool operator==(LocalRetainedItem const&) const = default;
+    bool can_recycle() const noexcept {return blocked.empty();}
+    std::wstring reason(bool zh) const {
+        if(blocked==L"reparse-or-symlink")return zh?L"包含符号链接或重解析点，不能自动移至回收站":L"Contains a symlink or reparse point; cannot move to Recycle Bin automatically";
+        if(!can_recycle())return zh?L"包含受保护内容，不能自动移至回收站":L"Contains protected content; cannot move to Recycle Bin automatically";
+        return {};
+    }
+};
+
+struct LocalRetainedOffer {
+    std::wstring token,apply;
+    unsigned count=0;
+    std::vector<LocalRetainedItem> items;
+    void clear(){token.clear();apply.clear();items.clear();count=0;}
+    bool assign(std::wstring_view id,double number,std::wstring_view selection={}) {
+        clear();
+        if(!valid_signal(id)||!(number>=1&&number<=500000)||number!=static_cast<unsigned>(number)||
+           (!selection.empty()&&!valid_signal(selection)))return false;
+        token=id;apply=selection;count=static_cast<unsigned>(number);
+        return true;
+    }
+    bool complete() const noexcept {
+        return count>0&&items.size()==count&&valid_signal(token)&&valid_signal(apply);
+    }
+    unsigned recyclable_count() const {
+        if(apply.empty()||items.size()!=count)return 0;
+        return static_cast<unsigned>(std::count_if(items.begin(),items.end(),[](auto const& i){return i.can_recycle();}));
+    }
+    // choice: 1 = KeepAndUpload, 2 = RecycleLocal, 3 = ExcludeLocal.
+    // Blocked items stay Hold (0) when RecycleLocal is chosen.
+    std::vector<uint8_t> decision_mask(std::vector<uint8_t> selected,uint8_t choice) const {
+        if(items.size()!=count||selected.size()!=count||apply.empty()||(choice!=1&&choice!=2&&choice!=3))return {};
+        bool any=false;
+        for(size_t i=0;i<selected.size();++i){
+            if(selected[i]>1)return {};
+            if(selected[i]){
+                if(choice==2&&!items[i].can_recycle())selected[i]=0;
+                else selected[i]=choice;
+            }
+            any|=selected[i]!=0;
+        }
+        if(!any)return {};
+        return selected;
+    }
+    std::wstring question(bool zh) const {
+        if(items.size()==1)return zh?L"本地目录「"+short_name(items.front().path)+L"」仍有内容，要如何处理？":
+            L"Local folder “"+short_name(items.front().path)+L"” still has contents. How should it be handled?";
+        return zh?std::to_wstring(count)+L" 个本地目录仍有内容，要如何处理？":
+            std::to_wstring(count)+L" local folders still have contents. How should they be handled?";
+    }
+    std::wstring description(bool zh) const {
+        return zh?L"云端已删除这些目录，但本地仍有未确认内容。可保留并重新上传、仅保留本地并加入排除，或移至系统回收站。":
+            L"These folders were deleted in the cloud, but still contain local items. Keep and re-upload, exclude locally, or move to Recycle Bin.";
+    }
+};
+
+struct LocalRetainedPages {
+    std::wstring token;
+    std::vector<LocalRetainedItem> rows;
+    void clear(){token.clear();rows.clear();}
+    bool start(std::wstring_view id,double offset,unsigned size){
+        if(offset==0){clear();token=id;}
+        if(!valid_signal(id)||id!=token||offset!=static_cast<double>(rows.size())||size>64||
+           rows.size()+size>500000){clear();return false;}
+        return true;
+    }
+    bool add(LocalRetainedItem item,double children){
+        if(!valid_review_path(item.path)||!(children>=0&&children<=500000)||
+           children!=static_cast<unsigned>(children)||rows.size()>=500000){clear();return false;}
+        item.children=static_cast<unsigned>(children);
+        rows.push_back(std::move(item));
+        return true;
+    }
+    bool finish(LocalRetainedOffer& out,std::wstring_view id,double count,std::wstring_view apply){
+        out.clear();
+        if(id!=token||count!=static_cast<double>(rows.size())||!out.assign(id,count,apply)){
+            clear();return false;
+        }
+        out.items=std::move(rows);
+        clear();
+        if(!out.complete()){out.clear();return false;}
+        return true;
+    }
+};
+
+enum class Fix { None, Restore, Verify, Inspect, Retry, Reconnect, SignIn, KeepBoth, Review, Capacity, Configure, Processors, Folder, Activity, CheckAccess, LocalRetained };
 struct Context {
     bool connected=false;
     bool canConnect=false;
@@ -537,7 +626,13 @@ struct Context {
     bool pendingVisible=false;
     bool loginSupported=false;
     bool canCheckAccess=false;
+    bool hasLocalRetained=false;
+    bool hasPendingUploads=false;
 };
+
+inline constexpr bool is_generic_fallback(Fix f) noexcept {
+    return f==Fix::Retry||f==Fix::Reconnect||f==Fix::Folder||f==Fix::Activity||f==Fix::Review;
+}
 
 inline constexpr Fix fix(Issue issue,Context const& c) noexcept {
     if(!c.interactive)return Fix::None;
@@ -562,7 +657,13 @@ inline constexpr Fix fix(Issue issue,Context const& c) noexcept {
     }
     if(issue==Issue::Conflict&&c.hasCopies&&!c.permanent&&c.connected)return Fix::KeepBoth;
     if(issue==Issue::Reconcile&&c.pendingVisible)return Fix::Inspect;
-    if(issue==Issue::LocalRetained||issue==Issue::Conflict)
+    if(issue==Issue::LocalRetained){
+        if(c.wps&&c.hasPendingUploads)return Fix::Verify;
+        if(c.connected&&c.hasLocalRetained)return Fix::LocalRetained;
+        if(c.connected&&c.hasMissing)return Fix::Restore;
+        return c.pendingVisible?Fix::Review:c.connected?Fix::Folder:Fix::Activity;
+    }
+    if(issue==Issue::Conflict)
         return c.pendingVisible?Fix::Review:c.connected?Fix::Folder:Fix::Activity;
     if(issue==Issue::Move||issue==Issue::Publication||issue==Issue::Integrity||issue==Issue::Busy||issue==Issue::RemoteRetained)
         return c.pendingVisible?Fix::Review:Fix::Activity;
@@ -593,6 +694,9 @@ inline std::wstring fix_label(Fix action,bool zh,unsigned folders=0) {
     case Fix::Processors:return zh?L"检查前处理设置":L"Check preprocessors";
     case Fix::Folder:return zh?L"查看本地文件":L"Show local files";
     case Fix::Activity:return zh?L"查看受影响的项目":L"Show affected items";
+    case Fix::LocalRetained:
+        if(folders>1)return zh?L"处理保留目录（"+std::to_wstring(folders)+L"）…":L"Retained folders ("+std::to_wstring(folders)+L")…";
+        return zh?L"处理保留目录…":L"Resolve retained folder…";
     case Fix::CheckAccess:return zh?L"检查访问权限并重试":L"Check access and retry";
     case Fix::None:break;
     }
@@ -606,6 +710,7 @@ inline std::wstring_view fix_hint(Fix action,bool zh) {
     case Fix::Verify:return zh?
         L"核对云端版本，必要时下载比对。只有确认未提交的文件才会重新上传。":
         L"Check the cloud version and compare a download if needed. Only files proven unsubmitted may be uploaded again.";
+    case Fix::LocalRetained:return zh?L"选择保留并重新上传、加入排除，或移至系统回收站。":L"Choose to keep and re-upload, exclude locally, or move to Recycle Bin.";
     case Fix::CheckAccess:return zh?L"只读检查账号与空间列表，访问恢复后重新同步。":L"Check account and listing access without writing data. Resume sync if available.";
     case Fix::Inspect:return zh?L"读取并显示待处理操作，不会清理记录或修改文件。":L"Check pending operations without clearing records or changing files.";
     case Fix::KeepBoth:return zh?L"保留已生成的冲突副本并启动下一轮同步。":L"Keep the conflict copies already created and start the next pass.";
@@ -618,11 +723,11 @@ inline std::wstring_view fix_hint(Fix action,bool zh) {
 // These relative names come only from current-pass structured events. They
 // are rendered as selectable text, never used as commands or copied to logs.
 struct AffectedItems {
-    std::vector<std::wstring> uploads, missing, conflicts;
+    std::vector<std::wstring> uploads, missing, conflicts, localRetained;
     static void add(std::vector<std::wstring>& items,std::wstring_view path) {
         if(items.size()>=20||path.empty()||path.size()>32767||path.find_first_of(L"\r\n")!=path.npos)return;
         if(std::find(items.begin(),items.end(),path)==items.end())items.emplace_back(path);
     }
-    void begin_pass(){uploads.clear();missing.clear();conflicts.clear();}
+    void begin_pass(){uploads.clear();missing.clear();conflicts.clear();localRetained.clear();}
 };
 } // namespace sync_recovery

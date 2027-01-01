@@ -28,7 +28,7 @@ mod large_progress {
     use anyhow::{ensure, Context, Result};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use cloudsync::{cloud, sync_protocol::EventKind};
-    use sha1::Digest;
+    use protocol_digest::Digest;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const MIB: u64 = 1024 * 1024;
@@ -137,7 +137,7 @@ mod large_progress {
     }
     fn generate(path: &Path) -> Result<Source> {
         let mut file = fs::File::create_new(path)?;
-        let mut hash = sha1::Sha1::new();
+        let mut hash = protocol_digest::Sha1::new();
         let mut parts = BTreeMap::new();
         let mut body = vec![0u8; PART as usize];
         for n in 1..=COUNT {
@@ -145,11 +145,11 @@ mod large_progress {
             body.fill(n as u8);
             file.write_all(&body)?;
             hash.update(&body);
-            parts.insert(n, md5::Md5::digest(&body).into());
+            parts.insert(n, protocol_digest::Md5::digest(&body).into());
         }
         file.sync_all()?;
         Ok(Source {
-            sha1: format!("{:x}", hash.finalize()),
+            sha1: ::hex::encode(hash.finalize()),
             parts,
         })
     }
@@ -217,7 +217,7 @@ mod large_progress {
                             && req.body.len() as u64 == PART.min(SIZE - (n - 1) * PART)
                             && req.header("content-md5")
                                 == Some(STANDARD.encode(expected).as_str())
-                            && md5::Md5::digest(&req.body)[..] == expected[..],
+                            && protocol_digest::Md5::digest(&req.body)[..] == expected[..],
                         "storage part {n}"
                     );
                     // Backpressure only on this serial loopback server. The real
@@ -269,7 +269,7 @@ mod large_progress {
                         ));
                     }
                     xml.push_str("</CompleteMultipartUpload>");
-                    let digest = STANDARD.encode(md5::Md5::digest(xml.as_bytes()));
+                    let digest = STANDARD.encode(protocol_digest::Md5::digest(xml.as_bytes()));
                     self.xml = Some(xml.clone());
                     json!({"result":"ok","url":format!("{url}/merge"),"method":"POST","store":"ks3",
                         "request":{"body_type":"data","body_data":xml,"headers":{"Content-Type":"application/xml",

@@ -317,8 +317,8 @@ fn native_reference_child(plan:NativeReferencePlan)->Result<()>{
  Ok(())
 }
 fn native_reference_file(var:&str,len:usize,sha:&str)->Result<Vec<u8>>{
- use sha2::{Digest,Sha256};let path=PathBuf::from(std::env::var_os(var).context("explicit fixture path required")?);let file=File::open(path)?;let mut bytes=Vec::new();file.take(len as u64+1).read_to_end(&mut bytes)?;
- ensure!(bytes.len()==len&&format!("{:x}",Sha256::digest(&bytes))==sha,"fixture source/reference pin mismatch");Ok(bytes)
+ use protocol_digest::{Digest,Sha256};let path=PathBuf::from(std::env::var_os(var).context("explicit fixture path required")?);let file=File::open(path)?;let mut bytes=Vec::new();file.take(len as u64+1).read_to_end(&mut bytes)?;
+ ensure!(bytes.len()==len&&::hex::encode(Sha256::digest(&bytes))==sha,"fixture source/reference pin mismatch");Ok(bytes)
 }
 #[test]
 #[ignore = "explicitly pinned owned media and independent reference PNGs required; not a Worker acceptance test"]

@@ -116,6 +116,18 @@ int wmain(int argc,wchar_t** argv){
         SetEnvironmentVariableW(L"LOCALAPPDATA",local.c_str());
         SetEnvironmentVariableW(L"CLOUDSYNC_MOUNT_STATE_DIR",mounts.c_str());
         SetEnvironmentVariableW(L"CLOUDSYNC_IPC_TRACE",(temp/L"ipc-trace.log").c_str());
+        SetEnvironmentVariableW(L"CLOUDSYNC_DESKTOP_PROFILE",L"other");
+        check(!desktop_ipc::bind_startup_profile(L"bad/profile"),"reject invalid IPC profile");
+        check(desktop_ipc::bind_startup_profile(L"smoke"),"bind selected IPC profile");
+        auto env=desktop_ipc::detail::sanitized_environment(desktop_ipc::detail::g_workspace_profile);
+        unsigned profiles=0;
+        for(auto p=env.data();*p;p+=wcslen(p)+1){
+            if(_wcsnicmp(p,L"CLOUDSYNC_DESKTOP_PROFILE=",26)==0){
+                ++profiles;
+                check(std::wstring(p)==L"CLOUDSYNC_DESKTOP_PROFILE=smoke","IPC profile overrides ambient profile");
+            }
+        }
+        check(profiles==1,"IPC environment has exactly one profile");
         SetEnvironmentVariableW(L"CLOUDSYNC_DESKTOP_PROFILE",L"smoke");
 
         // ---- fixtures ------------------------------------------------
@@ -214,32 +226,37 @@ int wmain(int argc,wchar_t** argv){
         check(polGetOk&&polErr.empty(),"OP_PROCESSOR_POLICY get succeeds on internal index workspace");
         check(contains(polResp,"\"policy_revision\":0")&&contains(polResp,"\"compression\":\"off\""),"OP_PROCESSOR_POLICY get initial snapshot matches");
 
+        // Policy writes require an explicit editable WPS configuration.
+        auto policyStorage=temp/L"policy-storage.json";
+        {std::ofstream f(policyStorage,std::ios::binary);f<<R"({"backend":"wps","options":{},"credentials":{}})";}
+        const std::string policyFields=pStateEsc+"\",\"storage\":\""+json_escape(policyStorage.wstring());
         bool polDefOk=desktop_ipc::processor_policy_json(
-            "{\"action\":\"set-default\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
-            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"compression\":\"gzip\",\"content_crypt\":\"off\",\"pack\":\"on\",\"self_preview\":\"off\",\"split_mode\":\"off\"}",
+            "{\"action\":\"set-default\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
+            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"compression\":\"gzip\",\"content_crypt\":\"off\",\"pack\":\"off\",\"self_preview\":\"off\",\"split_mode\":\"off\"}",
             polResp,polErr);
         check(polDefOk&&polErr.empty(),"OP_PROCESSOR_POLICY set-default succeeds");
-        check(contains(polResp,"\"policy_revision\":1")&&contains(polResp,"\"compression\":\"gzip\"")&&contains(polResp,"\"pack\":true"),"OP_PROCESSOR_POLICY set-default updated snapshot");
+        check(contains(polResp,"\"policy_revision\":1")&&contains(polResp,"\"compression\":\"gzip\"")&&contains(polResp,"\"pack\":false"),"OP_PROCESSOR_POLICY set-default updated snapshot");
 
         bool polRuleOk=desktop_ipc::processor_policy_json(
-            "{\"action\":\"set-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
-            "\",\"expected_revision\":1,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\",\"compression\":\"zstd\",\"content_crypt\":\"inherit\",\"pack\":\"off\",\"self_preview\":\"inherit\",\"split_mode\":\"rclone_simple_json\",\"target\":\"Docs\"}",
+            "{\"action\":\"set-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
+            "\",\"expected_revision\":1,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\",\"compression\":\"zstd\",\"compression_level\":22,\"content_crypt\":\"inherit\",\"self_preview\":\"inherit\",\"split_mode\":\"inherit\",\"target\":\"Docs\"}",
             polResp,polErr);
+        if(!polRuleOk)std::cerr<<"Fixture set-rule: "<<utf8(polErr)<<"\n";
         check(polRuleOk&&polErr.empty(),"OP_PROCESSOR_POLICY set-rule succeeds");
-        check(contains(polResp,"\"policy_revision\":2")&&contains(polResp,"\"split_revision\":1")&&contains(polResp,"\"compression\":\"zstd\"")&&contains(polResp,"\"split_mode\":\"rclone_simple_json\""),"OP_PROCESSOR_POLICY set-rule updated snapshot");
+        check(contains(polResp,"\"policy_revision\":2")&&contains(polResp,"\"split_revision\":0")&&contains(polResp,"\"compression\":\"zstd\"")&&contains(polResp,"\"split_mode\":\"off\""),"OP_PROCESSOR_POLICY set-rule updated snapshot");
 
         // Stale CAS error must fail cleanly WITHOUT restarting the server.
         DWORD pidBeforeErr=desktop_ipc::server_pid();
         std::string staleResp;std::wstring staleErr;
         bool staleFailed=!desktop_ipc::processor_policy_json(
-            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
-            "\",\"expected_revision\":0,\"expected_split_revision\":1,\"kind\":\"directory\",\"path\":\"Docs\"}",
+            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
+            "\",\"expected_revision\":0,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\"}",
             staleResp,staleErr);
         check(staleFailed&&!staleErr.empty()&&desktop_ipc::server_pid()==pidBeforeErr,"OP_PROCESSOR_POLICY stale CAS returns error without restarting server");
 
         bool polRemOk=desktop_ipc::processor_policy_json(
-            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+pStateEsc+
-            "\",\"expected_revision\":2,\"expected_split_revision\":1,\"kind\":\"directory\",\"path\":\"Docs\",\"target\":\"Docs\"}",
+            "{\"action\":\"remove-rule\",\"root\":\""+pRootEsc+"\",\"state\":\""+policyFields+
+            "\",\"expected_revision\":2,\"expected_split_revision\":0,\"kind\":\"directory\",\"path\":\"Docs\",\"target\":\"Docs\"}",
             polResp,polErr);
         check(polRemOk&&polErr.empty(),"OP_PROCESSOR_POLICY remove-rule succeeds");
         check(contains(polResp,"\"policy_revision\":3")&&contains(polResp,"\"rules\":[]")&&contains(polResp,"\"compression\":\"gzip\""),"OP_PROCESSOR_POLICY remove-rule cleared rule cleanly");

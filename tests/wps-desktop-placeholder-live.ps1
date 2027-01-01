@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9-]{0,63}$')][string]$Profile,
     [Parameter(Mandatory)][ValidatePattern('^CloudSync-Acceptance-[a-f0-9]{32}$')][string]$Folder
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $Profile -cnotmatch '^[a-z0-9][a-z0-9-]{0,63}$' -or
@@ -21,7 +22,7 @@ $acl.SetOwner($user)
 $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
 [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($dir),$acl)
 Write-Output "Evidence $dir"
-$hashes = @(Get-FileHash -LiteralPath $app.FullName,$agent.FullName | ForEach-Object Hash)
+$hashes = @($app.FullName,$agent.FullName | ForEach-Object { Get-InstallerBlake3 -Path $_ })
 function Invoke-DesktopProbe([string]$Mode, [string]$Stage, [string]$Expected) {
     $info = [Diagnostics.ProcessStartInfo]::new($app.FullName)
     $info.UseShellExecute = $false
@@ -57,9 +58,9 @@ foreach ($file in $files) {
     $item = Get-Item -LiteralPath $file
     if ($item.Length -ne 131385 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected ordinary detached file' }
 }
-$digests = @(Get-FileHash -LiteralPath $files | ForEach-Object Hash)
+$digests = @($files | ForEach-Object { Get-InstallerBlake3 -Path $_ })
 if ($digests.Count -ne 3 -or ($digests | Select-Object -Unique | Measure-Object).Count -ne 1) { throw 'Detached files differ' }
-if (Compare-Object $hashes @(Get-FileHash -LiteralPath $app.FullName,$agent.FullName | ForEach-Object Hash)) { throw 'Binaries changed' }
-[ordered]@{desktop=$hashes[0];agent=$hashes[1];bytes=131385;sha256=$digests[0];copies=3} |
+if (Compare-Object $hashes @($app.FullName,$agent.FullName | ForEach-Object { Get-InstallerBlake3 -Path $_ })) { throw 'Binaries changed' }
+[ordered]@{desktop=$hashes[0];agent=$hashes[1];bytes=131385;blake3=$digests[0];copies=3} |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'verified.json')
 Write-Output 'PASS empty before and after, three matching ordinary files, live and repeated standalone detach'

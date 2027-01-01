@@ -117,11 +117,11 @@ mod tests {
     use crate::large_file_streaming_chunk::PhysicalMemberRecord;
     fn part(role: PhysicalMemberRole, index:u32, offset:u64, bytes:u64) -> PhysicalMemberRecord {
         PhysicalMemberRecord { relative_path:format!("p{index}"), role, index:Some(index),
-            offset_in_wire:offset, bytes, blake3:String::new(), sha256:String::new(), win32_file_id:String::new() }
+            offset_in_wire:offset, bytes, blake3:String::new(), win32_file_id:String::new() }
     }
     fn group(outcome:WireSplitOutcome,members:Vec<PhysicalMemberRecord>,wire_bytes:u64) -> WireGroupDescriptorV4 {
         WireGroupDescriptorV4 { wire_name:"fixture".into(), wire_bytes,wire_blake3:String::new(),
-            wire_sha256:String::new(),wire_md5:String::new(),wire_sha1:String::new(),outcome,members }
+            wire_md5:String::new(),wire_sha1:String::new(),outcome,members }
     }
     #[test]
     fn v4_explorer_fresh_generation_rejects_successor_and_missing_history(){

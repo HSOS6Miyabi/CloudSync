@@ -3,10 +3,10 @@
 //! The input is the complete post-compression/post-Crypt wire object.
 //! Rclone and OpenList use different physical namespaces.
 use anyhow::{bail, ensure, Context, Result};
-use md5::{Digest as _, Md5};
+use protocol_digest::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
-use sha2::Sha256;
+use protocol_digest::Sha1;
+use protocol_digest::Sha256;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -115,7 +115,7 @@ impl WireHashes {
     fn any(&self) -> bool {
         self.md5.is_some() || self.sha1.is_some() || self.sha256.is_some()
     }
-    fn matches(&self, actual: &Self) -> bool {
+    pub(crate) fn matches(&self, actual: &Self) -> bool {
         [
             (&self.md5, &actual.md5),
             (&self.sha1, &actual.sha1),
@@ -128,18 +128,63 @@ impl WireHashes {
         })
     }
 }
+
+/// Compatibility checksums for a single ordered byte stream. Content identity
+/// (BLAKE3) is always verified separately. Select before the first byte, since
+/// late requests would otherwise require reopening a possibly changed source.
+#[derive(Default)]
+pub(crate) struct WireHashers {
+    md5: Option<Md5>,
+    sha1: Option<Sha1>,
+    sha256: Option<Sha256>,
+}
+
+impl WireHashers {
+    pub(crate) fn declared(hashes: &WireHashes) -> Self {
+        Self::select(hashes.md5.is_some(), hashes.sha1.is_some(), hashes.sha256.is_some())
+    }
+
+    pub(crate) fn select(md5: bool, sha1: bool, sha256: bool) -> Self {
+        Self {
+            md5: md5.then(Md5::new),
+            sha1: sha1.then(Sha1::new),
+            sha256: sha256.then(Sha256::new),
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        if let Some(h) = &mut self.md5 { h.update(bytes); }
+        if let Some(h) = &mut self.sha1 { h.update(bytes); }
+        if let Some(h) = &mut self.sha256 { h.update(bytes); }
+    }
+
+    pub(crate) fn finish(self) -> WireHashes {
+        WireHashes {
+            md5: self.md5.map(|h| ::hex::encode(h.finalize())),
+            sha1: self.sha1.map(|h| ::hex::encode(h.finalize())),
+            sha256: self.sha256.map(|h| ::hex::encode(h.finalize())),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RcloneMetadata {
     pub ver: u8,
     pub size: u64,
     pub nchunks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present_blake3")]
+    pub blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md5: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha1: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub txn: Option<String>,
+}
+// Missing is valid for older markers. Explicit null is not a digest.
+fn present_blake3<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 fn valid_txn(s: &str) -> bool {
     (4..=9).contains(&s.len())
@@ -166,6 +211,7 @@ impl RcloneMetadata {
                 && self.txn.as_deref().is_none_or(valid_txn),
             "unsupported rclone metadata version/transaction"
         );
+        ensure!(self.blake3.as_deref().is_none_or(|s| valid_hash(s, 64)), "invalid rclone BLAKE3");
         self.hashes().check()
     }
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -379,6 +425,7 @@ pub struct Plan {
     markers: Vec<Marker>,
     total: u64,
     hashes: WireHashes,
+    declared_blake3: Option<[u8; 32]>,
     extent: Extent,
 }
 impl Plan {
@@ -459,6 +506,10 @@ impl Plan {
     pub fn hashes(&self) -> &WireHashes {
         &self.hashes
     }
+    /// A marker declaration is not an independent trusted digest.
+    pub(crate) fn declared_blake3(&self) -> Option<[u8; 32]> {
+        self.declared_blake3
+    }
     /// Map a previously qualified logical wire range to exact component ranges.
     /// This is a read plan only: provenance/verified bytes remain caller checks.
     pub fn range(&self, offset: u64, len: u64) -> Result<Vec<ChunkRange>> {
@@ -525,15 +576,30 @@ impl Plan {
         }
         Ok(())
     }
+    /// Private verification only. Always require the pinned BLAKE3 in addition
+    /// to every advertised digest.
+    #[cfg(any(windows, test))]
+    pub(crate) fn verify_into<R: Read, W: Write, F: FnMut(&str) -> Result<R>>(
+        &self,
+        open: F,
+        sink: &mut W,
+        expected_blake3: [u8; 32],
+    ) -> Result<[u8; 32]> {
+        let verified = self.reassemble(open, sink, Some(expected_blake3))?;
+        Ok(verified.blake3)
+    }
+
     /// Read only exact listed paths into a PRIVATE staging sink. No publication
     /// or delete authority: a failure can leave partial bytes in this sink.
     /// Returned BLAKE3 is authoritative only with an independently pinned value.
+    /// Compatibility checksums are computed only when declared by the plan.
     pub fn reassemble<R: Read, W: Write, F: FnMut(&str) -> Result<R>>(
         &self,
         mut open: F,
         sink: &mut W,
         expected_blake3: Option<[u8; 32]>,
     ) -> Result<Reassembled> {
+        let mut wire = WireHashers::declared(&self.hashes);
         for m in &self.markers {
             let mut r = open(&m.path)?;
             let mut b = vec![0; m.bytes.len()];
@@ -545,9 +611,6 @@ impl Plan {
             );
         }
         let mut blake = blake3::Hasher::new();
-        let mut md = Md5::new();
-        let mut sh = Sha1::new();
-        let mut sh256 = Sha256::new();
         let mut buf = [0u8; READ_BUFFER];
         let mut total = 0u64;
         for p in &self.parts {
@@ -560,9 +623,7 @@ impl Plan {
                 ensure!(n > 0, "short chunk");
                 sink.write_all(&buf[..n])?;
                 blake.update(&buf[..n]);
-                md.update(&buf[..n]);
-                sh.update(&buf[..n]);
-                sh256.update(&buf[..n]);
+                wire.update(&buf[..n]);
                 remaining -= n as u64;
                 total = total.checked_add(n as u64).context("reassembly overflow")?;
             }
@@ -570,14 +631,11 @@ impl Plan {
             ensure!(r.read(&mut extra)? == 0, "oversized chunk");
         }
         let digest = *blake.finalize().as_bytes();
-        let actual = WireHashes {
-            md5: Some(format!("{:x}", md.finalize())),
-            sha1: Some(format!("{:x}", sh.finalize())),
-            sha256: Some(format!("{:x}", sh256.finalize())),
-        };
+        let actual = wire.finish();
         ensure!(
             total == self.total
                 && self.hashes.matches(&actual)
+                && self.declared_blake3().is_none_or(|d| d == digest)
                 && expected_blake3.is_none_or(|d| d == digest),
             "reassembled wire digest/size mismatch"
         );
@@ -587,7 +645,7 @@ impl Plan {
             blake3: digest,
             hashes: actual,
             extent: self.extent,
-            declared_hash_verified: self.hashes.any(),
+            declared_hash_verified: self.declared_blake3.is_some() || self.hashes.any(),
             trusted_digest_verified: expected_blake3.is_some(),
         })
     }
@@ -617,6 +675,7 @@ fn plain(name: &str, total: u64, hashes: WireHashes, l: Limits) -> Result<Plan> 
         markers: vec![],
         total,
         hashes,
+        declared_blake3: None,
         extent: Extent::Plain,
     })
 }
@@ -696,6 +755,7 @@ pub fn plan_rclone(
             ver: if txn.is_some() { 2 } else { 1 },
             size: total,
             nchunks: ps.len() as u32,
+            blake3: None,
             md5: hashes.md5.clone(),
             sha1: hashes.sha1.clone(),
             txn: txn.map(str::to_owned),
@@ -710,6 +770,7 @@ pub fn plan_rclone(
         markers: m,
         total,
         hashes,
+        declared_blake3: None,
         extent: if with_meta {
             Extent::DeclaredMetadata
         } else {
@@ -743,6 +804,8 @@ pub fn read_rclone(
         m.hashes(),
         l,
     )?;
+    p.declared_blake3 = m.blake3.as_deref().map(blake3::Hash::from_hex)
+        .transpose()?.map(|h| *h.as_bytes());
     p.markers[0].bytes = metadata.to_vec();
     p.verify_members(members)?;
     Ok(p)
@@ -823,6 +886,7 @@ pub fn read_rclone_no_metadata(
         markers: vec![],
         total,
         hashes: WireHashes::default(),
+        declared_blake3: None,
         extent: if expected_size.is_some() {
             Extent::TrustedExpectedSize
         } else {
@@ -873,6 +937,7 @@ pub fn plan_openlist(
         markers,
         total,
         hashes,
+        declared_blake3: None,
         extent: Extent::TrustedExpectedSize,
     })
 }
@@ -1022,11 +1087,64 @@ mod tests {
     }
     fn hashes(data: &[u8]) -> WireHashes {
         WireHashes {
-            md5: Some(format!("{:x}", Md5::digest(data))),
-            sha1: Some(format!("{:x}", Sha1::digest(data))),
+            md5: Some(::hex::encode(Md5::digest(data))),
+            sha1: Some(::hex::encode(Sha1::digest(data))),
             sha256: None,
         }
     }
+    #[test]
+    fn only_advertised_wire_hashes_are_computed() {
+        let bytes = b"split the stream at arbitrary offsets";
+        for mask in 0..8 {
+            let expected = WireHashes {
+                md5: (mask & 1 != 0).then(|| ::hex::encode(Md5::digest(bytes))),
+                sha1: (mask & 2 != 0).then(|| ::hex::encode(Sha1::digest(bytes))),
+                sha256: (mask & 4 != 0).then(|| ::hex::encode(Sha256::digest(bytes))),
+            };
+            let mut wire = WireHashers::declared(&expected);
+            assert_eq!(wire.md5.is_some(), mask & 1 != 0);
+            assert_eq!(wire.sha1.is_some(), mask & 2 != 0);
+            assert_eq!(wire.sha256.is_some(), mask & 4 != 0);
+            for part in bytes.chunks(3) {
+                wire.update(part);
+            }
+            assert_eq!(wire.finish(), expected);
+        }
+    }
+
+    #[test]
+    fn declared_blake3_is_checked_without_granting_trust_or_extra_hashes() -> Result<()> {
+        let bytes = [42u8; 145];
+        let format = RcloneFormat::default();
+        let mut basis = plan_rclone(
+            "file", 145, 64, &format, true, false, None, WireHashes::default(), limits(),
+        )?;
+        let digest = blake3::hash(&bytes);
+        let mut meta = RcloneMetadata::parse(&basis.markers[0].bytes)?;
+        meta.blake3 = Some(digest.to_hex().to_string());
+        basis.markers[0].bytes = meta.encode()?;
+        let plan = read_rclone(
+            "file", 64, &format, &basis.markers[0].bytes, &members(&basis), limits(),
+        )?;
+        assert_eq!(plan.declared_blake3(), Some(*digest.as_bytes()));
+        let mut stored = files(&plan, &bytes);
+        let open = |path: &str| Ok(Cursor::new(stored[path].clone()));
+        let verified = plan.reassemble(open, &mut Vec::new(), None)?;
+        assert!(verified.declared_hash_verified);
+        assert!(!verified.trusted_digest_verified);
+        assert_eq!(verified.hashes, WireHashes::default());
+        assert!(plan.verify_into(open, &mut Vec::new(), [0; 32]).is_err());
+
+        // Even a separately supplied matching digest cannot override a bad marker.
+        let mut changed = bytes;
+        changed[0] ^= 1;
+        stored.get_mut(&plan.parts[0].path).unwrap()[0] ^= 1;
+        let open = |path: &str| Ok(Cursor::new(stored[path].clone()));
+        assert!(plan.reassemble(open, &mut Vec::new(), None).is_err());
+        assert!(plan.verify_into(open, &mut Vec::new(), *blake3::hash(&changed).as_bytes()).is_err());
+        Ok(())
+    }
+
     #[test]
     fn rclone_boundaries_and_actual_reassembly() {
         let f = RcloneFormat::default();
@@ -1071,6 +1189,15 @@ mod tests {
                 .unwrap();
             assert_eq!(got, data);
             assert!(verified.trusted_digest_verified && verified.declared_hash_verified);
+            assert_eq!(verified.hashes, hashes(&data));
+            let open = |path: &str| Ok(Cursor::new(stored.get(path).context("missing")?.clone()));
+            let mut out = Vec::new();
+            assert_eq!(p.verify_into(open, &mut out, verified.blake3).unwrap(), verified.blake3);
+            assert_eq!(out, data);
+            assert!(p.verify_into(open, &mut Vec::new(), [0; 32]).is_err());
+            let mut wrong = p.clone();
+            wrong.hashes.md5 = Some("0".repeat(32));
+            assert!(wrong.verify_into(open, &mut Vec::new(), verified.blake3).is_err());
         }
     }
     #[test]
@@ -1129,6 +1256,8 @@ mod tests {
         m[0].size += 1;
         assert!(read_rclone("name", 64, &f, &p.markers()[0].bytes, &m, limits()).is_err());
         for b in [
+            br#"{"ver":1,"size":1,"nchunks":1,"blake3":null}"#.as_slice(),
+            br#"{"ver":1,"size":1,"nchunks":1,"blake3":"bad"}"#,
             b"{\"ver\":3,\"size\":1,\"nchunks\":1}".as_slice(),
             b"{\"ver\":1,\"size\":1,\"nchunks\":1,\"txn\":\"abcd\"}",
             b"{\"ver\":2,\"size\":1,\"nchunks\":1}",

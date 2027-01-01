@@ -1,7 +1,7 @@
 //! Reversible filename-only preprocessing at the ordinary object boundary.
 //! Sync keys, digests, conflict policies and exclusions use logical paths.
 use crate::processor_policy::NameMode;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
 
 pub const DEFAULT_SUFFIX: &str = "clsy";
@@ -127,6 +127,14 @@ impl SuffixRules {
         let stored: Cow<'a, str> = if let Some(tag) = self.suffix(&base) {
             ensure!(safe_leaf(leaf), "invalid logical file name");
             Cow::Owned(format!("{base}.{tag}"))
+        } else if base
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case(DEFAULT_SUFFIX))
+        {
+            // Because `.clsy` is unconditionally stripped on decode across all
+            // devices, literal `*.clsy` filenames must always be escaped once.
+            ensure!(safe_leaf(leaf), "invalid logical file name");
+            Cow::Owned(format!("{base}.{DEFAULT_SUFFIX}"))
         } else {
             base
         };
@@ -158,10 +166,12 @@ impl SuffixRules {
                 .filter(|rest| needs_dotfile_compat(rest));
             let prior_matches = (prior == Some(base) || (unescaped_base.is_some() && prior == unescaped_base))
                 && token(tag).is_ok_and(|canonical| canonical == tag);
+            let default_clsy_matches =
+                !base.is_empty() && tag.eq_ignore_ascii_case(DEFAULT_SUFFIX);
             let rule_matches = self
                 .suffix(base)
                 .is_some_and(|s| s.eq_ignore_ascii_case(tag));
-            if prior_matches || rule_matches {
+            if prior_matches || rule_matches || default_clsy_matches {
                 let logical_check = unescaped_base.unwrap_or(base);
                 ensure!(
                     safe_leaf(logical_check),
@@ -257,12 +267,15 @@ mod tests {
                 assert_eq!(rules.logical(wire, crypt, None).unwrap(), wire);
             }
         }
-        // Default (empty) rules still apply reversible dotfile compat.
+        // Default (empty) rules still apply reversible dotfile compat AND
+        // unconditionally strip `.clsy` / escape literal `.clsy`.
         let default_rules = SuffixRules::default();
         for (plain, wire) in [
             (".config", "_csdot_.config"),
             (".jpg", "_csdot_.jpg"),
             ("_csdot_.config", "_csdot__csdot_.config"),
+            ("notes.clsy", "notes.clsy.clsy"),
+            (".clsy", "_csdot_.clsy.clsy"),
             ("normal.txt", "normal.txt"),
         ] {
             assert_eq!(default_rules.stored(plain, NameMode::Plain).unwrap(), wire);
@@ -271,6 +284,16 @@ mod tests {
                 assert!(bound_leaf(plain, wire, false));
                 assert!(!bound_leaf(plain, wire, true));
             }
+        }
+        // Unconditional `.clsy` stripping works even with ZERO rules configured.
+        for (wire, expected) in [
+            ("tool.EXE.clsy", "tool.EXE"),
+            ("installer.msi.CLSY", "installer.msi"),
+            ("_csdot_.exe.clsy", ".exe"),
+            ("notes.clsy.clsy", "notes.clsy"),
+            ("literal.clsy", "literal"),
+        ] {
+            assert_eq!(default_rules.logical(wire, NameMode::Plain, None).unwrap(), expected);
         }
         // Existing remote dotfiles without prefix pass through untouched.
         assert_eq!(default_rules.logical(".gitignore", NameMode::Plain, None).unwrap(), ".gitignore");

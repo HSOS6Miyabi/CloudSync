@@ -154,29 +154,31 @@ $ExplorerInk = @{
     compress = '#54878A'
     pack     = '#997958'
     preview  = '#A06D8C'
+    'decrypt-error' = '#D13438'
 }
 
 function New-VerbIcon([int]$Size,[string]$Kind,[string]$Theme){
     $canvas=$Size*6
     $big=[Drawing.Bitmap]::new($canvas,$canvas,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g=[Drawing.Graphics]::FromImage($big);$g.Clear([Drawing.Color]::Transparent);$g.SmoothingMode=[Drawing.Drawing2D.SmoothingMode]::AntiAlias;$g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-    $ink=if($Theme -eq 'dark'){[Drawing.Color]::FromArgb(236,237,239)}else{[Drawing.Color]::FromArgb(37,43,49)}
-    if($Kind -eq 'include' -and $Theme -eq 'light'){
-        $ink=[Drawing.ColorTranslator]::FromHtml($ExplorerInk.include)
-    }
-    # All verbs use the same 2..22 centreline box, including the pen's
-    # round caps. Explorer supplies its own padding in both menu hosts.
-    $stroke=if($Size -le 20){2.4}else{2.2}
+    # Windows 11 Fluent 2 monoline context-menu ink tokens (strictly uniform across verbs).
+    $ink=if($Theme -eq 'dark'){[Drawing.Color]::FromArgb(243,243,243)}else{[Drawing.Color]::FromArgb(27,27,27)}
+    # Crisp thin Fluent 2 stroke: 1.0px on 16px grid / 1.5px on 24px grid.
+    $stroke=if($Size -le 20){1.65}else{1.5}
     $edge=2-$stroke/2
     Set-ExplorerBounds $g $canvas $edge $edge (20+$stroke) (20+$stroke)
     $pen=Pen $ink $stroke
     $fill=[Drawing.SolidBrush]::new($ink)
     try {
         switch($Kind){
-            {$_ -in @('include','exclude')} {
+            'exclude' {
                 $g.DrawEllipse($pen,2,2,20,20)
-                $g.DrawLine($pen,7,12,17,12)
-                if($Kind -eq 'include'){$g.DrawLine($pen,12,7,12,17)}
+                $g.DrawLine($pen,[single]5.0,[single]5.0,[single]19.0,[single]19.0)
+            }
+            'include' {
+                $g.DrawEllipse($pen,2,2,20,20)
+                $g.DrawLine($pen,[single]7,[single]12,[single]17,[single]12)
+                $g.DrawLine($pen,[single]12,[single]7,[single]12,[single]17)
             }
             'history' {
                 $g.DrawArc($pen,2,2,20,20,192,312)
@@ -184,33 +186,150 @@ function New-VerbIcon([int]$Size,[string]$Kind,[string]$Theme){
                 $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 12 6),(Pt 12 12),(Pt 16 15)))
             }
             {$_ -in @('mount','unmount')} {
-                $drive=Round-Box 2 15 20 7 2
+                $drive=Round-Box 2 14.5 20 7.5 2.2
                 try{$g.DrawPath($pen,$drive)}finally{$drive.Dispose()}
-                $g.FillEllipse($fill,[single]5,[single]17.45,[single]2.1,[single]2.1)
-                $g.DrawLine($pen,12,2,12,11)
+                $g.FillEllipse($fill,[single]5.2,[single]17.3,[single]1.9,[single]1.9)
+                $g.DrawLine($pen,[single]12,[single]2,[single]12,[single]11)
                 if($Kind -eq 'mount'){
-                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.5 6.5),(Pt 12 2),(Pt 16.5 6.5)))
+                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.6 6.4),(Pt 12 2),(Pt 16.4 6.4)))
                 }else{
-                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.5 6.5),(Pt 12 11),(Pt 16.5 6.5)))
+                    $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.6 6.4),(Pt 12 11),(Pt 16.4 6.4)))
                 }
             }
             'open' {
-                $g.DrawPolygon($pen,[Drawing.PointF[]]@((Pt 2 2),(Pt 9 2),(Pt 12 5),(Pt 22 5),(Pt 22 22),(Pt 2 22)))
-                $g.DrawLine($pen,7,13,17,13)
-                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 13 9),(Pt 17 13),(Pt 13 17)))
+                $g.DrawArc($pen,2,2,6,6,180,90)
+                $g.DrawLine($pen,[single]5,[single]2,[single]11.5,[single]2)
+                $g.DrawLine($pen,[single]2,[single]5,[single]2,[single]19)
+                $g.DrawArc($pen,2,16,6,6,90,90)
+                $g.DrawLine($pen,[single]5,[single]22,[single]19,[single]22)
+                $g.DrawArc($pen,16,16,6,6,0,90)
+                $g.DrawLine($pen,[single]22,[single]19,[single]22,[single]12.5)
+                $g.DrawLine($pen,[single]11,[single]13,[single]22,[single]2)
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 15.5 2),(Pt 22 2),(Pt 22 8.5)))
             }
             'pin' {
-                # Diagonal thumbtack. Both tips touch the common optical box.
                 $g.DrawPolygon($pen,[Drawing.PointF[]]@((Pt 14 2),(Pt 22 10),(Pt 20 12),(Pt 18 12),(Pt 14 16),(Pt 14 20),(Pt 4 10),(Pt 8 10),(Pt 12 6),(Pt 12 4)))
-                $g.DrawLine($pen,9,15,2,22)
+                $g.DrawLine($pen,[single]9,[single]15,[single]2,[single]22)
             }
             'preprocessor' {
-                $radius=2.7
-                $row=2+$radius-$stroke/2
-                foreach($knob in @((Pt 9 $row),(Pt 17 12),(Pt 7 (24-$row)))){
-                    $g.DrawLine($pen,[single]2,$knob.Y,[single]22,$knob.Y)
-                    $g.FillEllipse($fill,[single]($knob.X-$radius),[single]($knob.Y-$radius),[single](2*$radius),[single](2*$radius))
+                $r=[single]2.5
+                $y1=[single](2+$r)
+                $y2=[single]12
+                $y3=[single](22-$r)
+                foreach($knob in @((Pt 8.5 $y1),(Pt 16 $y2),(Pt 7.5 $y3))){
+                    if($knob.X-$r -gt 2){$g.DrawLine($pen,[single]2,$knob.Y,[single]($knob.X-$r),$knob.Y)}
+                    if($knob.X+$r -lt 22){$g.DrawLine($pen,[single]($knob.X+$r),$knob.Y,[single]22,$knob.Y)}
+                    $g.DrawEllipse($pen,[single]($knob.X-$r),[single]($knob.Y-$r),[single](2*$r),[single](2*$r))
                 }
+            }
+            'conflict' {
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 12 2),(Pt 22 12),(Pt 12 22),(Pt 2 12),(Pt 12 2)))
+                $g.DrawLine($pen,[single]12,[single]7.4,[single]12,[single]13.4)
+                $g.FillEllipse($fill,[single]11.0,[single]15.8,[single]2.0,[single]2.0)
+            }
+            'reconcile' {
+                $g.DrawLine($pen,[single]2,[single]22,[single]15.5,[single]8.5)
+                $g.DrawLine($pen,[single]13.2,[single]10.8,[single]17.2,[single]6.8)
+                $g.DrawLine($pen,[single]18.5,[single]2,[single]18.5,[single]9)
+                $g.DrawLine($pen,[single]15,[single]5.5,[single]22,[single]5.5)
+                $g.DrawLine($pen,[single]17.5,[single]14.5,[single]17.5,[single]22)
+                $g.DrawLine($pen,[single]14.5,[single]17.5,[single]22,[single]17.5)
+                $g.DrawLine($pen,[single]6,[single]3.5,[single]6,[single]8.5)
+                $g.DrawLine($pen,[single]3.5,[single]6,[single]8.5,[single]6)
+            }
+            'free-space' {
+                $g.DrawArc($pen,2,6.8,6.7,6.7,90,175)
+                $g.DrawArc($pen,6.4,2,10.2,10.2,185,170)
+                $g.DrawArc($pen,15.3,6.8,6.7,6.7,275,175)
+                $g.DrawLine($pen,[single]5.35,[single]13.5,[single]8.2,[single]13.5)
+                $g.DrawLine($pen,[single]15.8,[single]13.5,[single]18.65,[single]13.5)
+                $g.DrawLine($pen,[single]12,[single]22,[single]12,[single]11.2)
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 8.2 14.8),(Pt 12 11.0),(Pt 15.8 14.8)))
+            }
+            'download-device' {
+                $g.DrawLine($pen,[single]12,[single]2,[single]12,[single]15.5)
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.2 10.8),(Pt 12 15.6),(Pt 16.8 10.8)))
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 2 15.5),(Pt 2 22),(Pt 22 22),(Pt 22 15.5)))
+            }
+            'always-keep' {
+                $shield=[Drawing.Drawing2D.GraphicsPath]::new()
+                try{
+                    $shield.AddLine([single]12,[single]2,[single]22,[single]5.8)
+                    $shield.AddBezier([single]22,[single]5.8,[single]22,[single]14.2,[single]17.5,[single]19.2,[single]12,[single]22)
+                    $shield.AddBezier([single]6.5,[single]19.2,[single]2,[single]14.2,[single]2,[single]5.8,[single]2,[single]5.8)
+                    $shield.CloseFigure()
+                    $g.DrawPath($pen,$shield)
+                }finally{$shield.Dispose()}
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 7.5 11.8),(Pt 10.7 15.2),(Pt 16.7 8.6)))
+            }
+            'junction' {
+                $g.DrawPolygon($pen,[Drawing.PointF[]]@((Pt 2 2),(Pt 9 2),(Pt 12 5),(Pt 22 5),(Pt 22 22),(Pt 2 22)))
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 6.5 17.5),(Pt 6.5 12.2),(Pt 17.2 12.2)))
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 13.8 9.0),(Pt 17.2 12.2),(Pt 13.8 15.4)))
+                $g.FillEllipse($fill,[single]5.1,[single]16.1,[single]2.8,[single]2.8)
+            }
+            'hardlink' {
+                $front=Round-Box 2 2 12.5 14.5 2
+                $back=Round-Box 9.5 7.5 12.5 14.5 2
+                try{
+                    $g.DrawPath($pen,$front)
+                    $g.DrawPath($pen,$back)
+                }finally{$front.Dispose();$back.Dispose()}
+                $g.DrawLine($pen,[single]7,[single]12,[single]14.5,[single]12)
+                $g.DrawLine($pen,[single]11.5,[single]15.2,[single]17.5,[single]15.2)
+            }
+            'symlink' {
+                $g.DrawArc($pen,2,9.5,12.5,12.5,35,235)
+                $g.DrawArc($pen,9.5,2,12.5,12.5,215,235)
+                $g.DrawLine($pen,[single]8.2,[single]15.8,[single]15.8,[single]8.2)
+                $g.DrawLine($pen,[single]5.2,[single]10.8,[single]10.8,[single]5.2)
+                $g.DrawLine($pen,[single]13.2,[single]18.8,[single]18.8,[single]13.2)
+            }
+            'toggle-compress' {
+                $box=Round-Box 2 2 20 20 2.6
+                try{$g.DrawPath($pen,$box)}finally{$box.Dispose()}
+                $g.DrawLine($pen,[single]12,[single]2,[single]12,[single]5)
+                $g.DrawLine($pen,[single]12,[single]7,[single]14.2,[single]7)
+                $g.DrawLine($pen,[single]9.8,[single]9.8,[single]12,[single]9.8)
+                $g.DrawLine($pen,[single]12,[single]12.6,[single]14.2,[single]12.6)
+                $pull=Round-Box 9.5 14.5 5 5.2 1.2
+                try{$g.DrawPath($pen,$pull)}finally{$pull.Dispose()}
+            }
+            'toggle-crypt' {
+                $g.DrawEllipse($pen,2,7,10,10)
+                $g.DrawEllipse($pen,5.5,10.5,3,3)
+                $g.DrawLine($pen,[single]12,[single]12,[single]22,[single]12)
+                $g.DrawLine($pen,[single]18,[single]12,[single]18,[single]16.5)
+                $g.DrawLine($pen,[single]22,[single]12,[single]22,[single]15.5)
+                $g.DrawLine($pen,[single]7,[single]7,[single]7,[single]2)
+                $g.DrawLine($pen,[single]7,[single]17,[single]7,[single]22)
+            }
+            'toggle-split' {
+                $left=Round-Box 2 3 7.5 18 1.8
+                $right=Round-Box 14.5 3 7.5 18 1.8
+                try{$g.DrawPath($pen,$left);$g.DrawPath($pen,$right)}finally{$left.Dispose();$right.Dispose()}
+                $g.DrawLine($pen,[single]12,[single]2,[single]12,[single]5.5)
+                $g.DrawLine($pen,[single]12,[single]8.5,[single]12,[single]11.5)
+                $g.DrawLine($pen,[single]12,[single]14.5,[single]12,[single]17.5)
+                $g.DrawLine($pen,[single]12,[single]20,[single]12,[single]22)
+            }
+            'toggle-pack' {
+                $g.DrawPolygon($pen,[Drawing.PointF[]]@((Pt 12 2),(Pt 22 7),(Pt 22 17),(Pt 12 22),(Pt 2 17),(Pt 2 7)))
+                $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 2 7),(Pt 12 12),(Pt 22 7)))
+                $g.DrawLine($pen,[single]12,[single]12,[single]12,[single]22)
+            }
+            'toggle-preview' {
+                # Eye contour explicitly spanning (2,12) to (22,12) + vertical ticks touching y=2 and y=22.
+                $eye=[Drawing.Drawing2D.GraphicsPath]::new()
+                try{
+                    $eye.AddBezier([single]2,[single]12,[single]6,[single]4.2,[single]18,[single]4.2,[single]22,[single]12)
+                    $eye.AddBezier([single]18,[single]19.8,[single]6,[single]19.8,[single]2,[single]12,[single]2,[single]12)
+                    $eye.CloseFigure()
+                    $g.DrawPath($pen,$eye)
+                }finally{$eye.Dispose()}
+                $g.DrawEllipse($pen,9,9,6,6)
+                $g.DrawLine($pen,[single]12,[single]2,[single]12,[single]4.2)
+                $g.DrawLine($pen,[single]12,[single]19.8,[single]12,[single]22)
             }
             default{throw 'Unknown Fluent glyph'}
         }
@@ -456,7 +575,7 @@ function New-ExplorerStateIcon([string]$Kind,[int]$Size){
 # Processor glyphs use the four independently reviewed transparent 24-unit shapes.
 # They are assets only: their existence does not mean a particular file is transformed.
 function New-ProcessorIcon([string]$Kind,[int]$Size) {
-    if ($Kind -notin @('crypt','compress','pack','preview')) { throw "Unknown processor icon: $Kind" }
+    if ($Kind -notin @('crypt','compress','pack','preview','decrypt-error')) { throw "Unknown processor icon: $Kind" }
     if ($Size -notin @(16,20,24,28,32,40,48,64,128,256)) { throw "Unsupported icon size: $Size" }
     $box={param([Drawing.Graphics]$graphics,[Drawing.Pen]$outline,[single]$x,[single]$y,[single]$w,[single]$h,[single]$r)
         $q=Round-Box $x $y $w $h $r
@@ -473,6 +592,7 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
             'compress' {Set-ExplorerBounds $g $canvas 3 3 18 18}
             'pack'     {Set-ExplorerBounds $g $canvas 3.98 3.46 16.04 17.56}
             'preview'  {Set-ExplorerBounds $g $canvas 3 4 18 16}
+            'decrypt-error' {Set-ExplorerBounds $g $canvas 3 2 18 20}
         }
         $pen=Pen ([Drawing.ColorTranslator]::FromHtml($ExplorerInk[$Kind])) 2
         switch ($Kind) {
@@ -508,6 +628,27 @@ function New-ProcessorIcon([string]$Kind,[int]$Size) {
                 & $box $g $pen 4 5 16 14 2
                 $g.DrawEllipse($pen,[single]7.5,[single]8.5,[single]3,[single]3)
                 $g.DrawLines($pen,[Drawing.PointF[]]@((Pt 5 17),(Pt 10 13),(Pt 13 15),(Pt 16 11),(Pt 19 14)))
+            }
+            'decrypt-error' {
+                $lockPen=Pen ([Drawing.ColorTranslator]::FromHtml('#D13438')) 2.1
+                $dotBrush=[Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#D13438'))
+                $cutPen=Pen ([Drawing.Color]::White) 4.4
+                $slashPen=Pen ([Drawing.ColorTranslator]::FromHtml('#C42B1C')) 2.4
+                $arch=[Drawing.Drawing2D.GraphicsPath]::new()
+                try{
+                    & $box $g $lockPen 6 10 12 10 2
+                    $arch.AddLine(8,10,8,7);$arch.AddArc(8,3,8,8,180,180);$arch.AddLine(16,7,16,10)
+                    $g.DrawPath($lockPen,$arch)
+                    $g.FillEllipse($dotBrush,[single]10.9,[single]13.9,[single]2.2,[single]2.2)
+                    $g.DrawLine($cutPen,[single]3.5,[single]3.5,[single]20.5,[single]20.5)
+                    $g.DrawLine($slashPen,[single]3.5,[single]3.5,[single]20.5,[single]20.5)
+                }finally{
+                    $arch.Dispose()
+                    $slashPen.Dispose()
+                    $cutPen.Dispose()
+                    $dotBrush.Dispose()
+                    $lockPen.Dispose()
+                }
             }
         }
         $result=[Drawing.Bitmap]::new($Size,$Size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
@@ -563,7 +704,7 @@ function Write-IconSet([string]$Name,[string]$Kind) {
 }
 Write-IconSet 'cloudsync.ico' 'app'
 if (-not $InstallerOnly) {
-foreach($kind in @('exclude','include','history','mount','unmount','open','pin','preprocessor')){
+foreach($kind in @('exclude','include','history','mount','unmount','open','pin','preprocessor','conflict','reconcile','free-space','download-device','always-keep','junction','hardlink','symlink','toggle-compress','toggle-crypt','toggle-split','toggle-pack','toggle-preview')){
     foreach($theme in @('light','dark')){
         Write-IconSet "verb-$kind-$theme.ico" "$($kind):$theme"
     }
@@ -580,7 +721,7 @@ foreach($step in 0..10){
     Write-IconSet "explorer-upload-$step.ico" "explorer:upload-$step"
 }
 
-foreach($processor in @('crypt','compress','pack','preview')){
+foreach($processor in @('crypt','compress','pack','preview','decrypt-error')){
     Write-IconSet "processor-$processor.ico" "processor:$processor"
 }
 

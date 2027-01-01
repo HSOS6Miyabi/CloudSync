@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <iostream>
@@ -379,10 +380,10 @@ int wmain(int argc,wchar_t** argv){
             ComPtr<IEnumExplorerCommand> enumerator;check(rootCmd->EnumSubCommands(&enumerator));
             std::vector<ComPtr<IExplorerCommand>> children;
             for(;;){ComPtr<IExplorerCommand> cmd;ULONG fetched=0;auto hr=enumerator->Next(1,&cmd,&fetched);if(hr==S_FALSE||!fetched)break;check(hr);children.push_back(cmd);}
-            require(children.size()==14,"policy menu must contain 14 ordered entries");
+            require(children.size()==22,"policy menu must contain 22 ordered entries");
             GUID policyId{};check(children[7]->GetCanonicalName(&policyId));require(policyId==ids[7],"policy leaf order changed");
             for(unsigned i=0;i<5;++i){GUID got{};check(children[8+i]->GetCanonicalName(&got));require(got==processorIds[i],"processor leaf canonical ID/order mismatch");}
-            GUID openId{};check(children[13]->GetCanonicalName(&openId));require(openId==ids[5],"Open CloudSync leaf must remain last");
+            GUID openId{};check(children[14]->GetCanonicalName(&openId));require(openId==ids[5],"Open CloudSync leaf must remain after reconcile");
             for(unsigned i=0;i<5;++i){
                 expectMenuState(children[8+i],file.Get(),ECS_HIDDEN,"processor toggle visible outside included root");
                 expectMenuState(children[8+i],folder.Get(),ECS_ENABLED,"available processor toggle hidden inside configured root");
@@ -473,7 +474,7 @@ int wmain(int argc,wchar_t** argv){
             require(rootCmd->GetState(outside.Get(),FALSE,nullptr)==E_POINTER,"root GetState must validate output pointer");
             require(rootCmd->GetState(nullptr,FALSE,&fastState)==S_OK&&fastState==ECS_HIDDEN,"null selection must hide root menu synchronously");
             check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
-            require(fastState==ECS_HIDDEN,"non-CloudSync path must hide root menu synchronously on fast pass");
+            require(fastState==ECS_ENABLED,"eligible outside local target must expose CloudSync menu for link actions");
             check(rootCmd->GetState(file.Get(),FALSE,&fastState));
             require(fastState==ECS_ENABLED,"workspace file must enable root menu synchronously on fast pass");
             check(rootCmd->GetState(folder.Get(),FALSE,&fastState));
@@ -482,11 +483,18 @@ int wmain(int argc,wchar_t** argv){
             require(fastState==ECS_ENABLED,"workspace root must enable root menu synchronously on fast pass");
 
             // Live RegNotifyChangeKeyValue cache invalidation proof:
+            // rootCmd intentionally stays visible on eligible outside link targets,
+            // so assert invalidation on workspace-scoped Open CloudSync (subCmds[14]).
+            ComPtr<IEnumExplorerCommand> cacheEnum;
+            check(rootCmd->EnumSubCommands(&cacheEnum));
+            std::vector<ComPtr<IExplorerCommand>> cacheSubs;
+            for(;;){ComPtr<IExplorerCommand> c;ULONG got=0;if(cacheEnum->Next(1,&c,&got)!=S_OK||!got)break;cacheSubs.push_back(c);}
+            require(cacheSubs.size()==22,"cache probe requires 22 subcommands");
             set(registry,L"ShellRoot",(canonicalRoot/L"nonexistent-subdir").wstring());
-            check(rootCmd->GetState(file.Get(),FALSE,&fastState));
+            check(cacheSubs[14]->GetState(file.Get(),FALSE,&fastState));
             require(fastState==ECS_HIDDEN,"workspace cache did not invalidate immediately after ShellRoot change");
             set(registry,L"ShellRoot",canonicalRoot.wstring());
-            check(rootCmd->GetState(file.Get(),FALSE,&fastState));
+            check(cacheSubs[14]->GetState(file.Get(),FALSE,&fastState));
             require(fastState==ECS_ENABLED,"workspace cache did not observe restored ShellRoot immediately");
 
             // EnumSubCommands verification (Next, Skip, Reset, Clone, and enabled counts):
@@ -500,12 +508,56 @@ int wmain(int argc,wchar_t** argv){
                 check(hr);
                 subCmds.push_back(sub);
             }
-            require(subCmds.size()==14,"root menu must enumerate all 14 subcommands");
+            require(subCmds.size()==22,"root menu must enumerate all 22 subcommands");
+            // Verify IObjectWithSite parity support on both root menu and submenu children.
+            {
+                ComPtr<IObjectWithSite> rootSite,childSite;
+                check(rootCmd.As(&rootSite));
+                check(subCmds[0].As(&childSite));
+            }
+            // Verify every non-separator verb has a UNIQUE icon ID and ZERO reuse of sync/status badge IDs (221..260).
+            {
+                std::set<int> usedIconIds;
+                auto checkUniqueIcon=[&](IExplorerCommand* c,IShellItemArray* target,const char* label){
+                    EXPCMDFLAGS fl=ECF_DEFAULT;check(c->GetFlags(&fl));
+                    if(fl&ECF_ISSEPARATOR)return;
+                    PWSTR ic=nullptr;check(c->GetIcon(target,&ic));require(ic!=nullptr,label);
+                    std::wstring loc(ic);CoTaskMemFree(ic);
+                    auto pos=loc.rfind(L',');require(pos!=std::wstring::npos&&loc.size()>pos+2&&loc[pos+1]==L'-',"icon location must reference resource ID");
+                    int id=std::stoi(loc.substr(pos+2));
+                    require(id<221||id>260,"context menu verb icon must NOT reuse sync/status/processor badge IDs (221..260)");
+                    require(usedIconIds.insert(id).second,"duplicate icon resource ID detected across CloudSync context menu verbs");
+                    HICON lg=nullptr,sm=nullptr;
+                    auto n=ExtractIconExW(loc.substr(0,pos).c_str(),-id,&lg,&sm,1);
+                    bool ok=n>=1&&lg&&sm;if(lg)DestroyIcon(lg);if(sm)DestroyIcon(sm);
+                    require(ok,"context menu verb icon resource could not be extracted from Desktop module");
+                };
+                checkUniqueIcon(rootCmd.Get(),file.Get(),"root icon missing");
+                for(size_t idx=0;idx<subCmds.size();++idx){
+                    if(idx==20)continue;
+                    checkUniqueIcon(subCmds[idx].Get(),file.Get(),"subcommand icon missing");
+                }
+                checkUniqueIcon(subCmds[20].Get(),folder.Get(),"junction icon missing");
+                checkUniqueIcon(subCmds[20].Get(),file.Get(),"hardlink icon missing");
+                require(usedIconIds.size()==22,"expected 22 unique icon IDs (root + 19 verbs + junction + hardlink)");
+            }
+            // Multi-select root menu visibility (files, folders, mixed in/out of workspace).
+            {
+                auto mixedInOut=mixed_items(file.Get(),outside.Get());
+                EXPCMDSTATE ms=ECS_HIDDEN;
+                check(rootCmd->GetState(mixed.Get(),FALSE,&ms));require(ms==ECS_ENABLED,"mixed folder+file selection must show CloudSync root menu");
+                check(rootCmd->GetState(mixedInOut.Get(),FALSE,&ms));require(ms==ECS_ENABLED,"mixed workspace+outside selection must show CloudSync root menu");
+            }
             expectSubState(subCmds[4],file.Get(),ECS_HIDDEN,"cascade mount exposed on file");
-            expectSubState(subCmds[4],mixed.Get(),ECS_HIDDEN,"cascade mount exposed on mixed selection");
+            expectSubState(subCmds[4],mixed.Get(),ECS_ENABLED,"cascade mount union must expose Mount on mixed folder+file selection");
             expectSubState(subCmds[4],nullptr,ECS_HIDDEN,"cascade mount exposed on unknown selection");
             expectSubState(subCmds[4],folder.Get(),ECS_ENABLED,"cascade mount missing on workspace directory");
-            require(subCmds[4]->Invoke(mixed.Get(),nullptr)==E_ACCESSDENIED,"mixed selection must not launch Mount");
+            expectSubState(subCmds[1],mixed.Get(),ECS_ENABLED,"mixed union must expose History");
+            expectSubState(subCmds[6],mixed.Get(),ECS_ENABLED,"mixed union must expose Pin");
+            expectSubState(subCmds[15],mixed.Get(),ECS_ENABLED,"hydration separator must be visible in workspace");
+            for(unsigned h:{16u,17u,18u})expectSubState(subCmds[h],mixed.Get(),ECS_ENABLED,"hydration verb must be visible for workspace multi-select");
+            expectSubState(subCmds[19],file.Get(),ECS_ENABLED,"link separator must be visible in workspace");
+            expectSubState(subCmds[19],outside.Get(),ECS_HIDDEN,"link separator must be hidden outside workspace");
             decisionPublisher.clear();
             expectSubState(subCmds[0],file.Get(),ECS_HIDDEN,"conflict item must be hidden without snapshot evidence");
             expectSubState(subCmds[2],file.Get(),ECS_HIDDEN,"Exclude must be hidden without snapshot evidence");
@@ -517,7 +569,7 @@ int wmain(int argc,wchar_t** argv){
             const auto hintPath=canonicalOutside.wstring();
             auto volumeEvent=std::make_unique<NamedEventLease>(mount_hint_volume_event_name(hintPath));
             check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
-            require(fastState==ECS_HIDDEN,"volume-only event must not expose a CLI mount");
+            require(fastState==ECS_ENABLED,"eligible outside link target must expose CloudSync menu");
             auto liveEvent=std::make_unique<NamedEventLease>(mount_hint_live_event_name(hintPath));
             check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
             require(fastState==ECS_ENABLED,"CLI live-mount events did not expose the top-level menu on the fast path");
@@ -525,10 +577,9 @@ int wmain(int argc,wchar_t** argv){
             require(fastState==ECS_ENABLED,"CLI live-mount events did not expose the top-level menu on the slow path");
             expectSubState(subCmds[4],outside.Get(),ECS_HIDDEN,"mounted CLI path must hide Mount in the cascade");
             expectSubState(subCmds[5],outside.Get(),ECS_ENABLED,"mounted CLI path must expose Unmount in the cascade");
-            expectSubState(subCmds[13],outside.Get(),ECS_ENABLED,"mounted CLI path must expose Open CloudSync in the cascade");
+            expectSubState(subCmds[14],outside.Get(),ECS_ENABLED,"mounted CLI path must expose Open CloudSync in the cascade");
             volumeEvent->close();
-            check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
-            require(fastState==ECS_HIDDEN,"closing the CLI volume event must revoke the top-level mount hint");
+            expectSubState(subCmds[5],outside.Get(),ECS_HIDDEN,"closing the CLI volume event must revoke Unmount");
             volumeEvent=std::make_unique<NamedEventLease>(mount_hint_volume_event_name(hintPath));
             check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
             require(fastState==ECS_ENABLED,"restoring both CLI hint events must restore top-level visibility");
@@ -542,10 +593,8 @@ int wmain(int argc,wchar_t** argv){
             auto hintElapsedUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-hintT0).count();
             std::cout<<"CLI mount-hint fast-path benchmark: "<<hintIterations<<" queries in "<<hintElapsedUs<<" us ("<<static_cast<double>(hintElapsedUs)/hintIterations<<" us/query)\n";
             liveEvent->close();
-            check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
-            require(fastState==ECS_HIDDEN,"closing the CLI live-mount event did not immediately hide the top-level menu");
             expectSubState(subCmds[5],outside.Get(),ECS_HIDDEN,"closing the CLI live-mount event did not revoke Unmount");
-            expectSubState(subCmds[13],outside.Get(),ECS_HIDDEN,"closing the CLI live-mount event did not revoke Open CloudSync");
+            expectSubState(subCmds[14],outside.Get(),ECS_HIDDEN,"closing the CLI live-mount event did not revoke Open CloudSync");
             volumeEvent->close();
             liveEvent.reset();volumeEvent.reset();
             cloudsync::shell_decisions::Scope baselineScope;
@@ -554,16 +603,14 @@ int wmain(int argc,wchar_t** argv){
             require(enumerator->Skip(5)==S_OK,"Skip(5) failed");
             ComPtr<IEnumExplorerCommand> cloned;
             check(enumerator->Clone(&cloned));
-            ComPtr<IExplorerCommand> tail[9];ULONG tailFetched=0;
-            require(cloned->Next(9,&tail[0],&tailFetched)==S_OK&&tailFetched==9,"cloned enumerator must yield remaining 9 items");
+            ComPtr<IExplorerCommand> tail[17];ULONG tailFetched=0;
+            require(cloned->Next(17,&tail[0],&tailFetched)==S_OK&&tailFetched==17,"cloned enumerator must yield remaining 17 items");
             for(ULONG k=0;k<tailFetched;++k)tail[k].Reset();
 
             auto countEnabled=[&](IShellItemArray* target){
                 unsigned enabled=0;
                 for(auto& sub:subCmds){
                     EXPCMDSTATE fastSt=ECS_HIDDEN,slowSt=ECS_HIDDEN;
-                    // shell32 WM_INITMENUPOPUP queries submenu children with fOkToBeSlow == FALSE;
-                    // verify synchronous S_OK (never E_PENDING) matching slow evaluation.
                     require(sub->GetState(target,FALSE,&fastSt)==S_OK,"submenu child must answer synchronously during WM_INITMENUPOPUP");
                     check(sub->GetState(target,TRUE,&slowSt));
                     require(fastSt==slowSt,"submenu child fast and slow state must match");
@@ -571,20 +618,25 @@ int wmain(int argc,wchar_t** argv){
                 }
                 return enabled;
             };
-            require(countEnabled(managedFile.Get())==1,"managed file must enable only preprocessor policy");
-            require(countEnabled(managedFolder.Get())==1,"managed folder must enable only preprocessor policy");
-            require(countEnabled(managedRootFolder.Get())==1,"managed root must enable only preprocessor policy");
-            require(countEnabled(outside.Get())==0,"no subcommand may be enabled outside workspace");
-            require(countEnabled(file.Get())==4,"workspace file in Mode 2 should enable History, one exclusion verb, Open, policy");
-            require(countEnabled(folder.Get())==5,"workspace folder should enable one exclusion verb, Mount, Pin, Open, policy");
-            require(countEnabled(rootFolder.Get())==4,"workspace root should enable Mount, Pin, Open, policy");
+            require(countEnabled(outside.Get())==2,"outside workspace must expose only the two link verbs");
+            require(countEnabled(managedFile.Get())==4,"managed file must enable policy, link separator, and link verbs");
+            require(countEnabled(managedFolder.Get())==4,"managed folder must enable policy, link separator, and link verbs");
+            require(countEnabled(managedRootFolder.Get())==4,"managed root must enable policy, link separator, and link verbs");
+            require(countEnabled(file.Get())==11,"workspace file in Mode 2 should enable expected 11 entries");
+            require(countEnabled(folder.Get())==12,"workspace folder should enable expected 12 entries");
+            { unsigned cnt=countEnabled(rootFolder.Get()); if(cnt!=11){ std::cerr<<"rootFolder enabled count="<<cnt<<" indices:"; for(size_t k=0;k<subCmds.size();++k){EXPCMDSTATE st=ECS_HIDDEN;subCmds[k]->GetState(rootFolder.Get(),TRUE,&st);if(st==ECS_ENABLED)std::cerr<<" "<<k;} std::cerr<<"\n"; } require(cnt==11,"workspace root should enable expected 11 entries"); }
+            require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {L"folder"}),"could not publish union exclusion fixture");
+            auto unionExcl=mixed_items(file.Get(),folder.Get());
+            expectSubState(subCmds[2],unionExcl.Get(),ECS_ENABLED,"union must show Exclude when at least one item is included");
+            expectSubState(subCmds[3],unionExcl.Get(),ECS_ENABLED,"union must show Include when at least one item is manually excluded");
+            require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},baselineScope),"could not restore baseline scope");
 
             // Benchmark 10,000 non-CloudSync synchronous fast-path queries:
             constexpr int iterations=10000;
             auto t0=std::chrono::steady_clock::now();
             for(int iter=0;iter<iterations;++iter){
                 EXPCMDSTATE st=ECS_ENABLED;
-                if(rootCmd->GetState(outside.Get(),FALSE,&st)!=S_OK||st!=ECS_HIDDEN){
+                if(rootCmd->GetState(outside.Get(),FALSE,&st)!=S_OK||st!=ECS_ENABLED){
                     throw std::runtime_error("fast-path benchmark iteration failed");
                 }
             }
@@ -609,11 +661,11 @@ int wmain(int argc,wchar_t** argv){
                 CoTaskMemFree(tip);
             }else if(i==8){
                 check(tipResult);
-                require(tip&&std::wstring(tip)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"检查并处理该文件或工作区的同步冲突与待确认记录":L"Inspect and resolve sync conflicts or pending items for this file or workspace"),"conflict command tooltip must describe the inspection scope");
+                require(tip&&std::wstring(tip)==(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"检查并处理所选文件或工作区的同步冲突与待确认记录":L"Inspect and resolve sync conflicts or pending items for selected items or workspace"),"conflict command tooltip must describe the inspection scope");
                 CoTaskMemFree(tip);
             }else require(tipResult==E_NOTIMPL&&tip==nullptr,"unrelated command unexpectedly returned a tooltip");
             PWSTR icon=nullptr;check(commands[i]->GetIcon(file.Get(),&icon));require(icon!=nullptr,"missing command icon");std::wstring location(icon);CoTaskMemFree(icon);auto comma=location.rfind(L',');require(comma!=std::wstring::npos&&fs::path(location.substr(0,comma)).is_absolute(),"icon location must use an absolute module path");
-            if(i==8){require(location.substr(comma)==L",-233","conflict command must use the Explorer conflict icon");HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-233,&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"conflict command icon resource cannot be loaded");}
+            if(i==8){require(location.substr(comma)==L",-271"||location.substr(comma)==L",-281","conflict command must use its dedicated Fluent 2 verb icon");int cid=std::stoi(location.substr(comma+2));HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-cid,&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"conflict command icon resource cannot be loaded");}
             else{require(location.substr(comma)==L",-"+std::to_wstring(201+i)||location.substr(comma)==L",-"+std::to_wstring(211+i),"wrong themed command icon resource ID");for(int base:{201,211}){HICON largeIcon=nullptr,smallIcon=nullptr;auto count=ExtractIconExW(location.substr(0,comma).c_str(),-static_cast<int>(base+i),&largeIcon,&smallIcon,1);auto readable=count>=1&&largeIcon&&smallIcon;if(largeIcon)DestroyIcon(largeIcon);if(smallIcon)DestroyIcon(smallIcon);require(readable,"themed command icon resource cannot be loaded");}}
         }
         for(unsigned i=0;i<3;++i){
@@ -627,7 +679,7 @@ int wmain(int argc,wchar_t** argv){
         }
         write_mount_state(stateDir,L"");
         expectSubState(commands[3],file.Get(),ECS_HIDDEN,"Mount was visible on an ordinary workspace file");
-        expectSubState(commands[3],mixed.Get(),ECS_HIDDEN,"Mount was visible on a mixed selection");
+        expectSubState(commands[3],mixed.Get(),ECS_ENABLED,"Mount union must expose Mount on mixed folder+file selection");
         expectSubState(commands[3],nullptr,ECS_HIDDEN,"Mount was visible on an unknown selection");
         require(commands[3]->Invoke(file.Get(),nullptr)==E_ACCESSDENIED,"file must not launch Mount");
         expectSubState(commands[3],folder.Get(),ECS_ENABLED,"Mount was not enabled for a workspace folder");
@@ -780,9 +832,11 @@ int invoke_only(wchar_t const* source){
         ComPtr<IClassFactory> f;check(factory(menu,IID_PPV_ARGS(&f)));
         ComPtr<IExplorerCommand> parent;check(f->CreateInstance(nullptr,IID_PPV_ARGS(&parent)));
         ComPtr<IEnumExplorerCommand> enumerator;check(parent->EnumSubCommands(&enumerator));
-        ComPtr<IExplorerCommand> commands[14];
+        ComPtr<IExplorerCommand> commands[22];
         for(auto& cmd:commands){
             ULONG fetched{};check(enumerator->Next(1,&cmd,&fetched));require(fetched==1&&cmd,"missing submenu command");
+            EXPCMDFLAGS fl=ECF_DEFAULT;check(cmd->GetFlags(&fl));
+            if(fl&ECF_ISSEPARATOR)continue;
             LPWSTR icon{};check(cmd->GetIcon(nullptr,&icon));
             bool isolated=icon&&std::wstring(icon).starts_with(stub.wstring()+L",-");CoTaskMemFree(icon);
             require(isolated,"refusing to invoke a command outside the private capture directory");
@@ -815,14 +869,16 @@ int invoke_only(wchar_t const* source){
         run(4,folder.Get(),L"--shell-mount",folderPath);
         run(6,folder.Get(),L"--shell-pin",folderPath);
         run(7,shortcut.Get(),L"--shell-processor-policy",linkPath);
-        run(13,file.Get(),L"--shell-open",{});
+        run(14,file.Get(),L"--shell-open",{});
+        run(16,file.Get(),L"--shell-free-space",filePath);
+        run(17,file.Get(),L"--shell-download-device",filePath);
+        run(18,file.Get(),L"--shell-always-keep",filePath);
         {
             write_mount_state(stateDir,root.wstring());
             NamedEventLease volume(mount_hint_volume_event_name(root.wstring())),live(mount_hint_live_event_name(root.wstring()));
             run(5,file.Get(),L"--shell-unmount",root);
         }
         constexpr auto policy=L"--shell-processor-policy";
-        require(commands[8]->Invoke(mixed.Get(),nullptr)==E_ACCESSDENIED,"mixed toggle selection must not launch");
         run(8,file.Get(),policy,filePath); // No evidence: open the editor only.
         for(unsigned i=0;i<5;++i){
             auto cmd=commands[8+i].Get();

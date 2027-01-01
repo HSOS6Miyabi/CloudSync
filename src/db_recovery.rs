@@ -12,9 +12,11 @@
 //!   mutation. A SafeNonDeletingRebuild result is not a proof of row survival.
 //! - **Stage 1**: Attempt quarantine and stale SHM cleanup, reopen and quick
 //!   check. The current quarantine result is best-effort, not durable proof.
-//! - **Stage 2**: Attempt REINDEX and quick check. A database with expression
-//!   indexes needs its owner-specific pure UDFs registered before REINDEX;
-//!   the current generic connection does not provide that registration.
+//! - **Stage 2**: Attempt REINDEX and quick check. Structurally damaged index
+//!   pages may make REINDEX itself fail with SQLITE_CORRUPT, even when table
+//!   rows remain readable; this is not a guaranteed repair. Expression indexes
+//!   need owner-specific pure UDFs registered before REINDEX; the current
+//!   generic connection does not provide that registration.
 //! - **Stage 3**: Attempt row salvage into a new database. Skipped rows and
 //!   reconstruction failures are not proof of an equivalent schema or state.
 //! - **Stage 4**: For a caller admitted by its gate, attempt a fresh connection.
@@ -167,6 +169,11 @@ fn is_sqlite_corruption(err: &rusqlite::Error) -> bool {
 
 fn quick_check_ok(conn: &Connection) -> bool {
     conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+        .is_ok_and(|s| s.eq_ignore_ascii_case("ok"))
+}
+
+fn full_integrity_ok(conn: &Connection) -> bool {
+    conn.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))
         .is_ok_and(|s| s.eq_ignore_ascii_case("ok"))
 }
 
@@ -404,8 +411,11 @@ where
                 skipped_corrupt_rows: 0,
             });
         }
-        // Stage 2: lossless REINDEX on secondary index corruption.
-        if conn.execute_batch("REINDEX;").is_ok() && quick_check_ok(&conn) {
+        // Stage 2: try REINDEX. Verify with full integrity_check(1) since
+        // quick_check skips secondary index cross-checks. It cannot guarantee
+        // recovery of structurally damaged index pages, and failure does not
+        // prove table rows are lost.
+        if conn.execute_batch("REINDEX;").is_ok() && full_integrity_ok(&conn) {
             sync_protocol::emit_auto_repair(
                 "sqlite-recovery",
                 "reindex",
@@ -482,9 +492,10 @@ where
 /// Attempt REINDEX on an already-opened database after a later query failure.
 /// The caller must qualify the failure, connection callbacks and mutation
 /// admission; this helper neither checks the caller gate nor backs up data.
-/// A successful REINDEX/quick_check is not proof of application binding.
+/// A structurally corrupt index can reject REINDEX itself. Quick check does
+/// not establish index/table semantic consistency or application binding.
 pub fn repair_live_index(conn: &Connection, backend: &str) -> bool {
-    if conn.execute_batch("REINDEX;").is_ok() && quick_check_ok(conn) {
+    if conn.execute_batch("REINDEX;").is_ok() && full_integrity_ok(conn) {
         sync_protocol::emit_auto_repair(
             "sqlite-recovery",
             "live-reindex",
@@ -534,6 +545,106 @@ mod tests {
     }
 
     #[test]
+    fn semantic_stale_expression_index_reindex_restores_exact_rows() -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+
+        fn register_fixture_expression(conn: &Connection, prefix: &'static str) -> Result<()> {
+            conn.create_scalar_function(
+                "fixture_expr",
+                1,
+                FunctionFlags::SQLITE_UTF8
+                    | FunctionFlags::SQLITE_DETERMINISTIC
+                    | FunctionFlags::SQLITE_INNOCUOUS,
+                move |ctx| Ok(format!("{prefix}{}", ctx.get::<String>(0)?)),
+            )?;
+            Ok(())
+        }
+
+        fn full_integrity(conn: &Connection) -> Result<Vec<String>> {
+            let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }
+
+        type Rows = Vec<(String, String)>;
+        fn table_rows(conn: &Connection) -> Result<Rows> {
+            let mut stmt = conn.prepare("SELECT k,v FROM records NOT INDEXED ORDER BY k")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }
+
+        fn lookup(conn: &Connection, indexed: bool, term: &str) -> Result<Rows> {
+            let sql = if indexed {
+                "SELECT k,v FROM records INDEXED BY records_expr WHERE fixture_expr(v)=?1 ORDER BY k"
+            } else {
+                "SELECT k,v FROM records NOT INDEXED WHERE fixture_expr(v)=?1 ORDER BY k"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([term], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }
+
+        fn assert_repaired(conn: &Connection, expected: &Rows) -> Result<()> {
+            assert_eq!(full_integrity(conn)?, vec!["ok".to_owned()]);
+            assert_eq!(&table_rows(conn)?, expected);
+            for row in expected {
+                let term = format!("v2:{}", row.1);
+                let scanned = lookup(conn, false, &term)?;
+                assert_eq!(scanned, vec![row.clone()]);
+                assert_eq!(lookup(conn, true, &term)?, scanned);
+            }
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("semantic-stale.db");
+        let expected: Rows = (0..200)
+            .map(|i| (format!("key-{i:04}"), format!("val-{i:04}")))
+            .collect();
+        {
+            let conn = Connection::open(&path)?;
+            register_fixture_expression(&conn, "v1:")?;
+            apply_standard_pragmas(&conn, true)?;
+            conn.execute_batch(
+                "CREATE TABLE records(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+                 CREATE INDEX records_expr ON records(fixture_expr(v));",
+            )?;
+            let tx = conn.unchecked_transaction()?;
+            for (k, v) in &expected {
+                tx.execute("INSERT INTO records VALUES(?1, ?2)", rusqlite::params![k, v])?;
+            }
+            tx.commit()?;
+            assert_eq!(full_integrity(&conn)?, vec!["ok".to_owned()]);
+            assert_eq!(table_rows(&conn)?, expected);
+            let term = format!("v1:{}", expected[0].1);
+            assert_eq!(lookup(&conn, true, &term)?, vec![expected[0].clone()]);
+        }
+        {
+            // The fixture changes only a deterministic expression implementation;
+            // its index pages are structurally intact but semantically stale.
+            let conn = Connection::open(&path)?;
+            register_fixture_expression(&conn, "v2:")?;
+            apply_standard_pragmas(&conn, true)?;
+            let before = full_integrity(&conn)?;
+            assert!(before.iter().any(|s| !s.eq_ignore_ascii_case("ok")),
+                "fixture must establish semantic index inconsistency: {before:?}");
+            assert_eq!(table_rows(&conn)?, expected);
+            let term = format!("v2:{}", expected[0].1);
+            let scanned = lookup(&conn, false, &term)?;
+            assert_eq!(scanned, vec![expected[0].clone()]);
+            assert_ne!(lookup(&conn, true, &term)?, scanned,
+                "fixture must establish an observable stale index lookup");
+            assert!(repair_live_index(&conn, "test-semantic-stale"));
+            assert_repaired(&conn, &expected)?;
+        }
+        let reopened = Connection::open(&path)?;
+        register_fixture_expression(&reopened, "v2:")?;
+        apply_standard_pragmas(&reopened, true)?;
+        assert_repaired(&reopened, &expected)?;
+        Ok(())
+    }
+
+    #[test]
     fn open_or_recover_sqlite_recovers_corrupt_index_page_and_preserves_rows() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db_path = dir.path().join("idx-corrupt.db");
@@ -564,12 +675,16 @@ mod tests {
             )? as usize
         };
 
-        // Flip bytes strictly inside the secondary index's rootpage (`records_v`),
-        // leaving page 1 (header/schema) and the table b-tree completely intact.
+        // Corrupt the secondary index's active B-tree header and cell region
+        // (SQLite packs B-tree cells downward from the end of the page), leaving
+        // page 1 (schema) and the table b-tree completely intact.
         let mut raw = fs::read(&db_path)?;
         let page_offset = (index_rootpage - 1) * 4096;
         assert!(page_offset + 4096 <= raw.len());
-        for b in &mut raw[page_offset + 200..page_offset + 264] {
+        for b in &mut raw[page_offset..page_offset + 8] {
+            *b ^= 0xFF;
+        }
+        for b in &mut raw[page_offset + 4000..page_offset + 4096] {
             *b ^= 0xAA;
         }
         fs::write(&db_path, &raw)?;
@@ -582,12 +697,30 @@ mod tests {
             || RebuildSafety::HoldFailClosed("Stage 0 opens O(1) without calling safety gate"),
         )?;
         // Stage 0 is intentionally O(1) (schema probe only) and does not scan
-        // secondary index leaf pages on healthy open.
-        assert!(!quick_check_ok(&rec.conn));
-        assert!(repair_live_index(&rec.conn, "wps"));
-        assert!(quick_check_ok(&rec.conn));
-        let count: i64 = rec.conn.query_row("SELECT count(*) FROM records", [], |r| r.get(0))?;
-        assert_eq!(count, 200);
+        // secondary index pages on healthy open; full integrity_check detects it.
+        assert!(!full_integrity_ok(&rec.conn));
+        // Physical B-tree corruption cannot be falsely reported as fixed by REINDEX.
+        assert!(!repair_live_index(&rec.conn, "wps"));
+        // The intact table rows remain readable.
+        let table_count: i64 =
+            rec.conn
+                .query_row("SELECT count(*) FROM records NOT INDEXED", [], |r| r.get(0))?;
+        assert_eq!(table_count, 200);
+        drop(rec);
+
+        // Stage 3 salvages all 200 rows into a fresh DB with intact rebuilt indexes.
+        let salvaged_path = dir.path().join("salvaged-from-corrupt-idx.db");
+        let (salvaged, skipped) = salvage_sqlite_tables(&db_path, &salvaged_path, true)?;
+        assert_eq!(salvaged, 200);
+        assert_eq!(skipped, 0);
+        let clean = Connection::open(&salvaged_path)?;
+        assert!(full_integrity_ok(&clean));
+        let found: String = clean.query_row(
+            "SELECT k FROM records INDEXED BY records_v WHERE v='val-0042-payload'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(found, "key-0042");
         Ok(())
     }
 }

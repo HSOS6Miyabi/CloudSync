@@ -3,7 +3,7 @@
 use super::backend::valid;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
@@ -13,7 +13,10 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const SCHEMA_VERSION: u32 = 1;
-const PASSWORD_ROUNDS: usize = 4096;
+const LEGACY_PASSWORD_ROUNDS: usize = 4096;
+const SCRYPT_PREFIX: &str = "scrypt:17:8:1:";
+// Limit scrypt to one 128 MiB working set, including after request cancellation.
+static PASSWORD_WORK: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const MAX_SHARES: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +122,11 @@ impl ShareError {
     }
 }
 
+pub(super) struct AuthorizedShare {
+    pub view: ShareView,
+    token_hash: String,
+}
+
 pub(super) struct ShareStore {
     file: PathBuf,
     inner: Mutex<ShareFile>,
@@ -142,15 +150,24 @@ fn random_hex(bytes: usize) -> Result<String> {
 }
 
 fn hash_token(salt: &str, token: &str) -> String {
+    let mut h = blake3::Hasher::new_derive_key("CloudSync public share token v2");
+    h.update(salt.as_bytes());
+    h.update(b":");
+    h.update(token.as_bytes());
+    format!("blake3:{}", h.finalize().to_hex())
+}
+
+// Read-only verification of existing shares. Never retry a tagged hash as v1.
+fn legacy_hash_token(salt: &str, token: &str) -> String {
     let mut h = Sha256::new();
     h.update(b"cloudsync-share-token-v1:");
     h.update(salt.as_bytes());
     h.update(b":");
     h.update(token.as_bytes());
-    format!("{:x}", h.finalize())
+    ::hex::encode(h.finalize())
 }
 
-fn hash_password(salt: &str, password: &str) -> String {
+fn legacy_hash_password(salt: &str, password: &str) -> String {
     let pw = Zeroizing::new(password.as_bytes().to_vec());
     let mut state = {
         let mut h = Sha256::new();
@@ -160,7 +177,7 @@ fn hash_password(salt: &str, password: &str) -> String {
         h.update(&*pw);
         h.finalize()
     };
-    for i in 1..PASSWORD_ROUNDS {
+    for i in 1..LEGACY_PASSWORD_ROUNDS {
         let mut h = Sha256::new();
         h.update(state);
         h.update(salt.as_bytes());
@@ -168,7 +185,29 @@ fn hash_password(salt: &str, password: &str) -> String {
         h.update(&*pw);
         state = h.finalize();
     }
-    format!("{state:x}")
+    ::hex::encode(state)
+}
+
+async fn password_digest(salt: String, password: &str, legacy: bool) -> Result<String> {
+    let permit = PASSWORD_WORK.acquire().await?;
+    let password = Zeroizing::new(password.to_owned());
+    let (send, receive) = tokio::sync::oneshot::channel();
+    rayon::spawn(move || {
+        let _permit = permit;
+        let derive = || -> Result<String> {
+            if legacy {
+                return Ok(legacy_hash_password(&salt, &password));
+            }
+            let params = scrypt::Params::new(17, 8, 1).map_err(|_| anyhow!("invalid scrypt parameters"))?;
+            let mut key = Zeroizing::new([0u8; 32]);
+            scrypt::scrypt(password.as_bytes(), salt.as_bytes(), &params, &mut key[..])
+                .map_err(|_| anyhow!("share password derivation failed"))?;
+            use base64::Engine;
+            Ok(format!("{SCRYPT_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(&key[..])))
+        };
+        let _ = send.send(derive());
+    });
+    receive.await?
 }
 
 fn ct_eq_hex(a: &str, b: &str) -> bool {
@@ -289,8 +328,16 @@ impl ShareStore {
         Ok(())
     }
 
-    pub fn create(&self, req: CreateRequest) -> Result<CreatedShare> {
+    pub async fn create(&self, req: CreateRequest) -> Result<CreatedShare> {
         let path = validate_share_path(&req.path)?;
+        let (password_salt, password_hash) = match req.password.as_deref() {
+            Some(pw) if !pw.is_empty() => {
+                let salt = random_hex(16)?;
+                let hash = password_digest(salt.clone(), pw, false).await?;
+                (Some(salt), Some(hash))
+            }
+            _ => (None, None),
+        };
         let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_secs();
         // Opportunistically drop long-expired entries if table is full.
@@ -304,14 +351,6 @@ impl ShareStore {
         let token_salt = random_hex(16)?;
         let token_hash = hash_token(&token_salt, &token);
         let token_prefix = token[..8].to_owned();
-        let (password_salt, password_hash) = match req.password.as_deref() {
-            Some(pw) if !pw.is_empty() => {
-                let salt = random_hex(16)?;
-                let hash = hash_password(&salt, pw);
-                (Some(salt), Some(hash))
-            }
-            _ => (None, None),
-        };
         let expires_at = req
             .ttl_secs
             .filter(|&ttl| ttl > 0)
@@ -364,42 +403,72 @@ impl ShareStore {
         Ok(true)
     }
 
-    /// Authenticate a share token and optional password. When `consume_download`
-    /// is true, increments `downloads` and atomically persists the updated state.
-    pub fn authorize(
+    // Only creation, removal and quota updates can change entries. Bind the
+    // grant to an immutable share generation and recheck it after the KDF
+    // and again at download admission, without repeating expensive work.
+    pub async fn authorize(
         &self,
         token: &str,
         password: Option<&str>,
-        consume_download: bool,
-    ) -> Result<ShareView, ShareError> {
-        if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+    ) -> Result<AuthorizedShare, ShareError> {
+        if token.len() != 48 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(ShareError::NotFound);
         }
-        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Scan all entries to avoid leaking which entry matched early.
-        let mut matched: Option<usize> = None;
-        for (i, entry) in data.shares.iter().enumerate() {
-            let candidate = hash_token(&entry.token_salt, token);
-            if ct_eq_hex(&candidate, &entry.token_hash) {
-                matched = Some(i);
+        let entry = {
+            let data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut matched = None;
+            for entry in &data.shares {
+                let candidate = if entry.token_hash.len() == 64 {
+                    legacy_hash_token(&entry.token_salt, token)
+                } else {
+                    hash_token(&entry.token_salt, token)
+                };
+                if ct_eq_hex(&candidate, &entry.token_hash) {
+                    matched = Some(entry);
+                }
             }
-        }
-        let Some(idx) = matched else {
-            return Err(ShareError::NotFound);
+            matched.ok_or(ShareError::NotFound)?.clone()
         };
+        if entry.expires_at.is_some_and(|exp| now_secs() >= exp) {
+            return Err(ShareError::Expired);
+        }
+        match (&entry.password_salt, &entry.password_hash) {
+            (None, None) => {}
+            (Some(salt), Some(expected)) => {
+                let pw = password.filter(|s| !s.is_empty()).ok_or(ShareError::PasswordRequired)?;
+                let legacy = expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit());
+                if !legacy && !expected.starts_with(SCRYPT_PREFIX) {
+                    return Err(ShareError::WrongPassword);
+                }
+                let actual = password_digest(salt.clone(), pw, legacy).await
+                    .map_err(|_| ShareError::WrongPassword)?;
+                if !ct_eq_hex(&actual, expected) {
+                    return Err(ShareError::WrongPassword);
+                }
+            }
+            _ => return Err(ShareError::WrongPassword),
+        }
+        let mut grant = AuthorizedShare {
+            view: to_view(&entry, now_secs()),
+            token_hash: entry.token_hash,
+        };
+        grant.view = self.check_grant(&grant, false)?;
+        Ok(grant)
+    }
+
+    pub fn consume(&self, grant: &AuthorizedShare) -> Result<ShareView, ShareError> {
+        self.check_grant(grant, true)
+    }
+
+    fn check_grant(&self, grant: &AuthorizedShare, consume_download: bool) -> Result<ShareView, ShareError> {
+        let mut data = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = data.shares.iter().position(|e| {
+            e.id == grant.view.id && ct_eq_hex(&e.token_hash, &grant.token_hash)
+        }).ok_or(ShareError::NotFound)?;
         let now = now_secs();
         let entry = &data.shares[idx];
         if entry.expires_at.is_some_and(|exp| now >= exp) {
             return Err(ShareError::Expired);
-        }
-        if let (Some(salt), Some(expected)) = (&entry.password_salt, &entry.password_hash) {
-            let Some(pw) = password.filter(|s| !s.is_empty()) else {
-                return Err(ShareError::PasswordRequired);
-            };
-            let actual = hash_password(salt, pw);
-            if !ct_eq_hex(&actual, expected) {
-                return Err(ShareError::WrongPassword);
-            }
         }
         if consume_download
             && entry
@@ -567,8 +636,8 @@ fn format_bytes(n: u64) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn share_lifecycle_password_limit_expiry_revoke() -> Result<()> {
+    #[tokio::test]
+    async fn share_lifecycle_password_limit_expiry_revoke() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = ShareStore::open(dir.path())?;
         let created = store.create(CreateRequest {
@@ -578,9 +647,14 @@ mod tests {
             password: Some("s3cr3t!".into()),
             max_downloads: Some(2),
             allow_zip: false,
-        })?;
+        }).await?;
         let token = created.token.clone();
         let id = created.share.id.clone();
+        let file: ShareFile = serde_json::from_slice(&std::fs::read(&store.file)?)?;
+        let saved = &file.shares[0];
+        assert!(saved.token_hash.starts_with("blake3:"));
+        assert!(saved.password_hash.as_deref().unwrap().starts_with(SCRYPT_PREFIX));
+        let store = ShareStore::open(dir.path())?;
 
         // Admin list never leaks raw password hash or token hash.
         let json = serde_json::to_string(&store.list())?;
@@ -591,31 +665,33 @@ mod tests {
 
         // Missing & wrong passwords rejected.
         assert_eq!(
-            store.authorize(&token, None, false).unwrap_err(),
+            store.authorize(&token, None).await.err().unwrap(),
             ShareError::PasswordRequired
         );
         assert_eq!(
-            store.authorize(&token, Some("wrong"), false).unwrap_err(),
+            store.authorize(&token, Some("wrong")).await.err().unwrap(),
             ShareError::WrongPassword
         );
 
         // Right password allowed; non-consuming check does not burn quota.
-        let v = store.authorize(&token, Some("s3cr3t!"), false)?;
+        let grant = store.authorize(&token, Some("s3cr3t!")).await?;
+        let v = &grant.view;
         assert_eq!(v.downloads, 0);
         assert_eq!(v.path, "docs/report.pdf");
 
         // Consume download quota (2 allowed).
-        assert_eq!(store.authorize(&token, Some("s3cr3t!"), true)?.downloads, 1);
-        assert_eq!(store.authorize(&token, Some("s3cr3t!"), true)?.downloads, 2);
+        assert_eq!(store.consume(&grant)?.downloads, 1);
+        assert_eq!(store.consume(&grant)?.downloads, 2);
         assert_eq!(
-            store.authorize(&token, Some("s3cr3t!"), true).unwrap_err(),
+            store.consume(&grant).unwrap_err(),
             ShareError::LimitReached
         );
 
         // Expiry check.
         store.expire_for_test(&id, 1);
+        assert_eq!(store.consume(&grant).unwrap_err(), ShareError::Expired);
         assert_eq!(
-            store.authorize(&token, Some("s3cr3t!"), false).unwrap_err(),
+            store.authorize(&token, Some("s3cr3t!")).await.err().unwrap(),
             ShareError::Expired
         );
 
@@ -628,9 +704,35 @@ mod tests {
         assert!(reopened.revoke(&id)?);
         assert!(!reopened.revoke(&id)?);
         assert_eq!(
-            reopened.authorize(&token, Some("s3cr3t!"), false).unwrap_err(),
+            reopened.authorize(&token, Some("s3cr3t!")).await.err().unwrap(),
             ShareError::NotFound
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_share_remains_valid_and_revocation_invalidates_grants() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token = "b".repeat(48);
+        let mut file = serde_json::json!({"version":1,"shares":[{
+            "id":"old", "token_prefix":"bbbbbbbb", "token_salt":"a".repeat(32),
+            "token_hash":"d7cf4509b9e2278f8d3664ae68fef493e6bcdda924518a10e69c4a6d32869006",
+            "password_salt":"c".repeat(32),
+            "password_hash":"5b3caa88d27508c4ee13be5a3609a11b290cbdcc13331f04771030b4e2488b80",
+            "path":"test", "is_dir":false, "created_at":1, "downloads":0, "allow_zip":false
+        }]});
+        let path = dir.path().join("shares.json");
+        std::fs::write(&path, serde_json::to_vec(&file)?)?;
+        let store = ShareStore::open(dir.path())?;
+        let grant = store.authorize(&token, Some("test")).await?;
+        assert_eq!(store.consume(&grant)?.downloads, 1);
+        assert!(store.revoke("old")?);
+        assert_eq!(store.consume(&grant).unwrap_err(), ShareError::NotFound);
+
+        file["shares"][0]["password_salt"] = serde_json::Value::Null;
+        std::fs::write(&path, serde_json::to_vec(&file)?)?;
+        let store = ShareStore::open(dir.path())?;
+        assert_eq!(store.authorize(&token, None).await.err(), Some(ShareError::WrongPassword));
         Ok(())
     }
 

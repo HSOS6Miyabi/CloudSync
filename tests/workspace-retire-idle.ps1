@@ -3,6 +3,7 @@
 # Exit 77 means the production idle gate blocked the test. Retain the private
 # synthetic fixture for inspection on all outcomes. Never stop another process.
 param([Parameter(Mandatory)][string]$Cli, [switch]$VerifyRenameOnly, [switch]$VerifyUnstarted, [switch]$VerifyUnstartedRegistration)
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -51,7 +52,7 @@ function Invoke-FixtureCli([string[]]$Arguments, [hashtable]$ExtraEnv = $null) {
                 $outBytes=$outFile.Length; $errBytes=$errFile.Length
                 $outFile.Dispose(); $errFile.Dispose()
                 $code=$child.ExitCode
-                $terminal=@{ pid=$child.Id; birthUtc=$started.birthUtc; exitCode=$code; observedUtc=[DateTime]::UtcNow.ToString('o'); stdoutSha256=(Get-FileHash -LiteralPath $outPath).Hash; stderrSha256=(Get-FileHash -LiteralPath $errPath).Hash; stdoutBytes=$outBytes; stderrBytes=$errBytes }
+                $terminal=@{ pid=$child.Id; birthUtc=$started.birthUtc; exitCode=$code; observedUtc=[DateTime]::UtcNow.ToString('o'); stdoutBlake3=(Get-InstallerBlake3 -Path $outPath); stderrBlake3=(Get-InstallerBlake3 -Path $errPath); stdoutBytes=$outBytes; stderrBytes=$errBytes }
                 [IO.File]::WriteAllText("$stem.terminal.json",($terminal | ConvertTo-Json -Compress))
                 $utf8=[Text.UTF8Encoding]::new($false,$true)
                 return @{ Code=$code; Out=[IO.File]::ReadAllText($outPath,$utf8); Err=[IO.File]::ReadAllText($errPath,$utf8) }
@@ -69,7 +70,7 @@ function Assert-FixtureStatus([string]$Expected) {
 
 function Assert-FixturePreserved {
     foreach ($path in $hashes.Keys) {
-        if ((Get-FileHash -LiteralPath $path).Hash -ne $hashes[$path]) { throw 'changed' }
+        if ((Get-InstallerBlake3 -Path $path) -ne $hashes[$path]) { throw 'changed' }
     }
 }
 
@@ -103,7 +104,7 @@ try {
     $peerFile = Join-Path $peer 'files/proof.txt'
     $index = Join-Path $state 'direct.db'
     [IO.File]::WriteAllText($localFile,'Synthetic Direct retirement proof')
-    $digest = (Get-FileHash -LiteralPath $localFile).Hash
+    $digest = (Get-InstallerBlake3 -Path $localFile)
 
     if ($VerifyUnstarted -or $VerifyUnstartedRegistration) {
         if ($VerifyRenameOnly) { throw 'select one fixture mode' }
@@ -179,14 +180,14 @@ try {
         $detach = Invoke-FixtureCli @('detach','--desktop-profile',$id,'--root',$root)
         if ($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK') { throw 'detach' }
         Assert-UnstartedActive $false
-        $original = (Get-FileHash -LiteralPath $record).Hash
+        $original = (Get-InstallerBlake3 -Path $record)
 
         $stage = 'unstarted-retire'
         $retire = Invoke-FixtureCli @('workspace-retire','--profile',$id,'--root',$root,'--state',$state)
         if ($retire.Code -ne 0) {
             if ($retire.Err -notmatch 'agent or drive helper is active' -or $retire.Err -notmatch '0x800700AA') { throw 'retire' }
             Assert-UnstartedActive $false
-            if ((Get-FileHash -LiteralPath $record).Hash -ne $original) { throw 'registration' }
+            if ((Get-InstallerBlake3 -Path $record) -ne $original) { throw 'registration' }
             Write-Output 'SKIP unstarted retirement busy; active detached registration and local file preserved'
             exit 77
         }
@@ -212,9 +213,9 @@ try {
     if ((Invoke-FixtureCli ($direct + '--initialize')).Code -ne 0) { throw 'sync' }
     Assert-FixtureStatus 'active'
     $record = Join-Path $app "CloudSync/Workspaces/$id.json"
-    $original = (Get-FileHash -LiteralPath $record).Hash
+    $original = (Get-InstallerBlake3 -Path $record)
     if ((Get-Item -LiteralPath $index).Length -le 0) { throw 'index' }
-    $hashes = @{ $localFile = $digest; $peerFile = $digest; $index = (Get-FileHash -LiteralPath $index).Hash }
+    $hashes = @{ $localFile = $digest; $peerFile = $digest; $index = (Get-InstallerBlake3 -Path $index) }
     Assert-FixturePreserved
 
     if ($VerifyRenameOnly) {
@@ -277,7 +278,7 @@ try {
         if ($retire.Err -notmatch 'agent or drive helper is active' -or $retire.Err -notmatch '0x800700AA') { throw 'retire' }
         Assert-FixtureStatus 'active'
         Assert-FixturePreserved
-        if ((Get-FileHash -LiteralPath $record).Hash -ne $original) { throw 'registration' }
+        if ((Get-InstallerBlake3 -Path $record) -ne $original) { throw 'registration' }
         Write-Output 'SKIP workspace-retire-idle busy; active registration and data preserved'
         exit 77
     }

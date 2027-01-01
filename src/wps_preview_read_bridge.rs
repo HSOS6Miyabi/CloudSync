@@ -204,7 +204,7 @@ pub(crate) fn read_explicit_wps_managed_preview(
 #[cfg(test)]
 mod tests{
     use super::*;
-    use sha1::{Digest,Sha1};
+    use protocol_digest::{Digest,Sha1};
     struct Fake {
         current:RefCell<Option<VerifiedWpsPreviewGrant>>,sealed:Vec<u8>,record_range:Vec<u8>,
         manifests:Cell<usize>,ranges:Cell<usize>,fail_range:bool,corrupt_range:bool,
@@ -225,7 +225,7 @@ mod tests{
     }
     fn expected(file:i64,name:&str,bytes:&[u8])->ExpectedRawObjectV2{
         ExpectedRawObjectV2{userid:9,companyid:0,is_company_account:false,group:7,parent:6,file,
-            version:3,name:name.into(),stored_bytes:bytes.len() as u64,stored_sha1:format!("{:x}",Sha1::digest(bytes))}
+            version:3,name:name.into(),stored_bytes:bytes.len() as u64,stored_sha1: ::hex::encode(Sha1::digest(bytes))}
     }
     #[test]
     fn wps_managed_preview_explicit_host_read_requires_current_item_and_real_image()->Result<()>{

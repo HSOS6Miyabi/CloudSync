@@ -40,7 +40,6 @@ use crate::remote_store::Store;
 use crate::repository_key_codec::{pack_binding, DataPackKeySuite, PublicParameters};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -72,12 +71,6 @@ const STREAM_IO_BUF: usize = 64 * 1024;
 
 fn hash_b3(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
-}
-
-fn hash_sha256(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -583,7 +576,6 @@ pub struct CommittedRouteRecord {
     pub source_identity_digest: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub wire_bytes: u64,
     pub selection_revision: u64,
     pub policy_revision: u64,
@@ -621,7 +613,6 @@ pub struct PreparedPackMember {
     pub source_identity_digest: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub wire_bytes: u64,
     pub held_source_path: PathBuf,
 }
@@ -648,7 +639,6 @@ pub struct PreparedSplitCandidate {
     pub source_identity_digest: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub wire_bytes: u64,
     pub format: Format,
     pub encrypted: bool,
@@ -701,7 +691,7 @@ pub enum SplitFileCommitOutcome {
     },
 }
 
-/// Verified cold-read receipt proving plaintext SHA-256 and BLAKE3 match the
+/// Verified cold-read receipt proving plaintext BLAKE3 matches the
 /// committed record without touching ordinary Raw `files/...` objects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColdReadVerificationReceipt {
@@ -710,7 +700,6 @@ pub struct ColdReadVerificationReceipt {
     pub generation: u64,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub range_206_count: usize,
     pub output_path: String,
 }
@@ -721,7 +710,7 @@ pub enum FileRouteOutcome {
     AlreadyCommitted {
         relative_path: String,
         layout: String,
-        logical_sha256: String,
+        logical_blake3: String,
     },
     Packed {
         relative_path: String,
@@ -730,7 +719,7 @@ pub enum FileRouteOutcome {
         pack_id: String,
         logical_bytes: u64,
         wire_bytes: u64,
-        logical_sha256: String,
+        logical_blake3: String,
         peer_count: usize,
     },
     Split {
@@ -739,7 +728,7 @@ pub enum FileRouteOutcome {
         data_parts_count: usize,
         logical_bytes: u64,
         wire_bytes: u64,
-        logical_sha256: String,
+        logical_blake3: String,
     },
     Held {
         relative_path: String,
@@ -870,7 +859,7 @@ fn catalog_record_bound(
         relative_path: relative.into(), canonical_path: canonical.into(),
         directory_id: directory_id.into(), logical_id: logical_id.into(),
         source_identity_digest: source_identity.into(), logical_bytes: u64::MAX,
-        logical_blake3: hex.clone(), logical_sha256: hex, wire_bytes: u64::MAX,
+        logical_blake3: hex, wire_bytes: u64::MAX,
         selection_revision: u64::MAX, policy_revision: u64::MAX, split_revision: u64::MAX,
         layout,
     });
@@ -1250,8 +1239,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             })?;
             ensure!(
                 bytes.len() as u64 == m.logical_bytes
-                    && hash_b3(&bytes) == m.logical_blake3
-                    && hash_sha256(&bytes) == m.logical_sha256,
+                    && hash_b3(&bytes) == m.logical_blake3,
                 "held source drifted before Pack publication: {}",
                 m.relative_path
             );
@@ -1338,7 +1326,6 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                             source_identity_digest: m.source_identity_digest.clone(),
                             logical_bytes: m.logical_bytes,
                             logical_blake3: m.logical_blake3.clone(),
-                            logical_sha256: m.logical_sha256.clone(),
                             wire_bytes: m.wire_bytes,
                             selection_revision: owner.selection_revision,
                             policy_revision: owner.policy_revision,
@@ -1481,8 +1468,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 SplitPublishOutcome::Committed(receipt) => {
                     ensure!(
                         receipt.logical_bytes == file.logical_bytes
-                            && receipt.logical_blake3 == file.logical_blake3
-                            && receipt.logical_sha256 == file.logical_sha256,
+                            && receipt.logical_blake3 == file.logical_blake3,
                         "Split V4 committed digest differed from held source: {}",
                         file.relative_path
                     );
@@ -1494,7 +1480,6 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                         source_identity_digest: file.source_identity_digest.clone(),
                         logical_bytes: receipt.logical_bytes,
                         logical_blake3: receipt.logical_blake3,
-                        logical_sha256: receipt.logical_sha256,
                         wire_bytes: receipt.wire_bytes,
                         selection_revision: owner.selection_revision,
                         policy_revision: owner.policy_revision,
@@ -1571,12 +1556,10 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     logical_id,
                     &codec,
                 )?;
-                let got_b3 = hash_b3(&cold.plaintext);
-                let got_sha256 = hash_sha256(&cold.plaintext);
+                let got_b3 = cold.logical_blake3;
                 ensure!(
                     cold.plaintext.len() as u64 == record.logical_bytes
-                        && got_b3 == record.logical_blake3
-                        && got_sha256 == record.logical_sha256,
+                        && got_b3 == record.logical_blake3,
                     "Data Pack cold-read digest mismatch for {}",
                     record.relative_path
                 );
@@ -1587,7 +1570,6 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     generation: *generation,
                     logical_bytes: record.logical_bytes,
                     logical_blake3: got_b3,
-                    logical_sha256: got_sha256,
                     range_206_count: 1,
                     output_path: output_path.to_string_lossy().into_owned(),
                 })
@@ -1643,8 +1625,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                     )?;
                     ensure!(
                         import_receipt.logical_bytes == record.logical_bytes
-                            && import_receipt.logical_blake3 == record.logical_blake3
-                            && import_receipt.logical_sha256 == record.logical_sha256,
+                            && import_receipt.logical_blake3 == record.logical_blake3,
                         "Split V4 cold-read digest mismatch for {}",
                         record.relative_path
                     );
@@ -1654,7 +1635,6 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                         generation: *generation,
                         logical_bytes: import_receipt.logical_bytes,
                         logical_blake3: import_receipt.logical_blake3,
-                        logical_sha256: import_receipt.logical_sha256,
                         range_206_count: range_receipts.len(),
                         output_path: output_path.to_string_lossy().into_owned(),
                     })
@@ -1678,7 +1658,6 @@ struct HeldLocalSource {
     source_identity_digest: String,
     logical_bytes: u64,
     logical_blake3: String,
-    logical_sha256: String,
     held_stage_path: PathBuf,
     /// Keeps the original local source handle open with `FILE_SHARE_READ` on
     /// Windows so concurrent writers cannot mutate it while we route/publish.
@@ -1826,7 +1805,6 @@ fn hold_and_stage_local_source(
         .open(&held_stage_path)?;
 
     let mut b3 = blake3::Hasher::new();
-    let mut sha = Sha256::new();
     let mut buf = vec![0u8; STREAM_IO_BUF];
     let mut total = 0u64;
     loop {
@@ -1845,7 +1823,6 @@ fn hold_and_stage_local_source(
             .context("source size overflow")?;
         ensure!(total <= max_logical_bytes, "source grew past max_logical_bytes");
         b3.update(&buf[..n]);
-        sha.update(&buf[..n]);
         staged.write_all(&buf[..n])?;
     }
     staged.sync_all()?;
@@ -1871,7 +1848,6 @@ fn hold_and_stage_local_source(
     );
 
     let logical_blake3 = b3.finalize().to_hex().to_string();
-    let logical_sha256 = format!("{:x}", sha.finalize());
     let source_identity_digest = hash_b3(
         format!("{phys_id_before}\0{canonical_path}\0{total}\0{logical_blake3}").as_bytes(),
     );
@@ -1890,7 +1866,6 @@ fn hold_and_stage_local_source(
         source_identity_digest,
         logical_bytes: total,
         logical_blake3,
-        logical_sha256,
         held_stage_path,
         _source_guard: source_file,
     })
@@ -2398,7 +2373,7 @@ pub fn execute_opted_in_direct_s3_pass(
                     outcomes.push(FileRouteOutcome::AlreadyCommitted {
                         relative_path: rel_path.clone(),
                         layout: layout_label.into(),
-                        logical_sha256: existing.logical_sha256,
+                        logical_blake3: existing.logical_blake3,
                     });
                     continue;
                 }
@@ -2440,7 +2415,7 @@ pub fn execute_opted_in_direct_s3_pass(
                 outcomes.push(FileRouteOutcome::AlreadyCommitted {
                     relative_path: held.relative_path,
                     layout: layout_label.into(),
-                    logical_sha256: existing.logical_sha256,
+                    logical_blake3: existing.logical_blake3,
                 });
                 continue;
             }
@@ -2614,7 +2589,6 @@ pub fn execute_opted_in_direct_s3_pass(
                         source_identity_digest: item.held.source_identity_digest.clone(),
                         logical_bytes: item.held.logical_bytes,
                         logical_blake3: item.held.logical_blake3.clone(),
-                        logical_sha256: item.held.logical_sha256.clone(),
                         wire_bytes: obs.wire_bytes,
                         format: obs.format,
                         encrypted: obs.encrypted,
@@ -2658,7 +2632,7 @@ pub fn execute_opted_in_direct_s3_pass(
                                 data_parts_count,
                                 logical_bytes: record.logical_bytes,
                                 wire_bytes: record.wire_bytes,
-                                logical_sha256: record.logical_sha256,
+                                logical_blake3: record.logical_blake3,
                             });
                         }
                         SplitFileCommitOutcome::ConflictHold { reason, .. }
@@ -2724,7 +2698,6 @@ pub fn execute_opted_in_direct_s3_pass(
                             source_identity_digest: peer.held.source_identity_digest.clone(),
                             logical_bytes: peer.held.logical_bytes,
                             logical_blake3: peer.held.logical_blake3.clone(),
-                            logical_sha256: peer.held.logical_sha256.clone(),
                             wire_bytes: p_obs.wire_bytes,
                             held_source_path: peer.held.held_stage_path.clone(),
                         });
@@ -2773,7 +2746,7 @@ pub fn execute_opted_in_direct_s3_pass(
                                     pack_id,
                                     logical_bytes: rec.logical_bytes,
                                     wire_bytes: rec.wire_bytes,
-                                    logical_sha256: rec.logical_sha256,
+                                    logical_blake3: rec.logical_blake3,
                                     peer_count,
                                 });
                             }

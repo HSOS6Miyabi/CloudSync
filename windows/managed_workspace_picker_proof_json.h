@@ -52,7 +52,7 @@ inline std::optional<ProofRequest> make_preview(ProofSession const& session){
         wire::Json selection;selection.Insert(L"mode",wire::Value::CreateStringValue(L"only"));selection.Insert(L"value",roots);
         wire::Json draft;draft.Insert(L"context",wire::encode_context(*session.context()));draft.Insert(L"selection",selection);
         ProofRequest r;r.operation=Operation::Preview;r.context=session.context();r.choices=session.selected();r.expectedRoots=std::move(*expected);r.stdinJson=winrt::to_string(draft.Stringify());
-        auto hash=sha256(r.stdinJson);if(!hash)return std::nullopt;r.submittedSha256=std::move(*hash);
+        r.body=submitted_body(r.stdinJson);
         if(!exact_submitted_draft(r))return std::nullopt;return r;
     }catch(...){return std::nullopt;}
 }
@@ -63,7 +63,7 @@ inline std::optional<ProofPreview> parse_preview(std::string_view raw,ProofReque
         auto preview=envelope.GetNamedObject(L"preview"),proof=envelope.GetNamedObject(L"proof");wire::fields(preview,6);wire::fields(proof,3);
         ProofPreview p;p.preview.context=wire::parse_context(preview.GetNamedObject(L"context"));
         if(wire::parse_context(proof.GetNamedObject(L"context"))!=p.preview.context)return std::nullopt;
-        p.submittedSha256=winrt::to_string(proof.GetNamedString(L"submitted_sha256"));
+        p.submittedBlake3=winrt::to_string(proof.GetNamedString(L"submitted_blake3"));
         p.preview.files=wire::parse_presence(preview.GetNamedObject(L"files"));p.preview.explicitDirectories=wire::parse_presence(preview.GetNamedObject(L"explicit_directories"));
         p.preview.selectionCommit=preview.GetNamedBoolean(L"selection_commit");p.preview.syncedOrDeleted=preview.GetNamedBoolean(L"synced_or_deleted");
         auto nested=only_roots(preview.GetNamedObject(L"selection"),max_input);auto canonical=only_roots(proof.GetNamedObject(L"canonical_selection"),max_input);

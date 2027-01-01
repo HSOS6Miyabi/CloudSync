@@ -3,6 +3,7 @@ param([Parameter(Mandatory=$true)][string]$InstallDirectory,
       [Parameter(Mandatory=$true)][ValidateSet('x64','arm64')][string]$Architecture,
       [switch]$Preflight,[switch]$Remove,[switch]$Existing)
 $ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if(-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Machine install requires administrator'}
 if($Preflight -or $Remove){
@@ -124,16 +125,6 @@ function Assert-Shape([string]$Key,[string[]]$Values,[string[]]$Children){
   $k=$machine.OpenSubKey($Key,$false);if(-not $k){return}
   try{if($Preflight -and (-not $Existing -or $finalizerResidue)){throw "Machine COM/verb key already exists; clean install refuses unknown previous ownership"};foreach($v in $k.GetValueNames()){if($Values -notcontains $v){throw 'Unknown machine COM/verb value'}};foreach($c in $k.GetSubKeyNames()){if($Children -notcontains $c){throw 'Unknown machine COM/verb child'}}}finally{$k.Dispose()}
 }
-# Installer Windows PowerShell may not resolve Get-FileHash. Use the same
-# literal read-only file stream and SHA256 bytes, never retry or import a module.
-function Get-MachineShellFileSha256([string]$Path){
-  $stream=[IO.File]::OpenRead($Path)
-  try {
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
-    finally { $sha.Dispose() }
-  } finally { $stream.Dispose() }
-}
 function Assert-Owned([string]$Value,[string]$Name){
   if(-not $Value){return}
   $full=[IO.Path]::GetFullPath($Value);$parent=[IO.Path]::GetDirectoryName($full);$gen=[IO.Path]::GetFileName($parent)
@@ -141,11 +132,12 @@ function Assert-Owned([string]$Value,[string]$Name){
   Assert-MachineProtected $parent $false;Assert-MachineProtected $full $false
   $manifest=Join-Path $parent 'shell-generation.manifest'
   Assert-MachineProtected $manifest $false
-  if((Get-Item -LiteralPath $manifest).Length-gt65536 -or (Get-MachineShellFileSha256 $manifest)-ne$gen){throw 'Existing owned generation manifest differs'}
+  $legacy=Test-LegacyGeneration $manifest
+  if((Get-Item -LiteralPath $manifest).Length-gt65536 -or (Get-OwnedGenerationHash $manifest $legacy)-ne$gen){throw 'Existing owned generation manifest differs'}
   $rows=@([IO.File]::ReadAllLines($manifest)|Where-Object{$_.Split([char]9)[0] -ceq $Name})
   if($rows.Count-ne1){throw 'Existing registered DLL manifest row absent'}
   $parts=$rows[0].Split([char]9)
-  if($parts.Count-ne4 -or $parts[1] -cne $Name -or $parts[2] -notmatch '^[1-9][0-9]{0,8}$' -or $parts[3] -cnotmatch '^[0-9a-f]{64}$' -or (Get-Item -LiteralPath $full).Length-ne[long]$parts[2] -or (Get-MachineShellFileSha256 $full)-ne$parts[3]){throw 'Existing registered DLL bytes differ'}
+  if($parts.Count-ne4 -or $parts[1] -cne $Name -or $parts[2] -notmatch '^[1-9][0-9]{0,8}$' -or $parts[3] -cnotmatch '^[0-9a-f]{64}$' -or (Get-Item -LiteralPath $full).Length-ne[long]$parts[2] -or (Get-OwnedGenerationHash $full $legacy)-ne$parts[3]){throw 'Existing registered DLL bytes differ'}
   if($Remove -and $full -ine (Join-Path $dir $Name)){throw 'Another machine generation is registered'}
 }
 function Set-Value([string]$Key,[string]$Name,$Value,[Microsoft.Win32.RegistryValueKind]$Kind){
@@ -162,8 +154,9 @@ try{
   }
   foreach($type in $rootVerb.Types){
     $key="$classes\$type\shell\$($rootVerb.Key)"
-    Assert-Shape $key @('ExplorerCommandHandler') @()
+    Assert-Shape $key @('ExplorerCommandHandler','MultiSelectModel') @()
     $current=Get-Value $key 'ExplorerCommandHandler';if($current -and $current -ine $rootId){throw 'Unknown machine verb'}
+    $msm=Get-Value $key 'MultiSelectModel';if($msm -and $msm -ine 'Player'){throw 'Unknown machine MultiSelectModel'}
   }
   foreach($v in $legacyVerbs){
     $id='{'+$v.Id+'}'
@@ -205,7 +198,10 @@ try{
     Set-Value $inproc 'ThreadingModel' 'Apartment' String
   }
   foreach($v in $legacyVerbs){foreach($type in $v.Types){$machine.DeleteSubKeyTree("$classes\$type\shell\CloudSync.$($v.Name)",$false)}}
-  foreach($type in $rootVerb.Types){Set-Value "$classes\$type\shell\$($rootVerb.Key)" 'ExplorerCommandHandler' $rootId String}
+  foreach($type in $rootVerb.Types){
+    Set-Value "$classes\$type\shell\$($rootVerb.Key)" 'ExplorerCommandHandler' $rootId String
+    Set-Value "$classes\$type\shell\$($rootVerb.Key)" 'MultiSelectModel' 'Player' String
+  }
   Set-Value "$classes\CLSID\$thumb" '' 'CloudSync Cloud Thumbnail Provider' String
   Set-Value "$classes\CLSID\$thumb" 'DisableProcessIsolation' 1 DWord
   Set-Value "$classes\CLSID\$thumb\InprocServer32" '' (Join-Path $dir 'CloudSyncThumbnail.dll') String

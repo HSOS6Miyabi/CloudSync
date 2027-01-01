@@ -2,11 +2,92 @@
 // paths never enter a mutation command or notification activation argument.
 sync_recovery::MissingPages missingPages;
 sync_recovery::MissingPrompt missingPrompt;
+sync_recovery::LocalRetainedPages localRetainedPages;
+sync_recovery::LocalRetainedOffer localRetainedOffer;
+sync_recovery::MissingPrompt localRetainedPrompt;
+std::optional<uint64_t> reportedLocalRetained;
+Button settingsLocalRetainedButton{nullptr};
 bool recoveryLoginBusy=false;
 
 static bool is_retained_activity(std::wstring_view action) noexcept {
     return action==L"wps-retained-remote-dir"||action==L"wps-retained-remote-file"||
         action==L"retained-remote-dir"||action==L"retained-remote-file";
+}
+
+static bool is_local_retained_activity(std::wstring_view action) noexcept {
+    return action==L"retained-local-dir"||action==L"wps-retained-local-dir";
+}
+
+void clear_local_retained() {
+    localRetainedPages.clear();
+    localRetainedOffer.clear();
+    localRetainedPrompt.resolved();
+    reportedLocalRetained.reset();
+    affectedItems.localRetained.clear();
+}
+
+void read_local_retained_summary(Windows::Data::Json::JsonObject const& value) {
+    if(!value.HasKey(L"retained_local_directories"))return;
+    try{
+        auto count=value.GetNamedNumber(L"retained_local_directories");
+        if(!std::isfinite(count)||count<0||count>9007199254740991.0||std::floor(count)!=count)return;
+        reportedLocalRetained=static_cast<uint64_t>(count);
+    }catch(...){}
+}
+
+void read_local_retained_offer(Windows::Data::Json::JsonObject const& obj,bool final) {
+    localRetainedOffer.clear();
+    if(!child)return;
+    const auto p=obj.GetNamedObject(L"payload");
+    auto items=p.GetNamedArray(L"items");
+    const auto signal=std::wstring(p.GetNamedString(L"signal"));
+    if(!localRetainedPages.start(signal,p.GetNamedNumber(L"offset"),items.Size()))return;
+    for(auto const& entry:items){
+        auto o=entry.GetObject();
+        sync_recovery::LocalRetainedItem item;
+        item.path=o.GetNamedString(L"path");
+        item.blocked=o.GetNamedString(L"blocked",L"");
+        item.hasExcluded=o.GetNamedBoolean(L"has_excluded",false);
+        if(!localRetainedPages.add(std::move(item),o.GetNamedNumber(L"children",0)))return;
+    }
+    if(final){
+        localRetainedPages.finish(localRetainedOffer,signal,p.GetNamedNumber(L"count"),
+            std::wstring(p.GetNamedString(L"apply",L"")));
+    }
+}
+
+bool can_decide_local_retained() const {
+    return has_live_review_worker()&&localRetainedOffer.complete()&&
+        !connection_transition()&&!paused&&pauseTransition==PauseTransition::Idle&&
+        !freshRecoveryBusy&&!workspaceRetirementUncertain&&!workspaceRetiredConfirmed&&!wizardActive&&
+        !conflictDecisionBusy&&!recoveryLoginBusy&&!sync_protectively_held()&&!directMoveStartupHold&&
+        panelStatusTitle!=L"Disconnecting";
+}
+
+bool send_local_retained_decision(sync_recovery::LocalRetainedOffer const& offer,std::vector<uint8_t> const& mask) {
+    if(!can_decide_local_retained()||offer.token!=localRetainedOffer.token||offer.apply!=localRetainedOffer.apply||
+       offer.items!=localRetainedOffer.items||!sync_recovery::valid_signal(offer.apply)||
+       mask.empty()||mask.size()!=offer.count||persisted_pause_requested())return false;
+    auto name=L"Local\\CloudSync-LocalRetained-Selection-"+offer.apply;
+    auto eventName=L"Local\\CloudSync-LocalRetained-Apply-"+offer.apply;
+    HANDLE eventHandle=OpenEventW(EVENT_MODIFY_STATE,FALSE,eventName.c_str());
+    if(!eventHandle)return false;
+    HANDLE mapping=OpenFileMappingW(FILE_MAP_WRITE,FALSE,name.c_str());
+    bool sent=false;
+    if(mapping){
+        if(auto view=MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,mask.size())){
+            std::memcpy(view,mask.data(),mask.size());
+            sent=UnmapViewOfFile(view)&&SetEvent(eventHandle);
+        }
+        CloseHandle(mapping);
+    }
+    CloseHandle(eventHandle);
+    if(sent){
+        localRetainedPrompt.resolved();
+        localRetainedOffer.clear();
+        reportedLocalRetained.reset();
+    }
+    return sent;
 }
 
 void invalidate_missing_decision() {
@@ -63,7 +144,10 @@ sync_recovery::Fix current_recovery_fix() const {
     c.protectedHold=sync_protectively_held()||directMoveStartupHold;
     c.hasMissing=restoreOffer.matches(affectedItems.missing)&&
         ((retainedRemoteDirectories&&restoreOffer.count==*retainedRemoteDirectories)||
+        currentSyncIssue==sync_recovery::Issue::LocalRetained||
         (c.wps&&(currentSyncIssue==sync_recovery::Issue::Upload||currentSyncIssue==sync_recovery::Issue::UploadMetadata)));
+    c.hasLocalRetained=can_decide_local_retained();
+    c.hasPendingUploads=!affectedItems.uploads.empty();
     c.hasCopies=!affectedItems.conflicts.empty()&&panelStatusState==state_conflict;
     c.pendingVisible=conflictDecisionCard&&conflictDecisionCard.Visibility()==Visibility::Visible;
     c.loginSupported=(selected==3||is_drive_mode(selected))&&selected==mode()&&!storageTestBusy&&!storageEditorOpen&&!wpsSetup;
@@ -73,7 +157,8 @@ sync_recovery::Fix current_recovery_fix() const {
 
 bool can_decide_missing() const {
     auto fix=current_recovery_fix();
-    return fix==sync_recovery::Fix::Restore||(fix==sync_recovery::Fix::Verify&&restoreOffer.matches(affectedItems.missing));
+    return fix==sync_recovery::Fix::Restore||
+        ((fix==sync_recovery::Fix::Verify||fix==sync_recovery::Fix::LocalRetained)&&restoreOffer.matches(affectedItems.missing));
 }
 
 void notify_missing_decision() {
@@ -99,31 +184,58 @@ void poll_missing_decision(){
 // One group for all recovery actions. Use the available width of the InfoBar,
 // not the current width of a previously stacked row, to avoid layout loops.
 Grid recoveryActions{nullptr};
+bool recoveryBarHasAccent=false;
+void refresh_sync_page_now_accent(){
+    if(!syncPageNow)return;
+    const bool hasCardAccent=conflictDecisionCard&&conflictDecisionCard.Visibility()==Visibility::Visible;
+    if(recoveryBarHasAccent||hasCardAccent){
+        syncPageNow.ClearValue(FrameworkElement::StyleProperty());
+        syncPageNow.ClearValue(Control::BackgroundProperty());
+        syncPageNow.ClearValue(Control::ForegroundProperty());
+    }else{
+        apply_accent_button(syncPageNow);
+    }
+}
 void layout_recovery_actions(){
     if(!recoveryActions||!settingsStatusInfoBar||!settingsDetailsButton)return;
+    const auto activeFix=current_recovery_fix();
+    const bool repairIsGeneric=sync_recovery::is_generic_fallback(activeFix);
     std::vector<Button> buttons;
-    for(auto const& b:{settingsRepairButton,settingsMissingButton,settingsFileConflictButton,settingsDetailsButton})
+    auto push=[&](Button const& b){
         if(b&&b.Visibility()==Visibility::Visible)buttons.push_back(b);
+    };
+    // Concrete disposal actions always precede generic fallback actions so
+    // the accented primary button highlights the real decision, not Retry.
+    if(!repairIsGeneric)push(settingsRepairButton);
+    push(settingsLocalRetainedButton);
+    push(settingsMissingButton);
+    push(settingsFileConflictButton);
+    if(repairIsGeneric)push(settingsRepairButton);
+    push(settingsDetailsButton);
     if(buttons.empty()){
         recoveryActions.Visibility(Visibility::Collapsed);
+        recoveryBarHasAccent=false;
+        refresh_sync_page_now_accent();
         return;
     }
     recoveryActions.Visibility(Visibility::Visible);
     const double available=(std::max)(0.0,settingsStatusInfoBar.ActualWidth()-88.0);
     unsigned columns=1;
-    if(available>=320.0)columns=2;
-    if(available>=480.0)columns=3;
+    if(available>=340.0)columns=2;
+    if(available>=560.0)columns=3;
     columns=(std::min)(columns,static_cast<unsigned>(buttons.size()));
-    recoveryActions.MaxWidth(columns*196.0);
+    recoveryActions.ClearValue(FrameworkElement::MaxWidthProperty());
     const auto rows=(buttons.size()+columns-1)/columns;
     if(recoveryActions.ColumnDefinitions().Size()!=columns||recoveryActions.RowDefinitions().Size()!=rows){
         recoveryActions.ColumnDefinitions().Clear();
         recoveryActions.RowDefinitions().Clear();
-        for(unsigned c=0;c<columns;++c)col_def(recoveryActions,GridUnitType::Star);
+        for(unsigned c=0;c<columns;++c)col_def(recoveryActions,GridUnitType::Auto);
         for(size_t r=0;r<rows;++r)row_def(recoveryActions,GridUnitType::Auto);
     }
+    const bool hasAccentedRecovery=buttons[0]!=settingsDetailsButton;
     for(unsigned i=0;i<buttons.size();++i){
-        if(!i&&buttons[i]!=settingsDetailsButton)apply_accent_button(buttons[i]);
+        buttons[i].HorizontalAlignment(HorizontalAlignment::Left);
+        if(!i&&hasAccentedRecovery)apply_accent_button(buttons[i]);
         else if(buttons[i]!=settingsDetailsButton){
             buttons[i].ClearValue(FrameworkElement::StyleProperty());
             buttons[i].ClearValue(Control::BackgroundProperty());
@@ -132,6 +244,8 @@ void layout_recovery_actions(){
         Grid::SetRow(buttons[i],i/columns);
         Grid::SetColumn(buttons[i],i%columns);
     }
+    recoveryBarHasAccent=hasAccentedRecovery;
+    refresh_sync_page_now_accent();
 }
 
 void refresh_recovery_button() {
@@ -148,21 +262,31 @@ void refresh_recovery_button() {
         }
         settingsFileConflictButton.Visibility(ready?Visibility::Visible:Visibility::Collapsed);
     }
+    const bool localRetainedReady=can_decide_local_retained();
+    if(settingsLocalRetainedButton){
+        if(localRetainedReady){
+            auto n=std::to_wstring(localRetainedOffer.count);
+            set_button_label(settingsLocalRetainedButton,hstring(localRetainedOffer.count>1?
+                (ui::chinese()?L"处理保留目录（"+n+L"）…":L"Retained folders ("+n+L")…"):
+                (ui::chinese()?L"处理保留目录…":L"Resolve retained folder…")));
+        }
+        settingsLocalRetainedButton.Visibility(localRetainedReady?Visibility::Visible:Visibility::Collapsed);
+    }
     const auto fix=current_recovery_fix();
     const bool decision=can_decide_missing();
     if(settingsMissingButton){
         if(decision){
             auto count=std::to_wstring(restoreOffer.count);
-            auto label=(fix==sync_recovery::Fix::Verify||can_review_files())?
+            auto label=(fix==sync_recovery::Fix::Verify||fix==sync_recovery::Fix::LocalRetained||can_review_files())?
                 (ui::chinese()?L"处理缺失项（"+count+L"）":L"Missing items ("+count+L")"):
                 restoreOffer.decision_label(ui::chinese());
             set_button_label(settingsMissingButton,hstring(label));
         }
         settingsMissingButton.Visibility(decision?Visibility::Visible:Visibility::Collapsed);
     }
-    if(settingsDetailsButton)settingsDetailsButton.Visibility((decision||can_review_files())&&fix!=sync_recovery::Fix::Verify?
+    if(settingsDetailsButton)settingsDetailsButton.Visibility((decision||can_review_files()||localRetainedReady)&&fix!=sync_recovery::Fix::Verify?
         Visibility::Collapsed:Visibility::Visible);
-    if(fix==sync_recovery::Fix::None||fix==sync_recovery::Fix::Restore){
+    if(fix==sync_recovery::Fix::None||fix==sync_recovery::Fix::Restore||fix==sync_recovery::Fix::LocalRetained){
         settingsRepairButton.Visibility(Visibility::Collapsed);
         layout_recovery_actions();
         return;
@@ -360,12 +484,12 @@ winrt::fire_and_forget review_missing_decision(){
                 if(!offer.apply.empty()&&offer.items[i].can_remove())++eligible;
             }
             if(allowDelete){
-                if(many)dialog.PrimaryButtonText(hstring(zh?L"同步删除 "+std::to_wstring(eligible)+L" 项":L"Delete "+std::to_wstring(eligible)));
-                else dialog.PrimaryButtonText(hstring(zh?L"是，同步删除":L"Yes, delete"));
+                if(many)dialog.PrimaryButtonText(hstring(zh?L"删除 "+std::to_wstring(eligible)+L" 项":L"Delete "+std::to_wstring(eligible)));
+                else dialog.PrimaryButtonText(hstring(zh?L"确认删除":L"Yes, delete"));
                 dialog.IsPrimaryButtonEnabled(eligible>0);
             }
             if(many)dialog.SecondaryButtonText(hstring(zh?L"恢复 "+std::to_wstring(selected)+L" 项":L"Restore "+std::to_wstring(selected)));
-            else dialog.SecondaryButtonText(hstring(zh?L"没有，恢复":L"No, restore"));
+            else dialog.SecondaryButtonText(hstring(zh?L"恢复此项":L"No, restore"));
             dialog.IsSecondaryButtonEnabled(selected&&(!offer.apply.empty()||(!offer.uploads&&selected==offer.count)));
             auto summary=zh?L"已选 "+std::to_wstring(selected)+L" / "+std::to_wstring(offer.count)+L" 项":
                 std::to_wstring(selected)+L" of "+std::to_wstring(offer.count)+L" selected";
@@ -388,9 +512,13 @@ winrt::fire_and_forget review_missing_decision(){
 }
 
 void handle_missing_notification(cs_notice::Action action) {
-    if(quitting||rebuilding||modalDialogOpen)return;
+    if(quitting||rebuilding)return;
+    if(modalDialogOpen){show_settings(0);return;}
     const auto signal=missingPrompt.shown;
-    if(signal.empty()||signal!=restoreOffer.token||!can_decide_missing())return;
+    if(signal.empty()||signal!=restoreOffer.token||!can_decide_missing()){
+        open_notification_review_surface(action,true);
+        return;
+    }
     if(action==cs_notice::Action::review){
         show_settings(0);
         if(signal==restoreOffer.token)review_missing_decision();
@@ -439,6 +567,128 @@ void show_verifying_uploads(){
         ui::chinese()?L"正在核对云端版本，必要时会下载文件进行比对。":
             L"Checking the cloud version and downloading a copy for comparison if needed.",true,state_syncing);
 }
+winrt::fire_and_forget review_local_retained_decision(){
+    if(quitting||rebuilding||modalDialogOpen||!settings||!can_decide_local_retained())co_return;
+    ModalDialogGuard modal{modalDialogOpen};
+    if(!modal)co_return;
+    auto lifetime=get_strong();
+    try{
+        const auto profile=profileId;
+        const auto agent=child;
+        const auto offer=localRetainedOffer;
+        const bool zh=ui::chinese(),many=offer.count>1;
+        auto owner=settings.Content().try_as<FrameworkElement>();
+        if(!owner||!owner.XamlRoot()||offer.items.empty())co_return;
+        auto dialog=ContentDialog();
+        dialog.XamlRoot(owner.XamlRoot());
+        dialog.RequestedTheme(owner.ActualTheme());
+        dialog.Title(box_value(hstring(offer.question(zh))));
+        dialog.PrimaryButtonText(hstring(zh?L"应用所选处理":L"Apply choice"));
+        dialog.CloseButtonText(hstring(zh?L"稍后决定":L"Decide later"));
+        dialog.DefaultButton(ContentDialogButton::Primary);
+        auto body=StackPanel();body.Spacing(12);
+        auto help=raw_text(hstring(offer.description(zh)),14);
+        help.LineHeight(21);body.Children().Append(help);
+        auto actionBox=ComboBox();
+        actionBox.HorizontalAlignment(HorizontalAlignment::Stretch);
+        actionBox.Header(box_value(hstring(zh?L"处理方式":L"Action")));
+        Automation::AutomationProperties::SetAutomationId(actionBox,L"LocalRetainedAction");
+        actionBox.Items().Append(box_value(hstring(zh?L"保留本地并重新上传":L"Keep locally and re-upload")));
+        actionBox.Items().Append(box_value(hstring(zh?L"仅保留本地（加入排除）":L"Keep locally and exclude from sync")));
+        actionBox.Items().Append(box_value(hstring(zh?L"移至系统回收站":L"Move to Recycle Bin")));
+        actionBox.SelectedIndex(0);
+        body.Children().Append(actionBox);
+        auto choices=ListView();
+        choices.SelectionMode(many?ListViewSelectionMode::Multiple:ListViewSelectionMode::None);
+        choices.IsMultiSelectCheckBoxEnabled(many);
+        choices.MaxHeight((std::clamp)(owner.ActualHeight()-390.0,136.0,304.0));
+        Automation::AutomationProperties::SetAutomationId(choices,L"LocalRetainedItemChoice");
+        Automation::AutomationProperties::SetName(choices,hstring(zh?L"本地保留的目录":L"Retained local folders"));
+        if(many){
+            auto actions=StackPanel();actions.Orientation(Orientation::Horizontal);actions.Spacing(8);
+            auto all=button(hstring(zh?L"全选":L"Select all"));
+            auto none=button(hstring(zh?L"取消全选":L"Clear selection"));
+            all.Click([choices](auto&&,auto&&){choices.SelectAll();});
+            none.Click([choices](auto&&,auto&&){choices.SelectedItems().Clear();});
+            for(auto const& action:{all,none}){
+                action.Padding(Thickness{12,4,12,4});
+                action.MinHeight(32);
+                actions.Children().Append(action);
+            }
+            body.Children().Append(actions);
+        }
+        prepare_review_list(choices);
+        for(auto const& item:offer.items)choices.Items().Append(box_value(hstring(item.path)));
+        auto contentChanged=choices.ContainerContentChanging(winrt::auto_revoke,[this,&offer,zh](auto&&,auto const& args){
+            if(args.InRecycleQueue())return;
+            const auto i=static_cast<size_t>(args.ItemIndex());
+            if(!args.ItemContainer()||i>=offer.items.size())return;
+            auto const& item=offer.items[i];
+            if(item.path!=std::wstring(unbox_value<hstring>(args.Item())))return;
+            std::wstring extra=zh?L"含 "+std::to_wstring(item.children)+L" 项":
+                std::to_wstring(item.children)+(item.children==1?L" item":L" items");
+            if(item.hasExcluded)extra+=zh?L" · 含已排除项":L" · includes excluded items";
+            std::wstring warning=item.can_recycle()?std::wstring{}:(std::wstring(zh?L"已保护 · ":L"Protected · ")+item.reason(zh));
+            fill_review_row(args,item.path,extra,warning);
+        });
+        body.Children().Append(choices);
+        auto summary=raw_text(L"",13);summary.TextWrapping(TextWrapping::Wrap);summary.LineHeight(19);
+        body.Children().Append(summary);
+        std::vector<uint8_t> selectedMask(offer.count);
+        auto selectedChoice=[&]() -> uint8_t {
+            switch(actionBox.SelectedIndex()){
+            case 1:return 3;
+            case 2:return 2;
+            default:return 1;
+            }
+        };
+        auto refresh=[&]{
+            std::fill(selectedMask.begin(),selectedMask.end(),uint8_t{0});
+            for(auto const& range:choices.SelectedRanges()){
+                const auto first=static_cast<size_t>(range.FirstIndex()),length=static_cast<size_t>(range.Length());
+                if(first<selectedMask.size()&&length<=selectedMask.size()-first)
+                    std::fill_n(selectedMask.begin()+first,length,uint8_t{1});
+            }
+            if(!many)selectedMask.front()=1;
+            const uint8_t choice=selectedChoice();
+            auto mask=offer.decision_mask(selectedMask,choice);
+            unsigned countSelected=0,applicable=0;
+            for(size_t i=0;i<selectedMask.size();++i){
+                if(selectedMask[i]){
+                    ++countSelected;
+                    if(choice!=2||offer.items[i].can_recycle())++applicable;
+                }
+            }
+            dialog.IsPrimaryButtonEnabled(!mask.empty());
+            std::wstring text=zh?L"已选 "+std::to_wstring(countSelected)+L" / "+std::to_wstring(offer.count)+L" 个目录":
+                std::to_wstring(countSelected)+L" of "+std::to_wstring(offer.count)+L" folders selected";
+            if(choice==2&&applicable<countSelected)
+                text+=zh?L" · "+std::to_wstring(countSelected-applicable)+L" 个受保护目录将被保留":
+                    L" · "+std::to_wstring(countSelected-applicable)+L" protected folder(s) will stay held";
+            summary.Text(hstring(text));
+        };
+        auto selRev=choices.SelectionChanged(winrt::auto_revoke,[&](auto&&,auto&&){refresh();});
+        auto actRev=actionBox.SelectionChanged(winrt::auto_revoke,[&](auto&&,auto&&){refresh();});
+        if(many)choices.SelectAll();
+        refresh();
+        dialog.Content(body);
+        auto result=co_await dialog.ShowAsync();
+        selRev.revoke();actRev.revoke();
+        if(result!=ContentDialogResult::Primary||quitting||rebuilding||profile!=profileId||agent!=child)co_return;
+        auto mask=offer.decision_mask(selectedMask,selectedChoice());
+        if(mask.empty()||!send_local_retained_decision(offer,mask)){
+            settings_message(zh?L"清单已更新，未执行刚才的选择。请查看最新清单。":
+                L"The list changed. Review the updated folders before choosing again.",1);
+            co_return;
+        }
+        update_status(zh?L"正在处理保留目录":L"Applying retained folder choice",
+            zh?L"正在按你的选择更新本地目录和同步状态。":L"Updating the retained local folders.",true,state_syncing);
+    }catch(...){
+        if(!quitting&&!rebuilding)settings_message(ui::chinese()?L"无法显示保留目录清单，请重新打开详情。":
+            L"Could not display retained folders. Reopen details.",2);
+    }
+}
+
 void run_recovery_fix(sync_recovery::Fix expected,std::wstring const& signal) {
     using Fix=sync_recovery::Fix;
     if(quitting||rebuilding||modalDialogOpen||expected==Fix::None)return;
@@ -449,6 +699,7 @@ void run_recovery_fix(sync_recovery::Fix expected,std::wstring const& signal) {
     if(child&&persisted_pause_requested())return;
     switch(expected) {
     case Fix::Restore:review_missing_decision();return;
+    case Fix::LocalRetained:review_local_retained_decision();return;
     case Fix::Verify:
         if(!current_wps_diagnostic_child())return;
         // A verification-only command must never approve a missing-item decision.

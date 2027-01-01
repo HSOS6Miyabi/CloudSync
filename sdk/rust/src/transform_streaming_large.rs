@@ -2,8 +2,10 @@
 // Included at the end of `sdk/rust/src/transform.rs`; existing SDK contracts remain unchanged.
 
 /// Streaming `Read` adapter over an rclone `crypt` ciphertext stream.
-/// Authenticates the 32-byte header and each 64 KiB XSalsa20-Poly1305 frame
-/// incrementally without spilling decrypted bytes to disk.
+/// Checks the 32-byte header framing/magic and authenticates each 64 KiB
+/// XSalsa20-Poly1305 data frame using the header nonce, incrementally without
+/// spilling decrypted bytes to disk. The header itself has no independent
+/// authentication tag; a header-only empty object has no data frame to verify.
 pub struct RcloneCryptStreamReader<'a, R> {
     crypt: &'a RcloneCrypt,
     input: R,
@@ -18,7 +20,8 @@ pub struct RcloneCryptStreamReader<'a, R> {
 }
 
 impl RcloneCrypt {
-    /// Exact plaintext length corresponding to `encrypted_len` ciphertext bytes.
+    /// Exact plaintext length corresponding to a structurally valid
+    /// ciphertext length. This is not an integrity or authentication check.
     pub fn plaintext_size(encrypted_len: u64) -> Result<u64> {
         ensure!(
             encrypted_len >= CRYPT_HEADER_SIZE as u64,
@@ -70,6 +73,8 @@ impl RcloneCrypt {
 
 impl<R: Read> Read for RcloneCryptStreamReader<'_, R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        // A failed frame may already have advanced the input. It is not safe
+        // to resume with the old nonce or expose bytes from the failed frame.
         if self.failed {
             return Err(std::io::Error::other("rclone crypt stream reader already failed"));
         }
@@ -169,6 +174,9 @@ fn encode_seekable_zstd_official_logical_offsets<R: Read, W: Write>(
         logical_total = logical_total
             .checked_add(n as u64)
             .context("zstd logical total overflow")?;
+        // The rclone seek-table wire format stores cumulative logical offsets
+        // in u32. Return an unrepresentable result, not a wrapped offset.
+        // The caller discards the partial private compression stage.
         if compressed_total > u32::MAX as u64 || logical_total > u32::MAX as u64 {
             return Ok(None);
         }
@@ -197,18 +205,36 @@ fn encode_seekable_zstd_official_logical_offsets<R: Read, W: Write>(
 /// and supports >1GiB streams with bounded per-block RAM.
 pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
     name: &str,
-    mut source: R,
+    source: R,
     expected: ExpectedLogical,
     mode: CompressModeV2,
     level: u32,
     limits: DecodeStageLimits,
     stage_dir: &Path,
 ) -> Result<StagedRclonePair> {
+    encode_large_inner(name, source, expected.len, Some(expected.blake3), mode, level, limits, stage_dir)
+}
+
+/// For a new source with no prior content identity. The caller must hold
+/// a stable file through staging and revalidate it before publication.
+/// A retry as raw must match any completed compression pass.
+pub fn encode_new_large_to_private_stage<R: Read + Seek>(
+    name: &str, source: R, len: u64, mode: CompressModeV2, level: u32,
+    limits: DecodeStageLimits, stage_dir: &Path,
+) -> Result<StagedRclonePair> {
+    encode_large_inner(name, source, len, None, mode, level, limits, stage_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_large_inner<R: Read + Seek>(
+    name: &str, mut source: R, len: u64, mut pin: Option<[u8; 32]>,
+    mode: CompressModeV2, level: u32, limits: DecodeStageLimits, stage_dir: &Path,
+) -> Result<StagedRclonePair> {
     ensure!(
         !name.is_empty()
             && !name.contains(['/', '\\', '\0'])
-            && expected.len <= limits.max_plain
-            && expected.len <= i64::MAX as u64,
+            && len <= limits.max_plain
+            && len <= i64::MAX as u64,
         "invalid logical name or resource size"
     );
     ensure!(valid_compression_level(mode,level), "invalid compression level for {mode:?}");
@@ -223,11 +249,11 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         ensure!(m.file_attributes() & 0x400 == 0, "private staging reparse point");
     }
     ensure!(
-        source.seek(SeekFrom::End(0))? == expected.len,
+        source.seek(SeekFrom::End(0))? == len,
         "source size changed"
     );
     source.seek(SeekFrom::Start(0))?;
-    let blocks = expected.len.div_ceil(GZIP_BLOCK_SIZE as u64).max(1);
+    let blocks = len.div_ceil(GZIP_BLOCK_SIZE as u64).max(1);
     if mode != CompressModeV2::Off {
         ensure!(
             blocks <= (limits.max_metadata as u64).saturating_mul(2),
@@ -235,8 +261,8 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         );
     }
     let mut stage = tempfile::NamedTempFile::new_in(stage_dir)?;
-    let mut reader = InputDigest::new(&mut source, expected);
-    let mut writer = LimitedStored::new(payload::Writer::new(stage.as_file(), 0)?, limits.max_stored);
+    let mut reader = InputDigest::with_pin(&mut source, len, pin);
+    let mut writer = LimitedStored::new(payload::Writer::new(stage.as_file(), 0)?, limits.max_stored, mode != CompressModeV2::Off);
     let mut representable = true;
     let (mut gzip, mut zstd) = match mode {
         CompressModeV2::Off => {
@@ -245,11 +271,11 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         }
         CompressModeV2::Gzip => {
             let (size, index) = gzip_compress(&mut reader, &mut writer, level)?;
-            ensure!(size == expected.len, "gzip source size changed");
+            ensure!(size == len, "gzip source size changed");
             (
                 Some(RcloneGzipMetadata {
                     block_size: GZIP_BLOCK_SIZE,
-                    size: expected.len as i64,
+                    size: len as i64,
                     block_data: Some(index),
                 }),
                 None,
@@ -266,7 +292,7 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
                     None,
                     Some(RcloneZstdMetadata {
                         block_size: ZSTD_BLOCK_SIZE,
-                        size: expected.len as i64,
+                        size: len as i64,
                         block_data: Some(index),
                     }),
                 ),
@@ -277,20 +303,18 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
             }
         }
     };
-    let mut md5 = if representable {
-        Some(reader.verify()?)
-    } else {
-        None
-    };
+    if representable {
+        pin = Some(reader.verify()?);
+    }
     drop(reader);
     writer.flush()?;
     let mut size = writer.total;
-    let mut hash = *writer.hash.finalize().as_bytes();
+    let mut hash = writer.hash.as_ref().map(|h| *h.finalize().as_bytes());
     drop(writer);
     let useful = representable
         && mode != CompressModeV2::Off
-        && expected.len > 0
-        && (expected.len as f64) / (size.max(1) as f64) > RCLONE_COMPRESS_MIN_RATIO;
+        && len > 0
+        && (len as f64) / (size.max(1) as f64) > RCLONE_COMPRESS_MIN_RATIO;
     let actual = if useful {
         match mode {
             CompressModeV2::Gzip => RCLONE_COMPRESS_MODE_GZIP,
@@ -299,20 +323,18 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         }
     } else {
         if mode != CompressModeV2::Off {
+            // The compressed attempt is private and may be an incomplete
+            // unrepresentable prefix. Rewind, re-read and verify the entire
+            // logical source before publishing the independent raw stage.
             source.seek(SeekFrom::Start(0))?;
             let raw = tempfile::NamedTempFile::new_in(stage_dir)?;
-            let mut fresh = InputDigest::new(&mut source, expected);
-            let mut raw_writer = LimitedStored::new(payload::Writer::new(raw.as_file(), 0)?, limits.max_stored);
+            let mut fresh = InputDigest::with_pin(&mut source, len, pin);
+            let mut raw_writer = LimitedStored::new(payload::Writer::new(raw.as_file(), 0)?, limits.max_stored, false);
             std::io::copy(&mut fresh, &mut raw_writer)?;
-            let fresh_md5 = fresh.verify()?;
-            ensure!(
-                md5.as_ref().is_none_or(|v| v == &fresh_md5),
-                "source changed between compression and raw fallback"
-            );
-            md5 = Some(fresh_md5);
+            pin = Some(fresh.verify()?);
             raw_writer.flush()?;
             size = raw_writer.total;
-            hash = *raw_writer.hash.finalize().as_bytes();
+            hash = None;
             drop(raw_writer);
             drop(fresh);
             stage = raw;
@@ -333,10 +355,12 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         }
         RCLONE_COMPRESS_MODE_UNCOMPRESSED
     };
+    let logical = pin.context("source digest unavailable")?;
     let meta = RcloneObjectMetadata {
         mode: actual,
-        size: expected.len as i64,
-        md5: md5.context("source integrity not verified")?,
+        size: len as i64,
+        blake3: Some(blake3::Hash::from(logical).to_hex().to_string()),
+        md5: None,
         mime_type: mime_guess::from_path(name)
             .first_or_octet_stream()
             .essence_str()
@@ -350,7 +374,7 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         "rclone sidecar exceeds caller limit"
     );
     stage.as_file().sync_all()?;
-    let data_name = rclone_compress_data_name(name, expected.len, actual)?;
+    let data_name = rclone_compress_data_name(name, len, actual)?;
     Ok(StagedRclonePair {
         data: stage,
         data_name,
@@ -358,7 +382,7 @@ pub fn encode_rclone_pair_large_to_private_stage<R: Read + Seek>(
         metadata,
         metadata_struct: meta,
         data_len: size,
-        data_blake3: hash,
+        data_blake3: hash.unwrap_or(logical),
     })
 }
 
@@ -516,17 +540,24 @@ fn decode_seekable_zstd_single_pass<R: Read, W: Write>(
 
 /// Zero-spill streaming decoder for rclone-compress pairs (`Mode 0`, `Mode 2`, `Mode 4`).
 /// Consumes `data` in a single forward pass without `Seek` or temporary spill files,
-/// verifying MD5, BLAKE3, logical length, and format-specific block/seek tables.
+/// verifying the sidecar digest, authenticated BLAKE3, logical length, and format-specific block/seek tables.
+/// The writer can receive decoded prefixes before final verification returns.
+/// Callers must retain those bytes privately and discard them on Err; a sink
+/// flush or the last data frame is not an authenticated publication receipt.
 pub fn decode_rclone_pair_streaming<R: Read, W: Write>(
-    data_name: &str,
-    data: R,
-    stored_len: u64,
-    metadata: &[u8],
-    expected: ExpectedLogical,
-    limits: DecodeStageLimits,
-    out: W,
+    data_name: &str, data: R, stored_len: u64, metadata: &[u8],
+    expected: ExpectedLogical, limits: DecodeStageLimits, out: W,
 ) -> Result<u64> {
-    use md5::Digest;
+    decode_rclone_pair_streaming_with_receipt(data_name, data, stored_len, metadata, expected, limits, out)
+        .map(|(len, _)| len)
+}
+
+/// Return length and BLAKE3 only after validating the complete logical stream,
+/// the sidecar (including any historical MD5), and the output flush.
+pub fn decode_rclone_pair_streaming_with_receipt<R: Read, W: Write>(
+    data_name: &str, data: R, stored_len: u64, metadata: &[u8],
+    expected: ExpectedLogical, limits: DecodeStageLimits, out: W,
+) -> Result<(u64, [u8; 32])> {
     ensure!(
         metadata.len() <= limits.max_metadata
             && expected.len <= limits.max_plain
@@ -539,23 +570,13 @@ pub fn decode_rclone_pair_streaming<R: Read, W: Write>(
         u64::try_from(meta.size).ok() == Some(expected.len),
         "sidecar and expected logical size disagree"
     );
-    ensure!(
-        meta.md5.is_empty()
-            || (meta.md5.len() == 32 && meta.md5.bytes().all(|b| b.is_ascii_hexdigit())),
-        "rclone sidecar MD5 invalid"
-    );
+    meta.validate_digest(Some(&expected.blake3))?;
     let mut stored = ExactStoredReader {
         input: data,
         remaining: stored_len,
         ended: false,
     };
-    let mut sink = StageDigest {
-        out,
-        hash: blake3::Hasher::new(),
-        md5: md5::Md5::new(),
-        total: 0,
-        limit: expected.len,
-    };
+    let mut sink = StageDigest::new(out, expected.len, meta.md5.as_deref().unwrap_or_default());
     match meta.mode {
         RCLONE_COMPRESS_MODE_UNCOMPRESSED => {
             ensure!(
@@ -605,7 +626,6 @@ pub fn decode_rclone_pair_streaming<R: Read, W: Write>(
                     && rclone_compress_original_size(data_name) == Some(expected.len),
                 "zstd pair name/size mismatch"
             );
-            ensure!(!meta.md5.is_empty(), "rclone zstd MD5 missing");
             let z: RcloneZstdMetadata =
                 serde_json::from_value(meta.zstd.clone().context("missing zstd metadata")?)?;
             ensure!(
@@ -617,25 +637,9 @@ pub fn decode_rclone_pair_streaming<R: Read, W: Write>(
         }
         other => bail!("unsupported rclone compression mode {other}"),
     }
-    ensure!(
-        sink.total == expected.len && sink.hash.finalize().as_bytes() == &expected.blake3,
-        "logical file length or strong BLAKE3 digest mismatch"
-    );
-    if !meta.md5.is_empty() {
-        let actual: String = sink
-            .md5
-            .clone()
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        ensure!(
-            actual.eq_ignore_ascii_case(&meta.md5),
-            "rclone pair MD5 mismatch"
-        );
-    }
+    let digest = sink.verify(expected, &meta)?;
     sink.flush()?;
-    Ok(sink.total)
+    Ok((sink.total, digest))
 }
 
 /// Single-pass streaming Gzip decompression helper verifying zero trailing unconsumed bytes.

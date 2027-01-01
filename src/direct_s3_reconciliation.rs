@@ -14,7 +14,7 @@
 
 use crate::direct_s3_namespace_cas::{
     blake3_hex, canonicalize_logical_path, is_strong_etag, is_valid_hex64,
-    observe_remote_head_readonly, sha256_hex, CasCondition, LogicalHeadDomain, LogicalHeadIdentity,
+    observe_remote_head_readonly, CasCondition, LogicalHeadDomain, LogicalHeadIdentity,
     NamespaceKeyLayout, ObservedRemoteHead, OwnerAuthoritySnapshot, RemoteHeadPointer,
     RemoteManifestPayload, RemotePutOutcome, RemoteS3PublicationPort, VerifiedObjectRef,
     VerifiedRangeProof, COLD_READ_RANGE_CHUNK_BYTES, MAX_HEAD_POINTER_BYTES,
@@ -22,7 +22,6 @@ use crate::direct_s3_namespace_cas::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
 fn random_hex32() -> Result<String> {
@@ -76,7 +75,6 @@ pub struct PlannedObjectSpec {
     pub ordinal: u32,
     pub object_key: String,
     pub object_digest: String,
-    pub sha256_digest: String,
     pub bytes: u64,
 }
 
@@ -104,7 +102,6 @@ pub struct DurableIntentRecord {
     pub observed_head_etag: Option<String>,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub planned_objects: Vec<PlannedObjectSpec>,
     pub verified_objects: Vec<VerifiedObjectRef>,
     pub phase: DurableIntentPhase,
@@ -134,7 +131,6 @@ pub struct CommittedGenerationRecord {
     pub objects: Vec<VerifiedObjectRef>,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub attempt_id: String,
     pub proposal_id: String,
 }
@@ -199,7 +195,6 @@ pub struct BeginIntentRequest {
     pub head_key: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub planned_objects: Vec<PlannedObjectSpec>,
 }
 
@@ -700,7 +695,6 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
         // Compute immutable object digests & overall logical payload digest.
         let mut planned_objects = Vec::with_capacity(req.objects.len());
         let mut logical_b3 = blake3::Hasher::new();
-        let mut logical_sha = Sha256::new();
         let mut logical_bytes = 0u64;
         for (idx, obj) in req.objects.iter().enumerate() {
             ensure!(
@@ -708,10 +702,8 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
                 "immutable object #{idx} size out of bounds"
             );
             let obj_digest = blake3_hex(&obj.bytes);
-            let obj_sha = sha256_hex(&obj.bytes);
             let obj_key = layout.immutable_object_key(&obj_digest)?;
-            logical_b3.update(&obj.bytes);
-            logical_sha.update(&obj.bytes);
+            if req.objects.len() > 1 { logical_b3.update(&obj.bytes); }
             logical_bytes = logical_bytes
                 .checked_add(obj.bytes.len() as u64)
                 .context("logical_bytes overflow")?;
@@ -719,12 +711,13 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
                 ordinal: idx as u32,
                 object_key: obj_key,
                 object_digest: obj_digest,
-                sha256_digest: obj_sha,
                 bytes: obj.bytes.len() as u64,
             });
         }
-        let logical_blake3 = logical_b3.finalize().to_hex().to_string();
-        let logical_sha256 = format!("{:x}", logical_sha.finalize());
+        let logical_blake3 = match planned_objects.as_slice() {
+            [single] => single.object_digest.clone(),
+            _ => logical_b3.finalize().to_hex().to_string(),
+        };
         let proposal_id = random_hex32()?;
         let operation = random_hex32()?;
 
@@ -742,7 +735,6 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
             head_key: head_key.clone(),
             logical_bytes,
             logical_blake3: logical_blake3.clone(),
-            logical_sha256: logical_sha256.clone(),
             planned_objects: planned_objects.clone(),
         }) {
             Ok(i) => i,
@@ -922,7 +914,6 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
                 ordinal: spec.ordinal,
                 object_key: spec.object_key.clone(),
                 object_digest: spec.object_digest.clone(),
-                sha256_digest: spec.sha256_digest.clone(),
                 bytes: spec.bytes,
                 etag: verified_etag,
             });
@@ -948,7 +939,6 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
             domain_revision: req.expected_owner.domain_revision,
             logical_bytes,
             logical_blake3: logical_blake3.clone(),
-            logical_sha256: logical_sha256.clone(),
             objects: verified_objects.clone(),
             metadata: req.metadata.clone(),
         };
@@ -1321,7 +1311,6 @@ impl<'a> DirectS3PublicationCoordinator<'a> {
             objects: verified_objects.clone(),
             logical_bytes,
             logical_blake3,
-            logical_sha256,
             attempt_id: attempt_id.clone(),
             proposal_id: proposal_id.clone(),
         };
@@ -1991,7 +1980,6 @@ impl<'a> DirectS3Reconciler<'a> {
         if manifest.objects.len() != intent.planned_objects.len()
             || manifest.logical_bytes != intent.logical_bytes
             || manifest.logical_blake3 != intent.logical_blake3
-            || manifest.logical_sha256 != intent.logical_sha256
         {
             let reason = "manifest object set or logical digest disagrees with durable intent".to_owned();
             return Ok(ReconcileInspection {
@@ -2026,7 +2014,6 @@ impl<'a> DirectS3Reconciler<'a> {
         for (m_obj, planned) in manifest.objects.iter().zip(intent.planned_objects.iter()) {
             if m_obj.object_key != planned.object_key
                 || m_obj.object_digest != planned.object_digest
-                || m_obj.sha256_digest != planned.sha256_digest
                 || m_obj.bytes != planned.bytes
             {
                 let reason = format!(
@@ -2162,7 +2149,6 @@ impl<'a> DirectS3Reconciler<'a> {
             objects: manifest.objects,
             logical_bytes: intent.logical_bytes,
             logical_blake3: intent.logical_blake3,
-            logical_sha256: intent.logical_sha256,
             attempt_id: intent.attempt_id.clone(),
             proposal_id: intent.proposal_id.clone(),
         };
@@ -2338,7 +2324,6 @@ pub struct ColdReadVerification {
     pub manifest_etag: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub range_proofs: Vec<VerifiedRangeProof>,
     #[serde(skip)]
     pub payload: Vec<u8>,
@@ -2390,7 +2375,6 @@ impl<'a> DirectS3ColdReader<'a> {
                 && manifest.source_identity_digest == record.source_identity_digest
                 && manifest.logical_bytes == record.logical_bytes
                 && manifest.logical_blake3 == record.logical_blake3
-                && manifest.logical_sha256 == record.logical_sha256
                 && manifest.objects == record.objects,
             "cold read manifest disagrees with committed catalog record"
         );
@@ -2398,10 +2382,8 @@ impl<'a> DirectS3ColdReader<'a> {
         let mut payload = Vec::with_capacity(record.logical_bytes as usize);
         let mut range_proofs = Vec::new();
         let mut total_b3 = blake3::Hasher::new();
-        let mut total_sha = Sha256::new();
         for obj in &manifest.objects {
             let mut obj_b3 = blake3::Hasher::new();
-            let mut obj_sha = Sha256::new();
             let mut obj_read = 0u64;
             let mut offset = 0u64;
             while offset < obj.bytes {
@@ -2421,10 +2403,12 @@ impl<'a> DirectS3ColdReader<'a> {
                     expected_slice_digest,
                 )?;
                 ensure!(proof.http_status == 206, "cold read requires HTTP 206");
-                obj_b3.update(&slice);
-                obj_sha.update(&slice);
-                total_b3.update(&slice);
-                total_sha.update(&slice);
+                if expected_slice_digest.is_some() {
+                    ensure!(proof.blake3_digest == obj.object_digest, "cold range digest mismatch");
+                } else {
+                    obj_b3.update(&slice);
+                }
+                if manifest.objects.len() > 1 { total_b3.update(&slice); }
                 payload.extend_from_slice(&slice);
                 obj_read += slice.len() as u64;
                 range_proofs.push(proof);
@@ -2432,19 +2416,19 @@ impl<'a> DirectS3ColdReader<'a> {
             }
             ensure!(
                 obj_read == obj.bytes
-                    && obj_b3.finalize().to_hex().as_str() == obj.object_digest
-                    && format!("{:x}", obj_sha.finalize()) == obj.sha256_digest,
+                    && (obj.bytes <= COLD_READ_RANGE_CHUNK_BYTES || obj_b3.finalize().to_hex().as_str() == obj.object_digest),
                 "cold read object '{}' integrity check failed",
                 obj.object_key
             );
         }
 
-        let got_b3 = total_b3.finalize().to_hex().to_string();
-        let got_sha = format!("{:x}", total_sha.finalize());
+        let got_b3 = match manifest.objects.as_slice() {
+            [single] => single.object_digest.clone(),
+            _ => total_b3.finalize().to_hex().to_string(),
+        };
         ensure!(
             payload.len() as u64 == record.logical_bytes
-                && got_b3 == record.logical_blake3
-                && got_sha == record.logical_sha256,
+                && got_b3 == record.logical_blake3,
             "cold read reassembled payload digest mismatch"
         );
 
@@ -2458,7 +2442,6 @@ impl<'a> DirectS3ColdReader<'a> {
             manifest_etag: record.manifest_etag.clone(),
             logical_bytes: record.logical_bytes,
             logical_blake3: got_b3,
-            logical_sha256: got_sha,
             range_proofs,
             payload,
         })

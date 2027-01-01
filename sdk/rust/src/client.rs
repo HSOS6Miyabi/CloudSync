@@ -21,7 +21,7 @@ use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, COOKI
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Digest;
+use protocol_digest::Digest;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -109,7 +109,7 @@ impl<S:HistoryPrivateStage> Drop for OwnedHistoryStage<'_,S>{
 }
 fn copy_history_stored(mut source:impl Read,mut output:impl Write,length:u64,digest:&str,budget:HistoryDownloadBudget)->Result<()> {
     ensure!(length<=i64::MAX as u64&&budget.stored_len(length as i64,digest)?==length,"invalid stored history length");
-    let mut count=0u64;let mut sha=sha1::Sha1::new();let mut buf=[0u8;65536];
+    let mut count=0u64;let mut sha=protocol_digest::Sha1::new();let mut buf=[0u8;65536];
     while count<length{
         let cap=(length-count).min(buf.len() as u64) as usize;
         let n=source.read(&mut buf[..cap])?;
@@ -215,21 +215,24 @@ use std::time::{Duration, Instant, SystemTime};
 /// input, not a successful remote commit; callers settle the final state only
 /// after the usual verified operation completes.
 pub type TransferProgress=Arc<dyn Fn(u64,u64)+Send+Sync>;
+// Local synchronous reader reference for unit tests. The production transport now
+// uses the async source stream and PartProgress.
+#[cfg(test)]
 struct ProgressReader<R>{
     file:R,total:u64,completed:u64,callback:Option<TransferProgress>,last:Instant,
 }
+#[cfg(test)]
 impl<R:Read> ProgressReader<R>{
-    fn new(file:R,total:u64,callback:Option<&TransferProgress>)->Self{
-        Self{file,total,completed:0,callback:callback.cloned(),last:Instant::now()}
-    }
     // Presentation only: an already verified prior-part offset, never proof.
     fn with_offset(file:R,total:u64,offset:u64,callback:Option<&TransferProgress>)->Self{
         Self{file,total,completed:offset,callback:callback.cloned(),last:Instant::now()}
     }
 }
+#[cfg(test)]
 fn progress_due(n:usize,completed:u64,total:u64,elapsed:impl FnOnce()->Duration)->bool{
     n>0&&(completed>=total||elapsed()>=Duration::from_millis(250))
 }
+#[cfg(test)]
 impl<R:Read> Read for ProgressReader<R>{
     fn read(&mut self,buffer:&mut[u8])->std::io::Result<usize>{
         let n=self.file.read(buffer)?;
@@ -1410,7 +1413,7 @@ pub struct CommitMetadataObservation{
 }
 #[derive(Debug)]
 pub struct CommitReadback{
-    pub metadata:CommitMetadataObservation,pub download:Download,pub sha256:String,
+    pub metadata:CommitMetadataObservation,pub download:Download,
 }
 /// Caller chooses finite object budget and independently measures the held
 /// private staging volume. This is not an SDK-wide object-size limit.
@@ -1543,14 +1546,14 @@ fn ordinary_download_retry_error(error:anyhow::Error)->Result<anyhow::Error> {
     if error.is::<LocalDownloadWriteFailure>() { return Err(error); }
     Ok(error.context("WPS download was truncated or interrupted"))
 }
-fn read_commit_exact_bytes(reader:impl Read,output:impl Write,size:u64,expected_sha1:&str,expected_sha256:&str,deadline:Instant)->Result<(String,String,String)>{
-    let (blake,sha,sha256)=hash_exact_version_bytes(reader,output,size,deadline)?;
-    ensure!(sha.eq_ignore_ascii_case(expected_sha1)&&sha256.eq_ignore_ascii_case(expected_sha256),"WPS readback exact content differs");
-    Ok((blake,sha,sha256))
+fn read_commit_exact_bytes(reader:impl Read,output:impl Write,size:u64,expected_sha1:&str,expected_blake3:&str,deadline:Instant)->Result<(String,String)>{
+    let (blake,sha)=hash_exact_version_bytes(reader,output,size,deadline)?;
+    ensure!(sha.eq_ignore_ascii_case(expected_sha1)&&blake.eq_ignore_ascii_case(expected_blake3),"WPS readback exact content differs");
+    Ok((blake,sha))
 }
-fn hash_exact_version_bytes(mut reader:impl Read,mut output:impl Write,size:u64,deadline:Instant)->Result<(String,String,String)>{
+fn hash_exact_version_bytes(mut reader:impl Read,mut output:impl Write,size:u64,deadline:Instant)->Result<(String,String)>{
     ensure!(size<=i64::MAX as u64,"WPS readback size out of range");
-    let mut remaining=size;let mut buffer=vec![0u8;download_scratch_len(Some(size))];let mut sha=sha1::Sha1::new();let mut sha256=sha2::Sha256::new();let mut blake=blake3::Hasher::new();
+    let mut remaining=size;let mut buffer=vec![0u8;download_scratch_len(Some(size))];let mut sha=protocol_digest::Sha1::new();let mut blake=blake3::Hasher::new();
     loop{
         commit_readback_remaining(deadline)?;
         let limit=remaining.saturating_add(1).min(buffer.len() as u64) as usize;
@@ -1558,13 +1561,13 @@ fn hash_exact_version_bytes(mut reader:impl Read,mut output:impl Write,size:u64,
         commit_readback_remaining(deadline)?;
         if count==0{break}
         ensure!(count as u64<=remaining,"WPS readback exceeds exact size");
-        sha.update(&buffer[..count]);sha256.update(&buffer[..count]);blake.update(&buffer[..count]);
+        sha.update(&buffer[..count]);blake.update(&buffer[..count]);
         output.write_all(&buffer[..count]).context("write private WPS readback staging")?;
         remaining-=count as u64;
     }
-    let sha=hex(&sha.finalize());let sha256=hex(&sha256.finalize());let blake=blake.finalize().to_hex().to_string();
+    let sha=hex(&sha.finalize());let blake=blake.finalize().to_hex().to_string();
     ensure!(remaining==0,"WPS readback exact content differs");
-    Ok((blake,sha,sha256))
+    Ok((blake,sha))
 }
 fn decode_wps_metadata(value: Value, requested_id: i64) -> Result<(WpsFile, bool)> {
     let direct = value.get("fileinfo").filter(|v| !v.is_null());
@@ -1944,15 +1947,20 @@ impl HeldInput for crate::transform::PrivateStage {
 }
 
 enum UploadSource<'a>{File(&'a Path),HeldStage(&'a File),QualifiedHeldStage(&'a dyn HeldInput,&'a str,&'a str),SeedOnly(Vec<u8>)}
-struct UploadBodyProof{bytes:u64,sha1:sha1::Sha1,sha256:sha2::Sha256,failed:bool}
+// Compare the independent transmitted stream with the held preflight identity.
+// SHA-1 / SHA-256 belong to the WPS ticket, never to this local proof.
+struct UploadBodyProof{bytes:u64,hash:blake3::Hasher,failed:bool}
 impl UploadBodyProof{
-    fn new()->Self{Self{bytes:0,sha1:sha1::Sha1::new(),sha256:sha2::Sha256::new(),failed:false}}
-    fn matches(&self,size:u64,sha1:&str,sha256:&str)->bool{
-        !self.failed&&self.bytes==size&&hex(&self.sha1.clone().finalize()).eq_ignore_ascii_case(sha1)&&
-        hex(&self.sha256.clone().finalize()).eq_ignore_ascii_case(sha256)
+    fn new()->Self{Self{bytes:0,hash:blake3::Hasher::new(),failed:false}}
+    fn matches(&self,size:u64,hash:&blake3::Hash)->bool{
+        !self.failed&&self.bytes==size&&self.hash.finalize()==*hash
     }
 }
+// Synchronous reference reader for proof tests; the async upload feeds the
+// shared UploadBodyProof directly from its streamed bytes.
+#[cfg(test)]
 struct VerifiedUploadReader<R>{reader:R,expected:u64,proof:Arc<Mutex<UploadBodyProof>>}
+#[cfg(test)]
 impl<R:Read> Read for VerifiedUploadReader<R>{
     fn read(&mut self,buffer:&mut[u8])->std::io::Result<usize>{
         if buffer.is_empty(){return Ok(0)}
@@ -1963,7 +1971,7 @@ impl<R:Read> Read for VerifiedUploadReader<R>{
             Ok(n)=>n,Err(e)=>{proof.failed=true;return Err(e);}
         };
         if n as u64>remaining{proof.failed=true;return Err(std::io::Error::other("WPS body exceeds expected size"))}
-        proof.bytes+=n as u64;proof.sha1.update(&buffer[..n]);proof.sha256.update(&buffer[..n]);Ok(n)
+        proof.bytes+=n as u64;proof.hash.update(&buffer[..n]);Ok(n)
     }
 }
 fn ordinary_direct_source(path:&Path,size:u64)->Result<File>{
@@ -2004,6 +2012,7 @@ fn ordinary_held_upload_source(source:&File,size:u64)->Result<File>{
     }
     Ok(file)
 }
+#[cfg(test)]
 fn hash_held_direct_file(file:&mut File,size:u64)->Result<(String,String,String)>{
     hash_held_direct_file_exact(file,size,None)
 }
@@ -2016,35 +2025,41 @@ fn ordinary_expected_plain_identity(hash:&str,sha1:&str)->Result<()>{
 fn held_direct_prehash_scratch_len(size:u64)->usize{
     size.saturating_add(1).min(64*1024) as usize
 }
+#[cfg(test)]
 fn hash_held_direct_file_exact(file:&mut File,size:u64,expected:Option<(&str,&str)>)->Result<(String,String,String)>{
-    file.seek(SeekFrom::Start(0))?;
-    hash_held_reader_exact(file,payload::Reader::new(file,0)?,size,expected)
+    let (sha1,sha256,md5,_)=hash_held_file_for_upload(file,size,expected,true,true)?;
+    Ok((sha1,sha256.context("WPS ticket SHA-256 unavailable")?,md5.context("WPS local MD5 unavailable")?))
 }
-fn hash_held_reader_exact(file:&File,mut source:payload::Reader,size:u64,expected:Option<(&str,&str)>)->Result<(String,String,String)>{
+fn hash_held_file_for_upload(file:&mut File,size:u64,expected:Option<(&str,&str)>,need_md5:bool,need_sha256:bool)->Result<(String,Option<String>,Option<String>,blake3::Hash)>{
+    file.seek(SeekFrom::Start(0))?;
+    hash_held_reader_exact(file,payload::Reader::new(file,0)?,size,expected,need_md5,need_sha256)
+}
+fn hash_held_reader_exact(file:&File,mut source:payload::Reader,size:u64,expected:Option<(&str,&str)>,need_md5:bool,need_sha256:bool)->Result<(String,Option<String>,Option<String>,blake3::Hash)>{
     if let Some((hash,sha1))=expected{ordinary_expected_plain_identity(hash,sha1)?;}
-    let mut b3=expected.map(|_|blake3::Hasher::new());
-    let mut sha1=sha1::Sha1::new();let mut sha256=sha2::Sha256::new();let mut md5=md5::Md5::new();
+    let mut b3=blake3::Hasher::new();
+    let mut sha1=protocol_digest::Sha1::new();let mut sha256=need_sha256.then(protocol_digest::Sha256::new);let mut md5=need_md5.then(protocol_digest::Md5::new);
     let mut left=size;let mut buffer=vec![0u8;held_direct_prehash_scratch_len(size)];
     loop{
         let want=left.saturating_add(1).min(buffer.len() as u64) as usize;
         let n=source.read(&mut buffer[..want])?;
         if n==0{break}ensure!(n as u64<=left,"WPS direct source exceeds size");
-        sha1.update(&buffer[..n]);sha256.update(&buffer[..n]);md5.update(&buffer[..n]);
-        if let Some(b3)=b3.as_mut(){b3.update(&buffer[..n]);}
+        sha1.update(&buffer[..n]);if let Some(h)=&mut sha256{h.update(&buffer[..n]);}
+        if let Some(md5)=&mut md5{md5.update(&buffer[..n]);}
+        b3.update(&buffer[..n]);
         left-=n as u64;
     }
     ensure!(left==0&&file.metadata()?.len()==size,"WPS direct source length changed");
-    let actual_sha1=hex(&sha1.finalize());
+    let actual_sha1=hex(&sha1.finalize());let body_hash=b3.finalize();
     if let Some((expected_hash,expected_sha1))=expected{
-        ensure!(actual_sha1.eq_ignore_ascii_case(expected_sha1)&&b3.context("WPS held plaintext hash unavailable")?.finalize().to_hex().as_str().eq_ignore_ascii_case(expected_hash),"WPS held plaintext identity differs");
+        ensure!(actual_sha1.eq_ignore_ascii_case(expected_sha1)&&body_hash.to_hex().as_str().eq_ignore_ascii_case(expected_hash),"WPS held plaintext identity differs");
     }
-    Ok((actual_sha1,hex(&sha256.finalize()),hex(&md5.finalize())))
+    Ok((actual_sha1,sha256.map(|h|hex(&h.finalize())),md5.map(|h|hex(&h.finalize())),body_hash))
 }
 // Hash the actual plaintext consumed by the transform, while bounding reads
 // to the expected length plus one. The owned output stage is not published
 // to an upload until its complete input observation agrees with the host.
 struct QualifiedPlainReader{
-    file:payload::Reader,expected:u64,bytes:u64,sha1:sha1::Sha1,b3:blake3::Hasher,
+    file:payload::Reader,expected:u64,bytes:u64,sha1:protocol_digest::Sha1,b3:blake3::Hasher,
 }
 impl Read for QualifiedPlainReader{
     fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{
@@ -2060,7 +2075,7 @@ fn stage_qualified_held_transform(transform:&TransformV2,source:&dyn HeldInput,e
     ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
     let held=ordinary_held_upload_source(source.held_file(),expected_size)?;
     let mut stage=tempfile::NamedTempFile::new_in(work)?;
-    let mut reader=QualifiedPlainReader{file:source.open_reader()?,expected:expected_size,bytes:0,sha1:sha1::Sha1::new(),b3:blake3::Hasher::new()};
+    let mut reader=QualifiedPlainReader{file:source.open_reader()?,expected:expected_size,bytes:0,sha1:protocol_digest::Sha1::new(),b3:blake3::Hasher::new()};
     let stored_size=transform.encode_reader(&mut reader,payload::Writer::new(stage.as_file(),0)?)?;
     ensure!(reader.bytes==expected_size,"WPS held transform input incomplete");
     let mut eof=[0u8;1];ensure!(reader.read(&mut eof)?==0,"WPS held transform input exceeds size");
@@ -2069,6 +2084,72 @@ fn stage_qualified_held_transform(transform:&TransformV2,source:&dyn HeldInput,e
     stage.flush()?;stage.as_file().sync_all()?;
     ensure!(stage.as_file().metadata()?.len()==stored_size,"WPS held transformed stage length differs");
     Ok((stage,stored_size))
+}
+fn stage_qualified_held_transform_adaptive(
+    transform: &TransformV2,
+    relative_path: Option<&str>,
+    source: &dyn HeldInput,
+    expected_size: u64,
+    expected_hash: &str,
+    expected_sha1: &str,
+    work: &Path,
+) -> Result<Option<(tempfile::NamedTempFile, u64, &'static str)>> {
+    use crate::transform::CompressModeV2;
+    ordinary_expected_plain_identity(expected_hash, expected_sha1)?;
+    let held = ordinary_held_upload_source(source.held_file(), expected_size)?;
+    let cfg = transform.config();
+    let skip_compress = cfg.compress != CompressModeV2::Off
+        && !crate::transform::should_attempt_compression_for_file(relative_path, &held, expected_size)?;
+    if cfg.compress == CompressModeV2::Off || skip_compress {
+        if !cfg.encrypt {
+            return Ok(None);
+        }
+        let crypt_only = TransformV2::new(TransformConfigV2 {
+            encrypt: true,
+            compress: CompressModeV2::Off,
+            crypt_password: cfg.crypt_password.clone(),
+            crypt_password2: cfg.crypt_password2.clone(),
+            gzip_level: 6,
+        })?;
+        let (stage, stored_size) =
+            stage_qualified_held_transform(&crypt_only, source, expected_size, expected_hash, expected_sha1, work)?;
+        return Ok(Some((stage, stored_size, "crypt")));
+    }
+    let (stage, stored_size) =
+        stage_qualified_held_transform(transform, source, expected_size, expected_hash, expected_sha1, work)?;
+    let compressed_overhead_limit = if cfg.encrypt {
+        crate::transform::RcloneCrypt::encrypted_size(expected_size)
+    } else {
+        expected_size
+    };
+    let saves_enough = stored_size < compressed_overhead_limit
+        && (stored_size as f64) <= (compressed_overhead_limit as f64) * crate::transform::COMPRESS_MAX_RATIO;
+    if saves_enough {
+        let tag = match (cfg.compress, cfg.encrypt) {
+            (CompressModeV2::Gzip, false) => "gzip",
+            (CompressModeV2::Zstd, false) => "zstd",
+            (CompressModeV2::Gzip, true) => "gzip+crypt",
+            (CompressModeV2::Zstd, true) => "zstd+crypt",
+            (CompressModeV2::Off, true) => "crypt",
+            (CompressModeV2::Off, false) => "plain",
+        };
+        return Ok(Some((stage, stored_size, tag)));
+    }
+    // Compression did not save >= 5%: discard and either encrypt raw or leave plain.
+    drop(stage);
+    if !cfg.encrypt {
+        return Ok(None);
+    }
+    let crypt_only = TransformV2::new(TransformConfigV2 {
+        encrypt: true,
+        compress: CompressModeV2::Off,
+        crypt_password: cfg.crypt_password.clone(),
+        crypt_password2: cfg.crypt_password2.clone(),
+        gzip_level: 6,
+    })?;
+    let (enc_stage, enc_size) =
+        stage_qualified_held_transform(&crypt_only, source, expected_size, expected_hash, expected_sha1, work)?;
+    Ok(Some((enc_stage, enc_size, "crypt")))
 }
 // Append-only receipt records avoid rewriting every previous part at each
 // mutation boundary. A partial final line remains unknown; this is evidence
@@ -2125,17 +2206,45 @@ pub enum BlockPublication {
     ResponseIdentity(i64, i64),
 }
 
-pub fn block_journal_name(group:i64,parent:i64,name:&str,size:u64,sha1:&str,sha256:&str)->Result<String>{
-    let scope=serde_json::to_vec(&json!([group,parent,name,size,sha1,sha256]))?;
-    Ok(format!("wps-block-session-{}.json",blake3::hash(&scope).to_hex()))
+/// A namespace change must never allow an ambiguous legacy commit to be retried.
+/// Read only the bounded first record of old receipts. Unknown evidence fails closed.
+pub fn check_legacy_block_sessions(state:&Path, group:i64, parent:i64, name:&str, size:u64, sha1:&str)->Result<()> {
+    use std::io::BufRead;
+    for entry in fs::read_dir(state)? {
+        let entry=entry?;
+        let leaf=entry.file_name();
+        let Some(suffix)=leaf.to_str().and_then(|s|s.strip_prefix("wps-block-session-")) else {continue};
+        if suffix.starts_with("b3-") || !suffix.ends_with(".json") {continue}
+        let path=entry.path();
+        let len=fs::symlink_metadata(&path)?.len();
+        let held=ordinary_direct_source(&path,len)?;
+        let mut first=Vec::new();
+        payload::input(&held)?.take(65536).read_until(b'\n',&mut first)?;
+        ensure!(first.ends_with(b"\n"),"WPS previous block receipt incomplete");
+        let row:Value=serde_json::from_slice(&first)?;
+        let scope=&row["scope"];
+        ensure!(row["phase"]=="create-armed"&&row["sequence"]==0&&scope["group_id"].is_i64()&&
+            scope["parent_id"].is_i64()&&scope["name"].is_string()&&scope["size"].is_u64()&&
+            scope["sha1"].as_str().is_some_and(|s|s.len()==40&&s.bytes().all(|b|b.is_ascii_hexdigit())),
+            "WPS previous block receipt scope unavailable");
+        ensure!(scope["group_id"]!=group||scope["parent_id"]!=parent||scope["name"]!=name||
+            scope["size"]!=size||!scope["sha1"].as_str().is_some_and(|s|s.eq_ignore_ascii_case(sha1)),
+            "WPS previous block session requires explicit recovery");
+    }
+    Ok(())
+}
+
+pub fn block_journal_name(group:i64,parent:i64,name:&str,size:u64,sha1:&str,blake3:&str)->Result<String>{
+    let scope=serde_json::to_vec(&json!([group,parent,name,size,sha1,blake3]))?;
+    Ok(format!("wps-block-session-b3-{}.json",blake3::hash(&scope).to_hex()))
 }
 
 /// Only accept complete records in the order written by upload_block_new.
 /// Truncation, unknown phases and inconsistent scope cannot authorize retry.
-pub fn inspect_block_journal(bytes:&[u8],group:i64,parent:i64,name:&str,size:u64,sha1:&str,sha256:&str)->Result<BlockPublication>{
+pub fn inspect_block_journal(bytes:&[u8],group:i64,parent:i64,name:&str,size:u64,sha1:&str,blake3:&str)->Result<BlockPublication>{
     use BlockPublication::*;
     ensure!(!bytes.is_empty()&&bytes.len()<=16*1024*1024&&bytes.ends_with(b"\n"),"WPS block receipt incomplete");
-    let scope=json!({"group_id":group,"parent_id":parent,"name":name,"size":size,"sha1":sha1,"sha256":sha256});
+    let scope=json!({"group_id":group,"parent_id":parent,"name":name,"size":size,"sha1":sha1,"blake3":blake3});
     let mut last=String::new();
     let mut parts=Vec::new();
     let mut observed=0u64;
@@ -2209,8 +2318,12 @@ fn block_next_metadata_bytes(prior:usize,prior_count:usize,part:&Value)->Result<
 fn report_verified_block_part(progress:Option<&TransferProgress>,offset:u64,len:u64,size:u64){
     if let Some(cb)=progress{cb(offset+len,size);}
 }
-struct BlockPartProof{bytes:u64,md5:md5::Md5,failed:bool}
+// Shared byte-count and MD5 proof used by parallel_parts::Session.
+struct BlockPartProof{bytes:u64,md5:protocol_digest::Md5,failed:bool}
+// Local reference reader for proof/display tests and the ignored local benchmark.
+#[cfg(test)]
 struct BlockPartReader<R>{inner:R,proof:Arc<Mutex<BlockPartProof>>}
+#[cfg(test)]
 impl<R:Read> Read for BlockPartReader<R>{
     fn read(&mut self,buf:&mut[u8])->std::io::Result<usize>{
         let mut proof=self.proof.lock().map_err(|_|std::io::Error::other("WPS block part proof unavailable"))?;
@@ -2610,6 +2723,9 @@ fn wps_block_geometry(size:u64,min_part:u64,max_part:u64,max_parts:u64)->Result<
     ensure!(count>0&&count<=max_parts,"WPS block part count exceeds supplied limit");
     Ok((part_size,count))
 }
+// Geometry reference checked by the local unit test; create responses use
+// wps_block_geometry in the production block path.
+#[cfg(test)]
 fn validate_cached_block_geometry(size:u64,part_size:u64,count:u64)->Result<()>{
     ensure!(size>0&&part_size>0&&part_size<=5*1024*1024*1024&&count>0&&count<=10_000,
         "WPS cached block limits unavailable");
@@ -3059,7 +3175,7 @@ impl WpsClient {
         if seed_only_ephemeral{ensure_seed_only_transform_disabled(config)?;}
         let AuthSources { configured_cookie, wps_email, nwafu } = if seed_only_ephemeral{
             resolve_seed_only_auth(config,seed_reader)?
-        }else{resolve_auth_sources(config)?};
+        }else{resolve_auth_sources_with_resolver(config,&resolve_secret)?};
         let drive_base = config.option("drive_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_DRIVE.into());
         let account_base = config.option("account_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_ACCOUNT.into());
         let plus_base = config.option("plus_base").filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(|| DEFAULT_PLUS.into());
@@ -4022,19 +4138,20 @@ impl WpsClient {
     pub fn observe_upload_metadata_exact(&self,group_id:i64,parent_id:i64,file_id:i64,timeout:Duration)->Result<CommitMetadataObservation>{
         self.observe_commit_metadata_with_timeout(group_id,file_id,Some(parent_id),timeout)
     }
-    pub fn readback_commit_exact(&self,expected:&CommitMetadataObservation,work:&Path,expected_sha1:&str,expected_sha256:&str,budget:CommitReadbackBudget)->Result<CommitReadback>{
+    /// Verify WPS SHA-1 and the local BLAKE3 identity during the same bounded read.
+    pub fn readback_commit_exact(&self,expected:&CommitMetadataObservation,work:&Path,expected_sha1:&str,expected_blake3:&str,budget:CommitReadbackBudget)->Result<CommitReadback>{
         let size=commit_metadata_readback_size(expected)?;
         let deadline=budget.deadline(size)?;
         ensure!(expected_sha1.len()==40&&expected_sha1.bytes().all(|b|b.is_ascii_hexdigit())&&
-            expected_sha256.len()==64&&expected_sha256.bytes().all(|b|b.is_ascii_hexdigit())&&
+            expected_blake3.len()==64&&expected_blake3.bytes().all(|b|b.is_ascii_hexdigit())&&
             commit_metadata_sha1_compatible(expected.sha1.as_deref(),expected_sha1),
             "WPS readback expected local digest unavailable or differs from provider metadata");
         let response=self.open_version_readback(expected,size,deadline)?;
         let mut temporary=tempfile::NamedTempFile::new_in(work)?;
-        let (hash,sha1,sha256)=read_commit_exact_bytes(response,payload::Writer::new(temporary.as_file(),0)?,size,expected_sha1,expected_sha256,deadline)?;
+        let (hash,sha1)=read_commit_exact_bytes(response,payload::Writer::new(temporary.as_file(),0)?,size,expected_sha1,expected_blake3,deadline)?;
         commit_readback_remaining(deadline)?;temporary.flush()?;temporary.as_file().sync_all()?;
         let metadata=self.finish_version_readback(expected,deadline)?;
-        Ok(CommitReadback{metadata,sha256,download:Download{file:temporary,size,hash,sha1:sha1.clone(),stored_size:size,stored_sha1:sha1}})
+        Ok(CommitReadback{metadata,download:Download{file:temporary,size,hash,sha1:sha1.clone(),stored_size:size,stored_sha1:sha1}})
     }
 
     /// Compare current bytes before requesting another upload ticket. This
@@ -4045,7 +4162,7 @@ impl WpsClient {
         let timeout=Duration::from_secs(90u64.saturating_add(size.div_ceil(256*1024)).min(86400));
         let deadline=Instant::now().checked_add(timeout).context("WPS comparison deadline unavailable")?;
         let response=self.open_version_readback(expected,size,deadline)?;
-        let (hash,stored,_)=hash_exact_version_bytes(response,std::io::sink(),size,deadline)?;
+        let (hash,stored)=hash_exact_version_bytes(response,std::io::sink(),size,deadline)?;
         self.finish_version_readback(expected,deadline)?;
         ensure!(commit_metadata_sha1_compatible(expected.sha1.as_deref(),&stored),"WPS comparison metadata checksum differs");
         Ok(hash.eq_ignore_ascii_case(blake3)&&stored.eq_ignore_ascii_case(sha1))
@@ -4163,6 +4280,33 @@ impl WpsClient {
             let (_, actual_codec) = policy
                 .decode_auto_file(relative_path, recorded_codec, stored.file.path(), plain.path())
                 .with_context(|| format!("decode WPS file {group_id}/{file_id}"))?;
+            if actual_codec == "plain" {
+                return Ok((stored, "plain"));
+            }
+            plain.flush().context("flush decoded download")?;
+            plain.as_file().sync_all().context("sync decoded download")?;
+            let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
+            return Ok((Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 }, actual_codec));
+        }
+        // Always inspect self-describing headers (`CSCOMP\0\x01`, `RCLONE\0\0`)
+        // even when no local transform policy or legacy transform is configured!
+        let header_kind = crate::transform::probe_file_self_describing_header(stored.file.path());
+        if matches!(header_kind, crate::transform::SelfDescribingKind::CsComp(_) | crate::transform::SelfDescribingKind::RcloneCrypt) {
+            let derived;
+            let crypt = if let Some(tx) = legacy_transform.as_ref().filter(|t| t.config().encrypt) {
+                derived = crate::transform::RcloneCrypt::new(&tx.config().crypt_password, tx.config().crypt_password2.as_deref())?;
+                Some(&derived)
+            } else {
+                None
+            };
+            let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
+            let (_, actual_codec) = crate::transform::decode_self_describing_file(
+                stored.file.path(),
+                plain.path(),
+                crypt,
+                None,
+            )
+            .with_context(|| format!("decode WPS file {group_id}/{file_id}"))?;
             if actual_codec == "plain" {
                 return Ok((stored, "plain"));
             }
@@ -4304,7 +4448,7 @@ impl WpsClient {
             let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
             let mut response = response;
             let mut blake = blake3::Hasher::new();
-            let mut sha1 = sha1::Sha1::new();
+            let mut sha1 = protocol_digest::Sha1::new();
             let mut size = 0u64;
             let mut buffer = vec![0u8; download_scratch_len(seed_expected.or(expected_len))];
             let mut last=Instant::now();
@@ -4395,20 +4539,37 @@ impl WpsClient {
     /// skipped and drained bytes of an HTTP 200 fallback. A retry cannot
     /// advance the watermark twice. Only the returned result confirms success.
     pub fn read_range_observed(&self, group_id:i64, file_id:i64, offset:u64, len:usize,
-        expected_size:Option<u64>, mut report:impl FnMut(usize)) -> Result<Vec<u8>> {
-        self.select_transform_for_path(None)?;
+        expected_size:Option<u64>, report:impl FnMut(usize)) -> Result<Vec<u8>> {
+        self.read_range_observed_inner(group_id, file_id, None, offset, len, expected_size, report)
+    }
+
+    /// Per-path variant of [`Self::read_range_observed`] for workspaces with
+    /// selective `transform_rules`. Plain files outside any transformed rule
+    /// use direct HTTP Range requests; transformed files decode and slice.
+    pub fn read_range_observed_for_path(&self, group_id:i64, file_id:i64, relative_path:&str,
+        offset:u64, len:usize, expected_size:Option<u64>, report:impl FnMut(usize)) -> Result<Vec<u8>> {
+        self.read_range_observed_inner(group_id, file_id, Some(relative_path), offset, len, expected_size, report)
+    }
+
+    fn read_range_observed_inner(&self, group_id:i64, file_id:i64, relative_path:Option<&str>,
+        offset:u64, len:usize, expected_size:Option<u64>, mut report:impl FnMut(usize)) -> Result<Vec<u8>> {
+        let transform = self.select_transform_for_path(relative_path)?;
         ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
         let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
         if len == 0 {
             return Ok(Vec::new());
         }
         require_group_file(group_id,file_id)?;
-        if self.transform_active() {
+        if transform.is_some() {
             // The stored object is a single compressed/encrypted stream, so
             // seek-based range reads are not possible without decoding it.
             // Decode the whole object and serve the requested plaintext slice.
             let dir = tempfile::tempdir().context("create transformed range-read work directory")?;
-            let decoded = self.download_to(group_id, file_id, dir.path())?;
+            let decoded = if let Some(rel) = relative_path {
+                self.download_to_for_path(group_id, file_id, rel, dir.path())?
+            } else {
+                self.download_to(group_id, file_id, dir.path())?
+            };
             if let Some(expected) = expected_size {
                 ensure!(
                     expected == decoded.size || expected == decoded.stored_size,
@@ -4441,6 +4602,19 @@ impl WpsClient {
         }
         Err(last_error.unwrap_or_else(|| anyhow!("WPS range read failed")))
             .with_context(|| format!("read WPS file {group_id}/{file_id} range {offset}..{end}"))
+    }
+
+    /// Probe the first 32 bytes of a remote WPS file via a single HTTP Range
+    /// request to detect `CSCOMP\0\x01` or `RCLONE\0\0` headers before creating
+    /// an online-only placeholder.
+    #[doc(hidden)]
+    pub fn probe_object_header(&self, group_id: i64, file_id: i64, file_size: u64) -> Result<crate::transform::SelfDescribingKind> {
+        if file_size < crate::transform::CS_COMP_HEADER_SIZE as u64 {
+            return Ok(crate::transform::SelfDescribingKind::Plain);
+        }
+        let end = file_size.min(crate::transform::CRYPT_HEADER_SIZE as u64);
+        let bytes = self.read_range_once(group_id, file_id, 0, end, Some(file_size), false, &mut |_| {})?;
+        Ok(crate::transform::probe_self_describing_header(&bytes))
     }
 
     pub fn read_strict_range(&self, group_id:i64, file_id:i64, offset:u64, len:usize, size:u64) -> Result<Vec<u8>> {
@@ -5117,7 +5291,7 @@ impl WpsClient {
             Ok(Some(bytes))
         })?;
         ensure!(bytes.len() as i64 == entry.fsize, "WPS historical revision size mismatch: expected {}, got {}", entry.fsize, bytes.len());
-        let actual = hex(&sha1::Sha1::digest(&bytes));
+        let actual = hex(&protocol_digest::Sha1::digest(&bytes));
         ensure!(!entry.fsha.is_empty() && actual.eq_ignore_ascii_case(&entry.fsha), "WPS historical revision SHA-1 mismatch: expected {}, got {actual}", entry.fsha);
         if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
         if let Some(transform) = self.select_transform_for_path(None)? {
@@ -5682,11 +5856,19 @@ impl WpsClient {
             UploadSource::QualifiedHeldStage(file,_,_)=>Some(file.open_reader()?),
             _=>None,
         };
-        let (sha1_hex,sha256_hex,md5_hex)=match &source{
-            UploadSource::File(_)|UploadSource::HeldStage(_)=>hash_held_direct_file(direct_file.as_mut().context("WPS held source unavailable")?,expected_size)?,
-            UploadSource::QualifiedHeldStage(_,hash,sha1)=>hash_held_reader_exact(direct_file.as_ref().context("WPS held source unavailable")?,qualified_reader.as_ref().context("WPS held reader unavailable")?.clone(),expected_size,Some((hash,sha1)))?,
-            UploadSource::SeedOnly(bytes)=>(hex(&sha1::Sha1::digest(bytes)),hex(&sha2::Sha256::digest(bytes)),hex(&md5::Md5::digest(bytes))),
+        let block_new=existing.is_none() && expected_size>=20*1024*1024;
+        let rapid_enabled=!self.seed_only_ephemeral && self.enable_rapid_upload;
+        // A block upload without rapid lookup only sends per-part MD5s.
+        // Direct tickets can require Content-MD5 even for an overwrite.
+        let need_md5=if self.seed_only_ephemeral{self.seed_only_provider_signed_storage}else{!block_new||rapid_enabled};
+        let need_sha256=!block_new||rapid_enabled;
+        let (sha1_hex,sha256_hex,md5_hex,body_hash)=match &source{
+            UploadSource::File(_)|UploadSource::HeldStage(_)=>hash_held_file_for_upload(direct_file.as_mut().context("WPS held source unavailable")?,expected_size,None,need_md5,need_sha256)?,
+            UploadSource::QualifiedHeldStage(_,hash,sha1)=>hash_held_reader_exact(direct_file.as_ref().context("WPS held source unavailable")?,qualified_reader.as_ref().context("WPS held reader unavailable")?.clone(),expected_size,Some((hash,sha1)),need_md5,need_sha256)?,
+            UploadSource::SeedOnly(bytes)=>(hex(&protocol_digest::Sha1::digest(bytes)),need_sha256.then(||hex(&protocol_digest::Sha256::digest(bytes))),need_md5.then(||hex(&protocol_digest::Md5::digest(bytes))),blake3::hash(bytes)),
         };
+        let ticket_sha256=||sha256_hex.as_deref().context("WPS ticket SHA-256 unavailable");
+        let required_md5=||md5_hex.as_deref().context("WPS local MD5 unavailable");
         // Return the exact stored digest from the already-held body prehash
         // on success, not another path traversal or independent scan.
         stored_sha1.clone_from(&sha1_hex);
@@ -5698,17 +5880,25 @@ impl WpsClient {
                 existing.fver, current.fver
             );
         }
+        if block_new && !self.seed_only_ephemeral {
+            if let Some(state)=self.state_path.as_ref().and_then(|p|p.parent()) {
+                if let Err(error)=check_legacy_block_sessions(state,group_id,parent_id,name,expected_size,&sha1_hex){
+                    *publication=Publication::Armed;
+                    return Err(error);
+                }
+            }
+        }
         let mut rapid_context=None;
         if existing.is_none() {
-            let rapid=if self.seed_only_ephemeral||!self.enable_rapid_upload{RapidUploadLookup::Unavailable}else{
-                self.rapid_upload_lookup(expected_size,&md5_hex,&sha1_hex,&sha256_hex)?
+            let rapid=if !rapid_enabled{RapidUploadLookup::Unavailable}else{
+                self.rapid_upload_lookup(expected_size,required_md5()?,&sha1_hex,ticket_sha256()?)?
             };
-            if matches!(rapid,RapidUploadLookup::Miss){rapid_context=Some(md5_hex.as_str());}
+            if matches!(rapid,RapidUploadLookup::Miss){rapid_context=Some(required_md5()?);}
             if let RapidUploadLookup::Hit{store,etag,key}=rapid{
                 // Some deployments expect the rapid-capable create_update
                 // context before accepting the direct commit. Its returned
                 // ticket may be unused when the server already has the object.
-                let context=self.create_upload_response(group_id,parent_id,name,expected_size,&sha1_hex,&sha256_hex,None,Some(&md5_hex))?;
+                let context=self.create_upload_response(group_id,parent_id,name,expected_size,&sha1_hex,ticket_sha256()?,None,Some(required_md5()?))?;
                 ensure!(rapid_create_context_accepted(&context),"WPS rapid create context unverified");
                 *publication=Publication::Armed;
                 if let Some(file) = self.commit_upload(group_id, parent_id, name, expected_size, &sha1_hex, &etag, &key, &store,commit_hint)? {
@@ -5719,12 +5909,12 @@ impl WpsClient {
                 // object upload/commit that could race with the first one.
                 bail!("WPS rapid upload committed without a fileinfo result for {name}");
             }
-            if expected_size >= 20 * 1024 * 1024 {
+            if block_new {
                 ensure!(!matches!(&source,UploadSource::SeedOnly(_)),"saved-seed block upload unavailable");
-                return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,qualified_reader,expected_size,&sha1_hex,&sha256_hex,progress,commit_hint,block_transport_display,publication);
+                return self.upload_block_new(group_id,parent_id,name,direct_file.take().context("WPS block held source unavailable")?,qualified_reader,expected_size,&sha1_hex,&body_hash,progress,commit_hint,block_transport_display,publication);
             }
         }
-        let ticket_result=self.create_upload(group_id,parent_id,name,expected_size,&sha1_hex,&sha256_hex,existing,rapid_context);
+        let ticket_result=self.create_upload(group_id,parent_id,name,expected_size,&sha1_hex,ticket_sha256()?,existing,rapid_context);
         let ticket=if self.seed_only_provider_signed_storage{ticket_result.map_err(|e|seed_only_dynamic_api_error(e,SeedOnlyStorageFault::TicketInitUnverified))?}else{ticket_result?};
         let store = if ticket.store.trim().is_empty() { "ks3".to_owned() } else { ticket.store.trim().to_owned() };
         let method = if ticket.method.trim().is_empty() { "PUT".to_owned() } else { ticket.method.trim().to_ascii_uppercase() };
@@ -5734,7 +5924,7 @@ impl WpsClient {
         // Validate the actual authenticated provider ticket before constructing
         // the storage request. Never add the WPS session to the storage client.
         let ordinary_headers=if !self.seed_only_ephemeral{
-            Some(direct_ticket_headers(&ticket,&method,expected_size,&md5_hex_to_b64(&md5_hex)?)?)
+            Some(direct_ticket_headers(&ticket,&method,expected_size,&md5_hex_to_b64(required_md5()?)?)?)
         }else{None};
         // Exercise the same typed pre-PUT rejection in owned tests. No
         // fixture may forward headers, including ordinarily valid ones.
@@ -5745,9 +5935,8 @@ impl WpsClient {
         let mut dynamic_content_md5=None;
         let dynamic_storage=if self.seed_only_ephemeral{
             if self.seed_only_provider_signed_storage{
-                use base64::{engine::general_purpose::STANDARD,Engine as _};
                 let md5=match &source{
-                    UploadSource::SeedOnly(bytes)=>STANDARD.encode(md5::Md5::digest(bytes)),
+                    UploadSource::SeedOnly(_)=>md5_hex_to_b64(required_md5()?)?,
                     _=>return Err(SeedOnlyStorageFault::LocalSourceUnverified.into()),
                 };
                 if check_seed_only_provider_signed_ticket(&ticket,&method,expected_size,&md5)?{dynamic_content_md5=Some(md5);}
@@ -5793,8 +5982,7 @@ impl WpsClient {
         let body=reqwest::Body::wrap_stream(input.stream(expected_size,move|bytes,end|{
             let mut record=proof.lock().map_err(|_|std::io::Error::other("WPS body proof unavailable"))?;
             record.bytes=end;
-            record.sha1.update(bytes);
-            record.sha256.update(bytes);
+            record.hash.update(bytes);
             events.advance(0,end);
             Ok(())
         }));
@@ -5819,7 +6007,7 @@ impl WpsClient {
         if !self.seed_only_ephemeral && !response.status().is_success() {
             return Err(UploadFault::storage("upload-send",response).into());
         }
-        let body_matches=body_proof.try_lock().map(|proof|proof.matches(expected_size,&sha1_hex,&sha256_hex)).unwrap_or(false)
+        let body_matches=body_proof.try_lock().map(|proof|proof.matches(expected_size,&body_hash)).unwrap_or(false)
             &&held_probe.as_ref().is_none_or(|f|f.metadata().is_ok_and(|m|m.is_file()&&m.len()==expected_size));
         if self.seed_only_provider_signed_storage{seed_only_dynamic_check(body_matches,SeedOnlyStorageFault::LocalSourceUnverified)?;}
         else{ensure!(body_matches,"WPS actual upload body identity differs; commit refused");}
@@ -5927,7 +6115,7 @@ impl WpsClient {
     /// ETags in a private append-only scoped session receipt. Evidence is
     /// retained on success or failure; a restarted sync cannot automatically
     /// resume, replay or discard an unresolved session.
-    fn upload_block_new(&self, group_id:i64,parent_id:i64,name:&str,file:File,qualified_reader:Option<payload::Reader>,size:u64,sha1:&str,sha256:&str,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,block_transport_display:bool,publication:&mut Publication)->Result<Option<WpsFile>>{
+    fn upload_block_new(&self, group_id:i64,parent_id:i64,name:&str,file:File,qualified_reader:Option<payload::Reader>,size:u64,sha1:&str,body_hash:&blake3::Hash,progress:Option<&TransferProgress>,commit_hint:&mut Option<CommitIdentityHint>,block_transport_display:bool,publication:&mut Publication)->Result<Option<WpsFile>>{
         // An unverified existing session is not an automatic retry permit.
         // This private, per-scoped-content session receipt remains even on
         // success; only an explicit owner reconciliation may remove it.
@@ -5941,7 +6129,8 @@ impl WpsClient {
             Some(reader)=>reader,
             None=>payload::Reader::new(&file,0)?,
         };
-        let cache_path=state.join(block_journal_name(group_id,parent_id,name,size,sha1,sha256)?);
+        let blake3=body_hash.to_hex().to_string();
+        let cache_path=state.join(block_journal_name(group_id,parent_id,name,size,sha1,blake3.as_str())?);
         // Do not mark an older, unidentified journal as safe to retry.
         *publication=Publication::Armed;
         let mut receipt=payload::AppendJournal::create_new(&cache_path)
@@ -5951,7 +6140,7 @@ impl WpsClient {
         let mut part_infos=Vec::<Value>::new();
         let mut part_metadata_bytes=2usize; // compact empty array: []
         let mut sequence=0u64;
-        let scope_record=json!({"group_id":group_id,"parent_id":parent_id,"name":name,"size":size,"sha1":sha1,"sha256":sha256});
+        let scope_record=json!({"group_id":group_id,"parent_id":parent_id,"name":name,"size":size,"sha1":sha1,"blake3":blake3});
         let mut save=|receipt:&mut payload::AppendJournal,phase:&str,key:&str,store:&str,upload_id:&str,parts:&[Value],part_len:Option<u64>|->Result<()>{
             let session=block_journal_session_for_phase(phase,key,store,upload_id);
             let line=block_journal_record(sequence,phase,&scope_record,&session,parts,part_len)?;
@@ -5971,7 +6160,7 @@ impl WpsClient {
         }else{created};
         let limit=|k:&str|limits.get(k).and_then(json_u64).context("WPS block limit missing");
         let (part_size,count)=wps_block_geometry(size,limit("min_part_size")?,limit("max_part_size")?,limit("max_parts")?)?;
-        let mut whole_sha1=sha1::Sha1::new();let mut whole_sha256=sha2::Sha256::new();
+        let mut whole=blake3::Hasher::new();
         let session = parallel_parts::Session{owner:self,key:&key,store:&store,upload_id:&upload_id};
         // A window owns immutable part data. Never share a seek cursor across
         // PUTs or reserve a server-supplied part size without a hard limit.
@@ -5986,10 +6175,10 @@ impl WpsClient {
                 let offset=(part-1).checked_mul(part_size).context("WPS block offset overflow")?;
                 let len=size.checked_sub(offset).context("WPS block offset invalid")?.min(part_size);last_len=len;
                 let mut source=reader.at_offset(offset);
-                let mut remaining=len;let mut md5=md5::Md5::new();
+                let mut remaining=len;let mut md5=protocol_digest::Md5::new();
                 while remaining>0{
                     let max=remaining.min(buf.len() as u64) as usize;let n=source.read(&mut buf[..max])?;
-                    ensure!(n>0,"WPS block source truncated");md5.update(&buf[..n]);whole_sha1.update(&buf[..n]);whole_sha256.update(&buf[..n]);remaining-=n as u64;
+                    ensure!(n>0,"WPS block source truncated");md5.update(&buf[..n]);whole.update(&buf[..n]);remaining-=n as u64;
                 }
                 save(&mut receipt,"part-ticket-armed",&key,&store,&upload_id,&part_infos,None)?;
                 let part_info=session.put(part,len,parallel_parts::Source{
@@ -6014,8 +6203,7 @@ impl WpsClient {
                     let start=offset+i as u64*part_size;
                     let mut bytes=vec![0;part_size.min(size-start) as usize];
                     source.read_exact(&mut bytes).context("WPS block source truncated")?;
-                    whole_sha1.update(&bytes);
-                    whole_sha256.update(&bytes);
+                    whole.update(&bytes);
                     bodies.push(bytes);
                 }
                 save(&mut receipt,"parts-armed",&key,&store,&upload_id,&part_infos,Some(n as u64))?;
@@ -6034,7 +6222,7 @@ impl WpsClient {
             }
             ensure!(offset==size,"WPS block acknowledged length mismatch");
         }
-        ensure!(file.metadata()?.len()==size&&hex(&whole_sha1.finalize()).eq_ignore_ascii_case(sha1)&&hex(&whole_sha256.finalize()).eq_ignore_ascii_case(sha256),
+        ensure!(file.metadata()?.len()==size&&whole.finalize()==*body_hash,
             "WPS complete block source identity changed; merge refused");
         save(&mut receipt,"merge-ticket-armed",&key,&store,&upload_id,&part_infos,None)?;
         let merge=self.upload_control_once(Method::POST,"/api/v5/files/upload/block/merge",&json!({
@@ -6043,7 +6231,7 @@ impl WpsClient {
         let merge=block_payload(&merge,&["url","method","request","response"])?;
         let body=merge.pointer("/request/body_data").and_then(Value::as_str).context("WPS block merge body absent")?;
         ensure!(!body.is_empty()&&body.len()<=4*1024*1024,"WPS block merge body unavailable");
-        let md5=base64::Engine::encode(&base64::engine::general_purpose::STANDARD,md5::Md5::digest(body.as_bytes()));
+        let md5=base64::Engine::encode(&base64::engine::general_purpose::STANDARD,protocol_digest::Md5::digest(body.as_bytes()));
         let request=block_storage_request(self,&upload_id,None,merge,Some(&store),"POST",body.len() as u64,&md5,true)
             .map_err(|e|UploadFault::upstream("merge-ticket",e))?;
         save(&mut receipt,"merge-send-armed",&key,&store,&upload_id,&part_infos,None)?;
@@ -6161,7 +6349,13 @@ impl WpsClient {
             return Ok(upload_outcome_from_held_digest(file,hint,metadata.len(),stored_sha1,false));
         };
         let work = self.state_path.as_ref().and_then(|path| path.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
-        let (staged, stored_size) = transform.encode_to_temp(source, &work).with_context(|| format!("stage transparent transforms for WPS upload {name}"))?;
+        let Some((staged, stored_size, _actual_codec)) = transform
+            .encode_to_temp_adaptive(relative_path.or(Some(name)), source, &work)
+            .with_context(|| format!("stage transparent transforms for WPS upload {name}"))?
+        else {
+            let (file,hint,stored_sha1) = self.upload_data_with_hint(group_id, parent_id, name, source, metadata.len(), existing,progress)?;
+            return Ok(upload_outcome_from_held_digest(file,hint,metadata.len(),stored_sha1,false));
+        };
         let (file,hint,stored_sha1) = self.upload_held_data_with_hint(group_id, parent_id, name, staged.as_file(), stored_size, existing,progress)?;
         Ok(upload_outcome_from_held_digest(file,hint,stored_size,stored_sha1,true))
     }
@@ -6187,20 +6381,28 @@ impl WpsClient {
         ensure!(!self.seed_only_ephemeral&&!self.transform_active()&&expected_size>=20*1024*1024,"WPS host block display requires a new untransformed block upload");
         self.upload_ordinary_held_stage_observed_mode(group_id,parent_id,None,name,source,expected_size,expected_hash,expected_sha1,None,progress,true)
     }
+    #[doc(hidden)]
+    pub fn upload_ordinary_held_stage_for_path_observed_with_codec(&self,group_id:i64,parent_id:i64,relative_path:&str,name:&str,source:&File,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>)->Result<(ObservedUploadOutcome,&'static str)>{
+        self.upload_ordinary_held_stage_observed_mode_codec(group_id,parent_id,Some(relative_path),name,source,expected_size,expected_hash,expected_sha1,existing,progress,false)
+    }
     pub(crate) fn upload_ordinary_held_stage_observed_mode(&self,group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&dyn HeldInput,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<ObservedUploadOutcome>{
+        Ok(self.upload_ordinary_held_stage_observed_mode_codec(group_id,parent_id,relative_path,name,source,expected_size,expected_hash,expected_sha1,existing,progress,block_transport_display)?.0)
+    }
+    fn upload_ordinary_held_stage_observed_mode_codec(&self,group_id:i64,parent_id:i64,relative_path:Option<&str>,name:&str,source:&dyn HeldInput,expected_size:u64,expected_hash:&str,expected_sha1:&str,existing:Option<&WpsFile>,progress:Option<&TransferProgress>,block_transport_display:bool)->Result<(ObservedUploadOutcome,&'static str)>{
         ensure!(!self.seed_only_ephemeral&&!name.is_empty()&&!crate::model::is_reserved_dot_segment(name),"WPS ordinary held stage unavailable");
         require_upload_identity(group_id,parent_id,existing)?;
         ordinary_expected_plain_identity(expected_hash,expected_sha1)?;
         let transform = self.select_transform_for_path(relative_path)?;
         if let Some(transform)=transform.as_ref(){
             let work=self.state_path.as_ref().and_then(|path|path.parent().map(Path::to_path_buf)).unwrap_or_else(std::env::temp_dir);
-            let (stage,stored_size)=stage_qualified_held_transform(transform,source,expected_size,expected_hash,expected_sha1,&work)?;
-            let (file,hint,stored_sha1)=self.upload_held_data_with_hint(group_id,parent_id,name,stage.as_file(),stored_size,existing,progress)?;
-            return Ok(upload_outcome_from_held_digest(file,hint,stored_size,stored_sha1,true));
+            if let Some((stage,stored_size,actual_codec))=stage_qualified_held_transform_adaptive(transform,relative_path.or(Some(name)),source,expected_size,expected_hash,expected_sha1,&work)?{
+                let (file,hint,stored_sha1)=self.upload_held_data_with_hint(group_id,parent_id,name,stage.as_file(),stored_size,existing,progress)?;
+                return Ok((upload_outcome_from_held_digest(file,hint,stored_size,stored_sha1,true),actual_codec));
+            }
         }
         let mut hint=None;let mut stored_sha1=String::new();
         let file=self.upload_data_inner(group_id,parent_id,name,UploadSource::QualifiedHeldStage(source,expected_hash,expected_sha1),expected_size,existing,progress,&mut hint,&mut stored_sha1,None,block_transport_display)?;
-        Ok(upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,false))
+        Ok((upload_outcome_from_held_digest(file,hint,expected_size,stored_sha1,false),"plain"))
     }
 
     /// Connection tests require positive exact commit identity, rather than
@@ -6294,9 +6496,21 @@ fn ttl_or_default(header: &str) -> Duration {
     advertised_ttl_secs(header).map(Duration::from_secs).unwrap_or(DEFAULT_RENEWAL).max(MIN_RENEWAL)
 }
 
+#[allow(dead_code)]
 fn resolve_cookie<C: WpsConfig + ?Sized>(config: &C) -> Result<String> {
+    resolve_cookie_with_resolver(config, &|_, _| Ok(None))
+}
+
+fn resolve_cookie_with_resolver<C: WpsConfig + ?Sized>(
+    config: &C,
+    resolve_secret: &impl Fn(&str, &str) -> Result<Option<String>>,
+) -> Result<String> {
     if let Some(name) = config.credential("cookie") {
-        let value = std::env::var(name).with_context(|| format!("missing WPS credential environment variable {name}"))?;
+        let value = match resolve_secret("cookie", name)? {
+            Some(v) => v,
+            None => std::env::var(name)
+                .with_context(|| format!("missing WPS credential environment variable {name}"))?,
+        };
         ensure!(!value.trim().is_empty(), "WPS cookie environment variable {name} is empty");
         return Ok(value.trim().to_owned());
     }
@@ -6360,9 +6574,17 @@ fn resolve_seed_only_auth<C: WpsConfig + ?Sized>(config:&C,read:impl FnOnce(&str
     Ok(AuthSources{configured_cookie:Some(value.trim().to_owned()),wps_email:None,nwafu:None})
 }
 
+#[allow(dead_code)]
 fn resolve_auth_sources<C: WpsConfig + ?Sized>(config: &C) -> Result<AuthSources> {
+    resolve_auth_sources_with_resolver(config, &|_, _| Ok(None))
+}
+
+fn resolve_auth_sources_with_resolver<C: WpsConfig + ?Sized>(
+    config: &C,
+    resolve_secret: &impl Fn(&str, &str) -> Result<Option<String>>,
+) -> Result<AuthSources> {
     let cookie_configured = cookie_configured(config);
-    let configured_cookie = match resolve_cookie(config) {
+    let configured_cookie = match resolve_cookie_with_resolver(config, resolve_secret) {
         Ok(cookie) => Some(cookie),
         Err(error) if cookie_configured => return Err(error),
         Err(_) => None,
@@ -6396,7 +6618,7 @@ fn resolve_auth_sources<C: WpsConfig + ?Sized>(config: &C) -> Result<AuthSources
 /// Resolve the optional transparent transform pipeline from WPS options.
 /// Both stages default to off; an enabled encrypt stage without a password is
 /// rejected instead of silently storing plaintext.
-#[cfg(test)]
+#[cfg(any(test, feature = "owned-wps-loopback-fixture"))]
 fn resolve_transform_and_policy<C: WpsConfig + ?Sized>(config: &C) -> Result<(Option<TransformV2>, Option<TransformPolicyV2>)> {
     resolve_transform_and_policy_with_resolver(config, |key, name| {
         let value = std::env::var(name)
@@ -6444,7 +6666,7 @@ fn select_path_transform<'a>(
 fn hash_file_blake3(file: &File) -> Result<(u64, String, String)> {
     let mut file = payload::Reader::new(file, 0)?;
     let mut blake = blake3::Hasher::new();
-    let mut sha1 = sha1::Sha1::new();
+    let mut sha1 = protocol_digest::Sha1::new();
     let mut buffer = vec![0u8; 256 * 1024];
     let mut size = 0u64;
     loop {
@@ -6491,11 +6713,13 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+// Reference path-based hashing for the ignored owner-qualified local benchmark.
+#[cfg(test)]
 fn hash_file(path: &Path) -> Result<(String, String, String)> {
     let mut file = File::open(path)?;
-    let mut sha1 = sha1::Sha1::new();
-    let mut sha256 = sha2::Sha256::new();
-    let mut md5 = md5::Md5::new();
+    let mut sha1 = protocol_digest::Sha1::new();
+    let mut sha256 = protocol_digest::Sha256::new();
+    let mut md5 = protocol_digest::Md5::new();
     // Keep large buffers on the heap: the Windows main thread's stack can be
     // as small as 1 MiB in debug builds.
     let mut buffer = vec![0u8; 64 * 1024];
@@ -6660,6 +6884,9 @@ mod tests {
         assert!(client.transform_active());
         assert!(client.transform_active_for_path("Vault/private.bin"));
         assert!(!client.transform_active_for_path("Vault/public.bin"));
+        assert!(client.select_transform_for_path(Some("Vault/public.bin")).unwrap().is_none());
+        assert!(client.select_transform_for_path(Some("Vault/private.bin")).unwrap().is_some());
+        assert!(client.select_transform_for_path(None).err().unwrap().to_string().contains("explicit workspace-relative"));
         assert!(!client.plain_block_recovery_enabled());
         assert!(!client.ordinary_commit_metadata_supported());
         let root = tempfile::tempdir().unwrap();
@@ -7558,20 +7785,20 @@ mod tests {
         }
         for size in [0usize,3,8192,65537] {
             let bytes:Vec<u8>=(0..size).map(|i|((i*31+i/251)%256) as u8).collect();
-            let sha1=hex(&sha1::Sha1::digest(&bytes));
-            let sha256=hex(&sha2::Sha256::digest(&bytes));
+            let sha1=hex(&protocol_digest::Sha1::digest(&bytes));
+            let expected_blake3=blake3::hash(&bytes).to_hex().to_string();
             let deadline=Instant::now()+Duration::from_secs(30);
             let mut output=Vec::new();
-            let got=read_commit_exact_bytes(&bytes[..],&mut output,size as u64,&sha1,&sha256,deadline).unwrap();
+            let got=read_commit_exact_bytes(&bytes[..],&mut output,size as u64,&sha1,&expected_blake3,deadline).unwrap();
             assert_eq!(output,bytes);
-            assert_eq!(got,(blake3::hash(&bytes).to_hex().to_string(),sha1.clone(),sha256.clone()));
+            assert_eq!(got,(expected_blake3.clone(),sha1.clone()));
             let mut extra=bytes.clone();extra.push(0x5a);output.clear();
-            let error=read_commit_exact_bytes(&extra[..],&mut output,size as u64,&sha1,&sha256,deadline).unwrap_err();
+            let error=read_commit_exact_bytes(&extra[..],&mut output,size as u64,&sha1,&expected_blake3,deadline).unwrap_err();
             assert_eq!(error.to_string(),"WPS readback exceeds exact size");
             assert!(output.len()<=size);
             if size>0 {
                 output.clear();
-                let error=read_commit_exact_bytes(&bytes[..size-1],&mut output,size as u64,&sha1,&sha256,deadline).unwrap_err();
+                let error=read_commit_exact_bytes(&bytes[..size-1],&mut output,size as u64,&sha1,&expected_blake3,deadline).unwrap_err();
                 assert_eq!(error.to_string(),"WPS readback exact content differs");
                 assert!(output.len()<size);
             }
@@ -7700,40 +7927,53 @@ mod tests {
             json!({"fileid":"71","fver":"03","groupid":"7"}),
             json!({"fileinfo":{"fileid":"71","fver":"3","groupid":"7"},"data":null}),
         ]{assert!(decode_commit_metadata_exact(&raw,7,71).is_err());}
-        let expected_sha256=hex(&sha2::Sha256::digest(b"abc"));let sha1=meta.sha1.as_deref().unwrap();
+        let expected_blake3=blake3::hash(b"abc").to_hex().to_string();let sha1=meta.sha1.as_deref().unwrap();
         let budget=CommitReadbackBudget{owner_max_bytes:128*1024*1024,owner_available_bytes:192*1024*1024,owner_reserve_bytes:64*1024*1024,timeout:Duration::from_secs(10)};
         let mut large=meta.clone();large.size=Some(96*1024*1024);
         assert_eq!(commit_metadata_readback_size(&large).unwrap(),96*1024*1024);
         assert!(budget.deadline(96*1024*1024).is_ok());assert!(budget.deadline(129*1024*1024).is_err());
         assert!(CommitReadbackBudget{owner_available_bytes:1,..budget}.deadline(3).is_err());
         let deadline=budget.deadline(3).unwrap();
-        let mut output=Vec::new();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&expected_sha256,deadline).is_ok());assert_eq!(output,b"abc");
-        output.clear();assert!(read_commit_exact_bytes(&b"abcd"[..],&mut output,3,sha1,&expected_sha256,deadline).is_err());assert!(output.len()<=3);
-        output.clear();assert!(read_commit_exact_bytes(&b"ab"[..],&mut output,3,sha1,&expected_sha256,deadline).is_err());
+        let mut output=Vec::new();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&expected_blake3,deadline).is_ok());assert_eq!(output,b"abc");
+        output.clear();assert!(read_commit_exact_bytes(&b"abcd"[..],&mut output,3,sha1,&expected_blake3,deadline).is_err());assert!(output.len()<=3);
+        output.clear();assert!(read_commit_exact_bytes(&b"ab"[..],&mut output,3,sha1,&expected_blake3,deadline).is_err());
         output.clear();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&"0".repeat(64),deadline).is_err());
-        output.clear();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&expected_sha256,Instant::now()).is_err());assert!(output.is_empty());
+        output.clear();assert!(read_commit_exact_bytes(&b"abc"[..],&mut output,3,sha1,&expected_blake3,Instant::now()).is_err());assert!(output.is_empty());
     }
     #[test]
     fn direct_upload_body_proof_and_commit_sha1_never_use_etag_or_key(){
-        let bytes=b"abc";let sha1=hex(&sha1::Sha1::digest(bytes));let sha256=hex(&sha2::Sha256::digest(bytes));
+        let bytes=b"abc";let sha1=hex(&protocol_digest::Sha1::digest(bytes));let body_hash=blake3::hash(bytes);
         let proof=Arc::new(Mutex::new(UploadBodyProof::new()));
         let mut reader=VerifiedUploadReader{reader:&bytes[..],expected:3,proof:proof.clone()};
         let mut observed=Vec::new();reader.read_to_end(&mut observed).unwrap();assert_eq!(observed,bytes);
-        assert!(proof.lock().unwrap().matches(3,&sha1,&sha256));
-        assert!(!proof.lock().unwrap().matches(4,&sha1,&sha256));assert!(!proof.lock().unwrap().matches(3,&"0".repeat(40),&sha256));
+        assert!(proof.lock().unwrap().matches(3,&body_hash));
+        assert!(!proof.lock().unwrap().matches(4,&body_hash));assert!(!proof.lock().unwrap().matches(3,&blake3::hash(b"abd")));
         let proof=Arc::new(Mutex::new(UploadBodyProof::new()));
         let mut over=VerifiedUploadReader{reader:&b"abcd"[..],expected:3,proof:proof.clone()};
         let mut observed=Vec::new();assert!(over.read_to_end(&mut observed).is_err());
-        assert!(!proof.lock().unwrap().matches(3,&sha1,&sha256));
+        assert!(!proof.lock().unwrap().matches(3,&body_hash));
         let split_proof=Arc::new(Mutex::new(UploadBodyProof::new()));
         let mut split=VerifiedUploadReader{reader:&b"abcd"[..],expected:3,proof:split_proof.clone()};
         let mut three=[0u8;3];assert_eq!(split.read(&mut three).unwrap(),3);
         let mut extra=[0u8;1];assert!(split.read(&mut extra).is_err());
-        assert!(!split_proof.lock().unwrap().matches(3,&sha1,&sha256));
+        assert!(!split_proof.lock().unwrap().matches(3,&body_hash));
         assert_eq!(commit_response_sha1(&json!({"etag":"opaque","key":"0".repeat(40),"newfilename":"not-content"}),&sha1).unwrap(),sha1);
         assert!(commit_response_sha1(&json!({"sha1":"0".repeat(40)}),&sha1).is_err());
         assert!(commit_response_sha1(&json!({"sha1":42}),&sha1).is_err());
         assert_eq!(commit_response_sha1(&json!({"sha1":sha1.to_ascii_uppercase()}),&sha1).unwrap(),sha1);
+    }
+    #[test]
+    fn old_block_session_never_grants_replay_after_digest_change(){
+        let dir=tempfile::tempdir().unwrap();
+        let sha1="a".repeat(40);
+        let old=dir.path().join(format!("wps-block-session-{}.json","a".repeat(64)));
+        let row=json!({"sequence":0,"phase":"create-armed","scope":{"group_id":1,"parent_id":0,"name":"old","size":20,"sha1":sha1}});
+        fs::write(&old,format!("{row}\n")).unwrap();
+        let check=|name:&str|check_legacy_block_sessions(dir.path(),1,0,name,20,&sha1);
+        assert!(check("old").is_err());
+        assert!(check("other").is_ok());
+        fs::write(old,b"{").unwrap();
+        assert!(check("other").is_err());
     }
     #[test]
     fn documented_block_geometry_adapts_and_cached_limits_are_bounded(){
@@ -7751,7 +7991,7 @@ mod tests {
     #[test]
     fn documented_block_storage_header_and_stream_policy_stays_closed(){
         use base64::{engine::general_purpose::STANDARD,Engine as _};
-        let md5=STANDARD.encode(md5::Md5::digest(b"abc"));
+        let md5=STANDARD.encode(protocol_digest::Md5::digest(b"abc"));
         let synthetic="KSS synthetic opaque request signature";
         let date="synthetic-provider-date";
         let good=json!({"request":{"headers":{"Authorization":synthetic,"x-kss-date":date,"Content-MD5":md5,"Content-Length":"3"}}});
@@ -7780,7 +8020,7 @@ mod tests {
         assert!(block_payload(&json!({"result":{"url":"synthetic"}}),&["url"]).is_ok());
         assert!(block_response_status(&json!({"response":{"expect_code":[200]}}),200).is_ok());
         assert!(block_response_status(&json!({"response":{"expect_code":[500]}}),500).is_err());
-        let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}));
+        let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:protocol_digest::Md5::new(),failed:false}));
         let mut reader=BlockPartReader{inner:(&b"abcdef"[..]).take(3),proof:proof.clone()};
         let mut output=Vec::new();reader.read_to_end(&mut output).unwrap();assert_eq!(output,b"abc");
         let proof=proof.lock().unwrap();assert_eq!(proof.bytes,3);assert_eq!(STANDARD.encode(proof.md5.clone().finalize()),md5);
@@ -7792,7 +8032,7 @@ mod tests {
         assert!(progress_due(1,12,14,||Duration::from_millis(250)));
         assert!(progress_due(1,14,14,||panic!("final byte must report without timing")));
         assert!(!progress_due(0,14,14,||panic!("EOF must not report")));
-        fn proof()->Arc<Mutex<BlockPartProof>>{Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}))}
+        fn proof()->Arc<Mutex<BlockPartProof>>{Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:protocol_digest::Md5::new(),failed:false}))}
         struct FailAfterOne(bool);
         impl Read for FailAfterOne{
             fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
@@ -7800,7 +8040,7 @@ mod tests {
                 self.0=true;b[0]=b'x';Ok(1)
             }
         }
-        let md5_hex=|b:&[u8]|hex(&md5::Md5::digest(b));
+        let md5_hex=|b:&[u8]|hex(&protocol_digest::Md5::digest(b));
         let p=proof();let observed=Arc::new(Mutex::new(Vec::new()));
         let cb:TransferProgress={let p=p.clone();let observed=observed.clone();Arc::new(move|done,total|{
             let held=p.try_lock().expect("display callback must not execute under proof lock");
@@ -7922,7 +8162,7 @@ mod tests {
         use StorageTicketHeaderPhase as Phase;
         use StorageTicketHeaderReason as Reason;
         use StorageTicketStore as Store;
-        let md5=md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        let md5=md5_hex_to_b64(&hex(&protocol_digest::Md5::digest(b"abc"))).unwrap();
         let private="synthetic-private-marker-never-report";
         let signature=format!("KSS {private}");
         let good=json!({"store":"ks3","request":{"headers":{
@@ -8068,7 +8308,7 @@ mod tests {
     }
     #[test]
     fn ks3_skipcrr_header_accepted_and_unsigned_or_invalid_rejected() {
-        let md5 = md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        let md5 = md5_hex_to_b64(&hex(&protocol_digest::Md5::digest(b"abc"))).unwrap();
         // Live WPS 365 KS3 direct PUT ticket with x-kss-meta-skipcrr alongside
         // existing signed directives (8 headers total).
         for skipcrr in ["true", "false"] {
@@ -8125,7 +8365,7 @@ mod tests {
     #[test]
     fn ks3_auto_compress_and_obscn_skipcrr_headers_accepted_and_invalid_rejected() {
         use StorageTicketHeaderReason as Reason;
-        let md5 = md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        let md5 = md5_hex_to_b64(&hex(&protocol_digest::Md5::digest(b"abc"))).unwrap();
         // Live WPS 365 KS3 direct PUT ticket with x-kss-auto-compress (e.g. .pdf).
         for auto_compress in ["true", "false"] {
             let ticket = json!({"store":"ks3","request":{"headers":{
@@ -8195,7 +8435,7 @@ mod tests {
     }
     #[test]
     fn ordinary_raw_direct_put_preserves_qualified_signed_mime_only(){
-        let md5=md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        let md5=md5_hex_to_b64(&hex(&protocol_digest::Md5::digest(b"abc"))).unwrap();
         for media in ["application/octet-stream","Application/Octet-Stream","text/plain","text/plain; charset=utf-8",
             "Text/Plain; Charset=\"UTF-8\"","application/pdf","image/png",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document"]{
@@ -8220,7 +8460,7 @@ mod tests {
     }
     #[test]
     fn documented_ordinary_direct_ticket_is_bounded_and_unknown_forms_hold(){
-        let md5=md5_hex_to_b64(&hex(&md5::Md5::digest(b"abc"))).unwrap();
+        let md5=md5_hex_to_b64(&hex(&protocol_digest::Md5::digest(b"abc"))).unwrap();
         let mut ticket=UploadTicket{method:"PUT".into(),url:"https://synthetic.invalid/object".into(),..Default::default()};
         ticket.request.headers.insert("Authorization".into(),"KSS synthetic opaque".into());
         ticket.request.headers.insert("x-kss-date".into(),"synthetic-date".into());
@@ -8251,12 +8491,12 @@ mod tests {
         let baseline=||->Result<(u128,usize,u64)>{
             let started=Instant::now();
             let hashes=hash_file(&path)?;ensure!(hashes==reference,"fixture hash changed");
-            let mut file=File::open(&path)?;let mut whole1=sha1::Sha1::new();let mut whole256=sha2::Sha256::new();let mut scratch=0usize;let mut done=0u64;
+            let mut file=File::open(&path)?;let mut whole1=protocol_digest::Sha1::new();let mut whole256=protocol_digest::Sha256::new();let mut scratch=0usize;let mut done=0u64;
             while done<SIZE{
                 let len=(SIZE-done).min(PART) as usize;let mut data=vec![0u8;len];file.read_exact(&mut data)?;
-                whole1.update(&data);whole256.update(&data);let part_md5=md5::Md5::digest(&data);
+                whole1.update(&data);whole256.update(&data);let part_md5=protocol_digest::Md5::digest(&data);
                 let body=data.clone();scratch=scratch.max(data.capacity()+body.capacity());
-                ensure!(md5::Md5::digest(std::hint::black_box(body.as_slice()))==part_md5,"fixture body differs");done+=len as u64;
+                ensure!(protocol_digest::Md5::digest(std::hint::black_box(body.as_slice()))==part_md5,"fixture body differs");done+=len as u64;
             }
             ensure!(done==SIZE&&hex(&whole1.finalize())==reference.0&&hex(&whole256.finalize())==reference.1,"fixture final identity differs");
             Ok((started.elapsed().as_nanos(),scratch,2*SIZE))
@@ -8264,14 +8504,14 @@ mod tests {
         let streaming=||->Result<(u128,usize,u64)>{
             let started=Instant::now();let mut file=ordinary_direct_source(&path,SIZE)?;
             let hashes=hash_held_direct_file(&mut file,SIZE)?;ensure!(hashes==reference,"fixture hash changed");
-            let mut whole1=sha1::Sha1::new();let mut whole256=sha2::Sha256::new();let mut input=vec![0u8;M];let mut output=vec![0u8;64*1024];let mut done=0u64;
+            let mut whole1=protocol_digest::Sha1::new();let mut whole256=protocol_digest::Sha256::new();let mut input=vec![0u8;M];let mut output=vec![0u8;64*1024];let mut done=0u64;
             while done<SIZE{
                 let len=(SIZE-done).min(PART);file.seek(SeekFrom::Start(done))?;
-                let mut left=len;let mut md5=md5::Md5::new();
+                let mut left=len;let mut md5=protocol_digest::Md5::new();
                 while left>0{let limit=left.min(input.len() as u64) as usize;let n=file.read(&mut input[..limit])?;ensure!(n>0,"fixture source truncated");
                     md5.update(&input[..n]);whole1.update(&input[..n]);whole256.update(&input[..n]);left-=n as u64;}
                 let expected=md5.finalize();file.seek(SeekFrom::Start(done))?;
-                let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:md5::Md5::new(),failed:false}));
+                let proof=Arc::new(Mutex::new(BlockPartProof{bytes:0,md5:protocol_digest::Md5::new(),failed:false}));
                 let mut body=BlockPartReader{inner:file.try_clone()?.take(len),proof:proof.clone()};
                 loop{let n=body.read(&mut output)?;if n==0{break}std::hint::black_box(&output[..n]);}
                 let p=proof.lock().map_err(|_|anyhow!("fixture proof unavailable"))?;
@@ -8318,6 +8558,29 @@ mod tests {
         assert!(block_journal_record(seq,"unknown",&scope,&session,&parts,None).is_err());
     }
     #[test]
+    fn upload_prehash_md5_is_optional_without_weakening_held_identity() {
+        use std::io::Write;
+        let bytes = vec![42u8; 65537];
+        let mut held = tempfile::NamedTempFile::new().unwrap();
+        let file = held.as_file_mut();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        let size = bytes.len() as u64;
+        let sha1 = hex(&protocol_digest::Sha1::digest(&bytes));
+        let b3 = blake3::hash(&bytes).to_hex().to_string();
+        for (need_md5, need_sha256) in [(false,false),(false,true),(true,true)] {
+            let got = hash_held_file_for_upload(file, size, Some((&b3, &sha1)), need_md5, need_sha256).unwrap();
+            assert_eq!(got.0, sha1);
+            assert_eq!(got.1, need_sha256.then(|| hex(&protocol_digest::Sha256::digest(&bytes))));
+            assert_eq!(got.3.to_hex().as_str(),b3);
+            assert_eq!(got.2, need_md5.then(|| hex(&protocol_digest::Md5::digest(&bytes))));
+            assert!(hash_held_file_for_upload(file, size, Some((&"0".repeat(64), &sha1)), need_md5, need_sha256).is_err());
+            assert!(hash_held_file_for_upload(file, size, Some((&b3, &"0".repeat(40))), need_md5, need_sha256).is_err());
+            assert!(hash_held_file_for_upload(file, size-1, None, need_md5, need_sha256).is_err());
+            assert!(hash_held_file_for_upload(file, size+1, None, need_md5, need_sha256).is_err());
+        }
+    }
+    #[test]
     fn held_direct_prehash_scratch_preserves_exact_digests_and_excess_probe(){
         use std::io::{Seek,SeekFrom,Write};
         assert_eq!(held_direct_prehash_scratch_len(0),1);
@@ -8331,7 +8594,7 @@ mod tests {
             let mut stage=held.as_file_mut();
             stage.write_all(&bytes).unwrap();stage.sync_all().unwrap();
             let b3=blake3::hash(&bytes).to_hex().to_string();
-            let sha1=hex(&sha1::Sha1::digest(&bytes));let sha256=hex(&sha2::Sha256::digest(&bytes));let md5=hex(&md5::Md5::digest(&bytes));
+            let sha1=hex(&protocol_digest::Sha1::digest(&bytes));let sha256=hex(&protocol_digest::Sha256::digest(&bytes));let md5=hex(&protocol_digest::Md5::digest(&bytes));
             assert_eq!(hash_held_direct_file_exact(&mut stage,n as u64,Some((&b3,&sha1))).unwrap(),(sha1.clone(),sha256,md5));
             assert_eq!(stage.stream_position().unwrap(),0);
             assert!(hash_held_direct_file_exact(&mut stage,n as u64+1,None).is_err_and(|e|e.to_string().contains("WPS direct source length changed")));
@@ -8345,7 +8608,7 @@ mod tests {
         let mut owned=tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         let plain=b"CloudSync ordinary owned stage synthetic bytes\n".repeat(4096);
         owned.write_all(&plain).unwrap();owned.flush().unwrap();owned.as_file().sync_all().unwrap();
-        let size=plain.len() as u64;let hash=blake3::hash(&plain).to_hex().to_string();let sha1=hex(&sha1::Sha1::digest(&plain));
+        let size=plain.len() as u64;let hash=blake3::hash(&plain).to_hex().to_string();let sha1=hex(&protocol_digest::Sha1::digest(&plain));
         #[cfg(windows)]
         assert!(ordinary_direct_source(owned.path(),size).is_err());
         let mut held=ordinary_held_upload_source(owned.as_file(),size).unwrap();
@@ -8359,7 +8622,7 @@ mod tests {
         let mut stored_file=ordinary_held_upload_source(stored.as_file(),stored_size).unwrap();
         let digests=hash_held_direct_file(&mut stored_file,stored_size).unwrap();
         let mut bytes=Vec::new();stored_file.read_to_end(&mut bytes).unwrap();
-        assert_eq!(digests.0,hex(&sha1::Sha1::digest(&bytes)));
+        assert_eq!(digests.0,hex(&protocol_digest::Sha1::digest(&bytes)));
         assert_eq!(transform.decode_bytes(&bytes).unwrap(),plain);
         assert!(stage_qualified_held_transform(&transform,owned.as_file(),size,&"0".repeat(64),&sha1,dir.path()).is_err());
         assert!(stage_qualified_held_transform(&transform,owned.as_file(),size-1,&hash,&sha1,dir.path()).is_err());
@@ -8381,14 +8644,14 @@ mod tests {
         assert_eq!(held.stream_position().unwrap(),0);
         let mut stored=Vec::new();held.read_to_end(&mut stored).unwrap();
         assert_eq!(stored.len() as u64,stored_size);
-        assert_eq!(stored_sha1,hex(&sha1::Sha1::digest(&stored)));
-        assert_eq!(stored_sha256,hex(&sha2::Sha256::digest(&stored)));
-        assert_eq!(stored_md5,hex(&md5::Md5::digest(&stored)));
-        assert_ne!(stored_sha1,hex(&sha1::Sha1::digest(&plain)));
+        assert_eq!(stored_sha1,hex(&protocol_digest::Sha1::digest(&stored)));
+        assert_eq!(stored_sha256,hex(&protocol_digest::Sha256::digest(&stored)));
+        assert_eq!(stored_md5,hex(&protocol_digest::Md5::digest(&stored)));
+        assert_ne!(stored_sha1,hex(&protocol_digest::Sha1::digest(&plain)));
         let out=upload_outcome_from_held_digest(None,None,stored_size,stored_sha1.clone(),true);
         assert_eq!(out.stored_size,stored_size);assert_eq!(out.stored_sha1,stored_sha1);
         assert!(out.file.is_none()&&out.commit_identity_hint.is_none());
-        let plain_contract=upload_outcome_from_held_digest(None,None,plain.len() as u64,hex(&sha1::Sha1::digest(&plain)),false);
+        let plain_contract=upload_outcome_from_held_digest(None,None,plain.len() as u64,hex(&protocol_digest::Sha1::digest(&plain)),false);
         assert_eq!(plain_contract.stored_size,plain.len() as u64);assert!(plain_contract.stored_sha1.is_empty());
         assert!(plain_contract.file.is_none()&&plain_contract.commit_identity_hint.is_none());
         let old:UploadOutcome=plain_contract.into_legacy();
@@ -8462,7 +8725,7 @@ mod tests {
             if append{opts.append(true);}
             let mut file=opts.open(&path)?;
             let scope=json!({"group_id":1,"parent_id":2,"name":"synthetic","size":count*10*1024*1024,
-                "sha1":"a".repeat(40),"sha256":"b".repeat(64)});
+                "sha1":"a".repeat(40),"blake3":"b".repeat(64)});
             let session=json!({"key":"synthetic-object","store":"synthetic-store","upload_id":"synthetic-session"});
             let mut parts=Vec::<Value>::new();let mut seq=0u64;let mut logical_bytes=0u64;let mut writes=0u64;
             let started=Instant::now();
@@ -8473,7 +8736,7 @@ mod tests {
                     // Exact older serialization pattern: full scope/session
                     // and accumulated part_infos at every durable boundary.
                     serde_json::to_vec(&json!({"phase":phase,"group_id":1,"parent_id":2,"name":"synthetic",
-                        "size":count*10*1024*1024,"sha1":"a".repeat(40),"sha256":"b".repeat(64),
+                        "size":count*10*1024*1024,"sha1":"a".repeat(40),"blake3":"b".repeat(64),
                         "key":"synthetic-object","store":"synthetic-store","upload_id":"synthetic-session","part_infos":parts}))?
                 };
                 if !append{file.seek(SeekFrom::Start(0))?;file.set_len(0)?;}
@@ -8547,7 +8810,7 @@ mod tests {
     #[test]
     fn saved_seed_only_provider_signed_ticket_is_url_only_without_credential_fields(){
         use base64::{engine::general_purpose::STANDARD,Engine as _};
-        let bytes=b"synthetic";let size=bytes.len() as u64;let md5=STANDARD.encode(md5::Md5::digest(bytes));
+        let bytes=b"synthetic";let size=bytes.len() as u64;let md5=STANDARD.encode(protocol_digest::Md5::digest(bytes));
         let mut ticket=UploadTicket{method:"PUT".into(),url:"https://fixture.invalid/synthetic".into(),..Default::default()};
         assert!(!check_seed_only_provider_signed_ticket(&ticket,"PUT",size,&md5).unwrap());
         ticket.request.headers.insert("Content-Type".into(),"application/octet-stream".into());
@@ -8841,6 +9104,21 @@ mod tests {
         assert!(!WpsClient::from_config_policy_with_login(&config,None,false,|_|panic!("unexpected seed"),|_,_|panic!("configured cookie must win")).unwrap().state_path.is_some());
     }
     #[test]
+    fn from_config_with_secret_resolver_resolves_cookie_without_env() {
+        let env_name = "CLOUDSYNC_UI_STORAGE_UNIT_TEST_MISSING_COOKIE_ENV";
+        let config = crate::Config::wps().with_cookie_env(env_name);
+        let client = WpsClient::from_config_with_secret_resolver(&config, None, |key, name| {
+            if key == "cookie" && name == env_name {
+                Ok(Some("wps_sid=resolver-cookie-ok".into()))
+            } else {
+                Ok(None)
+            }
+        })
+        .expect("custom resolver must supply credentials.cookie without env var");
+        assert_eq!(client.cookie_header(), "wps_sid=resolver-cookie-ok");
+    }
+
+    #[test]
     fn explicit_cookie_wins_over_wps_email_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::Config::wps()
@@ -9009,7 +9287,7 @@ mod clear_history_stream_budget_tests{
  #[test]
  fn clear_history_stream_rejects_extra_truncated_wrong_digest_and_preserves_target(){
   let bytes=b"synthetic historical bytes";
-  let digest=hex(&sha1::Sha1::digest(bytes));
+  let digest=hex(&protocol_digest::Sha1::digest(bytes));
   let budget=HistoryDownloadBudget::untransformed(bytes.len() as u64);
   let mut out=Vec::new();
   copy_history_stored(Cursor::new(bytes),&mut out,bytes.len() as u64,&digest,budget).unwrap();

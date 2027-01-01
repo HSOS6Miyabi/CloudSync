@@ -8,6 +8,10 @@ function Assert-LaunchSource([string]$content, [string]$pattern) {
     if ($content -cnotmatch $pattern) { throw "Missing installer launch guard $pattern" }
 }
 $iss = Read-LaunchSource 'windows/installer/CloudSyncMachine.iss'
+foreach ($setup in @($iss, (Read-LaunchSource 'windows/installer/CloudSync.iss'))) {
+    Assert-LaunchSource $setup '(?m)^#include "CpuPreflight\.iss\.inc"\s*$'
+    Assert-LaunchSource $setup 'function InitializeSetup\(\): Boolean;\s*begin\s*Result := InstallerCpuSupported\(\);\s*(if not Result then exit;|end;)'
+}
 $header = Read-LaunchSource 'windows/installer_launch.h'
 $main = Read-LaunchSource 'windows/main.cpp'
 Assert-LaunchSource (Read-LaunchSource 'windows/installer/build.ps1') 'level="requireAdministrator"'

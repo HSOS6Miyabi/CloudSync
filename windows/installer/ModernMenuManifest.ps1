@@ -45,18 +45,19 @@ for ($dir = $parent; $dir; $dir = $dir.Parent) {
 }
 
 # Pin the reviewed templates independently of checkout line endings.
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 function Get-MenuTemplate([string]$Name, [string]$Digest) {
     $path = Join-Path $PSScriptRoot 'modern-menu' $Name
     $template = [IO.File]::ReadAllText($path).ReplaceLineEndings([string][char]10)
-    $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($template))
-    if ([Convert]::ToHexString($hash) -cne $Digest) { throw "Template changed: $Name" }
+    $hash = Get-InstallerBlake3 -InputObject ([Text.Encoding]::UTF8.GetBytes($template))
+    if ($hash -cne $Digest) { throw "Template changed: $Name" }
     # Substitute publisher last so token-like text inside the subject stays literal.
     return $template.Replace('__PACKAGE_VERSION__', $Version).Replace('__ARCHITECTURE__', $Architecture).
         Replace('__TRUSTED_PUBLISHER_XML_ESCAPED__', [Security.SecurityElement]::Escape($Publisher))
 }
 $expected = [ordered]@{
-    'AppxManifest.xml' = Get-MenuTemplate 'AppxManifest-template.xml' '67C39B4633DF2757437132438676332F9E6CB74C5170947FC3E67C1B9AE6BA48'
-    'ShellHost-identity-fragment.xml' = Get-MenuTemplate 'ShellHost-identity-fragment.xml' '3673245CEB1DD0B258E835804BBA6588A048BAC29D82BF1F854991B28BBF0B71'
+    'AppxManifest.xml' = Get-MenuTemplate 'AppxManifest-template.xml' 'C89B65D2BAA8672874527AB0201409F6429646AC449CC243A0167B6D61CDB536'
+    'ShellHost-identity-fragment.xml' = Get-MenuTemplate 'ShellHost-identity-fragment.xml' '4A798EC1A6B2634C9B3E70B7143BE8C9192E4376B0853CEFC3DD5473461C257D'
 }
 if (-not $ValidateOnly) {
     # Publish both files together. Directory.Move rejects an existing destination.

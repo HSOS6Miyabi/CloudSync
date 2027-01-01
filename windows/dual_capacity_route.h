@@ -696,7 +696,7 @@ struct SlotDisplayModel {
         if (source == L"sftp-volume") return zh ? L"远端文件系统卷" : L"remote filesystem volume";
         return source.empty() ? (zh ? L"后端报告" : L"backend report") : std::wstring(source);
     };
-    if (backend.empty() && source.empty()) return {};
+    if (source == L"none" || (backend.empty() && source.empty())) return {};
     return (zh ? L"来源：" : L"Source: ") + b_label() + L" \u00b7 " + s_label();
 }
 

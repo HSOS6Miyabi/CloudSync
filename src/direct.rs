@@ -518,20 +518,46 @@ impl Direct{
         let rows: Vec<_> = rows.flatten().collect();
         drop(stmt);
         for (rel, kind, codec) in rows {
-            if rules.excludes(&rel) {
-                continue;
-            }
             let Ok(full) = self.w.path(&rel) else {
                 continue;
             };
-            let mask = if kind.as_deref() == Some("dir") {
+            if rules.excludes(&rel) {
+                self.badges.update(&full, 0);
+                continue;
+            }
+            let mask = if let Some(route) = self.s3_processor_route.as_ref() {
+                let probe = if kind.as_deref() == Some("dir") {
+                    format!("{rel}/__badge_probe__")
+                } else {
+                    rel.clone()
+                };
+                route
+                    .config
+                    .policy
+                    .resolve(&route.config.binding, &probe, true, true)
+                    .ok()
+                    .map(|eff| {
+                        let split = route
+                            .config
+                            .split
+                            .resolve(&route.config.binding, &probe)
+                            .unwrap_or(crate::large_file_chunk_policy::SplitSettingV2::Off);
+                        let m = crate::managed_local_profile::processor_policy_control::mask_from_policy_and_split(eff, split);
+                        if kind.as_deref() != Some("dir") && wps365_sdk::transform::is_high_entropy_extension(&rel) {
+                            m & !crate::storage_transforms::BADGE_COMPRESS
+                        } else {
+                            m
+                        }
+                    })
+                    .unwrap_or(0)
+            } else if kind.as_deref() == Some("dir") {
                 self.transforms
                     .as_ref()
                     .and_then(|t| t.policy().resolve_directory(&rel).ok())
                     .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
                     .unwrap_or(0)
             } else {
-                crate::storage_transforms::mask_from_codec(codec.as_deref(), false, false, false)
+                crate::storage_transforms::mask_from_codec_for_path(&rel, codec.as_deref(), false, false, false)
             };
             self.badges.update(&full, mask);
         }
@@ -541,9 +567,10 @@ impl Direct{
         if self.s3_processor_route.is_some() {
             return Ok(());
         }
-        let Some(cfg) = self.reloader.reload_if_changed()? else {
+        let Some(prepared) = self.reloader.prepare_reload()? else {
             return Ok(());
         };
+        let cfg = &prepared.config;
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
         let next = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path.as_deref(),
@@ -577,6 +604,7 @@ impl Direct{
         self.transforms = next;
         self.badges.clear();
         self.badges_dirty = true;
+        self.reloader.confirm_reload(prepared);
         eprintln!("Direct transparent preprocessor policy hot-reloaded.");
         Ok(())
     }
@@ -992,7 +1020,7 @@ impl Direct{
                 if self.store.is_webdav(){
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
                     let expected=crate::ordinary_file::Identity{size:wire_entry.size,digest:wire_entry.hash.clone()};
-                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.mode.discovers(),|w|direct_webdav_move::begin(&self.db.db,p,old,&wire_entry,w))?;
+                    let (attempt,published)=self.store.direct_webdav_publish(&dest,src.path(),&expected,!self.mode.discovers(),|w|direct_webdav_move::begin_with_wire(&self.db.db,p,old,e,&wire_entry,w))?;
                     webdav_attempt=Some(attempt);webdav_published=Some(published);
                 }else{
                     self.mutated_in_pass.store(true,Ordering::Relaxed);
@@ -1000,7 +1028,7 @@ impl Direct{
                         // Local source verification above is pre-dispatch.
                         // Once armed even a crash before the first write is HOLD.
                         if self.mode.discovers(){self.store.qualify_s3_addition(wire_entry.size)?;}
-                        s3_attempt=Some(direct_s3_publication::begin(&self.db.db,p,&dest,old,&wire_entry,&self.owner)?);
+                        s3_attempt=Some(direct_s3_publication::begin_with_wire(&self.db.db,p,&dest,old,e,&wire_entry,force_reupload,&self.owner)?);
                     }
                     if self.mode.discovers()&&self.store.is_s3(){
                         self.store.create_s3_addition(&dest,src.path(),wire_entry.size)?;
@@ -1487,6 +1515,8 @@ impl Direct{
             sftp_config.map(|c|c.backend.as_str()).unwrap_or("direct"),
             self.w.state.clone(),
         );
+        let mut pending_audit=crate::cloud::PendingAuditScheduler::new();
+        let mut audit_startup_done=false;
         let mut backoff=crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
         let mut paused=false;
         let mut verify_boundary=true;
@@ -1623,6 +1653,32 @@ impl Direct{
                         #[cfg(windows)]
                         self.publish_preprocessor_badges();
                         sync_protocol::emit_sync_ok();
+                        #[cfg(windows)]
+                        if self.s3_processor_route.is_none()&&!audit_startup_done&&crate::cloud::owned_root(&self.w.root).unwrap_or(false){
+                            audit_startup_done=true;
+                            if let Ok(rules)=self.read_rules(){
+                                let is_bidir=self.mode==DirectMode::Bidirectional;
+                                let lookup=|rel:&str|->Option<crate::model::Entry>{
+                                    if is_bidir{
+                                        self.db.db.query_row(
+                                            "SELECT kind,size,digest,COALESCE(local_file_id,'') FROM direct_bidirectional_baseline_v1 WHERE path=?1",
+                                            [rel],
+                                            |r|Ok(crate::model::Entry{kind:r.get(0)?,size:r.get::<_,i64>(1)?.max(0) as u64,hash:r.get(2)?,file_key:r.get(3)?,..crate::model::Entry::default()}),
+                                        ).ok()
+                                    }else{
+                                        let raw:String=self.db.db.query_row("SELECT entry FROM direct_files WHERE path=?1",[rel],|r|r.get(0)).ok()?;
+                                        serde_json::from_str::<crate::model::Entry>(&raw).ok()
+                                    }
+                                };
+                                let _=crate::cloud::audit_pending_generic(
+                                    "direct",&self.w.root,&rules,&mut pending_audit,true,
+                                    lookup,
+                                    |rel|self.transforms.as_ref().and_then(|t|t.policy().resolve(rel).ok()).map(|eff|crate::storage_transforms::mask_from_effective_for_path(rel,eff,false,false,false)).unwrap_or(0),
+                                    |rel|self.transforms.as_ref().and_then(|t|t.policy().resolve_directory(rel).ok()).map(|eff|crate::storage_transforms::mask_from_effective(eff,false,false,false)).unwrap_or(0),
+                                    crate::cloud::settle_synced_directory_now,
+                                );
+                            }
+                        }
                     }
                     Err(e)=>{
                         last_error=true;
@@ -1639,6 +1695,31 @@ impl Direct{
                 let stopping=controls.stop_pending()?;
                 let observed_pause=if stopping{paused}else{controls.pause_active()?};
                 if direct_wait_wake(paused,observed_pause,stopping,controls.sync_pending()?||self.review.requested()||crate::storage_transforms::policy_reload_pending(&self.w.state)){break;}
+                #[cfg(windows)]
+                if !paused&&!last_error&&self.s3_processor_route.is_none()&&pending_audit.should_run(std::time::Instant::now())&&crate::cloud::owned_root(&self.w.root).unwrap_or(false){
+                    if let Ok(rules)=self.read_rules(){
+                        let is_bidir=self.mode==DirectMode::Bidirectional;
+                        let lookup=|rel:&str|->Option<crate::model::Entry>{
+                            if is_bidir{
+                                self.db.db.query_row(
+                                    "SELECT kind,size,digest,COALESCE(local_file_id,'') FROM direct_bidirectional_baseline_v1 WHERE path=?1",
+                                    [rel],
+                                    |r|Ok(crate::model::Entry{kind:r.get(0)?,size:r.get::<_,i64>(1)?.max(0) as u64,hash:r.get(2)?,file_key:r.get(3)?,..crate::model::Entry::default()}),
+                                ).ok()
+                            }else{
+                                let raw:String=self.db.db.query_row("SELECT entry FROM direct_files WHERE path=?1",[rel],|r|r.get(0)).ok()?;
+                                serde_json::from_str::<crate::model::Entry>(&raw).ok()
+                            }
+                        };
+                        if crate::cloud::audit_pending_generic(
+                            "direct",&self.w.root,&rules,&mut pending_audit,false,
+                            lookup,
+                            |rel|self.transforms.as_ref().and_then(|t|t.policy().resolve(rel).ok()).map(|eff|crate::storage_transforms::mask_from_effective_for_path(rel,eff,false,false,false)).unwrap_or(0),
+                            |rel|self.transforms.as_ref().and_then(|t|t.policy().resolve_directory(rel).ok()).map(|eff|crate::storage_transforms::mask_from_effective(eff,false,false,false)).unwrap_or(0),
+                            crate::cloud::settle_synced_directory_now,
+                        ).needs_resync{break;}
+                    }
+                }
                 let signaled=local_rx.wait(Duration::from_millis(250));
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
                     local_rx.clear();
@@ -3423,7 +3504,6 @@ mod direct_task_f_safety_and_bench_tests{
     #[test]
     #[ignore]
     fn direct_real_local_fixed_1000_files_benchmark()->Result<()>{
-        use sha2::{Digest,Sha256};
         const RUNS:usize=3;
         const N:usize=1000;
         let mut walls=Vec::with_capacity(RUNS);
@@ -3433,16 +3513,16 @@ mod direct_task_f_safety_and_bench_tests{
             let t=tempfile::tempdir()?;
             let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
             for p in [&root,&remote]{fs::create_dir(p)?;}
-            let mut concat=Sha256::new();
+            let mut concat=blake3::Hasher::new();
             let mut file_bytes=0u64;
             for i in 0..N{
                 let name=format!("item-{i:05}.bin");
-                let payload=Sha256::digest(format!("direct-benchmark-v1:{i:05}").as_bytes());
-                concat.update(payload.as_slice());
-                fs::write(root.join(&name),payload.as_slice())?;
-                file_bytes+=payload.len() as u64;
+                let payload=blake3::hash(format!("direct-benchmark-v1:{i:05}").as_bytes());
+                concat.update(payload.as_bytes());
+                fs::write(root.join(&name),payload.as_bytes())?;
+                file_bytes+=payload.as_bytes().len() as u64;
             }
-            ensure!(format!("{:x}",concat.finalize())=="1cc7c23baf6ef6799380fc57ebfbcc294874cbf681a0be4131e0c04ad26d8a04","benchmark dataset hash mismatch");
+            ensure!(concat.finalize().to_hex().as_str()=="2025d136f2599c219264f948eefb9bd1547e1a5eb034c658be232a4ce25782b9","benchmark dataset hash mismatch");
             let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
             let mut d=Direct::open(&root,&state,&cfg,true,false,true)?;
             let start=std::time::Instant::now();

@@ -115,6 +115,9 @@ Filename: "{app}\CloudSyncDesktop.exe"; Description: "Open CloudSync"; Flags: no
 Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--restart-profiles --background"; Flags: nowait skipifnotsilent; Check: RestartAfterUpdate
 #endif
 
+#define CloudSyncEnglishOnly
+#include "CpuPreflight.iss.inc"
+
 [Code]
 const
   DesktopMutex = 'Local\CloudSync.Desktop';
@@ -123,6 +126,11 @@ const
 
 var
   ShellRegistrationFailed: Boolean;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := InstallerCpuSupported();
+end;
 
 function GetCustomSetupExitCode(): Integer;
 begin

@@ -237,6 +237,8 @@ std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
 std::wstring shellMountPath,shellPinPath,shellProcessorPolicyPath,shellReconcileProcessorsPath,shellConflictDecisionPath;
+std::wstring shellFreeSpacePath,shellDownloadDevicePath,shellAlwaysKeepPath,shellExcludeBatchPath,shellIncludeBatchPath;
+std::vector<std::wstring> shellBatchPaths;
 unsigned shellProcessorToggle=0;
 constexpr bool valid_processor_switch(unsigned code){return activation::valid_switch(code);}
 ULONG_PTR processor_message(){
@@ -246,19 +248,29 @@ bool shellOpenRequested=false,managedLocalSetupRequested=false,managedPackedSetu
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
 bool managedProductTestRequested=false,managedLauncherTestRequested=false;
 #endif
+std::vector<std::wstring> batch_or_single(std::wstring const& single){
+    if(shellBatchPaths.size()>1)return shellBatchPaths;
+    if(!single.empty())return {single};
+    return {};
+}
 std::optional<activation::Request> requested_shell_action(){
     if(!historySelection.empty())return activation::Request{activation::history,historySelection};
-    if(!shellProcessorPolicyPath.empty())return activation::Request{processor_message(),shellProcessorPolicyPath};
-    if(!shellReconcileProcessorsPath.empty())return activation::Request{activation::reconcile,shellReconcileProcessorsPath};
+    if(!shellProcessorPolicyPath.empty())return activation::Request{processor_message(),batch_or_single(shellProcessorPolicyPath)};
+    if(!shellReconcileProcessorsPath.empty())return activation::Request{activation::reconcile,batch_or_single(shellReconcileProcessorsPath)};
     if(!shellConflictDecisionPath.empty())return activation::Request{activation::resolve,shellConflictDecisionPath};
+    if(!shellFreeSpacePath.empty())return activation::Request{activation::free_space,batch_or_single(shellFreeSpacePath)};
+    if(!shellDownloadDevicePath.empty())return activation::Request{activation::download_device,batch_or_single(shellDownloadDevicePath)};
+    if(!shellAlwaysKeepPath.empty())return activation::Request{activation::always_keep,batch_or_single(shellAlwaysKeepPath)};
+    if(!shellExcludeBatchPath.empty())return activation::Request{activation::exclude_batch,batch_or_single(shellExcludeBatchPath)};
+    if(!shellIncludeBatchPath.empty())return activation::Request{activation::include_batch,batch_or_single(shellIncludeBatchPath)};
     if(!shellMountPath.empty())return activation::Request{activation::mount,shellMountPath};
-    if(shellOpenRequested)return activation::Request{activation::open,{}};
+    if(shellOpenRequested)return activation::Request{activation::open,std::wstring{}};
     return {};
 }
 const wchar_t* settingsKey=settingsPath.c_str();
 std::wstring profile_key(std::wstring const& id){return id==L"default"?baseSettings:baseSettings+L"\\Profiles\\"+id;}
 void choose_profile(std::wstring const& id){
-    if(id.empty()||id.size()>64||id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)throw std::runtime_error("Invalid workspace profile");
+    if(!desktop_ipc::bind_startup_profile(id))throw std::runtime_error("Invalid or busy workspace profile");
     profileId=id;settingsPath=profile_key(id);settingsKey=settingsPath.c_str();
 }
 std::wstring profile_title(){return profileId==L"default"?L"CloudSync":L"CloudSync "+profileId;}
@@ -795,7 +807,8 @@ TextBlock raw_text(hstring const& value,double size=14,bool bold=false){
     if(bold)t.FontWeight(Microsoft::UI::Text::FontWeights::SemiBold());return t;
 }
 Button button(hstring const& title){
-    Button b;auto localized=ui::tr(std::wstring(title));auto label=text(hstring(localized));label.TextAlignment(TextAlignment::Center);
+    Button b;auto localized=ui::tr(std::wstring(title));auto label=text(hstring(localized));
+    label.TextAlignment(TextAlignment::Center);label.TextWrapping(TextWrapping::NoWrap);label.TextTrimming(TextTrimming::CharacterEllipsis);label.MaxLines(1);
     b.Content(label);b.Padding({14,8,14,8});b.HorizontalContentAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetName(b,hstring(localized));return b;
 }
@@ -803,8 +816,9 @@ void set_button_label(Button const& btn,hstring const& label){
     if(!btn)return;
     if(auto tb=btn.Content().try_as<TextBlock>()){
         if(tb.Text()!=label)tb.Text(label);
+        tb.TextWrapping(TextWrapping::NoWrap);tb.TextTrimming(TextTrimming::CharacterEllipsis);tb.MaxLines(1);
     }else{
-        auto fresh=raw_text(label);fresh.TextAlignment(TextAlignment::Center);
+        auto fresh=raw_text(label);fresh.TextAlignment(TextAlignment::Center);fresh.TextWrapping(TextWrapping::NoWrap);fresh.TextTrimming(TextTrimming::CharacterEllipsis);fresh.MaxLines(1);
         btn.Content(fresh);
     }
     Automation::AutomationProperties::SetName(btn,label);
@@ -1668,11 +1682,24 @@ struct CapacityConnection{
     enum class Kind{Pending,WorkspaceVolume,DestinationVolume,Unsupported,WebDavQuota,WpsQuota,SftpVolume,DriveQuota};
     Kind kind=Kind::Pending;
     std::wstring root,config,backend;
-    std::optional<CapacityPathStamp> rootStamp,configStamp;
+    std::optional<CapacityPathStamp> rootStamp,configStamp,configDirStamp;
+    bool config_identity_ok()const{
+        if(config.empty())return false;
+        // Verify the parent directory identity and that config remains a regular
+        // non-reparse file, while allowing atomic rename rewrites (e.g. policy
+        // hot-reload or startup auto-repair) without invalidating capacity.
+        auto current=capacity_path_stamp(config,false);
+        if(!current)return false;
+        if(configDirStamp){
+            auto dir=fs::path(config).parent_path().wstring();
+            if(capacity_path_stamp(dir,true)!=configDirStamp)return false;
+        }
+        return true;
+    }
     bool stable()const{
-        if(kind==Kind::SftpVolume||kind==Kind::WpsQuota||kind==Kind::WebDavQuota||kind==Kind::DriveQuota)return !config.empty()&&configStamp&&capacity_path_stamp(config,false)==configStamp;
+        if(kind==Kind::SftpVolume||kind==Kind::WpsQuota||kind==Kind::WebDavQuota||kind==Kind::DriveQuota)return config_identity_ok();
         if(!rootStamp||capacity_path_stamp(root,true)!=rootStamp)return false;
-        return config.empty()||(configStamp&&capacity_path_stamp(config,false)==configStamp);
+        return config.empty()||config_identity_ok();
     }
 };
 constexpr wchar_t const* confirmed_local_capacity_label(CapacityConnection::Kind kind,bool confirmed,bool chinese){
@@ -1713,7 +1740,8 @@ CapacityConnection capture_capacity_connection(int mode,std::wstring const& work
         const bool isDrive=(mode==setup_ui::google_drive_mode||mode==setup_ui::onedrive_mode);
         if((mode!=1&&mode!=3&&!isDrive)||!fs::path(config).is_absolute())return c;
         c.config=fs::canonical(fs::path(config)).wstring();c.configStamp=capacity_path_stamp(c.config,false);
-        if(!c.configStamp)return CapacityConnection{};
+        c.configDirStamp=capacity_path_stamp(fs::path(c.config).parent_path().wstring(),true);
+        if(!c.configStamp||!c.configDirStamp)return CapacityConnection{};
         auto json=read_storage_json(fs::path(c.config));
         auto backend=std::wstring(json.GetNamedString(L"backend"));
         if(capacity_path_stamp(c.config,false)!=c.configStamp)return CapacityConnection{};
@@ -2207,6 +2235,14 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     TextBlock settingsSearchTitle{nullptr},settingsSearchBody{nullptr};
     Button settingsSearchAction{nullptr};
     std::optional<search_readiness_ui::Issue> searchReadiness;
+    Grid settingsIconHealthRow{nullptr};
+    TextBlock settingsIconHealthTitle{nullptr},settingsIconHealthBody{nullptr};
+    Button settingsIconHealthAction{nullptr};
+    Button checkRepairExplorerIconsButton{nullptr};
+    bool explorerIconsNeedsRepair=false;
+    bool explorerIconsNeedElevation=false;
+    bool explorerIconsRepairBusy=false;
+    std::wstring explorerIconsHresult;
     Button settingsDetailsButton{nullptr},settingsRepairButton{nullptr},settingsMissingButton{nullptr},settingsFileConflictButton{nullptr};
     sync_recovery::RestoreOffer restoreOffer;
     Expander rebuildRecoveryExpander{nullptr};
@@ -2257,7 +2293,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     HANDLE child=nullptr,job=nullptr,sftpIdentityHoldChild=nullptr,webdavMoveHoldChild=nullptr,wpsDiagnosticChild=nullptr;DWORD currentChildPid=0;bool wpsUnstructuredNotice=false;std::wstring lastAgentErrorLine;
     std::shared_ptr<binary_event_pipe::BinaryEventPipeServer> eventPipe;
-    void close_event_pipe() noexcept{if(eventPipe){eventPipe->close();eventPipe.reset();}searchReadiness.reset();try{render_search_readiness();}catch(...){}}
+    void close_event_pipe() noexcept{if(eventPipe){eventPipe->close();eventPipe.reset();}searchReadiness.reset();explorerIconsNeedsRepair=false;explorerIconsNeedElevation=false;explorerIconsHresult.clear();try{render_search_readiness();render_explorer_icon_health();}catch(...){}}
     HWND trayWindow=nullptr;
     activation::Inbox shellInbox;
     activation::Ready shellReady;
@@ -2631,7 +2667,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             publish_shell_policy(result);
             if(save){
                 form->message(InfoBarSeverity::Success,result.executionScope==L"wps_storage_transforms"&&form->connected?
-                    (zh?L"规则已保存。重新连接后，后续写入将使用新设置。":L"Saved. Reconnect to use the new settings for future writes."):
+                    (zh?L"规则已保存并热生效。新写入文件立即使用新设置；如需重传已有文件，请点击下方「立即一致化」。":L"Saved and active via hot reload. New files use the new settings immediately; click 'Reconcile now' below to re-upload existing files."):
                     (zh?L"路径规则已保存。":L"Path rule saved."));
                 refresh_preprocessors_page();
             }
@@ -2788,16 +2824,18 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Grid::SetRow(formScroll,2);rootGrid.Children().Append(formScroll);
 
         auto footer=Grid();footer.ColumnSpacing(8);
-        col_def(footer,GridUnitType::Auto);col_def(footer,GridUnitType::Star);
+        col_def(footer,GridUnitType::Auto);col_def(footer,GridUnitType::Auto);col_def(footer,GridUnitType::Star);
         col_def(footer,GridUnitType::Auto);col_def(footer,GridUnitType::Auto);
         auto fullBtn=Button();fullBtn.Content(box_value(hstring(ui::chinese()?L"打开完整设置…":L"Full settings…")));
         Grid::SetColumn(fullBtn,0);footer.Children().Append(fullBtn);
+        auto reconcileBtn=Button();reconcileBtn.Content(box_value(hstring(ui::chinese()?L"立即一致化":L"Reconcile now")));
+        Grid::SetColumn(reconcileBtn,1);footer.Children().Append(reconcileBtn);
         auto applyBtn=Button();applyBtn.Content(box_value(hstring(ui::chinese()?L"一键应用":L"Apply")));
         try{applyBtn.Style(Application::Current().Resources().Lookup(box_value(hstring(L"AccentButtonStyle"))).as<Style>());}catch(...){}
         applyBtn.IsEnabled(false);
-        Grid::SetColumn(applyBtn,2);footer.Children().Append(applyBtn);
+        Grid::SetColumn(applyBtn,3);footer.Children().Append(applyBtn);
         auto closeBtn=Button();closeBtn.Content(box_value(hstring(ui::chinese()?L"关闭":L"Close")));
-        Grid::SetColumn(closeBtn,3);footer.Children().Append(closeBtn);
+        Grid::SetColumn(closeBtn,4);footer.Children().Append(closeBtn);
         Grid::SetRow(footer,3);rootGrid.Children().Append(footer);
 
         auto editor=std::make_shared<QuickProcessorForm>();
@@ -2820,6 +2858,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(auto self=weak.get())self->safe([self,weakWin,targetPath]{
                 self->open_preprocessors_tab(targetPath);
                 if(auto w=weakWin.get())w.Close();
+            });
+        });
+        reconcileBtn.Click([weak=get_weak(),targetPath](auto&&,auto&&){
+            if(auto self=weak.get())self->safe([self,targetPath]{
+                self->reconcile_directory_processors(targetPath);
             });
         });
         addPath.Click([weak=get_weak(),weakWin,weakForm,subPath](auto&&,auto&&){
@@ -2992,6 +3035,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     winrt::fire_and_forget show_sync_diagnostics_dialog(){
         if(quitting||rebuilding||modalDialogOpen||!settings)co_return;
+        if(can_decide_local_retained()&&!can_decide_missing()&&!can_review_files()&&!restoreOffer.uploads&&affectedItems.uploads.empty()){review_local_retained_decision();co_return;}
         if(can_decide_missing()&&!restoreOffer.uploads){review_missing_decision();co_return;}
         if(can_review_files()&&!restoreOffer.uploads){review_file_conflicts();co_return;}
         ModalDialogGuard modal{modalDialogOpen};
@@ -3055,9 +3099,28 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             dialog.XamlRoot(rootEl.XamlRoot());
             dialog.RequestedTheme(rootEl.ActualTheme());
             dialog.Title(box_value(hstring(shownTitle.empty()?ui::tr(L"View details"):shownTitle)));
-            const auto action=current_recovery_fix();
+            enum class DiagConcrete { None, LocalRetained, Missing, Conflicts };
+            auto action=current_recovery_fix();
             const auto signal=restoreOffer.token;
-            const auto actionLabel=sync_recovery::fix_label(action,zh,restoreOffer.count);
+            DiagConcrete promoted=DiagConcrete::None;
+            std::wstring actionLabel;
+            if(action==sync_recovery::Fix::None||sync_recovery::is_generic_fallback(action)){
+                if(can_decide_local_retained()){
+                    promoted=DiagConcrete::LocalRetained;
+                    auto n=std::to_wstring(localRetainedOffer.count);
+                    actionLabel=localRetainedOffer.count>1?
+                        (zh?L"处理保留目录（"+n+L"）…":L"Retained folders ("+n+L")…"):
+                        (zh?L"处理保留目录…":L"Resolve retained folder…");
+                }else if(can_decide_missing()){
+                    promoted=DiagConcrete::Missing;
+                    actionLabel=restoreOffer.decision_label(zh);
+                }else if(can_review_files()){
+                    promoted=DiagConcrete::Conflicts;
+                    auto n=std::to_wstring(fileOffer.items.size());
+                    actionLabel=zh?L"处理冲突（"+n+L"）…":L"Resolve conflicts ("+n+L")…";
+                }
+            }
+            if(promoted==DiagConcrete::None)actionLabel=sync_recovery::fix_label(action,zh,restoreOffer.count);
             const auto navigationLabel=hstring(destination==Target::Pending?(zh?L"查看待处理项":L"Pending items"):
                 destination==Target::Folder?(zh?L"打开文件夹":L"Open folder"):
                 destination==Target::Settings?(zh?L"工作区设置":L"Workspace settings"):
@@ -3065,7 +3128,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 (zh?L"查看活动记录":L"View activity"));
             if(!actionLabel.empty()){
                 dialog.PrimaryButtonText(hstring(actionLabel));
-                if(action!=sync_recovery::Fix::Review)dialog.SecondaryButtonText(navigationLabel);
+                if(promoted!=DiagConcrete::None||action!=sync_recovery::Fix::Review)dialog.SecondaryButtonText(navigationLabel);
             }else dialog.PrimaryButtonText(navigationLabel);
             dialog.CloseButtonText(ui::htr(L"Close"));
             dialog.DefaultButton(ContentDialogButton::Primary);
@@ -3113,6 +3176,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(!can_review_files())addItems(zh?L"冲突项目":L"Conflicts",affectedItems.conflicts,L"SyncConflictPaths");
                 if(!can_review_files()&&!affectedItems.conflicts.empty()&&issue!=Issue::Conflict)
                     addSection(zh?L"如何处理冲突":L"How to resolve conflicts",sync_recovery::advice(Issue::Conflict).text(zh),L"SyncConflictSteps");
+                addItems(zh?L"本地保留的目录":L"Retained local folders",affectedItems.localRetained,L"SyncLocalRetainedPaths");
+                if(!affectedItems.localRetained.empty()&&issue!=Issue::LocalRetained)
+                    addSection(zh?L"如何处理保留目录":L"How to handle retained folders",sync_recovery::advice(Issue::LocalRetained).text(zh),L"SyncLocalRetainedSteps");
             }
             auto techExpander=Expander();
             techExpander.Header(box_value(ui::htr(L"Technical details")));
@@ -3167,9 +3233,17 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(result==ContentDialogResult::Primary&&!actionLabel.empty()){
                 // Let the diagnostic dialog's modal guard unwind first. A
                 // subsequent sign-in may need its own guarded settings dialog.
-                settings.DispatcherQueue().TryEnqueue([weak=get_weak(),capturedProfile,capturedChild,action,signal]{
-                    if(auto self=weak.get();self&&capturedProfile==profileId&&capturedChild==self->child)
-                        self->safe([self,action,signal]{self->run_recovery_fix(action,signal);});
+                settings.DispatcherQueue().TryEnqueue([weak=get_weak(),capturedProfile,capturedChild,action,signal,promoted]{
+                    if(auto self=weak.get();self&&capturedProfile==profileId&&capturedChild==self->child){
+                        self->safe([self,action,signal,promoted]{
+                            switch(promoted){
+                            case DiagConcrete::LocalRetained:self->review_local_retained_decision();return;
+                            case DiagConcrete::Missing:self->review_missing_decision();return;
+                            case DiagConcrete::Conflicts:self->review_file_conflicts();return;
+                            case DiagConcrete::None:self->run_recovery_fix(action,signal);return;
+                            }
+                        });
+                    }
                 });
             }else if(result==ContentDialogResult::Secondary||result==ContentDialogResult::Primary){
                 safe([this,destination]{open_recovery_destination(destination);});
@@ -3292,13 +3366,32 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         recoveryNoticeSignal=restoreOffer.token;
         show_app_notification(title,body,kind,issue,0,0,refresh,sync_recovery::fix_label(fix,ui::chinese()));
     }
+    void open_notification_review_surface(cs_notice::Action,bool expiredToken){
+        if(quitting||rebuilding)return;
+        show_settings(0);
+        if(!modalDialogOpen&&has_sync_attention()){
+            show_sync_diagnostics_dialog();
+            return;
+        }
+        if(conflictDecisionCard&&conflictDecisionCard.Visibility()==Visibility::Visible){
+            auto target=winrt::make_weak(conflictDecisionCard);
+            settings.DispatcherQueue().TryEnqueue([target]{if(auto view=target.get())view.StartBringIntoView();});
+            if(expiredToken)settings_message(ui::chinese()?L"该通知对应的待处理状态已更新，请在下方核对当前记录。":L"The pending state for that notification changed. Review the current records below.",1);
+            return;
+        }
+        open_activity();
+        if(expiredToken)settings_message(ui::chinese()?L"该通知对应的同步状态已更新，请在下方查看最新状态或活动记录。":L"The status for that notification changed. Review the latest state or activity below.",1);
+    }
     void handle_recovery_notification(cs_notice::Action action){
         using Fix=sync_recovery::Fix;
-        if(quitting||rebuilding||modalDialogOpen||recoveryNoticeFix!=current_recovery_fix()||
-           recoveryNoticeSignal!=restoreOffer.token)return;
+        if(quitting||rebuilding)return;
         if(action==cs_notice::Action::details){
-            show_settings(0);
-            show_sync_diagnostics_dialog();
+            open_notification_review_surface(action,false);
+            return;
+        }
+        if(modalDialogOpen){show_settings(0);return;}
+        if(recoveryNoticeFix!=current_recovery_fix()||recoveryNoticeSignal!=restoreOffer.token){
+            open_notification_review_surface(action,true);
             return;
         }
         if((action==cs_notice::Action::verify&&recoveryNoticeFix==Fix::Verify)||
@@ -3308,9 +3401,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto fix=recoveryNoticeFix;
             auto signal=recoveryNoticeSignal;
             forget_recovery_notice();
-            if(fix==Fix::Capacity||fix==Fix::Inspect||fix==Fix::Review||fix==Fix::Configure||
+            if(fix==Fix::Verify||fix==Fix::Capacity||fix==Fix::Inspect||fix==Fix::Review||fix==Fix::Configure||
                fix==Fix::Processors||fix==Fix::SignIn)show_settings(0);
             run_recovery_fix(fix,signal);
+        }else{
+            open_notification_review_surface(action,true);
         }
     }
     static wchar_t const* taskbar_overlay_description(int icon){
@@ -6128,7 +6223,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
     void clear_retained_remote_directories(){
         retainedDirectoryNotice=false;retainedDirectoryNoticeReported=false;retainedRemoteDirectories.reset();
-        affectedItems.begin_pass();restoreOffer.clear();invalidate_missing_decision();clear_file_review();
+        affectedItems.begin_pass();restoreOffer.clear();invalidate_missing_decision();clear_file_review();clear_local_retained();
     }
     std::wstring retained_directory_detail() const{
         if(retainedRemoteDirectories&&*retainedRemoteDirectories==restoreOffer.count&&restoreOffer.matches(affectedItems.missing))
@@ -6335,6 +6430,26 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                         try{receive_search_readiness(obj.GetNamedObject(L"payload"));}catch(...){/* advisory only */}
                         break;
                     }
+                    if(provider==L"cloudsync"&&code==L"shell-icons-health-v1"){
+                        try{
+                            if(!child||!currentChildPid||GetProcessId(child)!=currentChildPid||WaitForSingleObject(child,0)!=WAIT_TIMEOUT)break;
+                            auto payload=obj.GetNamedObject(L"payload");
+                            auto state=std::wstring(payload.GetNamedString(L"state",L""));
+                            if(state==L"repaired"){
+                                explorerIconsNeedsRepair=false;explorerIconsNeedElevation=false;explorerIconsHresult.clear();
+                                add_log(ui::chinese()?L"已自动修复资源管理器状态图标注册。":L"Automatically repaired File Explorer status icon registration.");
+                            }else if(state==L"healthy"){
+                                explorerIconsNeedsRepair=false;explorerIconsNeedElevation=false;explorerIconsHresult.clear();
+                            }else if(state==L"needs_elevated_repair"||state==L"provider_disconnected"||state==L"repair_failed"){
+                                explorerIconsNeedsRepair=true;
+                                explorerIconsNeedElevation=(state==L"needs_elevated_repair");
+                                explorerIconsHresult=std::wstring(payload.GetNamedString(L"hresult",L""));
+                                add_log((ui::chinese()?L"资源管理器状态图标需要修复（":L"Explorer status icons need repair (")+state+(explorerIconsHresult.empty()?L"":L" "+explorerIconsHresult)+(ui::chinese()?L"）。":L")."));
+                            }
+                            render_explorer_icon_health();
+                        }catch(...){/* advisory only */}
+                        break;
+                    }
                     if(provider==L"cloudsync"&&code==L"shell-scope-v1"){
                         try{receive_shell_scope(obj.GetNamedObject(L"payload"));}
                         catch(...){clear_shell_scope();}
@@ -6377,6 +6492,39 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                        (code==L"repair-held-v1"||code==L"repair-items-v1")){
                         try{read_recovery_offer(obj,code==L"repair-held-v1");}
                         catch(...){missingPages.clear();restoreOffer.clear();}
+                        break;
+                    }
+                    if(child&&provider==L"cloudsync"&&
+                       (code==L"local-retained-v1"||code==L"local-retained-items-v1")){
+                        try{read_local_retained_offer(obj,code==L"local-retained-v1");}
+                        catch(...){localRetainedPages.clear();localRetainedOffer.clear();}
+                        break;
+                    }
+                    if(provider==L"cloudsync"&&code==L"decrypt-key-required-v1"){
+                        try{
+                            auto payload=obj.GetNamedObject(L"payload");
+                            auto relPath=std::wstring(payload.GetNamedString(L"path",L""));
+                            auto reason=std::wstring(payload.GetNamedString(L"reason",L"missing-key"));
+                            const bool accessed=payload.GetNamedBoolean(L"accessed",false);
+                            std::wstring label=relPath;
+                            if(auto pos=label.find_last_of(L"/\\");pos!=std::wstring::npos&&pos+1<label.size())label=label.substr(pos+1);
+                            if(label.empty())label=relPath.empty()?(ui::chinese()?L"加密文件":L"Encrypted file"):relPath;
+                            const bool zh=ui::chinese();
+                            const bool wrong=(reason==L"wrong-key");
+                            auto title=wrong?(zh?L"无法解密文件 — 密钥不正确":L"Cannot decrypt file — wrong key")
+                                            :(zh?L"无法解密文件 — 需要密钥":L"Cannot decrypt file — key required");
+                            auto body=wrong?(zh?(L"「"+label+L"」解密失败，当前密钥不正确。点击「输入密钥」前往前处理器更新密钥。")
+                                                :(L"Could not decrypt \""+label+L"\" because the current key is incorrect. Click \"Enter key\" to update it in Preprocessors."))
+                                           :(zh?(L"「"+label+L"」已加密，当前缺少解密密钥。点击「输入密钥」前往前处理器设置。")
+                                                :(L"\""+label+L"\" is encrypted and no decryption key is configured. Click \"Enter key\" to set it in Preprocessors."));
+                            add_log(body);
+                            if(accessed&&!quitting){
+                                shellFocusContentKey=true;
+                                (void)show_app_notification(title,body,cs_notice::Kind::decrypt_key);
+                            }
+                        }catch(...){
+                            add_log(ui::chinese()?L"无法解密已加密文件，请前往前处理器检查密钥。":L"Unable to decrypt encrypted file; check your key in Preprocessors.");
+                        }
                         break;
                     }
                     if(!provider.empty()||!code.empty()){
@@ -6501,6 +6649,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 pendingConflictCopyNotice=true;
                 affectedItems.add(affectedItems.conflicts,a.path);
             }
+            if(is_local_retained_activity(a.action)){
+                affectedItems.add(affectedItems.localRetained,a.path);
+                std::erase_if(events,[&](auto const& old){return old.action==a.action&&old.path==a.path;});
+            }
             events.push_front(std::move(a));if(events.size()>50)events.pop_back();recentDirty=true;return;
         }
         // Never accept authority for the overlapped pair from a text stream.
@@ -6513,6 +6665,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto value=JsonObject::Parse(to_hstring(line.substr(13)));
             syncSummaryFiles=static_cast<uint64_t>(value.GetNamedNumber(L"files"));syncSummaryBytes=static_cast<uint64_t>(value.GetNamedNumber(L"bytes"));syncSummaryKnown=true;
             read_retained_remote_summary(value);
+            read_local_retained_summary(value);
             read_file_summary(value);
             if(protectedMissingSummary)read_protected_missing_summary(value);
             render_sync_summary();
@@ -6537,7 +6690,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }
         if(line=="SYNC START"){wpsUnstructuredNotice=false;
             affectedItems.begin_pass();restoreOffer.clear();missingPages.clear();missingPrompt.begin_pass();begin_file_review();
-            if(std::erase_if(events,[](auto const& a){return is_retained_activity(a.action);}))recentDirty=true;
+            localRetainedPages.clear();localRetainedOffer.clear();localRetainedPrompt.begin_pass();
+            if(std::erase_if(events,[](auto const& a){return is_retained_activity(a.action)||is_local_retained_activity(a.action);}))recentDirty=true;
             clear_protected_missing_pass();if(child&&connectedWorkspaceMode==1)protectedMissingPassChild=child;
             wpsStartup.next_attempt();tlsStartupFailure=TlsStartupFailure::None;
             if(pauseTransition!=PauseTransition::Idle&&!persisted_pause_requested()){pauseTransition=PauseTransition::Idle;paused=false;}
@@ -6570,6 +6724,11 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             forget_recovery_notice();
             notices.throttle.reset_sync_issues();
             directFirstUseFailure.clear();
+            if(conflictDecisionWpsAttention!=wps_watch_ui::Attention::None||
+               conflictDecisionWpsPendingChecked||!conflictDecisionWpsPendingItems.empty()){
+                conflictDecisionWpsAttention=wps_watch_ui::Attention::None;
+                conflict_decision_reset_wps_inspection_state();
+            }
             if(child&&!capacityConnectionConfirmed){capacityConnectionConfirmed=true;nextCapacityPoll=0;if(!smoke){refresh_dual_capacity(false,true,true);}}
             bool conflictCopy=pendingConflictCopyNotice&&!reportedConflicts.value_or(0);pendingConflictCopyNotice=false;
             auto completionTitle=conflictCopy?L"Synchronization complete with conflict copies":retainedDirectoryNotice?L"Synchronization complete with retained folders":L"Synchronization complete";
@@ -6587,18 +6746,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             const bool question=retainedDirectoryNotice&&retainedRemoteDirectories&&*retainedRemoteDirectories==restoreOffer.count&&
                 restoreOffer.matches(affectedItems.missing);
             const bool fileQuestion=finish_file_review();
+            const bool localRetainedQuestion=can_decide_local_retained();
             const bool heldFiles=reportedConflicts.value_or(0)>0;
             if(fileQuestion){
                 if(!completionNotice.empty())completionNotice+=L" ";
                 completionNotice+=fileOffer.explanation(ui::chinese());
             }
-            if(!question&&!heldFiles&&!resolvedConflicts&&(conflictCopy||newRetainedNotice)){
+            if(localRetainedQuestion){
+                if(!completionNotice.empty())completionNotice+=L" ";
+                completionNotice+=localRetainedOffer.description(ui::chinese());
+            }
+            if(!question&&!heldFiles&&!resolvedConflicts&&!localRetainedQuestion&&(conflictCopy||newRetainedNotice)){
                 if(notifyError.IsOn())show_app_notification(L"CloudSync needs attention",conflictCopy?L"Synchronization completed with conflict copies.":L"Synchronization completed with retained folders.",conflictCopy?cs_notice::Kind::conflict:cs_notice::Kind::retained);
-            }else if(!retainedDirectoryNotice&&!heldFiles&&!resolvedConflicts&&wasBusy&&notifyComplete.IsOn())show_app_notification(L"CloudSync",L"Synchronization completed.",cs_notice::Kind::complete);
+            }else if(!retainedDirectoryNotice&&!heldFiles&&!resolvedConflicts&&!localRetainedQuestion&&wasBusy&&notifyComplete.IsOn())show_app_notification(L"CloudSync",L"Synchronization completed.",cs_notice::Kind::complete);
             affectedItems.uploads.clear();
             if(!retainedDirectoryNotice){affectedItems.missing.clear();restoreOffer.clear();invalidate_missing_decision();}
+            if(!localRetainedQuestion){affectedItems.localRetained.clear();localRetainedOffer.clear();localRetainedPrompt.resolved();}
             if(std::erase_if(events,[&](auto const& a){return a.action==L"wps-pending-upload"||
-                (!retainedDirectoryNotice&&(is_retained_activity(a.action)));}))recentDirty=true;
+                (!retainedDirectoryNotice&&(is_retained_activity(a.action)))||
+                (!localRetainedQuestion&&(is_local_retained_activity(a.action)));}))recentDirty=true;
             clear_wps_pass_message();wasError=false;paused=false;wpsStartup.success();tlsStartupFailure=TlsStartupFailure::None;
             nativeCfFirstUseStage=native_cf_first_use_notice::Stage::None;
             if(question){
@@ -6607,6 +6773,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 notify_missing_decision();
             }else if(fileQuestion){
                 update_status(hstring(fileOffer.question(ui::chinese())),hstring(completionNotice),false,state_conflict,sync_recovery::Issue::Conflict);
+            }else if(localRetainedQuestion){
+                update_status(hstring(localRetainedOffer.question(ui::chinese())),hstring(completionNotice),false,state_conflict,sync_recovery::Issue::LocalRetained);
+                if(notifyError.IsOn()&&!smoke&&localRetainedPrompt.new_items(localRetainedOffer.items)){
+                    show_app_notification(localRetainedOffer.question(ui::chinese()),
+                        sync_recovery::notice_items(localRetainedOffer.items,ui::chinese())+localRetainedOffer.description(ui::chinese()),
+                        cs_notice::Kind::retained);
+                }
             }else if(heldFiles){
                 update_status(ui::chinese()?L"冲突清单不完整":L"Incomplete conflict list",
                     ui::chinese()?L"已保留两端版本。请点“立即重试”重新获取清单。":L"Both versions are safe. Retry to refresh the list.",
@@ -6792,7 +6965,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 if(automatic&&(!automaticUpdates.IsOn()||wasBusy||detaching)){
                     updateStatus.Text(ui::htr(L"Update ready. Install it when synchronization has finished."));co_return;
                 }
-                auto checksum=to_string(data.GetNamedString(L"sha256"));
+                auto checksum=to_string(data.GetNamedString(L"blake3"));
                 if(checksum.size()!=64)throw std::runtime_error("Invalid verified installer checksum");
                 HANDLE verified=nullptr;
                 auto desktop=executable_dir()/L"CloudSyncDesktop.exe";
@@ -7140,7 +7313,13 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(reopening&&panelBodyScroll)panelBodyScroll.ChangeView(nullptr,box_value(0.0).as<Windows::Foundation::IReference<double>>(),nullptr,true);
     }
     void show_settings(int page=0){
-        if(quitting)return;nextMountPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_processor_policy_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
+        if(quitting)return;nextMountPoll=0;hide_panel();navigation.SelectedIndex(page);settingsVisible=true;
+        if(HWND sw=hwnd(settings)){
+            if(IsIconic(sw))ShowWindow(sw,SW_RESTORE);
+            else ShowWindow(sw,SW_SHOW);
+            SetForegroundWindow(sw);
+        }
+        settings.Activate();safe([this]{refresh_workspace_list();});refresh_direct_selection_controls(true);refresh_pause_hydration_capability();refresh_processor_policy_capability();refresh_wps_startup_stop_pipe_capability();apply_taskbar_overlay(panelStatusState);render_current_transfers();
     }
     void show_drive_settings(){
         if(quitting)return;
@@ -7219,13 +7398,19 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 show_history(std::move(request.path));return;
             }
             if(activation::is_toggle(request.op)){
-                quick_processor_toggle(std::move(request.path),static_cast<unsigned>(request.op&255));return;
+                quick_processor_toggle_batch(request.all_paths(),static_cast<unsigned>(request.op&255));return;
             }
             if(request.op==activation::policy){
                 open_quick_preprocessor_window(std::move(request.path));return;
             }
             if(request.op==activation::reconcile){
-                reconcile_directory_processors(std::move(request.path));return;
+                reconcile_directory_processors_batch(request.all_paths());return;
+            }
+            if(activation::is_hydration(request.op)){
+                run_shell_hydration(request.op,request.all_paths());return;
+            }
+            if(activation::is_exclusion_batch(request.op)){
+                run_shell_exclusion_batch(request.op==activation::include_batch,request.all_paths());return;
             }
             if(request.op==activation::resolve){
                 open_quick_conflict_decision_window(std::move(request.path));return;
@@ -7262,10 +7447,21 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(self->quitting||self->rebuilding)return DefWindowProcW(h,msg,w,l);
             if(msg==self->taskbarCreated){self->trayAdded=false;self->tray_add();self->apply_taskbar_overlay(self->panelStatusState);self->apply_taskbar_progress();return 0;}
             if(msg==cs_notice::action_message){
+                if(l==0&&!self->quitting){
+                    self->safe([self,w]{self->open_notification_review_surface(static_cast<cs_notice::Action>(w),true);});
+                    return 0;
+                }
                 if(l&&l==self->notices.pressureToken&&cs_notice::is_pressure_action(static_cast<cs_notice::Action>(w))){
                     self->safe([self,w]{
                         if(w==static_cast<WPARAM>(cs_notice::Action::lower_limits))self->accept_lower_limits();
                         else self->open_parallel_settings();
+                    });
+                    return 0;
+                }
+                if(l&&l==self->notices.reconcileToken&&(cs_notice::is_processor_reconcile_action(static_cast<cs_notice::Action>(w))||static_cast<cs_notice::Action>(w)==cs_notice::Action::processors)){
+                    self->safe([self,w]{
+                        if(static_cast<cs_notice::Action>(w)==cs_notice::Action::processors)self->open_shell_processor_settings();
+                        else{auto target=self->pendingReconcilePath;self->reconcile_directory_processors(target);}
                     });
                     return 0;
                 }
@@ -8332,7 +8528,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             stableBefore=scope.stable();
             if(stableBefore){
                 if(remote){
-                    auto handle=CreateFileW(scope.config.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+                    auto handle=CreateFileW(scope.config.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
                     if(handle==INVALID_HANDLE_VALUE)throw std::runtime_error("quota-config");
                     winrt::handle pin{handle};
                     if(!pin||pin.get()==INVALID_HANDLE_VALUE||!scope.stable())throw std::runtime_error("quota-config");
@@ -11721,6 +11917,319 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Grid::SetColumn(settingsSearchAction,2);settingsSearchRow.Children().Append(settingsSearchAction);
         render_search_readiness();
     }
+    void render_explorer_icon_health(){
+        if(checkRepairExplorerIconsButton)checkRepairExplorerIconsButton.IsEnabled(!explorerIconsRepairBusy);
+        if(!settingsIconHealthRow||!settingsIconHealthAction)return;
+        const bool visible=explorerIconsNeedsRepair&&child!=nullptr;
+        settingsIconHealthRow.Visibility(visible?Visibility::Visible:Visibility::Collapsed);
+        if(!visible)return;
+        const bool zh=ui::chinese();
+        settingsIconHealthTitle.Text(hstring(zh?L"资源管理器状态图标需要修复":L"Explorer status icons need repair"));
+        settingsIconHealthBody.Text(hstring(explorerIconsNeedElevation
+            ?(zh?L"同步根注册权限异常，需要一次管理员权限修复后重新连接工作区以恢复图标。":L"Sync root registration permissions require one-time administrator repair and reconnection to restore icons.")
+            :(zh?L"资源管理器同步根注册暂不可用，可检查并强制刷新注册，或重新连接以恢复图标。":L"Explorer sync root registration is unavailable. Check and force-refresh registration or reconnect to restore icons.")));
+        set_button_label(settingsIconHealthAction,hstring(explorerIconsNeedElevation
+            ?(zh?L"修复图标（需管理员）":L"Repair icons (admin)")
+            :(zh?L"检查并修复":L"Check & repair")));
+        settingsIconHealthAction.IsEnabled(!explorerIconsRepairBusy&&!connection_transition());
+    }
+    winrt::fire_and_forget run_explorer_icon_diagnose_and_repair_async(bool forceRepair){
+        if(explorerIconsRepairBusy||quitting||rebuilding)co_return;
+        const bool zh=ui::chinese();
+        const bool cloudConfigured=cloud?cloud.IsOn():(load_setting(L"Cloud",L"1")==L"1");
+        const bool agentRunning=child!=nullptr;
+        auto targetRoot=activeRoot;
+        if(targetRoot.empty()){
+            auto saved=load_setting(L"Root");
+            if(!saved.empty())targetRoot=fs::path(saved);
+        }
+        if(targetRoot.empty()&&root){
+            auto typed=trim_copy(std::wstring(root.Text()));
+            if(!typed.empty())targetRoot=fs::path(typed);
+        }
+        if(targetRoot.empty()){
+            settings_message(zh?L"尚未选择同步根目录，无法检查状态图标。":L"No sync folder is configured yet.",1);
+            co_return;
+        }
+        using winrt::Windows::Data::Json::JsonObject;
+        using winrt::Windows::Data::Json::JsonValue;
+        using winrt::Windows::Data::Json::JsonValueType;
+        explorerIconsRepairBusy=true;
+        render_explorer_icon_health();
+        JsonObject params;
+        params.Insert(L"root",JsonValue::CreateStringValue(hstring(targetRoot.wstring())));
+        if(forceRepair)params.Insert(L"force",JsonValue::CreateBooleanValue(true));
+        JsonObject reqObj;
+        reqObj.Insert(L"op",JsonValue::CreateStringValue(forceRepair?L"explorer-icon-repair":L"explorer-icon-diagnose"));
+        reqObj.Insert(L"params",params);
+        std::string reqJson=to_string(reqObj.Stringify());
+        std::string respJson;
+        std::wstring ipcErr;
+        bool ipcOk=false;
+        auto weak=get_weak();
+        winrt::apartment_context uiCtx;
+        co_await winrt::resume_background();
+        ipcOk=desktop_ipc::cli_json_rpc(reqJson,respJson,ipcErr,30000);
+        co_await uiCtx;
+        auto self=weak.get();
+        if(!self||self->quitting||self->rebuilding)co_return;
+        self->explorerIconsRepairBusy=false;
+        self->render_explorer_icon_health();
+
+        auto bool_str=[](bool v)->std::wstring{return v?L"true":L"false";};
+        auto opt_u32_str=[](JsonObject const& obj,const wchar_t* key)->std::wstring{
+            if(!obj.HasKey(key))return L"null";
+            auto val=obj.Lookup(key);
+            if(val.ValueType()==JsonValueType::Number)return std::to_wstring(static_cast<uint32_t>(val.GetNumber()));
+            return L"null";
+        };
+        auto opt_bool_str=[](JsonObject const& obj,const wchar_t* key)->std::wstring{
+            if(!obj.HasKey(key))return L"null";
+            auto val=obj.Lookup(key);
+            if(val.ValueType()==JsonValueType::Boolean)return val.GetBoolean()?L"true":L"false";
+            return L"null";
+        };
+
+        std::wstring diagnosis=L"unknown";
+        std::wstring hrText;
+        bool repaired=false,needsElevation=false,providerDisconnected=false;
+        std::wstring diag=std::wstring(L"cloud_files_configured=")+bool_str(cloudConfigured)+
+            L"\nagent_running="+bool_str(agentRunning);
+        if(!ipcOk){
+            diagnosis=L"ipc_failed";
+            diag+=L"\nipc_error="+(ipcErr.empty()?L"unknown":ipcErr);
+        }else{
+            try{
+                auto obj=JsonObject::Parse(to_hstring(respJson));
+                diagnosis=std::wstring(obj.GetNamedString(L"diagnosis",L"unknown"));
+                hrText=std::wstring(obj.GetNamedString(L"hresult",L""));
+                repaired=obj.GetNamedBoolean(L"repaired",false);
+                needsElevation=obj.GetNamedBoolean(L"needs_elevation",false);
+                providerDisconnected=obj.GetNamedBoolean(L"provider_disconnected",false);
+                diag+=L"\ndiagnosis="+diagnosis;
+                if(!hrText.empty())diag+=L"\nhresult="+hrText;
+                diag+=L"\nrepaired="+bool_str(repaired);
+                if(obj.HasKey(L"report")&&obj.Lookup(L"report").ValueType()==JsonValueType::Object){
+                    auto r=obj.GetNamedObject(L"report");
+                    diag+=L"\ncf_owned="+bool_str(r.GetNamedBoolean(L"cf_owned",false));
+                    diag+=L"\ncf_provider_status="+opt_u32_str(r,L"cf_provider_status");
+                    diag+=L"\nregistry_present="+bool_str(r.GetNamedBoolean(L"registry_present",false));
+                    diag+=L"\nby_id_found="+bool_str(r.GetNamedBoolean(L"by_id_found",false));
+                    diag+=L"\nby_folder_found="+bool_str(r.GetNamedBoolean(L"by_folder_found",false));
+                    diag+=L"\nicon_resource_valid="+bool_str(r.GetNamedBoolean(L"icon_resource_valid",false));
+                    diag+=L"\nshell_fqid="+std::wstring(r.GetNamedString(L"shell_fqid",L""));
+                    diag+=L"\nshell_provider_state="+opt_u32_str(r,L"shell_provider_state");
+                    diag+=L"\nsample_child_rel="+std::wstring(r.GetNamedString(L"sample_child_rel",L""));
+                    diag+=L"\nsample_child_is_placeholder="+opt_bool_str(r,L"sample_child_is_placeholder");
+                    diag+=L"\nsample_child_provider_state="+opt_u32_str(r,L"sample_child_provider_state");
+                }
+            }catch(...){
+                diagnosis=L"parse_error";
+                diag+=L"\nparse_error=true";
+            }
+        }
+
+        if(repaired&&diagnosis==L"healthy"){
+            self->explorerIconsNeedsRepair=false;
+            self->explorerIconsNeedElevation=false;
+            self->explorerIconsHresult.clear();
+            self->render_explorer_icon_health();
+        }
+
+        std::wstring title,summaryText,primaryLabel;
+        int primaryAction=0; // 0=none, 1=elevated ACL repair, 2=reconnect
+        if(!cloudConfigured){
+            title=zh?L"按需文件当前已关闭":L"Files On-Demand is currently off";
+            summaryText=zh
+                ?L"关闭按需文件时，资源管理器不会显示云端同步状态图标。请先开启「按需文件」开关，然后点击「保存并重新连接」。"
+                :L"File Explorer does not show cloud status icons when Files On-Demand is disabled. Turn on Files On-Demand and reconnect.";
+        }else if(needsElevation){
+            title=zh?L"需要管理员权限修复注册":L"Administrator permission needed";
+            summaryText=zh
+                ?L"同步根注册表项权限异常，需要一次管理员权限修复并重新连接工作区。"
+                :L"Sync root registration key permissions require one-time administrator repair and reconnection.";
+            primaryLabel=zh?L"修复图标（需管理员）":L"Repair icons (admin)";
+            primaryAction=1;
+        }else if(repaired&&diagnosis==L"healthy"){
+            title=zh?L"已刷新状态图标注册":L"Status icon registration refreshed";
+            summaryText=zh
+                ?L"已重新注册同步根并通知资源管理器刷新。若已打开的文件夹窗口仍为空白，请关闭并重新打开该文件夹窗口，或按 F5。"
+                :L"Re-registered the sync root and notified Explorer to refresh. If an already-open folder window is still blank, close and reopen that window or press F5.";
+        }else if(providerDisconnected||diagnosis==L"cf_not_owned"||diagnosis==L"provider_disconnected"||diagnosis==L"provider_error"||!agentRunning){
+            title=zh?L"同步提供程序未处于健康连接状态":L"Sync provider is not healthy";
+            summaryText=zh
+                ?L"Cloud Filter 同步根未连接或处于断开/错误状态（"+diagnosis+L"）。请重新连接工作区以恢复状态图标。"
+                :L"The Cloud Filter sync root is not owned, disconnected, or in an error state ("+diagnosis+L"). Reconnect the workspace to restore status icons.";
+            if(agentRunning){
+                primaryLabel=zh?L"重新连接":L"Reconnect";
+                primaryAction=2;
+            }
+        }else if(diagnosis==L"healthy"){
+            title=zh?L"同步根注册检查正常":L"Sync root registration looks healthy";
+            summaryText=zh
+                ?L"Cloud Filter、SyncRootManager 与 Shell 身份投影均已就绪。如果资源管理器「状态」列仍为空白，请尝试关闭并重新打开该文件夹窗口（旧窗口可能缓存了升级前的注册信息）；若仍异常，请点击「复制诊断详情」反馈。"
+                :L"Cloud Filter, SyncRootManager, and Shell identity projection are all active. If Explorer's Status column is still blank, close and reopen the folder window (Explorer may cache pre-upgrade registration state), or copy the diagnostic details below.";
+        }else{
+            title=zh?L"检测到状态图标异常":L"Explorer icon issue detected";
+            summaryText=zh
+                ?L"诊断结果："+diagnosis+(hrText.empty()?L"":L"（"+hrText+L"）")+L"。请尝试重新连接工作区；若问题持续，请点击「复制诊断详情」反馈。"
+                :L"Diagnosis: "+diagnosis+(hrText.empty()?L"":L" ("+hrText+L")")+L". Try reconnecting the workspace, or copy the diagnostic details below.";
+            if(agentRunning){
+                primaryLabel=zh?L"重新连接":L"Reconnect";
+                primaryAction=2;
+            }
+        }
+
+        if(!self->settings||!self->settings.Content()||self->modalDialogOpen)co_return;
+        auto contentRoot=self->settings.Content().try_as<FrameworkElement>();
+        if(!contentRoot||!contentRoot.XamlRoot())co_return;
+        ContentDialogResult choice=ContentDialogResult::None;
+        {
+            ModalDialogGuard modal{self->modalDialogOpen};
+            if(!modal)co_return;
+            ContentDialog dialog;
+            dialog.XamlRoot(contentRoot.XamlRoot());
+            dialog.RequestedTheme(contentRoot.ActualTheme());
+            dialog.Title(box_value(hstring(title)));
+            if(!primaryLabel.empty())dialog.PrimaryButtonText(hstring(primaryLabel));
+            dialog.SecondaryButtonText(hstring(zh?L"复制诊断详情":L"Copy details"));
+            dialog.CloseButtonText(ui::htr(L"Close"));
+            dialog.DefaultButton(primaryAction!=0?ContentDialogButton::Primary:ContentDialogButton::Close);
+            auto body=StackPanel();body.Spacing(10);
+            auto msg=raw_text(hstring(summaryText),13);msg.TextWrapping(TextWrapping::Wrap);
+            body.Children().Append(msg);
+            auto exp=Expander();
+            exp.Header(box_value(hstring(zh?L"诊断详情":L"Diagnostic details")));
+            exp.HorizontalAlignment(HorizontalAlignment::Stretch);
+            exp.HorizontalContentAlignment(HorizontalAlignment::Stretch);
+            exp.IsExpanded(diagnosis!=L"healthy");
+            auto detailBox=raw_text(hstring(diag),12);
+            detailBox.TextWrapping(TextWrapping::Wrap);
+            detailBox.IsTextSelectionEnabled(true);
+            detailBox.FontFamily(Media::FontFamily(L"Cascadia Mono, Consolas"));
+            exp.Content(detailBox);
+            body.Children().Append(exp);
+            dialog.Content(dialog_scroll(body,contentRoot,420.0));
+            choice=co_await dialog.ShowAsync();
+        }
+        if(self->quitting||self->rebuilding)co_return;
+        if(choice==ContentDialogResult::Secondary){
+            write_clipboard_text(diag);
+            self->settings_message(zh?L"已复制状态图标诊断详情。":L"Copied Explorer icon diagnostic details.",0);
+        }else if(choice==ContentDialogResult::Primary){
+            if(primaryAction==1){
+                self->explorerIconsNeedElevation=true;
+                self->run_explorer_icon_repair_async();
+            }else if(primaryAction==2&&self->child&&!self->connection_transition()){
+                self->stop_agent(true);
+            }
+        }
+    }
+    static std::wstring current_process_sid_string(){
+        HANDLE token{};
+        if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return {};
+        alignas(TOKEN_USER) BYTE storage[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};
+        DWORD bytes{};
+        const BOOL ok=GetTokenInformation(token,TokenUser,storage,sizeof(storage),&bytes);
+        CloseHandle(token);
+        LPWSTR sid{};
+        if(!ok||!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(storage)->User.Sid,&sid))return {};
+        std::wstring out(sid);
+        LocalFree(sid);
+        return out;
+    }
+    winrt::fire_and_forget run_explorer_icon_repair_async(){
+        if(explorerIconsRepairBusy||quitting||rebuilding||!child)co_return;
+        const bool zh=ui::chinese();
+        if(!explorerIconsNeedElevation){
+            if(!connection_transition())stop_agent(true);
+            co_return;
+        }
+        auto rootPath=activeRoot;
+        auto sid=current_process_sid_string();
+        auto exe=executable_dir()/L"cloudsync.exe";
+        if(rootPath.empty()||sid.empty()||!fs::is_regular_file(exe)){
+            settings_message(zh?L"未能准备图标修复参数，请保存并重新连接。":L"Could not prepare icon repair parameters. Reconnect and try again.",2);
+            co_return;
+        }
+        if(modalDialogOpen||!settings||!settings.Content())co_return;
+        auto contentRoot=settings.Content().try_as<FrameworkElement>();
+        if(!contentRoot||!contentRoot.XamlRoot())co_return;
+        ContentDialogResult choice=ContentDialogResult::None;
+        {
+            ModalDialogGuard modal{modalDialogOpen};
+            if(!modal)co_return;
+            ContentDialog dialog;
+            dialog.XamlRoot(contentRoot.XamlRoot());
+            dialog.RequestedTheme(contentRoot.ActualTheme());
+            dialog.Title(box_value(hstring(zh?L"修复资源管理器状态图标？":L"Repair Explorer status icons?")));
+            dialog.PrimaryButtonText(hstring(zh?L"修复并重新连接":L"Repair & reconnect"));
+            dialog.CloseButtonText(ui::htr(L"Cancel"));
+            dialog.DefaultButton(ContentDialogButton::Primary);
+            auto textBlock=raw_text(hstring(zh
+                ?L"将请求一次管理员权限，仅用于修复当前工作区的同步根注册权限，然后重新连接以恢复资源管理器状态图标。"
+                :L"This requests administrator permission once to repair this workspace's sync root registration permissions, then reconnects to restore Explorer status icons."),13);
+            textBlock.TextWrapping(TextWrapping::Wrap);
+            dialog.Content(dialog_scroll(textBlock,contentRoot,320.0));
+            choice=co_await dialog.ShowAsync();
+        }
+        if(choice!=ContentDialogResult::Primary||quitting||rebuilding)co_return;
+        explorerIconsRepairBusy=true;
+        render_explorer_icon_health();
+        auto weak=get_weak();
+        winrt::apartment_context uiCtx;
+        DWORD exitCode=1;
+        bool launched=false;
+        const std::wstring params=L"repair-sync-root-acl --root "+quote(rootPath.wstring())+L" --sid "+quote(sid);
+        co_await winrt::resume_background();
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize=sizeof(sei);
+        sei.fMask=SEE_MASK_NOCLOSEPROCESS|SEE_MASK_NOASYNC;
+        sei.lpVerb=L"runas";
+        sei.lpFile=exe.c_str();
+        sei.lpParameters=params.c_str();
+        sei.nShow=SW_HIDE;
+        if(ShellExecuteExW(&sei)&&sei.hProcess){
+            launched=true;
+            if(WaitForSingleObject(sei.hProcess,60000)==WAIT_OBJECT_0)
+                GetExitCodeProcess(sei.hProcess,&exitCode);
+            CloseHandle(sei.hProcess);
+        }
+        co_await uiCtx;
+        auto self=weak.get();
+        if(!self||self->quitting||self->rebuilding)co_return;
+        self->explorerIconsRepairBusy=false;
+        if(launched&&exitCode==0){
+            self->explorerIconsNeedsRepair=false;
+            self->explorerIconsNeedElevation=false;
+            self->explorerIconsHresult.clear();
+            self->add_log(zh?L"已修复同步根注册权限，正在重新连接以恢复图标。":L"Repaired sync root registration permissions; reconnecting to restore icons.");
+            if(self->child&&!self->connection_transition())self->stop_agent(true);
+        }else{
+            self->settings_message(zh?L"未能完成管理员权限修复，请确认已批准 UAC 提示后重试。":L"Administrator repair did not complete. Approve the UAC prompt and try again.",2);
+        }
+        self->render_explorer_icon_health();
+    }
+    void build_explorer_icon_health_bar(){
+        settingsIconHealthRow=Grid();settingsIconHealthRow.ColumnSpacing(10);settingsIconHealthRow.Padding({0,5,0,5});
+        col_def(settingsIconHealthRow,GridUnitType::Auto);col_def(settingsIconHealthRow,GridUnitType::Star);col_def(settingsIconHealthRow,GridUnitType::Auto);
+        settingsIconHealthRow.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(settingsIconHealthRow,L"ExplorerIconHealthInfoBar");
+        auto icon=glyph(L"\uE7BA",18);icon.VerticalAlignment(VerticalAlignment::Center);
+        settingsIconHealthRow.Children().Append(icon);
+        auto col=StackPanel();col.Spacing(2);col.VerticalAlignment(VerticalAlignment::Center);
+        settingsIconHealthTitle=raw_text(L"",13,true);settingsIconHealthTitle.TextWrapping(TextWrapping::Wrap);
+        settingsIconHealthBody=raw_subdued(L"",12);settingsIconHealthBody.TextWrapping(TextWrapping::Wrap);
+        col.Children().Append(settingsIconHealthTitle);col.Children().Append(settingsIconHealthBody);
+        Grid::SetColumn(col,1);settingsIconHealthRow.Children().Append(col);
+        settingsIconHealthAction=button(L"Repair icons");
+        settingsIconHealthAction.HorizontalAlignment(HorizontalAlignment::Right);settingsIconHealthAction.VerticalAlignment(VerticalAlignment::Center);
+        settingsIconHealthAction.Padding({10,5,10,5});settingsIconHealthAction.MinHeight(32);
+        Automation::AutomationProperties::SetAutomationId(settingsIconHealthAction,L"ExplorerIconHealthRepairAction");
+        settingsIconHealthAction.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding){if(self->explorerIconsNeedElevation)self->run_explorer_icon_repair_async();else self->run_explorer_icon_diagnose_and_repair_async(true);}});
+        Grid::SetColumn(settingsIconHealthAction,2);settingsIconHealthRow.Children().Append(settingsIconHealthAction);
+        render_explorer_icon_health();
+    }
     void build_sync_status_bar(){
         settingsStatusInfoBar=InfoBar();
         settingsStatusInfoBar.IsClosable(false);
@@ -11736,6 +12245,12 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         settingsRepairButton.Click([weak=get_weak()](auto&&,auto&&){
             if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)
                 self->safe([self]{self->run_recovery_fix(self->current_recovery_fix(),self->restoreOffer.token);});
+        });
+        settingsLocalRetainedButton=button(L"Resolve retained folder");
+        settingsLocalRetainedButton.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(settingsLocalRetainedButton,L"SyncLocalRetainedReview");
+        settingsLocalRetainedButton.Click([weak=get_weak()](auto&&,auto&&){
+            if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->review_local_retained_decision();
         });
         settingsMissingButton=button(L"View details");
         settingsMissingButton.Visibility(Visibility::Collapsed);
@@ -11758,7 +12273,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         recoveryActions.ColumnSpacing(8);
         recoveryActions.RowSpacing(8);
         recoveryActions.Margin(Thickness{0,8,0,12});
-        for(auto const& action:{settingsRepairButton,settingsMissingButton,settingsFileConflictButton,settingsDetailsButton}){
+        for(auto const& action:{settingsRepairButton,settingsLocalRetainedButton,settingsMissingButton,settingsFileConflictButton,settingsDetailsButton}){
             action.Padding(Thickness{12,5,12,5});
             action.MinHeight(34);
             action.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -11834,6 +12349,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         trace("settings: sync page");auto syncPage=page(L"Sync and backup",L"Check the current workspace and choose what CloudSync keeps synchronized.");
         auto syncOverview=StackPanel();syncOverview.Spacing(8);syncPageState=raw_text(L"",15,true);syncPageState.TextWrapping(TextWrapping::Wrap);Automation::AutomationProperties::SetAutomationId(syncPageState,L"SyncPageCurrentStatus");syncOverview.Children().Append(syncPageState);syncPageDetail=subdued(L"",12);syncPageDetail.TextWrapping(TextWrapping::Wrap);syncOverview.Children().Append(syncPageDetail);
         build_search_readiness_bar();syncOverview.Children().Append(settingsSearchRow);
+        build_explorer_icon_health_bar();syncOverview.Children().Append(settingsIconHealthRow);
         settingsTransferBar=ProgressBar();settingsTransferBar.Minimum(0);settingsTransferBar.Maximum(100);settingsTransferBar.Height(6);settingsTransferBar.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsTransferBar,L"SettingsTransferProgress");Automation::AutomationProperties::SetName(settingsTransferBar,ui::htr(L"Active transfer progress"));syncOverview.Children().Append(settingsTransferBar);
         settingsTransferDetail=subdued(L"",12);settingsTransferDetail.TextWrapping(TextWrapping::Wrap);settingsTransferDetail.Visibility(Visibility::Collapsed);Automation::AutomationProperties::SetAutomationId(settingsTransferDetail,L"SettingsTransferDetail");syncOverview.Children().Append(settingsTransferDetail);render_settings_transfer();
         syncPageNow=button(L"Open connection settings");Automation::AutomationProperties::SetAutomationId(syncPageNow,L"SyncPageSyncNow");apply_accent_button(syncPageNow);syncPageNow.Click([this](auto&&,auto&&){safe([this]{if(child)sync_now();else open_current_connection_settings();});});
@@ -11883,6 +12399,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         auto backendPreferences=setting_section(L"Background behavior",L"Synchronization also responds to local file changes and server notifications.",prefs);
         nativeCloudPreference=load_setting(L"NativeCloud",load_setting(L"Mode",L"0")==L"0"?load_setting(L"Cloud",L"1"):L"1")==L"1";
         auto onDemand=StackPanel();onDemand.Spacing(10);cloud=toggle(L"Files On-Demand",nativeCloudPreference);cloud.Toggled([this](auto&&,auto&&){if(mode()==0)nativeCloudPreference=cloud.IsOn();render_pause_hydration();});onDemand.Children().Append(cloud);onDemand.Children().Append(subdued(L"Open online-only files in File Explorer to download them. Keep the synchronization agent connected while using placeholders."));
+        auto iconRepairRow=Grid();iconRepairRow.ColumnSpacing(10);iconRepairRow.RowSpacing(4);
+        col_def(iconRepairRow,GridUnitType::Auto);col_def(iconRepairRow,GridUnitType::Star);
+        checkRepairExplorerIconsButton=button(hstring(ui::chinese()?L"检查并修复状态图标":L"Check & repair status icons"));
+        Automation::AutomationProperties::SetAutomationId(checkRepairExplorerIconsButton,L"CheckRepairExplorerIconsButton");
+        checkRepairExplorerIconsButton.Click([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->run_explorer_icon_diagnose_and_repair_async(true);});
+        iconRepairRow.Children().Append(checkRepairExplorerIconsButton);
+        auto iconRepairHint=raw_subdued(ui::chinese()?L"检查同步根注册与 Shell 状态，必要时强制刷新资源管理器图标。":L"Inspect SyncRoot registration and Shell state, and force-refresh Explorer icons if needed.",12);
+        iconRepairHint.TextWrapping(TextWrapping::Wrap);iconRepairHint.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(iconRepairHint,1);iconRepairRow.Children().Append(iconRepairHint);
+        onDemand.Children().Append(iconRepairRow);
         savedPauseHydration=pause_hydration_preference();pauseHydrationRow=StackPanel();pauseHydrationRow.Spacing(8);pauseHydrationRow.Visibility(Visibility::Collapsed);
         pauseHydrationPicker=ComboBox();pauseHydrationPicker.Header(box_value(ui::htr(L"On-demand files while syncing is paused")));pauseHydrationPicker.HorizontalAlignment(HorizontalAlignment::Stretch);Automation::AutomationProperties::SetAutomationId(pauseHydrationPicker,L"PauseHydrationPolicy");
         pauseHydrationPicker.Items().Append(box_value(ui::htr(L"Allow on-demand downloads (recommended)")));pauseHydrationPicker.Items().Append(box_value(ui::htr(L"Reject on-demand downloads")));pauseHydrationPicker.SelectedIndex(savedPauseHydration==L"allow"?0:savedPauseHydration==L"reject"?1:-1);
@@ -16774,6 +17300,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             const bool zh=ui::chinese();
             const std::wstring title=op==activation::history?ui::tr(L"File version history"):
                 op==activation::policy||op==activation::reconcile||activation::is_toggle(op)?(zh?L"前处理器":L"Preprocessors"):
+                op==activation::free_space?(zh?L"释放空间":L"Free up space"):
+                op==activation::download_device?(zh?L"下载到设备":L"Download to this device"):
+                op==activation::always_keep?(zh?L"始终保留到设备上":L"Always keep on this device"):
+                activation::is_exclusion_batch(op)?(zh?L"排除同步":L"Sync exclusion"):
                 op==activation::resolve?(zh?L"处理同步问题":L"Resolve sync issues"):
                 op==activation::mount?(zh?L"挂载驱动器":L"Mount drive"):L"CloudSync";
             const wchar_t* message=nullptr;
@@ -16879,14 +17409,46 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
                 return cs_notice::handle_activation_launch()?0:1;
             }catch(...){return 1;}
         }
+        auto read_shell_batch_file=[](std::wstring const& batchPath)->std::vector<std::wstring>{
+            std::vector<std::wstring> out;
+            if(batchPath.empty())return out;
+            std::error_code ec;
+            auto p=fs::path(batchPath);
+            if(!fs::is_regular_file(p,ec))return out;
+            std::ifstream in(p,std::ios::binary);
+            std::string line;
+            while(std::getline(in,line)&&out.size()<4096){
+                if(!line.empty()&&line.back()=='\r')line.pop_back();
+                if(line.empty())continue;
+                int wlen=MultiByteToWideChar(CP_UTF8,0,line.data(),static_cast<int>(line.size()),nullptr,0);
+                if(wlen<=0)continue;
+                std::wstring w(static_cast<size_t>(wlen),L'\0');
+                MultiByteToWideChar(CP_UTF8,0,line.data(),static_cast<int>(line.size()),w.data(),wlen);
+                if(fs::path(w).is_absolute())out.push_back(std::move(w));
+            }
+            in.close();
+            DeleteFileW(p.c_str());
+            return out;
+        };
+        if(has(L"--shell-batch-file")){
+            shellBatchPaths=read_shell_batch_file(value(L"--shell-batch-file"));
+        }
         if(has(L"--shell-create-entity-link")||has(L"--shell-create-symlink")){
             const bool forceSym=has(L"--shell-create-symlink");
             const wchar_t* flag=forceSym?L"--shell-create-symlink":L"--shell-create-entity-link";
             auto target=value(flag);
-            if(args.size()!=2||target.empty())return 64;
+            if(target.empty())return 64;
+            std::vector<fs::path> sources;
+            if(shellBatchPaths.size()>1){
+                for(auto const& bp:shellBatchPaths)sources.emplace_back(bp);
+            }else if(args.size()!=2){
+                return 64;
+            }else{
+                sources.emplace_back(target);
+            }
             const bool zh=ui::chinese();
             std::wstring msg;bool ok=false;
-            bool acted=shell_links::handle_shell_link_command(nullptr,fs::path(target),forceSym,zh,msg,ok);
+            bool acted=shell_links::handle_shell_link_batch(nullptr,sources,forceSym,zh,msg,ok);
             if(acted&&!msg.empty()){
                 try{
                     check_hresult(MddBootstrapInitialize2(0x00010008,L"",PACKAGE_VERSION{},0x0010));
@@ -16969,7 +17531,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         newWorkspaceNameRequested=has(L"--fresh-workspace-name");if(newWorkspaceNameRequested&&(args.size()!=3||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-name"))return 1;
         freshWorkspaceSetupRequested=has(L"--fresh-workspace-root")||has(L"--fresh-workspace-index");
         if(freshWorkspaceSetupRequested&&(args.size()!=6||args[0]!=L"--profile"||args[1]==L"default"||!workspace_name_ui::valid_syntax(args[1])||args[2]!=L"--fresh-workspace-root"||args[4]!=L"--fresh-workspace-index"))return 1;
-        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellReconcileProcessorsPath=value(L"--shell-reconcile-processors");shellConflictDecisionPath=value(L"--shell-conflict-decision");shellOpenRequested=has(L"--shell-open");
+        shellMountPath=value(L"--shell-mount");shellPinPath=value(L"--shell-pin");shellProcessorPolicyPath=value(L"--shell-processor-policy");shellReconcileProcessorsPath=value(L"--shell-reconcile-processors");shellConflictDecisionPath=value(L"--shell-conflict-decision");shellFreeSpacePath=value(L"--shell-free-space");shellDownloadDevicePath=value(L"--shell-download-device");shellAlwaysKeepPath=value(L"--shell-always-keep");shellOpenRequested=has(L"--shell-open");
+        if(shellBatchPaths.size()>1){
+            shellExcludeBatchPath=value(L"--shell-exclude");
+            shellIncludeBatchPath=value(L"--shell-include");
+        }
         if(has(L"--shell-toggle-processor")){
             auto toggle=value(L"--shell-toggle-processor");
             if(toggle.empty()||toggle.size()>3||toggle.find_first_not_of(L"0123456789")!=std::wstring::npos||
@@ -17042,6 +17608,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         }
         else if(!shellConflictDecisionPath.empty()){
             try{auto sel=lookup_shell_selection(shellConflictDecisionPath);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
+        }
+        else if(!shellFreeSpacePath.empty()||!shellDownloadDevicePath.empty()||!shellAlwaysKeepPath.empty()){
+            auto p=!shellFreeSpacePath.empty()?shellFreeSpacePath:(!shellDownloadDevicePath.empty()?shellDownloadDevicePath:shellAlwaysKeepPath);
+            try{auto sel=lookup_shell_selection(p);if(!sel.profile.empty())choose_profile(sel.profile);}catch(...){}
         }
         if(packed_marker2_blocks_ordinary(profileId)&&(probe||statusTest||readonly))return ERROR_NOT_READY;
         if(probe||statusTest||readonly){
@@ -17164,8 +17734,13 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             catch(std::exception const& e){auto message=widen_text(e.what());modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"无法卸载云盘":L"Could not unmount the cloud drive",message.c_str(),modern_dialog::icon::error);return 1;}
         }
         if(!shellPinPath.empty()){
-            SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_INVOKEIDLIST|SEE_MASK_FLAG_NO_UI;info.lpVerb=L"pintohome";info.lpFile=shellPinPath.c_str();info.nShow=SW_SHOWNORMAL;
-            if(!ShellExecuteExW(&info)){modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"无法固定到快速访问":L"Could not pin to Quick Access",ui::tr(L"Windows could not pin this folder to Quick Access. Try again from File Explorer.").c_str(),modern_dialog::icon::error);return 1;}
+            auto pinTargets=batch_or_single(shellPinPath);
+            bool anyFail=false;
+            for(auto const& pt:pinTargets){
+                SHELLEXECUTEINFOW info{sizeof(info)};info.fMask=SEE_MASK_INVOKEIDLIST|SEE_MASK_FLAG_NO_UI;info.lpVerb=L"pintohome";info.lpFile=pt.c_str();info.nShow=SW_SHOWNORMAL;
+                if(!ShellExecuteExW(&info))anyFail=true;
+            }
+            if(anyFail){modern_dialog::alert(nullptr,L"CloudSync",ui::chinese()?L"无法固定到快速访问":L"Could not pin to Quick Access",ui::tr(L"Windows could not pin this folder to Quick Access. Try again from File Explorer.").c_str(),modern_dialog::icon::error);return 1;}
             return 0;
         }
         if(packed_marker2_blocks_ordinary(profileId)){
@@ -17226,6 +17801,26 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
             }
             else{
                 const bool include=wcscmp(action,L"--shell-include")==0;
+                auto targets=batch_or_single(path);
+                if(targets.size()>1){
+                    unsigned okCount=0,failCount=0;bool refreshReq=false;
+                    for(auto const& tp:targets){
+                        try{
+                            auto result=run_agent(L"shell-exclude --report-refresh --path "+quote(tp)+(include?L" --include":L""));
+                            auto report=Windows::Data::Json::JsonObject::Parse(to_hstring(result));
+                            if(report.Size()==4&&report.GetNamedNumber(L"schema")==1&&report.GetNamedBoolean(L"rule_committed")){
+                                ++okCount;
+                                if(report.GetNamedBoolean(L"refresh_requested"))refreshReq=true;
+                            }else ++failCount;
+                        }catch(...){++failCount;}
+                    }
+                    const bool zh=ui::chinese();
+                    std::wstring message=zh
+                        ?(L"已保存 "+std::to_wstring(okCount)+L" 项排除规则"+(failCount?L"，失败 "+std::to_wstring(failCount)+L" 项":L"")+(refreshReq?L"，已请求同步更新。":L"。"))
+                        :(L"Saved "+std::to_wstring(okCount)+L" exclusion rule(s)"+(failCount?L", failed "+std::to_wstring(failCount):L"")+(refreshReq?L". Sync refresh requested.":L"."));
+                    showShellNotification(path,zh?(include?L"CloudSync · 已取消排除":L"CloudSync · 已加入排除"):L"CloudSync",message);
+                    return failCount==0?0:1;
+                }
                 try{
                     auto result=run_agent(L"shell-exclude --report-refresh --path "+quote(path)+(include?L" --include":L""));
                     auto report=Windows::Data::Json::JsonObject::Parse(to_hstring(result));

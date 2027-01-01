@@ -12,9 +12,8 @@ use crate::{
     streaming_object::StreamingObjectStore,
 };
 use anyhow::{ensure, Context, Result};
-use md5::{Digest as _, Md5};
-use sha1::Sha1;
-use sha2::Sha256;
+#[cfg(test)]
+use protocol_digest::{Digest as _, Md5, Sha1, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -134,7 +133,7 @@ struct DigestBounded<W> {
     count: u64,
     hash: blake3::Hasher,
     failed: bool,
-    advertised: Option<(Md5, Sha1, Sha256, chunk::WireHashes)>,
+    advertised: Option<(chunk::WireHashers, chunk::WireHashes)>,
 }
 impl<W: Write> DigestBounded<W> {
     fn new(out: W, cap: u64) -> Self {
@@ -149,7 +148,7 @@ impl<W: Write> DigestBounded<W> {
     }
     fn with_advertised(mut self, expected: &chunk::WireHashes) -> Self {
         if expected.md5.is_some() || expected.sha1.is_some() || expected.sha256.is_some() {
-            self.advertised = Some((Md5::new(), Sha1::new(), Sha256::new(), expected.clone()));
+            self.advertised = Some((chunk::WireHashers::declared(expected), expected.clone()));
         }
         self
     }
@@ -164,20 +163,9 @@ impl<W: Write> DigestBounded<W> {
                 && self.hash.finalize().to_hex().as_str() == digest,
             "split immutable extent/digest or writer differs"
         );
-        if let Some((md, sh, sh256, expected)) = self.advertised {
+        if let Some((wire, expected)) = self.advertised {
             ensure!(
-                expected
-                    .md5
-                    .as_deref()
-                    .is_none_or(|s| format!("{:x}", md.finalize()) == s)
-                    && expected
-                        .sha1
-                        .as_deref()
-                        .is_none_or(|s| format!("{:x}", sh.finalize()) == s)
-                    && expected
-                        .sha256
-                        .as_deref()
-                        .is_none_or(|s| format!("{:x}", sh256.finalize()) == s),
+                wire.finish() == expected,
                 "advertised split wire hash differs"
             );
         }
@@ -216,10 +204,8 @@ impl<W: Write> Write for DigestBounded<W> {
             return Err(self.fail(io::ErrorKind::InvalidData, "invalid split sink count"));
         }
         self.hash.update(&b[..n]);
-        if let Some((md, sh, sh256, _)) = self.advertised.as_mut() {
-            md.update(&b[..n]);
-            sh.update(&b[..n]);
-            sh256.update(&b[..n]);
+        if let Some((wire, _)) = self.advertised.as_mut() {
+            wire.update(&b[..n]);
         }
         self.count += n as u64;
         Ok(n)
@@ -317,14 +303,23 @@ pub(crate) fn read_verified_wire<'a>(
             "split immutable part order differs"
         );
         let reference = opaque_ref(&part.id, part.bytes);
-        let mut bounded = DigestBounded::new(&mut whole, part.bytes);
-        let reported = store.read_immutable(&reference, &mut bounded)?;
-        ensure!(reported == part.bytes, "split part reported extent differs");
-        bounded.finish(part.bytes, &part.id)?;
+        if group.parts.len() == 1 {
+            ensure!(part.bytes == group.original.size && part.id == group.original.id,
+                    "split single member differs from original");
+            let reported = store.read_immutable(&reference, &mut whole)?;
+            ensure!(reported == part.bytes, "split part reported extent differs");
+        } else {
+            let mut bounded = DigestBounded::new(&mut whole, part.bytes);
+            let reported = store.read_immutable(&reference, &mut bounded)?;
+            ensure!(reported == part.bytes, "split part reported extent differs");
+            bounded.finish(part.bytes, &part.id)?;
+        }
         permit(store, expected)?;
     }
     whole.flush()?;
     whole.finish(group.original.size, &group.original.id)?;
+    ensure!(plan.declared_blake3().is_none_or(|hash| blake3::Hash::from(hash).to_hex().as_str() == group.original.id),
+        "V2 split marker BLAKE3 differs from verified original");
     file.sync_all()?;
     root.verify()?;
     security::private_file_locked(&file)?;
@@ -642,9 +637,9 @@ mod tests {
         let data: Vec<u8> = (0..145).map(|i| (i % 251) as u8).collect();
         let hash_data = data.clone();
         let hashes = chunk::WireHashes {
-            md5: Some(format!("{:x}", Md5::digest(&hash_data))),
-            sha1: Some(format!("{:x}", Sha1::digest(&hash_data))),
-            sha256: Some(format!("{:x}", Sha256::digest(&hash_data))),
+            md5: Some(::hex::encode(Md5::digest(&hash_data))),
+            sha1: Some(::hex::encode(Sha1::digest(&hash_data))),
+            sha256: Some(::hex::encode(Sha256::digest(&hash_data))),
         };
         let cases = [
             (

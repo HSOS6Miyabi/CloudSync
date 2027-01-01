@@ -14,9 +14,9 @@ MustThrow {Assert-ResidentWorkerPackagingIntent $true $true $false $false $false
 MustThrow {Assert-ResidentWorkerPackagingIntent $true $true $false $false $false $false $true}
 # Pure validator fixture only, never a production authority or fake live PE proof.
 $hash='A'*64
-$proof=[pscustomobject]@{state='ACTUAL_NORMAL_WORKER_IMPORT_CLOSURE_VERIFIED';workerSHA=$hash;architecture='x64';delayImportsEnumerated=$true;transitiveCoverageVerified=$true;unclassifiedCount=0;imports=@(
+$proof=[pscustomobject]@{state='ACTUAL_NORMAL_WORKER_IMPORT_CLOSURE_VERIFIED';workerBlake3=$hash;architecture='x64';delayImportsEnumerated=$true;transitiveCoverageVerified=$true;unclassifiedCount=0;imports=@(
  [pscustomobject]@{name='kernel32.dll';kind='system';systemTargetPresenceVerified=$true},
- [pscustomobject]@{name='vcruntime140.dll';kind='crt';sha=('B'*64);bytes=1024}
+ [pscustomobject]@{name='vcruntime140.dll';kind='crt';blake3=('B'*64);bytes=1024}
 )}
 Assert-ResidentWorkerImportPlan $proof 'x64' $hash
 # A structurally valid app-local CRT receipt is insufficient for the signed
@@ -40,12 +40,12 @@ MustThrow {Assert-IsolatedResidentWorkerImportPlan $isolated 'x64' ('C'*64)}
 # Independent ARM64 receipt shape, not an observed ARM64 binary/import proof.
 $armHash='D'*64
 $arm=$isolated|ConvertTo-Json -Depth 5|ConvertFrom-Json
-$arm.architecture='arm64';$arm.workerSHA=$armHash
+$arm.architecture='arm64';$arm.workerBlake3=$armHash
 Assert-IsolatedResidentWorkerImportPlan $arm 'arm64' $armHash
 MustThrow {Assert-IsolatedResidentWorkerImportPlan $arm 'x64' $armHash}
 MustThrow {Assert-IsolatedResidentWorkerImportPlan $arm 'arm64' $hash}
 $armCrt=$proof|ConvertTo-Json -Depth 5|ConvertFrom-Json
-$armCrt.architecture='arm64';$armCrt.workerSHA=$armHash
+$armCrt.architecture='arm64';$armCrt.workerBlake3=$armHash
 Assert-ResidentWorkerImportPlan $armCrt 'arm64' $armHash
 MustThrow {Assert-IsolatedResidentWorkerImportPlan $armCrt 'arm64' $armHash}
 # Non-executable, header-only bytes: no COFF optional header, section table,
@@ -113,22 +113,22 @@ function Write-OwnedProof([byte[]]$Bytes) {
 }
 try {
     Write-OwnedProof ([Text.UTF8Encoding]::new($false).GetBytes('{"kind":"synthetic","generation":7}'))
-    $pin=@{path=$proofPath;sha=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $proofPath).Length}
+    $pin=@{path=$proofPath;blake3=(Get-InstallerBlake3 -Path $proofPath);bytes=(Get-Item -LiteralPath $proofPath).Length}
     $parsed=Get-ResidentWorkerPinnedJson $pin $proofPath
     if($parsed.kind-cne'synthetic'-or$parsed.generation-ne7){throw 'held JSON parse mismatch'}
     MustThrow {Get-ResidentWorkerPinnedJson $pin ($proofPath+'.other')}
     MustThrow {Get-ResidentWorkerPinnedJson $pin $proofPath 1}
-    $bad=$pin.Clone();$bad.sha='0'*64;MustThrow {Get-ResidentWorkerPinnedJson $bad $proofPath}
+    $bad=$pin.Clone();$bad.blake3='0'*64;MustThrow {Get-ResidentWorkerPinnedJson $bad $proofPath}
     $bad=$pin.Clone();$bad.bytes+=1;MustThrow {Get-ResidentWorkerPinnedJson $bad $proofPath}
     $writer=[IO.File]::Open($proofPath,[IO.FileMode]::Open,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try{MustThrow {Get-ResidentWorkerPinnedJson $pin $proofPath}}finally{$writer.Dispose()}
     [IO.File]::Delete($proofPath)
     Write-OwnedProof ([byte[]](@(0xef,0xbb,0xbf)+[Text.UTF8Encoding]::new($false).GetBytes('{"kind":"bom"}')))
-    $pin=@{path=$proofPath;sha=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $proofPath).Length}
+    $pin=@{path=$proofPath;blake3=(Get-InstallerBlake3 -Path $proofPath);bytes=(Get-Item -LiteralPath $proofPath).Length}
     if((Get-ResidentWorkerPinnedJson $pin $proofPath).kind-cne'bom'){throw 'UTF-8 BOM compatibility lost'}
     [IO.File]::Delete($proofPath)
     Write-OwnedProof ([byte[]]@(0xff,0xfe,0x7b))
-    $pin=@{path=$proofPath;sha=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash;bytes=(Get-Item -LiteralPath $proofPath).Length}
+    $pin=@{path=$proofPath;blake3=(Get-InstallerBlake3 -Path $proofPath);bytes=(Get-Item -LiteralPath $proofPath).Length}
     MustThrow {Get-ResidentWorkerPinnedJson $pin $proofPath}
 } finally {
     if([IO.File]::Exists($proofPath)){[IO.File]::Delete($proofPath)}

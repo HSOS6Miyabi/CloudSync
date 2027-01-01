@@ -405,11 +405,20 @@ impl Workspace {
         let cloud=crate::cloud::is_placeholder(&p);
         if cloud{if let Some(mut e)=crate::cloud::placeholder_at(&p,name)?{e.file_key=key;return Ok((e,None));}}
         let modified=mtime(&m);
-        // A clean placeholder was returned above. Reaching here for a Cloud
-        // Filter file means it is dirty (or not recognized), so its cached
-        // synthetic baseline entry must not bypass hashing the real bytes even
-        // when mtime, size and file id happen to match.
-        if !force&&!cloud {if let Some(e)=old {if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{return Ok((e.clone(),None));}}}
+        // A clean on-demand placeholder was returned above. For a resident
+        // in-sync placeholder (transformed/non-range synced file), reuse the
+        // cached BLAKE3 entry only when `!force`, metadata matches, and the
+        // kernel reports IN_SYNC with the exact matching resident hash. Dirty
+        // placeholders always fall through to hash the real bytes on disk.
+        if !force {
+            if let Some(e)=old {
+                if e.kind=="file"&&e.modified==modified&&e.size==m.len()&&e.file_key==key{
+                    if !cloud || crate::cloud::resident_placeholder_clean_hash(&p,m.len()).ok().flatten().as_deref()==Some(e.hash.as_str()){
+                        return Ok((e.clone(),None));
+                    }
+                }
+            }
+        }
         let file=File::open(&p)?;
         let before=file.metadata()?;
         let mut input=cloudsync_transfer_io::file::input(&file)?;
@@ -542,11 +551,47 @@ fn hash_pool()->&'static rayon::ThreadPool{
 }
 fn candidates(bytes:&[u8],start:usize,end:usize)->Vec<(usize,bool)>{
     let mut rolling=0u64;let mut out=Vec::new();
-    let begin=start.saturating_sub(64);
-    for (i,&byte) in bytes[begin..end].iter().enumerate(){
+    // No cut is legal before MIN_CHUNK. Retain the complete 64-byte
+    // warm-up at the first eligible position and at every region boundary.
+    let start=start.max(MIN_CHUNK-1);
+    if start>=end{return out}
+    let aligned=start+bytes[start..end].as_ptr().align_offset(64).min(end-start);
+    for &byte in &bytes[start-64..start]{
         rolling=rolling.wrapping_shl(1).wrapping_add(GEAR[byte as usize]);
-        let at=begin+i;
-        if at>=start&&rolling&((1<<17)-1)==0{out.push((at+1,rolling&((1<<19)-1)==0));}
+    }
+    const MASK:u64=(1<<17)-1;
+    const SLAB:usize=4096;
+    // Compute 4*h + 2*a + b independently of the intermediate candidate.
+    // Keep both original positions eligible. The odd byte is part of the
+    // stream, including when it ends the unaligned prefix.
+    #[inline(always)]
+    fn scan(bytes:&[u8],base:usize,rolling:&mut u64,out:&mut Vec<(usize,bool)>){
+        let mut i=0;
+        while i+1<bytes.len(){
+            let a=GEAR[bytes[i] as usize];
+            let b=GEAR[bytes[i+1] as usize];
+            let first=(*rolling<<1).wrapping_add(a);
+            let second=(*rolling<<2).wrapping_add(a<<1).wrapping_add(b);
+            if first&MASK==0{out.push((base+i+1,first&((1<<19)-1)==0));}
+            if second&MASK==0{out.push((base+i+2,second&((1<<19)-1)==0));}
+            *rolling=second;
+            i+=2;
+        }
+        if i<bytes.len(){
+            *rolling=(*rolling<<1).wrapping_add(GEAR[bytes[i] as usize]);
+            if *rolling&MASK==0{out.push((base+i+1,*rolling&((1<<19)-1)==0));}
+        }
+    }
+    scan(&bytes[start..aligned],start,&mut rolling,&mut out);
+    for (block,slab) in bytes[aligned..end].chunks(SLAB).enumerate(){
+        // For a run of b, h' = 2*h + GEAR[b] reaches -GEAR[b] after
+        // 64 steps (mod 2^64). Keep the transition and never skip a
+        // fixed point that is itself a candidate. Compare entire blocks.
+        let prefix=if slab.len()==SLAB && GEAR[slab[0] as usize]&MASK!=0 &&
+            slab.chunks_exact(64).all(|part|part==[slab[0];64]){
+            &slab[..64]
+        }else{slab};
+        scan(prefix,aligned+block*SLAB,&mut rolling,&mut out);
     }
     out
 }
@@ -586,6 +631,15 @@ pub fn manifest_with(mut r:impl Read,parallel:bool)->Result<Manifest>{
         ensure!(consumed>0,"chunking did not advance");
         let base=out.size;
         let build=|(a,b):(usize,usize)|Chunk{offset:base+a as u64,len:(b-a) as u32,hash:digest(&bytes[a..b])};
+        // At confirmed EOF a sole chunk spans the exact same bytes as the
+        // whole file. Reuse its identity in both serial and parallel modes.
+        if base == 0 && eof && cuts.len() == 1 && consumed == bytes.len() {
+            let chunk = build(cuts[0]);
+            out.hash = chunk.hash.clone();
+            out.size = consumed as u64;
+            out.chunks.push(chunk);
+            return Ok(out);
+        }
         let chunks:Vec<Chunk>=if parallel&&consumed>=2*REGION{
             hash_pool().install(||{
                 let (chunks,())=rayon::join(||cuts.par_iter().copied().map(build).collect(),||{h.update_rayon(&bytes[..consumed]);});
@@ -613,6 +667,26 @@ mod chunk_tests{
         }
         if start<bytes.len(){out.chunks.push(Chunk{offset:start as u64,len:(bytes.len()-start) as u32,hash:digest(&bytes[start..])});}
         out
+    }
+    #[test]
+    fn candidate_runs_keep_transition_and_region_offsets(){
+        let mut bytes=vec![0;REGION*2+65537];
+        for (i,block) in bytes.chunks_mut(8193).enumerate(){block.fill(i as u8);}
+        let mut x=391u64;
+        for b in &mut bytes[..REGION]{x^=x<<13;x^=x>>7;x^=x<<17;*b=x as u8;}
+        for at in (0..bytes.len()).step_by(32767){bytes[at]^=127;}
+        let mut expected=Vec::new();
+        let mut rolling=0u64;
+        for (at,&b) in bytes.iter().enumerate(){
+            rolling=rolling.wrapping_shl(1).wrapping_add(GEAR[b as usize]);
+            if at+1>=MIN_CHUNK && rolling&0x1ffff==0{expected.push((at+1,rolling&0x7ffff==0));}
+        }
+        assert!(!expected.is_empty());
+        for stride in [65535,65536,65537,REGION,bytes.len()]{
+            let actual:Vec<_>=(0..bytes.len()).step_by(stride)
+                .flat_map(|at|candidates(&bytes,at,(at+stride).min(bytes.len()))).collect();
+            assert_eq!(actual,expected);
+        }
     }
     #[test]
     fn parallel_chunk_boundaries_are_wire_compatible(){

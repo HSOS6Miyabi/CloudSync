@@ -87,6 +87,20 @@ fn config_read_or_recover_handles_bom_typed_fields_salvage_lkg_and_corrupt_creds
         Config::read_or_recover(&cfg_path, Some(&state_no_lkg)).is_err(),
         "non-object credentials must fail closed when no LKG exists"
     );
+
+    // 5. Missing storage.json and oversized (> 1 MiB) storage.json must NEVER
+    //    silently fall back to last-known-good-config.json!
+    let missing_path = dir.path().join("does-not-exist.json");
+    assert!(
+        Config::read_or_recover(&missing_path, Some(&state)).is_err(),
+        "missing config file must fail closed even when LKG exists"
+    );
+    let oversized_path = dir.path().join("oversized.json");
+    fs::write(&oversized_path, vec![b' '; 1024 * 1024 + 64])?;
+    assert!(
+        Config::read_or_recover(&oversized_path, Some(&state)).is_err(),
+        "oversized config file must fail closed even when LKG exists"
+    );
     Ok(())
 }
 

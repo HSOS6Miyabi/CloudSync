@@ -24,7 +24,7 @@ inline bool exact_pe(HANDLE file,p::Architecture expected,bool dll=false){
     return machine&&header.Machine==machine&&(header.Characteristics&IMAGE_FILE_EXECUTABLE_IMAGE)&&((header.Characteristics&IMAGE_FILE_DLL)!=0)==dll;
 }
 inline bool qualifies_binary(HANDLE file,p::Binary const& expected,p::Architecture architecture,bool dll=false){
-    BY_HANDLE_FILE_INFORMATION info{};return GetFileInformationByHandle(file,&info)&&info.nNumberOfLinks==1&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&machine_install_admission::qualify_program_files_acl(file,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE,false)&&exact_pe(file,architecture,dll)&&tr::held_sha256(file,expected.bytes)==std::optional<std::wstring>(expected.sha256);
+    BY_HANDLE_FILE_INFORMATION info{};return GetFileInformationByHandle(file,&info)&&info.nNumberOfLinks==1&&!(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&machine_install_admission::qualify_program_files_acl(file,FILE_GENERIC_READ|FILE_GENERIC_EXECUTE,false)&&exact_pe(file,architecture,dll)&&tr::held_blake3(file,expected.bytes)==std::optional<std::wstring>(expected.blake3);
 }
 class Verified;
 inline std::shared_ptr<Verified const> read(Role role);
@@ -36,8 +36,8 @@ class Verified{
         role_(role),machine_(std::move(machine)),receipt_(std::move(receipt)),root_(std::move(root)),receiptPath_(std::move(path)),desktopPath_(root_/L"CloudSyncDesktop.exe"),companionPath_(root_/L"cloudsync.exe"),hostPath_(root_/L"CloudSyncSelectionSettings.exe"),bootstrapPath_(root_/L"Microsoft.WindowsAppRuntime.Bootstrap.dll"),ancestry_(std::move(ancestry)),receiptFile_(std::move(receiptFile)),desktop_(std::move(desktop)),companion_(std::move(companion)),host_(std::move(host)),bootstrap_(std::move(bootstrap)){}
  public:
     Role role()const noexcept{return role_;}fs::path const& root()const{return root_;}fs::path const& host_path()const{return hostPath_;}HANDLE host_handle()const noexcept{return host_.value;}
-    tr::PairEvidence pair()const{return {desktopPath_,companionPath_,receipt_.desktop.sha256,receipt_.companion.sha256,receipt_.desktop.bytes,receipt_.companion.bytes,true,true};}
-    tr::DedicatedHostEvidence host()const{return {hostPath_,receipt_.settingsHost.sha256,receipt_.settingsHost.bytes};}
+    tr::PairEvidence pair()const{return {desktopPath_,companionPath_,receipt_.desktop.blake3,receipt_.companion.blake3,receipt_.desktop.bytes,receipt_.companion.bytes,true,true};}
+    tr::DedicatedHostEvidence host()const{return {hostPath_,receipt_.settingsHost.blake3,receipt_.settingsHost.bytes};}
     bool recheck()const noexcept{try{
         if(!machine_||machine_->installed_root()!=root_||!machine_install_admission::marker_matches(root_)||!machine_install_admission::qualify_program_files_directory(root_)||!machine_install_admission::qualify_directory(receiptPath_.parent_path(),false)||!tr::same_named_file(receiptPath_,receiptFile_.value)||!machine_install_admission::qualify_acl(receiptFile_.value,FILE_GENERIC_READ,FILE_GENERIC_READ))return false;
         if(!tr::same_named_file(desktopPath_,desktop_.value)||!tr::same_named_file(companionPath_,companion_.value)||!tr::same_named_file(hostPath_,host_.value)||!tr::same_named_file(bootstrapPath_,bootstrap_.value))return false;

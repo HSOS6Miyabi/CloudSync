@@ -2,6 +2,7 @@
 # Windows debug library test binary with --features owned-wps-recycle-fixture.
 # The Rust selector creates a new synthetic leaf. No caller-supplied data path.
 param([Parameter(Mandatory)][string]$TestBinary)
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $binary=Get-Item -LiteralPath $TestBinary
@@ -43,7 +44,7 @@ foreach ($arg in '--ignored','--exact',$selector,'--test-threads=1') { $start.Ar
 $start.RedirectStandardOutput=$start.RedirectStandardError=$true
 $arm=[IO.File]::Open((Join-Path $scope 'attempt-unknown.txt'),'CreateNew','Write','None')
 try {
-    $arm.Write([Text.Encoding]::UTF8.GetBytes($selector+" "+(Get-FileHash $binary.FullName).Hash))
+    $arm.Write([Text.Encoding]::UTF8.GetBytes($selector+" "+(Get-InstallerBlake3 -Path $binary.FullName)))
     $arm.Flush($true)
     $child=[Diagnostics.Process]::Start($start)
     try {
@@ -62,6 +63,6 @@ $dirs=@(Get-ChildItem -LiteralPath $temp -Directory -Filter 'cs-recycle-leaf-*')
 if ($dirs.Count -ne 1) { throw 'Missing isolated evidence' }
 $original=Join-Path $dirs[0].FullName 'owned-synthetic-recycle-leaf.bin'
 $backup=Join-Path $dirs[0].FullName 'recycle-fixture-preserved.bin'
-if ((Get-FileHash -LiteralPath $original).Hash -ne (Get-FileHash -LiteralPath $backup).Hash) { throw 'Proof mismatch' }
+if ((Get-InstallerBlake3 -Path $original) -ne (Get-InstallerBlake3 -Path $backup)) { throw 'Proof mismatch' }
 'PASS Windows recycle and restore with durable intent, original identity, and matching backup' |
     Tee-Object -FilePath (Join-Path $scope 'verified.txt')

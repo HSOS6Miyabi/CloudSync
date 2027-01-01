@@ -12,7 +12,7 @@ use std::time::Instant;
 use wps365_sdk::transform::{
     compress_rclone_parts, decompress_rclone_parts, gzip_compress, gzip_decompress, parse_rclone_compress_data_name,
     CompressMode, RcloneCrypt, Transform, TransformConfig, CompressModeV2, TransformV2, TransformConfigV2, CRYPT_BLOCK_DATA_SIZE, CRYPT_HEADER_SIZE,
-    CRYPT_MAGIC, GZIP_BLOCK_SIZE, RCLONE_DEFAULT_SALT,
+    CRYPT_MAGIC, CS_COMP_HEADER_SIZE, CS_COMP_MAGIC, CsCompHeader, GZIP_BLOCK_SIZE, RCLONE_DEFAULT_SALT,
 };
 use wps365_sdk::{Config, WpsClient};
 
@@ -100,7 +100,8 @@ fn all_modes_roundtrip_and_wrong_password_fails() {
             assert!(stored.starts_with(CRYPT_MAGIC));
             assert_ne!(&stored[..2], &plain[..2]);
         } else {
-            assert_eq!(&stored[..2], &[0x1f, 0x8b]);
+            assert_eq!(&stored[..8], CS_COMP_MAGIC);
+            assert_eq!(&stored[CS_COMP_HEADER_SIZE..CS_COMP_HEADER_SIZE + 2], &[0x1f, 0x8b]);
         }
         if compress != CompressMode::Off && !encrypt {
             assert!(stored.len() < plain.len(), "compressible input should shrink");
@@ -149,15 +150,18 @@ fn combined_pipeline_is_compress_then_encrypt() {
     let stored = transform.encode_bytes(&plain).unwrap();
     assert!(stored.starts_with(CRYPT_MAGIC));
     // Peel only the crypt layer with an independent implementation (rclone
-    // crypt key, no Transform): the result must already be gzip.
+    // crypt key, no Transform): the result must be CSCOMP-framed gzip.
     let crypt = RcloneCrypt::new("oracle-password", Some("oracle-salt")).unwrap();
     let mut inner = Vec::new();
     crypt.decrypt(&stored[..], &mut inner).unwrap();
-    assert_eq!(&inner[..2], &[0x1f, 0x8b], "body after decrypt must be gzip");
+    let hdr = CsCompHeader::parse(&inner).expect("inner CSCOMP header expected");
+    assert_eq!(hdr.codec, CompressModeV2::Gzip);
+    assert_eq!(hdr.original_len as usize, plain.len());
+    assert_eq!(&inner[CS_COMP_HEADER_SIZE..CS_COMP_HEADER_SIZE + 2], &[0x1f, 0x8b], "body after decrypt + CSCOMP header must be gzip");
     assert!(inner.len() < plain.len(), "inner gzip must be smaller than plaintext");
     // Peel only the gzip layer with a raw gzip decoder: the result is plaintext.
     let mut recovered = Vec::new();
-    gzip_decompress(&inner[..], &mut recovered).unwrap();
+    gzip_decompress(&inner[CS_COMP_HEADER_SIZE..], &mut recovered).unwrap();
     assert_eq!(recovered, plain);
     // Reversing the order (encrypt then compress) is NOT what the pipeline does:
     // plaintext does not start with RCLONE magic, so a compress-only decoder
@@ -449,9 +453,11 @@ fn rclone_oracle_combined_compress_then_encrypt() {
     // rclone crypt with filename_encryption=off appends its suffix (".bin").
     fs::write(oracle.dir.path().join("crypt_store").join("combined.bin.bin"), &stored).unwrap();
     let decrypted_by_rclone = oracle.run(&["cat", "crypt:combined.bin"]).stdout;
-    assert_eq!(&decrypted_by_rclone[..2], &[0x1f, 0x8b], "rclone crypt sees gzip inside our combined object (compress happened first)");
+    let hdr = CsCompHeader::parse(&decrypted_by_rclone).expect("inner CSCOMP header expected");
+    assert_eq!(hdr.codec, CompressModeV2::Gzip);
+    assert_eq!(&decrypted_by_rclone[CS_COMP_HEADER_SIZE..CS_COMP_HEADER_SIZE + 2], &[0x1f, 0x8b], "rclone crypt sees CSCOMP-framed gzip inside our combined object (compress happened first)");
     let mut plain_again = Vec::new();
-    gzip_decompress(&decrypted_by_rclone[..], &mut plain_again).unwrap();
+    gzip_decompress(&decrypted_by_rclone[CS_COMP_HEADER_SIZE..], &mut plain_again).unwrap();
     assert_eq!(plain_again, plain);
     // Reverse: rclone compress -> rclone crypt -> our combined decode.
     let rclone_plain = pattern(1_400_000);
@@ -522,7 +528,10 @@ fn zstd_stream_and_encryption_roundtrip() {
             } else {
                 stored.clone()
             };
-            assert_eq!(zstd::stream::decode_all(&compressed[..]).unwrap(), plain);
+            let hdr = CsCompHeader::parse(&compressed).expect("CSCOMP header expected for Zstd stream");
+            assert_eq!(hdr.codec, CompressModeV2::Zstd);
+            assert_eq!(hdr.original_len as usize, plain.len());
+            assert_eq!(zstd::stream::decode_all(&compressed[CS_COMP_HEADER_SIZE..]).unwrap(), plain);
             assert_eq!(transform.decode_bytes(&stored).unwrap(), plain);
             if !plain.is_empty() {
                 assert!(transform.decode_bytes(&stored[..stored.len()-1]).is_err());
@@ -558,9 +567,9 @@ fn zstd_seekable_parts_and_strict_checksums() {
     bad_meta.zstd.as_mut().unwrap()["BlockData"][1] = serde_json::json!(1);
     assert!(decompress_rclone_parts(&parts.data_name, &parts.data, &serde_json::to_vec(&bad_meta).unwrap()).is_err());
     assert!(decompress_rclone_parts("large.txt.AAAAAAAAAAA.zst", &parts.data, &parts.metadata).is_err());
-    for bad_md5 in ["", "not-a-hash", "00000000000000000000000000000000"] {
+    for bad_hash in ["", "not-a-hash", &"0".repeat(64)] {
         let mut bad = parts.metadata_struct.clone();
-        bad.md5 = bad_md5.to_owned();
+        bad.blake3 = Some(bad_hash.to_owned());
         assert!(decompress_rclone_parts(&parts.data_name, &parts.data, &serde_json::to_vec(&bad).unwrap()).is_err());
     }
     let mut bad = parts.metadata_struct.clone();
@@ -604,7 +613,7 @@ fn rclone_oracle_zstd_parts_when_available() {
 #[test]
 fn zstd_accepts_variable_frame_lengths_from_streaming_producer() {
     use wps365_sdk::transform::{RCLONE_COMPRESS_MODE_ZSTD, ZSTD_BLOCK_SIZE, rclone_compress_data_name};
-    use md5::Digest;
+    use protocol_digest::Digest;
     let pieces = [vec![b'A'; 32*1024], vec![b'B'; 45*1024], vec![b'C'; 7]];
     let mut data = Vec::new();
     let mut offsets = vec![0u32];
@@ -625,7 +634,7 @@ fn zstd_accepts_variable_frame_lengths_from_streaming_producer() {
     data.extend_from_slice(&3u32.to_le_bytes());
     data.push(0x80);
     data.extend_from_slice(&0x8F92EAB1u32.to_le_bytes());
-    let meta=serde_json::json!({"Mode":4,"Size":plain.len(),"MD5":format!("{:x}",md5::Md5::digest(&plain)), "MimeType":"application/octet-stream","CompressionMetadataGzip":null,"CompressionMetadataZstd":{"BlockSize":ZSTD_BLOCK_SIZE,"Size":plain.len(),"BlockData":offsets}});
+    let meta=serde_json::json!({"Mode":4,"Size":plain.len(),"MD5": ::hex::encode(protocol_digest::Md5::digest(&plain)), "MimeType":"application/octet-stream","CompressionMetadataGzip":null,"CompressionMetadataZstd":{"BlockSize":ZSTD_BLOCK_SIZE,"Size":plain.len(),"BlockData":offsets}});
     let name=rclone_compress_data_name("stream.bin",plain.len() as u64,RCLONE_COMPRESS_MODE_ZSTD).unwrap();
     assert_eq!(decompress_rclone_parts(&name,&data,&serde_json::to_vec(&meta).unwrap()).unwrap(),plain);
 }
@@ -650,7 +659,7 @@ fn bounded_rclone_pair_limits_and_declared_size_mismatch() {
 #[test]
 fn seekable_zstd_refuses_oversized_window_and_output() {
  use wps365_sdk::transform::{decompress_rclone_parts_bounded,RCLONE_COMPRESS_MODE_ZSTD,ZSTD_BLOCK_SIZE,rclone_compress_data_name};
- use md5::Digest;
+ use protocol_digest::Digest;
  let plain=vec![b'z';32*1024];
  let mut frame=zstd::stream::encode_all(&plain[..],2).unwrap();
  assert_eq!(&frame[..4],&[0x28,0xb5,0x2f,0xfd]);
@@ -663,7 +672,7 @@ fn seekable_zstd_refuses_oversized_window_and_output() {
    data.extend_from_slice(&offset.to_le_bytes());data.extend_from_slice(&advertised.to_le_bytes());
    data.extend_from_slice(&(xxhash_rust::xxh64::xxh64(&plain,0) as u32).to_le_bytes());
    data.extend_from_slice(&1u32.to_le_bytes());data.push(0x80);data.extend_from_slice(&0x8F92EAB1u32.to_le_bytes());
-   let meta=serde_json::json!({"Mode":4,"Size":advertised,"MD5":format!("{:x}",md5::Md5::digest(&plain)),"MimeType":"application/octet-stream","CompressionMetadataGzip":null,"CompressionMetadataZstd":{"BlockSize":ZSTD_BLOCK_SIZE,"Size":advertised,"BlockData":[0,offset]}});
+   let meta=serde_json::json!({"Mode":4,"Size":advertised,"MD5": ::hex::encode(protocol_digest::Md5::digest(&plain)),"MimeType":"application/octet-stream","CompressionMetadataGzip":null,"CompressionMetadataZstd":{"BlockSize":ZSTD_BLOCK_SIZE,"Size":advertised,"BlockData":[0,offset]}});
    (rclone_compress_data_name("window.bin",advertised as u64,RCLONE_COMPRESS_MODE_ZSTD).unwrap(),data,serde_json::to_vec(&meta).unwrap())
  };
  let (name,data,meta)=build(normal_frame.clone(),plain.len() as u32);

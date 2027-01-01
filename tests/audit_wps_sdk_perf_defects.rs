@@ -359,7 +359,7 @@ fn gzip_compress_reusable_buffer_multiblock_roundtrip() -> Result<()> {
 #[cfg(feature = "owned-wps-loopback-fixture")]
 #[test]
 fn strict_head_envelope_v2_rejects_poisoned_download_ticket_before_storage_read() -> Result<()> {
-    use sha1::{Digest, Sha1};
+    use protocol_digest::{Digest, Sha1};
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -370,7 +370,7 @@ fn strict_head_envelope_v2_rejects_poisoned_download_ticket_before_storage_read(
     };
 
     let head_bytes = br#"{"body":{},"tag":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
-    let head_sha1 = format!("{:x}", Sha1::digest(head_bytes));
+    let head_sha1 = ::hex::encode(Sha1::digest(head_bytes));
     let head_size = head_bytes.len() as u64;
     let head_name = format!("head-{}.json", "ab".repeat(16));
 

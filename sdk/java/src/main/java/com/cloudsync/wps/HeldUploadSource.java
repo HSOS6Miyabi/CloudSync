@@ -15,9 +15,14 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.apache.commons.codec.digest.Blake3;
 
 /** One ordinary held local source; digest and request bytes read the same channel. */
 final class HeldUploadSource implements AutoCloseable {
+    // Hashing and HTTP body reads have independent bounded buffer sizes.
+    // The read bound is a per-stream read, not a block or network packet size.
+    private static final int HASH_BUFFER_BYTES = 256 * 1024;
+    private static final long BODY_READ_BYTES = 64 * 1024L;
     private final Path path;
     private final BasicFileAttributes expected;
     private final FileChannel channel;
@@ -26,6 +31,12 @@ final class HeldUploadSource implements AutoCloseable {
     private volatile boolean verified;
 
     static HeldUploadSource open(Path path,BasicFileAttributes attrs)throws IOException{
+        return open(path,attrs,true,true);
+    }
+    static HeldUploadSource open(Path path,BasicFileAttributes attrs,boolean includeMd5)throws IOException{
+        return open(path,attrs,includeMd5,true);
+    }
+    static HeldUploadSource open(Path path,BasicFileAttributes attrs,boolean includeMd5,boolean includeSha256)throws IOException{
         if(!supportsIdentity(attrs))throw new IOException("Upload source identity unavailable");
         // Windows public JDK extension supplies actual deny-write/delete
         // sharing on this held channel even when BasicFileAttributes.fileKey
@@ -34,23 +45,30 @@ final class HeldUploadSource implements AutoCloseable {
                 ?FileChannel.open(path,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS,
                     com.sun.nio.file.ExtendedOpenOption.NOSHARE_WRITE,com.sun.nio.file.ExtendedOpenOption.NOSHARE_DELETE)
                 :FileChannel.open(path,StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS);
-        try{return new HeldUploadSource(path,attrs,channel);}
+        try{return new HeldUploadSource(path,attrs,channel,includeMd5,includeSha256);}
         catch(IOException|RuntimeException e){channel.close();throw e;}
     }
-    private HeldUploadSource(Path path,BasicFileAttributes expected,FileChannel channel)throws IOException{
+    private HeldUploadSource(Path path,BasicFileAttributes expected,FileChannel channel,boolean includeMd5,boolean includeSha256)throws IOException{
         this.path=path;this.expected=expected;this.channel=channel;
         recheck();
-        MessageDigest md5=digest("MD5"),sha1=digest("SHA-1"),sha256=digest("SHA-256");
-        ByteBuffer buffer=ByteBuffer.allocate(256*1024);long offset=0;
+        MessageDigest md5=includeMd5?digest("MD5"):null,sha1=digest("SHA-1"),sha256=includeSha256?digest("SHA-256"):null;
+        Blake3 blake3=Blake3.initHash();
+        ByteBuffer buffer=ByteBuffer.allocate(HASH_BUFFER_BYTES);long offset=0;
         while(offset<expected.size()){
             buffer.clear();buffer.limit((int)Math.min(buffer.capacity(),expected.size()-offset));
             int count=channel.read(buffer,offset);
             if(count<=0)throw new IOException("Held upload source ended during hashing");
             offset+=count;buffer.flip();
-            md5.update(buffer.asReadOnlyBuffer());sha1.update(buffer.asReadOnlyBuffer());sha256.update(buffer.asReadOnlyBuffer());
+            // Each MessageDigest advances its input buffer position. Keep MD5
+            // conditional because it is only needed by rapid lookup. BLAKE3
+            // is the local byte-integrity identity for later body verification.
+            if(md5!=null)md5.update(buffer.asReadOnlyBuffer());
+            sha1.update(buffer.asReadOnlyBuffer());if(sha256!=null)sha256.update(buffer.asReadOnlyBuffer());
+            blake3.update(buffer.array(),buffer.arrayOffset(),buffer.limit());
         }
         recheck();
-        this.digests=new Checksums.Digests(Checksums.hex(md5.digest()),Checksums.hex(sha1.digest()),Checksums.hex(sha256.digest()));
+        this.digests=new Checksums.Digests(md5==null?"":Checksums.hex(md5.digest()),Checksums.hex(sha1.digest()),
+                sha256==null?"":Checksums.hex(sha256.digest()),finish(blake3));
     }
     static boolean windows(){return System.getProperty("os.name","").startsWith("Windows");}
     static boolean supportsIdentity(BasicFileAttributes attrs){
@@ -60,6 +78,7 @@ final class HeldUploadSource implements AutoCloseable {
         try{return MessageDigest.getInstance(algorithm);}
         catch(NoSuchAlgorithmException e){throw new IllegalStateException("JDK missing required digest",e);}
     }
+    private static String finish(Blake3 blake3){byte[] out=new byte[32];blake3.doFinalize(out);return Checksums.hex(out);}
     long size(){return expected.size();}
     Checksums.Digests digests(){return digests;}
     void recheck()throws IOException{
@@ -75,7 +94,7 @@ final class HeldUploadSource implements AutoCloseable {
             if(!subscribed.compareAndSet(false,true))return null; // never replay the same held source
             return new InputStream(){
                 private long offset;
-                private final MessageDigest sent=digest("SHA-1");
+                private final Blake3 sent=Blake3.initHash();
                 private boolean closed;
                 @Override public int read()throws IOException{
                     byte[] one=new byte[1];int n=read(one,0,1);return n<0?-1:one[0]&255;
@@ -85,14 +104,16 @@ final class HeldUploadSource implements AutoCloseable {
                     if(closed)throw new IOException("Held upload stream closed");
                     if(length==0)return 0;
                     if(offset==size())return -1;
-                    int requested=(int)Math.min(Math.min(length,64*1024L),size()-offset);
+                    int requested=(int)Math.min(Math.min(length,BODY_READ_BYTES),size()-offset);
                     int n=channel.read(ByteBuffer.wrap(dst,start,requested),offset);
                     if(n<=0)throw new IOException("Held upload stream ended early");
                     sent.update(dst,start,n);offset+=n;
                     if(offset==size()){
-                        if(!Checksums.hex(sent.digest()).equalsIgnoreCase(digests.sha1()))
+                        if(!finish(sent).equalsIgnoreCase(digests.blake3()))
                             throw new IOException("Held upload bytes changed before commit");
                         recheck();
+                        // Local transmitted-body verification only. The caller
+                        // still checks the provider receipt before committing.
                         verified=true;
                     }
                     return n;
@@ -112,9 +133,12 @@ final class HeldUploadSource implements AutoCloseable {
         return new BlockSequence();
     }
     final class BlockSequence{
-        private final MessageDigest whole=digest("SHA-1");
-        private final ByteBuffer hashBuffer=ByteBuffer.allocate(256*1024);
+        private final Blake3 whole=Blake3.initHash();
+        private final ByteBuffer hashBuffer=ByteBuffer.allocate(HASH_BUFFER_BYTES);
         private long next;
+        // Exactly one numbered part can be pending. The whole SHA-1 is
+        // updated in body order, so parallel or replayed subscriptions here
+        // would corrupt the verification and must not be enabled implicitly.
         private BlockPart pending;
         BlockPart part(long offset,long length)throws IOException{
             if(pending!=null||offset!=next||length<=0||length>size()-offset)
@@ -156,7 +180,7 @@ final class HeldUploadSource implements AutoCloseable {
                             if(closed)throw new IOException("Held block stream closed");
                             if(count==0)return 0;
                             if(read==length)return -1;
-                            int requested=(int)Math.min(Math.min(count,64*1024L),length-read);
+                            int requested=(int)Math.min(Math.min(count,BODY_READ_BYTES),length-read);
                             int n=channel.read(ByteBuffer.wrap(dst,start,requested),offset+read);
                             if(n<=0)throw new IOException("Held block ended during upload");
                             sent.update(dst,start,n);whole.update(dst,start,n);read+=n;
@@ -173,12 +197,14 @@ final class HeldUploadSource implements AutoCloseable {
                 return HttpRequest.BodyPublishers.fromPublisher(body,length);
             }
         }
+        // Advance only after the caller accepted the matching part receipt.
+        // The body-side digest alone cannot acknowledge remote storage.
         void accept(BlockPart part)throws IOException{
             if(part!=pending||!part.verified)throw new IOException("Held block was not fully verified");
             recheck();next+=part.length;pending=null;
         }
         void requireVerified()throws IOException{
-            if(pending!=null||next!=size()||!Checksums.hex(whole.digest()).equalsIgnoreCase(digests.sha1()))
+            if(pending!=null||next!=size()||!finish(whole).equalsIgnoreCase(digests.blake3()))
                 throw new IOException("Held block sequence did not match original bytes");
             recheck();
         }

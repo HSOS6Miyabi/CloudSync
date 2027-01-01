@@ -86,6 +86,7 @@ impl Pending {
             // Intermediate observations can include a received HTTP prefix.
             // Terminal cache activity counts only CfExecute deliveries, even
             // when a revision change or cancellation discarded that prefix.
+            // Consumers must allow this terminal count to be below advisory progress.
             item.completed = if item.source == Source::Fetch && terminal.is_some() {
                 bytes
             } else {
@@ -103,6 +104,8 @@ impl Pending {
             {
                 item.terminal = Some("error");
             }
+            // Start always precedes terminal; a pending advisory sample may be
+            // coalesced away when terminal has already arrived.
             let (phase, done, remove) = if !item.started {
                 item.started = true;
                 ("start", 0, false)

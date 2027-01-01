@@ -41,6 +41,10 @@ Deploy behind a TLS reverse proxy with HTTP/1.1 upstream, forwarded Upgrade/Conn
 
 ## Windows desktop
 
+Current x64 builds require AVX2. Windows setup checks CPU support before installing.
+It requires Windows 10 build 19041 or later to verify AVX2. ARM64 builds are separate.
+For build flags and performance checks see [CPU acceleration](docs/CPU-ACCELERATION-ZH.md).
+
 Use `CloudSync-Setup-<version>-x64.exe` from the Windows installer artifact or a release. Setup installs the desktop application and Rust synchronization agent for the current Windows user, includes the Windows App Runtime 1.8 redistributable, and adds a Start menu shortcut. A desktop shortcut and startup on sign-in are optional. Silent installation: `CloudSync-Setup-<version>-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
 
 Upgrades stop the desktop agent gracefully and retain the workspace, index and settings. Uninstall preserves user files and the index, removes the startup entry and remembered token, and removes the Cloud Filter registration only after all placeholders have been restored to ordinary files. If online-only files remain, use **Account → Keep files locally and disconnect** while connected before retrying uninstall. The equivalent CLI command is `cloudsync detach --root <directory> --server <URL>` with `CLOUDSYNC_TOKEN` set. Without `--server`, detachment only proceeds for locally available files. For WPS Files-On-Demand, the running agent handles `detach.request`; the CLI equivalent is `cloudsync wps-detach --root <directory> --state <state> --storage <config>` (the UI also runs it for a disconnected WPS workspace and during uninstall cleanup).
@@ -149,9 +153,11 @@ Configure the server with --workspace-bytes, --staging-bytes, --history-days, --
 
 ## Windows releases and updates
 
-The desktop and offline installer build for x64 and ARM64 Windows. About includes update checking, manual installation of signed updates and opt-in automatic installation. Update downloads are restricted to the project's GitHub Releases, checked against the SHA-256 checksum and validated using Windows Authenticode. Automatic installation additionally requires the exact signer certificate of the installed desktop. Unsigned installations and certificate changes require a manual upgrade.
+The desktop and offline installer build for x64 and ARM64 Windows. About includes update checking, manual installation of signed updates and opt-in automatic installation. The updater downloads from the project's GitHub Releases and checks the installer against its `.exe.blake3` sidecar. When GitHub supplies a SHA-256 asset digest, the updater verifies it independently. Windows Authenticode and the installed desktop's exact signer certificate are required for automatic installation. The desktop rechecks BLAKE3 while holding the installer open before launch.
 
-Portable release archives include both Windows architectures with the required app-local runtime libraries. Linux and macOS archives preserve the executable permission of the agent. CI checks the generated archives and runs the extracted Linux agent before release publication.
+**Upgrading from a version that only recognizes `.sha256` requires one manual installation.** Download the installer and its `.exe.blake3` sidecar for your architecture, verify the BLAKE3 digest and publisher, and run the installer. Unsigned installations and certificate changes also require a manual upgrade.
+
+Portable release archives include both Windows architectures with the required app-local runtime libraries. Linux and macOS archives preserve the executable permission of the agent. CI verifies all six archives against `portable.blake3` and runs the extracted Linux agent before release publication. Packaging uses Cargo to build the pinned host utility in `scripts/release-hash`. To check an archive set with the official BLAKE3 CLI, run `b3sum --check portable.blake3` in the release directory.
 
 The Signed release workflow runs when a version is introduced on main, when a matching vX.Y.Z tag is pushed, or when manually dispatched from main. Configure the repository signing secrets CLOUDSYNC_SIGNING_PFX_BASE64 and CLOUDSYNC_SIGNING_PASSWORD with a valid code-signing certificate and its password. After successful signed builds and tests, the workflow creates or verifies the immutable version tag and publishes the release. Signing is required for release publication; ordinary CI builds remain available as test artifacts.
 

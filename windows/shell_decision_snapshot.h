@@ -293,7 +293,7 @@ inline State read_selection(detail::Data const* view,std::wstring const& relativ
     result.rootSelected=path.empty()&&selected;
     result.included=selected&&!blocked&&!manual&&!path.empty();
     result.manual=selected&&!blocked&&manual;
-    if(result.included){
+    if(result.included||result.rootSelected){
         result.available=view->available&AllProcessors;
         result.enabled=enabled&result.available;
     }

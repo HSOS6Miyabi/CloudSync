@@ -7,7 +7,7 @@
 #include <cstring>
 #include <cstddef>
 #include <memory>
-#include <winrt/Windows.Security.Cryptography.Core.h>
+#include "cloudsync_blake3.h"
 #pragma comment(lib,"CldApi.lib")
 extern "C" int32_t cs_machine_witness_context(wchar_t*,uint32_t,wchar_t*,uint32_t);
 namespace {
@@ -43,8 +43,15 @@ struct ModuleData {
         return *this;
     }
 };
+std::wstring trim_sync_path(std::wstring s){
+    if(s.starts_with(L"\\\\?\\UNC\\"))s=L"\\\\"+s.substr(8);
+    else if(s.starts_with(L"\\\\?\\"))s=s.substr(4);
+    while(s.size()>1&&s.back()==L'\\'&&!(s.size()==3&&s[1]==L':'))s.pop_back();
+    return s;
+}
 bool same_path(std::wstring const& a,std::wstring const& b){
-    return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
+    const auto na=trim_sync_path(a),nb=trim_sync_path(b);
+    return CompareStringOrdinal(na.c_str(),static_cast<int>(na.size()),nb.c_str(),static_cast<int>(nb.size()),TRUE)==CSTR_EQUAL;
 }
 std::wstring final_name(HANDLE h){
     wchar_t out[32768]{};
@@ -121,10 +128,9 @@ bool scope_machine_child(ScopeIcons const& icons,size_t child,size_t parent){
 }
 bool scope_machine_manifest_hash(HANDLE h,std::wstring const& expected){
     LARGE_INTEGER size{};if(!GetFileSizeEx(h,&size)||size.QuadPart<1||size.QuadPart>65536)return false;
-    std::vector<uint8_t> bytes(static_cast<size_t>(size.QuadPart));DWORD read=0;
-    if(!ReadFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&read,nullptr)||read!=bytes.size())return false;
-    auto provider=winrt::Windows::Security::Cryptography::Core::HashAlgorithmProvider::OpenAlgorithm(L"SHA256");
-    auto hash=CryptographicBuffer::EncodeToHexString(provider.HashData(CryptographicBuffer::CreateFromByteArray(winrt::array_view<const uint8_t>(bytes))));
+    const auto digest=cloudsync_blake3_file_hex(h,static_cast<uint64_t>(size.QuadPart));
+    if(digest.size()!=64)return false;
+    const std::wstring hash(digest.begin(),digest.end());
     return CompareStringOrdinal(hash.c_str(),static_cast<int>(hash.size()),expected.c_str(),static_cast<int>(expected.size()),TRUE)==CSTR_EQUAL;
 }
 bool scope_machine_install(ScopeIcons& icons,std::filesystem::path const& expected){
@@ -254,7 +260,10 @@ bool matching_registration_fields(StorageProviderSyncRootInfo const& info,const 
     if(stage)*stage="registration object";
     if(!info)return false;
     if(stage)*stage="root ID";
-    if(info.Id()!=root_id(root))return false;
+    const auto expected_id=root_id(root);
+    const std::wstring actual_id(info.Id());
+    if(CompareStringOrdinal(actual_id.c_str(),static_cast<int>(actual_id.size()),
+                            expected_id.c_str(),static_cast<int>(expected_id.size()),TRUE)!=CSTR_EQUAL)return false;
     if(stage)*stage="folder object";
     if(!info.Path())return false;
     if(stage)*stage="folder path";

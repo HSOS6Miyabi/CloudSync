@@ -15,14 +15,14 @@ jobs:
     timeout-minutes: 75
     outputs:
       generation: ${{ steps.package.outputs.generation }}
-      agent_sha256: ${{ steps.package.outputs.agent_sha256 }}
+      agent_blake3: ${{ steps.package.outputs.agent_blake3 }}
       setup_name: ${{ steps.package.outputs.setup_name }}
-      setup_sha256: ${{ steps.package.outputs.setup_sha256 }}
+      setup_blake3: ${{ steps.package.outputs.setup_blake3 }}
       setup_bytes: ${{ steps.package.outputs.setup_bytes }}
       baseline_generation: ${{ steps.baseline.outputs.generation }}
-      baseline_agent_sha256: ${{ steps.baseline.outputs.agent_sha256 }}
+      baseline_agent_blake3: ${{ steps.baseline.outputs.agent_blake3 }}
       baseline_setup_name: ${{ steps.baseline.outputs.setup_name }}
-      baseline_setup_sha256: ${{ steps.baseline.outputs.setup_sha256 }}
+      baseline_setup_blake3: ${{ steps.baseline.outputs.setup_blake3 }}
       baseline_setup_bytes: ${{ steps.baseline.outputs.setup_bytes }}
     steps:
       - uses: actions/checkout@v4
@@ -38,10 +38,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Build normal shipping GUI and agent (0.1.0 candidate)
+      - name: Build normal shipping GUI and agent (0.1.4 candidate)
         shell: pwsh
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
         run: |
           $ErrorActionPreference = 'Stop'
           cmake -S windows -B windows/build -A x64
@@ -85,42 +83,43 @@ jobs:
             if ($leaf -ceq 'playwright-core') { continue }
             Copy-NormalPackageTree $source (Join-Path $modules $leaf)
           }
-      - name: Build and verify official normal unsigned 0.1.0 package
+      - name: Build and verify official normal unsigned 0.1.4 package
         id: package
         shell: pwsh
         run: |
+          . ./scripts/Get-ReleaseBlake3.ps1
           $ErrorActionPreference = 'Stop'
-          $pkgLog = Join-Path $env:RUNNER_TEMP 'b3-package-candidate-0.1.0.log'
+          $pkgLog = Join-Path $env:RUNNER_TEMP 'b3-package-candidate-0.1.4.log'
           $outLines = & pwsh -NoProfile -File ./windows/installer/build.ps1 -Architecture x64 -AgentPath target/x86_64-pc-windows-msvc/release/cloudsync.exe
-          if ($LASTEXITCODE -ne 0) { throw "Normal 0.1.0 packaging failed ($LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0) { throw "Normal 0.1.4 packaging failed ($LASTEXITCODE)" }
           [IO.File]::WriteAllLines($pkgLog, [string[]]$outLines, [Text.UTF8Encoding]::new($false))
           $setup = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')[0]
-          $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')[0]
+          $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.blake3')[0]
           $record = (Get-Content -LiteralPath $side.FullName -Raw).TrimEnd("`r", "`n")
           if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$')) { throw 'Invalid digest sidecar' }
           $sha = $Matches[1]
           $manifest = @(Get-ChildItem -LiteralPath dist/installer -File -Recurse -Filter 'shell-generation-*.manifest')
-          if ($manifest.Count -ne 1 -or $setup.Name -cne 'CloudSync-Setup-0.1.0-x64.exe') { throw 'Unexpected 0.1.0 build output' }
+          if ($manifest.Count -ne 1 -or $setup.Name -cne 'CloudSync-Setup-0.1.4-x64.exe') { throw 'Unexpected 0.1.4 build output' }
           $compilerInputsDir = Join-Path $env:RUNNER_TEMP 'b3-compiler-inputs'
           [void](New-Item -ItemType Directory -Path $compilerInputsDir -ErrorAction Stop)
           $verifiedJson = ./tests/verify-machine-package-inputs.ps1 -Stage (Resolve-Path -LiteralPath windows/build/installer-stage).Path -Log $pkgLog -InstallerSource (Resolve-Path -LiteralPath windows/installer).Path -Setup $setup.FullName
-          [IO.File]::WriteAllText((Join-Path $compilerInputsDir 'compiler-inputs-0.1.0.json'), ($verifiedJson -join "`n"), [Text.UTF8Encoding]::new($false))
-          $genHash = (Get-FileHash -LiteralPath $manifest[0].FullName).Hash.ToLowerInvariant()
-          $agentHash = (Get-FileHash -LiteralPath target/x86_64-pc-windows-msvc/release/cloudsync.exe).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $compilerInputsDir 'compiler-inputs-0.1.4.json'), ($verifiedJson -join "`n"), [Text.UTF8Encoding]::new($false))
+          $genHash = (Get-ReleaseBlake3 -LiteralPath $manifest[0].FullName)
+          $agentHash = (Get-ReleaseBlake3 -LiteralPath target/x86_64-pc-windows-msvc/release/cloudsync.exe)
           "generation=$genHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "agent_sha256=$agentHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "agent_blake3=$agentHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "setup_name=$($setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "setup_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "setup_blake3=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "setup_bytes=$($setup.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - name: Build and verify distinct prior-generation 0.0.99 baseline package
         id: baseline
         shell: pwsh
         env:
-          RUSTFLAGS: --cfg reqwest_unstable
           CANDIDATE_GEN: ${{ steps.package.outputs.generation }}
-          CANDIDATE_AGENT: ${{ steps.package.outputs.agent_sha256 }}
-          CANDIDATE_SETUP: ${{ steps.package.outputs.setup_sha256 }}
+          CANDIDATE_AGENT: ${{ steps.package.outputs.agent_blake3 }}
+          CANDIDATE_SETUP: ${{ steps.package.outputs.setup_blake3 }}
         run: |
+          . ./scripts/Get-ReleaseBlake3.ps1
           $ErrorActionPreference = 'Stop'
           Start-Sleep -Seconds 2
           $baseRoot = Join-Path $env:RUNNER_TEMP 'b3-baseline-0.0.99-src'
@@ -136,7 +135,7 @@ jobs:
           foreach ($file in 'Cargo.toml','Cargo.lock') {
             $p = Join-Path $baseRoot $file
             $src = Get-Content -LiteralPath $p -Raw
-            $pat = [regex]'(?m)^name = "cloudsync"\r?\nversion = "0\.1\.0"(?=\r?$)'
+            $pat = [regex]'(?m)^name = "cloudsync"\r?\nversion = "0\.1\.4"(?=\r?$)'
             if ($pat.Matches($src).Count -ne 1) { throw "Unexpected pinned package in $file" }
             $src = $pat.Replace($src, "name = ""cloudsync""`nversion = ""0.0.99""")
             [IO.File]::WriteAllText($p, $src, [Text.UTF8Encoding]::new($false))
@@ -160,7 +159,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Baseline 0.0.99 packaging failed ($LASTEXITCODE)" }
             [IO.File]::WriteAllLines($pkgLog, [string[]]$outLines, [Text.UTF8Encoding]::new($false))
             $setup = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')[0]
-            $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')[0]
+            $side = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.blake3')[0]
             $record = (Get-Content -LiteralPath $side.FullName -Raw).TrimEnd("`r", "`n")
             if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$')) { throw 'Invalid baseline digest sidecar' }
             $sha = $Matches[1]
@@ -168,19 +167,19 @@ jobs:
             if ($manifest.Count -ne 1 -or $setup.Name -cne 'CloudSync-Setup-0.0.99-x64.exe') { throw 'Unexpected 0.0.99 build output' }
             $verifiedJson = ./tests/verify-machine-package-inputs.ps1 -Stage (Resolve-Path -LiteralPath windows/build/installer-stage).Path -Log $pkgLog -InstallerSource (Resolve-Path -LiteralPath windows/installer).Path -Setup $setup.FullName
             [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'b3-compiler-inputs\compiler-inputs-0.0.99.json'), ($verifiedJson -join "`n"), [Text.UTF8Encoding]::new($false))
-            $genHash = (Get-FileHash -LiteralPath $manifest[0].FullName).Hash.ToLowerInvariant()
-            $agentHash = (Get-FileHash -LiteralPath $agentExe).Hash.ToLowerInvariant()
+            $genHash = (Get-ReleaseBlake3 -LiteralPath $manifest[0].FullName)
+            $agentHash = (Get-ReleaseBlake3 -LiteralPath $agentExe)
             if ($genHash -ceq $env:CANDIDATE_GEN -or $agentHash -ceq $env:CANDIDATE_AGENT -or $sha -ceq $env:CANDIDATE_SETUP) {
-              throw 'Baseline 0.0.99 must differ in shell generation, agent digest, and setup digest from 0.1.0'
+              throw 'Baseline 0.0.99 must differ in shell generation, agent digest, and setup digest from 0.1.4'
             }
             $destOut = Join-Path $env:GITHUB_WORKSPACE 'dist\baseline-installer'
             [void](New-Item -ItemType Directory -Path $destOut -ErrorAction Stop)
             Copy-Item -LiteralPath $setup.FullName -Destination (Join-Path $destOut $setup.Name) -ErrorAction Stop
             Copy-Item -LiteralPath $side.FullName -Destination (Join-Path $destOut $side.Name) -ErrorAction Stop
             "generation=$genHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            "agent_sha256=$agentHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "agent_blake3=$agentHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
             "setup_name=$($setup.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            "setup_sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "setup_blake3=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
             "setup_bytes=$($setup.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           } finally { Pop-Location }
       - uses: actions/upload-artifact@v4
@@ -188,7 +187,7 @@ jobs:
           name: b3-unsigned-installer-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dist/installer/CloudSync-Setup-*.exe
-            dist/installer/CloudSync-Setup-*.exe.sha256
+            dist/installer/CloudSync-Setup-*.exe.blake3
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
@@ -196,7 +195,7 @@ jobs:
           name: b3-unsigned-baseline-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             dist/baseline-installer/CloudSync-Setup-*.exe
-            dist/baseline-installer/CloudSync-Setup-*.exe.sha256
+            dist/baseline-installer/CloudSync-Setup-*.exe.blake3
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
@@ -212,13 +211,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     outputs:
-      capture_sha256: ${{ steps.proof.outputs.capture_sha256 }}
+      capture_blake3: ${{ steps.proof.outputs.capture_blake3 }}
     env:
       SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
-      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      SETUP_BLAKE3: ${{ needs.build-normal-unsigned.outputs.setup_blake3 }}
       SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
       GENERATION: ${{ needs.build-normal-unsigned.outputs.generation }}
-      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.agent_sha256 }}
+      AGENT_BLAKE3: ${{ needs.build-normal-unsigned.outputs.agent_blake3 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -238,11 +237,11 @@ jobs:
             ExpectedCheckoutSha=$env:GITHUB_SHA
             ExpectedRunId=$env:GITHUB_RUN_ID
             Setup=Join-Path $env:GITHUB_WORKSPACE "dist\installer\$env:SETUP_NAME"
-            SetupSHA256=$env:SETUP_SHA
+            SetupBLAKE3=$env:SETUP_BLAKE3
             SetupBytes=$env:SETUP_BYTES
             EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
             Generation=$env:GENERATION
-            AgentSHA256=$env:AGENT_SHA
+            AgentBLAKE3=$env:AGENT_BLAKE3
             PackageRole='candidate'
           }
           ./tests/windows-machine-b3-companion.ps1 @argsMap
@@ -253,13 +252,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     outputs:
-      capture_sha256: ${{ steps.proof.outputs.capture_sha256 }}
+      capture_blake3: ${{ steps.proof.outputs.capture_blake3 }}
     env:
       SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.baseline_setup_name }}
-      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_setup_sha256 }}
+      SETUP_BLAKE3: ${{ needs.build-normal-unsigned.outputs.baseline_setup_blake3 }}
       SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.baseline_setup_bytes }}
       GENERATION: ${{ needs.build-normal-unsigned.outputs.baseline_generation }}
-      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_agent_sha256 }}
+      AGENT_BLAKE3: ${{ needs.build-normal-unsigned.outputs.baseline_agent_blake3 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -279,11 +278,11 @@ jobs:
             ExpectedCheckoutSha=$env:GITHUB_SHA
             ExpectedRunId=$env:GITHUB_RUN_ID
             Setup=Join-Path $env:GITHUB_WORKSPACE "dist\baseline-installer\$env:SETUP_NAME"
-            SetupSHA256=$env:SETUP_SHA
+            SetupBLAKE3=$env:SETUP_BLAKE3
             SetupBytes=$env:SETUP_BYTES
             EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
             Generation=$env:GENERATION
-            AgentSHA256=$env:AGENT_SHA
+            AgentBLAKE3=$env:AGENT_BLAKE3
             PackageRole='baseline'
           }
           ./tests/windows-machine-b3-companion.ps1 @argsMap
@@ -294,15 +293,15 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     outputs:
-      pin_sha256: ${{ steps.proof.outputs.pin_sha256 }}
+      pin_blake3: ${{ steps.proof.outputs.pin_blake3 }}
       pin_bytes: ${{ steps.proof.outputs.pin_bytes }}
     env:
       SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
-      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      SETUP_BLAKE3: ${{ needs.build-normal-unsigned.outputs.setup_blake3 }}
       SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
       GENERATION: ${{ needs.build-normal-unsigned.outputs.generation }}
-      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.agent_sha256 }}
-      CAPTURE_SHA256: ${{ needs.capture-candidate.outputs.capture_sha256 }}
+      AGENT_BLAKE3: ${{ needs.build-normal-unsigned.outputs.agent_blake3 }}
+      CAPTURE_BLAKE3: ${{ needs.capture-candidate.outputs.capture_blake3 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -322,11 +321,11 @@ jobs:
             ExpectedCheckoutSha=$env:GITHUB_SHA
             ExpectedRunId=$env:GITHUB_RUN_ID
             Setup=Join-Path $env:GITHUB_WORKSPACE "dist\installer\$env:SETUP_NAME"
-            SetupSHA256=$env:SETUP_SHA
+            SetupBLAKE3=$env:SETUP_BLAKE3
             SetupBytes=$env:SETUP_BYTES
             EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
             Generation=$env:GENERATION
-            AgentSHA256=$env:AGENT_SHA
+            AgentBLAKE3=$env:AGENT_BLAKE3
             PackageRole='candidate'
           }
           ./tests/windows-machine-b3-companion.ps1 @argsMap
@@ -345,15 +344,15 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     outputs:
-      pin_sha256: ${{ steps.proof.outputs.pin_sha256 }}
+      pin_blake3: ${{ steps.proof.outputs.pin_blake3 }}
       pin_bytes: ${{ steps.proof.outputs.pin_bytes }}
     env:
       SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.baseline_setup_name }}
-      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_setup_sha256 }}
+      SETUP_BLAKE3: ${{ needs.build-normal-unsigned.outputs.baseline_setup_blake3 }}
       SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.baseline_setup_bytes }}
       GENERATION: ${{ needs.build-normal-unsigned.outputs.baseline_generation }}
-      AGENT_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_agent_sha256 }}
-      CAPTURE_SHA256: ${{ needs.capture-baseline.outputs.capture_sha256 }}
+      AGENT_BLAKE3: ${{ needs.build-normal-unsigned.outputs.baseline_agent_blake3 }}
+      CAPTURE_BLAKE3: ${{ needs.capture-baseline.outputs.capture_blake3 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -373,11 +372,11 @@ jobs:
             ExpectedCheckoutSha=$env:GITHUB_SHA
             ExpectedRunId=$env:GITHUB_RUN_ID
             Setup=Join-Path $env:GITHUB_WORKSPACE "dist\baseline-installer\$env:SETUP_NAME"
-            SetupSHA256=$env:SETUP_SHA
+            SetupBLAKE3=$env:SETUP_BLAKE3
             SetupBytes=$env:SETUP_BYTES
             EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
             Generation=$env:GENERATION
-            AgentSHA256=$env:AGENT_SHA
+            AgentBLAKE3=$env:AGENT_BLAKE3
             PackageRole='baseline'
           }
           ./tests/windows-machine-b3-companion.ps1 @argsMap
@@ -397,14 +396,14 @@ jobs:
     timeout-minutes: 60
     env:
       SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.setup_name }}
-      SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.setup_sha256 }}
+      SETUP_BLAKE3: ${{ needs.build-normal-unsigned.outputs.setup_blake3 }}
       SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.setup_bytes }}
-      PIN_SHA: ${{ needs.readback-candidate.outputs.pin_sha256 }}
+      PIN_BLAKE3: ${{ needs.readback-candidate.outputs.pin_blake3 }}
       PIN_BYTES: ${{ needs.readback-candidate.outputs.pin_bytes }}
       BASE_SETUP_NAME: ${{ needs.build-normal-unsigned.outputs.baseline_setup_name }}
-      BASE_SETUP_SHA: ${{ needs.build-normal-unsigned.outputs.baseline_setup_sha256 }}
+      BASE_SETUP_BLAKE3: ${{ needs.build-normal-unsigned.outputs.baseline_setup_blake3 }}
       BASE_SETUP_BYTES: ${{ needs.build-normal-unsigned.outputs.baseline_setup_bytes }}
-      BASE_PIN_SHA: ${{ needs.readback-baseline.outputs.pin_sha256 }}
+      BASE_PIN_BLAKE3: ${{ needs.readback-baseline.outputs.pin_blake3 }}
       BASE_PIN_BYTES: ${{ needs.readback-baseline.outputs.pin_bytes }}
     steps:
       - uses: actions/checkout@v4
@@ -437,16 +436,16 @@ jobs:
             ExpectedCheckoutSha=$env:GITHUB_SHA
             ExpectedRunId=$env:GITHUB_RUN_ID
             Setup=Join-Path $env:GITHUB_WORKSPACE "dist\installer\$env:SETUP_NAME"
-            SetupSHA256=$env:SETUP_SHA
+            SetupBLAKE3=$env:SETUP_BLAKE3
             SetupBytes=$env:SETUP_BYTES
             InstalledMemberEvidence=Join-Path $env:GITHUB_WORKSPACE 'dist\b3-installed-member-pins.json'
-            InstalledMemberEvidenceSHA256=$env:PIN_SHA
+            InstalledMemberEvidenceBLAKE3=$env:PIN_BLAKE3
             InstalledMemberEvidenceBytes=$env:PIN_BYTES
             BaselineSetup=Join-Path $env:GITHUB_WORKSPACE "dist\baseline-installer\$env:BASE_SETUP_NAME"
-            BaselineSetupSHA256=$env:BASE_SETUP_SHA
+            BaselineSetupBLAKE3=$env:BASE_SETUP_BLAKE3
             BaselineSetupBytes=$env:BASE_SETUP_BYTES
             BaselineMemberEvidence=Join-Path $env:GITHUB_WORKSPACE 'dist\b3-baseline-member-pins.json'
-            BaselineMemberEvidenceSHA256=$env:BASE_PIN_SHA
+            BaselineMemberEvidenceBLAKE3=$env:BASE_PIN_BLAKE3
             BaselineMemberEvidenceBytes=$env:BASE_PIN_BYTES
             EvidenceRoot=Join-Path $env:RUNNER_TEMP ("b3-recovery-evidence-"+$env:GITHUB_RUN_ID+"-"+[guid]::NewGuid().ToString('N'))
           }

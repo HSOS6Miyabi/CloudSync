@@ -179,6 +179,7 @@ impl DavFileSystem for Backend {
                 db: self.clone(),
                 stage,
                 pos: 0,
+                verifier: super::preprocess::SplitVerifier::default(),
             }) as _)
         })
     }
@@ -189,6 +190,7 @@ struct File {
     db: Backend,
     stage: Option<Pipe>,
     pos: u64,
+    verifier: super::preprocess::SplitVerifier,
 }
 impl std::fmt::Debug for File {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -212,7 +214,7 @@ impl DavFile for File {
             }
             let data = self
                 .db
-                .read(self.entry.0.clone(), self.pos, n)
+                .read(self.entry.0.clone(), self.pos, n, self.verifier.clone())
                 .await
                 .map_err(fail)?;
             self.pos += n;
@@ -224,12 +226,16 @@ impl DavFile for File {
             if self.stage.is_some() {
                 return Err(FsError::NotImplemented);
             }
+            let old_pos = self.pos;
             self.pos = match p {
                 SeekFrom::Start(n) => Some(n),
                 SeekFrom::Current(n) => self.pos.checked_add_signed(n),
                 SeekFrom::End(n) => self.entry.1.size.checked_add_signed(n),
             }
             .ok_or(FsError::Forbidden)?;
+            if old_pos != self.pos {
+                self.verifier = super::preprocess::SplitVerifier::default();
+            }
             Ok(self.pos)
         })
     }

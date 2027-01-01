@@ -1,4 +1,5 @@
 # Functions only. No package, certificate, account, registry or file mutation.
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 function Assert-AgentIdentityOrdinary([string]$Path,[bool]$Directory) {
     if (!$Path -or ![IO.Path]::IsPathFullyQualified($Path) -or $Path.StartsWith('\\') -or [IO.Path]::GetFullPath($Path) -cne $Path) { throw 'Expected canonical local path' }
     $item=Get-Item -LiteralPath $Path -ErrorAction Stop
@@ -14,23 +15,23 @@ function Assert-AgentIdentityAbsent([string]$Path) {
         throw 'Expected fresh path; overwrite refused'
     } catch [System.Management.Automation.ItemNotFoundException] {}
 }
-function Get-AgentIdentityBoundJson([string]$Path,[string]$SHA) {
-    if($SHA -cnotmatch '^[0-9A-F]{64}$'){throw 'Exact owner digest required'}
+function Get-AgentIdentityBoundJson([string]$Path,[string]$Blake3) {
+    if($Blake3 -cnotmatch '^[0-9A-F]{64}$'){throw 'Exact owner digest required'}
     $item=Assert-AgentIdentityOrdinary $Path $false
     if($item.Length -le 0 -or $item.Length -gt 65536){throw 'Owner context size refused'}
     $bytes=[IO.File]::ReadAllBytes($Path)
-    $actual=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
-    if($actual -cne $SHA -or $bytes.Length -ne $item.Length){throw 'Owner context hash mismatch'}
+    $actual=(Get-InstallerBlake3 -InputObject $bytes)
+    if($actual -cne $Blake3 -or $bytes.Length -ne $item.Length){throw 'Owner context hash mismatch'}
     return ([Text.UTF8Encoding]::new($false,$true).GetString($bytes)|ConvertFrom-Json)
 }
 function Assert-AgentIdentityPin($Context,[string]$Name,[string]$Path) {
     $matches=@($Context.pins|Where-Object { $_.name -ceq $Name })
     if($matches.Count-ne1 -or $matches[0].path-cne$Path){throw 'Exact named input pin required'}
     $item=Assert-AgentIdentityOrdinary $Path $false
-    if($item.Length-ne$matches[0].bytes-or(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash-cne$matches[0].sha){throw 'Exact input pin mismatch'}
+    if($item.Length-ne$matches[0].bytes-or(Get-InstallerBlake3 -Path $Path)-cne$matches[0].blake3){throw 'Exact input pin mismatch'}
 }
-function Get-AgentIdentityOwnerContext([string]$ContextPath,[string]$ContextSHA,[string]$StageDirectory) {
-    $context=Get-AgentIdentityBoundJson $ContextPath $ContextSHA
+function Get-AgentIdentityOwnerContext([string]$ContextPath,[string]$ContextBlake3,[string]$StageDirectory) {
+    $context=Get-AgentIdentityBoundJson $ContextPath $ContextBlake3
     if($context.schema-ne1-or$context.state-cne'OWNER_APPROVED_ISOLATED_AGENT_IDENTITY_TEST'-or$context.actualDisposablePrincipalVerified-ne$true-or$context.allowDownloads-ne$false-or$context.allowProductionSigning-ne$false-or$context.allowInstall-ne$false){throw 'Owner context not authorized for isolated packaging only'}
     if($context.sid-cnotmatch '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$'){throw 'Verified disposable SID required'}
     $id=[Security.Principal.WindowsIdentity]::GetCurrent()
@@ -53,11 +54,11 @@ function Get-AgentIdentityOwnerContext([string]$ContextPath,[string]$ContextSHA,
     if($context.architecture-cne'x64'-or$context.publisher-cnotmatch '^CN=CloudSync CI Test '){throw 'Isolated x64 test publisher required'}
     return $context
 }
-function Assert-AgentIdentityParentProof($Context,[string]$ContextSHA,[string]$StageDirectory,[string]$ProofPath,[string]$ProofSHA) {
-    $proof=Get-AgentIdentityBoundJson $ProofPath $ProofSHA
+function Assert-AgentIdentityParentProof($Context,[string]$ContextBlake3,[string]$StageDirectory,[string]$ProofPath,[string]$ProofBlake3) {
+    $proof=Get-AgentIdentityBoundJson $ProofPath $ProofBlake3
     $current=[Diagnostics.Process]::GetCurrentProcess()
     try{
-        if($proof.state-cne'ACTUAL_PARENT_STAGED_EXACT_AGENT'-or$proof.contextSHA-cne$ContextSHA-or
+        if($proof.state-cne'ACTUAL_PARENT_STAGED_EXACT_AGENT'-or$proof.contextBlake3-cne$ContextBlake3-or
            $proof.stageDirectory-cne$StageDirectory-or$proof.pid-ne$current.Id-or
            [string]$proof.startFiletime-cne[string]$current.StartTime.ToUniversalTime().ToFileTimeUtc()-or
            [IO.Path]::GetDirectoryName($ProofPath)-cne$Context.ownerRoot){throw 'Parent staging proof mismatch'}
@@ -65,7 +66,7 @@ function Assert-AgentIdentityParentProof($Context,[string]$ContextSHA,[string]$S
     [void](Assert-AgentIdentityOrdinary $StageDirectory $true)
     $cli=[IO.Path]::Combine($StageDirectory,'cloudsync.exe')
     $pin=@($Context.pins|Where-Object name -CEQ 'agent')
-    if($pin.Count-ne1-or$proof.agentSHA-cne$pin[0].sha-or$proof.agentBytes-ne$pin[0].bytes){throw 'Parent agent lineage mismatch'}
+    if($pin.Count-ne1-or$proof.agentBlake3-cne$pin[0].blake3-or$proof.agentBytes-ne$pin[0].bytes){throw 'Parent agent lineage mismatch'}
     $item=Assert-AgentIdentityOrdinary $cli $false
-    if($item.Length-ne$proof.agentBytes-or(Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash-cne$proof.agentSHA){throw 'Staged agent changed'}
+    if($item.Length-ne$proof.agentBytes-or(Get-InstallerBlake3 -Path $cli)-cne$proof.agentBlake3){throw 'Staged agent changed'}
 }

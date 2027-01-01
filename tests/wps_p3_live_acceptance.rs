@@ -6,7 +6,7 @@
 //!    same-name cross-generation isolation.
 //! 3. Rapid upload switch (`enable_rapid_upload=true` vs `enable_rapid_upload=false`)
 //!    across direct (`< 20 MiB`) and real multipart block (`>= 20 MiB`,
-//!    `wps-block-session-<blake3>.json` schema v2 with `>= 2` parts & ETags)
+//!    `wps-block-session-b3-<blake3>.json` schema v2 with `>= 2` parts & ETags)
 //!    uploads, byte readback SHA-1/SHA-256/BLAKE3 consistency, and unconfirmed
 //!    revision / block journal failure-retention & non-replay invariants.
 
@@ -14,7 +14,7 @@ use anyhow::{ensure, Context, Result};
 use cloudsync::remote_store::Config as CsConfig;
 use cloudsync::wps::{WpsClient, WpsSync};
 use serde_json::{json, Value};
-use sha1::Digest as _;
+use protocol_digest::Digest as _;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,13 +25,13 @@ const SMALL_DIRECT_SIZE: usize = 2 * 1024 * 1024 + 137;
 const LARGE_MULTIPART_SIZE: usize = 21 * 1024 * 1024 + 37;
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    let mut h = sha1::Sha1::new();
+    let mut h = protocol_digest::Sha1::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = sha2::Sha256::new();
+    let mut h = protocol_digest::Sha256::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -83,10 +83,10 @@ fn verify_block_session_journal(
 ) -> Result<(PathBuf, usize, Vec<Value>)> {
     let size = data.len() as u64;
     let s1 = sha1_hex(data);
-    let s256 = sha256_hex(data);
-    let key = serde_json::to_vec(&json!([group, parent, name, size, s1, s256]))?;
+    let hash = blake3_hex(data);
+    let key = serde_json::to_vec(&json!([group, parent, name, size, s1, hash]))?;
     let journal_path = state_dir.join(format!(
-        "wps-block-session-{}.json",
+        "wps-block-session-b3-{}.json",
         blake3::hash(&key).to_hex()
     ));
     let bytes = fs::read(&journal_path)
@@ -115,7 +115,7 @@ fn verify_block_session_journal(
         "name": name,
         "size": size,
         "sha1": s1,
-        "sha256": s256,
+        "blake3": hash,
     });
     ensure!(
         next_phase("create-armed", 0)?["scope"] == expected_scope,
@@ -401,7 +401,6 @@ fn live_wps_p3_full_acceptance() {
                 && restore_f1_json["observed_version"] == json!(2)
                 && restore_f1_json["observed_name"] == json!("same-name-report.txt")
                 && restore_f1_json["same_path_recycle_candidates_before"] == json!(2)
-                && restore_f1_json["byte_readback"]["sha256"] == json!(sha256_hex(&f_gen1_v2))
                 && restore_f1_json["byte_readback"]["blake3"] == json!(blake3_hex(&f_gen1_v2)),
             "f1 restore receipt mismatch: {restore_f1_json}"
         );
@@ -899,7 +898,7 @@ fn live_wps_p3_full_acceptance() {
         // Step 1: Seed with enable_rapid_upload=false -> real multipart (>= 2 parts in block journal)
         // Step 2: Upload identical 21 MiB + 37 B with enable_rapid_upload=true -> rapid hit (0 block journals!)
         // Step 3: Upload identical 21 MiB + 37 B AGAIN with enable_rapid_upload=false -> MUST execute real
-        //         multipart upload (>= 2 parts + storage ETags in wps-block-session-<blake3>.json), proving
+        //         multipart upload (>= 2 parts + storage ETags in wps-block-session-b3-<blake3>.json), proving
         //         rapid=false genuinely uploads parts rather than faking success via rapid hit!
         let large_payload = deterministic_stream(
             &format!("P3-S3-large-multipart-{run_nonce}"),
@@ -998,10 +997,10 @@ fn live_wps_p3_full_acceptance() {
             fail_ret_name,
             large_payload.len() as u64,
             sha1_hex(&large_payload),
-            sha256_hex(&large_payload)
+            blake3_hex(&large_payload)
         ]))?;
         let pre_journal = fail_ret_state.join(format!(
-            "wps-block-session-{}.json",
+            "wps-block-session-b3-{}.json",
             blake3::hash(&pre_scope).to_hex()
         ));
         fs::write(&pre_journal, b"{\"phase\":\"simulated-unresolved\"}\n")?;

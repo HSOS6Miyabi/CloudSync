@@ -5,9 +5,9 @@ use super::{
 };
 use crate::model::{Entry, Workspace};
 use anyhow::{ensure, Context, Result};
-use md5::Md5;
+use protocol_digest::Md5;
 use reqwest::{header, Method, StatusCode};
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
@@ -62,8 +62,8 @@ impl Checksums {
                 size,
                 ..Entry::default()
             },
-            sha256: format!("{:x}", self.sha256.finalize()),
-            md5: format!("{:x}", self.md5.finalize()),
+            sha256: ::hex::encode(self.sha256.finalize()),
+            md5: ::hex::encode(self.md5.finalize()),
         }
     }
 }
@@ -279,6 +279,55 @@ pub(super) fn encode_snapshot(
     Ok(Some((upload, wire_hashes, codec)))
 }
 
+pub(super) fn decode_stage_unconfigured(
+    w: &Workspace,
+    path: &str,
+    item: &Item,
+    wire: DownloadStage,
+) -> Result<(DownloadStage, Entry, &'static str)> {
+    let decoded_tmp = tempfile::Builder::new()
+        .prefix("google-drive-download-")
+        .rand_bytes(32)
+        .tempfile_in(&w.work)?;
+    let (_, detected) = match crate::storage_transforms::decode_any_file(
+        None,
+        path,
+        None,
+        &wire.path,
+        decoded_tmp.path(),
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                let lp = w.path(path).ok();
+                crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
+            }
+            return Err(err);
+        }
+    };
+    let hashes = hash_file(decoded_tmp.path())?;
+    if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
+        decoded_tmp.as_file().set_modified(modified)?;
+    }
+    decoded_tmp.as_file().sync_all()?;
+    w.verify()?;
+    crate::model::sync_dir(&w.work)?;
+    let leaf = decoded_tmp
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid decoded download stage name")?
+        .to_owned();
+    let (_, path_out) = decoded_tmp.keep().map_err(|err| err.error)?;
+    let stage = DownloadStage {
+        name: leaf,
+        path: path_out,
+        journaled: false,
+    };
+    drop(wire);
+    Ok((stage, hashes.entry, detected))
+}
+
 pub(super) fn decode_stage(
     w: &Workspace,
     transforms: &crate::storage_transforms::WorkspaceTransforms,
@@ -291,8 +340,16 @@ pub(super) fn decode_stage(
         .prefix("google-drive-download-")
         .rand_bytes(32)
         .tempfile_in(&w.work)?;
-    let (_, detected) =
-        transforms.decode_to_file(path, recorded_codec, &wire.path, decoded_tmp.path())?;
+    let (_, detected) = match transforms.decode_to_file(path, recorded_codec, &wire.path, decoded_tmp.path()) {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                let lp = w.path(path).ok();
+                crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
+            }
+            return Err(err);
+        }
+    };
     let hashes = hash_file(decoded_tmp.path())?;
     if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
         decoded_tmp.as_file().set_modified(modified)?;
@@ -319,7 +376,7 @@ pub(super) fn decode_stage(
 /// Own cleanup between NamedTempFile::keep and the durable apply journal.
 pub(super) struct DownloadStage {
     pub(super) name: String,
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub(super) journaled: bool,
 }
 

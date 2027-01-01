@@ -1,7 +1,7 @@
 //! Per-user desktop workspace registry, used for Shell commands and safe removal.
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
-use std::{fs::{self,File,OpenOptions},io::Write,path::{Path,PathBuf}};
+use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Registration{
@@ -167,15 +167,35 @@ impl Registry{
         Self::wait_registry_lock(&f,false)?;
         Ok(f)
     }
+    // Registry queries also run under a shared lock. Never restore a backup
+    // here, and never turn an unreadable canonical registration into absence.
     fn list_unlocked(&self)->Result<Vec<Registration>>{
         let mut out=Vec::new();
-        for p in fs::read_dir(&self.directory)?{
-            let p=p?;let path=p.path();
+        for entry in fs::read_dir(&self.directory)?{
+            let path=entry?.path();
             if path.extension().and_then(|v|v.to_str())!=Some("json"){continue}
-            let m=p.metadata()?;ensure!(p.file_type()?.is_file()&&m.len()<=65536,"invalid workspace record");
-            let v:Registration=serde_json::from_reader(File::open(&path)?)?;
-            ensure!(valid_profile(&v.profile)&&path.file_stem().and_then(|s|s.to_str())==Some(&v.profile),"invalid profile record");
-            ensure!(valid_mode(&v.mode,v.cloud),"invalid profile mode");
+            let Some(profile)=path.file_stem().and_then(|s|s.to_str()).filter(|s|valid_profile(s)) else{continue;};
+            let hold=||format!("workspace registration {profile} is unreadable or invalid; retained");
+            let ordinary=|m:&fs::Metadata|->Result<()>{
+                ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=65536,"{}",hold());
+                #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"{}",hold());}
+                Ok(())
+            };
+            ordinary(&fs::symlink_metadata(&path).with_context(&hold)?)?;
+            let mut options=OpenOptions::new();options.read(true);
+            #[cfg(windows)]{
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+                options.share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
+            let file=options.open(&path).with_context(&hold)?;
+            ordinary(&file.metadata().with_context(&hold)?)?;
+            let mut bytes=Vec::new();
+            file.take(65537).read_to_end(&mut bytes).with_context(&hold)?;
+            ensure!(bytes.len()<=65536,"{}",hold());
+            let v:Registration=serde_json::from_slice(&bytes).with_context(&hold)?;
+            ensure!(v.profile==profile&&valid_mode(&v.mode,v.cloud),"{}",hold());
             out.push(v);
         }
         Ok(out)
@@ -363,25 +383,41 @@ impl Registry{
         let root=root.canonicalize()?;
         Self::check_pair(&records,profile,&root,state)
     }
-    fn check_pair(records:&[Registration],profile:&str,root:&Path,state:&Path)->Result<()>{
-        check_unclaimed(records,Some(profile),root)?;
-        check_unclaimed(records,Some(profile),state)?;
-        let Some(old)=records.iter().find(|r|r.profile==profile) else{return Ok(())};
-        ensure!(!old.retired,"workspace is retired; original binding and index are retained");
-        let same_root=identity(root)?==old.root_id;
-        let same_state=match fs::symlink_metadata(state){
-            Ok(_)=>identity(&state.canonicalize()?)?==old.state_id,
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
-            Err(e)=>return Err(e.into()),
+    fn check_pair(
+        records: &[Registration],
+        profile: &str,
+        root: &Path,
+        state: &Path
+    ) -> Result<()> {
+        check_unclaimed(records, Some(profile), root)?;
+        check_unclaimed(records, Some(profile), state)?;
+        let Some(old) = records.iter().find(|r| r.profile == profile) else {
+            return Ok(())
+        };
+        ensure!(
+            !old.retired,
+            "workspace is retired; original binding and index are retained"
+        );
+        let same_root = identity(root)? == old.root_id;
+        let same_state = match fs::symlink_metadata(state) {
+            Ok(_) => identity(&state.canonicalize()?)? == old.state_id,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
         };
         // Moving either directory preserves its identity. A fresh pair must
         // not take over an old path or reuse just one half of a binding.
-        if same_root&&same_state{return Ok(())}
-        ensure!(!old.cloud&&!same_root&&!same_state,
-            "workspace or index identity changed; reconnect the original directory pair");
-        let prior=std::slice::from_ref(old);
-        check_unclaimed(prior,None,root)?;
-        check_unclaimed(prior,None,state)
+        if same_root && same_state {
+            return Ok(())
+        }
+        ensure!(
+            !old.cloud && !same_root && !same_state,
+            "workspace or index identity changed; reconnect the original directory pair"
+        );
+        // Both new identities must also be disjoint from the old pair, which
+        // was excluded from the overlap checks at the start of this function.
+        let prior = std::slice::from_ref(old);
+        check_unclaimed(prior, None, root)?;
+        check_unclaimed(prior, None, state)
     }
     pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
         ensure!(valid_profile(profile),"invalid desktop profile");
@@ -828,6 +864,66 @@ impl Registry{
 #[cfg(test)]
 mod tests{
     use super::*;
+    fn registry_entry_names(reg:&Registry)->Result<Vec<std::ffi::OsString>>{
+        let mut names=fs::read_dir(&reg.directory)?
+            .map(|entry|entry.map(|entry|entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    }
+
+    #[test]
+    fn unreadable_canonical_registration_holds_snapshot_without_restoring_backup()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root)?;
+        reg.register("existing",&root,&state,"wps",false)?;
+        assert_eq!(reg.read_registry_snapshot()?.len(),1);
+        reg.check_reconnect("existing",&root,&state)?;
+        let path=reg.directory.join("existing.json");
+        let backup=path.with_extension("json.bak");
+        let saved=fs::read(&path)?;
+        fs::write(&backup,&saved)?;
+        fs::write(&path,b"{")?;
+        let names=registry_entry_names(&reg)?;
+        let err=reg.read_registry_snapshot().err().context("expected unreadable registration HOLD")?;
+        assert_eq!(err.to_string(),"workspace registration existing is unreadable or invalid; retained");
+        assert_eq!(fs::read(&path)?,b"{");
+        assert_eq!(fs::read(&backup)?,saved);
+        assert_eq!(registry_entry_names(&reg)?,names);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_canonical_registration_blocks_disjoint_registration_without_backup()->Result<()>{
+        let t=tempfile::tempdir()?;
+        let reg=Registry{directory:t.path().join("registry")};
+        let root=t.path().join("root");let state=t.path().join("state");
+        let other_root=t.path().join("other-root");let other_state=t.path().join("other-state");
+        fs::create_dir(&root)?;
+        fs::create_dir(&other_root)?;
+        reg.register("existing",&root,&state,"wps",false)?;
+        // Disjoint registration would be permitted against a healthy snapshot.
+        reg.check_reconnect("other",&other_root,&other_state)?;
+        assert_eq!(reg.list()?.len(),1);
+        let path=reg.directory.join("existing.json");
+        fs::write(&path,b"{")?;
+        let names=registry_entry_names(&reg)?;
+        let expected="workspace registration existing is unreadable or invalid; retained";
+        let err=reg.list().err().context("expected list HOLD")?;
+        assert_eq!(err.to_string(),expected);
+        let err=reg.check_reconnect("other",&other_root,&other_state).err().context("expected reconnect HOLD")?;
+        assert_eq!(err.to_string(),expected);
+        let err=reg.register("other",&other_root,&other_state,"wps",false).err().context("expected register HOLD")?;
+        assert_eq!(err.to_string(),expected);
+        assert_eq!(fs::read(&path)?,b"{");
+        assert!(!reg.directory.join("other.json").exists());
+        assert!(!other_state.exists());
+        assert_eq!(registry_entry_names(&reg)?,names);
+        Ok(())
+    }
+
     #[test]
     fn onedrive_requires_ordinary_workspace_and_external_config(){
         let t=tempfile::tempdir().unwrap();

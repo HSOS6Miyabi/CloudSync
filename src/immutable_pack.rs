@@ -102,10 +102,12 @@ fn prepare(id:String,source_version:String,logical_revision:u64,revision:u64,dom
  prepare_scoped(id,source_version,logical_revision,revision,hash(b"binding"),hash(b"directory"),Placement{parent_id:hash(b"parent"),temperature:1},domain,desired,encrypted,key_version,plain,codec)
 }
 pub fn prepare_scoped(id:String,source_version:String,logical_revision:u64,revision:u64,binding_id:String,directory_id:String,placement:Placement,domain:Domain,desired:Format,encrypted:bool,key_version:Option<u32>,plain:&[u8],codec:&impl RecordCodec)->Result<Encoded>{
- prepare_scoped_at_level(id,source_version,logical_revision,revision,binding_id,directory_id,placement,domain,desired,encrypted,key_version,plain,codec,6)
+ prepare_scoped_at_level(id,Some(source_version),logical_revision,revision,binding_id,directory_id,placement,domain,desired,encrypted,key_version,plain,codec,6)
 }
-pub(crate) fn prepare_scoped_at_level(id:String,source_version:String,logical_revision:u64,revision:u64,binding_id:String,directory_id:String,placement:Placement,domain:Domain,desired:Format,encrypted:bool,key_version:Option<u32>,plain:&[u8],codec:&impl RecordCodec,level:u32)->Result<Encoded>{
- ensure!(opaque(&id)&&opaque(&source_version)&&opaque(&binding_id)&&opaque(&directory_id)&&opaque(&placement.parent_id)&&logical_revision>0&&plain.len()<=MAX_RECORD,"invalid record identity/size");
+// None selects content-addressed source versions. A caller-supplied version
+// remains independent of the integrity digest computed from the actual bytes.
+pub(crate) fn prepare_scoped_at_level(id:String,source_version:Option<String>,logical_revision:u64,revision:u64,binding_id:String,directory_id:String,placement:Placement,domain:Domain,desired:Format,encrypted:bool,key_version:Option<u32>,plain:&[u8],codec:&impl RecordCodec,level:u32)->Result<Encoded>{
+ ensure!(opaque(&id)&&source_version.as_deref().is_none_or(opaque)&&opaque(&binding_id)&&opaque(&directory_id)&&opaque(&placement.parent_id)&&logical_revision>0&&plain.len()<=MAX_RECORD,"invalid record identity/size");
  ensure!(domain!=Domain::Preview||encrypted,"preview must be encrypted");
  ensure!(if encrypted{key_version.is_some_and(|v|v!=0&&codec.authenticated(domain,v))}else{key_version.is_none()},"missing domain key/version");
  // Previews arrive encoded by the renderer; no unnecessary recompression.
@@ -118,7 +120,9 @@ pub(crate) fn prepare_scoped_at_level(id:String,source_version:String,logical_re
   Some(data) if (data.len() as u128)*10<(plain.len() as u128)*9=>(requested,data),
   _=>(Format::Raw,plain),
  };
- let identity=Identity{logical_id:id,source_version,logical_revision,binding_id,directory_id,policy_revision:revision,domain,format,encrypted,key_version,plain_len:plain.len() as u64,plain_digest:hash(plain)};
+ let plain_digest=hash(plain);
+ let source_version=source_version.unwrap_or_else(||plain_digest.clone());
+ let identity=Identity{logical_id:id,source_version,logical_revision,binding_id,directory_id,policy_revision:revision,domain,format,encrypted,key_version,plain_len:plain.len() as u64,plain_digest};
  let mut bytes=vec![1];bytes.extend(codec.seal(&identity,actual)?);ensure!(bytes.len()<=MAX_RECORD+MIB,"sealed record too large");Ok(Encoded{identity,placement,bytes})
 }
 #[cfg(test)]
@@ -172,6 +176,9 @@ fn prepare_scoped_before_raw_copy_reduction(id:String,source_version:String,logi
   let placement=Placement{parent_id:hash(b"parent"),temperature:1};
   let old=SealWitness::default();let current=SealWitness::default();
   for (domain,desired,encrypted,key_version,plain,expected_format) in cases{
+   let content=prepare_scoped_at_level(hash(b"item"),None,1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,desired,encrypted,key_version,plain,&SealWitness::default(),6)?;
+   assert_eq!(content.identity.source_version,hash(plain));
+   assert_eq!(content.identity.plain_digest,content.identity.source_version);
    let expected=prepare_scoped_before_raw_copy_reduction(hash(b"item"),hash(b"source"),1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,desired,encrypted,key_version,plain,&old)?;
    let actual=prepare_scoped(hash(b"item"),hash(b"source"),1,2,hash(b"binding"),hash(b"directory"),placement.clone(),domain,desired,encrypted,key_version,plain,&current)?;
    assert_eq!(actual.identity,expected.identity);assert_eq!(actual.identity.format,expected_format);
@@ -271,11 +278,17 @@ fn record_key(id:&str,domain:Domain)->String{format!("{}:{id}",match domain{Doma
 /// Decode and authenticate a single Data pack record from its verified raw range slice
 /// without reading other records or the pack footer.
 pub fn decode_verified_data_record_range(entry:&Entry,pack:&PackInfo,stored_range:&[u8],codec:&impl RecordCodec)->Result<Vec<u8>>{
+ ensure!(stored_range.len()<=MAX_RECORD+MIB,"stored range exceeds record limit");
+ decode_data_record_with_range_digest(entry,pack,stored_range,&hash(stored_range),codec)
+}
+/// Only for the actual range and its matching verified HTTP receipt. Never
+/// substitute a digest from the manifest for an observation of the bytes.
+pub(crate) fn decode_data_record_with_range_digest(entry:&Entry,pack:&PackInfo,stored_range:&[u8],observed_digest:&str,codec:&impl RecordCodec)->Result<Vec<u8>>{
  ensure!(opaque(&entry.pack_id)&&pack.id==entry.pack_id&&pack.domain==Domain::Data&&entry.identity.domain==Domain::Data&&pack.class.matches(&entry.identity,&entry.placement),"record/pack identity mismatch");
  ensure!(entry.stored_len>0&&entry.stored_len<=MAX_RECORD as u64+MIB as u64&&entry.offset.checked_add(entry.stored_len).is_some_and(|end|end<=pack.payload_len&&pack.payload_len<pack.len),"invalid range");
  ensure!(entry.identity.plain_len<=MAX_RECORD as u64,"invalid recorded logical size");
  ensure!(!entry.identity.encrypted||entry.identity.key_version.is_some_and(|v|v!=0&&codec.authenticated(Domain::Data,v)),"missing record key");
- ensure!(stored_range.len() as u64==entry.stored_len&&hash(stored_range)==entry.stored_digest,"stored range integrity failed");
+ ensure!(stored_range.len() as u64==entry.stored_len&&observed_digest==entry.stored_digest,"stored range integrity failed");
  ensure!(stored_range.first()==Some(&1),"unsupported pack record envelope");
  let compressed=codec.open(&entry.identity,&stored_range[1..])?;
  if entry.identity.format==Format::Raw{

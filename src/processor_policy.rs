@@ -44,6 +44,17 @@ impl std::error::Error for Error{}
 pub type Result<T>=std::result::Result<T,Error>;
 fn normalize(p:&str)->Result<String>{if !valid_path(p){return Err(Error::Invalid)}let v=p.to_lowercase();if !valid_path(&v){return Err(Error::Invalid)}Ok(v)}
 fn below(root:&str,p:&str)->bool{root==p||p.strip_prefix(root).is_some_and(|r|r.starts_with('/'))}
+impl Rule {
+ /// Inputs must already be normalized with the policy's existing logical path rules.
+ /// A directory rule applies to itself and descendants, never a sibling sharing
+ /// the same string prefix. A file rule is exact and never applies to a directory.
+ fn applies_to(&self, path: &str, directory: bool) -> bool {
+  match self.kind {
+   Kind::Directory => below(&self.path, path),
+   Kind::File => !directory && self.path == path,
+  }
+ }
+}
 impl Policy{
  pub fn revision(&self)->u64{self.revision}
  pub fn binding(&self)->&Binding{&self.binding}
@@ -55,13 +66,17 @@ impl Policy{
  pub(crate) fn for_initial_direct_processor_catalog(mut self)->Result<Self>{if self.revision!=0{return Err(Error::Conflict)}self.revision=1;self.checked()}
  pub fn compression_level(&self, path:&str, directory:bool)->u8 {
   let path=path.to_lowercase();
-  let mode=self.rules.iter().rev().find_map(|r|match r.kind {
-   Kind::Directory if below(&r.path,&path)=>r.patch.compress,
-   Kind::File if !directory&&r.path==path=>r.patch.compress,
-   _=>None,
-  }).unwrap_or(self.default.compress);
+  // Reverse normalized rule order finds the nearest explicit algorithm. A
+  // narrower rule that changes only another field does not erase inheritance.
+  let mode=self.rules.iter().rev()
+   .filter(|r|r.applies_to(&path,directory))
+   .find_map(|r|r.patch.compress)
+   .unwrap_or(self.default.compress);
   self.levels.resolve_for_mode(&path,directory,mode.mode())
  }
+ // An encoder-strength-only edit affects future writes but does not invalidate
+ // already proven write recipes. Never extend this exception to changes in
+ // compression algorithm, naming, encryption, packing or path scope.
  pub(crate) fn compatible_write_revision(&self, recorded:u64)->u64 {
   if self.level_only_since.is_some_and(|first| (first..=self.revision).contains(&recorded)) {
    recorded
@@ -80,6 +95,8 @@ impl Policy{
   }
   // Multiple distinct kinds for one exact logical path are not trusted metadata.
   let mut paths=BTreeSet::new();for r in &self.rules{if !paths.insert(r.path.clone()){return Err(Error::Conflict)}}
+  // A strict ancestor is always shorter than its descendant. Sorting here is
+  // part of the stable persisted policy/digest, not merely an optimization.
   self.rules.sort_by_key(|r|(r.path.len(),r.path.clone(),r.kind));
   if self.levels.default!=0&&!valid_compression_level(self.default.compress.mode(),self.levels.default.into()){return Err(Error::Invalid)}
   // Check explicit strengths against the nearest algorithm override, including
@@ -105,7 +122,12 @@ impl Policy{
  pub fn resolve(&self,b:&Binding,p:&str,authorized:bool,key_ready:bool)->Result<Effective>{
   if b!=&self.binding||!authorized{return Err(Error::WrongRoot)}
   let p=normalize(p)?;let mut e=self.default;
-  for r in &self.rules{if match r.kind{Kind::Directory=>below(&r.path,&p),Kind::File=>r.path==p}{r.patch.apply(&mut e)}}
+  // The public resolve operation describes a file. Apply each matching rule
+  // broad-to-specific and independently per field; a child content-crypt
+  // override, for example, must not reset compression or pack inherited earlier.
+  for r in &self.rules {
+   if r.applies_to(&p,false) { r.patch.apply(&mut e); }
+  }
   if (e.content_crypt||e.name!=NameMode::Plain||e.self_preview)&&!key_ready{return Err(Error::MissingKey)}
   Ok(e)
  }
@@ -288,6 +310,18 @@ fn policy()->Policy{
  Rule{kind:Kind::Directory,path:"Data/Public".into(),patch:Patch{content_crypt:Some(false),..Patch::default()}},
  Rule{kind:Kind::File,path:"Data/Public/secret.txt".into(),patch:Patch{name:Some(NameMode::StandardBase64),pack:Some(false),..Patch::default()}}
  ]}.checked().unwrap()
+}
+#[test]
+fn shared_rule_applicability_respects_path_boundaries_and_file_kind() {
+ let directory = Rule { kind: Kind::Directory, path: "data".into(), patch: Patch::default() };
+ let file = Rule { kind: Kind::File, path: "data/file.txt".into(), patch: Patch::default() };
+ assert!(directory.applies_to("data", true));
+ assert!(directory.applies_to("data/file.txt", false));
+ assert!(!directory.applies_to("database/file.txt", false));
+ assert!(!directory.applies_to("data2", true));
+ assert!(file.applies_to("data/file.txt", false));
+ assert!(!file.applies_to("data/file.txt", true));
+ assert!(!file.applies_to("data/file.txt/child", false));
 }
 #[test]fn inheritance_and_independent_crypt_and_authorized_root(){
  let p=policy();let b=binding();let e=p.resolve(&b,"data/inside.txt",true,true).unwrap();assert!(e.content_crypt);assert_eq!(e.name,NameMode::Plain);assert_eq!(e.compress,Compression::Zstd);assert!(e.pack);

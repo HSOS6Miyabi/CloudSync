@@ -2,9 +2,10 @@
 # Plan is inert; Run holds before any host inspection, Add-Type, child, registration,
 # UIA, registry or window action unless imported by the authorized owned controller.
 param([ValidateSet('Plan','Run','PureSelfTest')][string]$Mode='Plan')
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $Pins=$null
-$ObserverBlob='56f9f209c40cdc6bc55e00795e598d30d2f48c45'
+$ObserverBlob='2bd31b5416b5a55baf5607cb1cfb093bf89fe1bb'
 $ExpectedIds=@('1','3','4','5','6')
 $ExpectedValues=@(
  'Included in sync scope / 已纳入同步范围',
@@ -473,7 +474,7 @@ function Save-WideOwnedView($Window,$Owner,[int]$View,[int]$Size,[scriptblock]$V
    }finally{$crop.Dispose()}
   }finally{$bitmap.Dispose()}
   Assert-WideNonblankPng $CellCrop
-  $cellReceipt=[ordered]@{name=[IO.Path]::GetFileName($CellCrop);sha=(Get-FileHash -LiteralPath $CellCrop).Hash;
+  $cellReceipt=[ordered]@{name=[IO.Path]::GetFileName($CellCrop);sha=(Get-InstallerBlake3 -Path $CellCrop);
      bytes=(Get-Item -LiteralPath $CellCrop).Length;width=($right-$left);height=($bottom-$top);
      cropInRow=[ordered]@{left=$left;top=$top;width=($right-$left);height=($bottom-$top)};
      source='same-row-frame';manualGlyphReviewRequired=$true}

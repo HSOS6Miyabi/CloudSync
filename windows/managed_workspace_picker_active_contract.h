@@ -5,8 +5,8 @@
 namespace managed_workspace_picker::active {
 struct Selection {bool all{};std::vector<std::wstring> roots;bool operator==(Selection const&)const=default;};
 struct Status {std::uint64_t revision{};std::optional<std::wstring> recordDigest;std::optional<Selection> selection;bool uncertain{},ordinaryHeld{},committed{};};
-struct Draft {Context context;Selection selection;std::string raw,sha;std::optional<proof::ProofRequest> issued;};
-struct Review {Draft draft;Status prior;PresenceCounts files,directories;std::wstring reviewSha;bool typedDirsReady{};};
+struct Draft {Context context;Selection selection;std::string raw;std::shared_ptr<const proof::SubmittedBody> body;std::optional<proof::ProofRequest> issued;};
+struct Review {Draft draft;Status prior;PresenceCounts files,directories;std::wstring reviewBlake3;bool typedDirsReady{};};
 struct BatchRequest {Status prior;std::uint64_t generation{};};
 enum class BatchStatus {CompleteFreshOnly,HeldAttemptOrDrift,HeldFinalObservation};
 struct BatchItem {std::wstring display,canonical;bool operator==(BatchItem const&)const=default;};
@@ -37,23 +37,23 @@ inline std::optional<Selection> parse_selection(wire::Json const& j){
 }
 inline std::optional<Draft> selected_draft(proof::ProofRequest const& request){
     if(!proof::json::exact_submitted_draft(request)||!request.context||request.expectedRoots.empty())return std::nullopt;
-    Draft d{*request.context,{false,request.expectedRoots},request.stdinJson,request.submittedSha256,request};return selection_valid(d.selection)?std::optional<Draft>(std::move(d)):std::nullopt;
+    Draft d{*request.context,{false,request.expectedRoots},request.stdinJson,request.body,request};return selection_valid(d.selection)?std::optional<Draft>(std::move(d)):std::nullopt;
 }
 inline std::optional<Draft> restore_draft(Context const& context){
     try{if(!valid(context))return std::nullopt;wire::Json selection;selection.Insert(L"mode",wire::Value::CreateStringValue(L"all"));wire::Json j;j.Insert(L"context",wire::encode_context(context));j.Insert(L"selection",selection);
-        auto raw=winrt::to_string(j.Stringify());auto hash=proof::sha256(raw);if(!hash)return std::nullopt;return Draft{context,{true,{}},std::move(raw),std::move(*hash),std::nullopt};
+        auto raw=winrt::to_string(j.Stringify());auto body=proof::submitted_body(raw);if(!body)return std::nullopt;return Draft{context,{true,{}},std::move(raw),std::move(body),std::nullopt};
     }catch(...){return std::nullopt;}
 }
 inline bool draft_valid(Draft const& d){
-    if(!valid(d.context)||!selection_valid(d.selection)||d.raw.empty()||d.raw.size()>max_input)return false;auto hash=proof::sha256(d.raw);if(!hash||*hash!=d.sha)return false;
+    if(!valid(d.context)||!selection_valid(d.selection)||d.raw.empty()||d.raw.size()>max_input||!d.body||d.body->raw!=d.raw)return false;
     try{auto j=wire::Json::Parse(winrt::to_hstring(d.raw));wire::fields(j,2);if(wire::parse_context(j.GetNamedObject(L"context"))!=d.context)return false;
         auto selection=j.GetNamedObject(L"selection");if(d.selection.all){wire::fields(selection,1);return !d.issued&&selection.GetNamedString(L"mode")==L"all";}
         // Bind exact raw bytes and canonical roots to the original issued
         // proof request; a copied/mutated draft cannot substitute either.
-        return d.issued&&proof::json::exact_submitted_draft(*d.issued)&&d.issued->context==d.context&&d.issued->expectedRoots==d.selection.roots&&d.issued->stdinJson==d.raw&&d.issued->submittedSha256==d.sha;
+        return d.issued&&proof::json::exact_submitted_draft(*d.issued)&&d.issued->context==d.context&&d.issued->expectedRoots==d.selection.roots&&d.issued->stdinJson==d.raw&&d.issued->body==d.body;
     }catch(...){return false;}
 }
-inline bool review_valid(Review const& r){return draft_valid(r.draft)&&status_valid(r.prior)&&!r.prior.uncertain&&!r.prior.committed&&digest(r.reviewSha)&&counts_valid(r.files,true)&&counts_valid(r.directories,false)&&(!r.draft.selection.all||(r.prior.revision>0&&r.prior.selection&&!r.prior.selection->all));}
+inline bool review_valid(Review const& r){return draft_valid(r.draft)&&status_valid(r.prior)&&!r.prior.uncertain&&!r.prior.committed&&digest(r.reviewBlake3)&&counts_valid(r.files,true)&&counts_valid(r.directories,false)&&(!r.draft.selection.all||(r.prior.revision>0&&r.prior.selection&&!r.prior.selection->all));}
 inline bool request_valid(Request const& r){
     if(r.operation==Operation::Status)return !r.draft&&!r.review&&!r.batch;
     if(r.operation==Operation::Review)return r.draft&&draft_valid(*r.draft)&&!r.review&&!r.batch;
@@ -64,8 +64,8 @@ inline std::string_view input(Request const& r){if(r.draft)return r.draft->raw;i
 inline std::optional<std::vector<std::wstring>> arguments(Request const& r){
     if(!request_valid(r))return std::nullopt;if(r.operation==Operation::Status)return std::vector<std::wstring>{L"workspace-selection-active-status"};if(r.operation==Operation::Review)return std::vector<std::wstring>{L"workspace-selection-active-review"};
     if(r.operation==Operation::Batch)return std::vector<std::wstring>{L"selected-sync-fresh-batch",L"--expected-revision",std::to_wstring(r.batch->prior.revision),L"--expected-generation",std::to_wstring(r.batch->generation),L"--execute"};
-    auto const& review=*r.review;std::wstring rawSha(review.draft.sha.begin(),review.draft.sha.end());
-    std::vector<std::wstring> args{L"workspace-selection-active-confirm",L"--expected-revision",std::to_wstring(review.prior.revision),L"--submitted-sha256",rawSha,L"--review-sha256",review.reviewSha};
+    auto const& review=*r.review;std::wstring rawBlake3(review.draft.body->digest.begin(),review.draft.body->digest.end());
+    std::vector<std::wstring> args{L"workspace-selection-active-confirm",L"--expected-revision",std::to_wstring(review.prior.revision),L"--submitted-blake3",rawBlake3,L"--review-blake3",review.reviewBlake3};
     if(review.draft.selection.all)args.push_back(L"--restore-all");args.push_back(L"--execute");return args;
 }
 inline bool accept(Request const& r,TransportReceipt const& x){return request_valid(r)&&r.operation!=Operation::Batch&&x.exactOwnChild&&x.naturalTerminal&&!x.forced&&x.stdinEof&&x.stdoutEof&&x.stderrEof&&x.stdinBytes==input(r).size()&&x.stdoutBytes>0&&x.stdoutBytes<=max_output&&x.stderrBytes==0&&x.exitCode==0;}
@@ -135,8 +135,8 @@ inline std::optional<Review> parse_review(std::string_view raw,Request const& r,
         auto prior=parse_status(j.GetNamedObject(L"active"),false);if(!prior)return std::nullopt;
         auto p=j.GetNamedObject(L"preview");wire::fields(p,6);if(p.GetNamedBoolean(L"selection_commit")||p.GetNamedBoolean(L"synced_or_deleted")||wire::parse_context(p.GetNamedObject(L"context"))!=r.draft->context)return std::nullopt;
         auto selection=parse_selection(p.GetNamedObject(L"selection"));if(!selection||*selection!=r.draft->selection)return std::nullopt;
-        auto proof=j.GetNamedObject(L"receipt");wire::fields(proof,6);if(wire::parse_context(proof.GetNamedObject(L"context"))!=r.draft->context||wire::number(proof,L"active_revision",4096)!=prior->revision||nullable_digest(proof,L"prior_digest")!=prior->recordDigest||winrt::to_string(proof.GetNamedString(L"submitted_sha256"))!=r.draft->sha||proof.GetNamedString(L"intent")!=(r.draft->selection.all?L"restore_all":L"activate_selected"))return std::nullopt;
-        Review result{*r.draft,*prior,wire::parse_presence(p.GetNamedObject(L"files")),wire::parse_presence(p.GetNamedObject(L"explicit_directories")),wire::string(proof,L"review_sha256",64),j.GetNamedBoolean(L"initial_typed_dirs_ready")};
+        auto proof=j.GetNamedObject(L"receipt");wire::fields(proof,6);if(wire::parse_context(proof.GetNamedObject(L"context"))!=r.draft->context||wire::number(proof,L"active_revision",4096)!=prior->revision||nullable_digest(proof,L"prior_digest")!=prior->recordDigest||winrt::to_string(proof.GetNamedString(L"submitted_blake3"))!=r.draft->body->digest||proof.GetNamedString(L"intent")!=(r.draft->selection.all?L"restore_all":L"activate_selected"))return std::nullopt;
+        Review result{*r.draft,*prior,wire::parse_presence(p.GetNamedObject(L"files")),wire::parse_presence(p.GetNamedObject(L"explicit_directories")),wire::string(proof,L"review_blake3",64),j.GetNamedBoolean(L"initial_typed_dirs_ready")};
         return review_valid(result)?std::optional<Review>(std::move(result)):std::nullopt;
     }catch(...){return std::nullopt;}
 }

@@ -35,9 +35,44 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_STAGING_BACKUP_FILES: usize = 5;
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_backup_tag() -> String {
+    let ts = unix_secs();
+    let pid = std::process::id();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{ts}-{pid}-{seq}")
+}
+
+fn write_verified_unique_backup(dest: &Path, raw_bytes: &[u8]) -> Result<()> {
+    use std::io::Read;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .with_context(|| format!("create backup {}", dest.display()))?;
+    f.write_all(raw_bytes)
+        .with_context(|| format!("write backup {}", dest.display()))?;
+    f.sync_all()
+        .with_context(|| format!("sync backup {}", dest.display()))?;
+    drop(f);
+    let mut check = Vec::with_capacity(raw_bytes.len());
+    fs::File::open(dest)
+        .with_context(|| format!("reopen backup {}", dest.display()))?
+        .take((raw_bytes.len() as u64).saturating_add(1))
+        .read_to_end(&mut check)
+        .with_context(|| format!("read back backup {}", dest.display()))?;
+    anyhow::ensure!(
+        check.as_slice() == raw_bytes,
+        "backup readback mismatch for {}",
+        dest.display()
+    );
+    Ok(())
+}
 
 fn unix_secs() -> u64 {
     SystemTime::now()
@@ -59,7 +94,14 @@ pub struct ConfigRepair {
 fn onedrive_json_crypt_marker(mut reader: impl std::io::Read) -> std::io::Result<bool> {
     const CHUNK: usize = 64 * 1024;
     const OVERLAP: usize = 64;
-    let mut buf = [0u8; CHUNK + OVERLAP];
+    let codec = memchr::memmem::Finder::new(b"\"stored_codec\":\"");
+    let spaced = memchr::memmem::Finder::new(b"\"stored_codec\": \"");
+    let crypt = memchr::memmem::Finder::new(b"crypt\"");
+    let combined = memchr::memmem::Finder::new(b"+crypt");
+    #[repr(align(64))]
+    struct SearchWindow([u8; CHUNK + OVERLAP]);
+    let mut storage = SearchWindow([0; CHUNK + OVERLAP]);
+    let buf = &mut storage.0;
     let mut tail = 0;
     loop {
         let n = reader.read(&mut buf[tail..tail + CHUNK])?;
@@ -67,9 +109,8 @@ fn onedrive_json_crypt_marker(mut reader: impl std::io::Read) -> std::io::Result
             return Ok(false);
         }
         let window = &buf[..tail + n];
-        let contains = |needle: &[u8]| window.windows(needle.len()).any(|bytes| bytes == needle);
-        if (contains(b"\"stored_codec\":\"") || contains(b"\"stored_codec\": \""))
-            && (contains(b"crypt\"") || contains(b"+crypt"))
+        if (codec.find(window).is_some() || spaced.find(window).is_some())
+            && (crypt.find(window).is_some() || combined.find(window).is_some())
         {
             return Ok(true);
         }
@@ -278,15 +319,19 @@ pub fn save_last_known_good_config(state_dir: &Path, config: &Config) {
     }
 }
 
-fn backup_storage_config(storage_path: &Path, state_dir: Option<&Path>, raw_bytes: &[u8]) {
-    let ts = unix_secs();
+fn backup_storage_config(
+    storage_path: &Path,
+    state_dir: Option<&Path>,
+    raw_bytes: &[u8],
+) -> Result<PathBuf> {
+    let tag = unique_backup_tag();
     let backup_path = if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
-        prune_old_backups(dir);
-        dir.join(format!("repaired-config-backup-{ts}.json"))
+        dir.join(format!("repaired-config-backup-{tag}.json"))
     } else {
-        storage_path.with_extension(format!("json.bak-{ts}"))
+        storage_path.with_extension(format!("json.bak-{tag}"))
     };
-    let _ = fs::write(&backup_path, raw_bytes);
+    write_verified_unique_backup(&backup_path, raw_bytes)?;
+    Ok(backup_path)
 }
 
 fn prune_old_backups(state_dir: &Path) {
@@ -355,9 +400,13 @@ pub fn auto_repair_storage_config(
 pub fn auto_repair_storage_config_inner(
     storage_path: &Path,
     state_dir: Option<&Path>,
-    config: &mut Config,
+    caller_config: &mut Config,
     persist: bool,
 ) -> Result<Vec<ConfigRepair>> {
+    // Work on an isolated candidate clone so a failed backup, write, or
+    // strict readback never leaves the caller with mutated in-memory state.
+    let mut candidate = caller_config.clone();
+    let config = &mut candidate;
     let mut repairs = Vec::new();
     let has_encrypted = workspace_has_encrypted_files(state_dir);
 
@@ -463,17 +512,17 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
-    // 3. `transform_compress_level`: clamp to valid range per codec (gzip 1..=9, zstd 1..=22).
+    // 3. `transform_compress_level`: clamp to valid range per codec (zstd 1..=22, gzip/off 1..=9).
     if let Some(raw) = config.options.get("transform_compress_level").cloned() {
         let algo = config
             .options
             .get("transform_compress")
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_default();
-        let (min_lvl, max_lvl, fallback) = if algo == "gzip" {
-            (1i64, 9i64, 6i64)
-        } else {
+        let (min_lvl, max_lvl, fallback) = if algo == "zstd" {
             (1i64, 22i64, 3i64)
+        } else {
+            (1i64, 9i64, 6i64)
         };
         let fixed = match raw.trim().parse::<i64>() {
             Ok(v) if (min_lvl..=max_lvl).contains(&v) => {
@@ -1023,11 +1072,32 @@ pub fn auto_repair_storage_config_inner(
 
     if !repairs.is_empty() {
         if persist && storage_path.exists() {
-            if let Ok(raw_bytes) = fs::read(storage_path) {
-                backup_storage_config(storage_path, state_dir, &raw_bytes);
+            use std::io::Read;
+            let mut raw_bytes = Vec::new();
+            fs::File::open(storage_path)
+                .with_context(|| format!("open original config for backup: {}", storage_path.display()))?
+                .take(1024 * 1024 + 1)
+                .read_to_end(&mut raw_bytes)
+                .with_context(|| format!("read original config for backup: {}", storage_path.display()))?;
+            anyhow::ensure!(
+                raw_bytes.len() <= 1024 * 1024,
+                "original storage config exceeds 1 MiB backup limit"
+            );
+            let _backup = backup_storage_config(storage_path, state_dir, &raw_bytes)?;
+            write_config_atomic(storage_path, &candidate)?;
+            let reread = Config::read(storage_path)
+                .with_context(|| format!("verify repaired config readback: {}", storage_path.display()))?;
+            anyhow::ensure!(
+                reread.backend == candidate.backend
+                    && reread.options == candidate.options
+                    && reread.credentials == candidate.credentials,
+                "repaired storage config readback differs from candidate"
+            );
+            if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
+                prune_old_backups(dir);
             }
-            write_config_atomic(storage_path, config)?;
         }
+        *caller_config = candidate;
         let fields = repairs
             .iter()
             .map(|r| format!("{}={}", r.field, r.action))
@@ -1036,7 +1106,7 @@ pub fn auto_repair_storage_config_inner(
         eprintln!(
             "CloudSync auto-repaired {} configuration option(s) ({}): {}",
             repairs.len(),
-            config.backend,
+            caller_config.backend,
             fields
         );
         sync_protocol::emit_auto_repair("config-options", "repaired", true, &fields);
@@ -1714,15 +1784,29 @@ impl AutoRepair {
 /// auto-login capable startup repair path (e.g., WPS with saved auto-login
 /// credentials or OneDrive with a configured `refresh_token`).
 pub fn backup_and_remove_stale_file(path: &Path, state_dir: Option<&Path>, label: &str) -> bool {
+    use std::io::Read;
     if !path.is_file() {
         return false;
     }
-    let backup = if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
-        dir.join(format!("{label}.bak-{}", unix_secs()))
-    } else {
-        path.with_extension(format!("bak-{}", unix_secs()))
+    let mut raw = Vec::new();
+    let Ok(f) = fs::File::open(path) else {
+        return false;
     };
-    let _ = fs::copy(path, &backup);
+    if f.take(16 * 1024 * 1024 + 1).read_to_end(&mut raw).is_err()
+        || raw.len() > 16 * 1024 * 1024
+    {
+        return false;
+    }
+    let tag = unique_backup_tag();
+    let backup = if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
+        dir.join(format!("{label}.bak-{tag}"))
+    } else {
+        path.with_extension(format!("bak-{tag}"))
+    };
+    // Refuse removing the stale file unless the unique backup is synced and verified.
+    if write_verified_unique_backup(&backup, &raw).is_err() {
+        return false;
+    }
     fs::remove_file(path).is_ok()
 }
 
@@ -1920,6 +2004,22 @@ mod tests {
         let r = auto_repair_storage_config_inner(&storage, None, &mut z, false).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(z.options["transform_compress_level"], "22");
+
+        // Disabled/removed `transform_compress` must clamp to 1..=9 (matching
+        // sdk/rust/src/transform.rs::max_compression_level(Off | Gzip)).
+        let mut off = cfg(
+            "wps",
+            &[("transform_compress", "off"), ("transform_compress_level", "99")],
+        );
+        let r = auto_repair_storage_config_inner(&storage, None, &mut off, false).unwrap();
+        assert_eq!(r.len(), 2);
+        assert!(!off.options.contains_key("transform_compress"));
+        assert_eq!(off.options["transform_compress_level"], "9");
+
+        let mut omitted = cfg("wps", &[("transform_compress_level", "99")]);
+        let r = auto_repair_storage_config_inner(&storage, None, &mut omitted, false).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(omitted.options["transform_compress_level"], "9");
     }
 
     #[test]
@@ -2120,5 +2220,56 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn backup_is_unique_same_second_and_verified_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage.json");
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let b1 = backup_storage_config(&storage, Some(&state), b"first").unwrap();
+        let b2 = backup_storage_config(&storage, Some(&state), b"second").unwrap();
+        assert_ne!(b1, b2, "same-second backups must use unique names");
+        assert_eq!(fs::read(&b1).unwrap(), b"first");
+        assert_eq!(fs::read(&b2).unwrap(), b"second");
+
+        // backup_and_remove_stale_file writes a verified backup before deleting.
+        let stale = dir.path().join("wps-session.json");
+        fs::write(&stale, b"session-bytes").unwrap();
+        assert!(backup_and_remove_stale_file(&stale, Some(&state), "wps-session"));
+        assert!(!stale.exists());
+        let saved = fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("wps-session.bak-"))
+            .expect("verified backup must exist");
+        assert_eq!(fs::read(saved.path()).unwrap(), b"session-bytes");
+
+        // Candidate-first repair: persist + strict readback updates caller config.
+        let mut cfg = Config {
+            backend: "s3".into(),
+            options: BTreeMap::from([
+                ("check_seconds".into(), "1".into()),
+                ("bucket".into(), "my-bucket".into()),
+            ]),
+            credentials: BTreeMap::new(),
+        };
+        fs::write(&storage, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let before = cfg.clone();
+        // Force unreadable original by removing permission/replacing path in a separate temp test:
+        // verify dry-run does not touch disk, and real persist verifies readback.
+        let dry = auto_repair_storage_config_inner(&storage, Some(&state), &mut cfg, false).unwrap();
+        assert!(!dry.is_empty());
+        assert_eq!(cfg.options["check_seconds"], "10");
+        assert_ne!(before.options["check_seconds"], cfg.options["check_seconds"]);
+        let on_disk_before = Config::read(&storage).unwrap();
+        assert_eq!(on_disk_before.options["check_seconds"], "1");
+
+        let mut cfg2 = on_disk_before;
+        let persisted = auto_repair_storage_config(&storage, Some(&state), &mut cfg2).unwrap();
+        assert!(!persisted.is_empty());
+        assert_eq!(cfg2.options["check_seconds"], "10");
+        assert_eq!(Config::read(&storage).unwrap().options["check_seconds"], "10");
     }
 }

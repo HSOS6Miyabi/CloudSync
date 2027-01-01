@@ -90,7 +90,7 @@ impl ReadonlyS3ProcessorGrant{
             &&proof.receipt_digest()==digest(group.receipt_raw())&&proof.verified_sources()==held_group.sources().len(),"projection proof mismatch");
         let mut rows=proof.sources().iter().filter(|r|r.logical_id==source.logical_id());
         let row=rows.next().context("projection selected proof row absent")?;ensure!(rows.next().is_none(),"projection duplicate proof row");
-        let local=source.digests()?;ensure!(row.bytes==local.bytes&&row.blake3==local.blake3&&row.sha256==local.sha256&&row.md5==local.md5&&row.sha1==local.sha1,"projection selected digest mismatch");
+        let local=source.digests()?;ensure!(row.bytes==local.bytes&&row.blake3==local.blake3,"projection selected digest mismatch");
         let recheck=||->Result<()>{
             self.verify_local()?;held.verify()?;session.verify()?;
             let store=self.anchor.verify_current_anchor()?;

@@ -116,18 +116,18 @@ pub(super) fn verify_upload(
     parent: i64,
     name: &str,
     data: &[u8],
+    hash: &str,
     (id, version): (i64, i64),
 ) -> Result<()> {
-    use sha2::Digest;
+    use protocol_digest::Digest;
     ensure!(
         data.len() as u64 == SIZE && id > 0 && version > 0,
         "large object"
     );
-    let sha1 = format!("{:x}", sha1::Sha1::digest(data));
-    let sha256 = format!("{:x}", sha2::Sha256::digest(data));
-    let key = serde_json::to_vec(&json!([group, parent, name, SIZE, sha1, sha256]))?;
+    let sha1 = ::hex::encode(protocol_digest::Sha1::digest(data));
+    let key = serde_json::to_vec(&json!([group, parent, name, SIZE, sha1, hash]))?;
     let receipt = state.join(format!(
-        "wps-block-session-{}.json",
+        "wps-block-session-b3-{}.json",
         blake3::hash(&key).to_hex()
     ));
     let meta = ordinary_file_metadata(&receipt)?;
@@ -137,7 +137,7 @@ pub(super) fn verify_upload(
     );
     journal(
         &receipt,
-        json!({"group_id":group,"parent_id":parent,"name":name,"size":SIZE,"sha1":sha1,"sha256":sha256}),
+        json!({"group_id":group,"parent_id":parent,"name":name,"size":SIZE,"sha1":sha1,"blake3":hash}),
         id,
         version,
     )?;

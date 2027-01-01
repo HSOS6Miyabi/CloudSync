@@ -262,11 +262,11 @@ impl TrustedNativeWorkerProvision for ItemLease<'_> {
 mod windows_qualified_host {
     use super::*;
     use crate::managed_local_security as security;
-    use sha2::{Digest, Sha256};
+    use crate::preview_pack::worker_blake3_exact;
     use std::{
         ffi::{c_void, OsStr},
         fs::{self, File},
-        io::{Read, Seek, SeekFrom, Write},
+        io::{Read, Write},
         os::windows::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
@@ -474,27 +474,6 @@ mod windows_qualified_host {
         out[8..].copy_from_slice(&id.FileId.Identifier);
         Ok(out)
     }
-    fn sha256_exact(file: &File, expected_len: u64) -> Result<[u8; 32]> {
-        let mut reader = file;
-        reader.seek(SeekFrom::Start(0))?;
-        ensure!(
-            reader.metadata()?.len() == expected_len && expected_len > 0,
-            "native worker file length mismatch"
-        );
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 65536];
-        let mut total = 0u64;
-        while total < expected_len {
-            let step = (expected_len - total).min(buf.len() as u64) as usize;
-            let n = reader.read(&mut buf[..step])?;
-            ensure!(n > 0, "unexpected EOF reading native worker");
-            hasher.update(&buf[..n]);
-            total += n as u64;
-        }
-        let mut extra = [0u8; 1];
-        ensure!(reader.read(&mut extra)? == 0, "native worker grew during digest");
-        Ok(hasher.finalize().into())
-    }
     fn verify_qualified_install_acl(file: &File, approved_sid: &[u8]) -> Result<()> {
         let _ = security::acl_fingerprint_handle(file)?;
         ensure!((16..=68).contains(&approved_sid.len()), "approved SID length invalid");
@@ -663,7 +642,7 @@ mod windows_qualified_host {
         let identity = file_id_24(&observed)?;
         let len = observed.metadata()?.len();
         ensure!(len > 0 && len <= 128 * 1024 * 1024, "machine worker file size out of range");
-        let digest = hex_lower(&sha256_exact(&observed, len)?);
+        let digest = hex_lower(&worker_blake3_exact(&observed, len)?);
         let mut locked: HANDLE = null_mut();
         let hr = unsafe { cs_lock_verified_update(wide_nul(desktop.as_os_str()).as_ptr(),
             wide_nul(path.as_os_str()).as_ptr(), digest.as_ptr(), &mut locked) };
@@ -671,7 +650,7 @@ mod windows_qualified_host {
         let worker = unsafe { File::from_raw_handle(locked as _) };
         ensure!(file_id_24(&worker)? == identity && file_id_24(&open(&path)?)? == identity
             && file_id_24(&open(&desktop)?)? == desktop_identity
-            && hex_lower(&sha256_exact(&worker, len)?) == digest, "machine package observation changed");
+            && hex_lower(&worker_blake3_exact(&worker, len)?) == digest, "machine package observation changed");
         Ok((MachineWorkerStatus::SignedPresent, Some(SignedMachineWorker {
             path, digest, _admission: admission, _desktop: desktop_file, _worker: worker,
         })))
@@ -741,10 +720,10 @@ mod windows_qualified_host {
             verify_qualified_install_acl(&exe_file, &approved_sid)?;
             let exe_len = exe_file.metadata()?.len();
             let exe_id = file_id_24(&exe_file)?;
-            let sha = sha256_exact(&exe_file, exe_len)?;
+            let executable_blake3 = worker_blake3_exact(&exe_file, exe_len)?;
             ensure!(
-                hex_lower(&sha) == grant.package_digest,
-                "worker SHA-256 does not match approved grant package_digest"
+                hex_lower(&executable_blake3) == grant.package_digest,
+                "worker BLAKE3 does not match approved grant package_digest"
             );
             let reference = NativeWorkerInstallReference {
                 owner_incarnation: owner_incarnation.into(),
@@ -757,7 +736,7 @@ mod windows_qualified_host {
                 install_root_identity: root_identity,
                 executable_id: exe_id,
                 executable_len: exe_len,
-                sha256: sha,
+                executable_blake3,
                 approved_sid,
                 deadline_ms: budgets.deadline_ms,
                 memory_limit: budgets.memory_limit,
@@ -820,8 +799,8 @@ mod windows_qualified_host {
             ensure!(
                 exe_path.canonicalize()? == exe_path
                     && file_id_24(&file)? == self.reference.executable_id
-                    && sha256_exact(&file, self.reference.executable_len)?
-                        == self.reference.sha256,
+                    && worker_blake3_exact(&file, self.reference.executable_len)?
+                        == self.reference.executable_blake3,
                 "qualified worker executable changed"
             );
             Ok(file)
@@ -877,7 +856,7 @@ mod windows_qualified_host {
             let executable = self.open_verified_executable().ok()?;
             Some(OwnerNativeWorkerInstall {
                 executable,
-                sha256: r.sha256,
+                executable_blake3: r.executable_blake3,
                 executable_len: r.executable_len,
                 approved_sid: r.approved_sid,
                 deadline_ms: r.deadline_ms,
@@ -991,7 +970,7 @@ mod windows_qualified_host {
                 worker_bytes.len() as u64 == src_len,
                 "worker source executable read incomplete"
             );
-            let package_digest = hex_lower(&Sha256::digest(&worker_bytes));
+            let package_digest = blake3::hash(&worker_bytes).to_hex().to_string();
             let name_w = wide_nul(OsStr::new(profile_name));
             let display_w = wide_nul(OsStr::new("CloudSync Resident Preview Worker"));
             let desc_w = wide_nul(OsStr::new(

@@ -2,6 +2,11 @@
 // Search scope is advisory to Explorer hydration display, never a sync prerequisite.
 // Included after the shell lifecycle qualification helpers.
 namespace {
+// Persisted states are an ownership journal, not a request queue.
+// pending is created durably before AddDefaultScopeRule/SaveAll;
+// only exact readback promotes it to owned. Ambiguous pending is never
+// replayed. detach_pending arms cleanup; removal requires verified unregister,
+// and suppressed remembers a user/policy change rather than recreating it.
 enum class SearchReceiptState : uint32_t { pending=1, owned=2, detach_pending=3, suppressed=4 };
 struct SearchReceiptHeader {
     uint32_t magic=0x43534931u, state=0, url_chars=0, context_bytes=0;
@@ -104,6 +109,13 @@ struct SearchScopeFacts {
     bool has_version=false;
     LONG version=0;
 };
+bool search_scope_permitted_reason(SearchScopeFacts const& facts) noexcept {
+    return facts.reason==CLUSIONREASON_UNKNOWNSCOPE||facts.reason==CLUSIONREASON_DEFAULT;
+}
+bool search_scope_can_enroll(SearchScopeFacts const& facts) noexcept {
+    return search_scope_allows_enrollment(facts.included,facts.exact!=0,facts.conflict,
+                                          search_scope_permitted_reason(facts));
+}
 winrt::com_ptr<ISearchCrawlScopeManager> search_scope_manager(){
     winrt::com_ptr<ISearchManager> manager;
     check_hresult(CoCreateInstance(__uuidof(CSearchManager),nullptr,CLSCTX_LOCAL_SERVER,
@@ -274,16 +286,14 @@ void search_scope_enroll_verified(const wchar_t* root,const uint8_t* context,siz
             }
             return;
         }
-        if(facts.included||facts.exact||facts.conflict||
-           (facts.reason!=CLUSIONREASON_UNKNOWNSCOPE&&facts.reason!=CLUSIONREASON_DEFAULT))return;
+        if(!search_scope_can_enroll(facts))return;
         receipt.url=path.url;receipt.context.assign(context,context+context_size);
         receipt.state=SearchReceiptState::pending;
         if(!write_search_receipt(path,receipt,true))return;
         // Re-read immediately before adding: no replace/overrides even if
         // the user's rule set changed since the first check.
         scope=search_scope_manager();facts=search_scope_facts(scope.get(),path.url);
-        if(facts.included||facts.exact||facts.conflict||
-           (facts.reason!=CLUSIONREASON_UNKNOWNSCOPE&&facts.reason!=CLUSIONREASON_DEFAULT))return;
+        if(!search_scope_can_enroll(facts))return;
         check_hresult(scope->AddDefaultScopeRule(path.url.c_str(),TRUE,0));
         check_hresult(scope->SaveAll());
         auto fresh=search_scope_manager();
@@ -340,6 +350,9 @@ void search_scope_cleanup_after_detach(const wchar_t* root) noexcept {
         if(read_search_receipt(path,receipt)!=SearchRead::valid||receipt.state!=SearchReceiptState::detach_pending||!search_winrt_definitely_absent(root,path.id))return;
         auto scope=search_scope_manager();auto facts=search_scope_facts(scope.get(),path.url);
         if(facts.exact==0){erase_search_receipt(path);return;}
+        // A detach receipt is not permission to remove a user's replacement
+        // rule. Match exact default-rule ownership and the observed parent
+        // version before SaveAll; leave ambiguous cleanup pending.
         if(!search_receipt_matches(receipt,facts))return;
         check_hresult(scope->RemoveDefaultScopeRule(path.url.c_str()));
         check_hresult(scope->SaveAll());
@@ -440,12 +453,25 @@ extern "C" int32_t cs_shell_search_scope_capture(const wchar_t* root,SearchScope
     try{
         Apartment apartment;
         SearchRootPath path;std::vector<uint8_t> context;
-        if(!search_root_path(root,path)||!search_index_owned_context(root,path.id,context))return S_FALSE;
+        if(!search_root_path(root,path)){
+            std::fprintf(stderr,"CloudSync search scope capture: invalid or unresolvable root path\n");
+            return S_FALSE;
+        }
+        if(!search_index_owned_context(root,path.id,context)){
+            std::fprintf(stderr,"CloudSync search scope capture: owned SyncRootManager/WinRT context unavailable\n");
+            return S_FALSE;
+        }
         SearchScopeTicket ticket;ticket.root=root;ticket.id=path.id;ticket.context=std::move(context);
         *out=std::move(ticket);return S_OK;
-    }catch(...){return S_FALSE;}
+    }catch(...){
+        std::fprintf(stderr,"CloudSync search scope capture: exception during qualification\n");
+        return S_FALSE;
+    }
 }
 namespace {
+// Caller serializes maintenance per connection. The global scope mutex is
+// held only while taking a rule/receipt snapshot; release before enrollment
+// (which takes its own lock) or the single non-repairing readback.
 SearchReadiness search_scope_maintenance_locked(const SearchScopeTicket& ticket,bool permit_repair){
     SearchRootPath path;std::vector<uint8_t> context;
     if(ticket.root.empty()||ticket.id.empty()||ticket.context.empty()||
@@ -470,7 +496,7 @@ SearchReadiness search_scope_maintenance_locked(const SearchScopeTicket& ticket,
         evidence.scope_query_ok=true;evidence.included=facts.included;
         evidence.marker_absent=found==SearchRead::missing;evidence.exact_rule=facts.exact!=0;
         evidence.conflict=facts.conflict;
-        evidence.permitted_reason=facts.reason==CLUSIONREASON_UNKNOWNSCOPE||facts.reason==CLUSIONREASON_DEFAULT;
+        evidence.permitted_reason=search_scope_permitted_reason(facts);
     }
     const auto decision=classify_search_readiness(evidence);
     if(!decision.enroll)return decision.state;

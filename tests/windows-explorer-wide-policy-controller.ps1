@@ -5,6 +5,7 @@ param(
  [string]$PinManifestPath='',
  [string]$RootGo=''
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 $Pins=$null
 $Selector='registered_joint_same_file_wide_policy_visual'
@@ -16,11 +17,11 @@ $ExpectedValues=@(
  'Packing enabled / 已启用打包',
  'Self-hosted preview enabled / 已启用自托管缩略图')
 $ResourceIds=@(202,241,242,243,244)
-$ObserverBlob='56f9f209c40cdc6bc55e00795e598d30d2f48c45'
+$ObserverBlob='2bd31b5416b5a55baf5607cb1cfb093bf89fe1bb'
 $FixtureBlob='706817bdf9cbadc271aa4ebeee019d689cd2a7a0'
-$WidePrimitiveSha='7CF246FEC61D2C0C9368365632A8F093E453EC574FC306BA426C86B44DE13D32'
-$WidePrimitiveBytes=39314
-$WidePrimitiveBlob='a5ef4e7eaf715ed8c1c45f3b15d33a34bdae4f56'
+$WidePrimitiveBlake3='5B8E5058FA90D27676E3B87F56039D98FC18AD2D9FF091C6551F0FFDF7DC5432'
+$WidePrimitiveBytes=39381
+$WidePrimitiveBlob='3c81806259170fc054cdeac35c1d924d90e25f2c'
 $DefaultPrimitivesPath=Join-Path $PSScriptRoot 'windows-explorer-wide-policy-primitives.ps1'
 
 function Get-GitLfBlobSha1([byte[]]$raw){
@@ -42,7 +43,7 @@ function Exact-ScriptOrBlob([string]$p,[string]$sha,[long]$bytes,[string]$gitBlo
  if($f.PSIsContainer -or $f.FullName -cne $p -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $f.Length -lt 1 -or $f.Length -gt 2MB){
   throw "HOLD exact script input invalid: $p"
  }
- if($f.Length -eq $bytes -and (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -ceq $sha){return}
+ if($f.Length -eq $bytes -and (Get-InstallerBlake3 -Path $p) -ceq $sha){return}
  if(![string]::IsNullOrWhiteSpace($gitBlob)){
   $raw=[IO.File]::ReadAllBytes($p)
   if([Array]::IndexOf($raw,[byte]0) -lt 0 -and (Get-GitLfBlobSha1 $raw) -ceq $gitBlob){return}
@@ -60,7 +61,7 @@ function Canonical-LegacyId([string]$id){
 function Exact-File($p,[string]$sha,[long]$bytes){
  $f=Get-Item -LiteralPath $p -Force
  if($f.PSIsContainer -or $f.FullName -cne $p -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-    $f.Length -ne $bytes -or (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash -cne $sha){throw "HOLD exact input changed: $p"}
+    $f.Length -ne $bytes -or (Get-InstallerBlake3 -Path $p) -cne $sha){throw "HOLD exact input changed: $p"}
 }
 function Exact-OrdinaryDirectory([string]$p){
  $d=Get-Item -LiteralPath $p -Force
@@ -87,8 +88,7 @@ function Assert-PrivateOwnedEmpty([string]$p,[string]$sid,[string]$physical){
  if($rules.Count -ne 3 -or !$seen.ContainsKey($sid)){throw 'HOLD private directory expected owner/SYSTEM/admin principals'}
 }
 function Assert-HeldArtifact([IO.FileStream]$lease,$pin,[string]$gitBlob=''){
- $lease.Position=0;$sha=[Security.Cryptography.SHA256]::Create()
- try{$hash=[BitConverter]::ToString($sha.ComputeHash($lease)).Replace('-','')}finally{$sha.Dispose()}
+ $lease.Position=0;$hash=Get-InstallerBlake3 -InputObject $lease
  $lease.Position=0
  if($lease.Length -eq $pin.bytes -and $hash -ceq $pin.sha){return}
  if(![string]::IsNullOrWhiteSpace($gitBlob) -and $lease.Length -ge 1 -and $lease.Length -le 2MB){
@@ -477,14 +477,14 @@ function New-ActualItemVectorSnapshot([string]$Target,[string]$ExpectedIdentityJ
 }
 
 if($Mode -ceq 'PureSelfTest'){
- Exact-ScriptOrBlob $DefaultPrimitivesPath $WidePrimitiveSha $WidePrimitiveBytes $WidePrimitiveBlob
+ Exact-ScriptOrBlob $DefaultPrimitivesPath $WidePrimitiveBlake3 $WidePrimitiveBytes $WidePrimitiveBlob
  & $DefaultPrimitivesPath -Mode PureSelfTest
  return
 }
 if($Mode -ceq 'Plan'){
  [ordered]@{status='PLAN_ONLY';selector=$Selector;source='7dd4a8dbef4f123c8fe49588a64632bf75ec26ad';
-  fixtureBlob=$FixtureBlob;controllerSha=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash;controllerBytes=(Get-Item -LiteralPath $PSCommandPath).Length;
-  observerBlob=$ObserverBlob;widePrimitiveSha=$WidePrimitiveSha;widePrimitiveBytes=$WidePrimitiveBytes;widePrimitiveBlob=$WidePrimitiveBlob;
+  fixtureBlob=$FixtureBlob;controllerSha=(Get-InstallerBlake3 -Path $PSCommandPath);controllerBytes=(Get-Item -LiteralPath $PSCommandPath).Length;
+  observerBlob=$ObserverBlob;widePrimitiveBlake3=$WidePrimitiveBlake3;widePrimitiveBytes=$WidePrimitiveBytes;widePrimitiveBlob=$WidePrimitiveBlob;
   supportedWindowsSkus=@('Windows 11 Client x64 (ProductType=1, Build>=22000)','Windows Server 2025 x64 (ProductType=3, Build>=26100)');
   exactArtifact='cargo test --test explorer_joint_wide_policy_visual --no-run';
   pinManifestProvided=(![string]::IsNullOrWhiteSpace($PinManifestPath));rawRetentionEachBytes=1MB;

@@ -388,7 +388,7 @@ impl FreshCodecReadOnlyOwnerV2{
     /// (`<= 64 KiB`), bracketed by account + metadata + terminal parent listing
     /// corroboration and exact stored SHA-1 verification.
     pub fn read_strict_head_envelope_v2(&self,expected:&ExpectedRawObjectV2,authority:&ApprovedRawStorageV2)->Result<(Vec<u8>,StrictRawRangeReceiptV2)>{
-        use sha1::{Digest,Sha1};
+        use protocol_digest::{Digest,Sha1};
         expected.validate()?;
         authority.require_live_at(Instant::now())?;
         let suffix=expected.name.strip_prefix("head-").and_then(|s|s.strip_suffix(".json"))
@@ -419,7 +419,7 @@ impl FreshCodecReadOnlyOwnerV2{
             "WPS head 206 response headers unqualified");
         let mut bytes=Vec::with_capacity(len);
         response.take(len as u64+1).read_to_end(&mut bytes).map_err(|_|anyhow!("WPS head body read failed"))?;
-        ensure!(bytes.len()==len&&format!("{:x}",Sha1::digest(&bytes))==expected.stored_sha1,
+        ensure!(bytes.len()==len&&::hex::encode(Sha1::digest(&bytes))==expected.stored_sha1,
             "WPS head 206 body SHA-1 or extent differs");
         let meta_after=control(RawControl::Metadata(expected.file))?;
         verify_raw_object_with_live_corroboration(&meta_after,expected,&mut control)?;

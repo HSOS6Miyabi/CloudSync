@@ -1,9 +1,11 @@
 """Package CI artifacts for release without including build intermediates."""
 import argparse
-import hashlib
+import functools
+import json
 import re
 import shutil
 import stat
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -14,9 +16,41 @@ def regular(path):
     return path
 
 
-def sha256(path):
-    with regular(path).open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+@functools.cache
+def release_hash_tool():
+    # Build from the checkout. Never execute a downloaded artifact to verify it.
+    root = Path(__file__).resolve().parents[1]
+    build = subprocess.run([
+        "cargo", "build", "--locked", "--release", "--quiet", "--message-format=json",
+        "--manifest-path", str(root / "scripts/release-hash/Cargo.toml"),
+        "--target-dir", str(root / "target/release-hash-host"),
+    ], check=True, stdout=subprocess.PIPE, encoding="utf-8", cwd=root)
+    tools = [r["executable"] for r in map(json.loads, build.stdout.splitlines())
+             if r["reason"] == "compiler-artifact"
+             and r["target"]["name"] == "cloudsync-release-hash" and r["executable"]]
+    if len(tools) != 1:
+        raise ValueError("Expected one host release checksum tool")
+    return tools[0]
+
+
+def blake3(path):
+    digest = subprocess.check_output([release_hash_tool(), str(regular(path).resolve())],
+                                     encoding="ascii").strip()
+    if not re.fullmatch("[0-9a-f]{64}", digest):
+        raise ValueError("Invalid BLAKE3 utility response")
+    return digest
+
+
+def verify_portable(directory):
+    names = {"cloudsync-core-ubuntu-latest.zip", "cloudsync-core-macos-latest.zip"}
+    for arch in ("x64", "arm64"):
+        names.update((f"cloudsync-desktop-{arch}.zip", f"cloudsync-core-windows-{arch}.zip"))
+    if {path.name for path in directory.glob("*.zip")} != names:
+        raise ValueError("Unexpected portable archive set")
+    expected = [f"{blake3(directory / name)}  {name}" for name in sorted(names)]
+    records = regular(directory / "portable.blake3").read_text(encoding="ascii").splitlines()
+    if records != expected:
+        raise ValueError("Portable BLAKE3 checksum mismatch")
 
 
 def archive(destination, files, executable=()):
@@ -47,13 +81,13 @@ def package(artifacts, destination, tag):
         for arch in ("x64", "arm64"):
             name = f"CloudSync-Setup-{version}-{arch}.exe"
             installer = regular(artifacts / f"cloudsync-installer-{arch}" / name)
-            checksum = regular(installer.with_name(name + ".sha256"))
+            checksum = regular(installer.with_name(name + ".blake3"))
             if checksum.stat().st_size > 1024:
                 raise ValueError(f"Oversized checksum file: {checksum}")
-            expected = sha256(installer)
+            shutil.copyfile(installer, destination / name)
+            expected = blake3(destination / name)
             if checksum.read_text(encoding="ascii").split() != [expected, name]:
                 raise ValueError(f"Installer checksum mismatch: {name}")
-            shutil.copyfile(installer, destination / name)
             (destination / checksum.name).write_text(f"{expected}  {name}\n", encoding="ascii")
             desktop = artifacts / f"cloudsync-desktop-{arch}"
             agent = regular(desktop / "cloudsync.exe")
@@ -68,8 +102,9 @@ def package(artifacts, destination, tag):
             optional = [regular(shell_package)] if shell_package.exists() else []
             archive(destination / f"cloudsync-desktop-{arch}.zip", [agent, gui, shell_host, shell_register, *optional, *libraries])
             archive(destination / f"cloudsync-core-windows-{arch}.zip", [agent, *libraries])
-        checksums = [f"{sha256(p)}  {p.name}\n" for p in sorted(destination.glob("*.zip"))]
-        (destination / "portable.sha256").write_text("".join(checksums), encoding="ascii")
+        checksums = [f"{blake3(p)}  {p.name}\n" for p in sorted(destination.glob("*.zip"))]
+        (destination / "portable.blake3").write_text("".join(checksums), encoding="ascii")
+        verify_portable(destination)
     except BaseException:
         shutil.rmtree(destination)
         raise

@@ -72,12 +72,21 @@ impl Attempt{
     }
 }
 pub(super) fn begin(db:&Connection,path:&str,target:&str,old:&Entry,desired:&Entry,owner:&[u8])->Result<Attempt>{
-    Ok(begin_batch(db,&[(path,target,old,desired)],owner)?.remove(0))
+    begin_with_wire(db,path,target,old,desired,desired,false,owner)
+}
+
+pub(super) fn begin_with_wire(db:&Connection,path:&str,target:&str,old:&Entry,desired:&Entry,wire:&Entry,allow_same_plaintext:bool,owner:&[u8])->Result<Attempt>{
+    Ok(begin_batch_with_wire(db,&[(path,target,old,desired,wire,allow_same_plaintext)],owner)?.remove(0))
 }
 
 /// Arm the entire bounded window atomically, before dispatching any request.
 /// A legacy reader still observes the original marker and refuses replay.
 pub(super) fn begin_batch(db:&Connection,entries:&[(&str,&str,&Entry,&Entry)],owner:&[u8])->Result<Vec<Attempt>>{
+    let wrapped:Vec<_>=entries.iter().map(|&(p,t,o,d)|(p,t,o,d,d,false)).collect();
+    begin_batch_with_wire(db,&wrapped,owner)
+}
+
+pub(super) fn begin_batch_with_wire(db:&Connection,entries:&[(&str,&str,&Entry,&Entry,&Entry,bool)],owner:&[u8])->Result<Vec<Attempt>>{
     ensure!(!entries.is_empty()&&entries.len()<=crate::transfer::MAX_FILE_PARALLELISM,"invalid S3 publication window");
     gate(db)?;verify_no_triggers(db)?;
     ensure!(db.query_row("PRAGMA main.synchronous",[],|r|r.get::<_,i64>(0))?>=2,"Direct S3 publication witness requires durable SQLite synchronization");
@@ -92,9 +101,9 @@ pub(super) fn begin_batch(db:&Connection,entries:&[(&str,&str,&Entry,&Entry)],ow
     ensure!(serde_json::to_vec(&serde_json::json!({"version":1,"workspace":&epoch}))?.as_slice()==owner&&!destination.is_empty()&&!storage.is_empty(),"Direct S3 owner binding changed");
     let marker=model::new_id();
     let mut attempts=Vec::with_capacity(entries.len());
-    for &(path,target,old,desired) in entries{
-        ensure!(model::valid_path(path)&&target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&
-            (!old.exists()||old.kind=="file")&&!old.same(desired),"invalid Direct S3 publication witness");
+    for &(path,target,old,desired,wire,allow_same_plaintext) in entries{
+        ensure!(model::valid_path(path)&&target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&wire.kind=="file"&&wire.valid()&&
+            (!old.exists()||old.kind=="file")&&(allow_same_plaintext||!old.same(desired)),"invalid Direct S3 publication witness");
         let prior:Option<(String,String,i64)>=tx.query_row("SELECT entry,stamp,shard FROM main.direct_files WHERE path=?1",[path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
         let actual_old:Entry=prior.as_ref().map(|(e,_,_)|serde_json::from_str(e)).transpose()?.unwrap_or_default();
         ensure!(serde_json::to_string(&actual_old.wire())?==serde_json::to_string(&old.wire())?,"Direct S3 original baseline changed");
@@ -103,7 +112,7 @@ pub(super) fn begin_batch(db:&Connection,entries:&[(&str,&str,&Entry,&Entry)],ow
         let (old_entry,old_stamp,old_shard)=prior.map_or((None,None,None),|(e,s,k)|(Some(e),Some(s),Some(k)));
         let id=if attempts.is_empty(){marker.clone()}else{model::new_id()};
         let a=Attempt{id,marker:marker.clone(),path:path.to_owned(),target:target.to_owned(),owner_digest:model::digest(owner),old_entry,old_stamp,old_shard,
-            desired_entry:serde_json::to_string(&desired.wire())?,desired_digest:desired.hash.clone(),desired_size:desired.size.to_string()};
+            desired_entry:serde_json::to_string(&desired.wire())?,desired_digest:wire.hash.clone(),desired_size:wire.size.to_string()};
         tx.execute("INSERT INTO main.direct_s3_publication_v1 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'dispatch_uncertain')",params![&a.id,&a.path,&a.target,epoch,destination,storage,&a.owner_digest,&a.old_entry,&a.old_stamp,a.old_shard,&a.desired_entry,&a.desired_digest,&a.desired_size])?;
         attempts.push(a);
     }
@@ -173,6 +182,41 @@ mod tests{
     fixture.execute("DELETE FROM meta",[])?;
     fixture.execute_batch("CREATE TABLE direct_s3_publication_v1(wrong TEXT);")?;
     ensure!(gate(&fixture).err().is_some_and(|e|e.downcast_ref::<Hold>().is_some()),"unknown schema not held");
+    Ok(())
+ }
+
+ #[test]
+ fn direct_s3_wire_transform_retires_against_plaintext_baseline()->Result<()>{
+    let db=Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA synchronous=FULL;
+        CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        INSERT INTO meta VALUES('epoch','fixture-epoch'),('direct_destination','fixture-scope'),('direct_storage','fixture-storage');
+        CREATE TABLE direct_files(path TEXT PRIMARY KEY,shard INTEGER,entry TEXT,stamp TEXT);
+        CREATE TABLE direct_dirty(shard INTEGER PRIMARY KEY);
+        CREATE TABLE client_pending(path TEXT PRIMARY KEY);
+        CREATE TABLE direct_delete_identity(path TEXT PRIMARY KEY);
+        INSERT INTO client_pending VALUES('doc.txt');")?;
+    let owner=serde_json::to_vec(&serde_json::json!({"version":1,"workspace":"fixture-epoch"}))?;
+    let old=Entry::default();
+    let plain=Entry{kind:"file".into(),hash:model::digest(b"hello plaintext world"),size:21,..Default::default()};
+    let wire=Entry{kind:"file".into(),hash:model::digest(b"cscomp-wire"),size:11,..Default::default()};
+    let shard=model::prefix("doc.txt") as i64;
+    let attempt=begin_with_wire(&db,"doc.txt","files/doc.txt",&old,&plain,&wire,false,&owner)?;
+    assert!(gate(&db).is_err());
+    {
+        let tx=db.unchecked_transaction()?;
+        attempt.verify_before_commit(&tx,&owner)?;
+        tx.execute("INSERT INTO direct_files VALUES('doc.txt',?1,?2,?3)",params![shard,serde_json::to_string(&plain.wire())?,serde_json::to_string(&crate::remote_store::Stat{file:true,size:11,modified:Some("wire-ok".into())})?])?;
+        tx.execute("INSERT INTO direct_dirty VALUES(?1)",[shard])?;
+        tx.execute("DELETE FROM client_pending WHERE path='doc.txt'",[])?;
+        // Wrong (plaintext) stamp size must be refused.
+        let wrong_stamp=crate::remote_store::Stat{file:true,size:21,modified:Some("wire-ok".into())};
+        assert!(attempt.retire(&tx,&wrong_stamp).is_err());
+        let good_stamp=crate::remote_store::Stat{file:true,size:11,modified:Some("wire-ok".into())};
+        attempt.retire(&tx,&good_stamp)?;
+        tx.commit()?;
+    }
+    gate(&db)?;
     Ok(())
  }
 }

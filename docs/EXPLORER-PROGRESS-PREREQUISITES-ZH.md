@@ -9,6 +9,8 @@
 
 ## 产品行为与验收
 
+以下为 2026-12-28 诊断当时的约束。后续版本已实现受所有权约束的准确同步根 Search 范围修复；详见 [Windows 云文件恢复 V14](WINDOWS-CLOUD-RECOVERY-V14-ZH.md)。不得据此改变全局索引或服务设置。
+
 1. 不应把 Explorer 的可选状态显示失败转换成文件同步/下载失败；保留真实 Cloud Files 进度通道及原有返回结果。
 2. volatile property Commit 失败时，按“服务已禁用”和“其他错误”分别最多报告一次实际 HRESULT，不输出文件路径。遇到服务禁用时只读查询 Windows Search 服务运行/启动状态；不启动服务、不更改启动类型、不修改索引范围，也不将未观察到的状态写成已成功。
 3. [Microsoft CloudMirror 官方样例](https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/CloudMirror/CloudMirror/Utilities.cpp) 说明云文件状态/进度经 Search Indexer 缓存：用户标准索引目录之外的根可能需要明确纳入索引。后续实际验收应记录 Windows Search 是否存在、启动类型和运行状态，以及该合成测试根是否处于索引范围；不能用仅 Cloud Files 成功代替 Explorer volatile property Commit 与回读成功。

@@ -139,6 +139,28 @@ fn hold(path: &Path, id: &str, entry: &Entry) -> Result<File> {
     Ok(file)
 }
 
+// Presence alone never authorizes a move. This classifies only the four
+// locations named in the durable receipt; the caller must still hold and
+// verify the expected identities and contents before acting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryLayout {
+    Published,
+    BetweenMoves,
+    BeforeFirstMove,
+    RolledBackFiles,
+    Ambiguous,
+}
+
+fn recovery_layout(target: bool, archive: bool, stage: bool, retained: bool) -> RecoveryLayout {
+    match (target, archive, stage, retained) {
+        (true, true, false, false) => RecoveryLayout::Published,
+        (false, true, true, false) => RecoveryLayout::BetweenMoves,
+        (true, false, true, false) => RecoveryLayout::BeforeFirstMove,
+        (true, false, false, true) => RecoveryLayout::RolledBackFiles,
+        _ => RecoveryLayout::Ambiguous,
+    }
+}
+
 impl Direct {
     pub(in crate::direct) fn reconcile_local_update(&self) -> Result<&'static str> {
         let Store::Local(remote) = &self.store else {
@@ -228,14 +250,14 @@ impl Direct {
         self.w.verify()?;
         owner_lease.verify(&self.owner)?;
         let mut source = hold(&source, &r.source_id, &r.new)?;
-        let slots = (
+        let layout = recovery_layout(
             present(&target)?,
             present(&archive)?,
             present(&stage)?,
             present(&retained)?,
         );
-        match slots {
-            (true,true,false,false)=>{
+        match layout {
+            RecoveryLayout::Published => {
                 // Both moves succeeded, but the previous process failed to
                 // commit the new baseline. No filesystem mutation is needed.
                 let published=hold(&target,&r.stage_id,&r.new)?;
@@ -247,16 +269,20 @@ impl Direct {
                 owner_lease.verify(&self.owner)?;
                 Ok("SETTLED")
             }
-            (false,true,true,false)|(true,false,true,false)|(true,false,false,true)=>{
+            RecoveryLayout::BetweenMoves | RecoveryLayout::BeforeFirstMove | RecoveryLayout::RolledBackFiles => {
                 // Missing target between moves, stopped before the first
                 // move, or rollback already moved the staged file aside.
-                let mut previous=hold(if slots.1{&archive}else{&target},&r.old_id,&r.old)?;
-                let mut proposed=hold(if slots.2{&stage}else{&retained},&r.stage_id,&r.new)?;
+                // Keep these booleans tied to the classified layout, not to
+                // new filesystem observations between the two locked moves.
+                let restore_previous = layout == RecoveryLayout::BetweenMoves;
+                let retain_stage = layout != RecoveryLayout::RolledBackFiles;
+                let mut previous=hold(if restore_previous{&archive}else{&target},&r.old_id,&r.old)?;
+                let mut proposed=hold(if retain_stage{&stage}else{&retained},&r.stage_id,&r.new)?;
                 self.w.verify()?;
                 owner_lease.verify(&self.owner)?;
-                if slots.1{sec::rename_locked(&previous,&target)?;}
+                if restore_previous{sec::rename_locked(&previous,&target)?;}
                 owner_lease.verify(&self.owner)?;
-                if slots.2{sec::rename_locked(&proposed,&retained)?;}
+                if retain_stage{sec::rename_locked(&proposed,&retained)?;}
                 verify(&mut previous,&r.old_id,&r.old)?;
                 verify(&mut proposed,&r.stage_id,&r.new)?;
                 verify(&mut source,&r.source_id,&r.new)?;
@@ -269,7 +295,7 @@ impl Direct {
                 owner_lease.verify(&self.owner)?;
                 Ok("ROLLED_BACK")
             }
-            _=>anyhow::bail!("Direct Local recovery ambiguous or occupied; preserve all versions for manual resolution"),
+            RecoveryLayout::Ambiguous => anyhow::bail!("Direct Local recovery ambiguous or occupied; preserve all versions for manual resolution"),
         }
     }
 }
@@ -324,6 +350,24 @@ pub(super) fn settle(
 #[cfg(test)]
 mod schema_tests{
     use super::*;
+    #[test]
+    fn recovery_layout_preserves_all_sixteen_presence_cases() {
+        // Exhaustive presence census: previously accepted tuple patterns and
+        // their two rollback move decisions must remain exactly unchanged.
+        for bits in 0..16 {
+            let slots = (bits & 8 != 0, bits & 4 != 0, bits & 2 != 0, bits & 1 != 0);
+            let layout = recovery_layout(slots.0, slots.1, slots.2, slots.3);
+            match slots {
+                (true, true, false, false) => assert_eq!(layout, RecoveryLayout::Published),
+                (false, true, true, false) | (true, false, true, false) | (true, false, false, true) => {
+                    assert!(matches!(layout, RecoveryLayout::BetweenMoves | RecoveryLayout::BeforeFirstMove | RecoveryLayout::RolledBackFiles));
+                    assert_eq!(layout == RecoveryLayout::BetweenMoves, slots.1);
+                    assert_eq!(layout != RecoveryLayout::RolledBackFiles, slots.2);
+                }
+                _ => assert_eq!(layout, RecoveryLayout::Ambiguous),
+            }
+        }
+    }
     fn fixture()->Result<Connection>{
         let db=Connection::open_in_memory()?;
         for &(_,ddl) in RECOVERY_TABLES{db.execute_batch(ddl)?;}

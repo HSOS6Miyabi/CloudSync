@@ -137,6 +137,9 @@ impl PhysicalJournalV2{
             "physical journal write bound");
         Ok(line)
     }
+    // Poison before the first fallible write/seek: an error may leave a partial
+    // durable record even when the in-memory history is unchanged. Only exact
+    // post-sync readback can yield a witness; do not truncate/retry on ambiguity.
     pub(super) fn append_fact(&mut self,phase:PhaseV2,fact:serde_json::Value)->Result<PhysicalWitnessRef>{
         let line=self.encode_next(phase,fact)?;
         self.poisoned=true;

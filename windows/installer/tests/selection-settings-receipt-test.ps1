@@ -1,19 +1,28 @@
-# Pure synthetic parser/PE metadata tests. No install, no executable launch,
+# Pure synthetic parser/PE metadata tests. No install, no product launch,
 # no receipt writer and no real product artifacts or profile data.
 $ErrorActionPreference='Stop'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'selection-settings-package-guard.ps1')
-function HashBytes([byte[]]$Bytes){$h=[Security.Cryptography.SHA256]::Create();try{return [BitConverter]::ToString($h.ComputeHash($Bytes)).Replace('-','').ToLowerInvariant()}finally{$h.Dispose()}}
-function ReadClaim([string]$Raw,[string]$Arch='x64',[string]$OverrideSha=''){
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'InstallerBlake3.ps1')
+function HashBytes([byte[]]$Bytes){return (Get-InstallerBlake3 -InputObject $Bytes).ToLowerInvariant()}
+function ReadClaim([string]$Raw,[string]$Arch='x64',[string]$OverrideDigest=''){
  $b=[Text.Encoding]::ASCII.GetBytes($Raw);$m=[IO.MemoryStream]::new($b,$false)
- try{return Read-SelectionSettingsPair $m $(if($OverrideSha){$OverrideSha}else{HashBytes $b}) $Arch}finally{$m.Dispose()}
+ try{return Read-SelectionSettingsPair $m $(if($OverrideDigest){$OverrideDigest}else{HashBytes $b}) $Arch}finally{$m.Dispose()}
 }
 function MustReject([scriptblock]$Call){$rejected=$false;try{$null=&$Call}catch{$rejected=$true};if(!$rejected){throw 'Unexpected accepted synthetic qualification'}}
-$raw=(@('Schema=1','Complete=1','NormalPackage=1','DedicatedLaunchIsolation=1','Architecture=x64',('SourceHead='+'a'*40),('SourceTree='+'b'*40),('DesktopSha256='+'1'*64),'DesktopBytes=64',('CompanionSha256='+'2'*64),'CompanionBytes=64',('SettingsHostSha256='+'3'*64),'SettingsHostBytes=64',('BootstrapSha256='+'4'*64),'BootstrapBytes=64') -join "`n")+"`n"
-$claim=ReadClaim $raw;if($claim.SourceHead-cne('a'*40)-or$claim.SettingsHostSha256-cne('3'*64)){throw 'Valid synthetic pair mismatch'}
+$raw=(@('Schema=2','Complete=1','NormalPackage=1','DedicatedLaunchIsolation=1','Architecture=x64',('SourceHead='+'a'*40),('SourceTree='+'b'*40),('DesktopBlake3='+'1'*64),'DesktopBytes=64',('CompanionBlake3='+'2'*64),'CompanionBytes=64',('SettingsHostBlake3='+'3'*64),'SettingsHostBytes=64',('BootstrapBlake3='+'4'*64),'BootstrapBytes=64') -join "`n")+"`n"
+$claim=ReadClaim $raw;if($claim.SourceHead-cne('a'*40)-or$claim.SettingsHostBlake3-cne('3'*64)){throw 'Valid synthetic pair mismatch'}
+$legacy=$raw.Replace('Schema=2','Schema=1').Replace('Blake3','Sha256')
+MustReject {ReadClaim $legacy}
+$legacyBytes=[Text.Encoding]::ASCII.GetBytes($legacy)
+$legacyStream=[IO.MemoryStream]::new($legacyBytes,$false)
+try{
+    $retired=Read-SelectionSettingsPair $legacyStream (HashBytes $legacyBytes) 'x64' -Retiring
+    if($retired.Schema -cne '1' -or $retired.SettingsHostBlake3 -cne ('3'*64)){throw 'Legacy receipt retirement failed'}
+}finally{$legacyStream.Dispose()}
 MustReject {ReadClaim ($raw.Replace("`n","`r`n"))}
 MustReject {ReadClaim ($raw.Replace('DedicatedLaunchIsolation=1','DedicatedLaunchIsolation=0'))}
 MustReject {ReadClaim ($raw.Replace('SettingsHostBytes=64','SettingsHostBytes=064'))}
-MustReject {ReadClaim ($raw.Replace(('SettingsHostSha256='+'3'*64),('SettingsHostSha256='+'1'*64)))}
+MustReject {ReadClaim ($raw.Replace(('SettingsHostBlake3='+'3'*64),('SettingsHostBlake3='+'1'*64)))}
 MustReject {ReadClaim ($raw+"Unknown=1`n")}
 MustReject {ReadClaim $raw 'arm64'}
 MustReject {ReadClaim $raw 'x64' ('0'*64)}

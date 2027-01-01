@@ -1,6 +1,6 @@
 //! Exact prior pinned official reader helper, used only against the new writer group.
 use super::*;
-use sha2::{Digest as _, Sha256};
+use protocol_digest::{Digest as _, Sha256};
 use std::process::{Command, Output};
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -9,7 +9,7 @@ const PINNED_RCLONE_BYTES: u64 = 84426752;
 const LEAF: &str = "item.bin";
 
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    ::hex::encode(Sha256::digest(bytes))
 }
 fn limits() -> chunk::Limits {
     chunk::Limits {
@@ -72,7 +72,7 @@ impl Tool {
         let mut h = Sha256::new();
         let n = std::io::copy(&mut f, &mut DigestWriter(&mut h))?;
         ensure!(
-            n == PINNED_RCLONE_BYTES && format!("{:x}", h.finalize()) == PINNED_RCLONE_SHA,
+            n == PINNED_RCLONE_BYTES && ::hex::encode(h.finalize()) == PINNED_RCLONE_SHA,
             "tool bytes differ"
         );
         Ok(())

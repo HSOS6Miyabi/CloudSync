@@ -19,7 +19,7 @@ use cloudsync::managed_local_profile::{
     },
     run, Action, Compression as ManagedCompression, ManagedSession, MASTER_ENV,
 };
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -1016,7 +1016,7 @@ struct DeviceABundleManifest {
     catalog_generation: u64,
     pack_generation: u64,
     worker_exe_bytes: u64,
-    worker_exe_sha256: String,
+    worker_exe_blake3: String,
     shared_grant: SharedNativePublicationGrant,
     files: Vec<PublishedFileExpectation>,
 }
@@ -1443,7 +1443,7 @@ fn real_worker_six_format_end_to_end_lifecycle_and_placeholder_matrix() -> Resul
         );
         Ok(serde_json::json!({
             "status": "PASS",
-            "worker_sha256": shared_grant.package_digest,
+            "worker_blake3": shared_grant.package_digest,
             "per_type_v1": per_type_rows,
             "v2_decoded_sha256": decoded_digests,
             "pack_summary": summary_after,
@@ -1540,7 +1540,7 @@ fn two_device_role_driver() -> Result<()> {
                 }
 
                 let worker_raw = fs::read(&worker_exe)?;
-                let worker_sha = sha256_hex(&worker_raw);
+                let worker_digest = blake3::hash(&worker_raw).to_hex().to_string();
                 let worker_len = worker_raw.len() as u64;
                 let profile_tag = format!(
                     "Dot.CloudSync.DevA.{:08x}",
@@ -1621,7 +1621,7 @@ fn two_device_role_driver() -> Result<()> {
                         catalog_generation: pack_summary["catalog_generation"].as_u64().unwrap(),
                         pack_generation: pack_summary["pack_generation"].as_u64().unwrap(),
                         worker_exe_bytes: worker_len,
-                        worker_exe_sha256: worker_sha,
+                        worker_exe_blake3: worker_digest,
                         shared_grant,
                         files,
                     })

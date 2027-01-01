@@ -16,13 +16,14 @@
 //! 2. Unique non-expired `/api/v5/recycles` exact-(ID, parent, name, kind, version, size, SHA-1) qualification.
 //! 3. `create_new` file-backed single-use JSONL intent journal `sync_all()`ed BEFORE submission (never replayed).
 //! 4. Independent post-flight `observe_directory_readonly` + `observe_commit_metadata_exact`
-//!    (+ optional full byte download SHA-1/SHA-256/BLAKE3 verification for files, or child enumeration for folders),
+//!    (+ optional full byte download SHA-1/BLAKE3 verification for files, or child enumeration for folders),
 //!    detecting any TOCTOU server auto-rename as an explicit `HOLD` error.
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha1::Digest as _;
+#[cfg(test)]
+use protocol_digest::Digest as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -36,14 +37,9 @@ fn now_unix_secs() -> Result<i64> {
         .as_secs() as i64)
 }
 
+#[cfg(test)]
 fn sha1_hex(bytes: &[u8]) -> String {
-    let mut h = sha1::Sha1::new();
-    h.update(bytes);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = sha2::Sha256::new();
+    let mut h = protocol_digest::Sha1::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -365,7 +361,6 @@ pub struct RestoredChildSummary {
 pub struct VerifiedByteReadback {
     pub size: u64,
     pub sha1: String,
-    pub sha256: String,
     pub blake3: String,
 }
 
@@ -646,11 +641,9 @@ pub fn restore_original_once(
         if options.verify_bytes {
             let stage = tempfile::tempdir().context("create post-flight readback staging dir")?;
             let dl = client.download_to(target.group_id, target.file_id, stage.path())?;
-            let bytes = fs::read(dl.file.path()).context("read post-flight downloaded bytes")?;
-            let got_sha1 = sha1_hex(&bytes);
-            let got_sha256 = sha256_hex(&bytes);
-            let got_blake3 = blake3::hash(&bytes).to_hex().to_string();
-            if bytes.len() as i64 != target.size
+            // Reuse the received stream identity from the SDK without reopening the file by path.
+            let got_sha1 = dl.sha1;
+            if i64::try_from(dl.size).ok() != Some(target.size)
                 || target
                     .sha1
                     .as_deref()
@@ -662,7 +655,7 @@ pub fn restore_original_once(
                     "hold-postflight-content-mismatch",
                     json!({
                         "expected_size": target.size,
-                        "got_size": bytes.len(),
+                        "got_size": dl.size,
                         "expected_sha1": target.sha1,
                         "got_sha1": got_sha1,
                     }),
@@ -675,10 +668,9 @@ pub fn restore_original_once(
             }
             (
                 Some(VerifiedByteReadback {
-                    size: bytes.len() as u64,
+                    size: dl.size,
                     sha1: got_sha1,
-                    sha256: got_sha256,
-                    blake3: got_blake3,
+                    blake3: dl.hash,
                 }),
                 None,
             )
@@ -864,7 +856,6 @@ mod tests {
     fn guarded_restore_qualifies_exact_generation_verifies_bytes_and_refuses_conflict_or_replay() {
         let payload_gen1 = b"exact original generation 1 v2 payload";
         let sha1_gen1 = sha1_hex(payload_gen1);
-        let sha256_gen1 = sha256_hex(payload_gen1);
         let size_gen1 = payload_gen1.len() as i64;
         let payload_gen2 = b"younger generation 2 v1 payload!!";
         let sha1_gen2 = sha1_hex(payload_gen2);
@@ -1000,7 +991,6 @@ mod tests {
                 assert_eq!(receipt.observed_name, "doc.txt");
                 let rb = receipt.byte_readback.unwrap();
                 assert_eq!(rb.sha1, sha1_gen1);
-                assert_eq!(rb.sha256, sha256_gen1);
             }
             other => panic!("expected Verified receipt, got {other:?}"),
         }

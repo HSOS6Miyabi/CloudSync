@@ -147,7 +147,8 @@ impl ExternalRootRequestV2 {
             *part_bytes == part_profile.part_bytes()
                 && pattern == "*.rclone_chunk.###"
                 && *start_from == 1
-                && hashes.md5.is_some()
+                // New recipes bind the original and parts through BLAKE3.
+                // A sealed legacy MD5, when present, is still checked on read.
                 && hashes.sha1.is_none()
                 && hashes.sha256.is_none()
                 && g.parts.len() >= 2
@@ -437,11 +438,7 @@ mod tests {
                 start_from: 1,
                 txn: Some("abcd1234".into()),
                 small_wrapper: false,
-                hashes: WireHashes {
-                    md5: Some(format!("{:x}", <md5::Md5 as md5::Digest>::digest(&bytes))),
-                    sha1: None,
-                    sha256: None,
-                },
+                hashes: WireHashes::default(),
             },
             parts: vec![],
             markers: vec![],

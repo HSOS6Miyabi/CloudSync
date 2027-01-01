@@ -9,7 +9,7 @@
 #include <utility>
 
 namespace cs_notice {
-enum class Kind { complete, attention, conflict, retained, missing, missing_many, missing_protected, conflict_choice, conflict_restricted, upload_check, retry_sync, repair, processors, pressure, mapped_restored, test };
+enum class Kind { complete, attention, conflict, retained, missing, missing_many, missing_protected, conflict_choice, conflict_restricted, upload_check, retry_sync, repair, processors, processors_reconcile, decrypt_key, pressure, mapped_restored, test };
 inline bool is_recovery(Kind kind) noexcept {
     return kind==Kind::upload_check||kind==Kind::retry_sync||kind==Kind::repair;
 }
@@ -26,9 +26,12 @@ inline bool is_missing(Kind kind) noexcept {
 enum class Action : std::uintptr_t {
     activity=1, folder=2, restore=3, review=4,
     conflict_details, keep_both, keep_latest, keep_remote, keep_local,
-    remove, verify, retry, details, repair, processors, lower_limits, parallel_settings,
+    remove, verify, retry, details, repair, processors, reconcile_processors, lower_limits, parallel_settings,
     open_restored_file, open_restored_folder
 };
+inline bool is_processor_reconcile_action(Action a) noexcept {
+    return a==Action::reconcile_processors;
+}
 inline bool is_pressure_action(Action a) noexcept {
     return a==Action::lower_limits||a==Action::parallel_settings;
 }
@@ -57,6 +60,7 @@ inline std::optional<Action> action_for(std::wstring const& arg,std::wstring_vie
     if(arg.ends_with(L".activity") && arg.size()==25)return Action::activity;
     if(arg.ends_with(L".lower") && arg.size()==22)return Action::lower_limits;
     if(arg.ends_with(L".limits") && arg.size()==23)return Action::parallel_settings;
+    if(arg.ends_with(L".reconcile") && arg.size()==26)return Action::reconcile_processors;
     if(arg.ends_with(L".setup") && arg.size()==22)return Action::processors;
     if(arg.ends_with(L".folder") && arg.size()==23)return Action::folder;
     if(arg.ends_with(L".restore") && arg.size()==24)return Action::restore;
@@ -133,7 +137,7 @@ public:
                std::optional<SyncIssue> issue = {}) {
         // MissingPrompt already coalesces complete lists by workspace.
         // Different lists can have exactly the same visible title and count.
-        if (is_missing(kind)||is_file_choice(kind)||kind==Kind::test) return true;
+        if (is_missing(kind)||is_file_choice(kind)||kind==Kind::test||kind==Kind::processors_reconcile) return true;
         if (issue) {
             const auto index = static_cast<std::size_t>(*issue);
             if (index >= syncIssues.size() || syncIssues.test(index)) return false;
@@ -169,7 +173,7 @@ inline std::wstring payload(Kind kind, bool chinese, std::wstring const& title,
     const auto folder = key + L".folder";
     std::wstring xml = L"<toast launch=\"";
     xml += is_file_choice(kind)?key+L".conflict":is_missing(kind)?key+L".review":
-        is_recovery(kind)?key+L".details":kind==Kind::pressure?key+L".limits":kind==Kind::processors?key+L".setup":kind==Kind::mapped_restored?key+L".openfolder":kind==Kind::complete?folder:activity;
+        is_recovery(kind)?key+L".details":kind==Kind::pressure?key+L".limits":kind==Kind::processors_reconcile?key+L".reconcile":(kind==Kind::processors||kind==Kind::decrypt_key)?key+L".setup":kind==Kind::mapped_restored?key+L".openfolder":kind==Kind::complete?folder:activity;
     xml += L"\"><visual><binding template=\"ToastGeneric\"><text>";
     detail::append_text(xml, title, 96);
     xml += L"</text><text>";
@@ -196,8 +200,8 @@ inline std::wstring payload(Kind kind, bool chinese, std::wstring const& title,
     }else if (is_missing(kind)) {
         if(kind==Kind::missing&&!total)removable=total=1;
         auto label=[&](bool remove,unsigned count){
-            if(total<=1)return std::wstring(remove?(chinese?L"是，同步删除":L"Yes, delete"):(chinese?L"没有，恢复":L"No, restore"));
-            return std::wstring(remove?(chinese?L"同步删除 ":L"Delete "):(chinese?L"恢复 ":L"Restore "))+std::to_wstring(count)+(chinese?L" 项":L"");
+            if(total<=1)return std::wstring(remove?(chinese?L"确认删除":L"Yes, delete"):(chinese?L"恢复此项":L"No, restore"));
+            return std::wstring(remove?(chinese?L"删除 ":L"Delete "):(chinese?L"恢复 ":L"Restore "))+std::to_wstring(count)+(chinese?L" 项":L"");
         };
         if(kind!=Kind::missing_protected&&removable&&removable<=total)
             button(label(true,removable).c_str(),key+L".remove");
@@ -206,6 +210,12 @@ inline std::wstring payload(Kind kind, bool chinese, std::wstring const& title,
     } else if(kind==Kind::pressure){
         button(chinese?L"降低并发并保存":L"Save lower limits",key+L".lower");
         button(chinese?L"传输设置":L"Transfer settings",key+L".limits");
+    } else if(kind==Kind::processors_reconcile){
+        button(chinese?L"立即一致化并重传":L"Reconcile and re-upload now",key+L".reconcile");
+        button(chinese?L"配置前处理器":L"Set up preprocessors",key+L".setup");
+    } else if(kind==Kind::decrypt_key){
+        button(chinese?L"输入密钥":L"Enter key",key+L".setup");
+        button(chinese?L"查看活动":L"View activity",activity);
     } else if(kind==Kind::processors){
         button(chinese?L"配置前处理器":L"Set up preprocessors",key+L".setup");
         button(chinese?L"查看活动":L"View activity",activity);

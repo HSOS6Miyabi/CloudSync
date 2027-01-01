@@ -1,5 +1,6 @@
 # Source-only future normal machine package gate. A receipt is not native
 # launch or runtime owner authority. No fixture/diagnostic worker accepted.
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 function Assert-ResidentWorkerOrdinary([string]$Path,[bool]$Directory){
     if(![IO.Path]::IsPathFullyQualified($Path)){throw 'Worker path must be absolute'}
     $i=Get-Item -LiteralPath $Path -Force
@@ -13,15 +14,15 @@ function Assert-ResidentWorkerOrdinary([string]$Path,[bool]$Directory){
     $i
 }
 function Assert-ResidentWorkerPin($Pin,[string]$ExpectedPath,[bool]$AllowEmpty=$false){
-    if($Pin.path-cne$ExpectedPath-or$Pin.sha-notmatch'^[A-F0-9]{64}$'-or[long]$Pin.bytes-lt0-or(!$AllowEmpty-and[long]$Pin.bytes-eq0)){throw 'Worker pin shape/path'}
+    if($Pin.path-cne$ExpectedPath-or$Pin.blake3-notmatch'^[A-F0-9]{64}$'-or[long]$Pin.bytes-lt0-or(!$AllowEmpty-and[long]$Pin.bytes-eq0)){throw 'Worker pin shape/path'}
     $i=Assert-ResidentWorkerOrdinary $ExpectedPath $false
-    if($i.Length-ne[long]$Pin.bytes-or(Get-FileHash -LiteralPath $ExpectedPath -Algorithm SHA256).Hash-cne$Pin.sha){throw 'Worker input pin mismatch'}
+    if($i.Length-ne[long]$Pin.bytes-or(Get-InstallerBlake3 -Path $ExpectedPath)-cne$Pin.blake3){throw 'Worker input pin mismatch'}
 }
 # Read and authenticate the very bytes subsequently parsed, with no intermediate
 # path reopen. Holding a read-only sharing lease also excludes concurrent writers
 # for the duration of this bounded observation; it does not grant runtime authority.
 function Get-ResidentWorkerPinnedJson($Pin,[string]$ExpectedPath,[long]$MaxBytes=1048576){
-    if($Pin.path-cne$ExpectedPath-or$Pin.sha-notmatch'^[A-F0-9]{64}$'-or[long]$Pin.bytes-le0-or[long]$Pin.bytes-gt$MaxBytes){throw 'Worker JSON pin shape/path or size'}
+    if($Pin.path-cne$ExpectedPath-or$Pin.blake3-notmatch'^[A-F0-9]{64}$'-or[long]$Pin.bytes-le0-or[long]$Pin.bytes-gt$MaxBytes){throw 'Worker JSON pin shape/path or size'}
     $i=Assert-ResidentWorkerOrdinary $ExpectedPath $false
     if($i.Length-ne[long]$Pin.bytes){throw 'Worker JSON size mismatch'}
     $held=[IO.File]::Open($ExpectedPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
@@ -29,9 +30,8 @@ function Get-ResidentWorkerPinnedJson($Pin,[string]$ExpectedPath,[long]$MaxBytes
         if($held.Length-ne[long]$Pin.bytes-or$held.Length-gt$MaxBytes){throw 'Worker held JSON size changed'}
         $mem=[IO.MemoryStream]::new();try{$held.CopyTo($mem);$raw=$mem.ToArray()}finally{$mem.Dispose()}
         if($raw.Length-ne[long]$Pin.bytes-or$held.Length-ne[long]$Pin.bytes){throw 'Worker held JSON read changed'}
-        $h=[Security.Cryptography.SHA256]::Create()
-        try{$digest=([BitConverter]::ToString($h.ComputeHash($raw))).Replace('-','')}finally{$h.Dispose()}
-        if($digest-cne$Pin.sha){throw 'Worker held JSON pin mismatch'}
+        $digest=Get-InstallerBlake3 -InputObject $raw
+        if($digest-cne$Pin.blake3){throw 'Worker held JSON pin mismatch'}
         # Get-Content previously accepted the optional UTF-8 BOM; preserve
         # this writer compatibility, after authenticating the entire raw file.
         $offset=if($raw.Length-ge3-and$raw[0]-eq0xef-and$raw[1]-eq0xbb-and$raw[2]-eq0xbf){3}else{0}
@@ -51,19 +51,18 @@ function Assert-ResidentWorkerMachine([string]$Path,[string]$Architecture){
         if($machine-ne$want){throw 'Worker architecture mismatch; no emulation substitution'}
     }finally{$f.Dispose()}
 }
-function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptSHA,[string]$SourceRoot,[string]$Architecture,[string]$Agent,[string]$Gui){
-    if($ReceiptSHA-notmatch'^[A-F0-9]{64}$'){throw 'Explicit independent Worker receipt SHA required'}
+function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptBlake3,[string]$SourceRoot,[string]$Architecture,[string]$Agent,[string]$Gui){
+    if($ReceiptBlake3-notmatch'^[A-F0-9]{64}$'){throw 'Explicit independent Worker receipt Blake3 required'}
     $f=Assert-ResidentWorkerOrdinary $ReceiptPath $false
-    if($f.Length-gt65536-or(Get-FileHash -LiteralPath $ReceiptPath -Algorithm SHA256).Hash-cne$ReceiptSHA){throw 'Worker receipt pin mismatch'}
-    # Parse only the same held receipt bytes that passed the independent SHA.
+    if($f.Length-gt65536-or(Get-InstallerBlake3 -Path $ReceiptPath)-cne$ReceiptBlake3){throw 'Worker receipt pin mismatch'}
+    # Parse only the same held receipt bytes that passed the independent Blake3.
     $held=[IO.File]::Open($ReceiptPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try{
         if($held.Length-le0-or$held.Length-gt65536){throw 'Worker receipt size'}
         $mem=[IO.MemoryStream]::new();try{$held.CopyTo($mem);$raw=$mem.ToArray()}finally{$mem.Dispose()}
         if($raw.Length-ne$held.Length){throw 'Worker receipt read changed'}
-        $h=[Security.Cryptography.SHA256]::Create()
-        try{$digest=([BitConverter]::ToString($h.ComputeHash($raw))).Replace('-','')}finally{$h.Dispose()}
-        if($digest-cne$ReceiptSHA){throw 'held Worker receipt changed'}
+        $digest=Get-InstallerBlake3 -InputObject $raw
+        if($digest-cne$ReceiptBlake3){throw 'held Worker receipt changed'}
         $r=[Text.UTF8Encoding]::new($false,$true).GetString($raw)|ConvertFrom-Json
     }finally{$held.Dispose()}
     if($r.state-cne'ACTUAL_NORMAL_RESIDENT_WORKER_AND_PAIR_BINDING'-or$r.schema-ne1-or$r.sourceRoot-cne$SourceRoot-or$r.architecture-cne$Architecture-or
@@ -88,11 +87,11 @@ function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptSHA,[s
     if(Compare-Object ($pair.rows.name|Sort-Object) ($names|Sort-Object) -CaseSensitive){throw 'Worker pair member set'}
     foreach($item in $pair.rows){
         if($item.machine-cne$(if($Architecture-ceq'x64'){'8664'}else{'AA64'})){throw 'Worker normal pair architecture'}
-        Assert-ResidentWorkerPin @{path=$item.destination;sha=$item.sha;bytes=$item.bytes} (Join-Path $pairRoot $item.name)
+        Assert-ResidentWorkerPin @{path=$item.destination;blake3=$item.blake3;bytes=$item.bytes} (Join-Path $pairRoot $item.name)
     }
     foreach($binding in @(@{name='cloudsync.exe';expected=$r.agent},@{name='CloudSyncDesktop.exe';expected=$r.desktop})){
         $rows=@($pair.rows|Where-Object name -CEQ $binding.name)
-        if($rows.Count-ne1-or$rows[0].destination-cne$binding.expected.path-or$rows[0].sha-cne$binding.expected.sha-or$rows[0].bytes-ne$binding.expected.bytes){throw 'Worker normal pair artifact mismatch'}
+        if($rows.Count-ne1-or$rows[0].destination-cne$binding.expected.path-or$rows[0].blake3-cne$binding.expected.blake3-or$rows[0].bytes-ne$binding.expected.bytes){throw 'Worker normal pair artifact mismatch'}
     }
     $cfg=Get-ResidentWorkerPinnedJson $r.configureReceipt $r.configureReceipt.path
     if($cfg.state-cne'ACTUAL_NORMAL_WORKER_CONFIGURE'-or$cfg.sourceRoot-cne$SourceRoot-or$cfg.buildRoot-cne$r.buildRoot-or
@@ -102,10 +101,10 @@ function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptSHA,[s
     Assert-ResidentWorkerPin $cfg.sdkPdfHeader (Join-Path $cfg.cppwinrtInclude 'winrt\Windows.Data.Pdf.h')
     $start=Get-ResidentWorkerPinnedJson $r.buildStart $r.buildStart.path
     $done=Get-ResidentWorkerPinnedJson $r.buildTerminal $r.buildTerminal.path
-    if($start.exe.path-cne$r.cmake.path-or$start.exe.sha-cne$r.cmake.sha-or$start.exe.bytes-ne$r.cmake.bytes-or
+    if($start.exe.path-cne$r.cmake.path-or$start.exe.blake3-cne$r.cmake.blake3-or$start.exe.bytes-ne$r.cmake.bytes-or
        $start.pid-ne$done.pid-or$start.birthUtc-cne$done.birthUtc-or$done.exit-ne0-or$done.natural-ne$true-or$done.gone-ne$true-or
        $done.forced-ne$false-or$done.deadline-ne$false-or$done.artifact.path-cne$r.worker.path-or
-       $done.artifact.sha-cne$r.worker.sha-or$done.artifact.bytes-ne$r.worker.bytes){throw 'Worker actual build terminal not bound'}
+       $done.artifact.blake3-cne$r.worker.blake3-or$done.artifact.bytes-ne$r.worker.bytes){throw 'Worker actual build terminal not bound'}
     $want=@('--build',$r.buildRoot,'--config','Release','--target','CloudSyncResidentWorker')
     if((@($start.argv)-join"`n")-cne($want-join"`n")){throw 'Worker build target argv mismatch'}
     foreach($pin in @($done.stdout,$done.stderr)){Assert-ResidentWorkerPin $pin $pin.path $true}
@@ -128,7 +127,7 @@ function Get-QualifiedResidentWorker([string]$ReceiptPath,[string]$ReceiptSHA,[s
         Assert-ResidentWorkerPin $rows[0] (Join-Path $SourceRoot ($rel.Replace('/','\')))
     }
     $imports=Get-QualifiedResidentWorkerImportReceipt $r $Architecture
-    [pscustomobject]@{path=$expectedWorker;sha=$r.worker.sha;bytes=[long]$r.worker.bytes;receiptPath=$ReceiptPath;receiptSHA=$ReceiptSHA;sourceCommit=$r.sourceCommit;sourceTree=$r.sourceTree;architecture=$Architecture;imports=$imports;pairRows=@($pair.rows);normalStage=$r.normalStage;normalPairSHA=$r.normalPairManifest.sha;physical24=$r.worker.physical24}
+    [pscustomobject]@{path=$expectedWorker;blake3=$r.worker.blake3;bytes=[long]$r.worker.bytes;receiptPath=$ReceiptPath;receiptBlake3=$ReceiptBlake3;sourceCommit=$r.sourceCommit;sourceTree=$r.sourceTree;architecture=$Architecture;imports=$imports;pairRows=@($pair.rows);normalStage=$r.normalStage;normalPairBlake3=$r.normalPairManifest.blake3;physical24=$r.worker.physical24}
 }
 function Copy-QualifiedResidentWorker($Worker,[string]$Stage){
     [void](Assert-ResidentWorkerOrdinary $Stage $true)
@@ -137,14 +136,13 @@ function Copy-QualifiedResidentWorker($Worker,[string]$Stage){
     $in=[IO.File]::Open($Worker.path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try{
         if($in.Length-ne$Worker.bytes){throw 'Worker source size changed'}
-        $h=[Security.Cryptography.SHA256]::Create()
-        try{$digest=([BitConverter]::ToString($h.ComputeHash($in))).Replace('-','')}finally{$h.Dispose()}
-        if($digest-cne$Worker.sha){throw 'Worker held input changed'}
+        $digest=Get-InstallerBlake3 -InputObject $in
+        if($digest-cne$Worker.blake3){throw 'Worker held input changed'}
         $in.Position=0
         $out=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try{$in.CopyTo($out);$out.Flush($true)}finally{$out.Dispose()}
     }finally{$in.Dispose()}
-    Assert-ResidentWorkerPin @{path=$destination;sha=$Worker.sha;bytes=$Worker.bytes} $destination
+    Assert-ResidentWorkerPin @{path=$destination;blake3=$Worker.blake3;bytes=$Worker.bytes} $destination
 }
 # This helper is deliberately pure and tests that unsigned ordinary packages
 # remain permitted when Worker is absent. An explicit Worker request never
@@ -153,8 +151,8 @@ function Assert-ResidentWorkerPackagingIntent([bool]$Include,[bool]$RequireSigni
     if(!$Include){return}
     if(!$RequireSigning-or$TestSigning-or$AgentIdentityTest-or$Isolated-or$StageExists-or$OutputExists){throw 'Worker opt-in requires signed production and fresh stage/output'}
 }
-function Assert-ResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$WorkerSHA){
-    if($Proof.state-cne'ACTUAL_NORMAL_WORKER_IMPORT_CLOSURE_VERIFIED'-or$Proof.workerSHA-cne$WorkerSHA-or$Proof.architecture-cne$Architecture-or
+function Assert-ResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$WorkerBlake3){
+    if($Proof.state-cne'ACTUAL_NORMAL_WORKER_IMPORT_CLOSURE_VERIFIED'-or$Proof.workerBlake3-cne$WorkerBlake3-or$Proof.architecture-cne$Architecture-or
        $Proof.delayImportsEnumerated-ne$true-or$Proof.transitiveCoverageVerified-ne$true-or$Proof.unclassifiedCount-ne0-or
        @($Proof.imports).Count-lt1-or@($Proof.imports).Count-gt256){throw 'Worker exact import closure required'}
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -167,7 +165,7 @@ function Assert-ResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$W
         if($r.kind-ceq'system'){
             if($r.systemTargetPresenceVerified-ne$true-or($r.name-notin$known-and$r.name-notmatch'^(api|ext)-ms-win-(core|crt|security|rt)-[a-z0-9-]+-l[0-9]+-[0-9]+-[0-9]+\.dll$')){throw 'Unknown Worker system import'}
         }elseif($r.kind-ceq'crt'){
-            if($r.name-notmatch'^(concrt140|msvcp140(?:_[12]|_atomic_wait|_codecvt_ids)?|vccorlib140|vcruntime140(?:_1)?|vcruntime140_threads)\.dll$'-or$r.sha-notmatch'^[A-F0-9]{64}$'-or[long]$r.bytes-le0){throw 'Unknown Worker app-local dependency'}
+            if($r.name-notmatch'^(concrt140|msvcp140(?:_[12]|_atomic_wait|_codecvt_ids)?|vccorlib140|vcruntime140(?:_1)?|vcruntime140_threads)\.dll$'-or$r.blake3-notmatch'^[A-F0-9]{64}$'-or[long]$r.bytes-le0){throw 'Unknown Worker app-local dependency'}
         }else{throw 'Worker import classification unsupported'}
     }
 }
@@ -176,8 +174,8 @@ function Assert-ResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$W
 # therefore not sufficient proof that this executable loads there. Retain
 # the general import classifier for diagnostics, but qualify only system
 # loader targets for this signed single-file deployment.
-function Assert-IsolatedResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$WorkerSHA){
-    Assert-ResidentWorkerImportPlan $Proof $Architecture $WorkerSHA
+function Assert-IsolatedResidentWorkerImportPlan($Proof,[string]$Architecture,[string]$WorkerBlake3){
+    Assert-ResidentWorkerImportPlan $Proof $Architecture $WorkerBlake3
     if(@($Proof.imports|Where-Object {$_.kind-cne'system'}).Count-ne0){throw 'Isolated Worker requires no app-local runtime dependencies'}
 }
 function Get-QualifiedResidentWorkerImportReceipt($WorkerReceipt,[string]$Architecture){
@@ -190,21 +188,21 @@ function Get-QualifiedResidentWorkerImportReceipt($WorkerReceipt,[string]$Archit
     try{
         if($f.Length-le0-or$f.Length-gt65536-or$f.Length-ne$pin.bytes){throw 'Worker import closure cap'}
         $m=[IO.MemoryStream]::new();try{$f.CopyTo($m);$raw=$m.ToArray()}finally{$m.Dispose()}
-        $h=[Security.Cryptography.SHA256]::Create();try{$actual=([BitConverter]::ToString($h.ComputeHash($raw))).Replace('-','')}finally{$h.Dispose()}
-        if($actual-cne$pin.sha){throw 'Worker import proof raw changed'}
+        $actual=Get-InstallerBlake3 -InputObject $raw
+        if($actual-cne$pin.blake3){throw 'Worker import proof raw changed'}
         $proof=[Text.UTF8Encoding]::new($false,$true).GetString($raw)|ConvertFrom-Json
     }finally{$f.Dispose()}
     if($proof.sourceCommit-cne$WorkerReceipt.sourceCommit-or$proof.sourceTree-cne$WorkerReceipt.sourceTree-or$proof.inspectExit-ne0-or$proof.inspectNatural-ne$true-or$proof.inspectGone-ne$true){throw 'Worker import inspection lineage'}
     foreach($x in @($proof.tool,$proof.rawInspection)){Assert-ResidentWorkerPin $x $x.path}
-    Assert-IsolatedResidentWorkerImportPlan $proof $Architecture $WorkerReceipt.worker.sha
+    Assert-IsolatedResidentWorkerImportPlan $proof $Architecture $WorkerReceipt.worker.blake3
     return $proof
 }
 function Assert-ResidentWorkerStageImportCoverage($Worker,[string]$Stage){
-    Assert-ResidentWorkerImportPlan $Worker.imports $Worker.architecture $Worker.sha
+    Assert-ResidentWorkerImportPlan $Worker.imports $Worker.architecture $Worker.blake3
     foreach($r in $Worker.imports.imports){
         if($r.kind-ceq'crt'){
             $path=Join-Path (Join-Path $Stage 'crt') $r.name
-            Assert-ResidentWorkerPin @{path=$path;sha=$r.sha;bytes=$r.bytes} $path
+            Assert-ResidentWorkerPin @{path=$path;blake3=$r.blake3;bytes=$r.bytes} $path
             Assert-ResidentWorkerMachine $path $Worker.architecture
         }
     }
@@ -269,7 +267,7 @@ function Add-WorkerDirectory($Lease,[string]$Path,[string]$Expected,[bool]$Fresh
         $Lease.Add($Path,@{handle=$h;id=$id})
     }catch{$h.Dispose();throw}
 }
-function Get-WorkerFile([string]$Path,[string]$Expected,[string]$SHA,[long]$Bytes){
+function Get-WorkerFile([string]$Path,[string]$Expected,[string]$Blake3,[long]$Bytes){
     $h=[CloudSyncWorkerStageV6]::Open($Path,$false)
     try{
         $id=[CloudSyncWorkerStageV6]::Identity($h,$false)
@@ -277,11 +275,10 @@ function Get-WorkerFile([string]$Path,[string]$Expected,[string]$SHA,[long]$Byte
         $f=[IO.FileStream]::new($h,[IO.FileAccess]::Read)
         try{
             if($Bytes-ge0-and$f.Length-ne$Bytes){throw 'File byte count mismatch'}
-            $sha256=[Security.Cryptography.SHA256]::Create()
-            try{$actual=([BitConverter]::ToString($sha256.ComputeHash($f))).Replace('-','')}finally{$sha256.Dispose()}
-            if($SHA-and$SHA-cne$actual){throw 'File raw mismatch'}
+            $actual=Get-InstallerBlake3 -InputObject $f
+            if($Blake3-and$Blake3-cne$actual){throw 'File raw mismatch'}
             $f.Position=0
-            return @{stream=$f;id=$id;sha=$actual;bytes=$f.Length}
+            return @{stream=$f;id=$id;blake3=$actual;bytes=$f.Length}
         }catch{$f.Dispose();throw}
     }catch{$h.Dispose();throw}
 }
@@ -315,7 +312,7 @@ function Close-WorkerStage($Context){
 function Copy-WorkerVerifiedNormalStage($Worker,[string]$Build,[string]$Out,[string]$Stage){
     Initialize-WorkerStageV6
     $pin=$Worker.normalStage
-    if(!$pin-or$pin.sha-cnotmatch'^[A-F0-9]{64}$'-or$pin.physical24-cnotmatch'^[A-F0-9]{48}$'-or$pin.bytes-le0-or$pin.bytes-gt4194304){throw 'Independent normal stage receipt required'}
+    if(!$pin-or$pin.blake3-cnotmatch'^[A-F0-9]{64}$'-or$pin.physical24-cnotmatch'^[A-F0-9]{48}$'-or$pin.bytes-le0-or$pin.bytes-gt4194304){throw 'Independent normal stage receipt required'}
     $src=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
     $dst=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
     $inputs=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -324,12 +321,12 @@ function Copy-WorkerVerifiedNormalStage($Worker,[string]$Build,[string]$Out,[str
     $ctx=@{src=$src;dst=$dst;files=$frozen;rows=$rows;stage=$Stage;out=$Out}
     try{
         Add-WorkerDirectory $src ([IO.Path]::GetDirectoryName($pin.path)) '' $false $false
-        $h=Get-WorkerFile $pin.path $pin.physical24 $pin.sha ([long]$pin.bytes);$frozen.Add($h)
+        $h=Get-WorkerFile $pin.path $pin.physical24 $pin.blake3 ([long]$pin.bytes);$frozen.Add($h)
         $m=[IO.MemoryStream]::new();try{$h.stream.CopyTo($m);$r=[Text.UTF8Encoding]::new($false,$true).GetString($m.ToArray())|ConvertFrom-Json}finally{$m.Dispose()}
         # Only an independently verified *actual* exact same-tree ordinary normal
         # stage, with physical IDs, complete member and directory inventory.
         if($r.state-cne'ACTUAL_NORMAL_PACKAGE_STAGE_QUALIFIED'-or$r.head-cne$Worker.sourceCommit-or$r.tree-cne$Worker.sourceTree-or
-           $r.pairSHA-cne$Worker.normalPairSHA-or$r.actualStageCopy-ne$true-or$r.sourceRaw758-ne$true-or$r.destinationRaw758-ne$true-or
+           $r.pairBlake3-cne$Worker.normalPairBlake3-or$r.actualStageCopy-ne$true-or$r.sourceRaw758-ne$true-or$r.destinationRaw758-ne$true-or
            $r.rowsCount-ne758-or@($r.rows).Count-ne758-or$r.includeWorker-ne$false-or$r.includeSparseMSIX-ne$false-or$r.actualInstall-ne$false){throw 'Normal stage proof mismatch'}
         $srcRoot=[string]$r.stage
         if($srcRoot-ceq$Stage-or$srcRoot.StartsWith($Build.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)-or$r.stagePhysical24-cnotmatch'^[A-F0-9]{48}$'){throw 'Separate physical normal stage required'}
@@ -343,18 +340,18 @@ function Copy-WorkerVerifiedNormalStage($Worker,[string]$Build,[string]$Out,[str
             $name=[string]$row.relative;Assert-WorkerStageName $name
             if($name-ieq'CloudSyncResidentWorker.exe'-or$name-match'(?i)\.(msix|appx|msixbundle|appxbundle)$'){throw 'Unexpected optional member'}
             $path=Join-Path $srcRoot ($name.Replace('/','\'))
-            if($row.destination-cne$path-or$row.destinationPhysical24-cnotmatch'^[A-F0-9]{48}$'-or$row.sha-cnotmatch'^[A-F0-9]{64}$'-or!$src.ContainsKey([IO.Path]::GetDirectoryName($path))){throw 'Normal stage member pin shape'}
-            $f=Get-WorkerFile $path $row.destinationPhysical24 $row.sha ([long]$row.bytes);$frozen.Add($f);$inputs.Add($name,$f)
+            if($row.destination-cne$path-or$row.destinationPhysical24-cnotmatch'^[A-F0-9]{48}$'-or$row.blake3-cnotmatch'^[A-F0-9]{64}$'-or!$src.ContainsKey([IO.Path]::GetDirectoryName($path))){throw 'Normal stage member pin shape'}
+            $f=Get-WorkerFile $path $row.destinationPhysical24 $row.blake3 ([long]$row.bytes);$frozen.Add($f);$inputs.Add($name,$f)
         }
         Assert-WorkerStageInventory $srcRoot $src $inputs
         foreach($p in $Worker.pairRows){
-            if(!$inputs.ContainsKey($p.name)-or$inputs[$p.name].sha-cne$p.sha-or$inputs[$p.name].bytes-ne$p.bytes-or$p.destinationPhysical24-cnotmatch'^[A-F0-9]{48}$'){throw 'Pair9 physical proof mismatch'}
+            if(!$inputs.ContainsKey($p.name)-or$inputs[$p.name].blake3-cne$p.blake3-or$inputs[$p.name].bytes-ne$p.bytes-or$p.destinationPhysical24-cnotmatch'^[A-F0-9]{48}$'){throw 'Pair9 physical proof mismatch'}
             Add-WorkerDirectory $src ([IO.Path]::GetDirectoryName($p.destination)) '' $false $true
-            $f=Get-WorkerFile $p.destination $p.destinationPhysical24 $p.sha ([long]$p.bytes);$frozen.Add($f)
+            $f=Get-WorkerFile $p.destination $p.destinationPhysical24 $p.blake3 ([long]$p.bytes);$frozen.Add($f)
         }
         if($Worker.physical24-cnotmatch'^[A-F0-9]{48}$'){throw 'Worker physical identity required'}
         Add-WorkerDirectory $src ([IO.Path]::GetDirectoryName($Worker.path)) '' $false $false
-        $f=Get-WorkerFile $Worker.path $Worker.physical24 $Worker.sha $Worker.bytes;$frozen.Add($f);$inputs.Add('CloudSyncResidentWorker.exe',$f)
+        $f=Get-WorkerFile $Worker.path $Worker.physical24 $Worker.blake3 $Worker.bytes;$frozen.Add($f);$inputs.Add('CloudSyncResidentWorker.exe',$f)
         Assert-ResidentWorkerPrivateDirectory $Build
         Assert-ResidentWorkerPrivateDirectory ([IO.Path]::GetDirectoryName($Out))
         Add-WorkerDirectory $dst $Build '' $false $true
@@ -367,8 +364,8 @@ function Copy-WorkerVerifiedNormalStage($Worker,[string]$Build,[string]$Out,[str
             $dest=Join-Path $Stage ($name.Replace('/','\'));$in=$inputs[$name];$in.stream.Position=0
             $o=[IO.File]::Open($dest,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
             try{$in.stream.CopyTo($o);$o.Flush($true)}finally{$o.Dispose()}
-            $check=Get-WorkerFile $dest '' $in.sha $in.bytes
-            try{if($check.id-ceq$in.id){throw 'Not independent stage file'};$rows.Add($name,@{id=$check.id;sha=$check.sha;bytes=$check.bytes})}finally{$check.stream.Dispose()}
+            $check=Get-WorkerFile $dest '' $in.blake3 $in.bytes
+            try{if($check.id-ceq$in.id){throw 'Not independent stage file'};$rows.Add($name,@{id=$check.id;blake3=$check.blake3;bytes=$check.bytes})}finally{$check.stream.Dispose()}
         }
         Assert-WorkerStageInventory $Stage $dst $rows
         return $ctx
@@ -384,7 +381,7 @@ function Lock-WorkerFinalStage($Context,[string[]]$SignedNames,$Cert,$Generation
             $sig=Get-AuthenticodeSignature -LiteralPath $path
             if($sig.Status-ne'Valid'-or$sig.SignerCertificate.Thumbprint-cne$Cert.Thumbprint-or!$sig.TimeStamperCertificate){throw 'Invalid final signed member'}
         }else{
-            $f=Get-WorkerFile $path $old.id $old.sha $old.bytes;$Context.files.Add($f)
+            $f=Get-WorkerFile $path $old.id $old.blake3 $old.bytes;$Context.files.Add($f)
         }
         $locked.Add($name,$f)
     }
@@ -393,7 +390,7 @@ function Lock-WorkerFinalStage($Context,[string[]]$SignedNames,$Cert,$Generation
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach($row in $Generation.rows){
         $name=[string]$row.relative
-        if(!$seen.Add($name)-or$name-cnotin$expected-or!$locked.ContainsKey($name)-or$locked[$name].sha-cne$row.sha.ToUpperInvariant()-or$locked[$name].bytes-ne$row.length){throw 'Generation no longer matches held signed inputs'}
+        if(!$seen.Add($name)-or$name-cnotin$expected-or!$locked.ContainsKey($name)-or$locked[$name].blake3-cne$row.blake3.ToUpperInvariant()-or$locked[$name].bytes-ne$row.length){throw 'Generation no longer matches held signed inputs'}
     }
     if($seen.Count-ne$expected.Count){throw 'Incomplete locked shell generation'}
 }
@@ -403,12 +400,12 @@ function Lock-WorkerStageBeforeSigning($Context,[string[]]$SignedNames){
     foreach($name in $Context.rows.Keys){
         if($name-cin$SignedNames){continue}
         $old=$Context.rows[$name];$path=Join-Path $Context.stage ($name.Replace('/','\'))
-        $f=Get-WorkerFile $path $old.id $old.sha $old.bytes;$Context.files.Add($f)
+        $f=Get-WorkerFile $path $old.id $old.blake3 $old.bytes;$Context.files.Add($f)
     }
 }
 function Confirm-WorkerSigningInput($Context,[string]$Name){
     if(!$Context.rows.ContainsKey($Name)){throw 'Unqualified signing input'}
     $old=$Context.rows[$Name];$path=Join-Path $Context.stage $Name
-    $f=Get-WorkerFile $path $old.id $old.sha $old.bytes
+    $f=Get-WorkerFile $path $old.id $old.blake3 $old.bytes
     $f.stream.Dispose()
 }

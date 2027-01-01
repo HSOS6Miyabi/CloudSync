@@ -15,6 +15,7 @@ param(
  [Parameter(Mandatory)][int]$ActorPid,
  [Parameter(Mandatory)][long]$ActorBirthFileTime
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if(!$IsWindows -or !$AttendedDisposableMachine -or $env:COMPUTERNAME -cne $ExpectedComputerName -or $OldGeneration -ieq $NewGeneration){throw 'Explicit correct attended disposable machine and distinct generation pair required'}
@@ -42,21 +43,21 @@ function Ordinary([string]$path,[bool]$Directory){
 }
 function Read-Manifest([string]$path,[string]$generation){
  $i=Ordinary $path $false
- if($i.Length-lt1 -or $i.Length-gt65536 -or (Get-FileHash -LiteralPath $path).Hash -ine $generation){throw 'Manifest pin mismatch'}
+ if($i.Length-lt1 -or $i.Length-gt65536 -or (Get-InstallerBlake3 -Path $path) -ine $generation){throw 'Manifest pin mismatch'}
  $lines=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($path)).Split([char]10)
- if($lines.Count-lt7 -or $lines.Count-gt70 -or $lines[0]-cne'CS-SHELL-GENERATION-1' -or $lines[1]-cne"arch=$arch" -or $lines[-1]-cne''){throw 'Manifest framing/arch mismatch'}
+ if($lines.Count-lt7 -or $lines.Count-gt70 -or $lines[0]-cne'CS-SHELL-GENERATION-2-BLAKE3' -or $lines[1]-cne"arch=$arch" -or $lines[-1]-cne''){throw 'Manifest framing/arch mismatch'}
  $m=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::OrdinalIgnoreCase)
- for($j=2;$j-lt$lines.Count-1;$j++){$r=$lines[$j].Split([char]9);if($r.Count-ne4 -or $r[1]-cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}\.(dll|exe)$' -or $r[2]-cnotmatch '^[1-9][0-9]{0,8}$' -or $r[3]-cnotmatch '^[0-9a-f]{64}$' -or ($r[0]-cne$r[1] -and $r[0]-cne('crt/'+$r[1])) -or $m.ContainsKey($r[1])){throw 'Invalid generation member'};$m.Add($r[1],@{bytes=[long]$r[2];sha=$r[3]})}
+ for($j=2;$j-lt$lines.Count-1;$j++){$r=$lines[$j].Split([char]9);if($r.Count-ne4 -or $r[1]-cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,126}\.(dll|exe)$' -or $r[2]-cnotmatch '^[1-9][0-9]{0,8}$' -or $r[3]-cnotmatch '^[0-9a-f]{64}$' -or ($r[0]-cne$r[1] -and $r[0]-cne('crt/'+$r[1])) -or $m.ContainsKey($r[1])){throw 'Invalid generation member'};$m.Add($r[1],@{bytes=[long]$r[2];blake3=$r[3]})}
  foreach($name in 'CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','vcruntime140.dll'){if(!$m.ContainsKey($name)){throw 'Required manifest member absent'}}
  return $m
 }
 $oldRows=Read-Manifest $OldManifest $old;$newRows=Read-Manifest $NewManifest $new
-if($oldRows[$Provider].sha -eq $newRows[$Provider].sha){throw 'Selected provider must have distinct actual binaries'}
+if($oldRows[$Provider].blake3 -eq $newRows[$Provider].blake3){throw 'Selected provider must have distinct actual binaries'}
 function Verify-Generation([string]$generation,$rows){
  $dir=Join-Path $install "shell-generations\$generation";[void](Ordinary $dir $true)
  $actual=@(Get-ChildItem -LiteralPath $dir -Force)
  if($actual.Count-ne($rows.Count+1)){throw 'Generation inventory mismatch'}
- foreach($item in $actual){[void](Ordinary $item.FullName $false);if($item.Name-ceq'shell-generation.manifest'){if((Get-FileHash -LiteralPath $item.FullName).Hash-ine$generation){throw 'Installed manifest changed'};continue};if(!$rows.ContainsKey($item.Name)){throw 'Unknown generation member'};$r=$rows[$item.Name];if($item.Length-ne$r.bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash-ine$r.sha){throw 'Installed member changed'}}
+ foreach($item in $actual){[void](Ordinary $item.FullName $false);if($item.Name-ceq'shell-generation.manifest'){if((Get-InstallerBlake3 -Path $item.FullName)-ine$generation){throw 'Installed manifest changed'};continue};if(!$rows.ContainsKey($item.Name)){throw 'Unknown generation member'};$r=$rows[$item.Name];if($item.Length-ne$r.bytes -or (Get-InstallerBlake3 -Path $item.FullName)-ine$r.blake3){throw 'Installed member changed'}}
  return $dir
 }
 $machine=[Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
@@ -98,7 +99,7 @@ try{
  }
  $core=[ordered]@{}
  foreach($leaf in 'cloudsync.exe','CloudSyncDesktop.exe','unins000.exe','unins000.dat','register-shell-machine.ps1','Initialize-MachineRegistration.ps1'){
-  $file=Ordinary (Join-Path $install $leaf) $false;$core[$leaf]=[ordered]@{bytes=$file.Length;sha=(Get-FileHash -LiteralPath $file.FullName).Hash}
+  $file=Ordinary (Join-Path $install $leaf) $false;$core[$leaf]=[ordered]@{bytes=$file.Length;blake3=(Get-InstallerBlake3 -Path $file.FullName)}
  }
  $newLoaded=$Phase -eq 'NewLoaded'
  $loadedDir=if($newLoaded -or $Phase -eq 'OldLoaded'){$dir}else{Verify-Generation $old $oldRows}
@@ -118,13 +119,13 @@ try{
    phase=$Phase;architecture=$arch;displayVersion=$displayVersion;versionChecked=$crossVersion
    activeGeneration=$current;oldGeneration=$old;newGeneration=$new
    actorPid=$ActorPid;actorBirthFileTime=$ActorBirthFileTime;actorKind=$actor.ProcessName
-   loadedModule=$expectedModule;loadedModuleSha=$loadedRows[$Provider].sha
+   loadedModule=$expectedModule;loadedModuleBlake3=$loadedRows[$Provider].blake3
    oldAndCurrentGenerationRawVerified=(!$newLoaded);machineCom=$com;machineVerbs=$verbState
    currentCore=$core;noMutation=$true;notProofOfNewModuleLoad=(!$newLoaded)
   }
   if(!$newLoaded){
    $result['oldLoadedModule']=$expectedModule
-   $result['oldLoadedModuleSha']=$oldRows[$Provider].sha
+   $result['oldLoadedModuleBlake3']=$oldRows[$Provider].blake3
   }
   $result|ConvertTo-Json -Depth 6
  }finally{$actor.Dispose()}

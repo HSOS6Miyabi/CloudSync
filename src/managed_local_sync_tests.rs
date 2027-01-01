@@ -1,6 +1,6 @@
 use super::{run,Action,Compression,MASTER_ENV,ManagedSession};
 use crate::managed_local_security;
-use std::{fs,path::{Path,PathBuf},process::{Command,Stdio}};
+use std::{fs,path::{Path,PathBuf},process::Command};
 const MASTER:&str="synthetic auto managed sync master";
 fn root()->PathBuf{fixture_root(false)}
 // A materialized download is a hard link from the managed private stage.

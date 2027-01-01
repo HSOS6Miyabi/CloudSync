@@ -4,7 +4,7 @@ use super::{backend::*, native::Native, DownloadMode};
 use crate::remote_store::{local_path, Stat, Store};
 use anyhow::{ensure, Context, Result};
 use base64::Engine;
-use md5::{Digest, Md5};
+use protocol_digest::{Digest, Md5};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
@@ -130,7 +130,7 @@ impl Pipe {
         ensure!(valid, "upload integrity check failed");
         let stat = result?;
         ensure!(stat.size == self.len, "published length differs");
-        Ok((stat, format!("{digest:x}")))
+        Ok((stat, ::hex::encode(digest)))
     }
 }
 

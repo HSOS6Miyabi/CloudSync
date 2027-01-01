@@ -1,5 +1,6 @@
 #pragma once
-// One MTA coordinator for all picker controllers in this process. Transactions
+// One coordinator thread for all picker controllers in this process. The query
+// and settings owners initialize and release their own MTA apartment. Transactions
 // retain their typed state and leases while yielding to other children. No
 // coroutine frame, process handle or outstanding operation is released merely
 // because a controller closed, timed out, or lost its last UI reference.
@@ -59,6 +60,8 @@ private:
     Handle frame_;
 };
 
+// An unadmitted entry owns its suspended frame. Admission transfers it to the
+// coordinator; natural return destroys it via final_suspend.
 struct Entry {
     struct promise_type {
         Entry get_return_object() noexcept {
@@ -106,6 +109,9 @@ class Coordinator {
                 if (!slot) continue;
                 auto h = slot;
                 lock.unlock();
+                // The slot stays occupied while unlocked: no new admission can
+                // replace this transaction. A finished entry is already destroyed;
+                // retain only the next suspended leaf, not the resumed handle.
                 continuation = {};
                 h.resume();
                 lock.lock();
@@ -116,6 +122,8 @@ class Coordinator {
     }
 public:
     Coordinator() : owner_([this] { loop(); }) {}
+    // Process teardown stops new admissions and waits for admitted owners to
+    // finish; closing an individual UI controller is not this lifetime boundary.
     ~Coordinator() {
         {
             std::lock_guard lock(mutex_);

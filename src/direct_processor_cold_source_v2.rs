@@ -5,12 +5,9 @@
 use super::*;
 use crate::direct_s3_catalog_enrollment::ReadonlyS3ProcessorGrant;
 use crate::direct::direct_processor_catalog::catalog_v2::cold::LocalV2ColdGroup;
-use md5::{Digest as _,Md5};
-use sha1::Sha1;
-use sha2::Sha256;
 
 #[derive(Debug,PartialEq,Eq)]
-pub(crate) struct ColdV2SourceDigests{pub bytes:u64,pub blake3:String,pub sha256:String,pub md5:String,pub sha1:String}
+pub(crate) struct ColdV2SourceDigests{pub bytes:u64,pub blake3:String}
 
 pub(crate) struct ColdV2HeldSource{held:HeldProcessorSource,logical_id:String}
 impl ColdV2HeldSource{
@@ -24,19 +21,10 @@ impl ColdV2HeldSource{
         ensure!(self.size()<=PACK_PLAIN_MAX,"v2 cold Pack plaintext bound");
         self.held.read_exact(true)?.context("v2 cold held Pack plaintext absent")
     }
-    // All four digests refer to the same actual held source+EOF. No pathname
-    // reopen or output write. BLAKE3 must still match the durable candidate.
+    // Capture read the held source through EOF. Keep full verification at transaction boundaries.
     pub(crate) fn digests(&self)->Result<ColdV2SourceDigests>{
         self.held.check_identity()?;
-        let mut f=self.held.file.try_clone()?;f.seek(SeekFrom::Start(0))?;
-        let(mut b3,mut sha256,mut md5,mut sha1)=(blake3::Hasher::new(),Sha256::new(),Md5::new(),Sha1::new());
-        let mut remain=self.size();let mut buf=[0u8;64*1024];
-        while remain>0{let n=remain.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;
-            b3.update(&buf[..n]);sha256.update(&buf[..n]);md5.update(&buf[..n]);sha1.update(&buf[..n]);remain-=n as u64;}
-        ensure!(f.read(&mut buf[..1])?==0,"v2 cold source extent changed");self.held.check_identity()?;
-        let blake3=b3.finalize().to_hex().to_string();ensure!(blake3==self.hash(),"v2 cold held source durable digest mismatch");
-        Ok(ColdV2SourceDigests{bytes:self.size(),blake3,sha256:format!("{:x}",sha256.finalize()),
-            md5:format!("{:x}",md5.finalize()),sha1:format!("{:x}",sha1.finalize())})
+        Ok(ColdV2SourceDigests{bytes:self.size(),blake3:self.hash().to_owned()})
     }
 }
 

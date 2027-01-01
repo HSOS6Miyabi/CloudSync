@@ -24,7 +24,7 @@ use cloudsync::{
     server::Server,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 use std::{
     ffi::c_void,
     fs,
@@ -142,7 +142,7 @@ struct P2BundleManifest {
     catalog_generation: u64,
     pack_generation: u64,
     worker_exe_bytes: u64,
-    worker_exe_sha256: String,
+    worker_exe_blake3: String,
     shared_grant: SharedNativePublicationGrant,
     neighbor: NeighborWitness,
     raw_cipher_audit: RawCipherAudit,
@@ -647,7 +647,7 @@ fn p2_two_device_acceptance_driver() -> Result<()> {
                 }
 
                 let worker_raw = fs::read(&worker_exe)?;
-                let worker_sha = sha256_hex(&worker_raw);
+                let worker_digest = blake3::hash(&worker_raw).to_hex().to_string();
                 let worker_len = worker_raw.len() as u64;
                 let profile_tag =
                     format!("Dot.CloudSync.P2A.{:08x}", std::process::id() ^ 0x52A1_0001);
@@ -773,7 +773,7 @@ fn p2_two_device_acceptance_driver() -> Result<()> {
                         catalog_generation: summary_v1["catalog_generation"].as_u64().unwrap(),
                         pack_generation: summary_v1["pack_generation"].as_u64().unwrap(),
                         worker_exe_bytes: worker_len,
-                        worker_exe_sha256: worker_sha.clone(),
+                        worker_exe_blake3: worker_digest.clone(),
                         shared_grant: shared_grant.clone(),
                         neighbor: neighbor_witness.clone(),
                         raw_cipher_audit: cipher_v1,
@@ -931,7 +931,7 @@ fn p2_two_device_acceptance_driver() -> Result<()> {
                         catalog_generation: summary_v2["catalog_generation"].as_u64().unwrap(),
                         pack_generation: summary_v2["pack_generation"].as_u64().unwrap(),
                         worker_exe_bytes: worker_len,
-                        worker_exe_sha256: worker_sha,
+                        worker_exe_blake3: worker_digest,
                         shared_grant,
                         neighbor: neighbor_witness,
                         raw_cipher_audit: cipher_v2,

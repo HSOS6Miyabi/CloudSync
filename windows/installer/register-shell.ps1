@@ -7,7 +7,7 @@ if ($modern) {
     if ($package) { $package | Remove-AppxPackage }
 }
 $classes = 'Software\Classes'
-$rootVerb = @{ Key='CloudSync'; Id='c41ee697-c171-4b53-bc66-d48830897a40'; Types=@('*','Directory','Drive') }
+$rootVerb = @{ Key='CloudSync'; Id='c41ee697-c171-4b53-bc66-d48830897a40'; Types=@('*','Directory','Drive','lnkfile') }
 $verbs = @(
     @{ Name='Exclude'; Id='c41ee697-c171-4b53-bc66-d48830897a41'; Types=@('*','Directory') },
     @{ Name='Include'; Id='c41ee697-c171-4b53-bc66-d48830897a42'; Types=@('*','Directory') },
@@ -229,7 +229,10 @@ try {
         $rootId = '{' + $rootVerb.Id + '}'
         foreach ($type in @(Get-ClassicMenuTypes $modernInstalled)) {
             $key = $registry.CreateSubKey("$classes\$type\shell\$($rootVerb.Key)",$true)
-            try { $key.SetValue('ExplorerCommandHandler',$rootId,[Microsoft.Win32.RegistryValueKind]::String) }
+            try {
+                $key.SetValue('ExplorerCommandHandler',$rootId,[Microsoft.Win32.RegistryValueKind]::String)
+                $key.SetValue('MultiSelectModel','Player',[Microsoft.Win32.RegistryValueKind]::String)
+            }
             finally { $key.Dispose() }
         }
         Register-ThumbnailProvider

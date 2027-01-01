@@ -3,7 +3,7 @@
 # 1. Exact owned process & unique top-level WinUI window (PID + NativeWindowHandle)
 # 2. Independent Windows UI Automation (UIAutomationClient) live topology & visibility
 #    for WizardBodyScroll, WizardErrorDetailScroll, WizardError, WizardCancel
-# 3. Real owned-window PNG capture via PrintWindow(PW_RENDERFULLCONTENT) + SHA256
+# 3. Real owned-window PNG capture via PrintWindow(PW_RENDERFULLCONTENT) + BLAKE3
 # 4. In-process WinUI live-tree topology masks & natural exit code 0 (no forced kill)
 param(
     [Parameter(Mandatory = $true)]
@@ -13,6 +13,7 @@ param(
     [int]$TimeoutSeconds = 30
 )
 
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -235,7 +236,7 @@ try {
     if ($distinctColors -lt 16) {
         throw "Captured window PNG appears blank (distinct_colors=$distinctColors)"
     }
-    $pngHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $pngPath).Hash
+    $pngHash = (Get-InstallerBlake3 -Path $pngPath)
     $pngBytes = (Get-Item -LiteralPath $pngPath).Length
 
     $uiaReport["owner_hwnd_hex"] = ("0x{0:X}" -f $hwnd.ToInt64())
@@ -255,7 +256,7 @@ try {
     $uiaReport["screenshot_png"] = [ordered]@{
         path = $pngPath
         bytes = $pngBytes
-        sha256 = $pngHash
+        blake3 = $pngHash
         width = $capW
         height = $capH
         distinct_colors = $distinctColors
@@ -297,12 +298,12 @@ if ($null -ne $resultFile) {
             $img = [System.Drawing.Image]::FromFile($srcBmp)
             try { $img.Save($dstPng, [System.Drawing.Imaging.ImageFormat]::Png) }
             finally { $img.Dispose() }
-            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dstPng).Hash
+            $hash = (Get-InstallerBlake3 -Path $dstPng)
             $len = (Get-Item -LiteralPath $dstPng).Length
             $uiaReport["in_process_" + ([IO.Path]::GetFileNameWithoutExtension($bmpName))] = [ordered]@{
                 path = $dstPng
                 bytes = $len
-                sha256 = $hash
+                blake3 = $hash
             }
         }
     }

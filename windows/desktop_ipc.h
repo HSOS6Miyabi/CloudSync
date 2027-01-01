@@ -3,10 +3,11 @@
 // (Channel B pooled) named-pipe instances to a single resident `ipc-server`
 // process so slow network/disk RPCs never head-of-line block fast UI queries.
 //
-// The CLI JSON contract is unchanged and remains the fallback: callers first
-// try the `desktop_ipc::...` functions below and, on any transport or decode
-// failure, fall back to `run_agent` (which spawns cloudsync.exe) plus the
-// existing JSON parser.
+// The CLI JSON contract remains available as a compatibility path. Read-only
+// callers may choose run_agent plus their existing JSON parser on an IPC miss.
+// A transport failure is not proof that a mutating request never executed:
+// callers must use the operation-specific receipt/revision contract to decide
+// whether retry or fallback is safe, rather than blindly replaying a write.
 #pragma once
 #ifndef CLOUDSYNC_DESKTOP_IPC_H
 #define CLOUDSYNC_DESKTOP_IPC_H
@@ -113,6 +114,7 @@ struct AuxChannel{
 
 inline std::mutex g_fast_mutex;
 inline std::mutex g_mutex;
+inline std::wstring g_workspace_profile=L"default"; // guarded by g_mutex
 inline HANDLE g_job=nullptr;
 inline HANDLE g_pipe=INVALID_HANDLE_VALUE;
 inline HANDLE g_event=nullptr;
@@ -139,34 +141,65 @@ inline void close_aux_pool_locked(){
     for(auto& ch:g_aux_pool)ch.close();
     g_aux_pool.clear();
 }
-inline bool reap_retirement_io_locked(){
-    if(!g_retirement_io)return true;
-    if(WaitForSingleObject(g_retirement_io->event,0)!=WAIT_OBJECT_0)return false;
-    DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&g_retirement_io->ov,&ignored,FALSE);
-    delete g_retirement_io;g_retirement_io=nullptr;return true;
+inline bool reap_retirement_io_locked() {
+    if (!g_retirement_io) return true;
+    if (WaitForSingleObject(g_retirement_io->event, 0) != WAIT_OBJECT_0) return false;
+
+    // The signalled event proves the kernel has finished using this OVERLAPPED
+    // and its buffer. The result need not be successful to release ownership.
+    DWORD ignored = 0;
+    (void)GetOverlappedResult(g_pipe, &g_retirement_io->ov, &ignored, FALSE);
+    delete g_retirement_io;
+    g_retirement_io = nullptr;
+    return true;
 }
-inline bool retirement_exact_io_locked(bool writing,uint8_t* bytes,size_t length,DWORD timeout_ms){
-    if(g_retirement_io||g_pipe==INVALID_HANDLE_VALUE||length!=HEADER_LEN)return false;
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(timeout_ms);size_t offset=0;
-    while(offset<length){
-        auto remaining=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-std::chrono::steady_clock::now()).count();if(remaining<=0)return false;
-        auto io=new(std::nothrow) retirement_io;if(!io)return false;
-        io->event=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!io->event){delete io;return false;}io->ov.hEvent=io->event;g_retirement_io=io;
-        auto size=static_cast<DWORD>(length-offset);if(writing)memcpy(io->bytes,bytes+offset,size);
-        DWORD transferred=0;BOOL done=writing?WriteFile(g_pipe,io->bytes,size,&transferred,&io->ov):ReadFile(g_pipe,io->bytes,size,&transferred,&io->ov);
-        if(!done&&GetLastError()==ERROR_IO_PENDING){
-            if(WaitForSingleObject(io->event,static_cast<DWORD>(remaining))!=WAIT_OBJECT_0){
-                (void)CancelIoEx(g_pipe,&io->ov);
-                if(WaitForSingleObject(io->event,100)==WAIT_OBJECT_0){DWORD ignored=0;(void)GetOverlappedResult(g_pipe,&io->ov,&ignored,FALSE);delete io;g_retirement_io=nullptr;}
+
+inline bool retirement_exact_io_locked(bool writing, uint8_t* bytes, size_t length, DWORD timeout_ms) {
+    if (g_retirement_io || g_pipe == INVALID_HANDLE_VALUE || length != HEADER_LEN) return false;
+
+    // The entire header shares one deadline, including short transfers. A
+    // partial write or read is not a protocol ACK and cannot retire the child.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    size_t offset = 0;
+    while (offset < length) {
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) return false;
+
+        auto io = new (std::nothrow) retirement_io;
+        if (!io) return false;
+        io->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!io->event) {
+            delete io;
+            return false;
+        }
+        io->ov.hEvent = io->event;
+        g_retirement_io = io;
+
+        auto size = static_cast<DWORD>(length - offset);
+        if (writing) memcpy(io->bytes, bytes + offset, size);
+        DWORD transferred = 0;
+        BOOL done = writing ? WriteFile(g_pipe, io->bytes, size, &transferred, &io->ov)
+                            : ReadFile(g_pipe, io->bytes, size, &transferred, &io->ov);
+        if (!done && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(io->event, static_cast<DWORD>(remaining)) != WAIT_OBJECT_0) {
+                (void)CancelIoEx(g_pipe, &io->ov);
+                if (WaitForSingleObject(io->event, 100) == WAIT_OBJECT_0) {
+                    DWORD ignored = 0;
+                    (void)GetOverlappedResult(g_pipe, &io->ov, &ignored, FALSE);
+                    delete io;
+                    g_retirement_io = nullptr;
+                }
                 // Otherwise retain the request/event/buffer and the same pipe
                 // handle; no reconnect or process termination follows.
                 return false;
             }
-            done=GetOverlappedResult(g_pipe,&io->ov,&transferred,FALSE);
+            done = GetOverlappedResult(g_pipe, &io->ov, &transferred, FALSE);
         }
-        if(done&&transferred&&transferred<=size&&!writing)memcpy(bytes+offset,io->bytes,transferred);
-        delete io;g_retirement_io=nullptr;
-        if(!done||!transferred||transferred>size)return false;offset+=transferred;
+        if (done && transferred && transferred <= size && !writing) memcpy(bytes + offset, io->bytes, transferred);
+        delete io;
+        g_retirement_io = nullptr;
+        if (!done || !transferred || transferred > size) return false;
+        offset += transferred;
     }
     return true;
 }
@@ -276,17 +309,17 @@ inline std::wstring server_executable(){
 // The IPC server never inherits ambient credentials.  Drop token/password
 // variables inherited from the desktop shell so they cannot be read by the
 // resident helper or accidentally forwarded.
-inline std::vector<wchar_t> sanitized_environment(){
+inline std::vector<wchar_t> sanitized_environment(std::wstring const& profile){
     std::vector<std::wstring> entries;
     LPWCH block=GetEnvironmentStringsW();
-    // Never return an empty vector: CreateProcess would inherit the entire
-    // parent environment. An explicit double-NUL block fails closed instead.
-    if(!block)return {L'\0',L'\0'};
-    for(const wchar_t* p=block;*p;p+=wcslen(p)+1){
+    // Even if the parent environment cannot be read, pass the selected
+    // profile explicitly instead of inheriting credentials or using default.
+    for(const wchar_t* p=block;p&&*p;p+=wcslen(p)+1){
         std::wstring entry(p);auto eq=entry.find(L'=');
         if(eq!=std::wstring::npos){
             auto name=entry.substr(0,eq);
-            if(_wcsicmp(name.c_str(),L"CLOUDSYNC_TOKEN")==0||_wcsicmp(name.c_str(),L"RESTIC_PASSWORD")==0||
+            if(_wcsicmp(name.c_str(),L"CLOUDSYNC_DESKTOP_PROFILE")==0||
+               _wcsicmp(name.c_str(),L"CLOUDSYNC_TOKEN")==0||_wcsicmp(name.c_str(),L"RESTIC_PASSWORD")==0||
                _wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_STORAGE")==0||_wcsicmp(name.c_str(),L"CLOUDSYNC_WPS_THUMBNAIL_POLICY")==0||
                _wcsicmp(name.c_str(),L"CLOUDSYNC_MANAGED_MASTER")==0||
                _wcsicmp(name.c_str(),L"AWS_SECRET_ACCESS_KEY")==0||_wcsicmp(name.c_str(),L"AWS_SESSION_TOKEN")==0||
@@ -298,7 +331,10 @@ inline std::vector<wchar_t> sanitized_environment(){
         }
         entries.push_back(std::move(entry));
     }
-    FreeEnvironmentStringsW(block);
+    if(block)FreeEnvironmentStringsW(block);
+    // Only the selected profile ID crosses this boundary. Managed credentials
+    // stay in that profile's DPAPI store, including on IPC reconnection.
+    entries.push_back(L"CLOUDSYNC_DESKTOP_PROFILE="+profile);
     std::sort(entries.begin(),entries.end(),[](std::wstring const& a,std::wstring const& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
     std::vector<wchar_t> out;
     for(auto& entry:entries){out.insert(out.end(),entry.begin(),entry.end());out.push_back(0);if(!entry.empty())SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));}
@@ -347,6 +383,7 @@ inline bool read_exact_handle(HANDLE pipe,HANDLE event,uint8_t* data,size_t len,
 inline bool ensure_server_started_locked(std::wstring& pipeNameOut,uint64_t& genOut,std::wstring& error){
     if(g_retirement_quiesced){error=L"Workspace retirement has paused desktop IPC";return false;}
     if(g_process&&WaitForSingleObject(g_process,0)==WAIT_OBJECT_0){
+        ++g_stats.reconnects;
         CloseHandle(g_process);g_process=nullptr;
         close_aux_pool_locked();
         g_pipe_name.clear();
@@ -360,7 +397,7 @@ inline bool ensure_server_started_locked(std::wstring& pipeNameOut,uint64_t& gen
             return false;
         }
         std::wstring cmd=L"\""+exe+L"\" ipc-server --pipe \""+g_pipe_name+L"\"";
-        auto env=sanitized_environment();
+        auto env=sanitized_environment(g_workspace_profile);
         STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION pi{};
         BOOL ok=CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT,env.empty()?nullptr:env.data(),nullptr,&si,&pi);
         if(!env.empty())SecureZeroMemory(env.data(),env.size()*sizeof(wchar_t));
@@ -1045,6 +1082,21 @@ inline void shutdown(){
     if(g_event){CloseHandle(g_event);g_event=nullptr;}
     if(!g_pipe_name.empty())trace(L"ipc shutdown");
     g_pipe_name.clear();g_job=nullptr;
+}
+// Startup only, before launching UI workers. Shell path lookup may already
+// have started a helper under the default profile before selecting the owner.
+inline bool bind_startup_profile(std::wstring const& profile){
+    if(profile.empty()||profile.size()>64||profile.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789-")!=std::wstring::npos)return false;
+    {
+        std::lock_guard<std::mutex> guard(detail::g_mutex);
+        if(profile==detail::g_workspace_profile)return true;
+        if(detail::g_retirement_quiesced||detail::g_inflight_aux||detail::g_job)return false;
+    }
+    if(server_pid())shutdown();
+    std::lock_guard<std::mutex> guard(detail::g_mutex);
+    if(detail::g_process||detail::g_retirement_quiesced)return false;
+    detail::g_workspace_profile=profile;
+    return true;
 }
 } // namespace desktop_ipc
 

@@ -685,4 +685,117 @@ inline bool handle_shell_link_command(
     return true;
 }
 
+inline fs::path pick_link_destination_folder(
+    HWND owner,
+    fs::path const& defaultRoot,
+    bool zh) noexcept try
+{
+    com_ptr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dlg.put()))))
+        return {};
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR | FOS_NODEREFERENCELINKS;
+    dlg->SetOptions(opts);
+    dlg->SetTitle(zh ? L"选择保存批量链接的目标同步目录" : L"Choose destination sync folder for links");
+    if (!defaultRoot.empty()) {
+        com_ptr<IShellItem> folder;
+        if (SUCCEEDED(SHCreateItemFromParsingName(defaultRoot.c_str(), nullptr, IID_PPV_ARGS(folder.put())))) {
+            dlg->SetFolder(folder.get());
+        }
+    }
+    if (FAILED(dlg->Show(owner))) return {};
+    com_ptr<IShellItem> result;
+    if (FAILED(dlg->GetResult(result.put()))) return {};
+    PWSTR raw = nullptr;
+    if (FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &raw)) || !raw) return {};
+    fs::path chosen(raw);
+    CoTaskMemFree(raw);
+    return chosen;
+} catch (...) { return {}; }
+
+inline bool handle_shell_link_batch(
+    HWND owner,
+    std::vector<fs::path> const& sources,
+    bool forceSymlink,
+    bool zh,
+    std::wstring& messageOut,
+    bool& successOut)
+{
+    if (sources.empty()) { successOut = false; messageOut.clear(); return false; }
+    if (sources.size() == 1) {
+        return handle_shell_link_command(owner, sources.front(), forceSymlink, zh, messageOut, successOut);
+    }
+    successOut = false;
+    auto roots = discover_sync_roots();
+    if (roots.empty()) {
+        messageOut = zh ? L"尚未配置任何 CloudSync 同步目录。" : L"No CloudSync sync root is configured yet.";
+        show_modern_task_dialog(owner, L"CloudSync",
+            zh ? L"没有可用的同步目录" : L"No sync root available",
+            messageOut, { { IDCANCEL, zh ? L"关闭" : L"Close" } }, IDCANCEL, TD_WARNING_ICON);
+        return true;
+    }
+    if (forceSymlink) {
+        while (!can_create_symlink()) {
+            std::wstring body = zh
+                ? L"Windows 普通权限创建软链接需要开启「开发者模式」。开启后无需管理员权限即可创建软链接。"
+                : L"Creating symbolic links without administrator rights requires Windows Developer Mode.";
+            int choice = show_modern_task_dialog(owner, L"CloudSync",
+                zh ? L"需要开启 Windows 开发者模式" : L"Windows Developer Mode required",
+                body,
+                { { 201, zh ? L"打开开发者设置" : L"Open Developer Settings" },
+                  { 202, zh ? L"已开启，重试" : L"I turned it on, retry" },
+                  { IDCANCEL, zh ? L"取消" : L"Cancel" } },
+                201, TD_WARNING_ICON);
+            if (choice == 201) {
+                ShellExecuteW(owner, L"open", L"ms-settings:developers", nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (choice == 202) {
+                continue;
+            } else {
+                messageOut.clear();
+                return false;
+            }
+        }
+    }
+    auto destDir = pick_link_destination_folder(owner, roots.front(), zh);
+    if (destDir.empty()) { messageOut.clear(); return false; }
+    auto targetRoot = find_containing_sync_root(destDir / L"__check__", roots);
+    if (targetRoot.empty()) {
+        messageOut = zh ? L"目标文件夹必须位于已配置的 CloudSync 同步目录内。" : L"Destination folder must be inside a configured CloudSync sync root.";
+        show_modern_task_dialog(owner, L"CloudSync",
+            zh ? L"保存位置无效" : L"Invalid destination folder",
+            messageOut, { { IDCANCEL, zh ? L"关闭" : L"Close" } }, IDCANCEL, TD_ERROR_ICON);
+        return true;
+    }
+    unsigned okCount = 0, skipCount = 0, failCount = 0;
+    std::wstring firstErr;
+    std::error_code ec;
+    for (auto const& src : sources) {
+        if (!fs::exists(src, ec)) { ++failCount; continue; }
+        auto dest = destDir / src.filename();
+        if (fs::exists(fs::symlink_status(dest, ec))) { ++skipCount; continue; }
+        std::wstring err;
+        if (forceSymlink) {
+            std::wstring strm;
+            if (create_symlink_into_workspace(dest, src, targetRoot, strm, err)) ++okCount;
+            else { ++failCount; if (firstErr.empty()) firstErr = err; }
+        } else {
+            ExistingLink existing{};
+            if (check_existing_entity_link(src, existing)) { ++skipCount; continue; }
+            if (create_entity_link_into_workspace(dest, src, targetRoot, err)) ++okCount;
+            else { ++failCount; if (firstErr.empty()) firstErr = err; }
+        }
+    }
+    successOut = failCount == 0;
+    messageOut = zh
+        ? (L"已创建 " + std::to_wstring(okCount) + L" 个链接" +
+           (skipCount ? L"，跳过 " + std::to_wstring(skipCount) + L" 项" : L"") +
+           (failCount ? L"，失败 " + std::to_wstring(failCount) + L" 项" : L"") + L"。")
+        : (L"Created " + std::to_wstring(okCount) + L" link(s)" +
+           (skipCount ? L", skipped " + std::to_wstring(skipCount) : L"") +
+           (failCount ? L", failed " + std::to_wstring(failCount) : L"") + L".");
+    if (failCount && !firstErr.empty()) messageOut += L" " + firstErr;
+    return true;
+}
+
 } // namespace shell_links

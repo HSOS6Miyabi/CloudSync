@@ -11,12 +11,12 @@ param(
     [switch]$TestSigning,
     [switch]$AgentIdentityTest,
     [string]$AgentIdentityContextPath,
-    [string]$AgentIdentityContextSHA,
+    [string]$AgentIdentityContextBlake3,
     [string]$ResidentWorkerReceiptPath,
-    [string]$ResidentWorkerReceiptSHA,
+    [string]$ResidentWorkerReceiptBlake3,
     [string]$StageDirectory,
     [string]$SelectionSettingsReceiptPath,
-    [string]$SelectionSettingsReceiptSHA,
+    [string]$SelectionSettingsReceiptBlake3,
     [string]$OfficialEmailModulesDirectory,
     [string]$OfficialEmailModulesManifestPath,
     [string]$OfficialEmailModulesManifestSHA,
@@ -25,11 +25,11 @@ param(
     [string]$CaptchaHelperPath
 )
 if ([bool]$IsolatedPackageStage -ne [bool]$AgentIdentityTest) { throw 'Isolated package staging and agent identity must be explicitly opted in together' }
-if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextSHA -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
+if ($AgentIdentityTest -and (!$TestSigning -or $RequireSigning -or !$AgentIdentityContextPath -or !$AgentIdentityContextBlake3 -or !$GuiArtifactDirectory)) { throw 'Agent identity experiment requires explicit isolated GUI, owner context and TestSigning only' }
 if ($CaptchaHelperPath -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $SelectionSettingsReceiptPath)) { throw 'CaptchaHelperPath is only available for ordinary machine packaging' }
-if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextSHA)) { throw 'Unexpected identity context without explicit opt-in' }
-if($StageDirectory -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $ResidentWorkerReceiptSHA)){throw 'StageDirectory is only available for ordinary machine packaging'}
-if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptSHA) { throw 'Selection settings receipt and exact external SHA are required together' }
+if (!$AgentIdentityTest -and ($AgentIdentityContextPath -or $AgentIdentityContextBlake3)) { throw 'Unexpected identity context without explicit opt-in' }
+if($StageDirectory -and ($AgentIdentityTest -or $ResidentWorkerReceiptPath -or $ResidentWorkerReceiptBlake3)){throw 'StageDirectory is only available for ordinary machine packaging'}
+if ([bool]$SelectionSettingsReceiptPath -ne [bool]$SelectionSettingsReceiptBlake3) { throw 'Selection settings receipt and exact external BLAKE3 are required together' }
 if ($SelectionSettingsReceiptPath -and ($AgentIdentityTest -or $IsolatedPackageStage -or $ResidentWorkerReceiptPath -or $TestSigning -or $RequireSigning -or (Test-Path Env:CLOUDSYNC_SIGNING_PFX_BASE64) -or (Test-Path Env:CLOUDSYNC_SIGNING_PASSWORD))) { throw 'Initial qualified selection helper requires ordinary unsigned exact-artifact packaging; no identity fixture, Worker or resigning' }
 $officialEmailValues=@($OfficialEmailModulesDirectory,$OfficialEmailModulesManifestPath,$OfficialEmailModulesManifestSHA,$OfficialEmailModulesRestoreReceiptPath,$OfficialEmailModulesRestoreReceiptSHA|Where-Object {$_})
 if($officialEmailValues.Count-ne0-and$officialEmailValues.Count-ne5){throw 'External official email module directory and both exact receipts are required together'}
@@ -37,6 +37,7 @@ if($officialEmailValues.Count-and($AgentIdentityTest-or$IsolatedPackageStage-or$
 $officialEmailModules=$null
 $selectionLeases=@()
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 Push-Location $root
 try {
@@ -65,7 +66,7 @@ try {
     $gui = if ($GuiArtifactDirectory) { (Resolve-Path -LiteralPath $GuiArtifactDirectory).Path } else { Join-Path $build 'Release' }
     $residentWorker = $null
     $workerStageLease = $null
-    if([bool]$ResidentWorkerReceiptPath -ne [bool]$ResidentWorkerReceiptSHA){throw 'Worker receipt and exact SHA must be supplied together'}
+    if([bool]$ResidentWorkerReceiptPath -ne [bool]$ResidentWorkerReceiptBlake3){throw 'Worker receipt and exact BLAKE3 must be supplied together'}
     if($ResidentWorkerReceiptPath){
         if(!$RequireSigning-or$IsolatedPackageStage-or$AgentIdentityTest-or$TestSigning){throw 'Resident Worker requires explicitly signed normal machine packaging; no unsigned Worker, fixture or test identity'}
         foreach($name in @('BuildDirectory','OutputDirectory','AgentPath','GuiArtifactDirectory','RuntimeInstaller','InnoCompiler')){
@@ -78,13 +79,13 @@ try {
         Assert-ResidentWorkerPrivateDirectory (Split-Path -Parent $out)
         [void](Assert-ResidentWorkerOrdinary $RuntimeInstaller $false)
         [void](Assert-ResidentWorkerOrdinary $InnoCompiler $false)
-        $residentWorker=Get-QualifiedResidentWorker $ResidentWorkerReceiptPath $ResidentWorkerReceiptSHA $root $Architecture $agent $gui
+        $residentWorker=Get-QualifiedResidentWorker $ResidentWorkerReceiptPath $ResidentWorkerReceiptBlake3 $root $Architecture $agent $gui
     }
     $guiBinaries = @('CloudSyncDesktop.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','CloudSyncShell.dll','CloudSyncShellHost.exe','CloudSyncThumbnail.dll','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll')
     $selectionReceipt=$null
     if($SelectionSettingsReceiptPath){
         . (Join-Path $PSScriptRoot 'selection-settings-package-guard.ps1')
-        $selectionReceipt=Get-QualifiedSelectionSettingsReceipt $SelectionSettingsReceiptPath $SelectionSettingsReceiptSHA $root $Architecture $agent $gui
+        $selectionReceipt=Get-QualifiedSelectionSettingsReceipt $SelectionSettingsReceiptPath $SelectionSettingsReceiptBlake3 $root $Architecture $agent $gui
         $guiBinaries += 'CloudSyncSelectionSettings.exe'
     }
     foreach ($file in $guiBinaries) {
@@ -92,7 +93,7 @@ try {
     }
     if ($AgentIdentityTest) {
         . (Join-Path $PSScriptRoot 'agent-identity-test-guard.ps1')
-        $identityContext=Get-AgentIdentityOwnerContext $AgentIdentityContextPath $AgentIdentityContextSHA $stage
+        $identityContext=Get-AgentIdentityOwnerContext $AgentIdentityContextPath $AgentIdentityContextBlake3 $stage
         if($build-cne$identityContext.buildDirectory-or$out-cne$identityContext.outputDirectory-or$Architecture-cne$identityContext.architecture-or
            $gui-cne$identityContext.guiArtifactDirectory-or!$RuntimeInstaller-or!$InnoCompiler-or![IO.Path]::IsPathFullyQualified($OutputDirectory)-or
            !$PSBoundParameters.ContainsKey('BuildDirectory')-or!$PSBoundParameters.ContainsKey('OutputDirectory')-or!$PSBoundParameters.ContainsKey('AgentPath')-or
@@ -130,7 +131,7 @@ try {
         if($AgentIdentityTest){
             $pins=@($identityContext.pins|Where-Object name -CEQ ('release/'+$file))
             $staged=Assert-AgentIdentityOrdinary (Join-Path $stage $file) $false
-            if($pins.Count-ne1-or$staged.Length-ne$pins[0].bytes-or(Get-FileHash -LiteralPath $staged.FullName -Algorithm SHA256).Hash-cne$pins[0].sha){throw 'Staged GUI artifact lineage mismatch'}
+            if($pins.Count-ne1-or$staged.Length-ne$pins[0].bytes-or(Get-InstallerBlake3 -Path $staged.FullName)-cne$pins[0].blake3){throw 'Staged GUI artifact lineage mismatch'}
         }
     }
     if($normalMachinePackaging){Copy-NormalPackageFile $agent (Join-Path $stage 'cloudsync.exe')}
@@ -380,8 +381,8 @@ try {
         # All nine actual same-tree normal pair members must still match stage
         # before any signing; no previous-test binary or implicit new build.
         foreach($pairRow in $residentWorker.pairRows){
-            Assert-ResidentWorkerPin @{path=$pairRow.destination;sha=$pairRow.sha;bytes=$pairRow.bytes} $pairRow.destination
-            Assert-ResidentWorkerPin @{path=(Join-Path $stage $pairRow.name);sha=$pairRow.sha;bytes=$pairRow.bytes} (Join-Path $stage $pairRow.name)
+            Assert-ResidentWorkerPin @{path=$pairRow.destination;blake3=$pairRow.blake3;bytes=$pairRow.bytes} $pairRow.destination
+            Assert-ResidentWorkerPin @{path=(Join-Path $stage $pairRow.name);blake3=$pairRow.blake3;bytes=$pairRow.bytes} (Join-Path $stage $pairRow.name)
         }
         Assert-ResidentWorkerStageImportCoverage $residentWorker $stage
         $architectureBinaries += 'CloudSyncResidentWorker.exe'
@@ -401,8 +402,9 @@ try {
     if ($TestSigning -and $RequireSigning) { throw 'Test signing is not valid for production releases' }
     $cert = $null
     $pfx = $null
+    $engineLease=$null
     $pfxOwned=$false
-    $pfxExpectedSHA=$null
+    $pfxExpectedBlake3=$null
     $pfxExpectedBytes=0
     $signerDecision=$null
     $importedSignerThumbprint=''
@@ -411,9 +413,7 @@ try {
             if (-not $env:CLOUDSYNC_SIGNING_PASSWORD) { throw 'Signing certificate password is missing' }
             $pfx = Join-Path $env:TEMP ("cloudsync-sign-" + [guid]::NewGuid().ToString('N') + ".pfx")
             $pfxBytes=[Convert]::FromBase64String($env:CLOUDSYNC_SIGNING_PFX_BASE64)
-            $shaProvider=[Security.Cryptography.SHA256]::Create()
-            try{$pfxExpectedSHA=([BitConverter]::ToString($shaProvider.ComputeHash($pfxBytes))).Replace('-','');$pfxExpectedBytes=$pfxBytes.Length}
-            finally{$shaProvider.Dispose()}
+            $pfxExpectedBlake3=Get-InstallerBlake3 -InputObject $pfxBytes;$pfxExpectedBytes=$pfxBytes.Length
             try{
                 $pfxFile=[IO.File]::Open($pfx,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
                 $pfxOwned=$true
@@ -460,16 +460,16 @@ try {
                 $proofPath=Join-Path $identityContext.ownerRoot 'agent-identity-parent.json'
                 Assert-AgentIdentityAbsent $proofPath
                 $stagedAgent=Assert-AgentIdentityOrdinary (Join-Path $stage 'cloudsync.exe') $false
-                $stagedSHA=(Get-FileHash -LiteralPath $stagedAgent.FullName -Algorithm SHA256).Hash
+                $stagedBlake3=(Get-InstallerBlake3 -Path $stagedAgent.FullName)
                 $pin=@($identityContext.pins|Where-Object name -CEQ 'agent')
-                if($pin.Count-ne1-or$pin[0].sha-cne$stagedSHA-or$pin[0].bytes-ne$stagedAgent.Length){throw 'Staged agent lineage mismatch'}
+                if($pin.Count-ne1-or$pin[0].blake3-cne$stagedBlake3-or$pin[0].bytes-ne$stagedAgent.Length){throw 'Staged agent lineage mismatch'}
                 $process=[Diagnostics.Process]::GetCurrentProcess()
-                try{$proof=[ordered]@{state='ACTUAL_PARENT_STAGED_EXACT_AGENT';contextSHA=$AgentIdentityContextSHA;stageDirectory=$stage;pid=$process.Id;startFiletime=[string]$process.StartTime.ToUniversalTime().ToFileTimeUtc();agentSHA=$stagedSHA;agentBytes=$stagedAgent.Length}}finally{$process.Dispose()}
+                try{$proof=[ordered]@{state='ACTUAL_PARENT_STAGED_EXACT_AGENT';contextBlake3=$AgentIdentityContextBlake3;stageDirectory=$stage;pid=$process.Id;startFiletime=[string]$process.StartTime.ToUniversalTime().ToFileTimeUtc();agentBlake3=$stagedBlake3;agentBytes=$stagedAgent.Length}}finally{$process.Dispose()}
                 $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($proof|ConvertTo-Json -Depth 4))
                 $f=[IO.File]::Open($proofPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
                 try{$f.Write($bytes,0,$bytes.Length);$f.Flush($true)}finally{$f.Dispose()}
-                $proofSHA=(Get-FileHash -LiteralPath $proofPath -Algorithm SHA256).Hash
-                & "$PSScriptRoot/build-shell-package.ps1" -StageDirectory $stage -Version $version -Publisher $cert.Subject -SignTool $tool -SigningArguments $signingArgs -GrantAgentPackageIdentity -AgentIdentityContextPath $AgentIdentityContextPath -AgentIdentityContextSHA $AgentIdentityContextSHA -AgentIdentityParentProofPath $proofPath -AgentIdentityParentProofSHA $proofSHA
+                $proofBlake3=(Get-InstallerBlake3 -Path $proofPath)
+                & "$PSScriptRoot/build-shell-package.ps1" -StageDirectory $stage -Version $version -Publisher $cert.Subject -SignTool $tool -SigningArguments $signingArgs -GrantAgentPackageIdentity -AgentIdentityContextPath $AgentIdentityContextPath -AgentIdentityContextBlake3 $AgentIdentityContextBlake3 -AgentIdentityParentProofPath $proofPath -AgentIdentityParentProofBlake3 $proofBlake3
             }
             # Normal global installer uses the signed native machine COM binaries;
             # only the explicitly isolated package-identity fixture above needs sparse MSIX.
@@ -522,7 +522,7 @@ try {
         }
         if($normalMachinePackaging){
             Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe")
-            Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe.sha256")
+            Assert-NormalPackageAbsent (Join-Path $out "CloudSync-Setup-$version-$Architecture.exe.blake3")
         }
         if($selectionReceipt){
             if($cert-or$IsolatedPackageStage-or$installerScript-ne"$PSScriptRoot/CloudSyncMachine.iss"){throw 'Qualified selection settings only support the ordinary exact unsigned installer'}
@@ -530,6 +530,49 @@ try {
             Copy-NormalPackageFile $selectionReceipt.path $selectionStageReceipt 2048
             $selectionLeases=@(Hold-SelectionSettingsStage $selectionReceipt $stage $selectionStageReceipt)
             $args += @('/DSelectionSettingsAvailable=1',"/DSelectionSettingsPairReceipt=$selectionStageReceipt")
+        }
+        if(!$IsolatedPackageStage){
+            # Pin the signed (or final unsigned) bytes before ISCC. The host
+            # hashes the target verifier without running a cross-built image.
+            $engineSource=Get-ReleaseBlake3Tool -Architecture $Architecture
+            # Never sign Cargo's shared output. Lock the qualified distribution
+            # copy through ISCC, which also computes the native bootstrap pin.
+            $engine=Join-Path $manifestOut 'cloudsync-release-hash.exe'
+            [IO.File]::Copy($engineSource,$engine,$false)
+            if((Get-InstallerBlake3 -Path $engineSource) -cne (Get-InstallerBlake3 -Path $engine)){throw 'BLAKE3 verifier staging mismatch'}
+            if($cert){
+                & $tool @signingArgs $engine
+                if($LASTEXITCODE -ne 0){throw 'Signing failed for BLAKE3 verifier'}
+            }
+            $engineLease=[IO.File]::OpenRead($engine)
+            if($cert){
+                $signature=Get-AuthenticodeSignature -LiteralPath $engine
+                if($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or (!$TestSigning -and !$signature.TimeStamperCertificate)){throw 'BLAKE3 verifier signature mismatch'}
+            }
+            $args += "/DMachineBlake3Tool=$engine"
+            $machinePins=[ordered]@{
+                MachineToolHash=$engine
+                MachineRootHash0=Join-Path $stage 'CloudSyncDesktop.exe'
+                MachineRootHash1=Join-Path $stage 'cloudsync.exe'
+                MachineRootHash2=Join-Path $stage 'cloudsync-mount-helper.exe'
+                MachineRootHash3=Join-Path $stage 'Microsoft.WindowsAppRuntime.Bootstrap.dll'
+                MachineRootHash4=Join-Path $stage 'WebView2Loader.dll'
+                MachineRootHash5=Join-Path $stage 'Microsoft.Web.WebView2.Core.dll'
+                MachineLicenseHash=Join-Path $root 'LICENSE'
+                MachineProvisionHash=Join-Path $PSScriptRoot 'Initialize-MachineRegistration.ps1'
+                MachineSelectionGuardHash=Join-Path $PSScriptRoot 'selection-settings-package-guard.ps1'
+                MachineRegistrationHash=Join-Path $PSScriptRoot 'register-shell-machine.ps1'
+                MachineValidatorHash=Join-Path $PSScriptRoot 'Validate-ShellGeneration.ps1'
+                MachineAdapterHash=Join-Path $PSScriptRoot 'InstallerBlake3.ps1'
+            }
+            if($residentWorker){$machinePins.MachineRootHash6=Join-Path $stage 'CloudSyncResidentWorker.exe'}
+            if($selectionReceipt){
+                $machinePins.MachineSelectionReceiptHash=$selectionStageReceipt
+                $machinePins.MachineSelectionHelperHash=Join-Path $stage 'CloudSyncSelectionSettings.exe'
+            }
+            foreach($pin in $machinePins.GetEnumerator()){
+                $args += "/D$($pin.Key)=$(Get-InstallerBlake3 -Path $pin.Value)"
+            }
         }
         Write-Host "Compiling $Architecture installer, version $version"
         & $InnoCompiler @args $installerScript
@@ -576,7 +619,11 @@ try {
                 Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class CloudSyncPeChecksum { [DllImport("imagehlp.dll", CharSet=CharSet.Unicode)] public static extern uint MapFileAndCheckSumW(string f, out uint h, out uint c); }'
             }
             [uint32]$hdrSum = 0; [uint32]$calcSum = 0
-            if ([CloudSyncPeChecksum]::MapFileAndCheckSumW($setup, [ref]$hdrSum, [ref]$calcSum) -eq 0 -and $hdrSum -ne $calcSum) {
+            $chkRc = [CloudSyncPeChecksum]::MapFileAndCheckSumW($setup, [ref]$hdrSum, [ref]$calcSum)
+            if ($chkRc -ne 0) {
+                throw "MapFileAndCheckSumW failed for installer ($chkRc)"
+            }
+            if ($hdrSum -ne $calcSum) {
                 $fsChk = [IO.File]::Open($setup, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
                 try {
                     $fsChk.Position = $peOffset + 88
@@ -587,6 +634,100 @@ try {
                     $fsChk.Dispose()
                 }
             }
+            # Strictly verify the outer PE RT_MANIFEST resource (exactly 1 valid XML
+            # manifest requiring requireAdministrator with uiAccess="false") before
+            # signing or writing the BLAKE3 sidecar.
+            if (-not ('CloudSyncPeManifestVerifier' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class CloudSyncPeManifestVerifier {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    private static readonly IntPtr RT_MANIFEST = (IntPtr)24;
+    private delegate bool EnumResNameProc(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool EnumResourceNamesW(IntPtr hModule, IntPtr lpszType, EnumResNameProc lpEnumFunc, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr hResData);
+
+    public static string ReadUniqueManifestUtf8(string exePath) {
+        IntPtr hMod = LoadLibraryExW(exePath, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+        if (hMod == IntPtr.Zero) {
+            throw new InvalidOperationException("LoadLibraryExW failed: " + Marshal.GetLastWin32Error());
+        }
+        try {
+            var names = new List<IntPtr>();
+            EnumResNameProc cb = (h, t, name, p) => {
+                if ((long)name > 0xFFFF) {
+                    string s = Marshal.PtrToStringUni(name);
+                    names.Add(Marshal.StringToHGlobalUni(s));
+                } else {
+                    names.Add(name);
+                }
+                return true;
+            };
+            try {
+                if (!EnumResourceNamesW(hMod, RT_MANIFEST, cb, IntPtr.Zero)) {
+                    throw new InvalidOperationException("EnumResourceNamesW(RT_MANIFEST) failed: " + Marshal.GetLastWin32Error());
+                }
+                if (names.Count != 1) {
+                    throw new InvalidOperationException("Expected exactly 1 RT_MANIFEST resource, found " + names.Count);
+                }
+                IntPtr resInfo = FindResourceW(hMod, names[0], RT_MANIFEST);
+                if (resInfo == IntPtr.Zero) {
+                    throw new InvalidOperationException("FindResourceW(RT_MANIFEST) failed: " + Marshal.GetLastWin32Error());
+                }
+                uint size = SizeofResource(hMod, resInfo);
+                if (size == 0 || size > 1048576) {
+                    throw new InvalidOperationException("Invalid RT_MANIFEST size: " + size);
+                }
+                IntPtr resData = LoadResource(hMod, resInfo);
+                if (resData == IntPtr.Zero) {
+                    throw new InvalidOperationException("LoadResource(RT_MANIFEST) failed: " + Marshal.GetLastWin32Error());
+                }
+                IntPtr ptr = LockResource(resData);
+                if (ptr == IntPtr.Zero) {
+                    throw new InvalidOperationException("LockResource(RT_MANIFEST) returned null");
+                }
+                byte[] buf = new byte[size];
+                Marshal.Copy(ptr, buf, 0, (int)size);
+                return Encoding.UTF8.GetString(buf).TrimStart('\uFEFF');
+            } finally {
+                foreach (IntPtr n in names) {
+                    if ((long)n > 0xFFFF) Marshal.FreeHGlobal(n);
+                }
+            }
+        } finally {
+            FreeLibrary(hMod);
+        }
+    }
+}
+'@
+            }
+            $manifestXmlText = [CloudSyncPeManifestVerifier]::ReadUniqueManifestUtf8($setup)
+            [xml]$manifestDoc = $manifestXmlText
+            $execNodes = $manifestDoc.SelectNodes("//*[local-name()='requestedExecutionLevel']")
+            if (-not $execNodes -or $execNodes.Count -ne 1) {
+                throw "Expected exactly 1 requestedExecutionLevel element in outer RT_MANIFEST"
+            }
+            $execLevel = $execNodes[0].GetAttribute('level')
+            $uiAccess = $execNodes[0].GetAttribute('uiAccess')
+            if ($execLevel -cne 'requireAdministrator' -or $uiAccess -cne 'false') {
+                throw "Outer RT_MANIFEST mismatch: level='$execLevel' uiAccess='$uiAccess' (expected requireAdministrator/false)"
+            }
+            Write-Host "Verified outer PE RT_MANIFEST: level=$execLevel uiAccess=$uiAccess"
             if ($cert) {
                 $null = & $tool @signingArgs $setup
                 if ($LASTEXITCODE -ne 0) { throw 'Installer re-signing failed after manifest update' }
@@ -598,10 +739,11 @@ try {
             if (-not $TestSigning -and -not $sig.TimeStamperCertificate) { throw 'Installer has no trusted timestamp' }
         }
     } finally {
+        if($engineLease){$engineLease.Dispose()}
         if($pfxOwned -and $pfx){
             try{
                 $tempItem=Get-Item -LiteralPath $pfx -Force -ErrorAction Stop
-                if(!$tempItem.PSIsContainer -and !($tempItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $tempItem.Length -eq $pfxExpectedBytes -and (Get-FileHash -LiteralPath $pfx -Algorithm SHA256).Hash -ceq $pfxExpectedSHA){
+                if(!$tempItem.PSIsContainer -and !($tempItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $tempItem.Length -eq $pfxExpectedBytes -and (Get-InstallerBlake3 -Path $pfx) -ceq $pfxExpectedBlake3){
                     Remove-Item -LiteralPath $pfx -ErrorAction Stop
                 }else{Write-Warning 'Temporary signing input changed; preserve for safe inspection'}
             }catch{Write-Warning 'Temporary signing input cleanup could not be qualified'}
@@ -625,24 +767,24 @@ try {
         $expectedOutput=@($setup,$manifestOut)
         $actualOutput=@(Get-ChildItem -LiteralPath $out -Force|ForEach-Object FullName)
         if(Compare-Object ($expectedOutput|Sort-Object) ($actualOutput|Sort-Object) -CaseSensitive){throw 'Unexpected signed Worker package output'}
-        $sidecar="$setup.sha256"
-        $hash=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sidecar="$setup.blake3"
+        $hash=Get-ReleaseBlake3 -LiteralPath $setup
         $sidecarBytes=[Text.Encoding]::ASCII.GetBytes("$hash  $([IO.Path]::GetFileName($setup))`r`n")
         $f=[IO.File]::Open($sidecar,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try{$f.Write($sidecarBytes,0,$sidecarBytes.Length);$f.Flush($true)}finally{$f.Dispose()}
         Write-Host "Installer: $setup"
-        Write-Host "SHA256: $hash"
+        Write-Host "BLAKE3: $hash"
         return
     }
-    $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = Get-ReleaseBlake3 -LiteralPath $setup
     if($normalMachinePackaging){
-        Assert-NormalPackageAbsent "$setup.sha256"
+        Assert-NormalPackageAbsent "$setup.blake3"
         $bytes=[Text.Encoding]::ASCII.GetBytes("$hash  $([IO.Path]::GetFileName($setup))"+[Environment]::NewLine)
-        $published=[IO.File]::Open("$setup.sha256",[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $published=[IO.File]::Open("$setup.blake3",[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try{$published.Write($bytes);$published.Flush($true)}finally{$published.Dispose()}
     }else{
-        "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.sha256"
+        "$hash  $([IO.Path]::GetFileName($setup))" | Set-Content -Encoding ascii "$setup.blake3"
     }
     Write-Host "Installer: $setup"
-    Write-Host "SHA256: $hash"
+    Write-Host "BLAKE3: $hash"
 } finally { if($officialEmailModules){Close-QualifiedOfficialEmailModules $officialEmailModules}; foreach($selectionFile in $selectionLeases){$selectionFile.Dispose()}; if($workerStageLease){Close-WorkerStage $workerStageLease}; Pop-Location }

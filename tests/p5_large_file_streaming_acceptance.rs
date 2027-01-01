@@ -21,7 +21,7 @@ use cloudsync::{
     repository_key_codec::PublicParameters,
 };
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
+use protocol_digest::{Digest as _, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -83,7 +83,7 @@ fn write_receipt(filename: &str, value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-fn materialize_mod251_file(path: &Path, len: u64) -> Result<(String, String)> {
+fn materialize_mod251_file(path: &Path, len: u64) -> Result<String> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -91,7 +91,6 @@ fn materialize_mod251_file(path: &Path, len: u64) -> Result<(String, String)> {
         .open(path)?;
     let mut stream = DeterministicMod251Stream::new(len);
     let mut b3 = blake3::Hasher::new();
-    let mut s256 = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -101,22 +100,24 @@ fn materialize_mod251_file(path: &Path, len: u64) -> Result<(String, String)> {
         }
         f.write_all(&buf[..n])?;
         b3.update(&buf[..n]);
-        s256.update(&buf[..n]);
         total += n as u64;
     }
     f.flush()?;
     f.sync_all()?;
     assert_eq!(total, len);
-    Ok((
-        b3.finalize().to_hex().to_string(),
-        format!("{:x}", s256.finalize()),
-    ))
+    Ok(b3.finalize().to_hex().to_string())
 }
 
 fn verify_pinned_rclone() -> Result<PathBuf> {
     let p = PathBuf::from(PINNED_RCLONE_EXE);
     assert_eq!(fs::metadata(&p)?.len(), PINNED_RCLONE_BYTES);
-    let mut f = File::open(&p)?;
+    assert_eq!(external_sha256(&p)?, PINNED_RCLONE_SHA256);
+    Ok(p)
+}
+
+// Go/OpenList and the pinned executable supply independent SHA-256 references.
+fn external_sha256(path: &Path) -> Result<String> {
+    let mut f = File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -126,8 +127,7 @@ fn verify_pinned_rclone() -> Result<PathBuf> {
         }
         h.update(&buf[..n]);
     }
-    assert_eq!(format!("{:x}", h.finalize()), PINNED_RCLONE_SHA256);
-    Ok(p)
+    Ok(::hex::encode(h.finalize()))
 }
 
 fn rclone_obscure(rclone: &Path, runtime: &Path, secret: &str) -> Result<String> {
@@ -162,13 +162,13 @@ fn rclone_lsjson(rclone: &Path, runtime: &Path, conf: &Path, target: &str) -> Re
     Ok(serde_json::from_slice(&out.stdout)?)
 }
 
-/// Stream `rclone cat <target>` through a 64 KiB pipe and return `(bytes, blake3, sha256)`.
-fn rclone_cat_streaming_hashes(
+/// Stream `rclone cat <target>` through a 64 KiB pipe and return `(bytes, blake3)`.
+fn rclone_cat_streaming_blake3(
     rclone: &Path,
     runtime: &Path,
     conf: &Path,
     target: &str,
-) -> Result<(u64, String, String)> {
+) -> Result<(u64, String)> {
     let mut child = Command::new(rclone)
         .current_dir(runtime)
         .env("TEMP", runtime)
@@ -186,7 +186,6 @@ fn rclone_cat_streaming_hashes(
         e
     });
     let mut b3 = blake3::Hasher::new();
-    let mut s256 = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -195,7 +194,6 @@ fn rclone_cat_streaming_hashes(
             break;
         }
         b3.update(&buf[..n]);
-        s256.update(&buf[..n]);
         total += n as u64;
     }
     let status = child.wait()?;
@@ -205,11 +203,7 @@ fn rclone_cat_streaming_hashes(
         "rclone cat {target} failed: {}",
         String::from_utf8_lossy(&err_bytes)
     );
-    Ok((
-        total,
-        b3.finalize().to_hex().to_string(),
-        format!("{:x}", s256.finalize()),
-    ))
+    Ok((total, b3.finalize().to_hex().to_string()))
 }
 
 fn rclone_copyto(rclone: &Path, runtime: &Path, conf: &Path, src: &Path, target: &str) -> Result<()> {
@@ -362,7 +356,7 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
         // which is <= 64 MiB threshold, proving Compress -> Encrypt -> Split order!
         let logical_1_1gb = 1_100_000_000u64;
         let hi_comp_src = case_dir.join("high-comp-1p1gb.log");
-        let (_, hi_b3, hi_sha256, _) =
+        let (_, hi_b3) =
             MixedCompressibleLargeStream::new(logical_1_1gb, 1024 * 1024, 7)
                 .materialize_to_file(&hi_comp_src)?;
         let hi_comp_src = hi_comp_src.canonicalize()?;
@@ -420,11 +414,10 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
         assert_eq!(ls.len(), 1);
         assert_eq!(ls[0]["Name"], "high-comp-1p1gb.log");
         assert_eq!(ls[0]["Size"], logical_1_1gb);
-        let (rc_bytes, rc_b3, rc_sha) =
-            rclone_cat_streaming_hashes(&rclone, &hi_rt, &rconf, "compressed:high-comp-1p1gb.log")?;
+        let (rc_bytes, rc_b3) =
+            rclone_cat_streaming_blake3(&rclone, &hi_rt, &rconf, "compressed:high-comp-1p1gb.log")?;
         assert_eq!(rc_bytes, logical_1_1gb);
         assert_eq!(rc_b3, hi_b3);
-        assert_eq!(rc_sha, hi_sha256);
 
         let cs_imp = import_large_streaming_logical(
             &hi_dst,
@@ -438,7 +431,7 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
             None,
             large_limits,
         )?;
-        assert_eq!(cs_imp.logical_sha256, hi_sha256);
+        assert_eq!(cs_imp.logical_blake3, hi_b3);
 
         write_receipt(
             "p5-01-compat-and-post-transform-order.receipt.json",
@@ -458,7 +451,6 @@ fn p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order() -> Re
                     "logical_name": "high-comp-1p1gb.log",
                     "logical_bytes": logical_1_1gb,
                     "logical_blake3": hi_b3,
-                    "logical_sha256": hi_sha256,
                     "post_compress_post_crypt_wire_bytes": hi_export.data_group.wire_bytes,
                     "threshold_bytes": 64 * MIB,
                     "decision": "pass_through",
@@ -507,7 +499,7 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
             fs::create_dir_all(&dst)?;
             fs::create_dir_all(&out)?;
             let src = sub.join("payload.bin");
-            let (b3, sha) = materialize_mod251_file(&src, sz)?;
+            let b3 = materialize_mod251_file(&src, sz)?;
             let src = src.canonicalize()?;
             let dst = dst.canonicalize()?;
             let out = out.canonicalize()?;
@@ -552,11 +544,10 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
             let mut rclone_cat_verified = false;
             let mut cs_import_tel = None;
             if expect_split {
-                let (rc_len, rc_b3, rc_sha) =
-                    rclone_cat_streaming_hashes(&rclone, &rt, &conf, "wire:payload.bin")?;
+                let (rc_len, rc_b3) =
+                    rclone_cat_streaming_blake3(&rclone, &rt, &conf, "wire:payload.bin")?;
                 assert_eq!(rc_len, sz);
                 assert_eq!(rc_b3, b3);
-                assert_eq!(rc_sha, sha);
                 rclone_cat_verified = true;
 
                 let imp = import_large_streaming_logical(
@@ -571,7 +562,7 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
                     None,
                     limits,
                 )?;
-                assert_eq!(imp.logical_sha256, sha);
+                assert_eq!(imp.logical_blake3, b3);
                 assert_eq!(imp.data_parts_count, 65);
                 cs_import_tel = Some(imp.telemetry);
             }
@@ -579,7 +570,6 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
                 "case": label,
                 "logical_bytes": sz,
                 "logical_blake3": b3,
-                "logical_sha256": sha,
                 "outcome": exp.data_group.outcome,
                 "physical_members_total": exp.physical_members_total,
                 "official_rclone_lsjson_verified": true,
@@ -599,7 +589,7 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
         fs::create_dir_all(&dst_257)?;
         fs::create_dir_all(&out_257)?;
         let src_257 = sub_257.join("dataset-257parts.bin");
-        let (b3_257, sha_257) = materialize_mod251_file(&src_257, sz_257)?;
+        let b3_257 = materialize_mod251_file(&src_257, sz_257)?;
         let src_257 = src_257.canonicalize()?;
         let dst_257 = dst_257.canonicalize()?;
         let out_257 = out_257.canonicalize()?;
@@ -641,11 +631,10 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
         assert_eq!(ls_257.len(), 1);
         assert_eq!(ls_257[0]["Name"], "dataset-257parts.bin");
         assert_eq!(ls_257[0]["Size"], sz_257);
-        let (rc_257_len, rc_257_b3, rc_257_sha) =
-            rclone_cat_streaming_hashes(&rclone, &rt, &conf_4m, "wire:dataset-257parts.bin")?;
+        let (rc_257_len, rc_257_b3) =
+            rclone_cat_streaming_blake3(&rclone, &rt, &conf_4m, "wire:dataset-257parts.bin")?;
         assert_eq!(rc_257_len, sz_257);
         assert_eq!(rc_257_b3, b3_257);
-        assert_eq!(rc_257_sha, sha_257);
 
         let imp_257 = import_large_streaming_logical(
             &dst_257,
@@ -659,7 +648,7 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
             Some((sealed_v4, &codec)),
             limits,
         )?;
-        assert_eq!(imp_257.logical_sha256, sha_257);
+        assert_eq!(imp_257.logical_blake3, b3_257);
         assert_eq!(imp_257.physical_members_total, 258);
 
         write_receipt(
@@ -674,7 +663,6 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
                     "logical_name": "dataset-257parts.bin",
                     "logical_bytes": sz_257,
                     "logical_blake3": b3_257,
-                    "logical_sha256": sha_257,
                     "part_bytes": 4 * MIB,
                     "data_parts_count": 257,
                     "marker_count": 1,
@@ -682,7 +670,7 @@ fn p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop() -> Result<()> 
                     "sealed_manifest_v4_bytes": sealed_v4.len(),
                     "first_3_members": &exp_257.data_group.members[..3],
                     "last_3_members": &exp_257.data_group.members[255..],
-                    "official_rclone_v1_76_1_cat_sha256": rc_257_sha,
+                    "official_rclone_v1_76_1_cat_blake3": rc_257_b3,
                     "export_telemetry": exp_257.telemetry,
                     "import_telemetry": imp_257.telemetry,
                 }
@@ -727,7 +715,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
         fs::write(&neighbor, b"untouched-neighbor-payload-20261228")?;
 
         let src_a = sub_a.join("combo-cs-to-rclone.tar");
-        let (_, b3_a, sha_a, md5_a) =
+        let (_, b3_a) =
             MixedCompressibleLargeStream::new(logical_size_a, 232 * 1024, 0x55AA_1228)
                 .materialize_to_file(&src_a)?;
         let src_a = src_a.canonicalize()?;
@@ -785,7 +773,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
         assert_eq!(ls_a[0]["Size"], logical_size_a);
 
         let rc_cat_start = Instant::now();
-        let (rc_a_len, rc_a_b3, rc_a_sha) = rclone_cat_streaming_hashes(
+        let (rc_a_len, rc_a_b3) = rclone_cat_streaming_blake3(
             &rclone,
             &rt,
             &conf_a,
@@ -794,7 +782,6 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
         let rc_cat_ms = rc_cat_start.elapsed().as_millis() as u64;
         assert_eq!(rc_a_len, logical_size_a);
         assert_eq!(rc_a_b3, b3_a);
-        assert_eq!(rc_a_sha, sha_a);
 
         // CS also imports & verifies its own V4 sealed manifest
         let imp_a = import_large_streaming_logical(
@@ -809,7 +796,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
             Some((exp_a.sealed_manifest_v4.as_ref().unwrap(), &codec)),
             limits,
         )?;
-        assert_eq!(imp_a.logical_sha256, sha_a);
+        assert_eq!(imp_a.logical_blake3, b3_a);
         let _ = fs::remove_dir_all(&sub_a);
 
         // Direction 2: Official `rclone v1.76.1` writes >1GiB (both logical & compressed+encrypted wire >1GiB) -> CS imports!
@@ -820,7 +807,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
         fs::create_dir_all(&dst_b)?;
         fs::create_dir_all(&out_b)?;
         let src_b = sub_b.join("rclone-produced-large.tar");
-        let (_, b3_b, sha_b, _) =
+        let (_, b3_b) =
             MixedCompressibleLargeStream::new(logical_size_b, 232 * 1024, 0x99CC_7711)
                 .materialize_to_file(&src_b)?;
         let src_b = src_b.canonicalize()?;
@@ -860,7 +847,6 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
         )?;
         assert_eq!(imp_b.logical_bytes, logical_size_b);
         assert_eq!(imp_b.logical_blake3, b3_b);
-        assert_eq!(imp_b.logical_sha256, sha_b);
         assert!(imp_b.data_wire_bytes > GIB, "rclone-produced wire > 1GiB");
         let _ = fs::remove_dir_all(&sub_b);
 
@@ -874,7 +860,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
         fs::create_dir_all(&dst_z2)?;
         fs::create_dir_all(&out_z)?;
         let src_z = sub_z.join("zstd-combo.dat");
-        let (_, b3_z, sha_z, _) =
+        let (_, b3_z) =
             MixedCompressibleLargeStream::new(zstd_size, 240 * 1024, 0x3141_5926)
                 .materialize_to_file(&src_z)?;
         let src_z = src_z.canonicalize()?;
@@ -908,9 +894,9 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
                 dos_slash_path(&dst_z2)
             ),
         )?;
-        let (rz_len, rz_b3, rz_sha) =
-            rclone_cat_streaming_hashes(&rclone, &rt, &conf_z, "compressed1:zstd-combo.dat")?;
-        assert_eq!((rz_len, rz_b3.as_str(), rz_sha.as_str()), (zstd_size, b3_z.as_str(), sha_z.as_str()));
+        let (rz_len, rz_b3) =
+            rclone_cat_streaming_blake3(&rclone, &rt, &conf_z, "compressed1:zstd-combo.dat")?;
+        assert_eq!((rz_len, rz_b3.as_str()), (zstd_size, b3_z.as_str()));
 
         rclone_copyto(&rclone, &rt, &conf_z, &src_z, "compressed2:zstd-from-rclone.dat")?;
         let imp_z2 = import_large_streaming_logical(
@@ -925,7 +911,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
             None,
             limits,
         )?;
-        assert_eq!(imp_z2.logical_sha256, sha_z);
+        assert_eq!(imp_z2.logical_blake3, b3_z);
         assert_eq!(imp_z2.actual_compress_mode, Some(4));
 
         write_receipt(
@@ -940,19 +926,16 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
                     "logical_name": "combo-cs-to-rclone.tar",
                     "logical_bytes": logical_size_a,
                     "logical_blake3": b3_a,
-                    "logical_sha256": sha_a,
-                    "logical_md5": md5_a,
                     "actual_compress_mode": exp_a.actual_compress_mode,
                     "data_wire_name": exp_a.data_group.wire_name,
                     "data_wire_bytes": exp_a.data_group.wire_bytes,
                     "data_wire_blake3": exp_a.data_group.wire_blake3,
-                    "data_wire_sha256": exp_a.data_group.wire_sha256,
                     "physical_members_total": exp_a.physical_members_total,
                     "physical_bytes_total": exp_a.physical_bytes_total,
                     "outer_cipher_magic_verified": "RCLONE\\0\\0",
                     "neighbor_untouched": true,
                     "official_rclone_cat_elapsed_ms": rc_cat_ms,
-                    "official_rclone_cat_sha256": rc_a_sha,
+                    "official_rclone_cat_blake3": rc_a_b3,
                     "cs_export_telemetry": exp_a.telemetry,
                     "cs_self_import_telemetry": imp_a.telemetry,
                     "physical_members": exp_a.data_group.members,
@@ -962,7 +945,6 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
                     "logical_name": "rclone-produced-large.tar",
                     "logical_bytes": logical_size_b,
                     "logical_blake3": b3_b,
-                    "logical_sha256": sha_b,
                     "data_wire_name": imp_b.data_wire_name,
                     "data_wire_bytes": imp_b.data_wire_bytes,
                     "data_parts_count": imp_b.data_parts_count,
@@ -972,7 +954,7 @@ fn p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib
                 },
                 "bidirectional_zstd_mode4_crypt_chunker": {
                     "logical_bytes": zstd_size,
-                    "logical_sha256": sha_z,
+                    "logical_blake3": b3_z,
                     "cs_to_rclone_verified": true,
                     "rclone_32k_frames_to_cs_zero_spill_verified": true,
                     "physical_members_total_rclone_to_cs": imp_z2.physical_members_total,
@@ -1006,7 +988,7 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
 
         let size = GIB + 17; // 1,073,741,841 B -> 65 encrypted chunks at 16 MiB
         let src = case_dir.join("resumable-1gib.dat");
-        let (b3, sha) = materialize_mod251_file(&src, size)?;
+        let b3 = materialize_mod251_file(&src, size)?;
         let src = src.canonicalize()?;
 
         let pw = "p5-resumable-key-2026";
@@ -1104,9 +1086,9 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
         assert_eq!(committed.retransmitted_data_parts, 26);
 
         // Verify post-resume full readback in BOTH official rclone v1.76.1 and CS!
-        let (rc_len, rc_b3, rc_sha) =
-            rclone_cat_streaming_hashes(&rclone, &rt, &conf, "crypted:resumable-1gib.dat")?;
-        assert_eq!((rc_len, rc_b3.as_str(), rc_sha.as_str()), (size, b3.as_str(), sha.as_str()));
+        let (rc_len, rc_b3) =
+            rclone_cat_streaming_blake3(&rclone, &rt, &conf, "crypted:resumable-1gib.dat")?;
+        assert_eq!((rc_len, rc_b3.as_str()), (size, b3.as_str()));
 
         let imp_ok = import_large_streaming_logical(
             &dst,
@@ -1120,7 +1102,7 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
             Some((committed.sealed_manifest_v4.as_ref().unwrap(), &codec)),
             limits,
         )?;
-        assert_eq!(imp_ok.logical_sha256, sha);
+        assert_eq!(imp_ok.logical_blake3, b3);
         let _ = fs::remove_file(out.join("resumed-ok.dat"));
 
         // 2. Wrong password, wrong salt, and wrong manifest key must all fail closed!
@@ -1243,7 +1225,7 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
         fs::create_dir_all(&race_j1)?;
         fs::create_dir_all(&race_j2)?;
         let race_src = race_dir.join("race.bin");
-        let (race_b3, race_sha) = materialize_mod251_file(&race_src, 32 * MIB + 19)?;
+        materialize_mod251_file(&race_src, 32 * MIB + 19)?;
         let race_src = Arc::new(race_src.canonicalize()?);
         let race_dst = Arc::new(race_dst.canonicalize()?);
         let race_j1 = race_j1.canonicalize()?;
@@ -1288,7 +1270,6 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
             .count();
         assert_eq!(committed_count, 1, "at most 1 concurrent writer may commit marker");
         assert_eq!(hold_count, 1, "competing writer must receive TargetOccupiedCollisionHold");
-        let _ = (race_b3, race_sha);
 
         // Source drift before resume check
         let drift_src = case_dir.join("drift.bin");
@@ -1336,7 +1317,6 @@ fn p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race() -> Re
                 "logical_name": "resumable-1gib.dat",
                 "logical_bytes": size,
                 "logical_blake3": b3,
-                "logical_sha256": sha,
                 "interrupted_at_data_parts": 40,
                 "total_data_parts": 65,
                 "pre_commit_official_rclone_visible": false,
@@ -1385,7 +1365,7 @@ fn p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge() -> Resu
 
         let logical_size = 1332 * MIB + 919; // 1,396,704,151 B (>1.30 GiB logical, >1.03 GiB encrypted compressed wire!)
         let src = case_dir.join("openlist-combo.tar");
-        let (_, b3, sha, _) =
+        let (_, b3) =
             MixedCompressibleLargeStream::new(logical_size, 232 * 1024, 0xABCD_EF01)
                 .materialize_to_file(&src)?;
         let src = src.canonicalize()?;
@@ -1432,7 +1412,7 @@ fn p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge() -> Resu
             None,
             limits,
         )?;
-        assert_eq!(imp.logical_sha256, sha);
+        assert_eq!(imp.logical_blake3, b3);
         let _ = fs::remove_file(out.join("openlist-combo.tar"));
 
         // Verify missing OpenList tail chunk is caught even without caller expected_logical_bytes!
@@ -1470,7 +1450,6 @@ fn p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge() -> Resu
                 "logical_name": "openlist-combo.tar",
                 "logical_bytes": logical_size,
                 "logical_blake3": b3,
-                "logical_sha256": sha,
                 "actual_compress_mode": exp.actual_compress_mode,
                 "data_wire_name": exp.data_group.wire_name,
                 "data_wire_bytes": exp.data_group.wire_bytes,
@@ -1512,7 +1491,8 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
 
             let raw_size = GIB + 17;
             let raw_src = stage_dir.join("src-raw.bin");
-            let (raw_b3, raw_sha) = materialize_mod251_file(&raw_src, raw_size)?;
+            let raw_b3 = materialize_mod251_file(&raw_src, raw_size)?;
+            let raw_sha = external_sha256(&raw_src)?;
             let raw_src = raw_src.canonicalize()?;
             let jrn1 = stage_dir.join("jrn-raw");
             fs::create_dir_all(&jrn1)?;
@@ -1535,7 +1515,8 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
 
             let crypt_size = GIB + 49_175;
             let crypt_src = stage_dir.join("src-crypt.dat");
-            let (crypt_b3, crypt_sha) = materialize_mod251_file(&crypt_src, crypt_size)?;
+            let crypt_b3 = materialize_mod251_file(&crypt_src, crypt_size)?;
+            let crypt_sha = external_sha256(&crypt_src)?;
             let crypt_src = crypt_src.canonicalize()?;
             let jrn2 = stage_dir.join("jrn-crypt");
             fs::create_dir_all(&jrn2)?;
@@ -1600,7 +1581,7 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
                 None,
                 limits,
             )?;
-            assert_eq!(imp_raw.logical_sha256, want_raw_sha);
+            assert_eq!(external_sha256(&imp_raw.output_path)?, want_raw_sha);
             assert_eq!(imp_raw.physical_members_total, 68);
             let _ = fs::remove_file(&imp_raw.output_path);
 
@@ -1619,7 +1600,7 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
                 None,
                 limits,
             )?;
-            assert_eq!(imp_crypt.logical_sha256, want_crypt_sha);
+            assert_eq!(external_sha256(&imp_crypt.output_path)?, want_crypt_sha);
             assert_eq!(imp_crypt.data_parts_count, 65);
             assert_eq!(imp_crypt.marker_count, 0);
             assert_eq!(imp_crypt.physical_members_total, 65);
@@ -1652,7 +1633,7 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
                         "logical_name": "foreign-large.bin",
                         "logical_bytes": imp_raw.logical_bytes,
                         "logical_blake3": imp_raw.logical_blake3,
-                        "logical_sha256": imp_raw.logical_sha256,
+                        "logical_sha256": want_raw_sha,
                         "data_parts_count": imp_raw.data_parts_count,
                         "marker_count": imp_raw.marker_count,
                         "physical_members_total": imp_raw.physical_members_total,
@@ -1662,7 +1643,7 @@ fn p5_06_openlist_live_driver_bidirectional_bridge() -> Result<()> {
                         "logical_name": "openlist-crypt-to-cs.dat",
                         "logical_bytes": imp_crypt.logical_bytes,
                         "logical_blake3": imp_crypt.logical_blake3,
-                        "logical_sha256": imp_crypt.logical_sha256,
+                        "logical_sha256": want_crypt_sha,
                         "data_wire_name": imp_crypt.data_wire_name,
                         "data_wire_bytes": imp_crypt.data_wire_bytes,
                         "data_parts_count": imp_crypt.data_parts_count,

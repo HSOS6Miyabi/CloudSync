@@ -51,7 +51,7 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use super::entry_id as hash_id;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -130,23 +130,26 @@ impl WpsMountOps for SdkOps {
         self.client.read_range_with_size(group_id, file_id, offset, len, expected_size)
     }
     fn read_range_for_path(&self, group_id: i64, file_id: i64, rel_path: &str, offset: u64, len: usize, expected_size: Option<u64>) -> Result<Vec<u8>> {
-        if self.client.transform_policy().is_some() {
-            let work = tempfile::tempdir().context("create WPS decode work directory")?;
-            let decoded = self.client.download_to_for_path(group_id, file_id, rel_path, work.path())
-                .with_context(|| format!("decode WPS file {rel_path}"))?;
-            let start = offset as usize;
-            if start >= decoded.size as usize {
-                return Ok(Vec::new());
+        let transformed = self.client.resolve_transform_for_path(rel_path).map(|e| e.active()).unwrap_or(true);
+        let bytes = match self.client.read_range_observed_for_path(group_id, file_id, rel_path, offset, len, expected_size, |_| {}) {
+            Ok(b) => b,
+            Err(err) => {
+                if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                    crate::storage_transforms::report_decrypt_error(None, rel_path, kind, true);
+                }
+                return Err(err);
             }
-            let end = (offset.saturating_add(len as u64)).min(decoded.size);
-            let want = (end - offset) as usize;
-            let mut reader = cloudsync_transfer_io::file::Reader::new(decoded.file.as_file(), offset)?;
-            let mut out = vec![0u8; want];
-            use std::io::Read;
-            reader.read_exact(&mut out)?;
-            return Ok(out);
+        };
+        if !transformed && offset == 0 && crate::storage_transforms::is_rclone_crypt_magic(&bytes) {
+            crate::storage_transforms::report_decrypt_error(
+                None,
+                rel_path,
+                crate::storage_transforms::DecryptFailureKind::MissingKey,
+                true,
+            );
+            anyhow::bail!("encrypted WPS file {rel_path} requires decryption key");
         }
-        self.client.read_range_with_size(group_id, file_id, offset, len, expected_size)
+        Ok(bytes)
     }
     fn create_folder(&self, group_id: i64, parent_id: i64, name: &str) -> Result<WpsFile> {
         self.client.create_folder(group_id, parent_id, name)
@@ -176,7 +179,7 @@ impl WpsMountOps for SdkOps {
         self.logical_size_for_path(group_id, &file.fname, file)
     }
     fn logical_size_for_path(&self, group_id: i64, rel_path: &str, file: &WpsFile) -> Result<u64> {
-        if !self.client.transform_active() {
+        if !self.client.resolve_transform_for_path(rel_path).map(|e| e.active()).unwrap_or(true) {
             return Ok(file.fsize.max(0) as u64);
         }
         let key = (group_id, file.id, file.fver, file.fsize);
@@ -186,7 +189,15 @@ impl WpsMountOps for SdkOps {
             }
         }
         let work = tempfile::tempdir().context("create WPS decode work directory")?;
-        let decoded = self.client.download_to_for_path(group_id, file.id, rel_path, work.path()).with_context(|| format!("decode WPS file {} for its logical size", file.fname))?;
+        let decoded = match self.client.download_to_for_path(group_id, file.id, rel_path, work.path()) {
+            Ok(d) => d,
+            Err(err) => {
+                if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                    crate::storage_transforms::report_decrypt_error(None, rel_path, kind, false);
+                }
+                return Err(err).with_context(|| format!("decode WPS file {} for its logical size", file.fname));
+            }
+        };
         if let Ok(mut cache) = self.logical_sizes.lock() {
             cache.insert(key, decoded.size);
         }
@@ -467,18 +478,6 @@ fn push_virtual(entries: &mut Vec<VirtualEntry>, raw_name: &str, group: i64, fol
     entries.push(VirtualEntry { label, raw_name: raw_name.trim().to_owned(), group, folder_id });
 }
 
-fn hash_id(parts: &[&str]) -> String {
-    let mut h = Sha256::new();
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            h.update([0u8]);
-        }
-        h.update(part.as_bytes());
-    }
-    let digest = h.finalize();
-    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
-}
-
 fn entry_json(name: &str, id: String, size: u64, modified_unix: f64, is_dir: bool) -> Value {
     json!({
         "name": name,
@@ -554,9 +553,29 @@ fn find_child_ext(ops: &Arc<dyn WpsMountOps>, state: &mut BridgeState, group: i6
     if let Some(hit) = find_child(ops, state, group, parent_id, name, fresh)? {
         return Ok(Some(hit));
     }
-    if let Ok(mapped) = ext_rules.stored(name, crate::processor_policy::NameMode::Plain) {
-        if mapped.as_ref() != name {
-            return find_child(ops, state, group, parent_id, mapped.as_ref(), fresh);
+    let mapped = ext_rules.stored(name, crate::processor_policy::NameMode::Plain).ok();
+    if let Some(ref m) = mapped {
+        if m.as_ref() != name {
+            if let Some(hit) = find_child(ops, state, group, parent_id, m.as_ref(), fresh)? {
+                return Ok(Some(hit));
+            }
+        }
+    }
+    let base = mapped.as_deref().unwrap_or(name);
+    let clsy_candidate = format!("{base}.{}", crate::extension_rules::DEFAULT_SUFFIX);
+    if !base.eq_ignore_ascii_case(&clsy_candidate) {
+        if let Some(hit) = find_child(ops, state, group, parent_id, &clsy_candidate, fresh)? {
+            return Ok(Some(hit));
+        }
+    }
+    if crate::extension_rules::needs_dotfile_compat(name) {
+        let dot_clsy = format!(
+            "{}{name}.{}",
+            crate::extension_rules::DOTFILE_COMPAT_PREFIX,
+            crate::extension_rules::DEFAULT_SUFFIX
+        );
+        if let Some(hit) = find_child(ops, state, group, parent_id, &dot_clsy, fresh)? {
+            return Ok(Some(hit));
         }
     }
     Ok(None)

@@ -69,7 +69,7 @@ import java.util.function.Predicate;
  */
 public final class WpsFolderSync {
     private static final String STATE_FILE_NAME = ".wps365-sync-state.json";
-    private static final long STATE_VERSION = 1;
+    private static final long STATE_VERSION = 2;
     private static final DateTimeFormatter CONFLICT_TS =
             DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss").withZone(ZoneOffset.UTC);
 
@@ -116,13 +116,14 @@ public final class WpsFolderSync {
         return p.toAbsolutePath().normalize();
     }
 
-    private record LocalFile(String rel, Path path, long size, long mtime, String sha1) {
+    private record LocalFile(String rel, Path path, long size, long mtime, String sha1, String blake3) {
         boolean matches(BasicFileAttributes attrs) {
             return attrs.isRegularFile() && attrs.size() == size && attrs.lastModifiedTime().toMillis() == mtime;
         }
     }
     private record RemoteFile(String rel, WpsFile file) {}
-    private record BaselineEntry(long remoteFver, String remoteSha1, long remoteSize, String localSha1, long localMtime) {}
+    private record BaselineEntry(long remoteFver, String remoteSha1, long remoteSize,
+                                 String localBlake3, String legacyLocalSha1, long localMtime) {}
 
     private static final class LocalScan {
         final LinkedHashMap<String, LocalFile> files = new LinkedHashMap<>();
@@ -279,7 +280,7 @@ public final class WpsFolderSync {
                     }
                 }
             }
-            if (twoWay) saveState();
+            if (twoWay) saveState(local);
             return new SyncReport(actions);
         }
 
@@ -329,9 +330,9 @@ public final class WpsFolderSync {
                         scan.skipped.add(rel);
                         return FileVisitResult.CONTINUE;
                     }
-                    String sha1 = Checksums.digest(file).sha1();
+                    Checksums.ContentDigests digests = Checksums.contentDigests(file);
                     scan.files.put(rel, new LocalFile(rel, file, attrs.size(),
-                            attrs.lastModifiedTime().toMillis(), sha1));
+                            attrs.lastModifiedTime().toMillis(), digests.sha1(), digests.blake3()));
                     return FileVisitResult.CONTINUE;
                 }
 
@@ -419,7 +420,7 @@ public final class WpsFolderSync {
             } else if (base == null) {
                 upload(rel, lf, null, "new local file");
             } else {
-                boolean localChanged = !lf.sha1().equalsIgnoreCase(base.localSha1());
+                boolean localChanged = localChanged(lf, base);
                 if (localChanged || !options.propagateDeletes()) {
                     upload(rel, lf, null, localChanged ? "remote was deleted; local changed, uploading local"
                             : "remote was deleted; deletion propagation disabled, uploading local");
@@ -450,12 +451,12 @@ public final class WpsFolderSync {
 
         private void both(String rel, LocalFile lf, RemoteFile rf, BaselineEntry base) throws IOException {
             if (sameContent(lf, rf)) {
-                if (twoWay) recordBaseline(rel, rf.file(), lf.sha1(), lf.mtime());
+                if (twoWay) recordBaseline(rel, rf.file(), lf);
                 skipped(rel, "up to date");
                 return;
             }
             if (mode == SyncMode.TWO_WAY && base != null) {
-                boolean localChanged = !lf.sha1().equalsIgnoreCase(base.localSha1());
+                boolean localChanged = localChanged(lf, base);
                 boolean remoteChanged = remoteChanged(rf.file(), base);
                 if (localChanged && !remoteChanged) {
                     upload(rel, lf, rf.file(), "local changed");
@@ -539,7 +540,7 @@ public final class WpsFolderSync {
             if (twoWay) {
                 baseline.put(conflictRel, new BaselineEntry(uploaded.fver(),
                         uploaded.sha1().isEmpty() ? lf.sha1() : uploaded.sha1(),
-                        uploaded.size() > 0 ? uploaded.size() : lf.size(), lf.sha1(), backupMtime));
+                        uploaded.size() > 0 ? uploaded.size() : lf.size(), lf.blake3(), "", backupMtime));
             }
             actions.add(new SyncAction(SyncAction.Action.UPLOADED, conflictRel, "conflict copy uploaded"));
             if (!download(rel, rf, null, "KEEP_BOTH: remote restored at original path")) return;
@@ -560,7 +561,7 @@ public final class WpsFolderSync {
             if (twoWay) {
                 baseline.put(rel, new BaselineEntry(uploaded.fver(),
                         uploaded.sha1().isEmpty() ? lf.sha1() : uploaded.sha1(),
-                        uploaded.size() > 0 ? uploaded.size() : lf.size(), lf.sha1(), lf.mtime()));
+                        uploaded.size() > 0 ? uploaded.size() : lf.size(), lf.blake3(), "", lf.mtime()));
             }
             remoteFiles.put(rel, new RemoteFile(rel, uploaded));
             actions.add(new SyncAction(SyncAction.Action.UPLOADED, rel, detail));
@@ -577,9 +578,9 @@ public final class WpsFolderSync {
             if (data.length != file.size()) {
                 throw new WpsIntegrityException("Downloaded size mismatch for " + rel + ": expected " + file.size() + ", got " + data.length);
             }
-            String actual = Checksums.sha1Hex(data);
-            if (!file.sha1().isEmpty() && !actual.equalsIgnoreCase(file.sha1())) {
-                throw new WpsIntegrityException("Downloaded SHA-1 mismatch for " + rel + ": expected " + file.sha1() + ", got " + actual);
+            Checksums.ContentDigests actual = Checksums.contentDigests(data);
+            if (!file.sha1().isEmpty() && !actual.sha1().equalsIgnoreCase(file.sha1())) {
+                throw new WpsIntegrityException("Downloaded SHA-1 mismatch for " + rel + ": expected " + file.sha1() + ", got " + actual.sha1());
             }
             Path target = expected == null ? localPath(rel) : expected.path();
             Path parent = target.getParent();
@@ -608,7 +609,8 @@ public final class WpsFolderSync {
                 Files.deleteIfExists(tmp);
             }
             long localMtime = Files.getLastModifiedTime(target).toMillis();
-            if (twoWay) baseline.put(rel, new BaselineEntry(file.fver(), actual, data.length, actual, localMtime));
+            if (twoWay) baseline.put(rel, new BaselineEntry(file.fver(), actual.sha1(), data.length,
+                    actual.blake3(), "", localMtime));
             actions.add(new SyncAction(SyncAction.Action.DOWNLOADED, rel, detail));
             return true;
         }
@@ -629,7 +631,7 @@ public final class WpsFolderSync {
         private boolean unchangedLocal(LocalFile lf) throws IOException {
             try {
                 var before = Files.readAttributes(lf.path(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (lf.matches(before) && lf.sha1().equals(Checksums.digest(lf.path()).sha1())) {
+                if (lf.matches(before) && lf.blake3().equals(Checksums.blake3Hex(lf.path()))) {
                     var after = Files.readAttributes(lf.path(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
                     if (lf.matches(after) && Objects.equals(before.fileKey(), after.fileKey())) return true;
                 }
@@ -665,11 +667,17 @@ public final class WpsFolderSync {
             actions.add(new SyncAction(SyncAction.Action.SKIPPED, rel, detail));
         }
 
-        private void recordBaseline(String rel, WpsFile remote, String localSha1, long localMtime) {
+        private boolean localChanged(LocalFile local, BaselineEntry baseline) {
+            if (!baseline.localBlake3().isEmpty()) return !local.blake3().equalsIgnoreCase(baseline.localBlake3());
+            if (!baseline.legacyLocalSha1().isEmpty()) return !local.sha1().equalsIgnoreCase(baseline.legacyLocalSha1());
+            return true;
+        }
+
+        private void recordBaseline(String rel, WpsFile remote, LocalFile local) {
             baseline.put(rel, new BaselineEntry(remote.fver(),
-                    remote.sha1().isEmpty() ? localSha1 : remote.sha1(),
+                    remote.sha1().isEmpty() ? local.sha1() : remote.sha1(),
                     remote.size(),
-                    localSha1, localMtime));
+                    local.blake3(), "", local.mtime()));
         }
 
         private Path localPath(String rel) {
@@ -692,7 +700,8 @@ public final class WpsFolderSync {
                         + "; fix or remove it before syncing two-way: " + e.getMessage(), e);
             }
             // Json parses integers as Long. Do not coerce a missing root ID to zero (group root).
-            if (!Long.valueOf(STATE_VERSION).equals(root.get("version"))
+            Long version = root.get("version") instanceof Number n ? n.longValue() : null;
+            if (!(Long.valueOf(1).equals(version) || Long.valueOf(STATE_VERSION).equals(version))
                     || !Long.valueOf(groupId).equals(root.get("group_id"))
                     || !Long.valueOf(remoteRootFolderId).equals(root.get("remote_root_folder_id"))) {
                 throw new Wps365Exception("Unsupported version or wrong remote target in WPS sync state file "
@@ -703,20 +712,31 @@ public final class WpsFolderSync {
             for (Map.Entry<String, Object> e : entries.entrySet()) {
                 Map<String, Object> m = Json.map(e.getValue());
                 if (m == null) throw new Wps365Exception("Corrupt WPS sync state entry " + e.getKey() + " in " + statePath);
+                String localBlake3 = version == 1 ? "" : Json.string(m, "localBlake3");
+                String legacyLocalSha1 = version == 1 ? Json.string(m, "localSha1") : Json.string(m, "legacyLocalSha1");
                 out.put(e.getKey(), new BaselineEntry(Json.longValue(m, "remoteFver"), Json.string(m, "remoteSha1"),
-                        Json.longValue(m, "remoteSize"), Json.string(m, "localSha1"), Json.longValue(m, "localMtime")));
+                        Json.longValue(m, "remoteSize"), localBlake3, legacyLocalSha1, Json.longValue(m, "localMtime")));
             }
             return out;
         }
 
-        private void saveState() throws IOException {
+        private void saveState(LocalScan local) throws IOException {
             Map<String, Object> entries = new LinkedHashMap<>();
             List<String> keys = new ArrayList<>(baseline.keySet());
             keys.sort(Comparator.naturalOrder());
             for (String key : keys) {
                 BaselineEntry b = baseline.get(key);
+                if (b.localBlake3().isEmpty() && !b.legacyLocalSha1().isEmpty()) {
+                    LocalFile lf = local.files.get(key);
+                    if (lf != null && lf.sha1().equalsIgnoreCase(b.legacyLocalSha1())) {
+                        b = new BaselineEntry(b.remoteFver(), b.remoteSha1(), b.remoteSize(),
+                                lf.blake3(), "", lf.mtime());
+                        baseline.put(key, b);
+                    }
+                }
                 entries.put(key, Json.obj("remoteFver", b.remoteFver(), "remoteSha1", b.remoteSha1(),
-                        "remoteSize", b.remoteSize(), "localSha1", b.localSha1(), "localMtime", b.localMtime()));
+                        "remoteSize", b.remoteSize(), "localBlake3", b.localBlake3(),
+                        "legacyLocalSha1", b.legacyLocalSha1(), "localMtime", b.localMtime()));
             }
             String text = Json.stringify(Json.obj("version", STATE_VERSION, "group_id", groupId,
                     "remote_root_folder_id", remoteRootFolderId, "updatedAt", Instant.now().toString(), "entries", entries));

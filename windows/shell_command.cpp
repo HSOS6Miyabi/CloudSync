@@ -1,5 +1,7 @@
 #include <windows.h>
 #include <shobjidl.h>
+#include <shlobj.h>
+#include <shlwapi.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <atomic>
 #include <cstring>
@@ -8,6 +10,7 @@
 #include "shell_generation_path.h"
 #include "shell_mount_target.h"
 #include "shell_decision_snapshot.h"
+#include "incompressible_extensions.h"
 #include <fstream>
 #include <iterator>
 #include <memory>
@@ -48,12 +51,24 @@ const wchar_t* args[]={
     L"--shell-mount",L"--shell-unmount",L"--shell-open",L"--shell-pin",L"--shell-processor-policy",
     L"--shell-conflict-decision"
 };
-constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,separatorAction=14,createEntityLinkAction=15,createSymlinkAction=16,reconcileProcessorAction=17,rootMenuAction=18;
+constexpr unsigned excludeAction=0,includeAction=1,historyAction=2,mountAction=3,unmountAction=4,openAction=5,pinAction=6,processorPolicyAction=7,conflictDecisionAction=8,firstToggleAction=9,reconcileProcessorAction=14,hydrationSeparatorAction=15,freeSpaceAction=16,downloadDeviceAction=17,alwaysKeepAction=18,linkSeparatorAction=19,createEntityLinkAction=20,createSymlinkAction=21,rootMenuAction=22;
 constexpr const wchar_t* processorsZh[]={L"压缩",L"内容加密",L"分块",L"打包",L"预览"};
 constexpr const wchar_t* processorsEn[]={L"compression",L"content encryption",L"splitting",L"packing",L"previews"};
-constexpr unsigned processorIcons[]={242,241,245,243,244};
-static_assert(firstToggleAction==std::size(ids)&&separatorAction==firstToggleAction+std::size(processorIcons));
-constexpr unsigned subMenuOrder[]={conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,openAction,separatorAction,createEntityLinkAction,createSymlinkAction};
+constexpr unsigned processorLightIcons[]={291,292,293,294,295};
+constexpr unsigned processorDarkIcons[]={301,302,303,304,305};
+static_assert(firstToggleAction==std::size(ids)&&reconcileProcessorAction==firstToggleAction+std::size(processorLightIcons));
+constexpr unsigned subMenuOrder[]={
+    conflictDecisionAction,historyAction,excludeAction,includeAction,
+    mountAction,unmountAction,pinAction,
+    processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,
+    openAction,
+    hydrationSeparatorAction,freeSpaceAction,downloadDeviceAction,alwaysKeepAction,
+    linkSeparatorAction,createEntityLinkAction,createSymlinkAction
+};
+inline bool is_toggle_action(unsigned a) noexcept {return a>=firstToggleAction&&a<reconcileProcessorAction;}
+inline bool is_separator_action(unsigned a) noexcept {return a==hydrationSeparatorAction||a==linkSeparatorAction;}
+inline bool is_hydration_action(unsigned a) noexcept {return a==freeSpaceAction||a==downloadDeviceAction||a==alwaysKeepAction;}
+inline bool is_link_action(unsigned a) noexcept {return a==createEntityLinkAction||a==createSymlinkAction;}
 std::wstring lower_copy(std::wstring value);
 inline bool eligible_link_target(std::wstring const& p) noexcept {
     if(p.size()<=3||!iswalpha(p[0])||p[1]!=L':'||p[2]!=L'\\')return false;
@@ -70,6 +85,12 @@ bool query_light_menu_foreground() noexcept {
     HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
     if(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof(contrast),&contrast,0)&&
        (contrast.dwFlags&HCF_HIGHCONTRASTON)){auto c=GetSysColor(COLOR_MENUTEXT);return isLight(GetRValue(c),GetGValue(c),GetBValue(c));}
+    // Reliable in both dllhost.exe (Win11 modern menu surrogate) and explorer.exe (classic menu).
+    DWORD lightTheme=0,cb=sizeof(lightTheme);
+    if(RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                    L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&lightTheme,&cb)==ERROR_SUCCESS){
+        return lightTheme==0;
+    }
     try {
         using namespace winrt::Windows::UI::ViewManagement;
         auto c=UISettings().GetColorValue(UIColorType::Foreground);
@@ -547,21 +568,171 @@ std::wstring mount_owner_profile(std::wstring const& path){
 bool shortcut_name(std::wstring const& path) noexcept {
     return path.size()>=4&&CompareStringOrdinal(path.data()+path.size()-4,4,L".lnk",4,TRUE)==CSTR_EQUAL;
 }
+struct SelectedItem {
+    std::wstring path;
+    std::wstring norm;
+    SFGAOF attrs{0};
+    bool isDir{false};
+    bool isShortcut{false};
+    bool isFilesystem{false};
+    bool isStream{false};
+    bool isLink{false};
+};
+constexpr DWORD kMaxStateItems=256;
+// Zero-I/O extraction of selected items' filesystem paths and Shell attributes.
+// Never binds to link handlers, opens files, or follows symlinks/shortcuts.
+HRESULT extract_selection(IShellItemArray* items,std::vector<SelectedItem>& out,DWORD maxItems=kMaxStateItems,bool normalizeNow=true){
+    out.clear();
+    if(!items)return E_INVALIDARG;
+    DWORD count=0;
+    auto hr=items->GetCount(&count);
+    if(FAILED(hr)||count==0)return E_INVALIDARG;
+    const DWORD limit=count<=maxItems?count:maxItems;
+    out.reserve(limit+(count>maxItems?1u:0u));
+    auto append=[&](DWORD idx){
+        IShellItem* item=nullptr;
+        if(FAILED(items->GetItemAt(idx,&item))||!item)return;
+        PWSTR value=nullptr;
+        SFGAOF attrs=0;
+        const bool gotPath=SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&value))&&value!=nullptr;
+        const bool gotAttrs=SUCCEEDED(item->GetAttributes(SFGAO_FOLDER|SFGAO_FILESYSTEM|SFGAO_STREAM|SFGAO_LINK,&attrs));
+        item->Release();
+        if(!gotPath){if(value)CoTaskMemFree(value);return;}
+        SelectedItem s;
+        try{s.path=value;}catch(...){CoTaskMemFree(value);throw;}
+        CoTaskMemFree(value);
+        if(s.path.empty())return;
+        if(normalizeNow)s.norm=normal(s.path);
+        s.isShortcut=shortcut_name(s.path);
+        if(gotAttrs){
+            s.attrs=attrs;
+            s.isDir=!s.isShortcut&&(attrs&SFGAO_FOLDER)!=0;
+            s.isFilesystem=(attrs&SFGAO_FILESYSTEM)!=0;
+            s.isStream=(attrs&SFGAO_STREAM)!=0;
+            s.isLink=(attrs&SFGAO_LINK)!=0;
+        }
+        out.push_back(std::move(s));
+    };
+    for(DWORD i=0;i<limit;++i)append(i);
+    if(count>maxItems)append(count-1);
+    return out.empty()?E_INVALIDARG:S_OK;
+}
+// Classic/modern Explorer edge cases can pass items == nullptr; resolve from IObjectWithSite.
+HRESULT resolve_selection_from_site(IUnknown* site,IShellItemArray** out) noexcept {
+    if(!out)return E_POINTER;
+    *out=nullptr;
+    if(!site)return E_NOINTERFACE;
+    IServiceProvider* sp=nullptr;
+    if(FAILED(site->QueryInterface(IID_PPV_ARGS(&sp)))||!sp)return E_NOINTERFACE;
+    IShellBrowser* browser=nullptr;
+    HRESULT hr=sp->QueryService(SID_STopLevelBrowser,IID_PPV_ARGS(&browser));
+    sp->Release();
+    if(FAILED(hr)||!browser)return hr;
+    IShellView* view=nullptr;
+    hr=browser->QueryActiveShellView(&view);
+    browser->Release();
+    if(FAILED(hr)||!view)return hr;
+    IFolderView2* fv2=nullptr;
+    hr=view->QueryInterface(IID_PPV_ARGS(&fv2));
+    if(SUCCEEDED(hr)&&fv2){
+        hr=fv2->GetSelection(FALSE,out);
+        if(FAILED(hr)||!*out){
+            IPersistFolder2* pf=nullptr;
+            if(SUCCEEDED(fv2->GetFolder(IID_PPV_ARGS(&pf)))&&pf){
+                PIDLIST_ABSOLUTE pidl=nullptr;
+                if(SUCCEEDED(pf->GetCurFolder(&pidl))&&pidl){
+                    PCIDLIST_ABSOLUTE arr[]={pidl};
+                    hr=SHCreateShellItemArrayFromIDLists(1,arr,out);
+                    CoTaskMemFree(pidl);
+                }
+                pf->Release();
+            }
+        }
+        fv2->Release();
+    }
+    view->Release();
+    return (*out)?S_OK:E_FAIL;
+}
+HRESULT extract_selection_or_site(IShellItemArray* items,IUnknown* site,std::vector<SelectedItem>& out,DWORD maxItems=kMaxStateItems,bool normalizeNow=true){
+    if(items)return extract_selection(items,out,maxItems,normalizeNow);
+    IShellItemArray* fallback=nullptr;
+    if(FAILED(resolve_selection_from_site(site,&fallback))||!fallback)return E_INVALIDARG;
+    HRESULT hr=extract_selection(fallback,out,maxItems,normalizeNow);
+    fallback->Release();
+    return hr;
+}
+bool directory_item(SelectedItem const& item,bool wantDirectory) noexcept {
+    if(item.isShortcut)return !wantDirectory;
+    return item.isDir==wantDirectory;
+}
 bool directory_selection(IShellItemArray* items,std::wstring const& path,bool wantDirectory){
     if(shortcut_name(path))return !wantDirectory;
     SFGAOF attrs{};
     return items&&SUCCEEDED(items->GetAttributes(SIATTRIBFLAGS_AND,SFGAO_FOLDER,&attrs))&&
            bool(attrs&SFGAO_FOLDER)==wantDirectory;
 }
+// Zero-I/O, zero-allocation fast check (~15-50 ns): grey out per-file
+// compression on blacklisted already-compressed / high-entropy formats.
+bool compression_skipped_item(SelectedItem const& item) noexcept {
+    return !item.isDir&&cloudsync::is_high_entropy_file_path(item.norm);
+}
+bool compression_skipped_file(IShellItemArray* items,std::wstring const& path){
+    return cloudsync::is_high_entropy_file_path(path)&&directory_selection(items,path,false);
+}
 // Shell namespace folders also include archives and shortcuts. Only accept
-// the single filesystem directory described by the supplied selection.
-// No SFGAO_VALIDATE, selected-item open, mount-state file or volume probe.
+// a filesystem directory described by the supplied selection.
+bool mount_item(SelectedItem const& item) noexcept {
+    constexpr SFGAOF required=SFGAO_FOLDER|SFGAO_FILESYSTEM;
+    constexpr SFGAOF mask=required|SFGAO_STREAM|SFGAO_LINK;
+    return !item.isShortcut&&cloudsync_shell_mount::local_path(item.path)&&(item.attrs&mask)==required;
+}
 bool mount_selection(IShellItemArray* items,std::wstring const& path){
     constexpr SFGAOF required=SFGAO_FOLDER|SFGAO_FILESYSTEM;
     constexpr SFGAOF mask=required|SFGAO_STREAM|SFGAO_LINK;
     SFGAOF attrs{};
     return !shortcut_name(path)&&cloudsync_shell_mount::local_path(path)&&items&&
         SUCCEEDED(items->GetAttributes(SIATTRIBFLAGS_AND,mask,&attrs))&&(attrs&mask)==required;
+}
+std::string utf8_encode(std::wstring const& w){
+    if(w.empty())return {};
+    int n=WideCharToMultiByte(CP_UTF8,0,w.data(),static_cast<int>(w.size()),nullptr,0,nullptr,nullptr);
+    if(n<=0)return {};
+    std::string out(static_cast<size_t>(n),'\0');
+    WideCharToMultiByte(CP_UTF8,0,w.data(),static_cast<int>(w.size()),out.data(),n,nullptr,nullptr);
+    return out;
+}
+std::wstring write_batch_file(std::vector<std::wstring> const& paths){
+    if(paths.size()<=1)return {};
+    std::filesystem::path dir;
+    wchar_t local[32768]{};
+    DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",local,32768);
+    if(n&&n<32768)dir=std::filesystem::path(std::wstring(local,n))/L"CloudSync"/L"Temp";
+    else{
+        wchar_t tmp[32768]{};
+        DWORD t=GetTempPathW(32768,tmp);
+        if(!t||t>=32768)return {};
+        dir=std::filesystem::path(std::wstring(tmp,t))/L"CloudSync";
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir,ec);
+    GUID g{};
+    if(FAILED(CoCreateGuid(&g)))return {};
+    wchar_t guidStr[40]{};
+    if(!StringFromGUID2(g,guidStr,40))return {};
+    std::wstring name=L"shell-batch-";
+    for(wchar_t c:guidStr)if(c&&c!=L'{'&&c!=L'}')name.push_back(c);
+    name+=L".txt";
+    auto full=dir/name;
+    std::ofstream out(full,std::ios::binary|std::ios::trunc);
+    if(!out)return {};
+    for(auto const& p:paths){
+        auto line=utf8_encode(p);
+        out.write(line.data(),static_cast<std::streamsize>(line.size()));
+        out.put('\n');
+    }
+    out.flush();
+    if(!out)return {};
+    return full.wstring();
 }
 cloudsync::shell_decisions::State decision_for(std::wstring const& normalized,std::wstring* owner=nullptr,
                                           cloudsync::shell_decisions::Reader* reader=nullptr,bool dispatchWorker=false){
@@ -598,232 +769,469 @@ std::filesystem::path desktop(){
     if(!n||n>=32768)return {};return cloudsync::shell_generation::desktop_from_module(std::filesystem::path(std::wstring(b,n)));
 }
 
-class Command final:public IExplorerCommand{
+class Command final:public IExplorerCommand,public IObjectWithSite{
     std::atomic<ULONG> refs{1};unsigned action;bool submenuChild;
+    std::mutex siteLock;
+    IUnknown* siteObj{nullptr};
+    IUnknown* acquire_site() noexcept {
+        std::lock_guard<std::mutex> lock(siteLock);
+        if(siteObj)siteObj->AddRef();
+        return siteObj;
+    }
+    struct SiteGuard {
+        IUnknown* p{};
+        ~SiteGuard(){if(p)p->Release();}
+    };
     struct Offer {
-        std::wstring path,profile;
+        std::wstring signature,profile;
         unsigned code{};
         bool titled{};
     };
     std::mutex offerLock;
     Offer offered;
-    // Both the legacy cascade and the packaged command can query title/state
-    // in either order, including a final GetTitle(nullptr). Never turn a
-    // missing argument into a new direction or overwrite a displayed choice
-    // merely because Explorer polled GetState again.
-    unsigned observe(std::wstring const& path,bool title){
+    static std::wstring selection_signature(std::vector<SelectedItem> const& items){
+        if(items.empty())return {};
+        if(items.size()==1)return items[0].norm;
+        return std::to_wstring(items.size())+L"|"+items.front().norm+L"|"+items.back().norm;
+    }
+    // Union toggle evaluation across 1..N items:
+    // If ANY eligible item does NOT have `bit` enabled -> offer "Turn on" (128|bit).
+    // Only if ALL eligible items already have `bit` enabled -> offer "Turn off" (bit).
+    unsigned observe_items(std::vector<SelectedItem> const& items,bool title){
         const unsigned bit=1u<<(action-firstToggleAction);
         std::wstring profile;
-        auto state=path.empty()?cloudsync::shell_decisions::State{}:decision_for(path,&profile,reader.get());
-        unsigned code=(state.available&bit)?((state.enabled&bit)?bit:128u|bit):0;
+        bool anyEligible=false;
+        bool anyDisabled=false;
+        bool singleProfile=true;
+        for(auto const& item:items){
+            if(item.norm.empty())continue;
+            std::wstring owner;
+            auto st=decision_for(item.norm,&owner,reader.get());
+            if(!(st.available&bit))continue;
+            anyEligible=true;
+            if(!(st.enabled&bit))anyDisabled=true;
+            if(profile.empty())profile=std::move(owner);
+            else if(profile!=owner)singleProfile=false;
+            if(anyDisabled&&!singleProfile)break;
+        }
+        const unsigned code=anyEligible?(anyDisabled?(128u|bit):bit):0;
+        const auto sig=selection_signature(items);
         std::unique_lock lock(offerLock,std::try_to_lock);
         if(!lock)return 0;
-        if(title&&!code&&(path.empty()||path==offered.path)){
+        if(title&&!code&&(sig.empty()||sig==offered.signature)){
             if(offered.code)offered.titled=true;
             return offered.code;
         }
-        if(code&&(title||!offered.titled||path!=offered.path))
-            offered={path,std::move(profile),code,title};
+        if(code&&(title||!offered.titled||sig!=offered.signature))
+            offered={sig,singleProfile?std::move(profile):std::wstring{},code,title};
         return code;
+    }
+    static bool hydration_eligible(SelectedItem const& item,cloudsync::shell_decisions::Reader* r){
+        if(!workspace_normalized(item.norm,false,nullptr,true))return false;
+        auto st=decision_for(item.norm,nullptr,r);
+        if(!st.present)return true;
+        return st.included||st.rootSelected;
+    }
+    static EXPCMDSTATE item_action_state(unsigned act,SelectedItem const& item,cloudsync::shell_decisions::Reader* r){
+        auto const& p=item.norm;
+        if(p.empty())return ECS_HIDDEN;
+        auto mounted=[&]{return known_mount(p);};
+        switch(act){
+            case excludeAction:case includeAction:{
+                auto st=decision_for(p,nullptr,r);
+                return (act==excludeAction?st.included:st.manual)?ECS_ENABLED:ECS_HIDDEN;
+            }
+            case historyAction:
+                return (workspace_normalized(p,true)&&directory_item(item,false))?ECS_ENABLED:ECS_HIDDEN;
+            case mountAction:
+                return (mount_item(item)&&workspace_normalized(p,false,nullptr,true)&&!known_mount(p))?ECS_ENABLED:ECS_HIDDEN;
+            case unmountAction:
+                return mounted()?ECS_ENABLED:ECS_HIDDEN;
+            case openAction:
+                return (workspace_normalized(p,false,nullptr,true)||mounted())?ECS_ENABLED:ECS_HIDDEN;
+            case processorPolicyAction:{
+                auto st=decision_for(p,nullptr,r);
+                if((st.present&&(st.included||st.rootSelected))||
+                   (!workspace_normalized(p,false,nullptr,true)&&managed_workspace_normalized(p)))return ECS_ENABLED;
+                return ECS_HIDDEN;
+            }
+            case conflictDecisionAction:
+                return decision_for(p,nullptr,r).conflict?ECS_ENABLED:ECS_HIDDEN;
+            case pinAction:
+                return ((workspace_normalized(p,false,nullptr,true)||mounted())&&directory_item(item,true))?ECS_ENABLED:ECS_HIDDEN;
+            case reconcileProcessorAction:{
+                auto st=decision_for(p,nullptr,r);
+                return (st.present&&(st.included||st.rootSelected)&&st.available!=0)?ECS_ENABLED:ECS_HIDDEN;
+            }
+            case freeSpaceAction:
+            case downloadDeviceAction:
+            case alwaysKeepAction:
+                return hydration_eligible(item,r)?ECS_ENABLED:ECS_HIDDEN;
+            case createEntityLinkAction:
+            case createSymlinkAction:
+                return eligible_link_target(p)?ECS_ENABLED:ECS_HIDDEN;
+            default:
+                if(is_toggle_action(act)){
+                    const unsigned bit=1u<<(act-firstToggleAction);
+                    auto st=decision_for(p,nullptr,r);
+                    if(!(st.available&bit))return ECS_HIDDEN;
+                    if(act==firstToggleAction&&compression_skipped_item(item))return ECS_DISABLED;
+                    return ECS_ENABLED;
+                }
+                return ECS_HIDDEN;
+        }
+    }
+    static bool any_enabled(std::vector<SelectedItem> const& items,std::initializer_list<unsigned> actions,cloudsync::shell_decisions::Reader* r){
+        for(auto const& item:items){
+            for(unsigned act:actions){
+                if(item_action_state(act,item,r)==ECS_ENABLED)return true;
+            }
+        }
+        return false;
     }
     std::shared_ptr<cloudsync::shell_decisions::Reader> reader;
 public:
     explicit Command(unsigned a,bool isSubmenuChild=false,std::shared_ptr<cloudsync::shell_decisions::Reader> shared={}):
-        action(a),submenuChild(isSubmenuChild),reader(std::move(shared)){++objects;}~Command(){--objects;}
+        action(a),submenuChild(isSubmenuChild),reader(std::move(shared)){++objects;}
+    ~Command(){if(siteObj)siteObj->Release();--objects;}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override{
-        if(!out)return E_POINTER;*out=nullptr;if(iid!=IID_IUnknown&&iid!=__uuidof(IExplorerCommand))return E_NOINTERFACE;
-        *out=static_cast<IExplorerCommand*>(this);AddRef();return S_OK;
+        if(!out)return E_POINTER;*out=nullptr;
+        if(iid==IID_IUnknown||iid==__uuidof(IExplorerCommand))*out=static_cast<IExplorerCommand*>(this);
+        else if(iid==__uuidof(IObjectWithSite))*out=static_cast<IObjectWithSite*>(this);
+        else return E_NOINTERFACE;
+        AddRef();return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
+    HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override{
+        std::lock_guard<std::mutex> lock(siteLock);
+        if(pUnkSite)pUnkSite->AddRef();
+        if(siteObj)siteObj->Release();
+        siteObj=pUnkSite;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetSite(REFIID riid,void** ppvSite) override{
+        if(!ppvSite)return E_POINTER;*ppvSite=nullptr;
+        SiteGuard guard{acquire_site()};
+        if(!guard.p)return E_FAIL;
+        return guard.p->QueryInterface(riid,ppvSite);
+    }
     HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray* items,LPWSTR* out) override{
         try{
             const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
-            if(action==separatorAction)return duplicate(L"",out);
+            if(is_separator_action(action))return duplicate(L"",out);
+            if(action==freeSpaceAction)return duplicate(zh?L"释放空间":L"Free up space",out);
+            if(action==downloadDeviceAction)return duplicate(zh?L"下载到设备":L"Download to this device",out);
+            if(action==alwaysKeepAction)return duplicate(zh?L"始终保留到设备上":L"Always keep on this device",out);
             if(action==createEntityLinkAction){
-                std::wstring p;bool isDir=false;
-                if(SUCCEEDED(selection(items,p))&&!p.empty()){
-                    DWORD attr=GetFileAttributesW(normal(p).c_str());
-                    isDir=(attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY)!=0);
+                std::vector<SelectedItem> sel;
+                bool hasDir=false,hasFile=false;
+                if(SUCCEEDED(extract_selection(items,sel,kMaxStateItems,false))){
+                    for(auto const& it:sel){if(it.isDir)hasDir=true;else hasFile=true;if(hasDir&&hasFile)break;}
                 }
-                return duplicate(zh?(isDir?L"创建目录链接":L"创建硬链接"):(isDir?L"Create directory junction":L"Create hard link"),out);
+                if(hasDir&&hasFile)return duplicate(zh?L"创建目录链接 / 硬链接":L"Create junction / hard link",out);
+                if(hasDir)return duplicate(zh?L"创建目录链接":L"Create directory junction",out);
+                return duplicate(zh?L"创建硬链接":L"Create hard link",out);
             }
             if(action==createSymlinkAction)return duplicate(zh?L"创建软链接":L"Create symbolic link",out);
-            if(action==reconcileProcessorAction)return duplicate(zh?L"立即一致化目录前处理状态":L"Reconcile folder preprocessor state now",out);
+            if(action==reconcileProcessorAction)return duplicate(zh?L"立即一致化前处理状态":L"Reconcile preprocessor state now",out);
             if(action<firstToggleAction)return duplicate((zh?titles_zh:titles)[action],out);
             const auto index=action-firstToggleAction,bit=1u<<index;
-            std::wstring path;
-            if(FAILED(selection(items,path)))path.clear();
-            const auto code=observe(normal(path),true);
+            std::vector<SelectedItem> sel;
+            if(FAILED(extract_selection(items,sel,kMaxStateItems,true)))sel.clear();
+            if(action==firstToggleAction&&!sel.empty()){
+                bool anyEligible=false,anyCompressible=false;
+                for(auto const& it:sel){
+                    if(!(decision_for(it.norm,nullptr,reader.get()).available&bit))continue;
+                    anyEligible=true;
+                    if(!compression_skipped_item(it)){anyCompressible=true;break;}
+                }
+                if(anyEligible&&!anyCompressible){
+                    return duplicate(zh?L"压缩（高熵/已压缩格式自动跳过）":L"Compression (skipped for compressed format)",out);
+                }
+            }
+            const auto code=observe_items(sel,true);
             if(!code)return duplicate(std::wstring((zh?processorsZh:processorsEn)[index])+L"…",out);
             bool enabled=code==bit;
             return duplicate(std::wstring(zh?(enabled?L"关闭":L"启用"):(enabled?L"Turn off ":L"Turn on "))+
                              (zh?processorsZh:processorsEn)[index],out);
         }catch(...){return E_OUTOFMEMORY;}
     }
-    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray*,LPWSTR* out) override{
+    HRESULT STDMETHODCALLTYPE GetIcon(IShellItemArray* items,LPWSTR* out) override{
         if(!out)return E_POINTER;*out=nullptr;
         try{
             auto exe=desktop();
             // A failed module lookup must not yield a successful relative
             // icon location such as ",-201". Do not probe the filesystem here.
             if(exe.empty()||!exe.is_absolute())return E_FAIL;
-            if(action==separatorAction)return E_NOTIMPL;
-            if(action==createEntityLinkAction||action==createSymlinkAction)return duplicate(exe.wstring()+L",-101",out);
-            if(action==reconcileProcessorAction)return duplicate(exe.wstring()+L",-242",out);
-            if(action>=firstToggleAction)return duplicate(exe.wstring()+L",-"+std::to_wstring(processorIcons[action-firstToggleAction]),out);
-            if(action==conflictDecisionAction)return duplicate(exe.wstring()+L",-233",out);
-            return duplicate(exe.wstring()+L",-"+std::to_wstring((light_menu_foreground()?211:201)+action),out);
+            if(is_separator_action(action))return E_NOTIMPL;
+            const bool dark=light_menu_foreground();
+            auto res=[&](unsigned lightId,unsigned darkId){
+                return duplicate(exe.wstring()+L",-"+std::to_wstring(dark?darkId:lightId),out);
+            };
+            if(action==conflictDecisionAction)return res(271,281);
+            if(action==reconcileProcessorAction)return res(272,282);
+            if(action==freeSpaceAction)return res(273,283);
+            if(action==downloadDeviceAction)return res(274,284);
+            if(action==alwaysKeepAction)return res(275,285);
+            if(action==createEntityLinkAction){
+                std::vector<SelectedItem> sel;
+                bool hasDir=false,hasFile=false;
+                if(items&&SUCCEEDED(extract_selection(items,sel,kMaxStateItems,false))){
+                    for(auto const& it:sel){if(it.isDir)hasDir=true;else hasFile=true;if(hasDir&&hasFile)break;}
+                }
+                return (!hasDir&&hasFile)?res(277,287):res(276,286);
+            }
+            if(action==createSymlinkAction)return res(278,288);
+            if(is_toggle_action(action)){
+                const unsigned idx=action-firstToggleAction;
+                return res(processorLightIcons[idx],processorDarkIcons[idx]);
+            }
+            return duplicate(exe.wstring()+L",-"+std::to_wstring((dark?211:201)+action),out);
         }catch(...){return E_FAIL;}
     }
-    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray*,LPWSTR* out) override{
+    HRESULT STDMETHODCALLTYPE GetToolTip(IShellItemArray* items,LPWSTR* out) override{
+        const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+        if(action==firstToggleAction){
+            if(!out)return E_POINTER;*out=nullptr;
+            try{
+                std::vector<SelectedItem> sel;
+                if(SUCCEEDED(extract_selection(items,sel,kMaxStateItems,true))&&!sel.empty()){
+                    bool allSkipped=true;
+                    for(auto const& it:sel){
+                        if(!compression_skipped_item(it)){allSkipped=false;break;}
+                    }
+                    if(allSkipped){
+                        return duplicate(zh?L"所选文件属于已压缩或高熵格式，透明压缩会自动跳过（加密功能不受影响）。":L"Selected files are already compressed or high-entropy formats; transparent compression always skips them (encryption is unaffected).",out);
+                    }
+                }
+            }catch(...){}
+            return E_NOTIMPL;
+        }
+        if(action==freeSpaceAction){
+            if(!out)return E_POINTER;*out=nullptr;
+            try{return duplicate(zh?L"释放已同步且支持按需加载的文件的本地空间（跳过预处理常驻文件与未同步文件）":L"Free local disk space for synced on-demand files (skips resident preprocessed and dirty files)",out);}catch(...){return E_OUTOFMEMORY;}
+        }
+        if(action==downloadDeviceAction){
+            if(!out)return E_POINTER;*out=nullptr;
+            try{return duplicate(zh?L"将所选云端文件下载到本机缓存，不强制设为始终保留":L"Download selected cloud files to this device without pinning them as always keep",out);}catch(...){return E_OUTOFMEMORY;}
+        }
+        if(action==alwaysKeepAction){
+            if(!out)return E_POINTER;*out=nullptr;
+            try{return duplicate(zh?L"下载并锁定所选文件或目录始终保留在此设备上":L"Download and pin selected items to always stay available on this device",out);}catch(...){return E_OUTOFMEMORY;}
+        }
         if(action==reconcileProcessorAction){
             if(!out)return E_POINTER;*out=nullptr;
-            try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"重新处理并上传此目录下与当前前处理规则不一致的已有文件":L"Re-process and re-upload existing files in this folder that do not match the current preprocessor rules",out);}catch(...){return E_OUTOFMEMORY;}
+            try{return duplicate(zh?L"立即重新处理并上传所选文件或目录下与当前前处理规则不一致的已有文件":L"Re-process and re-upload selected files or existing files in selected folders that do not match current preprocessor rules",out);}catch(...){return E_OUTOFMEMORY;}
         }
         if(action==conflictDecisionAction){
             if(!out)return E_POINTER;*out=nullptr;
-            try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"检查并处理该文件或工作区的同步冲突与待确认记录":L"Inspect and resolve sync conflicts or pending items for this file or workspace",out);}catch(...){return E_OUTOFMEMORY;}
+            try{return duplicate(zh?L"检查并处理所选文件或工作区的同步冲突与待确认记录":L"Inspect and resolve sync conflicts or pending items for selected items or workspace",out);}catch(...){return E_OUTOFMEMORY;}
         }
-        if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}if(!out)return E_POINTER;*out=nullptr;try{return duplicate(PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}
+        if(action!=historyAction){if(out)*out=nullptr;return E_NOTIMPL;}
+        if(!out)return E_POINTER;*out=nullptr;
+        try{return duplicate(zh?L"查看历史版本并另存为副本":L"View previous versions and save a separate copy",out);}catch(...){return E_OUTOFMEMORY;}
     }
-    HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{if(!out)return E_POINTER;
+    HRESULT STDMETHODCALLTYPE GetCanonicalName(GUID* out) override{
+        if(!out)return E_POINTER;
         *out=ids[action<firstToggleAction?action:0];
-        if(action>=firstToggleAction)out->Data4[7]=static_cast<BYTE>(0x41+action);
-        return S_OK;}
+        if(is_toggle_action(action))out->Data4[7]=static_cast<BYTE>(0x41+action);
+        else if(action>=reconcileProcessorAction)out->Data4[7]=static_cast<BYTE>(0x60+(action-reconcileProcessorAction));
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL fOkToBeSlow,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
-        // Standalone top-level COM instances defer fast queries via E_PENDING, whereas
-        // cascading submenu children enumerated during WM_INITMENUPOPUP must answer
-        // synchronously (shell32 treats E_PENDING inside WM_INITMENUPOPUP as enabled).
         if(!fOkToBeSlow&&!submenuChild&&action!=mountAction)return E_PENDING;
         try{
-            std::wstring p;if(FAILED(selection(items,p)))return S_OK;
-            if(action==mountAction&&!mount_selection(items,p))return S_OK;
-            p=normal(std::move(p));
-            // The legacy and packaged handlers share the same live hints.
-            // Only the dispatch worker may consult the on-disk mount list.
-            auto mounted=[&]{return known_mount(p);};
-            switch(action){
-                case excludeAction:case includeAction:{
-                    auto state=decision_for(p,nullptr,reader.get());
-                    if(action==excludeAction?state.included:state.manual)*out=ECS_ENABLED;
-                    break;
-                }
-                case historyAction:
-                    if(workspace_normalized(p,true)&&directory_selection(items,p,false))*out=ECS_ENABLED;
-                    break;
-                case mountAction:
-                    if(workspace_normalized(p,false,nullptr,true)&&!known_mount(p))*out=ECS_ENABLED;
-                    break;
-                case unmountAction:
-                    if(mounted())*out=ECS_ENABLED;
-                    break;
-                case openAction:
-                    if(workspace_normalized(p,false,nullptr,true)||mounted())*out=ECS_ENABLED;
-                    break;
-                case processorPolicyAction:{
-                    auto state=decision_for(p,nullptr,reader.get());
-                    if((state.present&&(state.included||state.rootSelected))||
-                       (!workspace_normalized(p,false,nullptr,true)&&managed_workspace_normalized(p)))*out=ECS_ENABLED;
-                    break;
-                }
-                case conflictDecisionAction:
-                    if(decision_for(p,nullptr,reader.get()).conflict)*out=ECS_ENABLED;
-                    break;
-                case pinAction:
-                    if((workspace_normalized(p,false,nullptr,true)||mounted())&&directory_selection(items,p,true))*out=ECS_ENABLED;
-                    break;
-                case separatorAction:
-                    if(workspace_normalized(p,false,nullptr,true)||managed_workspace_normalized(p)||mounted())*out=ECS_ENABLED;
-                    break;
-                case createEntityLinkAction:
-                case createSymlinkAction:
-                    if(eligible_link_target(p))*out=ECS_ENABLED;
-                    break;
-                case reconcileProcessorAction:
-                    if(directory_selection(items,p,true)){
-                        auto state=decision_for(p,nullptr,reader.get());
-                        if(state.present&&(state.included||state.rootSelected)&&state.available!=0)*out=ECS_ENABLED;
-                    }
-                    break;
-                default:
-                    if(action>=firstToggleAction&&observe(p,false))*out=ECS_ENABLED;
-                    break;
+            std::vector<SelectedItem> sel;
+            SiteGuard sg{items?nullptr:acquire_site()};
+            if(FAILED(extract_selection_or_site(items,sg.p,sel,kMaxStateItems,true))||sel.empty())return S_OK;
+            if(action==hydrationSeparatorAction){
+                const bool hasMain=any_enabled(sel,{conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,openAction},reader.get());
+                const bool hasHydration=any_enabled(sel,{freeSpaceAction,downloadDeviceAction,alwaysKeepAction},reader.get());
+                if(hasMain&&hasHydration)*out=ECS_ENABLED;
+                return S_OK;
+            }
+            if(action==linkSeparatorAction){
+                const bool hasAbove=any_enabled(sel,{conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,openAction,freeSpaceAction,downloadDeviceAction,alwaysKeepAction},reader.get());
+                const bool hasLinks=any_enabled(sel,{createEntityLinkAction,createSymlinkAction},reader.get());
+                if(hasAbove&&hasLinks)*out=ECS_ENABLED;
+                return S_OK;
+            }
+            // UNION (并集) across all selected items: enabled if ANY item is enabled.
+            bool sawDisabled=false;
+            for(auto const& item:sel){
+                const auto st=item_action_state(action,item,reader.get());
+                if(st==ECS_ENABLED){*out=ECS_ENABLED;break;}
+                if(st==ECS_DISABLED)sawDisabled=true;
+            }
+            if(*out!=ECS_ENABLED&&sawDisabled)*out=ECS_DISABLED;
+            if(is_toggle_action(action)&&*out!=ECS_HIDDEN){
+                (void)observe_items(sel,false);
             }
         }catch(...){}return S_OK;
     }
 private:
     struct Launch {
         unsigned action;
-        std::wstring path;
+        std::vector<std::wstring> paths;
         Offer offer;
         HMODULE lease{};
     };
-    static HRESULT launch(Launch const& request) noexcept {
+    static HRESULT launch_group(std::filesystem::path const& exe,unsigned action,std::wstring const& profile,
+                                std::vector<std::wstring> const& group,Offer const& offer) noexcept {
         try{
-            const auto action=request.action;
-            auto const& p=request.path;
-            auto exe=desktop();if(exe.empty()||!exe.is_absolute())return E_FAIL;
-            std::wstring profile;bool inWorkspace=workspace(p,action==historyAction,&profile,true);
-            if(action==historyAction&&(!inWorkspace||profile.empty()))return E_ACCESSDENIED;
-            if(action==excludeAction||action==includeAction||action==conflictDecisionAction){
-                auto current=decision_for(normal(p),&profile,nullptr,true);
-                if(!(action==excludeAction?current.included:action==includeAction?current.manual:current.conflict))return E_ACCESSDENIED;
-            }
-            if(action==processorPolicyAction&&inWorkspace){
-                profile.clear();
-                decision_for(normal(p),&profile,nullptr,true);
-                if(profile.empty())return E_ACCESSDENIED;
-            }
-            if(!inWorkspace&&action==processorPolicyAction)inWorkspace=managed_workspace(p,&profile);
-            if(action==processorPolicyAction&&!inWorkspace)return E_ACCESSDENIED;
-            if(action==openAction&&mounted_root(p)){auto owner=mount_owner_profile(p);if(!owner.empty())profile=owner;}
+            if(group.empty())return E_ACCESSDENIED;
             std::wstring cmd=quote(exe.wstring());
-            if(action==createEntityLinkAction){
-                cmd+=L" --shell-create-entity-link "+quote(p);
-            }else if(action==createSymlinkAction){
-                cmd+=L" --shell-create-symlink "+quote(p);
-            }else if(action==reconcileProcessorAction){
-                profile.clear();
-                auto path=normal(p);
-                auto current=decision_for(path,&profile,nullptr,true);
-                if(profile.empty()||!current.present||!(current.included||current.rootSelected))return E_ACCESSDENIED;
-                cmd+=L" --profile "+quote(profile)+L" --shell-reconcile-processors "+quote(p);
-            }else if(action>=firstToggleAction){
-                profile.clear();
-                auto path=normal(p);
-                auto current=decision_for(path,&profile,nullptr,true);
-                if(profile.empty())return E_ACCESSDENIED;
-                cmd+=L" --profile "+quote(profile)+L" --shell-processor-policy "+quote(p);
-                const unsigned bit=1u<<(action-firstToggleAction);
-                auto const& offer=request.offer;
-                // An expired/ambiguous choice may only open the policy editor.
-                // The desktop revalidates the exact selection and desired state.
-                if(offer.path==path&&offer.profile==profile&&(current.available&bit)&&
-                   offer.code==((current.enabled&bit)?bit:(128u|bit)))
-                    cmd+=L" --shell-toggle-processor "+std::to_wstring(offer.code);
-            }else if(action==unmountAction){
-                auto point=matching_mount_point(p);if(point.empty())return E_FAIL;
-                cmd+=L" --shell-unmount "+quote(point);
-            }else if(action==mountAction||action==pinAction){
-                if(!inWorkspace&&action==pinAction&&mounted_root(p)){}else if(!inWorkspace)return E_ACCESSDENIED;
-                if(action==mountAction&&(!cloudsync_shell_mount::directory_now(p)||
-                    known_mount(normal(p),true)||active_mount_contains_normalized(normal(p))))return E_ACCESSDENIED;
+            const bool multi=group.size()>1;
+            std::wstring batchFile;
+            if(multi){
+                batchFile=write_batch_file(group);
+                if(batchFile.empty())return E_FAIL;
+            }
+            auto append_target=[&](wchar_t const* flag){
                 if(!profile.empty())cmd+=L" --profile "+quote(profile);
-                cmd+=L" "+std::wstring(args[action])+L" "+quote(p);
+                cmd+=L" "+std::wstring(flag)+L" "+quote(group.front());
+                if(multi)cmd+=L" --shell-batch-file "+quote(batchFile);
+            };
+            if(action==createEntityLinkAction)append_target(L"--shell-create-entity-link");
+            else if(action==createSymlinkAction)append_target(L"--shell-create-symlink");
+            else if(action==reconcileProcessorAction)append_target(L"--shell-reconcile-processors");
+            else if(action==freeSpaceAction)append_target(L"--shell-free-space");
+            else if(action==downloadDeviceAction)append_target(L"--shell-download-device");
+            else if(action==alwaysKeepAction)append_target(L"--shell-always-keep");
+            else if(is_toggle_action(action)){
+                append_target(L"--shell-processor-policy");
+                const unsigned bit=1u<<(action-firstToggleAction);
+                if((offer.code&bit)&&(offer.code==bit||offer.code==(128u|bit))){
+                    cmd+=L" --shell-toggle-processor "+std::to_wstring(offer.code);
+                }
+            }else if(action==unmountAction){
+                auto point=matching_mount_point(group.front());if(point.empty())return E_FAIL;
+                cmd+=L" --shell-unmount "+quote(point);
             }else if(action==openAction){
                 if(!profile.empty())cmd+=L" --profile "+quote(profile);
                 cmd+=L" --shell-open";
             }else{
-                if(!profile.empty())cmd+=L" --profile "+quote(profile);
-                cmd+=L" "+std::wstring(args[action])+L" "+quote(p);
+                append_target(args[action]);
             }
             STARTUPINFOW si{};si.cb=sizeof si;si.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION pi{};
-            if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,0,nullptr,exe.parent_path().c_str(),&si,&pi))return HRESULT_FROM_WIN32(GetLastError());
-            if(action==historyAction||action==processorPolicyAction||action>=firstToggleAction)AllowSetForegroundWindow(pi.dwProcessId);
-            CloseHandle(pi.hThread);CloseHandle(pi.hProcess);return S_OK;
+            if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,0,nullptr,exe.parent_path().c_str(),&si,&pi)){
+                if(!batchFile.empty())DeleteFileW(batchFile.c_str());
+                return HRESULT_FROM_WIN32(GetLastError());
+            }
+            if(action==historyAction||action==processorPolicyAction||action==conflictDecisionAction||is_toggle_action(action))
+                AllowSetForegroundWindow(pi.dwProcessId);
+            CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+            return S_OK;
         }catch(...){return E_FAIL;}
+    }
+    static HRESULT launch(Launch const& request) noexcept {
+        try{
+            const auto action=request.action;
+            auto exe=desktop();if(exe.empty()||!exe.is_absolute())return E_FAIL;
+            if(request.paths.empty())return E_ACCESSDENIED;
+            if(is_link_action(action)){
+                std::vector<std::wstring> eligible;
+                for(auto const& raw:request.paths){
+                    if(eligible_link_target(normal(raw)))eligible.push_back(raw);
+                }
+                return eligible.empty()?E_ACCESSDENIED:launch_group(exe,action,{},eligible,request.offer);
+            }
+            if(action==openAction){
+                std::wstring profile;
+                auto const& p=request.paths.front();
+                bool inWs=workspace(p,false,&profile,true);
+                if(!inWs&&mounted_root(p)){auto owner=mount_owner_profile(p);if(!owner.empty())profile=owner;}
+                return launch_group(exe,action,profile,{p},request.offer);
+            }
+            if(action==unmountAction){
+                std::vector<std::wstring> seenPoints;
+                bool any=false;
+                for(auto const& raw:request.paths){
+                    auto point=matching_mount_point(raw);
+                    if(point.empty())continue;
+                    if(std::find_if(seenPoints.begin(),seenPoints.end(),[&](auto const& s){return same_ci(s,point);})!=seenPoints.end())continue;
+                    seenPoints.push_back(point);
+                    if(SUCCEEDED(launch_group(exe,action,{},{raw},request.offer)))any=true;
+                }
+                return any?S_OK:E_ACCESSDENIED;
+            }
+            // Group all eligible items by owning workspace profile.
+            std::vector<std::pair<std::wstring,std::vector<std::wstring>>> groups;
+            auto add_to_group=[&](std::wstring const& prof,std::wstring const& rawPath){
+                for(auto& [gProf,gList]:groups){
+                    if(gProf==prof){gList.push_back(rawPath);return;}
+                }
+                groups.emplace_back(prof,std::vector<std::wstring>{rawPath});
+            };
+            for(auto const& raw:request.paths){
+                auto p=normal(raw);
+                std::wstring profile;
+                bool inWs=workspace(p,action==historyAction,&profile,true);
+                if(action==historyAction){
+                    if(inWs&&!profile.empty())add_to_group(profile,raw);
+                }else if(action==excludeAction||action==includeAction||action==conflictDecisionAction){
+                    auto st=decision_for(p,&profile,nullptr,true);
+                    bool ok=action==excludeAction?st.included:(action==includeAction?st.manual:st.conflict);
+                    if(ok&&!profile.empty())add_to_group(profile,raw);
+                }else if(action==processorPolicyAction){
+                    if(inWs){profile.clear();decision_for(p,&profile,nullptr,true);}
+                    else inWs=managed_workspace(p,&profile);
+                    if(inWs&&!profile.empty())add_to_group(profile,raw);
+                }else if(action==reconcileProcessorAction){
+                    profile.clear();
+                    auto st=decision_for(p,&profile,nullptr,true);
+                    if(!profile.empty()&&st.present&&(st.included||st.rootSelected)&&st.available!=0)add_to_group(profile,raw);
+                }else if(is_toggle_action(action)){
+                    profile.clear();
+                    auto st=decision_for(p,&profile,nullptr,true);
+                    const unsigned bit=1u<<(action-firstToggleAction);
+                    if(!profile.empty()&&(st.available&bit))add_to_group(profile,raw);
+                }else if(is_hydration_action(action)){
+                    if(!inWs)continue;
+                    profile.clear();
+                    auto st=decision_for(p,&profile,nullptr,true);
+                    if(profile.empty())workspace(p,false,&profile,true);
+                    if(st.present&&!(st.included||st.rootSelected))continue;
+                    if(!profile.empty())add_to_group(profile,raw);
+                }else if(action==mountAction){
+                    if(!inWs)continue;
+                    if(!cloudsync_shell_mount::directory_now(p)||known_mount(p,true)||active_mount_contains_normalized(p))continue;
+                    add_to_group(profile,raw);
+                }else if(action==pinAction){
+                    if(!inWs&&!mounted_root(p))continue;
+                    if(!cloudsync_shell_mount::directory_now(p))continue;
+                    add_to_group(profile,raw);
+                }
+            }
+            if(groups.empty())return E_ACCESSDENIED;
+            HRESULT last=S_OK;bool anyOk=false;
+            for(auto const& [prof,list]:groups){
+                Offer groupOffer=request.offer;
+                if(is_toggle_action(action)){
+                    const unsigned bit=1u<<(action-firstToggleAction);
+                    if(list.size()==1){
+                        auto st=decision_for(normal(list.front()),nullptr,nullptr,true);
+                        const unsigned expected=(st.enabled&bit)?bit:(128u|bit);
+                        if(groupOffer.signature!=normal(list.front())||groupOffer.profile!=prof||
+                           !(st.available&bit)||groupOffer.code!=expected){
+                            groupOffer.code=0;
+                        }
+                    }else if(groupOffer.signature!=selection_signature_from_paths(list)||(!groupOffer.profile.empty()&&groupOffer.profile!=prof)){
+                        groupOffer.code=0;
+                    }
+                }
+                auto hr=launch_group(exe,action,prof,list,groupOffer);
+                if(SUCCEEDED(hr))anyOk=true;else last=hr;
+            }
+            return anyOk?S_OK:last;
+        }catch(...){return E_FAIL;}
+    }
+    static std::wstring selection_signature_from_paths(std::vector<std::wstring> const& paths){
+        if(paths.empty())return {};
+        if(paths.size()==1)return normal(paths.front());
+        return std::to_wstring(paths.size())+L"|"+normal(paths.front())+L"|"+normal(paths.back());
     }
     static void CALLBACK dispatch(PTP_CALLBACK_INSTANCE instance,void* context) noexcept {
         std::unique_ptr<Launch> request(static_cast<Launch*>(context));
@@ -835,25 +1243,28 @@ private:
 public:
     HRESULT STDMETHODCALLTYPE Invoke(IShellItemArray* items,IBindCtx*) override{
         try{
-            std::wstring path;
-            if(FAILED(selection(items,path))||path.empty())return E_ACCESSDENIED;
+            if(is_separator_action(action))return E_ACCESSDENIED;
+            std::vector<SelectedItem> sel;
+            SiteGuard sg{items?nullptr:acquire_site()};
+            if(FAILED(extract_selection_or_site(items,sg.p,sel,UINT32_MAX,true))||sel.empty())return E_ACCESSDENIED;
             auto request=std::make_unique<Launch>();
             request->action=action;
-            if(action==separatorAction)return E_ACCESSDENIED;
-            if(action==createEntityLinkAction||action==createSymlinkAction){
-                if(!eligible_link_target(normal(path)))return E_ACCESSDENIED;
-            }else if(action>=firstToggleAction){
-                if(!cloudsync_shell_mount::local_path(path))return E_ACCESSDENIED;
+            if(is_link_action(action)){
+                for(auto const& it:sel)if(eligible_link_target(it.norm))request->paths.push_back(it.path);
+            }else if(is_toggle_action(action)){
+                for(auto const& it:sel){
+                    if(!cloudsync_shell_mount::local_path(it.path))continue;
+                    if(action==firstToggleAction&&compression_skipped_item(it))continue;
+                    if(item_action_state(action,it,reader.get())==ECS_ENABLED)request->paths.push_back(it.path);
+                }
                 std::unique_lock lock(offerLock,std::try_to_lock);
                 if(lock)request->offer=offered;
             }else{
-                EXPCMDSTATE state{};
-                GetState(items,TRUE,&state);
-                if(state!=ECS_ENABLED)return E_ACCESSDENIED;
+                for(auto const& it:sel){
+                    if(item_action_state(action,it,reader.get())==ECS_ENABLED)request->paths.push_back(it.path);
+                }
             }
-            request->path=std::move(path);
-            // Capture only values on the Shell apartment. Hold the DLL through
-            // callback return even if all COM references disappear immediately.
+            if(request->paths.empty())return E_ACCESSDENIED;
             if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                     reinterpret_cast<LPCWSTR>(&module),&request->lease))return HRESULT_FROM_WIN32(GetLastError());
             ++objects;
@@ -868,7 +1279,7 @@ public:
             return S_OK;
         }catch(...){return E_FAIL;}
     }
-    HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override{if(!out)return E_POINTER;*out=action==separatorAction?ECF_ISSEPARATOR:ECF_DEFAULT;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override{if(!out)return E_POINTER;*out=is_separator_action(action)?ECF_ISSEPARATOR:ECF_DEFAULT;return S_OK;}
     HRESULT STDMETHODCALLTYPE EnumSubCommands(IEnumExplorerCommand** out) override{if(out)*out=nullptr;return E_NOTIMPL;}
 };
 
@@ -876,9 +1287,10 @@ class SubCommandEnumerator final:public IEnumExplorerCommand{
     std::atomic<ULONG> refs{1};
     size_t position{0};
     std::shared_ptr<cloudsync::shell_decisions::Reader> shared;
+    IUnknown* siteObj{nullptr};
 public:
-    explicit SubCommandEnumerator(size_t start=0):position(start){++objects;}
-    ~SubCommandEnumerator(){--objects;}
+    explicit SubCommandEnumerator(size_t start=0,IUnknown* site=nullptr):position(start),siteObj(site){if(siteObj)siteObj->AddRef();++objects;}
+    ~SubCommandEnumerator(){if(siteObj)siteObj->Release();--objects;}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override{
         if(!out)return E_POINTER;*out=nullptr;
         if(iid!=IID_IUnknown&&iid!=__uuidof(IEnumExplorerCommand))return E_NOINTERFACE;
@@ -902,6 +1314,7 @@ public:
                 if(pceltFetched)*pceltFetched=0;
                 return E_OUTOFMEMORY;
             }
+            if(siteObj)cmd->SetSite(siteObj);
             pUICommand[fetched]=cmd;
             ++position;++fetched;
         }
@@ -917,7 +1330,7 @@ public:
     HRESULT STDMETHODCALLTYPE Reset() override{position=0;return S_OK;}
     HRESULT STDMETHODCALLTYPE Clone(IEnumExplorerCommand** out) override{
         if(!out)return E_POINTER;*out=nullptr;
-        auto copy=new(std::nothrow) SubCommandEnumerator(position);
+        auto copy=new(std::nothrow) SubCommandEnumerator(position,siteObj);
         if(!copy)return E_OUTOFMEMORY;
         *out=copy;
         return S_OK;
@@ -928,18 +1341,44 @@ public:
 // Outside CloudSync workspaces/mounts on local drives, GetState(..., FALSE, ...)
 // returns S_OK + ECS_HIDDEN immediately in memory without spawning Explorer worker
 // tasks, opening mount files, querying volume labels, or instantiating subcommands.
-class RootMenuCommand final:public IExplorerCommand{
+class RootMenuCommand final:public IExplorerCommand,public IObjectWithSite{
     std::atomic<ULONG> refs{1};
+    std::mutex siteLock;
+    IUnknown* siteObj{nullptr};
+    IUnknown* acquire_site() noexcept {
+        std::lock_guard<std::mutex> lock(siteLock);
+        if(siteObj)siteObj->AddRef();
+        return siteObj;
+    }
+    struct SiteGuard {
+        IUnknown* p{};
+        ~SiteGuard(){if(p)p->Release();}
+    };
 public:
     RootMenuCommand(){++objects;}
-    ~RootMenuCommand(){--objects;}
+    ~RootMenuCommand(){if(siteObj)siteObj->Release();--objects;}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override{
         if(!out)return E_POINTER;*out=nullptr;
-        if(iid!=IID_IUnknown&&iid!=__uuidof(IExplorerCommand))return E_NOINTERFACE;
-        *out=static_cast<IExplorerCommand*>(this);AddRef();return S_OK;
+        if(iid==IID_IUnknown||iid==__uuidof(IExplorerCommand))*out=static_cast<IExplorerCommand*>(this);
+        else if(iid==__uuidof(IObjectWithSite))*out=static_cast<IObjectWithSite*>(this);
+        else return E_NOINTERFACE;
+        AddRef();return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
     ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
+    HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override{
+        std::lock_guard<std::mutex> lock(siteLock);
+        if(pUnkSite)pUnkSite->AddRef();
+        if(siteObj)siteObj->Release();
+        siteObj=pUnkSite;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetSite(REFIID riid,void** ppvSite) override{
+        if(!ppvSite)return E_POINTER;*ppvSite=nullptr;
+        SiteGuard guard{acquire_site()};
+        if(!guard.p)return E_FAIL;
+        return guard.p->QueryInterface(riid,ppvSite);
+    }
     HRESULT STDMETHODCALLTYPE GetTitle(IShellItemArray*,LPWSTR* out) override{
         try{return duplicate(L"CloudSync",out);}catch(...){return E_OUTOFMEMORY;}
     }
@@ -956,23 +1395,24 @@ public:
     HRESULT STDMETHODCALLTYPE GetState(IShellItemArray* items,BOOL fOkToBeSlow,EXPCMDSTATE* out) override{
         if(!out)return E_POINTER;*out=ECS_HIDDEN;
         try{
-            if(!items)return S_OK;
-            DWORD count=0;
-            if(FAILED(items->GetCount(&count))||count!=1)return S_OK;
-            std::wstring rawPath;
-            if(FAILED(selection(items,rawPath))||rawPath.empty())return S_OK;
-            if(!fOkToBeSlow){
-                std::wstring fastPath;
-                if(!try_normalize_fast_local(rawPath,fastPath))return E_PENDING;
-                if(workspace_normalized(fastPath,false,nullptr,true)||managed_workspace_normalized(fastPath)||known_mount(fastPath)||eligible_link_target(fastPath)){
-                    *out=ECS_ENABLED;
+            SiteGuard sg{items?nullptr:acquire_site()};
+            if(!items&&!sg.p)return S_OK;
+            std::vector<SelectedItem> sel;
+            if(FAILED(extract_selection_or_site(items,sg.p,sel,kMaxStateItems,false))||sel.empty())return S_OK;
+            auto matches=[](std::wstring const& p){
+                return workspace_normalized(p,false,nullptr,true)||managed_workspace_normalized(p)||known_mount(p)||eligible_link_target(p);
+            };
+            bool sawPending=false;
+            for(auto const& item:sel){
+                if(!fOkToBeSlow){
+                    std::wstring fastPath;
+                    if(!try_normalize_fast_local(item.path,fastPath)){sawPending=true;continue;}
+                    if(matches(fastPath)){*out=ECS_ENABLED;return S_OK;}
+                }else{
+                    if(matches(normal(item.path))){*out=ECS_ENABLED;return S_OK;}
                 }
-                return S_OK;
             }
-            rawPath=normal(rawPath);
-            if(workspace_normalized(rawPath,false,nullptr,true)||managed_workspace_normalized(rawPath)||known_mount(rawPath)||eligible_link_target(rawPath)){
-                *out=ECS_ENABLED;
-            }
+            if(!fOkToBeSlow&&sawPending)return E_PENDING;
         }catch(...){}
         return S_OK;
     }
@@ -980,7 +1420,8 @@ public:
     HRESULT STDMETHODCALLTYPE GetFlags(EXPCMDFLAGS* out) override{if(!out)return E_POINTER;*out=ECF_HASSUBCOMMANDS;return S_OK;}
     HRESULT STDMETHODCALLTYPE EnumSubCommands(IEnumExplorerCommand** out) override{
         if(!out)return E_POINTER;*out=nullptr;
-        auto enumerator=new(std::nothrow) SubCommandEnumerator();
+        SiteGuard sg{acquire_site()};
+        auto enumerator=new(std::nothrow) SubCommandEnumerator(0,sg.p);
         if(!enumerator)return E_OUTOFMEMORY;
         *out=enumerator;
         return S_OK;

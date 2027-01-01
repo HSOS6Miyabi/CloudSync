@@ -332,6 +332,8 @@ public final class Json {
                 char c = s.charAt(pos++);
                 if (c == '"') return sb.toString();
                 if (c != '\\') {
+                    // Strict JSON forbids literal control characters inside strings.
+                    if (rejectDuplicateKeys && c < 0x20) throw error("unescaped control in string");
                     sb.append(c);
                     continue;
                 }
@@ -348,6 +350,16 @@ public final class Json {
                     case 't' -> sb.append('\t');
                     case 'u' -> {
                         if (pos + 4 > s.length()) throw error("short unicode escape");
+                        // Integer.parseInt tolerates signs and non-ASCII digits, unlike JSON hex escapes.
+                        if (rejectDuplicateKeys) {
+                            for (int j = pos; j < pos + 4; j++) {
+                                char h = s.charAt(j);
+                                if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f')
+                                        || (h >= 'A' && h <= 'F'))) {
+                                    throw error("invalid unicode escape");
+                                }
+                            }
+                        }
                         try {
                             sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
                         } catch (NumberFormatException ex) {
@@ -361,7 +373,48 @@ public final class Json {
             throw error("unterminated string");
         }
 
+        private boolean digit() {
+            return pos < s.length() && s.charAt(pos) >= '0' && s.charAt(pos) <= '9';
+        }
+
+        // Strict number grammar is independent of permissive legacy token scanning.
+        // Keep the existing Long/Double representation and overflow behavior;
+        // do not silently turn otherwise-valid encodings into a new numeric type.
+        private Object strictNumber() {
+            int start = pos;
+            if (pos < s.length() && s.charAt(pos) == '-') pos++;
+            if (!digit()) throw error("expected an integer digit");
+            if (s.charAt(pos) == '0') {
+                pos++;
+                if (digit()) throw error("leading zero in number");
+            } else {
+                while (digit()) pos++;
+            }
+            boolean decimal = false;
+            if (pos < s.length() && s.charAt(pos) == '.') {
+                decimal = true;
+                pos++;
+                if (!digit()) throw error("expected a fraction digit");
+                while (digit()) pos++;
+            }
+            if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+                decimal = true;
+                pos++;
+                if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) pos++;
+                if (!digit()) throw error("expected an exponent digit");
+                while (digit()) pos++;
+            }
+            String raw = s.substring(start, pos);
+            try {
+                if (!decimal) return Long.parseLong(raw);
+                return Double.parseDouble(raw);
+            } catch (NumberFormatException ex) {
+                throw error("invalid number " + raw);
+            }
+        }
+
         Object number() {
+            if (rejectDuplicateKeys) return strictNumber();
             int start = pos;
             if (pos < s.length() && (s.charAt(pos) == '-' || s.charAt(pos) == '+')) pos++;
             boolean decimal = false;

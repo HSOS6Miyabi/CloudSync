@@ -95,6 +95,9 @@ The Windows notification [selection input](https://learn.microsoft.com/en-us/win
 
 ## Architecture and lifecycle
 
+* WinUI binds the validated workspace profile during startup. If shell lookup already started a helper for another profile, close it before binding the selected workspace. Every launch and reconnect replaces the inherited `CLOUDSYNC_DESKTOP_PROFILE` with that ID. Managed storage secrets remain outside the helper environment.
+* WPS `storage_usage_v2` uses the selected profile's saved login and matching session state. The quota client ignores file transforms and rapid upload settings. Never reuse that client for file transfers. A missing explicit cookie reference yields `quota-credential` with no capacity values. A report with `source=none` has no source line in the desktop tooltip.
+
 * WinUI lazily starts `cloudsync.exe ipc-server --pipe <name>` with a random per-launch pipe name. The initial listener requires the first instance and rejects remote clients. A pipe name identifies an endpoint and grants no workspace authority.
 * Channel A serializes fast requests on one persistent connection. Channel B uses separate connections for concurrent RPCs and retains up to four idle connections. The Tokio server admits up to 16 clients and creates the next listener before starting each connection task. Test mode `--once` serves one client.
 * `call_fast` and `call_concurrent` allow up to two attempts for transport failures. They return server errors directly. A lost reply can leave a mutation's outcome uncertain. Recheck state before issuing a new command. Neither the client retry nor an RPC error authorizes replay of a sync decision.

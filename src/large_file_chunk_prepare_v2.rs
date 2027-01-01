@@ -2,9 +2,10 @@
 //! remains unchanged; this module only validates and stages a prospective V2
 //! immutable group. No provider mutation, catalog activation, physical
 //! namespace publication, overwrite, public path or writable handle.
+#[cfg(test)]
+use crate::allow_roots::Binding;
 use crate::{
-    allow_roots::Binding,
-    large_file_chunk::{Plan, WireHashes},
+    large_file_chunk::{Plan, WireHashers, WireHashes},
     large_file_chunk_local::RootLease,
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ChunkManifestV2, DataPartV2, ManifestContextV2, ManifestLimitsV2,
@@ -15,9 +16,8 @@ use crate::{
     streaming_object::{PreparedStream, PreparedWireSourceV2, StreamingObjectStore},
 };
 use anyhow::{ensure, Context, Result};
-use md5::{Digest as _, Md5};
-use sha1::Sha1;
-use sha2::Sha256;
+#[cfg(test)]
+use protocol_digest::{Digest as _, Md5, Sha1, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -43,37 +43,23 @@ fn hash(bytes: &[u8]) -> String {
 }
 struct WholeHash {
     strong: blake3::Hasher,
-    md: Option<Md5>,
-    sha1: Option<Sha1>,
-    sha256: Option<Sha256>,
+    wire: WireHashers,
 }
 impl WholeHash {
     fn new(expected: &WireHashes) -> Self {
         Self {
             strong: blake3::Hasher::new(),
-            md: expected.md5.as_ref().map(|_| Md5::new()),
-            sha1: expected.sha1.as_ref().map(|_| Sha1::new()),
-            sha256: expected.sha256.as_ref().map(|_| Sha256::new()),
+            wire: WireHashers::declared(expected),
         }
     }
     fn update(&mut self, b: &[u8]) {
         self.strong.update(b);
-        if let Some(h) = &mut self.md {
-            h.update(b);
-        }
-        if let Some(h) = &mut self.sha1 {
-            h.update(b);
-        }
-        if let Some(h) = &mut self.sha256 {
-            h.update(b);
-        }
+        self.wire.update(b);
     }
     fn finish(self, expected: &WireHashes, original: &ObjectRef) -> Result<()> {
         ensure!(
             self.strong.finalize().to_hex().as_str() == original.id
-                && self.md.map(|h| format!("{:x}", h.finalize())) == expected.md5
-                && self.sha1.map(|h| format!("{:x}", h.finalize())) == expected.sha1
-                && self.sha256.map(|h| format!("{:x}", h.finalize())) == expected.sha256,
+                && self.wire.finish() == *expected,
             "V2 original or advertised wire digest differs"
         );
         Ok(())
@@ -263,12 +249,13 @@ fn prepare_group<'a>(
     let mut total = 0u64;
     let mut whole = WholeHash::new(plan.hashes());
     let mut buf = [0u8; BUFFER];
+    let single_part = group.parts.len() == 1;
     for (index, part) in group.parts.iter_mut().enumerate() {
         check(&input)?;
         stage.verify()?;
         ensure!(part.offset == total, "V2 physical member order");
         let (path, mut file, id) = member_file(stage_path)?;
-        let mut h = blake3::Hasher::new();
+        let mut h = (!single_part).then(blake3::Hasher::new);
         let mut remaining = part.bytes;
         while remaining > 0 {
             check(&input)?;
@@ -277,7 +264,7 @@ fn prepare_group<'a>(
             check(&input)?;
             file.write_all(&buf[..take])?;
             whole.update(&buf[..take]);
-            h.update(&buf[..take]);
+            if let Some(part_hash) = &mut h { part_hash.update(&buf[..take]); }
             remaining -= take as u64;
             total = total
                 .checked_add(take as u64)
@@ -285,7 +272,15 @@ fn prepare_group<'a>(
             permit(store, ctx)?;
         }
         file.sync_all()?;
-        let part_id = h.finalize().to_hex().to_string();
+        // One part spans the original. Both the independent staging readback
+        // below and whole.finish must match that same pinned identity.
+        let part_id = match h {
+            Some(hash) => hash.finalize().to_hex().to_string(),
+            None => {
+                ensure!(part.bytes == reference.size, "V2 single member extent differs");
+                reference.id.clone()
+            }
+        };
         let mut member = Member {
             key: PreparedMemberKeyV2 {
                 role,
@@ -309,15 +304,17 @@ fn prepare_group<'a>(
     );
     check(&input)?;
     whole.finish(plan.hashes(), &reference)?;
+    ensure!(plan.declared_blake3().is_none_or(|hash| blake3::Hash::from(hash).to_hex().as_str() == reference.id),
+        "V2 split marker BLAKE3 differs from verified original");
     // Actual metadata bytes are generated from the typed Plan. Stage them
     // only after the complete original wire and all advertised hashes match.
     for (index, (marker, exact)) in group.markers.iter().zip(plan.markers()).enumerate() {
         check(&input)?;
         stage.verify()?;
-        ensure!(
-            marker.bytes == exact.bytes.len() as u64 && marker.id == hash(&exact.bytes),
-            "V2 marker extent or digest differs"
-        );
+        // prospective_group already hashed these immutable marker bytes.
+        // verify_member_bytes independently checks the file after sync_all.
+        ensure!(marker.path == exact.path && marker.bytes == exact.bytes.len() as u64,
+                "V2 marker name or extent differs");
         let (path, mut file, id) = member_file(stage_path)?;
         permit(store, ctx)?;
         file.write_all(&exact.bytes)?;
@@ -779,9 +776,9 @@ mod tests {
             }
             let original = actual_wire(&p, WireRoleV2::Data, &source, &grant, &c)?;
             let hashes = WireHashes {
-                md5: Some(format!("{:x}", Md5::digest(&original))),
-                sha1: Some(format!("{:x}", Sha1::digest(&original))),
-                sha256: Some(format!("{:x}", Sha256::digest(&original))),
+                md5: Some(::hex::encode(Md5::digest(&original))),
+                sha1: Some(::hex::encode(Sha1::digest(&original))),
+                sha256: Some(::hex::encode(Sha256::digest(&original))),
             };
             let sidecar = p.record().sidecar.as_ref().map(|_| WireRecipeV2::Plain);
             // Standard simplejson does not support SHA256. Preserve the
@@ -1033,7 +1030,7 @@ mod tests {
             ExpectedLogical{len:input.len() as u64,blake3:*blake3::hash(&input).as_bytes()},StreamMode::Raw,
             PlainNaming::RcloneNoSuffix,false,None,None,1,streaming_object::Limits{max_logical:l.max_logical,max_stored:l.max_wire_object,max_metadata:256*1024},&source)?;
         let recipe=WireRecipeV2::RcloneSimpleJson{part_bytes:65536,pattern:"*.rclone_chunk.###".into(),start_from:1,txn:Some("abcd1234".into()),small_wrapper:false,
-            hashes:WireHashes{md5:Some(format!("{:x}",Md5::digest(&input))),sha1:None,sha256:None}};
+            hashes:WireHashes{md5:Some(::hex::encode(Md5::digest(&input))),sha1:None,sha256:None}};
         let mut prepared=prepare_verified_chunks(&grant,&original,&mk,&c,1,recipe,None,l,&source,&target,QUOTA)?;
         let (m,_)=prepared.manifest_snapshot()?;
         let observer=FreshObserver{root:root.clone(),marker:m.groups[0].original.wire_name.clone(),catalog:c.expected_catalog_generation,deny_post_at,post_checks:Cell::new(0),allow:Cell::new(true)};
@@ -1110,7 +1107,7 @@ mod tests {
         let expected_reads=Cell::new(0);let expected_bytes=Cell::new(0);let mut independent=LargeFixtureInput{pos:0,reads:&expected_reads,bytes:&expected_bytes};
         let mut b=[0u8;65536];let mut bh=blake3::Hasher::new();let mut md5=Md5::new();let start=std::time::Instant::now();
         loop{let n=independent.read(&mut b)?;if n==0{break}bh.update(&b[..n]);md5.update(&b[..n]);}ensure!(expected_bytes.get()==LARGE_SYNTHETIC_BYTES,"large expected generator extent");
-        let expected=*bh.finalize().as_bytes();let md5=format!("{:x}",md5.finalize());let expected_ms=start.elapsed().as_millis() as u64;
+        let expected=*bh.finalize().as_bytes();let md5=::hex::encode(md5.finalize());let expected_ms=start.elapsed().as_millis() as u64;
         let source_reads=Cell::new(0);let source_bytes=Cell::new(0);let start=std::time::Instant::now();
         let original=streaming_object::prepare_stream(c.binding.clone(),&c.logical_path,LargeFixtureInput{pos:0,reads:&source_reads,bytes:&source_bytes},
             ExpectedLogical{len:LARGE_SYNTHETIC_BYTES,blake3:expected},StreamMode::Raw,PlainNaming::RcloneNoSuffix,false,None,None,1,streaming_object::Limits{max_logical:l.max_logical,max_stored:l.max_wire_object,max_metadata:256*1024},&source)?;let original_ms=start.elapsed().as_millis() as u64;

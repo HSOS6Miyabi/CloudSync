@@ -1119,6 +1119,36 @@ struct CliJsonRpcRequest {
     secret: Option<String>,
 }
 
+#[cfg(windows)]
+fn classify_explorer_icon_report(r: &crate::cloud::SyncRootQueryReport) -> &'static str {
+    if !r.cf_owned {
+        return "cf_not_owned";
+    }
+    if let Some(status) = r.cf_provider_status {
+        if status == 0xC0000002 {
+            return "provider_error";
+        }
+        if status == 0xC0000001 || status == 0xC0000003 {
+            return "provider_disconnected";
+        }
+    }
+    if !r.registry_present {
+        return "registry_missing";
+    }
+    if !r.by_id_found || !r.by_folder_found {
+        return "winrt_lookup_failed";
+    }
+    if !r.icon_resource_valid {
+        return "icon_resource_invalid";
+    }
+    let expected = r.expected_id.to_ascii_lowercase();
+    let fqid = r.shell_fqid.to_ascii_lowercase();
+    if fqid.is_empty() || !(fqid == expected || fqid.starts_with(&format!("{expected}!"))) {
+        return "shell_fqid_missing";
+    }
+    "healthy"
+}
+
 fn dispatch_cli_json_rpc(payload: &[u8]) -> Response {
     let req: CliJsonRpcRequest = match serde_json::from_slice(payload) {
         Ok(r) => r,
@@ -1316,6 +1346,144 @@ fn dispatch_cli_json_rpc(payload: &[u8]) -> Response {
                     .context("serialize shell-exclude result")
             }
         })(),
+        "shell-exclude-batch" => (|| -> Result<serde_json::Value> {
+            let include = params.get("include").and_then(|v| v.as_bool()).unwrap_or(false);
+            let arr = params
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .context("parameter 'paths' must be an array")?;
+            ensure!(!arr.is_empty() && arr.len() <= 512, "parameter 'paths' must have 1..=512 entries");
+            let registry = Registry::user()?;
+            let mut succeeded = 0u32;
+            let mut failed = 0u32;
+            let mut effective_excluded_count = 0u32;
+            let mut refresh_requested = false;
+            let mut first_error: Option<String> = None;
+            for item in arr {
+                let raw = match item.as_str() {
+                    Some(s) if !s.is_empty() && s.len() <= MAX_PATH_BYTES => s,
+                    _ => {
+                        failed = failed.saturating_add(1);
+                        if first_error.is_none() {
+                            first_error = Some("invalid path entry".into());
+                        }
+                        continue;
+                    }
+                };
+                match registry.exclude_report(Path::new(raw), !include) {
+                    Ok(rep) => {
+                        succeeded = succeeded.saturating_add(1);
+                        if rep.effective_excluded == Some(true) {
+                            effective_excluded_count = effective_excluded_count.saturating_add(1);
+                        }
+                        if rep.refresh_requested {
+                            refresh_requested = true;
+                        }
+                    }
+                    Err(e) => {
+                        failed = failed.saturating_add(1);
+                        if first_error.is_none() {
+                            first_error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+            Ok(serde_json::json!({
+                "ok": failed == 0,
+                "succeeded": succeeded,
+                "failed": failed,
+                "effective_excluded_count": effective_excluded_count,
+                "refresh_requested": refresh_requested,
+                "first_error": first_error,
+            }))
+        })(),
+        "shell-hydration" => {
+            #[cfg(windows)]
+            {
+                (|| -> Result<serde_json::Value> {
+                    use crate::cloud::{apply_shell_hydration_batch, ShellHydrationAction};
+                    let action_raw = req_str("action")?;
+                    let action = match action_raw.as_str() {
+                        "free-space" => ShellHydrationAction::FreeSpace,
+                        "download-device" => ShellHydrationAction::DownloadToDevice,
+                        "always-keep" => ShellHydrationAction::AlwaysKeep,
+                        other => bail!("unsupported shell-hydration action '{other}'"),
+                    };
+                    let arr = params
+                        .get("paths")
+                        .and_then(|v| v.as_array())
+                        .context("parameter 'paths' must be an array")?;
+                    ensure!(!arr.is_empty() && arr.len() <= 512, "parameter 'paths' must have 1..=512 entries");
+                    let mut paths = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let raw = item
+                            .as_str()
+                            .context("parameter 'paths' entries must be strings")?;
+                        validate_opt_str_field(raw, MAX_PATH_BYTES, "paths[]")?;
+                        ensure!(!raw.is_empty(), "parameter 'paths' contains an empty path");
+                        paths.push(PathBuf::from(raw));
+                    }
+                    let report = apply_shell_hydration_batch(&paths, action);
+                    serde_json::to_value(report).context("serialize shell-hydration report")
+                })()
+            }
+            #[cfg(not(windows))]
+            {
+                Err(anyhow::anyhow!("shell-hydration is only supported on Windows"))
+            }
+        }
+        "explorer-icon-diagnose" => {
+            #[cfg(windows)]
+            {
+                (|| -> Result<serde_json::Value> {
+                    let root = req_str("root")?;
+                    let report = crate::cloud::shell_query_sync_root(Path::new(&root))?;
+                    let diagnosis = classify_explorer_icon_report(&report);
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "diagnosis": diagnosis,
+                        "report": report,
+                    }))
+                })()
+            }
+            #[cfg(not(windows))]
+            {
+                Err(anyhow::anyhow!("explorer-icon-diagnose is only supported on Windows"))
+            }
+        }
+        "explorer-icon-repair" => {
+            #[cfg(windows)]
+            {
+                (|| -> Result<serde_json::Value> {
+                    let root = req_str("root")?;
+                    let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let root_path = Path::new(&root);
+                    let (hr_code, repaired_flags) = crate::cloud::verify_and_repair_explorer_sync_root(root_path, force);
+                    let report = crate::cloud::shell_query_sync_root(root_path).ok();
+                    let diagnosis = report
+                        .as_ref()
+                        .map(classify_explorer_icon_report)
+                        .unwrap_or("query_failed");
+                    let hr_u32 = hr_code as u32;
+                    let needs_elevation = hr_u32 == 0x80070005u32;
+                    let provider_disconnected = hr_code == 1;
+                    Ok(serde_json::json!({
+                        "ok": hr_code == 0,
+                        "repaired": hr_code == 0 && repaired_flags != 0,
+                        "repaired_flags": repaired_flags,
+                        "needs_elevation": needs_elevation,
+                        "provider_disconnected": provider_disconnected,
+                        "hresult": format!("0x{hr_u32:08X}"),
+                        "diagnosis": diagnosis,
+                        "report": report,
+                    }))
+                })()
+            }
+            #[cfg(not(windows))]
+            {
+                Err(anyhow::anyhow!("explorer-icon-repair is only supported on Windows"))
+            }
+        }
         "check-update" => (|| -> Result<serde_json::Value> {
             let desktop = req_str("desktop")?;
             let download = params.get("download").and_then(|v| v.as_bool()).unwrap_or(false);

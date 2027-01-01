@@ -6,7 +6,7 @@
 use super::client::{connection_test_upload_fault,parse_folders, CommitMetadataObservation, ConnectionTestUploadObservation, WpsClient, WpsFile};
 use crate::config::WpsConfig;
 use crate::model;
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::time::Duration;
 

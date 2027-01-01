@@ -119,14 +119,14 @@ fn physical_mapping_is_current(path:&Path,relative:&str,entry:&Entry,mapping:&Wp
     let Ok(m)=std::fs::symlink_metadata(path) else{return false};
     if entry.kind!="file"||m.file_type().is_symlink()||m.is_dir(){return false}
     if !same_file_key(&entry.file_key,&crate::model::file_key(path,&m)){return false}
-    let current=if crate::cloud::is_placeholder(path){
+    let current=if crate::cloud::is_placeholder(path)&&!crate::cloud::is_resident_placeholder(path){
         crate::cloud::wps_placeholder_at(path,relative).ok().flatten().is_some_and(|id|
             id.group_id==mapping.group_id&&id.file_id==mapping.file_id&&id.fver==mapping.fver&&
             id.size==mapping.remote_size&&id.fsha==mapping.fsha&&id.hash()==entry.hash&&
             id.size==entry.size&&id.modified_nanos()==entry.modified)
     }else{
         #[cfg(windows)]
-        let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0};
+        let reparse={use std::os::windows::fs::MetadataExt;m.file_attributes()&0x400!=0&&!crate::cloud::is_resident_placeholder(path)};
         #[cfg(not(windows))]
         let reparse=false;
         let modified=m.modified().ok().and_then(|v|v.duration_since(std::time::UNIX_EPOCH).ok())

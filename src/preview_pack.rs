@@ -4,6 +4,7 @@
  use anyhow::{ensure,Context,Result};
  use crate::{desktop_preview::{self,ProfileBinding,Version,Preview,Source},immutable_pack::{self,Domain,Format,Manifest,PackBuilder,PackClass,PackInfo,PackStore,Placement,RecordCodec,GroupMode}};
  use std::{collections::BTreeMap,fs::{self,File},io::{Read,Write},path::Path};
+mod pixels;
  #[derive(Clone,Debug,PartialEq,Eq)]
  pub struct CurrentPreview{
   pub profile:ProfileBinding,pub relative_path:String,pub binding_id:String,pub directory_id:String,pub parent_id:String,pub logical_id:String,
@@ -66,56 +67,13 @@ pub fn validate_native_rendered_preview(bytes:&[u8],mime:&str,max_edge:u32,exten
  let decoded=reader.decode().map_err(|_|anyhow::anyhow!("invalid or oversized encoded preview"))?;
  let (w,h)=(decoded.width(),decoded.height());
  ensure!(w>0&&h>0&&w<=max_edge&&h<=max_edge,"invalid or oversized encoded preview");
- let mut hist=[0u64;256];
- match &decoded{
-  image::DynamicImage::ImageRgba8(img)=>{
-   for p in img.as_raw().chunks_exact(4){
-    if p[3]==0{continue}
-    let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as usize;
-    hist[luma]+=1;
-   }
-  }
-  image::DynamicImage::ImageRgb8(img)=>{
-   for p in img.as_raw().chunks_exact(3){
-    let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as usize;
-    hist[luma]+=1;
-   }
-  }
-  image::DynamicImage::ImageLuma8(img)=>{
-   for &y in img.as_raw(){
-    hist[usize::from(y)]+=1;
-   }
-  }
-  image::DynamicImage::ImageLumaA8(img)=>{
-   for p in img.as_raw().chunks_exact(2){
-    if p[1]==0{continue}
-    hist[usize::from(p[0])]+=1;
-   }
-  }
-  _=>{
-   let rgba=decoded.to_rgba8();
-   for p in rgba.as_raw().chunks_exact(4){
-    if p[3]==0{continue}
-    let luma=((u32::from(p[0])*299+u32::from(p[1])*587+u32::from(p[2])*114)/1000) as usize;
-    hist[luma]+=1;
-   }
-  }
- }
- let mut visible=0u64;
- let mut min_luma=255u8;
- let mut max_luma=0u8;
- let mut sum=0u64;
- let mut sum_sq=0u64;
- for (luma,&count) in hist.iter().enumerate(){
-  if count==0{continue}
-  let l=luma as u8;
-  if l<min_luma{min_luma=l;}
-  if l>max_luma{max_luma=l;}
-  visible+=count;
-  let lu=luma as u64;
-  sum+=count*lu;
-  sum_sq+=count*lu*lu;
- }
+ let pixels::Stats{visible,min_luma,max_luma,sum,sum_sq}=match &decoded{
+  image::DynamicImage::ImageRgba8(img)=>pixels::measure::<4>(img.as_raw()),
+  image::DynamicImage::ImageRgb8(img)=>pixels::measure::<3>(img.as_raw()),
+  image::DynamicImage::ImageLuma8(img)=>pixels::measure::<1>(img.as_raw()),
+  image::DynamicImage::ImageLumaA8(img)=>pixels::measure::<2>(img.as_raw()),
+  _=>pixels::measure::<4>(decoded.to_rgba8().as_raw()),
+ };
  ensure!(visible>0,"rendered preview is blank or fully transparent");
  let spread=max_luma.saturating_sub(min_luma);
  let mean=(sum as f64)/(visible as f64);
@@ -253,7 +211,7 @@ mod native_preview_renderer;
 #[cfg(all(windows,feature="resident-preview-worker"))]
 pub use native_preview_renderer::NativePreviewReadLease;
 #[cfg(all(windows,feature="resident-preview-worker"))]
-pub(crate) use native_preview_renderer::{NativeRenderer,TrustedNativeWorkerProvision};
+pub(crate) use native_preview_renderer::{NativeRenderer,TrustedNativeWorkerProvision,worker_blake3_exact};
 #[cfg(all(windows,feature="resident-preview-worker"))]
 pub use native_preview_renderer::{OwnerNativeWorkerInstall,NativeWorkerInstallReference};
 pub struct RenderedPreview{identity:String,preview:Preview,worker_reference:Option<NativeWorkerPublicationReference>}
@@ -1043,9 +1001,7 @@ pub(super) fn synthetic_two_page_pdf()->Vec<u8>{
  pdf.extend_from_slice(format!("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());pdf
 }
 #[cfg(feature="resident-preview-worker")]
-fn fixture_png_crc32(bytes:&[u8])->u32{
- let mut crc=!0u32;for &b in bytes{crc^=b as u32;for _ in 0..8{crc=(crc>>1)^if crc&1!=0{0xedb88320}else{0};}}!crc
-}
+fn fixture_png_crc32(bytes:&[u8])->u32{crc32fast::hash(bytes)}
 #[cfg(feature="resident-preview-worker")]
 fn verify_fixture_png_chunks(bytes:&[u8])->Result<()>{
  ensure!(bytes.len()<=desktop_preview::MAX_PREVIEW_BYTES&&bytes.starts_with(b"\x89PNG\r\n\x1a\n"),"fixture PNG envelope");
@@ -1234,7 +1190,7 @@ pub(super) fn qualified_native_pdf_mp4_publish_and_cold_read_fixture(
 mod qualified_native_fixture_owner {
  use super::*;
  use std::{io::Read,os::windows::{ffi::OsStrExt,fs::OpenOptionsExt,io::AsRawHandle},ptr::null_mut};
- use sha2::{Digest,Sha256};
+ use protocol_digest::{Digest,Sha256};
  use windows_sys::Win32::{
   Foundation::{HANDLE,LocalFree},
   Security::{PSID,IsValidSid,GetLengthSid,EqualSid,IsWellKnownSid,WinLocalSystemSid,GetAce,GetSecurityDescriptorControl,ACL,ACE_HEADER,ACCESS_ALLOWED_ACE,OWNER_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION,SE_DACL_PROTECTED},
@@ -1368,7 +1324,7 @@ mod qualified_native_fixture_owner {
    let path=root.join("CloudSyncResidentWorker.exe");security::ordinary(&path,false)?;
    let file=fs::OpenOptions::new().read(true).access_mode(FILE_GENERIC_READ).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
    let _=security::locked_id(&file)?;qualified_install_acl(&file,&reference.approved_sid)?;
-   ensure!(path.canonicalize()?==path&&full_id(&file)?==reference.executable_id&&file_digest(&file,reference.executable_len)?==reference.sha256,
+   ensure!(path.canonicalize()?==path&&full_id(&file)?==reference.executable_id&&worker_blake3_exact(&file,reference.executable_len)?==reference.executable_blake3,
     "fixture immutable worker changed");Ok(file)
   }
   fn new(scope:&'static FixtureScope)->Result<Self>{
@@ -1383,9 +1339,12 @@ mod qualified_native_fixture_owner {
    let file=fs::OpenOptions::new().read(true).access_mode(FILE_GENERIC_READ).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
    let id=full_id(&file)?;let digest=file_digest(&file,scope.worker_bytes)?;
    ensure!(hex(&id)==receipt.worker_id_hex&&hex(&digest)==scope.worker_sha&&security::identity(&root,true)?==receipt.root_identity,"fixture installation proof mismatch");
-   let reference=NativeWorkerInstallReference{owner_incarnation:hash(scope.arm.as_bytes()),package_digest:scope.worker_sha.into(),package_generation:1,
+   // The historical fixture receipt pins the original worker by SHA-256.
+   // Production admission and the simulated grant always use its actual BLAKE3.
+   let executable_blake3=worker_blake3_exact(&file,scope.worker_bytes)?;
+   let reference=NativeWorkerInstallReference{owner_incarnation:hash(scope.arm.as_bytes()),package_digest:hex(&executable_blake3),package_generation:1,
     shared_publication_scope:hash(format!("synthetic fixture scope {}",scope.arm).as_bytes()),shared_publication_generation:1,shared_policy_digest:hash(format!("synthetic fixture only no network {}",scope.arm).as_bytes()),
-    install_root:root,install_root_identity:receipt.root_identity,executable_id:id,executable_len:scope.worker_bytes,sha256:digest,approved_sid:sid,
+    install_root:root,install_root_identity:receipt.root_identity,executable_id:id,executable_len:scope.worker_bytes,executable_blake3,approved_sid:sid,
     deadline_ms:30000,memory_limit:512*1024*1024,max_source_bytes:1024*1024,max_decoded_bytes:1024*1024};
    let _=Self::live_install(&reference,&paths)?;Ok(Self{reference,receipt_bytes:bytes,scope,paths})
   }
@@ -1398,7 +1357,7 @@ mod qualified_native_fixture_owner {
   }
   fn approved_native_worker(&self)->Option<OwnerNativeWorkerInstall>{
    let r=self.current_native_worker_reference()?;let executable=Self::live_install(&r,&self.paths).ok()?;
-   Some(OwnerNativeWorkerInstall{executable,sha256:r.sha256,executable_len:r.executable_len,approved_sid:r.approved_sid,
+   Some(OwnerNativeWorkerInstall{executable,executable_blake3:r.executable_blake3,executable_len:r.executable_len,approved_sid:r.approved_sid,
     deadline_ms:r.deadline_ms,memory_limit:r.memory_limit,max_source_bytes:r.max_source_bytes,max_decoded_bytes:r.max_decoded_bytes})
   }
  }

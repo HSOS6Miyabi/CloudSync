@@ -37,10 +37,9 @@ use cloudsync::remote_store::direct_s3_pack_split::{
 use cloudsync::remote_store::Config;
 use cloudsync::repository_key_codec::PublicParameters;
 use cloudsync::server::Server;
-use md5::{Digest as _, Md5};
+use protocol_digest::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -60,16 +59,10 @@ fn ensure_shared_s3_credentials() {
     });
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
-
 fn md5_hex(bytes: &[u8]) -> String {
     let mut h = Md5::new();
     h.update(bytes);
-    format!("{:x}", h.finalize())
+    ::hex::encode(h.finalize())
 }
 
 fn blake3_hex(bytes: &[u8]) -> String {
@@ -115,7 +108,7 @@ fn write_file_checked(root: &Path, rel: &str, bytes: &[u8]) -> Result<String> {
         fs::create_dir_all(parent)?;
     }
     fs::write(&full, bytes)?;
-    Ok(sha256_hex(bytes))
+    Ok(blake3_hex(bytes))
 }
 
 fn make_s3_config(
@@ -1072,8 +1065,8 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
     // Populate files across selected and unselected directories.
     let mut originals: BTreeMap<String, (Vec<u8>, String)> = BTreeMap::new();
     let mut put_local = |rel: &str, data: Vec<u8>| -> Result<()> {
-        let sha = write_file_checked(&root, rel, &data)?;
-        originals.insert(rel.to_owned(), (data, sha));
+        let b3 = write_file_checked(&root, rel, &data)?;
+        originals.insert(rel.to_owned(), (data, b3));
         Ok(())
     };
 
@@ -1109,7 +1102,7 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
 
     // unselected_neighbor/: excluded by Selection::Only -> completely untouched
     let neighbor_bytes = deterministic_repeating_text("unselected-secret", 5 * 1024);
-    let neighbor_sha_before =
+    let neighbor_b3_before =
         write_file_checked(&root, "unselected_neighbor/keep_untouched.txt", &neighbor_bytes)?;
 
     // Build distinct ProcessorPolicy and LargeFileSplitPolicyV2 rules
@@ -1351,7 +1344,7 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
 
     // Verify unselected neighbor untouched locally and absent remotely
     let neighbor_after = fs::read(root.join("unselected_neighbor").join("keep_untouched.txt"))?;
-    assert_eq!(sha256_hex(&neighbor_after), neighbor_sha_before);
+    assert_eq!(blake3_hex(&neighbor_after), neighbor_b3_before);
     let remote_keys_p1 = server.list_relative_keys();
     assert!(remote_keys_p1.iter().all(|k| !k.starts_with("files/")));
     assert!(remote_keys_p1
@@ -1377,13 +1370,13 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
             "cold read of {rel} must execute >= 1 verified 206 Range GET"
         );
         let restored = fs::read(&out_path)?;
-        let (orig_bytes, orig_sha) = originals.get(rel).unwrap();
+        let (orig_bytes, orig_b3) = originals.get(rel).unwrap();
         assert_eq!(
             restored, *orig_bytes,
             "cold read bytes mismatch for {rel}"
         );
-        assert_eq!(sha256_hex(&restored), *orig_sha);
-        assert_eq!(receipt.logical_sha256, *orig_sha);
+        assert_eq!(blake3_hex(&restored), *orig_b3);
+        assert_eq!(receipt.logical_blake3, *orig_b3);
         cold_receipts_p1.push(receipt);
     }
 
@@ -1391,8 +1384,8 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
     let audit_before_p2 = server.audit();
     {
         let data = deterministic_repeating_text("solo-2-awaken", 9 * 1024);
-        let sha = write_file_checked(&root, "solo/second_peer.txt", &data)?;
-        originals.insert("solo/second_peer.txt".to_owned(), (data, sha));
+        let b3 = write_file_checked(&root, "solo/second_peer.txt", &data)?;
+        originals.insert("solo/second_peer.txt".to_owned(), (data, b3));
     }
     direct.sync(true)?;
 
@@ -1425,10 +1418,10 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
         let receipt = direct.cold_read_s3_routed_file(rel, &out_path, None)?;
         assert!(receipt.range_206_count >= 1);
         let restored = fs::read(&out_path)?;
-        let (orig_bytes, orig_sha) = originals.get(rel).unwrap();
+        let (orig_bytes, orig_b3) = originals.get(rel).unwrap();
         assert_eq!(restored, *orig_bytes);
-        assert_eq!(sha256_hex(&restored), *orig_sha);
-        assert_eq!(receipt.logical_sha256, *orig_sha);
+        assert_eq!(blake3_hex(&restored), *orig_b3);
+        assert_eq!(receipt.logical_blake3, *orig_b3);
         cold_receipts_p2.push(receipt);
     }
 
@@ -1451,7 +1444,7 @@ fn r2_3_real_auto_route_pack_split_neighbors_singleton_and_cold_read() -> Result
         "pass_2": report2,
         "cold_read_pass_1": cold_receipts_p1,
         "cold_read_pass_2": cold_receipts_p2,
-        "unselected_neighbor_sha256_preserved": neighbor_sha_before,
+        "unselected_neighbor_blake3_preserved": neighbor_b3_before,
         "wire_audit": {
             "puts": final_audit.puts,
             "conditional_create_puts": final_audit.conditional_create_puts,
@@ -1990,9 +1983,9 @@ fn r2_3_revision_drift_missing_key_and_custom_durable_adapter_seam() -> Result<(
         let p1_bytes = deterministic_repeating_text("seam-p1", 10 * 1024);
         let p2_bytes = deterministic_repeating_text("seam-p2", 12 * 1024);
         let big_bytes = deterministic_high_entropy_bytes(0x5EA3_0004, 200 * 1024);
-        let p1_sha = write_file_checked(&root, "vault/p1.txt", &p1_bytes)?;
-        let _p2_sha = write_file_checked(&root, "vault/p2.txt", &p2_bytes)?;
-        let big_sha = write_file_checked(&root, "vault/big.bin", &big_bytes)?;
+        let p1_b3 = write_file_checked(&root, "vault/p1.txt", &p1_bytes)?;
+        let _p2_b3 = write_file_checked(&root, "vault/p2.txt", &p2_bytes)?;
+        let big_b3 = write_file_checked(&root, "vault/big.bin", &big_bytes)?;
 
         let mut d = Direct::open(&root, &state, &cfg, true, false, false)?;
         let b = d.selection_binding().clone();
@@ -2115,12 +2108,12 @@ fn r2_3_revision_drift_missing_key_and_custom_durable_adapter_seam() -> Result<(
         let out_p1 = cold_dir.join("p1.txt");
         let rec_p1 = d.cold_read_s3_routed_file("vault/p1.txt", &out_p1, None)?;
         assert_eq!(fs::read(&out_p1)?, p1_bytes);
-        assert_eq!(rec_p1.logical_sha256, p1_sha);
+        assert_eq!(rec_p1.logical_blake3, p1_b3);
 
         let out_big = cold_dir.join("big.bin");
         let rec_big = d.cold_read_s3_routed_file("vault/big.bin", &out_big, None)?;
         assert_eq!(fs::read(&out_big)?, big_bytes);
-        assert_eq!(rec_big.logical_sha256, big_sha);
+        assert_eq!(rec_big.logical_blake3, big_b3);
         assert!(matches!(
             d.s3_processor_route_status()?
                 .committed_records
@@ -2199,10 +2192,10 @@ fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
     let split_bytes = deterministic_high_entropy_bytes(0xC110_0005, 200 * 1024);
     let solo_bytes = deterministic_repeating_text("cli-solo-1", 8 * 1024);
 
-    let note1_sha = write_file_checked(&root, "docs/note_1.txt", &note1_bytes)?;
-    let _note2_sha = write_file_checked(&root, "docs/note_2.txt", &note2_bytes)?;
-    let split_sha = write_file_checked(&root, "docs/large_incompressible.bin", &split_bytes)?;
-    let _solo_sha = write_file_checked(&root, "solo/only_one.txt", &solo_bytes)?;
+    let note1_b3 = write_file_checked(&root, "docs/note_1.txt", &note1_bytes)?;
+    let _note2_b3 = write_file_checked(&root, "docs/note_2.txt", &note2_bytes)?;
+    let split_b3 = write_file_checked(&root, "docs/large_incompressible.bin", &split_bytes)?;
+    let _solo_b3 = write_file_checked(&root, "solo/only_one.txt", &solo_bytes)?;
 
     let run_cli = |args: &[&str]| -> Result<std::process::Output> {
         let out = Command::new(bin)
@@ -2355,7 +2348,7 @@ fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
     );
     let restored_packed = fs::read(&out_packed)?;
     assert_eq!(restored_packed, note1_bytes);
-    assert_eq!(sha256_hex(&restored_packed), note1_sha);
+    assert_eq!(blake3_hex(&restored_packed), note1_b3);
 
     let out_split = cold_dir.join("large_incompressible_restored.bin");
     let out_split_s = out_split.to_string_lossy().into_owned();
@@ -2381,7 +2374,7 @@ fn r2_3_real_cli_binary_enable_sync_status_and_cold_read() -> Result<()> {
     );
     let restored_split = fs::read(&out_split)?;
     assert_eq!(restored_split, split_bytes);
-    assert_eq!(sha256_hex(&restored_split), split_sha);
+    assert_eq!(blake3_hex(&restored_split), split_b3);
 
     let cli_audit = srv_ok.audit();
     assert_eq!(cli_audit.raw_files_prefix_puts, 0);

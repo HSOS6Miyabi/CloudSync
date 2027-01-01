@@ -13,49 +13,40 @@ function Assert-OrdinaryDir([string]$Path){
 }
 Assert-OrdinaryDir $Scope
 if(@(Get-ChildItem -LiteralPath $Scope -Force).Count-ne0){throw 'Fresh empty synthetic scope required'}
-$validator=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\windows\installer\Validate-ShellGeneration.ps1'))
-Assert-OrdinaryDir ([IO.Path]::GetDirectoryName($validator))
-$vi=Get-Item -LiteralPath $validator -Force
-if($vi-isnot[IO.FileInfo] -or ($vi.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $vi.Length-ne8251){throw 'Exact validator source required'}
-$source=[IO.File]::ReadAllBytes($validator)
-$pin=[Security.Cryptography.SHA256]::Create()
-try{$hex=[BitConverter]::ToString($pin.ComputeHash($source)).Replace('-','')}finally{$pin.Dispose()}
-if($hex-cne'274FDD1F406FEFCCBB12D0B60CFFA61AA01FCE1603B9A884F2266CF77314DB38'){throw 'Exact validator source pin differs'}
-$tokens=$null;$errors=$null
-$ast=[System.Management.Automation.Language.Parser]::ParseInput([Text.UTF8Encoding]::new($false,$true).GetString($source),[ref]$tokens,[ref]$errors)
-if($errors.Count){throw 'Validator source parse failed'}
-$nodes=@($ast.FindAll({param($n)$n-is[System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name-ceq'Get-GenerationFileSha256'},$true))
-if($nodes.Count-ne1){throw 'Exact helper missing'}
-$expected=@"
-function Get-GenerationFileSha256([string]`$Path){
-  `$stream=[IO.File]::OpenRead(`$Path)
-  try {
-    `$sha=[Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString(`$sha.ComputeHash(`$stream)).Replace('-','') }
-    finally { `$sha.Dispose() }
-  } finally { `$stream.Dispose() }
+# Only load the shared adapter. Pin its bytes independently before dot-sourcing.
+. (Join-Path $PSScriptRoot '../scripts/Get-ReleaseBlake3.ps1')
+$installer=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../windows/installer'))
+Assert-OrdinaryDir $installer
+$scripts=@(
+ @{relative='Validate-ShellGeneration.ps1';bytes=7671;blake3='B70EEB69EC21DD4BA18456B635FAD5D16532305719BE7EEC18A3947F4ABC695D'},
+ @{relative='InstallerBlake3.ps1';bytes=3550;blake3='453AD556AC02924BB293D4CE1BFD67F1DE360EC77C43750DA4ADDCA7A6406EFF'}
+)
+foreach($spec in $scripts){
+ $file=Get-Item -LiteralPath (Join-Path $installer $spec.relative) -Force
+ if($file-isnot[IO.FileInfo] -or ($file.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $file.Length-ne$spec.bytes){throw 'Exact ordinary source required'}
+ if((Get-ReleaseBlake3 -LiteralPath $file.FullName)-ine$spec.blake3){throw 'Exact source BLAKE3 pin differs'}
+ $tokens=$null;$errors=$null
+ $null=[System.Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw 'Source parse failed'}
 }
-"@
-$body=$nodes[0].Extent.Text
-if($body.Replace("`r`n","`n")-cne$expected.Replace("`r`n","`n")){throw 'Exact helper source differs'}
-. ([ScriptBlock]::Create($body))
+. (Join-Path $installer 'InstallerBlake3.ps1')
 $large=[Array]::CreateInstance([byte],1000000)
 for($i=0;$i-lt$large.Length;$i++){$large[$i]=97}
 $cases=@(
- @{name='empty.bin';data=[byte[]]@();expected='E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855'},
- @{name='literal[abc].bin';data=[Text.Encoding]::ASCII.GetBytes('abc');expected='BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD'},
- @{name='million-a.bin';data=$large;expected='CDC76E5C9914FB9281A1C7E284D73E67F1809A48A497200E046D39CCC7112CD0'}
+ @{name='empty.bin';data=[byte[]]@();expected='AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262'},
+ @{name='literal[abc].bin';data=[Text.Encoding]::ASCII.GetBytes('abc');expected='6437B3AC38465133FFB63B75273A8DB548C558465D79DB03FD359C6CD5BD9D85'},
+ @{name='million-a.bin';data=$large;expected='616F575A1B58D4C9797D4217B9730AE5E6EB319D76EDEF6549B46F4EFE31FF8B'}
 )
 foreach($case in $cases){
  $path=Join-Path $Scope $case.name
  $f=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
  try{$f.Write($case.data,0,$case.data.Length);$f.Flush($true)}finally{$f.Dispose()}
- if((Get-GenerationFileSha256 $path)-cne$case.expected){throw 'Synthetic SHA256 mismatch'}
+ if((Get-InstallerBlake3 -Path $path)-cne$case.expected){throw 'Synthetic BLAKE3 mismatch'}
  # A subsequent exclusive read proves the successful helper released its file.
  $f=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
  try{if($f.Length-ne$case.data.Length){throw 'Synthetic length changed'}}finally{$f.Dispose()}
 }
 $refused=$false
-try{$null=Get-GenerationFileSha256 (Join-Path $Scope 'absent.bin')}catch{$refused=$true}
+try{$null=Get-InstallerBlake3 -Path (Join-Path $Scope 'absent.bin')}catch{$refused=$true}
 if(!$refused -or @(Get-ChildItem -LiteralPath $Scope -Force).Count-ne3){throw 'Missing-file refusal or membership differs'}
 [Console]::WriteLine('GENERATION_STREAM_HASH_SYNTHETIC_PASS_4')

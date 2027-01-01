@@ -46,6 +46,11 @@ impl<'a> FreshJournal<'a>{
   r.map(|(e,s,receipt,cleaned,path_key)|{ensure!(s.len()<=MAX&&receipt.as_ref().is_none_or(|v|v.len()<=MAX)&&matches!(cleaned,0|1),"journal row invalid");let record:ApplyRecord=serde_json::from_str(&s)?;let actual:Option<LocalExact>=receipt.as_deref().map(serde_json::from_str).transpose()?;ensure!(record.valid()&&self.intent_ok(&record.intent)&&record.intent.id==id&&path_key==record.intent.relative.to_lowercase()&&epoch(record.epoch)?==e&&record.committed==actual.is_some()&&actual.as_ref().is_none_or(|x|record.stage.as_ref()==Some(x))&&(cleaned==0||record.committed),"journal row/receipt mismatch");Ok((record,actual,cleaned==1))}).transpose()
  }
 }
+// Persist each bounded state transition before its physical effect is allowed
+// to advance. CAS/readback is not interchangeable with the actual file receipt:
+// the caller requalifies the physical object under its scope before committing.
+// This fresh-only journal is a separate staged primitive, not authority to
+// overwrite or delete existing files.
 impl LocalApplyJournal for FreshJournal<'_>{
  fn load(&self,id:&str)->Result<Option<ApplyRecord>>{Ok(self.row(id)?.map(|r|r.0))}
  fn begin(&mut self,i:&LocalIntent)->Result<ApplyRecord>{self.verify()?;ensure!(self.intent_ok(i),"fresh journal supports new-file intent only");if let Some(r)=self.load(&i.id)?{ensure!(r.intent==*i,"existing intent differs");return Ok(r)};let record=ApplyRecord{intent:i.clone(),epoch:1,stage_file_id:None,stage_acl:None,archive_file_id:None,stage:None,archive:None,committed:false};ensure!(record.valid(),"invalid intent");ensure!(self.db.execute("INSERT INTO fresh_ops(id,path_key,epoch,record) VALUES(?1,?2,1,?3)",params![i.id,i.relative.to_lowercase(),encode(&record)?])?==1,"fresh journal insert failed");ensure!(self.load(&i.id)?==Some(record.clone()),"insert readback mismatch");Ok(record)}

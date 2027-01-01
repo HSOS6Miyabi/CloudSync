@@ -1,5 +1,7 @@
+#[cfg(not(windows))]
 use anyhow::Result;
 use std::path::Path;
+#[cfg(not(windows))]
 use crate::model::Entry;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 #[repr(i32)]
@@ -14,11 +16,13 @@ pub enum ShellSyncState {
 pub(crate) enum ShellFeedbackState {
     Legacy(ShellSyncState), RepresentationPending, Included, ResolvedBoth,
     RetryWarning, ResolvedError, ResolvedWarning, VerifiedCurrent, OutsideScope, VerifiedDirectory,
+    DecryptError,
 }
 impl ShellFeedbackState {
     pub(crate) fn native_code(self)->i32{
         match self { Self::Legacy(s)=>s as i32,Self::RepresentationPending=>4,Self::Included=>5,Self::ResolvedBoth=>6,
-            Self::RetryWarning=>7,Self::ResolvedError=>8,Self::ResolvedWarning=>9,Self::VerifiedCurrent=>10,Self::OutsideScope=>11,Self::VerifiedDirectory=>12 }
+            Self::RetryWarning=>7,Self::ResolvedError=>8,Self::ResolvedWarning=>9,Self::VerifiedCurrent=>10,Self::OutsideScope=>11,Self::VerifiedDirectory=>12,
+            Self::DecryptError=>13 }
     }
     pub(crate) fn after_verified_action(success:bool,representation_pending:bool)->Option<Self>{
         if !success { None }
@@ -33,6 +37,8 @@ pub(crate) fn shell_feedback_status(_:&Path,_:ShellFeedbackState){}
 // A user resolving a conflict has no authority to clear an independent
 // blocking error. Only the owner of both flags may emit native state 6.
 pub fn shell_clear_warning(p:&Path){shell_feedback_status(p,ShellFeedbackState::ResolvedWarning);}
+pub(crate) fn shell_decrypt_error(p:&Path){shell_feedback_status(p,ShellFeedbackState::DecryptError);}
+pub(crate) fn shell_clear_decrypt_error(p:&Path){shell_feedback_status(p,ShellFeedbackState::ResolvedError);}
 #[cfg(test)]
 mod shell_feedback_tests {
     use super::{ShellFeedbackState as S,ShellSyncState as Legacy};
@@ -55,12 +61,13 @@ mod shell_feedback_tests {
         assert_eq!(S::ResolvedError.native_code(),8);
         assert_eq!(S::ResolvedWarning.native_code(),9);
         assert_eq!(S::VerifiedDirectory.native_code(),12);
+        assert_eq!(S::DecryptError.native_code(),13);
     }
 }
 #[cfg(not(windows))]
 pub fn shell_sync_status(_:&Path,_:ShellSyncState){}
 #[cfg(not(windows))]
-pub fn shell_processor_badges(_:&Path,_:u32)->Result<()>{Ok(())}
+pub fn shell_processor_badges(_:&Path,_:u32)->Result<bool>{Ok(false)}
 #[derive(Clone,Debug)]
 pub struct ResticInfo{
     pub reference:crate::restic::Reference,pub clean:bool,pub pinned:i32,pub on_disk:u64,
@@ -102,6 +109,7 @@ impl WpsCloud{
     pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn status(&self,_:i32){}
     pub fn reconcile_exclusions(&self,_:&crate::model::Workspace,_:&[String],_:&crate::exclusions::Rules)->Result<()>{Ok(())}
+    pub(crate) fn force_refresh_exclusions(&self){}
     pub fn create(&self,_:&Path,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn reidentify(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn update(&self,_:&Path,_:&crate::wps::WpsIdentity,_:&crate::wps::WpsIdentity)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
@@ -168,3 +176,116 @@ impl PinReconcileStats{
 pub fn reconcile_pin_states(_:&Path)->Result<PinReconcileStats>{Ok(PinReconcileStats::default())}
 #[cfg(not(windows))]
 pub fn shell_notification_stats(_:bool)->Result<(u64,u64)>{Ok((0,0))}
+#[cfg(not(windows))]
+pub fn is_resident_placeholder(_:&Path)->bool{false}
+#[cfg(not(windows))]
+pub(crate) fn resident_placeholder_clean_hash(_:&Path,_:u64)->Result<Option<String>>{Ok(None)}
+#[cfg(not(windows))]
+pub fn mark_resident_synced(_:&Path,_:&Entry)->Result<bool>{Ok(false)}
+#[cfg(not(windows))]
+pub fn revert_resident_exact(_:&Path,_:&Entry)->Result<bool>{Ok(false)}
+#[cfg(not(windows))]
+pub(crate) fn settle_synced_directory_now(_:&str,_:&Path,_:&str)->Result<()>{Ok(())}
+
+/// Pending-status witness returned by O(1) root/item probes across CFAPI and Shell.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct PendingProbe{
+    pub cf_not_in_sync:bool,
+    pub non_placeholder:bool,
+    pub shell_sts_pending:bool,
+    pub shell_provider_pending:bool,
+}
+impl PendingProbe{
+    pub fn is_pending(self)->bool{
+        self.cf_not_in_sync||self.non_placeholder||self.shell_sts_pending||self.shell_provider_pending
+    }
+}
+/// Summary of a pending-root self-audit sweep (never mutates remote state).
+#[derive(Clone,Debug,Default,serde::Serialize,serde::Deserialize)]
+pub struct PendingAuditOutcome{
+    pub pending_detected:bool,
+    pub healed_files:u32,
+    pub healed_dirs:u32,
+    pub healed_excluded:u32,
+    pub healed_badges:u32,
+    pub needs_resync:bool,
+    pub remaining_pending:Vec<String>,
+}
+impl PendingAuditOutcome{
+    pub fn healed_total(&self)->u32{
+        self.healed_files.saturating_add(self.healed_dirs).saturating_add(self.healed_excluded).saturating_add(self.healed_badges)
+    }
+}
+pub fn emit_pending_audit_notice(driver:&str,outcome:&PendingAuditOutcome){
+    if !outcome.pending_detected&&outcome.healed_total()==0&&outcome.remaining_pending.is_empty(){return;}
+    crate::sync_protocol::emit_provider_notice(driver,"pending-audit-v1",&serde_json::json!({
+        "pending_detected":outcome.pending_detected,
+        "healed_files":outcome.healed_files,
+        "healed_dirs":outcome.healed_dirs,
+        "healed_excluded":outcome.healed_excluded,
+        "healed_badges":outcome.healed_badges,
+        "needs_resync":outcome.needs_resync,
+        "remaining_pending":outcome.remaining_pending,
+    }));
+}
+/// Bounded scheduler for post-startup and periodic O(1) sync-root pending checks.
+pub struct PendingAuditScheduler{
+    startup_done:bool,
+    next_poll:std::time::Instant,
+    base_interval:std::time::Duration,
+    backoff_secs:u64,
+}
+impl Default for PendingAuditScheduler{
+    fn default()->Self{Self::new()}
+}
+impl PendingAuditScheduler{
+    pub fn new()->Self{
+        let secs=std::env::var("CLOUDSYNC_PENDING_AUDIT_SECS")
+            .ok()
+            .and_then(|v|v.parse::<u64>().ok())
+            .filter(|&s|s>=1)
+            .unwrap_or(30);
+        let base_interval=std::time::Duration::from_secs(secs);
+        Self{startup_done:false,next_poll:std::time::Instant::now()+base_interval,base_interval,backoff_secs:secs}
+    }
+    pub fn should_run(&self,now:std::time::Instant)->bool{
+        !self.startup_done||now>=self.next_poll
+    }
+    pub fn record_clean(&mut self,now:std::time::Instant){
+        self.startup_done=true;
+        self.backoff_secs=self.base_interval.as_secs();
+        self.next_poll=now+self.base_interval;
+    }
+    pub fn record_healed(&mut self,now:std::time::Instant){
+        self.startup_done=true;
+        self.backoff_secs=self.base_interval.as_secs();
+        self.next_poll=now+std::time::Duration::from_secs(self.backoff_secs.min(10));
+    }
+    pub fn record_unresolved(&mut self,now:std::time::Instant){
+        self.startup_done=true;
+        let next=self.backoff_secs.clamp(self.base_interval.as_secs().min(300),300);
+        self.next_poll=now+std::time::Duration::from_secs(next);
+        self.backoff_secs=(next.saturating_mul(2)).min(300);
+    }
+}
+#[cfg(not(windows))]
+pub fn probe_pending_status(_:&Path,_:bool)->PendingProbe{PendingProbe::default()}
+#[cfg(not(windows))]
+pub fn root_or_selected_pending(_:&Path,_:&[std::path::PathBuf])->Option<Vec<(std::path::PathBuf,PendingProbe)>>{None}
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+pub fn audit_pending_generic(
+    _:&str,
+    _:&Path,
+    _:&crate::exclusions::Rules,
+    scheduler:&mut PendingAuditScheduler,
+    force:bool,
+    _:impl Fn(&str)->Option<Entry>,
+    _:impl Fn(&str)->u32,
+    _:impl Fn(&str)->u32,
+    _:impl Fn(&str,&Path,&str)->Result<()>,
+)->PendingAuditOutcome{
+    let now=std::time::Instant::now();
+    if force||scheduler.should_run(now){scheduler.record_clean(now);}
+    PendingAuditOutcome::default()
+}

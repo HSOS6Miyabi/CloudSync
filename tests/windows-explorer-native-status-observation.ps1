@@ -1,6 +1,7 @@
 # Opt-in helper for Windows Explorer Cloud Files status observation and A3 four-view matrix verification.
 # Supports both isolated GitHub-hosted runners and explicitly authorized controlled Windows 11 desktops.
 # Strictly performs zero F5 / manual refresh operations.
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -and $env:CLOUDSYNC_ALLOW_CONTROLLED_EXPLORER_TEST -ne '1') {
     throw 'Hosted-only Explorer status observation (set CLOUDSYNC_ALLOW_CONTROLLED_EXPLORER_TEST=1 for controlled desktop verification)'
 }
@@ -813,9 +814,9 @@ function Save-ExplorerWindowAndCrop([IntPtr]$Hwnd,[System.Windows.Rect]$ScreenBo
             windowWidth = $winW
             windowHeight = $winH
             fullFile = if ($FullPngPath) { [IO.Path]::GetFileName($FullPngPath) } else { $null }
-            fullSha256 = if ($FullPngPath) { (Get-FileHash -LiteralPath $FullPngPath -Algorithm SHA256).Hash } else { $null }
+            fullBlake3 = if ($FullPngPath) { (Get-InstallerBlake3 -Path $FullPngPath) } else { $null }
             cropFile = [IO.Path]::GetFileName($CropPngPath)
-            cropSha256 = (Get-FileHash -LiteralPath $CropPngPath -Algorithm SHA256).Hash
+            cropBlake3 = (Get-InstallerBlake3 -Path $CropPngPath)
             cropRect = [ordered]@{ left=$cropRect.Left; top=$cropRect.Top; width=$cropRect.Width; height=$cropRect.Height }
             pixels = $pixelStats
         }
@@ -836,7 +837,7 @@ function Save-NativeStatusFrame($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[stri
     $after=Get-NativeStatusObservation $Window $Hwnd $ExpectedPid $Directory $TargetFileName
     if (!(Test-StatusObservationMatches $current $after)) { throw 'HOLD: visible Status cell changed during frame capture' }
     return [ordered]@{
-        file=[IO.Path]::GetFileName($Path);sha256=$saved.cropSha256
+        file=[IO.Path]::GetFileName($Path);blake3=$saved.cropBlake3
         text=$Expected.text;left=$left;top=$top;width=$width;height=$height
     }
 }
@@ -956,11 +957,11 @@ function Capture-ExplorerFourViews($Window,[IntPtr]$Hwnd,[uint32]$ExpectedPid,[s
             currentViewMode = [int]$Window.Document.CurrentViewMode
             iconSize = [int]$Window.Document.IconSize
             fullScreenshot = $imgProof.fullFile
-            fullSha256 = $imgProof.fullSha256
+            fullBlake3 = $imgProof.fullBlake3
             windowWidth = $imgProof.windowWidth
             windowHeight = $imgProof.windowHeight
             cropScreenshot = $imgProof.cropFile
-            cropSha256 = $imgProof.cropSha256
+            cropBlake3 = $imgProof.cropBlake3
             cropRect = $imgProof.cropRect
             cropTarget = $cropTarget
             captureSource = $imgProof.captureSource

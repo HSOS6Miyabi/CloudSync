@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class WpsDownloadReliabilityTest {
     public static void main(String[] args) throws Exception {
         testRecyclePages();
+        WpsRecycleOffsetContractTest.main(new String[0]);
         testRecycleScanExpiryDuplicatesAndRecoverOnce();
         testFreshSignedUrlOnRetry();
         testMalformedAndDuplicateContentLengthRejected();

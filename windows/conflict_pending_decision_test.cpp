@@ -1086,6 +1086,7 @@ void test_safe_local_resolution_planners_and_guards() {
 #include <vector>
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.h>
@@ -1095,6 +1096,7 @@ void test_safe_local_resolution_planners_and_guards() {
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 
 #include "wps_watch_diagnostic.h"
+#include "sync_recovery_guidance.h"
 #include "decision_process.h"
 #include "s3_publication_notice.h"
 #include "webdav_move_notice.h"
@@ -1145,12 +1147,14 @@ struct MockApp : std::enable_shared_from_this<MockApp> {
         std::shared_ptr<MockApp> get() const noexcept { return ptr.lock(); }
     };
     WeakRef get_weak() { return WeakRef{weak_from_this()}; }
+    std::shared_ptr<MockApp> get_strong() { return shared_from_this(); }
 
     Window settings{nullptr};
     TextBox root{nullptr}, state{nullptr};
     Expander activityExpander{nullptr};
     HANDLE child = nullptr, sftpIdentityHoldChild = nullptr, webdavMoveHoldChild = nullptr;
     int panelStatusState = state_offline;
+    sync_recovery::Issue currentSyncIssue = sync_recovery::Issue::Unknown;
     std::wstring panelStatusTitle, panelStatusDetail, directFirstUseFailure;
     bool directMoveStartupHold = false;
     int connectedWorkspaceMode = -1;
@@ -1170,6 +1174,13 @@ struct MockApp : std::enable_shared_from_this<MockApp> {
     std::wstring load_setting(wchar_t const*, std::wstring fallback = {}) const { return fallback; }
     int mode() const { return 3; }
     ElementTheme settings_theme() const { return ElementTheme::Default; }
+    // Compile-only host adapter. No real worker, review, diagnostic UI or launch.
+    bool can_decide_missing() const { return false; }
+    bool can_review_files() const { return false; }
+    bool has_sync_attention() const noexcept { return false; }
+    bool current_wps_diagnostic_child() const noexcept { return false; }
+    winrt::fire_and_forget show_sync_diagnostics_dialog() { co_return; }
+    void launch(bool = false) {}
     void open_folder() {}
     void show_settings(int = 0) {}
     void settings_message(std::wstring const&, int = 0) {}

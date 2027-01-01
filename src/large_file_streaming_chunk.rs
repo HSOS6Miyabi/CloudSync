@@ -1,6 +1,6 @@
 //! Additive >1GiB streaming large-file transparent chunking, recoverable staging
 //! directory semantics, combined `compress -> encrypt -> chunk` pipeline, and
-//! bidirectional external interoperability with official `rclone` and `OpenList`.
+//! CloudSync BLAKE3 metadata with legacy rclone/OpenList read compatibility.
 //!
 //! Design invariants:
 //! - Default `Off`: unconfigured profiles and existing V1 (`logical_object` /
@@ -24,12 +24,10 @@ use crate::{
     repository_key_codec::{pack_binding, PublicParameters},
 };
 use anyhow::{bail, ensure, Context, Result};
-use md5::{Digest as _, Md5};
+use protocol_digest::{Digest as _, Md5};
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
-use sha2::Sha256;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::windows::fs::{MetadataExt,OpenOptionsExt},
@@ -123,9 +121,9 @@ pub struct OperationTelemetry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RcloneHashMode {
-    #[default]
     Md5,
     Sha1,
+    #[default]
     None,
 }
 
@@ -152,7 +150,7 @@ impl ExternalChunkFormat {
             pattern: "*.rclone_chunk.###".into(),
             start_from: 1,
             txn,
-            hash_mode: RcloneHashMode::Md5,
+            hash_mode: RcloneHashMode::None,
         }
     }
 
@@ -448,7 +446,6 @@ pub struct PhysicalMemberRecord {
     pub offset_in_wire: u64,
     pub bytes: u64,
     pub blake3: String,
-    pub sha256: String,
     pub win32_file_id: String,
 }
 
@@ -465,7 +462,6 @@ pub struct WireGroupDescriptorV4 {
     pub wire_name: String,
     pub wire_bytes: u64,
     pub wire_blake3: String,
-    pub wire_sha256: String,
     pub wire_md5: String,
     pub wire_sha1: String,
     pub outcome: WireSplitOutcome,
@@ -485,8 +481,6 @@ pub struct LargeChunkManifestV4 {
     pub logical_name: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
-    pub logical_md5: String,
     pub transform: CombinedTransformSpec,
     pub actual_compress_mode: Option<u8>,
     pub split_mode: LargeSplitMode,
@@ -593,8 +587,6 @@ pub struct ExportReceipt {
     pub logical_name: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
-    pub logical_md5: String,
     pub actual_compress_mode: Option<u8>,
     pub data_group: WireGroupDescriptorV4,
     pub sidecar_group: Option<WireGroupDescriptorV4>,
@@ -634,13 +626,10 @@ pub struct ImportReceipt {
     pub logical_name: String,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
-    pub logical_md5: String,
     pub actual_compress_mode: Option<u8>,
     pub data_wire_name: String,
     pub data_wire_bytes: u64,
     pub data_wire_blake3: String,
-    pub data_wire_sha256: String,
     pub data_parts_count: usize,
     pub marker_count: usize,
     pub sidecar_members_count: usize,
@@ -657,7 +646,6 @@ struct StagedPartJournalEntry {
     offset_in_wire: u64,
     bytes: u64,
     blake3: String,
-    sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -665,7 +653,6 @@ struct StagedMarkerJournalEntry {
     relative_path: String,
     raw_bytes: Vec<u8>,
     blake3: String,
-    sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -673,7 +660,6 @@ struct StagedRoleJournal {
     wire_name: String,
     wire_bytes: u64,
     wire_blake3: String,
-    wire_sha256: String,
     wire_md5: String,
     wire_sha1: String,
     outcome: WireSplitOutcome,
@@ -689,8 +675,6 @@ struct RecoverableIntentJournal {
     source_file_id: String,
     source_bytes: u64,
     source_blake3: String,
-    source_sha256: String,
-    source_md5: String,
     transform: CombinedTransformSpec,
     transform_fingerprint: String,
     actual_compress_mode: Option<u8>,
@@ -749,11 +733,9 @@ fn open_held_source_checked(path:&Path,max_bytes:u64,require_resident:bool)->Res
     Ok((f, id, len))
 }
 
-fn hash_file_streaming(file: &mut File, expected_len: u64) -> Result<(String, String, String)> {
+fn hash_file_streaming(file: &mut File, expected_len: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut b3 = blake3::Hasher::new();
-    let mut s256 = Sha256::new();
-    let mut md = Md5::new();
     let mut buf = vec![0u8; IO_BUF_BYTES];
     let mut total = 0u64;
     loop {
@@ -766,19 +748,13 @@ fn hash_file_streaming(file: &mut File, expected_len: u64) -> Result<(String, St
             .context("source hash byte count overflow")?;
         ensure!(total <= expected_len, "source grew during streaming hash");
         b3.update(&buf[..n]);
-        s256.update(&buf[..n]);
-        md.update(&buf[..n]);
     }
     ensure!(total == expected_len, "source truncated during streaming hash");
     file.seek(SeekFrom::Start(0))?;
-    Ok((
-        b3.finalize().to_hex().to_string(),
-        format!("{:x}", s256.finalize()),
-        format!("{:x}", md.finalize()),
-    ))
+    Ok(b3.finalize().to_hex().to_string())
 }
 
-fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str, want_sha256: &str, buf: &mut [u8]) -> Result<Option<String>> {
+fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str, buf: &mut [u8]) -> Result<Option<String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -801,7 +777,6 @@ fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str,
     };
     let id = security::locked_id(&f)?;
     let mut b3 = blake3::Hasher::new();
-    let mut s256 = Sha256::new();
     let mut n_tot = 0u64;
     loop {
         let n = f.read(buf)?;
@@ -813,7 +788,6 @@ fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str,
             return Ok(None);
         }
         b3.update(&buf[..n]);
-        s256.update(&buf[..n]);
     }
     if n_tot != expected_bytes {
         return Ok(None);
@@ -822,8 +796,7 @@ fn verify_existing_file_digests(path: &Path, expected_bytes: u64, want_b3: &str,
         return Ok(None);
     }
     let got_b3 = b3.finalize().to_hex().to_string();
-    let got_sha = format!("{:x}", s256.finalize());
-    if got_b3 == want_b3 && got_sha == want_sha256 {
+    if got_b3 == want_b3 {
         Ok(Some(id))
     } else {
         Ok(None)
@@ -847,13 +820,11 @@ struct StreamingPartSlicer<'a> {
     current_part_written: u64,
     current_file: Option<(File, String, String)>,
     current_b3: blake3::Hasher,
-    current_sha256: Sha256,
     parts: Vec<StagedPartJournalEntry>,
     whole_written: u64,
     whole_b3: blake3::Hasher,
-    whole_sha256: Sha256,
-    whole_md5: Md5,
-    whole_sha1: Sha1,
+    marker_hashes: chunk::WireHashers,
+    standalone: bool,
     peak_rss: u64,
 }
 
@@ -887,13 +858,11 @@ impl<'a> StreamingPartSlicer<'a> {
             current_part_written: 0,
             current_file: None,
             current_b3: blake3::Hasher::new(),
-            current_sha256: Sha256::new(),
             parts: Vec::new(),
             whole_written: 0,
             whole_b3: blake3::Hasher::new(),
-            whole_sha256: Sha256::new(),
-            whole_md5: Md5::new(),
-            whole_sha1: Sha1::new(),
+            marker_hashes: chunk::WireHashers::default(),
+            standalone: false,
             peak_rss: ProcessMemorySnapshot::capture().peak_working_set_bytes,
         })
     }
@@ -976,6 +945,19 @@ impl<'a> StreamingPartSlicer<'a> {
                 }
             }
         }
+        // Only marker formats that actually publish a checksum consume one.
+        if outcome != WireSplitOutcome::PassThrough {
+            if let LargeSplitMode::Explicit(cfg) = self.split_mode {
+                self.marker_hashes = match &cfg.format {
+                    ExternalChunkFormat::RcloneChunker { hash_mode, .. } =>
+                        chunk::WireHashers::select(*hash_mode == RcloneHashMode::Md5,
+                                                   *hash_mode == RcloneHashMode::Sha1, false),
+                    ExternalChunkFormat::OpenListFolder { store_hashes: true, .. } =>
+                        chunk::WireHashers::select(true, true, true),
+                    _ => chunk::WireHashers::default(),
+                };
+            }
+        }
         self.decided = Some((outcome, folder));
         Ok(())
     }
@@ -1025,7 +1007,6 @@ impl<'a> StreamingPartSlicer<'a> {
         self.current_file = Some((f, stage_name, rel));
         self.current_part_offset = self.whole_written - self.current_part_written;
         self.current_b3 = blake3::Hasher::new();
-        self.current_sha256 = Sha256::new();
         Ok(())
     }
 
@@ -1036,14 +1017,18 @@ impl<'a> StreamingPartSlicer<'a> {
         f.flush()?;
         f.sync_all()?;
         drop(f);
+        let blake3 = if self.current_part_written == self.expected_wire_bytes {
+            self.whole_b3.finalize()
+        } else {
+            self.current_b3.finalize()
+        }.to_hex().to_string();
         let entry = StagedPartJournalEntry {
             index: self.current_part_idx,
             relative_path: relative_path.clone(),
             stage_filename,
             offset_in_wire: self.current_part_offset,
             bytes: self.current_part_written,
-            blake3: self.current_b3.finalize().to_hex().to_string(),
-            sha256: format!("{:x}", std::mem::take(&mut self.current_sha256).finalize()),
+            blake3,
         };
         let receipt_path = self
             .staged_dir
@@ -1085,7 +1070,6 @@ impl<'a> StreamingPartSlicer<'a> {
                 self.current_file = Some((f, stage_name, rel));
                 self.current_part_written = 0;
                 self.current_b3 = blake3::Hasher::new();
-                self.current_sha256 = Sha256::new();
             }
             let room = (cap - self.current_part_written) as usize;
             let take = bytes.len().min(room);
@@ -1099,11 +1083,10 @@ impl<'a> StreamingPartSlicer<'a> {
                 "wire stream exceeded expected wire extent"
             );
             self.whole_b3.update(slice);
-            self.whole_sha256.update(slice);
-            self.whole_md5.update(slice);
-            self.whole_sha1.update(slice);
-            self.current_b3.update(slice);
-            self.current_sha256.update(slice);
+            self.marker_hashes.update(slice);
+            if cap < self.expected_wire_bytes {
+                self.current_b3.update(slice);
+            }
             if let Some((f, _, _)) = &mut self.current_file {
                 f.write_all(slice)?;
             }
@@ -1140,11 +1123,13 @@ impl<'a> StreamingPartSlicer<'a> {
             self.expected_wire_bytes
         );
         let (outcome, openlist_folder) = self.decided.take().context("missing split decision")?;
-        let wire_b3 = self.whole_b3.finalize().to_hex().to_string();
-        let wire_sha256 = format!("{:x}", self.whole_sha256.finalize());
-        let wire_md5 = format!("{:x}", self.whole_md5.finalize());
-        let wire_sha1 = format!("{:x}", self.whole_sha1.finalize());
-
+        let wire_b3 = match self.parts.as_slice() {
+            [only] => only.blake3.clone(),
+            _ => self.whole_b3.finalize().to_hex().to_string(),
+        };
+        let checksums = self.marker_hashes.finish();
+        let wire_md5 = checksums.md5.unwrap_or_default();
+        let wire_sha1 = checksums.sha1.unwrap_or_default();
         let mut markers = Vec::new();
         if matches!(outcome, WireSplitOutcome::OnePartWrapper | WireSplitOutcome::Split { .. }) {
             if let LargeSplitMode::Explicit(cfg) = self.split_mode {
@@ -1156,6 +1141,7 @@ impl<'a> StreamingPartSlicer<'a> {
                             ver: if txn.is_some() { 2 } else { 1 },
                             size: self.expected_wire_bytes,
                             nchunks: self.parts.len() as u32,
+                            blake3: self.standalone.then(|| wire_b3.clone()),
                             md5: (*hash_mode == RcloneHashMode::Md5).then(|| wire_md5.clone()),
                             sha1: (*hash_mode == RcloneHashMode::Sha1).then(|| wire_sha1.clone()),
                             txn: txn.clone(),
@@ -1164,7 +1150,6 @@ impl<'a> StreamingPartSlicer<'a> {
                         markers.push(StagedMarkerJournalEntry {
                             relative_path: self.wire_name.clone(),
                             blake3: blake3::hash(&raw).to_hex().to_string(),
-                            sha256: format!("{:x}", Sha256::digest(&raw)),
                             raw_bytes: raw,
                         });
                     }
@@ -1178,14 +1163,13 @@ impl<'a> StreamingPartSlicer<'a> {
                             for (kind, digest) in [
                                 ("md5", &wire_md5),
                                 ("sha1", &wire_sha1),
-                                ("sha256", &wire_sha256),
+                                ("sha256", checksums.sha256.as_ref().context("missing OpenList SHA-256")?),
                             ] {
                                 let rel = format!("{folder}/hash_{kind}_{digest}{suffix}");
                                 let raw = vec![0u8];
                                 markers.push(StagedMarkerJournalEntry {
                                     relative_path: rel,
                                     blake3: blake3::hash(&raw).to_hex().to_string(),
-                                    sha256: format!("{:x}", Sha256::digest(&raw)),
                                     raw_bytes: raw,
                                 });
                             }
@@ -1202,7 +1186,7 @@ impl<'a> StreamingPartSlicer<'a> {
                 wire_name: self.wire_name,
                 wire_bytes: self.expected_wire_bytes,
                 wire_blake3: wire_b3,
-                wire_sha256,
+
                 wire_md5,
                 wire_sha1,
                 outcome,
@@ -1378,7 +1362,7 @@ fn publish_role_from_journal(
         let src = staged_dir.join(&part.stage_filename);
         let file_id = if allow_reuse_existing_parts {
             if let Some(existing_id) =
-                verify_existing_file_digests(&dst, part.bytes, &part.blake3, &part.sha256, &mut io_buf)?
+                verify_existing_file_digests(&dst, part.bytes, &part.blake3, &mut io_buf)?
             {
                 reused_parts += 1;
                 reused_bytes += part.bytes;
@@ -1416,7 +1400,6 @@ fn publish_role_from_journal(
             offset_in_wire: part.offset_in_wire,
             bytes: part.bytes,
             blake3: part.blake3.clone(),
-            sha256: part.sha256.clone(),
             win32_file_id: file_id,
         });
         if !is_sidecar {
@@ -1446,7 +1429,7 @@ fn publish_role_from_journal(
                         &dst,
                         marker.raw_bytes.len() as u64,
                         &marker.blake3,
-                        &marker.sha256,
+
                         &mut io_buf,
                     )? {
                         members.push(PhysicalMemberRecord {
@@ -1456,7 +1439,6 @@ fn publish_role_from_journal(
                             offset_in_wire: role.wire_bytes,
                             bytes: marker.raw_bytes.len() as u64,
                             blake3: marker.blake3.clone(),
-                            sha256: marker.sha256.clone(),
                             win32_file_id: id,
                         });
                         continue;
@@ -1478,7 +1460,6 @@ fn publish_role_from_journal(
             offset_in_wire: role.wire_bytes,
             bytes: marker.raw_bytes.len() as u64,
             blake3: marker.blake3.clone(),
-            sha256: marker.sha256.clone(),
             win32_file_id: id,
         });
     }
@@ -1499,7 +1480,6 @@ fn publish_role_from_journal(
             wire_name: role.wire_name.clone(),
             wire_bytes: role.wire_bytes,
             wire_blake3: role.wire_blake3.clone(),
-            wire_sha256: role.wire_sha256.clone(),
             wire_md5: role.wire_md5.clone(),
             wire_sha1: role.wire_sha1.clone(),
             outcome: role.outcome,
@@ -1647,23 +1627,32 @@ fn export_large_streaming_impl(
     fs::create_dir(&op_dir)?;
     fs::create_dir(&staged_dir)?;
 
-    let (source_b3, source_sha256, source_md5) = hash_file_streaming(&mut source_file, source_bytes)?;
-    if require_resident{v4_resident_metadata(&source_file.metadata()?)?;security::locked_path_matches(&source_file,source_path)?;}
-    ensure!(
-        security::locked_id(&source_file)? == source_id
-            && source_file.metadata()?.len() == source_bytes,
-        "source mutated during initial streaming digest"
-    );
-    let expected_logical = ExpectedLogical {
-        len: source_bytes,
-        blake3: *blake3::Hash::from_hex(&source_b3)?.as_bytes(),
+    // With no transform the locked source bytes go directly to the slicer.
+    // Its exact-length receipt is also the logical receipt. Reopening on
+    // resume still requires a fresh hash against the persisted intent.
+    let mut source_digests = if zstd_stage.is_none()
+        && (transform.compress != CompressModeV2::Off || !transform.encrypt) {
+        None
+    } else {
+        let digests = hash_file_streaming(&mut source_file, source_bytes)?;
+        if require_resident {
+            v4_resident_metadata(&source_file.metadata()?)?;
+            security::locked_path_matches(&source_file, source_path)?;
+        }
+        ensure!(
+            security::locked_id(&source_file)? == source_id
+                && source_file.metadata()?.len() == source_bytes,
+            "source mutated during initial streaming digest"
+        );
+        Some(digests)
     };
 
     let mut peak_extra_stage_disk = 0u64;
     let (actual_compress_mode, data_role, sidecar_role) = if let Some(stage)=zstd_stage{
         ensure!(transform.compress==CompressModeV2::Zstd&&transform.compression_level==6
             &&!transform.encrypt&&content_key.is_none()&&manifest_seal.is_some(),"v2 Zstd staged transform scope");
-        stage.verify_source(source_path,&source_id,source_bytes,&source_b3)?;
+        let source_b3 = source_digests.as_deref().context("missing staged source digest")?;
+        stage.verify_source(source_path,&source_id,source_bytes,source_b3)?;
         let recipe=stage.recipe();
         let LargeSplitMode::Explicit(cfg)=split_mode else{bail!("v2 Zstd explicit Split required")};
         ensure!(recipe.wire_bytes()>cfg.threshold_bytes&&recipe.wire_bytes()>cfg.part_bytes
@@ -1687,7 +1676,7 @@ fn export_large_streaming_impl(
         ensure!(s_role.wire_name==recipe.sidecar_name()&&s_role.wire_bytes==recipe.sidecar_bytes()
             &&s_role.wire_blake3==recipe.sidecar_blake3()&&matches!(s_role.outcome,WireSplitOutcome::PassThrough)
             &&s_role.parts.len()==1&&s_role.markers.is_empty(),"v2 Zstd staged sidecar must be one plain member");
-        stage.verify_source(source_path,&source_id,source_bytes,&source_b3)?;
+        stage.verify_source(source_path,&source_id,source_bytes,source_b3)?;
         (Some(RCLONE_COMPRESS_MODE_ZSTD),d_role,Some(s_role))
     }else if transform.compress == CompressModeV2::Off
     {
@@ -1709,6 +1698,7 @@ fn export_large_streaming_impl(
             split_mode,
             limits,
         )?;
+        slicer.standalone = manifest_seal.is_none();
         source_file.seek(SeekFrom::Start(0))?;
         if transform.encrypt {
             let ck = content_key.unwrap();
@@ -1739,15 +1729,19 @@ fn export_large_streaming_impl(
             max_metadata: limits.max_sidecar_bytes,
         };
         source_file.seek(SeekFrom::Start(0))?;
-        let pair = transform::encode_rclone_pair_large_to_private_stage(
+        // First export of this locked handle has no prior logical digest.
+        // Compute it inline with compression rather than pre-reading the file.
+        let pair = transform::encode_new_large_to_private_stage(
             logical_name,
             &mut source_file,
-            expected_logical,
+            source_bytes,
             transform.compress,
             transform.compression_level,
             sdk_limits,
             &compress_stage_dir,
         )?;
+        source_digests = Some(pair.metadata_struct.blake3.clone().context("missing logical BLAKE3")?);
+        let stored_digest = pair.data_blake3;
         peak_extra_stage_disk = pair.data_len;
         peak_rss = peak_rss.max(ProcessMemorySnapshot::capture().peak_working_set_bytes);
 
@@ -1770,6 +1764,7 @@ fn export_large_streaming_impl(
             split_mode,
             limits,
         )?;
+        data_slicer.standalone = manifest_seal.is_none();
         let mut compressed_reader = File::open(pair.data_path())?;
         if transform.encrypt {
             let ck = content_key.unwrap();
@@ -1793,6 +1788,10 @@ fn export_large_streaming_impl(
         let _ = fs::remove_dir(&compress_stage_dir);
 
         let (d_role, p_rss1) = data_slicer.finish()?;
+        if !transform.encrypt {
+            ensure!(d_role.wire_blake3 == blake3::Hash::from(stored_digest).to_hex().as_str(),
+                    "compressed stage changed during readback");
+        }
         peak_rss = peak_rss.max(p_rss1);
 
         let side_wire_name = if transform.encrypt {
@@ -1813,6 +1812,7 @@ fn export_large_streaming_impl(
             split_mode,
             limits,
         )?;
+        side_slicer.standalone = manifest_seal.is_none();
         if transform.encrypt {
             let ck = content_key.unwrap();
             ck.crypt.encrypt(&sidecar_plain[..], &mut side_slicer)?;
@@ -1831,14 +1831,13 @@ fn export_large_streaming_impl(
         "source mutated during streaming chunk preparation"
     );
 
+    let source_b3 = source_digests.unwrap_or_else(|| data_role.wire_blake3.clone());
     let intent = RecoverableIntentJournal {
         proposal_id: proposal_id.clone(),
         logical_name: logical_name.to_owned(),
         source_file_id: source_id,
         source_bytes,
         source_blake3: source_b3.clone(),
-        source_sha256: source_sha256.clone(),
-        source_md5: source_md5.clone(),
         transform,
         transform_fingerprint: transform.fingerprint(content_key.map(|k| k.key_tag.as_str())),
         actual_compress_mode,
@@ -1928,8 +1927,6 @@ fn export_large_streaming_impl(
             logical_name: logical_name.to_owned(),
             logical_bytes: source_bytes,
             logical_blake3: source_b3.clone(),
-            logical_sha256: source_sha256.clone(),
-            logical_md5: source_md5.clone(),
             transform,
             actual_compress_mode,
             split_mode: split_mode.clone(),
@@ -1969,8 +1966,6 @@ fn export_large_streaming_impl(
         logical_name: logical_name.to_owned(),
         logical_bytes: source_bytes,
         logical_blake3: source_b3,
-        logical_sha256: source_sha256,
-        logical_md5: source_md5,
         actual_compress_mode,
         data_group: data_desc,
         sidecar_group: sidecar_desc,
@@ -1997,7 +1992,7 @@ fn export_large_streaming_impl(
 
 /// Resume an interrupted recoverable export after crash / network / process stop.
 /// Re-verifies source identity (`Win32 file_id` + `BLAKE3`) and reuses all intact
-/// destination parts verified by full `BLAKE3` + `SHA-256`, retransmitting only
+/// destination parts verified by full `BLAKE3`, retransmitting only
 /// missing or torn/corrupted parts.
 pub fn resume_large_streaming_recoverable(
     source_path: &Path,
@@ -2042,8 +2037,8 @@ pub fn resume_large_streaming_recoverable(
             reason: "source Win32 file_id or byte size changed before resume".into(),
         });
     }
-    let (cur_b3, cur_sha256, cur_md5) = hash_file_streaming(&mut source_file, cur_len)?;
-    if cur_b3 != intent.source_blake3 || cur_sha256 != intent.source_sha256 {
+    let cur_b3 = hash_file_streaming(&mut source_file, cur_len)?;
+    if cur_b3 != intent.source_blake3 {
         return Ok(ExportOutcome::SourceDriftedHold {
             reason: "source content digest changed before resume".into(),
         });
@@ -2097,8 +2092,6 @@ pub fn resume_large_streaming_recoverable(
             logical_name: intent.logical_name.clone(),
             logical_bytes: cur_len,
             logical_blake3: cur_b3.clone(),
-            logical_sha256: cur_sha256.clone(),
-            logical_md5: cur_md5.clone(),
             transform: intent.transform,
             actual_compress_mode: intent.actual_compress_mode,
             split_mode: intent.split_mode.clone(),
@@ -2139,8 +2132,6 @@ pub fn resume_large_streaming_recoverable(
         logical_name: intent.logical_name,
         logical_bytes: cur_len,
         logical_blake3: cur_b3,
-        logical_sha256: cur_sha256,
-        logical_md5: cur_md5,
         actual_compress_mode: intent.actual_compress_mode,
         data_group: data_desc,
         sidecar_group: sidecar_desc,
@@ -2316,7 +2307,6 @@ fn discover_wire_plan_in_root(
                             offset_in_wire: plan.total(),
                             bytes: raw_meta.len() as u64,
                             blake3: blake3::hash(&raw_meta).to_hex().to_string(),
-                            sha256: format!("{:x}", Sha256::digest(&raw_meta)),
                             win32_file_id: base_id,
                         };
                         Ok(DiscoveredWirePlan {
@@ -2420,7 +2410,6 @@ fn discover_wire_plan_in_root(
                                 offset_in_wire: plan.total(),
                                 bytes: raw.len() as u64,
                                 blake3: blake3::hash(&raw).to_hex().to_string(),
-                                sha256: format!("{:x}", Sha256::digest(&raw)),
                                 win32_file_id: id_map.get(&m.path).unwrap().clone(),
                             });
                         }
@@ -2468,22 +2457,22 @@ struct SequentialWireGroupReader<'a> {
     idx: usize,
     current_file: Option<(File, String, u64)>,
     current_b3: blake3::Hasher,
-    current_sha256: Sha256,
     current_offset: u64,
     current_expected: u64,
     part_records: Vec<PhysicalMemberRecord>,
     whole_read: u64,
-    whole_b3: blake3::Hasher,
-    whole_sha256: Sha256,
-    whole_md5: Md5,
-    whole_sha1: Sha1,
+    whole_b3: Option<blake3::Hasher>,
+    verified_blake3: Option<blake3::Hash>,
+    whole_wire: chunk::WireHashers,
     verified_eof: bool,
     failed: bool,
 }
 
 impl<'a> SequentialWireGroupReader<'a> {
-    fn new(physical_root: &'a Path, discovered: DiscoveredWirePlan, is_sidecar: bool) -> Self {
+    fn new(physical_root: &'a Path, discovered: DiscoveredWirePlan, is_sidecar: bool, manifest_bound: bool) -> Self {
         let cap = discovered.plan.parts().len();
+        let needs_blake3 = manifest_bound || discovered.plan.declared_blake3().is_some();
+        let whole_wire = chunk::WireHashers::declared(discovered.plan.hashes());
         Self {
             physical_root,
             plan: discovered.plan,
@@ -2492,15 +2481,13 @@ impl<'a> SequentialWireGroupReader<'a> {
             idx: 0,
             current_file: None,
             current_b3: blake3::Hasher::new(),
-            current_sha256: Sha256::new(),
             current_offset: 0,
             current_expected: 0,
             part_records: Vec::with_capacity(cap),
             whole_read: 0,
-            whole_b3: blake3::Hasher::new(),
-            whole_sha256: Sha256::new(),
-            whole_md5: Md5::new(),
-            whole_sha1: Sha1::new(),
+            verified_blake3: None,
+            whole_b3: ((!is_sidecar || needs_blake3) && cap != 1).then(blake3::Hasher::new),
+            whole_wire,
             verified_eof: false,
             failed: false,
         }
@@ -2536,7 +2523,6 @@ impl<'a> SequentialWireGroupReader<'a> {
         }
         self.current_file = Some((f, pinned_id.clone(), part.size));
         self.current_b3 = blake3::Hasher::new();
-        self.current_sha256 = Sha256::new();
         self.current_offset = part.offset;
         self.current_expected = part.size;
         Ok(())
@@ -2577,14 +2563,22 @@ impl<'a> SequentialWireGroupReader<'a> {
             offset_in_wire: self.current_offset,
             bytes: self.current_expected,
             blake3: self.current_b3.finalize().to_hex().to_string(),
-            sha256: format!("{:x}", std::mem::take(&mut self.current_sha256).finalize()),
             win32_file_id: pinned_id,
         });
         self.idx += 1;
         Ok(())
     }
 
-    fn verify_whole_eof(&mut self) -> io::Result<(String, String)> {
+    fn group_blake3(&self) -> io::Result<blake3::Hash> {
+        match self.part_records.as_slice() {
+            [only] => blake3::Hash::from_hex(&only.blake3)
+                .map_err(|_| io::Error::other("invalid part BLAKE3")),
+            _ => self.whole_b3.as_ref().map(blake3::Hasher::finalize)
+                .ok_or_else(|| io::Error::other("missing group BLAKE3")),
+        }
+    }
+
+    fn verify_whole_eof(&mut self) -> io::Result<()> {
         if self.whole_read != self.plan.total() {
             self.failed = true;
             return Err(io::Error::new(
@@ -2596,32 +2590,26 @@ impl<'a> SequentialWireGroupReader<'a> {
                 ),
             ));
         }
-        let md5 = format!("{:x}", self.whole_md5.clone().finalize());
-        let sha1 = format!("{:x}", self.whole_sha1.clone().finalize());
-        let sha256 = format!("{:x}", self.whole_sha256.clone().finalize());
-        let b3 = self.whole_b3.finalize().to_hex().to_string();
-        let declared = self.plan.hashes();
-        let matches = declared
-            .md5
-            .as_ref()
-            .is_none_or(|w| w.eq_ignore_ascii_case(&md5))
-            && declared
-                .sha1
-                .as_ref()
-                .is_none_or(|w| w.eq_ignore_ascii_case(&sha1))
-            && declared
-                .sha256
-                .as_ref()
-                .is_none_or(|w| w.eq_ignore_ascii_case(&sha256));
-        if !matches {
+        let actual = std::mem::take(&mut self.whole_wire).finish();
+        if !self.plan.hashes().matches(&actual) {
             self.failed = true;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "reassembled wire failed declared MD5/SHA1/SHA256 verification",
             ));
         }
+        // Finalize once. Marker verification and the authenticated manifest consume
+        // the same receipt, including when a single part is the whole wire group.
+        if self.whole_b3.is_some() || self.part_records.len() == 1 {
+            let digest = self.group_blake3()?;
+            if self.plan.declared_blake3().is_some_and(|expected| digest.as_bytes() != &expected) {
+                self.failed = true;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk BLAKE3 mismatch"));
+            }
+            self.verified_blake3 = Some(digest);
+        }
         self.verified_eof = true;
-        Ok((b3, sha256))
+        Ok(())
     }
 }
 
@@ -2659,16 +2647,81 @@ impl Read for SequentialWireGroupReader<'_> {
             self.whole_read += n as u64;
             let slice = &out[..n];
             self.current_b3.update(slice);
-            self.current_sha256.update(slice);
-            self.whole_b3.update(slice);
-            self.whole_sha256.update(slice);
-            self.whole_md5.update(slice);
-            self.whole_sha1.update(slice);
+            if let Some(b3) = &mut self.whole_b3 {
+                b3.update(slice);
+            }
+            self.whole_wire.update(slice);
             if *rem == 0 {
                 self.finalize_current_part()?;
             }
             return Ok(n);
         }
+    }
+}
+
+// Raw copies use the wire receipt after exact EOF and write-count checks.
+// For SDK decoding the decoder itself hashes accepted plaintext. Foreign
+// streams and decrypt-only paths still require an independent logical digest.
+enum LogicalSource {
+    Raw,
+    Decoder,
+    Independent { legacy_md5: bool },
+}
+
+struct LogicalVerifyWriter<W> {
+    inner: W,
+    b3: Option<blake3::Hasher>,
+    md5: Option<Md5>,
+    written: u64,
+    cap: u64,
+}
+
+impl<W: Write> LogicalVerifyWriter<W> {
+    fn new(inner: W, cap: u64, source: LogicalSource) -> Self {
+        Self {
+            inner,
+            b3: matches!(source, LogicalSource::Independent { .. }).then(blake3::Hasher::new),
+            md5: matches!(source, LogicalSource::Independent { legacy_md5: true })
+                .then(Md5::new),
+            written: 0,
+            cap,
+        }
+    }
+
+    fn finish(mut self, wire_b3: &str, decoded: Option<(u64, [u8; 32])>,
+              legacy_md5: Option<&str>) -> Result<String> {
+        ensure!(self.written == self.cap, "decoded logical size {} differs from expected {}",
+                self.written, self.cap);
+        self.flush()?;
+        if let Some(h) = self.md5 {
+            let expected = legacy_md5.context("missing legacy MD5")?;
+            ensure!(::hex::encode(h.finalize()).eq_ignore_ascii_case(expected),
+                    "foreign sidecar MD5 mismatch");
+        }
+        match (self.b3, decoded) {
+            (None, None) => Ok(wire_b3.to_owned()),
+            (None, Some((len, digest))) if len == self.written =>
+                Ok(blake3::Hash::from_bytes(digest).to_hex().to_string()),
+            (Some(b3), None) => Ok(b3.finalize().to_hex().to_string()),
+            _ => bail!("logical digest source or decoder receipt mismatch"),
+        }
+    }
+}
+
+impl<W: Write> Write for LogicalVerifyWriter<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.written.checked_add(b.len() as u64).is_none_or(|n| n > self.cap) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "decoded logical bytes exceeded cap"));
+        }
+        let n = self.inner.write(b)?;
+        if let Some(h) = &mut self.b3 { h.update(&b[..n]); }
+        if let Some(h) = &mut self.md5 { h.update(&b[..n]); }
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -2783,7 +2836,7 @@ pub fn import_large_streaming_logical(
                 "sidecar wire exceeds max_sidecar_bytes"
             );
             let side_markers = side_disc.marker_records.clone();
-            let mut side_reader = SequentialWireGroupReader::new(&root, side_disc, true);
+            let mut side_reader = SequentialWireGroupReader::new(&root, side_disc, true, opened_manifest.is_some());
             let mut plain_sidecar = Vec::new();
             if transform.encrypt {
                 let ck = content_key.unwrap();
@@ -2805,6 +2858,11 @@ pub fn import_large_streaming_logical(
                 plain_sidecar.len() <= limits.max_sidecar_bytes,
                 "decrypted sidecar exceeds max_sidecar_bytes"
             );
+            if let Some(m) = &opened_manifest {
+                let side = m.sidecar_group.as_ref().context("missing V4 sidecar descriptor")?;
+                let digest = side_reader.verified_blake3.context("missing sidecar BLAKE3")?;
+                ensure!(digest.to_hex().as_str() == side.wire_blake3, "V4 sidecar wire digest mismatch");
+            }
             sidecar_members.extend(side_reader.part_records);
             sidecar_members.extend(side_markers);
 
@@ -2842,7 +2900,7 @@ pub fn import_large_streaming_logical(
             };
             (
                 Some(parsed.mode),
-                Some((plain_sidecar, parsed.md5)),
+                Some((plain_sidecar, parsed)),
                 wire_data_name,
                 inner_data_name,
                 Some(side_logical_len),
@@ -2901,7 +2959,7 @@ pub fn import_large_streaming_logical(
     let data_parts_count = data_disc.plan.parts().len();
     let marker_count = data_disc.marker_records.len();
     let data_markers = data_disc.marker_records.clone();
-    let mut data_reader = SequentialWireGroupReader::new(&root, data_disc, false);
+    let mut data_reader = SequentialWireGroupReader::new(&root, data_disc, false, opened_manifest.is_some());
 
     // Stage into temporary unclaimed filename in `out_parent`, rename/keep only after 100% verification!
     let tmp_out = out_parent.join(format!(
@@ -2909,47 +2967,24 @@ pub fn import_large_streaming_logical(
         std::process::id(),
         &random_proposal_id()?[..16]
     ));
-    let stream_res = (|| -> Result<(String, String, String, String, String)> {
+    let stream_res = (|| -> Result<(String, String)> {
         let mut out_file = security::open_move_locked(&tmp_out, true)?;
 
-        struct LogicalVerifyWriter<W> {
-            inner: W,
-            b3: blake3::Hasher,
-            sha256: Sha256,
-            md5: Md5,
-            written: u64,
-            cap: u64,
-        }
-        impl<W: Write> Write for LogicalVerifyWriter<W> {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                if self.written.checked_add(b.len() as u64).is_none_or(|n| n > self.cap) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "decoded logical bytes exceeded cap",
-                    ));
-                }
-                let n = self.inner.write(b)?;
-                self.b3.update(&b[..n]);
-                self.sha256.update(&b[..n]);
-                self.md5.update(&b[..n]);
-                self.written += n as u64;
-                Ok(n)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.inner.flush()
-            }
-        }
-
-        let mut sink = LogicalVerifyWriter {
-            inner: &mut out_file,
-            b3: blake3::Hasher::new(),
-            sha256: Sha256::new(),
-            md5: Md5::new(),
-            written: 0,
-            cap: final_expected_logical,
+        let legacy_md5 = sidecar_bytes.as_ref()
+            .and_then(|(_, meta)| meta.md5.as_deref()).filter(|s| !s.is_empty());
+        let pinned = expected_logical_blake3
+            .or_else(|| opened_manifest.as_ref().map(|m| m.logical_blake3.as_str()))
+            .or_else(|| sidecar_bytes.as_ref().and_then(|(_, meta)| meta.blake3.as_deref()));
+        let source = if sidecar_bytes.is_some() && pinned.is_some() {
+            LogicalSource::Decoder
+        } else if sidecar_bytes.is_none() && !transform.encrypt {
+            LogicalSource::Raw
+        } else {
+            LogicalSource::Independent { legacy_md5: legacy_md5.is_some() }
         };
-
-        if let Some((side_meta_bytes, side_md5)) = &sidecar_bytes {
+        let mut sink = LogicalVerifyWriter::new(&mut out_file, final_expected_logical, source);
+        let mut decoded = None;
+        if let Some((side_meta_bytes, _)) = &sidecar_bytes {
             // Note: For foreign files where BLAKE3 wasn't known prior to reading,
             // we verify sidecar MD5 + length + block/seek tables during streaming,
             // and check optional caller/manifest BLAKE3 right after!
@@ -2958,9 +2993,7 @@ pub fn import_large_streaming_logical(
                 max_stored: limits.max_wire_bytes,
                 max_metadata: limits.max_sidecar_bytes,
             };
-            if let Some(want_b3_hex) = expected_logical_blake3.or_else(|| {
-                opened_manifest.as_ref().map(|m| m.logical_blake3.as_str())
-            }) {
+            if let Some(want_b3_hex) = pinned {
                 let want_b3 = *blake3::Hash::from_hex(want_b3_hex)?.as_bytes();
                 let exp = ExpectedLogical {
                     len: final_expected_logical,
@@ -2969,7 +3002,7 @@ pub fn import_large_streaming_logical(
                 if transform.encrypt {
                     let ck = content_key.unwrap();
                     let dec = ck.crypt.decrypt_stream(&mut data_reader)?;
-                    transform::decode_rclone_pair_streaming(
+                    decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
                         &plain_data_name,
                         dec,
                         decrypted_data_bytes,
@@ -2977,9 +3010,9 @@ pub fn import_large_streaming_logical(
                         exp,
                         sdk_limits,
                         &mut sink,
-                    )?;
+                    )?);
                 } else {
-                    transform::decode_rclone_pair_streaming(
+                    decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
                         &plain_data_name,
                         &mut data_reader,
                         decrypted_data_bytes,
@@ -2987,12 +3020,14 @@ pub fn import_large_streaming_logical(
                         exp,
                         sdk_limits,
                         &mut sink,
-                    )?;
+                    )?);
                 }
             } else {
                 // Foreign compressed stream without pre-known BLAKE3: decode via the same
                 // strict Gzip/Zstd/Raw verifier and verify sidecar MD5 + exact size.
-                let meta: RcloneObjectMetadata = serde_json::from_slice(side_meta_bytes)?;
+                let meta = &sidecar_bytes.as_ref().context("missing sidecar")?.1;
+                ensure!(meta.md5.is_some() && (legacy_md5.is_some()
+                    || meta.mode != RCLONE_COMPRESS_MODE_ZSTD), "missing legacy digest");
                 let mut dec_box: Box<dyn Read> = if transform.encrypt {
                     Box::new(content_key.unwrap().crypt.decrypt_stream(&mut data_reader)?)
                 } else {
@@ -3017,7 +3052,7 @@ pub fn import_large_streaming_logical(
                     RCLONE_COMPRESS_MODE_ZSTD => {
                         // Two-stage free: compute BLAKE3 from stream while decoding single-pass Zstd!
                         let z: transform::RcloneZstdMetadata =
-                            serde_json::from_value(meta.zstd.context("missing foreign zstd meta")?)?;
+                            serde_json::from_value(meta.zstd.clone().context("missing foreign zstd meta")?)?;
                         decode_foreign_zstd_stream(&mut dec_box, decrypted_data_bytes, &z, &mut sink)?;
                     }
                     other => bail!("unsupported foreign compress mode {other}"),
@@ -3025,13 +3060,6 @@ pub fn import_large_streaming_logical(
                 let mut extra = [0u8; 1];
                 ensure!(dec_box.read(&mut extra)? == 0, "unconsumed decrypted bytes");
                 drop(dec_box);
-                if !side_md5.is_empty() {
-                    let got_md5 = format!("{:x}", sink.md5.clone().finalize());
-                    ensure!(
-                        got_md5.eq_ignore_ascii_case(side_md5),
-                        "foreign sidecar MD5 mismatch"
-                    );
-                }
             }
         } else if transform.encrypt {
             let ck = content_key.unwrap();
@@ -3047,21 +3075,8 @@ pub fn import_large_streaming_logical(
             data_reader.read(&mut eof_probe)? == 0 && data_reader.verified_eof,
             "data wire group did not reach verified whole-hash EOF"
         );
-        let wire_b3 = data_reader.whole_b3.finalize().to_hex().to_string();
-        let wire_sha256 = format!("{:x}", data_reader.whole_sha256.clone().finalize());
-
-        ensure!(
-            sink.written == final_expected_logical,
-            "decoded logical size {} differs from expected {}",
-            sink.written,
-            final_expected_logical
-        );
-        sink.flush()?;
-        let log_b3 = sink.b3.finalize().to_hex().to_string();
-        let log_sha256 = format!("{:x}", sink.sha256.clone().finalize());
-        let log_md5 = format!("{:x}", sink.md5.clone().finalize());
-        drop(sink);
-
+        let wire_b3 = data_reader.verified_blake3.context("missing data BLAKE3")?.to_hex().to_string();
+        let log_b3 = sink.finish(&wire_b3, decoded, legacy_md5)?;
         if let Some(want_b3) = expected_logical_blake3 {
             ensure!(
                 log_b3.eq_ignore_ascii_case(want_b3),
@@ -3071,17 +3086,15 @@ pub fn import_large_streaming_logical(
         if let Some(m) = &opened_manifest {
             ensure!(
                 log_b3 == m.logical_blake3
-                    && log_sha256 == m.logical_sha256
-                    && wire_b3 == m.data_group.wire_blake3
-                    && wire_sha256 == m.data_group.wire_sha256,
+                    && wire_b3 == m.data_group.wire_blake3,
                 "decoded digests differ from authenticated V4 manifest"
             );
         }
         out_file.sync_all()?;
-        Ok((log_b3, log_sha256, log_md5, wire_b3, wire_sha256))
+        Ok((log_b3, wire_b3))
     })();
 
-    let (log_b3, log_sha256, log_md5, wire_b3, wire_sha256) = match stream_res {
+    let (log_b3, wire_b3) = match stream_res {
         Ok(ok) => ok,
         Err(err) => {
             let _ = fs::remove_file(&tmp_out);
@@ -3121,13 +3134,10 @@ pub fn import_large_streaming_logical(
         logical_name: logical_name.to_owned(),
         logical_bytes: final_expected_logical,
         logical_blake3: log_b3,
-        logical_sha256: log_sha256,
-        logical_md5: log_md5,
         actual_compress_mode,
         data_wire_name,
         data_wire_bytes,
         data_wire_blake3: wire_b3,
-        data_wire_sha256: wire_sha256,
         data_parts_count,
         marker_count,
         sidecar_members_count,
@@ -3229,11 +3239,8 @@ pub fn decode_verified_v4_stream_to_path(
                 "V4 sidecar wire stream length mismatch"
             );
             let side_b3 = blake3::hash(&raw_side_wire).to_hex().to_string();
-            let mut side_s256_h = Sha256::new();
-            side_s256_h.update(&raw_side_wire);
-            let side_s256 = format!("{:x}", side_s256_h.finalize());
             ensure!(
-                side_b3 == side_group.wire_blake3 && side_s256 == side_group.wire_sha256,
+                side_b3 == side_group.wire_blake3,
                 "V4 sidecar wire digest mismatch"
             );
 
@@ -3296,7 +3303,6 @@ pub fn decode_verified_v4_stream_to_path(
         cap: u64,
         read_bytes: u64,
         b3: blake3::Hasher,
-        sha256: Sha256,
     }
     impl Read for WireCountingReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -3316,7 +3322,6 @@ pub fn decode_verified_v4_stream_to_path(
             }
             self.read_bytes = next;
             self.b3.update(&buf[..n]);
-            self.sha256.update(&buf[..n]);
             Ok(n)
         }
     }
@@ -3327,53 +3332,24 @@ pub fn decode_verified_v4_stream_to_path(
         &random_proposal_id()?[..16]
     ));
 
-    let stream_res = (|| -> Result<(String, String, String, String, String)> {
+    let stream_res = (|| -> Result<(String, String)> {
         let mut out_file = security::open_move_locked(&tmp_out, true)?;
-
-        struct LogicalVerifyWriter<W> {
-            inner: W,
-            b3: blake3::Hasher,
-            sha256: Sha256,
-            md5: Md5,
-            written: u64,
-            cap: u64,
-        }
-        impl<W: Write> Write for LogicalVerifyWriter<W> {
-            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                if self.written.checked_add(b.len() as u64).is_none_or(|n| n > self.cap) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "decoded logical bytes exceeded cap",
-                    ));
-                }
-                let n = self.inner.write(b)?;
-                self.b3.update(&b[..n]);
-                self.sha256.update(&b[..n]);
-                self.md5.update(&b[..n]);
-                self.written += n as u64;
-                Ok(n)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                self.inner.flush()
-            }
-        }
 
         let mut wire_reader = WireCountingReader {
             inner: data_wire_reader,
             cap: data_wire_bytes,
             read_bytes: 0,
             b3: blake3::Hasher::new(),
-            sha256: Sha256::new(),
         };
-        let mut sink = LogicalVerifyWriter {
-            inner: &mut out_file,
-            b3: blake3::Hasher::new(),
-            sha256: Sha256::new(),
-            md5: Md5::new(),
-            written: 0,
-            cap: m.logical_bytes,
+        let source = if sidecar_bytes.is_some() {
+            LogicalSource::Decoder
+        } else if m.transform.encrypt {
+            LogicalSource::Independent { legacy_md5: false }
+        } else {
+            LogicalSource::Raw
         };
-
+        let mut sink = LogicalVerifyWriter::new(&mut out_file, m.logical_bytes, source);
+        let mut decoded = None;
         if let Some(side_meta_bytes) = &sidecar_bytes {
             let sdk_limits = DecodeStageLimits {
                 max_plain: limits.max_logical_bytes,
@@ -3388,7 +3364,7 @@ pub fn decode_verified_v4_stream_to_path(
             if m.transform.encrypt {
                 let ck = content_key.unwrap();
                 let dec = ck.crypt.decrypt_stream(&mut wire_reader)?;
-                transform::decode_rclone_pair_streaming(
+                decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
                     &plain_data_name,
                     dec,
                     decrypted_data_bytes,
@@ -3396,9 +3372,9 @@ pub fn decode_verified_v4_stream_to_path(
                     exp,
                     sdk_limits,
                     &mut sink,
-                )?;
+                )?);
             } else {
-                transform::decode_rclone_pair_streaming(
+                decoded = Some(transform::decode_rclone_pair_streaming_with_receipt(
                     &plain_data_name,
                     &mut wire_reader,
                     decrypted_data_bytes,
@@ -3406,7 +3382,7 @@ pub fn decode_verified_v4_stream_to_path(
                     exp,
                     sdk_limits,
                     &mut sink,
-                )?;
+                )?);
             }
         } else if m.transform.encrypt {
             let ck = content_key.unwrap();
@@ -3424,33 +3400,18 @@ pub fn decode_verified_v4_stream_to_path(
             data_wire_bytes
         );
         let wire_b3 = wire_reader.b3.finalize().to_hex().to_string();
-        let wire_sha256 = format!("{:x}", wire_reader.sha256.finalize());
-
-        ensure!(
-            sink.written == m.logical_bytes,
-            "decoded V4 logical size {} differs from manifest {}",
-            sink.written,
-            m.logical_bytes
-        );
-        sink.flush()?;
-        let log_b3 = sink.b3.finalize().to_hex().to_string();
-        let log_sha256 = format!("{:x}", sink.sha256.clone().finalize());
-        let log_md5 = format!("{:x}", sink.md5.clone().finalize());
-        drop(sink);
+        let log_b3 = sink.finish(&wire_b3, decoded, None)?;
 
         ensure!(
             log_b3 == m.logical_blake3
-                && log_sha256 == m.logical_sha256
-                && log_md5 == m.logical_md5
-                && wire_b3 == m.data_group.wire_blake3
-                && wire_sha256 == m.data_group.wire_sha256,
+                && wire_b3 == m.data_group.wire_blake3,
             "decoded V4 logical/wire digests differ from authenticated V4 manifest"
         );
         out_file.sync_all()?;
-        Ok((log_b3, log_sha256, log_md5, wire_b3, wire_sha256))
+        Ok((log_b3, wire_b3))
     })();
 
-    let (log_b3, log_sha256, log_md5, wire_b3, wire_sha256) = match stream_res {
+    let (log_b3, wire_b3) = match stream_res {
         Ok(ok) => ok,
         Err(err) => {
             let _ = fs::remove_file(&tmp_out);
@@ -3502,13 +3463,10 @@ pub fn decode_verified_v4_stream_to_path(
         logical_name: m.logical_name,
         logical_bytes: m.logical_bytes,
         logical_blake3: log_b3,
-        logical_sha256: log_sha256,
-        logical_md5: log_md5,
         actual_compress_mode,
         data_wire_name: m.data_group.wire_name,
         data_wire_bytes,
         data_wire_blake3: wire_b3,
-        data_wire_sha256: wire_sha256,
         data_parts_count,
         marker_count,
         sidecar_members_count,
@@ -3678,11 +3636,11 @@ impl MixedCompressibleLargeStream {
     }
 
     /// Write the stream to `path` (`CREATE_NEW`) in 64 KiB chunks while computing
-    /// independent `(blake3_hex, sha256_hex, md5_hex)` in O(1) RAM.
+    /// the BLAKE3 digest in O(1) RAM.
     pub fn materialize_to_file(
         &mut self,
         path: &Path,
-    ) -> Result<(u64, String, String, String)> {
+    ) -> Result<(u64, String)> {
         self.pos = 0;
         let mut f = OpenOptions::new()
             .write(true)
@@ -3690,8 +3648,6 @@ impl MixedCompressibleLargeStream {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let mut b3 = blake3::Hasher::new();
-        let mut s256 = Sha256::new();
-        let mut md = Md5::new();
         let mut buf = vec![0u8; IO_BUF_BYTES];
         let mut written = 0u64;
         loop {
@@ -3701,19 +3657,12 @@ impl MixedCompressibleLargeStream {
             }
             f.write_all(&buf[..n])?;
             b3.update(&buf[..n]);
-            s256.update(&buf[..n]);
-            md.update(&buf[..n]);
             written += n as u64;
         }
         f.flush()?;
         f.sync_all()?;
         ensure!(written == self.len, "materialized stream size mismatch");
-        Ok((
-            written,
-            b3.finalize().to_hex().to_string(),
-            format!("{:x}", s256.finalize()),
-            format!("{:x}", md.finalize()),
-        ))
+        Ok((written, b3.finalize().to_hex().to_string()))
     }
 }
 
@@ -3748,6 +3697,45 @@ impl Read for MixedCompressibleLargeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standalone_marker_uses_the_stream_digest_and_no_legacy_checksums() -> Result<()> {
+        let split = LargeSplitMode::Explicit(LargeSplitConfig {
+            format: ExternalChunkFormat::rclone_default(None),
+            threshold_bytes: 4096,
+            part_bytes: 4096,
+        });
+        let limits = LargeScaleLimits::custom_bounded(
+            4 * 1024 * 1024, 5 * 1024 * 1024, 4096, 1024 * 1024, 64, 1024 * 1024,
+        )?;
+        for size in [0, 1, 4096, 4097, 12345] {
+            let temp = tempfile::tempdir()?;
+            let data = vec![0x51u8; size];
+            let mut slicer = StreamingPartSlicer::new(
+                temp.path(), "data", "sample.bin".into(), size as u64, &split, limits,
+            )?;
+            slicer.standalone = true;
+            for bytes in data.chunks(997) {
+                slicer.write_all(bytes)?;
+            }
+            let (group, _) = slicer.finish()?;
+            assert_eq!(group.wire_blake3, blake3::hash(&data).to_hex().as_str());
+            assert!(group.wire_md5.is_empty() && group.wire_sha1.is_empty());
+            for (part, bytes) in group.parts.iter().zip(data.chunks(4096)) {
+                assert_eq!(part.blake3, blake3::hash(bytes).to_hex().as_str());
+            }
+            if size <= 4096 {
+                assert_eq!(group.parts.len(), 1);
+                assert_eq!(group.parts[0].blake3, group.wire_blake3);
+                assert!(group.markers.is_empty());
+            } else {
+                let meta = chunk::RcloneMetadata::parse(&group.markers[0].raw_bytes)?;
+                assert_eq!(meta.blake3, Some(group.wire_blake3));
+                assert!(meta.md5.is_none() && meta.sha1.is_none());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn split_compression_levels_follow_algorithm_and_identify_resume_state() {
@@ -3811,7 +3799,6 @@ mod tests {
             .unwrap();
         fs::write(&src_path, &plain).unwrap();
         let expected_b3 = blake3::hash(&plain).to_hex().to_string();
-        let expected_sha256 = format!("{:x}", Sha256::digest(&plain));
 
         let pw = "p5-openlist-missing-tail-pw";
         let salt = "p5-openlist-missing-tail-salt";
@@ -3999,7 +3986,6 @@ mod tests {
         assert_eq!(ok_via_len.marker_count, 0);
         assert_eq!(ok_via_len.data_wire_bytes, expected_ciphertext_bytes);
         assert_eq!(ok_via_len.logical_blake3, expected_b3);
-        assert_eq!(ok_via_len.logical_sha256, expected_sha256);
         fs::remove_file(&ok_via_len.output_path).unwrap();
 
         let ok_via_v4 = import_large_streaming_logical(
@@ -4018,7 +4004,6 @@ mod tests {
         assert_eq!(ok_via_v4.data_parts_count, 5);
         assert_eq!(ok_via_v4.marker_count, 0);
         assert_eq!(ok_via_v4.data_wire_bytes, expected_ciphertext_bytes);
-        assert_eq!(ok_via_v4.logical_sha256, expected_sha256);
         fs::remove_file(&ok_via_v4.output_path).unwrap();
 
         // 3. Missing tail part (`4.jpg` removed): remaining `0.jpg..3.jpg` form a valid 65_584 B

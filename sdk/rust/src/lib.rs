@@ -178,4 +178,14 @@ pub use cloud_media::{CloudFileProperties, CloudGroupInfo, CloudMedia, CloudMedi
 pub use cloudpush::CloudPushAuthProbe;
 pub use config::{Config, WpsConfig};
 pub use sync::{ConflictPolicy, SyncOptions, SyncReport, SyncScope, Syncer};
-pub use transform::{BoundedDecodeBudget, CompressMode, NameEncoding, NameEncryptionMode, RcloneCompressedParts, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata, Transform, TransformConfig, CompressModeV2, TransformConfigV2, TransformV2, TransformEffectiveV2, TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2, TransformRulePatchV2};
+pub use transform::{
+    BoundedDecodeBudget, CompressMode, CompressModeV2, CsCompHeader, NameEncoding,
+    NameEncryptionMode, RcloneCompressedParts, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata,
+    SelfDescribingKind, Transform, TransformConfig, TransformConfigV2, TransformEffectiveV2,
+    TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2, TransformRulePatchV2,
+    TransformV2, COMPRESS_MAX_RATIO, COMPRESS_MIN_BYTES, CS_COMP_CODEC_GZIP, CS_COMP_CODEC_ZSTD,
+    CS_COMP_HEADER_SIZE, CS_COMP_MAGIC, HIGH_ENTROPY_EXTENSIONS, SHANNON_ENTROPY_MAX_BITS,
+    decode_self_describing_file, is_high_entropy_extension, probe_file_self_describing_header,
+    probe_self_describing_header, sample_file_entropy, shannon_entropy_bits,
+    should_attempt_compression_for_bytes, should_attempt_compression_for_file,
+};

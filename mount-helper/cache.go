@@ -3,7 +3,6 @@ package mount
 import (
 	"container/list"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,12 +12,14 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zeebo/blake3"
 )
 
 // The range cache is a sparse, on-disk block cache for remote range reads.
 //
 // Blocks are fixed-size slices of a file identified by an opaque caller key.
-// Keys are hashed with SHA-256 before they touch the filesystem, so a key may
+// Keys are hashed with BLAKE3 before they touch the filesystem, so a key may
 // contain any character (path separators, colons, "..", even NUL) without
 // escaping the cache directory. Each rangeCache instance owns a fresh
 // subdirectory of the caller-supplied root; two mounts sharing a root never
@@ -232,10 +233,10 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	return c, nil
 }
 
-// rangeCacheKeyHash returns the lower-case hex SHA-256 of an opaque caller
+// rangeCacheKeyHash returns the lower-case hex BLAKE3 of an opaque caller
 // key. Only this hash is ever used in filesystem paths or logs.
 func rangeCacheKeyHash(key string) string {
-	sum := sha256.Sum256([]byte(key))
+	sum := blake3.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
 }
 

@@ -7,7 +7,7 @@
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-use sha1::{Digest, Sha1};
+use protocol_digest::{Digest, Sha1};
 use std::io::{Read, Seek, SeekFrom, Write};
 use wps365_sdk::{BoundedDecodeBudget, TransformEffectiveV2, TransformPolicyV2};
 
@@ -176,7 +176,7 @@ impl StreamIdentity {
         let mut tail = [0u8; 1];
         ensure!(held.read(&mut tail)? == 0, "WPS held stream longer than expected");
         held.seek(SeekFrom::Start(0))?;
-        Ok(Self { size: expected_size, blake3: b3.finalize().to_hex().to_string(), sha1: format!("{:x}", s1.finalize()) })
+        Ok(Self { size: expected_size, blake3: b3.finalize().to_hex().to_string(), sha1: ::hex::encode(s1.finalize()) })
     }
     fn matches_listing(&self, remote: &RemoteStamp) -> Result<()> {
         self.validate()?;

@@ -3,19 +3,19 @@
 //! Never prints credentials or unrelated account/recycle items.
 
 use serde_json::{json, Value};
-use sha1::Digest as _;
+use protocol_digest::Digest as _;
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wps365_sdk::{Config, WpsClient, WpsFile, WpsRecycleTarget};
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    let mut h = sha1::Sha1::new();
+    let mut h = protocol_digest::Sha1::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = sha2::Sha256::new();
+    let mut h = protocol_digest::Sha256::new();
     h.update(bytes);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }

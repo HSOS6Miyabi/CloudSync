@@ -679,15 +679,7 @@ pub(super) fn ordinary_rearm_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChun
 #[cfg(test)]
 mod tests{
     use super::*;
-    use sha2::{Digest as ShaDigest,Sha256};
-
-    fn sha256_hex(bytes:&[u8])->String{
-        let mut h=Sha256::new();h.update(bytes);
-        let raw=h.finalize();
-        let mut out=String::with_capacity(64);
-        for b in raw{use std::fmt::Write;let _=write!(&mut out,"{b:02x}");}
-        out
-    }
+    fn blake3_hex(bytes:&[u8])->String{blake3::hash(bytes).to_hex().to_string()}
 
     fn incompressible_bytes(seed:&str,len:usize)->Vec<u8>{
         let mut out=vec![0u8;len];
@@ -729,7 +721,7 @@ mod tests{
                     walk(base,&p,out)?;
                 }else{
                     ensure!(ft.is_file(),"P4 snapshot non-ordinary entry");
-                    out.insert(rel,sha256_hex(&fs::read(&p)?));
+                    out.insert(rel,blake3_hex(&fs::read(&p)?));
                 }
             }
             Ok(())
@@ -834,7 +826,7 @@ mod tests{
 
         let mut expected_versions_a:Vec<(Vec<u8>,String)>=Vec::new();
         // Epoch 1 foreground ordinary run commits gen1, gen2, gen3, gen4 automatically across ticks!
-        expected_versions_a.push((cur_a.clone(),sha256_hex(&cur_a)));
+        expected_versions_a.push((cur_a.clone(),blake3_hex(&cur_a)));
         let(owner,key,codec)=open_owner(&sa,secret)?;
         let run_e1=ordinary_run_loop(owner,key,codec,&sa,Some(&content),1,4,8,false,|tick|{
             // Ticks 1, 5, 9 occur right after poll 1 (gen1), poll 2 (gen2), poll 3 (gen3)
@@ -842,7 +834,7 @@ mod tests{
             if let Some(g)=next_gen{
                 let patch=incompressible_bytes(&format!("patch-a-gen-{g}"),128);
                 mutate_in_place(&src_a,&mut cur_a,(g as usize)*65536,&patch,&file_id_a)?;
-                expected_versions_a.push((cur_a.clone(),sha256_hex(&cur_a)));
+                expected_versions_a.push((cur_a.clone(),blake3_hex(&cur_a)));
             }
             Ok(())
         })?;
@@ -877,7 +869,7 @@ mod tests{
         // Modify in-place while Finished -> deliberate ordinary rearm into Epoch 2 -> commit gen5!
         let patch5=incompressible_bytes("patch-a-gen-5",128);
         mutate_in_place(&src_a,&mut cur_a,5*65536,&patch5,&file_id_a)?;
-        expected_versions_a.push((cur_a.clone(),sha256_hex(&cur_a)));
+        expected_versions_a.push((cur_a.clone(),blake3_hex(&cur_a)));
         // Stale gen4 CurrentV4LayoutProof must retire immediately once physical bytes drift.
         assert!(crate::local_managed_repository::with_current_streaming_v4_layout_at_generation(
             &sa,"large-video.bin",4,secret,Some(&mat),|_,_|Ok(())).is_err());
@@ -929,15 +921,15 @@ mod tests{
                 assert_eq!(cold["generation"],g);
                 assert_eq!(cold["latest_generation"],5);
                 let disk_bytes=fs::read(&out_path)?;
-                let disk_sha=sha256_hex(&disk_bytes);
-                assert_eq!(disk_sha,expected_versions_a[(g-1) as usize].1,"Route A cold read SHA-256 mismatch at gen{g}");
+                let disk_digest=blake3_hex(&disk_bytes);
+                assert_eq!(disk_digest,expected_versions_a[(g-1) as usize].1,"Route A cold read BLAKE3 mismatch at gen{g}");
                 assert_eq!(disk_bytes,expected_versions_a[(g-1) as usize].0);
-                println!("P4_EVIDENCE route=4MiB_zstd_crypt gen={g} bytes={} sha256={disk_sha}",disk_bytes.len());
+                println!("P4_EVIDENCE route=4MiB_zstd_crypt gen={g} bytes={} blake3={disk_digest}",disk_bytes.len());
             }
             let explicit5=oa.join("cold-a-explicit-gen5.bin");
             let cold5=read_generation_owned(&owner,&key,&codec,"large-video.bin",Some(5),&explicit5,Some(&mat))?;
             assert_eq!(cold5["generation"],5);
-            assert_eq!(sha256_hex(&fs::read(&explicit5)?),expected_versions_a[4].1);
+            assert_eq!(blake3_hex(&fs::read(&explicit5)?),expected_versions_a[4].1);
         }
 
         // Route B: 8 MiB portable part + Gzip + RcloneCrypt via init_owned + ordinary_enable_owned
@@ -946,7 +938,7 @@ mod tests{
         for d in [&wb,&sb,&ob]{security::create_private(d)?;}
         let src_b=wb.join("archive-8m.bin");
         let gen1_b=incompressible_bytes("route-b-8mib-gzip-crypt",17*1024*1024+7_777);
-        let sha1_b=sha256_hex(&gen1_b);
+        let digest1_b=blake3_hex(&gen1_b);
         let mut f=security::open_move_locked(&src_b,true)?;
         f.write_all(&gen1_b)?;f.sync_all()?;drop(f);
         let file_id_b=security::identity(&src_b,false)?;
@@ -960,7 +952,7 @@ mod tests{
 
         // Highly compressible 12 MiB payload for gen2 compresses well below 8 MiB wire threshold -> non-split PassThrough!
         let compressible_b=vec![0xA5u8;12*1024*1024+33];
-        let sha2_b=sha256_hex(&compressible_b);
+        let digest2_b=blake3_hex(&compressible_b);
         let(owner,key,codec)=open_owner(&sb,secret)?;
         let run_b=ordinary_run_loop(owner,key,codec,&sb,Some(&content),1,2,8,false,|tick|{
             if tick==1{
@@ -990,9 +982,9 @@ mod tests{
         let out_b2=ob.join("b-gen2.bin");
         assert_eq!(read_generation_owned(&owner,&key,&codec,"archive-8m.bin",Some(1),&out_b1,Some(&mat))?["generation"],1);
         assert_eq!(read_generation_owned(&owner,&key,&codec,"archive-8m.bin",Some(2),&out_b2,Some(&mat))?["generation"],2);
-        assert_eq!(sha256_hex(&fs::read(&out_b1)?),sha1_b);
-        assert_eq!(sha256_hex(&fs::read(&out_b2)?),sha2_b);
-        println!("P4_EVIDENCE route=8MiB_gzip_crypt gen1_split_sha256={sha1_b} gen2_compressed_nonsplit_sha256={sha2_b}");
+        assert_eq!(blake3_hex(&fs::read(&out_b1)?),digest1_b);
+        assert_eq!(blake3_hex(&fs::read(&out_b2)?),digest2_b);
+        println!("P4_EVIDENCE route=8MiB_gzip_crypt gen1_split_blake3={digest1_b} gen2_compressed_nonsplit_blake3={digest2_b}");
 
         root.verify()?;
         drop(owner);drop(key);drop(codec);
@@ -1019,7 +1011,7 @@ mod tests{
         let id8=security::identity(&src8,false)?;
         ordinary_init_owned(&s8,&w8,&r8,"chain8.bin","off",false,4_194_304,true,secret,None)?;
 
-        let mut digests8=vec![sha256_hex(&cur8)];
+        let mut digests8=vec![blake3_hex(&cur8)];
         let(owner,key,codec)=open_owner(&s8,secret)?;
         let run8=ordinary_run_loop(owner,key,codec,&s8,None,1,9,8,false,|tick|{
             // Ticks 1, 5, 9, 13, 17, 21, 25, 29 happen immediately after polls 1..=8
@@ -1028,7 +1020,7 @@ mod tests{
                 if step<=8{
                     let patch=incompressible_bytes(&format!("gen8-step-{step}"),64);
                     mutate_in_place(&src8,&mut cur8,(step as usize)*4096,&patch,&id8)?;
-                    if step<=7{digests8.push(sha256_hex(&cur8));}
+                    if step<=7{digests8.push(blake3_hex(&cur8));}
                 }
             }
             Ok(())
@@ -1054,9 +1046,9 @@ mod tests{
                 let res=read_generation_owned(&owner,&key,&codec,"chain8.bin",Some(g),&out_p,None)?;
                 assert_eq!(res["generation"],g);
                 assert_eq!(res["latest_generation"],8);
-                let got_sha=sha256_hex(&fs::read(&out_p)?);
-                assert_eq!(got_sha,digests8[(g-1) as usize]);
-                println!("P4_EVIDENCE ceiling=gen8_hold verified_gen={g} sha256={got_sha}");
+                let got_digest=blake3_hex(&fs::read(&out_p)?);
+                assert_eq!(got_digest,digests8[(g-1) as usize]);
+                println!("P4_EVIDENCE ceiling=gen8_hold verified_gen={g} blake3={got_digest}");
             }
         }
         assert_eq!(snapshot_tree(&r8)?,snap_r8);
@@ -1130,7 +1122,7 @@ mod tests{
             let cold_m3=read_generation_owned(&owner,&key,&codec,"wide512.bin",Some(3),&out_m3,None)?;
             assert_eq!(cold_m3["generation"],3);
             assert_eq!(fs::read(&out_m3)?,gen3_bytes);
-            println!("P4_EVIDENCE ceiling=member_512_hold physical_retained_members=24 gen3_sha256={}",sha256_hex(&gen3_bytes));
+            println!("P4_EVIDENCE ceiling=member_512_hold physical_retained_members=24 gen3_blake3={}",blake3_hex(&gen3_bytes));
         }
 
         root.verify()?;
@@ -1354,7 +1346,7 @@ mod tests{
         let mut f=security::open_move_locked(&src,true)?;
         f.write_all(&cur)?;f.sync_all()?;drop(f);
         let src_id=security::identity(&src,false)?;
-        let mut history_shas=vec![sha256_hex(&cur)];
+        let mut history_digests=vec![blake3_hex(&cur)];
 
         // 1. ordinary-init
         let (ok,_,init_json,err)=run_cli(&[
@@ -1395,7 +1387,7 @@ mod tests{
 
         let patch2=incompressible_bytes("cli-gen2",96);
         mutate_in_place(&src,&mut cur,8192,&patch2,&src_id)?;
-        history_shas.push(sha256_hex(&cur));
+        history_digests.push(blake3_hex(&cur));
         std::thread::sleep(std::time::Duration::from_millis(1200));
         assert!(!gen(&r.join(DIRS[1]),2).exists(),"paused worker must not commit gen2");
 
@@ -1406,7 +1398,7 @@ mod tests{
         let (ok,_,cold1_json,err)=run_cli(&["read-generation","--path","project.pak","--generation","1","--output",cold_paused.to_str().unwrap(),"--execute"])?;
         ensure!(ok,"cold read while paused failed: {err}");
         assert_eq!(cold1_json["generation"],1);
-        assert_eq!(sha256_hex(&fs::read(&cold_paused)?),history_shas[0]);
+        assert_eq!(blake3_hex(&fs::read(&cold_paused)?),history_digests[0]);
 
         // 4. Resume background worker -> commits gen2, then in-place modifications commit gen3 and gen4!
         let (ok,_,res_req,err)=run_cli(&["ordinary-control","--action","resume","--execute"])?;
@@ -1417,7 +1409,7 @@ mod tests{
         for g in 3..=4u64{
             let patch=incompressible_bytes(&format!("cli-gen{g}"),96);
             mutate_in_place(&src,&mut cur,(g as usize)*8192,&patch,&src_id)?;
-            history_shas.push(sha256_hex(&cur));
+            history_digests.push(blake3_hex(&cur));
             wait_disk(&||gen(&s.join(JOURNAL).join("chain"),g).join("baseline.v4").is_file(),&format!("bg gen{g} baseline.v4"))?;
         }
         wait_status(&|v|v["committed_generation"]==4&&v["phase"]=="running","bg gen4 committed")?;
@@ -1436,7 +1428,7 @@ mod tests{
         // 6. Modify in-place while Stopped -> explicit ordinary-rearm into Epoch 2 -> Foreground ordinary-run commits gen5!
         let patch5=incompressible_bytes("cli-gen5",96);
         mutate_in_place(&src,&mut cur,5*8192,&patch5,&src_id)?;
-        history_shas.push(sha256_hex(&cur));
+        history_digests.push(blake3_hex(&cur));
 
         let (ok,_,rev2,err)=run_cli(&["ordinary-rearm-review"])?;
         ensure!(ok,"rearm-review epoch 1->2 failed: {err}");
@@ -1504,7 +1496,7 @@ mod tests{
         // Modify in-place -> rearm Epoch 4 -> commit gen6!
         let patch6=incompressible_bytes("cli-gen6",96);
         mutate_in_place(&src,&mut cur,6*8192,&patch6,&src_id)?;
-        history_shas.push(sha256_hex(&cur));
+        history_digests.push(blake3_hex(&cur));
 
         let (ok,_,rev4,err)=run_cli(&["ordinary-rearm-review"])?;
         ensure!(ok,"rearm-review epoch 3->4 failed: {err}");
@@ -1538,9 +1530,9 @@ mod tests{
             ensure!(ok,"CLI cold read gen{g} failed: {err}");
             assert_eq!(rj["generation"],g);
             assert_eq!(rj["latest_generation"],6);
-            let got_sha=sha256_hex(&fs::read(&out_p)?);
-            assert_eq!(got_sha,history_shas[(g-1) as usize],"CLI cold read SHA-256 mismatch at gen{g}");
-            println!("P4_EVIDENCE cli_cold_read gen={g} latest=6 sha256={got_sha}");
+            let got_digest=blake3_hex(&fs::read(&out_p)?);
+            assert_eq!(got_digest,history_digests[(g-1) as usize],"CLI cold read BLAKE3 mismatch at gen{g}");
+            println!("P4_EVIDENCE cli_cold_read gen={g} latest=6 blake3={got_digest}");
         }
         fs::rename(&parked_live,&src)?;
 

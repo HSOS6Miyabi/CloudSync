@@ -2,7 +2,7 @@
 // machine context has been physically/ACL qualified; never accept a path from
 // a network request or environment. No root paths stored in machine state.
 use anyhow::{ensure,Context,Result};
-use sha2::{Digest,Sha256};
+use protocol_digest::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 use std::os::windows::{fs::{MetadataExt,OpenOptionsExt},io::AsRawHandle};
 use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO,
@@ -28,9 +28,16 @@ fn directory_handle(path:&Path)->Result<File>{
     Ok(f)
 }
 fn marker_name(id:(u64,[u8;16]))->String{
+    let mut hash=blake3::Hasher::new();hash.update(b"CloudSync machine root v2\0");
+    hash.update(&id.0.to_le_bytes());hash.update(&id.1);
+    format!("{}.pending",hash.finalize().to_hex())
+}
+// An existing v1 witness still blocks removal. Never create a second marker
+// or choose one to remove if both formats are present.
+fn legacy_marker_name(id:(u64,[u8;16]))->String{
     let mut hash=Sha256::new();hash.update(b"CloudSync machine root v1\0");
     hash.update(id.0.to_le_bytes());hash.update(id.1);
-    format!("{:x}.pending",hash.finalize())
+    format!("{}.pending", ::hex::encode(hash.finalize()))
 }
 fn pending_content(file:&mut File)->Result<()>{
     security::private_file_locked(file)?;
@@ -82,7 +89,17 @@ impl MachineWitness{
         let root=root.canonicalize()?;
         let root_handle=directory_handle(&root)?;
         let id=root_identity(&root_handle)?;
-        let marker=owner.join(marker_name(id));
+        let current=owner.join(marker_name(id));
+        let legacy=owner.join(legacy_marker_name(id));
+        let exists=|path:&Path| match fs::symlink_metadata(path) {
+            Ok(_)=>Ok(true),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),
+            Err(e)=>Err(e),
+        };
+        let marker=if exists(&legacy)? {
+            ensure!(!exists(&current)?,"ambiguous machine registration markers; retained");
+            legacy
+        } else { current };
         Ok(Self{_admission:admission,_base:base_handle,_owner:owner_handle,root_handle,root,marker,id,marker_handle:None})
     }
     fn verify_root(&self)->Result<()>{
@@ -217,6 +234,31 @@ mod tests{
         let invalid=owner.join("not-a-marker.pending");
         assert!(security::create_machine_pending_child(&invalid).is_err());
         assert!(!invalid.exists());
+    }
+    #[test]
+    fn machine_witness_reuses_v1_and_preserves_ambiguous_markers(){
+        let t=tempfile::tempdir().unwrap();
+        let base=t.path().join("machine");
+        let root=t.path().join("root");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&root).unwrap();
+        File::create(base.join("admission.lock")).unwrap();
+        let sid="S-1-5-21-1-2-3-6";
+        let fresh=MachineWitness::arm(&base,sid,&root,false,|_,_|Ok(())).unwrap();
+        let current=fresh.marker.clone();
+        let legacy=current.with_file_name(legacy_marker_name(fresh.id));
+        assert_ne!(legacy,current);
+        drop(fresh);
+        fs::rename(&current,&legacy).unwrap();
+        let old=MachineWitness::terminal_begin(&base,sid,&root,true).unwrap();
+        assert_eq!(old.marker,legacy);
+        drop(old);
+        let mut second=security::create_machine_pending_child(&current).unwrap();
+        second.write_all(PENDING).unwrap();
+        second.sync_all().unwrap();
+        drop(second);
+        assert!(MachineWitness::terminal_begin(&base,sid,&root,true).is_err());
+        assert!(legacy.exists()&&current.exists());
     }
     #[test]
     fn machine_marker_unknown_survives_and_terminal_proof_is_required(){

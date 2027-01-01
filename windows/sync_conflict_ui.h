@@ -224,9 +224,13 @@ winrt::fire_and_forget review_file_conflicts(){
     }
 }
 void handle_conflict_notification(cs_notice::Action action){
-    if(quitting||rebuilding||modalDialogOpen)return;
+    if(quitting||rebuilding)return;
+    if(modalDialogOpen){show_settings(0);return;}
     auto token=filePrompt.shown;
-    if(token.empty()||token!=fileOffer.token||!can_review_files())return;
+    if(token.empty()||token!=fileOffer.token||!can_review_files()){
+        open_notification_review_surface(action,true);
+        return;
+    }
     if(action==cs_notice::Action::conflict_details){
         show_settings(0);
         if(token==fileOffer.token&&can_review_files())review_file_conflicts();

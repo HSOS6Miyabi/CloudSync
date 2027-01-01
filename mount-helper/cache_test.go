@@ -3,7 +3,6 @@ package mount
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/zeebo/blake3"
 )
 
 // ---------------------------------------------------------------------------
@@ -2303,8 +2304,8 @@ func TestRangeCacheHashedKeysAndInstanceIsolation(t *testing.T) {
 		}
 	}
 
-	// File names begin with the SHA-256 hex of the caller key.
-	wantHash := sha256.Sum256([]byte("../../outside"))
+	// File names begin with the BLAKE3 hex of the caller key.
+	wantHash := blake3.Sum256([]byte("../../outside"))
 	wantPrefix := hex.EncodeToString(wantHash[:]) + "-"
 	found := false
 	entries, err := os.ReadDir(c1.dir)
@@ -2318,7 +2319,7 @@ func TestRangeCacheHashedKeysAndInstanceIsolation(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("no block file for ../../outside starts with sha256 prefix %q", wantPrefix)
+		t.Fatalf("no block file for ../../outside starts with BLAKE3 prefix %q", wantPrefix)
 	}
 
 	// The caller's root contains only the two session subdirectories; no

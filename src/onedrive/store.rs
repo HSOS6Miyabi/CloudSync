@@ -5,7 +5,7 @@ use crate::{ordinary_file::Identity, remote_store::Stat};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
-    io::{self, Seek, Write},
+    io::{self, Write},
     path::Path,
 };
 

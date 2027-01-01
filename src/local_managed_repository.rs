@@ -1584,7 +1584,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
   qualified_parent:&Path,mp4:Option<Vec<u8>>)->Result<()> {
   use crate::preview_pack::{self,TrustedRenderer,HydratedSource,NativeRenderer,PreviewWorkerAuthority,PreviewTicket};
   use crate::immutable_pack::Domain;
-  use sha2::{Digest,Sha256};
+  use protocol_digest::{Digest,Sha256};
   use std::io::Cursor;
   // Detached helper only: no caller, no ignored runtime selector, no owner issuance.
   // The external owner must establish actual executable/profile/fixture authority independently.
@@ -1602,7 +1602,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
    ("Projects/Docs/first.pdf",preview_pack::synthetic_two_page_pdf_for_cold_test(),"9ef421b83791fe63ff1b02d71e019f4e365f19f0ff4db81f82d0ee59e9e1e2eb")
   };
   ensure!(bytes.len()==if pdf{699}else{1803},"fixture original size mismatch");
-  ensure!(format!("{:x}",Sha256::digest(&bytes))==expected_sha,"fixture original hash mismatch");
+  ensure!(::hex::encode(Sha256::digest(&bytes))==expected_sha,"fixture original hash mismatch");
   // Keep failed private fixture and evidence; never auto-remove on uncertain child cleanup.
   let root=qualified_parent.join("managed-repo-run");security::create_private(&root)?;let root=root.canonicalize()?;
   security::private_dir(&root)?;security::local_ntfs(&root)?;
@@ -1687,7 +1687,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
   *witness_b.g.borrow_mut()=Some(stale);ensure!(b.read_current_preview(&wb.scope.profile,path,&reader_codec).is_err(),"changed B shared generation accepted");
   *witness_b.g.borrow_mut()=Some(gb);ensure!(b.read_current_preview(&scope.profile,path,&reader_codec).is_err(),"wrong B profile accepted");
   ensure!(FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get())==0&&fs::read_dir(repo_path.join("logical"))?.next().is_none(),"cold read touched original");
-  println!("native_managed_fixture media={} png_sha256={:x} width={} height={} original_reads={} range_attempts={} encrypted_pack=1 negatives=3 local_surrogate=1",if pdf{"pdf"}else{"mp4"},rendered_sha,dimensions.0,dimensions.1,FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get()),FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.get()));
+  println!("native_managed_fixture media={} png_sha256={} width={} height={} original_reads={} range_attempts={} encrypted_pack=1 negatives=3 local_surrogate=1",if pdf{"pdf"}else{"mp4"},::hex::encode(rendered_sha),dimensions.0,dimensions.1,FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get()),FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.get()));
   Ok(())
  }
  #[test]
@@ -1697,7 +1697,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
  include!("managed_preview_multi_item_fixture.rs");
  fn managed_thumbnail_http_fixture(lifecycle_only:bool)->Result<()>{
   use crate::{preview_pack,immutable_pack::{self,Domain,Manifest,PackBuilder,GroupMode}};
-  use sha2::{Digest,Sha256};
+  use protocol_digest::{Digest,Sha256};
   assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
   let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;security::local_ntfs(&root)?;
   let repo_path=root.join("repo");let stage=root.join("stage");security::create_private(&stage)?;
@@ -1709,9 +1709,9 @@ pub(crate) mod managed_preview_auth_adapter_tests{
   let key=CatalogKey::new("synthetic native cold fixture only",&params,&binding,&repo_id)?;
   let codec=KeySuite::new("synthetic native cold fixture only",&params,&binding)?;
   let pdf=preview_pack::synthetic_two_page_pdf_for_cold_test();
-  assert_eq!(pdf.len(),699);assert_eq!(format!("{:x}",Sha256::digest(&pdf)),"9ef421b83791fe63ff1b02d71e019f4e365f19f0ff4db81f82d0ee59e9e1e2eb");
+  assert_eq!(pdf.len(),699);assert_eq!(::hex::encode(Sha256::digest(&pdf)),"9ef421b83791fe63ff1b02d71e019f4e365f19f0ff4db81f82d0ee59e9e1e2eb");
   let png:Vec<u8>=vec![137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,64,0,0,0,48,8,2,0,0,0,46,41,235,72,0,0,0,67,73,68,65,84,120,218,237,207,177,9,0,0,12,195,176,252,255,116,250,66,151,108,2,207,6,165,201,180,241,190,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,248,118,177,13,244,166,200,2,187,209,0,0,0,0,73,69,78,68,174,66,96,130];
-  assert_eq!(png.len(),124);assert_eq!(format!("{:x}",Sha256::digest(&png)),"1653d1ebd44c841b98082822340355fa1bcdd8fdc5b7937f0ff8ec206329f3d7");
+  assert_eq!(png.len(),124);assert_eq!(::hex::encode(Sha256::digest(&png)),"1653d1ebd44c841b98082822340355fa1bcdd8fdc5b7937f0ff8ec206329f3d7");
   let path="Projects/Docs/reference.pdf";let logical="b".repeat(64);let proposal="c".repeat(64);let directory="d".repeat(64);let parent="e".repeat(64);
   let digest=blake3::hash(&pdf).to_hex().to_string();
   let mut catalog=Catalog{version:2,binding:binding.clone(),repo_id:repo_id.clone(),generation:1,files:BTreeMap::new(),tombstones:BTreeMap::new(),dirs:BTreeMap::new(),deleted_dirs:BTreeMap::new()};
@@ -1899,7 +1899,7 @@ pub(crate) mod managed_preview_auth_adapter_tests{
  #[test]
  fn managed_native_pdf_reference_cold_read_has_zero_original_access()->Result<()>{
   use crate::{preview_pack,immutable_pack::{self,Domain,Manifest,PackBuilder,GroupMode}};
-  use sha2::{Digest,Sha256};
+  use protocol_digest::{Digest,Sha256};
   assert_eq!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref(),Ok("off"));
   let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;security::local_ntfs(&root)?;
   let repo_path=root.join("repo");let stage=root.join("stage");security::create_private(&stage)?;
@@ -1911,9 +1911,9 @@ pub(crate) mod managed_preview_auth_adapter_tests{
   let key=CatalogKey::new("synthetic native cold fixture only",&params,&binding,&repo_id)?;
   let codec=KeySuite::new("synthetic native cold fixture only",&params,&binding)?;
   let pdf=preview_pack::synthetic_two_page_pdf_for_cold_test();
-  assert_eq!(pdf.len(),699);assert_eq!(format!("{:x}",Sha256::digest(&pdf)),"9ef421b83791fe63ff1b02d71e019f4e365f19f0ff4db81f82d0ee59e9e1e2eb");
+  assert_eq!(pdf.len(),699);assert_eq!(::hex::encode(Sha256::digest(&pdf)),"9ef421b83791fe63ff1b02d71e019f4e365f19f0ff4db81f82d0ee59e9e1e2eb");
   let png:Vec<u8>=vec![137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,64,0,0,0,48,8,2,0,0,0,46,41,235,72,0,0,0,67,73,68,65,84,120,218,237,207,177,9,0,0,12,195,176,252,255,116,250,66,151,108,2,207,6,165,201,180,241,190,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,248,118,177,13,244,166,200,2,187,209,0,0,0,0,73,69,78,68,174,66,96,130];
-  assert_eq!(png.len(),124);assert_eq!(format!("{:x}",Sha256::digest(&png)),"1653d1ebd44c841b98082822340355fa1bcdd8fdc5b7937f0ff8ec206329f3d7");
+  assert_eq!(png.len(),124);assert_eq!(::hex::encode(Sha256::digest(&png)),"1653d1ebd44c841b98082822340355fa1bcdd8fdc5b7937f0ff8ec206329f3d7");
   let path="Projects/Docs/reference.pdf";let logical="b".repeat(64);let proposal="c".repeat(64);let directory="d".repeat(64);let parent="e".repeat(64);
   let digest=blake3::hash(&pdf).to_hex().to_string();
   let mut catalog=Catalog{version:2,binding:binding.clone(),repo_id:repo_id.clone(),generation:1,files:BTreeMap::new(),tombstones:BTreeMap::new(),dirs:BTreeMap::new(),deleted_dirs:BTreeMap::new()};
@@ -2158,7 +2158,7 @@ fn explicit_native_managed_preview_binding_refuses_implicit_or_stale_identity(){
     owner_incarnation:"8".repeat(64),package_digest:grant.package_digest.clone(),package_generation:1,
     shared_publication_scope:grant.shared_publication_scope.clone(),shared_publication_generation:grant.shared_publication_generation,
     shared_policy_digest:grant.shared_policy_digest.clone(),install_root:PathBuf::from(r"D:\synthetic-preview-owner-shape"),
-    install_root_identity:"synthetic-root".into(),executable_id:[3;24],executable_len:1234,sha256:[4;32],
+    install_root_identity:"synthetic-root".into(),executable_id:[3;24],executable_len:1234,executable_blake3:[4;32],
     approved_sid:vec![1,2,0,0,0,0,0,15,2,0,0,0,8,0,0,0],deadline_ms:1000,memory_limit:64*1024*1024,max_source_bytes:1024,max_decoded_bytes:1024};
    assert_eq!(install.shared_publication_reference().unwrap(),token);
    let mut other=install.clone();other.install_root_identity="other-device-root".into();other.executable_id=[8;24];

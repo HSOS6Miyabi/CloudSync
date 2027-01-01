@@ -519,14 +519,20 @@ impl WpsSync {
         sha1: &str,
         size: u64,
     ) -> Result<bool> {
+        let valid_sha1 =
+            |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
         if self.seed_only_scope.is_some()
-            || !self.client.ordinary_commit_metadata_supported()
             || !Self::placeholder_eligible(path)
             || self.client.resolve_transform_for_path(path)?.active()
             || entry.hash != hash
             || entry.size != size
             || size != node.size
             || (!node.fsha.is_empty() && !node.fsha.eq_ignore_ascii_case(sha1))
+        {
+            return Ok(false);
+        }
+        let metadata_supported = self.client.ordinary_commit_metadata_supported();
+        if !metadata_supported && (!valid_sha1(&node.fsha) || !node.fsha.eq_ignore_ascii_case(sha1))
         {
             return Ok(false);
         }
@@ -540,35 +546,65 @@ impl WpsSync {
             None,
         )?;
         self.client.check_bound_sync_session()?;
-        let current = self.client.observe_upload_metadata_exact(
-            node.group_id,
-            node.parent_id,
-            node.id,
-            Duration::from_secs(15),
-        )?;
-        ensure!(
-            current.file_id == node.id
-                && current.version == node.fver
-                && current.group_id == node.group_id
-                && current.parent_id == Some(node.parent_id)
-                && current.name.as_deref() == Some(node.remote_name.as_str())
-                && current.size == Some(size)
-                && current.mtime == Some(node.mtime)
-                && current.kind.as_deref() == Some("file")
-                && current.deleted == Some(false),
-            "WPS observed update target changed"
-        );
-        if let Some(digest) = current.sha1.as_deref().filter(|s| !s.is_empty()) {
-            if !digest.eq_ignore_ascii_case(sha1) {
+        if metadata_supported {
+            let current = self.client.observe_upload_metadata_exact(
+                node.group_id,
+                node.parent_id,
+                node.id,
+                Duration::from_secs(15),
+            )?;
+            ensure!(
+                current.file_id == node.id
+                    && current.version == node.fver
+                    && current.group_id == node.group_id
+                    && current.parent_id == Some(node.parent_id)
+                    && current.name.as_deref() == Some(node.remote_name.as_str())
+                    && current.size == Some(size)
+                    && current.mtime == Some(node.mtime)
+                    && current.kind.as_deref() == Some("file")
+                    && current.deleted == Some(false),
+                "WPS observed update target changed"
+            );
+            if let Some(digest) = current.sha1.as_deref().filter(|s| !s.is_empty()) {
+                if !digest.eq_ignore_ascii_case(sha1) {
+                    ensure!(node.fsha.is_empty(), "WPS observed update checksums differ");
+                    return Ok(false);
+                }
+            } else if !self
+                .client
+                .current_version_matches_bytes(&current, size, hash, sha1)?
+            {
                 ensure!(node.fsha.is_empty(), "WPS observed update checksums differ");
                 return Ok(false);
             }
-        } else if !self
-            .client
-            .current_version_matches_bytes(&current, size, hash, sha1)?
-        {
-            ensure!(node.fsha.is_empty(), "WPS observed update checksums differ");
-            return Ok(false);
+        } else {
+            // Plain file inside a workspace where another path enables transforms:
+            // `ordinary_commit_metadata_supported()` is false for the whole client,
+            // so re-verify identity and exact 40-hex SHA-1 via a fresh scoped listing.
+            let children = self.client.list_children(node.group_id, node.parent_id)?;
+            let matches: Vec<&WpsFile> = children
+                .iter()
+                .filter(|f| f.fname == node.remote_name)
+                .collect();
+            let [observed] = matches.as_slice() else {
+                return Ok(false);
+            };
+            let Ok(expected_size) = i64::try_from(size) else {
+                return Ok(false);
+            };
+            if observed.id != node.id
+                || observed.fver != node.fver
+                || observed.groupid != node.group_id
+                || observed.parentid != node.parent_id
+                || observed.ftype != "file"
+                || observed.deleted
+                || observed.fsize != expected_size
+                || observed.mtime != node.mtime
+                || !valid_sha1(&observed.fsha)
+                || !observed.fsha.eq_ignore_ascii_case(sha1)
+            {
+                return Ok(false);
+            }
         }
         let fresh = self.w.inspect(path, None, true)?;
         ensure!(
@@ -608,8 +644,9 @@ impl WpsSync {
         let archive_path = self.upload_archive_path(rev)?;
         let archive = crate::managed_local_security::private_archive_io(&archive_path)?;
         let bytes = recovery_exclusive(&archive, rev.size)?;
+        wps365_sdk::client::check_legacy_block_sessions(&self.w.state, row.group, row.parent, &row.name, rev.size, &bytes.sha1)?;
         ensure!(bytes.blake3 == rev.hash && bytes.size == rev.size, "WPS block recovery archive changed");
-        let name = block_journal_name(row.group, row.parent, &row.name, rev.size, &bytes.sha1, &bytes.sha256)?;
+        let name = block_journal_name(row.group, row.parent, &row.name, rev.size, &bytes.sha1, &bytes.blake3)?;
         let path = self.w.state.join(name);
         let saved = path.with_extension(format!("unpublished-{}.json", rev.id));
         let retired = match fs::symlink_metadata(&path) {
@@ -627,7 +664,7 @@ impl WpsSync {
         let mut contents = Vec::new();
         journal.reader().take(16 * 1024 * 1024 + 1).read_to_end(&mut contents)?;
         let phase = inspect_block_journal(&contents, row.group, row.parent, &row.name,
-            rev.size, &bytes.sha1, &bytes.sha256)?;
+            rev.size, &bytes.sha1, &bytes.blake3)?;
         if let Some(node) = live {
             if let BlockPublication::ResponseIdentity(id, version) = phase {
                 ensure!((node.id, node.fver) == (id, version), "WPS block receipt version changed");
@@ -671,6 +708,264 @@ impl WpsSync {
         Ok(BlockCheck::Replan)
     }
 
+    /// Confirm a pending upload target (or its shallowest absent baseline
+    /// ancestor whose parent still exists remotely or is a selected root) is
+    /// genuinely absent on WPS before archiving an unsubmitted upload row.
+    #[cfg(windows)]
+    fn verify_remote_absent_for_pending(
+        &self,
+        row: &Pending,
+        remote: &BTreeMap<String, RemoteNode>,
+    ) -> Result<bool> {
+        self.client.check_bound_sync_session()?;
+        let (group, parent, id, name) = if let Some((parent_rel, _)) = row.path.rsplit_once('/') {
+            if remote.contains_key(parent_rel)
+                || self.roots.iter().any(|r| r.display == parent_rel)
+            {
+                (row.group, row.parent, row.expected_id, row.name.as_str())
+            } else {
+                let mut cur = parent_rel;
+                let mut target: Option<&Baseline> = self.baseline.get(cur);
+                while let Some((anc, _)) = cur.rsplit_once('/') {
+                    if remote.contains_key(anc) || self.roots.iter().any(|r| r.display == anc) {
+                        break;
+                    }
+                    if let Some(anc_base) = self.baseline.get(anc) {
+                        target = Some(anc_base);
+                        cur = anc;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(b) = target {
+                    (b.group_id, b.parent_id, b.remote_id, b.remote_name.as_str())
+                } else {
+                    (row.group, row.parent, row.expected_id, row.name.as_str())
+                }
+            }
+        } else {
+            (row.group, row.parent, row.expected_id, row.name.as_str())
+        };
+        if id > 0 {
+            let found = self
+                .client
+                .observe_delete_target(group, parent, id, name)?;
+            self.client.check_bound_sync_session()?;
+            return Ok(found.is_none());
+        }
+        // Unconfirmed new-file uploads record expected_id == 0, which
+        // observe_delete_target rejects (ensure!(id > 0)). Confirm absence
+        // through a fresh parent listing instead.
+        let children = if parent > 0 {
+            self.client.observe_reviewed_children(group, parent)?
+        } else {
+            self.client.list_children(group, parent)?
+        };
+        let exists = children.iter().any(|item| {
+            !item.deleted
+                && (item.fname.eq_ignore_ascii_case(name)
+                    || safe_segment(&item.fname, item.id).eq_ignore_ascii_case(name))
+        });
+        self.client.check_bound_sync_session()?;
+        Ok(!exists)
+    }
+
+    #[cfg(windows)]
+    fn archive_unpublished_pending(&mut self, row: &Pending, reason: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND path=?2
+                AND confirmed_id IS NULL AND confirmed_ver IS NULL)",
+            params![row.revision.id, row.path],
+            |r| r.get(0),
+        )?;
+        ensure!(exists, "WPS pending upload revision changed before archive");
+        let evidence = serde_json::json!({
+            "provenance": "verified_unpublished",
+            "reason": reason,
+            "original": row,
+        });
+        tx.execute(
+            "INSERT OR REPLACE INTO wps_meta(key,value) VALUES(?1,?2)",
+            params![
+                format!("unpublished_upload_v1_{}", row.revision.id),
+                evidence.to_string()
+            ],
+        )?;
+        ensure!(
+            tx.execute(
+                "DELETE FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NULL AND confirmed_ver IS NULL",
+                [&row.revision.id]
+            )? == 1,
+            "WPS pending upload row lost during archive"
+        );
+        UploadAttempt::forget(&tx, &row.revision.id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Flexible reconciliation used when the strict ordinary metadata path is
+    /// unavailable (e.g. any folder enables compression/encryption so
+    /// `ordinary_commit_metadata_supported()` is false for the whole client),
+    /// when a local pending file was edited/deleted, or when an explicit user
+    /// click requests verification of an absent/mismatched remote target.
+    #[cfg(windows)]
+    fn recheck_one_upload_flexible(
+        &mut self,
+        row: &Pending,
+        entry: Option<&Entry>,
+        same_content: bool,
+        remote: &BTreeMap<String, RemoteNode>,
+        explicit_check: bool,
+    ) -> Result<bool> {
+        let attempt = row.attempt()?;
+        let receipt = attempt.as_ref().and_then(|a| a.receipt.as_ref());
+        if !explicit_check && receipt.is_none() {
+            return Ok(false);
+        }
+        let path = &row.path;
+        let revision = &row.revision;
+        if let Some(node) = remote.get(path) {
+            ensure!(
+                node.kind == "file"
+                    && !node.is_root
+                    && node.group_id == row.group
+                    && node.parent_id == row.parent
+                    && node.remote_name == row.name,
+                "WPS pending upload target identity mismatch"
+            );
+            let children = self.client.list_children(row.group, row.parent)?;
+            let matches: Vec<&WpsFile> = children
+                .iter()
+                .filter(|f| !f.deleted && f.ftype == "file" && f.fname == row.name)
+                .collect();
+            let [observed] = matches.as_slice() else {
+                bail!("WPS pending upload target missing or ambiguous in fresh listing");
+            };
+            ensure!(
+                observed.id == node.id && observed.fver == node.fver,
+                "WPS pending upload target changed during fresh listing"
+            );
+            if let Some(r) = receipt {
+                if (node.id != r.file_id || node.fver != r.version) && !explicit_check {
+                    bail!("WPS commit version differs");
+                }
+            }
+            let dl = self
+                .client
+                .download_to_for_path(node.group_id, node.id, path, &self.w.work)
+                .context("WPS flexible pending upload readback failed")?;
+            if let Ok(archive_path) = self.upload_archive_path(revision) {
+                if archive_path.is_file() {
+                    let file = crate::managed_local_security::private_archive_io(&archive_path)?;
+                    let archive = recovery_exclusive(&file, revision.size)?;
+                    ensure!(
+                        revision.hash == archive.blake3 && revision.size == archive.size,
+                        "WPS pending archive differs"
+                    );
+                }
+            }
+            if dl.size == revision.size && dl.hash == revision.hash {
+                let base = if same_content {
+                    let e = entry.context("missing local entry for verified upload")?;
+                    let mut b = Baseline::from_parts(e, &node.as_file(), node.parent_id);
+                    if receipt
+                        .is_some_and(|r| node.id == r.file_id && node.fver == r.version)
+                    {
+                        b.upload_revision = Some(revision.clone());
+                    }
+                    b
+                } else {
+                    Baseline {
+                        upload_revision: receipt
+                            .filter(|r| node.id == r.file_id && node.fver == r.version)
+                            .map(|_| revision.clone()),
+                        stored_codec: None,
+                        kind: "file".into(),
+                        hash: revision.hash.clone(),
+                        size: revision.size,
+                        local_mtime: 0,
+                        local_file_key: String::new(),
+                        group_id: node.group_id,
+                        remote_id: node.id,
+                        parent_id: node.parent_id,
+                        remote_name: node.remote_name.clone(),
+                        fver: node.fver,
+                        remote_mtime: node.mtime,
+                        remote_size: node.size,
+                        fsha: node.fsha.clone(),
+                    }
+                };
+                let tx = self.db.transaction()?;
+                let still_pending: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM wps_upload_revision WHERE id=?1 AND path=?2
+                        AND confirmed_id IS NULL AND confirmed_ver IS NULL)",
+                    params![revision.id, path],
+                    |r| r.get(0),
+                )?;
+                ensure!(still_pending, "WPS pending settlement changed");
+                if receipt.is_some_and(|r| node.id == r.file_id && node.fver == r.version) {
+                    ensure!(
+                        tx.execute(
+                            "UPDATE wps_upload_revision SET confirmed_id=?1,confirmed_ver=?2 WHERE id=?3",
+                            params![node.id, node.fver, revision.id]
+                        )? == 1,
+                        "WPS confirmation lost"
+                    );
+                } else {
+                    let binding: String = tx
+                        .query_row("SELECT value FROM wps_meta WHERE key='binding'", [], |r| r.get(0))
+                        .unwrap_or_default();
+                    let evidence = serde_json::json!({
+                        "provenance": "observed_content_verified_flexible",
+                        "original": row,
+                        "binding": blake3::hash(binding.as_bytes()).to_hex().to_string(),
+                        "observed": base,
+                    });
+                    tx.execute(
+                        "INSERT OR REPLACE INTO wps_meta(key,value) VALUES(?1,?2)",
+                        params![
+                            format!("observed_upload_v1_{}", revision.id),
+                            evidence.to_string()
+                        ],
+                    )?;
+                    ensure!(
+                        tx.execute(
+                            "DELETE FROM wps_upload_revision WHERE id=?1",
+                            [&revision.id]
+                        )? == 1,
+                        "WPS original pending record lost"
+                    );
+                }
+                UploadAttempt::forget(&tx, &revision.id)?;
+                tx.execute(
+                    "INSERT INTO wps_base(path,data) VALUES(?1,?2)
+                        ON CONFLICT(path) DO UPDATE SET data=excluded.data",
+                    params![path, serde_json::to_string(&base)?],
+                )?;
+                tx.commit()?;
+                self.baseline.insert(path.to_owned(), base);
+                return Ok(true);
+            }
+            if explicit_check {
+                self.archive_unpublished_pending(row, "remote_content_differs")?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        // Case B: remote object is absent. Only explicit user verification may
+        // retire an unconfirmed upload row after confirming remote absence.
+        if !explicit_check {
+            return Ok(false);
+        }
+        if self.verify_remote_absent_for_pending(row, remote)? {
+            self.archive_unpublished_pending(row, "remote_absent_verified")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn recheck_pending_uploads(
         &mut self,
         local: &mut BTreeMap<String, Entry>,
@@ -686,93 +981,187 @@ impl WpsSync {
         let explorer = ExplorerPlan::new(&self.w.root, std::iter::empty(), self.provider.is_some());
         for row in &pending {
             let path = &row.path;
-            let Some(entry) = local.get(path).cloned() else {
-                continue;
-            };
-            let same_content = row.matches_local(&entry);
-            if !same_content
-                && !row.attempt().is_ok_and(|a| {
-                    a.is_some_and(|a| !a.file_key.is_empty() && a.file_key == entry.file_key)
+            let entry_opt = local.get(path).cloned();
+            let same_content = entry_opt.as_ref().is_some_and(|e| row.matches_local(e));
+            let same_key = entry_opt.as_ref().is_some_and(|e| {
+                row.attempt().is_ok_and(|a| {
+                    a.is_some_and(|a| !a.file_key.is_empty() && a.file_key == e.file_key)
                 })
-            {
+            });
+            #[cfg(windows)]
+            let check = requested.contains(&row.revision.id);
+            #[cfg(windows)]
+            let has_receipt = row
+                .attempt()
+                .ok()
+                .flatten()
+                .and_then(|a| a.receipt)
+                .is_some();
+            #[cfg(not(windows))]
+            let (check, has_receipt) = (false, false);
+
+            if !same_content && !same_key && !check && !has_receipt {
                 continue;
             }
             let Ok(target) = self.w.path(path) else {
                 continue;
             };
-            let witness = explorer.failure_witness(&target, Some(&entry.file_key));
+            let witness = entry_opt
+                .as_ref()
+                .and_then(|entry| explorer.failure_witness(&target, Some(&entry.file_key)));
+
             #[cfg(windows)]
-            let eligible = same_content && !recycle.retain_baseline(path)
-                && self.client.ordinary_commit_metadata_supported();
+            let mut strict_check = check;
             #[cfg(windows)]
-            let mut check = requested.contains(&row.revision.id);
+            let mut block_valid = true;
             #[cfg(windows)]
-            let mut valid = eligible;
-            #[cfg(windows)]
-            if eligible {
-                match self.check_block_attempt(row, local, remote, check) {
+            if same_content && !recycle.retain_baseline(path) && !self.client.transform_active() {
+                // Evaluate pre-commit block journals even when the remote target
+                // is absent so BlockCheck::Replan can retire them on Verify.
+                match self.check_block_attempt(row, local, remote, strict_check) {
                     Ok(BlockCheck::Replan) => continue,
                     Ok(BlockCheck::ReadBack) => {
                         self.automatic_readbacks.insert(row.revision.id.clone());
-                        check = true;
+                        strict_check = true;
                     }
                     Ok(BlockCheck::Ordinary) => {}
                     Err(error) => {
                         first_failure.get_or_insert(error);
-                        valid = false;
+                        block_valid = false;
                     }
                 }
             }
+
             #[cfg(windows)]
-            if valid && match self.recheck_one_upload(row, &entry, &target, local, remote, &pending, check) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        first_failure.get_or_insert(error);
-                        false
+            let strict_eligible = same_content
+                && !recycle.retain_baseline(path)
+                && self.client.ordinary_commit_metadata_supported()
+                && !self
+                    .client
+                    .resolve_transform_for_path(path)
+                    .map(|t| t.active())
+                    .unwrap_or(true)
+                && remote.contains_key(path);
+
+            #[cfg(windows)]
+            if strict_eligible && block_valid {
+                if let Some(entry) = entry_opt.as_ref() {
+                    match self.recheck_one_upload(
+                        row,
+                        entry,
+                        &target,
+                        local,
+                        remote,
+                        &pending,
+                        strict_check,
+                    ) {
+                        Ok(()) => {
+                            if self.provider.is_some() {
+                                let mut representation_pending = false;
+                                if let Some(fresh) = self.mark_observed_file(
+                                    path,
+                                    entry,
+                                    &remote[path],
+                                    &mut representation_pending,
+                                )? {
+                                    local.insert(path.to_owned(), fresh);
+                                }
+                                super::super::explorer_progress::resolve_action_feedback(
+                                    &self.db,
+                                    &target,
+                                    witness.as_ref(),
+                                    Some(&entry.file_key),
+                                );
+                                cloud::notify_sync_result(&target);
+                                if representation_pending {
+                                    super::super::explorer_progress::verified_unchanged_upload_feedback(
+                                        &target,
+                                        witness.as_ref(),
+                                        Some(cloud::ShellFeedbackState::RepresentationPending),
+                                    );
+                                }
+                            }
+                            Self::activity(
+                                path,
+                                "wps-upload-verified",
+                                crate::sync_protocol::ItemKind::File,
+                                entry.size,
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            first_failure.get_or_insert(error);
+                        }
                     }
                 }
-            {
-                if self.provider.is_some() {
-                    let mut representation_pending = false;
-                    if let Some(fresh) = self.mark_observed_file(
-                        path,
-                        &entry,
-                        &remote[path],
-                        &mut representation_pending,
-                    )? {
-                        local.insert(path.to_owned(), fresh);
+            }
+
+            #[cfg(windows)]
+            if !strict_eligible && block_valid && !recycle.retain_baseline(path) && (check || has_receipt) {
+                match self.recheck_one_upload_flexible(
+                    row,
+                    entry_opt.as_ref(),
+                    same_content,
+                    remote,
+                    check,
+                ) {
+                    Ok(true) => {
+                        if self.provider.is_some() && entry_opt.is_some() {
+                            let entry = entry_opt.as_ref().expect("checked");
+                            if same_content
+                                && !self.path_is_transformed(path)
+                                && remote.contains_key(path)
+                            {
+                                let mut representation_pending = false;
+                                if let Some(fresh) = self.mark_observed_file(
+                                    path,
+                                    entry,
+                                    &remote[path],
+                                    &mut representation_pending,
+                                )? {
+                                    local.insert(path.to_owned(), fresh);
+                                }
+                                if representation_pending {
+                                    super::super::explorer_progress::verified_unchanged_upload_feedback(
+                                        &target,
+                                        witness.as_ref(),
+                                        Some(cloud::ShellFeedbackState::RepresentationPending),
+                                    );
+                                }
+                            }
+                            super::super::explorer_progress::resolve_action_feedback(
+                                &self.db,
+                                &target,
+                                witness.as_ref(),
+                                Some(&entry.file_key),
+                            );
+                            cloud::notify_sync_result(&target);
+                        }
+                        Self::activity(
+                            path,
+                            "wps-upload-verified",
+                            crate::sync_protocol::ItemKind::File,
+                            entry_opt.as_ref().map_or(row.revision.size, |e| e.size),
+                        );
+                        continue;
                     }
-                    super::super::explorer_progress::resolve_action_feedback(
+                    Ok(false) => {}
+                    Err(error) => {
+                        first_failure.get_or_insert(error);
+                    }
+                }
+            }
+
+            if self.provider.is_some() {
+                if let Some(entry) = entry_opt.as_ref() {
+                    super::super::explorer_progress::action_failure_feedback(
                         &self.db,
                         &target,
                         witness.as_ref(),
                         Some(&entry.file_key),
+                        true,
                     );
-                    cloud::notify_sync_result(&target);
-                    if representation_pending {
-                        super::super::explorer_progress::verified_unchanged_upload_feedback(
-                            &target,
-                            witness.as_ref(),
-                            Some(cloud::ShellFeedbackState::RepresentationPending),
-                        );
-                    }
                 }
-                Self::activity(
-                    path,
-                    "wps-upload-verified",
-                    crate::sync_protocol::ItemKind::File,
-                    entry.size,
-                );
-                continue;
-            }
-            if self.provider.is_some() {
-                super::super::explorer_progress::action_failure_feedback(
-                    &self.db,
-                    &target,
-                    witness.as_ref(),
-                    Some(&entry.file_key),
-                    true,
-                );
             }
         }
         Ok(first_failure)
@@ -975,7 +1364,7 @@ impl WpsSync {
                 "confirmed_id": null, "confirmed_ver": null,
                 "binding": blake3::hash(binding.as_bytes()).to_hex().to_string(),
                 "observed": base, "unchanged_prior_version": unchanged,
-                "sha1": archive.sha1, "sha256": archive.sha256,
+                "sha1": archive.sha1, "blake3": archive.blake3,
                 "archive_physical": lease.archive_id, "local_physical": lease.local_id,
             });
             // Move the original pending record to provenance storage without

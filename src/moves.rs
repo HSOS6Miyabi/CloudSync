@@ -2,7 +2,8 @@
 use crate::{index::Index,model::*,reconcile::{subtree,under}};
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
-use std::{collections::HashMap,fs,path::Path};
+use std::{collections::HashMap,path::Path};
+#[cfg(test)] use std::fs;
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct MoveRequest{

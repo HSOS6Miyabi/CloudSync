@@ -396,14 +396,14 @@ mod tests{
     #[cfg(windows)]
     #[test]
     fn returned_original_full_identity_matches_only_same_physical_file(){
-        use sha2::Digest;
+        use protocol_digest::Digest;
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");
         fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
         let w=Workspace::open(&root,&state).unwrap();fs::create_dir(w.root.join("folder")).unwrap();
         let leaf=w.root.join("folder").join("file");let body=b"owned original";
         fs::write(&leaf,body).unwrap();let e=w.inspect("folder/file",None,true).unwrap();let mut b=base();
         b.local_file_key=e.file_key;b.hash=e.hash;b.size=e.size;b.remote_size=e.size;
-        let mut sha=sha1::Sha1::new();sha.update(body);b.fsha=format!("{:x}",sha.finalize());
+        let mut sha=protocol_digest::Sha1::new();sha.update(body);b.fsha=::hex::encode(sha.finalize());
         let original=HeldWitness::open(&w,"folder/file",&b).unwrap();let full=original.full.clone();drop(original);
         let outside=root.join("parked");fs::rename(&leaf,&outside).unwrap();fs::write(&leaf,body).unwrap();
         assert!(HeldWitness::open(&w,"folder/file",&b).is_err());

@@ -28,9 +28,10 @@ $manifest = @"
  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+ xmlns:desktop10="http://schemas.microsoft.com/appx/manifest/desktop/windows10/10"
  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
- IgnorableNamespaces="uap uap10 desktop4 desktop5 com rescap">
+ IgnorableNamespaces="uap uap10 desktop4 desktop5 desktop10 com rescap">
  <Identity Name="CloudSync.Shell" Publisher="$publisherXml" Version="$Version.0" ProcessorArchitecture="neutral"/>
  <Properties><DisplayName>CloudSync</DisplayName><PublisherDisplayName>CloudSync</PublisherDisplayName><Logo>Logo50.png</Logo><uap10:AllowExternalContent>true</uap10:AllowExternalContent></Properties>
  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0"/></Dependencies>
@@ -50,6 +51,7 @@ $manifest = @"
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a46" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a47" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
       <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a48" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
+      <com:Class Id="c41ee697-c171-4b53-bc66-d48830897a49" Path="CloudSyncShell.dll" ThreadingModel="STA"/>
      </com:SurrogateServer></com:ComServer>
     </com:Extension>
     <desktop4:Extension Category="windows.fileExplorerContextMenus">
@@ -60,9 +62,12 @@ $manifest = @"
       <desktop5:ItemType Type="Directory">
        <desktop5:Verb Id="CloudSyncFolderMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
       </desktop5:ItemType>
-      <desktop5:ItemType Type="Drive">
-       <desktop5:Verb Id="CloudSyncDriveMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
+      <desktop5:ItemType Type=".lnk">
+       <desktop5:Verb Id="CloudSyncLinkMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
       </desktop5:ItemType>
+      <desktop10:ItemType Type="Drive">
+       <desktop10:Verb Id="CloudSyncDriveMenu" Clsid="c41ee697-c171-4b53-bc66-d48830897a40"/>
+      </desktop10:ItemType>
      </desktop4:FileExplorerContextMenus>
     </desktop4:Extension>
    </Extensions>

@@ -1,4 +1,5 @@
 param([string]$Executable = 'windows/build/Release/CloudSyncDesktop.exe',[switch]$RequireInstalledRuntime,[ValidateSet('x64','arm64')][string]$Architecture='x64',[switch]$CaptureScreenshots,[string]$ScreenshotDirectory='dist/ui-screenshots')
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path $Executable).Path
 if (-not (Test-Path $exe)) { throw "Missing native desktop executable" }
@@ -46,9 +47,7 @@ function Read-OwnedDiagnostic([string]$Path,[int]$MaximumBytes) {
     } finally { $lease.Dispose() }
 }
 function Get-DiagnosticFingerprint([string]$Value) {
-    $digest = [Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($digest.ComputeHash([Text.Encoding]::UTF8.GetBytes($Value))).Replace('-','') }
-    finally { $digest.Dispose() }
+    return Get-InstallerBlake3 -InputObject ([Text.Encoding]::UTF8.GetBytes($Value))
 }
 if ($CaptureScreenshots) {
     if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Desktop screenshots require an isolated GitHub-hosted Windows runner' }
@@ -78,7 +77,7 @@ try {
     if ($null -ne $result) {
         $classification = if ($result.StartsWith('PASS:',[StringComparison]::Ordinal)) { 'PASS' } elseif ($result.StartsWith('FAIL:',[StringComparison]::Ordinal)) { 'FAIL' } else { 'UNKNOWN' }
         $fingerprint = Get-DiagnosticFingerprint ($result.TrimEnd([char[]]@([char]13,[char]10)))
-        Write-Host "UI_RESULT classification=$classification sha256=$fingerprint"
+        Write-Host "UI_RESULT classification=$classification blake3=$fingerprint"
     } else { Write-Host "UI_RESULT_UNAVAILABLE: $resultIssue" }
     if ($p.ExitCode -ne 0) { throw "Desktop application failed with exit code $($p.ExitCode)" }
     if ($null -eq $result) { throw $resultIssue }
@@ -147,7 +146,7 @@ try {
                 $first = [Math]::Max(0,$traceLines.Count-16)
                 for ($i=$first; $i -lt $traceLines.Count; $i++) {
                     $fingerprint = Get-DiagnosticFingerprint $traceLines[$i]
-                    Write-Host "UI_TRACE index=$i sha256=$fingerprint"
+                    Write-Host "UI_TRACE index=$i blake3=$fingerprint"
                 }
             }
         } catch { Write-Host 'UI_TRACE_UNAVAILABLE: diagnostic could not be qualified' }

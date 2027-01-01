@@ -1,6 +1,6 @@
 //! A synchronous debug probe. Scope the hooks to this caller and unwind safely.
 use super::*;
-use sha2::Digest;
+use protocol_digest::Digest;
 use std::cell::RefCell;
 use wps365_sdk::client::CommitReadbackBudget;
 
@@ -275,7 +275,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
             }
             Ok(sync)
         };
-        let verify = |sync: &WpsSync, bytes: &[u8]| -> Result<(i64, i64)> {
+        let verify = |sync: &WpsSync, bytes: &[u8], expected_hash: &str| -> Result<(i64, i64)> {
             let b = sync.baseline.get(&path).context("baseline")?;
             ensure!(
                 sync.baseline.len() == 1
@@ -287,7 +287,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
                     && b.remote_id != parent
                     && b.fver > 0
                     && (!large || (b.size == probe_block::SIZE && b.remote_size == probe_block::SIZE))
-                    && b.hash == blake3::hash(bytes).to_hex().as_str()
+                    && b.hash == expected_hash
                     && fs::read(sync.w.path(&path)?)? == bytes,
                 "bytes"
             );
@@ -306,10 +306,10 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
         }
         set(Pass::Upload, None, None, &hash);
         a.sync(true)?;
-        let receipt = verify(&a, &bytes)?;
+        let receipt = verify(&a, &bytes, &hash)?;
         if large {
             stage = "stage=pair-block-journal";
-            probe_block::verify_upload(&a.w.state, group, parent, &name, &bytes, receipt)?;
+            probe_block::verify_upload(&a.w.state, group, parent, &name, &bytes, &hash, receipt)?;
         }
         drop(a);
         stage = "stage=pair-download";
@@ -380,7 +380,7 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
                 }
             }
         } else {
-            ensure!(verify(&b, &bytes)? == receipt, "receipt");
+            ensure!(verify(&b, &bytes, &hash)? == receipt, "receipt");
         }
         drop(b);
         stage = "stage=pair-reopen";
@@ -392,12 +392,12 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
         );
         let mut a = open("A")?;
         a.sync(false)?;
-        ensure!(verify(&a, &bytes)? == receipt, "receipt");
+        ensure!(verify(&a, &bytes, &hash)? == receipt, "receipt");
 
         // Verify both revisions independently. Only the last verified one is removed.
-        let mut current = (receipt, bytes);
+        let mut current = (receipt, bytes, hash.clone());
         for revision in 0..=usize::from(revise) {
-            let ((id, version), ref bytes) = current;
+            let ((id, version), ref bytes, ref digest) = current;
             stage = if revision == 0 {
                 "stage=pair-metadata"
             } else {
@@ -441,8 +441,8 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
             let readback = client.readback_commit_exact(
                 &meta,
                 &area,
-                &format!("{:x}", sha1::Sha1::digest(&bytes)),
-                &format!("{:x}", sha2::Sha256::digest(&bytes)),
+                &::hex::encode(protocol_digest::Sha1::digest(&bytes)),
+                digest,
                 CommitReadbackBudget {
                     owner_max_bytes: bytes.len() as u64,
                     owner_available_bytes: fs2::available_space(&area)?,
@@ -483,22 +483,22 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
                 );
                 let mut b = open("B")?;
                 ensure!(
-                    verify(&b, bytes)? == receipt
+                    verify(&b, bytes, digest)? == receipt
                         && b.client.observe_commit_metadata_exact(group, id)? == meta,
                     "prior"
                 );
                 fs::write(b.w.path(&path)?, &revised)?;
                 b.sync(true)?;
-                let next = verify(&b, &revised)?;
+                let next = verify(&b, &revised, &revised_hash)?;
                 ensure!(next.0 == id && next.1 > version, "revision");
                 drop(b);
                 stage = "stage=pair-pull";
                 set(Pass::Pull, Some(next), Some((receipt, hash.clone())), &hash);
                 a = open("A")?;
-                ensure!(verify(&a, bytes)? == receipt, "prior");
+                ensure!(verify(&a, bytes, digest)? == receipt, "prior");
                 a.sync(true)?;
-                ensure!(verify(&a, &revised)? == next, "revision");
-                current = (next, revised);
+                ensure!(verify(&a, &revised, &revised_hash)? == next, "revision");
+                current = (next, revised, revised_hash);
                 continue;
             }
             stage = "stage=pair-delete";
@@ -506,18 +506,17 @@ fn run_pair(config: &Config, group: i64, parent: i64, folder: &str, mode: Mode) 
             // to remove this exact, fully read-back synthetic revision.
             let local = a.w.path(&path)?;
             let saved = area.join(&name);
-            ensure!(verify(&a, bytes)? == (id, version) && !saved.try_exists()?, "local");
+            ensure!(verify(&a, bytes, digest)? == (id, version) && !saved.try_exists()?, "local");
             fs::rename(&local, &saved)?;
             ensure!(fs::read(&saved)? == *bytes && !local.try_exists()?, "saved");
-            let digest = blake3::hash(bytes).to_hex().to_string();
-            set(Pass::Delete, Some((id, version)), Some(((id, version), digest.clone())), &digest);
+            set(Pass::Delete, Some((id, version)), Some(((id, version), digest.clone())), digest);
             drop(a);
             let mut a = open("A")?;
             a.sync(true)?;
             ensure!(a.baseline.is_empty() && remote_delete::Intent::load(&a.db)?.is_none(), "settlement");
             drop(a);
             stage = "stage=pair-delete-reopen";
-            set(Pass::Empty, None, None, &digest);
+            set(Pass::Empty, None, None, digest);
             let mut reopened = open("A")?;
             ensure!(reopened.baseline.is_empty() && remote_delete::Intent::load(&reopened.db)?.is_none(), "restart");
             reopened.sync(true)?;

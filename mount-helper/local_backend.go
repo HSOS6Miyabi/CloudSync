@@ -2,7 +2,6 @@ package mount
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -13,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zeebo/blake3"
 )
 
 // localBackend exposes a local directory as a mount Backend. It is used for
@@ -79,7 +80,7 @@ func (b *localBackend) localPath(rel string) (string, error) {
 }
 
 func localEntry(name, rel string, info os.FileInfo) Entry {
-	id := sha256.Sum256([]byte(rel))
+	id := blake3.Sum256([]byte(rel))
 	return Entry{
 		Name:    name,
 		Size:    info.Size(),

@@ -1,4 +1,4 @@
-use crate::model::{digest,Entry,Manifest,valid_path};
+use crate::model::{Entry,Manifest,valid_path};
 use crate::wps::{WpsClient,WpsIdentity};
 use anyhow::{ensure,Context,Result};
 use serde::{Serialize,Deserialize};
@@ -45,6 +45,7 @@ extern "C"{
     fn cs_exclusion_pin(p:*const u16,id:*const u8,len:u32,exclude:i32)->i32;
     fn cs_provider_status(p:*mut c_void,status:i32)->i32;
     fn cs_provider_search_maintenance(p:*mut c_void,advice:*mut i32)->i32;
+    fn cs_provider_explorer_health(p:*mut c_void,force:i32,outcome:*mut i32,detail_hr:*mut i32)->i32;
     fn cs_notify_sync_result(p:*const u16)->i32;
     fn cs_shell_transfer_progress(p:*const u16,completed:u64,total:u64,active:i32)->i32;
     fn cs_report_hydration_progress(request:*const c_void,completed:u64,total_hint:u64);
@@ -52,8 +53,12 @@ extern "C"{
     fn cs_shell_processor_badges(p:*const u16,mask:u32)->i32;
     fn cs_shell_outside_badge(p:*const u16)->i32;
     fn cs_shell_read_sync_flags(p:*const u16,value:*mut u32)->i32;
+    fn cs_shell_probe_pending(p:*const u16,mask_out:*mut u32)->i32;
+    fn cs_probe_cf_pending(p:*const u16,is_sync_root:i32,mask_out:*mut u32)->i32;
     fn cs_shell_read_transfer_progress(p:*const u16,completed:*mut u64,total:*mut u64,active:*mut i32)->i32;
     fn cs_shell_registered(p:*const u16)->i32;
+    fn cs_shell_verify_and_repair_sync_root(root:*const u16,scope_capability:i32,allow_elevated_repair:i32,repaired:*mut i32)->i32;
+    fn cs_shell_force_repair_sync_root(root:*const u16,scope_capability:i32,allow_elevated_repair:i32,repaired:*mut i32)->i32;
     fn cs_shell_repair_sync_root_acl(root:*const u16,sid:*const u16)->i32;
     fn cs_shell_notification_stats(item_updates:*mut u64,dir_refreshes:*mut u64,reset:i32)->i32;
     fn cs_shell_query_sync_root(root:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
@@ -94,6 +99,11 @@ extern "C"{
     fn cs_end_directory_read(handle:*mut c_void,stamp:i64);
     fn cs_mark_synced_directory(p:*const u16,volume:u64,file_id:u64,verified:*mut i32)->i32;
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
+    fn cs_mark_resident(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
+    fn cs_repin_resident(p:*const u16,expected:*const u8,len:u32)->i32;
+    fn cs_migrate_resident_v1(p:*const u16,old_v1:*const u8,old_len:u32,new_v2:*const u8,new_len:u32)->i32;
+    fn cs_set_pin_state_exact(p:*const u16,expected:*const u8,len:u32,pin:i32)->i32;
+    fn cs_revert_resident_exact(p:*const u16,volume:u64,file_id:u64,size:u64,modified:u64)->i32;
     fn cs_mark_conflict_fresh_exact(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
 }
 #[derive(Serialize,Deserialize)]
@@ -150,6 +160,275 @@ fn directory_marker(id:&[u8])->bool{
     id==b"CloudSync.Directory.v1" || id==b"CloudSync.WPS.Directory.v1"
 }
 const EXCLUDED_ID:&[u8]=b"CloudSync.Excluded";
+const RESIDENT_SYNCED_PREFIX_V1:&[u8]=b"CloudSync.Resident.v1:";
+const RESIDENT_SYNCED_PREFIX_V2:&[u8]=b"CloudSync.Resident.v2:";
+fn resident_synced_identity(hash:&str)->Result<Vec<u8>>{
+    ensure!(crate::model::valid_hash(hash),"invalid resident synced hash");
+    let mut out=Vec::with_capacity(RESIDENT_SYNCED_PREFIX_V2.len()+64);
+    out.extend_from_slice(RESIDENT_SYNCED_PREFIX_V2);
+    out.extend_from_slice(hash.to_ascii_lowercase().as_bytes());
+    Ok(out)
+}
+pub(crate) fn parse_resident_hash(b:&[u8])->Option<&str>{
+    let rest=b.strip_prefix(RESIDENT_SYNCED_PREFIX_V2)
+        .or_else(||b.strip_prefix(RESIDENT_SYNCED_PREFIX_V1))?;
+    if rest.len()!=64||!rest.iter().all(|c|matches!(c,b'0'..=b'9'|b'a'..=b'f')){return None;}
+    std::str::from_utf8(rest).ok()
+}
+/// True when `p` is an active (non-excluded), fully-resident CloudSync
+/// placeholder used for transformed or non-range-addressable synced files.
+pub fn is_resident_placeholder(p:&Path)->bool{
+    is_placeholder(p)
+        && details(p).ok().flatten().is_some_and(|d|d.pin!=PIN_EXCLUDED&&parse_resident_hash(&d.identity).is_some())
+        && local_thumbnail_available(p).unwrap_or(false)
+}
+/// Return the verified resident BLAKE3 digest only when `p` is a clean,
+/// fully-on-disk, non-excluded `CloudSync.Resident.v2` (or legacy `v1`) placeholder matching `expected_size`.
+pub(crate) fn resident_placeholder_clean_hash(p:&Path,expected_size:u64)->Result<Option<String>>{
+    if !is_placeholder(p){return Ok(None);}
+    let Some(d)=details(p)? else{return Ok(None);};
+    let Some(hash)=parse_resident_hash(&d.identity) else{return Ok(None);};
+    if d.pin==PIN_EXCLUDED||d.state!=1||d.size!=expected_size||d.on_disk!=expected_size{return Ok(None);}
+    if !local_thumbnail_available(p).unwrap_or(false){return Ok(None);}
+    Ok(Some(hash.to_owned()))
+}
+/// Mark a fully-resident local file (transformed, skipped-under-preprocessor,
+/// or oversized-identity) as an in-sync `CloudSync.Resident.v2:<blake3>`
+/// CFAPI placeholder without forcing "Always keep on this device" (`PIN_PINNED`),
+/// so Explorer shows a hollow green checkmark instead of stuck sync arrows.
+pub fn mark_resident_synced(p:&Path,expected:&Entry)->Result<bool>{
+    ensure!(expected.kind=="file"&&crate::model::valid_hash(&expected.hash)&&!expected.file_key.is_empty(),"invalid resident sync expectation");
+    if is_placeholder(p){
+        if let Some(d)=details(p)?{
+            if d.identity.starts_with(RESIDENT_SYNCED_PREFIX_V2)
+                &&parse_resident_hash(&d.identity)==Some(expected.hash.as_str())
+                &&d.size==expected.size&&d.on_disk==expected.size
+                &&d.state==1&&d.pin!=PIN_EXCLUDED&&d.pin!=PIN_UNPINNED
+                &&file_id(p)?==expected.file_key{
+                refresh_verified_item(p);
+                return Ok(true);
+            }
+        }
+    }
+    ensure!(local_thumbnail_available(p)?,"resident file is not fully local");
+    let stamp=||->Result<(String,u64,u64)>{
+        let m=std::fs::metadata(p)?;
+        Ok((file_id(p)?,m.len(),m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64))
+    };
+    let before=stamp()?;
+    ensure!(before.0==expected.file_key&&before.1==expected.size,"local file changed before resident mark");
+    crate::model::verify_file(p,expected)?;
+    ensure!(before==stamp()?,"local file changed during resident verification");
+    let id=resident_synced_identity(&expected.hash)?;
+    let (volume,file)=before.0.split_once(':').ok_or_else(||anyhow::anyhow!("invalid local file identity"))?;
+    let code=hr(unsafe{cs_mark_resident(wide(p).as_ptr(),id.as_ptr(),id.len() as u32,expected.size,before.2,u64::from_str_radix(volume,16)?,u64::from_str_radix(file,16)?)})?;
+    ensure!(code==0,"resident placeholder mark declined");
+    refresh_verified_item(p);
+    Ok(true)
+}
+/// Revert a `CloudSync.Resident.v1` placeholder back to an ordinary file under
+/// an exclusive handle while preserving exact file identity, size, and mtime.
+pub fn revert_resident_exact(p:&Path,expected:&Entry)->Result<bool>{
+    if !is_resident_placeholder(p){return Ok(false);}
+    let (vol,fid)=conflict_fid(&expected.file_key)?;
+    let code=hr(unsafe{cs_revert_resident_exact(wide(p).as_ptr(),vol,fid,expected.size,expected.modified)})?;
+    Ok(code==0)
+}
+/// Probe one path for pending CFAPI / Shell status in O(1) without hydrating or reading bytes.
+pub fn probe_pending_status(p:&Path,is_sync_root:bool)->crate::cloud::PendingProbe{
+    let mut cf_mask=0u32;
+    let mut shell_mask=0u32;
+    let w=wide(p);
+    let _=unsafe{cs_probe_cf_pending(w.as_ptr(),i32::from(is_sync_root),&mut cf_mask)};
+    let _=unsafe{cs_shell_probe_pending(w.as_ptr(),&mut shell_mask)};
+    crate::cloud::PendingProbe{
+        cf_not_in_sync:(cf_mask&1)!=0,
+        non_placeholder:(cf_mask&2)!=0,
+        shell_sts_pending:(shell_mask&4)!=0,
+        shell_provider_pending:(shell_mask&8)!=0,
+    }
+}
+/// O(1) check on the sync root and selected top-level folders (or up to 64
+/// immediate top-level children when `selected_dirs` is empty).
+/// Returns `None` immediately when every probed path reports clean/synced.
+pub fn root_or_selected_pending(root:&Path,selected_dirs:&[std::path::PathBuf])->Option<Vec<(std::path::PathBuf,crate::cloud::PendingProbe)>>{
+    let mut pending=Vec::new();
+    let root_probe=probe_pending_status(root,true);
+    if root_probe.is_pending(){pending.push((root.to_path_buf(),root_probe));}
+    if !selected_dirs.is_empty(){
+        for dir in selected_dirs{
+            let probe=probe_pending_status(dir,false);
+            if probe.is_pending(){pending.push((dir.clone(),probe));}
+        }
+    }else if let Ok(entries)=std::fs::read_dir(root){
+        for entry in entries.flatten().take(64){
+            if entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){continue;}
+            let child=entry.path();
+            if let Ok(m)=std::fs::symlink_metadata(&child){
+                use std::os::windows::fs::MetadataExt;
+                if m.file_type().is_symlink()||((m.file_attributes()&0x400)!=0&&!is_placeholder(&child)){continue;}
+            }
+            let probe=probe_pending_status(&child,false);
+            if probe.is_pending(){pending.push((child,probe));}
+        }
+    }
+    if pending.is_empty(){None}else{Some(pending)}
+}
+pub(crate) fn settle_synced_directory_now(name:&str,path:&Path,key:&str)->Result<()>{
+    DirectoryFeedback::default().force_settle(name,path,key)
+}
+/// Shared cross-driver bounded pending-root audit + auto-heal sweep.
+/// Used by CloudSync Server (`Provider`), Restic, Direct, OneDrive, and Google Drive.
+/// Performs an O(1) root probe first; only walks pending subdirectories when needed.
+/// Never mutates remote state and never marks dirty or untracked files in-sync.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_pending_generic(
+    driver:&str,
+    root:&Path,
+    rules:&crate::exclusions::Rules,
+    scheduler:&mut crate::cloud::PendingAuditScheduler,
+    force:bool,
+    lookup_baseline:impl Fn(&str)->Option<Entry>,
+    file_badge_mask:impl Fn(&str)->u32,
+    dir_badge_mask:impl Fn(&str)->u32,
+    settle_dir:impl Fn(&str,&Path,&str)->Result<()>,
+)->crate::cloud::PendingAuditOutcome{
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let mut outcome=crate::cloud::PendingAuditOutcome::default();
+    let now=Instant::now();
+    if !force&&!scheduler.should_run(now){return outcome;}
+    if !owned_root(root).unwrap_or(false){
+        scheduler.record_clean(now);
+        return outcome;
+    }
+    if root_or_selected_pending(root,&[]).is_none(){
+        scheduler.record_clean(now);
+        return outcome;
+    }
+    outcome.pending_detected=true;
+    let mut stack:Vec<(String,std::path::PathBuf)>=vec![(String::new(),root.to_path_buf())];
+    let mut dirs_to_settle:Vec<(String,std::path::PathBuf,String)>=Vec::new();
+    let mut blocked_dirs:BTreeSet<String>=BTreeSet::new();
+    let mark_ancestors_blocked=|rel:&str,blocked:&mut BTreeSet<String>|{
+        let mut cur=rel;
+        while let Some((parent,_))=cur.rsplit_once('/'){
+            if !blocked.insert(parent.to_owned()){break;}
+            cur=parent;
+        }
+    };
+    const BUDGET:usize=4096;
+    let mut visited=0usize;
+    while let Some((rel_dir,abs_dir))=stack.pop(){
+        if visited>=BUDGET{outcome.needs_resync=true;break;}
+        let Ok(entries)=std::fs::read_dir(&abs_dir) else{continue};
+        if !rel_dir.is_empty(){
+            if let Ok(dm)=std::fs::symlink_metadata(&abs_dir){
+                if dm.is_dir()&&!dm.file_type().is_symlink()&&!rules.excludes(&rel_dir){
+                    let key=crate::model::file_key(&abs_dir,&dm);
+                    if !key.is_empty(){dirs_to_settle.push((rel_dir.clone(),abs_dir.clone(),key));}
+                }
+            }
+        }
+        for entry in entries.flatten(){
+            if visited>=BUDGET{outcome.needs_resync=true;break;}
+            visited+=1;
+            let fname=entry.file_name();
+            if fname.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){continue;}
+            let path=entry.path();
+            let Ok(rel_os)=path.strip_prefix(root) else{continue};
+            let Some(rel_raw)=rel_os.to_str() else{continue};
+            let rel=rel_raw.replace('\\',"/");
+            if !valid_path(&rel)||crate::model::has_reserved_dot_segment(&rel){continue;}
+            let Ok(meta)=std::fs::symlink_metadata(&path) else{continue};
+            if meta.file_type().is_symlink(){continue;}
+            if rules.excludes(&rel){
+                if matches!(shell_processor_badges(&path,0),Ok(true)){
+                    outcome.healed_badges=outcome.healed_badges.saturating_add(1);
+                }
+                if probe_pending_status(&path,false).is_pending(){
+                    shell_feedback_status(&path,crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Excluded));
+                    outcome.healed_excluded=outcome.healed_excluded.saturating_add(1);
+                }
+                continue;
+            }
+            if meta.is_dir(){
+                // Once pending was detected at root/top-level, descend into
+                // non-excluded subdirectories within BUDGET without pruning on
+                // intermediate folder state (an IN_SYNC parent can still hold a
+                // pending grandchild).
+                stack.push((rel,path));
+                continue;
+            }
+            if !meta.is_file(){continue;}
+            if !probe_pending_status(&path,false).is_pending(){continue;}
+            let Some(base)=lookup_baseline(&rel).filter(|b|b.kind=="file") else{
+                outcome.needs_resync=true;
+                mark_ancestors_blocked(&rel,&mut blocked_dirs);
+                continue;
+            };
+            if is_placeholder(&path){
+                if let Ok(Some(d))=details(&path){
+                    if d.pin==PIN_EXCLUDED||d.identity==EXCLUDED_ID{continue;}
+                    if d.state==1&&(parse_resident_hash(&d.identity)==Some(base.hash.as_str())||parse(&d.identity).is_ok()||parse_restic(&d.identity).is_ok()){
+                        if refresh_verified_item(&path){
+                            outcome.healed_files=outcome.healed_files.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    if d.state==0{
+                        outcome.needs_resync=true;
+                        mark_ancestors_blocked(&rel,&mut blocked_dirs);
+                        continue;
+                    }
+                }
+            }
+            let key=crate::model::file_key(&path,&meta);
+            let mtime=meta.modified().ok().and_then(|t|t.duration_since(UNIX_EPOCH).ok()).map(|d|d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default();
+            if key.is_empty()||meta.len()!=base.size||(!base.file_key.is_empty()&&key!=base.file_key)||(base.modified!=0&&mtime!=base.modified){
+                outcome.needs_resync=true;
+                mark_ancestors_blocked(&rel,&mut blocked_dirs);
+                continue;
+            }
+            let mut expected=base.clone();
+            if expected.file_key.is_empty(){expected.file_key=key;}
+            if !crate::model::valid_hash(&expected.hash){
+                outcome.needs_resync=true;
+                mark_ancestors_blocked(&rel,&mut blocked_dirs);
+                continue;
+            }
+            if matches!(mark_resident_synced(&path,&expected),Ok(true)){
+                outcome.healed_files=outcome.healed_files.saturating_add(1);
+                let mask=file_badge_mask(&rel);
+                if matches!(shell_processor_badges(&path,mask),Ok(true)){
+                    outcome.healed_badges=outcome.healed_badges.saturating_add(1);
+                }
+            }else{
+                outcome.needs_resync=true;
+                mark_ancestors_blocked(&rel,&mut blocked_dirs);
+            }
+        }
+    }
+    dirs_to_settle.sort_by(|a,b|b.0.matches('/').count().cmp(&a.0.matches('/').count()));
+    for (rel_dir,abs_dir,key) in dirs_to_settle{
+        if blocked_dirs.contains(&rel_dir){continue;}
+        if settle_dir(&rel_dir,&abs_dir,&key).is_ok(){
+            outcome.healed_dirs=outcome.healed_dirs.saturating_add(1);
+        }
+        let dmask=dir_badge_mask(&rel_dir);
+        if matches!(shell_processor_badges(&abs_dir,dmask),Ok(true)){
+            outcome.healed_badges=outcome.healed_badges.saturating_add(1);
+        }
+    }
+    if let Some(remaining)=root_or_selected_pending(root,&[]){
+        outcome.remaining_pending=remaining.into_iter().map(|_|".".to_owned()).collect();
+        scheduler.record_unresolved(now);
+    }else{
+        scheduler.record_healed(now);
+    }
+    crate::cloud::emit_pending_audit_notice(driver,&outcome);
+    outcome
+}
 struct Details{identity:Vec<u8>,state:i32,size:u64,on_disk:u64,pin:i32}
 fn details(p:&Path)->Result<Option<Details>>{
     let mut b=vec![0;4096];let mut n=0;let mut state=0;let mut size=0;let mut on_disk=0;let mut pinned=0;
@@ -247,12 +526,13 @@ pub(crate) fn shell_display_transfer(p:&Path,completed:u64,total:u64,active:bool
 pub fn shell_sync_status(p:&Path,state:crate::cloud::ShellSyncState){
     shell_feedback_status(p,crate::cloud::ShellFeedbackState::Legacy(state));
 }
-/// Publish provider-owned preprocessor icons (`#241..#245`) on a file or directory
+/// Publish provider-owned preprocessor icons (`#241..#246`) on a file or directory
 /// inside an owned CloudSync sync root without clobbering exclusion/error/meter badges.
-/// Bits: 1=crypt, 2=compress, 4=pack, 8=preview, 16=split.
-pub fn shell_processor_badges(p:&Path,mask:u32)->Result<()>{
-    let _=hr(unsafe{cs_shell_processor_badges(wide(p).as_ptr(),mask & 31)})?;
-    Ok(())
+/// Bits: 1=crypt, 2=compress, 4=pack, 8=preview, 16=split, 32=decrypt-error.
+/// Returns `Ok(true)` only when Explorer accepted the property update (`S_OK`).
+pub fn shell_processor_badges(p:&Path,mask:u32)->Result<bool>{
+    let code=hr(unsafe{cs_shell_processor_badges(wide(p).as_ptr(),mask & 63)})?;
+    Ok(code==0)
 }
 pub(super) fn shell_feedback_status(p:&Path,state:crate::cloud::ShellFeedbackState){
     let result=unsafe{cs_shell_sync_status(wide(p).as_ptr(),state.native_code())};
@@ -291,12 +571,18 @@ pub struct SyncRootQueryReport{
     pub cf_owned:bool,
     pub cf_owned_hr:u32,
     pub cf_definitely_absent:bool,
+    #[serde(default)]
+    pub cf_provider_status:Option<u32>,
+    #[serde(default)]
+    pub cf_provider_status_hr:u32,
     pub by_id_found:bool,
     pub by_id_hr:u32,
     pub by_id_id:String,
     pub by_id_path:String,
     pub by_id_display_name:String,
     pub by_id_icon_resource:String,
+    #[serde(default)]
+    pub icon_resource_valid:bool,
     pub by_id_version:String,
     pub by_id_property_ids:Vec<i32>,
     pub by_folder_found:bool,
@@ -304,6 +590,20 @@ pub struct SyncRootQueryReport{
     pub by_folder_id:String,
     pub by_folder_path:String,
     pub by_folder_property_ids:Vec<i32>,
+    #[serde(default)]
+    pub shell_fqid:String,
+    #[serde(default)]
+    pub shell_provider_state:Option<u32>,
+    #[serde(default)]
+    pub shell_placeholder_status:Option<u32>,
+    #[serde(default)]
+    pub sample_child_rel:String,
+    #[serde(default)]
+    pub sample_child_is_placeholder:Option<bool>,
+    #[serde(default)]
+    pub sample_child_fqid:String,
+    #[serde(default)]
+    pub sample_child_provider_state:Option<u32>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct CustomStateEntry{
@@ -333,6 +633,20 @@ pub fn shell_query_sync_root(root:&Path)->Result<SyncRootQueryReport>{
     hr(unsafe{cs_shell_query_sync_root(w.as_ptr(),buf.as_mut_ptr(),buf.len() as u32,&mut written)})?;
     buf.truncate(written as usize);
     Ok(serde_json::from_slice(&buf)?)
+}
+/// Verify (and optionally force-refresh) Explorer SyncRoot registration for a
+/// CFAPI-owned root without elevating. Returns `(hresult, repaired_flags)`.
+pub fn verify_and_repair_explorer_sync_root(root:&Path,force:bool)->(i32,i32){
+    let w=wide(root);
+    let mut repaired=0i32;
+    let hr=unsafe{
+        if force{
+            cs_shell_force_repair_sync_root(w.as_ptr(),1,0,&mut repaired)
+        }else{
+            cs_shell_verify_and_repair_sync_root(w.as_ptr(),1,0,&mut repaired)
+        }
+    };
+    (hr,repaired)
 }
 /// Explicit read-only diagnosis of the exact existing legacy or V2 root.
 /// Unknown is not proven absence; no status permits migration or deletion.
@@ -391,6 +705,7 @@ fn explorer_schema_status_never_infers_legacy_or_v2_from_failed_read(){
         assert_eq!(explorer_schema_result(0x80070490u32 as i32,status),S::Unknown);
     }
 }
+/// Diagnostic snapshot only: a missing or partial custom-state vector is not proof of absence or a publication ACK.
 pub fn shell_read_item_properties(p:&Path)->Result<ShellItemProperties>{
     let w=wide(p);
     let mut buf=vec![0u8;65536];
@@ -624,6 +939,19 @@ pub fn reconcile_pin_states(root:&Path)->Result<PinReconcileStats>{
             };
             stats.examined=stats.examined.saturating_add(1);
             if d.identity==EXCLUDED_ID||d.pin==PIN_EXCLUDED{stats.skipped_excluded=stats.skipped_excluded.saturating_add(1);continue;}
+            if let Some(hash)=parse_resident_hash(&d.identity){
+                // Migrate legacy v1 auto-pinned resident placeholders once to v2
+                // + PIN_UNSPECIFIED. Preserve explicit user pins on v2 files, and
+                // reset any unpinned intent back to PIN_UNSPECIFIED (never dehydrate).
+                if d.identity.starts_with(RESIDENT_SYNCED_PREFIX_V1)&&d.state==1&&d.on_disk==d.size{
+                    if let Ok(new_v2)=resident_synced_identity(hash){
+                        let _=unsafe{cs_migrate_resident_v1(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,new_v2.as_ptr(),new_v2.len() as u32)};
+                    }
+                }else if d.pin==PIN_UNPINNED{
+                    let _=unsafe{cs_repin_resident(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32)};
+                }
+                continue;
+            }
             match pin_action(d.pin,d.state,d.size,d.on_disk,incoming){
                 PinAction::None=>{}
                 PinAction::SkipDirty=>stats.skipped_dirty=stats.skipped_dirty.saturating_add(1),
@@ -650,6 +978,196 @@ pub fn keep_local(p:&Path)->Result<()>{
     ensure!(async_io::change(p,&d.identity,async_io::CacheMode::Pin)?==0,"placeholder changed");
     Ok(())
 }
+
+/// Action requested from the Explorer CloudSync submenu hydration section.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ShellHydrationAction{
+    FreeSpace,
+    DownloadToDevice,
+    AlwaysKeep,
+}
+
+#[derive(Clone,Debug,Default,Serialize)]
+pub struct ShellHydrationReport{
+    pub ok:bool,
+    pub succeeded:u32,
+    pub already_ok:u32,
+    pub skipped_resident:u32,
+    pub skipped_dirty:u32,
+    pub skipped_excluded:u32,
+    pub skipped_not_placeholder:u32,
+    pub failed:u32,
+    pub first_error:Option<String>,
+}
+impl ShellHydrationReport{
+    fn note_error(&mut self,err:String){
+        self.failed=self.failed.saturating_add(1);
+        if self.first_error.is_none(){self.first_error=Some(err);}
+    }
+}
+
+/// Apply `FreeSpace`, `DownloadToDevice`, or `AlwaysKeep` across one or more
+/// files/folders using bounded async CFAPI/IOCP operations across all CFAPI drivers.
+pub fn apply_shell_hydration_batch(paths:&[std::path::PathBuf],action:ShellHydrationAction)->ShellHydrationReport{
+    let mut report=ShellHydrationReport::default();
+    if let Err(e)=expose_placeholders(){
+        report.note_error(format!("{e:#}"));
+        return report;
+    }
+    type HydrationWindow=crate::transfer::FileWindow<std::path::PathBuf,bool>;
+    let collect=|window:&mut HydrationWindow,report:&mut ShellHydrationReport|{
+        match window.receive(){
+            Ok((_,Ok(true)))=>report.succeeded=report.succeeded.saturating_add(1),
+            Ok((_,Ok(false)))=>report.already_ok=report.already_ok.saturating_add(1),
+            Ok((p,Err(e)))=>report.note_error(format!("{}: {e:#}",p.display())),
+            Err(e)=>report.note_error(format!("{e:#}")),
+        }
+    };
+    let mut window=match HydrationWindow::new(crate::transfer::limits().files){
+        Ok(w)=>w,
+        Err(e)=>{
+            report.note_error(format!("{e:#}"));
+            return report;
+        }
+    };
+    let mut seen=std::collections::HashSet::<std::path::PathBuf>::new();
+    let mut stack:Vec<std::path::PathBuf>=paths.to_vec();
+    while let Some(p)=stack.pop(){
+        let key=std::fs::canonicalize(&p).unwrap_or_else(|_|p.clone());
+        if !seen.insert(key){continue;}
+        let meta=match std::fs::symlink_metadata(&p){
+            Ok(m)=>m,
+            Err(e)=>{report.note_error(format!("{}: {e}",p.display()));continue;}
+        };
+        if meta.file_type().is_symlink(){continue;}
+        if meta.is_dir(){
+            if p.file_name().is_some_and(|n|n.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)){continue;}
+            if is_placeholder(&p){
+                if let Ok(Some(d))=details(&p){
+                    if d.identity!=EXCLUDED_ID&&d.pin!=PIN_EXCLUDED{
+                        match action{
+                            ShellHydrationAction::AlwaysKeep=>{
+                                if d.pin!=PIN_PINNED{
+                                    let _=unsafe{cs_set_pin_state_exact(wide(&p).as_ptr(),std::ptr::null(),0,PIN_PINNED)};
+                                }
+                            }
+                            ShellHydrationAction::FreeSpace=>{
+                                if d.pin==PIN_PINNED{
+                                    let _=unsafe{cs_set_pin_state_exact(wide(&p).as_ptr(),std::ptr::null(),0,PIN_UNSPECIFIED)};
+                                }
+                            }
+                            ShellHydrationAction::DownloadToDevice=>{}
+                        }
+                    }
+                }
+            }
+            if let Ok(entries)=std::fs::read_dir(&p){
+                for entry in entries.flatten(){
+                    let name=entry.file_name();
+                    if name.to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){continue;}
+                    stack.push(entry.path());
+                }
+            }
+            continue;
+        }
+        if !is_placeholder(&p){
+            report.skipped_not_placeholder=report.skipped_not_placeholder.saturating_add(1);
+            continue;
+        }
+        let d=match details(&p){
+            Ok(Some(d))=>d,
+            Ok(None)=>{report.skipped_not_placeholder=report.skipped_not_placeholder.saturating_add(1);continue;}
+            Err(e)=>{report.note_error(format!("{}: {e:#}",p.display()));continue;}
+        };
+        if let Err(e)=validate_identity(&d.identity){
+            report.note_error(format!("{}: {e:#}",p.display()));
+            continue;
+        }
+        if d.identity==EXCLUDED_ID||d.pin==PIN_EXCLUDED{
+            report.skipped_excluded=report.skipped_excluded.saturating_add(1);
+            continue;
+        }
+        let is_resident=parse_resident_hash(&d.identity).is_some();
+        match action{
+            ShellHydrationAction::FreeSpace=>{
+                if is_resident{
+                    report.skipped_resident=report.skipped_resident.saturating_add(1);
+                    continue;
+                }
+                if d.state!=1{
+                    report.skipped_dirty=report.skipped_dirty.saturating_add(1);
+                    continue;
+                }
+                if d.size==0||d.on_disk==0{
+                    if d.pin==PIN_PINNED{
+                        let _=unsafe{cs_set_pin_state_exact(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,PIN_UNSPECIFIED)};
+                    }
+                    report.already_ok=report.already_ok.saturating_add(1);
+                    continue;
+                }
+                while !window.accepts(|existing|existing!=&p){collect(&mut window,&mut report);}
+                let id=d.identity.clone();
+                let path_job=p.clone();
+                if let Err(e)=window.submit_local(p.clone(),move||{
+                    let code=hr(unsafe{cs_set_pin_state_exact(wide(&path_job).as_ptr(),id.as_ptr(),id.len() as u32,PIN_UNPINNED)})?;
+                    if code!=0{return Ok(false);}
+                    let rel=cache_progress::release(&path_job,&id)?;
+                    Ok(rel==0)
+                }){
+                    report.note_error(format!("{}: {e:#}",p.display()));
+                }
+            }
+            ShellHydrationAction::DownloadToDevice=>{
+                if d.pin==PIN_UNPINNED{
+                    let _=unsafe{cs_set_pin_state_exact(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,PIN_UNSPECIFIED)};
+                }
+                if is_resident||d.size==0||d.on_disk>=d.size{
+                    report.already_ok=report.already_ok.saturating_add(1);
+                    continue;
+                }
+                while !window.accepts(|existing|existing!=&p){collect(&mut window,&mut report);}
+                let id=d.identity.clone();
+                let path_job=p.clone();
+                if let Err(e)=window.submit_local(p.clone(),move||{
+                    let st=async_io::change(&path_job,&id,async_io::CacheMode::Hydrate)?;
+                    Ok(st==0)
+                }){
+                    report.note_error(format!("{}: {e:#}",p.display()));
+                }
+            }
+            ShellHydrationAction::AlwaysKeep=>{
+                if is_resident{
+                    if d.pin==PIN_PINNED{
+                        report.already_ok=report.already_ok.saturating_add(1);
+                    }else{
+                        match hr(unsafe{cs_set_pin_state_exact(wide(&p).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,PIN_PINNED)}){
+                            Ok(0)=>report.succeeded=report.succeeded.saturating_add(1),
+                            Ok(_)=>report.already_ok=report.already_ok.saturating_add(1),
+                            Err(e)=>report.note_error(format!("{}: {e:#}",p.display())),
+                        }
+                    }
+                    continue;
+                }
+                if d.pin==PIN_PINNED&&(d.size==0||d.on_disk>=d.size){
+                    report.already_ok=report.already_ok.saturating_add(1);
+                    continue;
+                }
+                while !window.accepts(|existing|existing!=&p){collect(&mut window,&mut report);}
+                let id=d.identity.clone();
+                let path_job=p.clone();
+                if let Err(e)=window.submit_local(p.clone(),move||{
+                    let st=async_io::change(&path_job,&id,async_io::CacheMode::Pin)?;
+                    Ok(st==0)
+                }){
+                    report.note_error(format!("{}: {e:#}",p.display()));
+                }
+            }
+        }
+    }
+    while !window.is_idle(){collect(&mut window,&mut report);}
+    report.ok=report.failed==0;
+    report
+}
 #[derive(Serialize,Deserialize)]
 struct ResticIdentity{provider:String,reference:crate::restic::Reference}
 fn restic_identity(r:&crate::restic::Reference)->Result<Vec<u8>>{
@@ -669,6 +1187,7 @@ fn wps_identity(i:&WpsIdentity)->Result<Vec<u8>>{
 fn parse_wps(b:&[u8])->Result<WpsIdentity>{WpsIdentity::parsed(b)}
 fn validate_identity(b:&[u8])->Result<()>{
     if b==EXCLUDED_ID{return Ok(())}
+    if parse_resident_hash(b).is_some(){return Ok(())}
     if parse(b).is_ok(){return Ok(())}
     if parse_restic(b).is_ok(){return Ok(())}
     parse_wps(b).map(|_|())
@@ -676,7 +1195,7 @@ fn validate_identity(b:&[u8])->Result<()>{
 pub fn restic_placeholder(p:&Path)->Result<Option<super::ResticInfo>>{
     if !is_placeholder(p){return Ok(None)}
     let d=details(p)?.ok_or_else(||anyhow::anyhow!("placeholder disappeared"))?;
-    if d.identity==EXCLUDED_ID || (directory_marker(&d.identity)&&p.is_dir()){return Ok(None)}
+    if d.identity==EXCLUDED_ID || parse_resident_hash(&d.identity).is_some() || (directory_marker(&d.identity)&&p.is_dir()){return Ok(None)}
     let reference=parse_restic(&d.identity)?;
     let clean=d.pin!=3&&d.state==1&&d.size==reference.size;
     Ok(Some(super::ResticInfo{reference,clean,pinned:d.pin,on_disk:d.on_disk}))
@@ -780,7 +1299,7 @@ pub fn placeholder(p:&Path)->Result<Option<Entry>>{placeholder_at(p,"")}
 pub fn wps_identity_at(p:&Path)->Result<Option<WpsIdentity>>{
     if !is_placeholder(p){return Ok(None);}
     let Some(d)=details(p)? else{return Ok(None);};
-    if d.pin==3||d.identity==EXCLUDED_ID||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
+    if d.pin==3||d.identity==EXCLUDED_ID||parse_resident_hash(&d.identity).is_some()||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
     Ok(match parse_wps(&d.identity){Ok(id)=>Some(id),Err(_)=>None})
 }
 /// Return the WPS identity of a clean placeholder. Dirty placeholders (including
@@ -791,7 +1310,7 @@ pub fn wps_identity_at(p:&Path)->Result<Option<WpsIdentity>>{
 pub fn wps_placeholder_at(p:&Path,name:&str)->Result<Option<WpsIdentity>>{
     if !is_placeholder(p){return Ok(None);}
     let Some(d)=details(p)? else{return Ok(None);};
-    if d.pin==3||d.identity==EXCLUDED_ID||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
+    if d.pin==3||d.identity==EXCLUDED_ID||parse_resident_hash(&d.identity).is_some()||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
     let Ok(id)=parse_wps(&d.identity) else{return Ok(None);};
     let clean=d.size==id.size&&(d.state==1||d.state==2&&!name.is_empty()&&name!=id.path);
     Ok(clean.then_some(id))
@@ -799,7 +1318,7 @@ pub fn wps_placeholder_at(p:&Path,name:&str)->Result<Option<WpsIdentity>>{
 pub fn placeholder_at(p:&Path,name:&str)->Result<Option<Entry>>{
     if !is_placeholder(p){return Ok(None);}
     if let Some(d)=details(p)?{
-        if d.pin==3||d.identity==EXCLUDED_ID||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
+        if d.pin==3||d.identity==EXCLUDED_ID||parse_resident_hash(&d.identity).is_some()||(directory_marker(&d.identity)&&p.is_dir()){return Ok(None);}
         if let Ok(id)=parse(&d.identity){
             // Renaming may clear the in-sync bit without changing any data.
             // Only reuse that identity for a namespace change of the same length.
@@ -1124,6 +1643,22 @@ pub(crate) fn provider_search_maintenance(ptr:*mut c_void){
     };
     crate::sync_protocol::emit_provider_notice("cloudsync","search-readiness-v1",&serde_json::json!({"state":status}));
 }
+pub(crate) fn provider_explorer_health(ptr:*mut c_void,force:bool){
+    let mut outcome=-1i32;
+    let mut detail_hr=0i32;
+    if unsafe{cs_provider_explorer_health(ptr,i32::from(force),&mut outcome,&mut detail_hr)}!=0{return;}
+    match outcome{
+        0=>crate::sync_protocol::emit_provider_notice("cloudsync","shell-icons-health-v1",&serde_json::json!({"state":"healthy"})),
+        1=>{
+            eprintln!("CloudSync: automatically repaired Explorer sync root status icon registration (mask=0x{:x})",detail_hr as u32);
+            crate::sync_protocol::emit_provider_notice("cloudsync","shell-icons-health-v1",&serde_json::json!({"state":"repaired","mask":detail_hr as u32}));
+        }
+        2=>crate::sync_protocol::emit_provider_notice("cloudsync","shell-icons-health-v1",&serde_json::json!({"state":"needs_elevated_repair","hresult":format!("0x{:08X}",detail_hr as u32)})),
+        3=>crate::sync_protocol::emit_provider_notice("cloudsync","shell-icons-health-v1",&serde_json::json!({"state":"provider_disconnected","hresult":format!("0x{:08X}",detail_hr as u32)})),
+        4=>crate::sync_protocol::emit_provider_notice("cloudsync","shell-icons-health-v1",&serde_json::json!({"state":"repair_failed","hresult":format!("0x{:08X}",detail_hr as u32)})),
+        _=>{}
+    }
+}
 pub struct Provider{ptr:*mut c_void,pub(crate) directories:DirectoryFeedback,startup_feedback:std::cell::Cell<bool>,_net:Option<Box<Network>>,_machine_witness:Option<MachineWitness>}
 impl Provider{
     pub fn start(root:&Path,endpoint:String,token:String)->Result<Self>{
@@ -1147,10 +1682,11 @@ impl Provider{
         }
         connection_checkpoint("ready");
         provider_search_maintenance(ptr);
+        provider_explorer_health(ptr,true);
         Ok(Self{ptr,directories:Default::default(),startup_feedback:std::cell::Cell::new(true),_net:Some(net),_machine_witness:machine_witness})
     }
-    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);}
-    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);}
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
+    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
@@ -1181,16 +1717,18 @@ impl Provider{
             if !exclude&&attrs&(SPECIAL_ATTRS|0x80000|0x100000)==0{return Ok(());}
             let identity=if is_placeholder(path){
                 let d=details(path)?.context("placeholder changed")?;
-                if d.identity!=EXCLUDED_ID && !(m.is_dir() && directory_marker(&d.identity)){
+                let is_resident=parse_resident_hash(&d.identity).is_some();
+                if d.identity!=EXCLUDED_ID && !is_resident && !(m.is_dir() && directory_marker(&d.identity)){
                     let id=parse(&d.identity)?;
                     if self.startup_feedback.get()&&!exclude&&d.pin!=PIN_EXCLUDED&&d.state==1&&id.path==name&&id.entry.size==d.size{
                         let remote=crate::clientdb::entry(&db.db,1,&name)?;
                         if remote.same(&id.entry)&&remote.object_id==id.entry.object_id{refresh_verified_item(path);}
                     }
                 }
-                if !exclude&&(d.pin==3||d.identity==EXCLUDED_ID)&&!m.is_dir(){crate::clientdb::queue_remark(db,&name)?;}
-                if !exclude&&d.pin==2&&!m.is_dir()&&d.identity!=EXCLUDED_ID&&d.on_disk>0{crate::clientdb::queue_cache(db,&name)?;}
+                if !exclude&&(d.pin==3||d.identity==EXCLUDED_ID)&&!m.is_dir()&&!is_resident{crate::clientdb::queue_remark(db,&name)?;}
+                if !exclude&&d.pin==2&&!m.is_dir()&&d.identity!=EXCLUDED_ID&&!is_resident&&d.on_disk>0{crate::clientdb::queue_cache(db,&name)?;}
                 if !exclude&&d.pin!=3&&d.identity!=EXCLUDED_ID&&d.pin!=1&&d.pin!=2{return Ok(());}
+                if is_resident&&!exclude&&d.pin!=3{return Ok(());}
                 d.identity
             }else{
                 if !exclude||attrs&SPECIAL_ATTRS!=0{return Ok(());}
@@ -1254,7 +1792,7 @@ impl Provider{
                 let p=w.path(&name)?;
                 if !is_placeholder(&p){d::finish_cache(db,&name)?;continue;}
                 let Some(local)=details(&p)? else{d::finish_cache(db,&name)?;continue;};
-                if local.pin!=2||local.identity==EXCLUDED_ID||local.on_disk==0||(directory_marker(&local.identity)&&p.is_dir()){d::finish_cache(db,&name)?;continue;}
+                if local.pin!=2||local.identity==EXCLUDED_ID||parse_resident_hash(&local.identity).is_some()||local.on_disk==0||(directory_marker(&local.identity)&&p.is_dir()){d::finish_cache(db,&name)?;continue;}
                 let id=parse(&local.identity)?;
                 let remote=d::entry(&db.db,1,&name)?;
                 if local.state!=1||!remote.same(&id.entry)||remote.object_id!=id.entry.object_id{
@@ -1367,12 +1905,14 @@ impl Provider{
         let target=root.join(p);let b=identity(p,e)?;
         if is_placeholder(&target){
             if let Some(d)=details(&target)?{
-                let existing=parse(&d.identity)?;
-                if d.size==e.size&&existing.entry.same(e)&&d.state!=0{
-                    if d.state==1&&d.identity==b{refresh_verified_item(&target);return Ok(());}
-                    if d.state==1||existing.path!=p{
-                        ensure!(hr(unsafe{cs_reidentify(wide(&target).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,b.as_ptr(),b.len() as u32,e.size)})?==0,"placeholder changed before identity update");
-                        return Ok(());
+                if parse_resident_hash(&d.identity).is_none(){
+                    let existing=parse(&d.identity)?;
+                    if d.size==e.size&&existing.entry.same(e)&&d.state!=0{
+                        if d.state==1&&d.identity==b{refresh_verified_item(&target);return Ok(());}
+                        if d.state==1||existing.path!=p{
+                            ensure!(hr(unsafe{cs_reidentify(wide(&target).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,b.as_ptr(),b.len() as u32,e.size)})?==0,"placeholder changed before identity update");
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1446,11 +1986,10 @@ fn walk_cloud_tree(root:&Path,hydrate:bool,revert:bool)->Result<()>{
                 if !m.is_dir() {
                     let item = details(&p)?.context("placeholder disappeared")?;
                     validate_identity(&item.identity).context("foreign placeholder identity")?;
-                    if hydrate && (item.pin == 3 || item.identity == EXCLUDED_ID) {
-                        // Exclusion is local-only. A pin request is forbidden
-                        // and a synthetic exclusion identity has no download
-                        // source. Require complete local data and exclusive
-                        // access instead. cs_revert rechecks before conversion.
+                    if hydrate && (item.pin == 3 || item.identity == EXCLUDED_ID || parse_resident_hash(&item.identity).is_some()) {
+                        // Exclusion and resident-synced placeholders are local-only.
+                        // Require complete local data and exclusive access instead.
+                        // cs_revert rechecks before conversion.
                         check_local = true;
                     } else if hydrate {
                         let status = async_io::change(&p, &item.identity, async_io::CacheMode::Pin)
@@ -1616,10 +2155,11 @@ impl ResticCloud{
         }
         connection_checkpoint("ready");
         provider_search_maintenance(ptr);
+        provider_explorer_health(ptr,true);
         Ok(Self{ptr,directories:Default::default(),_session:Some(context),_machine_witness:machine_witness})
     }
-    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);}
-    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);}
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
+    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
@@ -1674,6 +2214,7 @@ impl ResticCloud{
         let d=if is_placeholder(p){details(p)?}else{None};
         let action=if exclude{1}else if let Some(d)=&d{
             if d.pin==3||d.identity==EXCLUDED_ID||d.pin==1{0}
+            else if parse_resident_hash(&d.identity).is_some(){return Ok(())}
             else if !m.is_dir()&&d.pin==2&&allow_release&&d.state==1&&d.on_disk>0{
                 let r=parse_restic(&d.identity)?;
                 let session=self._session.as_ref().context("repository session unavailable")?.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
@@ -1761,8 +2302,11 @@ fn wps_exclusion_reserved_transaction_only_preserves_hidden_policy(){
 /// Connected reads reuse the agent's client. A standalone detach checks
 /// the existing index once when the first missing range is requested.
 pub struct WpsReadContext {
+    root: std::path::PathBuf,
+    state_dir: Option<std::path::PathBuf>,
     open: Box<dyn Fn()->Result<Arc<WpsClient>> + Send + Sync>,
     client: tokio::sync::OnceCell<Option<Arc<WpsClient>>>,
+    decrypt_errors: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 /// Online-only Cloud Filter projection of WPS cloud files.
 pub struct WpsCloud{ptr:*mut c_void,pub(crate) directories:DirectoryFeedback,_context:Option<Box<WpsReadContext>>,
@@ -1797,17 +2341,20 @@ impl WpsCloud{
         Self::start_with_pause_hydration(root,client,false)
     }
     pub fn start_with_pause_hydration(root:&Path,client:Arc<WpsClient>,reject_initial:bool)->Result<Self>{
-        Self::connect_reader(root,move||Ok(client.clone()),reject_initial)
+        Self::start_with_pause_hydration_and_state(root,client,reject_initial,None)
+    }
+    pub fn start_with_pause_hydration_and_state(root:&Path,client:Arc<WpsClient>,reject_initial:bool,state_dir:Option<std::path::PathBuf>)->Result<Self>{
+        Self::connect_reader(root,move||Ok(client.clone()),reject_initial,state_dir)
     }
     /// Fully resident files can be detached offline. Only the first fetch
     /// needs to open the client and qualify the original account and scope.
     pub(crate) fn start_for_detach(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static)->Result<Self>{
-        Self::connect_reader(root,open,false)
+        Self::connect_reader(root,open,false,None)
     }
-    fn connect_reader(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static,reject_initial:bool)->Result<Self>{
+    fn connect_reader(root:&Path,open:impl Fn()->Result<Arc<WpsClient>>+Send+Sync+'static,reject_initial:bool,state_dir:Option<std::path::PathBuf>)->Result<Self>{
         validate_cloud_volume(root)?;
         expose_placeholders()?;
-        let mut context=Box::new(WpsReadContext{open:Box::new(open),client:Default::default()});let mut ptr=std::ptr::null_mut();
+        let mut context=Box::new(WpsReadContext{root:root.to_path_buf(),state_dir,open:Box::new(open),client:Default::default(),decrypt_errors:Default::default()});let mut ptr=std::ptr::null_mut();
         connection_checkpoint("owner");
         let (machine_witness,was_owned)=arm_machine_witness(root)?;
         connection_checkpoint("events");
@@ -1826,10 +2373,11 @@ impl WpsCloud{
         (provider.scope,provider.scope_root)=start_selection_scope(root,provider._machine_witness.clone());
         connection_checkpoint("ready");
         provider_search_maintenance(ptr);
+        provider_explorer_health(ptr,true);
         Ok(provider)
     }
-    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);}
-    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);}
+    pub fn status(&self,status:i32){let _=unsafe{cs_provider_status(self.ptr,status)};provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
+    pub(crate) fn maintain_search_index(&self){provider_search_maintenance(self.ptr);provider_explorer_health(self.ptr,false);}
     /// Applies only to new Cloud Filter hydrate requests, never local resident bytes.
     pub fn set_pause_hydration_reject(&self,reject:bool)->Result<()>{
         hr(unsafe{cs_set_pause_hydration_reject(self.ptr,i32::from(reject))})?;Ok(())
@@ -1842,6 +2390,9 @@ impl WpsCloud{
         }else{
             outside.refresh(&w.root,prefixes);
         }
+    }
+    pub(crate) fn force_refresh_exclusions(&self){
+        self.refresh_exclusions.set(true);
     }
     pub(crate) fn finish_scope_moves(&self,w:&crate::model::Workspace,entries:&crate::model::Entries){
         self.outside_scope.borrow_mut().finish_moves(w,entries);
@@ -1911,6 +2462,14 @@ impl WpsCloud{
                         // Continue traversal so descendant pin changes still run.
                         if (d.pin==PIN_EXCLUDED)==exclude{refresh_badge(path,exclude);continue;}
                         hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,i32::from(exclude))})
+                    }else if parse_resident_hash(&d.identity).is_some() {
+                        if exclude{
+                            if d.pin==PIN_EXCLUDED{refresh_badge(path,true);continue;}
+                            hr(unsafe{cs_exclusion_pin(wide(path).as_ptr(),d.identity.as_ptr(),d.identity.len() as u32,1)})
+                        }else{
+                            if d.pin!=PIN_EXCLUDED{continue;}
+                            async_io::apply_policy(path,&d.identity,0)
+                        }
                     }else if parse_wps(&d.identity).is_ok(){
                         let before=if epoch.is_some()&&selection_scope::scope_path_valid(&w.root,path)&&!meta.is_dir(){
                             split_file_identity(path)
@@ -2095,22 +2654,65 @@ extern "C" fn wps_read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:
             // The callback owns at most 4 MiB. Divide only a substantial read and
             // verify the placeholder revision on both sides of the whole window.
             let workers=client.transfer_threads(identity.size);
-            let ordinary=||client.read_range_observed(identity.group_id,identity.file_id,start,len as usize,
+            let path_is_transformed=client.resolve_transform_for_path(&identity.path).map(|e|{
+                e.encrypt || (e.compress!=wps365_sdk::transform::CompressModeV2::Off && !wps365_sdk::transform::is_high_entropy_extension(&identity.path))
+            }).unwrap_or(true);
+            let local_path=context.root.join(identity.path.replace('/',"\\"));
+            let err_key=identity.path.to_lowercase();
+            let ordinary=||client.read_range_observed_for_path(identity.group_id,identity.file_id,&identity.path,start,len as usize,
                 Some(identity.size),|received|progress.received(start,received));
-            let bytes=if workers>1 && len>=512*1024 {
-                let mut output=Vec::with_capacity(len as usize);
-                let session=client.range_session(identity.group_id,identity.file_id,identity.size)?;
-                match crate::transfer::ordered_async_ranges(start,u64::from(len),workers,
-                    |at,n| crate::wps::sync::range_part(&session,at,n,move |received|progress.received(at,received)),
-                    |part|{output.extend_from_slice(part);Ok(())}){
-                    Ok(())=>output,
-                    Err(e) if e.is::<wps365_sdk::client::RangeIgnored>()=>ordinary()?,
-                    Err(e)=>return Err(e),
+            let read_result=(||->Result<Vec<u8>>{
+                if !path_is_transformed && workers>1 && len>=512*1024 {
+                    let mut output=Vec::with_capacity(len as usize);
+                    let session=client.range_session_for_path(identity.group_id,identity.file_id,&identity.path,identity.size)?;
+                    match crate::transfer::ordered_async_ranges(start,u64::from(len),workers,
+                        |at,n| crate::wps::sync::range_part(&session,at,n,move |received|progress.received(at,received)),
+                        |part|{output.extend_from_slice(part);Ok(())}){
+                        Ok(())=>Ok(output),
+                        Err(e) if e.is::<wps365_sdk::client::RangeIgnored>()=>ordinary(),
+                        Err(e)=>Err(e),
+                    }
+                }else{ordinary()}
+            })();
+            let bytes=match read_result{
+                Ok(b)=>b,
+                Err(err)=>{
+                    if let Some(kind)=crate::storage_transforms::classify_decrypt_failure(&err){
+                        if let Ok(mut set)=context.decrypt_errors.lock(){set.insert(err_key);}
+                        crate::storage_transforms::report_decrypt_error(Some(&local_path),&identity.path,kind,true);
+                    }
+                    return Err(err);
                 }
-            }else{ordinary()?};
+            };
+            if !path_is_transformed && start==0 && identity.size>=wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64{
+                match wps365_sdk::transform::probe_self_describing_header(&bytes){
+                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt=>{
+                        let has_key=client.transform_policy().is_some_and(|p|p.has_crypt_key());
+                        if has_key{
+                            if let Some(sd)=&context.state_dir{
+                                let _=crate::storage_transforms::DiscoveredCodecs::record(sd,&identity.path,"crypt");
+                            }
+                            anyhow::bail!("encrypted WPS file {} queued for decryption materialization",identity.path);
+                        }
+                        if let Ok(mut set)=context.decrypt_errors.lock(){set.insert(err_key);}
+                        crate::storage_transforms::report_decrypt_error(Some(&local_path),&identity.path,crate::storage_transforms::DecryptFailureKind::MissingKey,true);
+                        anyhow::bail!("encrypted WPS file {} requires decryption key",identity.path);
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::CsComp(hdr)=>{
+                        if let Some(sd)=&context.state_dir{
+                            let _=crate::storage_transforms::DiscoveredCodecs::record(sd,&identity.path,hdr.codec_tag());
+                        }
+                        anyhow::bail!("self-describing compressed WPS file {} ({}) must be materialized before reading",identity.path,hdr.codec_tag());
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::Plain=>{}
+                }
+            }
             verify_revision()?;
             ensure!(bytes.len()==len as usize,"WPS range length mismatch");
             unsafe{std::slice::from_raw_parts_mut(data,len as usize)}.copy_from_slice(&bytes);
+            if context.decrypt_errors.lock().ok().is_some_and(|mut set|set.remove(&err_key)){
+                crate::storage_transforms::clear_decrypt_error(Some(&local_path));
+            }
             Ok(())
         })
     });
@@ -2219,6 +2821,359 @@ mod pin_reconcile_tests{
         // Clean up CFAPI registration before tempdir drop.
         provider.disconnect()?;
         drop(provider);
+        revert_tree(&root, false)?;
+        ensure_plain_tree(&root)?;
+        unregister(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn explorer_icon_registration_auto_repairs_when_shell_sync_root_vanishes() -> Result<()> {
+        extern "C" {
+            fn cs_shell_unregister(root: *const u16) -> i32;
+        }
+        expose_placeholders()?;
+        let fixture = sync_root_tempdir("cs-icon-repair-")?;
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root)?;
+        let mut provider = Provider::start(&root, "http://127.0.0.1:1".into(), "fixture-token-1234".into())?;
+
+        let before = shell_query_sync_root(&root)?;
+        assert!(before.registry_present && before.by_id_found && before.by_folder_found, "initial sync root should be Shell-registered: {before:?}");
+        assert!(before.cf_owned, "cf_owned must be true initially: {before:?}");
+        assert!(before.icon_resource_valid, "icon_resource_valid must be true initially: {before:?}");
+        assert!(before.cf_provider_status.is_some(), "cf_provider_status must be readable initially: {before:?}");
+        assert!(!before.shell_fqid.is_empty(), "shell_fqid must be projected initially: {before:?}");
+
+        // Forced manual repair while connected (the explorer-icon-repair RPC path).
+        let (rep_hr, rep_flags) = verify_and_repair_explorer_sync_root(&root, true);
+        assert_eq!(rep_hr, 0, "forced repair while connected failed: 0x{:08X}", rep_hr as u32);
+        assert_ne!(rep_flags, 0, "forced repair must report repaired flags");
+        let after_force = shell_query_sync_root(&root)?;
+        assert!(after_force.cf_owned && after_force.registry_present && after_force.by_id_found && after_force.by_folder_found && after_force.icon_resource_valid && !after_force.shell_fqid.is_empty(), "after forced repair must stay healthy: {after_force:?}");
+
+        // Subsequent forced health check must report healthy (0).
+        let mut outcome = -1i32;
+        let mut detail = 0i32;
+        assert_eq!(unsafe { cs_provider_explorer_health(provider.ptr, 1, &mut outcome, &mut detail) }, 0);
+        assert_eq!(outcome, 0, "expected healthy (0) while connected, got outcome={outcome} detail=0x{:08X}", detail as u32);
+
+        // Windows refuses StorageProviderSyncRootManager::Unregister while connected (0x8007017C).
+        // Disconnect first, simulate vanished Shell registration, then verify reconnect auto-repairs it.
+        provider.disconnect()?;
+        drop(provider);
+        let unreg_hr = unsafe { cs_shell_unregister(wide(&root).as_ptr()) };
+        assert_eq!(unreg_hr, 0, "expected cs_shell_unregister after disconnect to succeed, got 0x{:08X}", unreg_hr as u32);
+        // Windows 11 StorageProviderSyncRootManager::Unregister also removes CFAPI ownership once disconnected.
+        let broken = shell_query_sync_root(&root)?;
+        assert!(!broken.registry_present && !broken.by_id_found, "shell registration should be absent before reconnect repair: {broken:?}");
+
+        let mut provider2 = Provider::start(&root, "http://127.0.0.1:1".into(), "fixture-token-1234".into())?;
+        let after = shell_query_sync_root(&root)?;
+        assert!(after.registry_present && after.by_id_found && after.by_folder_found, "reconnect must restore full Shell registration: {after:?}");
+        assert!(after.cf_owned, "cf_owned must be true after reconnect: {after:?}");
+        assert!(after.icon_resource_valid, "icon_resource_valid must be true after reconnect: {after:?}");
+        assert!(after.cf_provider_status.is_some(), "cf_provider_status must be readable after reconnect: {after:?}");
+        assert!(!after.shell_fqid.is_empty(), "shell_fqid must be projected after reconnect: {after:?}");
+
+        provider2.disconnect()?;
+        drop(provider2);
+        revert_tree(&root, false)?;
+        ensure_plain_tree(&root)?;
+        unregister(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn resident_synced_placeholder_lifecycle_badges_dehydration_and_revert() -> Result<()> {
+        expose_placeholders()?;
+        let fixture = sync_root_tempdir("cs-resident-life-")?;
+        let root = fixture.path().join("root");
+        let dir = root.join("Team").join("Compressed");
+        std::fs::create_dir_all(&dir)?;
+        let zstd_file = dir.join("BaseGrowth.vue");
+        let pdf_file = dir.join("diagram.pdf");
+        let zstd_bytes = b"<template><div>hello cloudsync resident zstd</div></template>\n";
+        let pdf_bytes = b"%PDF-1.4\nsynthetic high-entropy skipped file payload\n";
+        std::fs::write(&zstd_file, zstd_bytes)?;
+        std::fs::write(&pdf_file, pdf_bytes)?;
+
+        let mut provider = Provider::start(&root, "http://127.0.0.1:1".into(), "fixture-token-1234".into())?;
+
+        // Build exact Entry metadata for both files.
+        let make_entry = |p: &Path, bytes: &[u8]| -> Result<Entry> {
+            let m = std::fs::symlink_metadata(p)?;
+            let modified = m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+            Ok(Entry {
+                kind: "file".into(),
+                hash: crate::model::digest(bytes),
+                size: bytes.len() as u64,
+                modified,
+                file_key: file_id(p)?,
+                ..Entry::default()
+            })
+        };
+        let zstd_entry = make_entry(&zstd_file, zstd_bytes)?;
+        let pdf_entry = make_entry(&pdf_file, pdf_bytes)?;
+
+        // Before marking: plain files inside a SyncRoot MUST report pending.
+        assert!(probe_pending_status(&zstd_file, false).is_pending(), "plain file must probe pending");
+        assert!(probe_pending_status(&pdf_file, false).is_pending(), "plain pdf must probe pending");
+
+        // Mark both as resident synced placeholders.
+        assert!(mark_resident_synced(&zstd_file, &zstd_entry)?);
+        assert!(mark_resident_synced(&pdf_file, &pdf_entry)?);
+        assert!(is_resident_placeholder(&zstd_file));
+        assert!(is_resident_placeholder(&pdf_file));
+        assert_eq!(resident_placeholder_clean_hash(&zstd_file, zstd_entry.size)?.as_deref(), Some(zstd_entry.hash.as_str()));
+        assert_eq!(details(&zstd_file)?.unwrap().state, 1, "resident placeholder must be CF_IN_SYNC_STATE_IN_SYNC");
+        let initial_d = details(&zstd_file)?.unwrap();
+        assert!(initial_d.identity.starts_with(RESIDENT_SYNCED_PREFIX_V2), "new resident placeholder must use CloudSync.Resident.v2:");
+        assert_eq!(initial_d.pin, PIN_UNSPECIFIED, "resident placeholder must NOT auto-pin to Always keep on this device");
+        assert_eq!(details(&pdf_file)?.unwrap().pin, PIN_UNSPECIFIED, "skipped pdf resident placeholder must NOT auto-pin");
+        assert!(!probe_pending_status(&zstd_file, false).is_pending(), "resident synced file must not probe pending");
+        assert!(!probe_pending_status(&pdf_file, false).is_pending(), "skipped pdf resident file must not probe pending");
+
+        // Apply [><] compress badge to zstd file and assert it STAYS in-sync (no blue arrows!).
+        let _ = shell_processor_badges(&zstd_file, crate::storage_transforms::BADGE_COMPRESS)?;
+        assert_eq!(details(&zstd_file)?.unwrap().state, 1, "badge update must preserve CF_IN_SYNC_STATE_IN_SYNC");
+        assert!(!probe_pending_status(&zstd_file, false).is_pending(), "badged zstd file must remain non-pending");
+
+        // Simulate user clicking "Free up space" (PIN_UNPINNED): reconcile_pin_states
+        // must refuse dehydration, keep bytes 100% intact, and reset pin to PIN_UNSPECIFIED (not PIN_PINNED)!
+        let d = details(&zstd_file)?.unwrap();
+        let unpin_hr = unsafe { cs_repin_resident(wide(&zstd_file).as_ptr(), d.identity.as_ptr(), d.identity.len() as u32) };
+        assert_eq!(unpin_hr, 0);
+        assert_eq!(std::fs::read(&zstd_file)?, zstd_bytes);
+        let set_pin_hr = unsafe { cs_set_pin_state_exact(wide(&zstd_file).as_ptr(), d.identity.as_ptr(), d.identity.len() as u32, PIN_UNPINNED) };
+        assert_eq!(set_pin_hr, 0);
+        let stats = reconcile_pin_states(&root)?;
+        assert_eq!(stats.dehydrated, 0, "resident placeholder must never dehydrate");
+        assert_eq!(details(&zstd_file)?.unwrap().pin, PIN_UNSPECIFIED, "reconcile_pin_states must reset unpinned resident file to PIN_UNSPECIFIED");
+        assert_eq!(std::fs::read(&zstd_file)?, zstd_bytes);
+
+        // Explicit user PIN_PINNED on a v2 resident file must be preserved across mark_resident_synced & reconcile_pin_states!
+        let pin_hr = unsafe { cs_set_pin_state_exact(wide(&zstd_file).as_ptr(), d.identity.as_ptr(), d.identity.len() as u32, PIN_PINNED) };
+        assert_eq!(pin_hr, 0);
+        assert!(mark_resident_synced(&zstd_file, &zstd_entry)?);
+        let _ = reconcile_pin_states(&root)?;
+        assert_eq!(details(&zstd_file)?.unwrap().pin, PIN_PINNED, "explicit user PIN_PINNED on v2 resident file must be preserved");
+        // Reset back to UNSPECIFIED for the rest of the test.
+        let _ = unsafe { cs_set_pin_state_exact(wide(&zstd_file).as_ptr(), d.identity.as_ptr(), d.identity.len() as u32, PIN_UNSPECIFIED) };
+
+        // Simulate a legacy v1 auto-pinned resident placeholder and verify reconcile_pin_states migrates it to v2 + PIN_UNSPECIFIED!
+        let mut legacy_v1 = Vec::with_capacity(RESIDENT_SYNCED_PREFIX_V1.len() + 64);
+        legacy_v1.extend_from_slice(RESIDENT_SYNCED_PREFIX_V1);
+        legacy_v1.extend_from_slice(pdf_entry.hash.as_bytes());
+        let pdf_d = details(&pdf_file)?.unwrap();
+        assert_eq!(unsafe { cs_reidentify(wide(&pdf_file).as_ptr(), pdf_d.identity.as_ptr(), pdf_d.identity.len() as u32, legacy_v1.as_ptr(), legacy_v1.len() as u32, pdf_entry.size) }, 0);
+        assert_eq!(unsafe { cs_set_pin_state_exact(wide(&pdf_file).as_ptr(), legacy_v1.as_ptr(), legacy_v1.len() as u32, PIN_PINNED) }, 0);
+        let _ = reconcile_pin_states(&root)?;
+        let migrated = details(&pdf_file)?.unwrap();
+        assert!(migrated.identity.starts_with(RESIDENT_SYNCED_PREFIX_V2), "legacy v1 resident file must migrate to v2");
+        assert_eq!(migrated.pin, PIN_UNSPECIFIED, "legacy v1 auto-pinned resident file must relax to PIN_UNSPECIFIED");
+
+        // Local edit flips IN_SYNC -> NOT_IN_SYNC and clears clean hash cache.
+        let edited = b"<template><div>edited locally</div></template>\n";
+        std::fs::write(&zstd_file, edited)?;
+        assert!(resident_placeholder_clean_hash(&zstd_file, edited.len() as u64)?.is_none(), "edited resident placeholder must not return stale hash");
+        let edited_entry = make_entry(&zstd_file, edited)?;
+        assert!(mark_resident_synced(&zstd_file, &edited_entry)?);
+        assert_eq!(resident_placeholder_clean_hash(&zstd_file, edited_entry.size)?.as_deref(), Some(edited_entry.hash.as_str()));
+
+        // revert_resident_exact preserves exact bytes, file_key, and mtime!
+        let before_rev = make_entry(&pdf_file, pdf_bytes)?;
+        assert!(revert_resident_exact(&pdf_file, &before_rev)?);
+        assert!(!is_placeholder(&pdf_file));
+        let after_rev = make_entry(&pdf_file, pdf_bytes)?;
+        assert_eq!(after_rev.file_key, before_rev.file_key);
+        assert_eq!(after_rev.modified, before_rev.modified);
+        assert_eq!(std::fs::read(&pdf_file)?, pdf_bytes);
+
+        // Detach cleanly reverts remaining resident placeholder back to plain file.
+        provider.disconnect()?;
+        drop(provider);
+        hydrate_tree(&root)?;
+        revert_tree(&root, false)?;
+        ensure_plain_tree(&root)?;
+        unregister(&root)?;
+        assert_eq!(std::fs::read(&zstd_file)?, edited);
+        assert_eq!(std::fs::read(&pdf_file)?, pdf_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn resident_exclusion_outside_scope_and_pending_audit_auto_heal() -> Result<()> {
+        expose_placeholders()?;
+        let fixture = sync_root_tempdir("cs-pending-audit-")?;
+        let root = fixture.path().join("root");
+        let team = root.join("Team");
+        let sub = team.join("Sub");
+        std::fs::create_dir_all(&sub)?;
+        let clean_file = sub.join("synced.vue");
+        let dirty_file = sub.join("dirty.vue");
+        let excluded_file = sub.join("excluded.txt");
+        let clean_bytes = b"<template>synced</template>\n";
+        let dirty_bytes = b"<template>dirty local edit</template>\n";
+        let excluded_bytes = b"excluded content";
+        std::fs::write(&clean_file, clean_bytes)?;
+        std::fs::write(&dirty_file, dirty_bytes)?;
+        std::fs::write(&excluded_file, excluded_bytes)?;
+
+        let mut provider = Provider::start(&root, "http://127.0.0.1:1".into(), "fixture-token-1234".into())?;
+
+        // Build baseline entry for clean_file only (dirty_file is untracked!).
+        let clean_meta = std::fs::symlink_metadata(&clean_file)?;
+        let clean_entry = Entry {
+            kind: "file".into(),
+            hash: crate::model::digest(clean_bytes),
+            size: clean_bytes.len() as u64,
+            modified: clean_meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64,
+            file_key: file_id(&clean_file)?,
+            ..Entry::default()
+        };
+
+        // Mark excluded_file as resident synced with a [><] badge, then exclude it via audit!
+        let ex_meta = std::fs::symlink_metadata(&excluded_file)?;
+        let ex_entry = Entry {
+            kind: "file".into(),
+            hash: crate::model::digest(excluded_bytes),
+            size: excluded_bytes.len() as u64,
+            modified: ex_meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64,
+            file_key: file_id(&excluded_file)?,
+            ..Entry::default()
+        };
+        assert!(mark_resident_synced(&excluded_file, &ex_entry)?);
+        let _ = shell_processor_badges(&excluded_file, crate::storage_transforms::BADGE_COMPRESS)?;
+
+        // Audit with rules excluding excluded.txt:
+        // - clean_file is plain but matches baseline -> healed to resident in-sync placeholder!
+        // - dirty_file is untracked -> NOT marked in-sync, needs_resync == true!
+        // - excluded_file -> processor badge stripped!
+        let rules = crate::exclusions::Rules::parse("Team/Sub/excluded.txt\n")?;
+        let mut sched = crate::cloud::PendingAuditScheduler::new();
+        // Force pending check directly on sub and assert audit detects it unconditionally.
+        assert!(probe_pending_status(&sub, false).is_pending());
+        let outcome = audit_pending_generic(
+            "test",
+            &root,
+            &rules,
+            &mut sched,
+            true,
+            |rel| (rel == "Team/Sub/synced.vue").then(|| clean_entry.clone()),
+            |_| crate::storage_transforms::BADGE_COMPRESS,
+            |_| 0,
+            |name, path, key| provider.directories.force_settle(name, path, key),
+        );
+        assert!(outcome.pending_detected, "audit must detect pending child subtree");
+        assert!(outcome.healed_files >= 1, "clean baseline file must be healed to resident placeholder");
+        assert!(is_resident_placeholder(&clean_file), "clean baseline file must be a resident placeholder after audit");
+        assert!(outcome.needs_resync, "untracked dirty file must set needs_resync");
+        assert!(!is_resident_placeholder(&dirty_file), "dirty file must NEVER be marked in-sync");
+
+        // Verify kernel-excluded resident placeholder rejects processor badge updates.
+        let d = details(&excluded_file)?.unwrap();
+        assert_eq!(unsafe { cs_exclusion_pin(wide(&excluded_file).as_ptr(), d.identity.as_ptr(), d.identity.len() as u32, 1) }, 0);
+        assert_eq!(details(&excluded_file)?.unwrap().pin, PIN_EXCLUDED);
+        let _ = shell_processor_badges(&excluded_file, crate::storage_transforms::BADGE_COMPRESS)?;
+        let props = shell_read_item_properties(&excluded_file)?;
+        assert!(!props.custom_states.iter().any(|s| s.id == 9012), "excluded placeholder must never receive compress badge 9012");
+
+        // Moving a resident placeholder outside selected scope converts it cleanly to CloudSync.Excluded.
+        let outside_file = root.join("outside-resident.vue");
+        std::fs::write(&outside_file, clean_bytes)?;
+        let out_meta = std::fs::symlink_metadata(&outside_file)?;
+        let out_entry = Entry {
+            kind: "file".into(),
+            hash: crate::model::digest(clean_bytes),
+            size: clean_bytes.len() as u64,
+            modified: out_meta.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64,
+            file_key: file_id(&outside_file)?,
+            ..Entry::default()
+        };
+        assert!(mark_resident_synced(&outside_file, &out_entry)?);
+        let (vol, fid) = conflict_fid(&out_entry.file_key)?;
+        let out_hr = unsafe { cs_mark_local_outside(wide(&root).as_ptr(), wide(&outside_file).as_ptr(), vol, fid) };
+        assert_eq!(out_hr, 0, "cs_mark_local_outside must accept resident placeholder, got 0x{:08X}", out_hr as u32);
+        let out_d = details(&outside_file)?.unwrap();
+        assert_eq!(out_d.identity, EXCLUDED_ID);
+        assert_eq!(out_d.pin, PIN_EXCLUDED);
+
+        // Clean up CFAPI registration.
+        provider.disconnect()?;
+        drop(provider);
+        revert_tree(&root, false)?;
+        ensure_plain_tree(&root)?;
+        unregister(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shell_hydration_batch_free_download_always_keep_and_resident_guard() -> Result<()> {
+        expose_placeholders()?;
+        let fixture = sync_root_tempdir("cs-hydration-batch-")?;
+        let root = fixture.path().join("root");
+        let sub = root.join("Docs");
+        std::fs::create_dir_all(&sub)?;
+        let resident_file = sub.join("compressed.vue");
+        let resident_bytes = b"<template>resident only</template>\n";
+        std::fs::write(&resident_file, resident_bytes)?;
+        let plain_file = sub.join("plain.txt");
+        std::fs::write(&plain_file, b"plain unsynced")?;
+
+        let mut provider = Provider::start(&root, "http://127.0.0.1:1".into(), "fixture-token-1234".into())?;
+        let rm = std::fs::symlink_metadata(&resident_file)?;
+        let r_entry = Entry {
+            kind: "file".into(),
+            hash: crate::model::digest(resident_bytes),
+            size: resident_bytes.len() as u64,
+            modified: rm.modified()?.duration_since(UNIX_EPOCH)?.as_nanos() as u64,
+            file_key: file_id(&resident_file)?,
+            ..Entry::default()
+        };
+        assert!(mark_resident_synced(&resident_file, &r_entry)?);
+        assert_eq!(details(&resident_file)?.unwrap().pin, PIN_UNSPECIFIED);
+
+        // Free up space on [resident_file, plain_file]: skips resident + non-placeholder cleanly!
+        let free_rep = apply_shell_hydration_batch(&[resident_file.clone(), plain_file.clone()], ShellHydrationAction::FreeSpace);
+        assert!(free_rep.ok);
+        assert_eq!(free_rep.skipped_resident, 1);
+        assert_eq!(free_rep.skipped_not_placeholder, 1);
+        assert_eq!(std::fs::read(&resident_file)?, resident_bytes);
+
+        // Download to device on resident file: already_ok, pin stays UNSPECIFIED!
+        let dl_rep = apply_shell_hydration_batch(&[resident_file.clone()], ShellHydrationAction::DownloadToDevice);
+        assert!(dl_rep.ok);
+        assert_eq!(dl_rep.already_ok, 1);
+        assert_eq!(details(&resident_file)?.unwrap().pin, PIN_UNSPECIFIED);
+
+        // Always keep on device on resident file: sets PIN_PINNED explicitly!
+        let pin_rep = apply_shell_hydration_batch(&[resident_file.clone()], ShellHydrationAction::AlwaysKeep);
+        assert!(pin_rep.ok);
+        assert_eq!(pin_rep.succeeded, 1);
+        assert_eq!(details(&resident_file)?.unwrap().pin, PIN_PINNED);
+
+        // Calling AlwaysKeep again reports already_ok.
+        let pin_rep2 = apply_shell_hydration_batch(&[resident_file.clone()], ShellHydrationAction::AlwaysKeep);
+        assert!(pin_rep2.ok);
+        assert_eq!(pin_rep2.already_ok, 1);
+
+        // Create a remote-only placeholder file (no bytes on disk) and verify FreeSpace reports already_ok.
+        let remote_id = identity("Docs/remote.bin", &Entry {
+            kind: "file".into(),
+            hash: crate::model::digest(b"hello world"),
+            size: 11,
+            ..Entry::default()
+        })?;
+        assert_eq!(unsafe { cs_create(wide(&sub).as_ptr(), wide(Path::new("remote.bin")).as_ptr(), 11, remote_id.as_ptr(), remote_id.len() as u32) }, 0);
+        let remote_file = sub.join("remote.bin");
+        let rem_free = apply_shell_hydration_batch(&[remote_file.clone()], ShellHydrationAction::FreeSpace);
+        assert!(rem_free.ok);
+        assert_eq!(rem_free.already_ok, 1);
+
+        provider.disconnect()?;
+        drop(provider);
+        let _ = std::fs::remove_file(&remote_file);
         revert_tree(&root, false)?;
         ensure_plain_tree(&root)?;
         unregister(&root)?;

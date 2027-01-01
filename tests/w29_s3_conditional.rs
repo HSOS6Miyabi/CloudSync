@@ -103,19 +103,19 @@ struct InMemoryS3State {
 enum CompleteFault { EmbeddedError200, ConditionalConflict409 }
 
 fn compute_md5_etag(bytes: &[u8]) -> String {
-    use md5::{Digest, Md5};
+    use protocol_digest::{Digest, Md5};
     let mut h = Md5::new();
     h.update(bytes);
-    format!("\"{:x}\"", h.finalize())
+    format!("\"{}\"", ::hex::encode(h.finalize()))
 }
 
 fn compute_multipart_etag(part_etags_hex: &[Vec<u8>]) -> String {
-    use md5::{Digest, Md5};
+    use protocol_digest::{Digest, Md5};
     let mut h = Md5::new();
     for raw_md5 in part_etags_hex {
         h.update(raw_md5);
     }
-    format!("\"{:x}-{}\"", h.finalize(), part_etags_hex.len())
+    format!("\"{}-{}\"", ::hex::encode(h.finalize()), part_etags_hex.len())
 }
 
 fn xml_escape(s: &str) -> String {
@@ -391,7 +391,7 @@ fn start_controlled_s3_server(
                         }
                     }
                     if let Some((k, parts)) = guard.multiparts.remove(uid) {
-                        use md5::{Digest, Md5};
+                        use protocol_digest::{Digest, Md5};
                         let mut combined = Vec::new();
                         let mut raw_md5s = Vec::new();
                         for (_pn, (_pe, pbytes)) in parts {

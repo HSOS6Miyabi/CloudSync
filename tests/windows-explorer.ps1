@@ -6,6 +6,7 @@
     [switch]$AllowControlledDesktop,
     [string]$OutputDirectory = 'dist/explorer-review'
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference = 'Stop'
 $controlled = $AllowControlledDesktop.IsPresent -or ($env:CLOUDSYNC_ALLOW_CONTROLLED_EXPLORER_TEST -eq '1')
 if ($controlled) { $env:CLOUDSYNC_ALLOW_CONTROLLED_EXPLORER_TEST = '1' }
@@ -270,7 +271,7 @@ try {
     Hide-CloudSyncFirstLogon
     $bytes = New-Object byte[] 262144
     (New-Object Random 15).NextBytes($bytes)
-    $expectedRootSha = ([Security.Cryptography.SHA256]::Create().ComputeHash($bytes) | ForEach-Object { $_.ToString('X2') }) -join ''
+    $expectedRootSha = Get-InstallerBlake3 -InputObject $bytes
     foreach ($n in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo') {
         [IO.File]::WriteAllBytes((Join-Path $remote $n),$bytes)
     }
@@ -535,8 +536,8 @@ try {
 
         # 4. Excluded (排除) on the exact same FileId
         $hydratedCheck = [IO.File]::ReadAllBytes($targetPath)
-        $hydratedSha = ([Security.Cryptography.SHA256]::Create().ComputeHash($hydratedCheck) | ForEach-Object { $_.ToString('X2') }) -join ''
-        if ($hydratedSha -cne $expectedRootSha) { throw 'Hydrated target SHA-256 mismatch before exclusion' }
+        $hydratedSha = Get-InstallerBlake3 -InputObject $hydratedCheck
+        if ($hydratedSha -cne $expectedRootSha) { throw 'Hydrated target BLAKE3 mismatch before exclusion' }
         $null = [CloudSyncA3Native]::ReadShellNotifyCounts($true)
         $t0 = [Diagnostics.Stopwatch]::GetTimestamp()
         [IO.File]::WriteAllText((Join-Path $clientState 'exclusions.txt'), ("excluded.cloudsyncdemo`nsub/target.cloudsyncdemo`n"), (New-Object Text.UTF8Encoding $false))
@@ -621,7 +622,7 @@ try {
 
         $finalBytes = New-Object byte[] 131072
         (New-Object Random 77).NextBytes($finalBytes)
-        $expectedTargetFinalSha = ([Security.Cryptography.SHA256]::Create().ComputeHash($finalBytes) | ForEach-Object { $_.ToString('X2') }) -join ''
+        $expectedTargetFinalSha = Get-InstallerBlake3 -InputObject $finalBytes
         $null = [CloudSyncA3Native]::ReadShellNotifyCounts($true)
         $t0 = [Diagnostics.Stopwatch]::GetTimestamp()
         Write-InPlaceBytes $targetPath $finalBytes
@@ -639,8 +640,8 @@ try {
         if ($conflictCopies.Count -lt 1) { throw 'Expected preserved CloudSync-conflict-* directory on server' }
         $preservedTarget = Join-Path $conflictCopies[0].FullName 'sub\target.cloudsyncdemo'
         if (-not (Test-Path -LiteralPath $preservedTarget)) { throw 'Preserved conflict target file missing on server' }
-        $preservedSha = (Get-FileHash -LiteralPath $preservedTarget -Algorithm SHA256).Hash
-        if ($preservedSha -cne $expectedTargetFinalSha) { throw 'Preserved conflict copy SHA-256 mismatch' }
+        $preservedSha = (Get-InstallerBlake3 -Path $preservedTarget)
+        if ($preservedSha -cne $expectedTargetFinalSha) { throw 'Preserved conflict copy BLAKE3 mismatch' }
 
         # Restore remote sub directory so clean reconnect & detach succeed with zero error
         Remove-Item -LiteralPath (Join-Path $peerRoot 'sub') -Force
@@ -703,8 +704,8 @@ try {
         if ($postDetachTargetId.isReparsePoint) { throw 'Reparse point remained on sub\target.cloudsyncdemo after detach' }
         if ([string]$postDetachTargetId.key -cne $baselineFileKey) { throw "Target FileId changed during detach: expected $baselineFileKey, got $($postDetachTargetId.key)" }
 
-        $postTargetSha = (Get-FileHash -LiteralPath (Join-Path $local 'sub\target.cloudsyncdemo') -Algorithm SHA256).Hash
-        if ($postTargetSha -cne $expectedTargetFinalSha) { throw "Post-detach target SHA-256 mismatch: expected $expectedTargetFinalSha, got $postTargetSha" }
+        $postTargetSha = (Get-InstallerBlake3 -Path (Join-Path $local 'sub\target.cloudsyncdemo'))
+        if ($postTargetSha -cne $expectedTargetFinalSha) { throw "Post-detach target BLAKE3 mismatch: expected $expectedTargetFinalSha, got $postTargetSha" }
 
         $fileHashes = [ordered]@{}
         foreach ($rel in 'online.cloudsyncdemo','cached.cloudsyncdemo','pinned.cloudsyncdemo','excluded.cloudsyncdemo','sub\target.cloudsyncdemo','sub\anchor.cloudsyncdemo') {
@@ -712,7 +713,7 @@ try {
             $idObj = [CloudSyncA3Native]::GetFileIdentityJson($fp) | ConvertFrom-Json
             if ($idObj.isReparsePoint) { throw "Reparse point remained on $rel" }
             $fileHashes[$rel] = [ordered]@{
-                sha256 = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash
+                blake3 = (Get-InstallerBlake3 -Path $fp)
                 bytes = (Get-Item -LiteralPath $fp).Length
                 ntfsKey = [string]$idObj.key
                 isReparsePoint = [bool]$idObj.isReparsePoint
@@ -735,7 +736,7 @@ try {
                 strictUnregistration = $unregisteredSyncRoot
             }
             fileHashes = $fileHashes
-            preservedConflictCopySha256 = $preservedSha
+            preservedConflictCopyBlake3 = $preservedSha
         }
         $matrixPath = Join-Path $out 'four-view-status-matrix.json'
         [IO.File]::WriteAllText($matrixPath, ($fourViewMatrixReceipt | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))

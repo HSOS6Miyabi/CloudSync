@@ -89,8 +89,7 @@ impl DirectV2ProjectionProvenanceV1{
         let row=proof.sources().iter().find(|s|s.logical_id==source.logical_id())
             .context("direct projection current source proof absent")?;
         let local=source.digests()?;
-        ensure!(row.bytes==local.bytes&&row.blake3==local.blake3&&row.sha256==local.sha256&&row.md5==local.md5
-            &&row.sha1==local.sha1,"direct projection current source content mismatch");
+        ensure!(row.bytes==local.bytes&&row.blake3==local.blake3,"direct projection current source content mismatch");
         let layout=match proof.layout(){
             CurrentV2ReadOnlyLayoutFact::Pack(p)=>{
                 ensure!(group.layout_kind()=="pack"&&(2..=8).contains(&p.member_count())

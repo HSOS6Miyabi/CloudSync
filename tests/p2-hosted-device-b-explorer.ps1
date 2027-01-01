@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory=$true)][string]$LocalOverridePng,
     [Parameter(Mandatory=$true)][string]$OutputDirectory
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference = 'Stop'
 
 # Future manual disposable x64 Device B only. Do not invoke on the user's
@@ -496,9 +497,9 @@ function Capture-RealExplorerScene([string]$SceneLabel,[string]$BundleSubdir,[bo
             screen_bounds = [ordered]@{ width=$scr.Width; height=$scr.Height }
             window_rect = [ordered]@{ left=$wr.Left; top=$wr.Top; width=$winW; height=$winH }
             window_screenshot = [IO.Path]::GetFileName($winShot)
-            window_screenshot_sha256 = (Get-FileHash -LiteralPath $winShot -Algorithm SHA256).Hash
+            window_screenshot_blake3 = (Get-InstallerBlake3 -Path $winShot)
             desktop_screenshot = [IO.Path]::GetFileName($deskShot)
-            desktop_screenshot_sha256 = (Get-FileHash -LiteralPath $deskShot -Algorithm SHA256).Hash
+            desktop_screenshot_blake3 = (Get-InstallerBlake3 -Path $deskShot)
             uia_observation_available = $uiaObservationAvailable
             uia_visible_items = $uiaItems
             http_telemetry = $finalTel
@@ -530,7 +531,7 @@ $explorerSummary = [ordered]@{
     os_build = $osInfo.BuildNumber
     os_arch = $osInfo.OSArchitecture
     thumbnail_dll_bytes = (Get-Item -LiteralPath $dllPath).Length
-    thumbnail_dll_sha256 = (Get-FileHash -LiteralPath $dllPath -Algorithm SHA256).Hash
+    thumbnail_dll_blake3 = (Get-InstallerBlake3 -Path $dllPath)
     resident_worker_present = $false
     effective_shell_thumbnail_associations = $assocMap
     scenes = @($sceneV1, $sceneV2)

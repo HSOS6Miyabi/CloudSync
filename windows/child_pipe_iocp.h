@@ -152,7 +152,8 @@ private:
             offset_ += count;
         } else if (!lane.status.error) {
             // A throwing consumer invalidates this stream but we still drain
-            // it, so a child with a full stderr pipe can exit naturally.
+            // it, so a child with a full stderr pipe can exit naturally. The
+            // borrowed view expires when the callback returns (wipe/reuse below).
             try { on_data(s, std::string_view(lane.buffer, count)); }
             catch (...) { fail(lane, ERROR_UNHANDLED_EXCEPTION); }
         }
@@ -263,6 +264,8 @@ public:
         auto const& in = lanes_[index(Stream::In)];
         return started_ && !in.pending && !in.status.error && input_.empty();
     }
+    // Same borrowed lifetime as start(): keep input live until write_idle(),
+    // In.done, or cancellation; not merely until this function returns.
     bool write(std::string_view input) noexcept {
         if (!interactive_ || !write_idle() || get(Stream::In).status.done) return false;
         input_ = input;
@@ -286,6 +289,8 @@ public:
     bool poll(DWORD ms, OnData&& on_data) noexcept {
         return pending_ && next(ms, on_data);
     }
+    // Cancellation requests retirement, not completion: pending OVERLAPPED
+    // storage and buffers remain owned by this Pump until packets are drained.
     void begin_cancel() noexcept {
         if (cancelled_) return;
         cancelled_ = true;
@@ -300,6 +305,7 @@ public:
     }
     // Timer-driven owners keep this Pump alive across a pending cancel.
     // Never wait on UI, even if CancelIoEx raced with a queued completion.
+    // A false result requires the owner to keep polling with the Pump alive.
     bool try_cancel_and_drain() noexcept {
         begin_cancel();
         while (pending_) {
@@ -308,6 +314,8 @@ public:
         cancel_and_drain();
         return true;
     }
+    // Blocking final drain for a non-UI owner; timer-driven owners must use
+    // try_cancel_and_drain before destroying the Pump.
     void cancel_and_drain() noexcept {
         begin_cancel();
         while (pending_) next(INFINITE, [](Stream, std::string_view) noexcept {});

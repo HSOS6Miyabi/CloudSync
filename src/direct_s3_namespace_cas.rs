@@ -24,7 +24,6 @@ use opendal::{
 };
 use opendal_http_transport_reqwest::ReqwestTransport;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -56,12 +55,6 @@ pub fn is_strong_etag(s: &str) -> bool {
 
 pub fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
 }
 
 /// Canonicalize and validate a user logical path, rejecting reserved Direct S3
@@ -435,7 +428,6 @@ pub struct VerifiedObjectRef {
     pub ordinal: u32,
     pub object_key: String,
     pub object_digest: String,
-    pub sha256_digest: String,
     pub bytes: u64,
     pub etag: String,
 }
@@ -446,7 +438,6 @@ impl VerifiedObjectRef {
             self.bytes > 0
                 && self.bytes <= MAX_IMMUTABLE_OBJECT_BYTES
                 && is_valid_hex64(&self.object_digest)
-                && is_valid_hex64(&self.sha256_digest)
                 && is_strong_etag(&self.etag)
                 && self.object_key == layout.immutable_object_key(&self.object_digest)?,
             "invalid VerifiedObjectRef for key '{}'",
@@ -477,7 +468,6 @@ pub struct RemoteManifestPayload {
     pub domain_revision: u64,
     pub logical_bytes: u64,
     pub logical_blake3: String,
-    pub logical_sha256: String,
     pub objects: Vec<VerifiedObjectRef>,
     pub metadata: BTreeMap<String, String>,
 }
@@ -504,7 +494,6 @@ impl RemoteManifestPayload {
                 && self.logical_revision > 0
                 && self.logical_bytes > 0
                 && is_valid_hex64(&self.logical_blake3)
-                && is_valid_hex64(&self.logical_sha256)
                 && !self.objects.is_empty(),
             "RemoteManifestPayload identity or bounds invalid"
         );

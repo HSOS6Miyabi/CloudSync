@@ -40,7 +40,7 @@ $env:W29_DIRECT_RECEIPT_OUT    = "path\to\receipt.json"  # 可选，输出完整
 cargo test --test w29_direct_matrix w29_direct_external_storage_universal_matrix -- --ignored --exact --nocapture
 ```
 
-> **注意（DAV HTTP/3）**：若 `storage.json` 配置了 `protocol = "http3"`，运行 `cargo test` 时请同步加上 `--features webdav-http3` 与 `RUSTFLAGS="--cfg reqwest_unstable"`（或通过 `W29_DIRECT_VERIFY_STORAGE_CONFIG` 指定同源 H2 只读校验配置，同时将 `W29_DIRECT_CLOUDSYNC_BIN` 指向 `H3_BIN`）。
+> **注意（DAV HTTP/3）** 若 `storage.json` 配置了 `protocol = "http3"`，请从仓库根目录运行 `cargo test --features webdav-http3`，保留[目标编译参数](../docs/CPU-ACCELERATION-ZH.md)（或通过 `W29_DIRECT_VERIFY_STORAGE_CONFIG` 指定同源 H2 只读校验配置，同时将 `W29_DIRECT_CLOUDSYNC_BIN` 指向 `H3_BIN`）。
 
 ## 3. 各协议传入参数要求（`storage.json`，`cloudsync::remote_store::Config` JSON 格式）
 

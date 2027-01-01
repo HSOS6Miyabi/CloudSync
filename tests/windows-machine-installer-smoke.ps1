@@ -7,16 +7,17 @@ param(
  [Parameter(Mandatory,ParameterSetName='Machine')][switch]$RunDisposableMachine,
  [Parameter(Mandatory,ParameterSetName='Machine')][string]$ExpectedComputerName,
  [Parameter(Mandatory,ParameterSetName='Machine')][string]$Setup,
- [Parameter(Mandatory,ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupSHA256,
+ [Parameter(Mandatory,ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$SetupBLAKE3,
  [Parameter(Mandatory,ParameterSetName='Machine')][string]$EvidenceDirectory,
  [Parameter(ParameterSetName='Machine')][switch]$RequireSigning,
  [Parameter(ParameterSetName='Machine')][ValidateSet('english','chinesesimplified')][string]$Language='english',
  [Parameter(ParameterSetName='Machine')][string]$UpgradeFrom,
- [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromSHA256,
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$UpgradeFromBLAKE3,
  [Parameter(ParameterSetName='Machine')][switch]$CloudFilesLifecycle,
  [Parameter(ParameterSetName='Machine')][string]$CloudFilesController,
- [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$CloudFilesControllerSHA256
+ [Parameter(ParameterSetName='Machine')][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$CloudFilesControllerBLAKE3
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 function Get-UpgradeVersions([string]$OldName,[string]$NewName,[string]$Architecture){
@@ -421,7 +422,13 @@ function Assert-Ordinary([string]$Path,[bool]$Directory){
 }
 function File-Pin([string]$Path){
  if(!(Test-Path -LiteralPath $Path)){return $null};$i=Assert-Ordinary $Path $false
- return [ordered]@{bytes=$i.Length;sha256=(Get-FileHash -LiteralPath $i.FullName -Algorithm SHA256).Hash}
+ return [ordered]@{bytes=$i.Length;blake3=(Get-InstallerBlake3 -Path $i.FullName)}
+}
+function Test-PriorGeneration($Snapshot) {
+ if(!$Snapshot.generationManifest){return $false}
+ $path=Join-Path $install "shell-generations\$($Snapshot.generation)\shell-generation.manifest"
+ # B1 also installs a pinned historical package whose v1 marker predates BLAKE3.
+ return (Get-OwnedGenerationHash $path (Test-LegacyGeneration $path)) -ieq $Snapshot.generation
 }
 function Snapshot {
  $generation=Key-Value $markerKey 'ShellGeneration'
@@ -454,7 +461,7 @@ function Save-Evidence([string]$Name,$Value){
  try{$bytes=[Text.UTF8Encoding]::new($false).GetBytes(($Value|ConvertTo-Json -Depth 12));$f.Write($bytes)}finally{$f.Dispose()}
 }
 function Assert-MaintenanceDenied([string]$stage,$expectedState){
- if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Setup changed before admission test'}
+ if((Get-InstallerBlake3 -Path $setupItem.FullName) -ine $SetupBLAKE3){throw 'Setup changed before admission test'}
  $upgradeLock=[IO.File]::Open((Join-Path $data 'MachineRegistrationV1\admission.lock'),[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::ReadWrite)
  try{
   $upgradeLock.Lock(0,1)
@@ -475,19 +482,19 @@ try{
  foreach($k in $comKeys){if((Key-Present $machine $k) -or (Key-Present $user $k)){$existing=$true}}
  Assert-EntryGate ([bool]$RunDisposableMachine) $ExpectedComputerName $env:COMPUTERNAME $admin $existing (Known-Processes)
  if($CloudFilesLifecycle){
- if(!$CloudFilesController-or!$CloudFilesControllerSHA256){throw 'Pinned native own console controller required before any installation'}
+ if(!$CloudFilesController-or!$CloudFilesControllerBLAKE3){throw 'Pinned native own console controller required before any installation'}
  $controllerItem=Assert-Ordinary $CloudFilesController $false
- if($controllerItem.FullName-ine(Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe')-or(Get-FileHash -LiteralPath $controllerItem.FullName).Hash-ine$CloudFilesControllerSHA256){throw 'Exact own console controller pin differs before installation'}
+ if($controllerItem.FullName-ine(Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe')-or(Get-InstallerBlake3 -Path $controllerItem.FullName)-ine$CloudFilesControllerBLAKE3){throw 'Exact own console controller pin differs before installation'}
 }
 $setupItem=Assert-Ordinary $Setup $false
- if($setupItem.Name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$' -or (Get-FileHash -LiteralPath $setupItem.FullName).Hash -ne $SetupSHA256){throw 'Artifact mismatch'}
+ if($setupItem.Name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$' -or (Get-InstallerBlake3 -Path $setupItem.FullName) -ne $SetupBLAKE3){throw 'Artifact mismatch'}
  $publisher=$null
  if($RequireSigning){$sig=Get-AuthenticodeSignature -LiteralPath $setupItem.FullName;if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate){throw 'Invalid setup signature'};$publisher=$sig.SignerCertificate.Thumbprint}
- if([bool]$UpgradeFrom -ne [bool]$UpgradeFromSHA256){throw 'Both baseline installer and digest required'}
+ if([bool]$UpgradeFrom -ne [bool]$UpgradeFromBLAKE3){throw 'Both baseline installer and digest required'}
  if($UpgradeFrom){
   $baseline=Assert-Ordinary $UpgradeFrom $false
   $versions=Get-UpgradeVersions $baseline.Name $setupItem.Name ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())
-  if($UpgradeFromSHA256 -ieq $SetupSHA256 -or (Get-FileHash -LiteralPath $baseline.FullName).Hash -ine $UpgradeFromSHA256){throw 'Baseline artifact mismatch'}
+  if($UpgradeFromBLAKE3 -ieq $SetupBLAKE3 -or (Get-InstallerBlake3 -Path $baseline.FullName) -ine $UpgradeFromBLAKE3){throw 'Baseline artifact mismatch'}
   if($RequireSigning){
    $sig=Get-AuthenticodeSignature -LiteralPath $baseline.FullName
    if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $publisher){throw 'Baseline publisher/timestamp mismatch'}
@@ -503,12 +510,12 @@ $setupItem=Assert-Ordinary $Setup $false
   if($code -ne 0){throw "Baseline install exit $code; no retry/restart"}
   $prior=Snapshot
   Save-Evidence 'machine-baseline.json' $prior
-  if($prior.displayVersion -cne $versions.old -or $prior.setupLanguage -cne $Language -or !$prior.marker -or $prior.installDirectory -ine $install -or !$prior.admissionLock -or $prior.pending -or $prior.removal -or !$prior.shortcut -or !$prior.desktopShortcut -or $prior.currentUserSettingsPresent -or !$prior.generationManifest -or $prior.generationManifest.sha256 -ine $prior.generation){throw 'Baseline version, language or ownership mismatch'}
+  if($prior.displayVersion -cne $versions.old -or $prior.setupLanguage -cne $Language -or !$prior.marker -or $prior.installDirectory -ine $install -or !$prior.admissionLock -or $prior.pending -or $prior.removal -or !$prior.shortcut -or !$prior.desktopShortcut -or $prior.currentUserSettingsPresent -or !(Test-PriorGeneration $prior)){throw 'Baseline version, language or ownership mismatch'}
   $stdout=& (Join-Path $install 'cloudsync.exe') machine-uninstall-census
   Assert-Census ($stdout -join [Environment]::NewLine) $LASTEXITCODE
   Assert-SnapshotEqual $prior (Snapshot) 'baseline census'
   Assert-MaintenanceDenied 'upgrade' $prior
-  if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Candidate changed during baseline installation'}
+  if((Get-InstallerBlake3 -Path $setupItem.FullName) -ine $SetupBLAKE3){throw 'Candidate changed during baseline installation'}
  }
  $log=Join-Path $EvidenceDirectory 'install.log'
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'install'
@@ -534,16 +541,16 @@ $setupItem=Assert-Ordinary $Setup $false
  }
  $installed=Snapshot;Save-Evidence 'machine-installed.json' $installed
  if($UpgradeFrom){
-  if($installed.displayVersion -cne $versions.new -or $installed.setupLanguage -cne $Language -or $installed.files['cloudsync.exe'].sha256 -ieq $prior.files['cloudsync.exe'].sha256){throw 'Upgrade version, language or agent replacement mismatch'}
+  if($installed.displayVersion -cne $versions.new -or $installed.setupLanguage -cne $Language -or $installed.files['cloudsync.exe'].blake3 -ieq $prior.files['cloudsync.exe'].blake3){throw 'Upgrade version, language or agent replacement mismatch'}
   Write-Output "CS_UPGRADE old=$($versions.old) new=$($versions.new) language=$Language agent_changed=true"
  }
  if(!$installed.marker -or $installed.installDirectory -ine $install -or !$installed.generation -or $installed.pending -or $installed.removal -or !$installed.uninstallEntry -or !$installed.shortcut -or !$installed.desktopShortcut -or !$installed.admissionLock -or $installed.currentUserSettingsPresent){throw 'Machine ownership contract not satisfied'}
- if(!$installed.generationManifest -or $installed.generationManifest.sha256 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
+ if(!$installed.generationManifest -or $installed.generationManifest.blake3 -ine $installed.generation){throw 'Generation marker/manifest mismatch'}
  foreach($id in $ids){$leaf=if($id.EndsWith('50}')){'CloudSyncThumbnail.dll'}else{'CloudSyncShell.dll'};$expected=Join-Path $install "shell-generations\$($installed.generation)\$leaf";if($installed.com[$id] -ine $expected -or !(File-Pin $expected)){throw 'COM generation mismatch'}}
  foreach($rt in $rootVerbTypes){if($installed.verbs["Software\Classes\$rt\shell\CloudSync"] -ine '{c41ee697-c171-4b53-bc66-d48830897a40}'){throw 'Cascading CloudSync verb missing or wrong CLSID'}}
  foreach($v in $verbs.Keys){foreach($t in $verbs[$v]){if($null -ne $installed.verbs["Software\Classes\$t\shell\CloudSync.$v"]){throw 'Legacy flat CloudSync verb remained after install/upgrade'}}}
  if($publisher){
-  foreach($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','unins000.exe',"shell-generations\$($installed.generation)\CloudSyncShell.dll","shell-generations\$($installed.generation)\CloudSyncShellHost.exe","shell-generations\$($installed.generation)\CloudSyncThumbnail.dll"){
+  foreach($leaf in 'CloudSyncDesktop.exe','cloudsync.exe','cloudsync-release-hash.exe','unins000.exe',"shell-generations\$($installed.generation)\CloudSyncShell.dll","shell-generations\$($installed.generation)\CloudSyncShellHost.exe","shell-generations\$($installed.generation)\CloudSyncThumbnail.dll"){
    $sig=Get-AuthenticodeSignature -LiteralPath (Join-Path $install $leaf)
    if($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.Thumbprint -ne $publisher){throw 'Installed signer/timestamp differs'}
   }
@@ -557,7 +564,7 @@ $setupItem=Assert-Ordinary $Setup $false
  # Explorer-loaded upgrade and is reported separately.
  Assert-MaintenanceDenied 'reinstall' $installed
  $log=Join-Path $EvidenceDirectory 'reinstall.log'
- if((Get-FileHash -LiteralPath $setupItem.FullName).Hash -ine $SetupSHA256){throw 'Original setup changed'}
+ if((Get-InstallerBlake3 -Path $setupItem.FullName) -ine $SetupBLAKE3){throw 'Original setup changed'}
  $code=Invoke-OwnedSetup $setupItem.FullName ($setupArgs+@('/TASKS=desktopicon',"/LOG=$log")) 'same-generation-reinstall'
  if($code -ne 0){throw "Reinstall exit $code; preserve evidence, no restart"}
  $reinstalled=Snapshot;Save-Evidence 'machine-reinstalled.json' $reinstalled
@@ -584,7 +591,7 @@ $setupItem=Assert-Ordinary $Setup $false
     Save-Evidence 'root-refusal-terminal.json' ([ordered]@{exit=$code;log=File-Pin $log;reason='exact root/witness census'})
     $protectedAfter=Snapshot;Save-Evidence 'machine-after-root-refusal.json' $protectedAfter
     Assert-SnapshotEqual $protectedBefore $protectedAfter 'actual registered-root refusal'
-  } $CloudFilesController $CloudFilesControllerSHA256
+  } $CloudFilesController $CloudFilesControllerBLAKE3
   $installed=Snapshot;Save-Evidence 'machine-after-cf-detach.json' $installed
  }
  # Real admission lock; not a simulated CF root. Product must refuse removal

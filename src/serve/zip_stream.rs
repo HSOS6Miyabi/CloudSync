@@ -14,43 +14,9 @@ const FLAG_DATA_DESCRIPTOR: u16 = 1 << 3;
 const FLAG_UTF8: u16 = 1 << 11;
 const FLAGS: u16 = FLAG_DATA_DESCRIPTOR | FLAG_UTF8;
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-pub(super) struct Crc32(u32);
-
-impl Crc32 {
-    pub fn new() -> Self {
-        Self(!0)
-    }
-    pub fn update(&mut self, bytes: &[u8]) {
-        let mut c = self.0;
-        for &b in bytes {
-            c = CRC32_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
-        }
-        self.0 = c;
-    }
-    pub fn finalize(self) -> u32 {
-        !self.0
-    }
-}
+// ZIP needs IEEE CRC-32, not SSE4.2 CRC32C. Keep one hardware-dispatched
+// hasher per entry across all transport chunks.
+pub(super) use crc32fast::Hasher as Crc32;
 
 /// Convert Unix epoch seconds to (DOS time, DOS date).
 fn unix_to_dos(secs: u64) -> (u16, u16) {

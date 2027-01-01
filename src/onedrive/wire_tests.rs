@@ -1308,6 +1308,25 @@ pub(crate) mod test_pipe {
         }
         signal_event("Apply", apply_id).context("signal Apply event")
     }
+
+    pub(crate) fn signal_local_retained(apply_id: &str, choices: &[u8]) -> Result<()> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::Memory::{
+            MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_WRITE,
+        };
+        let name = format!(r"Local\CloudSync-LocalRetained-Selection-{apply_id}");
+        let wide: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_WRITE, 0, wide.as_ptr()) };
+        ensure!(!handle.is_null(), "open local retained mapping {name} failed");
+        let _owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) };
+        unsafe {
+            let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, choices.len());
+            ensure!(!view.Value.is_null(), "MapViewOfFile failed");
+            std::ptr::copy_nonoverlapping(choices.as_ptr(), view.Value.cast::<u8>(), choices.len());
+            UnmapViewOfFile(view);
+        }
+        signal_event("LocalRetained-Apply", apply_id).context("signal LocalRetained-Apply event")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1928,5 +1947,59 @@ fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
     assert!(f.remote().files.contains_key("chg"));
     assert!(f.remote().files.contains_key("dir"));
     assert!(f.remote().files.contains_key("child"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn local_retained_exclude_preserves_local_and_keep_reuploads() -> Result<()> {
+    use crate::sync_decision::Review;
+    use std::time::Duration;
+    let f = Fixture::new("personal")?;
+    let session = test_pipe::acquire();
+    {
+        let mut g = f.remote();
+        g.folder("root", "dir_keep", "keep_dir");
+        g.put_in("dir_keep", "f_keep", "a.txt", b"keep-payload");
+        g.folder("root", "dir_excl", "excl_dir");
+        g.put_in("dir_excl", "f_excl", "b.txt", b"excl-payload");
+    }
+    let mut sync = f.open(true)?;
+    sync.set_deletions(false, false);
+    sync.sync_once()?;
+    let (wroot, wstate) = sync.workspace_paths();
+    let (wroot, wstate) = (wroot.to_owned(), wstate.to_owned());
+
+    // Delete both folders remotely while local copies remain intact.
+    {
+        let mut g = f.remote();
+        g.remove("f_keep");
+        g.remove("dir_keep");
+        g.remove("f_excl");
+        g.remove("dir_excl");
+    }
+
+    let mut review = Review::default();
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    let offer = session.wait_notice("local-retained-v1", Duration::from_secs(5))?;
+    let items = offer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    // Sorted order: excl_dir (3 = ExcludeLocal), keep_dir (1 = KeepAndUpload)
+    assert_eq!(items[0]["path"], "excl_dir");
+    assert_eq!(items[1]["path"], "keep_dir");
+    test_pipe::signal_local_retained(offer["apply"].as_str().unwrap(), &[3, 1])?;
+
+    session.clear();
+    review.begin(&wroot, &wstate, None);
+    sync.sync_with_review(&mut review)?;
+    // Excluded folder and its file MUST still exist locally and NOT be retired.
+    assert_eq!(fs::read(f.root.join("excl_dir/b.txt"))?, b"excl-payload");
+    assert!(f.remote().child("root", "excl_dir").is_none());
+    // Kept folder and its file MUST be re-uploaded to OneDrive.
+    assert!(f.remote().child("root", "keep_dir").is_some());
+    let new_keep_id = f.remote().child("root", "keep_dir").unwrap()["id"].as_str().unwrap().to_owned();
+    assert!(f.remote().child(&new_keep_id, "a.txt").is_some());
     Ok(())
 }

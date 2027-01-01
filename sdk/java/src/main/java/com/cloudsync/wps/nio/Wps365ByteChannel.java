@@ -148,6 +148,9 @@ final class Wps365ByteChannel implements SeekableByteChannel {
     @Override
     public void close() throws IOException {
         if (!open) return;
+        // Close is a one-shot publication boundary. Do not reset open on an
+        // upload/delete exception: the remote commit may have succeeded even
+        // if its response was lost, and a second close must not replay it.
         open = false;
         if (!writable) {
             if (deleteOnClose) throw new IOException("DELETE_ON_CLOSE requires a writable channel");
@@ -157,6 +160,9 @@ final class Wps365ByteChannel implements SeekableByteChannel {
         try {
             if (modified || existing == null) {
                 String name = path.getFileName().toString();
+                // Only publish the logical prefix, not spare capacity or
+                // bytes hidden by truncate. Keep the upload snapshot separate
+                // from the mutable channel buffer.
                 byte[] data = Arrays.copyOf(buf, size);
                 uploaded = provider.uploadChannel(path, parent, name, data, existing);
             }

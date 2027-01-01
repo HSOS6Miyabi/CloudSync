@@ -43,56 +43,63 @@ impl Config{
         let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
         Ok(serde_json::from_slice(bytes)?)
     }
-    /// Read a storage config with military-grade recovery:
+    /// Read a storage config with fail-closed recovery:
     /// 1) Try normal BOM-tolerant `Config::read`.
-    /// 2) On JSON syntax / unknown-field / type error, quarantine raw bytes.
-    /// 3) If raw JSON is an object with valid string `backend`, salvage known
-    ///    `options` (coercing bool/number to string) and untouched string
-    ///    `credentials` (fail closed if `credentials` is corrupt non-object!).
-    /// 4) Otherwise restore newest valid `last-known-good-config.json` or
-    ///    `repaired-config-backup-*.json` from `state_dir` if present.
+    /// 2) Missing, unreadable, or oversized (> 1 MiB) files NEVER fall back to
+    ///    LKG/backup copies — return the original error immediately.
+    /// 3) On JSON syntax / unknown-field / type error of a readable <= 1 MiB
+    ///    file, quarantine raw bytes, attempt scalar salvage (enforcing <= 1 MiB
+    ///    serialized output and fail-closed on non-object `credentials`), or
+    ///    restore newest valid `last-known-good-config.json` /
+    ///    `repaired-config-backup-*.json` from `state_dir`.
     pub fn read_or_recover(p:&Path,state_dir:Option<&Path>)->Result<Self>{
         match Self::read(p){
             Ok(cfg)=>return Ok(cfg),
             Err(orig_err)=>{
-                let raw=File::open(p).ok().and_then(|f|{
-                    let mut buf=Vec::new();
-                    f.take(1024*1024+1).read_to_end(&mut buf).ok()?;
-                    (buf.len()<=1024*1024).then_some(buf)
-                });
-                if let (Some(dir),Some(_))=(state_dir,raw.as_ref()){
+                // Missing, unreadable, or oversized files are NOT evidence that
+                // falling back to a stale LKG config is safe.
+                let file=match File::open(p){
+                    Ok(f)=>f,
+                    Err(_)=>return Err(orig_err),
+                };
+                let mut raw=Vec::new();
+                if file.take(1024*1024+1).read_to_end(&mut raw).is_err() || raw.len()>1024*1024{
+                    return Err(orig_err);
+                }
+                if let Some(dir)=state_dir{
                     let _=crate::db_recovery::quarantine_file(dir,p,false);
                 }
-                if let Some(bytes)=raw.as_deref(){
-                    let trimmed=bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-                    if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(trimmed){
-                        if let Some(backend)=map.get("backend").and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()){
-                            let mut options=BTreeMap::new();
-                            if let Some(opts)=map.get("options").and_then(|v|v.as_object()){
-                                for (k,v) in opts{
-                                    match v{
-                                        serde_json::Value::String(s)=>{options.insert(k.clone(),s.clone());}
-                                        serde_json::Value::Bool(b)=>{options.insert(k.clone(),b.to_string());}
-                                        serde_json::Value::Number(n)=>{options.insert(k.clone(),n.to_string());}
-                                        _=>{}
-                                    }
+                let trimmed=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+                if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(trimmed){
+                    if let Some(backend)=map.get("backend").and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()){
+                        let mut options=BTreeMap::new();
+                        if let Some(opts)=map.get("options").and_then(|v|v.as_object()){
+                            for (k,v) in opts{
+                                match v{
+                                    serde_json::Value::String(s)=>{options.insert(k.clone(),s.clone());}
+                                    serde_json::Value::Bool(b)=>{options.insert(k.clone(),b.to_string());}
+                                    serde_json::Value::Number(n)=>{options.insert(k.clone(),n.to_string());}
+                                    _=>{}
                                 }
                             }
-                            let mut credentials=BTreeMap::new();
-                            let creds_ok=match map.get("credentials"){
-                                None|Some(serde_json::Value::Null)=>true,
-                                Some(serde_json::Value::Object(cs))=>{
-                                    let mut all_str=true;
-                                    for (k,v) in cs{
-                                        if let Some(s)=v.as_str(){credentials.insert(k.clone(),s.to_owned());}
-                                        else{all_str=false;break;}
-                                    }
-                                    all_str
+                        }
+                        let mut credentials=BTreeMap::new();
+                        let creds_ok=match map.get("credentials"){
+                            None|Some(serde_json::Value::Null)=>true,
+                            Some(serde_json::Value::Object(cs))=>{
+                                let mut all_str=true;
+                                for (k,v) in cs{
+                                    if let Some(s)=v.as_str(){credentials.insert(k.clone(),s.to_owned());}
+                                    else{all_str=false;break;}
                                 }
-                                Some(_)=>false,
-                            };
-                            if creds_ok{
-                                let mut cfg=Config{backend:backend.to_owned(),options,credentials};
+                                all_str
+                            }
+                            Some(_)=>false,
+                        };
+                        if creds_ok{
+                            let mut cfg=Config{backend:backend.to_owned(),options,credentials};
+                            let within_limit=serde_json::to_vec(&cfg).is_ok_and(|b|b.len()<=1024*1024);
+                            if within_limit{
                                 let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
                                 crate::sync_protocol::emit_auto_repair("config-recovery","salvaged-config-json",true,&cfg.backend);
                                 return Ok(cfg);

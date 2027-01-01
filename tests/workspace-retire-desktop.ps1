@@ -8,6 +8,7 @@ param(
     [ValidateSet('en-US','zh-CN')][string]$Language='zh-CN',
     [switch]$CaptureRemoval
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if ($CaptureRemoval -and ($Expected -notin 'busy','idle' -or $env:GITHUB_ACTIONS -cne 'true' -or
@@ -27,8 +28,8 @@ foreach ($path in $base,$exe.DirectoryName) {
         if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Redirected path' }
     }
 }
-$desktopSha=(Get-FileHash -LiteralPath $exe.FullName).Hash
-$agentSha=(Get-FileHash -LiteralPath $agent.FullName).Hash
+$desktopSha=(Get-InstallerBlake3 -Path $exe.FullName)
+$agentSha=(Get-InstallerBlake3 -Path $agent.FullName)
 $scope=Join-Path $base ('cs-retirement-ui-'+[guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $scope) { throw 'Test path already exists' }
 $acl=[Security.AccessControl.DirectorySecurity]::new()
@@ -59,13 +60,13 @@ if ($CaptureRemoval) {
 $process=[Diagnostics.Process]::Start($start)
 try {
     $birth=$process.StartTime.ToUniversalTime().ToString('o')
-    [IO.File]::WriteAllText((Join-Path $scope 'desktop.start.json'),(@{pid=$process.Id;birthUtc=$birth;desktopSha256=$desktopSha;agentSha256=$agentSha;expected=$Expected;language=$Language} | ConvertTo-Json -Compress))
+    [IO.File]::WriteAllText((Join-Path $scope 'desktop.start.json'),(@{pid=$process.Id;birthUtc=$birth;desktopBlake3=$desktopSha;agentBlake3=$agentSha;expected=$Expected;language=$Language} | ConvertTo-Json -Compress))
     if (!$process.WaitForExit(150000)) { throw "UI test timeout. Check process $($process.Id) before retrying." }
-    $unchanged=((Get-FileHash -LiteralPath $exe.FullName).Hash -ceq $desktopSha -and (Get-FileHash -LiteralPath $agent.FullName).Hash -ceq $agentSha)
+    $unchanged=((Get-InstallerBlake3 -Path $exe.FullName) -ceq $desktopSha -and (Get-InstallerBlake3 -Path $agent.FullName) -ceq $agentSha)
     $terminal=@{pid=$process.Id;birthUtc=$birth;exitCode=$process.ExitCode;observedUtc=[DateTime]::UtcNow.ToString('o');pairUnchanged=$unchanged}
     foreach ($path in $result,$trace) {
         if (Test-Path -LiteralPath $path -PathType Leaf) {
-            $terminal[[IO.Path]::GetFileName($path)]=@{sha256=(Get-FileHash -LiteralPath $path).Hash;bytes=(Get-Item -LiteralPath $path).Length}
+            $terminal[[IO.Path]::GetFileName($path)]=@{blake3=(Get-InstallerBlake3 -Path $path);bytes=(Get-Item -LiteralPath $path).Length}
         }
     }
     [IO.File]::WriteAllText((Join-Path $scope 'desktop.terminal.json'),($terminal | ConvertTo-Json -Depth 4 -Compress))
@@ -117,10 +118,10 @@ try {
             try {
                 $png=Join-Path $directory "retire-$Language-$Expected-$stage.png"
                 $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
-                $digest=(Get-FileHash -LiteralPath $png).Hash
+                $digest=(Get-InstallerBlake3 -Path $png)
                 if ($stage -like '*-before-*') { $before=$digest }
                 elseif ($before -ceq $digest) { throw "Unchanged removal screenshot at $stage" }
-                Write-Output "UI_CAPTURE $Language $Expected $stage pid=$($process.Id) $($bitmap.Width)x$($bitmap.Height) sha256=$digest"
+                Write-Output "UI_CAPTURE $Language $Expected $stage pid=$($process.Id) $($bitmap.Width)x$($bitmap.Height) blake3=$digest"
             } finally { $bitmap.Dispose() }
         }
     }

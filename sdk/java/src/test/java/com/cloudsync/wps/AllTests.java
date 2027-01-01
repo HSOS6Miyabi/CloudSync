@@ -130,6 +130,8 @@ public final class AllTests {
     }
 
     public static void main(String[] args) {
+        test("checksums: BLAKE3 vectors and streaming local identity", () -> Blake3IdentityTest.run());
+        test("checksums: SHA-1-only local path and multi-digest contract", () -> ChecksumsSha1PathTest.run());
         test("auth: islogin, spaces, cookie rotation and invalid-session errors", AllTests::authRefreshAndSpaces);
         test("auth: legacy sessionFile format/reuse/rotation (fake loopback)", AllTests::legacySessionFileReuseAndRotation);
         test("direct: paginated listing, metadata and exact child lookup", AllTests::listingMetadataAndPagination);
@@ -138,6 +140,8 @@ public final class AllTests {
         test("direct: held storage endpoint and credential boundary (pure)", () -> HeldStoragePolicyTest.main(new String[0]));
         test("direct: held block sequence and byte integrity (local)", () -> HeldBlockSourceTest.main(new String[0]));
         test("direct: bounded control response (loopback)", () -> WpsControlResponseTest.main(new String[0]));
+        test("direct: strict JSON lexical grammar and legacy compatibility (pure)", () -> JsonStrictGrammarContract.main(new String[0]));
+        test("direct: strict recycle malformed JSON response and one-shot outcome (loopback)", () -> JsonStrictRecycleLoopbackTest.main(new String[0]));
         test("direct: interrupted download retry (loopback)", () -> WpsDownloadCancellationTest.main(new String[0]));
         test("direct: fresh URL retry and Content-Length framing integrity (loopback)", () -> WpsDownloadReliabilityTest.main(new String[0]));
         test("direct: recycle multi-page scan, target qualification and single-shot recover (loopback)", WpsDownloadReliabilityTest::testRecycleScanExpiryDuplicatesAndRecoverOnce);
@@ -150,6 +154,7 @@ public final class AllTests {
         test("direct: history list, verified download and recover", AllTests::historyFlow);
         test("direct: stale version protection", AllTests::versionConflictProtection);
         test("nio: fixed group create/write/read/move/copy/delete/append/attrs", AllTests::nioFixedGroup);
+        test("nio: lexical prefix/suffix roots", () -> com.cloudsync.wps.nio.WpsNioPathPrefixTest.main(new String[0]));
         test("nio: sparse truncate/seek and overflow safety (mock)", () -> WpsNioSparseChannelTest.main(new String[0]));
         test("nio: legacy delete-on-close exact opened object (loopback)", () -> WpsNioDeleteOnCloseTest.main(new String[0]));
         test("nio: root spaces, wps365 URI, authority form and ServiceLoader installation", AllTests::nioRootSpacesAndServiceLoader);
@@ -161,6 +166,7 @@ public final class AllTests {
         test("sync: two-way changes, deletions, KEEP_BOTH, ERROR and PREFER_REMOTE", AllTests::syncTwoWay);
         test("sync: NEWER_WINS conflict policy", AllTests::syncNewerWins);
         test("sync: reject foreign or unsupported baselines", AllTests::syncStateIdentity);
+        test("sync: migrate local baseline identity from SHA-1 to BLAKE3", AllTests::syncBlake3State);
         test("sync: retire only observed double deletions", AllTests::syncDoubleDeletion);
         test("sync: missing and linked local roots", AllTests::syncLocalRoot);
         test("sync: symmetric subtree exclusions", AllTests::syncExcludedTrees);
@@ -929,6 +935,51 @@ public final class AllTests {
                 }
             }
             eq(requests, srv.requestLog().size(), "state checked before remote requests");
+        } finally {
+            deleteTree(local);
+        }
+    }
+
+    private static void syncBlake3State() throws Exception {
+        Path local = Files.createTempDirectory("wps365-sdk-blake3-state-");
+        byte[] original = utf8("baseline!");
+        byte[] changed = utf8("modified!");
+        try (MockWpsServer srv = new MockWpsServer()) {
+            long g = MockWpsServer.TEAM_GROUP;
+            srv.seedFile(g, 0, "doc", original);
+            Wps365Client client = new Wps365Client(srv.config());
+            WpsFolderSync sync = new WpsFolderSync(client, g, 0, local);
+            sync.sync(null);
+            Path state = local.resolve(".wps365-sync-state.json");
+            Map<String, Object> root = Json.parseObject(Files.readString(state));
+            eq(2L, Json.longValue(root, "version"), "new baseline version");
+            Map<String, Object> entry = Json.map(Json.map(root.get("entries")).get("doc"));
+            eq(Checksums.sha1Hex(original), Json.string(entry, "remoteSha1"), "remote protocol SHA-1 retained");
+            eq(Checksums.blake3Hex(original), Json.string(entry, "localBlake3"), "local baseline uses BLAKE3");
+            check(!entry.containsKey("localSha1"), "new state does not persist local SHA-1 identity");
+
+            // Emulate a previous SDK's v1 state. It must read the old strong
+            // local SHA-1 once, then rewrite the state with a BLAKE3 identity.
+            root.put("version", 1L);
+            entry.remove("localBlake3");
+            entry.remove("legacyLocalSha1");
+            entry.put("localSha1", Checksums.sha1Hex(original));
+            Files.writeString(state, Json.stringify(root));
+            sync.sync(null);
+            root = Json.parseObject(Files.readString(state));
+            eq(2L, Json.longValue(root, "version"), "legacy state migrated to v2");
+            entry = Json.map(Json.map(root.get("entries")).get("doc"));
+            eq(Checksums.blake3Hex(original), Json.string(entry, "localBlake3"), "migrated local identity is BLAKE3");
+            check(!entry.containsKey("localSha1"), "migrated state no longer stores the old local SHA-1 field");
+
+            long oldMtime = Json.longValue(entry, "localMtime");
+            Files.write(local.resolve("doc"), changed);
+            Files.setLastModifiedTime(local.resolve("doc"), java.nio.file.attribute.FileTime.fromMillis(oldMtime));
+            sync.sync(null);
+            eq("modified!", text(srv.content(srv.fileId(g, 0, "doc"))),
+                    "same-size/same-mtime local change propagates using BLAKE3 state");
+            entry = Json.map(Json.map(Json.parseObject(Files.readString(state)).get("entries")).get("doc"));
+            eq(Checksums.blake3Hex(changed), Json.string(entry, "localBlake3"), "updated BLAKE3 baseline");
         } finally {
             deleteTree(local);
         }

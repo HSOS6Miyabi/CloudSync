@@ -9,7 +9,6 @@
 use super::*;
 use super::cli::{open_resident_source, resident};
 use crate::repository_key_codec::{pack_binding, DataPackKeySuite, KeySuite, PublicParameters};
-use sha2::{Digest as _, Sha256};
 use std::os::windows::fs::MetadataExt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,12 +34,6 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
 }
 
 fn fresh_id() -> Result<String> {
@@ -3717,10 +3710,10 @@ pub fn desktop_read_with_master(
         &codec,
         || auth.current(),
     )?;
-    let blake3_hex = hash(&bytes);
-    let sha256 = sha256_hex(&bytes);
+    // read_bound_data_record authenticated this exact entry and checked its plaintext digest.
+    let blake3_hex = &anchor.entry.identity.plain_digest;
     ensure!(
-        bytes.len() as u64 == expected_bytes && blake3_hex == expected_digest,
+        bytes.len() as u64 == expected_bytes && *blake3_hex == expected_digest,
         "marker2 cold-read content integrity mismatch"
     );
     out_parent.verify()?;
@@ -3759,7 +3752,6 @@ pub fn desktop_read_with_master(
         "logical_revision": anchor.entry.identity.logical_revision,
         "bytes": bytes.len(),
         "blake3": blake3_hex,
-        "sha256": sha256,
         "from_tombstone": from_tombstone,
         "output": output,
         "output_file_id": out_fid
@@ -4238,7 +4230,8 @@ mod tests {
             true,
             master,
         )?;
-        assert_eq!(cold_moved["sha256"], sha256_hex(b"singleton small file waiting for peer"));
+
+        assert_eq!(cold_moved["blake3"], hash(b"singleton small file waiting for peer"));
 
         // 9. Persistent Control Boundary: Enable -> Pause -> confirmed Paused (blocks pass) -> Resume -> Stop (sticky across restarts)!
         let c_en = desktop_control_with_master(&state, "enable", true, master)?;

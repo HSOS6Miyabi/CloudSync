@@ -12,13 +12,14 @@ param(
  [string]$P2SourceCommit='',
  [string]$P2SourceTree=''
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 
 $Selector='joint_v3_actual_marker2_id5_marker4_id7_negatives_and_clean_retirement'
-$ObserverBlob='56f9f209c40cdc6bc55e00795e598d30d2f48c45'
-$WidePrimitiveSha='7CF246FEC61D2C0C9368365632A8F093E453EC574FC306BA426C86B44DE13D32'
-$WidePrimitiveBytes=39314
-$WidePrimitiveBlob='a5ef4e7eaf715ed8c1c45f3b15d33a34bdae4f56'
+$ObserverBlob='2bd31b5416b5a55baf5607cb1cfb093bf89fe1bb'
+$WidePrimitiveBlake3='5B8E5058FA90D27676E3B87F56039D98FC18AD2D9FF091C6551F0FFDF7DC5432'
+$WidePrimitiveBytes=39381
+$WidePrimitiveBlob='3c81806259170fc054cdeac35c1d924d90e25f2c'
 $DefaultObserverPath=Join-Path $PSScriptRoot 'windows-explorer-native-status-observation.ps1'
 $DefaultPrimitivesPath=Join-Path $PSScriptRoot 'windows-explorer-wide-policy-primitives.ps1'
 
@@ -673,8 +674,8 @@ if($testFile.PSIsContainer -or ($testFile.Attributes -band [IO.FileAttributes]::
    $desktopFile.PSIsContainer -or ($desktopFile.Attributes -band [IO.FileAttributes]::ReparsePoint)){
  throw 'HOLD V3 test or desktop icon binary invalid'
 }
-$testSha=(Get-FileHash -LiteralPath $testFile.FullName -Algorithm SHA256).Hash
-$desktopSha=(Get-FileHash -LiteralPath $desktopFile.FullName -Algorithm SHA256).Hash
+$testSha=(Get-InstallerBlake3 -Path $testFile.FullName)
+$desktopSha=(Get-InstallerBlake3 -Path $desktopFile.FullName)
 
 Ensure-PrivateEmptyOutputDir $OutputDir $currentSid
 $outputCanonical=(Get-Item -LiteralPath $OutputDir -Force).FullName
@@ -976,12 +977,12 @@ try{
     rowPng=[ordered]@{
      name=[IO.Path]::GetFileName($rowPng)
      bytes=(Get-Item -LiteralPath $rowPng).Length
-     sha256=(Get-FileHash -LiteralPath $rowPng -Algorithm SHA256).Hash
+     blake3=(Get-InstallerBlake3 -Path $rowPng)
     }
     statusCellPng=[ordered]@{
      name=[IO.Path]::GetFileName($cellPng)
      bytes=(Get-Item -LiteralPath $cellPng).Length
-     sha256=(Get-FileHash -LiteralPath $cellPng -Algorithm SHA256).Hash
+     blake3=(Get-InstallerBlake3 -Path $cellPng)
      pixelClusters=$clusters
     }
    }
@@ -1042,7 +1043,7 @@ try{
   sharedDetailsFullPng=[ordered]@{
    name=[IO.Path]::GetFileName($all5FullPng)
    bytes=(Get-Item -LiteralPath $all5FullPng).Length
-   sha256=(Get-FileHash -LiteralPath $all5FullPng -Algorithm SHA256).Hash
+   blake3=(Get-InstallerBlake3 -Path $all5FullPng)
    windowWidth=$sharedSaved.windowWidth
    windowHeight=$sharedSaved.windowHeight
    captureSource=$sharedSaved.captureSource

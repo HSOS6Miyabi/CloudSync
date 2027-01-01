@@ -35,8 +35,8 @@ from werkzeug.serving import WSGIRequestHandler, make_server
 import importlib.util
 sys.dont_write_bytecode = True
 _helper_path = Path(__file__).with_name("direct_s3_processor_scope_moto_acceptance.py")
-if hashlib.sha256(_helper_path.read_bytes()).hexdigest().upper() != "538E02369795FFB6884C441D00F07B3D907CBB808F14B5FCABA8C389ECFD2396":
-    raise RuntimeError("exact accepted V1 helper source changed")
+if hashlib.sha256(_helper_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest().upper() != "682D941D0CC304774D2EF8DE95D9B604A6483614DC752779910B654DE862CEA8":
+    raise RuntimeError("pinned scope helper source changed")
 _spec = importlib.util.spec_from_file_location("_owned_moto_helpers", _helper_path)
 _helpers = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_helpers)

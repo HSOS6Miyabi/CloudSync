@@ -88,6 +88,8 @@ inline bool confirm(HWND owner, PCWSTR title, PCWSTR instruction, PCWSTR content
 // This is explanation and consent only, never elevation itself. Both choices
 // are native command links with optional descriptive second lines. Only an
 // explicit positive choice permits the caller to request Windows UAC.
+// Make repair the first/default command link intentionally; the ordinary
+// confirm() still defaults to No, and Windows UAC remains a separate prompt.
 inline bool confirm_elevation(HWND owner, PCWSTR title, PCWSTR instruction,
                               PCWSTR content, PCWSTR continue_label,
                               PCWSTR cancel_label) noexcept {

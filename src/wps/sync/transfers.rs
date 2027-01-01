@@ -23,7 +23,7 @@ impl Upload {
         &self,
         client: &WpsClient,
         progress: Option<&TransferProgress>,
-    ) -> Result<wps365_sdk::ObservedUploadOutcome> {
+    ) -> Result<(wps365_sdk::ObservedUploadOutcome, &'static str)> {
         let Self {
             path,
             group_id,
@@ -56,10 +56,11 @@ impl Upload {
                     actual_sha1,
                     progress,
                 )
+                .map(|outcome| (outcome, "plain"))
                 .with_context(|| format!("upload {path} to WPS"))
         } else {
             client
-                .upload_ordinary_held_stage_for_path_observed_with_stats_progress(
+                .upload_ordinary_held_stage_for_path_observed_with_codec(
                     group_id,
                     parent_id,
                     path,
@@ -94,11 +95,11 @@ fn fetch_verified_ranges(
     workers: usize,
     progress: Option<&TransferProgress>,
 ) -> Result<wps365_sdk::Download> {
-    use sha1::Digest;
+    use protocol_digest::Digest;
     use std::io::{Seek, Write};
     let mut file = tempfile::NamedTempFile::new_in(work)?;
     let mut output=cloudsync_transfer_io::file::Writer::new(file.as_file(),0)?;
-    let mut sha = sha1::Sha1::new();
+    let mut sha = protocol_digest::Sha1::new();
     let mut blake = blake3::Hasher::new();
     let mut received = 0;
     let session = client.range_session(node.group_id,node.id,node.size)?;
@@ -118,7 +119,7 @@ fn fetch_verified_ranges(
             Ok(())
         },
     )?;
-    let sha1 = format!("{:x}", sha.finalize());
+    let sha1 = ::hex::encode(sha.finalize());
     ensure!(
         received == node.size && sha1.eq_ignore_ascii_case(&node.fsha),
         "WPS range download does not match the listed revision"
@@ -369,17 +370,22 @@ impl WpsSync {
                 stage.actual_size,
                 &stage.actual_hash,
                 progress,
-            )
+            ).map(|outcome| (outcome, "plain"))
         } else {
             stage.send(&self.client, progress)
         };
-        self.finish_upload(stage, result, representation_pending)
+        let (res, actual_codec) = match result {
+            Ok((o, c)) => (Ok(o), Some(c)),
+            Err(e) => (Err(e), None),
+        };
+        self.finish_upload(stage, res, actual_codec, representation_pending)
     }
 
     fn finish_upload(
         &mut self,
         stage: Upload,
         upload_result: Result<wps365_sdk::ObservedUploadOutcome>,
+        actual_codec: Option<&str>,
         representation_pending: &mut bool,
     ) -> Result<()> {
         let Upload {
@@ -502,14 +508,23 @@ impl WpsSync {
                 stored_size,
                 &stored_sha1,
             )?;
-            // The alternate/transform route has no qualified bounded
-            // ordinary readback API. Never fall back to unbounded GET.
-            ensure!(
-                stored_sha1.len() == 40
-                    && stored_sha1.bytes().all(|b| b.is_ascii_hexdigit())
-                    && uploaded.fsha.eq_ignore_ascii_case(&stored_sha1),
-                "ordinary alternate upload checksum unavailable; preserve pending revision"
-            );
+            // Fast path when WPS returns a matching 40-hex stored SHA-1;
+            // otherwise verify the uploaded object via bounded path-aware readback
+            // so plain files in workspaces with transforms enabled never strand
+            // in wps_upload_revision when WPS omits fsha on the initial listing.
+            let checksum_ok = stored_sha1.len() == 40
+                && stored_sha1.bytes().all(|b| b.is_ascii_hexdigit())
+                && uploaded.fsha.eq_ignore_ascii_case(&stored_sha1);
+            if !checksum_ok {
+                let dl = self
+                    .client
+                    .download_to_for_path(group_id, uploaded.id, &path, &self.w.work)
+                    .context("ordinary alternate upload readback failed; preserve pending revision")?;
+                ensure!(
+                    dl.size == actual_size && dl.hash == actual_hash,
+                    "ordinary alternate upload readback differs; preserve pending revision"
+                );
+            }
             uploaded
         };
         let actual = Entry {
@@ -539,7 +554,10 @@ impl WpsSync {
             self.seed_only_diag_revision = SeedOnlyRevisionObservation::Confirmed;
         }
         let mut base = Baseline::from_parts(&actual, &uploaded, parent_id);
-        base.stored_codec = Some(self.client.codec_tag_for_path(&path)?.to_owned());
+        base.stored_codec = Some(match actual_codec {
+            Some(c) => c.to_owned(),
+            None => self.client.codec_tag_for_path(&path)?.to_owned(),
+        });
         base.upload_revision = Some(upload_revision);
         base.group_id = group_id;
         if let Some(provider) = self.provider.as_ref() {
@@ -559,35 +577,49 @@ impl WpsSync {
                 uploaded.mtime,
                 &uploaded.fsha,
             );
-            let mark = if base.stored_codec.as_deref() == Some("plain")
+            let eligible = WpsSync::placeholder_eligible(&path);
+            let use_fod = eligible
+                && base.stored_codec.as_deref() == Some("plain")
+                && !self.path_effective_transformed(&path)
+                && uploaded.fsize >= 0
+                && uploaded.fsize as u64 == actual_size
                 && next.validate().is_ok()
-                && serde_json::to_vec(&next).is_ok_and(|bytes| bytes.len() <= 4096)
-            {
-                Some(provider.mark(&source_path, &next, &actual))
-            } else {
-                None
-            };
-            let marked = match mark {
-                Some(Ok(())) => true,
-                Some(Err(error)) => {
-                    // Remote commit has already been verified; keep a distinct
-                    // presentation warning instead of replaying the upload.
-                    *representation_pending = true;
-                    eprintln!("WPS placeholder mark after upload failed for {path}: {error:#}");
-                    false
+                && serde_json::to_vec(&next).is_ok_and(|bytes| bytes.len() <= 4096);
+            if use_fod {
+                match provider.mark(&source_path, &next, &actual) {
+                    Ok(()) => {
+                        #[cfg(windows)]
+                        self.settle_explorer_file(&source_path, &next, &actual.file_key);
+                        let synthetic = next.entry();
+                        base.hash = synthetic.hash;
+                        base.size = synthetic.size;
+                        base.local_mtime = synthetic.modified;
+                    }
+                    Err(error) => {
+                        *representation_pending = true;
+                        eprintln!("WPS placeholder mark after upload failed for {path}: {error:#}");
+                        if was_wps_placeholder || cloud::is_placeholder(&source_path) {
+                            if let Err(revert_err) = provider.revert_local(&source_path) {
+                                eprintln!("WPS placeholder could not be restored to an ordinary file after upload for {path}: {revert_err:#}");
+                            }
+                        }
+                    }
                 }
-                None => false,
-            };
-            if marked {
-                #[cfg(windows)]
-                self.settle_explorer_file(&source_path, &next, &actual.file_key);
-                let synthetic = next.entry();
-                base.hash = synthetic.hash;
-                base.size = synthetic.size;
-                base.local_mtime = synthetic.modified;
+            } else if eligible {
+                // Transformed, entropy-skipped, or oversized-identity files stay
+                // fully resident locally, but still receive an in-sync pinned
+                // `CloudSync.Resident.v1:<blake3>` placeholder so Explorer shows ✓
+                // instead of perpetual blue sync arrows.
+                if let Err(error) = cloud::mark_resident_synced(&source_path, &actual) {
+                    *representation_pending = true;
+                    eprintln!("WPS resident placeholder mark after upload failed for {path}: {error:#}");
+                    if was_wps_placeholder {
+                        if let Err(revert_err) = provider.revert_local(&source_path) {
+                            eprintln!("WPS placeholder could not be restored to an ordinary file after upload for {path}: {revert_err:#}");
+                        }
+                    }
+                }
             } else if was_wps_placeholder || cloud::is_placeholder(&source_path) {
-                // Leave an ordinary local file rather than a placeholder
-                // with a stale identity and an ordinary (real-hash) baseline.
                 if let Err(error) = provider.revert_local(&source_path) {
                     *representation_pending = true;
                     eprintln!("WPS placeholder could not be restored to an ordinary file after upload for {path}: {error:#}");
@@ -618,8 +650,8 @@ impl WpsSync {
 
 pub(super) enum Finished {
     AlreadyCurrent(ActionEffects),
-    Uploaded(Box<Upload>, Result<wps365_sdk::ObservedUploadOutcome>),
-    Downloaded(wps365_sdk::Download),
+    Uploaded(Box<Upload>, Result<(wps365_sdk::ObservedUploadOutcome, &'static str)>),
+    Downloaded(wps365_sdk::Download, &'static str),
 }
 
 pub(super) type Window = crate::transfer::FileWindow<Action, Finished>;
@@ -674,9 +706,11 @@ impl WpsSync {
             }
             let work = self.w.work.clone();
             let progress = start();
+            let recorded_codec = self.baseline.get(&path).and_then(|b| b.stored_codec.clone());
             return window.submit(action, move || {
                 client.check_bound_sync_session()?;
-                fetch(&client, &node, &path, &work, progress.as_ref()).map(Finished::Downloaded)
+                fetch_with_codec(&client, &node, &path, recorded_codec.as_deref(), &work, progress.as_ref())
+                    .map(|(dl, codec)| Finished::Downloaded(dl, codec))
             });
         }
         let is_update = matches!(action, Action::UpdateFile { .. });
@@ -717,9 +751,13 @@ impl WpsSync {
                 Ok(())
             }
             Finished::Uploaded(stage, outcome) => {
-                self.finish_upload(*stage, outcome, &mut effects.representation_pending)
+                let (res, codec) = match outcome {
+                    Ok((o, c)) => (Ok(o), Some(c)),
+                    Err(e) => (Err(e), None),
+                };
+                self.finish_upload(*stage, res, codec, &mut effects.representation_pending)
             }
-            Finished::Downloaded(file) => {
+            Finished::Downloaded(file, codec) => {
                 self.client.check_bound_sync_session()?;
                 let path = action.path();
                 self.apply_download_with_progress(
@@ -729,7 +767,7 @@ impl WpsSync {
                     None,
                     &mut effects.created_feedback_id,
                     false,
-                    Some(file),
+                    Some((file, codec)),
                 )
             }
         }

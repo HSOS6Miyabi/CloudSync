@@ -197,6 +197,8 @@ static bool storage_config_ipc_safe(std::wstring const& path) {
         auto credentialsValue = cfg.GetNamedValue(L"credentials");
         if (credentialsValue.ValueType() == JsonValueType::Null) return true;
         if (credentialsValue.ValueType() != JsonValueType::Object) return false;
+        // WPS quota resolves HKCU DPAPI CLOUDSYNC_UI_STORAGE_* directly inside the IPC server.
+        const bool allowWpsDpapi = (backend == L"wps");
         constexpr wchar_t const* injectedPrefixes[] = {
             L"CLOUDSYNC_UI_STORAGE_", L"CLOUDSYNC_ONEDRIVE_", L"CLOUDSYNC_DRIVE_",
             L"CLOUDSYNC_TOKEN", L"RESTIC_PASSWORD", L"CLOUDSYNC_WPS_STORAGE",
@@ -208,6 +210,7 @@ static bool storage_config_ipc_safe(std::wstring const& path) {
             if (value.ValueType() == JsonValueType::Null) continue;
             if (value.ValueType() != JsonValueType::String) return false;
             std::wstring name(value.GetString());
+            if (allowWpsDpapi && name.starts_with(L"CLOUDSYNC_UI_STORAGE_")) continue;
             for (auto prefix : injectedPrefixes) {
                 if (_wcsnicmp(name.c_str(), prefix, wcslen(prefix)) == 0) return false;
             }
@@ -1046,7 +1049,7 @@ winrt::fire_and_forget refresh_dual_remote_async(bool announce = false, bool all
             HANDLE h = CreateFileW(
                 plan.config_path.c_str(),
                 GENERIC_READ,
-                FILE_SHARE_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr,
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,

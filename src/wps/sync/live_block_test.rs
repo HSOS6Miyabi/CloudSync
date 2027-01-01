@@ -3,7 +3,7 @@
 use crate::managed_local_security as security;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use sha1::Digest;
+use protocol_digest::Digest;
 use std::{
     env, fs,
     io::Write,
@@ -64,8 +64,7 @@ fn live_new_multipart_round_trip() -> Result<()> {
         .context("payload generation failed")?;
     let name = format!("block-{}.bin", uuid::Uuid::new_v4().simple());
     let hash = blake3::hash(&data).to_hex().to_string();
-    let sha1 = format!("{:x}", sha1::Sha1::digest(&data));
-    let sha256 = format!("{:x}", sha2::Sha256::digest(&data));
+    let sha1 = ::hex::encode(protocol_digest::Sha1::digest(&data));
     let mut source = tempfile::tempfile_in(&state)?;
     source.write_all(&data)?;
     source.sync_all()?;
@@ -114,14 +113,14 @@ fn live_new_multipart_round_trip() -> Result<()> {
         hint.file_id > 0 && hint.version > 0 && upload.stored_size == SIZE,
         "invalid upload identity"
     );
-    let scope = serde_json::to_vec(&json!([group, parent, name, SIZE, sha1, sha256]))?;
+    let scope = serde_json::to_vec(&json!([group, parent, name, SIZE, sha1, hash]))?;
     let receipt = state.join(format!(
-        "wps-block-session-{}.json",
+        "wps-block-session-b3-{}.json",
         blake3::hash(&scope).to_hex()
     ));
     let parts = journal(
         &receipt,
-        json!({"group_id":group,"parent_id":parent,"name":name,"size":SIZE,"sha1":sha1,"sha256":sha256}),
+        json!({"group_id":group,"parent_id":parent,"name":name,"size":SIZE,"sha1":sha1,"blake3":hash}),
         hint.file_id,
         hint.version,
     )?;

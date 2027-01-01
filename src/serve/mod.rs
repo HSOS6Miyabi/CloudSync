@@ -190,7 +190,7 @@ pub fn run(a: Args) -> Result<()> {
         .map(|id| crate::workspaces::Registry::user()?.admit_desktop_auxiliary(id))
         .transpose()?;
 
-    let mut source_kind = "local".to_owned();
+    let source_kind: String;
     let mut quota_root: Option<PathBuf> = None;
     let mut quota_storage: Option<PathBuf> = None;
     let mut profile_pp: Option<preprocess::PreprocessOptions> = None;
@@ -577,7 +577,15 @@ async fn handle(app: App, req: Request) -> Response {
             Err(_) => Code::BAD_REQUEST.into_response(),
         }
     } else if path == "/" && method == "GET" {
-        Html(include_str!("index.html")).into_response()
+        // Inline once to keep the offline UI and its inline-only CSP intact.
+        static UI: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            include_str!("index.html").replacen(
+                "/* CLOUDSYNC_BLAKE3 */",
+                concat!("/*\n", include_str!("blake3.LICENSE"), "*/\n", include_str!("blake3.js")),
+                1,
+            )
+        });
+        Html(UI.as_str()).into_response()
     } else if path == "/api/list" && method == "GET" {
         match Query::try_from_uri(req.uri()) {
             Ok(q) => list(State(app), q).await,

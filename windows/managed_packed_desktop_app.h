@@ -1111,7 +1111,7 @@ winrt::fire_and_forget packed_m2_trigger_cold_read() {
     std::wstring relPath = std::wstring(unbox_value<hstring>(item.Tag()));
     auto rec = *packedM2Record;
     packed_m2_set_busy(true);
-    packed_m2_set_status(packed_m2_tr(L"Running independent cold readback (BLAKE3 + SHA-256) from Data Pack…", L"正在从 Data Pack 执行独立冷读与双哈希校验 (BLAKE3 + SHA-256)…"));
+    packed_m2_set_status(packed_m2_tr(L"Running independent cold readback (BLAKE3) from Data Pack…", L"正在从 Data Pack 执行独立冷读与校验 (BLAKE3)…"));
 
     PackedM2ExecOutput out;
     bool ok = false;
@@ -1132,14 +1132,13 @@ winrt::fire_and_forget packed_m2_trigger_cold_read() {
     if (ok && out.ok) {
         try {
             auto j = Windows::Data::Json::JsonObject::Parse(to_hstring(out.rawJson));
-            auto sha = std::wstring(j.GetNamedString(L"sha256"));
             auto b3 = std::wstring(j.GetNamedString(L"blake3"));
             auto pk = std::wstring(j.GetNamedString(L"pack_id"));
             uint64_t bytes = static_cast<uint64_t>(j.GetNamedNumber(L"bytes"));
             packed_m2_set_status(
                 packed_m2_tr(L"Cold-Read Verified: ", L"独立冷读校验通过：") + relPath +
                 L" (" + std::to_wstring(bytes) + L" B, Pack " + (pk.size() > 12 ? pk.substr(0, 12) : pk) +
-                L"…) | SHA-256=" + sha + L" | BLAKE3=" + b3);
+                L"…) | BLAKE3=" + b3);
         } catch (...) {
             packed_m2_set_status(packed_m2_tr(L"Cold-read succeeded.", L"独立冷读校验成功。"));
         }
@@ -1707,8 +1706,8 @@ void packed_m2_render_dashboard() {
     col_def(liveBtnRow, GridUnitType::Auto);
     liveBtnRow.ColumnSpacing(8);
     packedM2ColdReadBtn = button(hstring(packed_m2_tr(
-        L"Cold-Read & Verify Selected Record (BLAKE3 + SHA-256)",
-        L"独立冷读并双哈希校验选中文件 (BLAKE3 + SHA-256)")));
+        L"Cold-Read & Verify Selected Record (BLAKE3)",
+        L"独立冷读并校验选中文件 (BLAKE3)")));
     packedM2ColdReadBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
     Automation::AutomationProperties::SetAutomationId(packedM2ColdReadBtn, L"Marker2ColdReadBtn");
     packedM2ColdReadBtn.Click([weak](auto&&, auto&&) { if (auto self = weak.get(); self && !self->quitting) self->packed_m2_trigger_cold_read(); });

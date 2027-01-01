@@ -763,7 +763,7 @@ impl Syncer {
     // Snapshot only planned uploads. The client verifies the held stage against
     // both digests before sending it (or transforming its plaintext).
     fn stage_upload(&self, path: &str, expected: &LocalNode) -> Result<Option<(crate::transform::PrivateStage, String)>> {
-        use sha1::{Digest, Sha1};
+        use protocol_digest::{Digest, Sha1};
         use std::io::Write;
 
         let source = self.abs(path);
@@ -795,7 +795,7 @@ impl Syncer {
         if stage.file().metadata()?.len() != expected.size || hash.finalize().to_hex().as_str() != expected.hash {
             return Ok(None);
         }
-        Ok(Some((stage, format!("{:x}", sha1.finalize()))))
+        Ok(Some((stage, ::hex::encode(sha1.finalize()))))
     }
 
     fn apply_actions(

@@ -480,7 +480,7 @@ fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
         http::{header, Method, Response, StatusCode},
         Router,
     };
-    use md5::{Digest, Md5};
+    use protocol_digest::{Digest, Md5};
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -501,7 +501,7 @@ fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
     fn md5_etag(bytes: &[u8]) -> String {
         let mut h = Md5::new();
         h.update(bytes);
-        format!("\"{:x}\"", h.finalize())
+        format!("\"{}\"", ::hex::encode(h.finalize()))
     }
 
     fn xml_esc(s: &str) -> String {
@@ -750,7 +750,7 @@ fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
                                 h.update(ph.finalize());
                                 combined.extend_from_slice(&pb);
                             }
-                            let etag = format!("\"{:x}-{count}\"", h.finalize());
+                            let etag = format!("\"{}-{count}\"", ::hex::encode(h.finalize()));
                             g.objects.insert(
                                 k.clone(),
                                 S3Obj {

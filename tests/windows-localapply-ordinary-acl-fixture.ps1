@@ -2,6 +2,7 @@
 # Synthetic ACL qualification only. No production code, registry, real root or UAC.
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$FixtureRoot)
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if(!$IsWindows -or ![IO.Path]::IsPathFullyQualified($FixtureRoot)){throw 'Explicit absolute Windows fixture required'}
@@ -38,7 +39,7 @@ try {
     if($i.PSIsContainer -or ($i.Attributes-band[IO.FileAttributes]::ReparsePoint)){throw 'Expected ordinary synthetic file'}
     $a=Get-Acl -LiteralPath $Path
     $sddl=$a.GetSecurityDescriptorSddlForm($sections)
-    $sha=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::Unicode.GetBytes($sddl)))
+    $sha=(Get-InstallerBlake3 -InputObject ([Text.Encoding]::Unicode.GetBytes($sddl)))
     [ordered]@{sha=$sha;protected=$a.AreAccessRulesProtected;inheritedCount=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object IsInherited).Count;currentOwner=($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $owner.Value)}
   }
   function Create-New([string]$Path,[byte[]]$Data){$file=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);try{$file.Write($Data);$file.Flush($true)}finally{$file.Dispose()}}

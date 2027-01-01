@@ -19,7 +19,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Subcommand, ValueEnum};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
+use protocol_digest::{Digest, Sha1};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -87,7 +87,7 @@ fn blake3_hex(bytes: &[u8]) -> String {
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha1::digest(bytes))
+    ::hex::encode(Sha1::digest(bytes))
 }
 
 struct BoundedVecWriter {
@@ -464,7 +464,7 @@ fn digest_payload(file: &File) -> Result<(u64, String, String)> {
         blake.update(&buf[..n]);
         sha.update(&buf[..n]);
     }
-    Ok((input.position(), blake.finalize().to_hex().to_string(), format!("{:x}", sha.finalize())))
+    Ok((input.position(), blake.finalize().to_hex().to_string(), ::hex::encode(sha.finalize())))
 }
 
 struct LocalInstanceASource {

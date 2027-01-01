@@ -29,6 +29,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use status::MountRecord;
 
+// The Go local backend uses the same lowercase 128-bit prefix for one path.
+// WPS virtual IDs keep their existing NUL-delimited component boundaries.
+fn entry_id(parts: &[&str]) -> String {
+    let mut h = blake3::Hasher::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i != 0 {
+            h.update(&[0]);
+        }
+        h.update(part.as_bytes());
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
 /// The synchronous mount supervisor owns exactly one loopback listener.
 pub struct BridgeHandle {
     pub endpoint: String,
@@ -315,6 +328,42 @@ fn default_cache_dir(id: &str) -> String {
         }
     }
     std::env::temp_dir().join("cloudsync-mount-cache").join(id).to_string_lossy().to_string()
+}
+
+// Older default cache directories used the previous mount ID. Staging paths
+// in recovery.json are absolute, so never rename or copy those directories.
+// Only a matching, stopped mount may reuse its own verified default location.
+fn recovery_cache_dir(state_dir: &Path, mp: &str, remote: &str, backend: &str, current: String) -> String {
+    let Some(parent) = Path::new(&current).parent() else { return current };
+    let pending = |dir: &Path| dir.join("cloudsync-vfs-writes").join("recovery.json").is_file();
+    if pending(Path::new(&current)) {
+        return current;
+    }
+    let Ok(entries) = fs::read_dir(parent) else { return current };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !entry.file_type().is_ok_and(|t| t.is_dir()) || !pending(&entry.path()) {
+            continue;
+        }
+        candidates.push(entry.path());
+    }
+    if candidates.is_empty() {
+        return current;
+    }
+    if let Some((id, record)) = status::find_record_for(state_dir, mp) {
+        let previous = parent.join(id);
+        if record.remote == remote && record.backend == backend && !status::process_alive_pub(record.pid)
+            && Path::new(&record.cache_dir) == previous && candidates.contains(&previous) {
+            return record.cache_dir;
+        }
+    }
+    for path in candidates {
+        eprintln!("mount: retained writes in {} left untouched. Verify the original mount before using --vfs-cache-dir to recover them.", path.display());
+    }
+    current
 }
 
 fn source_notes() -> &'static str {
@@ -699,6 +748,11 @@ fn mount_inner(args: &MountArgs, state_dir: &Path, daemon_child: bool) -> Result
     let (mountpoint, is_drive) = status::normalize_mountpoint(&mountpoint_raw)?;
     let id = status::mount_id(&mountpoint);
     let default_cache_dir = default_cache_dir(&id);
+    let default_cache_dir = if args.vfs_cache_dir.is_none() {
+        recovery_cache_dir(state_dir, &mountpoint, &resolved.remote, &resolved.backend, default_cache_dir)
+    } else {
+        default_cache_dir
+    };
     let raw = options::RawOptions {
         cache_mode: args.vfs_cache_mode.clone(),
         cache_max_size: args.vfs_cache_max_size.clone(),
@@ -948,23 +1002,10 @@ fn log_wait_error(e: &std::io::Error) {
     eprintln!("warning: waiting for mount helper: {e}");
 }
 
-fn find_record_for(state_dir: &Path, mp: &str, id: &str) -> Option<MountRecord> {
-    if let Ok(data) = fs::read(status::record_path(state_dir, id)) {
-        if let Ok(rec) = serde_json::from_slice::<MountRecord>(&data) {
-            if rec.mountpoint.eq_ignore_ascii_case(mp) {
-                return Some(rec);
-            }
-        }
-    }
-    status::load_records(state_dir).into_iter().find(|r| r.mountpoint.eq_ignore_ascii_case(mp))
-}
-
 pub fn run_unmount(args: UnmountArgs) -> Result<()> {
     let state_dir = status::state_dir();
     let (mp, is_drive) = status::normalize_mountpoint(&args.mountpoint)?;
-    let id = status::mount_id(&mp);
-    let record = find_record_for(&state_dir, &mp, &id);
-    let Some(record) = record else {
+    let Some((id, record)) = status::find_record_for(&state_dir, &mp) else {
         let accessible = status::mountpoint_accessible(&mp);
         if accessible && (is_drive || Path::new(&mp).exists()) {
             bail!("no CloudSync mount is recorded at {mp}; it may belong to another program");
@@ -1168,6 +1209,13 @@ mod tests {
         let a = TestCli::try_parse_from(["t", "R:", "--storage", "C:\\cfg\\s.json"]).unwrap();
         assert_eq!(a.mount.paths, vec!["R:"]);
         assert_eq!(mountpoint_string(&a.mount).unwrap(), "R:");
+    }
+
+    #[test]
+    fn bridge_ids_match_local_helper_and_preserve_component_boundaries() {
+        assert_eq!(entry_id(&["abc"]), "6437b3ac38465133ffb63b75273a8db5");
+        assert_eq!(entry_id(&["a", "bc"]), entry_id(&["a\0bc"]));
+        assert_ne!(entry_id(&["ab", "c"]), entry_id(&["a", "bc"]));
     }
 
     #[test]

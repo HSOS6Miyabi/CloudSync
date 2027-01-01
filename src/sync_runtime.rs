@@ -82,6 +82,9 @@ impl ControlFiles {
     /// Consume `sync.request` only when not paused.
     ///
     /// A manual refresh request survives pause until an active pass is admitted.
+    /// Consuming the marker acknowledges admission, not successful synchronization.
+    /// Providers that postpone admission keep the request pending and consume
+    /// only the observed request generation once their own gates permit it.
     pub fn take_sync(&self, paused: bool) -> Result<bool> {
         if paused {
             return Ok(false);
@@ -91,6 +94,8 @@ impl ControlFiles {
     }
 
     /// Consume `detach.request` if present as a regular file.
+    /// Consumption is not a detach outcome; the cloud-root owner reports
+    /// success or rejection separately.
     pub fn take_detach(&self) -> Result<bool> {
         ensure_regular_if_present(&self.detach, "expected a regular detach request")?;
         Self::consume_request(&self.detach).context("cannot consume detach request")
@@ -98,9 +103,11 @@ impl ControlFiles {
 
     /// Read-only observation of `pause.request`.
     ///
-    /// Missing file => `false`. Empty, invalid, `"0"`, or future Unix timestamp
-    /// => `true`. Expired timestamp (`0 < until <= now`) => `false` without
-    /// removing the file (explicit Resume owns removal).
+    /// Missing file => `false`. Empty, invalid timestamp text, `"0"`, or
+    /// future Unix timestamp => `true`. Non-UTF-8/read errors are returned;
+    /// mid-pass callers use `pause_requires_interrupt` to remain fail-closed.
+    /// Expired timestamp (`0 < until <= now`) => `false` without removing
+    /// the marker (explicit Resume owns removal).
     pub fn pause_active(&self) -> Result<bool> {
         let value = match fs::read_to_string(&self.pause) {
             Ok(v) => v,
@@ -288,9 +295,38 @@ pub struct NoopWaitHooks;
 
 impl WaitHooks for NoopWaitHooks {}
 
+/// Evaluate lifecycle requests in a single precedence order, both before
+/// sleeping and after a debounced local wake. Observation never consumes
+/// these marker files: the caller owns the eventual transition, including
+/// keeping a manual refresh pending while paused. A newly observed stop or
+/// detach must take precedence over any ordinary file change or timer.
+fn control_wake_reason(
+    controls: &ControlFiles,
+    paused: bool,
+    hooks: &mut impl WaitHooks,
+) -> Result<Option<WakeReason>> {
+    if hooks.external_stop() || controls.stop_pending()? {
+        return Ok(Some(WakeReason::Stop));
+    }
+    if controls.detach_pending()? {
+        return Ok(Some(WakeReason::Detach));
+    }
+    if controls.pause_active()? != paused {
+        return Ok(Some(WakeReason::PauseChanged));
+    }
+    if !paused && controls.sync_pending()? {
+        return Ok(Some(WakeReason::ManualSync));
+    }
+    Ok(None)
+}
+
 /// Wait until the next sync pass should begin, monitoring control files,
 /// local filesystem watcher wakeups (with debouncing), optional remote change
 /// hints, and optional idle maintenance ticks.
+///
+/// This reference wait implementation is not yet used by existing provider
+/// loops. A wake is a hint, not admission to a sync pass: callers must
+/// re-observe lifecycle state and satisfy provider-specific admission gates.
 pub fn wait_until_next_pass(
     controls: &ControlFiles,
     paused: bool,
@@ -312,17 +348,8 @@ pub fn wait_until_next_pass(
     let mut next_idle_tick = config.idle_tick_interval.map(|d| start + d);
 
     loop {
-        if hooks.external_stop() || controls.stop_pending()? {
-            return Ok(WakeReason::Stop);
-        }
-        if controls.detach_pending()? {
-            return Ok(WakeReason::Detach);
-        }
-        if controls.pause_active()? != paused {
-            return Ok(WakeReason::PauseChanged);
-        }
-        if !paused && controls.sync_pending()? {
-            return Ok(WakeReason::ManualSync);
+        if let Some(reason) = control_wake_reason(controls, paused, hooks)? {
+            return Ok(reason);
         }
 
         let now = Instant::now();
@@ -343,6 +370,9 @@ pub fn wait_until_next_pass(
             }
         }
 
+        // Idle maintenance can still service local bookkeeping while paused.
+        // A provider hook must not interpret it as permission to sync, and
+        // remote change polling above remains explicitly suppressed.
         if let Some(at) = next_idle_tick {
             if now >= at {
                 if let Some(interval) = config.idle_tick_interval {
@@ -379,17 +409,12 @@ pub fn wait_until_next_pass(
                             || controls.sync_pending().unwrap_or(false)
                     });
                 }
-                if hooks.external_stop() || controls.stop_pending()? {
-                    return Ok(WakeReason::Stop);
-                }
-                if controls.detach_pending()? {
-                    return Ok(WakeReason::Detach);
-                }
-                if controls.pause_active()? != paused {
-                    return Ok(WakeReason::PauseChanged);
-                }
-                if controls.sync_pending()? {
-                    return Ok(WakeReason::ManualSync);
+                // Debouncing may have crossed a lifecycle transition. Use
+                // the same precedence as the outer loop before consuming
+                // the watcher scan; otherwise a detached or paused root
+                // could accidentally begin a new ordinary pass.
+                if let Some(reason) = control_wake_reason(controls, paused, hooks)? {
+                    return Ok(reason);
                 }
                 let scan = match observer {
                     Some(obs) => obs.take(false),
@@ -631,8 +656,10 @@ mod tests {
 
         // Corrupt UTF-8 pause file fails closed on interrupt check.
         fs::write(controls.pause_path(), [0xff, 0x00]).unwrap();
-        assert!(controls.pause_active().is_err());
+        let err=controls.pause_active().unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().kind(),std::io::ErrorKind::InvalidData);
         assert!(controls.pause_requires_interrupt());
+        assert_eq!(fs::read(controls.pause_path()).unwrap(),[0xff,0x00]);
         fs::remove_file(controls.pause_path()).unwrap();
 
         // Detach and stop reject directories and consume regular files.
@@ -695,6 +722,45 @@ mod tests {
         backoff.record_ok();
         assert_eq!(backoff.consecutive_errors(), 0);
         assert_eq!(backoff.next_wait(base), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn control_wake_precedence_is_shared_and_non_consuming() {
+        let dir = tempfile::tempdir().unwrap();
+        let controls = ControlFiles::new(dir.path());
+        let mut hooks = NoopWaitHooks;
+        fs::write(controls.stop_path(), b"1").unwrap();
+        fs::write(controls.detach_path(), b"1").unwrap();
+        fs::write(controls.pause_path(), b"0").unwrap();
+        fs::write(controls.sync_path(), b"1").unwrap();
+
+        assert!(matches!(
+            control_wake_reason(&controls, false, &mut hooks).unwrap(),
+            Some(WakeReason::Stop)
+        ));
+        assert!(controls.stop_pending().unwrap());
+        fs::remove_file(controls.stop_path()).unwrap();
+        assert!(matches!(
+            control_wake_reason(&controls, false, &mut hooks).unwrap(),
+            Some(WakeReason::Detach)
+        ));
+        assert!(controls.detach_pending().unwrap());
+        fs::remove_file(controls.detach_path()).unwrap();
+        assert!(matches!(
+            control_wake_reason(&controls, false, &mut hooks).unwrap(),
+            Some(WakeReason::PauseChanged)
+        ));
+        // A manual request survives a pause rather than being consumed.
+        assert!(control_wake_reason(&controls, true, &mut hooks)
+            .unwrap()
+            .is_none());
+        assert!(controls.sync_pending().unwrap());
+        fs::remove_file(controls.pause_path()).unwrap();
+        assert!(matches!(
+            control_wake_reason(&controls, false, &mut hooks).unwrap(),
+            Some(WakeReason::ManualSync)
+        ));
+        assert!(controls.sync_pending().unwrap());
     }
 
     #[test]

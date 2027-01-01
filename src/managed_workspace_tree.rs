@@ -89,10 +89,9 @@ pub(super) fn page_proof(mut page:Page,offset:usize)->Result<serde_json::Value>{
 }
 
 pub(super) fn preview_proof(preview:ManagedWorkspaceSelectionPreview,submitted:&[u8])->Result<serde_json::Value>{
- use sha2::{Digest,Sha256};
  ensure!(submitted.len()<=1024*1024,"managed workspace draft input exceeds limit");
- let submitted_sha256=format!("{:x}",Sha256::digest(submitted));
- let proof=serde_json::json!({"context":preview.context.clone(),"submitted_sha256":submitted_sha256,"canonical_selection":preview.selection.clone()});
+ let submitted_blake3=blake3::hash(submitted).to_hex().to_string();
+ let proof=serde_json::json!({"context":preview.context.clone(),"submitted_blake3":submitted_blake3,"canonical_selection":preview.selection.clone()});
  let envelope=serde_json::json!({"schema":1,"preview":preview,"proof":proof});
  ensure!(proof_wire_fits(serde_json::to_vec(&envelope)?.len()),"managed workspace proof response exceeds bound");
  Ok(envelope)
@@ -342,7 +341,7 @@ mod tests{
    let p=preview(c.clone(),draft,&local,&rf,&rd)?;
    let proof=preview_proof(p,&submitted)?;
    assert_eq!(proof["proof"]["canonical_selection"],proof["preview"]["selection"]);
-   use sha2::{Digest,Sha256};assert_eq!(proof["proof"]["submitted_sha256"],format!("{:x}",Sha256::digest(&submitted)));
+   assert_eq!(proof["proof"]["submitted_blake3"],blake3::hash(&submitted).to_hex().to_string());
    assert_eq!(proof["proof"]["context"],proof["preview"]["context"]);
    assert_eq!(proof["preview"]["selection_commit"],false);
    Ok(())

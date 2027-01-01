@@ -2,12 +2,11 @@ package mount
 
 import (
 	"context"
-	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"os"
@@ -19,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zeebo/blake3"
 
 	"cloudsync-mount-helper/singleflight"
 	"log"
@@ -533,14 +534,12 @@ func (f *fileInfo) ModTime() time.Time { return f.entry.ModTime }
 func (f *fileInfo) IsDir() bool        { return f.entry.IsDir }
 func (f *fileInfo) Sys() any           { return nil }
 func (f *fileInfo) FileID() uint64 {
-	if f.entry.ID != "" {
-		h := fnv.New64a()
-		_, _ = h.Write([]byte(f.entry.ID))
-		return h.Sum64()
+	id := f.entry.ID
+	if id == "" {
+		id = f.path
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(f.path))
-	return h.Sum64()
+	sum := blake3.Sum256([]byte(id))
+	return binary.LittleEndian.Uint64(sum[:8])
 }
 
 var _ os.FileInfo = (*fileInfo)(nil)
@@ -613,14 +612,14 @@ func (v *VFS) recoveryRoot() string {
 	return ""
 }
 
-// Only consider the helper's own <sha256>.tmp names directly inside the
-// writes directory. Do not follow symlinks from a recovery record.
+// Old and new staging names both use a 32-byte hex digest. Keep the exact
+// manifest path inside the writes directory, without following symlinks.
 func (v *VFS) statRecoveryFile(staging string) (os.FileInfo, error) {
 	base := filepath.Base(staging)
 	if filepath.FromSlash(staging) != filepath.Join(v.writesDir(), base) || !strings.HasSuffix(base, ".tmp") {
 		return nil, os.ErrInvalid
 	}
-	if hash, err := hex.DecodeString(strings.TrimSuffix(base, ".tmp")); err != nil || len(hash) != sha256.Size {
+	if hash, err := hex.DecodeString(strings.TrimSuffix(base, ".tmp")); err != nil || len(hash) != 32 {
 		return nil, os.ErrInvalid
 	}
 	return os.Lstat(staging)
@@ -762,9 +761,9 @@ func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession
 	if err := os.MkdirAll(writeDir, 0o700); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(v.mountIdentity() + "\x00" + rel))
+	sum := blake3.Sum256([]byte(v.mountIdentity() + "\x00" + rel))
 	tmpPath := stdpath.Join(writeDir, hex.EncodeToString(sum[:])+".tmp")
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -1670,10 +1669,4 @@ func (v *VFS) invalidateSubtree(rel string) {
 			}
 		}
 	}
-}
-
-func init() {
-	// Keep sha256 referenced here for platforms/builds where temp-file naming
-	// helpers are optimized away.
-	_ = sha256.Size
 }

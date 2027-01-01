@@ -58,7 +58,7 @@ impl ZstdSplitWireRecipeV2{
         config.validate(limits)?;
         let plan=crate::large_file_chunk::plan_rclone(&self.wire_name,self.wire_bytes,part_bytes,
             &crate::large_file_chunk::RcloneFormat::default(),true,false,None,
-            crate::large_file_chunk::WireHashes{md5:Some("0".repeat(32)),..Default::default()},
+            crate::large_file_chunk::WireHashes::default(),
             crate::large_file_chunk::Limits{max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,
                 max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes})?;
         ensure!(plan.total()==self.wire_bytes&&plan.parts().len()==parts as usize&&plan.markers().len()==1,

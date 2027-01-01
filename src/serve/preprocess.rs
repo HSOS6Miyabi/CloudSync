@@ -23,12 +23,11 @@ const EXPLORER_PROCESSOR_POLICY_FILE: &str = "explorer-processor-policy.json";
 use crate::direct_s3_host_catalog_contract::Catalog;
 use crate::direct_s3_host_catalog_sqlite;
 use crate::direct_s3_processor_route::{DirectS3RouteConfig, DIRECT_S3_ROUTE_CONFIG_FILE};
-use crate::large_file_chunk::RcloneMetadata;
+use crate::large_file_chunk::{RcloneMetadata, WireHashers, WireHashes};
 use crate::processor_policy::{self, Compression as PolicyCompression, NameMode as PolicyNameMode};
 use crate::remote_store::{Config, Stat, Store};
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
-use md5::{Digest as _, Md5};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -42,7 +41,7 @@ use wps365_sdk::transform::{
     NameEncryptionMode, NameEncoding, RcloneCrypt, RcloneNameCipher, RcloneObjectMetadata,
     TransformConfigV2, TransformPathRuleV2, TransformPolicyV2, TransformRuleKindV2,
     TransformRulePatchV2, CRYPT_BLOCK_DATA_SIZE, CRYPT_BLOCK_OVERHEAD,
-    CRYPT_BLOCK_SIZE, CRYPT_HEADER_SIZE, CRYPT_MAGIC, RCLONE_COMPRESS_MODE_GZIP,
+    CRYPT_BLOCK_SIZE, CRYPT_HEADER_SIZE, RCLONE_COMPRESS_MODE_GZIP,
     RCLONE_COMPRESS_MODE_UNCOMPRESSED, RCLONE_COMPRESS_MODE_ZSTD,
 };
 use zeroize::Zeroizing;
@@ -61,6 +60,69 @@ const DEFAULT_SPLIT_PART_BYTES: u64 = 8 * 1024 * 1024;
 const OPENLIST_PREFIX: &str = "[openlist_chunk]";
 const V4_MANIFEST_SUFFIXES: &[&str] = &[".csmanifest.v4", ".v4manifest"];
 const RCLONE_CHUNK_INFIX: &str = ".rclone_chunk.";
+
+// One verifier per response, never shared across independent requests. A
+// whole-object digest can authenticate a sequential read only at EOF. Do not
+// fetch unrelated parts to service a random range or claim it was verified.
+#[derive(Clone, Default)]
+pub(super) struct SplitVerifier(Arc<Mutex<Option<Box<SplitProgress>>>>);
+
+struct SplitProgress {
+    expected: RcloneMetadata,
+    next: u64,
+    hash: SplitHash,
+}
+
+enum SplitHash {
+    Blake3(blake3::Hasher),
+    Legacy(WireHashers),
+}
+
+impl SplitVerifier {
+    fn update(&self, pos: u64, bytes: &[u8], expected: Option<&RcloneMetadata>) -> Result<()> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if pos == 0 {
+            *state = expected.map(|meta| Box::new(SplitProgress {
+                expected: meta.clone(),
+                next: 0,
+                hash: if meta.blake3.is_some() {
+                    SplitHash::Blake3(blake3::Hasher::new())
+                } else {
+                    SplitHash::Legacy(WireHashers::select(meta.md5.is_some(), meta.sha1.is_some(), false))
+                },
+            }));
+        }
+        let Some(progress) = state.as_mut() else { return Ok(()) };
+        ensure!(
+            expected == Some(&progress.expected) && pos == progress.next,
+            "split metadata changed during read"
+        );
+        progress.next = pos.checked_add(bytes.len() as u64).context("split read overflow")?;
+        let meta = &progress.expected;
+        ensure!(progress.next <= meta.size, "split read exceeds metadata size");
+        let complete = progress.next == meta.size;
+        match &mut progress.hash {
+            SplitHash::Blake3(h) => {
+                h.update(bytes);
+                if complete {
+                    ensure!(meta.blake3.as_ref().is_some_and(|s| h.finalize().to_hex().as_str().eq_ignore_ascii_case(s)),
+                        "split BLAKE3 mismatch");
+                }
+            }
+            SplitHash::Legacy(h) => {
+                h.update(bytes);
+                if complete {
+                    let advertised = WireHashes { md5: meta.md5.clone(), sha1: meta.sha1.clone(), sha256: None };
+                    ensure!(advertised.matches(&std::mem::take(h).finish()), "legacy split checksum mismatch");
+                }
+            }
+        }
+        if complete {
+            *state = None;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct PreprocessOptions {
@@ -251,6 +313,7 @@ enum PhysicalMatch {
     SplitParts {
         part_paths: Vec<(String, Stat)>,
         meta_path: Option<String>,
+        marker: Option<RcloneMetadata>,
         total_size: u64,
         latest_modified: Option<String>,
     },
@@ -947,6 +1010,27 @@ impl Preprocessor {
                         }
                     }
                 }
+                if st.file {
+                    let orig_full = child_full.clone();
+                    if let Some((parent, leaf)) = child_full.rsplit_once('/') {
+                        if let Ok(mapped) = self.0.ext_rules.logical(leaf, crate::processor_policy::NameMode::Plain, None) {
+                            if mapped != leaf {
+                                *child_full = format!("{parent}/{mapped}");
+                            }
+                        }
+                    } else if let Ok(mapped) = self.0.ext_rules.logical(child_full, crate::processor_policy::NameMode::Plain, None) {
+                        if mapped != *child_full {
+                            *child_full = mapped.to_owned();
+                        }
+                    }
+                    if st.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64 {
+                        if let Ok(head) = store.read(&orig_full, 0, wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64) {
+                            if let Some(hdr) = wps365_sdk::transform::CsCompHeader::parse(&head) {
+                                st.size = hdr.original_len;
+                            }
+                        }
+                    }
+                }
             }
             return Ok(entries);
         }
@@ -1393,14 +1477,21 @@ impl Preprocessor {
         if !rclone_parts.is_empty() {
             rclone_parts.sort_by_key(|(idx, _, _)| *idx);
             let meta_candidate = join_child(&phys_parent, &logical_leaf);
-            let (meta_path, meta_size) = match raw_stat(store, &meta_candidate)? {
+            let (meta_path, meta_size, marker) = match raw_stat(store, &meta_candidate)? {
                 Some(ms) if ms.file && ms.size > 0 && ms.size <= 1023 => {
-                    match read_rclone_chunker_meta(store, &meta_candidate) {
-                        Ok(m) => (Some(meta_candidate), Some(m.size)),
-                        Err(_) => (None, None),
+                    // A corrupt marker must not silently become a metadata-free split.
+                    let m = read_rclone_chunker_meta(store, &meta_candidate)?;
+                    let checked = m.blake3.is_some() || m.md5.is_some() || m.sha1.is_some();
+                    if checked {
+                        ensure!(m.nchunks as usize == rclone_parts.len()
+                            && rclone_parts.iter().enumerate().all(|(i, (n, _, _))| *n == i as u64 + 1)
+                            && rclone_parts.iter().try_fold(0u64, |size, (_, _, st)| size.checked_add(st.size)) == Some(m.size),
+                            "split parts differ from metadata");
                     }
+                    (Some(meta_candidate), Some(m.size), checked.then_some(m))
                 }
-                _ => (None, None),
+                Some(_) => bail!("invalid split marker or conflicting base object"),
+                None => (None, None, None),
             };
             let total_size = meta_size
                 .unwrap_or_else(|| rclone_parts.iter().map(|(_, _, s)| s.size).sum());
@@ -1411,6 +1502,7 @@ impl Preprocessor {
             return Ok(Some(PhysicalMatch::SplitParts {
                 part_paths: rclone_parts.into_iter().map(|(_, p, s)| (p, s)).collect(),
                 meta_path,
+                marker,
                 total_size,
                 latest_modified: latest,
             }));
@@ -1444,6 +1536,7 @@ impl Preprocessor {
                 return Ok(Some(PhysicalMatch::SplitParts {
                     part_paths: num_parts.into_iter().map(|(_, p, s)| (p, s)).collect(),
                     meta_path: None,
+                    marker: None,
                     total_size,
                     latest_modified: latest,
                 }));
@@ -1514,6 +1607,30 @@ impl Preprocessor {
                     is_rclone_crypt_bin: false,
                 }));
             }
+            // Unconditional `.clsy` / `_csdot_` fallback even when local `extension_rules` is empty.
+            let base_leaf = if crate::extension_rules::needs_dotfile_compat(&logical_leaf) {
+                format!("{}{logical_leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+            } else {
+                logical_leaf.clone()
+            };
+            for cand in [
+                format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX),
+                base_leaf,
+            ] {
+                if cand == logical_leaf {
+                    continue;
+                }
+                let cand_full = join_child(&phys_parent, &cand);
+                if let Some(st) = raw_stat(store, &cand_full)? {
+                    if st.file {
+                        return Ok(Some(PhysicalMatch::Single {
+                            phys_path: cand_full,
+                            stat: st,
+                            is_rclone_crypt_bin: false,
+                        }));
+                    }
+                }
+            }
         }
 
         // Fall back to read-only catalog entry if present.
@@ -1528,7 +1645,43 @@ impl Preprocessor {
         let full_path_owned = self.resolve_strm_full(store, full_path);
         let full_path = full_path_owned.as_str();
         if !self.0.active {
-            return raw_stat(store, full_path);
+            let mut resolved_path = full_path.to_owned();
+            let mut st_opt = raw_stat(store, full_path)?;
+            if st_opt.is_none() {
+                let (parent, leaf) = match full_path.rsplit_once('/') {
+                    Some((p, l)) => (p, l),
+                    None => ("", full_path),
+                };
+                let base_leaf = if crate::extension_rules::needs_dotfile_compat(leaf) {
+                    format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+                } else {
+                    leaf.to_owned()
+                };
+                for cand in [
+                    format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX),
+                    base_leaf,
+                ] {
+                    if cand == leaf {
+                        continue;
+                    }
+                    let cand_full = join_child(parent, &cand);
+                    if let Some(found) = raw_stat(store, &cand_full)? {
+                        resolved_path = cand_full;
+                        st_opt = Some(found);
+                        break;
+                    }
+                }
+            }
+            if let Some(ref mut st) = st_opt {
+                if st.file && st.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64 {
+                    if let Ok(head) = store.read(&resolved_path, 0, wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64) {
+                        if let Some(hdr) = wps365_sdk::transform::CsCompHeader::parse(&head) {
+                            st.size = hdr.original_len;
+                        }
+                    }
+                }
+            }
+            return Ok(st_opt);
         }
         if full_path.is_empty() || full_path == self.0.prefix {
             return raw_stat(store, full_path);
@@ -1607,6 +1760,12 @@ impl Preprocessor {
                             stat.size = plain_sz;
                         }
                     }
+                } else if stat.file && stat.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64 {
+                    if let Ok(head) = store.read(&phys_path, 0, wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64) {
+                        if let Some(hdr) = wps365_sdk::transform::CsCompHeader::parse(&head) {
+                            stat.size = hdr.original_len;
+                        }
+                    }
                 }
                 Ok(Some(stat))
             }
@@ -1673,39 +1832,14 @@ impl Preprocessor {
         }
         drop(output);
 
-        let mut magic = [0u8; 8];
-        let magic_len = st.size.min(magic.len() as u64) as usize;
-        Reader::new(raw_file.as_file(), 0)?.read_exact(&mut magic[..magic_len])?;
-
-        let is_crypt = magic_len == 8 && &magic == CRYPT_MAGIC;
-        let is_gzip = magic_len >= 2 && magic[0] == 0x1f && magic[1] == 0x8b;
-        let is_zstd = magic_len >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd];
-
         let out_file = tempfile::NamedTempFile::new()?;
-        let decoded_len = if is_crypt {
-            let crypt = self.require_crypt()?;
-            let dec_spool = tempfile::NamedTempFile::new()?;
-            let dec_len = crypt.decrypt(input(raw_file.as_file())?, &mut Writer::new(dec_spool.as_file(), 0)?)?;
-            let mut inner = [0u8; 4];
-            let inner_len = dec_len.min(inner.len() as u64) as usize;
-            if inner_len > 0 {
-                Reader::new(dec_spool.as_file(), 0)?.read_exact(&mut inner[..inner_len])?;
-            }
-            if eff.compress == CompressModeV2::Gzip && inner_len >= 2 && inner[0] == 0x1f && inner[1] == 0x8b {
-                transform::gzip_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-            } else if eff.compress == CompressModeV2::Zstd && inner_len >= 4 && inner[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
-                transform::zstd_decompress(input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-            } else {
-                std::io::copy(&mut input(dec_spool.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-            }
-        } else if eff.compress == CompressModeV2::Gzip && is_gzip {
-            transform::gzip_decompress(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-        } else if eff.compress == CompressModeV2::Zstd && is_zstd {
-            transform::zstd_decompress(input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-        } else {
-            // Raw plaintext file inside a mixed directory (when filename is unencrypted and magic doesn't match).
-            std::io::copy(&mut input(raw_file.as_file())?, &mut Writer::new(out_file.as_file(), 0)?)?
-        };
+        let expected_legacy = eff.active().then_some(eff);
+        let (decoded_len, _detected) = transform::decode_self_describing_file(
+            raw_file.path(),
+            out_file.path(),
+            self.0.crypt.as_ref(),
+            expected_legacy,
+        )?;
         Ok((out_file, decoded_len))
     }
 
@@ -1716,11 +1850,62 @@ impl Preprocessor {
         pos: u64,
         len: u64,
     ) -> Result<Bytes> {
+        self.read_stream_range(store, full_path, pos, len, &SplitVerifier::default())
+    }
+
+    pub(super) fn read_stream_range(
+        &self,
+        store: &Store,
+        full_path: &str,
+        pos: u64,
+        len: u64,
+        verifier: &SplitVerifier,
+    ) -> Result<Bytes> {
         let full_path_owned = self.resolve_strm_full(store, full_path);
         let full_path = full_path_owned.as_str();
         if !self.0.active {
             store.check_serve_path(full_path)?;
-            return Ok(store.read(full_path, pos, len)?.into());
+            let mut target_path = full_path.to_owned();
+            if raw_stat(store, &target_path)?.is_none() {
+                let (parent, leaf) = match full_path.rsplit_once('/') {
+                    Some((p, l)) => (p, l),
+                    None => ("", full_path),
+                };
+                let base_leaf = if crate::extension_rules::needs_dotfile_compat(leaf) {
+                    format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+                } else {
+                    leaf.to_owned()
+                };
+                for cand in [
+                    format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX),
+                    base_leaf,
+                ] {
+                    if cand == leaf {
+                        continue;
+                    }
+                    let cand_full = join_child(parent, &cand);
+                    if raw_stat(store, &cand_full)?.is_some() {
+                        target_path = cand_full;
+                        break;
+                    }
+                }
+            }
+            if let Ok(Some(st)) = raw_stat(store, &target_path) {
+                if st.file && st.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64 {
+                    if let Ok(head) = store.read(&target_path, 0, wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64) {
+                        if wps365_sdk::transform::CsCompHeader::parse(&head).is_some() {
+                            let eff = wps365_sdk::transform::TransformEffectiveV2::default();
+                            let (tmp, decoded_len) = self.decode_single_to_temp(store, &target_path, &st, eff)?;
+                            let end = pos.checked_add(len).context("range overflow")?;
+                            ensure!(end <= decoded_len, "range beyond decoded plaintext");
+                            let mut buf = vec![0u8; usize::try_from(len)?];
+                            Reader::new(tmp.as_file(), pos)?.read_exact(&mut buf)?;
+                            return Ok(Bytes::from(buf));
+                        }
+                    }
+                }
+            }
+            return Ok(store.read(&target_path, pos, len)?.into());
         }
         if len == 0 {
             return Ok(Bytes::new());
@@ -1731,6 +1916,10 @@ impl Preprocessor {
             .resolve_physical_entry(store, full_path)?
             .with_context(|| format!("missing logical file: {full_path}"))?;
 
+        if !matches!(&matched, PhysicalMatch::SplitParts { .. }) {
+            ensure!(verifier.0.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+                "split layout changed during read");
+        }
         match matched {
             PhysicalMatch::CatalogReadOnly(cat) => {
                 bail!(
@@ -1781,8 +1970,12 @@ impl Preprocessor {
                     .insert(key, tmp, plain.len() as u64);
                 Ok(slice)
             }
-            PhysicalMatch::SplitParts { part_paths, .. }
-            | PhysicalMatch::OpenListFolder { part_paths, .. } => {
+            PhysicalMatch::SplitParts { part_paths, marker, .. } => {
+                let data = read_range_from_parts(store, &part_paths, pos, len)?;
+                verifier.update(pos, &data, marker.as_ref())?;
+                Ok(data)
+            }
+            PhysicalMatch::OpenListFolder { part_paths, .. } => {
                 read_range_from_parts(store, &part_paths, pos, len)
             }
             #[cfg(windows)]
@@ -1883,8 +2076,20 @@ impl Preprocessor {
                 is_rclone_crypt_bin,
             } => {
                 if !is_rclone_crypt_bin && !eff.active() {
-                    store.check_serve_path(&phys_path)?;
-                    return Ok(store.read(&phys_path, pos, len)?.into());
+                    let is_self_describing = stat.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64
+                        && store
+                            .read(&phys_path, 0, (CRYPT_HEADER_SIZE as u64).min(stat.size))
+                            .ok()
+                            .is_some_and(|head| {
+                                !matches!(
+                                    wps365_sdk::transform::probe_self_describing_header(&head),
+                                    wps365_sdk::transform::SelfDescribingKind::Plain
+                                )
+                            });
+                    if !is_self_describing {
+                        store.check_serve_path(&phys_path)?;
+                        return Ok(store.read(&phys_path, pos, len)?.into());
+                    }
                 }
                 let key = CacheKey {
                     phys_path: phys_path.clone(),
@@ -1929,6 +2134,10 @@ impl Preprocessor {
         }
 
         let plain_len = std::fs::metadata(src)?.len();
+        let compress_allowed = eff.compress != CompressModeV2::Off && {
+            let src_handle = std::fs::File::open(src)?;
+            transform::should_attempt_compression_for_file(Some(&logical_leaf), &src_handle, plain_len)?
+        };
 
         // Route 1: Split mode active and source exceeds split threshold.
         if self.0.split_mode != SplitMode::Off && plain_len > self.0.split_threshold_bytes {
@@ -1936,7 +2145,7 @@ impl Preprocessor {
         }
 
         // Route 2: rclone two-object compress pair (`compress != Off && !encrypt && name_mode == Off`).
-        if eff.compress != CompressModeV2::Off
+        if compress_allowed
             && !eff.encrypt
             && self.0.name_mode == NameEncryptionMode::Off
             && plain_len <= MAX_PAIR_PLAIN_BYTES as u64
@@ -1985,46 +2194,59 @@ impl Preprocessor {
         };
         let target_full = join_child(&phys_parent, &target_leaf);
 
-        if eff.active() {
+        if eff.encrypt || compress_allowed {
             let tmp = tempfile::NamedTempFile::new()?;
+            if compress_allowed {
+                let comp_spool = tempfile::NamedTempFile::new()?;
+                Writer::new(comp_spool.as_file(), 0)?
+                    .write_all(&[0u8; transform::CS_COMP_HEADER_SIZE])?;
+                let src_file = input(&std::fs::File::open(src)?)?;
+                let orig_len = match eff.compress {
+                    CompressModeV2::Gzip => {
+                        transform::gzip_compress(
+                            src_file,
+                            &mut Writer::new(comp_spool.as_file(), transform::CS_COMP_HEADER_SIZE as u64)?,
+                            level,
+                        )?.0
+                    }
+                    CompressModeV2::Zstd => {
+                        transform::zstd_compress(
+                            src_file,
+                            &mut Writer::new(comp_spool.as_file(), transform::CS_COMP_HEADER_SIZE as u64)?,
+                            level,
+                        )?
+                    }
+                    CompressModeV2::Off => unreachable!(),
+                };
+                let header = transform::CsCompHeader {
+                    codec: eff.compress,
+                    original_len: orig_len,
+                }
+                .encode();
+                Writer::new(comp_spool.as_file(), 0)?.write_all(&header)?;
+                let comp_len = comp_spool.as_file().metadata()?.len();
+                let saves_enough = comp_len < plain_len
+                    && (comp_len as f64) <= (plain_len as f64) * transform::COMPRESS_MAX_RATIO;
+                if saves_enough {
+                    if eff.encrypt {
+                        let crypt = self.require_crypt()?;
+                        crypt.encrypt(input(comp_spool.as_file())?, &mut Writer::new(tmp.as_file(), 0)?)?;
+                        store.publish(&target_full, tmp.path())?;
+                    } else {
+                        store.publish(&target_full, comp_spool.path())?;
+                    }
+                    self.invalidate_prefix(&target_full);
+                    return Ok(());
+                }
+            }
             if eff.encrypt {
                 let crypt = self.require_crypt()?;
                 let src_file = input(&std::fs::File::open(src)?)?;
-                if eff.compress != CompressModeV2::Off {
-                    let comp_spool = tempfile::NamedTempFile::new()?;
-                    match eff.compress {
-                        CompressModeV2::Gzip => {
-                            transform::gzip_compress(
-                                src_file,
-                                &mut Writer::new(comp_spool.as_file(), 0)?,
-                                level,
-                            )?;
-                        }
-                        CompressModeV2::Zstd => {
-                            transform::zstd_compress(
-                                src_file,
-                                &mut Writer::new(comp_spool.as_file(), 0)?,
-                                level,
-                            )?;
-                        }
-                        CompressModeV2::Off => unreachable!(),
-                    }
-                    crypt.encrypt(input(comp_spool.as_file())?, &mut Writer::new(tmp.as_file(), 0)?)?;
-                } else {
-                    crypt.encrypt(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
-                }
-            } else {
-                if let Some(tx) = encoder {
-                    let src_file = input(&std::fs::File::open(src)?)?;
-                    tx.encode_reader(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
-                } else {
-                    let mut src_file = input(&std::fs::File::open(src)?)?;
-                    std::io::copy(&mut src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
-                }
+                crypt.encrypt(src_file, &mut Writer::new(tmp.as_file(), 0)?)?;
+                store.publish(&target_full, tmp.path())?;
+                self.invalidate_prefix(&target_full);
+                return Ok(());
             }
-            store.publish(&target_full, tmp.path())?;
-            self.invalidate_prefix(&target_full);
-            return Ok(());
         }
 
         store.publish(&target_full, src)?;
@@ -2045,7 +2267,7 @@ impl Preprocessor {
             SplitMode::Off => unreachable!(),
             SplitMode::Rclone => {
                 let mut f = input(&std::fs::File::open(src)?)?;
-                let mut md5 = Md5::new();
+                let mut digest = blake3::Hasher::new();
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut idx: u32 = 0;
                 let mut remaining_in_file = plain_len;
@@ -2058,7 +2280,7 @@ impl Preprocessor {
                         let to_read = (buf.len() as u64).min(part_left) as usize;
                         let n = f.read(&mut buf[..to_read])?;
                         ensure!(n > 0, "unexpected EOF splitting file");
-                        md5.update(&buf[..n]);
+                        digest.update(&buf[..n]);
                         output.write_all(&buf[..n])?;
                         part_left -= n as u64;
                         remaining_in_file -= n as u64;
@@ -2068,12 +2290,12 @@ impl Preprocessor {
                     let part_full = join_child(phys_parent, &part_name);
                     store.publish(&part_full, part_tmp.path())?;
                 }
-                let digest_hex = format!("{:x}", md5.finalize());
                 let meta = RcloneMetadata {
                     ver: 1,
                     size: plain_len,
                     nchunks: idx,
-                    md5: Some(digest_hex),
+                    blake3: Some(digest.finalize().to_hex().to_string()),
+                    md5: None,
                     sha1: None,
                     txn: None,
                 };
@@ -2409,7 +2631,10 @@ fn parse_numeric_split_part(leaf: &str) -> Option<(String, u64)> {
 
 fn read_rclone_chunker_meta(store: &Store, meta_full: &str) -> Result<RcloneMetadata> {
     let data = store.read_all(meta_full)?;
-    RcloneMetadata::parse(&data)
+    let marker = RcloneMetadata::parse(&data)?;
+    ensure!(marker.blake3.is_none() || (marker.md5.is_none() && marker.sha1.is_none()),
+        "mixed BLAKE3 and legacy split digests");
+    Ok(marker)
 }
 
 fn collect_openlist_parts(store: &Store, folder_path: &str) -> Result<Vec<(String, Stat)>> {
@@ -2732,6 +2957,9 @@ mod tests {
         std::fs::write(src.path(), payload.as_bytes())?;
 
         pp.write_logical_file(&store, "report.txt", src.path())?;
+        let sidecar: serde_json::Value = serde_json::from_slice(&store.read_all("report.txt.json")?)?;
+        assert_eq!(sidecar["blake3"], blake3::hash(payload.as_bytes()).to_hex().as_str());
+        assert!(sidecar.get("MD5").is_none());
 
         // Underlying disk holds a `.gz` data object + `.json` sidecar, NOT raw `report.txt`.
         let raw = raw_children(&store, "")?;
@@ -2778,6 +3006,9 @@ mod tests {
         std::fs::write(src.path(), payload.as_bytes())?;
 
         pp.write_logical_file(&store, "notes.log", src.path())?;
+        let sidecar: serde_json::Value = serde_json::from_slice(&store.read_all("notes.log.json")?)?;
+        assert_eq!(sidecar["blake3"], blake3::hash(payload.as_bytes()).to_hex().as_str());
+        assert!(sidecar.get("MD5").is_none());
 
         let raw = raw_children(&store, "")?;
         assert_eq!(raw.len(), 2);
@@ -2839,7 +3070,7 @@ mod tests {
         assert_eq!(raw.len(), 1);
         assert_ne!(raw[0].0, "secret.txt");
         let raw_bytes = store.read_all(&raw[0].0)?;
-        assert_eq!(&raw_bytes[..8], CRYPT_MAGIC);
+        assert_eq!(&raw_bytes[..8], wps365_sdk::transform::CRYPT_MAGIC);
 
         // Logical listing decrypts filename and reports exact plaintext size.
         let list = pp.list_logical(&store, "")?;
@@ -2899,6 +3130,9 @@ mod tests {
         let src = tempfile::NamedTempFile::new()?;
         std::fs::write(src.path(), &payload)?;
         pp.write_logical_file(&store, "big.bin", src.path())?;
+        let meta = read_rclone_chunker_meta(&store, "big.bin")?;
+        assert_eq!(meta.blake3.as_deref(), Some(blake3::hash(&payload).to_hex().as_str()));
+        assert!(meta.md5.is_none() && meta.sha1.is_none());
 
         let raw = raw_children(&store, "")?;
         assert!(raw.len() >= 4, "expected metadata + >=4 parts, got {raw:?}");
@@ -2910,6 +3144,41 @@ mod tests {
         // Cross-chunk Range read spanning parts 1, 2, 3.
         let range = pp.read_logical_range(&store, "big.bin", 900, 1500)?;
         assert_eq!(range.as_ref(), &payload[900..2400]);
+
+        let verifier = SplitVerifier::default();
+        let first = pp.read_stream_range(&store, "big.bin", 0, 2000, &verifier)?;
+        assert_eq!(first.as_ref(), &payload[..2000]);
+        let last = pp.read_stream_range(&store, "big.bin", 2000, 1500, &verifier)?;
+        assert_eq!(last.as_ref(), &payload[2000..]);
+        pp.read_stream_range(&store, "big.bin", 0, 2000, &verifier)?;
+        store.put_bytes("big.bin.rclone_chunk.004", &[0; 428])?;
+        assert!(pp.read_stream_range(&store, "big.bin", 2000, 1500, &verifier).is_err());
+        assert!(pp.read_logical_range(&store, "big.bin", 0, 3500).is_err());
+        store.put_bytes("big.bin.rclone_chunk.004", &payload[3072..])?;
+        store.put_bytes("big.bin", br#"{"ver":1,"size":3500,"nchunks":4,"blake3":"bad"}"#)?;
+        assert!(pp.read_logical_range(&store, "big.bin", 0, 3500).is_err());
+        // Independent historical fixtures for the 3500-byte i % 251 payload.
+        let md5 = "5f85f62ceced22786cd3769539193647";
+        let sha1 = "f87bfed49a888902f9a0cab7aef2f3666bf49e5f";
+        for legacy in [
+            json!({"ver":1,"size":3500,"nchunks":4,"md5":md5}),
+            json!({"ver":1,"size":3500,"nchunks":4,"sha1":sha1}),
+            json!({"ver":1,"size":3500,"nchunks":4,"md5":md5,"sha1":sha1}),
+        ] {
+            store.put_bytes("big.bin", &serde_json::to_vec(&legacy)?)?;
+            assert_eq!(pp.read_logical_range(&store, "big.bin", 0, 3500)?.as_ref(), &payload[..]);
+            let proof = SplitVerifier::default();
+            pp.read_stream_range(&store, "big.bin", 0, 2000, &proof)?;
+            store.put_bytes("big.bin.rclone_chunk.004", &[0; 428])?;
+            assert!(pp.read_stream_range(&store, "big.bin", 2000, 1500, &proof).is_err());
+            assert!(pp.read_logical_range(&store, "big.bin", 0, 3500).is_err());
+            store.put_bytes("big.bin.rclone_chunk.004", &payload[3072..])?;
+            let mut mixed = legacy;
+            mixed["blake3"] = json!(meta.blake3);
+            store.put_bytes("big.bin", &serde_json::to_vec(&mixed)?)?;
+            assert!(pp.read_logical_range(&store, "big.bin", 0, 3500).is_err());
+        }
+        store.put_bytes("big.bin", &meta.encode()?)?;
 
         // 2. Numeric `.001`, `.002`, `.003` collapse + Range read.
         store.put_bytes("movie.mp4.001", b"AAAA")?;
@@ -3041,8 +3310,6 @@ mod tests {
             logical_name: "large.dat".into(),
             logical_bytes: plaintext.len() as u64,
             logical_blake3: h(&plaintext),
-            logical_sha256: "0".repeat(64),
-            logical_md5: "0".repeat(32),
             transform: CombinedTransformSpec::combined(CompressModeV2::Zstd, 3, true, Some(1)),
             actual_compress_mode: None,
             split_mode: LargeSplitMode::Off,
@@ -3050,9 +3317,8 @@ mod tests {
                 wire_name: "large.dat".into(),
                 wire_bytes: wire.len() as u64,
                 wire_blake3: h(&wire),
-                wire_sha256: "0".repeat(64),
-                wire_md5: "0".repeat(32),
-                wire_sha1: "0".repeat(40),
+                wire_md5: String::new(),
+                wire_sha1: String::new(),
                 outcome: WireSplitOutcome::Split { data_parts: 2 },
                 members: vec![
                     PhysicalMemberRecord {
@@ -3062,7 +3328,6 @@ mod tests {
                         offset_in_wire: 0,
                         bytes: part1.len() as u64,
                         blake3: h(part1),
-                        sha256: "0".repeat(64),
                         win32_file_id: "0".into(),
                     },
                     PhysicalMemberRecord {
@@ -3072,7 +3337,6 @@ mod tests {
                         offset_in_wire: part1.len() as u64,
                         bytes: part2.len() as u64,
                         blake3: h(part2),
-                        sha256: "0".repeat(64),
                         win32_file_id: "0".into(),
                     },
                 ],

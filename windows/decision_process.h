@@ -95,6 +95,9 @@ public:
         for (auto* stream : {&result.stdout_bytes, &result.stderr_bytes})
             if (!stream->empty()) ::SecureZeroMemory(stream->data(), stream->size());
     }
+    // Empty means no recorded transport error, not command success. The caller
+    // still qualifies natural exit, exit status, and the operation-specific
+    // receipt. An interrupted mutation must remain uncertain, not be replayed.
     std::wstring transport_error() const {
         if (result.launch_failed) {
             if (result.input_setup_failed) return L"nul-input-failed";

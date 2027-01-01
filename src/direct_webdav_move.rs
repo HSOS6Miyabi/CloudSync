@@ -61,9 +61,15 @@ fn verify_bidir_old_baseline(db:&Connection,path:&str)->Result<()>{
 }
 pub(super) struct Attempt{id:String,path:String,bidir:Option<BidirIntent>}
 pub(super) fn begin(db:&Connection,path:&str,old:&Entry,desired:&Entry,witness:&DirectWebdavMoveWitness)->Result<Attempt>{
-    begin_inner(db,path,Some(old),desired,witness,None)
+    begin_with_wire(db,path,old,desired,desired,witness)
+}
+pub(super) fn begin_with_wire(db:&Connection,path:&str,old:&Entry,desired:&Entry,wire:&Entry,witness:&DirectWebdavMoveWitness)->Result<Attempt>{
+    begin_inner(db,path,Some(old),desired,wire,witness,None)
 }
 pub(super) fn begin_bidirectional(db:&Connection,path:&str,op_id:&str,action:&str,aux_path:Option<&str>,expected_remote:Option<&Identity>,desired:&Entry,witness:&DirectWebdavMoveWitness)->Result<Attempt>{
+    begin_bidirectional_with_wire(db,path,op_id,action,aux_path,expected_remote,desired,desired,witness)
+}
+pub(super) fn begin_bidirectional_with_wire(db:&Connection,path:&str,op_id:&str,action:&str,aux_path:Option<&str>,expected_remote:Option<&Identity>,desired:&Entry,wire:&Entry,witness:&DirectWebdavMoveWitness)->Result<Attempt>{
     ensure!(op_id.len()==32&&op_id.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()),"invalid Direct bidirectional journal identifier");
     // Only new-target no-overwrite MOVE is qualified. Generic tagged
     // destination If on MOVE is not a proven atomic replacement contract.
@@ -73,12 +79,12 @@ pub(super) fn begin_bidirectional(db:&Connection,path:&str,op_id:&str,action:&st
     ensure!(match action{"PUSH_CREATE"=>aux_path.is_none(),"RENAME_TO_REMOTE"=>aux_path.is_some_and(model::valid_path),_=>false}
         &&desired.size<=i64::MAX as u64,"invalid Direct WebDAV bidirectional creation intent");
     let intent=BidirIntent{op_id:op_id.to_owned(),action:action.to_owned(),aux_path:aux_path.map(str::to_owned),base:expected_remote.cloned(),target:Identity{size:desired.size,digest:desired.hash.clone()}};
-    begin_inner(db,path,None,desired,witness,Some(intent))
+    begin_inner(db,path,None,desired,wire,witness,Some(intent))
 }
-fn begin_inner(db:&Connection,path:&str,old:Option<&Entry>,desired:&Entry,witness:&DirectWebdavMoveWitness,bidir:Option<BidirIntent>)->Result<Attempt>{
+fn begin_inner(db:&Connection,path:&str,old:Option<&Entry>,desired:&Entry,wire:&Entry,witness:&DirectWebdavMoveWitness,bidir:Option<BidirIntent>)->Result<Attempt>{
     gate(db)?;
     verify_no_triggers(db)?;
-    ensure!(model::valid_path(path)&&witness.target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&desired.size==witness.size&&desired.hash==witness.digest,"invalid Direct WebDAV MOVE witness");
+    ensure!(model::valid_path(path)&&witness.target==format!("files/{path}")&&desired.kind=="file"&&desired.valid()&&wire.kind=="file"&&wire.valid()&&wire.size==witness.size&&wire.hash==witness.digest,"invalid Direct WebDAV MOVE witness");
     ensure!(db.query_row("PRAGMA main.synchronous",[],|r|r.get::<_,i64>(0))?>=2,"Direct WebDAV MOVE witness requires durable SQLite synchronization");
     // Index::open establishes WAL + FULL. No transaction spans the network.
     let tx=db.unchecked_transaction()?;
@@ -233,5 +239,47 @@ mod tests{
         db.execute("INSERT INTO direct_files VALUES('a',1,'different original','stamp')",[]).unwrap();
         {let t=db.unchecked_transaction().unwrap();assert!(a.verify_before_commit(&t).is_err());}
         assert!(gate(&db).is_err());
+    }
+
+    #[test]
+    fn webdav_wire_transform_oneway_and_bidir_retire_against_plaintext_baseline(){
+        let plain=Entry{kind:"file".into(),size:21,hash:model::digest(b"hello plaintext world"),..Default::default()};
+        let wire=Entry{kind:"file".into(),size:11,hash:model::digest(b"cscomp-wire"),..Default::default()};
+        let mut w=witness(&wire);
+        w.prior_observation="{\"exists\":false}".into();
+        // One-way transform
+        {
+            let tmp=tempfile::tempdir().unwrap();
+            let db=fixture(&tmp.path().join("oneway.db"));
+            let a=begin_with_wire(&db,"a",&Entry::default(),&plain,&wire,&w).unwrap();
+            assert!(gate(&db).is_err());
+            let t=db.unchecked_transaction().unwrap();
+            a.verify_before_commit(&t).unwrap();
+            t.execute("INSERT INTO direct_files VALUES('a',1,?1,'stamp')",[serde_json::to_string(&plain.wire()).unwrap()]).unwrap();
+            t.execute("INSERT INTO direct_dirty VALUES(1)",[]).unwrap();
+            t.execute("DELETE FROM client_pending WHERE path='a'",[]).unwrap();
+            a.retire(&t).unwrap();
+            t.commit().unwrap();
+            gate(&db).unwrap();
+        }
+        // Bidirectional transform
+        {
+            let tmp=tempfile::tempdir().unwrap();
+            let db=bidir_fixture(&tmp.path().join("bidir.db"));
+            let id=model::new_id();
+            db.execute("INSERT INTO direct_bidirectional_journal_v1 VALUES(?1,'a','PUSH_CREATE',NULL,NULL,?2,?3,NULL,'PENDING')",params![&id,plain.size as i64,&plain.hash]).unwrap();
+            let a=begin_bidirectional_with_wire(&db,"a",&id,"PUSH_CREATE",None,None,&plain,&wire,&w).unwrap();
+            assert!(gate(&db).is_err());
+            let t=db.unchecked_transaction().unwrap();
+            a.verify_before_commit(&t).unwrap();
+            t.execute("INSERT INTO direct_files VALUES('a',1,?1,'stamp')",[serde_json::to_string(&plain.wire()).unwrap()]).unwrap();
+            t.execute("INSERT INTO direct_bidirectional_baseline_v1 VALUES('a','file',?1,?2)",params![plain.size as i64,&plain.hash]).unwrap();
+            t.execute("INSERT INTO direct_dirty VALUES(1)",[]).unwrap();
+            t.execute("DELETE FROM client_pending WHERE path='a'",[]).unwrap();
+            t.execute("UPDATE direct_bidirectional_journal_v1 SET state='SETTLED' WHERE op_id=?1",[&id]).unwrap();
+            a.retire(&t).unwrap();
+            t.commit().unwrap();
+            gate(&db).unwrap();
+        }
     }
 }

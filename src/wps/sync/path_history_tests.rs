@@ -1,5 +1,5 @@
 use super::*;
-use sha1::{Digest, Sha1};
+use protocol_digest::{Digest, Sha1};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[test]
@@ -36,7 +36,7 @@ fn owned_loopback_history_uses_verified_workspace_path_and_never_overwrites() ->
         assert!(!output.try_exists()?);
         let list = serde_json::json!({"result":"ok","histories":[{
             "groupid":100,"fileid":200,"id":77,"fver":2,"fname":"old-name.bin",
-            "fsize":stored.len(),"fsha":format!("{:x}",Sha1::digest(&stored))
+            "fsize":stored.len(),"fsha": ::hex::encode(Sha1::digest(&stored))
         }]}).to_string().into_bytes();
         let ticket = serde_json::json!({"result":"ok","fileinfo":{
             "url":format!("http://{addr}/storage/exact-77")

@@ -278,11 +278,8 @@ $packageOutput = Join-Path $buildRoot 'installer'
 if (Test-Path -LiteralPath $buildRoot) { throw 'Choose a new build root' }
 New-Item -ItemType Directory -Path $buildRoot,$packageBuild | Out-Null
 
-# 在启用 webdav-http3 时，reqwest 0.13.5 要求编译 opt-in。
-# 本版实际构建使用 --cfg reqwest_unstable；保留其他既有 RUSTFLAGS。
-if ($env:RUSTFLAGS -notmatch '\breqwest_unstable\b') {
-    $env:RUSTFLAGS = ("$env:RUSTFLAGS --cfg reqwest_unstable").Trim()
-}
+# 当前工作树的 .cargo/config.toml 同时提供 HTTP/3 所需的 reqwest_unstable 和 x64 AVX2。
+# 使用自定义 RUSTFLAGS 时必须手动保留两者，见 CPU-ACCELERATION-ZH.md。
 cargo build --release --locked --offline --jobs 64 --target x86_64-pc-windows-msvc -p cloudsync -p wps365-sdk --bin cloudsync --bin nwafu-captcha --features cloudsync/webdav-http3,cloudsync/resident-preview-worker --target-dir $rustTarget
 if ($LASTEXITCODE -ne 0) { throw 'Rust build failed' }
 

@@ -18,21 +18,11 @@ function Assert-Directory([string]$Path,[bool]$MayBeAbsent){
   if($null -eq $i){return}
   if(-not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Expected ordinary generation directory'}
 }
-# Windows PowerShell may not resolve Get-FileHash under installer launch.
-# Read the same literal file bytes with the same File.OpenRead sharing behavior,
-# no module import and no alternative reader on failure.
-function Get-GenerationFileSha256([string]$Path){
-  $stream=[IO.File]::OpenRead($Path)
-  try {
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
-    finally { $sha.Dispose() }
-  } finally { $stream.Dispose() }
-}
+. (Join-Path $PSScriptRoot 'InstallerBlake3.ps1')
 function Assert-File([string]$Path,[long]$Bytes,[string]$Hash,[bool]$MayBeAbsent){
   $i=Get-OrdinaryEntry $Path $MayBeAbsent
   if($null -eq $i){return}
-  if($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -ne $Bytes -or (Get-GenerationFileSha256 $Path) -ne $Hash){throw 'Generation member differs; refusing overwrite or registration'}
+  if($i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $i.Length -ne $Bytes -or (Get-InstallerBlake3 -Path $Path) -ne $Hash){throw 'Generation member differs; refusing overwrite or registration'}
 }
 # Preflight only: distinguish a positively read ordinary but different
 # app-local CRT from missing/unknown/locked/redirected files. Keep the old
@@ -45,9 +35,7 @@ function Test-RootCrtPreflightMismatch([string]$Path,[long]$Bytes,[string]$Hash)
   $stream=[IO.File]::OpenRead($Path)
   try {
     if($stream.Length -ne $length){throw 'Root CRT observation changed'}
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try { $actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','') }
-    finally { $sha.Dispose() }
+    $actual=Get-InstallerBlake3 -InputObject $stream
     $after=Get-OrdinaryEntry $Path $false
     if($stream.Position -ne $length -or $stream.Length -ne $length -or $after -isnot [IO.FileInfo] -or
        ($after.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $after.Length -ne $length -or
@@ -58,12 +46,12 @@ function Test-RootCrtPreflightMismatch([string]$Path,[long]$Bytes,[string]$Hash)
 $phase='manifest_item'
 $mi=Get-Item -LiteralPath $ManifestPath -Force
 $phase='manifest_identity'
-if($mi.PSIsContainer -or ($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $mi.Length -lt 1 -or $mi.Length -gt 65536 -or (Get-GenerationFileSha256 $ManifestPath) -ne $Generation){throw 'Generation manifest mismatch'}
+if($mi.PSIsContainer -or ($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $mi.Length -lt 1 -or $mi.Length -gt 65536 -or (Get-InstallerBlake3 -Path $ManifestPath) -ne $Generation){throw 'Generation manifest mismatch'}
 $phase='manifest_decode'
 $text=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($ManifestPath))
 $lines=$text.Split([char]10)
 $phase='manifest_framing'
-if($lines.Count -lt 7 -or $lines.Count -gt 70 -or $lines[0] -cne 'CS-SHELL-GENERATION-1' -or $lines[1] -cnotmatch '^arch=(x64|arm64)$' -or $lines[-1] -cne ''){throw 'Generation manifest framing mismatch'}
+if($lines.Count -lt 7 -or $lines.Count -gt 70 -or $lines[0] -cne 'CS-SHELL-GENERATION-2-BLAKE3' -or $lines[1] -cnotmatch '^arch=(x64|arm64)$' -or $lines[-1] -cne ''){throw 'Generation manifest framing mismatch'}
 $seen=@{};$exact=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal);$fixed=@('CloudSyncShell.dll','CloudSyncThumbnail.dll','CloudSyncShellHost.exe')
 $phase='manifest_architecture'
 if($Architecture -and $lines[1] -cne "arch=$Architecture"){throw 'Generation architecture mismatch'}

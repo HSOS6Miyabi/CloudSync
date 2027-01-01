@@ -1,6 +1,6 @@
 #requires -Version 7.0
 # Read-only acceptance for a default worker-free CloudSyncMachine build.
-# Example: ./tests/verify-machine-package-inputs.ps1 -Stage D:\build\installer-stage -Log D:\package.log -InstallerSource D:\source\windows\installer -Setup D:\out\CloudSync-Setup-0.1.0-x64.exe
+# Example: ./tests/verify-machine-package-inputs.ps1 -Stage D:\build\installer-stage -Log D:\package.log -InstallerSource D:\source\windows\installer -Setup D:\out\CloudSync-Setup-0.1.4-x64.exe
 # Emits current input hashes, not an extraction or proof of installed state.
 param(
     [Parameter(Mandatory)][string]$Stage,
@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)][string]$InstallerSource,
     [Parameter(Mandatory)][string]$Setup
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -30,11 +31,11 @@ $Stage = Get-OrdinaryPath $Stage -Directory
 $InstallerSource = Get-OrdinaryPath $InstallerSource -Directory
 $Log = Get-OrdinaryPath $Log
 $Setup = Get-OrdinaryPath $Setup
-$sidecar = Get-OrdinaryPath "$Setup.sha256"
+$sidecar = Get-OrdinaryPath "$Setup.blake3"
 $name = [IO.Path]::GetFileName($Setup)
 if ($name -notmatch '^CloudSync-Setup-[\w.-]+-(x64|arm64)\.exe$') { throw "Unexpected installer: $name" }
 $arch = $Matches[1]
-$digest = (Get-FileHash -LiteralPath $Setup).Hash.ToLowerInvariant()
+$digest = (Get-InstallerBlake3 -Path $Setup).ToLowerInvariant()
 if ([IO.File]::ReadAllText($sidecar).TrimEnd([char]13,[char]10) -cne "$digest  $name") { throw 'Installer sidecar mismatch' }
 
 $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -47,7 +48,7 @@ foreach ($member in @(
     'Microsoft.WindowsAppRuntime.Bootstrap.dll', 'WebView2Loader.dll',
     'Microsoft.Web.WebView2.Core.dll', "WindowsAppRuntimeInstall-$arch.exe"
 )) { [void]$expected.Add("$Stage\$member") }
-foreach ($member in 'Validate-ShellGeneration.ps1','register-shell-machine.ps1','Initialize-MachineRegistration.ps1') {
+foreach ($member in 'InstallerBlake3.ps1','selection-settings-package-guard.ps1','Validate-ShellGeneration.ps1','register-shell-machine.ps1','Initialize-MachineRegistration.ps1') {
     [void]$expected.Add("$InstallerSource\$member")
 }
 # Expand only the [Files] wildcards. Icons and wizard artwork are build resources.
@@ -69,11 +70,16 @@ if (Test-Path -LiteralPath (Join-Path (Split-Path (Split-Path $InstallerSource))
 
 $lines = [IO.File]::ReadAllLines($Log)
 $success = @($lines -match '^Successful compile .*Resulting Setup program filename is:$')
-if ($success.Count -ne 1 -or $lines[-4] -cne $success[0] -or $lines[-3] -ne $Setup -or
-    $lines[-2] -ne "Installer: $Setup" -or $lines[-1] -ne "SHA256: $digest") { throw 'Build log output mismatch' }
+if ($success.Count -ne 1 -or $lines[-5] -cne $success[0] -or $lines[-4] -ne $Setup -or
+    $lines[-3] -cne 'Verified outer PE RT_MANIFEST: level=requireAdministrator uiAccess=false' -or
+    $lines[-2] -ne "Installer: $Setup" -or $lines[-1] -ne "BLAKE3: $digest") { throw 'Build log output mismatch' }
 
 $proofPattern = '^' + [regex]::Escape([IO.Path]::GetDirectoryName($Setup)) +
     '\\shell-generation-proof-[a-f0-9]{32}\\shell-generation-([a-f0-9]{64})\.manifest$'
+$enginePattern = '^' + [regex]::Escape([IO.Path]::GetDirectoryName($Setup)) +
+    '\\shell-generation-proof-[a-f0-9]{32}\\cloudsync-release-hash\.exe$'
+$engine = $null
+$proofDir = $null
 $proof = $null
 $members = foreach ($line in $lines) {
     if ($line -notmatch '^\s*Compressing:') { continue }
@@ -82,21 +88,25 @@ $members = foreach ($line in $lines) {
     if ($path -ceq "$InstallerSource\..\..\LICENSE") { $path = $license }
     if ($path -match $proofPattern -and !$proof) {
         $proof = $Matches[1]
+        $proofDir = [IO.Path]::GetDirectoryName($path)
+    } elseif ($path -match $enginePattern -and !$engine) {
+        $engine = $path
     } elseif (!$expected.Remove($path)) {
         throw "Unexpected or duplicate compiler input: $path"
     }
     $file = Get-OrdinaryPath $path
-    $hash = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+    $hash = (Get-InstallerBlake3 -Path $file).ToLowerInvariant()
     if ($file -match $proofPattern -and $hash -ne $proof) { throw 'Generation manifest hash mismatch' }
-    [ordered]@{ path = $file; bytes = [IO.FileInfo]::new($file).Length; sha256 = $hash }
+    [ordered]@{ path = $file; bytes = [IO.FileInfo]::new($file).Length; blake3 = $hash }
 }
 if (!$proof) { throw 'Missing shell generation manifest' }
+if (!$engine -or [IO.Path]::GetDirectoryName($engine) -ine $proofDir) { throw 'Missing or misplaced BLAKE3 verifier' }
 if ($expected.Count) { throw "Missing compiler inputs: $($expected -join ', ')" }
 [ordered]@{
     setup = $Setup
-    sha256 = $digest
+    blake3 = $digest
     log = $Log
-    logSha256 = (Get-FileHash -LiteralPath $Log).Hash.ToLowerInvariant()
+    logBlake3 = (Get-InstallerBlake3 -Path $Log).ToLowerInvariant()
     count = $members.Count
     members = $members
 } | ConvertTo-Json -Depth 4

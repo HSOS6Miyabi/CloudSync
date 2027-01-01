@@ -27,7 +27,6 @@ use cloudsync::remote_store::Config;
 use cloudsync::repository_key_codec::{DataPackKeySuite, PublicParameters};
 use cloudsync::server::Server;
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::TcpListener;
@@ -39,19 +38,6 @@ use wps365_sdk::transform::{CompressModeV2, RcloneCrypt};
 
 fn h64(tag: &str) -> String {
     blake3::hash(tag.as_bytes()).to_hex().to_string()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
-}
-
-fn md5_hex(bytes: &[u8]) -> String {
-    use md5::{Digest as _, Md5};
-    let mut h = Md5::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
 }
 
 fn deterministic_high_entropy_bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -1310,8 +1296,6 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
     let large_10m_path = src_dir.join("dataset_10m5.bin");
     let large_10m_bytes = deterministic_high_entropy_bytes(20261228, 10 * 1024 * 1024 + 524_307);
     let want_b3 = blake3::hash(&large_10m_bytes).to_hex().to_string();
-    let want_sha256 = sha256_hex(&large_10m_bytes);
-    let want_md5 = md5_hex(&large_10m_bytes);
     fs::write(&large_10m_path, &large_10m_bytes)?;
 
     let split_gen2 = split_session.publish_large_file_split_v4(
@@ -1357,8 +1341,6 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
     )?;
     assert_eq!(import_10m.logical_bytes, large_10m_bytes.len() as u64);
     assert_eq!(import_10m.logical_blake3, want_b3);
-    assert_eq!(import_10m.logical_sha256, want_sha256);
-    assert_eq!(import_10m.logical_md5, want_md5);
     assert_eq!(fs::read(&recovered_10m_path)?, large_10m_bytes);
     assert!(
         range_receipts_10m.len() >= 11 && range_receipts_10m.iter().all(|r| r.http_status == 206),
@@ -1562,8 +1544,6 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
                 "data_parts_count": split_gen2_rec.data_parts_count,
                 "streaming_206_range_slices": range_receipts_10m.len(),
                 "logical_blake3": import_10m.logical_blake3,
-                "logical_sha256": import_10m.logical_sha256,
-                "logical_md5": import_10m.logical_md5,
                 "zero_raw_fallback": true,
             }
         }

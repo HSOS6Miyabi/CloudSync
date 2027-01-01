@@ -3,16 +3,16 @@ param(
   [Parameter(Mandatory)][switch]$RunDisposableMachine,
   [Parameter(Mandatory)][string]$ExpectedComputerName,
   [Parameter(Mandatory)][string]$Setup,
-  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$SetupSHA256,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$SetupBLAKE3,
   [Parameter(Mandatory)][long]$SetupBytes,
   [Parameter(Mandatory)][string]$InstalledMemberEvidence,
-  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$InstalledMemberEvidenceSHA256,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$InstalledMemberEvidenceBLAKE3,
   [Parameter(Mandatory)][long]$InstalledMemberEvidenceBytes,
   [Parameter(Mandatory)][string]$BaselineSetup,
-  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$BaselineSetupSHA256,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$BaselineSetupBLAKE3,
   [Parameter(Mandatory)][long]$BaselineSetupBytes,
   [Parameter(Mandatory)][string]$BaselineMemberEvidence,
-  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$BaselineMemberEvidenceSHA256,
+  [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$BaselineMemberEvidenceBLAKE3,
   [Parameter(Mandatory)][long]$BaselineMemberEvidenceBytes,
   [Parameter(Mandatory)][ValidatePattern('^[1-9][0-9]*$')][string]$ExpectedRunId,
   [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCheckoutSha,
@@ -24,14 +24,14 @@ if($env:GITHUB_JOB -cne 'recovery'){throw 'Exact disposable recovery job require
 $baselineArtifactDir=(Assert-Ordinary (Join-Path $checkout 'dist\baseline-installer') $true).FullName
 $baselineSetupItem=Assert-Ordinary $BaselineSetup $false
 if($baselineSetupItem.DirectoryName-cne$baselineArtifactDir -or $baselineSetupItem.Name-cnotmatch'^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$'){throw 'Exact baseline x64 artifact scope required'}
-$baselineSidecar=Assert-Ordinary ($BaselineSetup+'.sha256') $false
+$baselineSidecar=Assert-Ordinary ($BaselineSetup+'.blake3') $false
 $baselineEntries=@(Get-ChildItem -LiteralPath $baselineArtifactDir -Force)
 if($baselineEntries.Count-ne2 -or @($baselineEntries|Where-Object{$_.FullName-cnotin@($BaselineSetup,$baselineSidecar.FullName)}).Count){throw 'Exact baseline setup and sidecar only required'}
 function Assert-BaselineSetupPin {
-  $a=Assert-Ordinary $BaselineSetup $false;$b=Assert-Ordinary ($BaselineSetup+'.sha256') $false
-  if($BaselineSetupBytes-le0 -or $a.Length-ne$BaselineSetupBytes -or (Get-FileHash -LiteralPath $a.FullName).Hash.ToLowerInvariant()-cne$BaselineSetupSHA256 -or $b.Length-le0 -or $b.Length-gt256 -or (Get-AuthenticodeSignature -LiteralPath $a.FullName).Status-ne'NotSigned'){throw 'Bound unsigned baseline setup artifact differs'}
+  $a=Assert-Ordinary $BaselineSetup $false;$b=Assert-Ordinary ($BaselineSetup+'.blake3') $false
+  if($BaselineSetupBytes-le0 -or $a.Length-ne$BaselineSetupBytes -or (Get-InstallerBlake3 -Path $a.FullName).ToLowerInvariant()-cne$BaselineSetupBLAKE3 -or $b.Length-le0 -or $b.Length-gt256 -or (Get-AuthenticodeSignature -LiteralPath $a.FullName).Status-ne'NotSigned'){throw 'Bound unsigned baseline setup artifact differs'}
   $record=(Get-Content -LiteralPath $b.FullName -Raw).TrimEnd("`r","`n")
-  if($record-cne($BaselineSetupSHA256+'  '+$a.Name)){throw 'Bound baseline setup sidecar differs'}
+  if($record-cne($BaselineSetupBLAKE3+'  '+$a.Name)){throw 'Bound baseline setup sidecar differs'}
 }
 Assert-BaselineSetupPin
 
@@ -50,7 +50,7 @@ function Open-PinnedJson($Item,[string]$ExpectedHash) {
     $raw=[byte[]]::new([int]$stream.Length)
     $stream.ReadExactly($raw,0,$raw.Length)
   }finally{$stream.Dispose()}
-  if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($raw)).ToLowerInvariant()-cne$ExpectedHash){throw 'HOLD companion digest differs'}
+  if((Get-InstallerBlake3 -InputObject $raw).ToLowerInvariant()-cne$ExpectedHash){throw 'HOLD companion digest differs'}
   return [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false,$true).GetString($raw))
 }
 function Read-MemberEvidence {
@@ -61,59 +61,59 @@ function Read-MemberEvidence {
   $expectedPinPath = Join-Path $checkout $(if($isBaseline){'dist\b3-baseline-member-pins.json'}else{'dist\b3-installed-member-pins.json'})
   $expectedReadbackPath = Join-Path $checkout $(if($isBaseline){'dist\b3-baseline-member-readback.json'}else{'dist\b3-installed-member-readback.json'})
   $actualPinPath = if($isBaseline){$BaselineMemberEvidence}else{$InstalledMemberEvidence}
-  $pinSha = if($isBaseline){$BaselineMemberEvidenceSHA256}else{$InstalledMemberEvidenceSHA256}
+  $pinBlake3 = if($isBaseline){$BaselineMemberEvidenceBLAKE3}else{$InstalledMemberEvidenceBLAKE3}
   $pinBytes = if($isBaseline){$BaselineMemberEvidenceBytes}else{$InstalledMemberEvidenceBytes}
-  $pkgSha = if($isBaseline){$BaselineSetupSHA256}else{$SetupSHA256}
+  $pkgBlake3 = if($isBaseline){$BaselineSetupBLAKE3}else{$SetupBLAKE3}
   $pkgBytes = if($isBaseline){$BaselineSetupBytes}else{$SetupBytes}
 
   if($actualPinPath-cne$expectedPinPath -or $pinBytes-le0 -or $pinBytes-gt16384){throw "HOLD exact companion member evidence required for $Role"}
   $item=Assert-Ordinary $actualPinPath $false
   if($item.Length-ne$pinBytes){throw "HOLD companion evidence pin differs for $Role"}
-  $doc=Open-PinnedJson $item $pinSha
+  $doc=Open-PinnedJson $item $pinBlake3
   try{
     $r=$doc.RootElement
-    Exact-JsonFields $r @('schema','checkout_sha','setup_sha256','setup_bytes','generation','qualification','qualification_receipt_sha256','files')
+    Exact-JsonFields $r @('schema','checkout_sha','setup_blake3','setup_bytes','generation','qualification','qualification_receipt_blake3','files')
     if($r.GetProperty('schema').GetInt32()-ne1 -or $r.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or
-       $r.GetProperty('setup_sha256').GetString()-cne$pkgSha -or $r.GetProperty('setup_bytes').GetInt64()-ne$pkgBytes -or
+       $r.GetProperty('setup_blake3').GetString()-cne$pkgBlake3 -or $r.GetProperty('setup_bytes').GetInt64()-ne$pkgBytes -or
        $r.GetProperty('qualification').GetString()-cne'INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK' -or
-       $r.GetProperty('qualification_receipt_sha256').GetString()-cnotmatch'^[0-9a-f]{64}$'){throw "HOLD unqualified companion evidence for $Role"}
+       $r.GetProperty('qualification_receipt_blake3').GetString()-cnotmatch'^[0-9a-f]{64}$'){throw "HOLD unqualified companion evidence for $Role"}
     $gen=$r.GetProperty('generation').GetString()
     if($gen-cnotmatch'^[0-9a-f]{64}$'){throw "HOLD invalid exact generation pin for $Role"}
     $members=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    $expected=@('cloudsync.exe','Initialize-MachineRegistration.ps1','register-shell-machine.ps1','Validate-ShellGeneration.ps1','unins000.exe','unins000.dat')
+    $expected=@('cloudsync.exe','Initialize-MachineRegistration.ps1','register-shell-machine.ps1','Validate-ShellGeneration.ps1','InstallerBlake3.ps1','selection-settings-package-guard.ps1','cloudsync-release-hash.exe','unins000.exe','unins000.dat')
     foreach($f in $r.GetProperty('files').EnumerateArray()){
-      Exact-JsonFields $f @('name','bytes','sha256')
-      $name=$f.GetProperty('name').GetString();$bytes=$f.GetProperty('bytes').GetInt64();$sha=$f.GetProperty('sha256').GetString()
-      if($name-cnotin$expected -or $bytes-le0 -or $sha-cnotmatch'^[0-9a-f]{64}$' -or $members.ContainsKey($name)){throw "HOLD invalid member pin for $Role"}
-      $members.Add($name,[pscustomobject]@{Bytes=$bytes;Sha=$sha})
+      Exact-JsonFields $f @('name','bytes','blake3')
+      $name=$f.GetProperty('name').GetString();$bytes=$f.GetProperty('bytes').GetInt64();$digest=$f.GetProperty('blake3').GetString()
+      if($name-cnotin$expected -or $bytes-le0 -or $digest-cnotmatch'^[0-9a-f]{64}$' -or $members.ContainsKey($name)){throw "HOLD invalid member pin for $Role"}
+      $members.Add($name,[pscustomobject]@{Bytes=$bytes;Blake3=$digest})
     }
     if($members.Count-ne$expected.Count){throw "HOLD incomplete member evidence for $Role"}
     $readback=Assert-Ordinary $expectedReadbackPath $false
     if($readback.Length-le0 -or $readback.Length-gt16384){throw "HOLD companion readback receipt pin differs for $Role"}
-    $proof=Open-PinnedJson $readback ($r.GetProperty('qualification_receipt_sha256').GetString())
+    $proof=Open-PinnedJson $readback ($r.GetProperty('qualification_receipt_blake3').GetString())
     try{
       $v=$proof.RootElement
-      Exact-JsonFields $v @('schema','status','checkout_sha','setup_sha256','setup_bytes','generation','files')
+      Exact-JsonFields $v @('schema','status','checkout_sha','setup_blake3','setup_bytes','generation','files')
       if($v.GetProperty('schema').GetInt32()-ne1 -or $v.GetProperty('status').GetString()-cne'INDEPENDENT_EXACT_INSTALLED_MEMBER_READBACK' -or
-         $v.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or $v.GetProperty('setup_sha256').GetString()-cne$pkgSha -or
+         $v.GetProperty('checkout_sha').GetString()-cne$ExpectedCheckoutSha -or $v.GetProperty('setup_blake3').GetString()-cne$pkgBlake3 -or
          $v.GetProperty('setup_bytes').GetInt64()-ne$pkgBytes -or $v.GetProperty('generation').GetString()-cne$gen){throw "HOLD companion receipt binding differs for $Role"}
       $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
       foreach($file in $v.GetProperty('files').EnumerateArray()){
-        Exact-JsonFields $file @('name','bytes','sha256')
+        Exact-JsonFields $file @('name','bytes','blake3')
         $n=$file.GetProperty('name').GetString()
         if(!$members.ContainsKey($n) -or !$seen.Add($n) -or $file.GetProperty('bytes').GetInt64()-ne$members[$n].Bytes -or
-           $file.GetProperty('sha256').GetString()-cne$members[$n].Sha){throw "HOLD companion receipt member differs for $Role"}
+           $file.GetProperty('blake3').GetString()-cne$members[$n].Blake3){throw "HOLD companion receipt member differs for $Role"}
       }
       if($seen.Count-ne$members.Count){throw "HOLD incomplete readback receipt for $Role"}
     }finally{$proof.Dispose()}
     return [pscustomobject]@{
       Role=$Role
-      Version=$(if($isBaseline){'0.0.99'}else{'0.1.0'})
+      Version=$(if($isBaseline){'0.0.99'}else{'0.1.4'})
       SetupPath=$(if($isBaseline){$BaselineSetup}else{$Setup})
-      SetupSha=$pkgSha
+      SetupBlake3=$pkgBlake3
       SetupBytes=$pkgBytes
-      PinSha=$pinSha
-      ReceiptSha=$r.GetProperty('qualification_receipt_sha256').GetString()
+      PinBlake3=$pinBlake3
+      ReceiptBlake3=$r.GetProperty('qualification_receipt_blake3').GetString()
       Generation=$gen
       Members=$members
     }
@@ -137,7 +137,7 @@ function Install-PackageAndBind([string]$Role,[string]$LogName,[switch]$AllowExi
   if($result-ne0){throw "Setup failed for $LogName ($Role) with exit $result"}
   if($Role -ceq 'baseline'){Assert-BaselineSetupPin}else{Assert-SetupPin}
   $proof=Read-SetupUninstallProof $logPath $ev.Generation
-  if($proof.Exe -cne $ev.Members['unins000.exe'].Sha){throw "Setup committed a different uninstaller for $Role"}
+  if($proof.Exe -cne $ev.Members['unins000.exe'].Blake3){throw "Setup committed a different uninstaller for $Role"}
   $script:transactionData=$proof
   $script:installedRole=$Role
   Assert-InstalledFiles $Role
@@ -152,17 +152,17 @@ function Assert-InstalledFiles([string]$Role = 'candidate') {
   if($again.Generation-cne$ev.Generation){throw 'Companion generation changed'}
   foreach($name in $ev.Members.Keys){
     $pin=$ev.Members[$name];$fresh=$again.Members[$name]
-    if($null-eq$fresh -or $fresh.Bytes-ne$pin.Bytes -or $fresh.Sha-cne$pin.Sha){throw 'Companion member changed'}
+    if($null-eq$fresh -or $fresh.Bytes-ne$pin.Bytes -or $fresh.Blake3-cne$pin.Blake3){throw 'Companion member changed'}
     if($name -ceq 'unins000.dat'){
       if($null-eq$script:transactionData -or $script:installedRole-cne$Role){throw 'Missing setup transaction data proof'}
       $pin=$script:transactionData
     }
     $item=Assert-Ordinary (Join-Path $install $name) $false
-    if($item.Length-ne$pin.Bytes -or (Get-FileHash -LiteralPath $item.FullName).Hash.ToLowerInvariant()-cne$pin.Sha){throw "Exact installed member pin differs for $name ($Role)"}
+    if($item.Length-ne$pin.Bytes -or (Get-InstallerBlake3 -Path $item.FullName).ToLowerInvariant()-cne$pin.Blake3){throw "Exact installed member pin differs for $name ($Role)"}
   }
   if((Key-Value $markerKey 'ShellGeneration')-cne$ev.Generation){throw "Exact installed generation differs for $Role"}
   $manifest=Assert-Ordinary (Join-Path $install ('shell-generations\'+$ev.Generation+'\shell-generation.manifest')) $false
-  if((Get-FileHash -LiteralPath $manifest.FullName).Hash.ToLowerInvariant()-cne$ev.Generation){throw "Exact generation manifest differs for $Role"}
+  if((Get-InstallerBlake3 -Path $manifest.FullName).ToLowerInvariant()-cne$ev.Generation){throw "Exact generation manifest differs for $Role"}
 }
 function Assert-ActiveComAndCensus([string]$Role = 'candidate') {
   $ev=Get-RoleEvidence $Role
@@ -258,11 +258,11 @@ function Capture-FullMachineSnapshot([string]$StageLabel,[string]$MemberRole = '
   if($MemberRole -in @('candidate','baseline') -and (Test-Path -LiteralPath $install)){
     $ev=Get-RoleEvidence $MemberRole
     $memberPins=[ordered]@{}
-    foreach($name in 'cloudsync.exe','Initialize-MachineRegistration.ps1','register-shell-machine.ps1','Validate-ShellGeneration.ps1','unins000.exe','unins000.dat'){
+    foreach($name in 'cloudsync.exe','Initialize-MachineRegistration.ps1','register-shell-machine.ps1','Validate-ShellGeneration.ps1','InstallerBlake3.ps1','selection-settings-package-guard.ps1','cloudsync-release-hash.exe','unins000.exe','unins000.dat'){
       $p=Join-Path $install $name
       if(Test-Path -LiteralPath $p){
         $fi=Assert-Ordinary $p $false
-        $memberPins[$name]=[ordered]@{bytes=$fi.Length;sha256=(Get-FileHash -LiteralPath $fi.FullName).Hash.ToLowerInvariant()}
+        $memberPins[$name]=[ordered]@{bytes=$fi.Length;blake3=(Get-InstallerBlake3 -Path $fi.FullName).ToLowerInvariant()}
       }else{
         $memberPins[$name]=$null
       }
@@ -593,8 +593,8 @@ $software=$null
 try {
   $memberEvidence=Read-MemberEvidence
   $baselineEvidence=Read-MemberEvidence -Role 'baseline'
-  if($memberEvidence.Generation -ceq $baselineEvidence.Generation -or $memberEvidence.SetupSha -ceq $baselineEvidence.SetupSha){
-    throw 'HOLD baseline 0.0.99 and candidate 0.1.0 must have distinct shell generations and setup digests'
+  if($memberEvidence.Generation -ceq $baselineEvidence.Generation -or $memberEvidence.SetupBlake3 -ceq $baselineEvidence.SetupBlake3){
+    throw 'HOLD baseline 0.0.99 and candidate 0.1.4 must have distinct shell generations and setup digests'
   }
   Assert-CleanMachine 'b3-entry'
   $software=$machine.OpenSubKey('Software',$true)
@@ -805,7 +805,7 @@ try {
       killed_worker_exit_code=$(if($killInfo){$killInfo.KilledExitCode}else{$null})
       interrupted_before_recovery=$snapBefore2c
       refusals=$refusals2c
-      recovery_action='CloudSync-Setup-0.1.0-x64.exe'
+      recovery_action='CloudSync-Setup-0.1.4-x64.exe'
       after_recovery=$snapRecovered2c
       reuninstall_exit_code=$unCode2c
       final_clean=$snapClean2c
@@ -850,7 +850,7 @@ try {
     interruption='mid_ssInstall_crash_after_partial_app_extraction_without_prior_generation_manifest'
     interrupted_before_recovery=$snapMidInterrupted
     refusals=@($refMid)
-    recovery_action='CloudSync-Setup-0.1.0-x64.exe'
+    recovery_action='CloudSync-Setup-0.1.4-x64.exe'
     after_recovery=$snapMidRecovered
     reuninstall_exit_code=$unCodeMid
     final_clean=$snapMidClean
@@ -896,7 +896,7 @@ try {
       interruption="post_file_deletion_finalizer_$tier"
       interrupted_before_recovery=$snapTierInterrupted
       refusals=@()
-      recovery_action='CloudSync-Setup-0.1.0-x64.exe'
+      recovery_action='CloudSync-Setup-0.1.4-x64.exe'
       after_recovery=$snapTierRecovered
       reuninstall_exit_code=$unCodeTier
       final_clean=$snapTierClean
@@ -907,7 +907,7 @@ try {
   Write-Output 'CS_B3_STAGE phase=2c_finalizer_recovery_pass'
 
   # =====================================================================
-  # Phase 2D-1: Same-version (0.1.0) interrupted upgrade maintenance repair + re-uninstall
+  # Phase 2D-1: Same-version (0.1.4) interrupted upgrade maintenance repair + re-uninstall
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2d1_same_version_repair_start'
   Install-FreshAndBind '2d1-install.log'
@@ -947,7 +947,7 @@ try {
     before_interruption=$snap2d1Before
     interrupted_before_recovery=$snap2d1Interrupted
     refusals=@($ref2d1Unins,$ref2d1Setup)
-    recovery_action='CloudSync-Setup-0.1.0-x64.exe (same-version repair)'
+    recovery_action='CloudSync-Setup-0.1.4-x64.exe (same-version repair)'
     after_recovery=$snap2d1Repaired
     reuninstall_exit_code=$unCode2d1
     final_clean=$snap2d1Clean
@@ -956,7 +956,7 @@ try {
   Write-Output 'CS_B3_STAGE phase=2d1_same_version_repair_pass'
 
   # =====================================================================
-  # Phase 2D-2: Real 0.0.99 -> 0.1.0 cross-version upgrade interruption, takeover & re-uninstall
+  # Phase 2D-2: Real 0.0.99 -> 0.1.4 cross-version upgrade interruption, takeover & re-uninstall
   # =====================================================================
   Write-Output 'CS_B3_STAGE phase=2d2_cross_version_takeover_start'
   Install-PackageAndBind 'baseline' '2d2-baseline-0.0.99-install.log'
@@ -980,26 +980,26 @@ try {
   if((Raw-MarkerState|ConvertTo-Json -Compress)-cne$marker2d2Before){throw '2d2 old-generation refusals mutated pending upgrade marker'}
   Assert-InstalledFiles 'baseline'
 
-  Install-PackageAndBind 'candidate' '2d2-candidate-0.1.0-takeover.log' -AllowExistingInstall
-  if((Key-Value $uninstallKey 'DisplayVersion')-cne'0.1.0' -or (Key-Value $markerKey 'ShellGeneration')-cne$memberEvidence.Generation -or
+  Install-PackageAndBind 'candidate' '2d2-candidate-0.1.4-takeover.log' -AllowExistingInstall
+  if((Key-Value $uninstallKey 'DisplayVersion')-cne'0.1.4' -or (Key-Value $markerKey 'ShellGeneration')-cne$memberEvidence.Generation -or
      (Key-Value $markerKey 'InstallDirectory')-cne$install -or $null-ne(Key-Value $markerKey 'PendingGeneration') -or $null-ne(Key-Value $markerKey 'RemovalGeneration')){
-    throw '2d2 0.1.0 cross-version takeover did not establish clean active 0.1.0 generation'
+    throw '2d2 0.1.4 cross-version takeover did not establish clean active 0.1.4 generation'
   }
   Assert-ActiveComAndCensus 'candidate'
   $snap2d2TakenOver=Capture-FullMachineSnapshot '2d2_candidate_0_1_0_taken_over_active' 'candidate'
 
-  $unCode2d2=Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2d2-candidate-0.1.0-reuninstall.log')")) 'candidate'
+  $unCode2d2=Run-Exe (Join-Path $install 'unins000.exe') ($setupArgs + @("/LOG=$(Join-Path $EvidenceRoot '2d2-candidate-0.1.4-reuninstall.log')")) 'candidate'
   if($unCode2d2-ne0){throw "2d2 cross-version takeover re-uninstall failed: $unCode2d2"}
   Assert-CleanMachine '2d2-post-reuninstall-clean'
   $snap2d2Clean=Capture-FullMachineSnapshot '2d2_post_reuninstall_final_clean'
   Save-ScenarioEvidence ([ordered]@{
     scenario='2d2_cross_version_0_0_99_to_0_1_0_takeover_and_reuninstall'
-    interruption='abrupt_process_kill_holding_lock_during_0.0.99_to_0.1.0_BeginUpgrade'
+    interruption='abrupt_process_kill_holding_lock_during_0.0.99_to_0.1.4_BeginUpgrade'
     killed_worker_exit_code=$kill2d2.KilledExitCode
     before_interruption=$snap2d2Baseline
     interrupted_before_recovery=$snap2d2Interrupted
     refusals=@($ref2d2OldSetup,$ref2d2OldUnins)
-    recovery_action='CloudSync-Setup-0.1.0-x64.exe (cross-version takeover)'
+    recovery_action='CloudSync-Setup-0.1.4-x64.exe (cross-version takeover)'
     after_recovery=$snap2d2TakenOver
     reuninstall_exit_code=$unCode2d2
     final_clean=$snap2d2Clean
@@ -1019,19 +1019,19 @@ try {
       version=$memberEvidence.Version
       name=[IO.Path]::GetFileName($Setup)
       bytes=$SetupBytes
-      sha256=$SetupSHA256
+      blake3=$SetupBLAKE3
       generation=$memberEvidence.Generation
-      member_pins_sha256=$memberEvidence.PinSha
-      readback_receipt_sha256=$memberEvidence.ReceiptSha
+      member_pins_blake3=$memberEvidence.PinBlake3
+      readback_receipt_blake3=$memberEvidence.ReceiptBlake3
     }
     baseline_package=[ordered]@{
       version=$baselineEvidence.Version
       name=[IO.Path]::GetFileName($BaselineSetup)
       bytes=$BaselineSetupBytes
-      sha256=$BaselineSetupSHA256
+      blake3=$BaselineSetupBLAKE3
       generation=$baselineEvidence.Generation
-      member_pins_sha256=$baselineEvidence.PinSha
-      readback_receipt_sha256=$baselineEvidence.ReceiptSha
+      member_pins_blake3=$baselineEvidence.PinBlake3
+      readback_receipt_blake3=$baselineEvidence.ReceiptBlake3
     }
     total_scenarios=$scenarios.Count
     passed_scenarios=$scenarios.Count
@@ -1044,8 +1044,8 @@ try {
   $summaryBytes=[Text.UTF8Encoding]::new($false).GetBytes(($summaryReceipt|ConvertTo-Json -Depth 12))
   $sfs=[IO.File]::Open($summaryPath,'CreateNew','Write','Read')
   try{$sfs.Write($summaryBytes,0,$summaryBytes.Length);$sfs.Flush($true)}finally{$sfs.Dispose()}
-  $summarySha=(Get-FileHash -LiteralPath $summaryPath).Hash.ToLowerInvariant()
-  Write-Output "CS_B3_RECEIPT scenarios=$($scenarios.Count) bytes=$($summaryBytes.Length) sha256=$summarySha"
+  $summaryBlake3=(Get-InstallerBlake3 -Path $summaryPath).ToLowerInvariant()
+  Write-Output "CS_B3_RECEIPT scenarios=$($scenarios.Count) bytes=$($summaryBytes.Length) blake3=$summaryBlake3"
 
   $global:LASTEXITCODE = 0
   Write-Output 'PASS_B3_DISPOSABLE_RECOVERY_ALL'

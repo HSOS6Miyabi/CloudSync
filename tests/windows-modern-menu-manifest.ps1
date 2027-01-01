@@ -36,6 +36,7 @@ function Assert-Manifest([string]$Directory, [string]$Architecture, [string]$Pub
     $ns.AddNamespace('com', 'http://schemas.microsoft.com/appx/manifest/com/windows10')
     $ns.AddNamespace('desktop4', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/4')
     $ns.AddNamespace('desktop5', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/5')
+    $ns.AddNamespace('desktop10', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/10')
     $identity = $doc.SelectSingleNode('/m:Package/m:Identity', $ns)
     Assert-True ($null -ne $identity) "$Architecture has an Identity"
     Assert-Equal $identity.GetAttribute('Name') 'CloudSync.MachineShell' "$Architecture identity name"
@@ -47,19 +48,28 @@ function Assert-Manifest([string]$Directory, [string]$Architecture, [string]$Pub
     $expectedClasses = @('c41ee697-c171-4b53-bc66-d48830897a40','c41ee697-c171-4b53-bc66-d48830897a41',
         'c41ee697-c171-4b53-bc66-d48830897a42','c41ee697-c171-4b53-bc66-d48830897a43',
         'c41ee697-c171-4b53-bc66-d48830897a44','c41ee697-c171-4b53-bc66-d48830897a45',
-        'c41ee697-c171-4b53-bc66-d48830897a46','c41ee697-c171-4b53-bc66-d48830897a47','c41ee697-c171-4b53-bc66-d48830897a48')
-    Assert-Equal $classes.Count 9 "$Architecture has exactly nine COM classes"
+        'c41ee697-c171-4b53-bc66-d48830897a46','c41ee697-c171-4b53-bc66-d48830897a47',
+        'c41ee697-c171-4b53-bc66-d48830897a48','c41ee697-c171-4b53-bc66-d48830897a49')
+    Assert-Equal $classes.Count 10 "$Architecture has exactly ten COM classes"
     Assert-Sequence @($classes | ForEach-Object { $_.GetAttribute('Id') }) $expectedClasses "$Architecture CLSID set"
 
-    $verbs = @($doc.SelectNodes('//desktop5:Verb', $ns))
-    $expectedVerbs = @(
+    $verbs5 = @($doc.SelectNodes('//desktop5:Verb', $ns))
+    $verbs10 = @($doc.SelectNodes('//desktop10:Verb', $ns))
+    $expectedVerbs5 = @(
         'CloudSyncMenu|c41ee697-c171-4b53-bc66-d48830897a40',
-        'CloudSyncFolderMenu|c41ee697-c171-4b53-bc66-d48830897a40')
-    Assert-Equal $verbs.Count 2 "$Architecture has exactly two cascading root verbs"
-    Assert-Sequence @($verbs | ForEach-Object { '{0}|{1}' -f $_.GetAttribute('Id'), $_.GetAttribute('Clsid') }) `
-        $expectedVerbs "$Architecture verb to CLSID map"
+        'CloudSyncFolderMenu|c41ee697-c171-4b53-bc66-d48830897a40',
+        'CloudSyncLinkMenu|c41ee697-c171-4b53-bc66-d48830897a40')
+    $expectedVerbs10 = @('CloudSyncDriveMenu|c41ee697-c171-4b53-bc66-d48830897a40')
+    Assert-Equal $verbs5.Count 3 "$Architecture has exactly three desktop5 root verbs"
+    Assert-Sequence @($verbs5 | ForEach-Object { '{0}|{1}' -f $_.GetAttribute('Id'), $_.GetAttribute('Clsid') }) `
+        $expectedVerbs5 "$Architecture desktop5 verb to CLSID map"
     Assert-Sequence @($doc.SelectNodes('//desktop4:FileExplorerContextMenus/desktop5:ItemType', $ns) | ForEach-Object { $_.GetAttribute('Type') }) `
-        @('*', 'Directory') "$Architecture item types"
+        @('*', 'Directory', '.lnk') "$Architecture desktop5 item types"
+    Assert-Equal $verbs10.Count 1 "$Architecture has exactly one desktop10 Drive verb"
+    Assert-Sequence @($verbs10 | ForEach-Object { '{0}|{1}' -f $_.GetAttribute('Id'), $_.GetAttribute('Clsid') }) `
+        $expectedVerbs10 "$Architecture desktop10 verb to CLSID map"
+    Assert-Sequence @($doc.SelectNodes('//desktop4:FileExplorerContextMenus/desktop10:ItemType', $ns) | ForEach-Object { $_.GetAttribute('Type') }) `
+        @('Drive') "$Architecture desktop10 item types"
 
     [xml]$fragment = [IO.File]::ReadAllText((Join-Path $Directory 'ShellHost-identity-fragment.xml'))
     $root = $fragment.DocumentElement

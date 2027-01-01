@@ -62,7 +62,7 @@ function Initialize-NormalPackageStage([string]$Build,[string]$Stage,[string]$Ou
     Assert-NormalPackageAbsent $stage
     [void](Ensure-NormalPackageDirectory $o)
     Assert-NormalPackageAbsent (Join-Path $o $SetupLeaf)
-    Assert-NormalPackageAbsent (Join-Path $o "$SetupLeaf.sha256")
+    Assert-NormalPackageAbsent (Join-Path $o "$SetupLeaf.blake3")
     [void](New-NormalPackageDirectory $stage)
     [void](New-NormalPackageDirectory (Join-Path $stage 'crt'))
 }

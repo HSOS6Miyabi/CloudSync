@@ -1,8 +1,22 @@
-//! One borrowed native FETCH_DATA slice. Native code owns the request,
+//! One borrowed native read chunk of a FETCH_DATA request. Native code owns the request,
 //! normalizes offsets and commits only successfully delivered CfExecute bytes.
+//!
+//! Native, WPS and repository hydration must keep two kinds of progress
+//! separate: provider bytes received are advisory while CFAPI accepted bytes
+//! are authoritative. A provider retry, cached tail, out-of-order range, or
+//! final validation may not advance the logical transfer more than once.
+//! This module therefore publishes only the contiguous *observed* prefix
+//! of a single borrowed request, never a completed transfer.
 use super::{c_void, cs_report_hydration_progress, Duration, Result};
 use std::{cell::RefCell, collections::BTreeMap};
 
+/// Absolute file-coordinate cursor, bounded by this read chunk (which may
+/// include alignment padding). Native code maps it to the original required
+/// FETCH_DATA range; this helper does not count offsets as bytes completed.
+///
+/// Each entry records the cumulative prefix of one provider part. Multiple
+/// reports from a retry at the same start replace its high-water mark; they
+/// are not byte deltas. A later part cannot advance the cursor across a hole.
 struct Prefix {
     start: u64,
     end: u64,
@@ -13,6 +27,7 @@ struct Prefix {
 }
 
 impl Prefix {
+    // All production callers admit a nonnegative i64 offset and a len <= 4 MiB, so this sum cannot overflow.
     fn new(start: u64, len: u32) -> Self {
         Self {
             start,
@@ -22,6 +37,10 @@ impl Prefix {
         }
     }
 
+    /// `at` is the fixed absolute part start; `bytes` is the cumulative number
+    /// of bytes received for that part. Callers must not report HTTP frame
+    /// offsets or add cached bytes from outside this request. Return only a
+    /// strictly increasing intermediate absolute cursor.
     fn observe(&mut self, at: u64, bytes: usize) -> Option<u64> {
         let stop = at.checked_add(bytes as u64)?;
         if at < self.start || stop > self.end || bytes == 0 || stop <= self.cursor {
@@ -48,6 +67,8 @@ impl Prefix {
     }
 }
 
+/// The meter borrows the native callback context synchronously. It is not a
+/// transferable owner: the callback must finish before native retirement.
 pub(super) struct Read {
     request: *const c_void,
     prefix: RefCell<Prefix>,
@@ -60,6 +81,8 @@ impl Read {
         unsafe { cs_report_hydration_progress(self.request, cursor, 0) }
     }
 
+    /// Keep RefCell borrowing local to prefix calculation; the native report
+    /// must execute only after the mutable borrow has ended.
     pub(super) fn received(&self, at: u64, bytes: usize) {
         let next = self.prefix.borrow_mut().observe(at, bytes);
         if let Some(cursor) = next {
@@ -68,6 +91,10 @@ impl Read {
     }
 }
 
+/// Runs the provider reader with a bounded advisory heartbeat. A heartbeat
+/// republishes the existing cursor, so an idle network cannot invent byte
+/// progress. Native scope retirement, cancellation and CfExecute determine
+/// the terminal state; this helper deliberately has no completion report.
 pub(super) fn run(
     request: *const c_void,
     offset: u64,

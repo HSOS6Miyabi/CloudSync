@@ -32,6 +32,10 @@ fn archive_up_to_date(out_dir: &Path, lib_name: &str, inputs: &[&str]) -> bool {
 
 fn base_build() -> cc::Build {
     let mut build = cc::Build::new();
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        let msvc = build.get_compiler().is_like_msvc();
+        build.flag(if msvc { "/arch:AVX2" } else { "-mavx2" });
+    }
     build
         .cpp(true)
         .flag_if_supported("/std:c++20")
@@ -79,6 +83,32 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
     build.compile(lib_name);
 }
 
+fn native_blake3() {
+    let mut build = cc::Build::new();
+    build.file("native/cloudsync_blake3.c");
+    // Keep upstream C intrinsics distinct from the Rust crate's assembly.
+    for symbol in ["blake3_hash_many_avx2", "blake3_hash_many_sse41",
+                   "blake3_compress_in_place_sse41", "blake3_compress_xof_sse41",
+                   "blake3_hash_many_neon"] {
+        build.define(symbol, Some(format!("cs_{symbol}").as_str()));
+    }
+    let msvc = build.get_compiler().is_like_msvc();
+    if msvc { build.flag("/std:c11"); }
+    match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => {
+            build.flag(if msvc { "/arch:AVX2" } else { "-mavx2" });
+            build.files(["native/blake3/blake3_avx2.c", "native/blake3/blake3_sse41.c"]);
+        }
+        Ok("aarch64") => {
+            build.files(["native/blake3/blake3_neon.c", "native/blake3/blake3_portable.c"]);
+        }
+        _ => { build.file("native/blake3/blake3_portable.c"); }
+    }
+    println!("cargo:rerun-if-changed=native/cloudsync_blake3.c");
+    println!("cargo:rerun-if-changed=native/blake3");
+    build.compile("cloudsync_blake3");
+}
+
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
@@ -108,6 +138,8 @@ fn main() {
                 "native/shell_search_scope.inc",
                 "native/search_scope_readiness.h",
                 "native/shell_selection_scope.inc",
+                "native/cloudsync_blake3.h",
+                "native/blake3/blake3.h",
                 "native/shell_processor_glyph_map.inc",
                 "native/shell_joint_v3_production.inc",
                 "windows/modern_dialog.h",
@@ -118,8 +150,9 @@ fn main() {
             &out_dir,
             "cloudsync_cf_sig",
             &["native/signature.cpp"],
-            &[],
+            &["native/cloudsync_blake3.h", "native/blake3/blake3.h"],
         );
+        native_blake3();
 
         if std::env::var_os("CARGO_FEATURE_RESIDENT_PREVIEW_WORKER").is_some() {
             compile_cached(

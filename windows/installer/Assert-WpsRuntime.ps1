@@ -24,7 +24,8 @@ $sourceHelper = Join-Path (Split-Path (Split-Path $InstallerSource)) $helper
 $stagedHelper = Join-Path $Stage $helper
 $lockPath = Get-WpsFile (Join-Path $sourceHelper 'package-lock.json')
 $stagedLock = Get-WpsFile (Join-Path $stagedHelper 'package-lock.json')
-if ((Get-FileHash -LiteralPath $lockPath).Hash -ne (Get-FileHash -LiteralPath $stagedLock).Hash) {
+. (Join-Path $PSScriptRoot '../../scripts/Get-ReleaseBlake3.ps1')
+if ((Get-ReleaseBlake3 -LiteralPath $lockPath) -cne (Get-ReleaseBlake3 -LiteralPath $stagedLock)) {
     throw 'WPS helper lockfile differs from source'
 }
 $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable

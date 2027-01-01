@@ -13,7 +13,7 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use cloudsync::direct_s3_namespace_cas::{
-    blake3_hex, canonicalize_logical_path, is_strong_etag, sha256_hex, LogicalHeadDomain,
+    blake3_hex, canonicalize_logical_path, is_strong_etag, LogicalHeadDomain,
     LogicalHeadIdentity, NamespaceKeyLayout, OpenDalS3PublicationAdapter, OwnerAuthoritySnapshot,
 };
 use cloudsync::direct_s3_reconciliation::{
@@ -26,7 +26,7 @@ use cloudsync::direct_s3_reconciliation::{
     ReconcileVerdict,
 };
 use cloudsync::remote_store::{Config, Store};
-use md5::{Digest as _, Md5};
+use protocol_digest::{Digest as _, Md5};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,7 +130,7 @@ struct ControlledS3State {
 fn md5_strong_etag(bytes: &[u8]) -> String {
     let mut h = Md5::new();
     h.update(bytes);
-    format!("\"{:x}\"", h.finalize())
+    format!("\"{}\"", ::hex::encode(h.finalize()))
 }
 
 struct ControlledS3Server {
@@ -919,7 +919,6 @@ impl LocalDurablePublicationStore for SqliteDurableOwnerCatalogFixture {
             observed_head_etag: None,
             logical_bytes: req.logical_bytes,
             logical_blake3: req.logical_blake3.clone(),
-            logical_sha256: req.logical_sha256.clone(),
             planned_objects: req.planned_objects.clone(),
             verified_objects: Vec::new(),
             phase: DurableIntentPhase::Prepared,
@@ -2182,7 +2181,6 @@ fn t4_lost_reply_after_publish_and_restart_readonly_reconcile() -> Result<()> {
     let cold = reader.cold_read_generation(&owner, &committed_rec)?;
     assert_eq!(cold.payload, payload_bytes);
     assert_eq!(cold.logical_blake3, blake3_hex(payload_bytes));
-    assert_eq!(cold.logical_sha256, sha256_hex(payload_bytes));
 
     log_case_summary(&AcceptanceCaseSummary {
         case_id: "T4_lost_reply_after_publish_restart_readonly_reconcile",
@@ -2499,12 +2497,10 @@ fn t6_old_and_new_generation_cold_read_digest_verification() -> Result<()> {
 
     assert_eq!(cold_v1.payload, v1_full);
     assert_eq!(cold_v1.logical_blake3, blake3_hex(&v1_full));
-    assert_eq!(cold_v1.logical_sha256, sha256_hex(&v1_full));
     assert!(cold_v1.range_proofs.len() == 2 && cold_v1.range_proofs.iter().all(|p| p.http_status == 206));
 
     assert_eq!(cold_v2.payload, v2_full);
     assert_eq!(cold_v2.logical_blake3, blake3_hex(&v2_full));
-    assert_eq!(cold_v2.logical_sha256, sha256_hex(&v2_full));
     assert!(cold_v2.range_proofs.len() == 2 && cold_v2.range_proofs.iter().all(|p| p.http_status == 206));
 
     log_case_summary(&AcceptanceCaseSummary {
@@ -2522,7 +2518,7 @@ fn t6_old_and_new_generation_cold_read_digest_verification() -> Result<()> {
             "gen1_blake3": cold_v1.logical_blake3,
             "gen2_blake3": cold_v2.logical_blake3,
         }),
-        notes: "Both old generation 1 and new generation 2 cold-read via strict HTTP 206 conditional ranges with exact BLAKE3/SHA-256 verification".into(),
+        notes: "Both old generation 1 and new generation 2 cold-read via strict HTTP 206 conditional ranges with exact BLAKE3 verification".into(),
     });
     Ok(())
 }

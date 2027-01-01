@@ -1,5 +1,6 @@
 #requires -Version 7.4
 # Shared admission for exact, disposable setup and recovery jobs.
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 # This intentionally has no general local entry point. A separate exact
@@ -30,14 +31,14 @@ $expectedArtifactRel=if((Get-Variable -Name PackageRole -Scope 0 -ErrorAction Si
 $artifactDir=(Assert-Ordinary (Join-Path $checkout $expectedArtifactRel) $true).FullName
 $setupItem=Assert-Ordinary $Setup $false
 if($setupItem.DirectoryName-cne$artifactDir -or $setupItem.Name-cnotmatch'^CloudSync-Setup-[0-9]+\.[0-9]+\.[0-9]+-x64\.exe$'){throw 'Exact x64 artifact scope required'}
-$sidecar=Assert-Ordinary ($Setup+'.sha256') $false
+$sidecar=Assert-Ordinary ($Setup+'.blake3') $false
 $artifactEntries=@(Get-ChildItem -LiteralPath $artifactDir -Force)
 if($artifactEntries.Count-ne2 -or @($artifactEntries|Where-Object{$_.FullName-cnotin@($Setup,$sidecar.FullName)}).Count){throw 'Exact setup and sidecar only required'}
 function Assert-SetupPin {
-  $a=Assert-Ordinary $Setup $false;$b=Assert-Ordinary ($Setup+'.sha256') $false
-  if($a.Length-ne$SetupBytes -or (Get-FileHash -LiteralPath $a.FullName).Hash.ToLowerInvariant()-cne$SetupSHA256 -or $b.Length-le0 -or $b.Length-gt256 -or (Get-AuthenticodeSignature -LiteralPath $a.FullName).Status-ne'NotSigned'){throw 'Bound unsigned setup artifact differs'}
+  $a=Assert-Ordinary $Setup $false;$b=Assert-Ordinary ($Setup+'.blake3') $false
+  if($a.Length-ne$SetupBytes -or (Get-InstallerBlake3 -Path $a.FullName).ToLowerInvariant()-cne$SetupBLAKE3 -or $b.Length-le0 -or $b.Length-gt256 -or (Get-AuthenticodeSignature -LiteralPath $a.FullName).Status-ne'NotSigned'){throw 'Bound unsigned setup artifact differs'}
   $record=(Get-Content -LiteralPath $b.FullName -Raw).TrimEnd("`r","`n")
-  if($record-cne($SetupSHA256+'  '+$a.Name)){throw 'Bound setup sidecar differs'}
+  if($record-cne($SetupBLAKE3+'  '+$a.Name)){throw 'Bound setup sidecar differs'}
 }
 Assert-SetupPin
 # Installation qualification runs before any member receipt exists.
@@ -89,7 +90,7 @@ function Read-SetupUninstallProof([string]$Path,[string]$Target) {
   if(!$m.Success -or $m.Groups[1].Value-cne$Target){throw 'Setup uninstall proof generation differs'}
   $exe=Assert-Ordinary (Join-Path $install 'unins000.exe') $false
   $dat=Assert-Ordinary (Join-Path $install 'unins000.dat') $false
-  if($exe.Length-le0 -or $dat.Length-le0 -or (Get-FileHash -LiteralPath $exe.FullName).Hash-ine$m.Groups[2].Value -or
-     (Get-FileHash -LiteralPath $dat.FullName).Hash-ine$m.Groups[3].Value){throw 'Installed uninstall pair differs from setup commit'}
-  return [pscustomobject]@{Exe=$m.Groups[2].Value.ToLowerInvariant();Sha=$m.Groups[3].Value.ToLowerInvariant();Bytes=$dat.Length}
+  if($exe.Length-le0 -or $dat.Length-le0 -or (Get-InstallerBlake3 -Path $exe.FullName)-ine$m.Groups[2].Value -or
+     (Get-InstallerBlake3 -Path $dat.FullName)-ine$m.Groups[3].Value){throw 'Installed uninstall pair differs from setup commit'}
+  return [pscustomobject]@{Exe=$m.Groups[2].Value.ToLowerInvariant();Blake3=$m.Groups[3].Value.ToLowerInvariant();Bytes=$dat.Length}
 }

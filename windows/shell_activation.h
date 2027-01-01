@@ -10,7 +10,10 @@
 
 namespace cloudsync::shell_activation {
 inline constexpr ULONG_PTR history=0x43534831, mount=0x43534832, open=0x43534834,
-                           policy=0x43534835, resolve=0x43534836, reconcile=0x43534837, toggle=0x43534a00;
+                           policy=0x43534835, resolve=0x43534836, reconcile=0x43534837,
+                           free_space=0x43534838, download_device=0x43534839, always_keep=0x4353483a,
+                           exclude_batch=0x4353483b, include_batch=0x4353483c,
+                           toggle=0x43534a00;
 inline constexpr UINT drain=WM_APP+91;
 inline constexpr wchar_t host_class[]=L"CloudSync.NotificationHost";
 constexpr bool valid_switch(unsigned code){
@@ -20,27 +23,75 @@ constexpr bool valid_switch(unsigned code){
 constexpr bool is_toggle(ULONG_PTR op){
     return (op&~ULONG_PTR{255})==toggle&&valid_switch(static_cast<unsigned>(op&255));
 }
+constexpr bool is_hydration(ULONG_PTR op){
+    return op==free_space||op==download_device||op==always_keep;
+}
+constexpr bool is_exclusion_batch(ULONG_PTR op){
+    return op==exclude_batch||op==include_batch;
+}
+constexpr size_t max_wire_bytes=4u*1024u*1024u;
 struct Request {
     ULONG_PTR op=0;
     std::wstring path;
+    std::vector<std::wstring> paths;
+    Request()=default;
+    Request(ULONG_PTR o,std::wstring p):op(o),path(std::move(p)){
+        if(!path.empty())paths.push_back(path);
+    }
+    Request(ULONG_PTR o,std::vector<std::wstring> ps):op(o),paths(std::move(ps)){
+        if(!paths.empty())path=paths.front();
+    }
+    std::vector<std::wstring> all_paths() const {
+        if(!paths.empty())return paths;
+        if(!path.empty())return {path};
+        return {};
+    }
+    static bool valid_path(std::wstring const& p){
+        return !p.empty()&&p.size()<32768&&p.find(L'\0')==std::wstring::npos&&
+               p.find(L'\n')==std::wstring::npos&&p.find(L'\r')==std::wstring::npos&&
+               std::filesystem::path(p).is_absolute();
+    }
     bool valid() const {
-        if(op==open)return path.empty();
-        if(op!=history&&op!=mount&&op!=policy&&op!=resolve&&op!=reconcile&&!is_toggle(op))return false;
-        return !path.empty()&&path.size()<32768&&path.find(L'\0')==std::wstring::npos&&
-               std::filesystem::path(path).is_absolute();
+        if(op==open)return path.empty()&&paths.empty();
+        if(op!=history&&op!=mount&&op!=policy&&op!=resolve&&op!=reconcile&&
+           !is_hydration(op)&&!is_exclusion_batch(op)&&!is_toggle(op))return false;
+        auto list=all_paths();
+        if(list.empty()||list.size()>4096)return false;
+        for(auto const& p:list)if(!valid_path(p))return false;
+        return true;
+    }
+    std::wstring encode_wire() const {
+        auto list=all_paths();
+        if(list.empty())return {};
+        if(list.size()==1)return list.front();
+        std::wstring out;
+        for(size_t i=0;i<list.size();++i){
+            if(i)out.push_back(L'\n');
+            out+=list[i];
+        }
+        return out;
     }
     static std::optional<Request> decode(COPYDATASTRUCT const* wire){
         if(!wire)return {};
         if(wire->dwData==open){
             if(wire->cbData||wire->lpData)return {};
-            return Request{open,{}};
+            return Request{open,std::wstring{}};
         }
-        if(!wire->lpData||wire->cbData<2*sizeof(wchar_t)||wire->cbData>65536||
+        if(!wire->lpData||wire->cbData<2*sizeof(wchar_t)||wire->cbData>max_wire_bytes||
            wire->cbData%sizeof(wchar_t))return {};
         const auto n=wire->cbData/sizeof(wchar_t);
         auto data=static_cast<wchar_t const*>(wire->lpData);
         if(wcsnlen_s(data,n)!=n-1)return {};
-        Request request{wire->dwData,std::wstring(data,n-1)};
+        std::wstring joined(data,n-1);
+        std::vector<std::wstring> list;
+        size_t pos=0;
+        while(pos<=joined.size()){
+            auto nl=joined.find(L'\n',pos);
+            if(nl==std::wstring::npos){list.push_back(joined.substr(pos));break;}
+            list.push_back(joined.substr(pos,nl-pos));
+            pos=nl+1;
+        }
+        Request request{wire->dwData,std::move(list)};
         if(!request.valid())return {};
         return request;
     }
@@ -128,9 +179,12 @@ inline Outcome deliver(HWND host,Request const& request,UINT timeout=5000){
     }
     AllowSetForegroundWindow(pid);
     COPYDATASTRUCT wire{request.op,0,nullptr};
-    if(!request.path.empty()){
-        wire.cbData=static_cast<DWORD>((request.path.size()+1)*sizeof(wchar_t));
-        wire.lpData=const_cast<wchar_t*>(request.path.c_str());
+    std::wstring encoded=request.encode_wire();
+    if(!encoded.empty()){
+        const auto bytes=(encoded.size()+1)*sizeof(wchar_t);
+        if(bytes>max_wire_bytes)return {Status::Invalid};
+        wire.cbData=static_cast<DWORD>(bytes);
+        wire.lpData=const_cast<wchar_t*>(encoded.c_str());
     }
     DWORD_PTR reply=0;
     SetLastError(ERROR_SUCCESS);

@@ -63,11 +63,11 @@ pub struct DirectMatrixReceipt {
 }
 
 pub fn sha256_file_hex(path: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
+    use protocol_digest::{Digest, Sha256};
     let bytes = fs::read(path).with_context(|| format!("read binary for sha256: {}", path.display()))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    Ok(format!("{:X}", hasher.finalize()))
+    Ok(::hex::encode_upper(hasher.finalize()))
 }
 
 pub fn maybe_write_evidence_receipt(filename: &str, receipt: &DirectMatrixReceipt) -> Result<()> {

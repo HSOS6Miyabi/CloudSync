@@ -56,6 +56,17 @@ fn receipt(ticket: &Value, part: u64, md5_hex: &str, status: u16, headers: &reqw
 }
 
 impl Session<'_> {
+    // Keep the ticket's numbered-part identity and MD5/length contract in
+    // one place. The serial stream and buffered window intentionally retain
+    // different transport/proof paths: a stream must prove the bytes it
+    // actually read; a window already owns immutable, prehashed bytes.
+    fn part_ticket_body(&self, part: u64, len: u64, md5_hex: &str) -> Value {
+        json!({
+            "key":self.key,"store":self.store,"upload_id":self.upload_id,"part_number":part,
+            "md5":md5_hex,"part_size":len
+        })
+    }
+
     pub fn put(
         &self,
         part: u64,
@@ -71,9 +82,7 @@ impl Session<'_> {
         let ticket = self.owner.upload_control_once(
             Method::PUT,
             "/api/v5/files/upload/block",
-            &json!({
-            "key":self.key,"store":self.store,"upload_id":self.upload_id,"part_number":part,
-            "md5":md5_hex,"part_size":len}),
+            &self.part_ticket_body(part, len, &md5_hex),
             Some(&md5_hex),
         )?;
         let ticket = block_payload(&ticket, &["url", "method", "request", "response"])?;
@@ -90,7 +99,7 @@ impl Session<'_> {
         )
         .map_err(|e| UploadFault::upstream("part-ticket", e))?;
         let proof = Arc::new(Mutex::new(BlockPartProof {
-            bytes: 0, md5: md5::Md5::new(), failed: false,
+            bytes: 0, md5: protocol_digest::Md5::new(), failed: false,
         }));
         let evidence=proof.clone();
         let meter=cloudsync_transfer_io::PartProgress::new(1);
@@ -102,6 +111,9 @@ impl Session<'_> {
             events.advance(0,end);
             Ok(())
         }));
+        // The caller durably arms this attempt before the first body byte can
+        // leave the process. Do not move this after send() or replace it with
+        // progress: offered bytes are not a storage acknowledgement.
         before_body()?;
         let response = cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,meter.observe(async move { request.body(body).send().await },|done|{
             if let Some((size,base,cb))=display { cb(base+done,size); }
@@ -114,6 +126,8 @@ impl Session<'_> {
         }
         ensure!(proof.try_lock().is_ok_and(|p| !p.failed && p.bytes == len
             && hex(&p.md5.clone().finalize()) == md5_hex), "WPS block actual part bytes differ");
+        // A successful HTTP status is insufficient until the actual source
+        // length/digest, part receipt and complete bounded response agree.
         let result=receipt(ticket,part,&md5_hex,response.status().as_u16(),response.headers())?;
         read_seed_only_storage_response(response).map_err(|_|anyhow!("WPS block response unverified"))?;
         Ok(result)
@@ -125,7 +139,7 @@ impl Session<'_> {
     ) -> Result<(u64,Value)> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let len = data.len() as u64;
-        let digest = md5::Md5::digest(&data);
+        let digest = protocol_digest::Md5::digest(&data);
         let md5_hex = hex(&digest);
         let md5_b64 = STANDARD.encode(digest);
         let origin = self.owner.ordinary_control_origin()?;
@@ -134,8 +148,7 @@ impl Session<'_> {
             .header(COOKIE, self.owner.cookie_header()).header(ACCEPT, "application/json")
             .header(USER_AGENT, &self.owner.user_agent).header(ORIGIN,"https://365.kdocs.cn")
             .header(REFERER, "https://365.kdocs.cn/").header("X-Content-MD5",&md5_hex)
-            .json(&json!({"key":self.key,"store":self.store,"upload_id":self.upload_id,
-                "part_number":part,"md5":md5_hex,"part_size":len})).send()
+            .json(&self.part_ticket_body(part, len, &md5_hex)).send()
             .await.map_err(|e| UploadFault::transport("part-ticket",e))?;
         let http=response.status().as_u16();
         let body=response_bytes(response).await;

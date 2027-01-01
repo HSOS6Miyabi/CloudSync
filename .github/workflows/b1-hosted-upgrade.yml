@@ -53,12 +53,8 @@ jobs:
       - run: cmake -S windows -B windows/build -A ${{ inputs.architecture == 'arm64' && 'ARM64' || 'x64' }}
       - run: cmake --build windows/build --config Release --parallel
       - run: cargo build --locked --release --target ${{ env.TARGET }} --features cloudsync/webdav-http3
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
       - name: Build exact architecture WPS captcha helper
         run: cargo build --locked --release --target ${{ env.TARGET }} -p wps365-sdk --bin nwafu-captcha
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -90,14 +86,28 @@ jobs:
             if ($leaf -ceq 'playwright-core') { continue }
             Copy-NormalPackageTree $source (Join-Path $modules $leaf)
           }
+      - uses: actions/checkout@v4
+        if: matrix.role == 'baseline'
+        with:
+          ref: ${{ github.sha }}
+          path: current-tools
+          persist-credentials: false
+          sparse-checkout: scripts
       - name: Build normal offline installer and record the staged agent
         shell: pwsh
         run: |
           ./windows/installer/build.ps1 -Architecture $env:ARCH -AgentPath "target/$env:TARGET/release/cloudsync.exe"
-          $agent = Get-FileHash -LiteralPath windows/build/installer-stage/cloudsync.exe
+          if ('${{ matrix.role }}' -eq 'baseline') {
+            . ./current-tools/scripts/Get-ReleaseBlake3.ps1
+            $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
+            if ($setups.Count -ne 1) { throw 'Expected one historical installer' }
+            $digest = Get-ReleaseBlake3 -LiteralPath $setups[0].FullName
+            "$digest  $($setups[0].Name)" | Set-Content -LiteralPath "$($setups[0].FullName).blake3" -Encoding ascii
+          } else { . ./scripts/Get-ReleaseBlake3.ps1 }
+          $agent = Get-ReleaseBlake3 -LiteralPath windows/build/installer-stage/cloudsync.exe
           $revision = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Source revision missing' }
-          @{agent=$agent.Hash;source=$revision} | ConvertTo-Json | Set-Content dist/installer/build.json
+          @{agent=$agent;source=$revision} | ConvertTo-Json | Set-Content dist/installer/build.json
       - uses: actions/upload-artifact@v4
         with:
           name: b1-${{ matrix.role }}
@@ -105,7 +115,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/installer/CloudSync-Setup-*.exe
-            dist/installer/CloudSync-Setup-*.exe.sha256
+            dist/installer/CloudSync-Setup-*.exe.blake3
             dist/installer/build.json
 
   upgrade:
@@ -132,16 +142,17 @@ jobs:
         env:
           LANGUAGE_NAME: ${{ matrix.language }}
         run: |
+          . ./scripts/Get-ReleaseBlake3.ps1
           function Read-Package([string]$role,[string]$revision) {
             $dir = "dist/pair/b1-$role"
             $files = @(Get-ChildItem -LiteralPath $dir -File)
             $setup = @($files | Where-Object Extension -eq '.exe')
             if ($files.Count -ne 3 -or $setup.Count -ne 1) { throw 'Expected one installer, digest and receipt' }
             $exe = $setup[0]
-            $digest = (Get-Content -LiteralPath ($exe.FullName + '.sha256') -Raw).TrimEnd([char]13,[char]10)
+            $digest = (Get-Content -LiteralPath ($exe.FullName + '.blake3') -Raw).TrimEnd([char]13,[char]10)
             if ($digest -cnotmatch '^([a-f0-9]{64})  ([^\r\n]+)$' -or $Matches[2] -cne $exe.Name) { throw 'Malformed installer digest' }
             $sha = $Matches[1]
-            if ((Get-FileHash -LiteralPath $exe.FullName).Hash -ine $sha) { throw 'Installer digest mismatch' }
+            if ((Get-ReleaseBlake3 -LiteralPath $exe.FullName) -ine $sha) { throw 'Installer digest mismatch' }
             $proof = Get-Content -LiteralPath "$dir/build.json" -Raw | ConvertFrom-Json
             if ($proof.source -cne $revision -or $proof.agent -notmatch '^[a-f0-9]{64}$') { throw 'Unexpected build receipt' }
             return @{path=$exe.FullName;sha=$sha;agent=$proof.agent;source=$proof.source}
@@ -150,11 +161,11 @@ jobs:
           $new = Read-Package candidate $env:GITHUB_SHA
           if ($old.agent -ieq $new.agent -or $old.source -eq $new.source) { throw 'Two distinct builds required' }
           $evidence = Join-Path $env:RUNNER_TEMP 'b1-upgrade'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupSHA256 $new.sha -UpgradeFrom $old.path -UpgradeFromSHA256 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $new.path -SetupBLAKE3 $new.sha -UpgradeFrom $old.path -UpgradeFromBLAKE3 $old.sha -Language $env:LANGUAGE_NAME -EvidenceDirectory $evidence
           foreach ($stage in 'baseline','installed','reinstalled') {
             $snapshot = Get-Content -LiteralPath "$evidence/machine-$stage.json" -Raw | ConvertFrom-Json
             $build = if ($stage -eq 'baseline') { $old } else { $new }
-            if ($snapshot.files.'cloudsync.exe'.sha256 -ine $build.agent) { throw "Installed agent mismatch at $stage" }
+            if ($snapshot.files.'cloudsync.exe'.blake3 -ine $build.agent) { throw "Installed agent mismatch at $stage" }
             Write-Output "B1 $stage source=$($build.source) setup=$($build.sha) agent=$($build.agent) version=$($snapshot.displayVersion) language=$($snapshot.setupLanguage)"
           }
       - uses: actions/upload-artifact@v4

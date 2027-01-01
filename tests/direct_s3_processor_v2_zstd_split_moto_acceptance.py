@@ -10,6 +10,7 @@ server lifetime; no old raw/crypt replay, provider account or external mount.
 import argparse
 import csv
 import hashlib
+from blake3 import blake3
 import importlib.util
 import json
 import os
@@ -40,7 +41,7 @@ ROOT_GO = "OWNED_DIRECT_S3_PROCESSOR_V2_ZSTD_SPLIT_MOTO_ONCE"
 
 def load_exact(name, filename, expected):
     path = Path(__file__).with_name(filename)
-    if hashlib.sha256(path.read_bytes()).hexdigest().upper() != expected:
+    if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest().upper() != expected:
         raise RuntimeError("exact owned helper source changed")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -49,7 +50,7 @@ def load_exact(name, filename, expected):
 
 
 fresh = load_exact("_owned_v2_fresh", "direct_s3_processor_v2_fresh_moto_acceptance.py",
-                   "BF9A2C1E1B8FB5895A79CEEE73684F377B953DD7E365CADE7A1AF31BB33BA729")
+                   "97F7CDA94C78786E00903023DE3015337D864AA5EB707B917587D41106AB9E6E")
 cold = load_exact("_owned_v2_cold_obs", "direct_s3_processor_v2_cold_observation.py",
                   "65630FD3F6BC0782A4E2B4FE9721A02C372A6455C5AF21E54FF90D6C1241F331")
 need, sha, file_sha, new_json = fresh.need, fresh.sha, fresh.file_sha, fresh.new_json
@@ -62,7 +63,7 @@ def hx(value, n=64):
 
 
 oracle_zstd = load_exact("_owned_v2_zstd_oracle", "direct_s3_processor_v2_zstd_oracle.py",
-                       "BF4EB5E1EC1A82AEFDDE56E19908BAB22F239928337D07935C5BD8F4220AEDE0")
+                       "2722E55A702A881CEC50267BF253E1955334374FED75BDAA229A7272B4C0E6CD")
 
 def new_bytes(path,data):
     with path.open("xb") as stream:
@@ -193,8 +194,8 @@ def sql_zstd(roles, logical, data, source_fid, summary):
     cold_file = session / "ordinary-processor-cold.bin"
     need(file_sha(cold_file) == sha(data) and cold_file.stat().st_size == len(data) and publication["receipt_files"][-1]["digest"] == candidate["hash"], "actual product cold decompressed output")
     need(receipt["generation"] == 1 and receipt["logical_name"] == Path(logical).name and receipt["logical_bytes"] == len(data)
-         and receipt["logical_blake3"] == candidate["hash"] and receipt["logical_sha256"] == hashlib.sha256(data).hexdigest()
-         and receipt["logical_md5"] == hashlib.md5(data).hexdigest() and receipt["wire_bytes"] == recipe["wire_bytes"]
+         and receipt["logical_blake3"] == candidate["hash"] == blake3(data).hexdigest()
+         and receipt["wire_bytes"] == recipe["wire_bytes"]
          and receipt["data_parts_count"] == 2 and receipt["outcome"] == {"decision":"split","data_parts":2}
          and receipt["sidecar_present"] is True, "Zstd V2 actual typed primary receipt")
     return admission, ack, plan, receipt
@@ -215,7 +216,7 @@ def remote_zstd(remote,receipt,plan,plaintext,previous_official=None):
     for m in env["members"]:
         key=m["s3_key"];need(key.startswith(ns+"/proposals/") and key not in keys,"Zstd exact member path")
         keys.add(key);tag,body=remote[key]
-        need(tag==m["etag"] and len(body)==m["bytes"] and hashlib.sha256(body).hexdigest()==m["sha256"],"Zstd actual member bytes")
+        need(tag==m["etag"] and len(body)==m["bytes"] and blake3(body).hexdigest() == m["blake3"],"Zstd actual member bytes")
         if m["role"]=="data_chunk":
             parts.append((m["offset_in_wire"],m["index"],m["relative_path"],body))
         elif m["role"]=="commit_marker":
@@ -230,7 +231,7 @@ def remote_zstd(remote,receipt,plan,plaintext,previous_official=None):
     need(len(parts)==2 and parts[0][:3]==(0,0,wire_name+".rclone_chunk.001") and parts[1][:3]==(THRESHOLD,1,wire_name+".rclone_chunk.002")
          and len(parts[0][3])==THRESHOLD and 0<len(parts[1][3])<=THRESHOLD and marker is not None and sidecar is not None,"Zstd primary chunks/marker/sidecar")
     wire=b"".join(p[3] for p in parts)
-    need(len(wire)==recipe["wire_bytes"] and marker["size"]==len(wire) and marker["nchunks"]==2 and marker["md5"]==hashlib.md5(wire).hexdigest(),"Zstd exact primary wire marker")
+    need(len(wire)==recipe["wire_bytes"] and marker["size"]==len(wire) and marker["nchunks"]==2 and "md5" not in marker and "sha1" not in marker,"Zstd exact primary wire marker")
     owner=".cloudsync-direct/processor-v1/owner";probes=[k for k in remote if k.startswith(".cloudsync-direct/processor-v1/probe/")]
     need(len(probes)==1 and set(remote)=={owner,probes[0],head_key,env_key}|keys and len(remote)==8,"Zstd exact remote census")
     if previous_official is None:
@@ -496,7 +497,7 @@ def main():
              and result["current_observation_scope"]=="bounded_sequential_conditional_observations","actual Zstd readonly typed scope")
         need(len(result["rows"])==1,"Zstd readonly exact digest row count")
         expected={"layout":"split","relative_path":logical,"logical_id":ack["candidate"]["logical_id"],"source_fid":source_fid,"bytes":len(pos_data),"blake3":ack["candidate"]["hash"],
-            "sha256":hashlib.sha256(pos_data).hexdigest(),"md5":hashlib.md5(pos_data).hexdigest(),"sha1":hashlib.sha1(pos_data).hexdigest(),"operation":ack["operation"],
+            "operation":ack["operation"],
             "repository_id":plan["repository_id"],"head_etag":receipt["head_etag"],"receipt_digest":ack["publication"]["receipt_digest"]}
         need(result["rows"][0]==expected,"Zstd readonly exact decompressed digest row")
         phase[0]="final-readback";remote_after=remote_read(s3,bucket,pos_prefix);cold.require_unchanged_remote(remote,remote_after)

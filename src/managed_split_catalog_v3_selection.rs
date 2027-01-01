@@ -11,7 +11,6 @@ use crate::{
     managed_scope_gate::ManagedScopeGate,
     streaming_object::{self, StreamingObjectStore},
 };
-use md5::{Digest, Md5};
 #[path = "managed_split_catalog_v3_session.rs"]
 pub(in super::super::super) mod session;
 const PART: u64 = 4 * 1024 * 1024;
@@ -82,7 +81,6 @@ struct PendingV3 {
     source_id: String,
     logical_size: u64,
     logical_digest: String,
-    md5: String,
     part_bytes: u64,
 }
 fn scope_exact(observed: &SelectionObservationV3, context: &ManifestContextV2) -> Result<()> {
@@ -190,7 +188,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             raw_split_extent(part, size),
             "V3 first typed Raw split extent"
         );
-        let (logical_digest, md5) = source_digest(&mut source, size)?;
+        let logical_digest = source_digest(&mut source, size)?;
         let pending = PendingV3 {
             version: 3,
             context: ctx.clone(),
@@ -201,7 +199,6 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
             source_id,
             logical_size: size,
             logical_digest,
-            md5,
             part_bytes: part,
         };
         workspace_lease.verify()?;
@@ -278,9 +275,9 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
                 == self.pending,
             "V3 durable pending scope differs"
         );
-        let (hash, md5) = source_digest(&mut self.source, self.pending.logical_size)?;
+        let hash = source_digest(&mut self.source, self.pending.logical_size)?;
         ensure!(
-            hash == self.pending.logical_digest && md5 == self.pending.md5,
+            hash == self.pending.logical_digest,
             "V3 held source bytes changed"
         );
         self.verify()
@@ -333,11 +330,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
                 start_from: 1,
                 txn: Some(ctx.proposal_id[..8].to_owned()),
                 small_wrapper: false,
-                hashes: WireHashes {
-                    md5: Some(self.pending.md5.clone()),
-                    sha1: None,
-                    sha256: None,
-                },
+                hashes: WireHashes::default(),
             },
             None,
             limits,
@@ -347,12 +340,11 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         )
     }
 }
-fn source_digest(file: &mut File, size: u64) -> Result<(String, String)> {
+fn source_digest(file: &mut File, size: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut b = [0u8; 64 * 1024];
     let mut n = 0u64;
     let mut hash = blake3::Hasher::new();
-    let mut md5 = Md5::new();
     loop {
         let count = file.read(&mut b)?;
         if count == 0 {
@@ -363,14 +355,10 @@ fn source_digest(file: &mut File, size: u64) -> Result<(String, String)> {
             .context("V3 source extent overflow")?;
         ensure!(n <= size, "V3 source extent changed");
         hash.update(&b[..count]);
-        md5.update(&b[..count]);
     }
     ensure!(n == size, "V3 source short");
     file.seek(SeekFrom::Start(0))?;
-    Ok((
-        hash.finalize().to_hex().to_string(),
-        format!("{:x}", md5.finalize()),
-    ))
+    Ok(hash.finalize().to_hex().to_string())
 }
 impl<F: Fn() -> Result<SelectionObservationV3>> StreamingObjectStore for SelectedSourceV3<F> {
     fn permits(&self, b: &Binding, path: &str) -> bool {
@@ -460,7 +448,7 @@ impl<A: Authority> FirstLocalV3<'_, A> {
         let group = &manifest.groups[0];
         ensure!(
             group.role == WireRoleV2::Data
-                && matches!(&group.recipe, WireRecipeV2::RcloneSimpleJson{part_bytes, pattern, start_from:1, txn:Some(txn), small_wrapper:false, hashes} if *part_bytes == source.pending.part_bytes && raw_split_extent(*part_bytes, source.pending.logical_size) && pattern == "*.rclone_chunk.###" && txn == &candidate.context.proposal_id[..8] && hashes.md5.as_ref() == Some(&source.pending.md5) && hashes.sha1.is_none() && hashes.sha256.is_none()),
+                && matches!(&group.recipe, WireRecipeV2::RcloneSimpleJson{part_bytes, pattern, start_from:1, txn:Some(txn), small_wrapper:false, hashes} if *part_bytes == source.pending.part_bytes && raw_split_extent(*part_bytes, source.pending.logical_size) && pattern == "*.rclone_chunk.###" && txn == &candidate.context.proposal_id[..8] && hashes == &WireHashes::default()),
             "V3 selected actual fixed Raw recipe differs"
         );
         drop(object);

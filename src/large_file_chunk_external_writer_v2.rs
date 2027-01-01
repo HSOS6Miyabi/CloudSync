@@ -249,7 +249,7 @@ fn reassemble(
         "fresh actual standard plan differs"
     );
     let expected = *blake3::Hash::from_hex(&manifest.base.logical_digest)?.as_bytes();
-    plan.reassemble(
+    plan.verify_into(
         |name| {
             let h = if name == r.standard_wire_leaf {
                 &mut *marker
@@ -265,7 +265,7 @@ fn reassemble(
             Ok(h.file.try_clone()?)
         },
         &mut std::io::sink(),
-        Some(expected),
+        expected,
     )?;
     marker.check(marker_lease)?;
     for p in parts {

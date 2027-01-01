@@ -97,7 +97,7 @@ fn generate_boundary() -> Result<String> {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    !needle.is_empty() && memchr::memmem::find(haystack, needle).is_some()
 }
 
 #[derive(Clone)]
@@ -180,7 +180,13 @@ fn file_contains_bytes(source: &UploadSource, size: u64, needle: &[u8]) -> Resul
     }
     let mut source = source.reader_at(0)?;
     let overlap = needle.len() - 1;
-    let mut buf = vec![0u8; overlap + BOUNDARY_SCAN_CHUNK];
+    let finder = memchr::memmem::Finder::new(needle);
+    // Search starts at the carried suffix. Keep that origin cache-line
+    // aligned without changing the Vec's allocation/deallocation layout.
+    let len = overlap + BOUNDARY_SCAN_CHUNK;
+    let mut storage = vec![0u8; len + 63];
+    let start = storage.as_ptr().align_offset(64);
+    let buf = &mut storage[start..start + len];
     let mut carried = 0usize;
     let mut left = size;
     while left > 0 {
@@ -193,7 +199,7 @@ fn file_contains_bytes(source: &UploadSource, size: u64, needle: &[u8]) -> Resul
         };
         left -= n as u64;
         let total = carried + n;
-        if contains_bytes(&buf[..total], needle) {
+        if finder.find(&buf[..total]).is_some() {
             return Ok(true);
         }
         if total >= overlap {

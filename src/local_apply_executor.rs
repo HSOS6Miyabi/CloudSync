@@ -72,8 +72,10 @@ impl LocalApplyScope{
  fn advance(journal:&mut impl LocalApplyJournal,old:&ApplyRecord,mut next:ApplyRecord)->Result<ApplyRecord>{ensure!(old.intent==next.intent&&old.epoch==next.epoch,"journal intent changed");next.epoch=next.epoch.checked_add(1).context("journal epoch overflow")?;ensure!(next.valid(),"invalid journal advance");journal.compare_advance(&old.intent.id,old.epoch,&next)?;let read=journal.load(&old.intent.id)?.context("journal receipt missing")?;ensure!(read==next,"journal advance readback mismatch");Ok(read)}
  fn copy_exact(source:&mut fs::File,out:&mut fs::File,want:&LocalBytes)->Result<LocalExact>{source.seek(SeekFrom::Start(0))?;ensure!(out.metadata()?.len()==0,"destination stage is not empty");let n=std::io::copy(&mut source.take(want.size.checked_add(1).context("copy size overflow")?),out)?;out.sync_all()?;ensure!(n==want.size,"stage copy length mismatch");let exact=Self::exact_handle(out,want.size)?;ensure!(exact.content==*want,"stage copy digest mismatch");Ok(exact)}
  fn check_apply(&self,intent:&LocalIntent,parent:&Path,authority:&impl Fn(&str,u64)->bool)->Result<()>{ensure!(intent.binding==self.marker.binding&&intent.revision==self.revision,"intent scope changed");self.verify_observation_parent(parent,&intent.parent_id,&intent.relative,authority)}
- /// Perform one durable transition only. The caller may repeat after a fresh
- /// policy observation. No remote operation or Pair baseline is touched here.
+ /// Execute one selected decision branch, not necessarily one durable write.
+ /// Stage and history copy branches may record identity before I/O and then
+ /// record verified bytes in a second journal CAS. The caller may repeat after
+ /// a fresh policy observation. No remote operation or Pair baseline is touched here.
  /// An unknown occupied name, incomplete copy, or missing receipt is preserved.
  pub fn execute_one(&self,intent:&LocalIntent,source:Option<&VerifiedStage>,journal:&mut impl LocalApplyJournal,kind:RunKind,authority:&impl Fn(&str,u64)->bool,limit:u64)->Result<ApplyReceipt>{
   if !intent.valid()||intent.binding!=self.marker.binding{return Ok(ApplyReceipt::Conflict)}

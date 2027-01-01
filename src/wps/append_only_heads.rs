@@ -7,7 +7,7 @@
 //! provider caller, account, filesystem mutation or old catalog migration.
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
-use sha1::{Digest,Sha1};
+use protocol_digest::{Digest,Sha1};
 use std::{collections::{BTreeMap,BTreeSet},io::Read,sync::Arc,time::{Duration,Instant}};
 
 const MAX_HEADS:usize=4096;
@@ -132,7 +132,7 @@ impl HeldObject {
             }
             let mut extra=[0u8;1];budget.check()?;let got=wire.read(&mut extra)?;
             budget.observe(got)?;ensure!(got==0,"WPS immutable object extent changed");
-            ensure!(b3.finalize().to_hex().as_str()==reference.blake3&&format!("{:x}",s1.finalize())==reference.sha1,
+            ensure!(b3.finalize().to_hex().as_str()==reference.blake3&&::hex::encode(s1.finalize())==reference.sha1,
                 "WPS immutable object readback differs");
             Ok(Self{reference,round:round.clone()})
         })();
@@ -223,7 +223,7 @@ impl ObservedHead {
             let mut extra=[0u8;1];budget.check()?;let got=wire.read(&mut extra)?;
             budget.observe(got)?;ensure!(got==0,"WPS head body longer than extent");
             let digest=blake3::hash(&bytes).to_hex().to_string();
-            ensure!(digest==reference.blake3&&format!("{:x}",Sha1::digest(&bytes))==reference.sha1,
+            ensure!(digest==reference.blake3&&::hex::encode(Sha1::digest(&bytes))==reference.sha1,
                 "WPS head actual readback digest differs");
             let sealed:SealedHead=serde_json::from_slice(&bytes)?;
             let canonical=serde_json::to_vec(&sealed)?;
@@ -339,7 +339,7 @@ mod tests{
     use super::*;
     fn reference(parent:i64,id:i64,name:&str,bytes:&[u8])->ObjectRef{
         ObjectRef{group:7,parent,id,version:1,name:name.into(),bytes:bytes.len() as u64,
-            blake3:blake3::hash(bytes).to_hex().to_string(),sha1:format!("{:x}",Sha1::digest(bytes))}
+            blake3:blake3::hash(bytes).to_hex().to_string(),sha1: ::hex::encode(Sha1::digest(bytes))}
     }
     fn limits()->ReadLimits{ReadLimits{max_object_bytes:1024*1024,max_total_bytes:32*1024*1024,
         max_reads:200,max_duration:Duration::from_secs(60)}}

@@ -418,10 +418,10 @@ pub fn import_verified(
     let sink = fresh_path(&parent.root)?;
     let mut f = security::open_move_locked(&sink, true)?;
     security::private_file_locked(&f)?;
-    let verified = plan.reassemble(
+    let verified_blake3 = plan.verify_into(
         |name| group.read_member(name),
         &mut f,
-        Some(expected_blake3),
+        expected_blake3,
     )?;
     f.sync_all()?;
     let file = HeldFile::from(f, &sink, expected_size, true)?;
@@ -430,14 +430,14 @@ pub fn import_verified(
     group.verify(&source.root, l)?;
     file.verify(&sink)?;
     ensure!(
-        verified.trusted_digest_verified
+        verified_blake3 == expected_blake3
             && fs2::available_space(&parent.root)? >= quota.reserve_free_bytes,
         "import verification/reserve changed"
     );
     Ok(VerifiedImport {
         file,
         path: sink,
-        wire_blake3: verified.blake3,
+        wire_blake3: verified_blake3,
         parent,
     })
 }
@@ -469,7 +469,7 @@ mod tests {
     }
     #[test]
     fn local_import_independent_standard_physical_names_and_missing_tail() -> Result<()> {
-        use md5::Digest as _;
+        use protocol_digest::Digest as _;
         let root = root()?;
         let flat = root.join("foreign-rclone");
         let folder = root.join("foreign-openlist");
@@ -484,7 +484,7 @@ mod tests {
         let incomplete = incomplete.canonicalize()?;
         let data: Vec<_> = (0..145).map(|i| (i % 251) as u8).collect();
         let strong = *blake3::hash(&data).as_bytes();
-        let md5 = format!("{:x}", md5::Md5::digest(&data));
+        let md5 = ::hex::encode(protocol_digest::Md5::digest(&data));
         // Independent fixture uses actual standard names/metadata, not the
         // CS writer or Plan metadata generation.
         fs::write(
@@ -555,9 +555,9 @@ mod tests {
     #[test]
     #[ignore = "requires explicit owned real OpenList Chunk.Put/Get/Link fixture"]
     fn local_import_actual_openlist_chunk_driver_foreign_group() -> Result<()> {
-        use md5::{Digest as _, Md5};
-        use sha1::Sha1;
-        use sha2::Sha256;
+        use protocol_digest::{Digest as _, Md5};
+        use protocol_digest::Sha1;
+        use protocol_digest::Sha256;
         const SIZE: u64 = 2 * 65536 + 17;
         ensure!(std::env::var("CS_OWN_OPENLIST_CHUNK_CONSUMER").ok().as_deref()
             == Some("EXACT_OPENLIST_CHUNK_LOCAL_FOREIGN_V1"), "explicit fixture permit required");
@@ -584,7 +584,7 @@ mod tests {
             for (i,b) in buf[..n].iter_mut().enumerate(){*b=((pos+i as u64)%251) as u8;}
             md.update(&buf[..n]);s1.update(&buf[..n]);s256.update(&buf[..n]);b3.update(&buf[..n]);pos+=n as u64;
         }
-        let md=format!("{:x}",md.finalize());let s1=format!("{:x}",s1.finalize());let s256=format!("{:x}",s256.finalize());
+        let md=::hex::encode(md.finalize());let s1=::hex::encode(s1.finalize());let s256=::hex::encode(s256.finalize());
         let expected=*b3.finalize().as_bytes();
         let expected_members=BTreeMap::from([
             ("0.jpg".to_owned(),65536u64),("1.jpg".to_owned(),65536),("2.jpg".to_owned(),17),

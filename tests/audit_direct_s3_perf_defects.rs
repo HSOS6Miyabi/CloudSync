@@ -47,8 +47,7 @@ use cloudsync::processor_policy::{
 };
 use cloudsync::remote_store::Config;
 use cloudsync::repository_key_codec::PublicParameters;
-use md5::{Digest as _, Md5};
-use sha2::Sha256;
+use protocol_digest::{Digest as _, Md5};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,13 +69,7 @@ fn ensure_audit_s3_env() {
 fn md5_etag(bytes: &[u8]) -> String {
     let mut h = Md5::new();
     h.update(bytes);
-    format!("\"{:x}\"", h.finalize())
-}
-
-fn sha256_str(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    format!("{:x}", h.finalize())
+    format!("\"{}\"", ::hex::encode(h.finalize()))
 }
 
 fn hex64(c: char) -> String {
@@ -641,7 +634,6 @@ fn audit_fix1_fix2_http_client_reuse_o1_verify_and_streaming_cold_read() -> Resu
     expected_all.extend_from_slice(&obj_b);
     assert_eq!(cold.payload, expected_all);
     assert_eq!(cold.logical_blake3, blake3_hex(&expected_all));
-    assert_eq!(cold.logical_sha256, sha256_str(&expected_all));
     assert!(cold.range_proofs.len() >= 5);
     Ok(())
 }
@@ -1080,7 +1072,6 @@ fn audit_fix8_reconciler_fails_closed_on_receipt_mismatch_and_forged_manifest_et
         head_key: head_key.clone(),
         logical_bytes: 16,
         logical_blake3: blake3_hex(b"0123456789abcdef"),
-        logical_sha256: sha256_str(b"0123456789abcdef"),
         planned_objects: vec![],
     })?;
 
@@ -1130,7 +1121,6 @@ fn audit_fix8_reconciler_fails_closed_on_receipt_mismatch_and_forged_manifest_et
         head_key: head_key2.clone(),
         logical_bytes: 16,
         logical_blake3: blake3_hex(b"0123456789abcdef"),
-        logical_sha256: sha256_str(b"0123456789abcdef"),
         planned_objects: vec![],
     })?;
     local2.record_phase_evidence(
@@ -1361,7 +1351,6 @@ impl LocalDurablePublicationStore for InMemoryLocalStore {
             observed_head_etag: None,
             logical_bytes: req.logical_bytes,
             logical_blake3: req.logical_blake3.clone(),
-            logical_sha256: req.logical_sha256.clone(),
             planned_objects: req.planned_objects.clone(),
             verified_objects: Vec::new(),
             phase: DurableIntentPhase::Prepared,

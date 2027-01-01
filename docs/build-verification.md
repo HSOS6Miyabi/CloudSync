@@ -1,5 +1,7 @@
 # 本地构建环境与验证记录
 
+x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器的分项验证见[指令集、对齐与性能验收](CPU-ACCELERATION-ZH.md)。不要用单独的 `RUSTFLAGS` 覆盖工作区目标配置。
+
 新版补充见 [0.1.4 普通权限启动、PDB 匹配、WER 转储与桌面复测](WINDOWS-CLOUD-RECOVERY-V14-ZH.md)。
 
 [同步处理按钮与清单的增量验证](SYNC-ONE-CLICK-RECOVERY-ZH.md#增量验证)单列回环服务、真实 Cloud Filter、WinUI、构建与未验证的边界。开发目标 `CloudSyncRecoveryUiTest` 必须独立构建，不得随正式桌面端分发。相同产品版本须用配套核心、桌面与安装包哈希区分。
@@ -9,6 +11,39 @@
 本机（Windows x64）已配置并验证 Rust 与 WinUI 桌面端工具链。以下命令在 PowerShell 中执行。
 
 - **本地编译提速**（2027-01-01）：`.cargo/config.toml` 统一固定 `--cfg reqwest_unstable`，避免切换 `--features webdav-http3` 时使依赖缓存失效；`Cargo.toml` 为 `dev`/`test` 启用 `line-tables-only` 并剥离依赖调试信息（不影响 `release` / `release-fast`）；切换 `CARGO_TARGET_DIR` 时可先 dot-source `. ./scripts/use-prebuilt-openssl.ps1` 复用已有静态 OpenSSL（跳过 Perl/`nmake` 全量重编）。WinUI 侧 `windows/CMakeLists.txt` 已启用 `/MP` 并为 `CloudSyncDesktop`、`CloudSyncRecoveryUiTest`、`CloudSyncDesktopFirstUseTest` 共享 `windows/pch.h`（已包含不可变 WinRT Automation 头）。
+
+## Rust 第三方依赖预编译
+
+在仓库根目录执行。日常直接用 `cargo fast` 即可，首次缺少的依赖由 Cargo 自动编译。希望在开始开发前先准备依赖时才需要 Node.js 预热脚本。
+
+```powershell
+node scripts/prewarm-deps.mjs
+cargo fast --target-dir target/candidate-01
+cargo fast --target-dir target/candidate-02
+```
+
+`cargo fast` 使用 `--locked --profile release-fast --features webdav-http3 --bins`。可执行文件分别放在各输出目录的 `release-fast` 下。它和 `cargo cached-build`、`cargo cached-test` 都把中间产物留在本工作区的 `target`，由 Cargo 根据源码、工具链、目标、特性和编译选项判断能否复用。保留该目录，清理候选包时只清理对应的输出目录。相同配置的并发构建可能等待同一把 Cargo 锁。要求完全隔离的任务继续用原生 `cargo build` 或 `cargo test` 和独立目录。
+
+其他配置按需选择一对命令。显式使用 `--target` 时两条命令都要带上相同的目标。预热支持 `--offline`、`-j` 和 `--json`，不带 HTTP/3 时传 `--features=`。
+
+```powershell
+node scripts/prewarm-deps.mjs --profile dev
+cargo cached-build --features webdav-http3
+
+node scripts/prewarm-deps.mjs --tests
+cargo cached-test --features webdav-http3 --lib --no-run
+
+node scripts/prewarm-deps.mjs --profile release
+cargo cached-build --release --features webdav-http3
+```
+
+预热脚本通过 `cargo metadata --no-deps` 获取工作区成员，复制清单与锁文件，在临时目录中为本地包改名并生成空源码，保留第三方依赖及特性合并关系。`sdk/vendor` 通过目录链接保持相对路径。真实 WPS SDK、协议摘要库、传输库和核心代码只在正常构建时参与编译。离线回归用 `node tests/prewarm-deps.mjs`，需要本机已有 `cc` 和 `itoa` 的 Cargo 源码缓存。
+
+### 0.1.4 缓存复用实测
+
+Windows x64、Cargo 1.101.0、`release-fast`、`webdav-http3`，离线验证。源码和编译配置保持不变，连续两次用 `cargo fast` 指向不同的新输出目录，均成功生成 `cloudsync.exe`。两次构建分别耗时 **1.77 秒**和 **1.56 秒**。按 Cargo JSON 的 `compiler-artifact` 记录统计，两次均复用了 448 个第三方包的全部 514 个产物（`fresh: true`），包括 `sdk/vendor` 下的第三方库。
+
+上述耗时仅适用于已有缓存且本地代码也无需重编的情况。预热命令用时 12 分 49 秒，包含等待其他任务释放 Cargo 锁的时间，无法据此推算冷编译耗时。隔离回归另外验证了空缓存预热、修改 WPS SDK 后重新编译 SDK 并复用第三方依赖，以及开发和测试构建的缓存复用。
 
 ## 0.1.4 增量验证
 
@@ -25,6 +60,20 @@
 开发目标 `CloudSyncRecoveryUiTest` 用于检查设置中的扩展名映射、并发建议和[最近活动的系统图标](windows-explorer-status-acceptance-zh.md#最近活动的文件类型图标)。运行隔离测试后应检查实际截图，确认缩放、长路径、按钮行距以及图标异步回填。安装包只包含生产组件。
 
 ## 配套分发与校验
+
+新构建的 Windows 安装包配套 `.exe.blake3`，便携包使用 `portable.blake3`。记录格式为小写 64 位十六进制 BLAKE3 摘要、两个空格和文件名。首次构建需有 Cargo 和可用的主机工具链，离线机器须预先缓存 `scripts/release-hash/Cargo.lock` 锁定的依赖。构建机从受信任的源代码生成校验程序，不能运行下载包内的程序来证明该包自身的完整性。
+
+旧版更新器仅识别 `.sha256` 时，需先手动安装新版。新更新器读取 `.blake3`，下载时同时核对 GitHub 返回的可选 SHA-256 摘要。桌面端从更新结果的 `blake3` 字段读取预期值，在启动安装器前锁定文件再次核对。Windows 签名和发布者证书仍须独立验证。
+
+```powershell
+. ./scripts/Get-ReleaseBlake3.ps1
+$package = 'dist/installer/CloudSync-Setup-0.1.4-x64.exe'
+$observed = Get-ReleaseBlake3 -LiteralPath $package
+$record = (Get-Content -LiteralPath "$package.blake3" -Raw).TrimEnd([char]13,[char]10)
+if ($record -cne "$observed  $([IO.Path]::GetFileName($package))") { throw '安装包 BLAKE3 或文件名不匹配' }
+```
+
+### 旧批次 SHA-256 回执
 
 本轮 `0.1.4` 使用 `release-fast` 核心和 Release 桌面端。目标目录为 `target/p0-20261231/win-package-dist-shared-v14-fast/`。`0.1.3` 位于同级 `win-package-dist-shared-v13-fast/`，不含后续桌面进程管道、退出顺序和归档源句柄修复。旧 `0.1.2` 保留在同级 `win-package-dist-shared-v12-fast/`，含测试连接和小文件并发的已知问题。`0.1.1` 预览包保留在同级 `win-package-dist-shared-v12-preview/`，不含最近活动系统图标和后续的 I/O 修复。各版本使用原有的 x64 机器级安装方式。核对版本、安装包、同名校验文件和各自的交付摘要。发布步骤不应打开测试客户端、卸载现有安装、强制注销根或清空用户索引。
 

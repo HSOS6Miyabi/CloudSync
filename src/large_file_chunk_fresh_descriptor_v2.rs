@@ -3,10 +3,14 @@
 //! recovery authority or product caller. All caller-supplied current facts must
 //! later be obtained from an authenticated owner and independently requalified
 //! by the live writer at every boundary.
-use super::{ExternalRootRequestV2, FreshLocalPartProfileV2, EXACT_TESTED_PART_BYTES};
+use super::{ExternalRootRequestV2, FreshLocalPartProfileV2};
+#[cfg(test)]
+use super::EXACT_TESTED_PART_BYTES;
+#[cfg(test)]
+use crate::large_file_chunk::WireHashes;
 use crate::{
     allow_roots::Binding,
-    large_file_chunk::{Limits, WireHashes},
+    large_file_chunk::Limits,
     large_file_chunk_local::RootLease,
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2,
@@ -292,7 +296,7 @@ mod tests {
                 recipe: WireRecipeV2::RcloneSimpleJson {
                     part_bytes, pattern: "*.rclone_chunk.###".into(),
                     start_from: 1, txn: Some("abcd1234".into()), small_wrapper: false,
-                    hashes: WireHashes { md5: Some(format!("{:x}", <md5::Md5 as md5::Digest>::digest(&content))),
+                    hashes: WireHashes { md5: Some(::hex::encode(<protocol_digest::Md5 as protocol_digest::Digest>::digest(&content))),
                         sha1: None, sha256: None },
                 }, parts: vec![], markers: vec![] };
             let l = ManifestLimitsV2::current();

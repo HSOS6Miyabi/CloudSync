@@ -1,0 +1,76 @@
+// Offline regression with a cold, disposable cache. The only registry crates
+// used here already belong to the real CloudSync graph.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+mkdirSync(join(root, 'target'), { recursive: true });
+const cwd = mkdtempSync(join(root, 'target', 'deps-test-'));
+function put(path, text) {
+  mkdirSync(dirname(join(cwd, path)), { recursive: true });
+  writeFileSync(join(cwd, path), text);
+}
+function run(cmd, ...args) {
+  const env = { ...process.env };
+  delete env.CARGO_TARGET_DIR;
+  delete env.CARGO_BUILD_BUILD_DIR;
+  const result = spawnSync(cmd, args, { cwd, env, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim().split(/\r?\n/).filter(Boolean).map(JSON.parse)
+    .filter(x => x.reason === 'compiler-artifact');
+}
+const manifest = name => '[package]\nname="' + name + '"\nversion="0.1.0"\nedition="2021"\n';
+try {
+  put('scripts/prewarm-deps.mjs', readFileSync(join(root, 'scripts/prewarm-deps.mjs')));
+  put('Cargo.toml', manifest('cloudsync') + `
+[workspace]
+members=["sdk/rust","sdk/transfer-io","sdk/protocol-digest"]
+exclude=["sdk/vendor/sample"]
+[features]
+webdav-http3=[]
+[profile.release-fast]
+inherits="release"
+[build-dependencies]
+cc="1"
+[dependencies]
+wps365-sdk={path="sdk/rust"}
+cloudsync-transfer-io={path="sdk/transfer-io"}
+protocol-digest={path="sdk/protocol-digest"}
+sample={path="sdk/vendor/sample"}
+`);
+  put('sdk/vendor/sample/Cargo.toml', manifest('sample'));
+  put('sdk/vendor/sample/src/lib.rs', '');
+  put('sdk/transfer-io/Cargo.toml', manifest('cloudsync-transfer-io'));
+  put('sdk/transfer-io/src/lib.rs', '');
+  put('sdk/protocol-digest/Cargo.toml', manifest('protocol-digest'));
+  put('sdk/protocol-digest/src/lib.rs', 'compile_error!("do not compile protocol code during prewarm");');
+  put('sdk/rust/Cargo.toml', manifest('wps365-sdk') + '[dependencies]\nitoa="1"\nsample={path="../vendor/sample"}\n');
+  put('sdk/rust/src/lib.rs', 'compile_error!("must not compile the SDK during prewarm");');
+  put('src/main.rs', 'fn main() { wps365_sdk::call(); }');
+  put('build.rs', 'extern crate cc; fn main() {}');
+  run('cargo', 'generate-lockfile', '--offline');
+  const warm = run(process.execPath, 'scripts/prewarm-deps.mjs', '--offline', '--json');
+  assert(warm.some(x => x.target.name === 'itoa' && !x.fresh));
+  assert(!warm.some(x => x.target.name === 'wps365_sdk'));
+  put('sdk/protocol-digest/src/lib.rs', '');
+  for (const dir of ['first', 'second']) {
+    put('sdk/rust/src/lib.rs', 'pub fn call() { println!("' + dir + '"); }');
+    const actual = run('cargo', 'fast', '--offline', '--target-dir', dir, '--message-format=json');
+    const deps = actual.filter(x => x.package_id.startsWith('registry+'));
+    assert(deps.some(x => x.target.name === 'itoa'));
+    assert(deps.every(x => x.fresh));
+    assert(actual.some(x => x.target.name === 'sample' && x.fresh));
+    assert(actual.some(x => x.target.name === 'wps365_sdk' && !x.fresh));
+  }
+  run(process.execPath, 'scripts/prewarm-deps.mjs', '--offline', '--json', '--tests', '--features=');
+  const tests = run('cargo', 'cached-test', '--no-run', '--offline', '--target-dir', 'tests-out', '--message-format=json');
+  assert(tests.some(x => x.target.name === 'itoa' && x.fresh));
+  const dev = run('cargo', 'cached-build', '--offline', '--target-dir', 'dev-out', '--message-format=json');
+  assert(dev.some(x => x.target.name === 'itoa' && x.fresh));
+  console.log('Passed cold prewarm, SDK exclusion and reuse across two output directories.');
+} finally {
+  rmSync(cwd, { recursive: true, force: true });
+}

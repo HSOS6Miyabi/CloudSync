@@ -33,6 +33,11 @@
  #[derive(Clone,Debug,PartialEq,Eq)]
  enum SelectedFreshCandidate{Local(String,Identity),Remote(String,Identity)}
  type SelectedFreshPeer=(String,String,Identity); // local FileID, logical ID, content
+ // The initial fresh set is a finite, reviewed snapshot, not a recursive work
+ // queue. Each successful terminal item moves from fresh to peers; every next
+ // observation must still match the retained parent and peer identities.
+ // This intentionally refuses new arrivals, case-only moves and broken parent
+ // bindings instead of treating them as fresh uploads/downloads.
  #[derive(Clone,Debug,PartialEq,Eq)]
  struct SelectedFreshBatchSnapshot{
   fresh:BTreeMap<String,SelectedFreshCandidate>,
@@ -523,11 +528,11 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
   }
   /// Explicit confirmation of precisely the reviewed raw draft and proof hash.
   /// Publication is local only; restoring All never runs ordinary sync here.
-  pub fn confirm_active_selection(&self,raw:&[u8],expected_revision:u64,submitted_sha256:&str,review_sha256:&str,restore_all:bool)->Result<serde_json::Value>{
+  pub fn confirm_active_selection(&self,raw:&[u8],expected_revision:u64,submitted_blake3:&str,review_blake3:&str,restore_all:bool)->Result<serde_json::Value>{
    use active_selection_store::{ActiveStore,active_namespace};
    use crate::managed_active_selection_contract::{ActivationConfirmation,ActivationIntent};
    let (review,prior)=self.active_review_observed(raw)?;let receipt=review.receipt();
-   ensure!(receipt.active_revision==expected_revision&&receipt.submitted_sha256==submitted_sha256&&receipt.review_sha256==review_sha256&&(receipt.intent==ActivationIntent::RestoreAll)==restore_all,"managed active selection confirmation differs; re-review");
+   ensure!(receipt.active_revision==expected_revision&&receipt.submitted_blake3==submitted_blake3&&receipt.review_blake3==review_blake3&&(receipt.intent==ActivationIntent::RestoreAll)==restore_all,"managed active selection confirmation differs; re-review");
    let confirmation=ActivationConfirmation{expected_revision,receipt:receipt.clone()};
    let candidate=review.successor(&confirmation,prior.as_ref())?;
    self.active_first_dirs_ready(candidate.selection())?;
@@ -1129,7 +1134,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let root_file=draft(crate::allow_roots::Selection::Only(vec!["root.txt".into()]))?;ensure!(self.review_active_selection(&root_file).is_err()&&self.confirm_active_selection(&root_file,0,&"0".repeat(64),&"0".repeat(64),false).is_err()&&!index.exists(),"root-level file incorrectly accepted as directory scope");
    let raw=draft(crate::allow_roots::Selection::Only(vec!["Included".into()]))?;let review=self.review_active_selection(&raw)?;
    ensure!(review["selection_commit"]==false&&review["initial_typed_dirs_ready"]==true&&!index.exists(),"active review created index or scope");
-   let submitted=review["receipt"]["submitted_sha256"].as_str().context("fixture review input hash")?;let proof=review["receipt"]["review_sha256"].as_str().context("fixture review hash")?;
+   let submitted=review["receipt"]["submitted_blake3"].as_str().context("fixture review input hash")?;let proof=review["receipt"]["review_blake3"].as_str().context("fixture review hash")?;
    ensure!(self.confirm_active_selection(&raw,0,submitted,&"0".repeat(64),false).is_err()&&self.confirm_active_selection(&raw,0,submitted,proof,true).is_err()&&!index.exists(),"invalid explicit confirmation initialized index");
    let activated=self.confirm_active_selection(&raw,0,submitted,proof,false)?;ensure!(activated["selection_commit"]==true&&activated["synced_or_deleted"]==false&&activated["active_revision"]==1&&activated["ordinary_sync_held"]==true,"explicit active receipt differs");
    ensure!(self.active_selection_status()?["record_digest"]==activated["record_digest"]&&self.confirm_active_selection(&raw,0,submitted,proof,false).is_err(),"active revision readback/replay differs");
@@ -1138,7 +1143,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(first["uploaded"]==1&&first["remaining_fresh_observed"]==1,"explicit selected first file differs");
    let after=self.sync_catalog()?;ensure!(after.file_by_path("Included/second.txt").is_none()&&after.file_by_path("Excluded/local.txt").is_none(),"selected explicit route transferred unrequested file");
    let restore=draft(crate::allow_roots::Selection::All)?;let reviewed=self.review_active_selection(&restore)?;
-   let submitted=reviewed["receipt"]["submitted_sha256"].as_str().context("fixture restore input hash")?;let proof=reviewed["receipt"]["review_sha256"].as_str().context("fixture restore hash")?;
+   let submitted=reviewed["receipt"]["submitted_blake3"].as_str().context("fixture restore input hash")?;let proof=reviewed["receipt"]["review_blake3"].as_str().context("fixture restore hash")?;
    ensure!(self.confirm_active_selection(&restore,1,submitted,proof,false).is_err()&&self.active_selection_status()?["active_revision"]==1,"restore without explicit intent accepted");
    let restored=self.confirm_active_selection(&restore,1,submitted,proof,true)?;
    ensure!(restored["active_revision"]==2&&restored["selection_commit"]==true&&restored["synced_or_deleted"]==false&&restored["ordinary_sync_held"]==false,"restore All receipt differs");
@@ -1167,7 +1172,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    ensure!(after.generation()==before.generation()&&after.file_by_path("Included/new.txt").is_none()&&retained.len()==1&&retained[0].path==anchors[0].path&&retained[0].logical_id==anchors[0].logical_id&&retained[0].local_id==anchors[0].local_id&&retained[0].digest==anchors[0].digest&&retained[0].size==anchors[0].size&&db.pendings()?.is_empty()&&db.uploads()?.is_empty(),"selected missing anchor or outbox changed");
    drop(db);let page=self.workspace_selection_tree_json("",None,0,128)?;let context=serde_json::from_value(page["context"].clone())?;
    let restore=serde_json::to_vec(&ManagedWorkspaceSelectionDraft{context,selection:crate::allow_roots::Selection::All})?;let reviewed=self.review_active_selection(&restore)?;
-   let submitted=reviewed["receipt"]["submitted_sha256"].as_str().context("fixture restore input hash")?;let proof=reviewed["receipt"]["review_sha256"].as_str().context("fixture restore review hash")?;
+   let submitted=reviewed["receipt"]["submitted_blake3"].as_str().context("fixture restore input hash")?;let proof=reviewed["receipt"]["review_blake3"].as_str().context("fixture restore review hash")?;
    let restored=self.confirm_active_selection(&restore,1,submitted,proof,true)?;ensure!(restored["active_revision"]==2&&restored["ordinary_sync_held"]==false&&restored["synced_or_deleted"]==false,"restore after missing selected anchor held incorrectly");
    ensure!(self.sync_catalog()?.generation()==after.generation(),"restoration changed catalog");let db=IndexDb::open(self)?;ensure!(db.file_anchors()?.len()==1&&db.file_anchors()?[0].logical_id==anchors[0].logical_id&&db.uploads()?.is_empty(),"restoration changed stale baseline");
    Ok(serde_json::json!({"held":true,"baseline_retained":true,"target_published":false,"restored_after_missing_anchor":true}))

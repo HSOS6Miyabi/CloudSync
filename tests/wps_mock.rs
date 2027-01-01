@@ -25,7 +25,7 @@ use cloudsync::remote_store::Config;
 use cloudsync::wps::sync::OwnedSyncFixture;
 use cloudsync::wps::{ops, WpsClient, WpsSync};
 use serde_json::{json, Value};
-use sha1::Digest as _;
+use protocol_digest::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
@@ -60,11 +60,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    hex(&sha1::Sha1::digest(bytes))
+    hex(&protocol_digest::Sha1::digest(bytes))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&sha2::Sha256::digest(bytes))
+    hex(&protocol_digest::Sha256::digest(bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -1766,12 +1766,12 @@ fn block_test_geometry_with_max_parts(size: u64, max_parts: u64) -> Result<(u64,
 }
 
 fn md5_hex(bytes: &[u8]) -> String {
-    format!("{:x}", md5::Md5::digest(bytes))
+    ::hex::encode(protocol_digest::Md5::digest(bytes))
 }
 
 fn md5_base64(bytes: &[u8]) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    STANDARD.encode(md5::Md5::digest(bytes))
+    STANDARD.encode(protocol_digest::Md5::digest(bytes))
 }
 
 fn handle_block_create(st: &mut MockState, req: &HttpRequest) -> Result<HttpResponse, String> {
@@ -8079,8 +8079,13 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     let crypt = RcloneCrypt::new("dynamic-toggle-key-1234", None).unwrap();
     let mut inner = Vec::new();
     crypt.decrypt(&node_b.content[..], &mut inner).unwrap();
+    let hdr_b = wps365_sdk::transform::CsCompHeader::parse(&inner)
+        .expect("expected CSCOMP header inside encrypted zstd payload");
+    assert_eq!(hdr_b.codec, wps365_sdk::transform::CompressModeV2::Zstd);
+    let inner_zstd = &inner[wps365_sdk::transform::CS_COMP_HEADER_SIZE..];
+    assert!(inner_zstd.starts_with(&[0x28u8, 0xB5, 0x2F, 0xFD]), "CSCOMP payload must be zstd-compressed");
     let mut dec_b = Vec::new();
-    zstd_decompress(&inner[..], &mut dec_b).unwrap();
+    zstd_decompress(inner_zstd, &mut dec_b).unwrap();
     assert_eq!(dec_b, plain_b);
     assert_eq!(
         state_lock(&h.server.state).create_update_bodies.len(),
@@ -8398,9 +8403,13 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
     sync.sync(false).expect("first sync with active transform_rules");
     let comp_dir = h.server.child(ROOT_ID, "Compressed").expect("Compressed dir");
     let remote_a = h.server.child(comp_dir.id, "a.txt").unwrap().content;
-    assert!(remote_a.starts_with(&ZSTD_MAGIC), "a.txt must be zstd-compressed");
+    let hdr_a = wps365_sdk::transform::CsCompHeader::parse(&remote_a)
+        .expect("a.txt must start with CSCOMP header");
+    assert_eq!(hdr_a.codec, wps365_sdk::transform::CompressModeV2::Zstd);
+    let body_a = &remote_a[wps365_sdk::transform::CS_COMP_HEADER_SIZE..];
+    assert!(body_a.starts_with(&ZSTD_MAGIC), "a.txt must be zstd-compressed");
     let mut dec = Vec::new();
-    zstd_decompress(&remote_a[..], &mut dec).unwrap();
+    zstd_decompress(body_a, &mut dec).unwrap();
     assert_eq!(dec, compressed_payload);
     assert_eq!(h.server.child(ROOT_ID, "plain.txt").unwrap().content, plain_payload);
 
@@ -8427,13 +8436,123 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
     h.write_local("Root/Compressed/b.txt", &comp_payload_2);
     reopened.sync(false).expect("upload second compressed file after reopen");
     let remote_b = h.server.child(comp_dir.id, "b.txt").unwrap().content;
-    assert!(remote_b.starts_with(&ZSTD_MAGIC), "b.txt must also be zstd-compressed after reopen");
+    let hdr_b = wps365_sdk::transform::CsCompHeader::parse(&remote_b)
+        .expect("b.txt must start with CSCOMP header");
+    assert_eq!(hdr_b.codec, wps365_sdk::transform::CompressModeV2::Zstd);
+    let body_b = &remote_b[wps365_sdk::transform::CS_COMP_HEADER_SIZE..];
+    assert!(body_b.starts_with(&ZSTD_MAGIC), "b.txt must also be zstd-compressed after reopen");
     dec.clear();
-    zstd_decompress(&remote_b[..], &mut dec).unwrap();
+    zstd_decompress(body_b, &mut dec).unwrap();
     assert_eq!(dec, comp_payload_2);
 
     // Step 4: Verify auto_repair_storage_config leaves valid transform_rules untouched.
     let mut cfg_copy = cfg.clone();
     let repairs = cloudsync::sync_autorepair::auto_repair_storage_config(&cfg_path, Some(&h.state), &mut cfg_copy).unwrap();
     assert!(repairs.is_empty(), "valid transform_rules must not be modified by auto_repair: {repairs:?}");
+}
+
+#[cfg(all(windows, feature = "owned-wps-loopback-fixture"))]
+#[test]
+fn owned_loopback_plain_upload_no_fsha_and_flexible_verify_with_transforms() {
+    use cloudsync::sync_protocol::EventKind;
+    const TEST: &str = "owned_loopback_plain_upload_no_fsha_and_flexible_verify_with_transforms";
+    if !wps_repair_pipe::child(TEST) {
+        return;
+    }
+    let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    state_lock(&h.server.state).empty_checksum_target = Some("plain-no-fsha.txt".into());
+
+    let cfg_path = h.temp.path().join("wps-storage-v11.json");
+    let mut cfg = h.config.clone();
+    let rules = serde_json::json!([
+        {"kind":"directory","path":"Root/Compressed","patch":{"compress":"zstd"}}
+    ]);
+    cfg.options.insert("transform_rules".into(), rules.to_string());
+    write_storage_json(&cfg_path, &cfg);
+
+    let plain_bytes = b"plain file uploaded when another folder compresses and fsha omitted";
+    h.write_local("Root/plain-no-fsha.txt", plain_bytes);
+    let comp_bytes = b"compressed folder keeps transform_active true; ".repeat(40);
+    h.write_local("Root/Compressed/item.txt", &comp_bytes);
+
+    // 1. Plain upload MUST succeed via bounded readback even though WPS omits fsha
+    //    and `transform_active()` is true for the client.
+    let mut sync = h.open_parallel_no_rapid();
+    sync.set_storage_config_path(cfg_path.clone());
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    sync.sync(false).expect("plain upload without fsha with transform_active must succeed");
+    assert_eq!(h.server.child(ROOT_ID, "plain-no-fsha.txt").unwrap().content, plain_bytes);
+    {
+        let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+        let pending: i64 = db
+            .query_row(
+                "SELECT count(*) FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, 0, "plain upload without fsha must not strand pending revision");
+
+        // 2. Inject a synthetic unconfirmed `wps_upload_revision` whose remote target is
+        //    absent AND whose local file was deleted (simulating user clicking delete after
+        //    an interrupted upload while another folder has compression enabled).
+        let ghost_id = "0123456789abcdef0123456789abcdef";
+        let ghost_hash = blake3::hash(b"ghost-deleted-pending").to_hex().to_string();
+        db.execute(
+            "INSERT INTO wps_upload_revision(id,path,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver)
+             VALUES(?1,'Root/ghost-deleted.pdf',?2,?3,'ghost-deleted.pdf',0,0,?4,21,NULL,NULL)",
+            rusqlite::params![ghost_id, GROUP_ID, ROOT_ID, ghost_hash],
+        ).unwrap();
+        let attempt = serde_json::json!({
+            "file_key": "",
+            "receipt": null,
+        });
+        db.execute(
+            "INSERT OR REPLACE INTO wps_meta(key,value) VALUES(?1,?2)",
+            rusqlite::params![format!("upload_attempt_v1_{ghost_id}"), attempt.to_string()],
+        ).unwrap();
+    }
+    drop(sync);
+
+    // 3. Watch with `transform_active() == true`, wait for Verify offer, click Verify,
+    //    and confirm the unconfirmed row is archived to `unpublished_upload_v1_*` and cleared.
+    let mut watcher = h.open_parallel_no_rapid();
+    watcher.set_storage_config_path(cfg_path);
+    std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
+    let mut verify_id: Option<String> = None;
+    let mut clicked = false;
+    wps_repair_pipe::watch_with_timeout(&mut watcher, &h.state, Duration::from_secs(60), move |kind, value| {
+        match kind {
+            EventKind::ProviderNotice if value["code"] == "repair-held-v1" && !clicked => {
+                if let Some(v) = value["payload"]["verify"].as_str() {
+                    verify_id = Some(v.to_owned());
+                    wps_repair_pipe::signal("Verify", verify_id.as_deref().unwrap());
+                    clicked = true;
+                }
+            }
+            EventKind::SyncLifecycle if value["event"] == "sync_ok" && clicked => {
+                return true;
+            }
+            _ => {}
+        }
+        false
+    });
+    let db = rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let pending: i64 = db
+        .query_row(
+            "SELECT count(*) FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 0, "explicit Verify must clear absent deleted pending revision");
+    let archived: String = db
+        .query_row(
+            "SELECT value FROM wps_meta WHERE key='unpublished_upload_v1_0123456789abcdef0123456789abcdef'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(archived.contains("verified_unpublished"), "archive provenance missing: {archived}");
 }

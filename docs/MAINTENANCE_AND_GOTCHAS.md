@@ -173,7 +173,7 @@
 
 ### 6.2 构建与测试环境坑
 - **WPS 复现入口**见[上传与 Explorer 排障](WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md)。同一 Cargo 目标目录务必保持 MSVC 环境一致，避免切换 `vcvars64` 触发 OpenSSL 重编。WinUI 提示页脚本使用 PowerShell 的 `System.Drawing` 类型截图。在 PowerShell 7 中把这些类型内联到 `Add-Type` 的 C# 源码里，可能因引用转发缺少 `System.Drawing.Common` 而在启动应用前失败。
-- **WebDAV HTTP/3**：`Cargo.toml` 启用 `webdav-http3` 时必须设置 `$env:RUSTFLAGS = '--cfg reqwest_unstable'`。
+- **WebDAV HTTP/3** 依赖 `--cfg reqwest_unstable`。仓库的 `.cargo/config.toml` 已包含它和 [x64 必需的 AVX2](CPU-ACCELERATION-ZH.md)。仅设置前者会覆盖目标指令集。
 - **Release 编译速度**：正式 `Cargo.toml` 使用 `lto = "thin"` + `codegen-units = 1`（单核优化极慢），且 Cargo 默认关闭 Release 增量编译。本地快速优化迭代直接使用新增的 `[profile.release-fast]`（`opt-level = 2`、`lto = false`、`codegen-units = 64`、`incremental = true`、`debug = false`，不改动正式 `[profile.release]`）：
   ```powershell
   cargo build --profile release-fast --features webdav-http3

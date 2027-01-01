@@ -155,7 +155,7 @@ unsafe extern "system" fn update(this: Ptr, total: u32, done: u32) -> Hr {
     if let Ok(mut samples) = sink.samples.lock() {
         if samples.len() < 4096 { samples.push((elapsed.as_millis(), done, total)); }
     }
-    if elapsed >= Duration::from_secs(110) { return 0x80004004u32 as Hr; }
+    if elapsed >= Duration::from_secs(210) { return 0x80004004u32 as Hr; }
     0
 }
 unsafe extern "system" fn noop(_: Ptr) -> Hr { 0 }

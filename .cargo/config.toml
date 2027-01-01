@@ -2,3 +2,21 @@
 # fingerprint cache is not invalidated when toggling --features webdav-http3.
 [build]
 rustflags = ["--cfg", "reqwest_unstable"]
+
+# Target rustflags replace build.rustflags. Keep HTTP/3 enabled on both paths.
+# x64 installers check OS + CPU AVX2 support before running packaged code.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["--cfg", "reqwest_unstable", "-C", "target-feature=+avx2"]
+
+[env]
+# cc-rs translates target-feature for GNU-like tools but MSVC needs its
+# own switch for C dependencies such as zstd-sys. Never set generic CFLAGS
+# here: those also reach arm64 cross builds and host-only utilities.
+CFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
+
+# Keep intermediate artifacts in the normal workspace cache even when the
+# caller selects a fresh output directory. Leave clean and isolated CI alone.
+[alias]
+fast = ["build", "--locked", "--profile", "release-fast", "--features", "webdav-http3", "--bins", "--config", 'build.build-dir="{workspace-root}/target"']
+cached-build = ["build", "--locked", "--config", 'build.build-dir="{workspace-root}/target"']
+cached-test = ["test", "--locked", "--config", 'build.build-dir="{workspace-root}/target"']

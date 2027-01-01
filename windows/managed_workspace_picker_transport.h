@@ -24,18 +24,18 @@ struct Binding {std::wstring repositoryId;fs::path workspace,repository,state;};
 // Current runtime marker lacks these digests, so production remains blocked.
 struct PairEvidence{
     fs::path desktop,companion;
-    std::wstring desktopSha256,companionSha256;
+    std::wstring desktopBlake3,companionBlake3;
     std::uint64_t desktopBytes{},companionBytes{};
     bool normalNonTest{},verifiedSourceReceipt{};
 };
 inline bool pair_shape(PairEvidence const& p){
     constexpr std::uint64_t fileLimit=1024ull*1024ull*1024ull;
-    return p.normalNonTest&&p.verifiedSourceReceipt&&digest(p.desktopSha256)&&digest(p.companionSha256)&&
+    return p.normalNonTest&&p.verifiedSourceReceipt&&digest(p.desktopBlake3)&&digest(p.companionBlake3)&&
         p.desktopBytes>0&&p.desktopBytes<=fileLimit&&p.companionBytes>0&&p.companionBytes<=fileLimit;
 }
-struct DedicatedHostEvidence{fs::path executable;std::wstring sha256;std::uint64_t bytes{};};
+struct DedicatedHostEvidence{fs::path executable;std::wstring blake3;std::uint64_t bytes{};};
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
-struct FixtureHostEvidence{fs::path executable;std::wstring sha256;std::uint64_t bytes{};bool separateReceiptVerified{};};
+struct FixtureHostEvidence{fs::path executable;std::wstring blake3;std::uint64_t bytes{};bool separateReceiptVerified{};};
 #endif
 class CompanionAdmission{
     PairEvidence pair_;std::shared_ptr<void const> maintenance_;bool qualified_{};std::optional<DedicatedHostEvidence> dedicatedHost_;
@@ -49,8 +49,8 @@ class CompanionAdmission{
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
     static std::shared_ptr<CompanionAdmission> isolated_fixture(PairEvidence ordinaryPair,FixtureHostEvidence host){
         auto p=std::shared_ptr<CompanionAdmission>(new CompanionAdmission(std::move(ordinaryPair),std::make_shared<int>(0)));
-        p->qualified_=p->qualified_&&host.separateReceiptVerified&&digest(host.sha256)&&host.bytes>0&&host.bytes<=1024ull*1024ull*1024ull
-            &&host.executable!=p->pair_.desktop&&host.executable!=p->pair_.companion&&host.sha256!=p->pair_.desktopSha256&&host.sha256!=p->pair_.companionSha256;
+        p->qualified_=p->qualified_&&host.separateReceiptVerified&&digest(host.blake3)&&host.bytes>0&&host.bytes<=1024ull*1024ull*1024ull
+            &&host.executable!=p->pair_.desktop&&host.executable!=p->pair_.companion&&host.blake3!=p->pair_.desktopBlake3&&host.blake3!=p->pair_.companionBlake3;
         p->fixtureHost_=std::move(host);return p;
     }
     auto const& fixture_host()const{return fixtureHost_;}
@@ -209,10 +209,8 @@ inline bool same_held_file(HANDLE first,HANDLE second){
 class HeldImageHash {
     Handle file_,port_;
     OVERLAPPED ov_{};
-    std::array<unsigned char,262144> buffer_{};
-    BCRYPT_ALG_HANDLE algorithm_{};
-    BCRYPT_HASH_HANDLE hash_{};
-    std::vector<unsigned char> object_;
+    alignas(64) std::array<unsigned char,262144> buffer_{};
+    blake3_hasher hash_{};
     std::uint64_t total_{},expected_{};
     DWORD request_{};
     bool pending_{},valid_{};
@@ -222,7 +220,8 @@ class HeldImageHash {
             valid_=!count&&(error==ERROR_SUCCESS||error==ERROR_HANDLE_EOF);
             return true;
         }
-        if(error||!count||count>request_||BCryptHashData(hash_,buffer_.data(),count,0)<0)return true;
+        if(error||!count||count>request_)return true;
+        blake3_hasher_update(&hash_,buffer_.data(),count);
         total_+=count;
         return false;
     }
@@ -236,9 +235,6 @@ class HeldImageHash {
             DWORD n{};ULONG_PTR key{};OVERLAPPED* done{};
             do{(void)GetQueuedCompletionStatus(port_.value,&n,&key,&done,INFINITE);}while(done!=&ov_);
         }
-        if(hash_)BCryptDestroyHash(hash_);
-        if(algorithm_)BCryptCloseAlgorithmProvider(algorithm_,0);
-        if(!object_.empty())SecureZeroMemory(object_.data(),object_.size());
     }
     bool begin(HANDLE held,std::uint64_t bytes){
         LARGE_INTEGER length{};
@@ -248,12 +244,9 @@ class HeldImageHash {
         file_=Handle(ReOpenFile(held,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED|FILE_FLAG_OPEN_REPARSE_POINT));
         if(!file_||!same_held_file(held,file_.value))return false;
         port_=Handle(CreateIoCompletionPort(file_.value,nullptr,0,1));
-        if(!port_||BCryptOpenAlgorithmProvider(&algorithm_,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return false;
-        DWORD size{},written{};
-        if(BCryptGetProperty(algorithm_,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&size),
-            sizeof(size),&written,0)<0||written!=sizeof(size)||!size||size>1024*1024)return false;
-        object_.resize(size);
-        return BCryptCreateHash(algorithm_,&hash_,object_.data(),size,nullptr,0,0)>=0;
+        if(!port_)return false;
+        blake3_hasher_init(&hash_);
+        return true;
     }
     // true = terminal (success or failure). The picker always uses wait=0.
     bool step(DWORD wait) noexcept {
@@ -279,7 +272,8 @@ class HeldImageHash {
     }
     std::optional<std::wstring> finish(){
         unsigned char digestBytes[32]{};
-        if(!valid_||BCryptFinishHash(hash_,digestBytes,sizeof(digestBytes),0)<0)return std::nullopt;
+        if(!valid_)return std::nullopt;
+        blake3_hasher_finalize(&hash_,digestBytes,sizeof(digestBytes));
         constexpr wchar_t hex[]=L"0123456789abcdef";std::wstring result;result.reserve(64);
         for(auto v:digestBytes){result.push_back(hex[v>>4]);result.push_back(hex[v&15]);}
         return result;
@@ -287,13 +281,13 @@ class HeldImageHash {
 };
 // Existing installed-package admission is a synchronous boundary. It does
 // not allocate a worker, weaken the lease or fall back to a synchronous read.
-inline std::optional<std::wstring> held_sha256(HANDLE file,std::uint64_t bytes){
+inline std::optional<std::wstring> held_blake3(HANDLE file,std::uint64_t bytes){
     auto hash=std::make_unique<HeldImageHash>();
     if(!hash->begin(file,bytes))return std::nullopt;
     while(!hash->step(INFINITE)){}
     return hash->finish();
 }
-inline schedule::Task<std::optional<std::wstring>> picker_sha256(HANDLE file,std::uint64_t bytes){
+inline schedule::Task<std::optional<std::wstring>> picker_blake3(HANDLE file,std::uint64_t bytes){
     auto hash=std::make_unique<HeldImageHash>();
     if(!hash->begin(file,bytes))co_return std::nullopt;
     while(!hash->step(0))co_await schedule::NextTurn{};
@@ -323,14 +317,14 @@ inline schedule::Task<std::optional<CompanionLease>> lock_companion(fs::path con
     }
     CompanionLease lease;if(!hold_ancestors(executable.parent_path(),lease.ancestors)||!hold_ancestors(expected.desktop.parent_path(),lease.ancestors))co_return std::nullopt;
     auto exe=held_ordinary_file(executable);auto desktop=held_ordinary_file(expected.desktop);
-    if(!exe||!desktop||(co_await picker_sha256(exe->value,expected.companionBytes))!=std::optional<std::wstring>(expected.companionSha256)||
-       (co_await picker_sha256(desktop->value,expected.desktopBytes))!=std::optional<std::wstring>(expected.desktopSha256))co_return std::nullopt;
+    if(!exe||!desktop||(co_await picker_blake3(exe->value,expected.companionBytes))!=std::optional<std::wstring>(expected.companionBlake3)||
+       (co_await picker_blake3(desktop->value,expected.desktopBytes))!=std::optional<std::wstring>(expected.desktopBlake3))co_return std::nullopt;
     lease.exe=std::move(*exe);lease.desktop=std::move(*desktop);
-    if(dedicated){if(!hold_ancestors(running.parent_path(),lease.ancestors))co_return std::nullopt;auto held=held_ordinary_file(running);if(!held||(co_await picker_sha256(held->value,dedicated->bytes))!=std::optional<std::wstring>(dedicated->sha256))co_return std::nullopt;lease.dedicatedHost=std::move(*held);}
+    if(dedicated){if(!hold_ancestors(running.parent_path(),lease.ancestors))co_return std::nullopt;auto held=held_ordinary_file(running);if(!held||(co_await picker_blake3(held->value,dedicated->bytes))!=std::optional<std::wstring>(dedicated->blake3))co_return std::nullopt;lease.dedicatedHost=std::move(*held);}
 #ifdef CLOUDSYNC_MANAGED_PICKER_ISOLATED_FIXTURE
     if(fixture){
         if(!hold_ancestors(running.parent_path(),lease.ancestors))co_return std::nullopt;
-        auto held=held_ordinary_file(running);if(!held||(co_await picker_sha256(held->value,fixture->bytes))!=std::optional<std::wstring>(fixture->sha256))co_return std::nullopt;
+        auto held=held_ordinary_file(running);if(!held||(co_await picker_blake3(held->value,fixture->bytes))!=std::optional<std::wstring>(fixture->blake3))co_return std::nullopt;
         lease.fixtureHost=std::move(*held);
     }
 #endif

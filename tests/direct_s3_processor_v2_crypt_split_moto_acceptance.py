@@ -10,6 +10,7 @@ No real credentials, plaintext/key logs, fallback, GUI or external mount claim.
 import argparse
 import csv
 import hashlib
+from blake3 import blake3
 import importlib.util
 import json
 import os
@@ -40,7 +41,7 @@ ROOT_GO = "OWNED_DIRECT_S3_PROCESSOR_V2_CRYPT_SPLIT_MOTO_ONCE"
 
 def load_exact(name, filename, expected):
     path = Path(__file__).with_name(filename)
-    if hashlib.sha256(path.read_bytes()).hexdigest().upper() != expected:
+    if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest().upper() != expected:
         raise RuntimeError("exact owned helper source changed")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -49,7 +50,7 @@ def load_exact(name, filename, expected):
 
 
 fresh = load_exact("_owned_v2_fresh", "direct_s3_processor_v2_fresh_moto_acceptance.py",
-                   "BF9A2C1E1B8FB5895A79CEEE73684F377B953DD7E365CADE7A1AF31BB33BA729")
+                   "97F7CDA94C78786E00903023DE3015337D864AA5EB707B917587D41106AB9E6E")
 cold = load_exact("_owned_v2_cold_obs", "direct_s3_processor_v2_cold_observation.py",
                   "65630FD3F6BC0782A4E2B4FE9721A02C372A6455C5AF21E54FF90D6C1241F331")
 need, sha, file_sha, new_json = fresh.need, fresh.sha, fresh.file_sha, fresh.new_json
@@ -195,8 +196,8 @@ def sql_crypt(roles, logical, data, source_fid, summary):
     cold_file = session / "ordinary-processor-cold.bin"
     need(file_sha(cold_file) == sha(data) and cold_file.stat().st_size == len(data) and publication["receipt_files"][-1]["digest"] == candidate["hash"], "actual product cold decrypted output")
     need(receipt["generation"] == 1 and receipt["logical_name"] == Path(logical).name and receipt["logical_bytes"] == len(data)
-         and receipt["logical_blake3"] == candidate["hash"] and receipt["logical_sha256"] == hashlib.sha256(data).hexdigest()
-         and receipt["logical_md5"] == hashlib.md5(data).hexdigest() and receipt["wire_bytes"] == POS_WIRE
+         and receipt["logical_blake3"] == candidate["hash"] == blake3(data).hexdigest()
+         and receipt["wire_bytes"] == POS_WIRE
          and receipt["data_parts_count"] == 2 and receipt["outcome"] == {"decision":"split","data_parts":2}
          and receipt["sidecar_present"] is False, "crypt V2 actual typed primary receipt")
     return admission, ack, plan, receipt
@@ -218,7 +219,7 @@ def remote_crypt(remote, receipt, plan):
     for member in envelope["members"]:
         key = member["s3_key"]; need(key.startswith(ns+"/proposals/") and key not in keys, "crypt member namespace")
         keys.add(key); tag, body = remote[key]
-        need(tag == member["etag"] and len(body) == member["bytes"] and hashlib.sha256(body).hexdigest() == member["sha256"], "crypt actual member exact extent/SHA")
+        need(tag == member["etag"] and len(body) == member["bytes"] and blake3(body).hexdigest() == member["blake3"], "crypt actual member exact extent/BLAKE3")
         if member["role"] == "data_chunk": parts.append((member["offset_in_wire"], member["index"], member["relative_path"], body))
         elif member["role"] == "commit_marker":
             need(marker is None and member["relative_path"] == plan["crypt_split"]["wire_name"], "crypt exact commit marker role"); marker = json.loads(body)
@@ -229,7 +230,7 @@ def remote_crypt(remote, receipt, plan):
          and len(parts[0][3])==THRESHOLD and len(parts[1][3])==32 and marker is not None, "crypt actual primary 2 ciphertext chunks")
     wire=b"".join(p[3] for p in parts)
     need(len(wire)==POS_WIRE and wire.startswith(b"RCLONE\0\0") and marker["size"]==POS_WIRE and marker["nchunks"]==2
-         and marker["md5"]==hashlib.md5(wire).hexdigest(), "crypt actual wire magic/marker digest")
+         and "md5" not in marker and "sha1" not in marker, "crypt actual wire magic/marker shape")
     owner=".cloudsync-direct/processor-v1/owner"; probes=[k for k in remote if k.startswith(".cloudsync-direct/processor-v1/probe/")]
     need(len(probes)==1 and set(remote)=={owner,probes[0],head_key,env_key}|keys and len(remote)==7, "crypt exact remote census; no raw passthrough")
     return wire,binding_id,head_key
@@ -363,7 +364,7 @@ def main():
              and result["current_observation_scope"]=="bounded_sequential_conditional_observations","actual crypt readonly typed scope")
         need(len(result["rows"])==1,"crypt readonly exact digest row count");row=result["rows"][0]
         expected={"layout":"split","relative_path":logical,"logical_id":ack["candidate"]["logical_id"],"source_fid":source_fid,"bytes":POS_BYTES,"blake3":ack["candidate"]["hash"],
-            "sha256":hashlib.sha256(pos_data).hexdigest(),"md5":hashlib.md5(pos_data).hexdigest(),"sha1":hashlib.sha1(pos_data).hexdigest(),"operation":ack["operation"],
+            "operation":ack["operation"],
             "repository_id":plan["repository_id"],"head_etag":receipt["head_etag"],"receipt_digest":ack["publication"]["receipt_digest"]}
         need(row==expected,"crypt readonly exact decrypted digest row")
         phase[0]="final-readback";remote_after=remote_read(s3,bucket,pos_prefix);cold.require_unchanged_remote(remote,remote_after)

@@ -17,13 +17,10 @@ pub(crate) struct CurrentV2ReadOnlySourceProof {
     pub(crate) logical_id:String,
     pub(crate) bytes:u64,
     pub(crate) blake3:String,
-    pub(crate) sha256:String,
-    pub(crate) md5:String,
-    pub(crate) sha1:String,
 }
 impl CurrentV2ReadOnlySourceProof {
     fn from_digests(logical_id:&str,d:crate::direct::direct_processor_dispatch::ColdV2SourceDigests)->Self{
-        Self{logical_id:logical_id.to_owned(),bytes:d.bytes,blake3:d.blake3,sha256:d.sha256,md5:d.md5,sha1:d.sha1}
+        Self{logical_id:logical_id.to_owned(),bytes:d.bytes,blake3:d.blake3}
     }
 }
 /// Actual authenticated layout shape, not independently usable publication

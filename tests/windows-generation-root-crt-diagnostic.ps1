@@ -15,10 +15,8 @@ function OrdinaryDirectory([string]$Path){
 }
 OrdinaryDirectory $Scope
 if(@(Get-ChildItem -LiteralPath $Scope -Force).Count-ne0){throw 'Fresh empty synthetic scope required'}
-function FileHash([string]$Path){
-  $f=[IO.File]::OpenRead($Path)
-  try{$h=[Security.Cryptography.SHA256]::Create();try{[BitConverter]::ToString($h.ComputeHash($f)).Replace('-','')}finally{$h.Dispose()}}finally{$f.Dispose()}
-}
+. (Join-Path $PSScriptRoot '..\windows\installer\InstallerBlake3.ps1')
+function FileHash([string]$Path){Get-InstallerBlake3 -Path $Path}
 function WriteNew([string]$Path,[byte[]]$Bytes){
   $f=[IO.File]::Open($Path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try{$f.Write($Bytes,0,$Bytes.Length);$f.Flush($true)}finally{$f.Dispose()}
@@ -26,10 +24,10 @@ function WriteNew([string]$Path,[byte[]]$Bytes){
 $validator=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\windows\installer\Validate-ShellGeneration.ps1'))
 OrdinaryDirectory ([IO.Path]::GetDirectoryName($validator))
 $vi=Get-Item -LiteralPath $validator -Force
-if($vi-isnot[IO.FileInfo] -or ($vi.Attributes-band[IO.FileAttributes]::ReparsePoint) -or (FileHash $validator)-cne'274FDD1F406FEFCCBB12D0B60CFFA61AA01FCE1603B9A884F2266CF77314DB38'){throw 'Validator pin differs'}
+if($vi-isnot[IO.FileInfo] -or ($vi.Attributes-band[IO.FileAttributes]::ReparsePoint) -or (FileHash $validator)-cne'B70EEB69EC21DD4BA18456B635FAD5D16532305719BE7EEC18A3947F4ABC695D'){throw 'Validator pin differs'}
 $bytes=[Text.Encoding]::ASCII.GetBytes('abc')
-$expected='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
-$rows=@('CS-SHELL-GENERATION-1','arch=x64')
+$expected='6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85'
+$rows=@('CS-SHELL-GENERATION-2-BLAKE3','arch=x64')
 foreach($n in @('CloudSyncShell.dll','CloudSyncThumbnail.dll','CloudSyncShellHost.exe','vcruntime140.dll')){
   $rel=if($n-ceq'vcruntime140.dll'){"crt/$n"}else{$n}
   $rows+=($rel+[char]9+$n+[char]9+'3'+[char]9+$expected)
@@ -40,7 +38,7 @@ $generation=(FileHash $manifest).ToLowerInvariant()
 # Read back the exact fixture framing before any child. This is not an
 # installed runtime or a PE file.
 $actualRows=[Text.UTF8Encoding]::new($false,$true).GetString([IO.File]::ReadAllBytes($manifest)).Split([char]10)
-if($actualRows.Count-ne7 -or $actualRows[0]-cne'CS-SHELL-GENERATION-1' -or $actualRows[1]-cne'arch=x64' -or $actualRows[-1]-cne''){throw 'Synthetic manifest framing differs'}
+if($actualRows.Count-ne7 -or $actualRows[0]-cne'CS-SHELL-GENERATION-2-BLAKE3' -or $actualRows[1]-cne'arch=x64' -or $actualRows[-1]-cne''){throw 'Synthetic manifest framing differs'}
 for($i=0;$i-lt$rows.Count;$i++){if($actualRows[$i]-cne$rows[$i]){throw 'Synthetic manifest row differs'}}
 $exe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 # Keep the exact child handle from Process.Start until natural terminal
@@ -99,7 +97,7 @@ function InvokeCase([string]$Name,[string]$Expected){
     $childId=$proc.Id;$handle=$proc.Handle
     $birth=0L;$notUsed1=0L;$notUsed2=0L;$notUsed3=0L
     if($handle-eq[IntPtr]::Zero -or ![CrtDiagnosticProcessIdentity]::GetProcessTimes($handle,[ref]$birth,[ref]$notUsed1,[ref]$notUsed2,[ref]$notUsed3) -or $birth-le0){throw 'Synthetic validator held identity unavailable'}
-    SaveReceipt (Join-Path $Scope ($Name+'.start.json')) @{pid=$childId;birthFileTimeUtc=$birth;heldHandle=$true;arguments=$arguments;manifestSha=$generation;validatorSha=FileHash $validator;exeSha=FileHash $exe;expected=$Expected}
+    SaveReceipt (Join-Path $Scope ($Name+'.start.json')) @{pid=$childId;birthFileTimeUtc=$birth;heldHandle=$true;arguments=$arguments;manifestBlake3=$generation;validatorBlake3=FileHash $validator;exeBlake3=FileHash $exe;expected=$Expected}
     $readOut=$proc.StandardOutput.BaseStream.CopyToAsync($outFile)
     $readErr=$proc.StandardError.BaseStream.CopyToAsync($errFile)
     $proc.WaitForExit()
@@ -109,7 +107,7 @@ function InvokeCase([string]$Name,[string]$Expected){
     if(![CrtDiagnosticProcessIdentity]::GetProcessTimes($handle,[ref]$birthAgain,[ref]$terminalTime,[ref]$kernel,[ref]$user) -or
        ![CrtDiagnosticProcessIdentity]::GetExitCodeProcess($handle,[ref]$nativeCode) -or $birthAgain-ne$birth -or $terminalTime-lt$birth -or !$proc.HasExited){throw 'Synthetic validator natural terminal identity unavailable'}
     $exitCode=$nativeCode
-    SaveReceipt (Join-Path $Scope ($Name+'.terminal.json')) @{pid=$childId;birthFileTimeUtc=$birth;terminalFileTimeUtc=$terminalTime;heldHandle=$true;natural=$true;exit=$exitCode;expected=$Expected;stdout=@{bytes=(Get-Item -LiteralPath $stdout).Length;sha=FileHash $stdout};stderr=@{bytes=(Get-Item -LiteralPath $stderr).Length;sha=FileHash $stderr}}
+    SaveReceipt (Join-Path $Scope ($Name+'.terminal.json')) @{pid=$childId;birthFileTimeUtc=$birth;terminalFileTimeUtc=$terminalTime;heldHandle=$true;natural=$true;exit=$exitCode;expected=$Expected;stdout=@{bytes=(Get-Item -LiteralPath $stdout).Length;blake3=FileHash $stdout};stderr=@{bytes=(Get-Item -LiteralPath $stderr).Length;blake3=FileHash $stderr}}
   }finally{
     if($outFile){$outFile.Dispose()};if($errFile){$errFile.Dispose()};$proc.Dispose()
     if($held){$held.Dispose()}

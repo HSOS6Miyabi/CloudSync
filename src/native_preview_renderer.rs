@@ -9,7 +9,6 @@ use windows_sys::Win32::{Foundation::HANDLE,Storage::FileSystem::{
 }};
 use crate::managed_local_security as secure;
 use crate::immutable_pack::ObservedPreviewAuthority;
-use sha2::{Digest,Sha256};
 
 unsafe extern "C"{
  fn cs_resident_worker_render_v4(exe:HANDLE,stage:HANDLE,exe_id:*const u8,exe_len:u64,
@@ -98,7 +97,7 @@ impl Drop for NativePreviewReadLease<'_>{
 // Provider must independently establish immutable install root, exact executable
 // hash and length, existing AppContainer SID, ACL/network isolation and budgets.
 pub struct OwnerNativeWorkerInstall{
- pub executable:File,pub sha256:[u8;32],pub executable_len:u64,pub approved_sid:Vec<u8>,
+ pub executable:File,pub executable_blake3:[u8;32],pub executable_len:u64,pub approved_sid:Vec<u8>,
  pub deadline_ms:u32,pub memory_limit:u64,pub max_source_bytes:u64,pub max_decoded_bytes:u64,
 }
 // Owner reference is an explicit authenticated *current* package installation
@@ -111,7 +110,7 @@ pub struct NativeWorkerInstallReference{
  pub owner_incarnation:String,pub package_digest:String,pub package_generation:u64,
  pub shared_publication_scope:String,pub shared_publication_generation:u64,pub shared_policy_digest:String,
  pub install_root:std::path::PathBuf,pub install_root_identity:String,
- pub executable_id:[u8;24],pub executable_len:u64,pub sha256:[u8;32],pub approved_sid:Vec<u8>,
+ pub executable_id:[u8;24],pub executable_len:u64,pub executable_blake3:[u8;32],pub approved_sid:Vec<u8>,
  pub deadline_ms:u32,pub memory_limit:u64,pub max_source_bytes:u64,pub max_decoded_bytes:u64,
 }
 fn native_owner_opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
@@ -163,8 +162,8 @@ impl NativeWorkerInstallReference{
   use std::os::windows::ffi::OsStrExt;
   ensure!(self.valid(),"native worker approval reference invalid");
   let path:Vec<u16>=self.install_root.as_os_str().encode_wide().collect();
-  let fields=("CloudSync/native-preview-worker-local-authority/v1",&self.owner_incarnation,&self.package_digest,self.package_generation,
-   (&self.shared_publication_scope,self.shared_publication_generation,&self.shared_policy_digest),path,&self.install_root_identity,self.executable_id,self.executable_len,self.sha256,&self.approved_sid,
+  let fields=("CloudSync/native-preview-worker-local-authority/blake3/v2",&self.owner_incarnation,&self.package_digest,self.package_generation,
+   (&self.shared_publication_scope,self.shared_publication_generation,&self.shared_policy_digest),path,&self.install_root_identity,self.executable_id,self.executable_len,self.executable_blake3,&self.approved_sid,
    self.deadline_ms,self.memory_limit,self.max_source_bytes,self.max_decoded_bytes);
   Ok(*blake3::hash(&serde_json::to_vec(&fields)?).as_bytes())
  }
@@ -180,12 +179,12 @@ impl NativeWorkerInstallReference{
   native_owner_opaque(&self.shared_publication_scope)&&self.shared_publication_generation>0&&native_owner_opaque(&self.shared_policy_digest)&&
   self.install_root.is_absolute()&&self.install_root.file_name().is_some()&&
   !self.install_root.components().any(|c|matches!(c,Component::CurDir|Component::ParentDir))&&
-  !self.install_root_identity.is_empty()&&self.executable_id!=[0;24]&&self.sha256!=[0;32]&&
+  !self.install_root_identity.is_empty()&&self.executable_id!=[0;24]&&self.executable_blake3!=[0;32]&&
   self.executable_len>0&&self.executable_len<=128*1024*1024&&native_appcontainer_sid_shape(&self.approved_sid)&&
   self.deadline_ms>0&&self.deadline_ms<=120000&&self.memory_limit>0&&self.max_source_bytes>0&&self.max_decoded_bytes>0
  }
- fn matches_facts(&self,id:&HandleIdentity,sha:&[u8;32],sid:&[u8],root_identity:&str)->bool{
-  self.valid()&&self.executable_id==id.wire&&self.executable_len==id.len&&self.sha256==*sha&&
+ fn matches_facts(&self,id:&HandleIdentity,digest:&[u8;32],sid:&[u8],root_identity:&str)->bool{
+  self.valid()&&self.executable_id==id.wire&&self.executable_len==id.len&&self.executable_blake3==*digest&&
   self.approved_sid.as_slice()==sid&&self.install_root_identity==root_identity
  }
  fn verify_root(&self)->Result<()>{
@@ -214,20 +213,28 @@ pub(crate) trait TrustedNativeWorkerProvision{
 }
 pub(crate) struct NativeRenderer<'a>{
  owner:&'a dyn TrustedNativeWorkerProvision,reference:NativeWorkerInstallReference,ancestors:Vec<NativeInstallAncestor>,authority:ObservedPreviewAuthority,
- executable:Mutex<File>,identity:HandleIdentity,sha256:[u8;32],sid:Vec<u8>,
+ executable:Mutex<File>,identity:HandleIdentity,executable_blake3:[u8;32],sid:Vec<u8>,
  deadline_ms:u32,memory_limit:u64,max_source_bytes:u64,max_decoded_bytes:u64,
 }
 fn installed_digest(file:&File,expected:&HandleIdentity)->Result<[u8;32]>{
  ensure!(full_identity(file)?==*expected&&expected.len>0,"native worker binary identity unavailable");
+ let digest=worker_blake3_exact(file,expected.len)?;
+ ensure!(full_identity(file)?==*expected,"native worker executable changed");
+ Ok(digest)
+}
+
+// Read only the held object. A matching prefix is never enough for admission.
+pub(crate) fn worker_blake3_exact(file:&File,expected_len:u64)->Result<[u8;32]>{
+ ensure!(expected_len>0&&file.metadata()?.len()==expected_len,"native worker file length mismatch");
  let mut reader=cloudsync_transfer_io::file::input(file)?;
- let mut hash=Sha256::new();let mut buffer=[0u8;65536];let mut total=0u64;
- while total<expected.len{
-  let nmax=(expected.len-total).min(buffer.len() as u64) as usize;
+ let mut hash=blake3::Hasher::new();let mut buffer=[0u8;65536];let mut total=0u64;
+ while total<expected_len{
+  let nmax=(expected_len-total).min(buffer.len() as u64) as usize;
   let n=reader.read(&mut buffer[..nmax])?;ensure!(n>0,"truncated native worker executable");
   hash.update(&buffer[..n]);total+=n as u64;
  }
- let mut extra=[0u8;1];ensure!(reader.read(&mut extra)?==0&&full_identity(file)?==*expected,"native worker executable changed");
- Ok(hash.finalize().into())
+ let mut extra=[0u8;1];ensure!(reader.read(&mut extra)?==0,"native worker grew during digest");
+ Ok(*hash.finalize().as_bytes())
 }
 impl<'a> NativeRenderer<'a>{
  pub(crate) fn source_limit(&self)->u64{self.max_source_bytes}
@@ -236,7 +243,7 @@ impl<'a> NativeRenderer<'a>{
   ensure!(reference.valid(),"invalid native worker package reference");
   let p=owner.approved_native_worker().context("approved native renderer installation unavailable")?;
   let identity=full_identity(&p.executable)?;
-  ensure!(reference.matches_facts(&identity,&p.sha256,&p.approved_sid,&reference.install_root_identity)&&
+  ensure!(reference.matches_facts(&identity,&p.executable_blake3,&p.approved_sid,&reference.install_root_identity)&&
    p.executable_len==reference.executable_len&&p.deadline_ms==reference.deadline_ms&&p.memory_limit==reference.memory_limit&&
    p.max_source_bytes==reference.max_source_bytes&&p.max_decoded_bytes==reference.max_decoded_bytes,
    "native worker installation grant differs from current package reference");
@@ -246,12 +253,12 @@ impl<'a> NativeRenderer<'a>{
   // non-delete/non-write shared lease on the approved package path.
   let executable=fs::OpenOptions::new().read(true).access_mode(FILE_GENERIC_READ)
    .share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(reference.path())?;
-  ensure!(full_identity(&executable)?==identity&&installed_digest(&executable,&identity)?==p.sha256,
+  ensure!(full_identity(&executable)?==identity&&installed_digest(&executable,&identity)?==p.executable_blake3,
    "native renderer immutable executable digest mismatch");
   reference.verify_path(&identity)?;
   verify_install_ancestors(&ancestors,&reference.install_root)?;
   ensure!(owner.current_native_worker_reference().as_ref()==Some(&reference),"native worker owner reference changed");
-  Ok(Self{owner,reference,ancestors,authority:ObservedPreviewAuthority::default(),executable:Mutex::new(executable),identity,sha256:p.sha256,sid:p.approved_sid,
+  Ok(Self{owner,reference,ancestors,authority:ObservedPreviewAuthority::default(),executable:Mutex::new(executable),identity,executable_blake3:p.executable_blake3,sid:p.approved_sid,
    deadline_ms:p.deadline_ms,memory_limit:p.memory_limit,max_source_bytes:p.max_source_bytes,max_decoded_bytes:p.max_decoded_bytes})
  }
  fn verify_current_reference(&self)->Result<()>{
@@ -263,7 +270,7 @@ impl<'a> NativeRenderer<'a>{
  }
  fn verify_executable_digest(&self,exe:&File)->Result<()>{
   self.authority.check_result(||{
-   ensure!(installed_digest(exe,&self.identity)?==self.sha256,"native worker executable digest changed");
+   ensure!(installed_digest(exe,&self.identity)?==self.executable_blake3,"native worker executable digest changed");
    Ok(())
   },||anyhow::anyhow!("native worker installation lease retired"))
  }
@@ -304,13 +311,39 @@ impl TrustedRenderer for NativeRenderer<'_>{
 
 #[cfg(test)]
 #[test]
+fn native_worker_blake3_matches_locked_desktop_verifier()->Result<()>{
+ unsafe extern "C" { fn cs_check_locked_blake3(file:HANDLE,length:u64,expected:*const u8)->i32; }
+ let dir=tempfile::tempdir()?;
+ let path=dir.path().join("fixture.bin");
+ for n in [1usize,64,1024,8192,65535,65536,65537,262151]{
+  let data:Vec<u8>=(0..n).map(|i|(i%251) as u8).collect();
+  fs::write(&path,&data)?;
+  let expected=blake3::hash(&data);
+  let held=File::open(&path)?;
+  assert_eq!(worker_blake3_exact(&held,n as u64)?,*expected.as_bytes());
+  assert!(worker_blake3_exact(&held,n as u64+1).is_err());
+  let check=|len:u64,hex:&str|->Result<i32>{
+   assert_eq!(hex.len(),64);
+   let f=File::open(&path)?;
+   Ok(unsafe{cs_check_locked_blake3(f.as_raw_handle() as HANDLE,len,hex.as_ptr())})
+  };
+  assert_eq!(check(n as u64,&expected.to_hex())?,0);
+  assert_ne!(check(n as u64,&"0".repeat(64))?,0);
+  assert_ne!(check(n as u64-1,&blake3::hash(&data[..n-1]).to_hex())?,0);
+  assert_ne!(check(n as u64+1,&expected.to_hex())?,0);
+ }
+ Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn native_worker_reference_refuses_stale_identity_root_sid_and_default_owner(){
  struct Absent;impl TrustedNativeWorkerProvision for Absent{}
  assert!(NativeRenderer::from_owner(&Absent).is_err());
  let sid=vec![1,2,0,0,0,0,0,15,2,0,0,0,8,0,0,0];
  let reference=NativeWorkerInstallReference{owner_incarnation:"1".repeat(64),package_digest:"2".repeat(64),package_generation:1,shared_publication_scope:"3".repeat(64),shared_publication_generation:1,shared_policy_digest:"4".repeat(64),
   install_root:std::path::PathBuf::from(r"D:\synthetic-owner-fixture"),install_root_identity:"synthetic-root-id".into(),
-  executable_id:[3;24],executable_len:1234,sha256:[4;32],approved_sid:sid.clone(),deadline_ms:1000,memory_limit:64*1024*1024,max_source_bytes:1024,max_decoded_bytes:1024};
+  executable_id:[3;24],executable_len:1234,executable_blake3:[4;32],approved_sid:sid.clone(),deadline_ms:1000,memory_limit:64*1024*1024,max_source_bytes:1024,max_decoded_bytes:1024};
  let id=HandleIdentity{wire:[3;24],len:1234};
  assert!(reference.matches_facts(&id,&[4;32],&sid,"synthetic-root-id"));
  let original_ref=reference.local_publication_reference().unwrap();let shared=reference.shared_publication_reference().unwrap();

@@ -188,19 +188,67 @@ impl BridgeCore {
             }
         }
         let full = self.full(logical_rel)?;
+        if self.with_store(|s| s.stat_dir_or_file(&full).map_err(ApiError::internal))?.is_some() {
+            return Ok((logical_rel.to_owned(), full));
+        }
+        // Unconditional `.clsy` / `_csdot_` fallback even when local `extension_rules` is empty.
+        let (parent, leaf) = parent_and_name(logical_rel);
+        let base_leaf = if crate::extension_rules::needs_dotfile_compat(&leaf) {
+            format!("{}{leaf}", crate::extension_rules::DOTFILE_COMPAT_PREFIX)
+        } else {
+            leaf.clone()
+        };
+        let mut candidates = Vec::with_capacity(2);
+        candidates.push(format!("{base_leaf}.{}", crate::extension_rules::DEFAULT_SUFFIX));
+        if base_leaf != leaf {
+            candidates.push(base_leaf);
+        }
+        for cand in candidates {
+            let cand_rel = if parent.is_empty() { cand } else { format!("{parent}/{cand}") };
+            if cand_rel == logical_rel || cand_rel == mapped_rel {
+                continue;
+            }
+            let cand_full = self.full(&cand_rel)?;
+            if self.with_store(|s| s.stat_dir_or_file(&cand_full).map_err(ApiError::internal))?.is_some() {
+                return Ok((cand_rel, cand_full));
+            }
+        }
         Ok((logical_rel.to_owned(), full))
     }
     /// Download and decode a transformed object via shared `WorkspaceTransforms`
+    /// (or unconditionally for self-describing `CSCOMP\0\x01` / `RCLONE\0\0`)
     /// using IOCP temp files (`cloudsync_transfer_io::file`). Returns `Ok(None)`
-    /// when the object is plain or transforms are absent.
+    /// when the object is plain.
     fn decode_to_temp(&self, rel: &str, full: &str, stat: &Stat) -> Result<Option<(tempfile::NamedTempFile, u64)>, ApiError> {
-        let Some(ref tx) = self.transforms else { return Ok(None); };
         if !stat.file || stat.size == 0 {
             return Ok(None);
         }
-        // Only materialize when transforms/key exist and either policy targets `rel`
-        // or the object carries a compression/crypt magic header.
-        let need_check = tx.active_for_path(rel).map_err(ApiError::internal)? || tx.crypt_key_fingerprint().is_some();
+        let header_kind = if stat.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64 {
+            let peek_len = stat.size.min(wps365_sdk::transform::CRYPT_HEADER_SIZE as u64);
+            let head = self.with_store(|s| s.read(full, 0, peek_len).map_err(ApiError::internal))?;
+            wps365_sdk::transform::probe_self_describing_header(&head)
+        } else {
+            wps365_sdk::transform::SelfDescribingKind::Plain
+        };
+        if matches!(header_kind, wps365_sdk::transform::SelfDescribingKind::RcloneCrypt)
+            && self.transforms.as_ref().is_none_or(|tx| tx.crypt_key_fingerprint().is_none())
+        {
+            crate::storage_transforms::report_decrypt_error(
+                None,
+                rel,
+                crate::storage_transforms::DecryptFailureKind::MissingKey,
+                true,
+            );
+            return Err(ApiError::internal(anyhow::anyhow!(
+                "encrypted file {rel} requires decryption key"
+            )));
+        }
+        let self_describing = !matches!(header_kind, wps365_sdk::transform::SelfDescribingKind::Plain);
+        let need_check = self_describing
+            || match self.transforms.as_ref() {
+                Some(tx) => tx.active_for_path(rel).map_err(ApiError::internal)? || tx.crypt_key_fingerprint().is_some(),
+                None => false,
+            };
         if !need_check {
             return Ok(None);
         }
@@ -218,14 +266,49 @@ impl BridgeCore {
             out.flush().map_err(|e| ApiError::internal(e.into()))?;
         }
         let dec_tmp = tempfile::Builder::new().prefix("cloudsync-vfs-dec-").suffix(".part").tempfile().map_err(|e| ApiError::internal(e.into()))?;
-        let (decoded_len, codec) = tx.decode_to_file(rel, None, raw_tmp.path(), dec_tmp.path()).map_err(ApiError::internal)?;
+        let (decoded_len, codec) = match crate::storage_transforms::decode_any_file(
+            self.transforms.as_deref(),
+            rel,
+            None,
+            raw_tmp.path(),
+            dec_tmp.path(),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                    crate::storage_transforms::report_decrypt_error(None, rel, kind, true);
+                }
+                return Err(ApiError::internal(err));
+            }
+        };
         if codec == "plain" {
             return Ok(None);
         }
         Ok(Some((dec_tmp, decoded_len)))
     }
     fn logical_file_size(&self, rel: &str, full: &str, stat: &Stat) -> Result<u64, ApiError> {
-        if !stat.file || self.transforms.is_none() {
+        if !stat.file || stat.size == 0 {
+            return Ok(stat.size);
+        }
+        // O(1) header peek for CSCOMP\0\x01 even when transforms are unset.
+        if stat.size >= wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64 {
+            let key = (full.to_owned(), stat.size, stat.modified.clone());
+            if let Ok(cache) = self.decoded_sizes.lock() {
+                if let Some(&sz) = cache.get(&key) {
+                    return Ok(sz);
+                }
+            }
+            if let Ok(head) = self.with_store(|s| s.read(full, 0, stat.size.min(wps365_sdk::transform::CS_COMP_HEADER_SIZE as u64)).map_err(ApiError::internal)) {
+                if let Some(hdr) = wps365_sdk::transform::CsCompHeader::parse(&head) {
+                    if let Ok(mut cache) = self.decoded_sizes.lock() {
+                        if cache.len() > 4096 { cache.clear(); }
+                        cache.insert(key, hdr.original_len);
+                    }
+                    return Ok(hdr.original_len);
+                }
+            }
+        }
+        if self.transforms.is_none() {
             return Ok(stat.size);
         }
         let key = (full.to_owned(), stat.size, stat.modified.clone());
@@ -336,13 +419,7 @@ fn parse_rfc3339(raw: &str) -> Option<f64> {
 fn entry_json(rel: &str, stat: &Stat) -> Value {
     let rel_clean = rel.trim_matches('/');
     let name = entry_name(rel_clean);
-    let id = {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        h.update(rel_clean.as_bytes());
-        let d = h.finalize();
-        d.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>()
-    };
+    let id = super::entry_id(&[rel_clean]);
     json!({
         "name": name,
         "size": if stat.file { stat.size as i64 } else { 0 },

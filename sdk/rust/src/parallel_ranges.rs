@@ -19,11 +19,30 @@ impl std::fmt::Display for RangePressure {
 impl std::error::Error for RangePressure {}
 
 impl WpsClient {
+    /// This raw storage session is for ordinary untransformed files only.
+    /// Transformed content requires its own stored/logical mapping; treating
+    /// a ciphertext or compressed byte offset as a logical offset corrupts reads.
     pub fn range_session(&self, group: i64, id: i64, size: u64) -> Result<RangeSession> {
         require_group_file(group, id)?;
         ensure!(!self.seed_only_ephemeral && !self.transform_active() && size>0, "invalid WPS range session");
+        self.build_range_session(group, id, size)
+    }
+
+    /// Per-path variant for workspaces where `transform_rules` only affect a
+    /// subset of folders. Plain files outside any transformed rule can still
+    /// use concurrent HTTP Range requests while transformed files stay denied.
+    pub fn range_session_for_path(&self, group: i64, id: i64, relative_path: &str, size: u64) -> Result<RangeSession> {
+        require_group_file(group, id)?;
+        let transform = self.select_transform_for_path(Some(relative_path))?;
+        ensure!(!self.seed_only_ephemeral && transform.is_none() && size>0, "invalid WPS range session");
+        self.build_range_session(group, id, size)
+    }
+
+    fn build_range_session(&self, group: i64, id: i64, size: u64) -> Result<RangeSession> {
         let url=self.get_download_url(group,id)?;
         self.enforce_owned_fixture_url(&url)?;
+        // A ticket is scoped to its exact storage request. No automatic retry
+        // or redirect: the caller owns the new-attempt/revision checks.
         let http=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120)).build().context("WPS range client unavailable")?;
@@ -42,7 +61,9 @@ impl RangeSession {
     }
 
     /// Report only the body of a range whose 206 headers match our request.
-    /// An incomplete response still fails and must not be committed.
+    /// Observation is the received prefix of this range, not a verified
+    /// object or a persisted write. An incomplete response still fails and
+    /// must not be committed; the host verifies its full digest or revision.
     pub async fn read_observed(&self, offset:u64, len:usize, mut observe:impl FnMut(usize)) -> Result<Vec<u8>> {
         ensure!((1..=4*1024*1024).contains(&len),"invalid WPS range length");
         let end = offset.checked_add(len as u64).filter(|&n| n<=self.size)
@@ -52,6 +73,8 @@ impl RangeSession {
             .header(RANGE,format!("bytes={offset}-{}",end-1)).send().await.map_err(transport)?;
         match response.status().as_u16() {
             206 => (),
+            // Never splice a full-body response into an offset window. The
+            // caller may choose a separate checked fallback, not this session.
             200 => return Err(RangeIgnored.into()),
             408|429|502|503|504 => return Err(RangePressure.into()),
             status => bail!("WPS range rejected with HTTP {status}"),

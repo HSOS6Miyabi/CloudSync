@@ -1,7 +1,7 @@
 //! Debug-only, opt-in desktop probe. Uses the normal managed login and does
 //! not accept a source path, service origin or secret on the command line.
 use super::*;
-use sha2::{Digest, Sha256};
+use protocol_digest::{Digest, Sha256};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,7 +46,7 @@ impl Item {
         file.rewind()?;
         let mut sha = Sha256::new();
         let bytes = std::io::copy(file, &mut sha)?;
-        let hash = format!("{:x}", sha.finalize());
+        let hash = ::hex::encode(sha.finalize());
         Ok(self.bytes.is_some_and(|n| n == bytes)
             && self
                 .sha256

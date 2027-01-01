@@ -217,23 +217,22 @@ fn source_no_sidecars(path:&Path)->Result<()>{
     Ok(())
 }
 fn create_large_source(path:&Path)->Result<Vec<i64>>{
-    use sha2::{Digest,Sha256};
     let mut db=Connection::open(path)?;
     db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
     let tx=db.transaction()?;
     tx.execute_batch("CREATE TABLE direct_files(path TEXT PRIMARY KEY,shard INTEGER NOT NULL,entry TEXT NOT NULL,stamp TEXT NOT NULL) WITHOUT ROWID; CREATE INDEX direct_shard ON direct_files(shard,path);CREATE TABLE direct_dirty(shard INTEGER PRIMARY KEY);")?;
-    let mut concat=Sha256::new();let mut keys=std::collections::BTreeSet::new();
+    let mut concat=blake3::Hasher::new();let mut keys=std::collections::BTreeSet::new();
     for i in 0..LARGE_ROWS{
         let name=format!("item-{i:05}.bin");
-        let payload=Sha256::digest(format!("direct-benchmark-v1:{i:05}").as_bytes());
-        concat.update(payload.as_slice());
-        let e=model::manifest(payload.as_slice())?.entry().wire();
+        let payload=blake3::hash(format!("direct-benchmark-v1:{i:05}").as_bytes());
+        concat.update(payload.as_bytes());
+        let e=model::manifest(&payload.as_bytes()[..])?.entry().wire();
         let stamp=Stat{file:true,size:e.size,modified:Some("owned-fixture-modified".into())};
         let shard=i64::from(model::prefix(&name));keys.insert(shard);
         tx.execute("INSERT INTO direct_files VALUES(?1,?2,?3,?4)",params![name,shard,serde_json::to_string(&e)?,serde_json::to_string(&stamp)?])?;
         tx.execute("INSERT OR IGNORE INTO direct_dirty VALUES(?1)",[shard])?;
     }
-    ensure!(format!("{:x}",concat.finalize())=="1cc7c23baf6ef6799380fc57ebfbcc294874cbf681a0be4131e0c04ad26d8a04","synthetic workload bytes differ");
+    ensure!(concat.finalize().to_hex().as_str()=="2025d136f2599c219264f948eefb9bd1547e1a5eb034c658be232a4ce25782b9","synthetic workload bytes differ");
     ensure!(keys.len()==LARGE_SHARDS,"synthetic workload shard count differs");
     tx.commit()?;drop(db);source_no_sidecars(path)?;
     Ok(keys.into_iter().collect())

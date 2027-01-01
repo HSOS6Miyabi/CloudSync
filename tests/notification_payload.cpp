@@ -85,7 +85,9 @@ int main() {
     require(contains(single,route+L".remove")&&contains(single,route+L".restore")&&
         contains(single,route+L".review")&&!contains(single,L".delete")&&occurrences(single,L"<action ")==3,
         "single missing item did not offer remove, restore and review actions");
-    require(contains(single,L"是，同步删除")&&contains(single,L"没有，恢复"),"single missing labels");
+    require(contains(single,L"确认删除")&&contains(single,L"恢复此项"),"single missing labels");
+    const auto mixedZh=cs_notice::payload(Kind::missing_many,true,L"CloudSync 测试",L"4 项中有 3 项可删除",route,3,4);
+    require(contains(mixedZh,L"删除 3 项")&&contains(mixedZh,L"恢复 4 项")&&!contains(mixedZh,L"同步删除 "),"compact Chinese missing batch labels");
     const auto mixed=cs_notice::payload(Kind::missing_many,false,L"CloudSync test",L"3 of 4 items can be removed",route,3,4);
     require(contains(mixed,route+L".remove")&&contains(mixed,route+L".restore")&&
         contains(mixed,route+L".review")&&contains(mixed,L"Delete 3")&&contains(mixed,L"Restore 4")&&

@@ -1,10 +1,11 @@
 param([ValidateSet('x64','arm64')][string]$Architecture='x64', [switch]$RequireSigning)
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference = 'Stop'
 $setups = @(Get-ChildItem 'dist/installer' -Filter "CloudSync-Setup-*-$Architecture.exe")
 if ($setups.Count -ne 1) { throw 'Expected one Windows setup executable' }
 $setup = $setups[0].FullName
-$expected = ((Get-Content "$setup.sha256" -Raw).Trim() -split '\s+')[0]
-if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $expected) { throw 'Installer checksum mismatch' }
+$expected = ((Get-Content "$setup.blake3" -Raw).Trim() -split '\s+')[0]
+if ((Get-InstallerBlake3 -Path $setup) -ne $expected) { throw 'Installer checksum mismatch' }
 $publisher = $null
 if ($RequireSigning) {
     $signature = Get-AuthenticodeSignature $setup
@@ -69,7 +70,7 @@ try {
     Write-Host "Runtime before installation:"
     Get-AppxPackage -Name Microsoft.WindowsAppRuntime.1.8 | Select-Object Name,Version,Architecture | Format-Table | Out-String | Write-Host
     Install-CloudSync 'install.log'
-    if ((Get-FileHash -LiteralPath "$install\LICENSE").Hash -ne (Get-FileHash -LiteralPath "$PSScriptRoot\..\LICENSE").Hash) { throw 'Installed LICENSE differs from repository LICENSE' }
+    if ((Get-InstallerBlake3 -Path "$install\LICENSE") -ne (Get-InstallerBlake3 -Path "$PSScriptRoot\..\LICENSE")) { throw 'Installed LICENSE differs from repository LICENSE' }
     Assert-InstalledSignatures
     foreach ($name in 'CloudSyncDesktop.exe','cloudsync.exe','Microsoft.WindowsAppRuntime.Bootstrap.dll','vcruntime140.dll','unins000.exe') {
         if (-not (Test-Path (Join-Path $install $name))) { throw "Missing installed file $name" }

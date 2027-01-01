@@ -452,7 +452,7 @@ impl Session{
 pub struct VerificationPlan{size:u64,chunks:Vec<(String,u32)>}
 impl VerificationPlan{
     pub fn verify(&self,path:&Path)->Result<bool>{
-        use sha2::{Digest,Sha256};
+        use protocol_digest::{Digest,Sha256};
         let file=File::open(path)?;
         if file.metadata()?.len()!=self.size{return Ok(false)}
         let mut file=cloudsync_transfer_io::file::Reader::new(&file,0)?;
@@ -462,7 +462,7 @@ impl VerificationPlan{
             while left>0{
                 let n=left.min(buf.len());file.read_exact(&mut buf[..n])?;hash.update(&buf[..n]);left-=n;
             }
-            if format!("{:x}",hash.finalize())!=*id{return Ok(false)}
+            if ::hex::encode(hash.finalize())!=*id{return Ok(false)}
         }
         let mut extra=[0u8;1];Ok(file.read(&mut extra)?==0)
     }

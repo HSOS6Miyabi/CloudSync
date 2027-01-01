@@ -224,7 +224,7 @@ fn continuation_pack_checkpoint(db:&Connection,state:&Path,root_id:&str,generati
 #[ignore = "requires specifically reviewed existing owned Pack-only synthetic checkpoint"]
 fn joint_v3_continue_owned_pack_checkpoint_v4_same_fid_and_retire()->Result<()>{
     use std::{io::{Read,Seek,SeekFrom},os::windows::fs::OpenOptionsExt};
-    use sha2::{Digest,Sha256};
+    use protocol_digest::{Digest,Sha256};
     ensure!(continuation_env("CLOUDSYNC_CFAPI_TEST")?=="1"&&continuation_env("CLOUDSYNC_EXPLORER_TEST")?=="1"
         &&continuation_env("CLOUDSYNC_V3_PROJECTION_CONTINUATION")?=="1","explicit exact owned continuation required");
     let base=std::path::PathBuf::from(continuation_env("CLOUDSYNC_V3_PROJECTION_CONTINUATION_BASE")?);
@@ -257,7 +257,7 @@ fn joint_v3_continue_owned_pack_checkpoint_v4_same_fid_and_retire()->Result<()>{
     let db_id=continuation_env("CLOUDSYNC_V3_PROJECTION_CONTINUATION_DB_ID")?;
     let n=hold.metadata()?.len();ensure!((16..=1024*1024).contains(&n)&&continuation_held_id(&hold)?==db_id,"continuation DB extent/identity");
     let mut raw=Vec::new();(&mut hold).take(n+1).read_to_end(&mut raw)?;
-    ensure!(raw.len() as u64==n&&raw.starts_with(b"SQLite format 3\0")&&format!("{:x}",Sha256::digest(&raw))==expected_db.to_ascii_lowercase(),"continuation previous DB bytes differ");
+    ensure!(raw.len() as u64==n&&raw.starts_with(b"SQLite format 3\0")&&::hex::encode(Sha256::digest(&raw))==expected_db.to_ascii_lowercase(),"continuation previous DB bytes differ");
     let lexical=db_path.to_str().context("continuation DB nonunicode")?.strip_prefix(r"\\?\").context("continuation DB canonical spelling")?.replace('\\',"/");
     ensure!(lexical.is_ascii()&&!lexical.bytes().any(|x|b"?#%".contains(&x)),"continuation DB URI");
     let db=Connection::open_with_flags(format!("file:///{lexical}?mode=ro&immutable=1"),OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_URI)?;

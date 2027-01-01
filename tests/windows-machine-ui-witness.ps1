@@ -7,8 +7,9 @@ param(
  [Parameter(Mandatory)][ValidateSet('ChineseSetup','ChineseUninstall','Desktop')][string]$Phase,
  [Parameter(Mandatory)][ValidateRange(1,2147483647)][int]$ActorPid,
  [Parameter(Mandatory)][long]$ActorBirthFileTime,
- [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedImageSha256
+ [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedImageBlake3
 )
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if(!$IsWindows -or !$AttendedDisposableMachine -or $env:COMPUTERNAME -cne $ExpectedComputerName){throw 'Explicit attended disposable machine required'}
@@ -17,7 +18,7 @@ $actor=Get-Process -Id $ActorPid
 try{
  if(!$session -or $actor.SessionId -ne $session -or $actor.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $ActorBirthFileTime){throw 'Interactive actor mismatch'}
  $path=$actor.Path
- if(!$path -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $ExpectedImageSha256){throw 'UI process image mismatch'}
+ if(!$path -or (Get-InstallerBlake3 -Path $path) -ine $ExpectedImageBlake3){throw 'UI process image mismatch'}
  if($Phase -eq 'Desktop'){
   $desktop=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync\CloudSyncDesktop.exe'
   if($path -ine $desktop){throw 'Unexpected Desktop path'}
@@ -31,6 +32,6 @@ try{
  $actor.Refresh()
  if($actor.HasExited -or $actor.MainWindowHandle -ne $window -or $actor.MainWindowTitle -cne $title){throw 'Window changed during observation'}
  # Do not include raw window text, potentially containing user data.
- [ordered]@{phase=$Phase;actorPid=$ActorPid;actorBirthFileTime=$ActorBirthFileTime;imageSha256=$ExpectedImageSha256
+ [ordered]@{phase=$Phase;actorPid=$ActorPid;actorBirthFileTime=$ActorBirthFileTime;imageBlake3=$ExpectedImageBlake3
   responsiveWindow=$true;chineseCaptionChecked=($Phase -ne 'Desktop');noMutation=$true}|ConvertTo-Json
 }finally{$actor.Dispose()}

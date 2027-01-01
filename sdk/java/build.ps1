@@ -15,6 +15,8 @@ $build = Join-Path $root 'build'
 $classes = Join-Path $build 'classes'
 $testClasses = Join-Path $build 'test-classes'
 $exampleClasses = Join-Path $build 'example-classes'
+$blake3Jar = Join-Path $root 'lib\commons-codec-1.23.0.jar'
+if (-not (Test-Path -LiteralPath $blake3Jar)) { throw "Missing pinned BLAKE3 dependency: $blake3Jar" }
 
 function Invoke-Javac([string[]]$Files, [string]$Destination, [string]$Classpath = '') {
     New-Item -ItemType Directory -Force -Path $Destination | Out-Null
@@ -29,20 +31,22 @@ function Invoke-Javac([string[]]$Files, [string]$Destination, [string]$Classpath
 function Build-Main {
     $files = @(Get-ChildItem -Recurse -File (Join-Path $root 'src\main\java') -Filter '*.java' | ForEach-Object FullName)
     if ($files.Count -eq 0) { throw 'No main Java sources found' }
-    Invoke-Javac -Files $files -Destination $classes
+    Invoke-Javac -Files $files -Destination $classes -Classpath $blake3Jar
     Copy-Item -Path (Join-Path $root 'src\main\resources\*') -Destination $classes -Recurse -Force
     Write-Host "Compiled $($files.Count) main sources (--release 17) -> build/classes"
 }
 
 function Build-Tests {
     $files = @(Get-ChildItem -Recurse -File (Join-Path $root 'src\test\java') -Filter '*.java' | ForEach-Object FullName)
-    Invoke-Javac -Files $files -Destination $testClasses -Classpath $classes
+    $cp = $classes + [System.IO.Path]::PathSeparator + $blake3Jar
+    Invoke-Javac -Files $files -Destination $testClasses -Classpath $cp
     Write-Host "Compiled $($files.Count) test sources -> build/test-classes"
 }
 
 function Build-Examples {
     $files = @(Get-ChildItem -Recurse -File (Join-Path $root 'examples') -Filter '*.java' | ForEach-Object FullName)
-    Invoke-Javac -Files $files -Destination $exampleClasses -Classpath $classes
+    $cp = $classes + [System.IO.Path]::PathSeparator + $blake3Jar
+    Invoke-Javac -Files $files -Destination $exampleClasses -Classpath $cp
     Write-Host "Compiled $($files.Count) examples -> build/example-classes"
 }
 
@@ -66,7 +70,7 @@ switch ($Task) {
         if (Test-Path -LiteralPath $testClasses) { Remove-Item -LiteralPath $testClasses -Recurse -Force }
         Build-Main
         Build-Tests
-        $cp = $classes + [System.IO.Path]::PathSeparator + $testClasses
+        $cp = $classes + [System.IO.Path]::PathSeparator + $testClasses + [System.IO.Path]::PathSeparator + $blake3Jar
         & java '-Dfile.encoding=UTF-8' "-Dcloudsync.java.root=$root" -cp $cp com.cloudsync.wps.AllTests
         $code = $LASTEXITCODE
         if ($code -ne 0) { throw "Test suite failed with exit code $code" }
@@ -91,7 +95,8 @@ switch ($Task) {
         if ($GroupId -gt 0) { $cliArgs += @('--group-id', "$GroupId") }
         if ($WithDownload) { $cliArgs += '--with-download' }
         if ($WithHistory) { $cliArgs += '--with-history' }
-        & java '-Dfile.encoding=UTF-8' -cp $classes com.cloudsync.wps.cli.Wps365LiveSmoke @cliArgs
+        $cp = $classes + [System.IO.Path]::PathSeparator + $blake3Jar
+        & java '-Dfile.encoding=UTF-8' -cp $cp com.cloudsync.wps.cli.Wps365LiveSmoke @cliArgs
         $code = $LASTEXITCODE
         if ($code -ne 0) { throw "Live smoke failed with exit code $code" }
     }

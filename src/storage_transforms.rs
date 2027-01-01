@@ -262,15 +262,25 @@ impl WorkspaceTransforms {
     }
 
     pub(crate) fn codec_tag_for_path(&self, relative_path: &str) -> Result<&'static str> {
-        Ok(self.policy.resolve(relative_path)?.codec_tag())
+        let mut eff = self.policy.resolve(relative_path)?;
+        if wps365_sdk::transform::is_high_entropy_extension(relative_path) {
+            eff.compress = CompressModeV2::Off;
+        }
+        Ok(eff.codec_tag())
     }
 
     pub(crate) fn active_for_path(&self, relative_path: &str) -> Result<bool> {
-        Ok(self.policy.resolve(relative_path)?.active())
+        let mut eff = self.policy.resolve(relative_path)?;
+        if wps365_sdk::transform::is_high_entropy_extension(relative_path) {
+            eff.compress = CompressModeV2::Off;
+        }
+        Ok(eff.active())
     }
 
     /// Encode `src` into a temporary file inside `work` according to the current
-    /// policy for `relative_path`. Returns `Ok(None)` when the path is plaintext.
+    /// policy for `relative_path`. Skips compression for blacklisted extensions,
+    /// high-entropy content, and incompressible streams (<5% savings) while
+    /// preserving encryption. Returns `Ok(None)` when plaintext stays raw.
     pub(crate) fn encode_for_path(
         &self,
         relative_path: &str,
@@ -280,18 +290,12 @@ impl WorkspaceTransforms {
         let Some(tx) = self.policy.transform_for_path(relative_path)? else {
             return Ok(None);
         };
-        let cfg = tx.config();
-        let codec = TransformEffectiveV2 {
-            encrypt: cfg.encrypt,
-            compress: cfg.compress,
-        }
-        .codec_tag();
-        let (staged, size) = tx.encode_to_temp(src, work)?;
-        Ok(Some((staged, size, codec)))
+        tx.encode_to_temp_adaptive(Some(relative_path), src, work)
     }
 
-    /// Decode `src` into `dst` using the recorded codec tag when known, or
-    /// magic-byte auto-detection for legacy/untagged objects.
+    /// Decode `src` into `dst` using self-describing headers (`RCLONE\0\0`,
+    /// `CSCOMP\0\x01`) unconditionally, falling back to `recorded_codec` or
+    /// path policy only for legacy unframed objects.
     pub(crate) fn decode_to_file(
         &self,
         relative_path: &str,
@@ -301,6 +305,87 @@ impl WorkspaceTransforms {
     ) -> Result<(u64, &'static str)> {
         self.policy
             .decode_auto_file(Some(relative_path), recorded_codec, src, dst)
+    }
+}
+
+/// Cross-driver decode helper that works even when NO local transform policy or
+/// key is configured (`CSCOMP\0\x01` decompresses unconditionally; `RCLONE\0\0`
+/// fails closed with a clear missing-key error; real user `.gz`/`.zst` stay raw).
+pub(crate) fn decode_any_file(
+    transforms: Option<&WorkspaceTransforms>,
+    relative_path: &str,
+    recorded_codec: Option<&str>,
+    src: &Path,
+    dst: &Path,
+) -> Result<(u64, &'static str)> {
+    if let Some(tx) = transforms {
+        return tx.decode_to_file(relative_path, recorded_codec, src, dst);
+    }
+    let expected_legacy = recorded_codec
+        .filter(|t| !t.is_empty() && *t != "auto" && *t != "plain")
+        .and_then(TransformEffectiveV2::from_codec_tag);
+    wps365_sdk::transform::decode_self_describing_file(src, dst, None, expected_legacy)
+}
+
+/// Small persistent hint map recording remote paths discovered (via on-demand
+/// hydration header probe) to carry `CSCOMP\0\x01` or `RCLONE\0\0` headers so
+/// the next sync pass downloads & decodes them cleanly as materialized files.
+pub(crate) const DISCOVERED_CODECS_FILE: &str = "discovered-codecs.json";
+
+pub(crate) struct DiscoveredCodecs;
+
+impl DiscoveredCodecs {
+    fn path(state_dir: &Path) -> PathBuf {
+        state_dir.join(DISCOVERED_CODECS_FILE)
+    }
+
+    pub(crate) fn load(state_dir: &Path) -> BTreeMap<String, String> {
+        let Ok(bytes) = fs::read(Self::path(state_dir)) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_slice::<BTreeMap<String, String>>(&bytes).unwrap_or_default()
+    }
+
+    pub(crate) fn record(state_dir: &Path, rel_path: &str, codec: &str) {
+        let key = rel_path.replace('\\', "/").to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let mut map = Self::load(state_dir);
+        if map.len() >= 1024 && !map.contains_key(&key) {
+            return;
+        }
+        if map.get(&key).map(String::as_str) == Some(codec) {
+            return;
+        }
+        map.insert(key, codec.to_owned());
+        if let Ok(data) = serde_json::to_vec(&map) {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(state_dir) {
+                let _ = std::io::Write::write_all(tmp.as_file_mut(), &data);
+                let _ = tmp.as_file().sync_all();
+                let _ = tmp.persist(Self::path(state_dir));
+            }
+        }
+        let _ = fs::write(state_dir.join("sync.request"), b"decode");
+    }
+
+    pub(crate) fn remove(state_dir: &Path, rel_path: &str) {
+        let key = rel_path.replace('\\', "/").to_lowercase();
+        let mut map = Self::load(state_dir);
+        if map.remove(&key).is_none() {
+            return;
+        }
+        if map.is_empty() {
+            let _ = fs::remove_file(Self::path(state_dir));
+            return;
+        }
+        if let Ok(data) = serde_json::to_vec(&map) {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(state_dir) {
+                let _ = std::io::Write::write_all(tmp.as_file_mut(), &data);
+                let _ = tmp.as_file().sync_all();
+                let _ = tmp.persist(Self::path(state_dir));
+            }
+        }
     }
 }
 
@@ -326,6 +411,15 @@ pub(crate) struct TransformReloader {
     storage_path: Option<PathBuf>,
     state_dir: PathBuf,
     last_stamp: Option<(Option<SystemTime>, u64, String)>,
+}
+
+/// Uncommitted reload candidate returned by [`TransformReloader::prepare_reload`].
+/// Neither `last_stamp` nor `policy.reload` is touched until the driver
+/// validates and commits the candidate via [`TransformReloader::confirm_reload`].
+pub(crate) struct PreparedReload {
+    pub(crate) config: crate::remote_store::Config,
+    stamp: (Option<SystemTime>, u64, String),
+    marker_bytes: Option<Vec<u8>>,
 }
 
 impl TransformReloader {
@@ -355,14 +449,16 @@ impl TransformReloader {
         Some((meta.modified().ok(), meta.len(), digest))
     }
 
-    /// Consume `policy.reload` if present and return `Ok(Some(config))` when the
-    /// storage JSON changed since the last observed stamp.
-    pub(crate) fn reload_if_changed(&mut self) -> Result<Option<crate::remote_store::Config>> {
+    /// Phase 1 (read-only): inspect `policy.reload` and the storage config and
+    /// return a candidate without advancing `last_stamp` or removing the marker.
+    /// If the file content matches `last_stamp`, consumes the redundant marker.
+    pub(crate) fn prepare_reload(&self) -> Result<Option<PreparedReload>> {
         let Some(path) = self.storage_path.clone() else {
             return Ok(None);
         };
         let marker = self.state_dir.join(POLICY_RELOAD_FILE);
-        let signaled = marker.is_file();
+        let marker_bytes = fs::read(&marker).ok();
+        let signaled = marker_bytes.is_some();
         let Some(next_stamp) = Self::read_stamp(&path) else {
             return Ok(None);
         };
@@ -371,27 +467,194 @@ impl TransformReloader {
         }
         let changed = self.last_stamp.as_ref().is_none_or(|old| old.2 != next_stamp.2);
         if !changed {
-            if signaled {
-                let _ = fs::remove_file(&marker);
+            if let Some(ref observed) = marker_bytes {
+                if fs::read(&marker).ok().as_ref() == Some(observed) {
+                    let _ = fs::remove_file(&marker);
+                }
             }
             return Ok(None);
         }
-        let cfg = crate::remote_store::Config::read_or_recover(&path, Some(&self.state_dir))
+        let config = crate::remote_store::Config::read_or_recover(&path, Some(&self.state_dir))
             .with_context(|| format!("reload storage config {}", path.display()))?;
-        self.last_stamp = Some(next_stamp);
-        if signaled {
-            let _ = fs::remove_file(&marker);
+        Ok(Some(PreparedReload {
+            config,
+            stamp: next_stamp,
+            marker_bytes,
+        }))
+    }
+
+    /// Phase 2 (commit): record the accepted stamp and remove `policy.reload`
+    /// only if its contents still match the bytes observed in `prepare_reload`
+    /// (preserving any newer concurrent reload signal).
+    pub(crate) fn confirm_reload(&mut self, prepared: PreparedReload) {
+        self.last_stamp = Some(prepared.stamp);
+        if let Some(observed) = prepared.marker_bytes {
+            let marker = self.state_dir.join(POLICY_RELOAD_FILE);
+            if fs::read(&marker).ok().as_ref() == Some(&observed) {
+                let _ = fs::remove_file(&marker);
+            }
         }
+    }
+
+    /// Convenience wrapper for callers that unconditionally accept any valid config.
+    #[allow(dead_code)]
+    pub(crate) fn reload_if_changed(&mut self) -> Result<Option<crate::remote_store::Config>> {
+        let Some(prepared) = self.prepare_reload()? else {
+            return Ok(None);
+        };
+        let cfg = prepared.config.clone();
+        self.confirm_reload(prepared);
         Ok(Some(cfg))
     }
 }
 
-/// Bitmask for Explorer preprocessor badges (`#241..#245` / custom IDs `9011..=9015`).
+/// Bitmask for Explorer preprocessor badges (`#241..#246` / custom IDs `9011..=9016`).
 pub(crate) const BADGE_CRYPT: u32 = 1;
 pub(crate) const BADGE_COMPRESS: u32 = 2;
 pub(crate) const BADGE_PACK: u32 = 4;
 pub(crate) const BADGE_PREVIEW: u32 = 8;
 pub(crate) const BADGE_SPLIT: u32 = 16;
+pub(crate) const BADGE_DECRYPT_ERROR: u32 = 32;
+pub(crate) const BADGE_ALL_MASK: u32 = 63;
+
+/// Classification of decryption failures reported uniformly across storage drivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecryptFailureKind {
+    MissingKey,
+    WrongKey,
+}
+
+impl DecryptFailureKind {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::MissingKey => "missing-key",
+            Self::WrongKey => "wrong-key",
+        }
+    }
+}
+
+/// Inspect a full error chain to distinguish missing/wrong decryption keys from
+/// unrelated network, permission, or I/O errors.
+pub(crate) fn classify_decrypt_failure(err: &anyhow::Error) -> Option<DecryptFailureKind> {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    const MISSING_KEY_PHRASES: &[&str] = &[
+        "no crypt key is configured",
+        "requires the configured crypt key",
+        "without configured preprocessor key",
+        "requires transform_crypt_password",
+        "missing wps credential environment variable",
+        "crypt key missing",
+        "requires decryption key",
+    ];
+    if MISSING_KEY_PHRASES.iter().any(|p| text.contains(p)) {
+        return Some(DecryptFailureKind::MissingKey);
+    }
+    const WRONG_KEY_PHRASES: &[&str] = &[
+        "block authentication failed",
+        "wrong password",
+        "bad magic string",
+        "decryption failed",
+        "decrypt stored content",
+        "decrypt failed",
+    ];
+    if WRONG_KEY_PHRASES.iter().any(|p| text.contains(p)) {
+        return Some(DecryptFailureKind::WrongKey);
+    }
+    None
+}
+
+/// Return true when `bytes` begins with a complete rclone crypt header
+/// (`RCLONE\0\0` + 24-byte nonce = 32 bytes).
+pub(crate) fn is_rclone_crypt_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= wps365_sdk::transform::CRYPT_HEADER_SIZE
+        && bytes.starts_with(wps365_sdk::transform::CRYPT_MAGIC)
+}
+
+/// Probe up to the first 32 bytes of `path` using the shared IOCP/Tokio file
+/// reader to detect rclone crypt ciphertext without reading the full payload.
+pub(crate) fn file_has_rclone_crypt_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(mut reader) = cloudsync_transfer_io::file::input(&file) else {
+        return false;
+    };
+    let mut buf = [0u8; wps365_sdk::transform::CRYPT_HEADER_SIZE];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    is_rclone_crypt_magic(&buf[..filled])
+}
+
+/// Report a decrypt error uniformly across all storage drivers:
+/// - Sets `PKEY_LastSyncError` (`ERROR_DECRYPTION_FAILED`) and red crossed-out
+///   lock badge (`9016` / `#246`) when a local path exists.
+/// - Emits a `decrypt-key-required-v1` provider notice to the desktop UI;
+///   interactive toast prompts (`accessed: true`) are debounced for 15 seconds
+///   per `(rel_path, reason)` so rapid Explorer/app retries do not flood toasts.
+pub(crate) fn report_decrypt_error(
+    local_path: Option<&Path>,
+    rel_path: &str,
+    kind: DecryptFailureKind,
+    accessed_by_user: bool,
+) {
+    if let Some(p) = local_path {
+        if fs::symlink_metadata(p).is_ok() {
+            crate::cloud::shell_decrypt_error(p);
+        }
+    }
+    let should_toast = if accessed_by_user {
+        use std::sync::{Mutex, OnceLock};
+        static LAST_TOAST: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+        let cache = LAST_TOAST.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = format!("{}|{}", rel_path.to_lowercase(), kind.code());
+        let now = std::time::Instant::now();
+        let cooldown = Duration::from_secs(15);
+        match cache.lock() {
+            Ok(mut map) => {
+                if map.len() > 256 {
+                    map.retain(|_, t| now.saturating_duration_since(*t) < cooldown * 4);
+                }
+                match map.get(&key).copied() {
+                    Some(prev) if now.saturating_duration_since(prev) < cooldown => false,
+                    _ => {
+                        map.insert(key, now);
+                        true
+                    }
+                }
+            }
+            Err(_) => true,
+        }
+    } else {
+        false
+    };
+    crate::sync_protocol::emit_provider_notice(
+        "cloudsync",
+        "decrypt-key-required-v1",
+        &serde_json::json!({
+            "path": rel_path,
+            "reason": kind.code(),
+            "accessed": should_toast,
+        }),
+    );
+}
+
+/// Clear a previously reported decrypt error (red crossed-out lock badge +
+/// `PKEY_LastSyncError`) once the file can be read/decrypted again.
+pub(crate) fn clear_decrypt_error(local_path: Option<&Path>) {
+    if let Some(p) = local_path {
+        if fs::symlink_metadata(p).is_ok() {
+            crate::cloud::shell_clear_decrypt_error(p);
+        }
+    }
+}
 
 pub(crate) fn mask_from_codec(codec: Option<&str>, split: bool, pack: bool, preview: bool) -> u32 {
     let mut mask = 0u32;
@@ -440,6 +703,38 @@ pub(crate) fn mask_from_effective(
     mask
 }
 
+/// File-aware codec badge helper that suppresses `BADGE_COMPRESS` for
+/// blacklisted high-entropy extensions (matching the runtime encoder & shell menu).
+pub(crate) fn mask_from_codec_for_path(
+    relative_path: &str,
+    codec: Option<&str>,
+    split: bool,
+    pack: bool,
+    preview: bool,
+) -> u32 {
+    let mask = mask_from_codec(codec, split, pack, preview);
+    if wps365_sdk::transform::is_high_entropy_extension(relative_path) {
+        mask & !BADGE_COMPRESS
+    } else {
+        mask
+    }
+}
+
+/// File-aware variant that suppresses `BADGE_COMPRESS` for blacklisted
+/// high-entropy extensions (matching the runtime encoder & shell menu).
+pub(crate) fn mask_from_effective_for_path(
+    relative_path: &str,
+    mut eff: TransformEffectiveV2,
+    split: bool,
+    pack: bool,
+    preview: bool,
+) -> u32 {
+    if wps365_sdk::transform::is_high_entropy_extension(relative_path) {
+        eff.compress = CompressModeV2::Off;
+    }
+    mask_from_effective(eff, split, pack, preview)
+}
+
 /// Session-local cache of published Explorer preprocessor badges so steady-state
 /// passes perform zero COM calls for unchanged items.
 #[derive(Default)]
@@ -451,11 +746,20 @@ impl ExplorerBadgeCache {
     pub(crate) const MAX_ENTRIES: usize = 262_144;
 
     pub(crate) fn update(&mut self, path: &Path, mask: u32) {
-        let mask = mask & 31;
+        self.update_with(path, mask, crate::cloud::shell_processor_badges);
+    }
+
+    pub(crate) fn update_with<F>(&mut self, path: &Path, mask: u32, writer: F)
+    where
+        F: FnOnce(&Path, u32) -> Result<bool>,
+    {
+        let mask = mask & BADGE_ALL_MASK;
         if self.last.get(path).copied() == Some(mask) {
             return;
         }
-        if crate::cloud::shell_processor_badges(path, mask).is_ok() {
+        // Only cache masks that Explorer actually accepted (S_OK -> Ok(true)).
+        // S_FALSE (Ok(false)) or COM errors must remain retryable on the next pass.
+        if matches!(writer(path, mask), Ok(true)) {
             self.insert_cached(path.to_path_buf(), mask);
         }
     }
@@ -470,7 +774,7 @@ impl ExplorerBadgeCache {
                 self.last.remove(&k);
             }
         }
-        self.last.insert(path, mask & 31);
+        self.last.insert(path, mask & BADGE_ALL_MASK);
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -636,6 +940,29 @@ impl PreprocessorReconcileQueue {
         Ok(())
     }
 
+    /// Schedule immediate reconciliation of a single file (no debounce delay).
+    pub(crate) fn enqueue_file_now(state_dir: &Path, rel_path: &str) -> Result<()> {
+        let norm = rel_path.replace('\\', "/").trim_matches('/').to_owned();
+        if norm.is_empty() {
+            return Ok(());
+        }
+        Self::with_lock(state_dir, || {
+            let mut jobs = Self::load_all(state_dir).unwrap_or_default();
+            jobs.retain(|j| !(j.kind == ReconcileKind::File && j.path.eq_ignore_ascii_case(&norm)));
+            jobs.push(ReconcileJob {
+                path: norm,
+                kind: ReconcileKind::File,
+                not_before_unix: 0,
+                requested_at_unix: Self::now_nanos_tag(),
+            });
+            Self::save_all(state_dir, &jobs)?;
+            Ok(())
+        })?;
+        touch_policy_reload(state_dir);
+        let _ = fs::write(state_dir.join("sync.request"), b"reconcile");
+        Ok(())
+    }
+
     /// Immediately request reconciliation of all existing files under a directory
     /// (or `""` for the entire workspace) whose stored codec disagrees with the
     /// current effective policy.
@@ -710,7 +1037,7 @@ mod tests {
     fn dynamic_mixed_codecs_roundtrip_safely() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let plain_src = dir.path().join("plain.txt");
-        fs::write(&plain_src, b"hello plaintext world across dynamic toggle")?;
+        fs::write(&plain_src, b"hello plaintext world across dynamic toggle\n".repeat(32))?;
 
         let on_opts = BTreeMap::from([
             ("transform_compress".into(), "zstd".into()),
@@ -749,6 +1076,42 @@ mod tests {
     }
 
     #[test]
+    fn two_phase_reload_preserves_marker_until_confirmed_and_keeps_newer_signal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        fs::create_dir(&state)?;
+        let cfg_path = dir.path().join("storage.json");
+        fs::write(&cfg_path, r#"{"backend":"local","options":{"root":"a"}}"#)?;
+
+        let mut reloader = TransformReloader::new(state.clone(), Some(cfg_path.clone()));
+        assert!(reloader.prepare_reload()?.is_none());
+
+        fs::write(&cfg_path, r#"{"backend":"local","options":{"root":"b"}}"#)?;
+        let marker = state.join(POLICY_RELOAD_FILE);
+        fs::write(&marker, b"sig-1")?;
+
+        // Dropping an unconfirmed candidate must keep `policy.reload` and NOT advance stamp.
+        let rejected = reloader.prepare_reload()?.expect("candidate expected");
+        assert_eq!(rejected.config.options["root"], "b");
+        drop(rejected);
+        assert!(marker.is_file());
+
+        // Second prepare sees the same unconfirmed change and marker.
+        let accepted = reloader.prepare_reload()?.expect("candidate still pending");
+        // Simulate a newer concurrent signal arriving before confirm.
+        fs::write(&marker, b"sig-2")?;
+        reloader.confirm_reload(accepted);
+        assert_eq!(fs::read(&marker)?, b"sig-2", "newer concurrent marker must survive");
+
+        // Confirming with matching marker bytes removes it cleanly.
+        fs::write(&cfg_path, r#"{"backend":"local","options":{"root":"c"}}"#)?;
+        let accepted2 = reloader.prepare_reload()?.expect("third candidate expected");
+        reloader.confirm_reload(accepted2);
+        assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
     fn corrupt_reconcile_queue_quarantines_and_badge_cache_evicts_partially() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let qpath = dir.path().join(RECONCILE_QUEUE_FILE);
@@ -768,6 +1131,35 @@ mod tests {
         assert_eq!(reloaded[0].path, "docs/ok.txt");
         PreprocessorReconcileQueue::complete_jobs(dir.path(), &reloaded)?;
         assert!(PreprocessorReconcileQueue::due_jobs(dir.path())?.is_empty());
+
+        // ExplorerBadgeCache must NOT cache Ok(false) (S_FALSE) or errors.
+        let probe = Path::new("probe/comp-folder");
+        let mut retry_cache = ExplorerBadgeCache::default();
+        retry_cache.update_with(probe, BADGE_COMPRESS, |_, _| Ok(false));
+        assert_eq!(retry_cache.len(), 0, "S_FALSE must not poison ExplorerBadgeCache");
+        retry_cache.update_with(probe, BADGE_COMPRESS, |_, _| Err(anyhow::anyhow!("com err")));
+        assert_eq!(retry_cache.len(), 0, "COM error must not poison ExplorerBadgeCache");
+        let mut called = 0usize;
+        retry_cache.update_with(probe, BADGE_COMPRESS, |_, m| {
+            called += 1;
+            assert_eq!(m, BADGE_COMPRESS);
+            Ok(true)
+        });
+        assert_eq!(called, 1);
+        assert_eq!(retry_cache.len(), 1);
+        retry_cache.update_with(probe, BADGE_COMPRESS, |_, _| {
+            called += 1;
+            Ok(true)
+        });
+        assert_eq!(called, 1, "cached Ok(true) entry must suppress redundant COM calls");
+
+        // enqueue_file_now must schedule immediately with not_before_unix == 0.
+        PreprocessorReconcileQueue::enqueue_file_now(dir.path(), "docs/now.txt")?;
+        let now_jobs = PreprocessorReconcileQueue::due_jobs(dir.path())?;
+        assert_eq!(now_jobs.len(), 1);
+        assert_eq!(now_jobs[0].path, "docs/now.txt");
+        assert_eq!(now_jobs[0].not_before_unix, 0);
+        PreprocessorReconcileQueue::complete_jobs(dir.path(), &now_jobs)?;
 
         // ExplorerBadgeCache partial eviction keeps cache bounded without thrashing to 0.
         let mut cache = ExplorerBadgeCache::default();
@@ -810,6 +1202,123 @@ mod tests {
 
         assert_eq!(mask_from_codec(Some("zstd+crypt"), false, false, false), BADGE_CRYPT | BADGE_COMPRESS);
         assert_eq!(mask_from_codec(None, true, true, true), BADGE_SPLIT | BADGE_PACK | BADGE_PREVIEW);
+        Ok(())
+    }
+
+    #[test]
+    fn decrypt_failure_classification_magic_and_badge_mask() -> Result<()> {
+        // Missing key variants take precedence over generic decrypt messages.
+        for msg in [
+            "encrypted object detected but no crypt key is configured",
+            "encrypted file requires the configured crypt key (codec crypt)",
+            "cannot download transformed OneDrive file secret.txt (crypt) without configured preprocessor key",
+            "transform_encrypt requires transform_crypt_password",
+            "missing WPS credential environment variable CLOUDSYNC_KEY (transform_crypt_password)",
+            "encrypted WPS file a/b.bin requires decryption key",
+        ] {
+            assert_eq!(
+                classify_decrypt_failure(&anyhow::anyhow!("{msg}")),
+                Some(DecryptFailureKind::MissingKey),
+                "expected MissingKey for: {msg}"
+            );
+        }
+        // Wrong key / auth failures.
+        for msg in [
+            "rclone crypt: block authentication failed (wrong password or corrupted data)",
+            "rclone crypt: not an encrypted file - bad magic string",
+            "decrypt stored content",
+            "decryption failed",
+        ] {
+            assert_eq!(
+                classify_decrypt_failure(&anyhow::anyhow!("{msg}")),
+                Some(DecryptFailureKind::WrongKey),
+                "expected WrongKey for: {msg}"
+            );
+        }
+        // Unrelated failures must not be misclassified as decrypt errors.
+        for msg in ["HTTP 503 service unavailable", "connection reset by peer", "disk full"] {
+            assert_eq!(classify_decrypt_failure(&anyhow::anyhow!("{msg}")), None);
+        }
+
+        // Magic detection requires full 32-byte rclone crypt header.
+        assert!(!is_rclone_crypt_magic(b"RCLONE\0\0"));
+        assert!(!is_rclone_crypt_magic(&[b'R'; 32]));
+        let mut header = vec![0u8; wps365_sdk::transform::CRYPT_HEADER_SIZE];
+        header[..8].copy_from_slice(b"RCLONE\0\0");
+        assert!(is_rclone_crypt_magic(&header));
+        header.extend_from_slice(&[1u8; 20]);
+        assert!(is_rclone_crypt_magic(&header));
+
+        let dir = tempfile::tempdir()?;
+        let enc_path = dir.path().join("enc.bin");
+        let plain_path = dir.path().join("plain.txt");
+        let short_path = dir.path().join("short.bin");
+        fs::write(&enc_path, &header)?;
+        fs::write(&plain_path, b"hello ordinary plaintext file content here!")?;
+        fs::write(&short_path, b"RCLONE\0\0")?;
+        assert!(file_has_rclone_crypt_magic(&enc_path));
+        assert!(!file_has_rclone_crypt_magic(&plain_path));
+        assert!(!file_has_rclone_crypt_magic(&short_path));
+
+        // Badge bit 32 (BADGE_DECRYPT_ERROR) must survive ExplorerBadgeCache masking.
+        assert_eq!(BADGE_DECRYPT_ERROR, 32);
+        assert_eq!(BADGE_ALL_MASK, 63);
+        let mut cache = ExplorerBadgeCache::default();
+        let probe = Path::new("probe/locked-file");
+        cache.update_with(probe, BADGE_CRYPT | BADGE_DECRYPT_ERROR, |_, m| {
+            assert_eq!(m, BADGE_CRYPT | BADGE_DECRYPT_ERROR);
+            Ok(true)
+        });
+        assert_eq!(cache.get_cached(probe), Some(BADGE_CRYPT | BADGE_DECRYPT_ERROR));
+        Ok(())
+    }
+
+    #[test]
+    fn high_entropy_extensions_match_cpp_header_and_badges_skip_compressed() -> Result<()> {
+        let header_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("windows")
+            .join("incompressible_extensions.h");
+        let cpp = fs::read_to_string(&header_path)?;
+        let start = cpp.find("kHighEntropyExtensions = {{").expect("array start");
+        let end = cpp[start..].find("}};").expect("array end") + start;
+        let body = &cpp[start..end];
+        let mut cpp_list = Vec::new();
+        let mut chars = body.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                let mut s = String::new();
+                for inner in chars.by_ref() {
+                    if inner == '"' { break; }
+                    s.push(inner);
+                }
+                cpp_list.push(s);
+            }
+        }
+        let rs_list: Vec<String> = wps365_sdk::transform::HIGH_ENTROPY_EXTENSIONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        assert_eq!(cpp_list, rs_list, "Rust and C++ high-entropy extension lists MUST match 100%");
+
+        let eff = TransformEffectiveV2 { encrypt: true, compress: CompressModeV2::Zstd };
+        assert_eq!(
+            mask_from_effective_for_path("media/clip.mp4", eff, false, false, false),
+            BADGE_CRYPT
+        );
+        assert_eq!(
+            mask_from_effective_for_path("docs/notes.txt", eff, false, false, false),
+            BADGE_CRYPT | BADGE_COMPRESS
+        );
+
+        let opts = BTreeMap::from([
+            ("transform_compress".into(), "zstd".into()),
+            ("transform_encrypt".into(), "false".into()),
+        ]);
+        let tx = WorkspaceTransforms::from_config(&opts, &BTreeMap::new())?.unwrap();
+        assert_eq!(tx.codec_tag_for_path("photo/a.JPG")?, "plain");
+        assert!(!tx.active_for_path("photo/a.JPG")?);
+        assert_eq!(tx.codec_tag_for_path("logs/a.log")?, "zstd");
+        assert!(tx.active_for_path("logs/a.log")?);
         Ok(())
     }
 }

@@ -167,5 +167,5 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 - [ ] 未提交任何个人凭据、Cookie、Token、私钥或测试账号信息。
 - [ ] 若支持大文件分块，已验证自定义分片大小（`4 MiB` 正整数倍）与触发阈值校验在 Rust / IPC / Desktop UI 一致。
 - [ ] 若接入 `cloudsync serve`，已验证透明前处理器（压缩/加密/分块/打包）与分享/流式 ZIP 端到端正常且无敏感信息泄露。
-- [ ] `RUSTFLAGS='--cfg reqwest_unstable' cargo build --release --features webdav-http3` 与 `cargo test`（含 `CLOUDSYNC_USN_ACCESS=off` 隔离用例）通过。
+- [ ] 从仓库根目录执行 `cargo build --release --features webdav-http3` 与 `cargo test`（含 `CLOUDSYNC_USN_ACCESS=off` 隔离用例），保留[目标编译参数](CPU-ACCELERATION-ZH.md)。
 - [ ] CMake Release 构建通过，`CloudSyncIpcTest`、`CloudSyncShellTest`、`CloudSyncThumbnailTest`、`shared_infra_test` 及 `tests/windows-machine-installer-smoke.ps1 -SelfTest` 全部通过。

@@ -115,9 +115,9 @@ Button conflictDecisionKeepLocalBtn{nullptr};
 Button conflictDecisionKeepCloudBtn{nullptr};
 Button conflictDecisionCopyOutBtn{nullptr};
 Button conflictDecisionOnlineRecycleBtn{nullptr};
-ScrollViewer conflictDecisionPrimaryScroll{nullptr};
-ScrollViewer conflictDecisionInspectScroll{nullptr};
-ScrollViewer conflictDecisionSecondaryScroll{nullptr};
+Grid conflictDecisionPrimaryRow{nullptr};
+Grid conflictDecisionInspectRow{nullptr};
+Grid conflictDecisionSecondaryRow{nullptr};
 ListView conflictDecisionResultList{nullptr};
 
 std::wstring conflict_decision_tr(std::wstring_view en, std::wstring_view zh) const {
@@ -1432,6 +1432,73 @@ void conflict_decision_render_wps_settle_rows(
     conflict_decision_populate_result_rows(rows);
 }
 
+void conflict_decision_layout_action_grid(
+    Grid const& grid,
+    std::vector<Button> const& candidates,
+    double availableWidth) {
+    if (!grid) return;
+    std::vector<Button> visible;
+    visible.reserve(candidates.size());
+    for (auto const& btn : candidates) {
+        if (btn && btn.Visibility() == Visibility::Visible) visible.push_back(btn);
+    }
+    if (visible.empty()) {
+        grid.Visibility(Visibility::Collapsed);
+        return;
+    }
+    grid.Visibility(Visibility::Visible);
+    unsigned cols = 1;
+    if (availableWidth >= 300.0) cols = 2;
+    if (availableWidth >= 520.0) cols = 3;
+    cols = (std::min)(cols, static_cast<unsigned>(visible.size()));
+    const unsigned rows = static_cast<unsigned>((visible.size() + cols - 1) / cols);
+    if (grid.ColumnDefinitions().Size() != cols || grid.RowDefinitions().Size() != rows) {
+        grid.ColumnDefinitions().Clear();
+        grid.RowDefinitions().Clear();
+        for (unsigned c = 0; c < cols; ++c) col_def(grid, GridUnitType::Auto);
+        for (unsigned r = 0; r < rows; ++r) row_def(grid, GridUnitType::Auto);
+    }
+    for (unsigned i = 0; i < visible.size(); ++i) {
+        visible[i].HorizontalAlignment(HorizontalAlignment::Left);
+        visible[i].MaxWidth((std::max)(180.0, availableWidth - 8.0));
+        Grid::SetRow(visible[i], i / cols);
+        Grid::SetColumn(visible[i], i % cols);
+    }
+}
+
+void conflict_decision_layout_action_grids() {
+    if (!conflictDecisionCard) return;
+    const double avail = conflictDecisionCard.ActualWidth() > 100.0
+        ? conflictDecisionCard.ActualWidth() - 48.0
+        : 540.0;
+    conflict_decision_layout_action_grid(
+        conflictDecisionPrimaryRow,
+        {conflictDecisionWpsClearPendingBtn,
+         conflictDecisionWpsSettleBtn,
+         conflictDecisionWpsInspectBtn,
+         conflictDecisionKeepLocalBtn,
+         conflictDecisionKeepCloudBtn,
+         conflictDecisionDisconnectBtn,
+         conflictDecisionOpenFolderBtn},
+        avail);
+    conflict_decision_layout_action_grid(
+        conflictDecisionInspectRow,
+        {conflictDecisionOpenOriginalBtn,
+         conflictDecisionOpenConflictCopyBtn,
+         conflictDecisionOpenWorkArchiveBtn,
+         conflictDecisionCopyOutBtn},
+        avail);
+    conflict_decision_layout_action_grid(
+        conflictDecisionSecondaryRow,
+        {conflictDecisionHistoryBtn,
+         conflictDecisionRecheckBtn,
+         conflictDecisionOnlineRecycleBtn,
+         conflictDecisionActivityBtn,
+         conflictDecisionSettingsBtn,
+         conflictDecisionCopyResultBtn},
+        avail);
+}
+
 void conflict_decision_apply_button_visibility_and_state() {
     if (!conflictDecisionCard) return;
     const auto& r = conflictDecisionRoute;
@@ -1446,6 +1513,7 @@ void conflict_decision_apply_button_visibility_and_state() {
         (currentSyncIssue==sync_recovery::Issue::Upload||currentSyncIssue==sync_recovery::Issue::UploadMetadata);
     const bool liveReview=child&&(can_review_files()||can_decide_missing());
     conflictDecisionCard.Visibility(r.panel_visible&&!liveUpload&&!liveReview ? Visibility::Visible : Visibility::Collapsed);
+    refresh_sync_page_now_accent();
     if (conflictDecisionProgress) {
         conflictDecisionProgress.IsActive(anyBusy);
         conflictDecisionProgress.Visibility(anyBusy ? Visibility::Visible : Visibility::Collapsed);
@@ -1478,6 +1546,10 @@ void conflict_decision_apply_button_visibility_and_state() {
     const bool isConflict = (r.situation == conflict_pending_decision_route::SituationKind::ordinary_conflict);
     const bool isWpsReconcile =
         (r.situation == conflict_pending_decision_route::SituationKind::wps_reconcile_pending);
+    const bool wpsUploadOnly = isWpsReconcile &&
+        conflictDecisionWpsPendingChecked && conflictDecisionWpsPendingReadable &&
+        !conflictDecisionWpsPendingHasLocalReplace && conflictDecisionWpsPendingHasClearable;
+    const bool showWpsLocalReplace = isWpsReconcile && !wpsUploadOnly;
     const bool isCloudDecision =
         r.situation == conflict_pending_decision_route::SituationKind::google_drive_conflict_pending ||
         r.situation == conflict_pending_decision_route::SituationKind::onedrive_conflict_pending;
@@ -1486,13 +1558,23 @@ void conflict_decision_apply_button_visibility_and_state() {
         r.situation == conflict_pending_decision_route::SituationKind::direct_webdav_move_hold ||
         r.situation == conflict_pending_decision_route::SituationKind::direct_sftp_identity_hold;
 
+    if (conflictDecisionInfoBar && wpsUploadOnly) {
+        conflictDecisionInfoBar.Title(hstring(conflict_decision_tr(
+            L"WPS unconfirmed records need review",
+            L"WPS 未确认记录需要核对")));
+        conflictDecisionInfoBar.Message(hstring(conflict_decision_tr(
+            L"Detected unconfirmed upload or rename records. Local files, cloud files and confirmed baselines are preserved; clearing these records resumes synchronization automatically.",
+            L"检测到未确认的上传或重命名记录。本地文件、云端文件与已确认基线均已保留；确认清理后将自动恢复同步。")));
+        conflictDecisionInfoBar.Severity(InfoBarSeverity::Warning);
+    }
+
     setBtn(conflictDecisionOpenFolderBtn, r.allow_open_local_folder, idle && r.allow_open_local_folder);
     setBtn(conflictDecisionHistoryBtn, isConflict, idle && r.allow_view_restore_history);
     setBtn(conflictDecisionRecheckBtn, isConflict || isCloudDecision, (isCloudDecision ? cloudIdle : idle) && r.allow_readonly_recheck);
-    setBtn(conflictDecisionWpsInspectBtn, isWpsReconcile, idle && r.allow_wps_inspect);
+    setBtn(conflictDecisionWpsInspectBtn, showWpsLocalReplace, idle && r.allow_wps_inspect);
     setBtn(conflictDecisionWpsClearPendingBtn, isWpsReconcile && conflictDecisionWpsPendingHasClearable, idle && conflictDecisionWpsPendingHasClearable);
-    setBtn(conflictDecisionWpsSettleBtn, isWpsReconcile, idle && r.allow_wps_explicit_settle);
-    setBtn(conflictDecisionDisconnectBtn, r.allow_disconnect_normal, idle && r.allow_disconnect_normal);
+    setBtn(conflictDecisionWpsSettleBtn, showWpsLocalReplace && r.allow_wps_explicit_settle, idle && r.allow_wps_explicit_settle);
+    setBtn(conflictDecisionDisconnectBtn, r.allow_disconnect_normal && !wpsUploadOnly, idle && r.allow_disconnect_normal && !wpsUploadOnly);
     setBtn(conflictDecisionActivityBtn, isHold || isWpsReconcile || isConflict || isCloudDecision, idle && r.allow_open_activity_details);
     setBtn(conflictDecisionSettingsBtn, r.allow_open_connection_settings, idle && r.allow_open_connection_settings);
 
@@ -1507,8 +1589,10 @@ void conflict_decision_apply_button_visibility_and_state() {
 
     // Single Accent button invariant across all visible situations.
     setAccent(conflictDecisionKeepLocalBtn, isCloudDecision);
-    setAccent(conflictDecisionWpsClearPendingBtn, false);
-    setAccent(conflictDecisionWpsInspectBtn, isWpsReconcile && r.allow_wps_inspect);
+    setAccent(conflictDecisionWpsClearPendingBtn, wpsUploadOnly);
+    setAccent(conflictDecisionWpsSettleBtn, showWpsLocalReplace && r.allow_wps_explicit_settle);
+    setAccent(conflictDecisionWpsInspectBtn, showWpsLocalReplace && r.allow_wps_inspect && !r.allow_wps_explicit_settle);
+    setAccent(conflictDecisionDisconnectBtn, showWpsLocalReplace && !r.allow_wps_inspect && !r.allow_wps_explicit_settle && r.requires_stop_before_wps_inspect && r.allow_disconnect_normal);
     setAccent(conflictDecisionOpenFolderBtn, !isCloudDecision && !isWpsReconcile && r.allow_open_local_folder);
 
     if (conflictDecisionOnlineRecycleBtn && isCloudDecision) {
@@ -1534,21 +1618,7 @@ void conflict_decision_apply_button_visibility_and_state() {
         conflictDecisionCopyResultBtn.IsEnabled(idle && hasSummary);
     }
 
-    if (conflictDecisionPrimaryScroll) {
-        const bool anyPrimary =
-            r.allow_open_local_folder || isWpsReconcile || isCloudDecision || r.allow_disconnect_normal;
-        conflictDecisionPrimaryScroll.Visibility(anyPrimary ? Visibility::Visible : Visibility::Collapsed);
-    }
-    if (conflictDecisionInspectScroll) {
-        conflictDecisionInspectScroll.Visibility(isCloudDecision ? Visibility::Visible : Visibility::Collapsed);
-    }
-    if (conflictDecisionSecondaryScroll) {
-        const bool hasSummary = !conflictDecisionCopyableSummary.empty();
-        const bool anySecondary =
-            isConflict || isCloudDecision || isHold || isWpsReconcile ||
-            r.allow_open_connection_settings || hasSummary;
-        conflictDecisionSecondaryScroll.Visibility(anySecondary ? Visibility::Visible : Visibility::Collapsed);
-    }
+    conflict_decision_layout_action_grids();
 
     if (conflictDecisionStatusText) {
         std::wstring statusMsg;
@@ -1589,6 +1659,10 @@ void conflict_decision_apply_button_visibility_and_state() {
                     L" (Showing first bounded batch; open the folder to inspect additional files.)",
                     L"（仅展示有界扫描的首批条目，更多文件请直接打开目录查看。）");
             }
+        } else if (wpsUploadOnly) {
+            statusMsg = conflict_decision_tr(
+                L"After you click \"Review & clear records…\" and confirm, CloudSync automatically disconnects, clears the stuck records, and restarts synchronization.",
+                L"点击「核对并清理记录…」并在确认后，CloudSync 会自动断开当前会话、清理卡住的记录并重新开始同步。");
         } else if (isWpsReconcile && r.requires_stop_before_wps_inspect) {
             statusMsg = conflict_decision_tr(
                 L"Workspace is currently running. Disconnect first so the index is cold before running read-only WPS inspection.",
@@ -1609,6 +1683,7 @@ void conflict_decision_apply_button_visibility_and_state() {
         conflictDecisionStatusText.Text(hstring(statusMsg));
         conflictDecisionStatusText.Visibility(statusMsg.empty() ? Visibility::Collapsed : Visibility::Visible);
     }
+    refresh_sync_page_now_accent();
 }
 
 void conflict_decision_sync_from_app(bool forceCloudRescan = false) {
@@ -1617,6 +1692,7 @@ void conflict_decision_sync_from_app(bool forceCloudRescan = false) {
     if (panelStatusState == state_conflict && !conflictDecisionBusy &&
         (can_review_files() || can_decide_missing())) {
         if (conflictDecisionCard) conflictDecisionCard.Visibility(Visibility::Collapsed);
+        refresh_sync_page_now_accent();
         return;
     }
     auto [resolvedRoot, resolvedState] = conflict_decision_resolve_workspace_paths();
@@ -2568,29 +2644,21 @@ UIElement conflict_decision_build_card() {
         conflictDecisionProviderNoteText, L"ConflictDecisionProviderNoteText");
     body.Children().Append(conflictDecisionProviderNoteText);
 
-    // Split actions into compact primary decision, cloud inspection, and secondary utility rows
-    // (single Accent button visible per state; avoids 1,000px horizontal overflow).
-    auto makeRowScroll = [](StackPanel const& row) {
-        ScrollViewer sv;
-        sv.HorizontalScrollMode(ScrollMode::Auto);
-        sv.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
-        sv.VerticalScrollMode(ScrollMode::Disabled);
-        sv.VerticalScrollBarVisibility(ScrollBarVisibility::Disabled);
-        sv.Content(row);
-        return sv;
+    // Split actions into responsive multi-row wrapping grids (zero horizontal scrollbars or clipping).
+    auto makeActionGrid = []() {
+        Grid g;
+        g.ColumnSpacing(8);
+        g.RowSpacing(8);
+        g.HorizontalAlignment(HorizontalAlignment::Stretch);
+        return g;
     };
 
-    StackPanel primaryActionsRow;
-    primaryActionsRow.Orientation(Orientation::Horizontal);
-    primaryActionsRow.Spacing(8);
-
-    StackPanel inspectActionsRow;
-    inspectActionsRow.Orientation(Orientation::Horizontal);
-    inspectActionsRow.Spacing(8);
-
-    StackPanel secondaryActionsRow;
-    secondaryActionsRow.Orientation(Orientation::Horizontal);
-    secondaryActionsRow.Spacing(8);
+    conflictDecisionPrimaryRow = makeActionGrid();
+    conflictDecisionInspectRow = makeActionGrid();
+    conflictDecisionSecondaryRow = makeActionGrid();
+    auto& primaryActionsRow = conflictDecisionPrimaryRow;
+    auto& inspectActionsRow = conflictDecisionInspectRow;
+    auto& secondaryActionsRow = conflictDecisionSecondaryRow;
 
     conflictDecisionOpenFolderBtn = button(hstring(conflict_decision_tr(
         L"Open local sync folder", L"打开本地同步目录")));
@@ -2615,7 +2683,7 @@ UIElement conflict_decision_build_card() {
     primaryActionsRow.Children().Append(conflictDecisionWpsInspectBtn);
 
     conflictDecisionWpsClearPendingBtn = button(hstring(conflict_decision_tr(
-        L"Review and clear workspace records…", L"核对并清理工作区未确认记录…")));
+        L"Review & clear records…", L"核对并清理记录…")));
     conflictDecisionWpsClearPendingBtn.Visibility(Visibility::Collapsed);
     Automation::AutomationProperties::SetAutomationId(
         conflictDecisionWpsClearPendingBtn, L"ConflictDecisionWpsClearPendingBtn");
@@ -2817,12 +2885,9 @@ UIElement conflict_decision_build_card() {
     });
     secondaryActionsRow.Children().Append(conflictDecisionCopyResultBtn);
 
-    conflictDecisionPrimaryScroll = makeRowScroll(primaryActionsRow);
-    conflictDecisionInspectScroll = makeRowScroll(inspectActionsRow);
-    conflictDecisionSecondaryScroll = makeRowScroll(secondaryActionsRow);
-    body.Children().Append(conflictDecisionPrimaryScroll);
-    body.Children().Append(conflictDecisionInspectScroll);
-    body.Children().Append(conflictDecisionSecondaryScroll);
+    body.Children().Append(conflictDecisionPrimaryRow);
+    body.Children().Append(conflictDecisionInspectRow);
+    body.Children().Append(conflictDecisionSecondaryRow);
 
     conflictDecisionResultList = ListView();
     conflictDecisionResultList.SelectionMode(ListViewSelectionMode::Single);
@@ -2863,8 +2928,14 @@ UIElement conflict_decision_build_card() {
         conflictDecisionCard, L"ConflictDecisionCard");
     conflictDecisionCard.ActualThemeChanged([weak = get_weak()](FrameworkElement const&, auto&&) {
         if (auto self = weak.get(); self && !self->quitting && !self->rebuilding &&
-            self->conflictDecisionWpsSettleBtn) {
+            self->conflictDecisionWpsSettleBtn &&
+            self->conflictDecisionWpsSettleBtn.Style() == nullptr) {
             apply_danger_button(self->conflictDecisionWpsSettleBtn, self->settings_theme());
+        }
+    });
+    conflictDecisionCard.SizeChanged([weak = get_weak()](auto&&, auto&&) {
+        if (auto self = weak.get(); self && !self->quitting && !self->rebuilding) {
+            self->conflict_decision_layout_action_grids();
         }
     });
 

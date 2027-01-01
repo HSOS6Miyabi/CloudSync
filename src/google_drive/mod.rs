@@ -395,6 +395,8 @@ impl Drive {
         let mut review = crate::sync_decision::Review::default();
         let mut auto_repair = crate::sync_autorepair::AutoRepair::new("google-drive", w.state.clone());
         let mut backoff = crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
+        let mut pending_audit = crate::cloud::PendingAuditScheduler::new();
+        let mut audit_startup_done = false;
         let mut paused = false;
         let mut token = None;
         let mut last_error = false;
@@ -424,7 +426,8 @@ impl Drive {
                 }
                 sync_protocol::emit_sync_start();
                 if !once { review.begin(&w.root,&w.state,observer.as_ref()); }
-                if let Ok(Some(cfg)) = reloader.reload_if_changed() {
+                if let Ok(Some(prepared)) = reloader.prepare_reload() {
+                    let cfg = &prepared.config;
                     match crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                         Ok(next) => {
                             let ok = (|| -> bool {
@@ -436,7 +439,7 @@ impl Drive {
                                 let new_fp = next.as_ref().and_then(|t| t.crypt_key_fingerprint());
                                 old_fp.is_none() || new_fp == old_fp
                             })();
-                            if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); badges_dirty = true; eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
+                            if ok { transforms = next.map(std::sync::Arc::new); badges.clear(); badges_dirty = true; reloader.confirm_reload(prepared); eprintln!("Google Drive transparent preprocessor policy hot-reloaded."); }
                             else { eprintln!("Google Drive transform reload skipped: cannot change encryption key while encrypted files exist."); }
                         }
                         Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
@@ -471,7 +474,8 @@ impl Drive {
                                             let _ = crate::sync_autorepair::auto_repair_storage_config(path, Some(&w.state), &mut cfg);
                                         }
                                     }
-                                    if let Ok(Some(cfg)) = reloader.reload_if_changed() {
+                                    if let Ok(Some(prepared)) = reloader.prepare_reload() {
+                                        let cfg = &prepared.config;
                                         if let Ok(next) = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                                             let ok = (|| -> bool {
                                                 let Ok(idx) = index::Index::open(&w, &scope, &account) else { return true; };
@@ -486,6 +490,7 @@ impl Drive {
                                                 transforms = next.map(std::sync::Arc::new);
                                                 badges.clear();
                                                 badges_dirty = true;
+                                                reloader.confirm_reload(prepared);
                                             }
                                         }
                                     }
@@ -521,12 +526,15 @@ impl Drive {
                             if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
                                 if let Ok(base) = idx.load() {
                                     for (p, rec) in &base {
-                                        if rules.excludes(p) { continue; }
                                         if let Ok(full) = w.path(p) {
+                                            if rules.excludes(p) {
+                                                badges.update(&full, 0);
+                                                continue;
+                                            }
                                             let mask = if rec.local.kind == "dir" {
                                                 transforms.as_deref().and_then(|t| t.policy().resolve_directory(p).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0)
                                             } else {
-                                                crate::storage_transforms::mask_from_codec(rec.stored_codec.as_deref(), false, false, false)
+                                                crate::storage_transforms::mask_from_codec_for_path(p, rec.stored_codec.as_deref(), false, false, false)
                                             };
                                             badges.update(&full, mask);
                                         }
@@ -536,6 +544,21 @@ impl Drive {
                             }
                         }
                         sync_protocol::emit_sync_ok();
+                        #[cfg(windows)]
+                        if !audit_startup_done && crate::cloud::owned_root(&w.root).unwrap_or(false) {
+                            audit_startup_done = true;
+                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
+                                if let Ok(base) = idx.load() {
+                                    let _ = crate::cloud::audit_pending_generic(
+                                        "google-drive", &w.root, &rules, &mut pending_audit, true,
+                                        |rel| base.get(rel).filter(|r| r.local.kind == "file").map(|r| r.local.clone()),
+                                        |rel| base.get(rel).map(|r| crate::storage_transforms::mask_from_codec_for_path(rel, r.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                                        |rel| transforms.as_deref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                                        crate::cloud::settle_synced_directory_now,
+                                    );
+                                }
+                            }
+                        }
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {
@@ -567,6 +590,20 @@ impl Drive {
             {
                 if controls.pause_active()? != paused {
                     break;
+                }
+                #[cfg(windows)]
+                if !paused && !last_error && pending_audit.should_run(Instant::now()) && crate::cloud::owned_root(&w.root).unwrap_or(false) {
+                    if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
+                        if let Ok(base) = idx.load() {
+                            if crate::cloud::audit_pending_generic(
+                                "google-drive", &w.root, &rules, &mut pending_audit, false,
+                                |rel| base.get(rel).filter(|r| r.local.kind == "file").map(|r| r.local.clone()),
+                                |rel| base.get(rel).map(|r| crate::storage_transforms::mask_from_codec_for_path(rel, r.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                                |rel| transforms.as_deref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                                crate::cloud::settle_synced_directory_now,
+                            ).needs_resync { break; }
+                        }
+                    }
                 }
                 if !paused && Instant::now() >= poll {
                     if let Some(previous) = token.take() {

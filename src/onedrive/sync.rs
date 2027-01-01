@@ -123,25 +123,149 @@ fn non_plain_codec(recorded_codec: Option<&str>) -> bool {
     recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain")
 }
 
+struct SelfDescribingGuardWriter<'a, W> {
+    inner: &'a mut W,
+    work: &'a Path,
+    prefix: Vec<u8>,
+    spill: Option<tempfile::NamedTempFile>,
+    spill_writer: Option<cloudsync_transfer_io::file::Writer>,
+    checked: bool,
+    local_path: Option<&'a Path>,
+    rel_path: &'a str,
+}
+
+impl<'a, W: std::io::Write> SelfDescribingGuardWriter<'a, W> {
+    fn new(inner: &'a mut W, work: &'a Path, local_path: Option<&'a Path>, rel_path: &'a str) -> Self {
+        Self {
+            inner,
+            work,
+            prefix: Vec::with_capacity(wps365_sdk::transform::CRYPT_HEADER_SIZE),
+            spill: None,
+            spill_writer: None,
+            checked: false,
+            local_path,
+            rel_path,
+        }
+    }
+
+    fn finish(mut self) -> Result<(Option<String>, Option<u64>)> {
+        use std::io::Write;
+        if let Some(mut sw) = self.spill_writer.take() {
+            sw.flush()?;
+            drop(sw);
+            let wire_tmp = self.spill.take().expect("spill file present");
+            let wire_size = wire_tmp.as_file().metadata()?.len();
+            let dec_tmp = tempfile::NamedTempFile::new_in(self.work)?;
+            let (_, detected) = crate::storage_transforms::decode_any_file(
+                None,
+                self.rel_path,
+                None,
+                wire_tmp.path(),
+                dec_tmp.path(),
+            )?;
+            copy_via_iocp(dec_tmp.as_file(), self.inner)?;
+            return if detected != "plain" {
+                Ok((Some(detected.to_string()), Some(wire_size)))
+            } else {
+                Ok((None, None))
+            };
+        }
+        if !self.checked && !self.prefix.is_empty() {
+            self.inner.write_all(&self.prefix)?;
+            self.prefix.clear();
+            self.checked = true;
+        }
+        Ok((None, None))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for SelfDescribingGuardWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(sw) = self.spill_writer.as_mut() {
+            return sw.write(buf);
+        }
+        if self.checked {
+            return self.inner.write(buf);
+        }
+        let header_len = wps365_sdk::transform::CRYPT_HEADER_SIZE;
+        let need = header_len.saturating_sub(self.prefix.len());
+        let take = buf.len().min(need);
+        self.prefix.extend_from_slice(&buf[..take]);
+        if self.prefix.len() < header_len {
+            return Ok(buf.len());
+        }
+        self.checked = true;
+        match wps365_sdk::transform::probe_self_describing_header(&self.prefix) {
+            wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
+                crate::storage_transforms::report_decrypt_error(
+                    self.local_path,
+                    self.rel_path,
+                    crate::storage_transforms::DecryptFailureKind::MissingKey,
+                    false,
+                );
+                return Err(std::io::Error::other(format!(
+                    "encrypted OneDrive file {} requires decryption key",
+                    self.rel_path
+                )));
+            }
+            wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
+                let tmp = tempfile::NamedTempFile::new_in(self.work)?;
+                let mut sw = cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?;
+                sw.write_all(&self.prefix)?;
+                self.prefix.clear();
+                if take < buf.len() {
+                    sw.write_all(&buf[take..])?;
+                }
+                self.spill = Some(tmp);
+                self.spill_writer = Some(sw);
+                return Ok(buf.len());
+            }
+            wps365_sdk::transform::SelfDescribingKind::Plain => {
+                self.inner.write_all(&self.prefix)?;
+                self.prefix.clear();
+                if take < buf.len() {
+                    self.inner.write_all(&buf[take..])?;
+                }
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(sw) = self.spill_writer.as_mut() {
+            return sw.flush();
+        }
+        self.inner.flush()
+    }
+}
+
 fn download_decoded_to_writer(
     drive: &Drive,
     work: &Path,
     transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
     recorded_codec: Option<&str>,
+    local_path: Option<&Path>,
     path: &str,
     item: &Item,
     out: &mut impl std::io::Write,
 ) -> Result<(Option<String>, Option<u64>)> {
     if transforms.is_none() && !non_plain_codec(recorded_codec) {
-        drive.download(item, 0, item.size, out)?;
-        return Ok((None, None));
+        let mut guard = SelfDescribingGuardWriter::new(out, work, local_path, path);
+        drive.download(item, 0, item.size, &mut guard)?;
+        return guard.finish();
     }
-    let tx = transforms.with_context(|| {
-        format!(
+    let Some(tx) = transforms else {
+        crate::storage_transforms::report_decrypt_error(
+            local_path,
+            path,
+            crate::storage_transforms::DecryptFailureKind::MissingKey,
+            false,
+        );
+        anyhow::bail!(
             "cannot download transformed OneDrive file {path} ({}) without configured preprocessor key",
             recorded_codec.unwrap_or("unknown")
-        )
-    })?;
+        );
+    };
     let wire_tmp = tempfile::NamedTempFile::new_in(work)?;
     {
         let mut wire_writer = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
@@ -150,7 +274,15 @@ fn download_decoded_to_writer(
         wire_writer.flush()?;
     }
     let dec_tmp = tempfile::NamedTempFile::new_in(work)?;
-    let (_, detected) = tx.decode_to_file(path, recorded_codec, wire_tmp.path(), dec_tmp.path())?;
+    let (_, detected) = match tx.decode_to_file(path, recorded_codec, wire_tmp.path(), dec_tmp.path()) {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                crate::storage_transforms::report_decrypt_error(local_path, path, kind, false);
+            }
+            return Err(err);
+        }
+    };
     copy_via_iocp(dec_tmp.as_file(), out)?;
     if detected != "plain" {
         Ok((Some(detected.to_string()), Some(item.size)))
@@ -169,6 +301,7 @@ fn receive_file(
     old: Option<&Entry>,
     item: &Item,
 ) -> Result<Entry> {
+    let local_path = disk.root_path().join(path);
     let mut progress = crate::transfer::FileProgress::start(
         disk.root_path(), path, false, item.size, old.map(|e| e.local_id.as_str()),
     );
@@ -176,7 +309,7 @@ fn receive_file(
     let mut received = disk.receive(path, old, (item.modified != 0).then_some(item.modified),
         |out| {
             let mut writer = progress.writer(out);
-            meta = download_decoded_to_writer(drive, work, transforms, recorded_codec, path, item, &mut writer)?;
+            meta = download_decoded_to_writer(drive, work, transforms, recorded_codec, Some(&local_path), path, item, &mut writer)?;
             Ok(())
         },
     ).with_context(|| format!("download {path}"))?;
@@ -375,9 +508,10 @@ impl Sync {
     }
 
     fn reload_transforms_if_changed(&mut self) -> Result<()> {
-        let Some(cfg) = self.reloader.reload_if_changed()? else {
+        let Some(prepared) = self.reloader.prepare_reload()? else {
             return Ok(());
         };
+        let cfg = &prepared.config;
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
         let next = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path.as_deref(),
@@ -396,6 +530,7 @@ impl Sync {
         self.transforms = next;
         self.badges.clear();
         self.badges_dirty = true;
+        self.reloader.confirm_reload(prepared);
         eprintln!("OneDrive transparent preprocessor policy hot-reloaded.");
         Ok(())
     }
@@ -441,10 +576,11 @@ impl Sync {
         #[cfg(windows)]
         {
             for (path, entry) in baseline {
-                if rules.excludes(path) {
-                    continue;
-                }
                 if let Ok(full) = self.state.workspace.path(path) {
+                    if rules.excludes(path) {
+                        self.badges.update(&full, 0);
+                        continue;
+                    }
                     let mask = if entry.folder {
                         self.transforms
                             .as_ref()
@@ -452,7 +588,13 @@ impl Sync {
                             .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
                             .unwrap_or(0)
                     } else {
-                        crate::storage_transforms::mask_from_codec(entry.stored_codec.as_deref(), false, false, false)
+                        crate::storage_transforms::mask_from_codec_for_path(
+                            path,
+                            entry.stored_codec.as_deref(),
+                            false,
+                            false,
+                            false,
+                        )
                     };
                     self.badges.update(&full, mask);
                 }
@@ -534,6 +676,8 @@ impl Sync {
         let mut review = Review::default();
         let mut backoff = RetryBackoff::new(Duration::from_secs(300));
         let mut auto_repair = crate::sync_autorepair::AutoRepair::new("onedrive", self.state.workspace.state.clone());
+        let mut pending_audit = crate::cloud::PendingAuditScheduler::new();
+        let mut audit_startup_done = false;
         let mut paused = false;
         let mut last_error = false;
         loop {
@@ -610,6 +754,20 @@ impl Sync {
                         backoff.record_ok();
                         auto_repair.record_ok();
                         sync_protocol::emit_sync_ok();
+                        #[cfg(windows)]
+                        if !audit_startup_done && crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
+                            audit_startup_done = true;
+                            if let Ok(rules) = crate::exclusions::Rules::read(&self.state.workspace.state) {
+                                let base = &self.state.baseline;
+                                let _ = crate::cloud::audit_pending_generic(
+                                    "onedrive", &self.state.workspace.root, &rules, &mut pending_audit, true,
+                                |rel| base.get(rel).filter(|e| !e.folder).map(|e| crate::model::Entry { kind: "file".into(), size: e.size, modified: 0, hash: e.hash.clone(), file_key: e.local_id.clone(), ..crate::model::Entry::default() }),
+                                |rel| base.get(rel).map(|e| crate::storage_transforms::mask_from_codec_for_path(rel, e.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                                |rel| self.transforms.as_ref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                                crate::cloud::settle_synced_directory_now,
+                                );
+                            }
+                        }
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {
@@ -638,6 +796,19 @@ impl Sync {
                 && (paused || (!review.requested() && !controls.sync_pending()? && !crate::storage_transforms::policy_reload_pending(&self.state.workspace.state)))
                 && controls.pause_active()? == paused
             {
+                #[cfg(windows)]
+                if !paused && !last_error && pending_audit.should_run(Instant::now()) && crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
+                    if let Ok(rules) = crate::exclusions::Rules::read(&self.state.workspace.state) {
+                        let base = &self.state.baseline;
+                        if crate::cloud::audit_pending_generic(
+                            "onedrive", &self.state.workspace.root, &rules, &mut pending_audit, false,
+                            |rel| base.get(rel).filter(|e| !e.folder).map(|e| crate::model::Entry { kind: "file".into(), size: e.size, modified: 0, hash: e.hash.clone(), file_key: e.local_id.clone(), ..crate::model::Entry::default() }),
+                            |rel| base.get(rel).map(|e| crate::storage_transforms::mask_from_codec_for_path(rel, e.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                            |rel| self.transforms.as_ref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                            crate::cloud::settle_synced_directory_now,
+                        ).needs_resync { break; }
+                    }
+                }
                 let signaled = local_rx.wait(Duration::from_millis(250));
                 if signaled && !paused && (!last_error || start.elapsed() >= Duration::from_secs(2))
                 {
@@ -855,6 +1026,7 @@ impl Sync {
         }
         let mut retire = HashSet::new();
         let mut recycle = HashSet::new();
+        let mut drop_baseline = HashSet::new();
         let mut retain_local_missing = HashSet::new();
         let mut retain_remote_missing = HashSet::new();
         let mut need_local = HashSet::new();
@@ -916,6 +1088,62 @@ impl Sync {
                         Some(MissingSideAction::RetainBaselineNoResurrect)
                             if !folder || !need_remote.contains(path) =>
                         {
+                            if folder && required.contains(path) && review.active() {
+                                let full = self.state.workspace.path(path)?;
+                                let (children, has_special) = crate::sync_decision::count_local_dir_children(&full);
+                                let blocked = if has_special { "reparse-or-symlink" } else { "" };
+                                let info = crate::sync_decision::LocalRetainedInfo::capture(
+                                    &(path, l, prev),
+                                    children,
+                                    false,
+                                    blocked,
+                                )?;
+                                match review.local_retained(path, info)? {
+                                    crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
+                                        #[cfg(windows)]
+                                        crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                        let prefix = format!("{path}/");
+                                        retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
+                                        retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
+                                        required.insert(split(path).0.to_owned());
+                                        need_remote.insert(split(path).0.to_owned());
+                                        continue;
+                                    }
+                                    crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
+                                        crate::sync_decision::exclude_local_dir(&self.state.workspace.state, path)?;
+                                        #[cfg(windows)]
+                                        crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                        let prefix = format!("{path}/");
+                                        retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
+                                        retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
+                                        drop_baseline.insert(path.clone());
+                                        for p in &paths {
+                                            if p.starts_with(&prefix) {
+                                                drop_baseline.insert(p.clone());
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
+                                        let key = l.map(|e| e.local_id.as_str()).unwrap_or("");
+                                        if crate::sync_decision::move_dir_to_recycle_bin(&self.state.workspace.root, path, key).is_ok() {
+                                            #[cfg(windows)]
+                                            crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                            let prefix = format!("{path}/");
+                                            retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
+                                            retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
+                                            drop_baseline.insert(path.clone());
+                                            for p in &paths {
+                                                if p.starts_with(&prefix) {
+                                                    drop_baseline.insert(p.clone());
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    crate::sync_decision::LocalRetainedChoice::Hold => {}
+                                }
+                            }
                             retain_remote_missing.insert(path.clone());
                             required.insert(split(path).0.to_owned());
                             continue;
@@ -974,7 +1202,7 @@ impl Sync {
             // Reconciliation and directory effects are barriers. Only plain
             // uploads/downloads can run together, each on a distinct leaf.
             let direction=|p:&str|->Option<bool>{
-                if retire.contains(p)||recycle.contains(p)||retain_local_missing.contains(p)
+                if retire.contains(p)||recycle.contains(p)||drop_baseline.contains(p)||retain_local_missing.contains(p)
                     ||retain_remote_missing.contains(p)||decisions.contains_key(p){return None;}
                 let left=local.get(p);
                 let right=remote.get(p);
@@ -1058,7 +1286,7 @@ impl Sync {
                 }
                 continue;
             }
-            if retire.contains(path) || recycle.contains(path) {
+            if retire.contains(path) || recycle.contains(path) || drop_baseline.contains(path) {
                 continue;
             }
             let l = local.get(path);
@@ -1131,7 +1359,7 @@ impl Sync {
                     let data = ReviewItem::capture(&(entry,item,previous,old.get(path),stamp),
                         stamp.map_or(0,|d|d.as_secs()),item.modified,entry.size,item.size)?;
                     let recorded_codec = previous.and_then(|b| b.stored_codec.as_deref());
-                    if !non_plain_codec(recorded_codec) && self.transforms.is_none() && item.size == entry.size && !review.already_compared(path,&data) {
+                    if !non_plain_codec(recorded_codec) && !self.transforms.as_ref().is_some_and(|tx| tx.active_for_path(path).unwrap_or(true)) && item.size == entry.size && !review.already_compared(path,&data) {
                         let mut hash = blake3::Hasher::new();
                         self.drive.download(item,0,item.size,&mut hash)?;
                         self.local.verify_file(path,entry)?;
@@ -1387,7 +1615,21 @@ impl Sync {
                     .move_item(&remote[&from], parent_id(&self.drive, remote, &to)?, &wire)?;
             if verify && !item.folder {
                 let mut digest = blake3::Hasher::new();
-                self.drive.download(&item, 0, item.size, &mut digest)?;
+                let recorded_codec = baseline.get(&from).and_then(|b| b.stored_codec.as_deref());
+                if non_plain_codec(recorded_codec) || self.transforms.is_some() {
+                    download_decoded_to_writer(
+                        &self.drive,
+                        &self.state.workspace.work,
+                        self.transforms.as_ref(),
+                        recorded_codec,
+                        None,
+                        &to,
+                        &item,
+                        &mut digest,
+                    )?;
+                } else {
+                    self.drive.download(&item, 0, item.size, &mut digest)?;
+                }
                 ensure!(
                     digest.finalize().to_hex().as_str() == local[&to].hash,
                     "OneDrive moved file changed"
@@ -1428,6 +1670,7 @@ impl Sync {
             crate::model::new_id()
         );
         let mut meta = (None, None);
+        let local_path = self.local.root_path().join(path);
         let mut merged = self.local.receive_conflict(
             path,
             entry,
@@ -1439,6 +1682,7 @@ impl Sync {
                     &self.state.workspace.work,
                     self.transforms.as_ref(),
                     recorded_codec,
+                    Some(&local_path),
                     path,
                     item,
                     out,

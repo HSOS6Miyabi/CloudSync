@@ -6,7 +6,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileI
     FILE_LIST_DIRECTORY,FILE_READ_ATTRIBUTES,FILE_SHARE_READ,FILE_SHARE_WRITE,
     FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::managed_local_security as security;
-use sha1::{Sha1,Digest as _};
+use protocol_digest::{Sha1,Digest as _};
 const MAX_ITEMS:usize=100_000;
 const MAX_DEPTH:usize=96;
 const SPECIAL:u32=0x400|0x1000|0x40000|0x400000;
@@ -87,7 +87,7 @@ fn verify_held_bytes(f:&cloudsync_transfer_io::file::Exclusive,base:&Baseline)->
     }
     let after=f.metadata()?;
     ensure!(bytes==base.size&&blake.finalize().to_hex().as_str()==base.hash
-        &&format!("{:x}",sha.finalize()).eq_ignore_ascii_case(&base.fsha)
+        &&::hex::encode(sha.finalize()).eq_ignore_ascii_case(&base.fsha)
         &&identity(f)?==id&&after.len()==meta.len()&&after.modified()?==meta.modified()?,
         "local content or physical identity differs");
     Ok(id)
@@ -277,7 +277,7 @@ mod tests{
         fs::write(root.join("unknown"),b"preserve me").unwrap();fs::write(root.join("changed"),b"changed").unwrap();
         let base=Baseline{upload_revision:None,stored_codec:None,kind:"file".into(),hash:model::digest(payload),size:payload.len() as u64,
             local_mtime:0,local_file_key:model::file_key(&root.join("known"),&fs::symlink_metadata(root.join("known")).unwrap()),group_id:3,remote_id:7,parent_id:4,remote_name:"known".into(),
-            fver:2,remote_mtime:10,remote_size:payload.len() as u64,fsha:format!("{:x}",Sha1::digest(payload))};
+            fver:2,remote_mtime:10,remote_size:payload.len() as u64,fsha: ::hex::encode(Sha1::digest(payload))};
         let observation=wps365_sdk::client::CommitMetadataObservation{file_id:7,version:2,group_id:3,parent_id:Some(4),
             name:Some("known".into()),size:Some(base.size),sha1:Some(base.fsha.clone()),mtime:Some(10),kind:Some("file".into()),deleted:Some(false)};
         let parent_key=model::file_key(&parent,&fs::symlink_metadata(&parent).unwrap());

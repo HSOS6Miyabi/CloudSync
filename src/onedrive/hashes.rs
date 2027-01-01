@@ -5,8 +5,10 @@ use anyhow::{ensure, Result};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha1::Digest as _;
+use protocol_digest::Digest as _;
 use std::io::{self, Read, Write};
+
+mod periodic;
 
 /// Native content hashes reported by Microsoft Graph on `driveItem.file.hashes`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -96,6 +98,20 @@ impl QuickXorHash {
     }
 
     pub(super) fn update(&mut self, bytes: &[u8]) {
+        // 160 shifts by 11 bits return to the same phase, even when the
+        // previous read ended mid-period. XOR commutes with bit placement.
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        if bytes.len() >= 2 * periodic::PERIOD {
+            let (head, folded, tail) = periodic::fold(bytes);
+            self.scatter(head);
+            self.scatter(&folded);
+            self.scatter(tail);
+        } else {
+            self.scatter(bytes);
+        }
+    }
+
+    fn scatter(&mut self, bytes: &[u8]) {
         for &b in bytes {
             let byte_idx = self.shift / 8;
             let bit_idx = self.shift % 8;
@@ -107,7 +123,6 @@ impl QuickXorHash {
                 self.shift -= 160;
             }
         }
-        self.length = self.length.wrapping_add(bytes.len() as u64);
     }
 
     pub(super) fn finalize(mut self) -> [u8; 20] {
@@ -138,8 +153,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 pub(super) struct Verifier<'a> {
     expected: &'a FileHashes,
     quick_xor: Option<QuickXorHash>,
-    sha256: Option<sha2::Sha256>,
-    sha1: Option<sha1::Sha1>,
+    sha256: Option<protocol_digest::Sha256>,
+    sha1: Option<protocol_digest::Sha1>,
 }
 
 impl<'a> Verifier<'a> {
@@ -147,8 +162,8 @@ impl<'a> Verifier<'a> {
         Self {
             expected,
             quick_xor: expected.quick_xor.as_ref().map(|_| QuickXorHash::new()),
-            sha256: expected.sha256.as_ref().map(|_| sha2::Sha256::new()),
-            sha1: expected.sha1.as_ref().map(|_| sha1::Sha1::new()),
+            sha256: expected.sha256.as_ref().map(|_| protocol_digest::Sha256::new()),
+            sha1: expected.sha1.as_ref().map(|_| protocol_digest::Sha1::new()),
         }
     }
 
@@ -237,8 +252,8 @@ impl<W: Write> Write for VerifyingWriter<'_, W> {
 pub(super) fn compute_all(data: &[u8]) -> Value {
     let mut qx = QuickXorHash::new();
     qx.update(data);
-    let sha256 = hex_lower(&sha2::Sha256::digest(data)).to_ascii_uppercase();
-    let sha1 = hex_lower(&sha1::Sha1::digest(data)).to_ascii_uppercase();
+    let sha256 = hex_lower(&protocol_digest::Sha256::digest(data)).to_ascii_uppercase();
+    let sha1 = hex_lower(&protocol_digest::Sha1::digest(data)).to_ascii_uppercase();
     serde_json::json!({
         "quickXorHash": qx.finalize_base64(),
         "sha256Hash": sha256,
@@ -263,6 +278,27 @@ mod tests {
             let mut h = QuickXorHash::new();
             h.update(input);
             assert_eq!(h.finalize_base64(), expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn quick_xor_all_stream_phases_match_original_scatter() {
+        let mut state = 7u32;
+        let bytes: Vec<_> = (0..67_000).map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        }).collect();
+        for phase in 0..160 {
+            for length in [319, 320, 321, 479, 480, 481, 65536 + phase] {
+                let end = length + phase;
+                let mut reference = QuickXorHash::new();
+                reference.scatter(&bytes[..end]);
+                reference.length = end as u64;
+                let mut streamed = QuickXorHash::new();
+                streamed.update(&bytes[..phase]);
+                streamed.update(&bytes[phase..end]);
+                assert_eq!(streamed.finalize(), reference.finalize());
+            }
         }
     }
 

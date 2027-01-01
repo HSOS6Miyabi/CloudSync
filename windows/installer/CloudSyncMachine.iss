@@ -27,29 +27,19 @@
 #error ShellGenerationManifest is required for unsigned installer
 #endif
 #define GenerationDir "{app}\shell-generations\" + ShellGeneration
-#define MachineRootHash0 GetSHA256OfFile(StageDir + "\CloudSyncDesktop.exe")
-#define MachineRootHash1 GetSHA256OfFile(StageDir + "\cloudsync.exe")
-#define MachineRootHash2 GetSHA256OfFile(StageDir + "\cloudsync-mount-helper.exe")
-#define MachineRootHash3 GetSHA256OfFile(StageDir + "\Microsoft.WindowsAppRuntime.Bootstrap.dll")
-#define MachineRootHash4 GetSHA256OfFile(StageDir + "\WebView2Loader.dll")
-#define MachineRootHash5 GetSHA256OfFile(StageDir + "\Microsoft.Web.WebView2.Core.dll")
+; ISPP has no BLAKE3. The sole platform bootstrap pin authenticates
+; the verifier itself. All payload and script pins come from build.ps1.
+#define MachineEnginePin GetSHA256OfFile(MachineBlake3Tool)
 #ifdef ResidentWorkerAvailable
 #ifndef SignBuild
 #error Resident Worker requires production signing
 #endif
-#define MachineRootHash6 GetSHA256OfFile(StageDir + "\CloudSyncResidentWorker.exe")
 #endif
-#define MachineLicenseHash GetSHA256OfFile(SourcePath + "..\..\LICENSE")
-#define MachineProvisionHash GetSHA256OfFile(SourcePath + "Initialize-MachineRegistration.ps1")
-#define MachineSelectionGuardHash GetSHA256OfFile(SourcePath + "selection-settings-package-guard.ps1")
 #ifdef SelectionSettingsAvailable
 #ifndef SelectionSettingsPairReceipt
 #error Exact externally qualified selection settings receipt required
 #endif
-#define MachineSelectionReceiptHash GetSHA256OfFile(SelectionSettingsPairReceipt)
-#define MachineSelectionHelperHash GetSHA256OfFile(StageDir + "\CloudSyncSelectionSettings.exe")
 #endif
-#define MachineRegistrationHash GetSHA256OfFile(SourcePath + "register-shell-machine.ps1")
 
 [Setup]
 #ifdef SignBuild
@@ -264,6 +254,10 @@ Source: "{#StageDir}\CloudSyncThumbnail.dll"; DestDir: "{#GenerationDir}"; Flags
 Source: "{#StageDir}\crt\*.dll"; DestDir: "{#GenerationDir}"; Flags: onlyifdoesntexist ignoreversion uninsrestartdelete
 Source: "{#ShellGenerationManifest}"; DestDir: "{#GenerationDir}"; DestName: "shell-generation.manifest"; Flags: onlyifdoesntexist ignoreversion
 Source: "{#ShellGenerationManifest}"; DestDir: "{tmp}"; DestName: "shell-generation-preflight.manifest"; Flags: dontcopy
+Source: "{#MachineBlake3Tool}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MachineBlake3Tool}"; DestDir: "{tmp}"; Flags: dontcopy
+Source: "InstallerBlake3.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "InstallerBlake3.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 Source: "Validate-ShellGeneration.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Validate-ShellGeneration.ps1"; DestDir: "{tmp}"; Flags: dontcopy
 #endif
@@ -290,6 +284,8 @@ Source: "{#StageDir}\WindowsAppRuntimeInstall-{#AppArch}.exe"; Flags: dontcopy
 
 [Run]
 Filename: "{app}\CloudSyncDesktop.exe"; Parameters: "--installer-launch"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall runasoriginaluser skipifsilent
+
+#include "CpuPreflight.iss.inc"
 
 [Code]
 type
@@ -383,6 +379,8 @@ end;
 
 function InitializeSetup(): Boolean;
 begin
+  Result := InstallerCpuSupported();
+  if not Result then exit;
   Result := SilentMaintenanceMayProceed(WizardSilent);
 end;
 
@@ -1321,6 +1319,38 @@ begin
   end;
 end;
 
+{ Keep a verified private copy through FinishRemove, after the app directory is removed. }
+function MachineBlake3(Path: String): String;
+var Engine: String; ExitCode: Integer; Output: TExecOutput;
+begin
+  Engine := ExpandConstant('{tmp}\cloudsync-release-hash.exe');
+  if not FileExists(Engine) then begin
+    if IsUninstaller then begin
+      if not FileCopy(ExpandConstant('{app}\cloudsync-release-hash.exe'), Engine, True) then
+        RaiseException('Cannot stage BLAKE3 verifier');
+    end else ExtractTemporaryFile('cloudsync-release-hash.exe');
+  end;
+  if CompareText(GetSHA256OfFile(Engine), '{#MachineEnginePin}') <> 0 then
+    RaiseException('BLAKE3 verifier changed');
+  if not ExecAndCaptureOutput(Engine, '"' + Path + '"', ExpandConstant('{tmp}'),
+      SW_HIDE, ewWaitUntilTerminated, ExitCode, Output) or (ExitCode <> 0) or
+      Output.Error or (GetArrayLength(Output.StdOut) <> 1) then
+    RaiseException('BLAKE3 verification failed');
+  Result := Output.StdOut[0];
+  if Length(Result) <> 64 then RaiseException('Invalid BLAKE3 digest');
+end;
+
+function VerifyMachineScript(Script, Expected: String): Boolean;
+var Adapter: String;
+begin
+  Result := False;
+  Adapter := ExtractFilePath(Script) + 'InstallerBlake3.ps1';
+  if not FileExists(Adapter) and not IsUninstaller then ExtractTemporaryFile('InstallerBlake3.ps1');
+  if not FileExists(Adapter) then exit;
+  Result := (CompareText(MachineBlake3(Adapter), '{#MachineAdapterHash}') = 0) and
+    (CompareText(MachineBlake3(Script), Expected) = 0);
+end;
+
 function VerifyShellGeneration(Preflight: Boolean): Boolean;
 var
   Args, Script, Manifest: String;
@@ -1340,7 +1370,7 @@ begin
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
     '" -InstallDirectory "' + ExpandConstant('{app}') + '" -Generation "{#ShellGeneration}" -Architecture "{#AppArch}" -ManifestPath "' + Manifest + '"';
   if Preflight then Args := Args + ' -Preflight';
-  Result := RunSetupHelper(Args, 'generation_verify');
+  Result := VerifyMachineScript(Script, '{#MachineValidatorHash}') and RunSetupHelper(Args, 'generation_verify');
 end;
 
 { The captured child output is not logged: a failed helper or census may
@@ -1374,6 +1404,7 @@ begin
   end;
   Args := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script +
     '" -InstallDirectory "' + ExpandConstant('{app}') + '" -ShellGeneration "{#ShellGeneration}" -Architecture "{#AppArch}"';
+  if not VerifyMachineScript(Script, '{#MachineRegistrationHash}') then begin Result := False; exit; end;
   if Preflight then Args := Args + ' -Preflight';
   if MachineExisting then Args := Args + ' -Existing';
   if Removing or IsUninstaller then Args := Args + ' -Remove';
@@ -1404,15 +1435,16 @@ begin
     Guard := ExpandConstant('{tmp}\selection-settings-package-guard.ps1');
     if not FileExists(Guard) then ExtractTemporaryFile('selection-settings-package-guard.ps1');
   end;
-  if (Mode <> 'FinishRemove') and (not FileExists(Guard) or (CompareText(GetSHA256OfFile(Guard), '{#MachineSelectionGuardHash}') <> 0)) then begin
+  if not VerifyMachineScript(Script, '{#MachineProvisionHash}') then begin Result := False; exit; end;
+  if (Mode <> 'FinishRemove') and (not FileExists(Guard) or (CompareText(MachineBlake3(Guard), '{#MachineSelectionGuardHash}') <> 0)) then begin
     Result := False;
     exit;
   end;
-  Args := Args + ' -SelectionSettingsGuardSHA "{#MachineSelectionGuardHash}" -SelectionSettingsArchitecture "{#AppArch}"';
+  Args := Args + ' -SelectionSettingsGuardBlake3 "{#MachineSelectionGuardHash}" -SelectionSettingsArchitecture "{#AppArch}"';
 #ifdef SelectionSettingsAvailable
   if not IsUninstaller and (Mode = 'Complete') then begin
     ExtractTemporaryFile('selection-settings-pair.txt');
-    Args := Args + ' -SelectionSettingsReceiptPath "' + ExpandConstant('{tmp}\selection-settings-pair.txt') + '" -SelectionSettingsReceiptSHA "{#MachineSelectionReceiptHash}"';
+    Args := Args + ' -SelectionSettingsReceiptPath "' + ExpandConstant('{tmp}\selection-settings-pair.txt') + '" -SelectionSettingsReceiptBlake3 "{#MachineSelectionReceiptHash}"';
   end;
 #endif
   if IsUninstaller then Result := RunUninstallHelper(Args, 'admission-' + Mode) else
@@ -1426,7 +1458,7 @@ begin
   Result := False;
   Path := ExpandConstant('{app}\') + Name;
   try
-    if FileExists(Path) then Result := CompareText(GetSHA256OfFile(Path), Expected) = 0;
+    if FileExists(Path) then Result := CompareText(MachineBlake3(Path), Expected) = 0;
   except
     Result := False;
   end;
@@ -1434,7 +1466,10 @@ end;
 
 function VerifyMachineRoot(): Boolean;
 begin
-  Result := VerifyMachineFile('CloudSyncDesktop.exe', '{#MachineRootHash0}') and
+  Result := VerifyMachineFile('InstallerBlake3.ps1', '{#MachineAdapterHash}') and
+    VerifyMachineFile('cloudsync-release-hash.exe', '{#MachineToolHash}') and
+    VerifyMachineFile('Validate-ShellGeneration.ps1', '{#MachineValidatorHash}') and
+    VerifyMachineFile('CloudSyncDesktop.exe', '{#MachineRootHash0}') and
     VerifyMachineFile('cloudsync.exe', '{#MachineRootHash1}') and
     VerifyMachineFile('cloudsync-mount-helper.exe', '{#MachineRootHash2}') and
     VerifyMachineFile('Microsoft.WindowsAppRuntime.Bootstrap.dll', '{#MachineRootHash3}') and
@@ -1613,8 +1648,8 @@ begin
   begin
     try
       Log('CS_INSTALL completed generation={#ShellGeneration} uninstaller=' +
-          GetSHA256OfFile(ExpandConstant('{app}\unins000.exe')) + ' data=' +
-          GetSHA256OfFile(ExpandConstant('{app}\unins000.dat')));
+          MachineBlake3(ExpandConstant('{app}\unins000.exe')) + ' data=' +
+          MachineBlake3(ExpandConstant('{app}\unins000.dat')));
     except
       Log('CS_INSTALL uninstall digest unavailable');
     end;
@@ -1720,7 +1755,10 @@ begin
     exit;
   end;
 #endif
-  if not VerifyMachineFile('Initialize-MachineRegistration.ps1', '{#MachineProvisionHash}') or
+  if not VerifyMachineFile('InstallerBlake3.ps1', '{#MachineAdapterHash}') or
+     not VerifyMachineFile('cloudsync-release-hash.exe', '{#MachineToolHash}') or
+     not VerifyMachineFile('Validate-ShellGeneration.ps1', '{#MachineValidatorHash}') or
+     not VerifyMachineFile('Initialize-MachineRegistration.ps1', '{#MachineProvisionHash}') or
      not VerifyMachineFile('register-shell-machine.ps1', '{#MachineRegistrationHash}') or
      not VerifyMachineFile('selection-settings-package-guard.ps1', '{#MachineSelectionGuardHash}') or
      not VerifyMachineFile('cloudsync.exe', '{#MachineRootHash1}') then begin
@@ -1745,8 +1783,9 @@ begin
   if not ConfigureMachineShell(True, False) then begin
     MachineRemovalBlocked('com-probe', CustomMessage('COMProbe')); exit;
   end;
-  if not FileCopy(ExpandConstant('{app}\Initialize-MachineRegistration.ps1'), ExpandConstant('{tmp}\machine-registration-finalize.ps1'), True) or
-     (CompareText(GetSHA256OfFile(ExpandConstant('{tmp}\machine-registration-finalize.ps1')), '{#MachineProvisionHash}') <> 0) then begin
+  if not FileCopy(ExpandConstant('{app}\InstallerBlake3.ps1'), ExpandConstant('{tmp}\InstallerBlake3.ps1'), True) or
+     not FileCopy(ExpandConstant('{app}\Initialize-MachineRegistration.ps1'), ExpandConstant('{tmp}\machine-registration-finalize.ps1'), True) or
+     (CompareText(MachineBlake3(ExpandConstant('{tmp}\machine-registration-finalize.ps1')), '{#MachineProvisionHash}') <> 0) then begin
     MachineRemovalBlocked('finalizer-copy', CustomMessage('FinalizerCopy')); exit;
   end;
   if Phase = 'ACTIVE' then begin

@@ -42,8 +42,8 @@ use cloudsync::{
     repository_key_codec::{pack_binding, KeySuite, PublicParameters},
 };
 use serde::{Deserialize, Serialize};
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use protocol_digest::Sha1;
+use protocol_digest::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -2136,7 +2136,7 @@ mod cross_device_http_206_acceptance {
             "suite": "r2_6_doc_video_cross_device_thumbnail_acceptance",
             "architecture": "x64",
             "worker_exe_path": worker_exe.to_string_lossy(),
-            "worker_exe_sha256": sha256_hex(&fs::read(&worker_exe)?),
+            "worker_exe_blake3": blake3::hash(&fs::read(&worker_exe)?).to_hex().to_string(),
             "samples_dir": samples_dir.to_string_lossy(),
             "combined_pack_generation": combined_gen,
             "combined_pack_id": combined_pack_info.id,

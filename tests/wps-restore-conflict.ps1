@@ -7,6 +7,7 @@ param(
     [int] $Jobs = [Environment]::ProcessorCount
 )
 
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $cases = @(
@@ -55,7 +56,7 @@ try {
         ($env:CARGO_TARGET_DIR + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Expected the test executable inside the isolated target'
     }
-    (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash | Set-Content -LiteralPath (Join-Path $run 'binary.sha256')
+    (Get-InstallerBlake3 -Path $exe) | Set-Content -LiteralPath (Join-Path $run 'binary.blake3')
     foreach ($case in $cases) {
         $log = Join-Path $run ($case.Replace('::','-') + '.log')
         & $exe --exact $case > $log 2>&1

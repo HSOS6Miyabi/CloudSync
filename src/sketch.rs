@@ -11,6 +11,9 @@ use std::{cmp::Reverse,collections::{BTreeMap,BTreeSet,BinaryHeap,VecDeque}};
 pub const CELL_BYTES:usize=48;
 pub const MAX_CELLS:usize=8192;
 pub const MAX_SYMBOLS:usize=2_000_000;
+// Cells stride by 48 B, so alternate symbols cannot be 32 B aligned.
+// Padding Token grows both Cell and each queue entry to 64 B. The fixed XOR
+// already compiles to a 256-bit operation. See docs/CPU-ACCELERATION-ZH.md.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord)]
 pub struct Token([u8;32]);
 impl Token{
@@ -145,6 +148,17 @@ pub fn lookup(db:&Index,q:Lookup)->Result<Entries>{
     }
     Ok(out)
 }
+// Validate the complete bounded page before advancing either decoder's
+// cursor. A failed response must not consume only a prefix of the page or
+// leave an older decoded result paired with newer, partial cells.
+fn validate_page(data:&[u8],count:usize,used:usize)->Result<()> {
+    ensure!(count>0&&count<=MAX_CELLS-used&&data.len()==count*CELL_BYTES,"invalid sketch response size");
+    for cell in data.chunks_exact(CELL_BYTES) {
+        let n=i64::from_le_bytes(cell[40..48].try_into().unwrap());
+        ensure!(n>=0&&n<=MAX_SYMBOLS as i64,"invalid sketch count");
+    }
+    Ok(())
+}
 pub struct Recovery{
     encoder:Encoder,
     local:BTreeMap<Token,String>,
@@ -159,10 +173,9 @@ impl Recovery{
         Ok(Self{encoder,local,cells:Vec::new(),decoded:None})
     }
     pub fn add(&mut self,data:&[u8],count:usize)->Result<bool>{
-        ensure!(count>0&&count<=MAX_CELLS-self.cells.len()&&data.len()==count*CELL_BYTES,"invalid sketch response size");
+        validate_page(data,count,self.cells.len())?;
         for cell in data.chunks_exact(CELL_BYTES){
             let n=i64::from_le_bytes(cell[40..48].try_into().unwrap());
-            ensure!(n>=0&&n<=MAX_SYMBOLS as i64,"invalid sketch count");
             let own=self.encoder.next();
             self.cells.push(Cell{symbol:Token(cell[..32].try_into().unwrap()).xor(&own.symbol),hash:u64::from_le_bytes(cell[32..40].try_into().unwrap())^own.hash,count:n-own.count});
         }
@@ -199,10 +212,9 @@ impl DiskRecovery{
         Ok(Self{own,cells:Vec::new(),decoded:None})
     }
     pub fn add(&mut self,data:&[u8],count:usize)->Result<bool>{
-        ensure!(count>0&&count<=MAX_CELLS-self.cells.len()&&data.len()==count*CELL_BYTES,"invalid sketch response size");
+        validate_page(data,count,self.cells.len())?;
         for cell in data.chunks_exact(CELL_BYTES){
             let n=i64::from_le_bytes(cell[40..48].try_into().unwrap());
-            ensure!(n>=0&&n<=MAX_SYMBOLS as i64,"invalid sketch count");
             let own=self.own[self.cells.len()];
             self.cells.push(Cell{symbol:Token(cell[..32].try_into().unwrap()).xor(&own.symbol),hash:u64::from_le_bytes(cell[32..40].try_into().unwrap())^own.hash,count:n-own.count});
         }
@@ -243,6 +255,33 @@ mod tests{
     use super::*;
     use crate::model::digest;
     fn fixture(n:usize)->Entries{(0..n).map(|i|(format!("file-{i:06}"),Entry{kind:"file".into(),hash:digest(&i.to_le_bytes()),size:8,revision:i as u64+1,..Entry::default()})).collect()}
+    #[test]
+    fn rejected_page_does_not_advance_either_recovery_cursor(){
+        let old=Entries::new();
+        let mut memory=Recovery::new(&old).unwrap();
+        let mut disk=DiskRecovery{own:vec![Cell::empty();MAX_CELLS],cells:Vec::new(),decoded:None};
+        let valid=vec![0u8;2*CELL_BYTES];
+        let mut rejected=valid.clone();
+        rejected[CELL_BYTES+40..CELL_BYTES+48].copy_from_slice(&(-1i64).to_le_bytes());
+        assert!(memory.add(&rejected,2).is_err());
+        assert!(disk.add(&rejected,2).is_err());
+        assert!(memory.cells.is_empty()&&memory.encoder.index==0&&memory.decoded.is_none());
+        assert!(disk.cells.is_empty()&&disk.decoded.is_none());
+        assert!(memory.add(&valid,2).unwrap());
+        assert!(disk.add(&valid,2).unwrap());
+        assert_eq!(memory.encoder.index,2);
+        assert_eq!(memory.cells.len(),2);
+        assert_eq!(disk.cells.len(),2);
+        assert_eq!(memory.decoded,disk.decoded);
+        let before=memory.decoded.clone();
+        assert!(memory.add(&rejected,2).is_err());
+        assert!(disk.add(&rejected,2).is_err());
+        assert_eq!(memory.encoder.index,2);
+        assert_eq!(memory.cells.len(),2);
+        assert_eq!(disk.cells.len(),2);
+        assert_eq!(memory.decoded,before);
+        assert_eq!(disk.decoded,before);
+    }
     #[test]
     fn sparse_difference_extends_without_resending_symbols(){
         let t=tempfile::tempdir().unwrap();

@@ -5,7 +5,7 @@
 #[ignore = "explicitly pinned owned PDF/MP4 and reference PNGs required; no Worker acceptance"]
 fn managed_native_pdf_mp4_multi_item_thumbnail_http_exact_grant()->Result<()> {
  use crate::{preview_pack,immutable_pack::{self,Domain,Manifest,PackBuilder,GroupMode}};
- use sha2::{Digest,Sha256};
+ use protocol_digest::{Digest,Sha256};
  use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
  ensure!(std::env::var("CLOUDSYNC_USN_ACCESS").as_deref()==Ok("off"),"synthetic scope required");
  fn pinned(var:&str,len:usize,sha:&str)->Result<Vec<u8>>{
@@ -14,7 +14,7 @@ fn managed_native_pdf_mp4_multi_item_thumbnail_http_exact_grant()->Result<()> {
   use std::os::windows::fs::MetadataExt;
   ensure!(md.is_file()&&!md.file_type().is_symlink()&&md.file_attributes()&0x400==0&&md.len()==len as u64,"reference shape mismatch");
   let mut bytes=Vec::new();security::open_regular_read(&path)?.take(len as u64+1).read_to_end(&mut bytes)?;
-  ensure!(bytes.len()==len&&format!("{:x}",Sha256::digest(&bytes))==sha,"reference pin mismatch");
+  ensure!(bytes.len()==len&&::hex::encode(Sha256::digest(&bytes))==sha,"reference pin mismatch");
   Ok(bytes)
  }
  let media=[

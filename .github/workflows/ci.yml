@@ -422,8 +422,6 @@ jobs:
           key: release
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --features cloudsync/webdav-http3
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
       - name: Require shipping transport capabilities
         run: python3 scripts/check_release_transport.py target/release/cloudsync
       - uses: actions/upload-artifact@v4
@@ -446,8 +444,6 @@ jobs:
           key: release
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --features cloudsync/webdav-http3
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
       - name: Require shipping transport capabilities
         run: python3 scripts/check_release_transport.py target/release/cloudsync
       - uses: actions/upload-artifact@v4
@@ -830,6 +826,15 @@ jobs:
           key: windows-app-sdk-${{ matrix.arch }}-${{ hashFiles('windows/winapp.yaml','windows/CMakeLists.txt') }}
       - run: cmake -S windows -B windows/build -A ${{ matrix.cmake }}
       - run: cmake --build windows/build --config Release --parallel
+      - name: Verify x64 thumbnail SIMD parity and target baseline
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          & ./tests/windows-installer-launch.ps1
+          cmake --build windows/build --config Release --target CloudSyncThumbnailSimdTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & windows/build/Release/CloudSyncThumbnailSimdTest.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify workspace display name reuse
         shell: pwsh
         run: |
@@ -865,8 +870,6 @@ jobs:
           if (-not $?) { exit 1 }
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
       - name: Require shipping transport capabilities
         shell: pwsh
         run: |
@@ -886,7 +889,6 @@ jobs:
       - name: Qualify Cloud Filter absence on the desktop retirement volume
         shell: pwsh
         env:
-          RUSTFLAGS: --cfg reqwest_unstable
           CS_RETIRE_CF_FIXTURE: '1'
         run: |
           $case='cloud::windows::hosted_retirement_cf_volume_lifecycle'
@@ -917,8 +919,6 @@ jobs:
           }
       - name: Verify legitimate pre-open registrations retain and retire actual local data
         shell: pwsh
-        env:
-          RUSTFLAGS: --cfg reqwest_unstable
         run: |
           # Reuse the same Release lib build used for the desktop volume
           # qualification; this positive case uses real Registry::register
@@ -1021,7 +1021,7 @@ jobs:
           name: cloudsync-installer-${{ matrix.arch }}
           path: |
             dist/installer/CloudSync-Setup-*.exe
-            dist/installer/CloudSync-Setup-*.exe.sha256
+            dist/installer/CloudSync-Setup-*.exe.blake3
           if-no-files-found: error
   ntfs-usn-arm64:
     runs-on: windows-11-arm
@@ -1106,6 +1106,7 @@ jobs:
       - name: Build only native disposable test-owned console controller
         shell: pwsh
         run: |
+          . ./scripts/Get-ReleaseBlake3.ps1
           $ErrorActionPreference='Stop'
           if($env:RUNNER_ENVIRONMENT-cne'github-hosted'){throw 'Disposable hosted helper only'}
           $arch=if($env:RUNNER_ARCH-ceq'X64'){'x64'}elseif($env:RUNNER_ARCH-ceq'ARM64'){'ARM64'}else{throw 'Unsupported controller architecture'}
@@ -1118,23 +1119,24 @@ jobs:
           $exe=Join-Path $out 'Release\CloudSyncMachineOwnedConsole.exe'
           $stream=[IO.File]::OpenRead($exe);$reader=[IO.BinaryReader]::new($stream)
           try{if($reader.ReadUInt16()-ne0x5A4D){throw 'Controller DOS header'};$stream.Position=0x3c;$pe=$reader.ReadInt32();if($pe-lt64-or$pe-gt$stream.Length-6){throw 'Controller PE offset'};$stream.Position=$pe;if($reader.ReadUInt32()-ne0x4550){throw 'Controller PE header'};$machine=$reader.ReadUInt16();$expected=if($arch-ceq'ARM64'){0xAA64}else{0x8664};if($machine-ne$expected){throw 'Native controller PE architecture differs'}}finally{$reader.Dispose();$stream.Dispose()}
-          "CF_TEST_CONTROLLER_SHA256=$((Get-FileHash -LiteralPath $exe).Hash)" >> $env:GITHUB_ENV
+          "CF_TEST_CONTROLLER_BLAKE3=$((Get-ReleaseBlake3 -LiteralPath $exe))" >> $env:GITHUB_ENV
       - name: Verify exact single installer and run machine lifecycle
         shell: pwsh
         run: |
+          . ./scripts/Get-ReleaseBlake3.ps1
           $ErrorActionPreference = 'Stop'
           $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
-          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
+          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.blake3')
           if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
           $setup = $setups[0]
-          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.sha256')) { throw 'Wrong setup architecture/name' }
+          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.blake3')) { throw 'Wrong setup architecture/name' }
           $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
           if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
           $sha = $Matches[1]
-          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Setup digest mismatch' }
+          if ((Get-ReleaseBlake3 -LiteralPath $setup.FullName) -cne $sha) { throw 'Setup digest mismatch' }
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           $evidence = Join-Path $env:RUNNER_TEMP 'installer-cf-lifecycle-evidence'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -RequireSigning:$sign -CloudFilesLifecycle -CloudFilesController (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -CloudFilesControllerSHA256 $env:CF_TEST_CONTROLLER_SHA256
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupBLAKE3 $sha -EvidenceDirectory $evidence -RequireSigning:$sign -CloudFilesLifecycle -CloudFilesController (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -CloudFilesControllerBLAKE3 $env:CF_TEST_CONTROLLER_BLAKE3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1169,19 +1171,20 @@ jobs:
       - name: Verify exact single installer and run basic machine smoke
         shell: pwsh
         run: |
+          . ./scripts/Get-ReleaseBlake3.ps1
           $ErrorActionPreference = 'Stop'
           $setups = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe')
-          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.sha256')
+          $sidecars = @(Get-ChildItem -LiteralPath dist/installer -File -Filter 'CloudSync-Setup-*.exe.blake3')
           if ($setups.Count -ne 1 -or $sidecars.Count -ne 1) { throw 'Expected one setup and one digest' }
           $setup = $setups[0]
-          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.sha256')) { throw 'Wrong setup architecture/name' }
+          if ($setup.Name -notlike '*-${{ matrix.arch }}.exe' -or $sidecars[0].Name -cne ($setup.Name + '.blake3')) { throw 'Wrong setup architecture/name' }
           $record = (Get-Content -LiteralPath $sidecars[0].FullName -Raw).TrimEnd("`r", "`n")
           if (!($record -cmatch '^([0-9a-f]{64})  ([^\r\n]+)$') -or $Matches[2] -cne $setup.Name) { throw 'Invalid digest sidecar' }
           $sha = $Matches[1]
-          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Setup digest mismatch' }
+          if ((Get-ReleaseBlake3 -LiteralPath $setup.FullName) -cne $sha) { throw 'Setup digest mismatch' }
           $sign = '${{ inputs.sign_release }}' -eq 'true'
           $evidence = Join-Path $env:RUNNER_TEMP 'installer-smoke-evidence'
-          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupSHA256 $sha -EvidenceDirectory $evidence -RequireSigning:$sign
+          ./tests/windows-machine-installer-smoke.ps1 -RunDisposableMachine -ExpectedComputerName $env:COMPUTERNAME -Setup $setup.FullName -SetupBLAKE3 $sha -EvidenceDirectory $evidence -RequireSigning:$sign
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -1255,6 +1258,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
       - run: python tests/test_package_release.py -v
       - run: python tests/test_release_transport.py -v
       - run: python tests/test_release_plan.py -v
@@ -1265,7 +1269,7 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
           python scripts/package_release.py artifacts release "v$version"
-          (cd release && sha256sum -c portable.sha256)
+          # package_release.py reopens and verifies all six ZIPs against portable.blake3.
           unzip -q release/cloudsync-core-ubuntu-latest.zip -d portable
           test -x portable/cloudsync
           portable/cloudsync --version | grep -Fx "cloudsync $version"

@@ -30,15 +30,15 @@ fn data(seed: u32, len: usize) -> Vec<u8> {
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    use sha1::Digest;
-    let mut hasher = sha1::Sha1::new();
+    use protocol_digest::Digest;
+    let mut hasher = protocol_digest::Sha1::new();
     hasher.update(bytes);
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
+    use protocol_digest::Digest;
+    let mut hasher = protocol_digest::Sha256::new();
     hasher.update(bytes);
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }

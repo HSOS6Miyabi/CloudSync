@@ -489,6 +489,7 @@ void test_local_independence_when_remote_disconnected_or_failed() {
     assert(localView.detail.find(L"可用 250.0 GB") != std::wstring::npos);
     assert(localView.source_line == L"来源：本机磁盘卷");
     assert(format_source_label(L"local", L"local-volume", false) == L"Source: Local disk volume");
+    assert(format_source_label(L"wps", L"none", true).empty());
 
     // Remote error does not affect local slot, and does not show robotic defensive copy
     scope.connected = true;

@@ -1,5 +1,7 @@
 # Explicit ordinary machine-package input only. Never edit the source checkout,
 # invoke npm or infer official module admission from a directory name.
+# SHA-256 here is specified by the external offline restore receipt and
+# tar-member manifests. These pins do not describe the CloudSync installer.
 function Get-OfficialEmailHash([IO.Stream]$Stream) {
     $Stream.Position=0;$h=[Security.Cryptography.SHA256]::Create()
     try { [BitConverter]::ToString($h.ComputeHash($Stream)).Replace('-','') } finally {$h.Dispose();$Stream.Position=0}

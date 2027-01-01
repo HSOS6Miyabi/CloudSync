@@ -403,10 +403,10 @@ struct ControlledS3State {
 }
 
 fn md5_etag(bytes: &[u8]) -> String {
-    use md5::{Digest, Md5};
+    use protocol_digest::{Digest, Md5};
     let mut h = Md5::new();
     h.update(bytes);
-    format!("\"{:x}\"", h.finalize())
+    format!("\"{}\"", ::hex::encode(h.finalize()))
 }
 
 fn xml_esc(s: &str) -> String {

@@ -101,7 +101,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Package portable binaries and verify installer checksums
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package portable binaries and verify BLAKE3 checksums
         run: python scripts/package_release.py artifacts release "$TAG"
       - name: Create or verify the version tag
         run: |

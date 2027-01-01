@@ -12,7 +12,7 @@ use crate::{
         ProcessorControlReader,
     },
     processor_policy::{
-        preview as resolve_preview_route, Compression as PCompression, Effective, Kind,
+        Compression as PCompression, Effective, Kind,
         LocalProcessorPolicyStore, ManagedWriteRecipe, NameMode, Patch, Policy, Preview, Rule,
     },
 };
@@ -372,13 +372,6 @@ fn validate_ordinary_state_dir(
         }
         Err(e) => Err(e.into()),
     }
-}
-
-fn canonical_relative_rule_path(
-    workspace_root: &Path,
-    raw_input: &str,
-) -> Result<(String, Option<(Kind, bool)>)> {
-    canonical_relative_rule_path_with_options(workspace_root, raw_input, false)
 }
 
 fn canonical_relative_rule_path_with_options(
@@ -2131,6 +2124,8 @@ pub(crate) fn desktop_set_rule(
         pack,
         true,
     )?;
+    #[cfg(windows)]
+    let (badge_v1, badge_v2) = (next_v1.clone(), next_v2.clone());
     let saved = save_workspace_explorer_state(
         desktop,
         &root_canon,
@@ -2152,6 +2147,9 @@ pub(crate) fn desktop_set_rule(
             &relative,
             crate::storage_transforms::FILE_REUPLOAD_DEBOUNCE_SECS,
         )?;
+    } else {
+        #[cfg(windows)]
+        refresh_immediate_policy_badges(&root_canon, &state_canon, &binding, &badge_v1, &badge_v2, Some(&relative));
     }
     Ok(saved)
 }
@@ -2214,6 +2212,8 @@ pub(crate) fn desktop_remove_rule(
         path,
         true,
     )?;
+    #[cfg(windows)]
+    let (badge_v1, badge_v2) = (next_v1.clone(), next_v2.clone());
     let saved = save_workspace_explorer_state(
         desktop,
         &root_canon,
@@ -2238,6 +2238,9 @@ pub(crate) fn desktop_remove_rule(
             &rel,
             crate::storage_transforms::FILE_REUPLOAD_DEBOUNCE_SECS,
         )?;
+    } else {
+        #[cfg(windows)]
+        refresh_immediate_policy_badges(&root_canon, &state_canon, &binding, &badge_v1, &badge_v2, Some(path));
     }
     Ok(saved)
 }
@@ -2246,6 +2249,101 @@ pub(crate) fn desktop_remove_rule(
 fn model_join_checked(root: &Path, rel: &str) -> Result<std::path::PathBuf> {
     ensure!(crate::model::valid_path(rel), "invalid workspace-relative path");
     Ok(root.join(rel.replace('/', "\\")))
+}
+
+pub(crate) fn mask_from_policy_and_split(eff: Effective, split: SplitSettingV2) -> u32 {
+    let mut mask = 0u32;
+    if eff.content_crypt {
+        mask |= crate::storage_transforms::BADGE_CRYPT;
+    }
+    if eff.compress != PCompression::Off {
+        mask |= crate::storage_transforms::BADGE_COMPRESS;
+    }
+    if eff.pack {
+        mask |= crate::storage_transforms::BADGE_PACK;
+    }
+    if eff.self_preview {
+        mask |= crate::storage_transforms::BADGE_PREVIEW;
+    }
+    if !matches!(split, SplitSettingV2::Off) {
+        mask |= crate::storage_transforms::BADGE_SPLIT;
+    }
+    mask
+}
+
+#[cfg(windows)]
+fn refresh_immediate_policy_badges(
+    root_canon: &Path,
+    state_canon: &Path,
+    binding: &Binding,
+    policy: &Policy,
+    split_policy: &LargeFileSplitPolicyV2,
+    target_rel: Option<&str>,
+) {
+    // Bounded immediate refresh so newly applied rules show all 5 Explorer
+    // preprocessor icons promptly across every driver (WPS, OneDrive, Google
+    // Drive, Direct, ManagedLocal) without walking 10M-file trees.
+    if !crate::cloud::owned_root(root_canon).unwrap_or(false) {
+        return;
+    }
+    let Ok(rules) = crate::exclusions::Rules::read(state_canon) else {
+        return;
+    };
+    let start_rel = target_rel
+        .map(|s| s.replace('\\', "/").trim_matches('/').to_owned())
+        .unwrap_or_default();
+    let start_abs = if start_rel.is_empty() {
+        root_canon.to_path_buf()
+    } else {
+        root_canon.join(start_rel.replace('/', "\\"))
+    };
+    if !start_abs.is_dir() {
+        return;
+    }
+    const MAX_DIRS: usize = 256;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((start_rel, start_abs));
+    let mut visited = 0usize;
+    while let Some((rel, abs)) = queue.pop_front() {
+        if visited >= MAX_DIRS {
+            break;
+        }
+        visited += 1;
+        if !rel.is_empty() && !rules.excludes(&rel) {
+            let probe = format!("{rel}/__badge_probe__");
+            if let Ok(eff) = policy.resolve(binding, &probe, true, true) {
+                let split = split_policy.resolve(binding, &probe).unwrap_or(SplitSettingV2::Off);
+                let mask = mask_from_policy_and_split(eff, split);
+                let _ = crate::cloud::shell_processor_badges(&abs, mask);
+            }
+        }
+        let Ok(entries) = fs::read_dir(&abs) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited + queue.len() >= MAX_DIRS {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".cloudsync-work" || name.starts_with(".cloudsync") {
+                continue;
+            }
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if !rules.excludes(&child_rel) {
+                queue.push_back((child_rel, entry.path()));
+            }
+        }
+    }
 }
 
 pub(crate) fn desktop_reconcile_directory(
@@ -2261,13 +2359,13 @@ pub(crate) fn desktop_reconcile_directory(
         Some(raw) => {
             let p = Path::new(raw);
             if p.is_absolute() {
-                let target_canon = p.canonicalize().context("target directory does not exist")?;
+                let target_canon = p.canonicalize().context("target path does not exist")?;
                 if target_canon == root_canon {
                     String::new()
                 } else {
                     target_canon
                         .strip_prefix(&root_canon)
-                        .context("target directory is outside the workspace")?
+                        .context("target path is outside the workspace")?
                         .to_string_lossy()
                         .replace('\\', "/")
                 }
@@ -2276,22 +2374,38 @@ pub(crate) fn desktop_reconcile_directory(
             }
         }
     };
+    let mut target_kind = "dir";
     if !relative.is_empty() {
-        ensure!(crate::model::valid_path(&relative), "invalid target directory path");
+        ensure!(crate::model::valid_path(&relative), "invalid target path");
         ensure!(
             !crate::exclusions::Rules::read(&state_canon)?.excludes(&relative),
-            "target directory is excluded from synchronization"
+            "target path is excluded from synchronization"
         );
         let full = root_canon.join(relative.replace('/', "\\"));
-        ensure!(full.is_dir(), "target is not an existing directory");
+        if full.is_dir() {
+            crate::storage_transforms::PreprocessorReconcileQueue::enqueue_directory_now(
+                &state_canon,
+                &relative,
+            )?;
+        } else if full.is_file() {
+            target_kind = "file";
+            crate::storage_transforms::PreprocessorReconcileQueue::enqueue_file_now(
+                &state_canon,
+                &relative,
+            )?;
+        } else {
+            anyhow::bail!("target path does not exist");
+        }
+    } else {
+        crate::storage_transforms::PreprocessorReconcileQueue::enqueue_directory_now(
+            &state_canon,
+            "",
+        )?;
     }
-    crate::storage_transforms::PreprocessorReconcileQueue::enqueue_directory_now(
-        &state_canon,
-        &relative,
-    )?;
     Ok(serde_json::json!({
         "ok": true,
         "path": relative,
+        "kind": target_kind,
         "queued": true,
     }))
 }
@@ -2337,7 +2451,9 @@ pub(crate) fn desktop_set_default(
     let next_pack = pack.into_option().unwrap_or(cur_v1.default_effective().pack);
     let (next_v1, next_v2) =
         default_rules_with_pack(&binding, &cur_v1, &cur_v2, &input, next_pack)?;
-    save_workspace_explorer_state(
+    #[cfg(windows)]
+    let (badge_v1, badge_v2) = (next_v1.clone(), next_v2.clone());
+    let saved = save_workspace_explorer_state(
         desktop,
         &root_canon,
         &state_canon,
@@ -2351,12 +2467,67 @@ pub(crate) fn desktop_set_default(
         next_v2,
         target,
         target,
-    )
+    )?;
+    #[cfg(windows)]
+    refresh_immediate_policy_badges(&root_canon, &state_canon, &binding, &badge_v1, &badge_v2, None);
+    Ok(saved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_from_policy_and_split_covers_all_five_badges() {
+        let split_on = SplitSettingV2::Configured {
+            format: SplitFormatV2::RcloneSimpleJson,
+            threshold_bytes: 1024 * 1024 * 1024,
+            part_bytes: 256 * 1024 * 1024,
+        };
+        assert_eq!(mask_from_policy_and_split(Effective::default(), SplitSettingV2::Off), 0);
+        let all = Effective {
+            content_crypt: true,
+            name: NameMode::Plain,
+            compress: PCompression::Gzip,
+            pack: true,
+            self_preview: true,
+        };
+        assert_eq!(mask_from_policy_and_split(all, split_on), 0x1F);
+        let zstd_crypt = Effective {
+            content_crypt: true,
+            name: NameMode::Plain,
+            compress: PCompression::Zstd,
+            pack: false,
+            self_preview: false,
+        };
+        assert_eq!(mask_from_policy_and_split(zstd_crypt, SplitSettingV2::Off), 0x03);
+    }
+
+    #[test]
+    fn desktop_reconcile_directory_accepts_root_dir_and_file() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("workspace");
+        let state = temp.path().join("index");
+        let storage = temp.path().join("wps.json");
+        fs::create_dir_all(root.join("CompFolder"))?;
+        fs::write(root.join("CompFolder/before.txt"), b"hello world")?;
+        fs::create_dir(&state)?;
+        fs::write(&storage, br#"{"backend":"wps","options":{}}"#)?;
+        let v_root = desktop_reconcile_directory(&root, &state, Some(&storage), Some(""))?;
+        assert_eq!(v_root["ok"], true);
+        assert_eq!(v_root["kind"], "dir");
+        let v_dir = desktop_reconcile_directory(&root, &state, Some(&storage), Some("CompFolder"))?;
+        assert_eq!(v_dir["ok"], true);
+        assert_eq!(v_dir["kind"], "dir");
+        let v_file = desktop_reconcile_directory(&root, &state, Some(&storage), Some("CompFolder/before.txt"))?;
+        assert_eq!(v_file["ok"], true);
+        assert_eq!(v_file["kind"], "file");
+        let jobs = crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&state)?;
+        assert!(jobs.iter().any(|j| j.path == "CompFolder/before.txt" && j.not_before_unix == 0));
+        assert!(jobs.iter().any(|j| j.path == "CompFolder" && j.not_before_unix == 0));
+        assert!(jobs.iter().any(|j| j.path.is_empty() && j.not_before_unix == 0));
+        Ok(())
+    }
 
     #[test]
     fn compression_levels_follow_effective_algorithm_and_reject_bad_edits() -> Result<()> {
@@ -2487,19 +2658,39 @@ mod tests {
         db.execute_batch(r#"CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT);
             INSERT INTO wps_meta VALUES ('display_roots_v1','["Team"]');"#)?;
         drop(db);
+        // Bound plain WPS workspaces now allow dynamic preprocessor & level edits.
         let info=workspace_explorer_policy_get_with_storage(&root,&state,Some(&storage),Some("Team"))?;
-        assert_eq!(info["compression_level_editable"],false);
-        for (mode,level) in [(CompressionChoice::Set(PCompression::Off),None),
-            (CompressionChoice::Inherit,Some(4)),(CompressionChoice::Set(PCompression::Gzip),Some(5))]{
+        assert_eq!(info["format_editable"],true);
+        assert_eq!(info["compression_level_editable"],true);
+        // Invalid/unsupported edits must still fail closed without mutating storage.
+        for (mode,level,crypt,pack,key_ready) in [
+            (CompressionChoice::Set(PCompression::Gzip),Some(10),TriBoolChoice::Inherit,TriBoolChoice::Inherit,None),
+            (CompressionChoice::Inherit,None,TriBoolChoice::Inherit,TriBoolChoice::On,None),
+            (CompressionChoice::Inherit,None,TriBoolChoice::On,TriBoolChoice::Inherit,Some(false)),
+        ]{
             let edit=ProcessorRuleEditInput{
                 expected_revision:0,expected_split_revision:0,compression:mode,compression_level:level,
-                kind:Kind::Directory,path:"Team".into(),content_crypt:TriBoolChoice::Inherit,
+                kind:Kind::Directory,path:"Team".into(),content_crypt:crypt,
                 self_preview:TriBoolChoice::Inherit,split:SplitChoice::Inherit,
             };
-            assert!(desktop_set_rule(&root,&state,Some(&storage),edit,TriBoolChoice::Inherit,Some("Team"),
-                Some(DesktopEdit{wps_key_ready:None})).is_err());
+            assert!(desktop_set_rule(&root,&state,Some(&storage),edit,pack,Some("Team"),
+                Some(DesktopEdit{wps_key_ready:key_ready})).is_err());
         }
-        assert_eq!(fs::read(storage)?.as_slice(),original);
+        assert_eq!(fs::read(&storage)?.as_slice(),original);
+        // A valid dynamic directory compression rule succeeds and persists.
+        let valid=ProcessorRuleEditInput{
+            expected_revision:0,expected_split_revision:0,
+            compression:CompressionChoice::Set(PCompression::Gzip),compression_level:Some(5),
+            kind:Kind::Directory,path:"Team".into(),content_crypt:TriBoolChoice::Inherit,
+            self_preview:TriBoolChoice::Inherit,split:SplitChoice::Inherit,
+        };
+        let saved=desktop_set_rule(&root,&state,Some(&storage),valid,TriBoolChoice::Inherit,Some("Team"),
+            Some(DesktopEdit{wps_key_ready:None}))?;
+        assert_eq!(saved["target"]["effective"]["compression"],"gzip");
+        assert_eq!(saved["target"]["effective"]["compression_level"],5);
+        let parsed:serde_json::Value=serde_json::from_slice(&fs::read(&storage)?)?;
+        assert!(parsed["options"].get("transform_rules").is_some());
+        assert!(parsed["options"].get("transform_write_levels").is_some());
         Ok(())
     }
 

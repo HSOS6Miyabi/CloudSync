@@ -10,6 +10,7 @@ import csv
 import ctypes
 from ctypes import wintypes
 import hashlib
+from blake3 import blake3
 import importlib.metadata
 import sys
 import json
@@ -318,7 +319,7 @@ def physical_proof(remote, events, prefix, acks, small, large, catalog):
         member_keys.add(key)
         etag, body = remote[key]
         need(etag == member["etag"] and len(body) == member["bytes"]
-             and sha(body).lower() == member["sha256"].lower(), "Split member exact bytes")
+             and blake3(body).hexdigest() == member["blake3"].lower(), "Split member exact bytes")
         if member["role"] == "data_chunk":
             chunks.append((member["offset_in_wire"], body))
     chunks.sort()

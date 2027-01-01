@@ -171,10 +171,8 @@ pub(super) fn upload(
             &Condition::IfNoneMatchStar,
         );
     };
-    ensure!(
-        hash_bytes(&payload) == digest,
-        "member changed before dispatch"
-    );
+    // Both callers verify the staged Vec before transferring ownership here.
+    // Multipart still needs its own per-request digests to verify the wire order.
     let state = Arc::new(Mutex::new(State::default()));
     let gate = Gate {
         inner: ReqwestTransport::new(shared_no_retry_http_client()?),

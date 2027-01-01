@@ -1,4 +1,5 @@
 #pragma once
+#include "thumbnail_bgra.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -153,12 +154,9 @@ inline bool visible_bbox(const std::uint8_t* bgra, std::uint32_t width, std::uin
     bh = max_y - min_y + 1u;
     return true;
 }
-// Single-pass branchless-fast-path integer scan for >= 16x16 bitmaps: computes
-// visibility, RGB spread, visible bounding box (alpha > 16), and the full 16x16
-// signature grid in one sequential memory pass. Opaque and fully-transparent
-// 16-column segments stay completely branchless so MSVC auto-vectorizes them;
-// only mixed-alpha border segments run exact per-pixel alpha classification,
-// guaranteeing bit-for-bit identical output to separate passes.
+// Each grid includes every pixel. Alpha > 0 contributes to visibility and spread,
+// but only alpha > 16 counts towards the visible bounding box.
+template<bool AllowAvx2 = kBgraAvx2>
 inline void single_pass_full_scan(const std::uint8_t* bgra, std::uint32_t width, std::uint32_t height,
                                   std::uint64_t& out_visible,
                                   std::uint8_t& min_b, std::uint8_t& min_g, std::uint8_t& min_r,
@@ -167,6 +165,7 @@ inline void single_pass_full_scan(const std::uint8_t* bgra, std::uint32_t width,
                                   std::uint32_t& out_bx0, std::uint32_t& out_by0,
                                   std::uint32_t& out_bw, std::uint32_t& out_bh,
                                   std::array<GridCell, kSigGrid * kSigGrid>& out_full_grid) noexcept {
+    const bool use_avx2 = AllowAvx2 && width >= 16 * kSigGrid;
     std::uint32_t sx[kSigGrid + 1]{};
     std::uint32_t sy[kSigGrid + 1]{};
     for (std::uint32_t g = 0; g <= kSigGrid; ++g) {
@@ -195,56 +194,58 @@ inline void single_pass_full_scan(const std::uint8_t* bgra, std::uint32_t width,
                 const std::uint32_t x1 = sx[gx + 1u];
                 const std::uint32_t seg_len = x1 - x0;
                 const std::uint8_t* p = row + static_cast<size_t>(x0) * 4u;
-                std::uint32_t cb = 0, cg = 0, cr = 0, ca = 0;
-                std::uint8_t s_min_a = 255, s_max_a = 0;
-                std::uint8_t s_mn_b = 255, s_mn_g = 255, s_mn_r = 255;
-                std::uint8_t s_mx_b = 0, s_mx_g = 0, s_mx_r = 0;
-                for (std::uint32_t k = 0; k < seg_len; ++k) {
-                    const std::uint8_t b = p[0], g = p[1], r = p[2], a = p[3];
-                    p += 4;
-                    cb += b; cg += g; cr += r; ca += a;
-                    s_min_a = a < s_min_a ? a : s_min_a;
-                    s_max_a = a > s_max_a ? a : s_max_a;
-                    s_mn_b = b < s_mn_b ? b : s_mn_b;
-                    s_mn_g = g < s_mn_g ? g : s_mn_g;
-                    s_mn_r = r < s_mn_r ? r : s_mn_r;
-                    s_mx_b = b > s_mx_b ? b : s_mx_b;
-                    s_mx_g = g > s_mx_g ? g : s_mx_g;
-                    s_mx_r = r > s_mx_r ? r : s_mx_r;
-                }
-                sb[gx] += cb; sg[gx] += cg; sr[gx] += cr; sa[gx] += ca;
-                if (s_min_a > 16u) {
-                    // Fast path: every pixel in this segment is opaque (a > 16).
+                const auto segment = bgra_segment(p, seg_len, use_avx2);
+                sb[gx] += segment.sums[0]; sg[gx] += segment.sums[1];
+                sr[gx] += segment.sums[2]; sa[gx] += segment.sums[3];
+                if (segment.low[3] > 16u) {
                     visible += seg_len;
-                    if (s_mn_b < mn_b) mn_b = s_mn_b;
-                    if (s_mn_g < mn_g) mn_g = s_mn_g;
-                    if (s_mn_r < mn_r) mn_r = s_mn_r;
-                    if (s_mx_b > mx_b) mx_b = s_mx_b;
-                    if (s_mx_g > mx_g) mx_g = s_mx_g;
-                    if (s_mx_r > mx_r) mx_r = s_mx_r;
+                    mn_b = std::min(mn_b, segment.low[0]);
+                    mn_g = std::min(mn_g, segment.low[1]);
+                    mn_r = std::min(mn_r, segment.low[2]);
+                    mx_b = std::max(mx_b, segment.high[0]);
+                    mx_g = std::max(mx_g, segment.high[1]);
+                    mx_r = std::max(mx_r, segment.high[2]);
                     if (x0 < min_x) min_x = x0;
                     if (x1 - 1u > max_x) max_x = x1 - 1u;
                     row_bbox = true;
-                } else if (s_max_a > 0u) {
-                    // Exact per-pixel fallback only on semi-transparent / border segments.
-                    const std::uint8_t* q = row + static_cast<size_t>(x0) * 4u;
-                    for (std::uint32_t x = x0; x < x1; ++x, q += 4) {
-                        const std::uint8_t a = q[3];
-                        if (a > 0u) {
-                            ++visible;
-                            if (q[0] < mn_b) mn_b = q[0];
-                            if (q[1] < mn_g) mn_g = q[1];
-                            if (q[2] < mn_r) mn_r = q[2];
-                            if (q[0] > mx_b) mx_b = q[0];
-                            if (q[1] > mx_g) mx_g = q[1];
-                            if (q[2] > mx_r) mx_r = q[2];
-                            if (a > 16u) {
-                                if (x < min_x) min_x = x;
-                                if (x > max_x) max_x = x;
-                                row_bbox = true;
+                } else if (segment.high[3] > 0u) {
+                    auto scalar = [&](std::uint32_t x, std::uint32_t end) {
+                        const std::uint8_t* q = row + static_cast<size_t>(x) * 4u;
+                        for (; x < end; ++x, q += 4) {
+                            const std::uint8_t a = q[3];
+                            if (a > 0u) {
+                                ++visible;
+                                if (q[0] < mn_b) mn_b = q[0];
+                                if (q[1] < mn_g) mn_g = q[1];
+                                if (q[2] < mn_r) mn_r = q[2];
+                                if (q[0] > mx_b) mx_b = q[0];
+                                if (q[1] > mx_g) mx_g = q[1];
+                                if (q[2] > mx_r) mx_r = q[2];
+                                if (a > 16u) {
+                                    if (x < min_x) min_x = x;
+                                    if (x > max_x) max_x = x;
+                                    row_bbox = true;
+                                }
                             }
                         }
+                    };
+                    std::uint32_t x = x0;
+#if (defined(_M_X64) || defined(__x86_64__)) && !defined(_M_ARM64EC)
+                    const auto span = use_avx2 ? bgra_span(p, seg_len) : BgraSpan{};
+                    if (span.end) {
+                        scalar(x0, x0 + span.begin);
+                        x += span.end;
+                        BgraSegment active;
+                        bgra_mixed_blocks(p + span.begin * 4, x0 + span.begin, x, active, visible, min_x, max_x, row_bbox);
+                        mn_b = std::min(mn_b, active.low[0]);
+                        mn_g = std::min(mn_g, active.low[1]);
+                        mn_r = std::min(mn_r, active.low[2]);
+                        mx_b = std::max(mx_b, active.high[0]);
+                        mx_g = std::max(mx_g, active.high[1]);
+                        mx_r = std::max(mx_r, active.high[2]);
                     }
+#endif
+                    scalar(x, x1);
                 }
             }
             if (row_bbox) {

@@ -28,7 +28,6 @@ fn read_member(
     tx: mpsc::Sender<Slice>,
 ) -> Result<()> {
     let mut digest = blake3::Hasher::new();
-    let mut sha = Sha256::new();
     let mut count = 0;
     ensure!(
         (1..=SPLIT_PART_MAX_BYTES).contains(&part.bytes),
@@ -54,13 +53,13 @@ fn read_member(
             Ok(Slice(bytes, receipt))
         },
         |chunk: Slice| {
-            digest.update(&chunk.0);
-            sha.update(&chunk.0);
+            let single_range = part.bytes <= SPLIT_STREAM_RANGE_CHUNK_BYTES;
+            if !single_range { digest.update(&chunk.0); }
             count += chunk.0.len() as u64;
             if count == part.bytes {
                 ensure!(
-                    digest.finalize().to_hex().as_str() == part.blake3
-                        && format!("{:x}", sha.clone().finalize()) == part.sha256,
+                    if single_range { chunk.1.blake3_digest == part.blake3 }
+                    else { digest.finalize().to_hex().as_str() == part.blake3 },
                     "Split V4 part {:?} digest mismatch",
                     part.index
                 );

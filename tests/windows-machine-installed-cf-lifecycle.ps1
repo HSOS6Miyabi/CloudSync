@@ -2,17 +2,17 @@
 # after an actual installed package and clear machine census. It uses a real
 # installed CloudSync server/client, synthetic local bytes, and no user roots.
 function Invoke-OwnedMachineCloudFilesGate(
-    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall,[string]$ControllerExe,[string]$ControllerSHA256
+    [string]$InstallDirectory,[string]$EvidenceDirectory,[scriptblock]$OnProtectedUninstall,[string]$ControllerExe,[string]$ControllerBLAKE3
 ){
     if(!$IsWindows -or $env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted'){throw 'Disposable machine only'}
     $expected=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CloudSync'
     if($InstallDirectory -ine $expected){throw 'Only actual fixed machine install'}
     if(!$OnProtectedUninstall){throw 'Missing real uninstaller refusal callback'}
     $agent=(Assert-Ordinary (Join-Path $InstallDirectory 'cloudsync.exe') $false).FullName
-    $agentHash=(Get-FileHash -LiteralPath $agent).Hash
-    if($ControllerSHA256 -cnotmatch '^[0-9A-Fa-f]{64}$'){throw 'Pinned own console controller required'}
+    $agentHash=(Get-InstallerBlake3 -Path $agent)
+    if($ControllerBLAKE3 -cnotmatch '^[0-9A-Fa-f]{64}$'){throw 'Pinned own console controller required'}
     $controller=(Assert-Ordinary $ControllerExe $false).FullName
-    if($controller -ine (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -or (Get-FileHash -LiteralPath $controller).Hash -ine $ControllerSHA256){throw 'Exact native fixture controller differs'}
+    if($controller -ine (Join-Path $env:RUNNER_TEMP 'machine-cf-owned-console\Release\CloudSyncMachineOwnedConsole.exe') -or (Get-InstallerBlake3 -Path $controller) -ine $ControllerBLAKE3){throw 'Exact native fixture controller differs'}
     $base=[Environment]::GetFolderPath('UserProfile')
     [void](Assert-Ordinary $base $true)
     if([IO.DriveInfo]::new([IO.Path]::GetPathRoot($base)).DriveFormat -cne 'NTFS'){throw 'Real CF fixture requires NTFS'}
@@ -136,7 +136,7 @@ public static class CsInstalledCfFixtureNative {
     function Run-FixtureCli([string[]]$Arguments,[string]$Tag){
         $stdout=Join-Path $EvidenceDirectory "$Tag.stdout";$stderr=Join-Path $EvidenceDirectory "$Tag.stderr"
         if((Test-Path -LiteralPath $stdout) -or (Test-Path -LiteralPath $stderr)){throw 'Fixture log collision'}
-        if((Get-FileHash -LiteralPath $agent).Hash -cne $agentHash){throw 'Installed agent changed'}
+        if((Get-InstallerBlake3 -Path $agent) -cne $agentHash){throw 'Installed agent changed'}
         # The old Start-Process -UseNewEnvironment -Environment launch reached
         # the installed CLI without its synthetic token on both architectures.
         # Use one explicit environment block; never inherit a real account or
@@ -155,7 +155,7 @@ public static class CsInstalledCfFixtureNative {
             $p=[Diagnostics.Process]::Start($psi);if(!$p){throw 'Fixture process not created'}
             $null=$p.Handle;$birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
             $outTask=$p.StandardOutput.BaseStream.CopyToAsync($outFile);$errTask=$p.StandardError.BaseStream.CopyToAsync($errFile)
-            [void](Write-OwnJson "$Tag-start.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;stdout=$stdout;stderr=$stderr;syntheticEnvironmentQualified=$true}))
+            [void](Write-OwnJson "$Tag-start.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;agent=$agent;agentBlake3=$agentHash;stdout=$stdout;stderr=$stderr;syntheticEnvironmentQualified=$true}))
             if(!$p.WaitForExit(180000)){
                 [void](Write-OwnJson "$Tag-timeout-HOLD.json" ([ordered]@{pid=$p.Id;birth=[string]$birth;stdout=$stdout;stderr=$stderr;noForce=$true;naturalExit=$null}))
                 throw "Fixture process timed out $Tag; no force"
@@ -174,7 +174,7 @@ public static class CsInstalledCfFixtureNative {
         }
     }
     function Start-OwnServer([int]$Port,[string]$Phase){
-        if($Phase -cnotin @('initial','reconnect') -or (Get-FileHash -LiteralPath $agent).Hash -cne $agentHash -or (Get-FileHash -LiteralPath $controller).Hash -ine $ControllerSHA256){throw 'Exact server/controller fixture identity differs'}
+        if($Phase -cnotin @('initial','reconnect') -or (Get-InstallerBlake3 -Path $agent) -cne $agentHash -or (Get-InstallerBlake3 -Path $controller) -ine $ControllerBLAKE3){throw 'Exact server/controller fixture identity differs'}
         $psi=[Diagnostics.ProcessStartInfo]::new($controller);$psi.UseShellExecute=$false;$psi.CreateNoWindow=$true;$psi.WorkingDirectory=$fixture
         $psi.Environment.Clear();$envs=FixtureEnvironment;foreach($key in $envs.Keys){$psi.Environment[[string]$key]=[string]$envs[$key]}
         $psi.Environment['GITHUB_ACTIONS']='true';$psi.Environment['RUNNER_ENVIRONMENT']='github-hosted'
@@ -192,7 +192,7 @@ public static class CsInstalledCfFixtureNative {
         if($receipt.Count-ne3-or!$receipt.privateConsole-or$receipt.pid-le0-or$receipt.birth-cnotmatch '^[0-9]+$'){throw 'Owned server receipt differs'}
         $p=[Diagnostics.Process]::GetProcessById([int]$receipt.pid);$null=$p.Handle;$birth=$p.StartTime.ToUniversalTime().ToFileTimeUtc()
         if($p.HasExited-or$birth-ne[long]$receipt.birth-or$p.MainModule.FileName-ine$agent-or$owner.HasExited-or$owner.StartTime.ToUniversalTime().ToFileTimeUtc()-ne$ownerBirth){throw 'Installed normal server/controller identity differs; no force'}
-        [void](Write-OwnJson "$Phase-server-receipt.json" ([ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentSha256=$agentHash;controller=$owner.Id;controllerBirth=[string]$ownerBirth;controllerSHA256=$ControllerSHA256;fixture=$fixture;listen="127.0.0.1:$Port"}))
+        [void](Write-OwnJson "$Phase-server-receipt.json" ([ordered]@{schema=1;state='OWN_FIXTURE_SERVER_PRIVATE_CONSOLE';pid=$p.Id;birth=[string]$birth;agent=$agent;agentBlake3=$agentHash;controller=$owner.Id;controllerBirth=[string]$ownerBirth;controllerBLAKE3=$ControllerBLAKE3;fixture=$fixture;listen="127.0.0.1:$Port"}))
         return [pscustomobject]@{Process=$p;Birth=$birth;Controller=$owner;ControllerBirth=$ownerBirth;Phase=$Phase;StopAttempted=$false}
     }
     function Wait-OwnServer($s,[int]$Port){
@@ -266,7 +266,7 @@ public static class CsInstalledCfFixtureNative {
         if($detach.Code -ne 0 -or $detach.Out.Trim() -cne 'DETACH OK'){throw 'Own online detach not proved'}
         $rootDone=[CsInstalledCfFixtureNative]::Read($local,$false,0);$leafDone=[CsInstalledCfFixtureNative]::Read($leaf,$true,$rootBefore.PhysicalLow64)
         if(!$rootDone.RootDefinitelyAbsent -or !$leafDone.RootDefinitelyAbsent -or !$leafDone.PlaceholderDefinitelyAbsent -or $rootDone.PhysicalId -cne $rootBefore.PhysicalId -or $leafDone.PhysicalId -cne $leafBefore.PhysicalId -or $rootDone.CfState -ne 0 -or $leafDone.CfState -ne 0 -or ($rootDone.Attributes -band 0x441400) -ne 0 -or ($leafDone.Attributes -band 0x441400) -ne 0){throw 'Root/leaf still special or unknown'}
-        if((File-Pin $leaf).sha256 -cne $remotePin.sha256 -or (File-Pin $leaf).bytes -ne $remotePin.bytes -or (File-Pin $remoteFile).sha256 -cne $remotePin.sha256 -or (File-Pin $localFile).sha256 -cne $localPin.sha256 -or (File-Pin $sentinel).sha256 -cne $indexPin.sha256){throw 'Actual detached/restored or sentinel bytes differ'}
+        if((File-Pin $leaf).blake3 -cne $remotePin.blake3 -or (File-Pin $leaf).bytes -ne $remotePin.bytes -or (File-Pin $remoteFile).blake3 -cne $remotePin.blake3 -or (File-Pin $localFile).blake3 -cne $localPin.blake3 -or (File-Pin $sentinel).blake3 -cne $indexPin.blake3){throw 'Actual detached/restored or sentinel bytes differ'}
         Stop-OwnServer $server;$server.Process.Dispose();$server=$null
         $clear=Run-FixtureCli @('machine-uninstall-census') 'after-detach-census'
         Assert-Census $clear.Out $clear.Code

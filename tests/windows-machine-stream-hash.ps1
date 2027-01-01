@@ -13,59 +13,45 @@ function Assert-OrdinaryDir([string]$Path){
 }
 Assert-OrdinaryDir $Scope
 if(@(Get-ChildItem -LiteralPath $Scope -Force).Count-ne0){throw 'Fresh empty synthetic scope required'}
+# Only load the shared adapter. Pin its bytes independently before dot-sourcing.
+. (Join-Path $PSScriptRoot '../scripts/Get-ReleaseBlake3.ps1')
+$installer=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../windows/installer'))
+Assert-OrdinaryDir $installer
 $scripts=@(
- @{relative='register-shell-machine.ps1';helper='Get-MachineShellFileSha256';bytes=18057;sha='EA57BD007D0CCEC0C3A8F4DFD55DB31FBCE1EA9AEBF5C325A2D5CC0BC68D57A9'},
- @{relative='Initialize-MachineRegistration.ps1';helper='Get-MachineRegistrationFileSha256';bytes=43279;sha='FE50F57A974169F840212F7ADD198115E70CEB6A4FC25EC6C37CFC106F2D8293'}
+ @{relative='register-shell-machine.ps1';bytes=17694;blake3='3208C384F5447EC875C7786CE3E5DA1E30D8E9C01DD1DD79698C47139D4B72D5'},
+ @{relative='Initialize-MachineRegistration.ps1';bytes=42827;blake3='26BC0F7FF0325681C4AB046DF6DEE8428962FD49C79C168ACE4DCC7BBFF24FCC'},
+ @{relative='InstallerBlake3.ps1';bytes=3550;blake3='453AD556AC02924BB293D4CE1BFD67F1DE360EC77C43750DA4ADDCA7A6406EFF'}
 )
 foreach($spec in $scripts){
- $script=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot ('..\windows\installer\'+$spec.relative)))
- Assert-OrdinaryDir ([IO.Path]::GetDirectoryName($script))
- $vi=Get-Item -LiteralPath $script -Force
- if($vi-isnot[IO.FileInfo] -or ($vi.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $vi.Length-ne$spec.bytes){throw 'Exact machine source required'}
- $source=[IO.File]::ReadAllBytes($script)
- $pin=[Security.Cryptography.SHA256]::Create()
- try{$hex=[BitConverter]::ToString($pin.ComputeHash($source)).Replace('-','')}finally{$pin.Dispose()}
- if($hex-cne$spec.sha){throw 'Exact machine source pin differs'}
+ $file=Get-Item -LiteralPath (Join-Path $installer $spec.relative) -Force
+ if($file-isnot[IO.FileInfo] -or ($file.Attributes-band[IO.FileAttributes]::ReparsePoint) -or $file.Length-ne$spec.bytes){throw 'Exact ordinary source required'}
+ if((Get-ReleaseBlake3 -LiteralPath $file.FullName)-ine$spec.blake3){throw 'Exact source BLAKE3 pin differs'}
  $tokens=$null;$errors=$null
- $ast=[System.Management.Automation.Language.Parser]::ParseInput([Text.UTF8Encoding]::new($false,$true).GetString($source),[ref]$tokens,[ref]$errors)
- if($errors.Count){throw 'Machine source parse failed'}
- $nodes=@($ast.FindAll({param($n)$n-is[System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name-ceq$spec.helper},$true))
- if($nodes.Count-ne1){throw 'Exact helper missing'}
- $expected=@"
-function $($spec.helper)([string]`$Path){
-  `$stream=[IO.File]::OpenRead(`$Path)
-  try {
-    `$sha=[Security.Cryptography.SHA256]::Create()
-    try { return [BitConverter]::ToString(`$sha.ComputeHash(`$stream)).Replace('-','') }
-    finally { `$sha.Dispose() }
-  } finally { `$stream.Dispose() }
+ $null=[System.Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$tokens,[ref]$errors)
+ if($errors.Count){throw 'Source parse failed'}
 }
-"@
- $body=$nodes[0].Extent.Text
- if($body.Replace("`r`n","`n")-cne$expected.Replace("`r`n","`n")){throw 'Exact helper source differs'}
- . ([ScriptBlock]::Create($body))
-}
+. (Join-Path $installer 'InstallerBlake3.ps1')
 $large=[Array]::CreateInstance([byte],1000000)
 for($i=0;$i-lt$large.Length;$i++){$large[$i]=97}
 $cases=@(
- @{name='empty.bin';data=[byte[]]@();expected='E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855'},
- @{name='literal[abc].bin';data=[Text.Encoding]::ASCII.GetBytes('abc');expected='BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD'},
- @{name='million-a.bin';data=$large;expected='CDC76E5C9914FB9281A1C7E284D73E67F1809A48A497200E046D39CCC7112CD0'}
+ @{name='empty.bin';data=[byte[]]@();expected='AF1349B9F5F9A1A6A0404DEA36DCC9499BCB25C9ADC112B7CC9A93CAE41F3262'},
+ @{name='literal[abc].bin';data=[Text.Encoding]::ASCII.GetBytes('abc');expected='6437B3AC38465133FFB63B75273A8DB548C558465D79DB03FD359C6CD5BD9D85'},
+ @{name='million-a.bin';data=$large;expected='616F575A1B58D4C9797D4217B9730AE5E6EB319D76EDEF6549B46F4EFE31FF8B'}
 )
 foreach($case in $cases){
  $path=Join-Path $Scope $case.name
  $f=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
  try{$f.Write($case.data,0,$case.data.Length);$f.Flush($true)}finally{$f.Dispose()}
- foreach($spec in $scripts){
-  if((& $spec.helper $path)-cne$case.expected){throw 'Synthetic SHA256 mismatch'}
+ foreach($helper in 'Get-InstallerBlake3','Get-OwnedGenerationHash'){
+  if((& $helper -Path $path)-cne$case.expected){throw 'Synthetic BLAKE3 mismatch'}
  # A subsequent exclusive read proves the successful helper released its file.
  $f=[IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
   try{if($f.Length-ne$case.data.Length){throw 'Synthetic length changed'}}finally{$f.Dispose()}
  }
 }
-foreach($spec in $scripts){
+foreach($helper in 'Get-InstallerBlake3','Get-OwnedGenerationHash'){
  $refused=$false
- try{$null=& $spec.helper (Join-Path $Scope 'absent.bin')}catch{$refused=$true}
+ try{$null=& $helper -Path (Join-Path $Scope 'absent.bin')}catch{$refused=$true}
  if(!$refused -or @(Get-ChildItem -LiteralPath $Scope -Force).Count-ne3){throw 'Missing-file refusal or membership differs'}
 }
 [Console]::WriteLine('MACHINE_STREAM_HASH_SYNTHETIC_PASS_8')

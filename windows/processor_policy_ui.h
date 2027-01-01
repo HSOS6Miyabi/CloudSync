@@ -1,4 +1,5 @@
 #pragma once
+#include "incompressible_extensions.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
 // shared by:
 //   1. Top-level Settings tab ("Preprocessors" / "前处理器") via build_embedded_page(...)
@@ -1440,6 +1441,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     ComboBox defaultSplitPartMib{nullptr};
     TextBox defaultSplitThresholdMib{nullptr};
     TextBlock defaultSplitDetail{nullptr};
+    TextBlock extraScopeHint{nullptr};
     Button saveDefaultBtn{nullptr};
 
     // Card 2: Per-folder & per-file rules
@@ -1456,8 +1458,10 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     Grid ruleSplitSizingRow{nullptr};
     ComboBox ruleSplitPartMib{nullptr};
     TextBox ruleSplitThresholdMib{nullptr};
+    TextBlock ruleExtraScopeHint{nullptr};
     Button saveRuleBtn{nullptr};
     Button resetRuleBtn{nullptr};
+    Button reconcileRuleBtn{nullptr};
     TextBlock emptyRulesHint{nullptr};
     ListView ruleList{nullptr};
     Button removeSelectedBtn{nullptr};
@@ -1515,6 +1519,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         defaultSplitPartMib = nullptr;
         defaultSplitThresholdMib = nullptr;
         defaultSplitDetail = nullptr;
+        extraScopeHint = nullptr;
         saveDefaultBtn = nullptr;
         ruleKind = nullptr;
         rulePath = nullptr;
@@ -1529,8 +1534,10 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         ruleSplitSizingRow = nullptr;
         ruleSplitPartMib = nullptr;
         ruleSplitThresholdMib = nullptr;
+        ruleExtraScopeHint = nullptr;
         saveRuleBtn = nullptr;
         resetRuleBtn = nullptr;
+        reconcileRuleBtn = nullptr;
         emptyRulesHint = nullptr;
         ruleList = nullptr;
         removeSelectedBtn = nullptr;
@@ -1691,11 +1698,34 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         bool canMutate = !value && configured && qualifiedSnapshot;
         bool canFormat = canMutate && lastSnapshot.formatEditable;
         bool canLevel = canMutate && lastSnapshot.compressionLevelEditable;
-        bool supportsExtra = canFormat && lastSnapshot.executionScope != L"wps_storage_transforms" && lastSnapshot.executionScope != L"storage_transforms";
+        bool limitedTransformScope = lastSnapshot.executionScope == L"wps_storage_transforms" ||
+                                     lastSnapshot.executionScope == L"storage_transforms";
+        bool supportsExtra = canFormat && !limitedTransformScope;
+        auto extraHintText = tr_text(
+            L"Compression and Content encryption can be changed at any time on this backend. Large-file split (V2), Small-file data pack, and Self-hosted encrypted preview require multi-object catalog sync and are currently active only on Direct S3 managed routes and Managed Local repositories.",
+            L"当前存储后端已支持随时修改「压缩」与「内容加密」。「大文件分块 (V2)」「小文件打包」「加密缩略图自托管」属于多对象目录结构变换，目前仅在 Direct S3 托管路由与受管理本地仓库中生效，因此此处暂不可开启。");
+        auto extraVis = limitedTransformScope ? Visibility::Visible : Visibility::Collapsed;
+        if (extraScopeHint) extraScopeHint.Visibility(extraVis);
+        if (ruleExtraScopeHint) ruleExtraScopeHint.Visibility(extraVis);
+        for (auto const& ctrl : {
+                 defaultSplit.as<DependencyObject>(),
+                 defaultPack.as<DependencyObject>(),
+                 defaultPreview.as<DependencyObject>(),
+                 rulePack.as<DependencyObject>(),
+                 rulePreview.as<DependencyObject>(),
+                 ruleSplit.as<DependencyObject>()}) {
+            if (!ctrl) continue;
+            if (limitedTransformScope) {
+                ToolTipService::SetToolTip(ctrl, box_value(hstring(extraHintText)));
+            } else {
+                ToolTipService::SetToolTip(ctrl, nullptr);
+            }
+        }
         if (saveDefaultBtn) saveDefaultBtn.IsEnabled(canFormat || (canLevel &&
             (lastSnapshot.defaults.compression == L"gzip" || lastSnapshot.defaults.compression == L"zstd")));
         if (saveRuleBtn) saveRuleBtn.IsEnabled(canFormat || canLevel);
         if (resetRuleBtn) resetRuleBtn.IsEnabled(canFormat);
+        if (reconcileRuleBtn) reconcileRuleBtn.IsEnabled(!value && configured);
         if (removeSelectedBtn) removeSelectedBtn.IsEnabled(canFormat && ruleList && ruleList.SelectedIndex() >= 0);
         if (defaultCompression) defaultCompression.IsEnabled(canMutate && lastSnapshot.formatEditable);
         if (defaultLevel) defaultLevel->set_enabled(canMutate && lastSnapshot.compressionLevelEditable);
@@ -1710,8 +1740,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (ruleKind) ruleKind.IsEnabled(!value && configured);
         if (rulePath) rulePath.IsEnabled(!value && configured);
         if (previewPathInput) previewPathInput.IsEnabled(!value && configured);
-        if (ruleCompression) ruleCompression.IsEnabled(canMutate && lastSnapshot.formatEditable);
-        if (ruleLevel) ruleLevel->set_enabled(canMutate && lastSnapshot.compressionLevelEditable);
+        if (ruleCompression) ruleCompression.IsEnabled(canMutate && lastSnapshot.formatEditable && !rule_compression_skipped());
+        if (ruleLevel) ruleLevel->set_enabled(canMutate && lastSnapshot.compressionLevelEditable && !rule_compression_skipped());
         if (ruleCrypt) ruleCrypt.IsEnabled(canMutate && lastSnapshot.formatEditable);
         if (rulePack) rulePack.IsEnabled(supportsExtra);
         if (rulePreview) rulePreview.IsEnabled(supportsExtra);
@@ -1753,6 +1783,18 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         load_rule_options(item);
     }
 
+    bool rule_compression_skipped() const {
+        if (!ruleKind || !rulePath) return false;
+        return ruleKind.SelectedIndex() == 1 && cloudsync::is_high_entropy_file_path(std::wstring(rulePath.Text()));
+    }
+
+    void update_rule_compression_availability() {
+        const bool canMutate = !busy && qualifiedSnapshot;
+        const bool skipped = rule_compression_skipped();
+        if (ruleCompression) ruleCompression.IsEnabled(canMutate && lastSnapshot.formatEditable && !skipped);
+        if (ruleLevel) ruleLevel->set_enabled(canMutate && lastSnapshot.compressionLevelEditable && !skipped);
+    }
+
     void update_rule_parent() {
         if (!rulePath || !ruleLevel) return;
         auto typed = std::wstring(rulePath.Text());
@@ -1774,6 +1816,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             if (saveRuleBtn) saveRuleBtn.IsEnabled(!busy && qualifiedSnapshot && !typed.empty() &&
                 ruleLevel->body.Visibility()==Visibility::Visible);
         } else ruleLevel->set_parent(compression_parent(lastSnapshot, typed));
+        update_rule_compression_availability();
     }
 
     void load_rule_options(RuleItem const& item) {
@@ -2621,6 +2664,15 @@ inline void populate_editor_cards(
         bind_responsive_two_column(defaultsGrid, {compTile, splitTile, cryptTile, packTile, previewTile}, 380.0);
         defaultSection.Children().Append(defaultsGrid);
 
+        state->extraScopeHint = raw_text(hstring(tr_text(
+            L"Compression and Content encryption can be changed at any time on this backend. Large-file split (V2), Small-file data pack, and Self-hosted encrypted preview require multi-object catalog sync and are currently active only on Direct S3 managed routes and Managed Local repositories.",
+            L"当前存储后端已支持随时修改「压缩」与「内容加密」。「大文件分块 (V2)」「小文件打包」「加密缩略图自托管」属于多对象目录结构变换，目前仅在 Direct S3 托管路由与受管理本地仓库中生效，因此此处暂不可开启。")), 12);
+        apply_secondary_foreground(state->extraScopeHint);
+        state->extraScopeHint.TextWrapping(TextWrapping::Wrap);
+        state->extraScopeHint.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(state->extraScopeHint, L"PreprocessorExtraScopeHint");
+        defaultSection.Children().Append(state->extraScopeHint);
+
         auto saveDefaultLabel = tr_text(L"Save workspace defaults", L"保存工作区默认策略");
         state->saveDefaultBtn = button(hstring(saveDefaultLabel));
         state->saveDefaultBtn.HorizontalAlignment(HorizontalAlignment::Left);
@@ -2699,6 +2751,9 @@ inline void populate_editor_cards(
         state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Subfolder (recursive)", L"子文件夹（递归）"))));
         state->ruleKind.Items().Append(box_value(hstring(tr_text(L"Single file (exact)", L"单个文件（精确）"))));
         state->ruleKind.SelectedIndex(0);
+        state->ruleKind.SelectionChanged([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock()) live->update_rule_compression_availability();
+        });
 
         auto rulePathHeader = tr_text(L"Workspace-relative path", L"工作区相对路径");
         state->rulePath = TextBox();
@@ -2867,6 +2922,15 @@ inline void populate_editor_cards(
         bind_responsive_two_column(stageGrid, {ruleCompTile, state->ruleCrypt, state->rulePack, state->rulePreview, ruleSplitTile}, 420.0);
         ruleSection.Children().Append(stageGrid);
 
+        state->ruleExtraScopeHint = raw_text(hstring(tr_text(
+            L"Compression and Content encryption can be changed at any time on this backend. Large-file split (V2), Small-file data pack, and Self-hosted encrypted preview require multi-object catalog sync and are currently active only on Direct S3 managed routes and Managed Local repositories.",
+            L"当前存储后端已支持随时修改「压缩」与「内容加密」。「大文件分块 (V2)」「小文件打包」「加密缩略图自托管」属于多对象目录结构变换，目前仅在 Direct S3 托管路由与受管理本地仓库中生效，因此此处暂不可开启。")), 12);
+        apply_secondary_foreground(state->ruleExtraScopeHint);
+        state->ruleExtraScopeHint.TextWrapping(TextWrapping::Wrap);
+        state->ruleExtraScopeHint.Visibility(Visibility::Collapsed);
+        Automation::AutomationProperties::SetAutomationId(state->ruleExtraScopeHint, L"PreprocessorRuleExtraScopeHint");
+        ruleSection.Children().Append(state->ruleExtraScopeHint);
+
         // Save / Reset rule buttons
         Grid ruleActions;
         ruleActions.ColumnSpacing(8);
@@ -2944,6 +3008,55 @@ inline void populate_editor_cards(
         Grid::SetColumn(state->resetRuleBtn, 1);
         ruleActions.Children().Append(state->resetRuleBtn);
         ruleSection.Children().Append(ruleActions);
+
+        auto reconcileRuleLabel = tr_text(L"Reconcile existing files now", L"立即一致化已有文件");
+        state->reconcileRuleBtn = button(hstring(reconcileRuleLabel));
+        state->reconcileRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);
+        Automation::AutomationProperties::SetAutomationId(state->reconcileRuleBtn, L"ReconcilePreprocessorRuleButton");
+        Automation::AutomationProperties::SetName(state->reconcileRuleBtn, hstring(reconcileRuleLabel));
+        state->reconcileRuleBtn.Click([weak = weakState](auto&&, auto&&) {
+            if (auto live = weak.lock(); live && !live->closed && !live->busy && live->is_configured()) {
+                CliRequest req;
+                req.verb = CliVerb::ReconcileDirectory;
+                req.workspace = live->workspace;
+                req.state = live->stateDir;
+                req.storageConfig = live->storageConfig;
+                auto typed = std::wstring(live->rulePath.Text());
+                req.target = typed.empty() ? live->workspace.wstring() : typed;
+                live->set_busy(true);
+                auto json = build_ipc_policy_request(req);
+                [weak, json = std::move(json)]() -> winrt::fire_and_forget {
+                    winrt::apartment_context ui;
+                    std::string response;
+                    std::wstring error;
+                    bool ok = false;
+                    co_await winrt::resume_background();
+                    try {
+                        ok = desktop_ipc::processor_policy_json(json, response, error, 60000);
+                    } catch (...) {
+                        ok = false;
+                    }
+                    co_await ui;
+                    if (auto self = weak.lock(); self && !self->closed) {
+                        self->set_busy(false);
+                        if (ok) {
+                            self->set_status(
+                                tr_text(L"Started reconciling preprocessor state. Only files differing from current rules will be re-processed and uploaded.",
+                                        L"已开始一致化前处理状态，将仅重新处理并上传与当前规则不一致的已有文件。"),
+                                InfoBarSeverity::Success);
+                        } else {
+                            self->set_status(
+                                error.empty()
+                                    ? tr_text(L"Couldn't start preprocessor reconciliation. Check workspace connection and try again.",
+                                              L"无法启动前处理一致化。请检查工作区连接状态后重试。")
+                                    : error,
+                                InfoBarSeverity::Error);
+                        }
+                    }
+                }();
+            }
+        });
+        ruleSection.Children().Append(state->reconcileRuleBtn);
 
         ruleSection.Children().Append(separator());
 

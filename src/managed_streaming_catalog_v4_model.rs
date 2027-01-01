@@ -22,8 +22,11 @@ use crate::large_file_streaming_chunk::{
 };
 use wps365_sdk::transform::CompressModeV2;
 const DOMAIN: &str = "CS/local-streaming-catalog-v4/storage";
+// An opaque V4 evidence digest excludes the all-zero sentinel. The format's
+// other fixed-width external hashes have a different contract: hex_width
+// checks spelling only, not whether the value can act as a witness.
 fn digest(s: &str) -> bool {
-    s.len() == 64 && s.bytes().any(|c| c != b'0') && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    hex_width(s, 64) && s.bytes().any(|c| c != b'0')
 }
 
 // The legacy local-apply predicate remains authoritative for its own names.
@@ -249,6 +252,8 @@ fn hex_width(value: &str, width: usize) -> bool {
     value.len() == width && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn file_identity(value: &str) -> bool {
+    // The volume can be zero; the 64-bit file identity cannot be the zero
+    // sentinel. Keep this separate from evidence-digest validation.
     value.split_once(':').is_some_and(|(volume, file)| hex_width(volume, 8) && hex_width(file, 16)
         && file.bytes().any(|b| b != b'0'))
 }
@@ -268,9 +273,17 @@ fn group_summary(group: &WireGroupDescriptorV4, sidecar: bool, route: &Streaming
     let mut body: Vec<_> = group.members.iter().filter(|m| m.role == role).collect();
     let markers: Vec<_> = group.members.iter().filter(|m| m.role == marker).collect();
     ensure!(body.len() == count as usize && body.len() + markers.len() == group.members.len(), "P5 member roles/count");
-    ensure!(valid_path(&group.wire_name) && !group.wire_name.contains('/') &&
-        hex_width(&group.wire_sha256, 64) && hex_width(&group.wire_md5, 32) &&
-        hex_width(&group.wire_sha1, 40), "P5 group name/hash shape");
+    use crate::large_file_streaming_chunk::RcloneHashMode;
+    let (md5, sha1) = match &cfg.format {
+        _ if group.outcome == WireSplitOutcome::PassThrough => (false, false),
+        ExternalChunkFormat::RcloneChunker { hash_mode, .. } =>
+            (*hash_mode == RcloneHashMode::Md5, *hash_mode == RcloneHashMode::Sha1),
+        ExternalChunkFormat::OpenListFolder { store_hashes, .. } => (*store_hashes, *store_hashes),
+    };
+    ensure!(digest(&group.wire_blake3) && valid_path(&group.wire_name) && !group.wire_name.contains('/') &&
+        (if md5 { hex_width(&group.wire_md5, 32) } else { group.wire_md5.is_empty() }) &&
+        (if sha1 { hex_width(&group.wire_sha1, 40) } else { group.wire_sha1.is_empty() }),
+        "P5 group name/hash shape");
     body.sort_unstable_by_key(|m| m.index);
     let mut extent = 0u64;
     for (i, part) in body.iter().enumerate() {
@@ -298,7 +311,7 @@ fn member_census<'a>(mut members: Vec<&'a PhysicalMemberRecord>) -> Result<Vec<&
     for m in &members {
         ensure!(valid_path(&m.relative_path) && m.relative_path.len() <= 2 * limits.max_name_bytes + 1 &&
             paths.insert(m.relative_path.to_lowercase()) && file_identity(&m.win32_file_id) &&
-            identities.insert(m.win32_file_id.as_str()) && digest(&m.blake3) && hex_width(&m.sha256, 64),
+            identities.insert(m.win32_file_id.as_str()) && digest(&m.blake3),
             "P5 invalid/duplicate physical member");
     }
     members.sort_unstable_by(|a,b| a.relative_path.cmp(&b.relative_path));
@@ -328,15 +341,14 @@ fn project_p5_observations(route: &StreamingRouteV4, expected_binding: &Binding,
         manifest.logical_name == expected_path && manifest.logical_bytes == expected_logical_bytes &&
         manifest.logical_blake3 == expected_logical_digest && export.logical_name == manifest.logical_name &&
         export.logical_bytes == manifest.logical_bytes && export.logical_blake3 == manifest.logical_blake3 &&
-        export.logical_sha256 == manifest.logical_sha256 && export.logical_md5 == manifest.logical_md5 &&
         export.actual_compress_mode == manifest.actual_compress_mode &&
         export.data_group == manifest.data_group && export.sidecar_group == manifest.sidecar_group,
         "P5 authenticated export mismatch");
     ensure!(import.logical_name == manifest.logical_name && import.logical_bytes == manifest.logical_bytes &&
-        import.logical_blake3 == manifest.logical_blake3 && import.logical_sha256 == manifest.logical_sha256 &&
-        import.logical_md5 == manifest.logical_md5 && import.actual_compress_mode == manifest.actual_compress_mode &&
+        import.logical_blake3 == manifest.logical_blake3 &&
+        import.actual_compress_mode == manifest.actual_compress_mode &&
         import.data_wire_name == manifest.data_group.wire_name && import.data_wire_bytes == manifest.data_group.wire_bytes &&
-        import.data_wire_blake3 == manifest.data_group.wire_blake3 && import.data_wire_sha256 == manifest.data_group.wire_sha256,
+        import.data_wire_blake3 == manifest.data_group.wire_blake3,
         "P5 decoded readback mismatch");
     let compressed = manifest.transform.compress != CompressModeV2::Off;
     ensure!(manifest.sidecar_group.is_some() == compressed && manifest.actual_compress_mode.is_some() == compressed,
@@ -427,6 +439,24 @@ mod tests {
         c
     }
     #[test]
+    fn v4_evidence_digest_and_external_hex_shape_remain_distinct() {
+        for width in [0, 8, 16, 32, 40, 63, 64, 65] {
+            for c in ['0', '1', '9', 'a', 'f', 'A', 'F', 'g', ':', 'é'] {
+                let value: String = std::iter::repeat_n(c,width).collect();
+                let original = value.len() == 64 && value.bytes().any(|c| c != b'0')
+                    && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+                assert_eq!(digest(&value), original, "{value}");
+            }
+        }
+        assert!(hex_width(&"0".repeat(64),64));
+        assert!(!digest(&"0".repeat(64)));
+        assert!(digest(&format!("{}1", "0".repeat(63))));
+        assert!(file_identity("00000000:0000000000000001"));
+        assert!(!file_identity("00000001:0000000000000000"));
+        assert!(!file_identity("00000001:000000000000000A"));
+        assert!(!file_identity("00000001:0000000000000001:00"));
+    }
+    #[test]
     fn streaming_v4_wire_default_off_and_strict_scope() {
         assert_eq!(StreamingRouteV4::default(),StreamingRouteV4::Off);
         assert!(StreamingCatalogWireV4::fresh(StreamingRouteV4::Off,binding(),"a".repeat(64),1).is_err());
@@ -511,12 +541,12 @@ mod tests {
         let part = 4*1024*1024u64;
         let member = |name: &str, role, index, offset, bytes, file| PhysicalMemberRecord {
             relative_path:name.into(),role,index,offset_in_wire:offset,bytes,
-            blake3:"a".repeat(64),sha256:"b".repeat(64),
+            blake3:"a".repeat(64),
             win32_file_id:format!("00000001:{file:016x}"),
         };
         let group=WireGroupDescriptorV4 {
             wire_name:"sample.bin".into(),wire_bytes:part+1,wire_blake3:"c".repeat(64),
-            wire_sha256:"d".repeat(64),wire_md5:"e".repeat(32),wire_sha1:"f".repeat(40),
+            wire_md5:String::new(),wire_sha1:String::new(),
             outcome:WireSplitOutcome::Split{data_parts:2},members:vec![
                 member("sample.bin.rclone_chunk.001",PhysicalMemberRole::DataChunk,Some(0),0,part,1u64),
                 member("sample.bin.rclone_chunk.002",PhysicalMemberRole::DataChunk,Some(1),part,1,2u64),
@@ -525,7 +555,7 @@ mod tests {
         let manifest=LargeChunkManifestV4 {
             version:4,seal_key_version:1,binding:binding(),repo_id:"a".repeat(64),
             proposal_id:"b".repeat(64),logical_name:"sample.bin".into(),logical_bytes:part+1,
-            logical_blake3:"c".repeat(64),logical_sha256:"d".repeat(64),logical_md5:"e".repeat(32),
+            logical_blake3:"c".repeat(64),
             transform:CombinedTransformSpec::raw(),actual_compress_mode:None,
             split_mode:LargeSplitMode::Explicit(route().explicit().unwrap().clone()),
             data_group:group.clone(),sidecar_group:None,
@@ -533,7 +563,6 @@ mod tests {
         let export=ExportReceipt {
             proposal_id:manifest.proposal_id.clone(),logical_name:manifest.logical_name.clone(),
             logical_bytes:part+1,logical_blake3:manifest.logical_blake3.clone(),
-            logical_sha256:manifest.logical_sha256.clone(),logical_md5:manifest.logical_md5.clone(),
             actual_compress_mode:None,data_group:group.clone(),sidecar_group:None,
             physical_members_total:3,physical_bytes_total:part+33,reused_data_parts:0,reused_data_bytes:0,
             retransmitted_data_parts:2,retransmitted_data_bytes:part+1,sealed_manifest_v4:Some(vec![5;32]),
@@ -542,14 +571,30 @@ mod tests {
         let import=ImportReceipt {
             output_path:"synthetic-observation-only".into(),output_win32_file_id:"00000001:0000000000000004".into(),
             logical_name:export.logical_name.clone(),logical_bytes:export.logical_bytes,
-            logical_blake3:export.logical_blake3.clone(),logical_sha256:export.logical_sha256.clone(),
-            logical_md5:export.logical_md5.clone(),actual_compress_mode:None,
+            logical_blake3:export.logical_blake3.clone(),
+            actual_compress_mode:None,
             data_wire_name:group.wire_name.clone(),data_wire_bytes:group.wire_bytes,
-            data_wire_blake3:group.wire_blake3.clone(),data_wire_sha256:group.wire_sha256.clone(),
+            data_wire_blake3:group.wire_blake3.clone(),
             data_parts_count:2,marker_count:1,sidecar_members_count:0,physical_members_total:3,
             physical_members:group.members,telemetry:Default::default(),
         };
         (export,manifest,import)
+    }
+    #[test]
+    fn streaming_v4_marker_digest_must_match_protocol() {
+        use crate::large_file_streaming_chunk::RcloneHashMode;
+        let mut split = route().explicit().unwrap().clone();
+        let mut group = p5_sample().1.data_group;
+        for mode in [RcloneHashMode::None, RcloneHashMode::Md5, RcloneHashMode::Sha1] {
+            let ExternalChunkFormat::RcloneChunker { hash_mode, .. } = &mut split.format else { unreachable!() };
+            *hash_mode = mode;
+            let route = StreamingRouteV4::FreshLocalStreaming { split: split.clone() };
+            group.wire_md5 = if mode == RcloneHashMode::Md5 { "e".repeat(32) } else { String::new() };
+            group.wire_sha1 = if mode == RcloneHashMode::Sha1 { "f".repeat(40) } else { String::new() };
+            assert!(group_summary(&group, false, &route).is_ok());
+            group.wire_md5 = if group.wire_md5.is_empty() { "e".repeat(32) } else { String::new() };
+            assert!(group_summary(&group, false, &route).is_err());
+        }
     }
     #[test]
     fn streaming_v4_p5_projection_compares_typed_receipts_without_authority() {
@@ -565,7 +610,7 @@ mod tests {
         assert!(project(&export,&manifest,&bad).is_err());
         let mut bad=import.clone();bad.physical_members.pop();assert!(project(&export,&manifest,&bad).is_err());
         let mut bad=import.clone();bad.physical_members[0].offset_in_wire=1;assert!(project(&export,&manifest,&bad).is_err());
-        let mut bad=import.clone();bad.physical_members[0].sha256="9".repeat(64);assert!(project(&export,&manifest,&bad).is_err());
+        let mut bad=import.clone();bad.physical_members[0].blake3="9".repeat(64);assert!(project(&export,&manifest,&bad).is_err());
         let mut bad=manifest.clone();bad.proposal_id="9".repeat(64);assert!(project(&export,&bad,&import).is_err());
         let mut bad=export.clone();bad.sealed_manifest_v4=None;assert!(project(&bad,&manifest,&import).is_err());
         assert!(committed_receipt(&ExportOutcome::SourceDriftedHold{reason:"synthetic".into()}).is_err());

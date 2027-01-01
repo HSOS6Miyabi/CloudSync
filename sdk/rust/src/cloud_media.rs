@@ -98,6 +98,17 @@ pub enum ThumbnailSource {
     Cloud,
 }
 
+// The configuration readers already trim and ignore empty options. Keep the
+// shared alias vocabulary independent of policy precedence and option-specific
+// rejection messages; a missing value is not an explicit false.
+fn thumbnail_bool_alias(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 impl ThumbnailPolicy {
     /// Parse the configured policy string (case-insensitive).
     pub fn parse(value: &str) -> Result<Self> {
@@ -119,10 +130,10 @@ impl ThumbnailPolicy {
         match config.option("thumbnail_policy").map(str::trim).filter(|v| !v.is_empty()) {
             Some(value) => Self::parse(value),
             None => match config.option("cloud_thumbnail_preferred").map(str::trim).filter(|v| !v.is_empty()) {
-                Some(value) => match value.to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" | "on" => Ok(Self::CloudFirst),
-                    "false" | "0" | "no" | "off" => Ok(Self::Local),
-                    _ => bail!("WPS option cloud_thumbnail_preferred must be true or false"),
+                Some(value) => match thumbnail_bool_alias(value) {
+                    Some(true) => Ok(Self::CloudFirst),
+                    Some(false) => Ok(Self::Local),
+                    None => bail!("WPS option cloud_thumbnail_preferred must be true or false"),
                 },
                 None => match std::env::var("CLOUDSYNC_WPS_THUMBNAIL_POLICY") {
                     Ok(value) if !value.trim().is_empty() => Self::parse(value.trim()),
@@ -208,10 +219,9 @@ impl CloudMediaOptions {
             }
         }
         if let Some(value) = config.option("cloud_thumbnail_allow_http").map(str::trim).filter(|v| !v.is_empty()) {
-            options.allow_http_thumbnail_hosts = match value.to_ascii_lowercase().as_str() {
-                "true" | "1" | "yes" | "on" => true,
-                "false" | "0" | "no" | "off" => false,
-                _ => bail!("WPS option cloud_thumbnail_allow_http must be true or false"),
+            options.allow_http_thumbnail_hosts = match thumbnail_bool_alias(value) {
+                Some(flag) => flag,
+                None => bail!("WPS option cloud_thumbnail_allow_http must be true or false"),
             };
         }
         if let Some(value) = config.option("cloud_thumbnail_max_bytes").map(str::trim).filter(|v| !v.is_empty()) {
@@ -224,6 +234,8 @@ impl CloudMediaOptions {
 
     /// Add one extra exact/suffix hostname for signed thumbnail URLs.
     pub fn with_extra_thumbnail_host(mut self, host: &str) -> Self {
+        // This existing infallible builder is not the fallible config parser.
+        // Preserve its return contract; the signed URL is checked on use.
         let host = host.trim_start_matches('.').to_ascii_lowercase();
         if !host.is_empty() && !self.allowed_thumbnail_hosts.contains(&host) {
             self.allowed_thumbnail_hosts.push(host);
@@ -674,6 +686,9 @@ fn parse_acl_section(value: &Value, section: &str, acl: &mut BTreeMap<String, bo
 /// The returned dimensions are parsed from the image header; a service that
 /// returns a malformed header, an unknown format, enormous dimensions, or an
 /// image larger than `2 * max_edge` is rejected so callers can fall back.
+/// This is a bounded header/geometry check, not a full image decoder or
+/// integrity verification. A caller that renders the bytes must still handle
+/// actual decode failure.
 pub fn validate_thumbnail_bytes(bytes: &[u8], max_edge: u32) -> Result<ThumbnailInfo> {
     validate_max_edge(max_edge)?;
     ensure!(!bytes.is_empty(), "WPS cloud thumbnail is empty");
@@ -793,6 +808,19 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use crate::Config;
+
+    #[test]
+    fn thumbnail_boolean_aliases_are_case_insensitive_not_whitespace_parser() {
+        for value in ["true", "TRUE", "1", "yes", "On"] {
+            assert_eq!(thumbnail_bool_alias(value), Some(true));
+        }
+        for value in ["false", "FALSE", "0", "no", "Off"] {
+            assert_eq!(thumbnail_bool_alias(value), Some(false));
+        }
+        for value in ["", " true ", "unknown", "2", "enable"] {
+            assert_eq!(thumbnail_bool_alias(value), None);
+        }
+    }
 
     fn jpeg(width: u16, height: u16) -> Vec<u8> {
         let mut b = vec![0xFF, 0xD8];

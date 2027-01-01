@@ -3,7 +3,7 @@ use anyhow::{ensure,Context,Result};
 use cloudsync_transfer_io::http::RequestIo;
 use reqwest::{Client,redirect::Policy,Url};
 use serde::{Deserialize,Serialize};
-use sha2::{Digest,Sha256};
+use protocol_digest::{Digest,Sha256};
 use std::{io::{Read,Write},path::Path,time::Duration};
 
 const REPO:&str="https://github.com/HSOS6Miyabi/CloudSync";
@@ -17,7 +17,7 @@ struct Asset{name:String,browser_download_url:String,size:u64,#[serde(default)]d
 pub struct UpdateInfo{
     pub version:String,pub available:bool,pub can_install:bool,pub release_url:String,
     pub installer:Option<String>,
-    pub sha256:Option<String>,
+    pub blake3:Option<String>,
 }
 fn version(s:&str)->Option<[u32;3]>{
     let mut parts=s.split('.');let mut n=[0;3];
@@ -41,7 +41,7 @@ fn select<'a>(r:&'a Release,current:&str,arch:&str)->Result<Option<(&'a Asset,&'
     let next=version(v).context("invalid release version")?;
     if r.draft||r.prerelease||next<=version(current).context("invalid installed version")?{return Ok(None);}
     let name=format!("CloudSync-Setup-{v}-{arch}.exe");
-    let exe=asset(r,&name)?;let sum=asset(r,&format!("{name}.sha256"))?;
+    let exe=asset(r,&name)?;let sum=asset(r,&format!("{name}.blake3"))?;
     ensure!(exe.size>0&&exe.size<=MAX_INSTALLER&&sum.size>0&&sum.size<=1024,"invalid release asset size");
     Ok(Some((exe,sum,v.into())))
 }
@@ -57,7 +57,7 @@ fn client()->Result<Client>{
 }
 fn parse_checksum(text:&str,name:&str)->Result<String>{
     let mut fields=text.split_whitespace();
-    let hash=fields.next().context("missing SHA-256 checksum")?;
+    let hash=fields.next().context("missing BLAKE3 checksum")?;
     let file=fields.next().context("missing checksum filename")?.trim_start_matches('*');
     ensure!(hash.len()==64&&hash.bytes().all(|b|b.is_ascii_hexdigit())&&file==name&&fields.next().is_none(),"invalid release checksum");
     Ok(hash.to_ascii_lowercase())
@@ -81,7 +81,7 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     let arch=arch()?;
     let current=env!("CARGO_PKG_VERSION");
     let installed_signer=signer(desktop).ok();
-    let mut out=UpdateInfo{version:current.into(),available:false,can_install:installed_signer.is_some(),release_url:format!("{REPO}/releases"),installer:None,sha256:None};
+    let mut out=UpdateInfo{version:current.into(),available:false,can_install:installed_signer.is_some(),release_url:format!("{REPO}/releases"),installer:None,blake3:None};
     let http=client()?;
     let response=http.get(API).header("Accept","application/vnd.github+json").send_io()?;
     if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(out);}
@@ -96,28 +96,36 @@ pub fn check(desktop:&Path,download:bool)->Result<UpdateInfo>{
     let (path,checksum)=prepare_download(exe,sum,publisher,|asset|{
         Ok(Box::new(http.get(&asset.browser_download_url).send_io()?.error_for_status()?) as Box<dyn Read>)
     })?;
-    out.installer=Some(path);out.sha256=Some(checksum);Ok(out)
+    out.installer=Some(path);out.blake3=Some(checksum);Ok(out)
 }
 fn prepare_download(exe:&Asset,sum:&Asset,publisher:[u8;32],fetch:impl Fn(&Asset)->Result<Box<dyn Read>>)->Result<(String,String)>{
     let mut checksum=String::new();
     fetch(sum)?.take(1025).read_to_string(&mut checksum)?;
     ensure!(checksum.len()<=1024,"release checksum is too large");
     let expected=parse_checksum(&checksum,&exe.name)?;
-    if let Some(d)=&exe.digest{ensure!(d==&format!("sha256:{expected}"),"release asset digest differs from checksum");}
+    // GitHub's optional asset digest is an independent provider contract.
+    // Check it alongside our BLAKE3 sidecar in a single download pass.
+    let mut github_sha256=exe.digest.as_ref().map(|_|Sha256::new());
     let temp=tempfile::Builder::new().prefix("CloudSync-update-").tempdir()?;
     let path=temp.path().join(&exe.name);
     let file=std::fs::OpenOptions::new().create_new(true).write(true).open(&path)?;
     let mut output=cloudsync_transfer_io::file::Writer::new(&file,0)?;
     let mut response=fetch(exe)?;
-    let mut hash=Sha256::new();let mut buffer=[0;128*1024];let mut total=0u64;
+    let mut hash=blake3::Hasher::new();let mut buffer=[0;128*1024];let mut total=0u64;
     loop{
         let n=response.read(&mut buffer)?;if n==0{break;}
         total=total.checked_add(n as u64).context("installer size overflow")?;
         ensure!(total<=exe.size&&total<=MAX_INSTALLER,"installer exceeds declared size");
-        hash.update(&buffer[..n]);output.write_all(&buffer[..n])?;
+        hash.update(&buffer[..n]);
+        if let Some(h)=&mut github_sha256{h.update(&buffer[..n]);}
+        output.write_all(&buffer[..n])?;
     }
     drop(output);file.sync_all()?;drop(file);
-    ensure!(total==exe.size&&format!("{:x}",hash.finalize())==expected,"installer SHA-256 mismatch");
+    ensure!(total==exe.size&&hash.finalize().to_hex().as_str()==expected,"installer BLAKE3 mismatch");
+    if let Some(h)=github_sha256{
+        let actual=format!("sha256:{}", ::hex::encode(h.finalize()));
+        ensure!(exe.digest.as_ref()==Some(&actual),"GitHub release asset digest mismatch");
+    }
     ensure!(signer(&path)?==publisher,"installer signer differs from the installed CloudSync publisher");
     let path=path.to_str().context("invalid installer filename")?.to_string();
     let _=temp.keep();Ok((path,expected))
@@ -127,21 +135,51 @@ mod tests{
     use super::*;
     #[test]
     fn validates_version_and_architecture_specific_release(){
-        let r:Release=serde_json::from_value(serde_json::json!({
+        let mut r:Release=serde_json::from_value(serde_json::json!({
             "tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[
                 {"name":"CloudSync-Setup-1.2.3-arm64.exe","browser_download_url":format!("{REPO}/releases/download/v1.2.3/CloudSync-Setup-1.2.3-arm64.exe"),"size":100},
-                {"name":"CloudSync-Setup-1.2.3-arm64.exe.sha256","browser_download_url":format!("{REPO}/releases/download/v1.2.3/CloudSync-Setup-1.2.3-arm64.exe.sha256"),"size":100}
+                {"name":"CloudSync-Setup-1.2.3-arm64.exe.blake3","browser_download_url":format!("{REPO}/releases/download/v1.2.3/CloudSync-Setup-1.2.3-arm64.exe.blake3"),"size":100}
             ]
         })).unwrap();
         assert!(select(&r,"1.2.2","arm64").unwrap().is_some());
         assert!(select(&r,"1.2.3","arm64").unwrap().is_none());
         assert!(select(&r,"2.0.0","arm64").unwrap().is_none());
         assert!(select(&r,"1.2.2","x64").is_err());
+        r.assets[1].name=r.assets[1].name.replace(".blake3",".sha256");
+        r.assets[1].browser_download_url=r.assets[1].browser_download_url.replace(".blake3",".sha256");
+        assert!(select(&r,"1.2.2","arm64").is_err());
         assert!(version("1.02.3").is_none());
         assert!(!allowed_redirect(&Url::parse("https://github.com.example.com/").unwrap()));
         assert!(!allowed_redirect(&Url::parse("http://github.com/").unwrap()));
         assert!(parse_checksum(&format!("{}  CloudSync.exe","a".repeat(64)),"CloudSync.exe").is_ok());
         assert!(parse_checksum(&format!("{}  other.exe","a".repeat(64)),"CloudSync.exe").is_err());
+    }
+    #[test]
+    fn update_requires_blake3_and_checks_github_digest_independently() {
+        let bytes = b"abc";
+        let b3 = blake3::hash(bytes).to_hex().to_string();
+        let github = format!("sha256:{}", ::hex::encode(Sha256::digest(bytes)));
+        let verify = |sidecar: &str, digest: Option<String>| {
+            let exe = Asset {
+                name: "CloudSync.exe".into(), browser_download_url: String::new(),
+                size: bytes.len() as u64, digest,
+            };
+            let record = format!("{sidecar}  {}\n", exe.name);
+            let sum = Asset {
+                name: format!("{}.blake3", exe.name), browser_download_url: String::new(),
+                size: record.len() as u64, digest: None,
+            };
+            prepare_download(&exe, &sum, [0; 32], |asset| {
+                let body = if asset.name == exe.name { bytes.to_vec() } else { record.as_bytes().to_vec() };
+                Ok(Box::new(std::io::Cursor::new(body)))
+            }).unwrap_err().to_string()
+        };
+        assert_eq!(verify(&github[7..], Some(github.clone())), "installer BLAKE3 mismatch");
+        assert_eq!(verify(&b3, Some(format!("sha256:{b3}"))), "GitHub release asset digest mismatch");
+        // Even matching checksums cannot authorize unsigned content.
+        for value in [Some(github), None] {
+            assert!(verify(&b3, value).contains("Authenticode"));
+        }
     }
     #[cfg(windows)]
     #[test]
@@ -159,14 +197,16 @@ mod tests{
         assert_eq!(signer(&setup).unwrap(),publisher);
         assert_ne!(signer(&foreign).expect("independently trusted signer"),publisher);
         let hash_file=|path:&Path|->String{
-            let mut f=File::open(path).unwrap();let mut h=Sha256::new();
-            std::io::copy(&mut f,&mut h).unwrap();format!("{:x}",h.finalize())
+            let mut f=File::open(path).unwrap();let mut h=blake3::Hasher::new();
+            h.update_reader(&mut f).unwrap();h.finalize().to_hex().to_string()
         };
         let prepare=|candidate:&Path,checksum:String|->Result<(String,String)>{
             let text=format!("{checksum}  {name}\n");
+            let mut github=Sha256::new();
+            std::io::copy(&mut File::open(candidate)?,&mut github)?;
             let r=Release{tag_name:format!("v{next}"),draft:false,prerelease:false,assets:vec![
-                Asset{name:name.clone(),browser_download_url:format!("{REPO}/releases/download/v{next}/{name}"),size:fs::metadata(candidate)?.len(),digest:Some(format!("sha256:{checksum}"))},
-                Asset{name:format!("{name}.sha256"),browser_download_url:format!("{REPO}/releases/download/v{next}/{name}.sha256"),size:text.len() as u64,digest:None}
+                Asset{name:name.clone(),browser_download_url:format!("{REPO}/releases/download/v{next}/{name}"),size:fs::metadata(candidate)?.len(),digest:Some(format!("sha256:{}", ::hex::encode(github.finalize())))},
+                Asset{name:format!("{name}.blake3"),browser_download_url:format!("{REPO}/releases/download/v{next}/{name}.blake3"),size:text.len() as u64,digest:None}
             ]};
             let (exe,sum,_)=select(&r,&old,architecture)?.context("new signed version is unavailable")?;
             prepare_download(exe,sum,publisher,|a|{
@@ -175,7 +215,7 @@ mod tests{
             })
         };
         let expected=hash_file(&setup);
-        let (verified,sha)=prepare(&setup,expected.clone()).unwrap();assert_eq!(sha,expected);
+        let (verified,b3)=prepare(&setup,expected.clone()).unwrap();assert_eq!(b3,expected);
         assert!(prepare(&setup,"0".repeat(64)).is_err(),"checksum mismatch accepted");
         assert!(prepare(&foreign,hash_file(&foreign)).is_err(),"different trusted publisher accepted");
         let t=tempfile::tempdir().unwrap();let tampered=t.path().join("tampered.exe");
@@ -191,7 +231,7 @@ mod tests{
         extern "C"{fn cs_lock_verified_update(desktop:*const u16,path:*const u16,expected:*const u8,locked:*mut *mut std::ffi::c_void)->i32;}
         let wide=|p:&Path|p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
         let p=Path::new(&verified);let mut handle=std::ptr::null_mut();
-        let hr=unsafe{cs_lock_verified_update(wide(&desktop).as_ptr(),wide(p).as_ptr(),sha.as_ptr(),&mut handle)};
+        let hr=unsafe{cs_lock_verified_update(wide(&desktop).as_ptr(),wide(p).as_ptr(),b3.as_ptr(),&mut handle)};
         assert_eq!(hr,0,"launch verification failed: 0x{:08x}",hr as u32);
         assert!(!handle.is_null());
         assert!(fs::OpenOptions::new().write(true).open(p).is_err(),"verified file can be modified while locked");

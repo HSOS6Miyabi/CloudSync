@@ -26,7 +26,7 @@ use cloudsync::preview_pack::{
 use cloudsync::wps::controlled_path_policy::provider_capability_report;
 use cloudsync::wps::remote_preview_pack::WpsPreviewPackCodec;
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
+use protocol_digest::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -70,7 +70,7 @@ impl MockNode {
         if self.is_folder {
             String::new()
         } else {
-            format!("{:x}", Sha1::digest(&self.content))
+            ::hex::encode(Sha1::digest(&self.content))
         }
     }
     /// Real drive.wps.cn v5 metadata shape: returns `fileid`, omits `deleted` and `fsha`
@@ -420,7 +420,7 @@ fn handle_req(req: HttpReq, state: &Arc<Mutex<MockState>>) -> (u16, String, Vec<
             )
         }
         ("PUT", ["upload", token]) => {
-            let etag = format!("{:x}", md5::Md5::digest(&req.body));
+            let etag = ::hex::encode(protocol_digest::Md5::digest(&req.body));
             if let Some(p) = st.pending.get_mut(*token) {
                 p.body = Some(req.body);
                 p.etag = Some(etag.clone());
@@ -636,7 +636,7 @@ fn b3_hex(bytes: &[u8]) -> String {
 }
 
 fn sha1_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha1::digest(bytes))
+    ::hex::encode(Sha1::digest(bytes))
 }
 
 struct MemoryPackStore {

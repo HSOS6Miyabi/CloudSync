@@ -45,7 +45,7 @@ pub(super) fn supported_raw_split_config(setting:SplitSettingV2,size:u64,leaf:&s
     // A fixed synthetic hash is used only in the pure external-name/part
     // shape planner, never as source evidence or an authenticated manifest.
     let _=crate::large_file_chunk::plan_rclone(leaf,size,part_bytes,&crate::large_file_chunk::RcloneFormat::default(),true,false,None,
-        crate::large_file_chunk::WireHashes{md5:Some("0".repeat(32)),..Default::default()},
+        crate::large_file_chunk::WireHashes::default(),
         crate::large_file_chunk::Limits{max_object_bytes:limits.max_wire_bytes,max_part_bytes:limits.max_part_bytes,max_parts:limits.max_data_parts,max_name_bytes:limits.max_name_bytes})?;
     Ok(Some(config))
 }
@@ -248,7 +248,7 @@ pub(super) fn publish_split_after_armed<'s>(armed:&Armed<'_>,source:&'s HeldProc
         matches!(receipt.outcome,WireSplitOutcome::Split{data_parts} if data_parts>=2&&data_parts as usize==receipt.data_parts_count),"Split receipt mismatch; keep host attempt");
     let (cold,_)=session.cold_read_split_v4_to_path(None,None,manifest,&cold_output,limits)?;
     ensure!(cold.output_path==cold_output&&cold.logical_name==name&&cold.logical_bytes==source.size&&cold.logical_blake3==source.hash&&
-        cold.logical_sha256==receipt.logical_sha256&&cold.logical_md5==receipt.logical_md5&&cold.data_parts_count==receipt.data_parts_count,
+        cold.data_parts_count==receipt.data_parts_count,
         "Split cold content mismatch; keep host attempt");
     let held_cold=HeldProcessorSource::open(&sink_parent,"ordinary-processor-cold.bin",source.size,&source.hash,&Selection::All,false)?;
     ensure!(held_cold.physical_id()==cold.output_win32_file_id,"Split cold output identity mismatch");
@@ -394,7 +394,7 @@ fn publish_split_v2_scoped<'a,'w,'g,'s>(armed:ArmedV2<'a,'w,'g>,source:&'s HeldP
     let content=key.as_ref().map(|k|k.material());
     let(cold,_)=session.cold_read_split_v4_to_path(None,content.as_ref(),manifest,&cold_output,limits)?;
     ensure!(cold.output_path==cold_output&&cold.logical_name==name&&cold.logical_bytes==source.size&&cold.logical_blake3==source.hash
-        &&cold.logical_sha256==receipt.logical_sha256&&cold.logical_md5==receipt.logical_md5&&cold.data_parts_count==receipt.data_parts_count
+        &&cold.data_parts_count==receipt.data_parts_count
         &&(zstd.is_none()||cold.sidecar_members_count==1),
         "v2 Split exact cold content mismatch; HOLD");
     let held_cold=HeldProcessorSource::open(&sink_parent,"ordinary-processor-cold.bin",source.size,&source.hash,&Selection::All,false)?;

@@ -1440,12 +1440,19 @@ impl Direct {
         let remote_key = Self::remote_file_path(remote_source_path)?;
 
         let (decoded_stage_tmp, decoded_wire_meta, target_identity) = if needs_decode {
-            let tx = self.transforms.as_ref().with_context(|| {
-                format!(
+            let Some(tx) = self.transforms.as_ref() else {
+                let lp = self.w.path(path).ok();
+                crate::storage_transforms::report_decrypt_error(
+                    lp.as_deref(),
+                    path,
+                    crate::storage_transforms::DecryptFailureKind::MissingKey,
+                    false,
+                );
+                anyhow::bail!(
                     "cannot pull transformed Direct file {path} ({}) without configured preprocessor key",
                     recorded_codec.unwrap_or("unknown")
-                )
-            })?;
+                );
+            };
             let wire_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
             {
                 let mut output = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
@@ -1453,8 +1460,26 @@ impl Direct {
                 output.flush()?;
             }
             let dec_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
-            let (dec_size, detected) =
-                tx.decode_to_file(remote_source_path, recorded_codec, wire_tmp.path(), dec_tmp.path())?;
+            let (dec_size, detected) = match tx.decode_to_file(
+                remote_source_path,
+                recorded_codec,
+                wire_tmp.path(),
+                dec_tmp.path(),
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+                        let lp = self.w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(
+                            lp.as_deref(),
+                            path,
+                            kind,
+                            false,
+                        );
+                    }
+                    return Err(err);
+                }
+            };
             let dec_id = Self::hash_staged_iocp(dec_tmp.path(), dec_size)?;
             let wmeta = if detected != "plain" {
                 Some((detected.to_string(), remote_obs.identity.clone()))
@@ -1484,6 +1509,8 @@ impl Direct {
             .create_new(true)
             .open(&stage_path)?;
 
+        let mut decoded_wire_meta = decoded_wire_meta;
+        let mut target_identity = target_identity;
         let downloaded = (|| -> Result<DirectRemoteObservation> {
             let mut obs = remote_obs.clone();
             if let Some(dec_tmp) = decoded_stage_tmp.as_ref() {
@@ -1507,6 +1534,83 @@ impl Direct {
                 drop(output);
             }
             stage_file.sync_all()?;
+            if decoded_stage_tmp.is_none() {
+                use std::io::Read;
+                #[cfg(windows)]
+                let mut probe = stage_file.reader();
+                #[cfg(not(windows))]
+                let mut probe = cloudsync_transfer_io::file::Reader::new(&stage_file, 0)?;
+                let mut head = [0u8; wps365_sdk::transform::CRYPT_HEADER_SIZE];
+                let mut filled = 0usize;
+                while filled < head.len() {
+                    match probe.read(&mut head[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                drop(probe);
+                match wps365_sdk::transform::probe_self_describing_header(&head[..filled]) {
+                    wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
+                        let lp = self.w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(
+                            lp.as_deref(),
+                            path,
+                            crate::storage_transforms::DecryptFailureKind::MissingKey,
+                            false,
+                        );
+                        anyhow::bail!("encrypted Direct file {path} requires decryption key");
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
+                        let wire_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                        {
+                            #[cfg(windows)]
+                            let mut r = stage_file.reader();
+                            #[cfg(not(windows))]
+                            let mut r = cloudsync_transfer_io::file::Reader::new(&stage_file, 0)?;
+                            let mut w = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
+                            std::io::copy(&mut r, &mut w)?;
+                            std::io::Write::flush(&mut w)?;
+                        }
+                        let dec_tmp = tempfile::NamedTempFile::new_in(&self.w.work)?;
+                        let (dec_size, detected) = crate::storage_transforms::decode_any_file(
+                            None,
+                            remote_source_path,
+                            None,
+                            wire_tmp.path(),
+                            dec_tmp.path(),
+                        )?;
+                        let dec_id = Self::hash_staged_iocp(dec_tmp.path(), dec_size)?;
+                        stage_file.set_len(0)?;
+                        {
+                            let mut r = cloudsync_transfer_io::file::Reader::new(dec_tmp.as_file(), 0)?;
+                            #[cfg(windows)]
+                            let mut w = stage_file.writer();
+                            #[cfg(not(windows))]
+                            let mut w = cloudsync_transfer_io::file::Writer::new(&stage_file, 0)?;
+                            let copied = crate::ordinary_file::copy_checked(&mut r, &mut w, dec_id.size)?;
+                            ensure!(copied == dec_id, "decoded CSCOMP stage copy mismatch: {path}");
+                            drop(w);
+                        }
+                        stage_file.sync_all()?;
+                        let dec_sqlite_size = i64::try_from(dec_id.size).context("decoded CSCOMP size exceeds SQLite INTEGER")?;
+                        let tx = rusqlite::Transaction::new_unchecked(&self.db.db, TransactionBehavior::Immediate)?;
+                        ensure!(
+                            tx.execute(
+                                "UPDATE direct_bidirectional_journal_v1 SET target_size=?2, target_digest=?3 WHERE op_id=?1 AND state='PENDING'",
+                                params![&op_id, dec_sqlite_size, &dec_id.digest],
+                            )? == 1,
+                            "Direct CSCOMP pull journal update failed"
+                        );
+                        tx.commit()?;
+                        target_identity = dec_id.clone();
+                        obs.identity = dec_id;
+                        decoded_wire_meta = Some((detected.to_string(), remote_obs.identity.clone()));
+                    }
+                    wps365_sdk::transform::SelfDescribingKind::Plain => {}
+                }
+            }
             #[cfg(windows)]
             let mut input = stage_file.reader();
             #[cfg(not(windows))]
@@ -1938,8 +2042,8 @@ impl Direct {
                     &wire_identity,
                     false,
                     |w| {
-                        let attempt = direct_webdav_move::begin_bidirectional(
-                            &self.db.db, path, &op_id, action, aux, expected_remote, &wire_entry, w)?;
+                        let attempt = direct_webdav_move::begin_bidirectional_with_wire(
+                            &self.db.db, path, &op_id, action, aux, expected_remote, &entry, &wire_entry, w)?;
                         dispatch.begin();
                         Ok(attempt)
                     },
@@ -2779,6 +2883,50 @@ impl Direct {
                         applied += 1;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        if self.review.active() {
+                            let (children, has_special) = crate::sync_decision::count_local_dir_children(&local_dir_path);
+                            let blocked = if has_special { "reparse-or-symlink" } else { "" };
+                            let key = std::fs::symlink_metadata(&local_dir_path)
+                                .ok()
+                                .map(|m| model::file_key(&local_dir_path, &m))
+                                .unwrap_or_default();
+                            if let Ok(info) = crate::sync_decision::LocalRetainedInfo::capture(
+                                &(dir.as_str(), key.as_str()),
+                                children,
+                                false,
+                                blocked,
+                            ) {
+                                if let Ok(choice) = self.review.local_retained(&dir, info) {
+                                    match choice {
+                                        crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
+                                            self.store.mkdir(&remote_dir_key)?;
+                                            self.remove_baseline_row(&dir, None)?;
+                                            #[cfg(windows)]
+                                            crate::cloud::shell_feedback_status(&local_dir_path, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                            applied += 1;
+                                            continue;
+                                        }
+                                        crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
+                                            crate::sync_decision::exclude_local_dir(&self.w.state, &dir)?;
+                                            self.remove_baseline_row(&dir, None)?;
+                                            #[cfg(windows)]
+                                            crate::cloud::shell_feedback_status(&local_dir_path, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                            continue;
+                                        }
+                                        crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
+                                            if crate::sync_decision::move_dir_to_recycle_bin(&self.w.root, &dir, &key).is_ok() {
+                                                self.remove_baseline_row(&dir, None)?;
+                                                #[cfg(windows)]
+                                                crate::cloud::shell_feedback_status(&local_dir_path, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                applied += 1;
+                                                continue;
+                                            }
+                                        }
+                                        crate::sync_decision::LocalRetainedChoice::Hold => {}
+                                    }
+                                }
+                            }
+                        }
                         conflict_paths.insert(dir);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

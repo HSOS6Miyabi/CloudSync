@@ -36,7 +36,7 @@ sys.dont_write_bytecode = True
 
 def load_exact(name, filename, expected):
     path = Path(__file__).with_name(filename)
-    if hashlib.sha256(path.read_bytes()).hexdigest().upper() != expected:
+    if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest().upper() != expected:
         raise RuntimeError("exact owned helper source changed")
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -44,7 +44,7 @@ def load_exact(name, filename, expected):
     return module
 
 fresh = load_exact("_owned_v2_fresh", "direct_s3_processor_v2_fresh_moto_acceptance.py",
-                   "BF9A2C1E1B8FB5895A79CEEE73684F377B953DD7E365CADE7A1AF31BB33BA729")
+                   "97F7CDA94C78786E00903023DE3015337D864AA5EB707B917587D41106AB9E6E")
 cold = load_exact("_owned_v2_cold_obs", "direct_s3_processor_v2_cold_observation.py",
                   "65630FD3F6BC0782A4E2B4FE9721A02C372A6455C5AF21E54FF90D6C1241F331")
 Quiet = fresh.Quiet

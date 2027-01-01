@@ -43,6 +43,7 @@ param(
     [int]$UiTimeoutSeconds = 30
 )
 
+. (Join-Path $PSScriptRoot '../windows/installer/InstallerBlake3.ps1')
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
@@ -161,9 +162,9 @@ function Write-Utf8NoBom {
     [IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
-function Get-Sha256Hex {
+function Get-Blake3Hex {
     param([Parameter(Mandatory = $true)][string]$Path)
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+    return (Get-InstallerBlake3 -Path $Path)
 }
 
 function Get-OrdinaryTempBase {
@@ -738,7 +739,7 @@ function Capture-WindowEvidence {
     return [ordered]@{
         path            = $outPath
         bytes           = $bytes
-        sha256          = (Get-Sha256Hex -Path $outPath)
+        blake3          = (Get-Blake3Hex -Path $outPath)
         width           = $w
         height          = $h
         distinct_colors = $distinct
@@ -960,9 +961,9 @@ $report = [ordered]@{
     started_utc     = [DateTime]::UtcNow.ToString('o')
     powershell      = $PSVersionTable.PSVersion.ToString()
     desktop_exe     = $resolvedDesktopExe
-    desktop_sha256  = (Get-Sha256Hex -Path $resolvedDesktopExe)
+    desktop_blake3  = (Get-Blake3Hex -Path $resolvedDesktopExe)
     agent_exe       = $resolvedAgentExe
-    agent_sha256    = (Get-Sha256Hex -Path $resolvedAgentExe)
+    agent_blake3    = (Get-Blake3Hex -Path $resolvedAgentExe)
     evidence_dir    = $resolvedEvidence
     languages       = @($orderedLanguages.ToArray())
     temp_profiles   = @($odProfileId, $gdProfileId)
@@ -1072,7 +1073,7 @@ try {
             exit_code      = $null
             timed_out      = $false
             classification = 'MISSING'
-            result_sha256  = $null
+            result_blake3  = $null
             trace_lines    = 0
             passed         = $false
             error          = $null
@@ -1110,7 +1111,7 @@ try {
             $destResult = Join-Path $resolvedEvidence ("phase1-smoke-$lang-result.txt")
             Copy-Item -LiteralPath $resultPath -Destination $destResult -Force
             $resultText = [IO.File]::ReadAllText($resultPath, [Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF).Trim()
-            $runInfo['result_sha256'] = Get-Sha256Hex -Path $resultPath
+            $runInfo['result_blake3'] = Get-Blake3Hex -Path $resultPath
             $runInfo['classification'] = if ($resultText.StartsWith('PASS:', [StringComparison]::Ordinal)) {
                 'PASS'
             } elseif ($resultText.StartsWith('FAIL:', [StringComparison]::Ordinal)) {

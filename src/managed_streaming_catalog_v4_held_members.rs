@@ -148,7 +148,6 @@ impl<'a> HeldP5Members<'a> {
 pub(crate) fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,binding:&Binding,repo:&str,row:&FirstRowV4,
     transform:&CombinedTransformSpec,sealed:&[u8],codec:&LargeChunkManifestCodecV4,
     use_proof:impl FnOnce(&LargeChunkManifestV4,&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
-    use sha2::{Digest,Sha256};
     let limits=LargeScaleLimits::standard_large();let manifest=codec.open(sealed,limits)?;
     ensure!(manifest.binding==*binding&&manifest.repo_id==repo&&manifest.proposal_id==row.proposal_id&&
         manifest.logical_name==row.path&&manifest.logical_bytes==row.logical_bytes&&manifest.logical_blake3==row.logical_digest&&
@@ -162,10 +161,9 @@ pub(crate) fn with_current_manifest_proof<T>(path:&Path,route:&StreamingRouteV4,
     held.verify()?;let mut buf=vec![0;64*1024];
     for member in held.files.values(){
         let mut f=&member.file;f.seek(SeekFrom::Start(0))?;
-        let mut left=member.record.bytes;let mut h=blake3::Hasher::new();let mut sha=Sha256::new();
-        while left>0{let n=left.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;h.update(&buf[..n]);sha.update(&buf[..n]);left-=n as u64;}
-        ensure!(f.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==member.record.blake3&&
-            format!("{:x}",sha.finalize())==member.record.sha256,"V4 current held member full digest/EOF differs");
+        let mut left=member.record.bytes;let mut h=blake3::Hasher::new();
+        while left>0{let n=left.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+        ensure!(f.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==member.record.blake3,"V4 current held member full digest/EOF differs");
     }
     held.verify()?;let out=use_proof(m,&||held.verify())?;held.verify()?;Ok(out)
 }
@@ -177,7 +175,6 @@ pub(crate) struct ManifestGroupRef<'a>{
 pub(crate) fn with_current_manifest_proofs_batch<T>(route:&StreamingRouteV4,binding:&Binding,repo:&str,
     groups:&[ManifestGroupRef<'_>],codec:&LargeChunkManifestCodecV4,
     use_proofs:impl FnOnce(&[&LargeChunkManifestV4],&dyn Fn()->Result<()>)->Result<T>)->Result<T>{
-    use sha2::{Digest,Sha256};
     let limits=LargeScaleLimits::standard_large();
     let mut held_groups=Vec::with_capacity(groups.len());
     let mut buf=vec![0;64*1024];
@@ -197,10 +194,9 @@ pub(crate) fn with_current_manifest_proofs_batch<T>(route:&StreamingRouteV4,bind
         held.verify()?;
         for member in held.files.values(){
             let mut f=&member.file;f.seek(SeekFrom::Start(0))?;
-            let mut left=member.record.bytes;let mut h=blake3::Hasher::new();let mut sha=Sha256::new();
-            while left>0{let n=left.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;h.update(&buf[..n]);sha.update(&buf[..n]);left-=n as u64;}
-            ensure!(f.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==member.record.blake3&&
-                format!("{:x}",sha.finalize())==member.record.sha256,"V4 batch held member full digest/EOF differs");
+            let mut left=member.record.bytes;let mut h=blake3::Hasher::new();
+            while left>0{let n=left.min(buf.len() as u64) as usize;f.read_exact(&mut buf[..n])?;h.update(&buf[..n]);left-=n as u64;}
+            ensure!(f.read(&mut [0])?==0&&h.finalize().to_hex().as_str()==member.record.blake3,"V4 batch held member full digest/EOF differs");
         }
         held.verify()?;
         held_groups.push(held);

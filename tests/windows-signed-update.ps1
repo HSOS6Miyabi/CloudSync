@@ -90,8 +90,12 @@ try {
     [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'),$updated)
     $previousRustFlags = $env:RUSTFLAGS
     try {
-        if ($env:RUSTFLAGS -notmatch '\breqwest_unstable\b') {
+        # Leave unset flags alone so .cargo/config.toml selects the target ISA.
+        if ($env:RUSTFLAGS -and $env:RUSTFLAGS -notmatch '\breqwest_unstable\b') {
             $env:RUSTFLAGS = ("$env:RUSTFLAGS --cfg reqwest_unstable").Trim()
+        }
+        if ($env:RUSTFLAGS -and $Architecture -eq 'x64') {
+            $env:RUSTFLAGS = "$env:RUSTFLAGS -C target-feature=+avx2"
         }
         & cargo build --release --target $target --features cloudsync/webdav-http3
         if ($LASTEXITCODE -ne 0) { throw 'New version Rust build failed' }
@@ -120,6 +124,10 @@ try {
     & $tool sign /sha1 $other.Thumbprint /s My /fd SHA256 $foreign
     if ($LASTEXITCODE -ne 0) { throw 'Foreign signer test setup failed' }
     Assert-Signer $foreign $other.Thumbprint
+    . (Join-Path $PSScriptRoot '../scripts/Get-ReleaseBlake3.ps1')
+    $b3 = Get-ReleaseBlake3 -LiteralPath $nextSetup
+    $record = [IO.File]::ReadAllText("$nextSetup.blake3").TrimEnd([char]13,[char]10)
+    if ($record -cne "$b3  $([IO.Path]::GetFileName($nextSetup))") { throw 'Signed setup BLAKE3 sidecar mismatch' }
     $env:CLOUDSYNC_SIGNED_TEST='1'
     $env:CLOUDSYNC_SIGNED_DESKTOP=$installedDesktop
     $env:CLOUDSYNC_SIGNED_INSTALLER=$nextSetup

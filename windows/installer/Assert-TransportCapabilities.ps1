@@ -5,7 +5,7 @@ function Assert-ShippingTransportCapabilities([string]$OutputText) {
     if ($data -isnot [System.Collections.IDictionary]) { throw 'Transport capabilities must be a JSON object' }
     foreach ($key in @('webdav_http2','webdav_http3','webdav_tls_ca')) {
         if (-not $data.Contains($key) -or $data[$key] -isnot [bool] -or -not $data[$key]) {
-            throw "Shipping agent lacks $key. Rebuild cloudsync with --features cloudsync/webdav-http3 and RUSTFLAGS containing --cfg reqwest_unstable; recheck the exact AgentPath."
+            throw "Shipping agent lacks $key. Rebuild cloudsync from the repository root with --features cloudsync/webdav-http3 and the repository's .cargo/config.toml flags. Recheck the exact AgentPath."
         }
     }
 }

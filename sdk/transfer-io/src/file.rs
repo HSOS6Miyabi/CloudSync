@@ -72,15 +72,21 @@ impl Exclusive {
         platform::Port::bind(file).map(Self)
     }
     pub fn reader(&self) -> Reader {
+        self.reader_at(0)
+    }
+    pub fn reader_at(&self, at: u64) -> Reader {
         Reader {
             port: self.0.clone(),
-            at: 0,
+            at,
         }
     }
     pub fn writer(&self) -> Writer {
+        self.writer_at(0)
+    }
+    pub fn writer_at(&self, at: u64) -> Writer {
         Writer {
             port: self.0.clone(),
-            at: 0,
+            at,
         }
     }
 }
@@ -171,6 +177,9 @@ impl Reader {
         }
     }
 
+    /// Read one positional operation; a short successful completion is legal.
+    /// The caller bounds this individual allocation. Sequential parser reads
+    /// and read_exact_at below use STEP-sized requests instead.
     pub async fn read_at(&self, at: u64, len: usize) -> io::Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
@@ -182,8 +191,24 @@ impl Reader {
         data.truncate(n);
         Ok(data)
     }
+    /// Accumulate exactly len bytes in memory using bounded kernel requests.
+    /// The STEP limit does not cap the returned Vec's total memory; the caller
+    /// must bound len and may choose a streaming visitor for large objects.
     pub async fn read_exact_at(&self, at: u64, len: usize) -> io::Result<Vec<u8>> {
-        let mut data = Vec::with_capacity(len);
+        // A complete single request already owns its completion buffer.
+        // Reuse it rather than copying immediately consumed data a second time.
+        let mut data = if len <= STEP {
+            let first = self.read_at(at, len).await?;
+            if first.len() == len {
+                return Ok(first);
+            }
+            if first.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            first
+        } else {
+            Vec::with_capacity(len)
+        };
         while data.len() < len {
             let off = at
                 .checked_add(data.len() as u64)
@@ -247,6 +272,9 @@ impl Write for Writer {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
+        // Each write already awaits its OS completion and there is no
+        // userspace buffer here. Completion is not durability: the owning
+        // file/journal/stage must separately call sync_all before publication.
         Ok(())
     }
 }
@@ -276,7 +304,7 @@ impl Source {
                 if pos >= length {
                     return Ok(None);
                 }
-                let want = (length - pos).min(64 * 1024) as usize;
+                let want = (length - pos).min(super::BODY_CHUNK_BYTES as u64) as usize;
                 let chunk = match &mut input {
                     Self::Held(reader, _) => {
                         Bytes::from(reader.read_at(reader.at + pos, want).await?)
@@ -290,6 +318,9 @@ impl Source {
                     ));
                 }
                 let end = pos + chunk.len() as u64;
+                // Invoke the source witness before offering these exact bytes
+                // to the transport. An observer failure stops the stream; an
+                // observed byte count is still not a storage receipt.
                 record(&chunk, end)?;
                 Ok(Some((chunk, (input, end, record))))
             },
@@ -380,6 +411,9 @@ impl StageWriter {
 
     /// Preserve the OS durability barrier at publication. Never run one
     /// per chunk, drop it, or move it into an unbounded blocking pool.
+    /// Release the positional writer before syncing the held staging handle.
+    /// Only successful finish is the local durability boundary; publication
+    /// and remote identity/integrity checks still belong to the caller.
     pub fn finish(self) -> io::Result<()> {
         drop(self.output);
         self.file.sync_all()
@@ -442,6 +476,10 @@ mod tests {
             assert_eq!(x?, b"right");
             assert_eq!(y?, b"left");
             assert_eq!(reader.read_at(9, 4).await?.len(), 0);
+            assert_eq!(reader.read_exact_at(4, 5).await?, b"right");
+            assert!(reader.read_exact_at(u64::MAX, 0).await?.is_empty());
+            assert_eq!(reader.read_exact_at(4, 6).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(reader.read_exact_at(9, 1).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
             io::Result::Ok(())
         })?;
         assert_eq!(file.stream_position()?, 0);

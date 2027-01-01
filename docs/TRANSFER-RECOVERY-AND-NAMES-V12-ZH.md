@@ -106,3 +106,11 @@ Windows 桌面端接收事件与子进程标准管道的所有权和取消约定
 - `win-evidence/notification-live-v12/{mta,sta}/` 的 `stdout.txt` 和 `exit-code.txt` 记录了两种线程模型下的 Windows 通知中心实测。独立测试身份使用静默投递，均退出 0。检查了混合删除清单、冲突下拉菜单、上传核对、重试、过期选择和路由，清理各自的测试组。STA 的 `Show` 返回 0。此项不证明真实工作区在管理员启动、系统禁用通知或账号受组织策略限制时也能投递。投递失败时只保留应用内的统一处理入口。
 - `v12-preflight-dev-cargo-check-configured.log` 在设置 `RUSTFLAGS=--cfg reqwest_unstable` 后通过 Windows x64 的 `--lib --bins --features webdav-http3,resident-preview-worker` 检查。常驻预览组件在核对内容时从已持有的只读句柄按位置读取，不能移动交给预览进程的游标。
 - `0.1.1` 预览安装包只有早期改动，SHA-256 为 `8fdd62a6c97cf10dfa4a57eeeb751e9c93a30a499d63f74c37a42ca373e8ebb9`。其回执保存在 `v12-preview-build/package-verify.json`。请按[版本和校验说明](build-verification.md#配套分发与校验)区分两个批次。
+
+## 维护者速查：进度、取消、提交与 IPC
+
+- `src/sync_runtime.rs` 公共同步循环：停止、断开、暂停变化、手动同步四类唤醒有固定业务优先级。暂停时仍保留手动请求，不由观察函数消费；由当前循环的所有者决定何时确认/消费。等待前后共用同一判断，防止唤醒和防抖阶段分叉。
+- `src/transfer/file_progress.rs` 的累计最高水位与 UI 的 250 ms 节流独立。首次、完成事件不应被节流隐藏；按实际写入字节计数，短写、重试、收到响应和服务端完成是不同证据。`file_window.rs` 降低有效并发只影响后续入场，已入场工作仍须收尾。释放窗口并不能证明远端取消或提交。
+- `sdk/transfer-io` 的 IOCP 请求对象和缓冲区必须活到内核完成通知，包括提前返回、取消与调用者不再等待；流式 HTTP 的块大小只是单次提供边界，非总内存上限或远端接收回执。普通 `flush` 与持久化屏障不同，提交前依据实际阶段的 `sync_all` 及协议确认，不能用一个字节计数代替二者。
+- `windows/desktop_ipc.h` 有快速通道和并发辅助通道，锁顺序固定 fast→shared；慢 I/O 不占用通用共享锁。退出时使用单独的退休请求对象，头部短读写共享一个截止时间；CancelIoEx 返回不等于操作已完成，保留管道、OVERLAPPED、事件和缓冲区，直到观察到内核完成。IPC 失败只证明未取得响应，不证明写请求未执行，按具体操作的 revision/receipt 决定是否回退重试。
+- 共享逻辑调整须同时检查 Direct、WPS、Google Drive、OneDrive 等适配器的使用边界，不复制一套仅供应商专用的通用策略。历史测试是原版本范围证据，不自动覆盖本次工作树。此次公共唤醒、恢复布局及规则匹配新增定向测试；完整当前树编译和实机回归仍须补齐。修改接口或设计细节时同步维护本文件和 AGENTS.md。

@@ -1248,10 +1248,8 @@ HRESULT source_to_hbitmap(IWICImagingFactory* factory, IWICBitmapSource* source,
     if (FAILED(hr)) return hr;
 
     const auto* px = static_cast<const BYTE*>(bits);
-    bool has_alpha = false;
-    for (size_t i = 3; i < static_cast<size_t>(byte_count); i += 4) {
-        if (px[i] != 255) { has_alpha = true; break; }
-    }
+    const bool has_alpha = !cloudsync::shell_thumbnail_dispatch::detail::bgra_opaque(
+        px, static_cast<size_t>(byte_count) / 4u);
     *out_bitmap = bitmap.release();
     *out_alpha = has_alpha ? WTSAT_ARGB : WTSAT_RGB;
     return S_OK;
@@ -1479,7 +1477,8 @@ bool needs_recall(const std::wstring& path,DWORD attributes,cloudsync::shell_thu
     return !resident;
 }
 // ---- authenticity & anti-default-icon guards ------------------------------
-bool read_hbitmap_bgra(HBITMAP bitmap, std::vector<BYTE>& out_pixels, UINT& out_w, UINT& out_h) {
+using cloudsync::shell_thumbnail_dispatch::detail::BgraPixels;
+bool read_hbitmap_bgra(HBITMAP bitmap, BgraPixels& out_pixels, UINT& out_w, UINT& out_h) {
     out_pixels.clear();
     out_w = 0;
     out_h = 0;
@@ -1522,7 +1521,7 @@ bool read_hbitmap_bgra(HBITMAP bitmap, std::vector<BYTE>& out_pixels, UINT& out_
     return true;
 }
 
-bool render_icon_to_bgra(HICON icon, UINT size, std::vector<BYTE>& out_pixels, UINT& out_w, UINT& out_h) {
+bool render_icon_to_bgra(HICON icon, UINT size, BgraPixels& out_pixels, UINT& out_w, UINT& out_h) {
     out_pixels.clear();
     out_w = 0;
     out_h = 0;
@@ -1570,7 +1569,7 @@ bool render_icon_to_bgra(HICON icon, UINT size, std::vector<BYTE>& out_pixels, U
 // Cached in-memory by normalized lowercase extension (bounded, TTL-expiring,
 // pure byte/grid data only — no GDI/COM handles retained across calls).
 struct CachedDefaultIcon {
-    std::vector<BYTE> pixels;
+    BgraPixels pixels;
     cloudsync::shell_thumbnail_dispatch::DefaultIconSignature signature{};
 };
 
@@ -1680,7 +1679,7 @@ bool verify_bitmap_authenticity(HBITMAP bitmap, const std::wstring& ext) {
         trace(L"authenticity: unsupported extension rejected");
         return false;
     }
-    std::vector<BYTE> pixels;
+    BgraPixels pixels;
     UINT w = 0, h = 0;
     if (!read_hbitmap_bgra(bitmap, pixels, w, h)) {
         DIAG_LOG(L"authenticity rejected: failed to read DIB pixels for " + ext);

@@ -18,6 +18,11 @@ use tokio::{
     sync::Notify,
 };
 
+// Both memory-backed parts and held-file bodies offer at most one such
+// chunk per poll. This is a body-poll/backpressure bound, not the part size,
+// wire packet size, or a receiver acknowledgement.
+const BODY_CHUNK_BYTES: usize = 64 * 1024;
+
 pub fn runtime() -> std::io::Result<&'static Arc<Runtime>> {
     static IO: OnceLock<std::io::Result<Arc<Runtime>>> = OnceLock::new();
     IO.get_or_init(|| {
@@ -64,6 +69,8 @@ impl PartProgress {
         }))
     }
 
+    /// Update an existing slot. The window owner fixes the slot count and
+    /// keeps every index in that range; retry uses the same slot, not a new one.
     pub fn advance(&self, index: usize, pos: u64) {
         if self.0.highest[index].fetch_max(pos, Ordering::AcqRel) < pos {
             self.0.changed.notify_one();
@@ -92,7 +99,7 @@ impl PartProgress {
             if rest.is_empty() {
                 return std::task::Poll::Ready(None);
             }
-            let chunk = rest.split_to(rest.len().min(64 * 1024));
+            let chunk = rest.split_to(rest.len().min(BODY_CHUNK_BYTES));
             state.advance(index, (len - rest.len()) as u64);
             std::task::Poll::Ready(Some(Ok(chunk)))
         })

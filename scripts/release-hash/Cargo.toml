@@ -1,0 +1,10 @@
+[package]
+name = "cloudsync-release-hash"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+blake3 = "=1.8.9"

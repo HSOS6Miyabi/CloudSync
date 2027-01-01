@@ -35,7 +35,7 @@ inline std::optional<InstalledPair> read_installed_pair(){
         auto r=parse(raw,expected_architecture());if(!r||!tr::same_named_file(path,file->value)||!machine_install_admission::marker_matches(root))return std::nullopt;
         tr::PairEvidence evidence;
         evidence.desktop=root/L"CloudSyncDesktop.exe";evidence.companion=root/L"cloudsync.exe";
-        evidence.desktopSha256=r->desktop.sha256;evidence.companionSha256=r->companion.sha256;
+        evidence.desktopBlake3=r->desktop.blake3;evidence.companionBlake3=r->companion.blake3;
         evidence.desktopBytes=r->desktop.bytes;evidence.companionBytes=r->companion.bytes;
         evidence.normalNonTest=true;evidence.verifiedSourceReceipt=true;
         // Future startup caller retains machine lease and exact held executable
