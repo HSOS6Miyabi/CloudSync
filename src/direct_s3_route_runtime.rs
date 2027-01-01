@@ -152,7 +152,7 @@ fn write_json_atomic_replace<T: Serialize>(path: &Path, value: &T) -> Result<Str
     Ok(digest)
 }
 
-fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+fn read_bounded_json_bytes(path:&Path)->Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_file()
@@ -164,7 +164,10 @@ fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
     );
     let bytes = fs::read(path)?;
     ensure!(bytes.len() as u64 == meta.len(), "json file mutated during read");
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
+}
+fn read_json_bounded<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_slice(&read_bounded_json_bytes(path)?)?)
 }
 
 fn compression_to_format(c: Compression) -> Format {
@@ -877,10 +880,28 @@ struct CatalogUpdate<'a> {
     cache: std::sync::MutexGuard<'a, Option<CachedAdapterCatalog>>,
     path: PathBuf,
     catalog: PersistedAdapterCatalog,
+    prior_digest: Option<blake3::Hash>,
 }
 
 impl CatalogUpdate<'_> {
+    // The reservation already owns the non-recursive catalog mutex. Recheck
+    // the actual reserved state without attempting another lock. Refuse
+    // external replacement/content drift rather than overriding the local
+    // catalog after an otherwise successful remote conditional publication.
+    fn verify_current(&self)->Result<()> {
+        match fs::symlink_metadata(&self.path){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound && self.prior_digest.is_none()=>Ok(()),
+            Ok(m) if self.prior_digest.is_some() && m.is_file() && !m.file_type().is_symlink()=>{
+                let raw=read_bounded_json_bytes(&self.path)?;
+                ensure!(Some(blake3::hash(&raw))==self.prior_digest,
+                    "reserved Direct S3 catalog raw bytes changed; HOLD");
+                Ok(())
+            }
+            _=>bail!("reserved Direct S3 catalog existence/type changed; HOLD"),
+        }
+    }
     fn commit(mut self, apply: impl FnOnce(&mut PersistedAdapterCatalog) -> Result<()>) -> Result<()> {
+        self.verify_current()?;
         apply(&mut self.catalog)?;
         write_json_atomic_replace(&self.path, &self.catalog)?;
         *self.cache = Some(CachedAdapterCatalog {
@@ -1002,7 +1023,12 @@ impl P6SessionCatalogAdapter {
         let cache_guard = self.catalog_cache.lock().map_err(|_| anyhow::anyhow!("direct s3 catalog cache lock poisoned"))?;
         let p = self.catalog_path();
         let bind_digest = pack_binding(&self.config.binding)?;
-        let cat = if !p.exists() {
+        let existed=match fs::symlink_metadata(&p){
+            Ok(m) if m.is_file()&&!m.file_type().is_symlink()=>true,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,
+            _=>bail!("Direct S3 catalog existence unknown; HOLD"),
+        };
+        let cat = if !existed {
             PersistedAdapterCatalog {
                 schema: ROUTE_CATALOG_SCHEMA,
                 binding_digest: bind_digest,
@@ -1038,7 +1064,37 @@ impl P6SessionCatalogAdapter {
         };
         let bytes = serde_json::to_vec_pretty(&cat)?.len() as u64;
         PackCapacityHold::check("committed catalog", bytes.saturating_add(growth), MAX_JSON_FILE_BYTES)?;
-        Ok(CatalogUpdate { cache: cache_guard, path: p, catalog: cat })
+        let prior_digest=if existed{
+            let raw=read_bounded_json_bytes(&p)?;
+            let actual:PersistedAdapterCatalog=serde_json::from_slice(&raw)?;
+            ensure!(serde_json::to_vec(&actual)?==serde_json::to_vec(&cat)?,
+                "Direct S3 cached catalog differs from actual reserved bytes; HOLD");
+            Some(blake3::hash(&raw))
+        }else{None};
+        let update=CatalogUpdate { cache: cache_guard, path: p, catalog: cat, prior_digest };
+        update.verify_current()?;
+        Ok(update)
+    }
+
+    fn verify_owner_snapshot_fields(&self,owner:&RouteOwnerSnapshot)->Result<()> {
+        owner.validate()?;
+        ensure!(
+            owner.binding == self.config.binding
+                && owner.destination_digest == self.config.destination_digest
+                && owner.repo_id == self.config.repo_id
+                && owner.owner_incarnation == self.config.owner_incarnation
+                && owner.remote_epoch == self.config.remote_epoch
+                && owner.selection_revision == self.config.expected_selection_revision
+                && owner.policy_revision == self.config.expected_policy_revision
+                && owner.split_revision == self.config.expected_split_revision,
+            "Direct S3 durable catalog owner snapshot mismatch"
+        );
+        // Caller already proved live S3 qualification and bound `qualification_digest`
+        // into the validated `RouteOwnerSnapshot`.
+        if self.store.is_s3() {
+            self.qualified.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     fn require_key_material(&self) -> Result<(&str, &PublicParameters)> {
@@ -1138,23 +1194,7 @@ fn publish_pack_output(
 
 impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()> {
-        owner.validate()?;
-        ensure!(
-            owner.binding == self.config.binding
-                && owner.destination_digest == self.config.destination_digest
-                && owner.repo_id == self.config.repo_id
-                && owner.owner_incarnation == self.config.owner_incarnation
-                && owner.remote_epoch == self.config.remote_epoch
-                && owner.selection_revision == self.config.expected_selection_revision
-                && owner.policy_revision == self.config.expected_policy_revision
-                && owner.split_revision == self.config.expected_split_revision,
-            "Direct S3 durable catalog owner snapshot mismatch"
-        );
-        // Caller already proved live S3 qualification and bound `qualification_digest`
-        // into the validated `RouteOwnerSnapshot`.
-        if self.store.is_s3() {
-            self.qualified.store(true, Ordering::Release);
-        }
+        self.verify_owner_snapshot_fields(owner)?;
         self.with_catalog_locked(|_| ())?;
         Ok(())
     }
@@ -1258,7 +1298,8 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
 
         let update = self.reserve_catalog_update(growth)?;
         let source_fence=||->Result<()>{
-            self.verify_owner_snapshot(owner)?;
+            self.verify_owner_snapshot_fields(owner)?;
+            update.verify_current()?;
             for member in &group.members{member.held_source.verify_no_body()?;}
             Ok(())
         };
@@ -1446,7 +1487,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 move||open.open_reader(),move||guard.verify())?;
             ensure!(prepared.manifest().data_group.wire_bytes==file.wire_bytes,
                 "actual prepared Split wire extent differs from route measurement");
-            let check=||->Result<()>{self.verify_owner_snapshot(owner)?;held.verify_no_body()};
+            let check=||->Result<()>{self.verify_owner_snapshot_fields(owner)?;update.verify_current()?;held.verify_no_body()};
             let outcome=session.publish_remote_split_v4(&prepared,limits,&manifest_codec,SplitFaultBoundary::None,&check)?;
 
 
