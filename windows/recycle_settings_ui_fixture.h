@@ -23,7 +23,7 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                 for(int i=0;i<50&&(v.enabled.ActualWidth()<=0||v.strategy.ActualWidth()<=0);++i){host.UpdateLayout();co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
                 require(v.enabled.ActualWidth()>0);require(v.strategy.ActualWidth()>0);
                 require(!v.enabled.IsEnabled());require(!v.save.IsEnabled());require(!v.purge.IsEnabled());require(!v.originPicker.IsEnabled());require(v.qualify&&!v.qualify.IsEnabled());
-                require(v.strategy.SelectedIndex()==0);require(v.deleteDelay.Text()==L"4");require(v.historyWindow.Text()==L"3600");++cases;
+                require(v.strategy.SelectedIndex()==0);require(v.deleteDelay.Text()==L"4");require(v.historyWindow.Text()==L"3600");require(v.seedPolicy&&!v.seedPolicy.IsEnabled());++cases;
                 // Exact synthetic readiness envelopes exercise the shared
                 // predicate and wire, never invoking the owner or a probe.
                 {
@@ -68,6 +68,12 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                         require(M::seed_supported(seed,absent)&&!M::seed_supported(seed,binding));
                         auto ask=M::seed_request(absent);require(ask.GetNamedString(L"action")==L"initialize-owner-policy"&&!ask.HasKey(L"management_policy_change"));
                         require(!M::seed_applied(seed)&&M::seed_applied(J::Parse(LR"({"expected_control_generation":1,"expected_revision":1,"expected_split_revision":0})")));
+                        // Real button gate with synthetic binding; never invoke the
+                        // production recycle seed callback from this fixture.
+                        v.seedBinding=absent;recycle_page_update_access();
+                        require(v.seedPolicy.IsEnabled()&&!v.enabled.IsEnabled()&&!v.save.IsEnabled()&&!v.purge.IsEnabled());
+                        v.busy=true;recycle_page_update_access();require(!v.seedPolicy.IsEnabled());
+                        v.busy=false;v.seedBinding={};recycle_page_update_access();require(!v.seedPolicy.IsEnabled());
                         seed.Insert(L"initial_policy_seed_supported",owner_qualification_ui::V::CreateBooleanValue(false));require(!M::seed_supported(seed,absent));
                         auto inactive=J::Parse(LR"({"management_policy_inactive_retention_supported":true,"expected_control_generation":1,"expected_revision":2,"expected_split_revision":3})");
                         require(M::inactive_retention_supported(inactive,binding)&&!M::inactive_retention_supported(inactive,absent));

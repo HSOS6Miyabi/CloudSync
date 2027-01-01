@@ -28,6 +28,7 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 require(!panel->enable.IsOn()&&!panel->enable.IsEnabled());require(panel->strategy.Items().Size()==1&&panel->strategy.SelectedIndex()==0);
                 require(panel->maximum.Text().empty()&&!panel->maximum.IsEnabled());
                 require(!panel->manage.IsEnabled()&&!panel->qualify.IsEnabled()&&!panel->qualificationMaximum.IsEnabled());
+                require(panel->seedPolicy&&!panel->seedPolicy.IsEnabled());
                 auto inventory=std::wstring(panel->inventoryStatus.Text());
                 require(inventory.find(ui::chinese()?L"不表示归档为零":L"does not mean there are zero")!=std::wstring::npos);
                 auto packTitle=state->defaultPack.Header().try_as<TextBlock>();require(bool(packTitle));
@@ -90,6 +91,18 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 for(int i=0;i<50&&probeRequests==0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
                 require(probeRequests==1&&panel->qualificationMaximum.Text()==L"17"&&!panel->enable.IsOn()&&!panel->maximum.IsEnabled()&&panel->maximum.Text().empty()&&!panel->committed.maxVersions);
                 panel->requestQualification={};panel->qualificationAvailable=false;panel->refresh();require(!panel->qualify.IsEnabled());
+                // Synthetic presentation callback, never the real owner seed route.
+                unsigned seedRequests=0;panel->requestSeed=[&]{++seedRequests;};
+                owner_qualification_ui::Binding empty{L"synthetic-root",L"synthetic-state",L"synthetic-config",{},true};
+                auto seeded=J::Parse(LR"({"initial_policy_seed_supported":true,"expected_control_generation":0,"expected_revision":0,"expected_split_revision":0})");
+                panel->seedAvailable=owner_management_policy_ui::seed_supported(absent,empty);panel->refresh();
+                require(!panel->seedPolicy.IsEnabled());
+                panel->seedAvailable=owner_management_policy_ui::seed_supported(seeded,empty);panel->refresh();
+                require(panel->seedPolicy.IsEnabled()&&!panel->enable.IsEnabled()&&!panel->enable.IsOn());
+                panel->seedPolicy.StartBringIntoView();host.UpdateLayout();invoke(panel->seedPolicy);
+                for(int i=0;i<50&&seedRequests==0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(seedRequests==1&&!panel->committed.enabled&&!panel->committed.maxVersions);
+                panel->seedAvailable=false;panel->requestSeed={};panel->refresh();require(!panel->seedPolicy.IsEnabled());
                 state->closed=true;++state->requestEpoch;++cases;
             }
         }
