@@ -1,5 +1,7 @@
 # Direct 后端独立 Pack / Split 发布与数据一致性验收记录（工作包 6 / P6）
 
+> 当前产品决策更新（2027-01-02）：Data Packing 为 **Experimental（实验性特性）**。历史与回收站、压缩和加密的联动以[公共组合契约](REMOTE-RECYCLE-PROCESSOR-ZH.md)为准；选择供应商原生回收站时 Packed 文件禁用历史/回收站，逻辑引用移除后物理空间可能因有效/未知引用延迟 GC。此说明不改下方历史验收结果、不修改配置或迁移数据。
+
 - 验收日期：2026-12-28（Windows Server 2025 Datacenter 24H2 x86_64 实机真实协议服务）
 - 交接基线：`7dd4a8dbef4f123c8fe49588a64632bf75ec26ad`（已无冲突变基同步至最新 `origin/main`：`b05f26ab43717088a0a4779df12753836ab269cb`）
 - 候选提交锚点：`70e57911af91ea713efeaa092a85e5383c231456` -> `6e8141c39e53be7c6ab447b68a21c55667578742`
