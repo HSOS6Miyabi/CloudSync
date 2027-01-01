@@ -692,6 +692,10 @@ pub enum SplitFileCommitOutcome {
     Committed {
         record: CommittedRouteRecord,
     },
+    /// Not uploaded, and proven to be without effect. Other files may go on.
+    Failed {
+        reason: String,
+    },
     ConflictHold {
         proposal_id: String,
         http_status: u16,
@@ -1370,9 +1374,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             let session = self.open_pack_session()?;
             let status = session.reopen_inspect_and_confirm(codec)?;
             if !matches!(status, PackReopenStatus::CleanIdle { .. }) {
-                return Ok(Some(format!(
-                    "unresolved Data Pack journal hold: {status:?}"
-                )));
+                return Ok(Some(session.hold_text(&status)));
             }
         }
         #[cfg(windows)]
@@ -1385,9 +1387,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 let session = self.open_split_session()?;
                 let status = session.reopen_split_inspect()?;
                 if !matches!(status, SplitReopenStatus::CleanIdle { .. }) {
-                    return Ok(Some(format!(
-                        "unresolved Split V4 journal hold: {status:?}"
-                    )));
+                    return Ok(Some(session.hold_text(&status)?));
                 }
             }
         }
@@ -1721,8 +1721,14 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             ensure!(prepared.manifest().data_group.wire_bytes==file.wire_bytes,
                 "actual prepared Split wire extent differs from route measurement");
             let check=||->Result<()>{self.verify_owner_snapshot_fields(owner)?;update.verify_current()?;held.verify_no_body()};
-            let outcome=session.publish_remote_split_v4(&prepared,limits,&manifest_codec,SplitFaultBoundary::None,&check)?;
-
+            let outcome=match session.publish_remote_split_v4(&prepared,limits,&manifest_codec,SplitFaultBoundary::None,&check){
+                Ok(outcome)=>outcome,
+                // The owner and the source are still the same, and the head
+                // request was never sent or was refused: only this file failed.
+                Err(e) if check().is_ok()&&matches!(session.resolve_interrupted(),Ok(None))=>
+                    return Ok(SplitFileCommitOutcome::Failed{reason:format!("{e:#}")}),
+                Err(e)=>return Err(e),
+            };
 
             match outcome {
                 SplitPublishOutcome::ConflictHold {
@@ -2529,6 +2535,7 @@ pub fn execute_opted_in_direct_s3_pass(
     let mut held_singletons = 0usize;
     let mut held_other = 0usize;
     let mut fatal_hold_reason: Option<String> = None;
+    let mut failed_split: Option<String> = None;
 
     struct CandidateItem {
         held: HeldLocalSource,
@@ -2801,6 +2808,16 @@ pub fn execute_opted_in_direct_s3_pass(
                     let split_setting = item
                         .split_setting
                         .context("SplitCandidate missing SplitSettingV2")?;
+                    if failed_split.is_some() {
+                        // Each attempt uploads all parts again, so one is enough.
+                        held_other += 1;
+                        outcomes.push(FileRouteOutcome::Held {
+                            relative_path: item.held.relative_path.clone(),
+                            hold: Hold::BatchLimit,
+                            reason: "waits for the next sync: the upload of another large file failed".into(),
+                        });
+                        continue;
+                    }
                     let prepared = PreparedSplitCandidate {
                         relative_path: item.held.relative_path.clone(),
                         canonical_path: item.held.canonical_path.clone(),
@@ -2854,6 +2871,14 @@ pub fn execute_opted_in_direct_s3_pass(
                                 logical_bytes: record.logical_bytes,
                                 wire_bytes: record.wire_bytes,
                                 logical_blake3: record.logical_blake3,
+                            });
+                        }
+                        SplitFileCommitOutcome::Failed { reason } => {
+                            held_other += 1;
+                            failed_split = Some(format!("{}: {reason}", prepared.relative_path));
+                            outcomes.push(FileRouteOutcome::ConflictOrInterruptedHold {
+                                relative_path: prepared.relative_path,
+                                reason,
                             });
                         }
                         SplitFileCommitOutcome::ConflictHold { reason, .. }
@@ -3071,6 +3096,9 @@ pub fn execute_opted_in_direct_s3_pass(
 
     if let Some(reason) = fatal_hold_reason {
         bail!("Direct S3 Pack/Split route conflict/interrupted HOLD (0 Raw fallback): {reason}");
+    }
+    if let Some(reason) = failed_split {
+        bail!("a large file was not uploaded and is tried again by the next sync; small files were not affected: {reason}");
     }
     Ok(report)
 }

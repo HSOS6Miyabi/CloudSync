@@ -258,6 +258,23 @@ pub enum ConditionalPutOutcome {
     PreconditionFailed { status: u16 },
 }
 
+/// The storage provably did not carry out a conditional PUT: the request was
+/// never sent, or answered with a refusal. Every other error is an unknown result.
+#[derive(Debug)]
+pub(crate) struct PutNotApplied(String);
+
+impl std::fmt::Display for PutNotApplied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for PutNotApplied {}
+
+/// A proxy answers 408 and 499 without knowing what the storage did.
+fn refuses_put(status: u16) -> bool {
+    matches!(status, 400..=498) && status != 408
+}
+
 #[derive(Clone)]
 struct PutWireObservation {
     status: u16,
@@ -325,7 +342,14 @@ impl<T: HttpTransport> HttpTransport for OneShotConditionalPutGate<T> {
             .inner
             .fetch(req)
             .await
-            .map_err(|_| transport_err("S3 conditional PUT transport failed"))?;
+            .map_err(|e| {
+                // Without a connection the request never left this computer.
+                if std::error::Error::source(&e).and_then(|s| s.downcast_ref::<reqwest013::Error>()).is_some_and(|e| e.is_connect()) {
+                    self.sent.fetch_sub(1, Ordering::SeqCst);
+                    return transport_err("no connection to the storage");
+                }
+                transport_err("S3 conditional PUT transport failed")
+            })?;
         let status = resp.status().as_u16();
         let etag = unique_header(resp.headers(), header::ETAG)?.map(str::to_owned);
         if matches!(status, 200 | 201) {
@@ -431,11 +455,14 @@ fn s3_conditional_put_buffer_once_scoped(op:&Operator,runtime:&tokio::runtime::R
             Condition::IfMatch(tag) => isolated.write_with(relative_key, payload).if_match(tag).await,
         }
     });
+    let obs = observed.lock().unwrap().clone();
+    if sent.load(Ordering::SeqCst) == 0 {
+        return Err(PutNotApplied(format!("S3 conditional PUT was not sent: {:?}", res.err())).into());
+    }
     ensure!(
         attempts.load(Ordering::SeqCst) == 1 && sent.load(Ordering::SeqCst) == 1,
-        "S3 conditional PUT dispatch count invalid"
+        "S3 conditional PUT dispatch count invalid (HTTP {:?})", obs.map(|o| o.status)
     );
-    let obs = observed.lock().unwrap().clone();
     match (res, obs) {
         (Ok(_), Some(PutWireObservation { status, etag: Some(tag) }))
             if matches!(status, 200 | 201) && s3_preview_strong_etag(&tag) =>
@@ -446,6 +473,9 @@ fn s3_conditional_put_buffer_once_scoped(op:&Operator,runtime:&tokio::runtime::R
             if e.kind() == ErrorKind::ConditionNotMatch || matches!(status, 409 | 412) =>
         {
             Ok(ConditionalPutOutcome::PreconditionFailed { status })
+        }
+        (Err(e), Some(PutWireObservation { status, .. })) if refuses_put(status) => {
+            Err(PutNotApplied(format!("S3 conditional PUT refused with HTTP {status}: {e}")).into())
         }
         (Err(e), None) => Err(anyhow::anyhow!("S3 conditional PUT transport lost before response: {e}")),
         (Err(e), Some(PutWireObservation { status, .. })) => Err(anyhow::anyhow!(
@@ -1604,9 +1634,36 @@ pub(crate) struct CurrentPacks {
     pub pack_etags: BTreeMap<String, String>,
 }
 
+/// Settles what a failed head request leaves behind. `marker` is the durable
+/// note that the request was sent; without it the upload can be given up.
+fn head_request_failed(marker: &Path, error: anyhow::Error) -> anyhow::Error {
+    if error.is::<PutNotApplied>() {
+        return match fs::remove_file(marker) {
+            Ok(()) => error.context("the storage did not accept the upload; the next sync tries again"),
+            Err(io) => error.context(format!("the record of the refused upload could not be removed: {io}")),
+        };
+    }
+    // Only the explanation is lost if this note cannot be written.
+    if let Ok((mut note, _)) = read_json_bounded::<serde_json::Value>(marker, HEAD_POINTER_MAX_BYTES) {
+        note["failure"] = format!("{error:#}").into();
+        let _ = write_json_atomic_replace(marker, &note);
+    }
+    error.context(unknown_head_text(marker))
+}
+
+fn unknown_head_text(marker: &Path) -> String {
+    let failure = read_json_bounded::<serde_json::Value>(marker, HEAD_POINTER_MAX_BYTES).ok()
+        .and_then(|(note, _)| note["failure"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "no answer was recorded".into());
+    format!("uploads to this destination are paused: the storage did not say whether it carried out the last \
+        step of an upload, which replaces its list of files ({failure}). The list is still the previous one, but \
+        the request could take effect later, so nothing more is sent. Local files and earlier uploads are \
+        unchanged. Uploading continues by itself once the storage shows the new list")
+}
+
 pub(crate) enum InterruptedPack {
     None,
-    /// The head request was never sent.
+    /// The head request was never sent, or the storage refused it.
     NeverCommitted,
     /// Committed, or lost to another head. Either way this is now current.
     Superseded(Box<CurrentPacks>),
@@ -2186,6 +2243,17 @@ impl DirectS3DataPackSession {
         self.settle_confirmed(self.reopen_inspect_and_confirm(codec)?)
     }
 
+    /// Explains to the user a publication that is not settled.
+    pub(crate) fn hold_text(&self, status: &PackReopenStatus) -> String {
+        let proven = matches!(status, PackReopenStatus::HeldMultiHeadConflict { .. }
+            | PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending { .. });
+        let marker = self.active_head_dispatched_path();
+        if proven || !marker.exists() {
+            return format!("an upload of packed files was interrupted; the next sync settles it [{status:?}]");
+        }
+        format!("{} [{status:?}]", unknown_head_text(&marker))
+    }
+
     /// Ends an interrupted publication once the remote head proves its outcome.
     /// Nothing is uploaded again. `before_clear` must make the adopted state
     /// durable; it runs while the journal still guards against a second crash.
@@ -2231,8 +2299,8 @@ impl DirectS3DataPackSession {
                 self.clear_active_journal_after_verified_baseline()?;
                 Ok(InterruptedPack::Superseded(Box::new(current)))
             }
-            // The marker is durable before the head request. Without it the
-            // request never existed; uploaded packs are only unused objects.
+            // The marker is durable before the head request, and is removed once
+            // the storage refused it. Uploaded packs are only unused objects.
             _ if !self.active_head_dispatched_path().exists() => {
                 self.clear_active_journal_after_verified_baseline()?;
                 Ok(InterruptedPack::NeverCommitted)
@@ -2953,15 +3021,19 @@ impl DirectS3DataPackSession {
             head_wire_bytes.clone(),
             Some(head_wire_digest.clone()),
             head_plan.condition(),
-        )? {
-            ConditionalPutOutcome::PreconditionFailed { status } => {
+        ) {
+            Ok(ConditionalPutOutcome::PreconditionFailed { status }) => {
+                // Refused. The next recovery reads the head before it gives up.
+                if !mutation.is_v2(){fs::remove_file(self.active_head_dispatched_path())?;}
                 return Ok(PackPublishOutcome::ConflictHold {
                     proposal_id,
                     attempted_generation: manifest.generation,
                     http_status: status,
                 });
             }
-            ConditionalPutOutcome::Committed { etag, .. } => etag,
+            Ok(ConditionalPutOutcome::Committed { etag, .. }) => etag,
+            Err(e) if mutation.is_v2() => return Err(e),
+            Err(e) => return Err(head_request_failed(&self.active_head_dispatched_path(), e)),
         };
 
         if fault == PackFaultBoundary::DisconnectAtHeadLostResponse {
@@ -3270,6 +3342,10 @@ struct SplitJournalIntent {
     envelope_digest: String,
     envelope_bytes: u64,
     members: Vec<RemoteSplitMemberObject>,
+    /// This publication writes a marker before its head request. Journals of
+    /// older versions do not, so there a missing marker proves nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    marks_head_request: bool,
 }
 
 #[cfg(windows)]
@@ -3447,8 +3523,25 @@ impl DirectS3SplitV4Session {
     fn active_parts_receipt_path(&self) -> PathBuf {
         self.journal_dir().join("active-split-parts-receipt.json")
     }
+    fn active_head_dispatched_path(&self) -> PathBuf {
+        self.journal_dir().join("active-split-head-dispatched.marker")
+    }
     fn active_head_receipt_path(&self) -> PathBuf {
         self.journal_dir().join("active-split-head-receipt.json")
+    }
+    /// The intent goes last: until then the others still explain it.
+    fn clear_active_journal(&self) -> Result<()> {
+        for p in [
+            self.active_head_receipt_path(),
+            self.active_parts_receipt_path(),
+            self.active_head_dispatched_path(),
+            self.active_intent_path(),
+        ] {
+            if p.exists() {
+                fs::remove_file(&p)?;
+            }
+        }
+        Ok(())
     }
     fn latest_baseline_path(&self) -> PathBuf {
         self.journal_dir().join("latest-split-baseline.json")
@@ -3558,18 +3651,35 @@ impl DirectS3SplitV4Session {
             }
             // The head moved on, so the conditional PUT can no longer apply.
             SplitReopenStatus::HeldMultiHeadOrUncommitted { .. } => true,
-            // The parts receipt is durable before the envelope and the head.
-            _ => !self.active_parts_receipt_path().exists(),
+            _ => !self.head_request_possible()?,
         };
         if !proven {
             return Ok(Some(status));
         }
-        for p in [self.active_head_receipt_path(), self.active_parts_receipt_path(), self.active_intent_path()] {
-            if p.exists() {
-                fs::remove_file(&p)?;
-            }
-        }
+        self.clear_active_journal()?;
         Ok(None)
+    }
+
+    /// False only if the journal proves that the head request was never sent,
+    /// or that the storage refused it.
+    fn head_request_possible(&self) -> Result<bool> {
+        // The parts receipt is durable before the envelope and the head.
+        if !self.active_parts_receipt_path().exists() {
+            return Ok(false);
+        }
+        let (intent, _) =
+            read_json_bounded::<SplitJournalIntent>(&self.active_intent_path(), SPLIT_ENVELOPE_MAX_BYTES)?;
+        Ok(!intent.marks_head_request || self.active_head_dispatched_path().exists())
+    }
+
+    /// Explains to the user a publication that is not settled.
+    pub(crate) fn hold_text(&self, status: &SplitReopenStatus) -> Result<String> {
+        let proven = matches!(status, SplitReopenStatus::HeldMultiHeadOrUncommitted { .. }
+            | SplitReopenStatus::ConfirmedRemoteCommittedBaselinePending { .. });
+        if proven || !self.head_request_possible()? {
+            return Ok(format!("an upload of a large file was interrupted; the next sync settles it [{status:?}]"));
+        }
+        Ok(format!("{} [{status:?}]", unknown_head_text(&self.active_head_dispatched_path())))
     }
 
     pub fn settle_confirmed_split_baseline_readonly(&self) -> Result<()> {
@@ -3592,16 +3702,7 @@ impl DirectS3SplitV4Session {
                 "head_etag": head_etag,
             }),
         )?;
-        for p in [
-            self.active_head_receipt_path(),
-            self.active_parts_receipt_path(),
-            self.active_intent_path(),
-        ] {
-            if p.exists() {
-                fs::remove_file(&p)?;
-            }
-        }
-        Ok(())
+        self.clear_active_journal()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3817,7 +3918,12 @@ impl DirectS3SplitV4Session {
             envelope_digest: String::new(),
             envelope_bytes: 0,
             members: planned_members.clone(),
+            marks_head_request: !mutation.is_v2(),
         };
+        // An older version that settled a journal does not know this file.
+        if !mutation.is_v2() && self.active_head_dispatched_path().exists() {
+            fs::remove_file(self.active_head_dispatched_path())?;
+        }
         let multipart=member_upload::qualify(&self.store,
             planned_members.iter().map(|pm|pm.bytes).max().unwrap_or(0),
             self.active.is_none()&&!self.v2_only&&!mutation.is_v2());
@@ -3972,14 +4078,19 @@ impl DirectS3SplitV4Session {
             None => Condition::IfNoneMatchStar,
             Some((tag, _)) => Condition::IfMatch(tag.clone()),
         };
+        let marker = self.active_head_dispatched_path();
+        if !mutation.is_v2() {
+            write_json_atomic_once(&marker, &serde_json::json!({
+                "proposal_id": &manifest.proposal_id,
+                "generation": next_gen,
+            }))?;
+        }
         self.verify_active()?;
         mutation.verify_for_put()?;
         // Revalidate the actual original content/owner immediately before
         // the only visibility boundary. No blind replay on a failure.
         if let Some(Err(e))=source_fence.map(|check|check()){
-            // No head request was sent. Without the parts receipt a reopen can
-            // prove that, instead of holding all later uploads.
-            if !mutation.is_v2(){fs::remove_file(self.active_parts_receipt_path())?;}
+            if !mutation.is_v2(){fs::remove_file(&marker)?;}
             return Err(e);
         }
         let head_etag = match s3_conditional_put_owned_once(
@@ -3989,15 +4100,18 @@ impl DirectS3SplitV4Session {
             head_bytes,
             Some(head_digest.clone()),
             &cond,
-        )? {
-            ConditionalPutOutcome::PreconditionFailed { status } => {
+        ) {
+            Ok(ConditionalPutOutcome::PreconditionFailed { status }) => {
+                if !mutation.is_v2(){fs::remove_file(&marker)?;}
                 return Ok(SplitPublishOutcome::ConflictHold {
                     proposal_id: manifest.proposal_id,
                     attempted_generation: next_gen,
                     http_status: status,
                 });
             }
-            ConditionalPutOutcome::Committed { etag, .. } => etag,
+            Ok(ConditionalPutOutcome::Committed { etag, .. }) => etag,
+            Err(e) if mutation.is_v2() => return Err(e),
+            Err(e) => return Err(head_request_failed(&marker, e)),
         };
 
         if fault == SplitFaultBoundary::DisconnectAtHeadLostResponse {
