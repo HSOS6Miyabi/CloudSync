@@ -2232,12 +2232,38 @@ pub fn seed_only_pending_recovery(config:&Config,args:&SeedOnlyPendingRecovery<'
   fs::symlink_metadata(&out).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery output scope refused");
  let output_lease=seed_only_hold_archive_parent(&parent_out)?;
  ensure!(recovery_full_id(&output_lease)?=="f850a56450a529f8:9e942d00000006000000000000000000","pending recovery output owner changed");
- let download=client.download_seed_only_exact(group,file.id,&parent_out,args.bytes,None)?;
- ensure!(download.size==source.size&&download.stored_size==source.size&&download.hash==source.blake3&&download.stored_sha1.eq_ignore_ascii_case(&source.sha1),"pending recovery readback bytes differ");
- let (_,after)=observe()?;let [visible]=after.as_slice() else{bail!("pending recovery readback identity changed")};
- ensure!(exact(visible)&&visible.id==file.id&&visible.fver==file.fver,"pending recovery readback identity changed");
- verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
- let mut held=seed_only_publish_held_download(download.file,&out,output_lease,&source.blake3,source.size)?;
+ let verify=|stage:&Path,held:&fs::File|->Result<()>{
+  seed_only_verify_parent(&output_lease,&parent_out,true)?;
+  ensure!(stage.parent()==Some(parent_out.as_path()),"pending recovery stage outside actual output owner");
+  seed_only_held_path_matches(held,stage)
+ };
+ let download=client.download_seed_only_owned_exact(group,file.id,args.bytes,|cap|{
+  seed_only_verify_parent(&output_lease,&parent_out,true)?;
+  let path=parent_out.join(format!(".cloudsync-download-{}",crate::model::new_id()));
+  let held=crate::managed_local_security::open_move_io(&path,true)?;
+  crate::owned_native_final_stage::NativeOwnedFinalStage::bind_created(held,path,cap,&verify)
+ },None)?;
+ let checked=(||->Result<()>{
+  let receipt=&download.receipt;
+  ensure!(receipt.size==source.size&&receipt.stored_size==source.size&&receipt.hash==source.blake3&&receipt.stored_sha1.eq_ignore_ascii_case(&source.sha1),"pending recovery readback bytes differ");
+  let (_,after)=observe()?;let [visible]=after.as_slice() else{bail!("pending recovery readback identity changed")};
+  ensure!(exact(visible)&&visible.id==file.id&&visible.fver==file.fver,"pending recovery readback identity changed");
+  verify_local(&mut original_db,&mut snapshot_db,&mut archive_file,&mut local_file)?;
+  seed_only_verify_parent(&output_lease,&parent_out,true)?;
+  ensure!(fs::symlink_metadata(&out).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery output appeared");
+  Ok(())
+ })();
+ if let Err(error)=checked{
+  download.abort().context("pending recovery unpublished candidate cleanup uncertain")?;
+  return Err(error)
+ }
+ let(file_handle,stage,physical)=download.into_stage()?.into_held()?;
+ seed_only_verify_parent(&output_lease,&parent_out,true)?;
+ seed_only_held_path_matches(&file_handle,&stage)?;
+ ensure!(fs::symlink_metadata(&out).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"pending recovery output appeared; candidate retained");
+ crate::managed_local_security::rename_locked(&file_handle,&out)?;
+ seed_only_held_path_matches(&file_handle,&out)?;
+ let mut held=SeedOnlyHeldDownload{file:file_handle,_parent:output_lease,path:out.clone(),physical};
  // Publication already verified the copy, synced stage and renamed handle.
  // Check it again only after the independent remote observation and local evidence review.
  let (_,final_rows)=observe()?;let [final_row]=final_rows.as_slice() else{bail!("pending recovery final identity changed")};
