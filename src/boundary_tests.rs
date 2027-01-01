@@ -19,10 +19,7 @@ fn strma_scan_and_reread_agree_on_suffix() -> Result<()> {
     fs::write(&target, b"never read target bytes")?;
     let path = root.join("clip");
     #[cfg(windows)]
-    if let Err(e) = std::os::windows::fs::symlink_file(&target, &path) {
-        if e.raw_os_error() == Some(1314) { return Ok(()); }
-        return Err(e.into());
-    }
+    std::os::windows::fs::symlink_file(&target, &path).map_err(|e| anyhow::anyhow!("creating a symbolic link needs Windows developer mode or an administrator: {e}"))?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(&target, &path)?;
     let (name, bytes, entry) = inspect_symlink_as_strm(&path, "clip", &root)?.unwrap();

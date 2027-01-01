@@ -57,6 +57,15 @@
                 'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
             )
         }
+        # Needs the restic program.
+        @{
+            Name = 'restic-library'
+            Platform = 'any'
+            Select = @('--lib')
+            Skip = $false
+            Ignored = $true
+            Tests = @('restic::delta::tests::incremental_archive_preserves_version_one_repository_format')
+        }
         @{
             Name = 'usn-off'
             Platform = 'any'
@@ -403,6 +412,12 @@
             Platform = 'windows'
             Select = @('--lib')
             Filter = 'journal::tests::ntfs_replay_when_volume_access_is_available'
+        }
+        @{
+            Name = 'usn-journal-library'
+            Platform = 'windows'
+            Select = @('--lib')
+            Filter = 'optional_usn_detects_active_mapped_write_without_full_reread'
         }
         @{
             Name = 'wps-detach'

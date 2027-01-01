@@ -244,6 +244,14 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite usn-off
+      - name: Keep the format of a repository that Restic created
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Linux' }}
+        shell: pwsh
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y restic
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/gated-fixtures.ps1 -Suite restic-library
       - name: Verify exact owned WPS private child, history and recovery
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh

@@ -40,9 +40,8 @@ fn repeated_registration_across_threads() {
 #[test]
 fn appdata_temp_root_falls_back_cleanly_without_orphaned_shell_registration() {
     assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
-    let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") else { return; };
+    let local_appdata = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
     let base = PathBuf::from(local_appdata).join("Temp");
-    if !base.is_dir() { return; }
     let mut temp = tempfile::Builder::new().prefix("cs-appdata-guard-").tempdir_in(&base).unwrap();
     temp.disable_cleanup(true);
     let root = temp.path().join("appdata-root");

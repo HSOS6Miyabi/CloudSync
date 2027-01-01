@@ -804,6 +804,7 @@ mod tests {
         let source=StableSource::open(&path).unwrap();
         let Some(before)=source.original_usn else{
             // The observation is optional on non-NTFS or unavailable journals.
+            assert_ne!(std::env::var("CLOUDSYNC_REQUIRE_USN_TEST").as_deref(),Ok("1"),"the change journal must be readable on this runner");
             eprintln!("optional USN unavailable on fixture volume; not a positive USN test");
             return
         };

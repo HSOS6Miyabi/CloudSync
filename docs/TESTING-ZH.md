@@ -28,7 +28,7 @@
 | 桌面 | 二进制 IPC、界面与语言切换、工作区退役、资源管理器联合图标 | `tests/windows-desktop.ps1` 等 | `desktop-behavior` | 完整 | x64 与 ARM64 各 6 段 |
 | 安装器 | 安装、重装、卸载、Cloud Filter 生命周期 | `tests/windows-machine-installer-smoke.ps1` | `installer`、`installer-smoke` | 完整 | x64 与 ARM64 |
 | 规模 | 百万级条目、5000 个小文件、退役卷 release 版本 | `.github/workflows/nightly.yml` | `nightly` | 完整 | 5 |
-| 手动 | 真实账号、有人值守的桌面、需要维护者批准的用例 | 带 `#[ignore]` 的 `*_live` 用例、需要旧版桌面程序的 `explorer_sync_root_blue_resource_*`、`scripts/check_test_jobs.py` 中的名单 | 无 | – | 39 个脚本 |
+| 手动 | 真实账号、有人值守的桌面、需要维护者批准的用例 | 带 `#[ignore]` 的 `*_live` 用例、需要旧版桌面程序的 `explorer_sync_root_blue_resource_*`、`scripts/check_test_jobs.py` 中的名单 | 无 | – | 40 个脚本 |
 
 推送档始终运行 Linux 与 Windows x64，改动相关时加上 macOS 和 ARM64。完整档运行全部平台。
 
@@ -38,7 +38,7 @@
 
 | 任务 | 套件 |
 |---|---|
-| `core` `lib` | `usn-off`；Windows 另有 `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library`，改动大文件代码时加 `large-file-library` |
+| `core` `lib` | `usn-off`；Linux 另有 `restic-library`；Windows 另有 `retirement-volume`、`unstarted-retirement`、`wps-private`、`preview-archive`，x64 加 `usn-journal-library`，改动大文件代码时加 `large-file-library` |
 | `core` `integration` | `storage-quota`、`rclone`；Windows 另有 `native-transport`、`storage-history`、`cloud-filter`、`shell-lifetime`、`usn-journal`，x64 加 `wps-detach` 和标准 S3 上的拆分与打包（`tests/p6_direct_pack_split_live_driver.py`） |
 | `core` `wps` | `wps-namespace`；Linux 与 Windows x64 另有 `wps-loopback`、`wps-hold` |
 | `core` `wps-extra`（Windows x64） | `wps-recycle`、`wps-cloud-files`、`wps-large`；ARM64 在 `core` `wps` 中运行 `wps-cloud-files`，其中 4 个用例需要客户端系统 |

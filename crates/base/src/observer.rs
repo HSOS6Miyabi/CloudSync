@@ -523,12 +523,11 @@ mod tests{
     }
 
     #[cfg(any(unix,windows))]
-    #[cfg_attr(windows,ignore="requires real Windows symbolic-link privilege")]
     #[test]
     fn link_event_never_reads_the_target(){
         fn make_link(target:&Path,link:&Path){
             #[cfg(unix)] std::os::unix::fs::symlink(target,link).unwrap();
-            #[cfg(windows)] std::os::windows::fs::symlink_file(target,link).unwrap();
+            #[cfg(windows)] std::os::windows::fs::symlink_file(target,link).expect("creating a symbolic link needs Windows developer mode or an administrator");
         }
         let t=tempfile::tempdir().unwrap();let root=t.path().join("data");fs::create_dir_all(root.join("dir")).unwrap();
         let outside=t.path().join("outside.txt");fs::write(&outside,b"outside content").unwrap();
