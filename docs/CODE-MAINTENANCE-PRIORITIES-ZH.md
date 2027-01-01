@@ -22,6 +22,15 @@
 5. 维护本页与具体模块维护文档；`AGENTS.md` 仅索引/速查，不复制这里的完整设计细节。涉及任一存储驱动的共享需求时，核查其他驱动并尽可能统一公共实现，不随意修改既有契约。
 
 相关文档：`STORAGE-POLICY-MAINTAINER-ZH.md`（选择性同步、预处理器与真实布局）；`WINDOWS-CLOUD-RECOVERY-V14-ZH.md`（Windows 业务故障、CFAPI 与实际验收边界）。
+
+## Rust crate 拆分：到此为止及后续顺序（2027-01-02）
+
+`cloudsync-base` 与 `cloudsync-drives` 已拆出，分层见 [目录速览](MAINTAINER-DETAILED-RULES-ZH.md#目录速览)。暂不继续拆 formats、store、wps、direct、managed：
+
+- **收益有限**：改一行 google_drive 后，单测构建由 44.3 秒降到 4.0 秒（须用 `-p cloudsync-drives`）。继续拆只会加快各新 crate 自己的单测构建（现约 38 秒；估计 wps 6–8 秒、direct 8–10 秒、managed 10–13 秒），`build --bin` 与集成测试仍约 35 秒。以上为 Linux 安静机器实测与估计。
+- **代价较高**：剩余约 21.6 万行中，32 个模块共约 14.9 万行互相循环依赖，需先逐一切断；并行开发会不断带来新的反向依赖。
+- **如需继续**：先拆 formats（`immutable_pack`、`preview_pack`、`large_file_*` 等），再拆 store（`remote_store`、`ssh_io`、`sftp_native`），然后重新测量再决定。wps 不能单独先拆，它依赖 formats、store 和引擎。
+
 ## 2027-01-01 维护性改进的验证边界
 
 本轮在当前工作树渐进修整，不借机改变公开 SDK 数据结构、远端格式或默认行为。实际复现并修复的边界包括：

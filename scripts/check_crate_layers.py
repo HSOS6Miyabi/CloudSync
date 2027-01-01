@@ -4,6 +4,8 @@
 A crate may depend only on the crates listed for it below. Cargo already rejects
 cycles, but not a new edge that later forces one. A source that no module declares
 is usually an old path restored by a merge, next to the file that replaced it.
+The seal of the processor family proof is only hidden between crates, so this
+script also refuses every implementation except the one of the workspace registry.
 """
 import posixpath
 import re
@@ -20,6 +22,9 @@ LAYERS = {
     "cloudsync-drives": SDK | {"cloudsync-base"},
     "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives"},
 }
+SEAL = "VerifiedWorkspaceFamilySealed"
+SEAL_TRAIT = "crates/base/src/processor_family.rs"
+SEAL_PROOF = "src/processor_family_gate.rs"
 
 
 def dependencies(manifest):
@@ -82,17 +87,29 @@ def orphans(sources):
                   if path not in used and not re.search(r"(?:^|/)src/(?:lib|main|bin/[^/]+)\.rs$", path))
 
 
+def forged_proofs(sources):
+    """Files that name the seal, other than its definition and its one implementation."""
+    for path, text in sorted(sources.items()):
+        uses = len(re.findall(rf"\b{SEAL}\b", text))
+        if path == SEAL_PROOF:
+            uses -= len(re.findall(rf"\b{SEAL}\s+for\s+VerifiedProcessorFamily\b", text))
+        if uses and path != SEAL_TRAIT:
+            yield path
+
+
 def main():
-    listed = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)**/Cargo.toml", "src", "crates"],
+    listed = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)**/Cargo.toml", ":(glob)**/*.rs"],
                             cwd=ROOT, check=True, capture_output=True).stdout.decode("utf-8")
     names = [name for name in listed.split("\0") if name and (ROOT / name).is_file()]
     members = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["members"]
     manifests = {path: tomllib.loads((ROOT / path).read_text(encoding="utf-8"))
                  for path in ["Cargo.toml", *(member + "/Cargo.toml" for member in members)]}
-    sources = {name: (ROOT / name).read_text(encoding="utf-8", errors="replace")
-               for name in names if re.match(r"(?:crates/[^/]+/)?src/.*\.rs$", name)}
+    rust = {name: (ROOT / name).read_text(encoding="utf-8", errors="replace")
+            for name in names if name.endswith(".rs")}
+    sources = {name: text for name, text in rust.items() if re.match(r"(?:crates/[^/]+/)?src/", name)}
     errors = check_layers(manifests)
     errors += [(path, "no module declares this file") for path in orphans(sources)]
+    errors += [(path, f"only {SEAL_PROOF} may implement the processor family proof") for path in forged_proofs(rust)]
     for path, message in errors:
         print(f"::error file={path}::{message}")
     print(f"{len(manifests)} manifests and {len(sources)} sources checked, {len(errors)} errors")

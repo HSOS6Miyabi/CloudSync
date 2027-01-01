@@ -3,7 +3,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
-from check_crate_layers import check_layers, orphans
+from check_crate_layers import check_layers, forged_proofs, orphans
 
 
 def manifest(name, *uses, kind="dependencies", target=None):
@@ -52,6 +52,20 @@ class Orphans(unittest.TestCase):
             "src/lib.rs": "pub use cloudsync_base::links;\n// mod links;\n", "src/links.rs": "",
             "crates/base/src/lib.rs": "pub mod links;\n", "crates/base/src/links.rs": "",
         }), ["src/links.rs"])
+
+
+class FamilyProof(unittest.TestCase):
+    def test_only_the_registry_token_may_implement_the_seal(self):
+        seal = "impl sealed::VerifiedWorkspaceFamilySealed for "
+        allowed = {
+            "crates/base/src/processor_family.rs": "pub trait VerifiedWorkspaceFamilySealed {}",
+            "src/processor_family_gate.rs": seal + "VerifiedProcessorFamily{}",
+            "crates/drives/src/google_drive/mod.rs": "fn f(v:&impl VerifiedWorkspaceFamily){}",
+        }
+        self.assertEqual(list(forged_proofs(allowed)), [])
+        for path in ("src/processor_family_gate.rs", "src/wps.rs", "tests/x.rs"):
+            forged = {**allowed, path: allowed.get(path, "") + seal + "Forged{}"}
+            self.assertEqual(list(forged_proofs(forged)), [path])
 
 
 if __name__ == "__main__":
