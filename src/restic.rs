@@ -416,6 +416,10 @@ impl Session{
         Ok(VerificationPlan{size,chunks})
     }
     pub fn verify_local(&self,r:&Reference,path:&Path)->Result<bool>{self.verification_plan(r)?.verify(path)}
+    fn is_empty(&self,id:&str)->Result<bool>{
+        let s=self.repo.get_snapshot_from_str(id,|_|true)?;
+        Ok(self.repo.get_tree(&s.tree)?.nodes.is_empty())
+    }
     /// Enumerate the repository namespace and metadata without opening file data.
     pub fn tree(&self,id:&str,root:&str,mut visit:impl FnMut(FileVersion)->Result<()>)->Result<()>{
         self.walk_nodes(id,root,|version,_|visit(version))
@@ -809,6 +813,8 @@ fn preserve_entries(w:&Workspace,rules:&Rules,session:&SharedSession,base:(&str,
         CREATE TABLE preserved(sort_key TEXT PRIMARY KEY,path TEXT NOT NULL,node TEXT NOT NULL,reference TEXT,required INTEGER NOT NULL) WITHOUT ROWID;")?;
     let t=db.transaction()?;
     let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
+    // An empty workspace is saved without its root directory.
+    if session.is_empty(base.0)?{return Ok(None)}
     let repository=session.repository_id();
     let prefix=if base.1.is_empty(){String::new()}else{format!("{}/",base.1)};
     {
@@ -1303,6 +1309,27 @@ mod tests{
         assert!(s.read_range(&b.id,"workspace/dir/remove.txt",0,1).is_err());
         assert_eq!(s.read_range(&b.id,"workspace/edit.txt",0,3).unwrap(),b"new");
         assert!(!root.join("dir").exists());
+    }
+    #[test]
+    fn a_workspace_may_be_empty_between_snapshots(){
+        let t=tempfile::tempdir().unwrap();
+        let root=t.path().join("root");let state=t.path().join("state");
+        fs::create_dir(&root).unwrap();
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let password="empty-test";
+        init(&config,password).unwrap();
+        let mut head=backup(&root,&state,&config,password,"empty").unwrap().unwrap().id;
+        fs::write(state.join("exclusions.txt"),"excluded.txt\n").unwrap();
+        let w=Workspace::open(&root,&state).unwrap();
+        for bytes in [Some(b"one"),None,Some(b"two")]{
+            let file=root.join("file.txt");
+            match bytes{Some(bytes)=>fs::write(&file,bytes).unwrap(),None=>fs::remove_file(&file).unwrap()}
+            let session=Arc::new(Mutex::new(Session::open(&config,password,None).unwrap()));
+            head=backup_with_session(&w,&config,password,"empty",Some(session),Some((&head,"workspace"))).unwrap().unwrap().id;
+            publication::acknowledge(&w,&head).unwrap();
+            let saved=Session::open(&config,password,None).unwrap();
+            assert_eq!(saved.entry_version(&head,"workspace/file.txt").unwrap().is_some(),bytes.is_some());
+        }
     }
     #[test]
     fn local_repository_versions_ranges_and_identical_snapshot(){
