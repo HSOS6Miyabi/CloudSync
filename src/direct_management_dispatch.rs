@@ -191,6 +191,7 @@ impl Direct{
    let delay=RemoteDeleteDelay::open(crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active delete delay authority absent")?,active.scope(),active.owner())?;
    let mut pass=DirectManagementPass{ready,active,journal,delay,policy,recovered:false};
    pass.recover_confirmed_projections(self,writer)?;
+   pass.recover_recent_projections(self,writer)?;
    pass.delay.require_runtime_management_settled()?;
    Ok(Some(pass))
   }
@@ -368,3 +369,5 @@ impl DirectManagementPass{
   Ok(())
  }
 }
+#[path="direct_recent_management.rs"]
+mod direct_recent_management;
