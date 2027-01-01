@@ -328,6 +328,64 @@ pub(crate) fn insert_initial_pair(conn:&Connection,w:&crate::model::Workspace,po
     let (seen,split)=read_bundle(conn)?;ensure!(split.is_none()&&seen.as_ref().is_some_and(|p|p.control_generation==1&&p.policy_digest==cfg.policy_digest&&p.key_ready==cfg.key_ready),"initial policy readback differs");
     require_no_seed_evidence(conn,&w.state)?;Ok(())
 }
+/// Preview for the first explicitly qualified owned-management route only.
+/// No operator action or storage mutation occurs when preparing this draft.
+/// Existing history/trash inventories, native route changes, and retention
+/// decreases need their separate complete-inventory/irreversible proof.
+#[cfg(windows)]
+pub(crate) struct InitialManagementPolicyDraft{
+ old:ExplorerProcessorPolicyConfig,
+ old_split:Option<LargeFileSplitPolicyV2>,
+ next:ExplorerProcessorPolicyConfig,
+}
+#[cfg(windows)]
+impl InitialManagementPolicyDraft{
+ pub(crate) fn prepare(old:ExplorerProcessorPolicyConfig,old_split:Option<LargeFileSplitPolicyV2>,
+    change:crate::owner_control_ipc::ManagementPolicyChange,revisions:(u64,u64,u64))->Result<Self>{
+  use crate::owner_control_ipc::ManagementPolicyChange;
+  use cloudsync_base::remote_recycle::RecycleStrategy;
+  validate(&old)?;verify_binding(Some(&old),old_split.as_ref(),Some(old.policy.binding()))?;
+  ensure!((old.control_generation,old.policy.revision(),old_split.as_ref().map_or(0,|s|s.revision()))==revisions,"management policy revision stale");
+  let policy=match change{
+   ManagementPolicyChange::History{enabled:true,max_versions:Some(limit)}=>{
+    ensure!(!old.policy.history_enabled()&&limit>0,"initial history route only; existing activation/retention edit held");
+    // Existing retained origin/groups are excluded by the independently
+    // qualified *actual absence* of the selected owned management root.
+    old.policy.clone().with_history(true,Some(limit),old.policy.history_strategy())
+   }
+   ManagementPolicyChange::Recycle{enabled:true,strategy:RecycleStrategy::MoveToOwnedTrash,retention}=>{
+    ensure!(old.policy.recycle_enabled()!=Some(true),"first managed recycle activation only; existing route edit held");
+    old.policy.clone().with_recycle(Some(true),RecycleStrategy::MoveToOwnedTrash,retention)
+   }
+   _=>anyhow::bail!("actual transition authority not connected")
+  }.map_err(|e|anyhow::anyhow!("management policy draft invalid: {e}"))?;
+  // The content/write revision, levels, rules, split and compatibility window
+  // are unchanged; full policy digest and owner control generation change.
+  let digest=ManagedWriteRecipe::policy_digest(&policy).map_err(|e|anyhow::anyhow!("management policy digest: {e}"))?;
+  ensure!(old.policy_digest!=digest&&policy.revision()==old.policy.revision()&&policy.default_effective()==old.policy.default_effective()
+    &&policy.rules()==old.policy.rules()&&policy.levels==old.policy.levels&&policy.level_only_since==old.policy.level_only_since,"management draft changed content recipe");
+  let next=ExplorerProcessorPolicyConfig{policy,policy_digest:digest,control_generation:old.control_generation.checked_add(1).context("owner generation exhausted")?,key_ready:old.key_ready};
+  validate(&next)?;Ok(Self{old,old_split,next})
+ }
+ pub(crate) fn current(&self)->&ExplorerProcessorPolicyConfig{&self.old}
+ pub(crate) fn next(&self)->&ExplorerProcessorPolicyConfig{&self.next}
+ /// Internal last-CAS operation. The actual owner must independently prove
+ /// selected root enrollment/dispatcher readiness before ever invoking this;
+ /// it is deliberately not a public writer/IPC operation.
+ fn compare_swap_in_tx(&self,tx:&rusqlite::Transaction<'_>,scope:[u8;32],owner:[u8;32])->Result<()>{
+  crate::external_config_edit::require_settled(tx)?;
+  crate::remote_delete_delay::require_remote_management_policy_transition_settled(tx,scope,owner,false)?;
+  let current=read_bundle(tx)?;
+  verify_binding(current.0.as_ref(),current.1.as_ref(),Some(self.old.policy.binding()))?;
+  ensure!(serde_json::to_vec(&(current.0.as_ref(),current.1.as_ref()))?==serde_json::to_vec(&(Some(&self.old),self.old_split.as_ref()))?,"actual owner policy or split changed");
+  let next=serde_json::to_vec(&self.next)?;ensure!(next.len() as u64<=MAX_BYTES,"management policy exceeds bound");
+  // Existing state authority and row only. Split raw bytes are untouched.
+  ensure!(tx.execute("UPDATE processor_policy_bundle SET policy=?1 WHERE id=1",[next])?==1,"management policy row absent");
+  let readback=read_bundle(tx)?;
+  ensure!(serde_json::to_vec(&(readback.0.as_ref(),readback.1.as_ref()))?==serde_json::to_vec(&(Some(&self.next),self.old_split.as_ref()))?,"management policy readback differs");Ok(())
+ }
+}
+
 pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     let Some(conn)=policy_db(dir,None,false,false)?else{return Ok((None,None))};
     read_bundle(&conn)
@@ -373,6 +431,26 @@ mod tests {
     use crate::{allow_roots::Binding,processor_policy::Effective};
     fn fixture_policy(binding:Binding,revision:u64)->Policy{
         serde_json::from_value(serde_json::json!({"binding":binding,"revision":revision,"default":Effective::default(),"rules":[]})).unwrap()
+    }
+    #[cfg(windows)]
+    #[test] fn initial_management_draft_preserves_content_and_stale_cas_holds()->Result<()>{
+        use crate::owner_control_ipc::ManagementPolicyChange;
+        let d=tempfile::tempdir()?;let binding=Binding::new("direct","synthetic-epoch","synthetic-root").unwrap();
+        let policy=fixture_policy(binding.clone(),3);
+        save_pair(d.path(),policy,5,false,None)?;
+        let mut conn=policy_db(d.path(),Some(&binding),false,false)?.context("actual fixture state")?;
+        let(old,split)=read_bundle(&conn)?;let old=old.context("fixture policy")?;
+        let draft=InitialManagementPolicyDraft::prepare(old.clone(),split,ManagementPolicyChange::History{enabled:true,max_versions:Some(5)},(5,3,0))?;
+        assert_eq!(draft.next().policy.revision(),3);assert_eq!(draft.next().control_generation,6);
+        assert_ne!(draft.next().policy_digest,draft.current().policy_digest);
+        assert!(draft.next().policy.history_enabled());
+        assert_eq!(draft.next().policy.recycle_enabled(),draft.current().policy.recycle_enabled());
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        draft.compare_swap_in_tx(&tx,[1;32],[2;32])?;tx.commit()?;
+        let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        assert!(draft.compare_swap_in_tx(&tx,[1;32],[2;32]).is_err());tx.rollback()?;
+        let(actual,_)=read_bundle(&conn)?;assert_eq!(actual.unwrap().control_generation,6);
+        Ok(())
     }
     #[test] fn owner_scoped_state_dispatch_is_noncreating_and_rejects_shared() -> Result<()> {
         let d=tempfile::tempdir()?;

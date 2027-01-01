@@ -1902,15 +1902,8 @@ fn validate_desktop_edit(
     Ok(())
 }
 
-/// Explicit generation-zero initial ordinary policy metadata. No external
-/// configuration rewrite, no history/recycle activation or group mutation.
 #[cfg(windows)]
-pub(crate) fn initialize_owned_ordinary_policy(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str)->Result<serde_json::Value>{
-    verified.verify_workspace(w,config)?;config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
-    ensure!(authenticated_scope.len()==64&&crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
-    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual initial policy state differs");
-    let (old,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;ensure!(old.is_none()&&split.is_none(),"initial policy already exists; refresh generation");
+fn initial_ordinary_policy_draft(binding:Binding,config:&crate::remote_store::Config)->Result<(Policy,bool)>{
     // Ordinary Drive admission already validates these logical transforms.
     // Do not seed unknown pack/split/filename settings from an unrelated mode.
     ensure!(config.options.keys().filter(|k|k.starts_with("transform_")).all(|k|matches!(k.as_str(),"transform_encrypt"|"transform_compress"|"transform_compress_level"|"transform_rules"|"transform_write_levels"|"transform_crypt_password"|"transform_crypt_password2")),"unqualified ordinary initial transform fields");
@@ -1922,6 +1915,19 @@ pub(crate) fn initialize_owned_ordinary_policy(w:&crate::model::Workspace,verifi
     let (draft,_)=seed_policy_from_wps_options(binding,&config.options)?;
     ensure!(draft.revision()==0&&!draft.history_enabled()&&draft.recycle_enabled().is_none(),"initial policy draft unexpectedly enabled");
     let policy=draft.materialize_owner_revision(1).map_err(|e|anyhow::anyhow!("initial policy revision: {e}"))?;
+    Ok((policy,key_ready))
+}
+
+/// Explicit generation-zero initial ordinary policy metadata. No external
+/// configuration rewrite, no history/recycle activation or group mutation.
+#[cfg(windows)]
+pub(crate) fn initialize_owned_ordinary_policy(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str)->Result<serde_json::Value>{
+    verified.verify_workspace(w,config)?;config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+    ensure!(authenticated_scope.len()==64&&crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
+    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual initial policy state differs");
+    let (old,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;ensure!(old.is_none()&&split.is_none(),"initial policy already exists; refresh generation");
+    let (policy,key_ready)=initial_ordinary_policy_draft(binding,config)?;
     crate::external_config_edit_native::publish_owned_initial_policy_metadata(storage,w,verified,config,authenticated_scope,policy,key_ready)?;
     Ok(serde_json::json!({"expected_control_generation":1,"expected_revision":1,"expected_split_revision":0}))
 }
@@ -1940,18 +1946,58 @@ pub(crate) fn qualification_current_owner_seal(w:&crate::model::Workspace,verifi
 /// Read-only owner readiness correlation, also usable for a queued UI Observe.
 /// A good seal is not a token, qualification or permission to perform a probe.
 #[cfg(windows)]
-pub(crate) fn qualification_owner_revision_seal(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
-    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,revisions:(u64,u64,u64))->Result<[u8;32]>{
-    ensure!(revisions.0>0&&revisions.1>0,"qualification requires a current positive owner policy");
+pub(crate) struct OwnedManagementPolicySnapshot{
+ policy:crate::workspace_policy_state::ExplorerProcessorPolicyConfig,
+ split:Option<crate::large_file_chunk_policy::LargeFileSplitPolicyV2>,
+ seal:[u8;32],
+ authenticated_scope:String,
+ config_seal:[u8;32],
+}
+#[cfg(windows)]
+impl OwnedManagementPolicySnapshot{
+ pub(crate) fn policy(&self)->&crate::workspace_policy_state::ExplorerProcessorPolicyConfig{&self.policy}
+ pub(crate) fn split(&self)->Option<&crate::large_file_chunk_policy::LargeFileSplitPolicyV2>{self.split.as_ref()}
+ pub(crate) fn revisions(&self)->(u64,u64,u64){(self.policy.control_generation,self.policy.policy.revision(),self.split.as_ref().map_or(0,|p|p.revision()))}
+ pub(crate) fn seal(&self)->[u8;32]{self.seal}
+ /// Derive only the exact next metadata-only owner generation from the
+ /// already measured native config. The SQL CAS independently checks actual
+ /// current old/new rows and physical owner; this seal grants no authority.
+ pub(crate) fn resulting_policy_seal(&self,next:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig)->Result<[u8;32]>{
+    ensure!(next.control_generation==self.policy.control_generation.checked_add(1).context("owner generation exhausted")?
+        &&next.policy.binding()==self.policy.policy.binding()&&next.policy.revision()==self.policy.policy.revision()
+        &&next.key_ready==self.policy.key_ready,"resulting metadata-only policy generation differs");
+    let digest=crate::processor_policy::ManagedWriteRecipe::policy_digest(&next.policy).map_err(|e|anyhow::anyhow!("resulting policy digest: {e}"))?;
+    ensure!(digest==next.policy_digest,"resulting full policy digest differs");
+    owner_management_policy_seal(&self.authenticated_scope,next,self.revisions().2,self.config_seal)
+ }
+}
+/// One qualified owner snapshot for an explicit control request or the active
+/// management branch. It verifies full current policy digest and actual
+/// native configuration, but cannot mint runtime admission or mutation.
+#[cfg(windows)]
+pub(crate) fn observe_owned_management_policy_snapshot(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str)->Result<OwnedManagementPolicySnapshot>{
     verified.verify_workspace(w,config)?;
     ensure!(crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
     let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"qualification state differs");
     let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
     let policy=policy.context("qualification requires existing positive owner policy")?;
-    ensure!((policy.control_generation,policy.policy.revision(),split.as_ref().map_or(0,|p|p.revision()))==revisions,"current owner generation changed; preview held");
     let config_seal=crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config)?;
-    let raw=serde_json::to_vec(&(authenticated_scope,policy.policy_digest,policy.control_generation,policy.policy.revision(),revisions.2,config_seal))?;
+    let seal=owner_management_policy_seal(authenticated_scope,&policy,split.as_ref().map_or(0,|p|p.revision()),config_seal)?;
+    Ok(OwnedManagementPolicySnapshot{policy,split,seal,authenticated_scope:authenticated_scope.to_owned(),config_seal})
+}
+#[cfg(windows)]
+fn owner_management_policy_seal(authenticated_scope:&str,policy:&crate::workspace_policy_state::ExplorerProcessorPolicyConfig,split_revision:u64,config_seal:[u8;32])->Result<[u8;32]>{
+    let raw=serde_json::to_vec(&(authenticated_scope,&policy.policy_digest,policy.control_generation,policy.policy.revision(),split_revision,config_seal))?;
     let mut h=blake3::Hasher::new_derive_key("CloudSync qualification current owner seal v1");h.update(&raw);Ok(*h.finalize().as_bytes())
+}
+#[cfg(windows)]
+pub(crate) fn qualification_owner_revision_seal(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,revisions:(u64,u64,u64))->Result<[u8;32]>{
+    ensure!(revisions.0>0&&revisions.1>0,"qualification requires a current positive owner policy");
+    let snapshot=observe_owned_management_policy_snapshot(w,verified,storage,config,authenticated_scope)?;
+    ensure!(snapshot.revisions()==revisions,"current owner generation changed; preview held");
+    Ok(snapshot.seal())
 }
 
 /// Actual owner only, current provider advertisement is not qualification.
@@ -1972,6 +2018,11 @@ pub(crate) fn observe_owned_remote_management_unqualified(w:&crate::model::Works
     let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
     let generation=policy.as_ref().map_or(0,|p|p.control_generation);let revision=policy.as_ref().map_or(0,|p|p.policy.revision());let split_revision=split.as_ref().map_or(0,|p|p.revision());
     ensure!((generation,revision,split_revision)==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"current owner revision changed");
+    // Only a genuinely absent qualified generation and valid native config
+    // can offer an explicit seed. No new schema or mutation on Observe.
+    let initial_policy_seed_supported=generation==0&&initial_ordinary_policy_draft(binding.clone(),config).is_ok()
+        &&crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config).is_ok();
+
     let enabled=policy.as_ref().is_some_and(|p|p.policy.history_enabled());
     let limit=policy.as_ref().and_then(|p|p.policy.history_max_versions());
     let strategy=policy.as_ref().map_or_else(h::HistoryStrategy::default,|p|p.policy.history_strategy());
@@ -1984,8 +2035,8 @@ pub(crate) fn observe_owned_remote_management_unqualified(w:&crate::model::Works
     let rs=r::recycle_status_for_strategy(false,scope,native_recycle,None,None,recycle_strategy,recycle_enabled,r::RecycleViewOrigin::Unavailable);
     let recent=r::recent_reactivation_status(&hs,&rs);
     verified.verify_workspace(w,config)?;ensure!(same_config(&crate::remote_store::Config::read(storage)?),"storage configuration changed during observation");
-    if history{Ok(PolicyResult::HistoryObserved{snapshot:serde_json::json!({"current":{"history_enabled":enabled,"history_max_versions":limit,"history_strategy":strategy,"history_recent_delete_seconds":recent_seconds},"status":hs,"recent_reactivation_status":recent,"native_history_protocol":native_history.native_history_protocol,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"history_inventory_qualified":false})})}
-    else{Ok(PolicyResult::RecycleObserved{snapshot:serde_json::json!({"current":{"recycle_enabled":recycle_enabled,"recycle_strategy":recycle_strategy,"recycle_retention":recycle_retention,"recycle_delete_delay_seconds":delay},"status":rs,"recent_reactivation_status":recent,"history_recent_delete_seconds":recent_seconds,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"recycle_inventory_qualified":false})})}
+    if history{Ok(PolicyResult::HistoryObserved{snapshot:serde_json::json!({"current":{"history_enabled":enabled,"history_max_versions":limit,"history_strategy":strategy,"history_recent_delete_seconds":recent_seconds},"status":hs,"recent_reactivation_status":recent,"native_history_protocol":native_history.native_history_protocol,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"history_inventory_qualified":false,"initial_policy_seed_supported":initial_policy_seed_supported})})}
+    else{Ok(PolicyResult::RecycleObserved{snapshot:serde_json::json!({"current":{"recycle_enabled":recycle_enabled,"recycle_strategy":recycle_strategy,"recycle_retention":recycle_retention,"recycle_delete_delay_seconds":delay},"status":rs,"recent_reactivation_status":recent,"history_recent_delete_seconds":recent_seconds,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"recycle_inventory_qualified":false,"initial_policy_seed_supported":initial_policy_seed_supported})})}
 }
 
 fn save_workspace_explorer_state(

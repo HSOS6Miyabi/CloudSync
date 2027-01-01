@@ -831,11 +831,16 @@ struct ProcessorPolicyRequest {
     #[cfg(windows)] #[serde(default)] qualification_purpose:Option<crate::owner_control_ipc::QualificationPurpose>,
     #[cfg(windows)] #[serde(default)] qualification_preview_token:Option<String>,
     #[cfg(windows)] #[serde(default)] confirm_synthetic_probe:bool,
+    #[cfg(windows)] #[serde(default)] management_policy_change:Option<crate::owner_control_ipc::ManagementPolicyChange>,
+    #[cfg(windows)] #[serde(default)] management_probe_proof:Option<String>,
+    #[cfg(windows)] #[serde(default)] management_preview_token:Option<String>,
+    #[cfg(windows)] #[serde(default)] confirm_management_policy_change:bool,
+    #[cfg(windows)] #[serde(default)] confirm_management_native_warning:bool,
 }
 
 #[cfg(windows)]
 fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)->Result<crate::owner_control_ipc::PolicyClientOutcome>{
-    use crate::{owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire,QualificationEditWire},processor_family::ProcessorFamily};
+    use crate::{owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire,QualificationEditWire,ManagementPolicyEditWire},processor_family::ProcessorFamily};
     let root=Path::new(req.root.trim());let state=Path::new(req.state.trim());
     ensure!(req.target.as_deref().is_none_or(|v|v.trim().is_empty()||Path::new(v.trim())==root),"management operation must name whole workspace");
     let storage=req.storage.as_deref().and_then(opt_path).context("verified workspace owner requires storage configuration")?;
@@ -854,6 +859,11 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
             PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose:req.qualification_purpose.context("qualification purpose required")?}}
         }
         "qualification-confirm"=>PolicyEditWire::Qualification{request:QualificationEditWire::Confirm{purpose:req.qualification_purpose.context("qualification purpose required")?,preview_token:req.qualification_preview_token.clone().context("exact qualification preview token required")?,confirm_synthetic_probe:req.confirm_synthetic_probe}},
+        "management-policy-preview"=>{
+            ensure!(req.management_preview_token.is_none()&&!req.confirm_management_policy_change&&!req.confirm_management_native_warning,"preview cannot confirm policy mutation");
+            PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Preview{change:req.management_policy_change.context("management policy change required")?,probe_proof:req.management_probe_proof.clone()}}
+        }
+        "management-policy-confirm"=>PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Confirm{change:req.management_policy_change.context("management policy change required")?,probe_proof:req.management_probe_proof.clone(),preview_token:req.management_preview_token.clone().context("policy preview required")?,confirm_policy_change:req.confirm_management_policy_change,confirm_native_warning:req.confirm_management_native_warning}},
         _=>anyhow::bail!("owner operation not connected"),
     };
     ipc::call_policy(&observation,PolicyEditCommand{expected_control_generation:req.expected_control_generation.context("current generation required")?,expected_revision:req.expected_revision.context("current revision required")?,expected_split_revision:req.expected_split_revision.context("current split revision required")?,target:None,edit})
@@ -904,13 +914,15 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         if matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
             return error(STATUS_ERROR, "processor policy edit held: verified workspace writer required");
         }
-        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"){
+        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"){
             use crate::owner_control_ipc::{PolicyClientOutcome,PolicyResult};
             return match forward_owner_management_observation(&req,&action){
                 Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if action=="history-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleObserved{snapshot})) if action=="recycle-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::QualificationPreviewed{snapshot})) if action=="qualification-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"qualification preview unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::QualificationCompleted{snapshot})) if action=="qualification-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"qualification outcome unknown; inspect actual owner")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyPreviewed{snapshot})) if action=="management-policy-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy preview unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyApplied{snapshot})) if action=="management-policy-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy outcome unknown; inspect actual owner")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::Applied{snapshot})) if action=="initialize-owner-policy"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner seed receipt unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::UnknownAfterAttempt)|PolicyClientOutcome::UnknownAfterDispatch)=>error(STATUS_ERROR,"owner outcome unknown; reopen and inspect, do not retry automatically"),
                 _=>error(STATUS_ERROR,"verified live workspace owner unavailable or generation changed"),

@@ -1861,6 +1861,10 @@ impl Direct{
                     };
                     snapshot["owned_history_root_verified"]=serde_json::json!(roots.0);
                     snapshot["owned_recycle_root_verified"]=serde_json::json!(roots.1);
+                    let initial_seed=snapshot["initial_policy_seed_supported"].as_bool()==Some(true)
+                        &&self.mode==DirectMode::OneWay&&matches!(&self.store,Store::Local(_))
+                        &&roots.0==Some(false)&&roots.1==Some(false);
+                    snapshot["initial_policy_seed_supported"]=serde_json::json!(initial_seed);
                     snapshot["qualification_preview_supported"]=serde_json::json!(supported);
                     snapshot["qualification_purposes"]=if supported{serde_json::json!(["history_move_and_archive","managed_recycle"])}else{serde_json::json!([])};
 

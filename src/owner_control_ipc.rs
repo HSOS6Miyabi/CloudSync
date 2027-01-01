@@ -250,6 +250,7 @@ pub(crate) enum PolicyEditWire{
  History{request:HistoryEditWire},
  Recycle{request:RecycleEditWire},
  Qualification{request:QualificationEditWire},
+ ManagementPolicy{request:ManagementPolicyEditWire},
  InitializeOwnerPolicy,
 }
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
@@ -287,6 +288,43 @@ impl QualificationEditWire{
   }
  }}
 }
+/// Explicit policy edits are distinct from the qualification synthetic probe.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum ManagementPolicyChange{
+ History{enabled:bool,max_versions:Option<u32>},
+ Recycle{enabled:bool,strategy:cloudsync_base::remote_recycle::RecycleStrategy,retention:cloudsync_base::remote_recycle::RecycleRetention},
+}
+impl ManagementPolicyChange{
+ fn validate(self)->Result<()>{match self{
+  Self::History{enabled,max_versions}=>ensure!(max_versions!=Some(0)&&(!enabled||max_versions.is_some()),"positive history retention limit required"),
+  Self::Recycle{retention,..}=>retention.validate()?,
+ }Ok(())}
+ pub(crate) fn required_probe(self)->Option<QualificationPurpose>{match self{
+  Self::History{enabled:true,max_versions:Some(max_versions)}=>Some(QualificationPurpose::HistoryMoveAndArchive{max_versions}),
+  Self::Recycle{enabled:true,strategy:cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash,retention}=>Some(QualificationPurpose::ManagedRecycle{retention}),
+  _=>None,
+ }}
+}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum ManagementPolicyEditWire{
+ Preview{change:ManagementPolicyChange,probe_proof:Option<String>},
+ Confirm{change:ManagementPolicyChange,probe_proof:Option<String>,preview_token:String,confirm_policy_change:bool,confirm_native_warning:bool},
+}
+impl ManagementPolicyEditWire{
+ fn validate(&self)->Result<()>{
+  let (change,proof)=match self{
+   Self::Preview{change,probe_proof}=>(*change,probe_proof),
+   Self::Confirm{change,probe_proof,preview_token,confirm_policy_change,..}=>{
+    ensure!(*confirm_policy_change&&crate::model::valid_hash(preview_token)&&preview_token.bytes().any(|b|b!=b'0'),"explicit matching policy preview confirmation required");(*change,probe_proof)
+   }
+  };
+  change.validate()?;
+  ensure!(change.required_probe().is_some()==proof.is_some(),"policy edit requires exact matching probe receipt or no probe field");
+  ensure!(proof.as_ref().is_none_or(|p|crate::model::valid_hash(p)&&p.bytes().any(|b|b!=b'0')),"probe receipt invalid");Ok(())
+ }
+}
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolicyEditCommand{
@@ -301,6 +339,7 @@ impl PolicyEditCommand{
   ensure!(self.target.is_none(),"ordinary management is a workspace-wide request");
   if matches!(self.edit,PolicyEditWire::InitializeOwnerPolicy){ensure!((self.expected_control_generation,self.expected_revision,self.expected_split_revision)==(0,0,0),"initial seed requires exact absent generation")}
   if let PolicyEditWire::Qualification{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"qualification requires current positive policy generation");request.validate()?;}
+  if let PolicyEditWire::ManagementPolicy{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"policy edit requires current positive owner generation");request.validate()?;}
   Ok(())
  }
 }
@@ -308,10 +347,25 @@ impl PolicyEditCommand{
 /// the Gate must re-observe readiness and arm its durable synthetic probe
 /// intent before any native I/O. Dropped/restarted owners lose the preview.
 #[derive(Default)]
-pub(crate) struct QualificationPreviewSlot{pending:Option<QualificationPreview>,recent_qualification:Option<RecentQualification>}
+pub(crate) struct QualificationPreviewSlot{
+ pending:Option<OwnerPreview<QualificationPurpose>>,
+ management:Option<OwnerPreview<(ManagementPolicyChange,Option<String>,bool)>>,
+ recent_qualification:Option<RecentQualification>,
+}
 struct RecentQualification{subject:[u8;32],proof:[u8;32],expires:Instant}
-struct QualificationPreview{
- nonce:[u8;32],binding:[u8;32],purpose:QualificationPurpose,revisions:(u64,u64,u64),expires:Instant,
+struct OwnerPreview<T>{
+ nonce:[u8;32],binding:[u8;32],purpose:T,revisions:(u64,u64,u64),expires:Instant,
+}
+impl<T:PartialEq> OwnerPreview<T>{
+ fn issue(purpose:T,binding:[u8;32],revisions:(u64,u64,u64))->Result<Self>{
+  ensure!(binding!=[0;32],"qualified owner readiness unavailable");
+  let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|anyhow::anyhow!("owner preview token unavailable"))?;
+  ensure!(nonce!=[0;32],"owner preview token unavailable");
+  Ok(Self{nonce,binding,purpose,revisions,expires:Instant::now()+Duration::from_secs(120)})
+ }
+ fn matches(&self,purpose:&T,revisions:(u64,u64,u64),token:&str)->bool{
+  Instant::now()<self.expires&&&self.purpose==purpose&&self.revisions==revisions&&hex::encode(self.nonce)==token
+ }
 }
 /// Only a confirmed matching preview yields this receipt; still not a Gate
 /// capability proof or authorization for any policy/group mutation.
@@ -322,9 +376,10 @@ impl ConfirmedQualification{
  pub(crate) fn binding(&self)->[u8;32]{self.binding}
 }
 impl QualificationPreviewSlot{
- pub(crate) fn invalidate(&mut self){self.pending=None;}
- /// Positive execution receipt from the actual live owner after writer
- /// release. This is freshness correlation only, not a policy grant.
+ pub(crate) fn invalidate(&mut self){self.pending=None;self.management=None;}
+ /// Only a positively settled actual probe and writer release may call this.
+ /// This memory window supplements (never replaces) the durable Gate receipt,
+ /// and disappears when the actual owner exits or a new probe is initiated.
  pub(crate) fn remember_qualification(&mut self,subject:[u8;32],proof:[u8;32])->Result<()>{
   ensure!(subject!=[0;32]&&proof!=[0;32],"actual qualification receipt absent");
   self.recent_qualification=Some(RecentQualification{subject,proof,expires:Instant::now()+Duration::from_secs(600)});Ok(())
@@ -352,12 +407,10 @@ impl QualificationPreviewSlot{
  pub(crate) fn issue(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<serde_json::Value>{
   command.validate_wire()?;
   let PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose}}=&command.edit else{anyhow::bail!("qualification preview required")};
-  self.recent_qualification=None;
-  ensure!(binding!=[0;32],"qualified owner readiness unavailable");
-  let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|anyhow::anyhow!("qualification confirmation token unavailable"))?;
-  ensure!(nonce!=[0;32],"qualification token unavailable");
+  self.invalidate();self.recent_qualification=None;
   let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
-  self.pending=Some(QualificationPreview{nonce,binding,purpose:*purpose,revisions,expires:Instant::now()+Duration::from_secs(120)});
+  let pending=OwnerPreview::issue(*purpose,binding,revisions)?;let nonce=pending.nonce;
+  self.pending=Some(pending);
   Ok(serde_json::json!({"purpose":purpose,"preview_token":hex::encode(nonce),"confirmation_required":true,"synthetic_probe_only":true,"changes_policy":false,"expected_control_generation":revisions.0,"expected_revision":revisions.1,"expected_split_revision":revisions.2,"expires_seconds":120}))
  }
  /// Consume exactly once, including a stale or malformed confirmation. The
@@ -370,12 +423,47 @@ impl QualificationPreviewSlot{
   Ok(ConfirmedQualification{nonce:pending.nonce,purpose:*purpose,binding})
  }
 }
+/// A matching policy preview can only authorize a fresh actual owner
+/// recheck. A probe receipt or nonce by itself is not a policy mutation grant.
+pub(crate) struct ConfirmedManagementPolicy{
+ nonce:[u8;32],binding:[u8;32],change:ManagementPolicyChange,probe_proof:Option<String>,native_warning_confirmed:bool,
+}
+impl ConfirmedManagementPolicy{
+ pub(crate) fn nonce(&self)->[u8;32]{self.nonce}
+ pub(crate) fn binding(&self)->[u8;32]{self.binding}
+ pub(crate) fn change(&self)->ManagementPolicyChange{self.change}
+ pub(crate) fn probe_proof(&self)->Option<&str>{self.probe_proof.as_deref()}
+ pub(crate) fn native_warning_confirmed(&self)->bool{self.native_warning_confirmed}
+}
+impl QualificationPreviewSlot{
+ pub(crate) fn issue_management(&mut self,command:&PolicyEditCommand,binding:[u8;32],native_warning_required:bool)->Result<serde_json::Value>{
+  self.invalidate();command.validate_wire()?;
+  let PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Preview{change,probe_proof}}=&command.edit else{anyhow::bail!("management policy preview required")};
+  let revisions=(command.expected_control_generation,command.expected_revision,command.expected_split_revision);
+  let pending=OwnerPreview::issue((*change,probe_proof.clone(),native_warning_required),binding,revisions)?;
+  let nonce=pending.nonce;self.management=Some(pending);
+  Ok(serde_json::json!({"change":change,"probe_proof":probe_proof,"preview_token":hex::encode(nonce),"confirmation_required":true,"native_warning_required":native_warning_required,"changes_policy":true,"deletes_payload":false,"expected_control_generation":revisions.0,"expected_revision":revisions.1,"expected_split_revision":revisions.2,"expires_seconds":120}))
+ }
+ pub(crate) fn precheck_management(&mut self,command:&PolicyEditCommand)->Result<()>{
+  let matched=(||->Result<()>{command.validate_wire()?;
+   let pending=self.management.as_ref().context("management policy preview absent")?;
+   let PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Confirm{change,probe_proof,preview_token,confirm_native_warning,..}}=&command.edit else{anyhow::bail!("management policy confirmation required")};
+   ensure!(pending.matches(&(*change,probe_proof.clone(),*confirm_native_warning),(command.expected_control_generation,command.expected_revision,command.expected_split_revision),preview_token),"management policy confirmation stale");Ok(())})();
+  if matched.is_err(){self.invalidate();}matched
+ }
+ pub(crate) fn consume_management(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<ConfirmedManagementPolicy>{
+  self.precheck_management(command)?;
+  let pending=self.management.take().context("management policy preview consumed")?;
+  ensure!(pending.binding==binding&&binding!=[0;32],"actual management policy readiness changed");
+  Ok(ConfirmedManagementPolicy{nonce:pending.nonce,binding:pending.binding,change:pending.purpose.0,probe_proof:pending.purpose.1,native_warning_confirmed:pending.purpose.2})
+ }
+}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRequest{endpoint:[u8;32],id:[u8;16],command:PolicyEditCommand}
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}
@@ -437,6 +525,28 @@ pub(crate) fn call_policy(observation:&OwnerControlObservation,command:PolicyEdi
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]
+ fn management_preview_requires_exact_native_warning_and_one_use_probe_scope()->Result<()>{
+  let change=ManagementPolicyChange::History{enabled:true,max_versions:Some(5)};
+  let proof=hex::encode([9u8;32]);
+  let mut cmd=PolicyEditCommand{expected_control_generation:2,expected_revision:5,expected_split_revision:0,target:None,edit:PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Preview{change,probe_proof:Some(proof.clone())}}};
+  let mut slot=QualificationPreviewSlot::default();
+  slot.remember_qualification([1;32],[9;32])?;
+  assert!(slot.require_recent_qualification([2;32],&proof).is_err());slot.require_recent_qualification([1;32],&proof)?;
+  let token=slot.issue_management(&cmd,[3;32],true)?["preview_token"].as_str().unwrap().to_owned();
+  cmd.edit=PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Confirm{change,probe_proof:Some(proof.clone()),preview_token:token,confirm_policy_change:true,confirm_native_warning:false}};
+  assert!(slot.consume_management(&cmd,[3;32]).is_err());
+  cmd.edit=PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Preview{change,probe_proof:Some(proof.clone())}};
+  let snapshot=slot.issue_management(&cmd,[3;32],true)?;assert_eq!(snapshot["native_warning_required"],true);
+  let token=snapshot["preview_token"].as_str().unwrap().to_owned();
+  cmd.edit=PolicyEditWire::ManagementPolicy{request:ManagementPolicyEditWire::Confirm{change,probe_proof:Some(proof.clone()),preview_token:token,confirm_policy_change:true,confirm_native_warning:true}};
+  let confirmed=slot.consume_management(&cmd,[3;32])?;
+  assert_eq!(confirmed.change(),change);assert!(confirmed.native_warning_confirmed());
+  assert_eq!(confirmed.probe_proof(),Some(proof.as_str()));
+  assert!(slot.consume_management(&cmd,[3;32]).is_err());
+  slot.consume_recent_qualification([1;32],&proof)?;
+  assert!(slot.require_recent_qualification([1;32],&proof).is_err());Ok(())
+ }
  #[test]
  fn explicit_qualification_preview_is_bound_one_use_not_policy_activation()->Result<()>{
   let purpose=QualificationPurpose::ManagedRecycle{retention:cloudsync_base::remote_recycle::RecycleRetention{days:Some(7),max_bytes:None}};
