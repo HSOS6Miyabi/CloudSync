@@ -92,7 +92,9 @@ impl UploadState{
     }
     pub(super) fn bind(&self,id:&str,digest:&str,owner:&StageOwner)->Result<()>{
         // Only caller holding a successful CREATE_NEW and its exact stage
-        // handle can bind. A crash before bind leaves an unowned name, HOLD.
+        // handle, or the common durable CandidateBound native receipt and
+        // its requalified exact held stage, can bind. A crash before all
+        // physical binding evidence leaves an unowned name, HOLD.
         ensure!(self.db()?.execute("UPDATE server_upload_intents SET physical=?3,acl=?4,touched=?5 WHERE id=?1 AND digest=?2 AND physical IS NULL AND ready=0",
             (id,digest,&owner.physical,&owner.acl,now()?))?==1,"upload reservation changed before stage bind");Ok(())
     }

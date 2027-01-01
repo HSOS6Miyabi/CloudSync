@@ -86,6 +86,48 @@ pub(crate) fn charged_bytes(w:&Workspace)->Result<u64>{
     }
     owner(w)?;Ok(total)
 }
+fn existing_journal(w:&Workspace)->Result<Option<ReplacementJournal>>{
+    let scope=scope(w)?;
+    let Some(conn)=crate::workspace_policy_state::open_owned_workspace_state(w,false)? else{return Ok(None)};
+    ReplacementJournal::open_existing_module(conn,&scope)
+}
+pub(super) fn operation_phase(w:&Workspace,op:&str,target:&str)->Result<Option<i64>>{
+    let Some(journal)=existing_journal(w)? else{return Ok(None)};
+    if !journal.operation_present(op,target)?{return Ok(None)}
+    let (_,_,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(op,target)?;
+    Ok(Some(phase))
+}
+/// A seal may have committed before the derived Index pending row. Resume
+/// only exact Prepared; advanced native mutations without Index authority
+/// never constitute fresh permission.
+pub(super) fn prepared_intent(w:&Workspace,u:&Upload,descriptor:&str,owner:&StageOwner)->Result<NativeReplacementIntent>{
+    let expected=serde_json::to_value(UploadDescriptor::qualified(u,descriptor)?)?;
+    let journal=journal(w,false)?;
+    let (reservation,bound,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(&u.mutation.id,&u.mutation.path)?;
+    ensure!(phase==0&&bound.as_ref().is_some_and(|v|v.matches_bound_identity(&owner.physical,&owner.acl)),
+        "Server replacement prepared descriptor owner differs");
+    reservation.require_remote(&expected)?;
+    let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&u.mutation.id,&u.mutation.path)?;
+    ensure!(record.phase==Phase::Prepared&&record.receipt.is_none(),"Server replacement prepared evidence differs");
+    Ok(record.intent)
+}
+pub(super) fn reconcile_projections(w:&Workspace,db:&crate::index::Index)->Result<()>{
+    let Some(journal)=existing_journal(w)? else{return Ok(())};
+    let mut after=String::new();
+    loop{
+        let page=journal.active_target_page(&after)?;
+        if page.is_empty(){break}
+        for (op,target) in page{
+            let (_,_,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(&op,&target)?;
+            if phase==7{db.settle_server_replacement_projection_by_id(w,&op,&target)?;}
+            // Other advanced effects must already have been recovered from
+            // the exact tagged Index pending; unknown missing authority HOLD.
+            else{ensure!(phase<=0,"advanced Server replacement without settled Index recovery; retain");}
+            after=op;
+        }
+    }
+    Ok(())
+}
 pub(super) struct BoundStage{
     journal:ReplacementJournal,
     reservation:NativeReplacementReservation<serde_json::Value>,
@@ -171,6 +213,33 @@ pub(super) fn settle(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementI
     let receipt=intent.recover(&mut journal,&||owner(w),&mut |_|Ok(()))?;
     let entry=intent.verify_visible_entry(&receipt,w,&||owner(w))?;
     Ok((receipt,entry))
+}
+pub(crate) fn hold_index_projection(w:&Workspace,p:&crate::index::Pending,
+    intent:&NativeReplacementIntent,entry:&Entry)->Result<(NativeReplacementReceipt,(std::fs::File,std::fs::File))>{
+    let m=p.mutation.as_ref().context("Server replacement mutation absent")?;
+    intent.validate_projection(&m.id,&m.path,&p.apply.backup,&p.apply.old,&p.apply.new)?;
+    let journal=journal(w,false)?;
+    let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&m.id,&m.path)?;
+    ensure!(&record.intent==intent&&record.phase==Phase::Committed,"Server replacement not committed for Index projection");
+    let receipt=record.receipt.context("Server native replacement receipt absent")?;
+    let lease=intent.hold_projection(&receipt,w,&p.apply.old,&p.apply.new,entry,&||owner(w))?;
+    Ok((receipt,lease))
+}
+pub(crate) fn recover_pending(w:&Workspace,p:&crate::index::Pending,intent:&NativeReplacementIntent)->Result<Entry>{
+    let m=p.mutation.as_ref().context("Server replacement mutation absent")?;
+    intent.validate_projection(&m.id,&m.path,&p.apply.backup,&p.apply.old,&p.apply.new)?;
+    let (_,entry)=settle(w,&m.id,&m.path,intent)?;
+    Ok(entry)
+}
+/// Positive derivative evidence only. Retry is a metadata settlement, never
+/// a second native publication. The native receipt must still exist.
+pub(crate) fn project_index_receipt(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementIntent,projection:&str)->Result<()>{
+    let journal=journal(w,false)?;
+    let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
+    ensure!(&record.intent==intent,"Server replacement projection intent differs");
+    let receipt=record.receipt.context("Server native replacement receipt absent")?;
+    drop(journal);
+    projected(w,op,target,&receipt,projection)
 }
 /// Only called after the actual Index receipt/history projection committed.
 pub(super) fn projected(w:&Workspace,op:&str,target:&str,receipt:&NativeReplacementReceipt,projection:&str)->Result<()>{

@@ -1011,7 +1011,7 @@ fn ordinary_history_metadata(m:&fs::Metadata)->Result<()>{
     }
     #[cfg(not(any(windows,unix)))] bail!("history identity not supported")
 }
-fn open_history_read(path:&Path)->Result<File>{
+#[doc(hidden)] pub fn open_history_read(path:&Path)->Result<File>{
     ordinary_history_metadata(&fs::symlink_metadata(path)?)?;
     let mut opts=fs::OpenOptions::new();opts.read(true);
     #[cfg(windows)] {

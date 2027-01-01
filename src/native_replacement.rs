@@ -130,6 +130,11 @@ pub(crate) struct NativeReplacementReservation<R>{
 pub(crate) struct NativeBoundCandidate{
     reservation_b3:String,physical:String,private_acl:String,parent:DirectoryWitness,
 }
+impl NativeBoundCandidate{
+    pub(crate) fn matches_bound_identity(&self,id:&str,acl:&str)->bool{
+        self.physical==id&&self.private_acl==acl
+    }
+}
 impl<R:Serialize> NativeReplacementReservation<R>{
     pub(crate) fn capture(root:&Path,work:&Path,scope:&str,op:&str,target:&str,history_id:&str,
         old:&model::Entry,remote:R,owner:&dyn Fn()->Result<()>)->Result<Self>{
@@ -453,6 +458,44 @@ impl NativeReplacementIntent{
             stage_location:StageLocation::Work,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl};
         intent.paths(owner)?;
         Ok(intent)
+    }
+    /// Match the adapter's typed persisted operation, prior Index generation
+    /// and replacement target. The marker is metadata, never a stage path.
+    pub(crate) fn validate_projection(&self,op:&str,target:&str,history:&str,old:&model::Entry,new:&model::Entry)->Result<()>{
+        ensure!(self.stage_location==StageLocation::TargetParent&&self.op==op&&self.target==target
+            &&self.history_leaf==history&&old.kind=="file"&&new.kind=="file"&&!old.same(new)
+            &&self.old.legacy_key==old.file_key&&self.old.bytes==old.size&&self.old.b3==old.hash
+            &&self.new.bytes==new.size&&self.new.b3==new.hash,"replacement Index basis differs");
+        Ok(())
+    }
+    pub(crate) fn history_leaf_for_projection(&self)->&str{&self.history_leaf}
+    pub(crate) fn validate_receipt_entry(&self,op:&str,target:&str,new:&model::Entry)->Result<()>{
+        ensure!(self.stage_location==StageLocation::TargetParent&&self.op==op&&self.target==target
+            &&new.kind=="file"&&self.new.bytes==new.size&&self.new.b3==new.hash,
+            "replacement Index receipt differs");
+        Ok(())
+    }
+    /// Hold exact last-good archive and exact visible new inode during only
+    /// the derived Index transaction. Native shared journal already owns
+    /// publication. No independent history copy or generic path recovery.
+    pub(crate) fn hold_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+        old:&model::Entry,new:&model::Entry,observed:&model::Entry,owner:&dyn Fn()->Result<()>)->Result<(File,File)>{
+        ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
+            &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
+            &&receipt.old_history_leaf==self.history_leaf,"replacement projection receipt differs");
+        self.validate_projection(&self.op,&self.target,&self.history_leaf,old,new)?;
+        let paths=self.paths(owner)?;
+        let active=w.hold_ordinary_publish_readback(&self.target,new,observed)?;
+        self.new.verify_handle(&active,&self.new.acl)?;
+        security::locked_path_matches(&active,&paths.target)?;
+        let archive=model::open_history_read(&paths.archive)?;
+        self.old.verify_handle(&archive,&self.old_acl.archive_acl)?;
+        security::locked_path_matches(&archive,&paths.archive)?;
+        security::history_acl_verify(&archive,&self.old_acl)?;
+        let measured=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&archive)?,&mut std::io::sink(),self.old.bytes)?;
+        ensure!(measured.size==self.old.bytes&&measured.digest==self.old.b3,"replacement archived generation differs");
+        self.paths(owner)?;
+        Ok((active,archive))
     }
     /// After native receipt commit, qualify actual final bytes/identity for
     /// the caller's derived index projection. A later user edit is never
