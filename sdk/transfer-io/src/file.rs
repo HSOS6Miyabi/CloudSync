@@ -542,6 +542,88 @@ mod contract_tests {
         std::fs::remove_file(path)
     }
 
+    // Unix keeps the rights of the handle; Windows reopens the file, so the
+    // refused request would succeed there.
+    #[cfg(unix)]
+    #[test]
+    fn failing_requests_leave_other_files_alone() -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        const PART: usize = 4099;
+        const PARTS: usize = 48;
+        let (bad_path, _) = scratch("refused")?;
+        let readonly = File::open(&bad_path)?;
+        let (path, file) = scratch("bystander")?;
+        let stop = AtomicBool::new(false);
+        let checked = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !stop.load(Relaxed) {
+                    // A new attachment each time: a refused one stays refused.
+                    assert!(Writer::new(&readonly, 0).unwrap().write_all(b"x").is_err());
+                }
+            });
+            let checked = (|| {
+                let (writer, reader) = (Writer::new(&file, 0)?, Reader::new(&file, 0)?);
+                for round in 1..=60usize {
+                    let fill = |part: usize| vec![(round * 7 + part) as u8; PART];
+                    file.set_len(0)?;
+                    let written = super::super::wait(futures_util::future::join_all(
+                        (0..PARTS).map(|part| writer.write_at((part * PART) as u64, fill(part))),
+                    ));
+                    // An error is allowed. A success must be on disk.
+                    let stored = std::fs::read(&path)?;
+                    for (part, result) in written.into_iter().enumerate() {
+                        if let Ok(count) = result {
+                            let at = part * PART;
+                            assert!(stored.get(at..at + count) == Some(&fill(part)[..count]), "lost write {round}/{part}");
+                        }
+                    }
+                    let read = super::super::wait(futures_util::future::join_all(
+                        (0..PARTS).map(|part| reader.read_at((part * PART) as u64, PART)),
+                    ));
+                    for (part, result) in read.into_iter().enumerate() {
+                        if let Ok(data) = result {
+                            let rest = &stored[(part * PART).min(stored.len())..];
+                            assert!(!data.is_empty() || rest.is_empty(), "false end of file {round}/{part}");
+                            assert!(rest.starts_with(&data), "wrong read {round}/{part}");
+                        }
+                    }
+                }
+                io::Result::Ok(())
+            })();
+            stop.store(true, Relaxed);
+            checked
+        });
+        std::fs::remove_file(bad_path)?;
+        std::fs::remove_file(path)?;
+        checked
+    }
+
+    /// One task may hold requests that nobody polls while it waits for another.
+    #[test]
+    fn a_request_completes_while_earlier_ones_are_not_polled() -> io::Result<()> {
+        let (path, file) = scratch("unpolled")?;
+        Writer::new(&file, 0)?.write_all(&vec![7; 64 * STEP])?;
+        let reader = Reader::new(&file, 0)?;
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let sizes = super::super::wait(async {
+                let reads = (0..64u64).map(|i| reader.read_at(i * STEP as u64, STEP));
+                let mut held = Box::pin(futures_util::future::join_all(reads));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(held.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let last = super::super::coop::wait_file(reader.read_at(0, 9)).unwrap().len();
+                (last, held.await.into_iter().map(|data| data.unwrap().len()).sum::<usize>())
+            });
+            done.send(sizes).unwrap();
+        });
+        let sizes = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("request stalled");
+        assert_eq!(sizes, (9, 64 * STEP));
+        std::fs::remove_file(path)
+    }
+
     #[test]
     fn readers_outlive_the_file() -> io::Result<()> {
         let (path, file) = scratch("lifetime")?;

@@ -3,39 +3,64 @@
 //! per process. Here the system schedules every request and runs at most one per
 //! disk at a time, whatever the file or part concurrency. This code starts no
 //! thread and never waits in a blocking read or write.
+//!
+//! Requests of one disk are also handed over one at a time. When a request fails
+//! with EBADF (wrong access mode, or a network share that lost its handles), the
+//! system ends all requests queued for that disk, of any file, and reports them
+//! as done without an error: a lost write looks complete and a lost read looks
+//! like the end of the file. The handler cannot tell: the system passes no
+//! remaining data for such a write. A request that is alone can only end itself.
 use block2::RcBlock;
 use dispatch2::{
     dispatch_io_handler_t, DispatchData, DispatchIO, DispatchIOCloseFlags, DispatchIOStreamType, DispatchQueue,
     DispatchQueueGlobalPriority, DispatchRetained, GlobalQueueIdentifier,
 };
 use std::{
+    collections::VecDeque,
     ffi::{c_int, c_void},
     fs::File,
     io::{self, Seek},
-    os::fd::AsRawFd,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     ptr,
     sync::{mpsc, Arc, Mutex},
 };
-use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
+use tokio::sync::oneshot;
 
-/// Requests handed to the system, over all files.
-static SLOTS: Semaphore = Semaphore::const_new(128);
+/// By major device number, the system's own unit, for the whole process.
+static DISKS: [Mutex<Disk>; 256] = [const {
+    Mutex::new(Disk {
+        busy: false,
+        waiting: VecDeque::new(),
+    })
+}; 256];
+
+/// A completion starts the next request. Waiting callers need not be polled for
+/// that: one task may hold several requests and wait for the last of them.
+struct Disk {
+    busy: bool,
+    waiting: VecDeque<Request>,
+}
 
 type Reply = io::Result<(Vec<u8>, usize)>;
 
-/// Lives in the completion handler, so a caller that stops waiting releases
-/// neither the buffer nor the slot before the system is done with them.
+/// Owned by the queue and then by the completion handler, so a caller that
+/// stops waiting releases neither the buffer nor the disk too early.
 struct Request {
+    channel: DispatchRetained<DispatchIO>,
+    offset: i64,
+    write: bool,
+    /// The bytes to write, or room for the bytes to read.
     data: Vec<u8>,
     filled: usize,
     reply: oneshot::Sender<Reply>,
-    _slot: SemaphorePermit<'static>,
 }
 
 pub(super) struct Port {
     channel: DispatchRetained<DispatchIO>,
+    file: Arc<File>,
     /// The channel adds the cursor it found at creation to every offset.
     cursor: i64,
+    disk: &'static Mutex<Disk>,
 }
 
 impl Drop for Port {
@@ -56,7 +81,8 @@ impl Port {
         // The system guards this descriptor against any other close, so the
         // channel owns a duplicate and gives it back through its last handler.
         let mut owned = file.try_clone()?;
-        if !owned.metadata()?.is_file() {
+        let metadata = owned.metadata()?;
+        if !metadata.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "asynchronous file I/O needs a regular file",
@@ -64,7 +90,8 @@ impl Port {
         }
         let cursor = owned.stream_position()?;
         let fd = owned.as_raw_fd();
-        let owned = Mutex::new(Some(owned));
+        let held = Arc::new(owned);
+        let owned = Mutex::new(Some(held.clone()));
         let released = RcBlock::new(move |_: c_int| drop(owned.lock().unwrap().take()));
         // SAFETY: fd stays open until the system calls `released`.
         let channel = unsafe {
@@ -77,7 +104,9 @@ impl Port {
         };
         let port = Self {
             channel,
+            file: held,
             cursor: i64::try_from(cursor).map_err(io::Error::other)?,
+            disk: &DISKS[(metadata.dev() >> 24) as u8 as usize],
         };
         // A barrier runs once the channel has read the cursor.
         let (ready, started) = mpsc::sync_channel(1);
@@ -108,32 +137,58 @@ impl Port {
         if data.is_empty() {
             return Ok((data, 0));
         }
-        let slot = SLOTS.acquire().await.map_err(io::Error::other)?;
-        self.submit(at as i64 - self.cursor, data, write, slot)
-            .await
-            .map_err(|_| io::Error::other("file completion lost"))?
-    }
-
-    fn submit(
-        &self,
-        offset: i64,
-        data: Vec<u8>,
-        write: bool,
-        slot: SemaphorePermit<'static>,
-    ) -> oneshot::Receiver<Reply> {
-        let len = data.len();
         let (reply, received) = oneshot::channel();
-        let (source, data) = if write {
-            (Some(DispatchData::from_boxed(data.into())), Vec::new())
-        } else {
-            (None, data)
-        };
-        let request = Mutex::new(Some(Request {
+        Request {
+            channel: self.channel.clone(),
+            offset: at as i64 - self.cursor,
+            write,
             data,
             filled: 0,
             reply,
-            _slot: slot,
-        }));
+        }
+        .submit(self.disk);
+        let (data, done) = received
+            .await
+            .map_err(|_| io::Error::other("file completion lost"))??;
+        if !write && done == 0 && at < self.file.metadata()?.len() {
+            return Err(io::Error::other("the system ended a read before the end of the file"));
+        }
+        Ok((data, done))
+    }
+}
+
+/// The running request is done; the disk is free for the next one.
+fn advance(disk: &'static Mutex<Disk>) {
+    loop {
+        let mut state = disk.lock().unwrap();
+        let Some(request) = state.waiting.pop_front() else {
+            state.busy = false;
+            return;
+        };
+        drop(state);
+        // Nobody waits for it any more and it never started: leave it out.
+        if !request.reply.is_closed() {
+            return request.start(disk);
+        }
+    }
+}
+
+impl Request {
+    fn submit(self, disk: &'static Mutex<Disk>) {
+        let mut state = disk.lock().unwrap();
+        if state.busy {
+            return state.waiting.push_back(self);
+        }
+        state.busy = true;
+        drop(state);
+        self.start(disk);
+    }
+
+    fn start(mut self, disk: &'static Mutex<Disk>) {
+        let (channel, offset, write) = (self.channel.clone(), self.offset, self.write);
+        let len = self.data.len();
+        let source = write.then(|| DispatchData::from_boxed(std::mem::take(&mut self.data).into()));
+        let request = Mutex::new(Some(self));
         // Called one or more times, never concurrently for one request.
         // block2 cannot describe `bool` and dispatch objects, so the block is
         // declared with the C types of the same size and passed on below.
@@ -156,11 +211,14 @@ impl Port {
             if done == 0 {
                 return;
             }
-            let Some(Request { data, filled, reply, _slot }) = state.take() else { return };
+            let Some(Request { data, filled, reply, .. }) = state.take() else { return };
+            // For a write, `part` is what has not been written.
+            let count = if write { len - part.map_or(0, |part| part.size()) } else { filled };
             let _ = reply.send(match error {
-                0 => Ok((data, if write { len } else { filled })),
+                0 => Ok((data, count)),
                 code => Err(io::Error::from_raw_os_error(code)),
             });
+            advance(disk);
         });
         let handler: dispatch_io_handler_t = RcBlock::as_ptr(&handler).cast();
         let queue = handlers();
@@ -168,10 +226,9 @@ impl Port {
         // The handler only holds values that may move between threads.
         unsafe {
             match &source {
-                Some(source) => self.channel.write(offset, source, &queue, handler),
-                None => self.channel.read(offset, len, &queue, handler),
+                Some(source) => channel.write(offset, source, &queue, handler),
+                None => channel.read(offset, len, &queue, handler),
             }
         }
-        received
     }
 }
