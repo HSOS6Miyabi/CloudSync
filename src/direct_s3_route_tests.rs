@@ -143,9 +143,9 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (adapter, oracle) = fixture(dir.path())?;
     let session = adapter.open_pack_session()?;
-    let codec = adapter.build_pack_codec()?;
+    let codec = adapter.pack_codec()?;
     let publish = |rev| session.publish_directory_batch(&pair(rev), Format::Raw, false, None,
-        8 * 1024 * 1024, &codec, PackFaultBoundary::None);
+        8 * 1024 * 1024, codec, PackFaultBoundary::None);
     assert!(matches!(publish(1)?, PackPublishOutcome::Committed(_)));
     let (head, mut wire) = session.observe_remote_head_readonly()?.unwrap();
     let journal = adapter.pack_state_dir().join("s3-data-pack-journal");
@@ -186,7 +186,7 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
     next.pack_etags.insert(new_id.clone(), longest_tag());
     pad(&mut next, 65_537)?;
     next.pack_etags.remove(&new_id);
-    let mut manifest = session.observe_manifest_readonly(&wire.manifest, &codec)?;
+    let mut manifest = session.observe_manifest_readonly(&wire.manifest, codec)?;
     let (pack, entry) = (manifest.packs.values().next().unwrap().clone(), manifest.entries.values().next().unwrap().clone());
     for id in next.pack_etags.keys() {
         let mut e = entry.clone();
@@ -219,7 +219,7 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
         assert_eq!(fs::read(journal.join("latest-baseline.json"))?, baseline);
         assert_eq!(session.observe_remote_head_readonly()?.unwrap().1, wire);
         for item in pair(1) {
-            assert_eq!(session.cold_read_current_record(&item.logical_id, &codec)?.plaintext, item.bytes);
+            assert_eq!(session.cold_read_current_record(&item.logical_id, codec)?.plaintext, item.bytes);
         }
     }
     Ok(())

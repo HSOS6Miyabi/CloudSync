@@ -1016,6 +1016,7 @@ pub struct P6SessionCatalogAdapter {
     qualified: AtomicBool,
     catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
     recovered: Mutex<Option<Box<CurrentPacks>>>,
+    pack_keys: std::sync::OnceLock<DataPackKeySuite>,
 }
 
 impl P6SessionCatalogAdapter {
@@ -1046,6 +1047,7 @@ impl P6SessionCatalogAdapter {
             qualified: AtomicBool::new(prequalified),
             catalog_cache: Mutex::new(None),
             recovered: Mutex::new(None),
+            pack_keys: std::sync::OnceLock::new(),
         })
     }
 
@@ -1204,11 +1206,16 @@ impl P6SessionCatalogAdapter {
         Ok((master, params))
     }
 
-    fn build_pack_codec(&self) -> Result<DataPackKeySuite> {
+    /// Deriving the keys is deliberately slow, so one adapter does it once.
+    fn pack_codec(&self) -> Result<&DataPackKeySuite> {
+        if let Some(codec) = self.pack_keys.get() {
+            return Ok(codec);
+        }
         let (master, params) = self.require_key_material()?;
         // Derive with encrypted=true so a single DataPackKeySuite can authenticate
         // manifests/footers and handle both encrypted and clear records in the repo.
-        DataPackKeySuite::new(master, params, &self.config.binding, true)
+        let codec = DataPackKeySuite::new(master, params, &self.config.binding, true)?;
+        Ok(self.pack_keys.get_or_init(|| codec))
     }
 
     fn ensure_qualified_once(&self) -> Result<()> {
@@ -1308,9 +1315,9 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             .join("s3-data-pack-journal")
             .join("active-intent.json");
         if pack_intent.exists() {
-            let codec = self.build_pack_codec()?;
+            let codec = self.pack_codec()?;
             let session = self.open_pack_session()?;
-            let status = session.reopen_inspect_and_confirm(&codec)?;
+            let status = session.reopen_inspect_and_confirm(codec)?;
             if !matches!(status, PackReopenStatus::CleanIdle { .. }) {
                 return Ok(Some(format!(
                     "unresolved Data Pack journal hold: {status:?}"
@@ -1342,7 +1349,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             && self.pack_state_dir().join("s3-data-pack-journal").join("active-intent.json").exists()
         {
             let session = self.open_pack_session()?;
-            let outcome = session.resolve_interrupted(&self.build_pack_codec()?, |current| {
+            let outcome = session.resolve_interrupted(self.pack_codec()?, |current| {
                 // The next publication must continue from the remote revisions.
                 self.reserve_catalog_update(0)?.commit(|cat| {
                     cat.forget_packed(|id| !current.manifest.entries.contains_key(&format!("data:{id}")));
@@ -1424,7 +1431,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             group.members.len() >= 2,
             "refusing to publish Pack group with fewer than 2 peers"
         );
-        let codec = self.build_pack_codec()?;
+        let codec = self.pack_codec()?;
         let session = self.open_pack_session()?;
 
         let mut growth = 0u64;
@@ -1465,7 +1472,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             group.encrypted,
             group.key_version,
             group.pack_target_bytes,
-            &codec,
+            codec,
             PackFaultBoundary::None,
             Some(&self.config.policy),
             Some(&source_fence),
@@ -1557,7 +1564,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             return Ok(BTreeSet::new());
         }
         self.verify_owner_snapshot(owner)?;
-        let codec = self.build_pack_codec()?;
+        let codec = self.pack_codec()?;
         let session = self.open_pack_session()?;
         let update = std::cell::RefCell::new(Some(self.reserve_catalog_update(0)?));
         let fence = || -> Result<()> {
@@ -1566,7 +1573,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             still_missing()
         };
         let mut dropped = BTreeSet::new();
-        let outcome = session.drop_records(&wanted, &codec, PackFaultBoundary::None, &fence, &mut |gone| {
+        let outcome = session.drop_records(&wanted, codec, PackFaultBoundary::None, &fence, &mut |gone| {
             dropped = gone.clone();
             let update = update.borrow_mut().take().context("catalog update already used")?;
             update.commit(|cat| {
@@ -1767,13 +1774,13 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                 pack_etags,
                 ..
             } => {
-                let codec = self.build_pack_codec()?;
+                let codec = self.pack_codec()?;
                 let session = self.open_pack_session()?;
                 let cold = session.cold_read_historical_record(
                     manifest_seal,
                     pack_etags,
                     logical_id,
-                    &codec,
+                    codec,
                 )?;
                 let got_b3 = cold.logical_blake3;
                 ensure!(
