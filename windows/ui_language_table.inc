@@ -7,6 +7,7 @@
         {L"Sync and backup",L"同步与备份"},
         {L"Account",L"账户"},
         {L"Notifications",L"通知"},
+        {L"Recycle bin",L"回收站"},
         {L"About",L"关于"},
         {L"Help & settings",L"帮助和设置"},
         {L"Not connected",L"未连接"},

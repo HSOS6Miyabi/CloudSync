@@ -1,6 +1,7 @@
 #include "paired_cli_system_environment.h"
 #include <windows.h>
 #include <sddl.h>
+#include "recycle_settings_contract.h"
 #include "../native/workspace_retirement_idle.h"
 #ifdef CLOUDSYNC_WPS_PENDING_RECOVERY_ONLY
 #error Historical owner-specific pending recovery was retired; no generic replacement authority.
@@ -2993,6 +2994,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     }
 #include "shell_actions_ui.h"
 #include "transfer_settings_ui.h"
+#include "recycle_settings_page.h"
 #include "transfer_pressure_ui.h"
 #include "extension_rules_ui.h"
 #include "sync_recovery_ui.h"
@@ -12410,9 +12412,9 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             auto ic=glyph(symbol,16);ic.VerticalAlignment(VerticalAlignment::Center);row.Children().Append(ic);
             auto label=text(name,14);label.VerticalAlignment(VerticalAlignment::Center);Grid::SetColumn(label,1);row.Children().Append(label);
             i.HorizontalContentAlignment(HorizontalAlignment::Stretch);i.VerticalContentAlignment(VerticalAlignment::Center);i.MinHeight(40);i.Padding({12,8,12,8});i.Content(row);
-            Automation::AutomationProperties::SetName(i,hstring(ui::tr(std::wstring(name))));navigation.Items().Append(i);
+            Automation::AutomationProperties::SetName(i,hstring(ui::tr(std::wstring(name))));if(name==L"Recycle bin")Automation::AutomationProperties::SetAutomationId(i,L"SettingsRecycleNavigation");navigation.Items().Append(i);
         };
-        nav(L"Sync and backup",L"\uE895");nav(L"Workspaces",L"\uE77B");nav(L"Preprocessors",L"\uE9F5");nav(L"Notifications",L"\uEA8F");nav(L"About and updates",L"\uE946");sidebar.Children().Append(navigation);
+        nav(L"Sync and backup",L"\uE895");nav(L"Workspaces",L"\uE77B");nav(L"Preprocessors",L"\uE9F5");nav(L"Recycle bin",L"\uE74D");nav(L"Notifications",L"\uEA8F");nav(L"About and updates",L"\uE946");sidebar.Children().Append(navigation);
         auto setupButton=button(L"Setup wizard");setupButton.HorizontalAlignment(HorizontalAlignment::Stretch);setupButton.Padding({10,9,10,9});
         Automation::AutomationProperties::SetAutomationId(setupButton,hstring(L"SetupWizardButton"));
         ToolTipService::SetToolTip(setupButton,box_value(ui::htr(L"Set up CloudSync in a few steps")));
@@ -12799,6 +12801,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             [weak=get_weak()]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->safe([self]{self->open_setup_wizard();});});
         preprocessorsPageHost->root.as<StackPanel>().Children().InsertAt(2,build_extension_settings());
         pages.push_back(preprocessorsPageHost->root);
+        pages.push_back(build_recycle_settings_page());
         trace("settings: notifications page");auto notificationsPage=page(L"Notifications",L"Choose which CloudSync notifications appear in Windows.");
         auto options=StackPanel();options.Spacing(12);notifyErrorSaved=load_setting(L"NotifyError",L"1")==L"1";notifyCompleteSaved=load_setting(L"NotifyComplete",L"0")==L"1";notifyError=toggle(L"Notify me when synchronization needs attention",notifyErrorSaved);notifyComplete=toggle(L"Notify me when synchronization completes",notifyCompleteSaved);notifyError.Toggled([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->save_notification_preference(self->notifyError,self->notifyErrorSaved,L"NotifyError");});notifyComplete.Toggled([weak=get_weak()](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->save_notification_preference(self->notifyComplete,self->notifyCompleteSaved,L"NotifyComplete");});options.Children().Append(notifyError);options.Children().Append(notifyComplete);
         auto testNoticeBtn=button(L"Send test notification");Automation::AutomationProperties::SetAutomationId(testNoticeBtn,L"SendTestNotification");
@@ -12970,7 +12973,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         SetupWindowGuard setup;
         if(auto visualCap=parse_capacity(R"({"version":1,"state":"ok","backend":"local","source":"local-volume","total_bytes":100000000000,"used_bytes":12500000000,"free_bytes":87500000000,"percent_used":12.5,"workspace_bytes":null,"detail":"","error":null,"collected_at":1700000000})");visualCap.valid){capacity=visualCap;apply_capacity();}
         if(auto visualMounts=parse_mount_status(R"({"version":1,"mounts":[{"mountpoint":"R:","remote":"local:C:\\CloudSync","backend":"local","state":"mounted","pid":4242,"network_mode":true,"drive_type":4,"volname":"CloudSync","read_only":false,"cache_mode":"auto","cache_dir":"","cache_max_size":"10Gi","read_ahead":"16Mi","dir_cache_time":"1m","started_at":1700000000,"error":null}],"stale":[]})");visualMounts.available){mountList=visualMounts.mounts;mountStatusAvailable=true;mountStatusError.clear();update_mount_controls();}
-        const wchar_t* names[]={L"sync",L"account",L"preprocessors",L"notifications",L"about"};
+        const wchar_t* names[]={L"sync",L"account",L"preprocessors",L"recycle",L"notifications",L"about"};
         server.Text(L"https://sync.example.com");root.Text(L"C:\\Users\\Example\\Documents\\CloudSync");
         state.Text(L"C:\\Users\\Example\\AppData\\Local\\CloudSync\\Workspace");
         token.Password(L"visual-test-placeholder");remember.IsOn(true);notifyComplete.IsOn(false);notifyError.IsOn(false);

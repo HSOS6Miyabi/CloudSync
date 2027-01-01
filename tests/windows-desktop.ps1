@@ -85,7 +85,7 @@ try {
     if ($CaptureScreenshots) {
         foreach ($theme in 'light','dark') {
             foreach ($size in 'regular','compact') {
-                foreach ($page in 'sync','account','notifications','about') {
+                foreach ($page in 'sync','account','recycle','notifications','about') {
                     if (-not (Test-Path (Join-Path $directory "$theme-$size-$page-top.bmp"))) { throw "Missing $theme $size $page screenshot" }
                 }
             }

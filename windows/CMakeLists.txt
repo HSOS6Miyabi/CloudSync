@@ -433,6 +433,9 @@ add_custom_command(TARGET CloudSyncNotificationLiveTest POST_BUILD COMMAND "${CM
 
 # Uses only an isolated HKCU test key and synthetic retirement responses.
 add_executable(CloudSyncWorkspaceNameReuseTest EXCLUDE_FROM_ALL ../tests/workspace_name_reuse.cpp)
+add_executable(CloudSyncRecycleSettingsContractTest EXCLUDE_FROM_ALL ../tests/recycle-settings-contract.cpp)
+target_compile_features(CloudSyncRecycleSettingsContractTest PRIVATE cxx_std_20)
+target_compile_options(CloudSyncRecycleSettingsContractTest PRIVATE /utf-8 /W4 /WX)
 add_executable(CloudSyncWorkspaceDesktopShortcutTest EXCLUDE_FROM_ALL workspace_desktop_shortcut_test.cpp)
 target_link_libraries(CloudSyncWorkspaceDesktopShortcutTest PRIVATE ole32 shell32 advapi32 uuid)
 add_executable(CloudSyncJumpListContractTest EXCLUDE_FROM_ALL jump_list_contract_test.cpp)
