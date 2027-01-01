@@ -26,6 +26,7 @@
             Platform = 'windows'
             Select = @('--test', 'p5_large_file_streaming_acceptance')
             Batch = $true
+            Threads = 3
             Tests = @(
                 'p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order'
                 'p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop'

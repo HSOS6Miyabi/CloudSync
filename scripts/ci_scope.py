@@ -53,10 +53,13 @@ def select(files, hunks, full, moved=()):
         systems.append("windows-11-arm")
     if touched(MACOS, MACOS_CODE):
         systems.append("macos-latest")
-    # The three parts compile different targets. managed is a slice of lib.
+    large_file = touched(LARGE_FILE)
+    # The parts compile different targets. managed is a slice of lib.
     core = [{"os": system, "part": part} for system in systems
             for part in ("lib", "managed", "integration", "wps")
             if part != "managed" or system.startswith("windows")]
+    if large_file:
+        core.append({"os": "windows-latest", "part": "large-file"})
     return {
         "full": full,
         "code": code,
@@ -64,7 +67,7 @@ def select(files, hunks, full, moved=()):
         # CMake names its inputs, so a move counts. It also reads the version.
         "desktop": not full and (everything or any(DESKTOP.match(name) for name in files)
                                  or "Cargo.toml" in files and bool(VERSION.search(hunks("Cargo.toml")))),
-        "large_file": touched(LARGE_FILE),
+        "large_file": large_file,
     }
 
 

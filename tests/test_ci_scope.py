@@ -58,6 +58,10 @@ class Scope(unittest.TestCase):
         self.assertTrue(pick("src/large_file_chunk_local.rs")["large_file"])
         self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
+        leg = {"os": "windows-latest", "part": "large-file"}
+        self.assertIn(leg, select(["src/large_file_chunk_local.rs"], lambda name: "", False)["core"])
+        self.assertIn(leg, select(None, lambda name: "", True)["core"])
+        self.assertNotIn(leg, select(["src/links.rs"], lambda name: "", False)["core"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):
         self.assertTrue(pick("crates/pack/src/large_file_chunk_local.rs")["large_file"])
