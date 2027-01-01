@@ -1935,12 +1935,18 @@ fn save_workspace_explorer_state(
     // wired yet. Desired false stays compatible; do not silently enable a
     // policy that would fall through to destructive ordinary overwrite.
     ensure!(!next_v1.history_enabled(),"remote history activation requires qualified native move and owned history root");
+    // New recycle routes cannot be enabled/disabled through legacy generic
+    // policy before live exact owner capability. Delay itself is metadata.
+    ensure!(next_v1.recycle_enabled()==cur_v1.recycle_enabled()&&next_v1.recycle_strategy()==cur_v1.recycle_strategy()
+       &&next_v1.recycle_retention()==cur_v1.recycle_retention(),"recycle policy requires qualified active owner capability");
+
     let policy_changed = cur_v1.default_effective() != next_v1.default_effective()
         || cur_v1.rules() != next_v1.rules()
         || cur_v1.levels != next_v1.levels
         || cur_v1.history_enabled()!=next_v1.history_enabled()
         || cur_v1.history_max_versions()!=next_v1.history_max_versions()
-        || cur_v1.history_strategy()!=next_v1.history_strategy();
+        || cur_v1.history_strategy()!=next_v1.history_strategy()||cur_v1.history_recent_delete_seconds()!=next_v1.history_recent_delete_seconds()
+        ||cur_v1.recycle_enabled()!=next_v1.recycle_enabled()||cur_v1.recycle_strategy()!=next_v1.recycle_strategy()||cur_v1.recycle_retention()!=next_v1.recycle_retention()||cur_v1.recycle_delete_delay_seconds()!=next_v1.recycle_delete_delay_seconds();
     let next_v1_rev = if cur_v1.revision() == 0 || policy_changed {
         cur_v1
             .revision()
@@ -1961,6 +1967,8 @@ fn save_workspace_explorer_state(
             && cur_v1.history_enabled()==saved_v1.history_enabled()
             && cur_v1.history_max_versions()==saved_v1.history_max_versions()
             && cur_v1.history_strategy()==saved_v1.history_strategy()
+            && cur_v1.history_recent_delete_seconds()==saved_v1.history_recent_delete_seconds()
+            &&cur_v1.recycle_enabled()==saved_v1.recycle_enabled()&&cur_v1.recycle_strategy()==saved_v1.recycle_strategy()&&cur_v1.recycle_retention()==saved_v1.recycle_retention()&&cur_v1.recycle_delete_delay_seconds()==saved_v1.recycle_delete_delay_seconds()
             && cur_v1.rules().iter().filter(active).eq(saved_v1.rules().iter().filter(active))
         {
             saved_v1.level_only_since = Some(cur_v1.level_only_since.unwrap_or(cur_v1.revision()));

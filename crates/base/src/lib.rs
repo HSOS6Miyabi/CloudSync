@@ -7,6 +7,7 @@ pub mod large_file_chunk;
 pub mod snapshot_policy;
 pub mod storage_capability;
 pub mod remote_history;
+pub mod remote_recycle;
 pub mod sync_coordinator;
 pub mod sync_protocol;
 #[doc(hidden)] pub mod trust_binding;

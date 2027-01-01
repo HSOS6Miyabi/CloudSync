@@ -5,6 +5,9 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io::{self,Read,Write},path::PathBu
 use serde::{Serialize,Deserialize};
 use wps365_sdk::transform::{CompressModeV2,WriteLevels,valid_compression_level};
 use crate::{allow_roots::Binding,model::{valid_path,sync_dir}};
+#[cfg(test)]
+#[path="processor_interaction_tests.rs"]
+mod interaction_matrix_tests;
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]pub enum Compression{Off,Gzip,Zstd}
 impl Compression {
  #[doc(hidden)] pub fn mode(self)->CompressModeV2 {
@@ -33,6 +36,17 @@ pub struct Policy{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>
  history_max_versions:Option<u32>,
  #[serde(default,skip_serializing_if="crate::remote_history::HistoryStrategy::is_default")]
  history_strategy:crate::remote_history::HistoryStrategy,
+ #[serde(default="default_recent_delete_seconds",skip_serializing_if="recent_delete_seconds_default")]
+ history_recent_delete_seconds:u32,
+ #[serde(default,skip_serializing_if="Option::is_none")]
+ recycle_enabled:Option<bool>,
+ #[serde(default,skip_serializing_if="crate::remote_recycle::RecycleStrategy::is_default")]
+ recycle_strategy:crate::remote_recycle::RecycleStrategy,
+ #[serde(default,skip_serializing_if="crate::remote_recycle::RecycleRetention::is_empty")]
+ recycle_retention:crate::remote_recycle::RecycleRetention,
+ #[serde(default="default_recycle_delete_delay_seconds",skip_serializing_if="recycle_delete_delay_default")]
+ recycle_delete_delay_seconds:u32,
+
  #[serde(default, skip_serializing_if="WriteLevels::is_empty")]
  #[doc(hidden)] pub levels:WriteLevels,
  // Direct route revisions since this one have changed encoder strength only.
@@ -41,14 +55,18 @@ pub struct Policy{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PolicyWire{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>,#[serde(default)]history_enabled:bool,#[serde(default)]history_max_versions:Option<u32>,#[serde(default)]history_strategy:crate::remote_history::HistoryStrategy,#[serde(default)]levels:WriteLevels,#[serde(default)]level_only_since:Option<u64>}
-impl TryFrom<PolicyWire> for Policy{type Error=Error;fn try_from(v:PolicyWire)->Result<Self>{Self{binding:v.binding,revision:v.revision,default:v.default,rules:v.rules,history_enabled:v.history_enabled,history_max_versions:v.history_max_versions,history_strategy:v.history_strategy,levels:v.levels,level_only_since:v.level_only_since}.checked()}}
+struct PolicyWire{binding:Binding,revision:u64,default:Effective,rules:Vec<Rule>,#[serde(default)]history_enabled:bool,#[serde(default)]history_max_versions:Option<u32>,#[serde(default)]history_strategy:crate::remote_history::HistoryStrategy,#[serde(default="default_recent_delete_seconds")]history_recent_delete_seconds:u32,#[serde(default)]recycle_enabled:Option<bool>,#[serde(default)]recycle_strategy:crate::remote_recycle::RecycleStrategy,#[serde(default)]recycle_retention:crate::remote_recycle::RecycleRetention,#[serde(default="default_recycle_delete_delay_seconds")]recycle_delete_delay_seconds:u32,#[serde(default)]levels:WriteLevels,#[serde(default)]level_only_since:Option<u64>}
+impl TryFrom<PolicyWire> for Policy{type Error=Error;fn try_from(v:PolicyWire)->Result<Self>{Self{binding:v.binding,revision:v.revision,default:v.default,rules:v.rules,history_enabled:v.history_enabled,history_max_versions:v.history_max_versions,history_strategy:v.history_strategy,history_recent_delete_seconds:v.history_recent_delete_seconds,recycle_enabled:v.recycle_enabled,recycle_strategy:v.recycle_strategy,recycle_retention:v.recycle_retention,recycle_delete_delay_seconds:v.recycle_delete_delay_seconds,levels:v.levels,level_only_since:v.level_only_since}.checked()}}
 #[derive(Debug,PartialEq,Eq)]pub enum Error{Invalid,WrongRoot,Conflict,MissingKey,Unsupported,Corrupt,Io(io::ErrorKind)}
 impl From<io::Error> for Error {fn from(e:io::Error)->Self{if e.kind()==io::ErrorKind::AlreadyExists{Self::Conflict}else{Self::Io(e.kind())}}}
 impl std::fmt::Display for Error{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"{self:?}")}}
 impl std::error::Error for Error{}
 pub type Result<T>=std::result::Result<T,Error>;
 fn history_off(enabled:&bool)->bool{!*enabled}
+fn default_recent_delete_seconds()->u32{crate::remote_history::DEFAULT_RECENT_DELETE_WINDOW_SECONDS}
+fn recent_delete_seconds_default(v:&u32)->bool{*v==default_recent_delete_seconds()}
+fn default_recycle_delete_delay_seconds()->u32{crate::remote_recycle::DEFAULT_RECYCLE_DELETE_DELAY_SECONDS}
+fn recycle_delete_delay_default(v:&u32)->bool{*v==default_recycle_delete_delay_seconds()}
 fn normalize(p:&str)->Result<String>{if !valid_path(p){return Err(Error::Invalid)}let v=p.to_lowercase();if !valid_path(&v){return Err(Error::Invalid)}Ok(v)}
 fn below(root:&str,p:&str)->bool{root==p||p.strip_prefix(root).is_some_and(|r|r.starts_with('/'))}
 impl Rule {
@@ -71,7 +89,20 @@ impl Policy{
  pub fn history_enabled(&self)->bool{self.history_enabled}
  pub fn history_max_versions(&self)->Option<u32>{self.history_max_versions}
  pub fn history_strategy(&self)->crate::remote_history::HistoryStrategy{self.history_strategy}
- pub fn new(binding:Binding,default:Effective,rules:Vec<Rule>)->Result<Self>{Self{binding,revision:0,default,rules,history_enabled:false,history_max_versions:None,history_strategy:Default::default(),levels:WriteLevels::default(),level_only_since:None}.checked()}
+ pub fn history_recent_delete_seconds(&self)->u32{self.history_recent_delete_seconds}
+ pub fn recycle_enabled(&self)->Option<bool>{self.recycle_enabled}
+ pub fn recycle_strategy(&self)->crate::remote_recycle::RecycleStrategy{self.recycle_strategy}
+ pub fn recycle_retention(&self)->crate::remote_recycle::RecycleRetention{self.recycle_retention}
+ pub fn recycle_delete_delay_seconds(&self)->u32{self.recycle_delete_delay_seconds}
+ pub fn with_recycle(mut self,enabled:Option<bool>,strategy:crate::remote_recycle::RecycleStrategy,retention:crate::remote_recycle::RecycleRetention)->Result<Self>{
+  self.recycle_enabled=enabled;self.recycle_strategy=strategy;self.recycle_retention=retention;self.checked()
+ }
+ pub fn with_recycle_delete_delay_seconds(mut self,seconds:u32)->Result<Self>{self.recycle_delete_delay_seconds=seconds;self.checked()}
+
+ pub fn with_history_recent_delete_seconds(mut self,seconds:u32)->Result<Self>{self.history_recent_delete_seconds=seconds;self.checked()}
+ /// Desired root policy only; no provider authority and no physical action.
+ pub fn with_history(mut self,enabled:bool,max:Option<u32>,strategy:crate::remote_history::HistoryStrategy)->Result<Self>{self.history_enabled=enabled;self.history_max_versions=max;self.history_strategy=strategy;self.checked()}
+ pub fn new(binding:Binding,default:Effective,rules:Vec<Rule>)->Result<Self>{Self{binding,revision:0,default,rules,history_enabled:false,history_max_versions:None,history_strategy:Default::default(),history_recent_delete_seconds:default_recent_delete_seconds(),recycle_enabled:None,recycle_strategy:Default::default(),recycle_retention:Default::default(),recycle_delete_delay_seconds:default_recycle_delete_delay_seconds(),levels:WriteLevels::default(),level_only_since:None}.checked()}
  // Only an explicitly enrolled fresh Direct catalog may persist this initial
  // revision in its independent durable policy pair. It is not a write grant.
  #[doc(hidden)] pub fn for_initial_direct_processor_catalog(mut self)->Result<Self>{if self.revision!=0{return Err(Error::Conflict)}self.revision=1;self.checked()}
@@ -106,6 +137,9 @@ impl Policy{
   } else { self.revision }
  }
  pub fn checked(mut self)->Result<Self>{
+  self.recycle_retention.validate().map_err(|_|Error::Invalid)?;
+  crate::remote_recycle::recycle_delete_delay_ms(self.recycle_delete_delay_seconds).map_err(|_|Error::Invalid)?;
+  crate::remote_history::recent_window_ms(self.history_recent_delete_seconds).map_err(|_|Error::Invalid)?;
   if self.history_max_versions==Some(0)||(self.history_enabled&&self.history_max_versions.is_none()){return Err(Error::Invalid)}
   if self.level_only_since.is_some_and(|first|first==0 || first>=self.revision){return Err(Error::Invalid)}
   self.levels.validate().map_err(|_|Error::Invalid)?;
@@ -329,7 +363,7 @@ use super::*;
 fn fixture(label:&str)->PathBuf{let d=std::env::temp_dir().join(format!("dot-processor-scope-{}-{label}",std::process::id()));assert!(!d.exists());fs::create_dir(&d).unwrap();d}
 fn binding()->Binding{Binding::new("test","synthetic-instance","authorized-root").unwrap()}
 fn policy()->Policy{
- Policy{binding:binding(),revision:0,history_enabled:false,history_max_versions:None,history_strategy:Default::default(),levels:WriteLevels::default(),level_only_since:None,default:Effective::default(),rules:vec![
+ Policy{binding:binding(),revision:0,history_enabled:false,history_max_versions:None,history_strategy:Default::default(),history_recent_delete_seconds:default_recent_delete_seconds(),recycle_enabled:None,recycle_strategy:Default::default(),recycle_retention:Default::default(),recycle_delete_delay_seconds:default_recycle_delete_delay_seconds(),levels:WriteLevels::default(),level_only_since:None,default:Effective::default(),rules:vec![
  Rule{kind:Kind::Directory,path:"Data".into(),patch:Patch{content_crypt:Some(true),compress:Some(Compression::Zstd),pack:Some(true),..Patch::default()}},
  Rule{kind:Kind::Directory,path:"Data/Public".into(),patch:Patch{content_crypt:Some(false),..Patch::default()}},
  Rule{kind:Kind::File,path:"Data/Public/secret.txt".into(),patch:Patch{name:Some(NameMode::StandardBase64),pack:Some(false),..Patch::default()}}

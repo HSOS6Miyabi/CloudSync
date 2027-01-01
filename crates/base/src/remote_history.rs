@@ -18,10 +18,10 @@ impl HistoryStrategy{pub fn is_default(&self)->bool{*self==Self::MoveAndArchive}
 pub enum ProviderHistory{Native,Unsupported,Unknown}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum HistoryFamily{CloudSync,Restic}
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum MoveEvidence{Qualified,AdvertisedOnly,Unsupported,Unknown}
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum HistoryAvailability{NativeOptional,ResticSnapshots,Optional,MoveUnqualified,CapabilityUnknown}
 /// Measurements are produced by an independently authorized scoped native
@@ -46,7 +46,8 @@ impl QualifiedHistoryMove{
  }
  pub fn require_scope(&self,scope:[u8;32])->Result<()>{ensure!(scope!=[0;32]&&self.scope==scope,"history move capability scope changed");Ok(())}
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryStatus{
  pub native_history:ProviderHistory,pub native_move:MoveEvidence,pub availability:HistoryAvailability,
  pub requested:bool,pub enabled:bool,pub max_versions:Option<u32>,pub history_strategy:HistoryStrategy,pub native_duplicate_confirmation_required:bool,
@@ -68,6 +69,34 @@ pub fn history_status(family:HistoryFamily,native_history:ProviderHistory,advert
    &&matches!(availability,HistoryAvailability::Optional|HistoryAvailability::NativeOptional)
    &&(!native_duplicate_confirmation_required||native_duplicate_confirmed);
  HistoryStatus{native_history,native_move,availability,requested,enabled,max_versions,history_strategy:HistoryStrategy::MoveAndArchive,native_duplicate_confirmation_required}
+}
+/// Existing live-file operation choice. Never archive the current file on
+/// Delete as if it were a Replace. A current deletion includes its verified
+/// own CS history as one logical group; the provider must prove safe grouped
+/// transitions. Standalone history GC bypasses ordinary recycle.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CurrentFileAction{Replace,Delete}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RecycleAvailability{EnabledQualified,DisabledOrUnsupported,Unknown}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum HistoryPresence{KnownNone,OwnedVersions,Unknown}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum CurrentFileRoute{ArchiveThenReplace,OrdinaryReplace,ExistingRecycle,ExistingExplicitDelete,
+ RecycleCurrentAndHistory,PermanentDeleteCurrentAndHistory,Hold}
+pub fn route_current_file(action:CurrentFileAction,history_requested:bool,history_qualified:bool,recycle:RecycleAvailability,
+ presence:HistoryPresence,group_qualified:bool)->CurrentFileRoute{
+ match action{
+  CurrentFileAction::Replace if history_requested&&history_qualified=>CurrentFileRoute::ArchiveThenReplace,
+  CurrentFileAction::Replace if history_requested=>CurrentFileRoute::Hold,
+  CurrentFileAction::Replace=>CurrentFileRoute::OrdinaryReplace,
+  CurrentFileAction::Delete=>match(recycle,presence){
+   (RecycleAvailability::EnabledQualified,HistoryPresence::KnownNone)=>CurrentFileRoute::ExistingRecycle,
+   (RecycleAvailability::DisabledOrUnsupported,HistoryPresence::KnownNone)=>CurrentFileRoute::ExistingExplicitDelete,
+   (RecycleAvailability::EnabledQualified,HistoryPresence::OwnedVersions) if group_qualified=>CurrentFileRoute::RecycleCurrentAndHistory,
+   (RecycleAvailability::DisabledOrUnsupported,HistoryPresence::OwnedVersions) if group_qualified=>CurrentFileRoute::PermanentDeleteCurrentAndHistory,
+   _=>CurrentFileRoute::Hold,
+  }
+ }
 }
 /// Existing ordinary path validation, additionally reject every internal
 /// dot segment (including a case-alias of HISTORY_ROOT). Do not infer that
@@ -106,6 +135,7 @@ pub struct HistoryInventory{
  scope:[u8;32],owner:[u8;32],sequence:u64,versions:Vec<ArchivedVersion>,
 }
 impl HistoryInventory{
+ pub fn require_binding(&self,scope:[u8;32],owner:[u8;32])->Result<()>{ensure!(scope!=[0;32]&&owner!=[0;32]&&self.scope==scope&&self.owner==owner,"history inventory owner/scope changed");Ok(())}
  /// Caller has actually verified owned marker+remote root, complete listing,
  /// state receipts and each object's current exact identity/version, with no
  /// unresolved pending mutation. Unknown is not a verified empty census.
@@ -131,6 +161,21 @@ impl HistoryInventory{
    let excess=group.len().saturating_sub(max_versions as usize);group.into_iter().take(excess).cloned()
   }).collect())
  }
+ /// Lowering the limit is a separate preview, including zero deletions;
+ /// count/bytes describe only the exact excess selected per logical file.
+ /// Reconfirmation binds the new maximum plus the complete scope inventory,
+ /// not merely count/size or a client-supplied list.
+ pub fn retention_preview(&self,max_versions:u32)->Result<PurgePreview>{
+  let selected=self.excess_versions(max_versions)?;
+  let bytes=selected.iter().try_fold(0u64,|sum,v|sum.checked_add(v.stored_bytes?));
+  let digest=blake3::hash(&serde_json::to_vec(&("CS/remote-history-retention/v1",self.scope,self.owner,self.sequence,max_versions,&self.versions,&selected))?).to_hex().to_string();
+  Ok(PurgePreview{count:selected.len(),stored_bytes:bytes,digest})
+ }
+ pub fn confirmed_retention(&self,max_versions:u32,preview:&PurgePreview,irreversible_confirmed:bool)->Result<Vec<ArchivedVersion>>{
+  let fresh=self.retention_preview(max_versions)?;
+  ensure!(&fresh==preview&&(fresh.count==0||irreversible_confirmed),"history retention preview changed or irreversible removal not confirmed");
+  self.excess_versions(max_versions)
+ }
  /// Exact count, optional reliable bytes; digest binds whole immutable
  /// observation to a scope/owner/sequence. It is confirmation correlation,
  /// not a credential, permission or proof of permanent deletion.
@@ -150,6 +195,254 @@ impl HistoryInventory{
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PurgePreview{pub count:usize,pub stored_bytes:Option<u64>,pub digest:String}
+/// Exact current file observation from a live provider, not a logical
+/// filename guess. The stable logical ID is supplied independently by the
+/// existing authenticated owner/index and is shared with historical records.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentFileVersion{
+ pub logical_id:[u8;32],pub relative:String,pub object_id:String,pub object_version:String,pub stored_bytes:Option<u64>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum GroupDeleteKind{Recycle,Permanent}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="role",content="version",rename_all="snake_case")]
+pub enum HistoryGroupMember{Current(CurrentFileVersion),Archived(ArchivedVersion)}
+impl HistoryGroupMember{
+ pub fn relative(&self)->&str{match self{Self::Current(v)=>&v.relative,Self::Archived(v)=>&v.archive_relative}}
+ pub fn object_id(&self)->&str{match self{Self::Current(v)=>&v.object_id,Self::Archived(v)=>&v.object_id}}
+ pub fn object_version(&self)->&str{match self{Self::Current(v)=>&v.object_version,Self::Archived(v)=>&v.object_version}}
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryDeleteGroup{
+ pub scope:[u8;32],pub owner:[u8;32],pub logical_id:[u8;32],pub inventory_sequence:u64,
+ pub kind:GroupDeleteKind,pub members:Vec<HistoryGroupMember>,
+}
+impl HistoryInventory{
+ /// Only a freshly complete owned inventory can identify ALL CS versions of
+ /// the exact logical file. Archived members first; current last, so an
+ /// interrupted sequence cannot claim the current is trashed when history
+ /// movement is unresolved. A durable group journal must arm each member.
+ /// This is not an atomic provider operation or permission to execute.
+ pub fn plan_current_delete_group(&self,current:CurrentFileVersion,kind:GroupDeleteKind)->Result<HistoryDeleteGroup>{
+  original_path(&current.relative)?;
+  ensure!(current.logical_id!=[0;32]&&[&current.object_id,&current.object_version].into_iter().all(|s|!s.is_empty()&&s.len()<=2048&&!s.chars().any(char::is_control)),"current file identity missing");
+  let logical=current.logical_id;
+  let mut members=Vec::new();
+  for v in self.versions.iter().filter(|v|v.logical_id==logical){
+   ensure!(v.object_id!=current.object_id,"current and archived object alias");
+   members.push(HistoryGroupMember::Archived(v.clone()));
+  }
+  members.push(HistoryGroupMember::Current(current));
+  Ok(HistoryDeleteGroup{scope:self.scope,owner:self.owner,logical_id:logical,inventory_sequence:self.sequence,kind,members})
+ }
+}
+/// Independent provider group capability. The group is a durable sequence of
+/// exact single-member operations, not a claim the backend is atomic. An
+/// adapter without reliable full restore/purge capability cannot enable
+/// grouped recycle simply from an advertised ordinary trash API.
+#[derive(Clone,Copy,Debug)]
+pub struct HistoryGroupObservation{
+ pub scope:[u8;32],pub exact_member_id_version:bool,pub no_payload_copy:bool,
+ pub native_recycle_no_clobber:bool,pub native_restore_no_clobber:bool,
+ pub permanent_delete_exact:bool,pub exact_readbacks_and_negative_guards:bool,
+}
+#[derive(Clone,Copy,Debug)]
+pub struct QualifiedHistoryGroup{scope:[u8;32],recycle:bool}
+impl QualifiedHistoryGroup{
+ pub fn measured(o:HistoryGroupObservation)->Result<Self>{
+  ensure!(o.scope!=[0;32]&&o.exact_member_id_version&&o.no_payload_copy&&o.permanent_delete_exact&&o.exact_readbacks_and_negative_guards,"history group capability unqualified");
+  Ok(Self{scope:o.scope,recycle:o.native_recycle_no_clobber&&o.native_restore_no_clobber})
+ }
+ pub fn require(&self,scope:[u8;32],kind:GroupDeleteKind)->Result<()>{
+  ensure!(scope!=[0;32]&&scope==self.scope&&(kind==GroupDeleteKind::Permanent||self.recycle),"history group operation unqualified for scope");Ok(())
+ }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum HistoryGroupAction{Recycle,PermanentDelete,Restore,PurgeRecycle,ReactivateHistory}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="location",rename_all="snake_case")]
+pub enum HistoryGroupLocation{
+ /// Provider-owned recycle receipt/opaque locator, never a guessed pathname.
+ Recycled{locator:String,object_id:String,object_version:String},
+ /// Actual original path restored without overwriting any new file.
+ Restored{relative:String,object_id:String,object_version:String,stored_bytes:Option<u64>},
+ /// Exact permanent absence, not recycle or ordinary delete acknowledgement.
+ PermanentlyAbsent,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryGroupReceipt{
+ pub action:HistoryGroupAction,pub source_id:String,pub source_version:String,
+ pub location:HistoryGroupLocation,pub proof:[u8;32],
+}
+impl HistoryGroupReceipt{
+ pub fn validate(&self,action:HistoryGroupAction,source_id:&str,source_version:&str,original:&HistoryGroupMember)->Result<()>{
+  let valid=|s:&str|!s.is_empty()&&s.len()<=2048&&!s.chars().any(char::is_control);
+  ensure!(self.action==action&&self.source_id==source_id&&self.source_version==source_version&&self.proof!=[0;32],"history group receipt predecessor differs");
+  let expected_bytes=match original{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
+  match(&self.location,action){
+   (HistoryGroupLocation::Recycled{locator,object_id,object_version},HistoryGroupAction::Recycle)=>
+      ensure!(valid(locator)&&valid(object_id)&&valid(object_version),"exact recycle locator/identity absent"),
+   (HistoryGroupLocation::Restored{relative,object_id,object_version,stored_bytes},HistoryGroupAction::Restore)=>
+      ensure!(relative==original.relative()&&valid(object_id)&&valid(object_version)&&expected_bytes.is_none_or(|n|*stored_bytes==Some(n)),"exact group restore differs"),
+   (HistoryGroupLocation::PermanentlyAbsent,HistoryGroupAction::PermanentDelete|HistoryGroupAction::PurgeRecycle)=>{},
+   _=>anyhow::bail!("history group receipt action/result differs"),
+  };Ok(())
+ }
+}
+/// Decision at actual reconciliation or immediately before a destructive
+/// dispatch, never directly from a watcher event. Existing observer coalesces
+/// remove/create; this retires the old logical ID only after a confirmed
+/// remote removal, not after a transient editor rm/rewrite.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PriorCurrentState{Live,DeletionPendingUnknown,DeletionConfirmed}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReobservedPath{Present,AbsentQualified,Unknown}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ReappearanceDecision{ReplaceSameLogical,DeleteExistingGroup,CheckDurableRecentDelete,AlreadyDeleted,Hold}
+pub fn reconcile_current_identity(prior:PriorCurrentState,local:ReobservedPath)->ReappearanceDecision{
+ use PriorCurrentState::*;use ReappearanceDecision::*;
+ match(prior,local){
+  (Live,ReobservedPath::Present)=>ReplaceSameLogical,
+  (Live,ReobservedPath::AbsentQualified)=>DeleteExistingGroup,
+  (DeletionConfirmed,ReobservedPath::Present)=>CheckDurableRecentDelete,
+  (DeletionConfirmed,ReobservedPath::AbsentQualified)=>AlreadyDeleted,
+  _=>Hold,
+ }
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="choice",rename_all="snake_case")]
+pub enum GroupRestoreChoice{Original,Alternate{relative:String,explicit_user_choice:bool}}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryGroupRestorePlan{
+ pub scope:[u8;32],pub owner:[u8;32],pub logical_id:[u8;32],pub choice:GroupRestoreChoice,
+ pub target_relatives:Vec<String>,
+}
+impl HistoryDeleteGroup{
+ /// No automatic alternate name and no adoption of a same-name new file.
+ /// Alternate restore retains historical logical ID, original member
+ /// receipts, and milliseconds; archive names follow chosen new relative
+ /// path, leaving the independent new/current names untouched.
+ pub fn restore_plan(&self,choice:GroupRestoreChoice)->Result<HistoryGroupRestorePlan>{
+  ensure!(self.kind==GroupDeleteKind::Recycle&&self.scope!=[0;32]&&self.owner!=[0;32]&&self.logical_id!=[0;32],"only exact recycled groups may restore");
+  ensure!(matches!(self.members.last(),Some(HistoryGroupMember::Current(c)) if c.logical_id==self.logical_id),"group current identity differs");
+  let alternate=match &choice{GroupRestoreChoice::Original=>None,
+   GroupRestoreChoice::Alternate{relative,explicit_user_choice}=>{ensure!(*explicit_user_choice,"alternate restore needs explicit user choice");original_path(relative)?;Some(relative.as_str())}};
+  let mut targets=Vec::new();let mut identities=std::collections::BTreeSet::new();
+  for member in &self.members{
+   let path=match(member,alternate){
+    (HistoryGroupMember::Current(v),Some(path))=>{ensure!(v.logical_id==self.logical_id,"group current logical ID differs");path.to_owned()},
+    (HistoryGroupMember::Current(v),None)=>{original_path(&v.relative)?;v.relative.clone()},
+    (HistoryGroupMember::Archived(v),Some(path))=>{ensure!(v.logical_id==self.logical_id,"archive logical ID differs");archive_path(path,v.unix_ms)?},
+    (HistoryGroupMember::Archived(v),None)=>{ensure!(v.logical_id==self.logical_id&&v.archive_relative==archive_path(&v.original_relative,v.unix_ms)?,"archive restore name/identity differs");v.archive_relative.clone()},
+   };
+   ensure!(identities.insert(path.to_lowercase()),"group restore destinations collide; HOLD");
+   targets.push(path)
+  }
+  Ok(HistoryGroupRestorePlan{scope:self.scope,owner:self.owner,logical_id:self.logical_id,choice,target_relatives:targets})
+ }
+}
+impl HistoryGroupReceipt{
+ /// Same exact recycled predecessor and bytes, except the explicit durable
+ /// alternative destination. This accepts no implicit provider auto-rename.
+ pub fn validate_restore_to(&self,source_id:&str,source_version:&str,original:&HistoryGroupMember,target:&str)->Result<()>{
+  if target==original.relative(){return self.validate(HistoryGroupAction::Restore,source_id,source_version,original)}
+  ensure!(self.action==HistoryGroupAction::Restore&&self.source_id==source_id&&self.source_version==source_version&&self.proof!=[0;32],"alternate restore receipt predecessor differs");
+  let bytes=match original{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
+  match &self.location{HistoryGroupLocation::Restored{relative,object_id,object_version,stored_bytes}=>{
+   ensure!(relative==target&&[object_id,object_version].into_iter().all(|s|!s.is_empty()&&s.len()<=2048&&!s.chars().any(char::is_control))&&bytes.is_none_or(|n|*stored_bytes==Some(n)),"alternate restore exact destination/readback differs");Ok(())
+  },_=>anyhow::bail!("alternate restore receipt missing exact destination")}
+ }
+}
+impl HistoryGroupReceipt{
+ pub fn validate_reactivation_to(&self,source_id:&str,source_version:&str,original:&HistoryGroupMember,target:&str)->Result<()>{
+  ensure!(self.action==HistoryGroupAction::ReactivateHistory,"reactivation action differs");
+  let mut receipt=self.clone();receipt.action=HistoryGroupAction::Restore;
+  receipt.validate_restore_to(source_id,source_version,original,target)
+ }
+}
+pub const DEFAULT_RECENT_DELETE_WINDOW_SECONDS:u32=3600;
+pub const MAX_RECENT_DELETE_WINDOW_SECONDS:u32=604800;
+pub fn recent_window_ms(seconds:u32)->Result<u64>{ensure!((1..=MAX_RECENT_DELETE_WINDOW_SECONDS).contains(&seconds),"recent deletion window seconds out of range");Ok(u64::from(seconds)*1000)}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecentDeletedGroup{
+ pub scope:[u8;32],pub owner:[u8;32],pub logical_id:[u8;32],pub original_relative:String,
+ pub group_op:String,pub confirmed_unix_ms:u64,
+}
+fn valid_recent(v:&RecentDeletedGroup)->Result<()>{
+ original_path(&v.original_relative)?;
+ ensure!(v.scope!=[0;32]&&v.owner!=[0;32]&&v.logical_id!=[0;32]&&v.confirmed_unix_ms<=i64::MAX as u64
+ &&v.group_op.len()==32&&v.group_op.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),"invalid recent deletion receipt");
+ Ok(())
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum RecentDeleteDecision{NewLogical,Reactivate(RecentDeletedGroup),Hold}
+/// Input MUST be a complete durable query for the same workspace+normalized
+/// logical path, including unresolved state. The bounded SQLite query is the sole lookup; no in-memory cache.
+pub fn decide_recent_delete(scope:[u8;32],owner:[u8;32],relative:&str,now_ms:u64,window_seconds:u32,
+ history_enabled:bool,cs_owned_trash:bool,complete:bool,unresolved:bool,candidates:&[RecentDeletedGroup])->Result<RecentDeleteDecision>{
+ original_path(relative)?;
+ ensure!(scope!=[0;32]&&owner!=[0;32]&&now_ms<=i64::MAX as u64,"recent deletion query unqualified");
+ let ttl_ms=recent_window_ms(window_seconds)?;
+ if !complete||unresolved{return Ok(RecentDeleteDecision::Hold)}
+ let mut eligible=Vec::new();
+ for c in candidates{
+  valid_recent(c)?;
+  ensure!(c.scope==scope&&c.owner==owner&&c.original_relative.to_lowercase()==relative.to_lowercase(),"recent deletion receipt scope/path differs");
+  if now_ms<c.confirmed_unix_ms{return Ok(RecentDeleteDecision::Hold)}
+  if now_ms-c.confirmed_unix_ms<=ttl_ms{eligible.push(c)}
+ }
+ if !history_enabled||!cs_owned_trash{return Ok(RecentDeleteDecision::NewLogical)}
+ Ok(match eligible.len(){0=>RecentDeleteDecision::NewLogical,1=>RecentDeleteDecision::Reactivate(eligible[0].clone()),_=>RecentDeleteDecision::Hold})
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactivateHistoryPlan{
+ pub scope:[u8;32],pub owner:[u8;32],pub logical_id:[u8;32],pub group_op:String,
+ pub new_current_relative:String,pub new_archive_unix_ms:u64,pub target_relatives:Vec<String>,
+}
+impl HistoryDeleteGroup{
+ /// The unique recent match must be a durable completed recycled group.
+ /// Move older historical members back to the exact original history paths,
+ /// move the former current version into a NEW history path, then permit new
+ /// no-clobber publication under the retained logical ID. Actual transport
+ /// verifies all targets and reserves timestamp; this is metadata only.
+ pub fn plan_reactivate_history(&self,receipt:&RecentDeletedGroup,new_current_relative:&str,archive_unix_ms:u64)->Result<ReactivateHistoryPlan>{
+  valid_recent(receipt)?;original_path(new_current_relative)?;
+  ensure!(self.kind==GroupDeleteKind::Recycle&&self.scope==receipt.scope&&self.owner==receipt.owner&&self.logical_id==receipt.logical_id
+   &&receipt.original_relative.to_lowercase()==new_current_relative.to_lowercase(),"recent group reactivation binding differs");
+  let mut targets=Vec::new();let mut seen=std::collections::BTreeSet::new();
+  let last=self.members.len().checked_sub(1).context("recent group current absent")?;
+  for (i,m) in self.members.iter().enumerate(){
+   let path=match m{
+    HistoryGroupMember::Archived(v)=>{ensure!(i<last&&v.logical_id==self.logical_id&&v.archive_relative==archive_path(&v.original_relative,v.unix_ms)?&&archive_unix_ms>v.unix_ms,"reactivation old archive chronology");v.archive_relative.clone()},
+    HistoryGroupMember::Current(v)=>{ensure!(i==last&&v.logical_id==self.logical_id&&v.relative.to_lowercase()==new_current_relative.to_lowercase()&&archive_unix_ms>=receipt.confirmed_unix_ms,"reactivation former current differs");archive_path(&v.relative,archive_unix_ms)?}
+   };
+   ensure!(seen.insert(path.to_lowercase()),"reactivation archive path collision");targets.push(path)
+  }
+  ensure!(matches!(self.members.last(),Some(HistoryGroupMember::Current(_))),"recent group current absent");
+  Ok(ReactivateHistoryPlan{scope:self.scope,owner:self.owner,logical_id:self.logical_id,group_op:receipt.group_op.clone(),new_current_relative:new_current_relative.into(),new_archive_unix_ms:archive_unix_ms,target_relatives:targets})
+ }
+}
+/// Separately qualified native movement from exact recycle locator into the
+/// owned history target; ordinary restore alone may not provide this. No
+/// provider fallback, full file copy or inferred by-name recovery.
+#[derive(Clone,Copy,Debug)]
+pub struct HistoryReactivationObservation{pub scope:[u8;32],pub exact_recycled_member_version:bool,pub native_no_copy:bool,pub target_no_clobber:bool,pub exact_readback:bool,pub negative_guard_verified:bool}
+#[derive(Clone,Copy,Debug)]
+pub struct QualifiedHistoryReactivation{scope:[u8;32]}
+impl QualifiedHistoryReactivation{
+ pub fn measured(o:HistoryReactivationObservation)->Result<Self>{
+  ensure!(o.scope!=[0;32]&&o.exact_recycled_member_version&&o.native_no_copy&&o.target_no_clobber&&o.exact_readback&&o.negative_guard_verified,"history reactivation not qualified");Ok(Self{scope:o.scope})
+ }
+ pub fn require_scope(&self,scope:[u8;32])->Result<()>{ensure!(scope!=[0;32]&&self.scope==scope,"history reactivation scope differs");Ok(())}
+}
 /// Separate permanent destruction qualification. A regular delete, recycle,
 /// provider version deletion or successful HTTP response is not proof of
 /// permanent destruction of this exact CS-owned archived object.
@@ -178,6 +471,19 @@ pub fn next_collision_timestamp(previous:u64,observed_now:u64,definite_no_move:b
 #[cfg(test)]
 mod tests{
  use super::*;
+ #[test]fn current_delete_includes_owned_history_even_when_capture_off(){
+  use CurrentFileAction::*;use CurrentFileRoute::*;use RecycleAvailability::*;use HistoryPresence::{KnownNone,OwnedVersions};
+  assert_eq!(route_current_file(Replace,true,true,EnabledQualified,OwnedVersions,false),ArchiveThenReplace);
+  assert_eq!(route_current_file(Replace,true,false,EnabledQualified,OwnedVersions,true),Hold);
+  assert_eq!(route_current_file(Replace,false,false,EnabledQualified,OwnedVersions,false),OrdinaryReplace);
+  assert_eq!(route_current_file(Delete,false,false,EnabledQualified,KnownNone,false),ExistingRecycle);
+  assert_eq!(route_current_file(Delete,false,false,DisabledOrUnsupported,KnownNone,false),ExistingExplicitDelete);
+  assert_eq!(route_current_file(Delete,false,false,EnabledQualified,OwnedVersions,true),RecycleCurrentAndHistory);
+  assert_eq!(route_current_file(Delete,false,false,DisabledOrUnsupported,OwnedVersions,true),PermanentDeleteCurrentAndHistory);
+  assert_eq!(route_current_file(Delete,false,false,EnabledQualified,OwnedVersions,false),Hold);
+  assert_eq!(route_current_file(Delete,false,false,Unknown,OwnedVersions,true),Hold);
+  assert_eq!(route_current_file(Delete,false,false,EnabledQualified,HistoryPresence::Unknown,true),Hold);
+ }
  #[test]fn history_plain_relative_names_and_timestamp_bounds()->Result<()>{
   assert_eq!(archive_path("Docs/report.tar.gz",1700000123456)?,".cloudsync-history/Docs/report.tar.1700000123456.gz");
   assert_eq!(archive_path("羊/结果.txt",1)?,".cloudsync-history/羊/结果.1.txt");
@@ -201,7 +507,41 @@ mod tests{
   assert_eq!(observed.excess_versions(2)?.iter().map(|v|v.unix_ms).collect::<Vec<_>>(),vec![1]);
   assert_eq!(observed.excess_versions(1)?.iter().map(|v|v.unix_ms).collect::<Vec<_>>(),vec![1,2]);
   assert!(observed.excess_versions(0).is_err());
+  let retention=observed.retention_preview(2)?;
+  assert_eq!(retention.count,1);assert_eq!(retention.stored_bytes,Some(10));
+  assert!(observed.confirmed_retention(2,&retention,false).is_err());
+  assert_eq!(observed.confirmed_retention(2,&retention,true)?.len(),1);
+  assert!(observed.confirmed_retention(1,&retention,true).is_err());
+  let no_removal=observed.retention_preview(10)?;assert_eq!(no_removal.count,0);
+  assert!(observed.confirmed_retention(10,&no_removal,false)?.is_empty());
+
   let preview=observed.purge_preview()?;assert_eq!(preview.count,4);assert_eq!(preview.stored_bytes,None);
+  let current=CurrentFileVersion{logical_id:[1;32],relative:"moved.txt".into(),object_id:"current".into(),object_version:"v2".into(),stored_bytes:Some(99)};
+  let group=observed.plan_current_delete_group(current.clone(),GroupDeleteKind::Recycle)?;
+  let restore=group.restore_plan(GroupRestoreChoice::Alternate{relative:"another.txt".into(),explicit_user_choice:true})?;
+  assert_eq!(restore.logical_id,[1;32]);assert_eq!(restore.target_relatives.last().map(String::as_str),Some("another.txt"));
+  assert!(restore.target_relatives[0].starts_with(".cloudsync-history/another."));
+  assert!(group.restore_plan(GroupRestoreChoice::Alternate{relative:"another.txt".into(),explicit_user_choice:false}).is_err());
+  assert_eq!(reconcile_current_identity(PriorCurrentState::Live,ReobservedPath::Present),ReappearanceDecision::ReplaceSameLogical);
+  assert_eq!(reconcile_current_identity(PriorCurrentState::DeletionPendingUnknown,ReobservedPath::Present),ReappearanceDecision::Hold);
+  assert_eq!(reconcile_current_identity(PriorCurrentState::DeletionConfirmed,ReobservedPath::Present),ReappearanceDecision::CheckDurableRecentDelete);
+  let receipt=RecentDeletedGroup{scope:[3;32],owner:[4;32],logical_id:[1;32],original_relative:"moved.txt".into(),group_op:"a".repeat(32),confirmed_unix_ms:100};
+  let decision=|now,enabled,complete,pending,items:&[RecentDeletedGroup]|decide_recent_delete([3;32],[4;32],"Moved.TXT",now,DEFAULT_RECENT_DELETE_WINDOW_SECONDS,enabled,true,complete,pending,items);
+  assert!(matches!(decision(101,true,true,false,&[receipt.clone()])?,RecentDeleteDecision::Reactivate(_)));
+  assert_eq!(decision(3600101,true,true,false,&[receipt.clone()])?,RecentDeleteDecision::NewLogical);
+  assert_eq!(decision(101,false,true,false,&[receipt.clone()])?,RecentDeleteDecision::NewLogical);
+  assert_eq!(decision(101,true,false,false,&[])?,RecentDeleteDecision::Hold);
+  assert_eq!(decision(101,true,true,true,&[receipt.clone()])?,RecentDeleteDecision::Hold);
+  let other=RecentDeletedGroup{group_op:"b".repeat(32),..receipt.clone()};
+  assert_eq!(decision(101,true,true,false,&[receipt.clone(),other])?,RecentDeleteDecision::Hold);
+  let plan=group.plan_reactivate_history(&receipt,"Moved.TXT",102)?;
+  assert_eq!(plan.logical_id,[1;32]);assert_eq!(plan.target_relatives.last().map(String::as_str),Some(".cloudsync-history/moved.102.txt"));
+  assert_eq!(recent_window_ms(3600)?,3_600_000);assert!(recent_window_ms(0).is_err());
+
+  assert_eq!(group.members.len(),4);assert!(matches!(group.members.last(),Some(HistoryGroupMember::Current(_))));
+  assert!(group.members[..3].iter().all(|m|matches!(m,HistoryGroupMember::Archived(v) if v.logical_id==[1;32])));
+  assert_eq!(observed.plan_current_delete_group(CurrentFileVersion{logical_id:[9;32],..current},GroupDeleteKind::Permanent)?.members.len(),1);
+
   assert!(observed.confirmed_purge(&preview,false).is_err());assert_eq!(observed.confirmed_purge(&preview,true)?.len(),4);
   let changed=HistoryInventory::from_complete_observation([3;32],[4;32],2,records.clone(),true)?;
   assert!(changed.confirmed_purge(&preview,true).is_err());
