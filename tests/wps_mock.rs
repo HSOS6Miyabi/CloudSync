@@ -8000,6 +8000,7 @@ fn owned_loopback_extension_rules_map_file_names_only_and_survive_rename_reopen(
     assert!(conflicting_remote.server.commits().is_empty(), "remote projection conflict must not publish a write");
 }
 
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
@@ -8035,14 +8036,12 @@ fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
     assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_before);
 }
 
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     use wps365_sdk::transform::{zstd_decompress, RcloneCrypt, CRYPT_MAGIC};
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
-    if !cfg!(feature = "owned-wps-loopback-fixture") {
-        return;
-    }
 
     // Phase 1: sync plaintext files (including extension-only dotfile).
     let plain_a = b"legacy plaintext file a".to_vec();
@@ -8064,7 +8063,6 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     let plain_b = b"dynamic encrypted zstd payload; ".repeat(200);
     h.write_local("Root/b.txt", &plain_b);
     let creates_before_b = state_lock(&h.server.state).create_update_bodies.len();
-    #[cfg(feature = "owned-wps-loopback-fixture")]
     {
         let mut s = WpsSync::open_owned_sync_fixture(
             &h.temp,
@@ -8100,7 +8098,6 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     off_cfg.options.insert("transform_crypt_password".into(), "dynamic-toggle-key-1234".into());
     let plain_c = b"post-toggle plaintext file c".to_vec();
     h.write_local("Root/c.txt", &plain_c);
-    #[cfg(feature = "owned-wps-loopback-fixture")]
     {
         let mut s = WpsSync::open_owned_sync_fixture(
             &h.temp,
@@ -8116,7 +8113,6 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     // Phase 4: changing to a DIFFERENT crypt password while encrypted rows exist MUST fail closed.
     let mut bad_key_cfg = on_cfg.clone();
     bad_key_cfg.options.insert("transform_crypt_password".into(), "WRONG-different-key-9999".into());
-    #[cfg(feature = "owned-wps-loopback-fixture")]
     {
         let res = WpsSync::open_owned_sync_fixture(
             &h.temp,

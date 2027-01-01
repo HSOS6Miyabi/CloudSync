@@ -1129,7 +1129,7 @@ pub fn materialize_strm_as_symlink(
     #[cfg(windows)]
     let res = win_ea::create_symlink_win(&link_path, &resolved_target, is_dir);
     #[cfg(not(windows))]
-    let res = std::os::unix::fs::symlink(&resolved_target, &link_path).map_err(Into::into);
+    let res = std::os::unix::fs::symlink(&resolved_target, &link_path);
     Ok(res.is_ok())
 }
 

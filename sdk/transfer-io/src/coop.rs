@@ -1,6 +1,6 @@
 //! Structured, thread-local adapter for SDK callbacks with borrowed inputs.
 //! Pending yields a coroutine stack, never a worker thread.
-use corosensei::{Coroutine, CoroutineResult, ScopedCoroutine, Yielder};
+use crate::coroutine::{Coroutine, CoroutineResult, ScopedCoroutine, Yielder};
 use futures_util::future::{join_all, LocalBoxFuture};
 use std::cell::Cell;
 use std::future::{poll_fn, Future};

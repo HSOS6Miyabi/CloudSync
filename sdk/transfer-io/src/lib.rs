@@ -2,10 +2,15 @@
 //! of part count. Blocking Shell/UI work stays with the coordinator.
 pub mod child;
 mod coop;
+#[cfg(all(windows, any(target_arch = "aarch64", feature = "windows-fibers")))]
+#[path = "fiber.rs"]
+mod coroutine;
 pub mod file;
 pub mod http;
 use bytes::Bytes;
 pub use coop::{batch, in_task, sleep, task, wait, wait_on, with_heartbeat};
+#[cfg(not(all(windows, any(target_arch = "aarch64", feature = "windows-fibers"))))]
+use corosensei as coroutine;
 use futures_util::{stream, Stream};
 use std::future::Future;
 use std::sync::{

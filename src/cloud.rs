@@ -106,6 +106,7 @@ pub struct WpsCloud;
 impl WpsCloud{
     pub fn start(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn start_with_pause_hydration(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>,_:bool)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
+    pub fn start_with_pause_hydration_and_state(_: &Path,_:std::sync::Arc<crate::wps::WpsClient>,_:bool,_:Option<std::path::PathBuf>)->Result<Self>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn set_pause_hydration_reject(&self,_:bool)->Result<()>{anyhow::bail!("WPS Files On-Demand requires Windows")}
     pub fn status(&self,_:i32){}
     pub fn reconcile_exclusions(&self,_:&crate::model::Workspace,_:&[String],_:&crate::exclusions::Rules)->Result<()>{Ok(())}

@@ -39,6 +39,9 @@ fn base_build() -> cc::Build {
     build
         .cpp(true)
         .flag_if_supported("/std:c++20")
+        // Sources are UTF-8 without a BOM. Otherwise cl decodes their wide
+        // literals with the build machine's ANSI code page.
+        .flag_if_supported("/utf-8")
         .flag_if_supported("/we4129")
         .flag_if_supported("/EHsc");
     let compiler = build.get_compiler();

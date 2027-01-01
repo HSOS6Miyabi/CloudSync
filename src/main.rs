@@ -1519,8 +1519,8 @@ fn run()->Result<()>{
         Command::DirectS3CatalogEnroll{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::DirectS3ProcessorV2Inspect{..}=>unreachable!("handled before machine/profile initialization"),
-        #[cfg(windows)]
         Command::WpsPendingInspect{..}|Command::WpsPendingClear{..}|Command::ShellClearWarning{..}=>unreachable!("handled before machine/profile initialization"),
+        #[cfg(windows)]
         Command::WpsPathPolicyInspect{..}|Command::WpsControlledP5{..}=>unreachable!("handled before machine/profile initialization"),
         #[cfg(windows)]
         Command::WpsLocalReplaceInspect{..}=>unreachable!("handled before machine/profile initialization"),
