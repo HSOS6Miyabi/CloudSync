@@ -1,0 +1,403 @@
+//! Metadata-only remote history state.db protocol. No body or remote write.
+//! Actual worker passes its verified registered owner and exact provider
+//! scope. Transport must prove every native operation before the corresponding
+//! CAS. An armed unknown is retained indefinitely until exact reconciliation.
+use anyhow::{ensure,Context,Result};
+use cloudsync_base::remote_history::{archive_path,ArchivedVersion,QualifiedHistoryMove,QualifiedPermanentDelete};
+use rusqlite::{params,Connection,OptionalExtension,TransactionBehavior};
+use serde::{Serialize,Deserialize,de::DeserializeOwned};
+const MODULE:&str="remote_history";
+#[path="remote_history_group_journal.rs"] mod group;
+pub(crate) use group::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,ArmedHistoryReactivationPublish,GroupHistoryAuthority};
+#[path="remote_trash_authority.rs"] mod trash;
+#[path="remote_history_flow.rs"] pub(crate) mod flow;
+#[path="remote_recycle_flow.rs"] pub(crate) mod recycle_flow;
+#[path="remote_management_namespace.rs"] pub(crate) mod namespace;
+pub(crate) use trash::{TrashRootProof,FreshTrashRootReservation,TrashDirectoryReservation,OwnedTrashAuthority,OwnedTrashRoute,RecentHistoryAuthority};
+const MAX_META:usize=128*1024;
+fn canonical<T:Serialize>(v:&T)->Result<(Vec<u8>,String)>{
+ let raw=serde_json::to_vec(v)?;ensure!(raw.len()<=MAX_META,"history metadata limit");let b3=blake3::hash(&raw).to_hex().to_string();Ok((raw,b3))
+}
+fn decode<T:DeserializeOwned+Serialize>(raw:&[u8],b3:&str)->Result<T>{
+ ensure!(raw.len()<=MAX_META&&blake3::hash(raw).to_hex().as_str()==b3,"history journal metadata integrity");
+ let v:T=serde_json::from_slice(raw)?;ensure!(canonical(&v)?.0==raw,"history metadata not canonical");Ok(v)
+}
+fn identity(v:&str)->bool{!v.is_empty()&&v.len()<=2048&&!v.chars().any(char::is_control)}
+fn hex(b:[u8;32])->String{blake3::Hash::from_bytes(b).to_hex().to_string()}
+fn op_id(op:&str)->bool{op.len()==32&&op.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopeProof{
+ pub root_id:String,pub history_folder_id:String,pub marker_id:String,pub marker_version:String,pub marker_b3:[u8;32],
+}
+impl ScopeProof{
+ fn validate(&self)->Result<()>{ensure!([&self.root_id,&self.history_folder_id,&self.marker_id,&self.marker_version].into_iter().all(|s|identity(s))&&self.marker_b3!=[0;32]&&self.root_id!=self.history_folder_id&&self.marker_id!=self.history_folder_id,"history owned root/marker identity");Ok(())}
+}
+/// Only the successful durable 0→1 dispatch-arm CAS produces this token.
+/// The transport may consume it to issue one new-root native create. It may
+/// not derive it from an existing folder or from a later read-only census.
+pub(crate) struct FreshHistoryRootReservation{scope:[u8;32],owner:[u8;32],root_id:String,marker_nonce:String}
+impl FreshHistoryRootReservation{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn root_id(&self)->&str{&self.root_id}
+ pub(crate) fn marker_nonce(&self)->&str{&self.marker_nonce}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum AfterArchive {Replace}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchiveIntent{
+ pub logical_id:[u8;32],pub original_relative:String,pub archive_relative:String,pub unix_ms:u64,
+ pub old_id:String,pub old_version:String,pub stored_bytes:Option<u64>,pub after:AfterArchive,
+}
+impl ArchiveIntent{
+ fn validate(&self)->Result<()>{
+  ensure!(self.logical_id!=[0;32]&&identity(&self.old_id)&&identity(&self.old_version)
+   &&self.archive_relative==archive_path(&self.original_relative,self.unix_ms)?,"history archive intent identity");Ok(())
+ }
+ fn matches(&self,v:&ArchivedVersion)->bool{
+  self.logical_id==v.logical_id&&self.original_relative==v.original_relative&&self.archive_relative==v.archive_relative&&self.unix_ms==v.unix_ms
+   &&self.stored_bytes.is_none_or(|n|v.stored_bytes==Some(n))&&identity(&v.object_id)&&identity(&v.object_version)
+ }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(i64)]
+pub(crate) enum ArchivePhase{Prepared=0,MoveArmed=1,ArchivedVerified=2,MutationArmed=3,Settled=4,DefiniteNoMove=5}
+impl ArchivePhase{fn decode(v:i64)->Result<Self>{Ok(match v{0=>Self::Prepared,1=>Self::MoveArmed,2=>Self::ArchivedVerified,3=>Self::MutationArmed,4=>Self::Settled,5=>Self::DefiniteNoMove,_=>anyhow::bail!("history phase invalid")})}}
+/// One-use execution tickets issued only by a committed phase CAS. After
+/// crash the armed row can be inspected/reconciled, but never re-issued.
+/// Exact relative directory create authorization, produced once by the
+/// durable arm CAS only. Parent must already be the verified owned history
+/// folder or a verified child; no existing unknown directory is adopted.
+pub(crate) struct HistoryDirectoryReservation{scope:[u8;32],owner:[u8;32],relative:String,parent_id:String}
+impl HistoryDirectoryReservation{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn relative(&self)->&str{&self.relative}
+ pub(crate) fn parent_id(&self)->&str{&self.parent_id}
+}
+pub(crate) struct ArmedHistoryMove{scope:[u8;32],owner:[u8;32],op:String,intent:ArchiveIntent}
+impl ArmedHistoryMove{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn intent(&self)->&ArchiveIntent{&self.intent}
+}
+pub(crate) struct ArmedPermanentPurge{scope:[u8;32],owner:[u8;32],op:String,record:ArchivedVersion}
+impl ArmedPermanentPurge{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn record(&self)->&ArchivedVersion{&self.record}
+}
+pub(crate) struct HistoryJournal{conn:Connection,scope:[u8;32],owner:[u8;32]}
+/// Noncreating admission for a policy on/off/retention edit. Missing
+/// qualified schema with no corresponding tables means there is no journal
+/// for this state, NOT an empty actual remote inventory. Existing pending
+/// evidence may not be erased by switching off history capture.
+pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<()>{
+ ensure!(scope!=[0;32]&&owner!=[0;32],"history transition scope missing");
+ let scope=hex(scope);let owner=hex(owner);
+ let module=|name:&str|->Result<Option<i64>>{Ok(conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[name],|r|r.get(0)).optional()?)};
+ let table=|name:&str|->Result<bool>{Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[name],|r|r.get(0))?)};
+ match module(MODULE)?{
+  None=>{for name in ["remote_history_root","remote_history_intent","remote_history_archive","remote_history_purge"]{ensure!(!table(name)?,"history journal schema unknown");}}
+  Some(1)=>{
+   let mismatch:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_root WHERE scope=?1 AND (owner<>?2 OR phase<2))",params![scope,owner],|r|r.get(0))?;
+   ensure!(!mismatch,"history owned root enrollment or owner binding unresolved");
+   let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND phase<4) OR EXISTS(SELECT 1 FROM remote_history_purge WHERE scope=?1 AND phase<2)",params![scope],|r|r.get(0))?;
+   ensure!(!pending,"history operation unresolved; policy transition held");
+   let orphan:bool=conn.query_row("SELECT (EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1) OR EXISTS(SELECT 1 FROM remote_history_archive WHERE scope=?1) OR EXISTS(SELECT 1 FROM remote_history_purge WHERE scope=?1))
+     AND NOT EXISTS(SELECT 1 FROM remote_history_root WHERE scope=?1 AND owner=?2 AND phase=2)",params![scope,owner],|r|r.get(0))?;
+   ensure!(!orphan,"history journal owner root absent");
+  }
+  Some(_)=>anyhow::bail!("history journal schema unknown"),
+ }
+ match module("remote_history_directory")?{
+  None=>ensure!(!table("remote_history_directory")?,"history directory schema unknown"),
+  Some(1)=>{
+   let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_directory WHERE scope=?1 AND phase<2)",params![scope],|r|r.get(0))?;
+   ensure!(!pending,"history directory create unresolved");
+  }
+  Some(_)=>anyhow::bail!("history directory schema unknown"),
+ }
+ // A new recycle-group module must add its own pending check before any
+ // group runtime can activate. Until then even its unexpected presence holds.
+ match module("remote_recycle_root")?{
+  None=>ensure!(!table("remote_recycle_root")?&&!table("remote_recycle_directory")?,"recycle owned-root schema unknown"),
+  Some(1)=>{let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_recycle_root WHERE scope=?1 AND (owner<>?2 OR phase<2)) OR EXISTS(SELECT 1 FROM remote_recycle_directory WHERE scope=?1 AND (owner<>?2 OR phase<2))",params![scope,owner],|r|r.get(0))?;ensure!(!pending,"recycle root/directory unresolved");}
+  Some(_)=>anyhow::bail!("recycle root schema unknown"),
+ }
+ match module("remote_history_group_origin")?{
+  None=>ensure!(!table("remote_history_group_origin")?,"recycle group origin schema unknown"),
+  Some(1)=>{},
+  Some(_)=>anyhow::bail!("recycle group origin schema unknown"),
+ }
+ match module("remote_history_reactivation")?{
+  None=>ensure!(!table("remote_history_reactivation")?&&!table("remote_history_reactivation_member")?&&!table("remote_history_reactivation_result")?,"reactivation schema unknown"),
+  Some(1)=>{let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND (owner<>?2 OR phase<2))",params![scope,owner],|r|r.get(0))?;ensure!(!pending,"history reactivation unresolved");}
+  Some(_)=>anyhow::bail!("reactivation schema unknown"),
+ }
+ match module("remote_history_recycle_group")?{
+  None=>ensure!(!table("remote_history_recycle_group")?&&!table("remote_history_group_member")?,"history group schema unknown"),
+  Some(1)=>{
+   let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recycle_group WHERE scope=?1 AND (owner<>?2 OR phase IN(0,3,5)))",params![scope,owner],|r|r.get(0))?;
+   ensure!(!pending,"history recycle group pending or owner differs");
+  }
+  Some(_)=>anyhow::bail!("history group schema unknown"),
+ }
+ Ok(())
+}
+impl HistoryJournal{
+ /// Use a real application-scoped state.db connection only. Opening does
+ /// not create/adopt the remote .cloudsync-history folder.
+ pub(crate) fn open(mut conn:Connection,scope:[u8;32],owner:[u8;32])->Result<Self>{
+  ensure!(scope!=[0;32]&&owner!=[0;32],"history owner/scope missing");
+  cloudsync_workspace_state::ensure_schema(&mut conn,MODULE,1,|tx|{
+   tx.execute_batch("CREATE TABLE remote_history_root(
+      scope TEXT PRIMARY KEY,owner TEXT NOT NULL,phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 2),
+      reserve BLOB NOT NULL,reserve_b3 TEXT NOT NULL,proof BLOB,proof_b3 TEXT,
+      CHECK((proof IS NULL)=(proof_b3 IS NULL)),CHECK((phase=2)=(proof IS NOT NULL))
+    ) WITHOUT ROWID;
+    CREATE TABLE remote_history_intent(
+      scope TEXT NOT NULL,op TEXT NOT NULL,logical_guard TEXT NOT NULL,path_guard TEXT NOT NULL,archive_guard TEXT NOT NULL,
+      raw BLOB NOT NULL,b3 TEXT NOT NULL,phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 5),
+      archive BLOB,archive_b3 TEXT,move_proof TEXT,final_proof TEXT,PRIMARY KEY(scope,op),
+      CHECK((archive IS NULL)=(archive_b3 IS NULL)),CHECK((archive IS NULL)=(move_proof IS NULL)),CHECK((phase BETWEEN 2 AND 4)=(archive IS NOT NULL)),
+      CHECK((phase IN(4,5))=(final_proof IS NOT NULL))
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX remote_history_active_logical ON remote_history_intent(scope,logical_guard) WHERE phase<4;
+    CREATE UNIQUE INDEX remote_history_active_path ON remote_history_intent(scope,path_guard) WHERE phase<4;
+    CREATE UNIQUE INDEX remote_history_active_archive ON remote_history_intent(scope,archive_guard) WHERE phase<4;
+    CREATE TABLE remote_history_archive(
+      scope TEXT NOT NULL,object_id TEXT NOT NULL,archive_guard TEXT NOT NULL,logical_guard TEXT NOT NULL,unix_ms INTEGER NOT NULL,
+      raw BLOB NOT NULL,b3 TEXT NOT NULL,purged INTEGER NOT NULL DEFAULT 0 CHECK(purged IN(0,1)),
+      PRIMARY KEY(scope,archive_guard)
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX remote_history_live_object ON remote_history_archive(scope,object_id) WHERE purged=0;
+    CREATE TABLE remote_history_purge(
+      scope TEXT NOT NULL,op TEXT NOT NULL,archive_guard TEXT NOT NULL,raw BLOB NOT NULL,b3 TEXT NOT NULL,
+      phase INTEGER NOT NULL CHECK(phase IN(0,1,2)),final_proof TEXT,PRIMARY KEY(scope,op),
+      CHECK((phase=2)=(final_proof IS NOT NULL))
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX remote_history_active_purge ON remote_history_purge(scope,archive_guard) WHERE phase<2;")?;Ok(())
+  })?;
+  cloudsync_workspace_state::ensure_schema(&mut conn,"remote_history_directory",1,|tx|{tx.execute_batch("CREATE TABLE remote_history_directory(
+      scope TEXT NOT NULL,path_guard TEXT NOT NULL,relative TEXT NOT NULL,parent_id TEXT NOT NULL,
+      phase INTEGER NOT NULL CHECK(phase IN(0,1,2)),directory_id TEXT,
+      PRIMARY KEY(scope,path_guard),CHECK((phase=2)=(directory_id IS NOT NULL))
+    ) WITHOUT ROWID;
+    CREATE UNIQUE INDEX remote_history_directory_id ON remote_history_directory(scope,directory_id) WHERE phase=2;")?;Ok(())})?;
+  group::ensure_group_schema(&mut conn)?;
+  trash::ensure_trash_schema(&mut conn)?;
+  flow::ensure_workflow_schema(&mut conn)?;
+  cloudsync_workspace_state::ensure_schema(&mut conn,"remote_history_logical_index",1,|tx|{tx.execute_batch("CREATE INDEX remote_history_logical_order ON remote_history_archive(scope,logical_guard,unix_ms);")?;Ok(())})?;
+  Ok(Self{conn,scope,owner})
+ }
+ pub(crate) fn reserve_root(&mut self,root_id:&str,marker_nonce:&str)->Result<()>{
+  ensure!(identity(root_id)&&op_id(marker_nonce),"history fresh root reservation invalid");
+  let(raw,b3)=canonical(&(root_id,marker_nonce))?;
+  // Caller has proved reserved remote path absent. Do not accept a
+  // pre-existing root or replay a reserved root creation under another owner.
+  self.conn.execute("INSERT INTO remote_history_root(scope,owner,phase,reserve,reserve_b3) VALUES(?1,?2,0,?3,?4)",params![hex(self.scope),hex(self.owner),raw,b3])?;Ok(())
+ }
+ pub(crate) fn arm_root_create(&mut self,root_id:&str,marker_nonce:&str)->Result<FreshHistoryRootReservation>{
+  let(raw,b3)=canonical(&(root_id,marker_nonce))?;
+  ensure!(self.conn.execute("UPDATE remote_history_root SET phase=1 WHERE scope=?1 AND owner=?2 AND phase=0 AND reserve=?3 AND reserve_b3=?4",params![hex(self.scope),hex(self.owner),raw,b3])?==1,"history root arm refused");Ok(FreshHistoryRootReservation{scope:self.scope,owner:self.owner,root_id:root_id.to_owned(),marker_nonce:marker_nonce.to_owned()})
+ }
+ pub(crate) fn verify_created_root(&mut self,token:FreshHistoryRootReservation,proof:&ScopeProof)->Result<()>{
+  ensure!(token.scope==self.scope&&token.owner==self.owner,"history root reservation owner changed");
+  self.reconcile_created_root(&token.root_id,&token.marker_nonce,proof)
+ }
+ /// Exact readback reconciliation of previously armed root create, never a
+ /// second create. Adapter must verify the authentic expected marker+root.
+ pub(crate) fn reconcile_created_root(&mut self,root_id:&str,marker_nonce:&str,proof:&ScopeProof)->Result<()>{
+  proof.validate()?;ensure!(proof.root_id==root_id,"history root changed");
+  let(raw,b3)=canonical(&(root_id,marker_nonce))?;let(pr,pb)=canonical(proof)?;
+  ensure!(self.conn.execute("UPDATE remote_history_root SET phase=2,proof=?5,proof_b3=?6 WHERE scope=?1 AND owner=?2 AND phase=1 AND reserve=?3 AND reserve_b3=?4",params![hex(self.scope),hex(self.owner),raw,b3,pr,pb])?==1,"history root verify refused");Ok(())
+ }
+ pub(crate) fn require_owned_root(&self,proof:&ScopeProof)->Result<()>{
+  proof.validate()?;
+  let(pr,pb): (Vec<u8>,String)=self.conn.query_row("SELECT proof,proof_b3 FROM remote_history_root WHERE scope=?1 AND owner=?2 AND phase=2",params![hex(self.scope),hex(self.owner)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  ensure!(&decode::<ScopeProof>(&pr,&pb)?==proof,"history owned root proof changed");Ok(())
+ }
+ fn directory_parent(&self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<()>{
+  self.require_owned_root(proof)?;
+  ensure!(wps365_sdk::model::valid_path(relative)&&!wps365_sdk::model::has_reserved_dot_segment(relative)
+   &&relative.split('/').all(|s|s.encode_utf16().count()<=255)&&identity(parent_id),"invalid history directory identity");
+  if let Some((parent,_))=relative.rsplit_once('/'){
+   let (saved,actual):(String,String)=self.conn.query_row("SELECT relative,directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND phase=2",params![hex(self.scope),parent.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+   ensure!(saved==parent&&actual==parent_id,"history directory parent proof changed");
+  }else{ensure!(parent_id==proof.history_folder_id,"history root parent differs");}
+  Ok(())
+ }
+ pub(crate) fn reserve_directory(&mut self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<()>{
+  self.directory_parent(proof,relative,parent_id)?;
+  // Actual adapter must have proved absent under that specific held parent.
+  // INSERT only; an unknown existing row/folder cannot be adopted/replayed.
+  self.conn.execute("INSERT INTO remote_history_directory(scope,path_guard,relative,parent_id,phase) VALUES(?1,?2,?3,?4,0)",params![hex(self.scope),relative.to_lowercase(),relative,parent_id])?;Ok(())
+ }
+ pub(crate) fn arm_directory_create(&mut self,proof:&ScopeProof,relative:&str,parent_id:&str)->Result<HistoryDirectoryReservation>{
+  self.directory_parent(proof,relative,parent_id)?;
+  ensure!(self.conn.execute("UPDATE remote_history_directory SET phase=1 WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=0",params![hex(self.scope),relative.to_lowercase(),relative,parent_id])?==1,"history directory create arm refused");
+  Ok(HistoryDirectoryReservation{scope:self.scope,owner:self.owner,relative:relative.into(),parent_id:parent_id.into()})
+ }
+ pub(crate) fn verify_created_directory(&mut self,proof:&ScopeProof,ticket:HistoryDirectoryReservation,directory_id:&str)->Result<()>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner,"history directory ticket owner differs");
+  self.reconcile_created_directory(proof,&ticket.relative,&ticket.parent_id,directory_id)
+ }
+ /// Actual adapter must establish exact create receipt (or definitive native
+ /// operation-specific reconciliation evidence). Merely finding a folder at
+ /// the proposed path after crash does NOT prove our directory was created.
+ pub(crate) fn reconcile_created_directory(&mut self,proof:&ScopeProof,relative:&str,parent_id:&str,directory_id:&str)->Result<()>{
+  self.directory_parent(proof,relative,parent_id)?;
+  ensure!(identity(directory_id)&&directory_id!=parent_id&&directory_id!=proof.root_id&&directory_id!=proof.history_folder_id&&directory_id!=proof.marker_id,"history created directory identity invalid");
+  ensure!(self.conn.execute("UPDATE remote_history_directory SET phase=2,directory_id=?5 WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=1",params![hex(self.scope),relative.to_lowercase(),relative,parent_id,directory_id])?==1,"history directory verify CAS refused");Ok(())
+ }
+ pub(crate) fn require_directory(&self,proof:&ScopeProof,relative:&str,directory_id:&str,parent_id:&str)->Result<()>{
+  self.directory_parent(proof,relative,parent_id)?;
+  let saved:Option<String>=self.conn.query_row("SELECT directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=2",params![hex(self.scope),relative.to_lowercase(),relative,parent_id],|r|r.get(0)).optional()?;
+  ensure!(saved.as_deref()==Some(directory_id),"history directory not owned or identity changed");Ok(())
+ }
+ pub(crate) fn reserve_archive(&mut self,proof:&ScopeProof,cap:&QualifiedHistoryMove,op:&str,intent:&ArchiveIntent)->Result<()>{
+  self.require_owned_root(proof)?;cap.require_scope(self.scope)?;intent.validate()?;ensure!(op_id(op),"history op invalid");
+  if let Some((parent,_))=intent.original_relative.rsplit_once('/'){
+   let exact:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND phase=2)",params![hex(self.scope),parent.to_lowercase(),parent],|r|r.get(0))?;
+   ensure!(exact,"history archive parent not durably owned");
+  }
+  let(raw,b3)=canonical(intent)?;let scope=hex(self.scope);let logical=hex(intent.logical_id);let archive=intent.archive_relative.to_lowercase();
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let occupied:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_archive WHERE scope=?1 AND archive_guard=?2) OR EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND target_guard=?2 AND phase<2)",params![scope,archive],|r|r.get(0))?;
+  ensure!(!occupied,"history archive name already reserved in durable history");
+  let purging:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_purge p JOIN remote_history_archive a
+   ON p.scope=a.scope AND p.archive_guard=a.archive_guard WHERE p.scope=?1 AND a.logical_guard=?2 AND p.phase<2)",params![scope,logical],|r|r.get(0))?;
+  ensure!(!purging,"history purge pending for logical file; retain");
+  let grouped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_recycle_group WHERE scope=?1 AND logical_guard=?2 AND phase IN(0,1,3,5))",params![scope,logical],|r|r.get(0))?;
+  ensure!(!grouped,"history recycle group owns logical file; retain");
+
+
+  tx.execute("INSERT INTO remote_history_intent(scope,op,logical_guard,path_guard,archive_guard,raw,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,?7,0)",params![scope,op,logical,intent.original_relative.to_lowercase(),archive,raw,b3])?;tx.commit()?;Ok(())
+ }
+ fn advance(&mut self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent,from:ArchivePhase,to:ArchivePhase,final_proof:Option<[u8;32]>)->Result<()>{
+  self.require_owned_root(proof)?;let(raw,b3)=canonical(intent)?;
+  ensure!(final_proof.is_none_or(|v|v!=[0;32]),"empty history final proof");
+  ensure!(self.conn.execute("UPDATE remote_history_intent SET phase=?5,final_proof=?6 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND phase=?7",params![hex(self.scope),op,raw,b3,to as i64,final_proof.map(hex),from as i64])?==1,"history phase CAS refused");Ok(())
+ }
+ pub(crate) fn arm_archive(&mut self,proof:&ScopeProof,cap:&QualifiedHistoryMove,op:&str,intent:&ArchiveIntent)->Result<ArmedHistoryMove>{
+  cap.require_scope(self.scope)?;self.advance(proof,op,intent,ArchivePhase::Prepared,ArchivePhase::MoveArmed,None)?;
+  Ok(ArmedHistoryMove{scope:self.scope,owner:self.owner,op:op.to_owned(),intent:intent.clone()})
+ }
+ pub(crate) fn definite_no_move(&mut self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent,positive_no_move:[u8;32])->Result<()>{
+  self.advance(proof,op,intent,ArchivePhase::MoveArmed,ArchivePhase::DefiniteNoMove,Some(positive_no_move))
+ }
+ /// Actual adapter readback proves the original exact version moved to
+ /// the immutable archive (not a second copy). Record archive + phase atomically.
+ pub(crate) fn record_archive(&mut self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent,receipt:&ArchivedVersion,native_move_proof:[u8;32])->Result<()>{
+  self.require_owned_root(proof)?;ensure!(intent.matches(receipt)&&native_move_proof!=[0;32],"history archive readback differs");
+  let(raw,b3)=canonical(intent)?;let(ar,ab)=canonical(receipt)?;let scope=hex(self.scope);
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  ensure!(tx.execute("UPDATE remote_history_intent SET phase=2,archive=?5,archive_b3=?6,move_proof=?7 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND phase=1",params![scope,op,raw,b3,ar,ab,hex(native_move_proof)])?==1,"history archive readback CAS refused");
+  tx.execute("INSERT INTO remote_history_archive(scope,object_id,archive_guard,logical_guard,unix_ms,raw,b3) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![scope,receipt.object_id,receipt.archive_relative.to_lowercase(),hex(receipt.logical_id),receipt.unix_ms,ar,ab])?;
+  tx.commit()?;Ok(())
+ }
+ pub(crate) fn arm_new_mutation(&mut self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent)->Result<()>{
+  self.advance(proof,op,intent,ArchivePhase::ArchivedVerified,ArchivePhase::MutationArmed,None)
+ }
+ pub(crate) fn settle_new_mutation(&mut self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent,verified_receipt:[u8;32])->Result<()>{
+  self.advance(proof,op,intent,ArchivePhase::MutationArmed,ArchivePhase::Settled,Some(verified_receipt))
+ }
+ pub(crate) fn phase(&self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent)->Result<ArchivePhase>{
+  self.require_owned_root(proof)?;
+  let(raw,b3,phase):(Vec<u8>,String,i64)=self.conn.query_row("SELECT raw,b3,phase FROM remote_history_intent WHERE scope=?1 AND op=?2",params![hex(self.scope),op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+  ensure!(&decode::<ArchiveIntent>(&raw,&b3)?==intent,"history pending intent identity differs");ArchivePhase::decode(phase)
+ }
+ /// No automatic physical delete. Caller first builds exact complete live
+ /// inventory and chooses retention or confirmed purge. Off does not prevent GC.
+ /// Durable metadata-only census, NOT a remote listing or identity proof.
+ /// Actual adapter must compare every exact record with complete actual owned
+ /// directory census, current marker and remote IDs/versions before using the
+ /// common HistoryInventory. Any in-flight mutation or directory create
+ /// blocks a complete result; unknown cannot become an empty purge preview.
+ pub(crate) fn archive_metadata_census(&self,proof:&ScopeProof)->Result<(u64,Vec<ArchivedVersion>)>{
+  self.require_owned_root(proof)?;
+  let scope=hex(self.scope);
+  let tx=self.conn.unchecked_transaction()?;
+  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND phase<4)
+    OR EXISTS(SELECT 1 FROM remote_history_purge WHERE scope=?1 AND phase<2)
+    OR EXISTS(SELECT 1 FROM remote_history_directory WHERE scope=?1 AND phase<2)
+    OR EXISTS(SELECT 1 FROM remote_history_recycle_group WHERE scope=?1 AND phase IN(0,3,5))
+    OR EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND phase<2)",params![scope],|r|r.get(0))?;
+  ensure!(!pending,"history unresolved mutation; complete inventory unavailable");
+  // Rows are never physically removed from these metadata tables, so the
+  // selected count of settled transitions cannot regress within this owner.
+  let sequence:u64=tx.query_row("SELECT 1+(SELECT count(*) FROM remote_history_archive WHERE scope=?1)
+    +(SELECT count(*) FROM remote_history_purge WHERE scope=?1 AND phase=2)
+    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND delete_state=2)
+    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND restore_state=2)
+    +(SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND purge_state=2)
+    +(SELECT count(*) FROM remote_history_reactivation_member WHERE scope=?1 AND state=2)",params![scope],|r|r.get(0))?;
+  let versions={
+   let mut stmt=tx.prepare("SELECT a.raw,a.b3 FROM remote_history_archive a WHERE a.scope=?1 AND a.purged=0 AND NOT EXISTS(SELECT 1 FROM remote_history_group_member m JOIN remote_history_recycle_group g ON m.scope=g.scope AND m.op=g.op WHERE m.scope=a.scope AND m.archive_guard=a.archive_guard AND g.phase=1) ORDER BY a.logical_guard,a.unix_ms")?;
+   let rows=stmt.query_map(params![scope],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)))?;
+   let mut versions=Vec::new();for row in rows{let(raw,b3)=row?;versions.push(decode::<ArchivedVersion>(&raw,&b3)?);}
+   versions
+  };
+  tx.commit()?;Ok((sequence,versions))
+ }
+ /// Complete durable records for one actual logical ID only. Used only by
+ /// automatic cap after a confirmed new publication, never clear-all/preview
+ /// claiming the complete workspace. No full-table body/path enumeration.
+ pub(crate) fn archive_logical_metadata_census(&self,proof:&ScopeProof,logical_id:[u8;32])->Result<(u64,Vec<ArchivedVersion>)>{
+  self.require_owned_root(proof)?;ensure!(logical_id!=[0;32],"history logical identity absent");
+  let scope=hex(self.scope);let logical=hex(logical_id);let tx=self.conn.unchecked_transaction()?;
+  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND logical_guard=?2 AND phase<4)
+   OR EXISTS(SELECT 1 FROM remote_history_purge p JOIN remote_history_archive a ON p.scope=a.scope AND p.archive_guard=a.archive_guard WHERE p.scope=?1 AND a.logical_guard=?2 AND p.phase<2)
+   OR EXISTS(SELECT 1 FROM remote_history_recycle_group WHERE scope=?1 AND logical_guard=?2 AND phase IN(0,1,3,5))",params![scope,logical],|r|r.get(0))?;
+  ensure!(!pending,"logical history mutation/group unresolved");
+  let sequence:u64=tx.query_row("SELECT 1+count(*) FROM remote_history_archive WHERE scope=?1 AND logical_guard=?2",params![scope,logical],|r|r.get(0))?;
+  let records={let mut stmt=tx.prepare("SELECT raw,b3 FROM remote_history_archive WHERE scope=?1 AND logical_guard=?2 AND purged=0 ORDER BY unix_ms,archive_guard")?;
+   let rows=stmt.query_map(params![scope,logical],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?)))?;
+   let mut records=Vec::new();for row in rows{let(r,b)=row?;let v:ArchivedVersion=decode(&r,&b)?;ensure!(v.logical_id==logical_id,"logical history record drift");records.push(v);}records};
+  tx.commit()?;Ok((sequence,records))
+ }
+ pub(crate) fn reserve_purge(&mut self,proof:&ScopeProof,cap:&QualifiedPermanentDelete,op:&str,record:&ArchivedVersion)->Result<()>{
+  self.require_owned_root(proof)?;cap.require_scope(self.scope)?;ensure!(op_id(op),"history purge op invalid");
+  let scope=hex(self.scope);let archive=record.archive_relative.to_lowercase();let(raw,b3)=canonical(record)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND logical_guard=?2 AND phase<4)",params![scope,hex(record.logical_id)],|r|r.get(0))?;
+  ensure!(!pending,"history source mutation unknown; retain archive");
+  let grouped:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_group_member m JOIN remote_history_recycle_group g ON m.scope=g.scope AND m.op=g.op WHERE m.scope=?1 AND m.archive_guard=?2 AND g.phase IN(0,1,3,5))",params![scope,archive],|r|r.get(0))?;
+  ensure!(!grouped,"history archive belongs to current recycle group");
+
+  let saved:Option<(Vec<u8>,String)>=tx.query_row("SELECT raw,b3 FROM remote_history_archive WHERE scope=?1 AND archive_guard=?2 AND purged=0",params![scope,archive],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+  ensure!(saved.as_ref().is_some_and(|(a,b)|a==&raw&&b==&b3),"history purge exact record not owned");
+  tx.execute("INSERT INTO remote_history_purge(scope,op,archive_guard,raw,b3,phase) VALUES(?1,?2,?3,?4,?5,0)",params![scope,op,archive,raw,b3])?;tx.commit()?;Ok(())
+ }
+ pub(crate) fn arm_purge(&mut self,proof:&ScopeProof,cap:&QualifiedPermanentDelete,op:&str,record:&ArchivedVersion)->Result<ArmedPermanentPurge>{
+  self.require_owned_root(proof)?;cap.require_scope(self.scope)?;let(raw,b3)=canonical(record)?;
+  ensure!(self.conn.execute("UPDATE remote_history_purge SET phase=1 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND phase=0",params![hex(self.scope),op,raw,b3])?==1,"history purge dispatch CAS refused");Ok(ArmedPermanentPurge{scope:self.scope,owner:self.owner,op:op.to_owned(),record:record.clone()})
+ }
+ pub(crate) fn confirm_permanent_purge(&mut self,proof:&ScopeProof,op:&str,record:&ArchivedVersion,exact_absence_proof:[u8;32])->Result<()>{
+  self.require_owned_root(proof)?;ensure!(exact_absence_proof!=[0;32],"permanent deletion proof missing");
+  let(raw,b3)=canonical(record)?;let scope=hex(self.scope);let archive=record.archive_relative.to_lowercase();
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  ensure!(tx.execute("UPDATE remote_history_purge SET phase=2,final_proof=?5 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND phase=1",params![scope,op,raw,b3,hex(exact_absence_proof)])?==1,"history purge acknowledgement CAS refused");
+  ensure!(tx.execute("UPDATE remote_history_archive SET purged=1 WHERE scope=?1 AND archive_guard=?2 AND raw=?3 AND b3=?4 AND purged=0",params![scope,archive,raw,b3])?==1,"history purge identity drift");
+  tx.commit()?;Ok(())
+ }
+}
+
+/// Generation-1 policy owns all management modules in this state. Missing
+/// policy is not proof of freshness when any durable related evidence exists.
+/// Noncreating: no schema initialisation, no payload observation.
+pub(crate) fn require_no_remote_management_evidence_for_policy_seed(conn:&Connection)->Result<()>{
+ let has_schema:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_versions')",[],|r|r.get(0))?;
+ if has_schema{
+  let module:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module GLOB 'remote_history*' OR module GLOB 'remote_recycle*' OR module GLOB 'remote_delete_delay*')",[],|r|r.get(0))?;
+  ensure!(!module,"existing history/recycle policy evidence; fresh seed refused");
+ }
+ let orphan:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_history*' OR name GLOB 'remote_recycle*' OR name GLOB 'remote_delete_delay*')",[],|r|r.get(0))?;
+ ensure!(!orphan,"existing or orphan management metadata; fresh policy seed refused");Ok(())
+}
