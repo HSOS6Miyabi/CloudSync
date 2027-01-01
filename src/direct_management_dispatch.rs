@@ -2,6 +2,7 @@
  //! owner writer pass can call these after positive runtime admission; no
  //! policy selection, native capability inference or fallback.
  use super::*;
+ #[path="direct_management_new_publication.rs"] mod new_publication;
  use crate::remote_history_journal::{HistoryJournal,GroupHistoryAuthority,OwnedTrashRoute};
  use crate::remote_history_journal::flow::{archive_then_replace_held,ReplacementSourcePlan,VerifiedReplacement};
  use crate::remote_history_journal::recycle_flow::recycle_current_group;
@@ -234,6 +235,7 @@ impl ActiveDirectManagementRoutes{
    let _=pass.active.qualify_recent(&pass.journal,&hstatus,&rstatus)?;
    pass.recover_confirmed_projections(self,writer)?;
    pass.recover_recent_projections(self,writer)?;
+   pass.recover_confirmed_new_projections(self,writer)?;
    pass.delay.require_runtime_management_settled()?;
    Ok(Some(pass))
   }
@@ -295,7 +297,7 @@ impl ActiveDirectManagementRoutes{
     if let Some((authority,cap))=&recent{
      if let Some(result)=self.dispatch_recent_ordinary(direct,writer,authority,cap,p,e,now_ms()?,gap.as_deref_mut())?{return Ok(result)}
     }
-    anyhow::bail!("ordinary creation requires actual first/new identity authority");
+    return self.dispatch_first_new_ordinary(direct,writer,p,e);
    }
    // No unqualified create/reappearance, directory/type change, native or
    // packed fallthrough. Initial narrowly qualified ordinary existing-file

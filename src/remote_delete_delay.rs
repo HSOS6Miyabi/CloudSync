@@ -161,6 +161,11 @@ impl RemoteDeleteDelay{
  /// recovery. Unarmed waiting rows keep their frozen due time; all unknown
  /// armed/confirmed rows, incomplete group/history and legacy schema HOLD.
  /// This never licenses provider dispatch or policy change by itself.
+ pub(crate) fn require_first_new_path(&self,relative:&str)->Result<()>{
+  ensure!(wps365_sdk::model::valid_path(relative)&&!wps365_sdk::model::has_reserved_dot_segment(relative),"new logical path invalid");
+  let exists:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_delete_delay WHERE scope=?1 AND path_guard=?2)",params![h(self.scope),relative.to_lowercase()],|r|r.get(0))?;
+  ensure!(!exists,"prior delayed deletion needs exact terminal/reattachment route");Ok(())
+ }
  pub(crate) fn require_runtime_management_settled(&self)->Result<()>{
   require_remote_management_policy_transition_settled(&self.conn,self.scope,self.owner,true)
  }
