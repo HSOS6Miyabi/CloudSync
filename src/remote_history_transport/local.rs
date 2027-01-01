@@ -63,9 +63,32 @@ fn receipt(file:&File,relative:&str)->Result<HistoryObjectReceipt>{
 /// Typed callers hold actual namespace root/marker leases and qualify both
 /// exact parent ledgers before this helper; no fallback copy or overwrite.
 /// All parent leases remain held over single native rename and readback.
+/// Same actual native move, with a content witness for the operation-owned
+/// generation transition. A native rename/last-handle close may advance NTFS
+/// USN/ChangeTime. Do not declare a stale pre-close version to be the final one.
+/// Pre/post content is streamed into a bounded hash, never another file, and
+/// the destructive no-write/no-delete handle exists only across the rename.
 fn move_exact_leaf(root:&Path,source_rel:&str,target_rel:&str,
  source_parent:Option<&str>,target_parent:&str,expected_id:&str,expected_version:&str,
  expected_bytes:Option<u64>)->Result<(HistoryObjectReceipt,HistoryObjectReceipt)>{
+ let(old,new,_)=move_exact_leaf_verified(root,source_rel,target_rel,source_parent,target_parent,expected_id,expected_version,expected_bytes)?;
+ Ok((old,new))
+}
+fn move_exact_leaf_verified(root:&Path,source_rel:&str,target_rel:&str,
+ source_parent:Option<&str>,target_parent:&str,expected_id:&str,expected_version:&str,
+ expected_bytes:Option<u64>)->Result<(HistoryObjectReceipt,HistoryObjectReceipt,crate::ordinary_file::Identity)>{
+ move_exact_leaf_verified_impl(root,source_rel,target_rel,source_parent,target_parent,expected_id,expected_version,expected_bytes,||Ok(()))
+}
+fn stable_move_metadata(file:&File)->Result<(u64,u64,u32,u64)>{
+ use std::os::windows::fs::MetadataExt;
+ let m=file.metadata()?;
+ // Last-access, ChangeTime and USN may be changed by our read/rename/close.
+ // Creation/write time, attributes and actual extent must be preserved.
+ Ok((m.creation_time(),m.last_write_time(),m.file_attributes(),m.file_size()))
+}
+fn move_exact_leaf_verified_impl(root:&Path,source_rel:&str,target_rel:&str,
+ source_parent:Option<&str>,target_parent:&str,expected_id:&str,expected_version:&str,
+ expected_bytes:Option<u64>,after_native_close:impl FnOnce()->Result<()>)->Result<(HistoryObjectReceipt,HistoryObjectReceipt,crate::ordinary_file::Identity)>{
  ensure!(source_rel.to_lowercase()!=target_rel.to_lowercase(),"native move requires distinct paths");
  let(source,source_parents)=direct_local_path_lease(root,source_rel)?.context("native move source ancestor missing")?;
  let(target,target_parents)=direct_local_path_lease(root,target_rel)?.context("native move target ancestor missing")?;
@@ -73,27 +96,43 @@ fn move_exact_leaf(root:&Path,source_rel:&str,target_rel:&str,
  let tid=crate::model::ordinary_directory_full_identity_handle(target_parents.last().context("native target parent")?)?;
  ensure!(source_parent.is_none_or(|p|p==sid)&&tid==target_parent&&absent(&target)?,
   "native move parent changed or destination occupied");
+ // Read while normally shared, not under the destructive share fence.
+ let mut reader=open_observe(&source)?;
+ let expected=receipt(&reader,source_rel)?;
+ ensure!(expected.object_id==expected_id&&expected.object_version==expected_version&&expected_bytes.is_none_or(|v|expected.stored_bytes==Some(v)),
+  "native move source generation changed");
+ let meta=stable_move_metadata(&reader)?;
+ let size=expected.stored_bytes.context("native move extent missing")?;
+ let content=crate::ordinary_file::copy_checked(&mut reader,&mut std::io::sink(),size)?;
+ ensure!(content.size==size&&receipt(&reader,source_rel)?==expected&&stable_move_metadata(&reader)?==meta,"native move source changed during shared content proof");
+ security::locked_path_matches(&reader,&source)?;
+ drop(reader);
  let file=open_mutation(&source)?;
  let old=receipt(&file,source_rel)?;
- ensure!(old.object_id==expected_id&&old.object_version==expected_version&&expected_bytes.is_none_or(|v|old.stored_bytes==Some(v)),
-  "native move source generation changed");
+ ensure!(old==expected&&stable_move_metadata(&file)?==meta&&absent(&target)?,"native move predecessor changed before dispatch");
  security::locked_path_matches(&file,&source)?;
  security::rename_locked(&file,&target)?;
  security::locked_path_matches(&file,&target)?;
- ensure!(direct_local_file_id(&file)?==old.object_id,"native move physical identity changed");
  let held=receipt(&file,target_rel)?;
+ ensure!(held.object_id==old.object_id&&held.stored_bytes==old.stored_bytes&&stable_move_metadata(&file)?==meta,"native move held physical content metadata changed");
  drop(file);
+ after_native_close()?;
  crate::model::sync_dir(source.parent().context("native source parent path")?)?;
  crate::model::sync_dir(target.parent().context("native destination parent path")?)?;
  ensure!(absent(&source)?,"native move original path not absent");
- let file=open_observe(&target)?;
+ let mut file=open_observe(&target)?;
  let object=receipt(&file,target_rel)?;
+ ensure!(object.object_id==held.object_id&&object.stored_bytes==old.stored_bytes&&stable_move_metadata(&file)?==meta,"native move post-dispatch identity/extent or content metadata changed");
+ let post=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),size)?;
+ ensure!(post==content&&receipt(&file,target_rel)?==object&&stable_move_metadata(&file)?==meta,"native move post-dispatch payload or generation changed");
  security::locked_path_matches(&file,&target)?;
- ensure!(object==held&&object.object_id==old.object_id&&object.stored_bytes==old.stored_bytes,
-  "native move post-dispatch generation or extent changed");
- Ok((old,object))
+ // Resolve the exact final name again under held parent leases. A newly
+ // arrived same-size different native object cannot be adopted.
+ let current=open_observe(&target)?;
+ ensure!(receipt(&current,target_rel)?==object&&absent(&source)?,"native move final namespace/generation changed");
+ security::locked_path_matches(&current,&target)?;
+ Ok((old,object,content))
 }
-
 /// Shared single-file native irreversible disposition. The caller provides
 /// the actual held namespace/parent qualification and an armed exact ticket;
 /// this helper itself cannot authorize deletion and never uses OS recycle,
@@ -330,27 +369,27 @@ impl LocalOwnedTrashTransport{
   let cap=journal.require_owned_trash_root(&self.proof)?;
   ensure!(cap.scope()==self.scope&&cap.owner()==self.owner,"trash journal authority changed");
   let expected_bytes=match member{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
-  let(action,location,old,new)=match plan{
+  let(action,location,old,new,content)=match plan{
    OwnedRecycleLeafPlan::Move{source,target,action}=>{
     let sp=self.parent_for(journal,history,&source)?;
     let tp=self.parent_for(journal,history,&target)?;
-    let(old,new)=move_exact_leaf(&self.root,&source,&target,Some(&sp),&tp,source_id,source_version,expected_bytes)?;
+    let(old,new,content)=move_exact_leaf_verified(&self.root,&source,&target,Some(&sp),&tp,source_id,source_version,expected_bytes)?;
     let loc=if action==HistoryGroupAction::Recycle{
      HistoryGroupLocation::Recycled{locator:target,object_id:new.object_id.clone(),object_version:new.object_version.clone()}
     }else{
      HistoryGroupLocation::Restored{relative:target,object_id:new.object_id.clone(),object_version:new.object_version.clone(),stored_bytes:new.stored_bytes}
     };
-    (action,loc,old,Some(new))
+    (action,loc,old,Some(new),Some(content))
    },
    OwnedRecycleLeafPlan::Purge{source}=>{
     ensure!(source.starts_with(".cloudsync-trash/"),"purge outside owned trash");
     let parent=self.parent_for(journal,history,&source)?;
     let old=delete_exact_leaf(&self.root,&source,&parent,source_id,source_version,expected_bytes)?;
-    (HistoryGroupAction::PurgeRecycle,HistoryGroupLocation::PermanentlyAbsent,old,None)
+    (HistoryGroupAction::PurgeRecycle,HistoryGroupLocation::PermanentlyAbsent,old,None,None)
    }
   };
   let _=self.lease()?;if let Some(h)=history{let _=h.lease()?;}
-  let proof=observation_digest(("owned-trash-leaf-native-v1",self.scope,self.owner,op,ordinal,action,&old,&new,&location))?;
+  let proof=observation_digest(("owned-trash-leaf-native-v1",self.scope,self.owner,op,ordinal,action,&old,&new,&location,content.as_ref().map(|c|(c.size,c.digest.as_str()))))?;
   Ok(HistoryGroupReceipt{action,source_id:source_id.into(),source_version:source_version.into(),location,proof})
  }
  pub(crate) fn dispatch_owned_member(&self,journal:&HistoryJournal,actual_history:Option<&LocalHistoryTransport>,
@@ -793,10 +832,10 @@ impl HistoryTransport for LocalHistoryTransport{
   let _=self.source_path(&intent.original_relative)?;
   let _=self.archive_path(&intent.archive_relative)?;
   let expected_parent=self.verify_archive_parent(journal,&intent.archive_relative)?;
-  let (old,object)=move_exact_leaf(&self.root,&intent.original_relative,&intent.archive_relative,None,
+  let (old,object,content)=move_exact_leaf_verified(&self.root,&intent.original_relative,&intent.archive_relative,None,
    &expected_parent,&intent.old_id,&intent.old_version,intent.stored_bytes)?;
   let _=self.lease()?;
-  let native_move_proof=*blake3::hash(&serde_json::to_vec(&("native-history-move-v1",self.scope,self.owner,ticket.op(),old,&object))?).as_bytes();
+  let native_move_proof=*blake3::hash(&serde_json::to_vec(&("native-history-move-v1",self.scope,self.owner,ticket.op(),old,&object,(content.size,content.digest.as_str())))?).as_bytes();
   Ok(VerifiedNativeArchive{object,native_move_proof})
  }
  fn purge_version(&self,journal:&HistoryJournal,ticket:ArmedPermanentPurge,qualification:&QualifiedPermanentDelete)->Result<[u8;32]>{
@@ -1101,3 +1140,22 @@ fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Resul
 
 #[path="local_probe.rs"]
 pub(crate) mod probe;
+
+#[cfg(test)]
+#[test]
+fn native_move_close_generation_does_not_accept_external_same_length_write()->Result<()>{
+ let d=tempfile::tempdir()?;let root=d.path().canonicalize()?;
+ fs::create_dir(root.join("source"))?;fs::create_dir(root.join("target"))?;
+ fs::write(root.join("source/a"),b"original")?;
+ let src=crate::model::ordinary_directory_full_identity(&root.join("source"))?;
+ let dst=crate::model::ordinary_directory_full_identity(&root.join("target"))?;
+ let file=open_observe(&root.join("source/a"))?;let before=receipt(&file,"source/a")?;drop(file);
+ let result=move_exact_leaf_verified_impl(&root,"source/a","target/a",Some(&src),&dst,&before.object_id,&before.object_version,before.stored_bytes,||{
+  // Synthetic race strictly after native close, same native ID and extent.
+  fs::write(root.join("target/a"),b"external")?;Ok(())
+ });
+ assert!(result.is_err());assert!(!root.join("source/a").exists());
+ assert_eq!(fs::read(root.join("target/a"))?,b"external");
+ let file=open_observe(&root.join("target/a"))?;assert_eq!(receipt(&file,"target/a")?.object_id,before.object_id);
+ Ok(())
+}
