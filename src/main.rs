@@ -965,6 +965,7 @@ fn retirement_ignores_dormant_key_references_but_rejects_active_transforms()->Re
     Ok(())
 }
 fn run()->Result<()>{
+    #[cfg(windows)] cloudsync::own_created_objects()?;
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
     if let Some(raw) = &a.extension_map {

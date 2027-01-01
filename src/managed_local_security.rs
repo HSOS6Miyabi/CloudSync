@@ -29,7 +29,40 @@
   struct Handle(HANDLE);impl Drop for Handle{fn drop(&mut self){unsafe{CloseHandle(self.0)};}}
   struct Local(*mut c_void);impl Drop for Local{fn drop(&mut self){if !self.0.is_null(){unsafe{LocalFree(self.0)};}}}
   struct UserSid{_data:Vec<usize>,sid:PSID}
-  fn user_sid()->Result<UserSid>{unsafe{
+  /// Everything CloudSync creates belongs to the current user. An elevated
+  /// process would otherwise give its ordinary files, temporary files and
+  /// databases to Administrators, and the ownership checks below would then
+  /// refuse CloudSync's own objects. This changes only the default owner of
+  /// this process; existing objects and the checks stay as they are.
+  /// `main` calls it before creating anything; `user_sid` covers library use.
+  pub fn own_created_objects()->Result<()>{
+   static DONE:std::sync::Mutex<bool>=std::sync::Mutex::new(false);
+   let mut done=DONE.lock().unwrap_or_else(|e|e.into_inner());
+   if !*done{set_default_owner()?;*done=true;}
+   Ok(())
+  }
+  fn set_default_owner()->Result<()>{
+   use windows_sys::Win32::Security::{SetTokenInformation,TokenOwner,TOKEN_ADJUST_DEFAULT,TOKEN_OWNER};
+   let user=token_user_sid()?;
+   unsafe{
+    let mut token:HANDLE=null_mut();
+    ensure!(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)!=0,"cannot read process identity");
+    let query=Handle(token);let mut n=0;
+    let mut data=[0usize;32];
+    ensure!(GetTokenInformation(query.0,TokenOwner,data.as_mut_ptr().cast(),std::mem::size_of_val(&data) as u32,&mut n)!=0,"cannot read default owner");
+    let current=(*(data.as_ptr() as *const TOKEN_OWNER)).Owner;
+    if !current.is_null()&&EqualSid(current,user.sid)!=0{return Ok(());}
+    let mut token:HANDLE=null_mut();
+    if OpenProcessToken(GetCurrentProcess(),TOKEN_ADJUST_DEFAULT,&mut token)==0{return Err(std::io::Error::last_os_error()).context("cannot set the owner of new files")}
+    let adjust=Handle(token);let owner=TOKEN_OWNER{Owner:user.sid};
+    if SetTokenInformation(adjust.0,TokenOwner,(&owner as *const TOKEN_OWNER).cast(),size_of::<TOKEN_OWNER>() as u32)==0{
+     return Err(std::io::Error::last_os_error()).context("cannot set the owner of new files")
+    }
+   }
+   Ok(())
+  }
+  fn user_sid()->Result<UserSid>{own_created_objects()?;token_user_sid()}
+  fn token_user_sid()->Result<UserSid>{unsafe{
    let mut token:HANDLE=null_mut();ensure!(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&mut token)!=0,"cannot read process identity");let token=Handle(token);
    let mut n=0;GetTokenInformation(token.0,TokenUser,null_mut(),0,&mut n);ensure!(n>0&&n<=65536,"invalid process SID size");
    let words=(n as usize+size_of::<usize>()-1)/size_of::<usize>();let mut data=vec![0usize;words];
@@ -1657,4 +1690,15 @@
  #[cfg(not(windows))]pub use platform::*;
  pub fn new_path(path:&Path)->Result<PathBuf>{let parent=path.parent().context("managed path parent required")?;ordinary(parent,true)?;let leaf=path.file_name().context("managed path name required")?;let p=parent.canonicalize()?.join(leaf);ensure!(fs::symlink_metadata(&p).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"managed path already exists or inaccessible");local_ntfs(parent)?;Ok(p)}
  pub fn existing_dir(path:&Path)->Result<PathBuf>{ordinary(path,true)?;let path=path.canonicalize()?;local_ntfs(&path)?;Ok(path)}
+#[cfg(all(test,windows))]#[test]fn plain_new_files_belong_to_the_user()->Result<()>{
+ use std::os::windows::fs::OpenOptionsExt;
+ // Hosted runners are elevated: there the default owner is Administrators.
+ own_created_objects()?;
+ let dir=tempfile::tempdir()?;let path=dir.path().join("plain");fs::write(&path,b"x")?;
+ for p in [dir.path(),path.as_path()]{
+  let held=fs::OpenOptions::new().read(true).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS).open(p)?;
+  assert_eq!(fixture_server_owner_matches_user(&held),Some(true),"{}",p.display());
+ }
+ Ok(())
+}
 #[cfg(all(test,windows))]#[test]fn managed_private_ntfs_root_real(){let mut b=[0u8;8];getrandom::fill(&mut b).unwrap();let r=std::env::temp_dir().join(format!("dot-cs-security-fixture-{}-{:x}",std::process::id(),u64::from_le_bytes(b)));fs::create_dir(&r).unwrap();let p=r.join("private");local_ntfs(&r).unwrap();create_private(&p).unwrap();private_dir(&p).unwrap();assert!(!identity(&p,true).unwrap().is_empty());assert!(create_private(&p).is_err());let ordinary=r.join("ordinary");fs::create_dir(&ordinary).unwrap();assert!(private_dir(&ordinary).is_err());println!("MANAGED_PRIVATE_NTFS_PASS root={}",r.display());}

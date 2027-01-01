@@ -274,6 +274,8 @@ impl Workspace {
         Self::open_mode(root, state, true)
     }
     fn open_mode(root: &Path, state: &Path, shared: bool) -> Result<Self> {
+        #[cfg(windows)]
+        crate::managed_local_security::own_created_objects()?;
         let root=root.canonicalize().context("open workspace")?;
         ensure!(root.is_dir(),"workspace must be a directory");
         let (state,internal)=prepare_state_directory(&root,state,!shared)?;

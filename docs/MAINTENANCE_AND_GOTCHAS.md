@@ -126,6 +126,7 @@
 - **根治 `cloud-provider-unavailable` 死锁**：
   - 安装程序交互式重置 `C:\ProgramData\CloudSync` 时，必须备份并按原 canonical 3-ACE 受保护 ACL（`Owner=<SID>`, `SYSTEM`, `Administrators` `FullControl`）恢复 `MachineRegistrationV1\S-*\*.pending`。
   - 当已知根仍注册在 CFAPI 且 `verify_root()` 确认归属自身但 `.pending` 丢失时，通过 `MachineWitness::arm_adopting_verified_owned` 安全补写见证，避免四向死锁。
+- 以管理员身份运行时，系统默认把新建文件的所有者设为 `Administrators`，随后的所有权检查会拒绝 CloudSync 自己的文件。`cloudsync::own_created_objects()` 在进程启动时把默认所有者改为当前用户，临时文件与 SQLite 数据库同样生效。不要放宽所有权检查来接受 `Administrators`，也不要修改已有对象的所有者。
 
 ---
 
