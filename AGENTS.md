@@ -6,6 +6,8 @@
 
 **模型代称消歧**　若当前运行环境为 Gemini / Antigravity，`ASTRA` 指代 `Neon`，`LUNA` 指代 `Helium`。若当前运行环境为 Codex，`Neon` 指代 `ASTRA`，`Helium` 指代 `LUNA`。
 
+**多人协作与增量提交**　开发和冲突语义合并用 Ultra；提交、推送、验收、清理等非开发任务用 Astra low。动态轮转保持 7 个席位有事做；直接在主线工作，不新建分支，每小步编译通过即以 `[skip ci]` 提交推送，不等完整验收。[详细协作规则](docs/MAINTAINER-DETAILED-RULES-ZH.md#多人协作与增量提交)
+
 **并行测试与编译发版**　编译发版与自动化测试并行执行，禁止串行等待测试跑完才开始编译打包、拖慢人工测试交付；若后续测试检出问题，修复后再重新编译发版即可。
 
 **[Rust 第三方依赖预编译](docs/build-verification.md#rust-第三方依赖预编译)**　日常用 `cargo fast`，更换输出目录用 `cargo fast --target-dir <目录>`。可提前运行 `node scripts/prewarm-deps.mjs`，预热排除 WPS SDK 源码。自定义构建和测试用 `cargo cached-build`、`cargo cached-test`。保留工作区 `target` 缓存，要求隔离的任务仍用原生 Cargo 命令和独立目录。正式发布仍用 `--release`。
