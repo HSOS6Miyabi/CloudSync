@@ -1430,7 +1430,7 @@ impl Sync {
                         // No native destructive replacement unless this is
                         // the exact paired prior leaf and local generation.
                         let qualified=previous.zip(old.get(path)).filter(|(base,prior)|
-                            *base==entry&&!prior.folder&&prior.id==item.id&&
+                            *base==entry&&!prior.folder&&
                             prior.parent_id==item.parent_id&&prior.name==item.name&&
                             self.state.baseline.get(path).is_some_and(|persisted|super::native_replace::exact_entry(persisted,base)));
                         let Some((prior_baseline,prior))=qualified else{

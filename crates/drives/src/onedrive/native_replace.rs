@@ -50,6 +50,20 @@ fn matches_remote(drive:&Drive,item:&Item,basis:&Value)->bool{
 pub(super) fn exact_entry(a:&Entry,b:&Entry)->bool{
     a==b&&a.stored_codec==b.stored_codec&&a.stored_size==b.stored_size
 }
+// Different Graph IDs at one logical slot are a real deletion+creation,
+// never an inferred rename. The old exact prior must be absent by ID;
+// Drive::get returns None only on HTTP 404 (403/unknown fail closed).
+fn paired_leaf(prior:&Item,item:&Item)->bool{
+    !prior.folder&&!item.folder&&prior.parent_id==item.parent_id&&prior.name==item.name
+        &&!prior.id.is_empty()&&!item.id.is_empty()&&!prior.etag.is_empty()&&!item.etag.is_empty()
+}
+fn verify_displaced_prior(drive:&Drive,prior:&Item,item:&Item)->Result<()>{
+    ensure!(paired_leaf(prior,item),"OneDrive native replacement paired leaf differs");
+    if prior.id!=item.id{
+        ensure!(drive.get(&prior.id)?.is_none(),"OneDrive prior item still exists; same-name replacement held");
+    }
+    Ok(())
+}
 fn projected_entry(physical:&model::Entry,codec:&str,stored_bytes:u64)->Result<Entry>{
     ensure!(physical.kind=="file"&&physical.valid(),"OneDrive native projection entry invalid");
     Ok(Entry{local_id:padded_key(&physical.file_key)?,folder:false,hash:physical.hash.clone(),size:physical.size,
@@ -73,16 +87,15 @@ impl PendingDownload{
     /// the rest of the sync pass or network work. Positive remote version
     /// is re-observed, and both native objects remain held through commit.
     pub(super) fn hold(&self,state:&State,drive:&Drive)->Result<NativeDownloadProjectionHold>{
-        ensure!(state.native_replacement_scope(drive)?==self.scope,"OneDrive native projection owner changed");
-        let item:Item=serde_json::from_value(self.basis["item"].clone())?;
-        ensure!(matches_remote(drive,&item,&self.basis),"OneDrive native remote basis differs");
-        drive.check_download_version(&item)?;
+        self.verify_remote(state,drive)?;
         self.hold_verified(state,drive)
     }
     fn verify_remote(&self,state:&State,drive:&Drive)->Result<()>{
         ensure!(state.native_replacement_scope(drive)?==self.scope,"OneDrive native projection owner changed");
         let item:Item=serde_json::from_value(self.basis["item"].clone())?;
         ensure!(matches_remote(drive,&item,&self.basis),"OneDrive native remote basis differs");
+        let prior:Item=serde_json::from_value(self.basis["prior_item"].clone())?;
+        verify_displaced_prior(drive,&prior,&item)?;
         drive.check_download_version(&item).map(|_|())
     }
     fn hold_verified(&self,state:&State,drive:&Drive)->Result<NativeDownloadProjectionHold>{
@@ -104,6 +117,10 @@ impl PendingDownload{
     pub(super) fn projected(&self,state:&State,drive:&Drive,readback:&DurableNativeProjection,
         held:&NativeDownloadProjectionHold)->Result<()>{
         let (committed,item)=readback.row(&self.scope,&self.target)?;
+        let prior:Item=serde_json::from_value(self.basis["prior_item"].clone())?;
+        if prior.id!=item.id{
+            ensure!(!readback.contains_remote_id(&prior.id),"OneDrive durable displaced item still present");
+        }
         ensure!(state.native_replacement_scope(drive)?==self.scope&&matches_remote(drive,item,&self.basis)
             &&committed==&self.entry&&committed.stored_codec==self.entry.stored_codec
             &&committed.stored_size==self.entry.stored_size
@@ -140,8 +157,7 @@ pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,o
     let w=&state.workspace;w.require_exclusive_owner()?;
     ensure!(disk.root_path()==w.root.as_path()&&!old.folder&&!item.folder,"OneDrive ordinary replacement scope differs");
     let scope=state.native_replacement_scope(drive)?;
-    ensure!(!prior.folder&&prior.id==item.id&&prior.parent_id==item.parent_id&&prior.name==item.name,
-        "OneDrive native replacement requires the same paired remote leaf");
+    ensure!(paired_leaf(prior,item),"OneDrive native replacement requires the same paired remote leaf");
     let basis=bound_basis(drive,item,prior,old);
     let old_key=legacy_key(&old.local_id)?;
     let old_model=model::Entry{kind:"file".into(),file_key:old_key.clone(),hash:old.hash.clone(),size:old.size,..Default::default()};
@@ -151,6 +167,8 @@ pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,o
         .map_err(|error|if cloudsync_base::upload_source::is_deferred(error.as_ref()){
             anyhow::Error::from(UnpublishedAdmissionDeferred(error))
         }else{error})?;
+    // No stage or durable intent if remote absence is unproved.
+    verify_displaced_prior(drive,prior,item)?;
     let conn=open_owned_workspace_state(w,true)?.context("OneDrive native state missing")?;
     let mut journal=ReplacementJournal::open(conn,&scope)?;
     ensure!(!journal.operation_present(&op,path)?,"OneDrive native download already has durable evidence; reconcile first");
@@ -164,6 +182,9 @@ pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,o
         let mut decoder=LogicalDownloadWriter::new(transforms,recorded_codec,Some(&local_path),path,item.size,&mut sink)?;
         {let mut wire=progress.writer(&mut decoder);drive.download(item,0,item.size,&mut wire)?;}
         let codec=decoder.finish()?;
+        // Different-ID old absence must still be true after the actual
+        // checked new-version stream, before candidate seal/publication.
+        verify_displaced_prior(drive,prior,item)?;
         let LogicalSink{inner,b3,bytes}=sink;drop(inner);
         if let Some(mtime)=(item.modified!=0).then(||super::unix_to_system_time(item.modified)).flatten(){file.set_modified(mtime)?;}
         cloudsync_transfer_io::file::sync(&file)?;
@@ -211,7 +232,7 @@ pub(super) fn recover_published(state:&mut State,drive:&Drive,scope:&str,op:&str
     let prior:Item=serde_json::from_value(basis["prior_item"].clone())?;
     let old:Entry=serde_json::from_value(basis["prior_baseline"].clone())?;
     ensure!(bound_basis(drive,&item,&prior,&old)==basis&&!item.folder&&!prior.folder&&!old.folder
-        &&prior.id==item.id&&prior.parent_id==item.parent_id&&prior.name==item.name,
+        &&paired_leaf(&prior,&item),
         "native recovery paired prior missing or differs");
     let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
     let receipt=record.receipt.context("native recovery receipt missing")?;
@@ -232,11 +253,28 @@ pub(super) fn recover_published(state:&mut State,drive:&Drive,scope:&str,op:&str
     if exact_entry(old_baseline,&pending.entry)&&json!(indexed)==new_value
         &&!snapshot.review_base.contains_key(target){
         // Crash after the SQLite transaction, before acknowledging phase 8.
+        ensure!(prior.id==item.id||!snapshot.items.contains_key(&prior.id),
+            "native recovery displaced item remains in projected snapshot");
     }else{
         ensure!(exact_entry(old_baseline,&old),"native recovery baseline has another generation");
         let paired=snapshot.review_base.get(target).unwrap_or(indexed);
         ensure!(json!(paired)==prior_value&&(json!(indexed)==prior_value||json!(indexed)==new_value),
             "native recovery paired remote revision changed");
+        if prior.id!=item.id{
+            if json!(indexed)==prior_value{
+                ensure!(!snapshot.items.contains_key(&item.id)&&
+                    snapshot.items.get(&prior.id).is_some_and(|v|json!(v)==prior_value),
+                    "native recovery displaced item aliases another indexed path");
+                snapshot.items.remove(&prior.id);
+                if let Some(alias)=snapshot.logical_names.remove(&prior.id){
+                    ensure!(snapshot.logical_names.insert(item.id.clone(),alias).is_none(),
+                        "native recovery logical alias collision");
+                }
+            }else{
+                ensure!(!snapshot.items.contains_key(&prior.id),
+                    "native recovery displaced item still exists at another indexed path");
+            }
+        }
         snapshot.items.insert(item.id.clone(),item.clone());
         snapshot.review_base.remove(target);
         ensure!(snapshot.paths(&drive.root_id)?.get(target).is_some_and(|v|json!(v)==new_value),
@@ -292,6 +330,7 @@ pub(super) fn recover_before_scan(state:&mut State,drive:&Drive,scope:&str)->Res
                 holds.local_keys.insert(key.to_owned());
             }
             holds.local_keys.insert(old.local_id);
+            holds.remote_ids.insert(prior.id);
             holds.remote_ids.insert(item.id);
         }
     }

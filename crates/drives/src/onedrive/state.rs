@@ -33,6 +33,9 @@ pub(super) struct DurableNativeProjection{
 }
 #[cfg(windows)]
 impl DurableNativeProjection{
+    pub(super) fn contains_remote_id(&self,id:&str)->bool{
+        self.paths.values().any(|item|item.id==id)
+    }
     pub(super) fn row(&self,scope:&str,path:&str)->Result<(&Entry,&super::Item)>{
         ensure!(self.scope==scope,"OneDrive durable projection owner differs");
         Ok((self.baseline.get(path).context("OneDrive durable baseline row missing")?,

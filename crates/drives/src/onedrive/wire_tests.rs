@@ -45,6 +45,7 @@ struct Graph {
     nested_resync: bool,
     upload_differences: bool,
     reject_write: bool,
+    deny_metadata_id: Option<String>,
     sparse: bool,
     corrupt_download: bool,
     quota: QuotaMode,
@@ -294,6 +295,9 @@ impl Graph {
                 .unwrap_or_else(|| Status::NOT_FOUND.into_response());
         }
         let id = tail.strip_suffix("/content").unwrap_or(tail);
+        if method==Method::GET&&self.deny_metadata_id.as_deref()==Some(id){
+            return Status::FORBIDDEN.into_response();
+        }
         let Some((item, _)) = self.files.get(id) else {
             return Status::NOT_FOUND.into_response();
         };
@@ -1701,6 +1705,49 @@ fn multipage_delta_pagination_cross_page_hierarchy_and_failed_page_safety() -> R
             "u=3"
         ]
     );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn unchanged_local_same_name_new_remote_id_requires_prior_404_and_projects_exactly()->Result<()>{
+    use cloudsync_base::{managed_local_security as security,model};
+    let f=Fixture::new("business")?;
+    f.remote().put("prior","same.bin",b"last-good");
+    let mut sync=f.open(true)?;sync.sync_once()?;
+    let target=f.root.join("same.bin");
+    let old=fs::File::open(&target)?;
+    let old_id=security::full_file_identity_handle(&old)?;
+    let old_acl=security::acl_fingerprint_handle(&old)?;drop(old);
+    let before=f.remote().downloads;
+    {let mut graph=f.remote();graph.remove("prior");graph.put("next","same.bin",b"next-version");
+        graph.deny_metadata_id=Some("prior".into());}
+    let error=sync.sync_once().expect_err("403 is not confirmed absence");
+    assert!(format!("{error:#}").contains("403"));
+    assert_eq!(f.remote().downloads,before);
+    assert_eq!(fs::read(&target)?,b"last-good");
+    assert_eq!(security::full_file_identity_handle(&fs::File::open(&target)?)?,old_id);
+    f.remote().deny_metadata_id=None;
+    sync.sync_once()?;drop(sync);
+    assert_eq!(fs::read(&target)?,b"next-version");
+    let current=fs::File::open(&target)?;
+    assert_ne!(security::full_file_identity_handle(&current)?,old_id);
+    assert_eq!(security::acl_fingerprint_handle(&current)?,old_acl);drop(current);
+    let retained=fs::read_dir(f.root.join(model::WORK))?.collect::<std::io::Result<Vec<_>>>()?;
+    let archived=retained.iter().filter(|e|e.file_name().to_string_lossy().starts_with("retired-")).collect::<Vec<_>>();
+    assert_eq!(archived.len(),1);
+    assert_eq!(security::full_file_identity_handle(&fs::File::open(archived[0].path())?)?,old_id);
+    assert_eq!(fs::read(archived[0].path())?,b"last-good");
+    let db=rusqlite::Connection::open_with_flags(f.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (phase,raw):(i64,Vec<u8>)=db.query_row("SELECT phase,reserved FROM native_replacement_intent WHERE target='same.bin'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    assert_eq!(phase,8);
+    let reservation:Value=serde_json::from_slice(&raw)?;
+    assert_eq!(reservation["remote"]["prior_item"]["id"],"prior");
+    assert_eq!(reservation["remote"]["item"]["id"],"next");
+    drop(db);
+    f.open(false)?.sync_once()?;
+    assert_eq!(fs::read(&target)?,b"next-version");
+    assert_eq!(f.remote().files.len(),1);
     Ok(())
 }
 
