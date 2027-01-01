@@ -1598,6 +1598,8 @@ mod tests {
     #[test]
     fn legacy_rule_free_wps_options_unchanged_and_controlled_requires_rules() -> Result<()> {
         let mut legacy = StorageConfig {
+            processor_family: crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
             backend: "wps".into(),
             options: BTreeMap::from([
                 ("scope".into(), "folders".into()),

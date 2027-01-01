@@ -954,6 +954,9 @@ impl Registry{
         }
         // Managed Local always had a separate new private directory. Do
         // not adopt an ordinary existing directory, or repair its ACL later.
+        #[cfg(not(windows))]
+        ensure!(mode!="managed-local","Managed Local requires Windows");
+        #[cfg(windows)]
         if mode=="managed-local"{
             ensure!(!cloud&&family==crate::processor_family::ProcessorFamily::CloudSync,"Managed Local requires ordinary CloudSync family");
             let proposed=crate::managed_local_security::new_path(state)?;
@@ -962,8 +965,10 @@ impl Registry{
             crate::managed_local_security::private_dir(&proposed)?;
         }
         let record=self.prepare_registration(profile,&root,state,mode,cloud,family)?;
+        #[cfg(windows)]
         if mode=="managed-local"{crate::managed_local_security::private_dir(&record.state)?;}
         let workspace=crate::model::Workspace::open_fresh_family_workspace(&record.root,&record.state)?;
+        #[cfg(windows)]
         if mode=="managed-local"{crate::managed_local_security::private_dir(&workspace.state)?;}
         let pending=PendingFamilyRegistration{registry:self,record,workspace,_lock:lock};
         pending.fresh_owner()?;
