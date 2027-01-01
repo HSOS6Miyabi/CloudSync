@@ -15,7 +15,7 @@ async function run() {
   fs.mkdirSync(path.join(root, 'public', '.cloudsync-direct'), { recursive: true })
   fs.writeFileSync(path.join(root, 'private'), 'outside')
   const config = path.join(dir, 'storage.json')
-  fs.writeFileSync(config, JSON.stringify({ backend: 'local', options: { root } }))
+  fs.writeFileSync(config, JSON.stringify({ backend: 'local', processor_family: 'cloudsync', options: { root } }))
   const exe = process.argv[2] || 'target/debug/cloudsync' + (process.platform === 'win32' ? '.exe' : '')
   const proc = spawn(
     exe,
@@ -149,6 +149,7 @@ async function run() {
     const profiles = [
       {
         backend: 's3',
+        processor_family: 'cloudsync',
         options: {
           endpoint: base,
           bucket: 'cloudsync',
@@ -160,6 +161,7 @@ async function run() {
       },
       {
         backend: 'webdav',
+        processor_family: 'cloudsync',
         options: { endpoint: base + '/dav/' },
         credentials: { username: 'LAB_USER', password: 'LAB_PASS' },
       },

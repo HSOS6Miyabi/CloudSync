@@ -380,6 +380,7 @@ async function browserCheck(upstream) {
   try {
     const cfg = {
       backend: 's3',
+      processor_family: 'cloudsync',
       options: {
         endpoint: 'http://127.0.0.1:' + proxy.address().port,
         bucket: 'cloudsync',
@@ -523,6 +524,7 @@ async function run() {
   if (['webdav', 'all'].includes(mode)) {
     const dav = await serve('dav', {
       backend: 'webdav',
+      processor_family: 'cloudsync',
       options: { endpoint: upstream.url + '/dav/' },
       credentials: { username: 'LAB_USER', password: 'LAB_PASS' },
     })
@@ -532,6 +534,7 @@ async function run() {
   if (['s3', 'wire', 'all'].includes(mode)) {
     const cfg = {
       backend: 's3',
+      processor_family: 'cloudsync',
       options: {
         endpoint: upstream.url,
         bucket: 'cloudsync',

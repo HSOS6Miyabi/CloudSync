@@ -24,6 +24,8 @@ ARM64 = re.compile(
 LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
 # transfer-io holds the file backend that macOS implements on its own.
 MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|sdk/vendor/")
+# Programs in other languages that no Rust or desktop job builds.
+COMPONENTS = re.compile(r"(mount-helper|sdk/java|sdk/captcha-yolo)/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 VERSION = re.compile(r"^[-+]version *= ", re.M)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")
@@ -70,6 +72,7 @@ def select(files, hunks, full, moved=()):
         "desktop": not full and (everything or any(DESKTOP.match(name) for name in files)
                                  or "Cargo.toml" in files and bool(VERSION.search(hunks("Cargo.toml")))),
         "large_file": large_file,
+        "components": touched(COMPONENTS),
     }
 
 

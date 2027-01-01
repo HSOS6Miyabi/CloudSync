@@ -59,6 +59,7 @@ jobs:
       core: ${{ steps.scope.outputs.core }}
       desktop: ${{ steps.scope.outputs.desktop }}
       large_file: ${{ steps.scope.outputs.large_file }}
+      components: ${{ steps.scope.outputs.components }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,6 +101,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/windows-installer-launch.ps1
+      - name: Check how the Explorer tests select and observe files
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          ./tests/windows-explorer-status-observation-pure.ps1
+          ./tests/windows-explorer-selection-condition-scope.ps1
   scripts:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -193,7 +200,7 @@ jobs:
             'wps-extra' {
               cargo test --locked --workspace --features owned-wps-recycle-fixture --lib --no-run
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run
+              cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --test wps_cloud_files --no-run
             }
             'large-file' { cargo test --locked --workspace --test p5_large_file_streaming_acceptance --no-run }
           }
@@ -288,6 +295,10 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
+      - name: Verify WPS files on demand
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-cloud-files
       - name: Upload 512 MiB to the WPS loopback service without a copy
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
         shell: pwsh
@@ -297,9 +308,14 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite cloud-filter
-        env:
-          CLOUDSYNC_CFAPI_TEST: '1'
-          CLOUDSYNC_EXPLORER_TEST: ${{ runner.arch == 'ARM64' && '1' || '0' }}
+      - name: Register and release sync folders from several threads
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite shell-lifetime
+      - name: Read and write the stored formats with rclone
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite rclone
       - name: Verify Restic Hydration on native Windows Cloud Files
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && needs.tracked-sources.outputs.full == 'true' }}
         shell: pwsh
@@ -394,6 +410,15 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y nginx restic
+      - name: Share files with browsers, WebDAV and S3
+        if: ${{ !cancelled() }}
+        run: |
+          failed=
+          for test in src/serve/blake3.test tests/serve tests/serve_stream tests/serve_ui tests/serve_sync_drive; do
+            echo "== $test"
+            timeout 120 node "$test.cjs" target/release/cloudsync || failed="$failed $test"
+          done
+          [ -z "$failed" ] || { echo "::error::failed:$failed"; exit 1; }
       - name: Serve through nginx and a Unix socket
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: bash tests/nginx-unix.sh
@@ -447,6 +472,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
+          ./tests/windows-resident-worker-package-gate.ps1
   desktop:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
@@ -491,6 +517,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
+          ./tests/windows-resident-worker-package-gate.ps1
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --target ${{ matrix.target }} --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities
@@ -741,6 +768,45 @@ jobs:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
     uses: ./.github/workflows/nightly.yml
+  # Go, Java and Python. The mount helper is part of the installer.
+  components:
+    needs: tracked-sources
+    if: needs.tracked-sources.outputs.components == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mount-helper/go.mod
+          cache: false
+      - name: Test the mount helper
+        working-directory: mount-helper
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./...
+          go test ./...
+      # 17 is the oldest release that the SDK supports.
+      - uses: actions/setup-java@v4
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test the Java SDK
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bash sdk/java/build.sh test
+      - name: Test the captcha recognizer
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/captcha"
+          "$RUNNER_TEMP/captcha/bin/pip" install --quiet -r sdk/captcha-yolo/requirements.txt
+          "$RUNNER_TEMP/captcha/bin/python" sdk/captcha-yolo/tests/test_recognizer.py
   # Uses the portable package, so a failure here does not skip the installer jobs.
   # A signed release still needs this job.
   desktop-behavior:
@@ -754,7 +820,7 @@ jobs:
           - os: windows-11-arm
             arch: arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -810,6 +876,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pwsh -NoProfile -File tests/workspace-retire-idle.ps1 -Cli windows/build/Release/cloudsync.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Windows Server has no Explorer registration, so only the ARM64 image can run these.
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'arm64' }}
+      - uses: ./.github/actions/rust-deps
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'arm64' }}
+        with:
+          key: dev
+      - name: Show the joint icons in Explorer
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'arm64' }}
+        shell: pwsh
+        run: |
+          $env:CLOUDSYNC_DESKTOP_ICON_EXE = (Resolve-Path windows/build/Release/CloudSyncDesktop.exe).Path
+          ./tests/gated-fixtures.ps1 -Suite explorer-joint
       - name: Upload rendered Windows screenshots
         if: ${{ !cancelled() && steps.screenshots.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
@@ -832,7 +911,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, linux-interop, macos-release, desktop, desktop-behavior]
+    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, linux-interop, macos-release, desktop, desktop-behavior, components]
     if: needs.tracked-sources.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
