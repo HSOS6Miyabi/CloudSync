@@ -152,6 +152,12 @@ impl PackReferenceCatalog{
                     r.class=ReferenceClass::Trash{group_id:group_id.into(),was_current:r.class==ReferenceClass::Live};
                 }}
             }
+            ReferenceEdit::UnlistNativeCurrent{id,revision}=>{
+                require_live(&next.refs,id,revision)?;
+                // No new history/trash for native-selected packed files.
+                // Old CS-owned versions remain independently manageable.
+                next.refs.retain(|r|!(r.member.identity.logical_id==id&&r.class==ReferenceClass::Live));
+            }
             ReferenceEdit::PermanentCurrent{id,revision}=>{
                 require_live(&next.refs,id,revision)?;
                 next.refs.retain(|r|!(r.member.identity.logical_id==id&&matches!(r.class,ReferenceClass::Live|ReferenceClass::History)));
@@ -240,6 +246,81 @@ impl ReferenceManifest{
         Self::new(w.manifest,c)
     }
 }
+/// Composed current-file policy, from selected actual owner observation.
+/// Native packing never invokes the provider's whole-object recycle/history.
+/// Existing CS-owned groups/versions keep their origin across route changes.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum PackedCurrentManagement{NativeUnlist,Owned{capture_history:bool,recycle:bool}}
+pub(crate) fn packed_current_management(history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus)->Result<PackedCurrentManagement>{
+    use cloudsync_base::remote_history::HistoryAvailability;
+    use cloudsync_base::remote_recycle::{RecycleRoute,RecycleStrategy,RecycleOpEvidence};
+    ensure!(history.availability!=HistoryAvailability::ResticSnapshots&&recycle.route!=RecycleRoute::ResticQualificationHold,"Restic is not a CloudSync Pack lifecycle");
+    match recycle.selected_strategy{
+        Some(RecycleStrategy::NativeProvider) if matches!(recycle.route,RecycleRoute::NativeRequired|RecycleRoute::NativeDisabled)=>Ok(PackedCurrentManagement::NativeUnlist),
+        Some(RecycleStrategy::MoveToOwnedTrash)=>{
+            ensure!(!history.requested||history.enabled,"requested Pack history not qualified");
+            let enabled=match recycle.route{
+                RecycleRoute::ManagedEnabled if recycle.effective_enabled==Some(true)&&recycle.operations.send==RecycleOpEvidence::Qualified=>true,
+                RecycleRoute::ManagedOff if recycle.effective_enabled==Some(false)=>false,
+                _=>anyhow::bail!("selected owned Pack recycle route is unresolved"),
+            };
+            Ok(PackedCurrentManagement::Owned{capture_history:history.enabled,recycle:enabled})
+        }
+        _=>anyhow::bail!("selected Pack management route is unresolved"),
+    }
+}
+impl ReferenceManifest{
+    /// Plan the complete next sealed generation, including all non-live pack
+    /// descriptors. Use only actual verified prior combined manifest. No
+    /// legacy conversion, no physical write or deletion, no path-derived IDs.
+    /// Existing immutable bytes never need to be regenerated for an edit.
+    pub(crate) fn plan_generation(&self,expected_generation:u64,edit:ReferenceEdit<'_>,new_packs:&[PackInfo])->Result<Self>{
+        self.validate()?;
+        let mut all=self.manifest.packs.clone();
+        let mut supplied=BTreeSet::new();
+        for p in new_packs{
+            ensure!(p.domain==Domain::Data&&supplied.insert(p.id.clone())&&!all.contains_key(&p.id),"new immutable Pack descriptor already exists");
+            validate_pack_descriptor(&self.manifest.binding_id,&p.id,p)?;
+            all.insert(p.id.clone(),p.clone());
+        }
+        // A fresh or replaced member must be in a newly supplied immutable
+        // object, not an arbitrary reference into a prior payload.
+        match &edit{
+            ReferenceEdit::PutNew{new_live}=>{
+                ensure!(new_live.member.identity.logical_revision==1&&supplied.contains(&new_live.member.pack_id),"fresh Pack member needs revision one and new immutable object");
+            }
+            ReferenceEdit::ReplaceLive{new_live,..}|ReferenceEdit::ReactivateCsOwned{new_live,..}=>{
+                ensure!(supplied.contains(&new_live.member.pack_id),"new Pack version needs new immutable object");
+            }
+            _=>ensure!(supplied.is_empty(),"metadata-only Pack edit must not create payload"),
+        }
+        let next=self.reference_catalog.plan(expected_generation,edit,&all)?;
+        let mut manifest=self.manifest.clone();
+        manifest.generation=next.head_generation();
+        manifest.entries=next.refs.iter().filter(|r|r.class==ReferenceClass::Live)
+            .map(|r|(record_key(&r.member.identity.logical_id,Domain::Data),r.member.clone())).collect();
+        let retained:BTreeSet<_>=next.refs.iter().map(|r|r.member.pack_id.as_str()).collect();
+        ensure!(supplied.iter().all(|id|retained.contains(id.as_str())),"unreferenced newly supplied Pack object");
+        all.retain(|id,_|retained.contains(id.as_str()));
+        manifest.packs=all;
+        // Claimed stable IDs in the authenticated reference catalog are the
+        // V2 allocation ledger; preserve any existing tombstones unchanged.
+        // Never manufacture legacy tombstones for a recoverable recycle group.
+        Self::new(manifest,next)
+    }
+    pub(crate) fn plan_current_replace(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,new_live:&MemberReference,new_pack:&PackInfo)->Result<Self>{
+        let keep_old_history=matches!(mode,PackedCurrentManagement::Owned{capture_history:true,..});
+        self.plan_generation(expected_generation,ReferenceEdit::ReplaceLive{id,revision,new_live,keep_old_history},std::slice::from_ref(new_pack))
+    }
+    pub(crate) fn plan_current_delete(&self,mode:PackedCurrentManagement,expected_generation:u64,id:&str,revision:u64,group_id:Option<&str>)->Result<Self>{
+        let edit=match mode{
+            PackedCurrentManagement::NativeUnlist=>{ensure!(group_id.is_none(),"native Packed unlist cannot create recycle group");ReferenceEdit::UnlistNativeCurrent{id,revision}},
+            PackedCurrentManagement::Owned{recycle:true,..}=>ReferenceEdit::RecycleCsOwnedCurrent{id,revision,group_id:group_id.context("qualified new owned group ID absent")?},
+            PackedCurrentManagement::Owned{recycle:false,..}=>{ensure!(group_id.is_none(),"permanent Packed delete cannot create recycle group");ReferenceEdit::PermanentCurrent{id,revision}},
+        };
+        self.plan_generation(expected_generation,edit,&[])
+    }
+}
 pub enum ReferenceEdit<'a>{
     PutNew{new_live:&'a MemberReference},
     /// Policy chooses capture only when history is actually supported in the
@@ -250,6 +331,7 @@ pub enum ReferenceEdit<'a>{
     /// Only CS-owned logical recycle; native trash of provider object containers
     /// cannot be inferred or used for an individual packed member.
     RecycleCsOwnedCurrent{id:&'a str,revision:u64,group_id:&'a str},
+    UnlistNativeCurrent{id:&'a str,revision:u64},
     PermanentCurrent{id:&'a str,revision:u64},
     RestoreCsOwnedGroup{id:&'a str,group_id:&'a str},
     PurgeCsOwnedGroup{id:&'a str,group_id:&'a str},
@@ -362,6 +444,29 @@ mod tests{
     assert!(purged.plan(3,ReferenceEdit::PutNew{new_live:&distinct},&all).is_ok());
     let native_skip=c.plan(1,ReferenceEdit::ReplaceLive{id:&logical,revision:2,new_live:&fresh,keep_old_history:false},&all)?;
     assert_eq!(native_skip.references(),&[hist.clone(),fresh]);
+    Ok(())
+ }
+ #[test]
+ fn combined_generation_keeps_physical_closure_and_native_does_not_create_group()->Result<()>{
+    let old=pack("old pack");let new=pack("new pack");let hist=member(&old,"old",1,0,ReferenceClass::History);
+    let live=member(&old,"live",2,4,ReferenceClass::Live);let successor=member(&new,"successor",3,0,ReferenceClass::Live);
+    let h=head(1,Some(&old),Some(&live.member));let refs=PackReferenceCatalog::from_complete_observation(ident("root"),1,1,vec![hist.clone(),live.clone()],BTreeSet::from([ident("logical")]),&h.packs,true)?;
+    let combined=ReferenceManifest::new(h,refs)?;let id=ident("logical");let group=ident("group");
+    let native=combined.plan_current_delete(PackedCurrentManagement::NativeUnlist,1,&id,2,None)?;
+    assert_eq!(native.catalog().references(),&[hist.clone()]);assert_eq!(native.manifest().packs.len(),1);assert!(native.manifest().entries.is_empty());
+    assert!(combined.plan_current_delete(PackedCurrentManagement::NativeUnlist,1,&id,2,Some(&group)).is_err());
+    let owned=PackedCurrentManagement::Owned{capture_history:true,recycle:true};
+    let deleted=combined.plan_current_delete(owned,1,&id,2,Some(&group))?;
+    assert_eq!(deleted.manifest().packs,combined.manifest().packs);assert!(deleted.manifest().entries.is_empty());
+    let restored=deleted.plan_generation(2,ReferenceEdit::RestoreCsOwnedGroup{id:&id,group_id:&group},&[])?;
+    assert_eq!(restored.catalog().references(),combined.catalog().references());assert_eq!(restored.manifest().packs,combined.manifest().packs);
+    let reactivated=deleted.plan_generation(2,ReferenceEdit::ReactivateCsOwned{id:&id,group_id:&group,new_live:&successor},std::slice::from_ref(&new))?;
+    assert_eq!(reactivated.manifest().packs.len(),2);assert_eq!(reactivated.manifest().entries.len(),1);
+    let replaced=combined.plan_current_replace(owned,1,&id,2,&successor,&new)?;
+    assert_eq!(replaced.manifest().packs.len(),2);assert_eq!(replaced.catalog().references().iter().filter(|r|r.class==ReferenceClass::History).count(),2);
+    let purged=deleted.plan_generation(2,ReferenceEdit::PurgeCsOwnedGroup{id:&id,group_id:&group},&[])?;
+    assert!(purged.manifest().packs.is_empty());assert!(purged.catalog().claimed_logical_ids().contains(&id));
+    assert!(combined.plan_generation(1,ReferenceEdit::RecycleCsOwnedCurrent{id:&id,revision:2,group_id:&group},std::slice::from_ref(&new)).is_err());
     Ok(())
  }
  #[test]
