@@ -5411,18 +5411,25 @@ impl WpsSync {
         let confirmed:Option<(i64,i64,i64,String,u64)>=self.db.query_row("SELECT group_id,confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NOT NULL",[&r.id],|v|Ok((v.get(0)?,v.get(1)?,v.get(2)?,v.get(3)?,v.get(4)?))).optional()?;
         ensure!(confirmed.as_ref().is_some_and(|(g,id,v,h,n)|*g==base.group_id&&*id==base.remote_id&&*v<=base.fver&&h==&r.hash&&*n==r.size),"upload revision identity changed");
         let (parent,name)=split_parent(path);let (stem,suffix)=split_extension(name);let segment=format!("{stem} (conflict copy upload {}){suffix}",r.id);let segment=if segment.encode_utf16().count()>240{format!("conflict copy upload {}.revision",r.id)}else{segment};let copy=if parent.is_empty(){format!(".cloudsync-retained/{segment}")}else{format!(".cloudsync-retained/{parent}/{segment}")};ensure!(model::valid_path(&copy),"cannot name retained upload revision");
-        self.retained_upload_root()?;let dest=self.w.path(&copy)?;let dir=dest.parent().context("retained upload parent")?;fs::create_dir_all(dir)?;let dest=self.w.path(&copy)?;
-        if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
-        ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");
+        let dest=self.w.path(&copy)?;
         // Metadata-only uploads never had a durable payload copy. Existing
         // download/replacement callers expect the original path and identity
-        // to remain until their own atomic publication. Moving that source here
-        // breaks that contract; never create an extra whole-file backup instead.
-        // A qualified existing visible conflict copy was already accepted above.
+        // to remain until their own atomic publication. Never create an
+        // additional backup, or even a new empty retained directory on HOLD.
         if metadata_only_upload_revision(&self.db,&r.id)?{
+            if dest.exists(){
+                // Existing retained bytes still require the actual registered
+                // private root and exact original digest; a name is not proof.
+                self.retained_upload_root()?;
+                let current=self.w.inspect(&copy,None,true)?;
+                ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())
+            }
             return Err(anyhow!("Prior metadata-only upload must be preserved by a qualified atomic conflict move before replacement; HOLD without overwriting local source")
                 .context(OwnUploadKept{path:path.into()}));
         }
+        self.retained_upload_root()?;let dir=dest.parent().context("retained upload parent")?;fs::create_dir_all(dir)?;let dest=self.w.path(&copy)?;
+        if dest.exists(){let current=self.w.inspect(&copy,None,true)?;ensure!(current.kind=="file"&&current.hash==r.hash&&current.size==r.size,"upload conflict destination occupied");return Ok(())}
+        ensure!(!remote.contains_key(&copy),"upload conflict destination exists remotely; retain history");
         let mut t=tempfile::NamedTempFile::new_in(dest.parent().context("retained upload parent")?)?;
         self.read_upload_revision(r,&mut t)?;
         t.as_file().sync_all()?;
@@ -5789,8 +5796,30 @@ impl WpsSync {
             &&observed.parent_id==Some(node.parent_id)&&observed.name.as_deref()==Some(node.remote_name.as_str())
             &&observed.size==Some(node.size)&&observed.kind.as_deref()==Some("file")&&observed.deleted==Some(false)
             &&observed.mtime==Some(node.mtime)
-            &&observed.sha1.as_deref().unwrap_or("").eq_ignore_ascii_case(&node.fsha),
+            &&(observed.sha1.as_deref().unwrap_or("").eq_ignore_ascii_case(&node.fsha)
+                ||(node.fsha.is_empty()&&observed.sha1.as_deref().is_some_and(|sha|sha.len()==40&&sha.bytes().all(|c|c.is_ascii_hexdigit())))),
             "replacement exact remote revision differs from selected listing");
+        // A missing listing checksum is not a contradictory checksum. A
+        // positively qualified exact metadata revision can supply it; retain
+        // that proof for the native reservation, actual wire check and baseline.
+        let mut qualified_node=node.clone();
+        if node.fsha.is_empty(){
+            if let Some(sha)=observed.sha1.as_deref().filter(|sha|!sha.is_empty()){
+                qualified_node.fsha=sha.to_ascii_lowercase();
+                // An omission alone can make the planner schedule a download
+                // of an unchanged file. No remote body or native replacement
+                // is needed when actual metadata independently confirms the
+                // prior stored digest and the exact local inode remains.
+                if prior_parsed.as_ref().is_some_and(|base|matches_base_remote(base,&qualified_node)
+                    &&base.parent_id==node.parent_id&&base.remote_name==node.remote_name
+                    &&base.local_matches(expected)&&!expected.file_key.is_empty()&&base.local_file_key==expected.file_key){
+                    self.ensure_local_unchanged(path,Some(expected))?;
+                    self.w.verify()?;self.client.check_bound_sync_session()?;
+                    return Ok(());
+                }
+            }
+        }
+        let node=&qualified_node;
         let basis=serde_json::json!({"backend":"wps","group":node.group_id,"parent":node.parent_id,"id":node.id,
             "version":node.fver,"stored_size":node.size,"stored_sha1":node.fsha,"name":node.remote_name,
             "mtime":node.mtime,"prior":prior,"transform":transform});

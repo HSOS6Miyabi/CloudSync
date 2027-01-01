@@ -4293,7 +4293,13 @@ fn wps_missing_checksum_verifies_bytes_and_restart_keeps_receipt(){
         return;
     }
     sync_ok(&h,&mut sync);
-    assert!(h.server.blob_downloads().len()>before,"listing without checksum needs full read-back");
+    let blobs=h.server.blob_downloads();
+    assert!(blobs.len()>before,"listing without checksum needs full read-back");
+    #[cfg(windows)]{
+        let receipt_id=h.server.child(ROOT_ID,"receipt-fixture.txt").unwrap().id;
+        assert!(blobs[before..].iter().all(|id|*id==receipt_id),
+            "unchanged sibling with exact metadata checksum must not be downloaded or replaced");
+    }
     let receipt=baseline_rows(&h.state)[path]["upload_revision"].clone();
     let id=receipt["id"].as_str().expect("confirmed receipt");
     #[cfg(feature="owned-wps-loopback-fixture")]
@@ -4748,17 +4754,27 @@ fn owned_loopback_late_checksum_must_match_verified_upload_before_local_edit() {
         }
         h.write_local(path, b"modified");
         let mut reopened = h.open_upload();
-        sync_ok(&h, &mut reopened);
+        if changed {
+            // The original uploaded bytes exist in neither the modified
+            // local file nor the contrary remote revision. With metadata-only
+            // retention there is no payload to reconstruct. Preserve both
+            // current objects and allow an independent sibling to progress.
+            h.write_local("Root/healthy-sibling.bin",b"healthy sibling");
+            let e=reopened.sync(false).expect_err("missing original payload requires per-file HOLD");
+            assert!(format!("{e:#}").contains("Prior metadata-only upload must be preserved"));
+        } else { sync_ok(&h,&mut reopened); }
         let tree = local_files(&h.root);
         let copies: Vec<_> = tree.iter()
             .filter(|(p, _)| p.starts_with("Root/late-sha (conflict copy "))
             .collect();
         if changed {
-            assert_eq!(h.server.commits().len(), 1);
-            assert_eq!(h.server.node(id).unwrap().content, b"contrary");
-            assert_eq!(h.read_local(path), b"contrary");
-            assert_eq!(copies.len(), 1);
-            assert_eq!(copies[0].1, b"modified");
+            let commits=h.server.commits();assert_eq!(commits.len(),2);
+            assert_eq!(commits[0].id,id);assert_eq!(commits[1].name,"healthy-sibling.bin");
+            assert_eq!(h.server.node(id).unwrap().content,b"contrary");
+            assert_eq!(h.read_local(path),b"modified");
+            assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/healthy-sibling.bin").map(Vec::as_slice),Some(&b"healthy sibling"[..]));
+            assert!(copies.is_empty(),"no phantom or copied missing original");
+            assert!(!h.root.join(".cloudsync-retained").exists(),"HOLD must not create empty retained storage");
         } else {
             assert!(copies.is_empty(), "a late matching digest is not a remote edit");
             sync_ok(&h, &mut reopened);
@@ -6117,14 +6133,44 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
         raw
     };
     let old=pending();
+    let durable=||{
+        let db=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.query_row("SELECT phase,source,outcome,projection FROM transfer_intent WHERE op=?1",[&old.0],
+            |r|Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Vec<u8>>(2)?,r.get::<_,Option<String>>(3)?))).unwrap()
+    };
+    let (phase,source,outcome,projection)=durable();
+    let source:Value=serde_json::from_slice(&source).unwrap();
+    let outcome:Value=serde_json::from_slice(&outcome).unwrap();
+    assert_eq!(phase,2,"actual durable positive response, not unknown");
+    assert!(projection.is_none());
+    assert_eq!(source["revision"]["id"],old.0);assert_eq!(source["revision"]["hash"],hash);
+    assert_eq!(source["revision"]["size"],data.len() as u64);
+    assert_eq!(source["sha1"],digest);
+    assert!(source["prior_baseline_b3"].is_null());
+    let admitted=cloudsync_transfer_io::source::StableSource::open(&h.root.join(path)).unwrap();
+    assert_eq!(source["native_generation"].as_str(),Some(admitted.generation_fingerprint().unwrap().as_str()));
+    assert_eq!(source["file_key"].as_str(),Some(admitted.legacy_file_key()));
+    drop(admitted);
+    assert_eq!(outcome["kind"],"positive-response");
+    assert_eq!(outcome["file_id"],actual.id);assert_eq!(outcome["version"],actual.fver);
+    assert_eq!(outcome["stored_sha1"],digest);assert_eq!(outcome["codec"],"plain");
     assert_eq!((old.1,old.2,old.3.as_str(),old.4,old.5),(GROUP_ID,ROOT_ID,name,0,0));
     assert_eq!((old.8,old.9),(None,None));
     assert_eq!(old.6,hash);assert_eq!(old.7,data.len() as u64);
     assert!(old.0.len()==32&&old.0.bytes().all(|v|v.is_ascii_hexdigit()));
     assert_upload_recorded(&h.state,&old.0,&data);
     drop(sync);
-    // The old candidate becomes readable again, but this is only current
-    // same-ID content evidence; it does not settle the lost verification.
+    // Restart while the independent readback still fails: no projection,
+    // no retry upload, and no inferred remote adoption.
+    let mut still_pending=open_fixed_owned_deletion_fixture(&h);
+    assert!(still_pending.sync(false).is_err());
+    drop(still_pending);
+    assert_eq!(pending(),old);assert_eq!(durable().0,2);
+    assert!(!baseline_rows(&h.state).contains_key(path));
+    assert_eq!(h.server.commits().len(),prior_commits+1);
+    assert_eq!(h.server.commit_bodies().len(),prior_bodies+1);
+    assert_eq!(h.server.blob_downloads().len(),prior_blobs);
+    // Only now the original positive commit is independently readable again.
     state_lock(&h.server.state).receipt_interrupted_fault=false;
     let observer=WpsClient::from_owned_loopback_fixture(&h.server.fixture_listener).unwrap();
     let m=observer.observe_commit_metadata_exact(GROUP_ID,actual.id).unwrap();
@@ -6138,13 +6184,21 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     assert_eq!(&h.server.blob_downloads()[prior_blobs..],&[actual.id]);
     assert_eq!(observer.observe_commit_metadata_exact(GROUP_ID,actual.id).unwrap(),m);
     drop(downloaded);drop(observer);
+    let verified_before=h.server.blob_downloads().len();
     let mut restarted=open_fixed_owned_deletion_fixture(&h);
-    assert!(restarted.sync(false).is_err(),"unsettled committed upload must not auto-adopt or replay");
+    sync_ok(&h,&mut restarted);
+    let verified_blobs=h.server.blob_downloads();
+    assert!(verified_blobs.len()>verified_before,"restart must independently read actual committed bytes");
+    assert!(verified_blobs[verified_before..].iter().all(|id|*id==actual.id));
     assert_eq!(h.server.commits().len(),prior_commits+1);
     assert_eq!(h.server.commit_bodies().len(),prior_bodies+1);
     assert_eq!(h.server.delete_requests().len(),prior_deletes);
-    assert_eq!(pending(),old);
-    assert!(!baseline_rows(&h.state).contains_key(path));
+    let after=pending();assert_eq!((&after.0,after.1,after.2,&after.3,after.4,after.5,&after.6,after.7),
+        (&old.0,old.1,old.2,&old.3,old.4,old.5,&old.6,old.7));
+    assert_eq!((after.8,after.9),(Some(actual.id),Some(actual.fver)));
+    assert_eq!(baseline_rows(&h.state)[path]["upload_revision"]["id"],old.0);
+    let (phase,_,_,projection)=durable();assert_eq!(phase,5);
+    assert!(projection.is_some_and(|s|s.len()==64));
     assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,&data);
     let final_node=h.server.node(actual.id).unwrap();
     assert_eq!((final_node.id,final_node.fver,final_node.content),(node.id,node.fver,node.content));
