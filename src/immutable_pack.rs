@@ -430,15 +430,30 @@ pub fn rebuild_index(store:&impl PackStore,p:&PackInfo,codec:&impl RecordCodec)-
  let mut end=0;let mut seen=BTreeSet::new();let mut previous=None;for e in &mut f.entries{if previous.as_ref()!=Some(&e.identity.directory_id){ensure!(seen.insert(e.identity.directory_id.clone()),"noncontiguous authenticated directory group");previous=Some(e.identity.directory_id.clone());}ensure!(e.identity.domain==p.domain&&p.class.matches(&e.identity,&e.placement)&&e.offset==end&&e.stored_len>0&&e.stored_len<=MAX_RECORD as u64+MIB as u64&&e.pack_id.is_empty()&&opaque(&e.identity.logical_id)&&opaque(&e.identity.source_version)&&opaque(&e.stored_digest)&&e.identity.logical_revision>0&&e.identity.plain_len<=MAX_RECORD as u64&&(p.domain!=Domain::Preview||e.identity.encrypted),"invalid footer entry");end=end.checked_add(e.stored_len).context("offset overflow")?;ensure!(end<=start,"footer record beyond payload");e.pack_id=p.id.clone();}
  ensure!(end==start,"footer does not describe complete payload");Ok(f.entries)
 }
+/// Shared exact immutable storage descriptor; no I/O or authority.
+fn validate_pack_descriptor(binding:&str,id:&str,p:&PackInfo)->Result<()>{
+ ensure!(id==p.id&&opaque(id)&&p.class.binding_id==binding&&p.class.domain==p.domain&&opaque(&p.class.parent_id)&&p.class.directory_id.as_ref().is_none_or(|d|opaque(d))&&p.payload_len>0&&p.payload_len<p.len&&p.len<=32*MIB as u64&&(p.domain!=Domain::Preview||p.class.encrypted)&&if p.class.encrypted{p.class.key_version.is_some_and(|v|v!=0)}else{p.class.key_version.is_none()},"invalid pack descriptor binding");Ok(())
+}
+/// Shared logical record binding and physical range. Historical/trash
+/// references preserve the original authenticated entry even after its
+/// visible directory path/owner changes; they do not forge a new record.
+fn validate_record_descriptor(binding:&str,key:&str,e:&Entry,p:&PackInfo)->Result<()>{
+ ensure!(key==record_key(&e.identity.logical_id,e.identity.domain)&&e.identity.binding_id==binding&&opaque(&e.identity.logical_id)&&opaque(&e.identity.source_version)&&opaque(&e.identity.directory_id)&&opaque(&e.placement.parent_id)&&e.identity.logical_revision>0,"invalid logical record binding");
+ ensure!(p.id==e.pack_id&&p.class.matches(&e.identity,&e.placement)&&e.stored_len>0&&e.stored_len<=MAX_RECORD as u64+MIB as u64&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len),"invalid logical record range");
+ Ok(())
+}
+#[path="pack_reference_lifecycle.rs"]
+pub mod reference_lifecycle;
+
 /// Structural validation before using an authenticated manifest. This never grants access.
 pub(crate) fn validate_manifest(m:&Manifest)->Result<()>{
  ensure!(opaque(&m.binding_id),"invalid manifest binding");
- for (id,p) in &m.packs{ensure!(id==&p.id&&opaque(id)&&p.class.binding_id==m.binding_id&&p.class.domain==p.domain&&opaque(&p.class.parent_id)&&p.class.directory_id.as_ref().is_none_or(|d|opaque(d))&&p.payload_len>0&&p.payload_len<p.len&&p.len<=32*MIB as u64&&(p.domain!=Domain::Preview||p.class.encrypted)&&if p.class.encrypted{p.class.key_version.is_some_and(|v|v!=0)}else{p.class.key_version.is_none()},"invalid pack descriptor binding");}
+ for (id,p) in &m.packs{validate_pack_descriptor(&m.binding_id,id,p)?;}
  let mut ranges:BTreeMap<String,Vec<(u64,u64)>>=BTreeMap::new();
  for (key,e) in &m.entries{
-  ensure!(key==&record_key(&e.identity.logical_id,e.identity.domain)&&!m.tombstones.contains_key(key)&&e.identity.binding_id==m.binding_id&&opaque(&e.identity.logical_id)&&opaque(&e.identity.source_version)&&opaque(&e.identity.directory_id)&&opaque(&e.placement.parent_id)&&e.identity.logical_revision>0,"invalid logical record binding");
+  ensure!(!m.tombstones.contains_key(key),"invalid logical record binding");
   let p=m.packs.get(&e.pack_id).context("missing record pack")?;
-  ensure!(p.class.matches(&e.identity,&e.placement)&&e.stored_len>0&&e.stored_len<=MAX_RECORD as u64+MIB as u64&&e.offset.checked_add(e.stored_len).is_some_and(|end|end<=p.payload_len),"invalid logical record range");
+  validate_record_descriptor(&m.binding_id,key,e,p)?;
   ranges.entry(e.pack_id.clone()).or_default().push((e.offset,e.stored_len));
  }
  for (key,t) in &m.tombstones{let Some((domain,id))=key.split_once(':')else{anyhow::bail!("invalid tombstone")};ensure!(matches!(domain,"data"|"preview")&&opaque(id)&&opaque(&t.source_version)&&t.logical_revision>0,"invalid tombstone identity");}

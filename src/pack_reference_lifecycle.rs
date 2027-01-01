@@ -1,0 +1,333 @@
+//! Logical ownership of immutable Data Pack members across live/history/trash.
+//! Pure authenticated-catalog planning only: no payload IO, recompression,
+//! encryption, rewriting, physical deletion or storage capability inference.
+//! Adapters must atomically publish the actual combined catalog/head and bind
+//! a durable group transaction before using any result.
+use super::{Entry,PackInfo,Manifest,Domain,record_key,validate_pack_descriptor,validate_record_descriptor};
+use anyhow::{ensure,Context,Result};
+use serde::{Deserialize,Serialize};
+use std::collections::{BTreeMap,BTreeSet};
+const MAX_REFERENCES:usize=1_000_000;
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="class",rename_all="snake_case",deny_unknown_fields)]
+pub enum ReferenceClass{
+    Live,
+    History,
+    Trash{group_id:String,was_current:bool},
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberReference{
+    /// Logical path is catalog metadata, not the authenticated packed record's
+    /// original anchor/placement. Never replace identity.directory_id on move.
+    pub relative:String,
+    pub member:Entry,
+    pub class:ReferenceClass,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct PackReferenceCatalog{
+    binding:String,
+    generation:u64,
+    head_generation:u64,
+    refs:Vec<MemberReference>,
+    // Authenticated allocation ledger retains IDs after logical permanent
+    // purge; a path-derived ID cannot be reused as a newly created file.
+    claimed_ids:BTreeSet<String>,
+}
+fn opaque_exact(s:&str)->bool{
+    s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+}
+impl PackReferenceCatalog{
+    /// Caller proves exact authenticated current owner, complete metadata
+    /// inventory, and retained-head/inflight state. Missing/unavailable is not
+    /// a qualified empty catalog. No persisted old wire schema is invented.
+    pub fn from_complete_observation(binding:String,generation:u64,head_generation:u64,
+        mut refs:Vec<MemberReference>,claimed_ids:BTreeSet<String>,
+        all:&BTreeMap<String,PackInfo>,complete:bool)->Result<Self>{
+        ensure!(complete&&opaque_exact(&binding)&&generation>0&&head_generation>0&&refs.len()<=MAX_REFERENCES,
+            "pack lifecycle catalog incomplete");
+        refs.sort_by(|a,b|(&a.member.identity.logical_id,a.member.identity.logical_revision)
+            .cmp(&(&b.member.identity.logical_id,b.member.identity.logical_revision)));
+        let out=Self{binding,generation,head_generation,refs,claimed_ids};
+        out.validate(all)?;Ok(out)
+    }
+    fn validate(&self,all:&BTreeMap<String,PackInfo>)->Result<()> {
+        ensure!(self.refs.len()<=MAX_REFERENCES&&self.claimed_ids.len()<=MAX_REFERENCES&&
+            self.claimed_ids.iter().all(|id|opaque_exact(id))&&self.generation>0&&self.head_generation>0,
+            "pack lifecycle catalog bound");
+        let mut versions=BTreeSet::new();
+        let mut live=BTreeSet::new();
+        let mut paths=BTreeSet::new();
+        let mut groups:BTreeMap<&str,(&str,u64)>=BTreeMap::new();
+        let mut spans=BTreeMap::new();
+        for r in &self.refs{
+            let e=&r.member;let i=&e.identity;
+            ensure!(crate::model::valid_path(&r.relative)&&!crate::model::has_reserved_dot_segment(&r.relative)&&i.domain==Domain::Data&&
+                opaque_exact(&i.logical_id)&&self.claimed_ids.contains(&i.logical_id)&&opaque_exact(&i.source_version)&&opaque_exact(&e.pack_id)&&
+                opaque_exact(&e.stored_digest)&&opaque_exact(&i.plain_digest)&&i.plain_len<=super::MAX_RECORD as u64&&versions.insert((&i.logical_id,i.logical_revision)),
+                "invalid/duplicate lifecycle member identity");
+            let p=all.get(&e.pack_id).context("lifecycle referenced pack missing")?;
+            validate_pack_descriptor(&self.binding,&e.pack_id,p)?;
+            validate_record_descriptor(&self.binding,&record_key(&i.logical_id,i.domain),e,p)?;
+            match &r.class{
+                ReferenceClass::Live=>{
+                    ensure!(live.insert(i.logical_id.as_str())&&paths.insert(r.relative.to_lowercase()),"conflicting live member path/logical ID");
+                }
+                ReferenceClass::History=>{},
+                ReferenceClass::Trash{group_id,was_current}=>{
+                    ensure!(opaque_exact(group_id),"invalid recycle group identity");
+                    let g=groups.entry(group_id).or_insert((i.logical_id.as_str(),0));
+                    ensure!(g.0==i.logical_id,"recycle group spans logical files");
+                    if *was_current{g.1+=1;}
+                    ensure!(g.1<=1,"recycle group has multiple current members");
+                }
+            }
+            add_span(&mut spans,e)?;
+        }
+        ensure!(groups.values().all(|(_,current)|*current==1),"recycle group has no current member");
+        verify_spans(&spans)?;
+        Ok(())
+    }
+    pub fn generation(&self)->u64{self.generation}
+    pub fn head_generation(&self)->u64{self.head_generation}
+    pub fn references(&self)->&[MemberReference]{&self.refs}
+    pub fn claimed_logical_ids(&self)->&BTreeSet<String>{&self.claimed_ids}
+    pub fn select<'a>(&'a self,id:&str,revision:u64,all:&'a BTreeMap<String,PackInfo>)
+        ->Result<(&'a MemberReference,&'a PackInfo)>{
+        let r=self.refs.iter().find(|r|r.member.identity.logical_id==id&&r.member.identity.logical_revision==revision)
+            .context("no lifecycle member")?;
+        let p=all.get(&r.member.pack_id).context("retained pack missing")?;
+        validate_pack_descriptor(&self.binding,&r.member.pack_id,p)?;
+        validate_record_descriptor(&self.binding,&record_key(id,Domain::Data),&r.member,p)?;
+        Ok((r,p))
+    }
+    /// Verify combined publication: the current authenticated data Manifest
+    /// and this logical catalog must name exactly the same live Entries.
+    /// Preview entries use their own independent lifecycle and remain pins.
+    pub fn verify_current_head(&self,current:&Manifest)->Result<()>{
+        super::validate_manifest(current)?;
+        ensure!(current.binding_id==self.binding&&current.generation==self.head_generation,
+            "pack lifecycle published head differs");
+        let expected:BTreeMap<_,_>=self.refs.iter().filter(|r|r.class==ReferenceClass::Live)
+            .map(|r|(record_key(&r.member.identity.logical_id,Domain::Data),&r.member)).collect();
+        let actual:BTreeMap<_,_>=current.entries.iter().filter(|(_,e)|e.identity.domain==Domain::Data)
+            .map(|(k,e)|(k.clone(),e)).collect();
+        ensure!(expected==actual,"pack lifecycle live projection differs");
+        Ok(())
+    }
+    /// This pure next-generation plan is not a mutation permit; the caller
+    /// must own actual group receipt/authorization and one exact catalog CAS.
+    pub fn plan(&self,expected_generation:u64,edit:ReferenceEdit<'_>,all:&BTreeMap<String,PackInfo>)->Result<Self>{
+        ensure!(expected_generation==self.generation,"stale pack reference generation");
+        self.validate(all)?;
+        let mut next=self.clone();
+        match edit{
+            ReferenceEdit::PutNew{new_live}=>{
+                ensure!(new_live.class==ReferenceClass::Live&&
+                    !next.claimed_ids.contains(&new_live.member.identity.logical_id),
+                    "new pack file requires an unclaimed stable logical identity");
+                next.claimed_ids.insert(new_live.member.identity.logical_id.clone());
+                next.refs.push(new_live.clone());
+            }
+            ReferenceEdit::ReplaceLive{id,revision,new_live,keep_old_history}=>{
+                require_live(&next.refs,id,revision)?;
+                let old=next.refs.iter().position(|r|r.class==ReferenceClass::Live&&r.member.identity.logical_id==id).unwrap();
+                ensure!(new_live.class==ReferenceClass::Live&&new_live.member.identity.logical_id==id&&
+                    new_live.relative==next.refs[old].relative&&new_live.member.identity.logical_revision>
+                    next.refs.iter().filter(|r|r.member.identity.logical_id==id).map(|r|r.member.identity.logical_revision).max().unwrap_or(0),
+                    "replacement live identity/path/revision differs");
+                if keep_old_history{next.refs[old].class=ReferenceClass::History;}else{next.refs.remove(old);}
+                next.refs.push(new_live.clone());
+            }
+            ReferenceEdit::MoveLive{id,revision,new_relative}=>{
+                require_live(&next.refs,id,revision)?;
+                let old=next.refs.iter_mut().find(|r|r.class==ReferenceClass::Live&&r.member.identity.logical_id==id).unwrap();
+                old.relative=new_relative.into();
+            }
+            ReferenceEdit::RecycleCsOwnedCurrent{id,revision,group_id}=>{
+                ensure!(opaque_exact(group_id)&&!next.refs.iter().any(|r|matches!(&r.class,ReferenceClass::Trash{group_id:g,..} if g==group_id)),"recycle group already exists");
+                require_live(&next.refs,id,revision)?;
+                for r in &mut next.refs{if r.member.identity.logical_id==id&&matches!(r.class,ReferenceClass::Live|ReferenceClass::History){
+                    r.class=ReferenceClass::Trash{group_id:group_id.into(),was_current:r.class==ReferenceClass::Live};
+                }}
+            }
+            ReferenceEdit::PermanentCurrent{id,revision}=>{
+                require_live(&next.refs,id,revision)?;
+                next.refs.retain(|r|!(r.member.identity.logical_id==id&&matches!(r.class,ReferenceClass::Live|ReferenceClass::History)));
+            }
+            ReferenceEdit::RestoreCsOwnedGroup{id,group_id}=>{
+                require_group(&next.refs,id,group_id)?;
+                for r in &mut next.refs{if let ReferenceClass::Trash{group_id:g,was_current}=&r.class{
+                    if g==group_id{r.class=if *was_current{ReferenceClass::Live}else{ReferenceClass::History};}
+                }}
+            }
+            ReferenceEdit::PurgeCsOwnedGroup{id,group_id}=>{
+                require_group(&next.refs,id,group_id)?;
+                next.refs.retain(|r|!matches!(&r.class,ReferenceClass::Trash{group_id:g,..} if g==group_id));
+            }
+            ReferenceEdit::PurgeHistory{id,revision}=>{
+                let i=next.refs.iter().position(|r|r.member.identity.logical_id==id&&
+                    r.member.identity.logical_revision==revision&&r.class==ReferenceClass::History)
+                    .context("exact ordinary history version not found")?;
+                next.refs.remove(i);
+            }
+            // Caller must consume the real CS-owned recycle+history recent
+            // deletion ticket before this action, never native supplier trash.
+            ReferenceEdit::ReactivateCsOwned{id,group_id,new_live}=>{
+                let prior=require_group(&next.refs,id,group_id)?;
+                ensure!(new_live.class==ReferenceClass::Live&&new_live.member.identity.logical_id==id&&
+                    new_live.relative==prior.relative&&new_live.member.identity.logical_revision>
+                    next.refs.iter().filter(|r|r.member.identity.logical_id==id).map(|r|r.member.identity.logical_revision).max().unwrap_or(0),
+                    "reactivated live upload identity or revision differs");
+                ensure!(!next.refs.iter().any(|r|r.member.identity.logical_id==id&&r.class==ReferenceClass::Live),
+                    "reactivation cannot overwrite existing live reference");
+                for r in &mut next.refs{if matches!(&r.class,ReferenceClass::Trash{group_id:g,..} if g==group_id){r.class=ReferenceClass::History}}
+                next.refs.push(new_live.clone());
+            }
+        }
+        next.generation=next.generation.checked_add(1).context("lifecycle generation exhausted")?;
+        // The combined publication must advance the actual current head. A
+        // backend with metadata-only append-only tip must implement equivalent
+        // actual generation/qualified unique-tip proof, not fabricate a head.
+        next.head_generation=next.head_generation.checked_add(1).context("pack head generation exhausted")?;
+        next.refs.sort_by(|a,b|(&a.member.identity.logical_id,a.member.identity.logical_revision)
+            .cmp(&(&b.member.identity.logical_id,b.member.identity.logical_revision)));
+        next.validate(all)?;Ok(next)
+    }
+}
+pub enum ReferenceEdit<'a>{
+    PutNew{new_live:&'a MemberReference},
+    /// Policy chooses capture only when history is actually supported in the
+    /// selected composed mode. Native-provider packed members do not pretend
+    /// to be independent native objects; their policy uses keep_history=false.
+    ReplaceLive{id:&'a str,revision:u64,new_live:&'a MemberReference,keep_old_history:bool},
+    MoveLive{id:&'a str,revision:u64,new_relative:&'a str},
+    /// Only CS-owned logical recycle; native trash of provider object containers
+    /// cannot be inferred or used for an individual packed member.
+    RecycleCsOwnedCurrent{id:&'a str,revision:u64,group_id:&'a str},
+    PermanentCurrent{id:&'a str,revision:u64},
+    RestoreCsOwnedGroup{id:&'a str,group_id:&'a str},
+    PurgeCsOwnedGroup{id:&'a str,group_id:&'a str},
+    PurgeHistory{id:&'a str,revision:u64},
+    ReactivateCsOwned{id:&'a str,group_id:&'a str,new_live:&'a MemberReference},
+}
+fn require_live(refs:&[MemberReference],id:&str,revision:u64)->Result<()>{
+    ensure!(refs.iter().any(|r|r.class==ReferenceClass::Live&&r.member.identity.logical_id==id&&
+        r.member.identity.logical_revision==revision),"exact live reference predecessor changed");Ok(())
+}
+fn require_group<'a>(refs:&'a[MemberReference],id:&str,group_id:&str)->Result<&'a MemberReference>{
+    ensure!(opaque_exact(id)&&opaque_exact(group_id),"invalid exact recycle group identity");
+    refs.iter().find(|r|r.member.identity.logical_id==id&&
+        matches!(&r.class,ReferenceClass::Trash{group_id:g,was_current:true} if g==group_id))
+        .context("exact recycle group predecessor changed")
+}
+type Spans<'a>=BTreeMap<(&'a str,u64,u64),&'a Entry>;
+fn add_span<'a>(spans:&mut Spans<'a>,entry:&'a Entry)->Result<()>{
+    if let Some(prior)=spans.insert((&entry.pack_id,entry.offset,entry.stored_len),entry){
+        ensure!(prior==entry,"conflicting immutable pack reference range");
+    }Ok(())
+}
+fn verify_spans(spans:&Spans<'_>)->Result<()>{
+    let mut pack="";let mut end=0;
+    for ((id,offset,len),_) in spans{
+        if pack!=*id{pack=*id;end=0;}
+        ensure!(*offset>=end,"overlapping immutable pack references");
+        end=offset.checked_add(*len).context("immutable range overflow")?;
+    }Ok(())
+}
+/// Whole-object GC planning only. Actual backend permanent removal remains a
+/// separate qualified capability/receipt after current-head and graph fence.
+/// No repack/recompression/re-encryption or deletion is performed here.
+/// A None unknown pin set means unresolved scope and blocks all GC.
+pub fn plan_whole_pack_gc(catalog:&PackReferenceCatalog,current:&Manifest,
+    all:&BTreeMap<String,PackInfo>,pinned:&[Manifest],pins_complete:bool,
+    unknown_exact_pack_ids:Option<&BTreeSet<String>>)->Result<BTreeSet<String>>{
+    let Some(unknown)=unknown_exact_pack_ids else{return Ok(BTreeSet::new())};
+    if !pins_complete||!pinned.iter().any(|m|m==current)||pinned.iter().any(|m|m.generation>current.generation){return Ok(BTreeSet::new())}
+    catalog.validate(all)?;
+    catalog.verify_current_head(current)?;
+    ensure!(unknown.iter().all(|id|opaque_exact(id)),"invalid unknown pack intent reference");
+    // Reuse preexisting complete-generation validation (exact root, immutable
+    // spans, retained tombstones and pack descriptors). Set rewrite budgets
+    // zero; only its whole-dead candidates can survive further reference pins.
+    let old=super::global_prune_plan(all,pinned,pins_complete,100,0,0)?;
+    let mut spans=Spans::new();
+    for m in pinned{for entry in m.entries.values(){add_span(&mut spans,entry)?}}
+    for r in catalog.references(){add_span(&mut spans,&r.member)?}
+    verify_spans(&spans)?;
+    let referenced:BTreeSet<_>=catalog.references().iter().map(|r|r.member.pack_id.as_str()).collect();
+    Ok(old.whole_dead.into_iter().filter(|id|!referenced.contains(id.as_str())&&!unknown.contains(id)).collect())
+}
+#[cfg(test)]
+mod tests{
+ use super::*;use crate::immutable_pack::{Identity,Placement,PackClass,Format};
+ fn ident(s:&str)->String{blake3::hash(s.as_bytes()).to_hex().to_string()}
+ fn pack(label:&str)->PackInfo{
+    PackInfo{domain:Domain::Data,class:PackClass{domain:Domain::Data,binding_id:ident("root"),parent_id:ident("parent"),
+      directory_id:Some(ident("directory")),policy_revision:1,key_version:None,encrypted:false,temperature:1},
+      id:ident(label),len:16,payload_len:12}
+ }
+ fn member(p:&PackInfo,label:&str,revision:u64,offset:u64,class:ReferenceClass)->MemberReference{
+    MemberReference{relative:"old/file.bin".into(),class,member:Entry{
+       identity:Identity{logical_id:ident("logical"),source_version:ident(label),logical_revision:revision,
+       binding_id:p.class.binding_id.clone(),directory_id:p.class.directory_id.clone().unwrap(),
+       policy_revision:1,domain:Domain::Data,format:Format::Raw,encrypted:false,key_version:None,plain_len:4,plain_digest:ident(label)},
+       placement:Placement{parent_id:p.class.parent_id.clone(),temperature:1},pack_id:p.id.clone(),offset,
+       stored_len:4,stored_digest:ident(label)}}
+ }
+ fn head(gen:u64,p:Option<&PackInfo>,e:Option<&Entry>)->Manifest{
+    Manifest{generation:gen,binding_id:ident("root"),
+       entries:e.into_iter().map(|e|(record_key(&e.identity.logical_id,Domain::Data),e.clone())).collect(),
+       packs:p.into_iter().map(|p|(p.id.clone(),p.clone())).collect(),tombstones:BTreeMap::new()}
+ }
+ #[test]
+ fn lifecycle_group_changes_only_metadata_and_gc_respects_all_pins()->Result<()>{
+    let p=pack("shared old physical");let other=pack("unreferenced");let new=pack("new live");
+    let all=[p.clone(),other.clone(),new.clone()].into_iter().map(|p|(p.id.clone(),p)).collect();
+    let hist=member(&p,"older",1,0,ReferenceClass::History);
+    let live=member(&p,"current",2,4,ReferenceClass::Live);
+    let c=PackReferenceCatalog::from_complete_observation(ident("root"),1,1,vec![hist.clone(),live.clone()],BTreeSet::from([ident("logical")]),&all,true)?;
+    let h1=head(1,Some(&p),Some(&live.member));c.verify_current_head(&h1)?;
+    let logical=ident("logical");let group=ident("single group");
+    let deleted=c.plan(1,ReferenceEdit::RecycleCsOwnedCurrent{id:&logical,revision:2,group_id:&group},&all)?;
+    assert_eq!(deleted.references().iter().map(|r|r.member.clone()).collect::<Vec<_>>(),vec![hist.member.clone(),live.member.clone()]);
+    assert!(deleted.references().iter().all(|r|matches!(&r.class,ReferenceClass::Trash{group_id,..} if group_id==&group)));
+    let h2=head(2,None,None);deleted.verify_current_head(&h2)?;
+    let unknown=BTreeSet::from([new.id.clone()]);
+    assert_eq!(plan_whole_pack_gc(&deleted,&h2,&all,&[h1.clone(),h2.clone()],true,Some(&unknown))?,BTreeSet::from([other.id.clone()]));
+    assert!(plan_whole_pack_gc(&deleted,&h2,&all,&[h2.clone()],true,None)?.is_empty());
+    assert!(plan_whole_pack_gc(&deleted,&h2,&all,&[h1.clone()],true,Some(&unknown))?.is_empty());
+    let restored=deleted.plan(2,ReferenceEdit::RestoreCsOwnedGroup{id:&logical,group_id:&group},&all)?;
+    assert_eq!(restored.references(),&[hist.clone(),live.clone()]);
+    let purged=deleted.plan(2,ReferenceEdit::PurgeCsOwnedGroup{id:&logical,group_id:&group},&all)?;
+    assert!(purged.references().is_empty());
+    let h3=head(3,None,None);
+    assert!(!plan_whole_pack_gc(&purged,&h3,&all,&[h1,h3.clone()],true,Some(&unknown))?.contains(&p.id));
+    assert!(plan_whole_pack_gc(&purged,&h3,&all,std::slice::from_ref(&h3),true,Some(&unknown))?.contains(&p.id));
+    let fresh=member(&new,"new visible",3,0,ReferenceClass::Live);
+    let reactivated=deleted.plan(2,ReferenceEdit::ReactivateCsOwned{id:&logical,group_id:&group,new_live:&fresh},&all)?;
+    assert!(reactivated.references()[..2].iter().all(|r|r.class==ReferenceClass::History));
+    assert_eq!(&reactivated.references()[2],&fresh);
+    assert!(deleted.plan(1,ReferenceEdit::PurgeCsOwnedGroup{id:&logical,group_id:&group},&all).is_err());
+    assert!(deleted.plan(2,ReferenceEdit::PurgeHistory{id:&logical,revision:1},&all).is_err());
+    assert!(purged.plan(3,ReferenceEdit::PutNew{new_live:&fresh},&all).is_err());
+    let moved=c.plan(1,ReferenceEdit::MoveLive{id:&logical,revision:2,new_relative:"new/file.bin"},&all)?;
+    assert_eq!(moved.references()[1].member,live.member);assert_eq!(moved.references()[1].relative,"new/file.bin");
+    let mut distinct=fresh.clone();distinct.member.identity.logical_id=ident("new allocation");
+    assert!(purged.plan(3,ReferenceEdit::PutNew{new_live:&distinct},&all).is_ok());
+    let native_skip=c.plan(1,ReferenceEdit::ReplaceLive{id:&logical,revision:2,new_live:&fresh,keep_old_history:false},&all)?;
+    assert_eq!(native_skip.references(),&[hist.clone(),fresh]);
+    Ok(())
+ }
+ #[test]
+ fn lifecycle_rejects_partial_or_overlapping_reference_inventory()->Result<()>{
+    let p=pack("shared");
+    let all=BTreeMap::from([(p.id.clone(),p.clone())]);
+    let hist=member(&p,"older",1,0,ReferenceClass::History);
+    let overlap=member(&p,"current",2,2,ReferenceClass::Live);
+    assert!(PackReferenceCatalog::from_complete_observation(ident("root"),1,1,vec![hist.clone()],BTreeSet::from([ident("logical")]),&all,false).is_err());
+    assert!(PackReferenceCatalog::from_complete_observation(ident("root"),1,1,vec![hist,overlap],BTreeSet::from([ident("logical")]),&all,true).is_err());
+    Ok(())
+ }
+}
