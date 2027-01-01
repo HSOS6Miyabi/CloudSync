@@ -312,6 +312,7 @@ fn explicit_delete_mode(config:&Config,key:&str,legacy_key:&str)->Result<Option<
 
 impl Options {
     pub fn from_config(config: &Config) -> Result<Self> {
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(!config.options.contains_key("wps_fresh_path_policy_readonly_v1"),
             "WPS fresh path-policy proof uses its explicit read-only admission route, not ordinary sync");
         // Validate explicit per-path transform rules JSON syntax while allowing
@@ -1810,6 +1811,7 @@ struct FreshCodecRequest {
 }
 impl FreshCodecRequest {
     fn from_config(config:&Config)->Result<Self>{
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         let option=|key:&str|config.options.get(key).map(String::as_str);
         ensure!(config.backend=="wps"&&option("wps_fresh_path_policy_readonly_v1")==Some("true")
             &&option("scope")==Some("folders")&&option("delete_remote")==Some("false")
@@ -3100,6 +3102,7 @@ impl WpsSync {
         let result=(||->Result<Self>{
         enter(Stage::Options)?;
         ensure!(config.backend == "wps", "WPS sync requires backend 'wps'");
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         let options = Options::from_config(config)?;
         // Explicit active mode is presently rejected by the parser before
         // auth. Never manufacture capability from this requested string.
@@ -8673,6 +8676,7 @@ impl wps365_sdk::HistoryPrivateStage for HistoryPrivateStageOwner<'_>{
 impl WpsPathHistory {
     pub fn open(config: &Config, profile: &str, path: &Path) -> Result<Self> {
         ensure!(config.backend == "wps", "WPS history requires backend 'wps'");
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         let registry = crate::workspaces::Registry::user()?;
         // A registered sync root can have CF_PLACEHOLDER_STATE_SYNC_ROOT
         // without CF_PLACEHOLDER_STATE_PLACEHOLDER. Verify the original
@@ -8855,6 +8859,7 @@ pub(crate) fn check_removal_journals(state:&Path)->Result<()> {
 /// command succeeds; foreign/unregistered reparse points still fail explicitly.
 pub fn detach(root: &Path, state: &Path, config: &Config) -> Result<()> {
     ensure!(config.backend == "wps", "WPS detach requires a storage configuration with backend 'wps'");
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
     #[cfg(not(windows))]
     {
         let _ = (root, state, config);

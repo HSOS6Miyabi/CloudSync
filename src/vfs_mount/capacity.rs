@@ -760,6 +760,7 @@ fn wps_quota_client(
     config_path: Option<&Path>,
     state_dir: Option<&Path>,
 ) -> std::result::Result<wps365_sdk::WpsClient, &'static str> {
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync).map_err(|_|"quota-config-invalid")?;
     // Account metadata never opens file contents. Keep this client private to
     // quota queries so a missing content key cannot block login or bypass
     // the transform policy on a real transfer.

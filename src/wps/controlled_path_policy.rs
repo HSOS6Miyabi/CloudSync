@@ -241,6 +241,7 @@ struct ControlledConfig {
 
 impl ControlledConfig {
     fn from_config(config: &StorageConfig) -> Result<Self> {
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         let opt = |k: &str| config.options.get(k).map(String::as_str);
         ensure!(
             config.backend == "wps"

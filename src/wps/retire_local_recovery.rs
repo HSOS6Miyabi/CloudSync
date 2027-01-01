@@ -205,12 +205,14 @@ fn local_census(root:&Path,cloud_root:bool)->Result<(Vec<String>,usize)>{
 // Actual read-only WPS policy adapter for an already retired ordinary root.
 // Caller retains lifecycle/instance locks until result; no WpsSync open/run.
 pub(super) fn bound_keep_local_client(record:&crate::workspaces::Registration,config:&Config)->Result<Arc<WpsClient>>{
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
     ensure!(record.is_retired()&&record.cleanup_pending()&&record.cloud&&record.mode=="wps"&&config.backend=="wps",
         "only retired pending WPS qualifies");
     ensure!(Options::from_config(config)?.cloud_files,"original Files-On-Demand selection unavailable");
     open_detach_client(&record.state,config)
 }
 pub(super) fn recover_known(record:&crate::workspaces::Registration,config:&Config,target:&crate::workspaces::RecoveryTarget)->Result<RecoveryReport>{
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
     let recovery=target.path();
     ensure!(record.is_retired()&&record.mode=="wps"&&record.cloud==record.cleanup_pending()&&config.backend=="wps",
         "only an explicitly retired WPS workspace qualifies");

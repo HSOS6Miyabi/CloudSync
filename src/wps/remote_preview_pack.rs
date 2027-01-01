@@ -675,6 +675,7 @@ fn prepare_wps_clients(
 ) -> Result<(StorageConfig, i64, i64, FreshCodecReadOnlyOwnerV2, Option<WpsClient>)> {
     let config = StorageConfig::read(storage_path)?;
     ensure!(config.backend == "wps", "WPS storage configuration required");
+    config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
     let raw_sel = config
         .options
         .get("folders")
