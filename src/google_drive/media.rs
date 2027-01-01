@@ -582,8 +582,9 @@ mod tests {
         let root = dir.path().join("root");
         fs::create_dir(&root)?;
         let w = Workspace::open(&root, &dir.path().join("state"))?;
-        let plain = b"google drive dynamic transform payload";
-        fs::write(root.join("note.txt"), plain)?;
+        // Long enough to pass the minimum size for attempting compression.
+        let plain = b"google drive dynamic transform payload\n".repeat(16);
+        fs::write(root.join("note.txt"), &plain)?;
         let local = w.inspect("note.txt", None, true)?;
         let (src, _) = snapshot(&w, "note.txt", &local)?;
 

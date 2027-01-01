@@ -269,6 +269,12 @@ fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>,catalog:bool
     let mut covered=BTreeSet::new();
     for (name,structural) in order{
         if name.match_indices('/').any(|(i,_)|covered.contains(&name[..i])){continue;}
+        if let Some((listed,entry))=w.link_entry(&name)?{
+            remove_tree(&mut out,&name);covered.insert(name);out.insert(listed,entry);continue;
+        }
+        // The event names the link, not the `.strm` entry it was listed under.
+        let listed=crate::links::symlink_strm_rel_path(&name);
+        if listed!=name&&out.contains_key(&listed)&&!w.inspect(&listed,None,true)?.exists(){out.remove(&listed);}
         let (e,m)=w.inspect_content(&name,old.get(&name),true,catalog,false)?;
         if let Some(m)=m{record(m)?;}
         if !e.exists(){
@@ -280,6 +286,7 @@ fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>,catalog:bool
             for d in walkdir::WalkDir::new(&p).into_iter().filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
                 let d=d?;
                 let Some(n)=relative(&w.root,d.path())? else{continue;};
+                if let Some((listed,entry))=w.link_entry(&n)?{out.insert(listed,entry);continue;}
                 let (e,m)=w.inspect_content(&n,old.get(&n),true,catalog,false)?;
                 if let Some(m)=m{record(m)?;}
                 ensure!(e.exists(),"directory changed during observation");
@@ -423,7 +430,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("data");
         let state=t.path().join("state");
-        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(root.join("existing")).unwrap();
         let w=Workspace::open(&root,&state).unwrap();
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).unwrap();
@@ -447,16 +454,50 @@ mod tests{
         }
         while rx.try_recv().is_ok(){}
 
-        // Creating and editing a file must wake and debounce within <1s.
+        // Creating and editing a file must wake and debounce within <1s. Use a
+        // directory that was watched from the start: a new one is registered only
+        // after its own event is delivered, and files created before that are
+        // found by scanning it (see the next test), not by an event.
         let started=Instant::now();
-        fs::write(w.root.join("新建文件夹").join("note.txt"),b"hello").unwrap();
+        fs::write(w.root.join("existing").join("note.txt"),b"hello").unwrap();
         assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok(),"file creation did not wake watcher within 1s");
         debounce_wakeup(&rx,Duration::from_millis(120),Duration::from_millis(500),||false);
         assert!(started.elapsed()<Duration::from_secs(1));
         match observer.take(false){
-            Scan::Paths(paths)=>assert!(paths.contains_key("新建文件夹/note.txt")||paths.contains_key("新建文件夹"),"unexpected paths: {paths:?}"),
+            Scan::Paths(paths)=>assert!(paths.contains_key("existing/note.txt"),"unexpected paths: {paths:?}"),
             Scan::Full(_)=>{}
             Scan::Unchanged=>panic!("expected non-empty scan after file creation"),
+        }
+    }
+
+    #[test]
+    fn directory_event_alone_finds_files_created_before_it_was_watched(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("data");fs::create_dir(&root).unwrap();
+        let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+        let before=w.scan(&Entries::new(),true).unwrap();
+        fs::create_dir_all(root.join("new/sub")).unwrap();fs::write(root.join("new/sub/note.txt"),b"hello").unwrap();
+        let next=scan(&w,&before,Scan::Paths(BTreeMap::from([("new".into(),true)]))).unwrap();
+        assert_eq!(next["new/sub/note.txt"].hash,crate::model::digest(b"hello"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_event_never_reads_the_target(){
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("data");fs::create_dir_all(root.join("dir")).unwrap();
+        let outside=t.path().join("outside.txt");fs::write(&outside,b"outside content").unwrap();
+        let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+        let before=w.scan(&Entries::new(),true).unwrap();
+        for (link,event,listed) in [("link","link","link.strm"),("named.strm","named.strm","named.strm"),("dir/link","dir","dir/link.strm")]{
+            let observe=|old:&Entries|scan_paths(&w,old,BTreeMap::from([(event.into(),true)]),false,&mut |_|Ok(())).unwrap();
+            std::os::unix::fs::symlink(&outside,root.join(link)).unwrap();
+            let next=observe(&before);
+            assert_eq!(next,w.scan(&before,true).unwrap(),"{link}");
+            let mut full=Entries::new();w.scan_each(true,|_|Ok(None),|n,e,_|{full.insert(n,e);Ok(())}).unwrap();
+            assert_eq!(next,full,"{link}");
+            assert_eq!(next.keys().filter(|n|*n!="dir").collect::<Vec<_>>(),[listed]);
+            assert_ne!(next[listed].hash,crate::model::digest(b"outside content"));
+            fs::remove_file(root.join(link)).unwrap();
+            assert_eq!(observe(&next),w.scan(&before,true).unwrap(),"{link} removed");
         }
     }
 }

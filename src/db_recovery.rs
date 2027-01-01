@@ -112,7 +112,10 @@ pub(crate) fn lkg_encryption_evidence(state_dir: &Path) -> bool {
     }
 }
 
-/// Apply standard performance & safety PRAGMAs tuned for 10M-file scale.
+/// Apply standard performance & safety PRAGMAs.
+///
+/// Each process must stay within a fixed memory budget at a million files, so
+/// temporary tables spill to disk and the file is not mapped into memory.
 pub fn apply_standard_pragmas(conn: &Connection, keep_full_sync: bool) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(10))?;
     let sync_mode = if keep_full_sync { "FULL" } else { "NORMAL" };
@@ -120,9 +123,8 @@ pub fn apply_standard_pragmas(conn: &Connection, keep_full_sync: bool) -> rusqli
         "PRAGMA trusted_schema=OFF;
          PRAGMA journal_mode=WAL;
          PRAGMA synchronous={sync_mode};
-         PRAGMA temp_store=MEMORY;
-         PRAGMA cache_size=-65536;
-         PRAGMA mmap_size=268435456;
+         PRAGMA temp_store=FILE;
+         PRAGMA cache_size=-32768;
          PRAGMA wal_autocheckpoint=2000;"
     ))
 }

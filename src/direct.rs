@@ -303,6 +303,11 @@ impl Direct{
     pub fn preflight_desktop_index(root:&Path,state:&Path,initialize:bool,profile:&str)->Result<DirectIndexPreflight>{
         if !state.join("direct.db").try_exists()?{crate::workspaces::Registry::user()?.check_direct_fresh(profile,root,state)?;}
         crate::workspaces::Registry::user()?.check_reconnect(profile,root,state)?;
+        Self::preflight_registered_index(root,state,initialize)
+    }
+    /// Index part of [`Self::preflight_desktop_index`], for a caller whose
+    /// pending registration already checked the binding and holds the registry.
+    pub fn preflight_registered_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{
         DirectIndexPreflight::inspect(root,state,initialize,true)
     }
     pub fn open(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool)->Result<Self>{

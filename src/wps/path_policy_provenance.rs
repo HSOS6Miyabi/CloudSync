@@ -1087,9 +1087,10 @@ mod tests {
             max_decoded_bytes:clear.len() as u64, max_intermediate_bytes:wire.len() as u64,
             max_peak_bytes:(2*wire.len()+clear.len()) as u64, max_zstd_window_log:27 };
         let mut private = Cursor::new(Vec::new());
-        let mut spill = tempfile::tempfile().unwrap();
+        // As in production: the decoder reopens this handle, so it must be shareable.
+        let mut spill = tempfile::NamedTempFile::new().unwrap();
         restored.verify_decode_private(&scope, &policy, path, &remote, &mut Cursor::new(&wire),
-            &mut private, Some(&mut spill), budget).unwrap();
+            &mut private, Some(spill.as_file_mut()), budget).unwrap();
         let decoded = private.into_inner();
         assert_eq!(decoded, clear);
         restored.verify_logical(&scope, &policy, path, &remote, &mut Cursor::new(&decoded)).unwrap();

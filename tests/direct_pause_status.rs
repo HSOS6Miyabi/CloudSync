@@ -147,3 +147,33 @@ fn direct_local_cli_reports_real_pause_and_resume() {
     assert!(agent.stop(), "isolated subprocess did not exit normally");
     read.join().unwrap();
 }
+
+#[test]
+fn desktop_profile_registers_a_new_direct_workspace_and_reopens_it() {
+    let t = tempfile::tempdir().unwrap();
+    let [root, remote, app] = ["workspace", "remote", "app"].map(|name| t.path().join(name));
+    for dir in [&root, &remote, &app] {
+        fs::create_dir(dir).unwrap();
+    }
+    let config = t.path().join("storage.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "backend": "local", "options": {"root": remote}, "credentials": {}
+        })).unwrap(),
+    ).unwrap();
+    for (name, initialize) in [("first.txt", true), ("second.txt", false)] {
+        fs::write(root.join(name), name).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        command
+            .env("LOCALAPPDATA", &app)
+            .args(["direct", "--desktop-profile", "direct-first-start", "--once", "--root"]).arg(&root)
+            .arg("--state").arg(t.path().join("state"))
+            .arg("--storage").arg(&config);
+        if initialize { command.arg("--initialize"); }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(fs::read(remote.join("files").join(name)).unwrap(), name.as_bytes());
+        assert!(app.join("CloudSync/Workspaces/direct-first-start.json").is_file());
+    }
+}

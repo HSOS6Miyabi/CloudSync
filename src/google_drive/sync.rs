@@ -594,6 +594,8 @@ struct RemoteView<'a>{
     remote:&'a Tree,
     transforms:Option<&'a crate::storage_transforms::WorkspaceTransforms>,
 }
+type Transferred=(Entry,Item,Option<String>,Option<media::DownloadStage>,crate::transfer::FileProgress);
+
 impl RemoteView<'_>{
     // Resolve every ancestor again by ID before a write. A still-accessible
     // folder may have been moved out of the selected tree since files.list.
@@ -652,53 +654,53 @@ impl RemoteView<'_>{
         Ok(parent)
     }
 
-    fn transfer(&self,w:&Workspace,path:String,local:Entry,upload_id:Option<String>,recorded_codec:Option<String>)
-        -> Result<(String,Entry,Item,Option<String>,Option<media::DownloadStage>,crate::transfer::FileProgress)> {
-        let existing=self.remote.get(&path);
+    fn transfer(&self,w:&Workspace,path:&str,local:Entry,upload_id:Option<String>,recorded_codec:Option<String>)
+        -> Result<Transferred> {
+        let existing=self.remote.get(path);
         if let Some(id)=upload_id{
-            let (mut source,mut hashes)=media::snapshot(w,&path,&local)?;
+            let (mut source,mut hashes)=media::snapshot(w,path,&local)?;
             let mut stored_codec=None;
             if let Some(tx)=self.transforms{
-                if let Some((enc,wire_hashes,codec))=media::encode_snapshot(w,tx,&path,&source,local.size)?{
+                if let Some((enc,wire_hashes,codec))=media::encode_snapshot(w,tx,path,&source,local.size)?{
                     source=enc;
                     hashes=wire_hashes;
                     stored_codec=Some(codec.to_string());
                 }
             }
             let upload_size=hashes.entry.size;
-            let parent=self.check_child(&path,existing)?;
-            ensure!(w.inspect(&path,None,true)?==local,"local source changed before upload");
+            let parent=self.check_child(path,existing)?;
+            ensure!(w.inspect(path,None,true)?==local,"local source changed before upload");
             let modified=format_rfc3339(local.modified);
-            let mut progress=crate::transfer::FileProgress::start(&w.root,&path,true,upload_size,Some(&local.file_key));
-            let result=self.client.upload_observed(&id,&parent,&upload_name(&path,existing)?,existing,source,upload_size,modified.as_deref(),
+            let mut progress=crate::transfer::FileProgress::start(&w.root,path,true,upload_size,Some(&local.file_key));
+            let result=self.client.upload_observed(&id,&parent,&upload_name(path,existing)?,existing,source,upload_size,modified.as_deref(),
                 &mut |done|progress.position(done))?;
             ensure!(hashes.matches(&result),"Google Drive upload checksum mismatch");
-            self.check_child(&path,Some(&result))?;
-            Ok((path,local,result,stored_codec,None,progress))
+            self.check_child(path,Some(&result))?;
+            Ok((local,result,stored_codec,None,progress))
         }else{
             let item=existing.context("Drive download object missing")?;
-            ensure!(w.inspect(&path,Some(&local),false)?==local,"Drive destination changed before download");
-            let (mut stage,mut new,progress)=media::download(self.client,w,item,&path,&local)?;
+            ensure!(w.inspect(path,Some(&local),false)?==local,"Drive destination changed before download");
+            let (mut stage,mut new,progress)=media::download(self.client,w,item,path,&local)?;
             let mut stored_codec=None;
             let need_codec=recorded_codec.as_deref().is_some_and(|c|!c.is_empty()&&c!="plain");
             if let Some(tx)=self.transforms{
-                let (decoded,dec_entry,detected)=media::decode_stage(w,tx,&path,recorded_codec.as_deref(),item,stage)?;
+                let (decoded,dec_entry,detected)=media::decode_stage(w,tx,path,recorded_codec.as_deref(),item,stage)?;
                 stage=decoded;
                 new=dec_entry;
                 if detected!="plain"{stored_codec=Some(detected.to_string());}
             }else if need_codec{
-                let lp=w.path(&path).ok();
-                crate::storage_transforms::report_decrypt_error(lp.as_deref(),&path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
+                let lp=w.path(path).ok();
+                crate::storage_transforms::report_decrypt_error(lp.as_deref(),path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
                 anyhow::bail!("cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",recorded_codec.as_deref().unwrap_or("unknown"));
             }else{
                 match wps365_sdk::transform::probe_file_self_describing_header(&stage.path){
                     wps365_sdk::transform::SelfDescribingKind::RcloneCrypt=>{
-                        let lp=w.path(&path).ok();
-                        crate::storage_transforms::report_decrypt_error(lp.as_deref(),&path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
+                        let lp=w.path(path).ok();
+                        crate::storage_transforms::report_decrypt_error(lp.as_deref(),path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
                         anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
                     }
                     wps365_sdk::transform::SelfDescribingKind::CsComp(_)=>{
-                        let (decoded,dec_entry,detected)=media::decode_stage_unconfigured(w,&path,item,stage)?;
+                        let (decoded,dec_entry,detected)=media::decode_stage_unconfigured(w,path,item,stage)?;
                         stage=decoded;
                         new=dec_entry;
                         if detected!="plain"{stored_codec=Some(detected.to_string());}
@@ -706,8 +708,8 @@ impl RemoteView<'_>{
                     wps365_sdk::transform::SelfDescribingKind::Plain=>{}
                 }
             }
-            self.check_child(&path,Some(item))?;
-            Ok((path,new,item.clone(),stored_codec,Some(stage),progress))
+            self.check_child(path,Some(item))?;
+            Ok((new,item.clone(),stored_codec,Some(stage),progress))
         }
     }
 }
@@ -831,9 +833,10 @@ impl Pass<'_> {
     }
 
     fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut crate::transfer::FileBatches)->Result<()>{
+        let at=|path:&str|format!("Google Drive sync at {path}");
         let mut jobs=Vec::with_capacity(batch.len());
         for (path,upload) in batch{
-            let id=if upload{Some(self.reserve_id(&path,self.remote.get(&path))?)}else{None};
+            let id=if upload{Some(self.reserve_id(&path,self.remote.get(&path)).with_context(||at(&path))?)}else{None};
             let local=self.local.get(&path).cloned().unwrap_or_default();
             // O(1) point lookup per batch item instead of loading all 10M rows!
             let codec=self.index.get(&path)?.and_then(|r|r.stored_codec);
@@ -841,25 +844,32 @@ impl Pass<'_> {
         }
         let view=self.view();
         let w=self.w;
-        let results=pool.run(jobs,|(p,e,id,codec)|view.transfer(w,p,e,id,codec))?;
+        let results=pool.run(jobs,|(path,e,id,codec)|{
+            let done=view.transfer(w,&path,e,id,codec).with_context(||at(&path))?;
+            Ok((path,done))
+        })?;
         for result in results{
-            let (path,entry,item,stored_codec,stage,progress)=result?;
-            let (local,kind)=if let Some(stage)=stage{
-                let old=self.local.get(&path).cloned().unwrap_or_default();
-                self.check_child(&path,Some(&item))?;
-                let local=self.apply(&path,&old,entry.clone(),Some(stage))?;
-                ensure!(local.same(&entry),"local destination changed after download");
-                (local,"download")
-            }else{(entry,"upload")};
-            self.index.put(&path,&Record{local:local.clone(),remote:item.clone(),stored_codec})?;
-            progress.complete();
-            sync_protocol::emit_activity(&path,kind,ItemKind::File,local.size,now_unix_secs());
+            let (path,done)=result?;
+            let (local,item)=self.settle_transfer(&path,done).with_context(||at(&path))?;
             self.local.insert(path.clone(),local);
             self.remote.insert(path,item);
         }
         Ok(())
     }
 
+    fn settle_transfer(&self,path:&str,(entry,item,stored_codec,stage,progress):Transferred)->Result<(Entry,Item)>{
+        let (local,kind)=if let Some(stage)=stage{
+            let old=self.local.get(path).cloned().unwrap_or_default();
+            self.check_child(path,Some(&item))?;
+            let local=self.apply(path,&old,entry.clone(),Some(stage))?;
+            ensure!(local.same(&entry),"local destination changed after download");
+            (local,"download")
+        }else{(entry,"upload")};
+        self.index.put(path,&Record{local:local.clone(),remote:item.clone(),stored_codec})?;
+        progress.complete();
+        sync_protocol::emit_activity(path,kind,ItemKind::File,local.size,now_unix_secs());
+        Ok((local,item))
+    }
 
     fn apply(
         &self,

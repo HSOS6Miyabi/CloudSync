@@ -1157,11 +1157,13 @@ mod tests {
 
     #[test]
     fn strm_format_and_parse_cover_all_three_examples_and_url() -> Result<()> {
-        let root = Path::new(r"F:\CloudSync");
+        // `\` separates path components on Windows only.
+        let drive_path = |p: &str| PathBuf::from(if cfg!(windows) { p.to_owned() } else { p.replace('\\', "/") });
+        let root = &drive_path(r"F:\CloudSync");
         // 1. Inside sync root, outside link parent -> /kuake_open/Video
         let s1 = format_strm_target(
-            Path::new(r"F:\CloudSync\Links\Video.strm"),
-            Path::new(r"F:\CloudSync\kuake_open\Video"),
+            &drive_path(r"F:\CloudSync\Links\Video.strm"),
+            &drive_path(r"F:\CloudSync\kuake_open\Video"),
             root,
         )?;
         assert_eq!(s1, "/kuake_open/Video");
@@ -1173,14 +1175,14 @@ mod tests {
 
         // 2. Inside link parent -> Video (even when supplied as an absolute path!)
         let s2 = format_strm_target(
-            Path::new(r"F:\CloudSync\Media\Video.strm"),
+            &drive_path(r"F:\CloudSync\Media\Video.strm"),
             Path::new("Video"),
             root,
         )?;
         assert_eq!(s2, "Video");
         let s2_from_abs = format_strm_target(
-            Path::new(r"F:\CloudSync\Media\Video.strm"),
-            Path::new(r"F:\CloudSync\Media\Video"),
+            &drive_path(r"F:\CloudSync\Media\Video.strm"),
+            &drive_path(r"F:\CloudSync\Media\Video"),
             root,
         )?;
         assert_eq!(s2_from_abs, "Video");
@@ -1192,9 +1194,9 @@ mod tests {
 
         // 3. Cross-disk / outside sync root -> file:/// URI (never ambiguous with /)
         let s3 = format_strm_target(
-            Path::new(r"E:\Sync\KenvixPrivateData.strm"),
-            Path::new(r"F:\KenvixPrivateData"),
-            Path::new(r"E:\Sync"),
+            &drive_path(r"E:\Sync\KenvixPrivateData.strm"),
+            &drive_path(r"F:\KenvixPrivateData"),
+            &drive_path(r"E:\Sync"),
         )?;
         assert_eq!(s3, "file:///F:/KenvixPrivateData");
         assert_eq!(
@@ -1207,9 +1209,9 @@ mod tests {
         );
 
         let s3_dl = format_strm_target(
-            Path::new(r"E:\Sync\Downloads.strm"),
-            Path::new(r"C:\Users\Kenvix\Downloads"),
-            Path::new(r"E:\Sync"),
+            &drive_path(r"E:\Sync\Downloads.strm"),
+            &drive_path(r"C:\Users\Kenvix\Downloads"),
+            &drive_path(r"E:\Sync"),
         )?;
         assert_eq!(s3_dl, "file:///C:/Users/Kenvix/Downloads");
         assert_eq!(

@@ -736,7 +736,7 @@ pub(crate) fn authorize_v2_same_semantics_republish(
   for (id,file) in [(202,"verb-include-light.ico"),(231,"explorer-state-excluded.ico"),(232,"explorer-state-permanent-error.ico"),(233,"explorer-state-conflict.ico"),(241,"processor-crypt.ico"),(242,"processor-compress.ico"),(243,"processor-pack.ico"),(244,"processor-preview.ico")] {
    assert_eq!(rc.lines().filter(|line|line.trim()==format!("{id} ICON \"@ASSET_DIR@/{file}\"")).count(),1);
   }
-  assert!(generator.contains("@('crypt','compress','pack','preview')"));
+  assert!(generator.contains("@('crypt','compress','pack','preview','decrypt-error')"));
   assert!(generator.contains("@('excluded','permanent-error','conflict','retry','syncing','paused','synced','offline')"));
   for (bit,prop,icon) in [(1,3,241),(2,4,242),(4,5,243),(8,6,244)]{assert!(native.contains(&format!("{{{bit},{prop},{icon},")));}
   Ok(())

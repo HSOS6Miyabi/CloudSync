@@ -6,7 +6,7 @@ use rusqlite::{params,Connection,OptionalExtension};
 use std::{fs,io,path::{Path,PathBuf}};
 use crate::{model, moves::rename_no_replace, ordinary_file::{copy_checked,StagingArea,Identity}, ordinary_reconcile::{plan,DeletePolicy,Plan,Seen,Side}};
 #[derive(Debug)]struct Pending{op:String,path:String,dest:Side,revision:u64,before:Option<Identity>,after:Option<Identity>}
-pub struct LocalPair{review:crate::sync_decision::Review,left:PathBuf,right:PathBuf,state:PathBuf,db:Connection,limit:u64,left_id:String,right_id:String,state_id:String,_lock:fs::File,_root_claims:model::ordinary_root_claim::RootClaims}
+pub struct LocalPair{review:crate::sync_decision::Review,left:PathBuf,right:PathBuf,state:PathBuf,db:Connection,limit:u64,left_id:String,right_id:String,state_id:String,_lock:model::ExclusiveLock,_root_claims:model::ordinary_root_claim::RootClaims}
 fn ordinary_dir(path:&Path)->Result<()>{
  let md=fs::symlink_metadata(path)?;ensure!(md.is_dir()&&!md.file_type().is_symlink(),"ordinary directory required");
  #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(md.file_attributes()&0x400==0,"reparse directory");}
@@ -54,15 +54,15 @@ impl LocalPair{
      let md=fs::symlink_metadata(&lock_path)?;ensure!(md.is_file()&&!md.file_type().is_symlink()&&md.len()==MAGIC.len() as u64,"invalid pair lock marker");
      #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(md.file_attributes()&0x400==0,"reparse pair lock");}
      use std::io::Read;
-     let mut f=fs::OpenOptions::new().read(true).write(true).open(&lock_path).context("ordinary pair lock unavailable")?;
-     fs2::FileExt::try_lock_exclusive(&f).context("ordinary pair already active")?;
-     let mut marker=vec![0u8;MAGIC.len()];f.read_exact(&mut marker)?;
+     let f=fs::OpenOptions::new().read(true).write(true).open(&lock_path).context("ordinary pair lock unavailable")?;
+     let f=model::ExclusiveLock::try_new(f).context("ordinary pair already active")?;
+     let mut marker=vec![0u8;MAGIC.len()];(&*f).read_exact(&mut marker)?;
      ensure!(marker==MAGIC,"unknown pair lock marker");f
   }else{
      use std::io::Write;
-     let mut f=fs::OpenOptions::new().read(true).write(true).create_new(true).open(&lock_path)?;
-     fs2::FileExt::try_lock_exclusive(&f).context("ordinary pair already active")?;
-     f.write_all(MAGIC)?;f.sync_all()?;model::sync_dir(&state)?;f
+     let f=fs::OpenOptions::new().read(true).write(true).create_new(true).open(&lock_path)?;
+     let f=model::ExclusiveLock::try_new(f).context("ordinary pair already active")?;
+     (&*f).write_all(MAGIC)?;f.sync_all()?;model::sync_dir(&state)?;f
   };
   let id_l=model::file_key(&left,&fs::metadata(&left)?);let id_r=model::file_key(&right,&fs::metadata(&right)?);
   ensure!(!id_l.is_empty()&&!id_r.is_empty()&&id_l!=id_r&&id_l==fixed_left&&id_r==fixed_right,"missing, changed or overlapping physical root identity");

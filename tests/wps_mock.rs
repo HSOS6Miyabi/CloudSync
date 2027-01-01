@@ -46,6 +46,19 @@ const ROOT_ID: i64 = 200;
 const OTHER_ROOT_ID: i64 = 210;
 // Explicit opt-in synthetic rapid object, never an actual WPS account.
 const RAPID_CONNECTION_TEST_NONCE: &str = "0123456789abcdef0000000000000001";
+/// Codec and compressed stream of a single stored object, without its self-describing header.
+fn stored_frame(stored: &[u8]) -> (wps365_sdk::transform::CompressModeV2, &[u8]) {
+    use wps365_sdk::transform::{CompressModeV2, CsCompHeader, CS_COMP_HEADER_SIZE};
+    let codec = CsCompHeader::parse(stored).expect("stored object must carry the CSCOMP header").codec;
+    let frame = &stored[CS_COMP_HEADER_SIZE..];
+    let magic: &[u8] = match codec {
+        CompressModeV2::Gzip => &[0x1f, 0x8b],
+        CompressModeV2::Zstd => &[0x28, 0xb5, 0x2f, 0xfd],
+        CompressModeV2::Off => unreachable!("a stored header always names a codec"),
+    };
+    assert!(frame.starts_with(magic), "stored stream does not match its header codec");
+    (codec, frame)
+}
 const RAPID_FIXTURE_BYTES: &[u8] = b"CloudSync owned rapid fixture v1\n";
 const RAPID_FIXTURE_MD5: &str = "cbaeba05221f355e6d11b3bccb620c0b";
 const RAPID_CONNECTION_TEST_BYTES: &[u8] = b"CloudSync WPS storage connection test\nnonce=0123456789abcdef0000000000000001\n";
@@ -1215,7 +1228,16 @@ fn serve_connection(mut stream: TcpStream, state: Arc<Mutex<MockState>>) -> std:
         response.headers = vec![("Content-Type".into(), "application/json".into())];
         response.body = json!({"result":"badRequest","fixture":"one in-flight transfer failed"}).to_string().into_bytes();
     }
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let range_ignored = request.header("range").is_some() && response.status == 200;
     let result = write_response(&mut stream, response);
+    // A client that asked for a range drops a whole-object reply unread.
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    let result = result.or_else(|error| match error.kind() {
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            if range_ignored => Ok(()),
+        _ => Err(error),
+    });
     #[cfg(feature="owned-wps-loopback-fixture")]
     drop(transfer_lease);
     result
@@ -3178,6 +3200,16 @@ fn wps_cli_pause_ack_keeps_pending_sync_request_across_restart() {
     assert!(h.server.protocol_errors().is_empty(), "mock WPS protocol errors: {:?}", h.server.protocol_errors());
 }
 
+/// Both files of the fixture, each downloaded once. Downloads run concurrently,
+/// so their order is not fixed.
+fn initial_downloads(h: &Harness) -> Vec<i64> {
+    let downloads = h.server.blob_downloads();
+    let mut sorted = downloads.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [201, 203]);
+    downloads
+}
+
 /// (1) The first pass materializes only the selected folder (`Root`), including
 /// its nested directory, and an unchanged second pass is a no-op.
 #[test]
@@ -3197,7 +3229,7 @@ fn initial_sync_downloads_selected_root_and_second_pass_is_stable() {
     assert_eq!(h.server.node(211).expect("outside fixture").content, b"outside changed before the first sync\n");
     assert!(h.server.mutations().is_empty(), "downloading must not mutate the remote tree");
     assert!(h.server.auth_rejections().is_empty(), "all drive requests must carry the rotated cookie: {:?}", h.server.auth_rejections());
-    assert_eq!(h.server.blob_downloads(), vec![203, 201], "both remote files are downloaded, nested first");
+    let downloads = initial_downloads(&h);
     let list_requests: Vec<_> = h.server.requests().into_iter().filter(|request| request.path == "/api/v5/groups/100/files").collect();
     assert_eq!(list_requests.len(), 2, "only the selected root and its remote subfolder are listed");
     assert!(list_requests.iter().all(|request| request.method == "GET"));
@@ -3222,7 +3254,7 @@ fn initial_sync_downloads_selected_root_and_second_pass_is_stable() {
     // Unchanged pass: no downloads, uploads, deletes or baseline changes.
     sync_ok(&h, &mut sync);
     assert!(h.server.mutations().is_empty());
-    assert_eq!(h.server.blob_downloads(), vec![203, 201]);
+    assert_eq!(h.server.blob_downloads(), downloads);
     assert_eq!(local_files(&h.root), initial_remote_files());
     // File baselines are untouched; the directory baseline only refreshes its
     // cached local metadata (mtime/file key), and is stable from here on.
@@ -3233,7 +3265,7 @@ fn initial_sync_downloads_selected_root_and_second_pass_is_stable() {
     assert_eq!(rows_after["Root/docs"]["remote_id"], 202);
     sync_ok(&h, &mut sync);
     assert_eq!(baseline_rows(&h.state), rows_after);
-    assert_eq!(h.server.blob_downloads(), vec![203, 201]);
+    assert_eq!(h.server.blob_downloads(), downloads);
     assert!(h.server.mutations().is_empty());
 }
 
@@ -3504,7 +3536,8 @@ fn local_and_remote_deletes_are_propagated() {
 
     // Remote fixture deletion: local file and baseline disappear; empty folder remains.
     h.server.fixture_delete(nested_id);
-    sync_ok(&h, &mut sync);
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    if !sync_remote_deletion(&h, &mut sync, "Root/docs/nested.txt") { return; }
     assert!(!h.root.join("Root/docs/nested.txt").exists(), "remote delete must remove the local file");
     assert!(h.root.join("Root/docs").is_dir(), "the still-existing remote folder stays materialized");
     let rows = baseline_rows(&h.state);
@@ -3648,6 +3681,7 @@ fn cookie_rotation_is_persisted_and_stale_session_recovers() {
 
     sync_ok(&h, &mut sync);
     assert!(h.server.auth_rejections().is_empty(), "{:?}", h.server.auth_rejections());
+    let downloads = initial_downloads(&h);
     let drive_cookies: Vec<String> = h.server.requests().into_iter().filter(|request| is_drive_path(&request.path)).filter_map(|request| request.cookie).collect();
     assert!(!drive_cookies.is_empty());
     assert!(drive_cookies.iter().all(|cookie| cookie == &expected_cookie(1)), "all drive requests must carry the merged rotated cookie: {drive_cookies:?}");
@@ -3680,7 +3714,7 @@ fn cookie_rotation_is_persisted_and_stale_session_recovers() {
     sync_ok(&h, &mut sync);
     assert_eq!(h.server.rot(), 3);
     assert_eq!(h.server.auth_rejections().len(), 1);
-    assert_eq!(h.server.blob_downloads(), vec![203, 201]);
+    assert_eq!(h.server.blob_downloads(), downloads);
 
     // A fresh WpsSync loads rot3 from the session file and rotates again on open.
     drop(sync);
@@ -3860,7 +3894,7 @@ fn renames_and_moves_keep_remote_id_and_do_not_reupload() {
 /// wrong crypt password fails closed without publishing a partial file.
 #[test]
 fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
-    use wps365_sdk::transform::{gzip_decompress, CompressMode, RcloneCrypt, TransformConfig, CRYPT_MAGIC};
+    use wps365_sdk::transform::{gzip_decompress, CompressMode, CompressModeV2, RcloneCrypt, TransformConfig, CRYPT_MAGIC};
     use wps365_sdk::Transform;
 
     let h = Harness::empty();
@@ -3893,9 +3927,10 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     let crypt = RcloneCrypt::new("pipeline-password", Some("pipeline-salt")).unwrap();
     let mut inner = Vec::new();
     crypt.decrypt(&node.content[..], &mut inner).unwrap();
-    assert_eq!(&inner[..2], &[0x1f, 0x8b], "after decrypting, the stored body must be gzip (compress first)");
+    let (codec, gzip) = stored_frame(&inner);
+    assert_eq!(codec, CompressModeV2::Gzip, "after decrypting, the stored body must be gzip (compress first)");
     let mut recovered = Vec::new();
-    gzip_decompress(&inner[..], &mut recovered).unwrap();
+    gzip_decompress(gzip, &mut recovered).unwrap();
     assert_eq!(recovered, plain);
 
     // Baseline: local identity is plaintext, remote identity is the stored ciphertext.
@@ -3965,9 +4000,10 @@ fn transparent_compress_then_encrypt_roundtrips_through_wps_sync() {
     assert_ne!(updated.content, plain3);
     let mut inner = Vec::new();
     crypt.decrypt(&updated.content[..], &mut inner).unwrap();
-    assert_eq!(&inner[..2], &[0x1f, 0x8b]);
+    let (codec, gzip) = stored_frame(&inner);
+    assert_eq!(codec, CompressModeV2::Gzip);
     let mut recovered = Vec::new();
-    gzip_decompress(&inner[..], &mut recovered).unwrap();
+    gzip_decompress(gzip, &mut recovered).unwrap();
     assert_eq!(recovered, plain3);
     assert_eq!(baseline_rows(&h.state)["Root/secret.txt"]["size"], plain3.len());
     assert_eq!(baseline_rows(&h.state)["Root/secret.txt"]["remote_size"], updated.content.len());
@@ -4262,8 +4298,10 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_requires_reconciliatio
         return;
     }
     let error=sync.sync(false).expect_err("confirmation failure must surface");
-    assert!(format!("{error:#}").contains("WPS readback storage status unverified"),"{error:#}");
-    let commits=h.server.commits();assert_eq!(commits.len(),before+1);let confirmed=&commits[before];assert_eq!(confirmed.name,"receipt-interrupted.txt");assert_eq!(confirmed.parent_id,ROOT_ID);let failed=state_lock(&h.server.state).receipt_failed_blobs.clone();assert!(!failed.is_empty(),"target verification fault must trigger");assert!(failed.iter().all(|id|*id==confirmed.id),"fault must match committed target");assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get(path).map(Vec::as_slice),Some(data.as_slice()));assert_eq!(h.read_local(path),data);
+    // Only Windows can hold the source, so only Windows reads uploaded bytes back.
+    let refusal=if cfg!(windows){"WPS readback storage status unverified"}else{"ordinary held readback unavailable; preserve pending"};
+    assert!(format!("{error:#}").contains(refusal),"{error:#}");
+    let commits=h.server.commits();assert_eq!(commits.len(),before+1);let confirmed=&commits[before];assert_eq!(confirmed.name,"receipt-interrupted.txt");assert_eq!(confirmed.parent_id,ROOT_ID);let failed=state_lock(&h.server.state).receipt_failed_blobs.clone();assert_eq!(!failed.is_empty(),cfg!(windows),"target verification fault must trigger");assert!(failed.iter().all(|id|*id==confirmed.id),"fault must match committed target");assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get(path).map(Vec::as_slice),Some(data.as_slice()));assert_eq!(h.read_local(path),data);
     assert!(baseline_rows(&h.state).get(path).is_none(),"unconfirmed bytes cannot advance baseline");
     let archive=h.state.join("wps-upload-history-v1");
     let files:Vec<_>=fs::read_dir(&archive).unwrap().map(|e|fs::read(e.unwrap().path()).unwrap()).collect();
@@ -4784,6 +4822,22 @@ fn owned_loopback_missing_commit_identity_readback_retains_pending_across_restar
     assert_eq!((after.id,after.fver,after.content),(before.id,before.fver,before.content));
     assert!(h.server.protocol_errors().is_empty());
 }
+/// Propagates a remote deletion. Only Windows can delete through a held handle;
+/// elsewhere the file and its baseline must be kept and the pass must say so.
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn sync_remote_deletion(h: &Harness, sync: &mut WpsSync, path: &str) -> bool {
+    if cfg!(windows) {
+        sync_ok(h, sync);
+        return true;
+    }
+    let before = h.read_local(path);
+    let error = sync.sync(false).expect_err("local deletion must HOLD without a held handle");
+    assert!(format!("{error:#}").contains("WPS local deletion requires supported held-file disposition; file retained"), "{error:#}");
+    assert_eq!(h.read_local(path), before);
+    assert!(baseline_rows(&h.state).contains_key(path));
+    false
+}
+
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_leaf_delete_both_directions_preserves_other_fixture_objects(){
@@ -4811,7 +4865,7 @@ fn owned_loopback_leaf_delete_both_directions_preserves_other_fixture_objects(){
     // Independent remote fixture deletion: only the known synthetic leaf,
     // with existing directory and other fixture objects retained.
     h.server.fixture_delete(nested_id);
-    sync_ok(&h,&mut sync);
+    if !sync_remote_deletion(&h,&mut sync,"Root/docs/nested.txt"){return;}
     assert!(!h.root.join("Root/docs/nested.txt").exists());
     assert!(h.root.join("Root/docs").is_dir());
     assert!(h.server.child(200,"docs").is_some());
@@ -5406,7 +5460,7 @@ fn owned_loopback_recursive_local_directory_delete_retains_hidden_and_visible_fi
     let deletes=h.server.delete_requests().len();
     h.server.fixture_delete(docs.id); // in-memory mock only
     let err=sync.sync(false).expect_err("recursive local deletion must HOLD");
-    assert!(format!("{err:#}").contains("WPS recursive action intersects excluded, hidden or unmapped local entry"));
+    assert!(format!("{err:#}").contains("WPS recursive local directory deletion requires held physical identities; folder retained"),"{err:#}");
     assert!(h.server.protocol_errors().is_empty());
     assert_eq!(h.server.delete_requests().len(),deletes);
     assert!(h.root.join("Root/docs").is_dir());
@@ -5585,7 +5639,7 @@ fn sdk_syncer_only_deletes_confirmed_leaves_and_empty_folders(){
     sync.sync_once().unwrap();
     assert!(!sync.sync_once().unwrap().changed());
     let docs=h.server.child(ROOT_ID,"docs").unwrap();
-    let hidden=h.server.fixture_add_file(docs.id,".keep",b"not part of the sync plan");
+    let hidden=h.server.fixture_add_file(docs.id,".cloudsync-reserved",b"not part of the sync plan");
     let before=h.server.delete_requests().len();
     fs::rename(h.root.join("docs"),h.temp.path().join("saved-docs")).unwrap();
     let err=sync.sync_once().expect_err("filtered child prevents recursive deletion");
@@ -6889,8 +6943,17 @@ fn owned_loopback_block_commit_response_loss_verifies_without_replay() {
 
     drop(sync);
     let mut restarted = owned_block_sync(&h);
-    sync_ok(&h, &mut restarted);
-    assert_eq!(h.server.commits().len(), 1, "complete remote identity and byte verification settles the receipt without replaying commit");
+    if cfg!(windows) {
+        sync_ok(&h, &mut restarted);
+        assert!(baseline_rows(&h.state).contains_key("Root/lost-response-large.exe"));
+    } else {
+        // Without a held byte readback the unknown commit stays pending.
+        let error = restarted.sync(false).expect_err("unconfirmed upload must remain pending");
+        assert!(format!("{error:#}").contains("reconciliation-required"), "{error:#}");
+        assert!(!baseline_rows(&h.state).contains_key("Root/lost-response-large.exe"));
+        assert_eq!(h.read_local("Root/lost-response-large.exe"), large);
+    }
+    assert_eq!(h.server.commits().len(), 1, "recovery must settle or hold the receipt without replaying commit");
     assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 1);
     {
         let st = state_lock(&h.server.state);
@@ -8039,7 +8102,7 @@ fn wps_shorthand_clsy_extension_rules_and_extension_only_dotfiles_sync() {
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
-    use wps365_sdk::transform::{zstd_decompress, RcloneCrypt, CRYPT_MAGIC};
+    use wps365_sdk::transform::{zstd_decompress, CompressModeV2, RcloneCrypt, CRYPT_MAGIC};
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
 
@@ -8077,11 +8140,8 @@ fn wps_dynamic_preprocessor_toggle_preserves_existing_files() {
     let crypt = RcloneCrypt::new("dynamic-toggle-key-1234", None).unwrap();
     let mut inner = Vec::new();
     crypt.decrypt(&node_b.content[..], &mut inner).unwrap();
-    let hdr_b = wps365_sdk::transform::CsCompHeader::parse(&inner)
-        .expect("expected CSCOMP header inside encrypted zstd payload");
-    assert_eq!(hdr_b.codec, wps365_sdk::transform::CompressModeV2::Zstd);
-    let inner_zstd = &inner[wps365_sdk::transform::CS_COMP_HEADER_SIZE..];
-    assert!(inner_zstd.starts_with(&[0x28u8, 0xB5, 0x2F, 0xFD]), "CSCOMP payload must be zstd-compressed");
+    let (codec, inner_zstd) = stored_frame(&inner);
+    assert_eq!(codec, CompressModeV2::Zstd);
     let mut dec_b = Vec::new();
     zstd_decompress(inner_zstd, &mut dec_b).unwrap();
     assert_eq!(dec_b, plain_b);
@@ -8181,8 +8241,7 @@ fn write_storage_json(path: &Path, cfg: &Config) {
 #[cfg(feature = "owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_live_hot_reload_folder_rule_existing_and_empty() {
-    use wps365_sdk::transform::zstd_decompress;
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    use wps365_sdk::transform::{zstd_decompress, CompressModeV2};
 
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
@@ -8229,14 +8288,16 @@ fn owned_loopback_live_hot_reload_folder_rule_existing_and_empty() {
 
     let uploaded_existing = h.server.child(existing_dir.id, "new.txt").unwrap().content;
     let uploaded_empty = h.server.child(empty_dir.id, "first.txt").unwrap().content;
-    assert!(uploaded_existing.starts_with(&ZSTD_MAGIC), "new file in existing folder must be zstd-compressed");
-    assert!(uploaded_empty.starts_with(&ZSTD_MAGIC), "new file in empty folder must be zstd-compressed");
+    let (codec, frame_existing) = stored_frame(&uploaded_existing);
+    assert_eq!(codec, CompressModeV2::Zstd, "new file in existing folder must be zstd-compressed");
+    let (codec, frame_empty) = stored_frame(&uploaded_empty);
+    assert_eq!(codec, CompressModeV2::Zstd, "new file in empty folder must be zstd-compressed");
 
     let mut dec1 = Vec::new();
-    zstd_decompress(&uploaded_existing[..], &mut dec1).unwrap();
+    zstd_decompress(frame_existing, &mut dec1).unwrap();
     assert_eq!(dec1, new_existing);
     let mut dec2 = Vec::new();
-    zstd_decompress(&uploaded_empty[..], &mut dec2).unwrap();
+    zstd_decompress(frame_empty, &mut dec2).unwrap();
     assert_eq!(dec2, new_empty);
 }
 
@@ -8244,8 +8305,7 @@ fn owned_loopback_live_hot_reload_folder_rule_existing_and_empty() {
 #[test]
 fn owned_loopback_file_reconcile_debounce_and_undo_cancel() {
     use std::time::{SystemTime, UNIX_EPOCH};
-    use wps365_sdk::transform::zstd_decompress;
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    use wps365_sdk::transform::{zstd_decompress, CompressModeV2};
 
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
@@ -8306,17 +8366,17 @@ fn owned_loopback_file_reconcile_debounce_and_undo_cancel() {
     assert_eq!(state_lock(&h.server.state).create_update_bodies.len(), creates_after_init + 1,
         "due mismatched file job must trigger exactly one re-upload");
     let compressed = h.server.child(ROOT_ID, "target.txt").unwrap().content;
-    assert!(compressed.starts_with(&ZSTD_MAGIC), "re-uploaded blob must start with zstd magic");
+    let (codec, frame) = stored_frame(&compressed);
+    assert_eq!(codec, CompressModeV2::Zstd, "re-uploaded blob must be zstd-compressed");
     let mut dec = Vec::new();
-    zstd_decompress(&compressed[..], &mut dec).unwrap();
+    zstd_decompress(frame, &mut dec).unwrap();
     assert_eq!(dec, payload);
 }
 
 #[cfg(feature = "owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_directory_reconcile_now_only_mismatched() {
-    use wps365_sdk::transform::zstd_decompress;
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    use wps365_sdk::transform::{zstd_decompress, CompressModeV2};
 
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
@@ -8343,7 +8403,7 @@ fn owned_loopback_directory_reconcile_now_only_mismatched() {
     std::fs::write(h.state.join("policy.reload"), b"1").unwrap();
     h.write_local("Root/Docs/fresh.txt", &fresh_bytes);
     sync.sync(false).expect("sync fresh file under zstd rule");
-    assert!(h.server.child(docs_dir.id, "fresh.txt").unwrap().content.starts_with(&ZSTD_MAGIC));
+    assert_eq!(stored_frame(&h.server.child(docs_dir.id, "fresh.txt").unwrap().content).0, CompressModeV2::Zstd);
     assert_eq!(h.server.child(docs_dir.id, "old.txt").unwrap().content, legacy_bytes);
 
     // Enqueue immediate directory reconcile-now -> ONLY old.txt must re-upload.
@@ -8359,17 +8419,17 @@ fn owned_loopback_directory_reconcile_now_only_mismatched() {
         "reconcile-now must re-upload ONLY mismatched old.txt, never fresh.txt"
     );
     let old_after = h.server.child(docs_dir.id, "old.txt").unwrap().content;
-    assert!(old_after.starts_with(&ZSTD_MAGIC), "reconciled old.txt must start with zstd magic");
+    let (codec, frame) = stored_frame(&old_after);
+    assert_eq!(codec, CompressModeV2::Zstd, "reconciled old.txt must be zstd-compressed");
     let mut dec = Vec::new();
-    zstd_decompress(&old_after[..], &mut dec).unwrap();
+    zstd_decompress(frame, &mut dec).unwrap();
     assert_eq!(dec, legacy_bytes);
 }
 
 #[cfg(feature = "owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
-    use wps365_sdk::transform::zstd_decompress;
-    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    use wps365_sdk::transform::{zstd_decompress, CompressModeV2};
 
     let h = Harness::with_server(MockWps::start_empty_transfer_concurrent());
     state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
@@ -8399,11 +8459,8 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
     sync.sync(false).expect("first sync with active transform_rules");
     let comp_dir = h.server.child(ROOT_ID, "Compressed").expect("Compressed dir");
     let remote_a = h.server.child(comp_dir.id, "a.txt").unwrap().content;
-    let hdr_a = wps365_sdk::transform::CsCompHeader::parse(&remote_a)
-        .expect("a.txt must start with CSCOMP header");
-    assert_eq!(hdr_a.codec, wps365_sdk::transform::CompressModeV2::Zstd);
-    let body_a = &remote_a[wps365_sdk::transform::CS_COMP_HEADER_SIZE..];
-    assert!(body_a.starts_with(&ZSTD_MAGIC), "a.txt must be zstd-compressed");
+    let (codec, body_a) = stored_frame(&remote_a);
+    assert_eq!(codec, CompressModeV2::Zstd, "a.txt must be zstd-compressed");
     let mut dec = Vec::new();
     zstd_decompress(body_a, &mut dec).unwrap();
     assert_eq!(dec, compressed_payload);
@@ -8432,11 +8489,8 @@ fn owned_loopback_reopen_with_transform_rules_and_options_valid() {
     h.write_local("Root/Compressed/b.txt", &comp_payload_2);
     reopened.sync(false).expect("upload second compressed file after reopen");
     let remote_b = h.server.child(comp_dir.id, "b.txt").unwrap().content;
-    let hdr_b = wps365_sdk::transform::CsCompHeader::parse(&remote_b)
-        .expect("b.txt must start with CSCOMP header");
-    assert_eq!(hdr_b.codec, wps365_sdk::transform::CompressModeV2::Zstd);
-    let body_b = &remote_b[wps365_sdk::transform::CS_COMP_HEADER_SIZE..];
-    assert!(body_b.starts_with(&ZSTD_MAGIC), "b.txt must also be zstd-compressed after reopen");
+    let (codec, body_b) = stored_frame(&remote_b);
+    assert_eq!(codec, CompressModeV2::Zstd, "b.txt must also be zstd-compressed after reopen");
     dec.clear();
     zstd_decompress(body_b, &mut dec).unwrap();
     assert_eq!(dec, comp_payload_2);

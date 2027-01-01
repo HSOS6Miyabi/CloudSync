@@ -89,10 +89,11 @@ fn compile_cached(out_dir: &Path, lib_name: &str, sources: &[&str], deps: &[&str
 fn native_blake3() {
     let mut build = cc::Build::new();
     build.file("native/cloudsync_blake3.c");
-    // Keep upstream C intrinsics distinct from the Rust crate's assembly.
+    // Keep upstream C distinct from the Rust crate's assembly. On ARM64 the
+    // crate also exports the portable compressor for its own NEON C code.
     for symbol in ["blake3_hash_many_avx2", "blake3_hash_many_sse41",
                    "blake3_compress_in_place_sse41", "blake3_compress_xof_sse41",
-                   "blake3_hash_many_neon"] {
+                   "blake3_hash_many_neon", "blake3_compress_in_place_portable"] {
         build.define(symbol, Some(format!("cs_{symbol}").as_str()));
     }
     let msvc = build.get_compiler().is_like_msvc();
