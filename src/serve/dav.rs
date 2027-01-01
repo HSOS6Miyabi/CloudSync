@@ -154,17 +154,8 @@ impl DavFileSystem for Backend {
                 None
             };
 
-            let local = if !o.write && !self.pp().is_transformed_path(&name) {
-                match self.0.as_ref() {
-                    crate::remote_store::Store::Local(root) => {
-                        let path = crate::remote_store::local_path(root, &name).map_err(fail)?;
-                        Some(cloudsync_transfer_io::file::Reader::new(&std::fs::File::open(path)?,0)?)
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
+            let local = if o.write { None } else { self.local_file(&name).await.map_err(fail)? };
+            let local = local.map(|file| cloudsync_transfer_io::file::Reader::new(&file, 0)).transpose()?;
             let entry = Entry(
                 name,
                 st.unwrap_or(Stat {

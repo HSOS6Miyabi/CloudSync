@@ -66,8 +66,15 @@ pub(super) async fn control(db: &Backend, req: Request) -> Response {
             return Json(json!({"stream":true})).into_response();
         }
         return match db.begin(&a.path).await {
-            Ok(id) => Json(json!({"id":id,"direct":direct,"requireDirect":require_direct}))
-                .into_response(),
+            Ok(id) => {
+                // The storage does not accept every name directly.
+                let direct = direct && j.get(&id, &a.path).is_ok_and(|u| u.remote.is_some());
+                if require_direct && !direct {
+                    let _ = j.remove(&id);
+                    return Code::UNPROCESSABLE_ENTITY.into_response();
+                }
+                Json(json!({"id":id,"direct":direct,"requireDirect":require_direct})).into_response()
+            }
             Err(_) => Code::BAD_GATEWAY.into_response(),
         };
     }

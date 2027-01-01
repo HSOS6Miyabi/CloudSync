@@ -392,10 +392,12 @@ impl Backend {
         ensure!(!key.is_empty(), "empty key");
         let journal = &self.3.parts;
         let id = uuid::Uuid::new_v4().to_string();
-        let remote = if let Some(native) = &self.3.native {
-            Some(native.begin(&p).await?)
-        } else {
-            None
+        // The storage itself can only assemble a file that it keeps under this
+        // name and unchanged. Any other one is staged here and then stored.
+        let (pp, path) = (self.3.preprocess.clone(), p.clone());
+        let remote = match &self.3.native {
+            Some(native) if self.call(move |s| pp.raw_upload_route(s, &path)).await? => Some(native.begin(&p).await?),
+            _ => None,
         };
         let result = journal.conn.lock().unwrap_or_else(|e| e.into_inner()).execute(
             "INSERT INTO uploads SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM uploads)<1024",

@@ -702,6 +702,21 @@ impl Preprocessor {
         self.effective_for_rel(rel).active()
     }
 
+    /// Whether the store has the file under exactly this name and unchanged.
+    /// Only then may it be opened by name, or a client be sent to it. `.env` is
+    /// usually stored as `_csdot_.env`, for example.
+    pub(super) fn stored_as_is(&self, store: &Store, full_path: &str) -> Result<bool> {
+        if self.is_transformed_path(full_path) {
+            return Ok(false);
+        }
+        if !self.0.active {
+            return Ok(raw_stat(store, full_path)?.is_some_and(|st| st.file));
+        }
+        Ok(matches!(self.resolve_physical_entry(store, full_path)?,
+            Some(PhysicalMatch::Single { phys_path, stat, is_rclone_crypt_bin: false })
+                if phys_path == full_path && stat.file))
+    }
+
     /// A globally active naming/read preprocessor does not imply that every
     /// write needs a replayable ingress file. Native body streaming is safe
     /// only when this particular logical path has no transformed/aliased
