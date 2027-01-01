@@ -52,6 +52,12 @@ impl StorageLock {
         }
         Ok(())
     }
+    /// When the storage, by its own clock, stored this lock.
+    pub(crate) fn stored_at(&self) -> Result<std::time::SystemTime> {
+        let Store::Remote{op,runtime,..}=&self.store else {anyhow::bail!("local storage has no clock of its own")};
+        let meta=cloudsync_transfer_io::wait_on(runtime, async{op.stat(&self.record).await})?;
+        Ok(meta.last_modified().context("the storage reports no modification time")?.into())
+    }
     pub fn release(mut self) -> Result<()> {
         // An explicit release has a single outcome. Do not silently retry an
         // uncertain ownership check or failed provider deletion from Drop.

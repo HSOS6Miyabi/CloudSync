@@ -56,6 +56,10 @@ use crate::large_file_streaming_chunk::{
 
 #[path="direct_s3_member_upload.rs"]
 mod member_upload;
+#[path="direct_s3_prune.rs"]
+mod prune;
+pub use prune::PackPruneReport;
+pub(crate) use prune::{confirmed_time, PruneScope};
 
 const HEAD_POINTER_MAX_BYTES: u64 = 65_536;
 const SPLIT_ENVELOPE_MAX_BYTES: u64 = 16 * 1024 * 1024 + 65_536;

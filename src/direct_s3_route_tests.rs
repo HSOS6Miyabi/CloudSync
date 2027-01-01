@@ -14,6 +14,14 @@ pub(crate) struct Oracle {
     fail_manifest_after_ranges: bool,
     long_tags: bool,
     on_manifest_put: Option<Box<dyn FnOnce() + Send>>,
+    /// Version IDs of a key, the current one last. Keys without any are not versioned.
+    versions: BTreeMap<String, Vec<String>>,
+    /// Another writer replaces a pack right after it was looked at.
+    replace_pack_after_head: bool,
+    ignores_if_match: bool,
+    last_modified: Option<&'static str>,
+    /// Key, version ID and If-Match of every delete request.
+    deletes: Vec<(String, Option<String>, Option<String>)>,
 }
 
 fn longest_tag() -> String {
@@ -42,7 +50,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         }
     }
     if header("if-none-match") == Some("*") && s.objects.contains_key(key)
-        || header("if-match").is_some_and(|t| s.objects.get(key).is_none_or(|(_, e)| e != t))
+        || !s.ignores_if_match && header("if-match").is_some_and(|t| s.objects.get(key).is_none_or(|(_, e)| e != t))
     {
         return res.status(412).body(Body::empty()).unwrap();
     }
@@ -62,7 +70,16 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         return res.header("etag", tag).body(Body::empty()).unwrap();
     }
     if parts.method == Method::DELETE {
-        s.objects.remove(key);
+        let version = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("versionId=")).map(str::to_owned);
+        let if_match = header("if-match").map(str::to_owned);
+        let current = s.versions.get(key).and_then(|v| v.last()).cloned();
+        if let (Some(id), Some(ids)) = (&version, s.versions.get_mut(key)) {
+            ids.retain(|v| v != id);
+        }
+        if version.is_none() || version == current {
+            s.objects.remove(key);
+        }
+        s.deletes.push((key.to_owned(), version, if_match));
         return res.status(204).body(Body::empty()).unwrap();
     }
     if parts.method == Method::GET && key.contains("/generations/") {
@@ -77,9 +94,19 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     let Some((data, tag)) = s.objects.get(key) else {
         return res.status(404).body(Body::empty()).unwrap();
     };
-    let res = res.header("etag", tag).header("accept-ranges", "bytes");
+    let mut res = res.header("etag", tag).header("accept-ranges", "bytes");
     if parts.method == Method::HEAD {
-        return res.header("content-length", data.len()).body(Body::empty()).unwrap();
+        if let Some(id) = s.versions.get(key).and_then(|v| v.last()) {
+            res = res.header("x-amz-version-id", id);
+        }
+        if let Some(time) = s.last_modified {
+            res = res.header("last-modified", time);
+        }
+        let reply = res.header("content-length", data.len()).body(Body::empty()).unwrap();
+        if s.replace_pack_after_head && key.contains("/packs/") {
+            s.versions.entry(key.to_owned()).or_default().push("replaced".into());
+        }
+        return reply;
     }
     assert_eq!(parts.method, Method::GET);
     if let Some(range) = header("range") {
