@@ -683,6 +683,10 @@ struct RecoverableIntentJournal {
     split_mode: LargeSplitMode,
     #[serde(default)]
     data_nonce: Option<[u8;24]>,
+    // Durable original PRE-encryption representation, not ciphertext and
+    // not a payload snapshot. Old compressed journals lack this authority.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    original_precrypt: Option<transform::PrecryptIdentity>,
     data_role: StagedRoleJournal,
     sidecar_role: Option<StagedRoleJournal>,
 }
@@ -1697,6 +1701,7 @@ fn export_large_streaming_impl(
     };
 
     let mut peak_extra_stage_disk = 0u64;
+    let mut original_precrypt=None;
     let (actual_compress_mode, data_role, sidecar_role) = if let Some(stage)=zstd_stage{
         ensure!(transform.compress==CompressModeV2::Zstd&&transform.compression_level==6
             &&!transform.encrypt&&content_key.is_none()&&manifest_seal.is_some(),"v2 Zstd staged transform scope");
@@ -1793,6 +1798,11 @@ fn export_large_streaming_impl(
         )?;
         source_digests = Some(pair.metadata_struct.blake3.clone().context("missing logical BLAKE3")?);
         let stored_digest = pair.data_blake3;
+        if transform.encrypt{
+            original_precrypt=Some(transform::PrecryptIdentity{bytes:pair.data_len,blake3:stored_digest});
+        }
+        // pair.write_data below must verify this measured inner hash before
+        // the intent/first publication. Never bind a different representation.
         peak_extra_stage_disk = 0;
         peak_rss = peak_rss.max(ProcessMemorySnapshot::capture().peak_working_set_bytes);
 
@@ -1868,6 +1878,9 @@ fn export_large_streaming_impl(
 
     source_guard.verify_unchanged()?;
     let source_b3 = source_digests.unwrap_or_else(|| data_role.wire_blake3.clone());
+    if transform.encrypt&&transform.compress==CompressModeV2::Off{
+        original_precrypt=Some(transform::PrecryptIdentity{bytes:source_bytes,blake3:*blake3::Hash::from_hex(&source_b3)?.as_bytes()});
+    }
     let data_nonce=if transform.encrypt{
         let first=data_role.parts.first().context("encrypted data stage missing")?;
         let mut f=File::open(staged_dir.join(&first.stage_filename))?;
@@ -1886,6 +1899,7 @@ fn export_large_streaming_impl(
         actual_compress_mode,
         split_mode: split_mode.clone(),
         data_nonce,
+        original_precrypt,
         data_role: data_role.clone(),
         sidecar_role: sidecar_role.clone(),
     };
@@ -2065,12 +2079,19 @@ impl Write for RecoveryRangeWriter<'_>{
     }
     fn flush(&mut self)->io::Result<()>{self.out.flush()}
 }
+#[derive(Debug)]
+struct OriginalPrecryptProofHold(String);
+impl std::fmt::Display for OriginalPrecryptProofHold{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{write!(f,"encrypted member regeneration HOLD: {}",self.0)}
+}
+impl std::error::Error for OriginalPrecryptProofHold{}
 fn regenerate_recovery_data_member(
     dest_root:&Path,staged_dir:&Path,intent:&RecoverableIntentJournal,source:&mut File,
     source_guard:&crate::upload_source::StableUploadSource,content_key:Option<&ContentKeyMaterial<'_>>,
     limits:LargeScaleLimits,
 )->Result<Option<String>>{
     let role=&intent.data_role;let mut buf=vec![0u8;IO_BUF_BYTES];
+    let mut preproof:Option<transform::VerifiedPrecryptReplay>=None;
     for part in &role.parts{
         ensure!(Path::new(&part.stage_filename).file_name().and_then(|v|v.to_str())==Some(part.stage_filename.as_str())
             && valid_path(&part.relative_path),"recovery journal part path");
@@ -2084,6 +2105,21 @@ fn regenerate_recovery_data_member(
         if stage_valid&&!final_exists{continue}
         if stage_exists&&final_exists{return Ok(Some(part.relative_path.clone()))}
         source_guard.verify_unchanged()?;
+        // No rename, truncate, or CREATE_NEW before the complete original
+        // inner proof. Old compressed intents without it may reuse intact
+        // members, but cannot regenerate an encrypted member with old nonce.
+        if intent.transform.encrypt&&preproof.is_none(){
+            let prepared=(||->Result<transform::VerifiedPrecryptReplay>{
+                ensure!(content_key.is_some()&&intent.data_nonce.is_some(),"original encryption key/nonce unavailable");
+                let logical=ExpectedLogical{len:intent.source_bytes,blake3:*blake3::Hash::from_hex(&intent.source_blake3)?.as_bytes()};
+                let sdk_limits=DecodeStageLimits{max_plain:limits.max_logical_bytes,max_stored:limits.max_wire_bytes,max_metadata:limits.max_sidecar_bytes};
+                let proof=transform::prepare_verified_precrypt_replay(&intent.logical_name,&mut *source,logical,
+                    intent.transform.compress,intent.transform.compression_level,sdk_limits,intent.original_precrypt,intent.actual_compress_mode)?;
+                ensure!(RcloneCrypt::encrypted_size(proof.inner_identity().bytes)==role.wire_bytes,"original ciphertext extent differs");
+                source_guard.verify_unchanged()?;Ok(proof)
+            })().map_err(|e|OriginalPrecryptProofHold(format!("{e:#}")))?;
+            preproof=Some(prepared);
+        }
         let mut file=if final_exists||stage_exists{
             let Some(want)=part.stage_file_id.as_ref() else{return Ok(Some(part.relative_path.clone()))};
             let path=if final_exists{&final_path}else{&stage};
@@ -2105,19 +2141,19 @@ fn regenerate_recovery_data_member(
         let mut writer=RecoveryRangeWriter{out:&mut file,start:part.offset_in_wire,end,total:0,
             whole:blake3::Hasher::new(),part:blake3::Hasher::new(),captured:0,cap:role.wire_bytes};
         source.seek(SeekFrom::Start(0))?;
-        if intent.transform.compress==CompressModeV2::Off{
-            if let Some(key)=content_key{
-                let nonce=intent.data_nonce.context("legacy encrypted journal lacks exact nonce; hold")?;
-                key.crypt.encrypt_with_nonce(&mut *source,&mut writer,nonce)?;
-            }else{io::copy(&mut *source,&mut writer)?;}
+        if intent.transform.encrypt{
+            let key=content_key.context("original encryption key unavailable")?;
+            let nonce=intent.data_nonce.context("original encryption nonce unavailable")?;
+            preproof.as_ref().context("original pre-encryption proof unavailable")?.write_verified(&mut *source,&mut writer,key.crypt,nonce)?;
+        }else if intent.transform.compress==CompressModeV2::Off{
+            io::copy(&mut *source,&mut writer)?;
         }else{
             let sdk_limits=DecodeStageLimits{max_plain:limits.max_logical_bytes,max_stored:limits.max_wire_bytes,max_metadata:limits.max_sidecar_bytes};
             let plan=transform::plan_new_large_rclone_pair(&intent.logical_name,&mut *source,intent.source_bytes,
                 intent.transform.compress,intent.transform.compression_level,sdk_limits)?;
             ensure!(Some(plan.metadata_struct.mode)==intent.actual_compress_mode&&plan.metadata_struct.blake3.as_deref()==Some(intent.source_blake3.as_str()),
                 "recovery replay recipe differs");
-            let nonce=if content_key.is_some(){Some(intent.data_nonce.context("legacy encrypted journal lacks exact nonce; hold")?)}else{None};
-            plan.write_data_replay(&mut *source,&mut writer,content_key.map(|k|k.crypt),nonce)?;
+            plan.write_data_replay(&mut *source,&mut writer,None,None)?;
         }
         writer.flush()?;
         ensure!(writer.total==role.wire_bytes&&writer.captured==part.bytes
@@ -2185,8 +2221,15 @@ pub fn resume_large_streaming_recoverable(
         });
     }
 
-    if let Some(conflict)=regenerate_recovery_data_member(&dest_root,&staged_dir,&intent,&mut source_file,&source_guard,content_key,limits)?{
-        return Ok(ExportOutcome::TargetOccupiedCollisionHold{conflicting_relative_path:conflict});
+    match regenerate_recovery_data_member(&dest_root,&staged_dir,&intent,&mut source_file,&source_guard,content_key,limits){
+        Ok(Some(conflict))=>return Ok(ExportOutcome::TargetOccupiedCollisionHold{conflicting_relative_path:conflict}),
+        Ok(None)=>{},
+        Err(e) if e.downcast_ref::<OriginalPrecryptProofHold>().is_some()=>{
+            // This is lack of a qualified source/representation proof, not
+            // an assertion of actual source drift. Preserve original state.
+            return Ok(ExportOutcome::SourceDriftedHold{reason:format!("{e:#}")});
+        }
+        Err(e)=>return Err(e),
     }
     source_guard.verify_unchanged()?;
     let (data_desc, reused_p, reused_b, sent_p, sent_b) = match publish_role_from_journal(

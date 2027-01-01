@@ -2738,7 +2738,9 @@ fn bounded_one_object_decode_rejects_wrong_key_checksum_trailing_and_zero_pub(){
 mod histogram;
 include!("transform_entropy.rs");
 include!("transform_streaming_large.rs");
+include!("pair_replay.rs");
 include!("transform_policy.rs");
+include!("recovery_precrypt.rs");
 
 #[path = "transform_name_crypt.rs"]
 pub mod name_crypt;
