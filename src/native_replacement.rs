@@ -228,6 +228,32 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         security::locked_path_matches(&file,&paths.target)?;stable.verify_unchanged()?;
         Ok(())
     }
+    pub(crate) fn remote_basis(&self)->&R{&self.remote}
+    /// Return the physical candidate extent only if this exact journal
+    /// operation owns the actual native file. A missing candidate is legal
+    /// only before creation or after publication was armed.
+    pub(crate) fn candidate_extent(&self,journal:&ReplacementJournal,w:&model::Workspace,phase:i64,
+        owner:&dyn Fn()->Result<()>)->Result<Option<u64>>{
+        let paths=self.qualified_paths(owner)?;
+        match fs::symlink_metadata(&paths.stage){
+            Ok(_)=>{
+                ensure!(phase>=-1&&phase<=3,"unexpected candidate in replacement phase");
+                // The generic canonical JSON reservation is used by both
+                // scanner and Server. No second native recognition algorithm.
+                ensure!(recognize_target_parent_candidate(journal,w,&paths.stage,owner)?==NativeCandidateProvenance::OwnedActive,
+                    "replacement quota candidate not owned; retain");
+                let source=StableSource::open(&paths.stage)?;let bytes=source.len();source.verify_unchanged()?;
+                ensure!(recognize_target_parent_candidate(journal,w,&paths.stage,owner)?==NativeCandidateProvenance::OwnedActive,
+                    "replacement quota candidate changed");
+                Ok(Some(bytes))
+            }
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>{
+                ensure!(phase==-2||phase>=3,"bound replacement candidate missing; retain");
+                Ok(None)
+            }
+            Err(error)=>Err(error.into()),
+        }
+    }
     pub(crate) fn verify_private_candidate(&self,candidate:&NativeBoundCandidate,path:&Path,file:&File,owner:&dyn Fn()->Result<()>)->Result<()>{
         let paths=self.qualified_paths(owner)?;
         ensure!(paths.stage==path&&candidate.reservation_b3==self.digest()?

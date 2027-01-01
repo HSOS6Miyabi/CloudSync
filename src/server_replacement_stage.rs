@@ -42,7 +42,9 @@ fn journal(w:&Workspace,create:bool)->Result<ReplacementJournal>{
             "SELECT version FROM schema_versions WHERE module='native_replacement'",[],|r|r.get(0)))?;
         ensure!(version.is_some(),"Server replacement authority absent; retain");
     }
-    let j=ReplacementJournal::open(conn,&scope)?;owner(w)?;Ok(j)
+    let j=if create{ReplacementJournal::open(conn,&scope)?}
+        else{ReplacementJournal::open_existing_module(conn,&scope)?.context("Server replacement module absent; retain")?};
+    owner(w)?;Ok(j)
 }
 /// Candidate provenance must be confirmed from the actual durable owner and
 /// native held ID/ACL. A foreign transaction-looking name is not hidden.
@@ -59,6 +61,30 @@ pub(super) fn observe_owned(w:&Workspace,path:&std::path::Path)->Result<bool>{
         NotTransactionName=>Ok(false),
         UnqualifiedRetain=>anyhow::bail!("unqualified native Server replacement leaf; retain and rescan"),
     }
+}
+/// Charge the full planned extent of every active Server reservation,
+/// including interrupted pre-bind allocation. Actual existing bytes must
+/// also qualify against the same native owner, never just their filename.
+pub(crate) fn charged_bytes(w:&Workspace)->Result<u64>{
+    let scope=scope(w)?;
+    let Some(conn)=crate::workspace_policy_state::open_owned_workspace_state(w,false)? else{return Ok(0)};
+    let Some(journal)=ReplacementJournal::open_existing_module(conn,&scope)? else{return Ok(0)};
+    let mut total=0u64;let mut after=String::new();
+    loop{
+        let page=journal.active_target_page(&after)?;
+        if page.is_empty(){break}
+        for (op,target) in page{
+            let (reservation,_,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(&op,&target)?;
+            let descriptor:UploadDescriptor=serde_json::from_value(reservation.remote_basis().clone())?;
+            ensure!(model::valid_hash(&descriptor.upload_b3)&&model::valid_hash(&descriptor.manifest_b3),"invalid replacement quota descriptor");
+            if let Some(actual)=reservation.candidate_extent(&journal,w,phase,&||owner(w))?{
+                ensure!(actual<=descriptor.bytes,"replacement stage exceeds reserved extent; retain");
+            }
+            total=total.checked_add(descriptor.bytes).context("replacement staging quota overflow")?;
+            after=op;
+        }
+    }
+    owner(w)?;Ok(total)
 }
 pub(super) struct BoundStage{
     journal:ReplacementJournal,
@@ -177,6 +203,10 @@ fn server_replacement_adapter_resumes_actual_same_stage_and_retires_old_inode()-
     stage.write_chunk(&w,&upload.manifest.chunks[0],&bytes[..5])?;
     let first=stage.owner()?;let history=stage.history_leaf().to_owned();let path=stage.path.clone();stage.sync(&w)?;drop(stage);
     assert!(observe_owned(&w,&path)?);
+    assert_eq!(crate::storage::staging(&w)?,bytes.len() as u64);
+    let quota=crate::storage::Policy{staging_bytes:bytes.len() as u64,..Default::default()};
+    assert!(crate::storage::check_stage(&w,&quota,0,1).is_err());
+    crate::storage::check_stage(&w,&quota,bytes.len() as u64,bytes.len() as u64)?;
     let foreign=w.root.join(format!(".cloudsync-localapply-stage-{}.tmp","f".repeat(64)));
     std::fs::write(&foreign,b"not owned")?;
     assert!(observe_owned(&w,&foreign).is_err());
@@ -193,5 +223,6 @@ fn server_replacement_adapter_resumes_actual_same_stage_and_retires_old_inode()-
     assert_eq!(crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(w.work.join(history))?)?,old_id);
     assert_eq!(std::fs::read(active)?,bytes);
     projected(&w,&upload.mutation.id,&upload.mutation.path,&receipt,&"c".repeat(64))?;
+    assert_eq!(crate::storage::staging(&w)?,0);
     Ok(())
 }

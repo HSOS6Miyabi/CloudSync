@@ -107,6 +107,15 @@ impl ReplacementJournal{
     /// A generated leaf is not ownership. This lookup is only the first
     /// half of a physical provenance proof; caller must bind actual same
     /// parent/name/native file identity to a durable active operation.
+    /// Bounded ordered active-owner census for quota accounting. Negative
+    /// unbound/prepared phases are included; terminal projection is not.
+    pub(crate) fn active_target_page(&self,after:&str)->Result<Vec<(String,String)>>{
+        let mut stmt=self.conn.prepare("SELECT op,target FROM native_replacement_intent WHERE scope=?1 AND phase>=-2 AND phase<8 AND op>?2 COLLATE BINARY ORDER BY op COLLATE BINARY LIMIT 128")?;
+        let rows=stmt.query_map(params![self.scope,after],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+        let page=rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(page.iter().all(|(op,target)|identity(op)&&!target.is_empty()),"replacement active census invalid");
+        Ok(page)
+    }
     pub(crate) fn lookup_active_target(&self,op:&str)->Result<Option<String>>{
         ensure!(identity(op),"native replacement operation identity invalid");
         Ok(self.conn.query_row("SELECT target FROM native_replacement_intent WHERE scope=?1 AND op=?2 AND phase>=-2 AND phase<8",

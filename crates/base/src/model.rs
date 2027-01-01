@@ -451,6 +451,7 @@ impl Workspace {
         let _=self.require_exclusive_owner().and_then(|_|
             workspace_shell_decoration::decorate_claimed_work(&self.root,&self.work,&self.work_identity));
     }
+    #[doc(hidden)] pub fn is_shared_observation(&self)->bool{self._locks.is_none()}
     #[doc(hidden)] pub fn require_exclusive_owner(&self)->Result<()>{
         ensure!(self._locks.is_some(),"exclusive workspace owner required; shared reader cannot recover");
         self.verify()

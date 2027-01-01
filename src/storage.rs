@@ -410,7 +410,15 @@ pub fn staging(w:&Workspace)->Result<u64>{
     for e in fs::read_dir(&w.work)?{
         let e=e?;let name=e.file_name();let Some(name)=name.to_str()else{continue;};
         if stage_name(name)&&!name.ends_with(".json")&&!name.starts_with("meta-"){let m=e.metadata()?;if m.is_file(){bytes=bytes.checked_add(m.len()).context("staging size overflow")?;}}
-    }Ok(bytes)
+    }
+    #[cfg(windows)]
+    if !w.is_shared_observation(){
+        // The same common state.db owner, not a filesystem wildcard, is the
+        // authority for private same-parent replacement stage allocation.
+        bytes=bytes.checked_add(crate::server::server_replacement_stage::charged_bytes(w)?)
+            .context("staging size overflow")?;
+    }
+    Ok(bytes)
 }
 pub fn check_stage(w:&Workspace,policy:&Policy,previous:u64,requested:u64)->Result<()>{
     if policy.staging_bytes==0{return Ok(());}

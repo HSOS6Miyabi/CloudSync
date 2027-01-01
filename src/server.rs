@@ -3897,7 +3897,7 @@ fn server_v2_fresh_create_512mib_exact_quota_same_inode()->Result<()>{
 pub(crate) mod server_single_stage;
 #[cfg(windows)]
 #[path="server_replacement_stage.rs"]
-mod server_replacement_stage;
+pub(crate) mod server_replacement_stage;
 
 #[path="server_upload_state.rs"]
 mod server_upload_state;
