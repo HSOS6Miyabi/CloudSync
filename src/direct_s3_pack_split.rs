@@ -1460,13 +1460,21 @@ impl RemoteDataPackHeadWire {
                     .predecessor_manifest_digest
                     .as_ref()
                     .is_none_or(|d| valid_hex64(d))
-                && !self.pack_etags.is_empty()
+                // A real successor may unlist its last member. Never
+                // accept an initial empty head as an invented generation.
+                && (!self.pack_etags.is_empty() || (self.generation>1&&self.predecessor_head_etag.is_some()&&self.predecessor_manifest_digest.is_some()))
                 && self
                     .pack_etags
                     .iter()
                     .all(|(id, tag)| valid_hex64(id) && s3_preview_strong_etag(tag)),
             "invalid RemoteDataPackHeadWire"
         );
+        Ok(())
+    }
+    fn require_manifest_pack_closure(&self,manifest:&Manifest)->Result<()>{
+        ensure!(manifest.generation==self.generation&&manifest.binding_id==self.binding_id
+            &&self.pack_etags.len()==manifest.packs.len()&&manifest.packs.keys().all(|id|self.pack_etags.get(id).is_some_and(|tag|s3_preview_strong_etag(tag))),
+            "Data Pack head does not describe authenticated manifest closure");
         Ok(())
     }
 }
@@ -2073,6 +2081,7 @@ impl DirectS3DataPackSession {
                     let scope_with_head = self.build_scope(Some(r_head.clone()))?;
                     let manifest =
                         s3_data_pack_scope::verify_manifest(&scope_with_head, &r_head.manifest, &m_wire, codec)?;
+                    r_wire.require_manifest_pack_closure(&manifest)?;
                     for entry in &intent.entries {
                         let pack = manifest
                             .packs
@@ -2496,6 +2505,7 @@ impl DirectS3DataPackSession {
         );
         let prior = self.observe_remote_head_readonly()?.context("remote Data pack head absent")?;
         let manifest = self.observe_manifest_readonly(&prior.0.manifest, codec)?;
+        prior.1.require_manifest_pack_closure(&manifest)?;
         let (mut gone, mut dropped) = (BTreeSet::new(), BTreeSet::new());
         for (id, (revision, content)) in wanted {
             match manifest.entries.get(&format!("data:{id}")) {
@@ -2505,9 +2515,6 @@ impl DirectS3DataPackSession {
                 }
                 Some(_) => {}
             }
-        }
-        if dropped.len() == manifest.entries.len() {
-            dropped.pop_last();
         }
         gone.extend(dropped.iter().cloned());
         if dropped.is_empty() {
@@ -2664,6 +2671,7 @@ impl DirectS3DataPackSession {
                 )
                 .map_err(|e| anyhow::anyhow!("read prior Data pack manifest failed: {e}"))?;
                 let m=s3_data_pack_scope::verify_manifest(&s,&h.manifest,&m_bytes,codec)?;
+                h_wire.require_manifest_pack_closure(&m)?;
                 (Some(h.clone()), m, h_wire.pack_etags.clone())
             }
         };
@@ -2889,6 +2897,7 @@ impl DirectS3DataPackSession {
         head_wire.manifest = verified_seal.clone();
         head_wire.pack_etags = all_pack_etags.clone();
         head_wire.validate(&self.binding_id, &self.repo_id)?;
+        head_wire.require_manifest_pack_closure(&manifest)?;
         let head_wire_bytes = match head_wire.bounded_bytes() {
             Ok(bytes) => bytes,
             Err(err) => {

@@ -532,16 +532,33 @@ fn files_changed_elsewhere_and_the_last_file_stay_listed() -> Result<()> {
     assert_eq!(a.listed(&["docs/a", "docs/b", "more/x", "more/y"])?, ["docs/a", "docs/b", "more/y"]);
     b.assert_readable()?;
 
-    // The head format always lists a pack.
+    // All last current members can be logically unlisted; a held
+    // singleton is not a reason to preserve a phantom live remote entry.
+    // The actual previous immutable manifest remains available; physical
+    // Pack GC is independently HOLD.
     let dir = tempfile::tempdir()?;
     let (mut d, _) = device(dir.path())?;
     d.pass()?;
+    let session=d.adapter.open_pack_session()?;
+    let(prior,prior_wire)=session.observe_remote_head_readonly()?.context("prior Pack head absent")?;
+    let old=session.observe_manifest_readonly(&prior.manifest,d.adapter.pack_codec()?)?;
+    assert_eq!(old.entries.len(),2);assert!(!prior_wire.pack_etags.is_empty());
     d.remove("docs/a")?;
     d.remove("docs/b")?;
     d.write("lone/z", "z")?;
-    for dropped in [1, 0] {
+    for dropped in [2, 0] {
         assert_eq!(d.pass_and_drop(&rules)?.1, dropped);
-        assert_eq!(d.listed(&["docs/a", "docs/b"])?.len(), 1);
+        assert!(d.listed(&["docs/a", "docs/b"])?.is_empty());
+    }
+    let session=d.adapter.open_pack_session()?;
+    let(current,wire)=session.observe_remote_head_readonly()?.context("committed empty Pack head absent")?;
+    let manifest=session.observe_manifest_readonly(&current.manifest,d.adapter.pack_codec()?)?;
+    assert!(manifest.entries.is_empty()&&manifest.packs.is_empty()&&wire.pack_etags.is_empty());
+    assert_eq!(session.observe_manifest_readonly(&prior.manifest,d.adapter.pack_codec()?)?,old);
+    for entry in old.entries.values(){
+        let read=session.cold_read_historical_record(&prior.manifest,&prior_wire.pack_etags,&entry.identity.logical_id,d.adapter.pack_codec()?)?;
+        assert_eq!(read.plaintext.len() as u64,entry.identity.plain_len);
+        assert_eq!(blake3::hash(&read.plaintext).to_hex().as_str(),entry.identity.plain_digest.as_str());
     }
     Ok(())
 }
