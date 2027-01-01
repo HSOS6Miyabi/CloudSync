@@ -2,6 +2,7 @@
 //! No dispatch decision, retention, per-member journal or strategy fallback
 //! lives in a storage driver. Generic static interface, no runtime vtable.
 use super::*;
+use crate::remote_history_transport::HistoryObjectReceipt;
 use crate::remote_recycle_transport::{GroupMutationTransport,RecycleTransport};
 use crate::remote_history_transport::HistoryTransport;
 use cloudsync_base::remote_history::{CurrentFileVersion,HistoryInventory,HistoryStatus,HistoryDeleteGroup,HistoryGroupAction,GroupDeleteKind,GroupRestoreChoice,QualifiedHistoryGroup,QualifiedHistoryReactivation,RecentDeleteDecision,ReactivateHistoryPlan};
@@ -146,9 +147,22 @@ pub(crate) struct ReactivatedCurrent{pub plan:ReactivateHistoryPlan,pub current:
 pub(crate) fn reactivate_recent_group<T:RecycleTransport,H:HistoryTransport>(
  journal:&mut HistoryJournal,transport:&T,history_transport:&H,authority:&RecentHistoryAuthority,qualification:&QualifiedHistoryReactivation,
  source:&ReplacementSourcePlan,now_ms:u64,window_seconds:u32,archive_unix_ms:u64,
- mut source_fence:impl FnMut(&ReplacementSourcePlan)->Result<()>,
+ source_fence:impl FnMut(&ReplacementSourcePlan)->Result<()>,
  publish_once:impl FnOnce(ArmedHistoryReactivationPublish)->Result<VerifiedReplacement>,
 )->Result<Option<ReactivatedCurrent>>{
+ Ok(reactivate_recent_group_held(journal,transport,history_transport,authority,qualification,source,now_ms,window_seconds,archive_unix_ms,source_fence,
+  |ticket|Ok((publish_once(ticket)?,())),|_,current|history_transport.observe_original(&current.object.relative)?.context("reactivation current absent"))?
+  .map(|(outcome,())|outcome))
+}
+/// Positive native readback lease remains held through durable settlement
+/// and the caller's index projection; no path re-open or body copy here.
+pub(crate) fn reactivate_recent_group_held<T:RecycleTransport,H:HistoryTransport,L>(
+ journal:&mut HistoryJournal,transport:&T,history_transport:&H,authority:&RecentHistoryAuthority,qualification:&QualifiedHistoryReactivation,
+ source:&ReplacementSourcePlan,now_ms:u64,window_seconds:u32,archive_unix_ms:u64,
+ mut source_fence:impl FnMut(&ReplacementSourcePlan)->Result<()>,
+ publish_once:impl FnOnce(ArmedHistoryReactivationPublish)->Result<(VerifiedReplacement,L)>,
+ verify_held:impl FnOnce(&L,&VerifiedReplacement)->Result<HistoryObjectReceipt>,
+)->Result<Option<(ReactivatedCurrent,L)>>{
  require_transport(journal,transport)?;journal.require_recent_history_authority(authority)?;qualification.require_scope(journal.scope)?;
  ensure!(transport.origin()==RecycledGroupOrigin::Managed&&transport.root_id()==authority.trash().root_id&&history_transport.scope()==journal.scope&&history_transport.owner()==journal.owner&&history_transport.root()==authority.history(),"reactivation transport owner/root/origin differs");
  source_fence(source)?;
@@ -172,11 +186,12 @@ pub(crate) fn reactivate_recent_group<T:RecycleTransport,H:HistoryTransport>(
  // again and yields positive final logical/actual provider receipt.
  let final_preflight=*blake3::hash(&serde_json::to_vec(&("reactivation-publication-v1",&plan,source_binding,preflight))?).as_bytes();
  let ticket=journal.arm_reactivation_publication(authority,&record.plan,&plan,source_binding,final_preflight)?;
- let current=publish_once(ticket)?;current.object.validate()?;
+ let(current,lease)=publish_once(ticket)?;current.object.validate()?;
  ensure!(current.logical_id==source.logical_id&&current.logical_bytes==source.logical_bytes&&current.logical_blake3==source.logical_blake3&&current.object.relative==source.relative&&current.exact_publication_proof!=[0;32],"reactivation current result differs");
- ensure!(history_transport.observe_original(&source.relative)?==Some(current.object.clone()),"reactivation actual current readback differs");
+ history_transport.validate_publication_layout(&current.object.relative,&current.stored_relative)?;
+ ensure!(verify_held(&lease,&current)?==current.object,"reactivation actual current readback differs");
  let receipt=CurrentFileVersion{logical_id:current.logical_id,relative:current.object.relative.clone(),object_id:current.object.object_id.clone(),object_version:current.object.object_version.clone(),stored_bytes:current.object.stored_bytes};
  journal.finish_reactivation(authority,&record.plan,&plan,source_binding,&receipt,&current)?;
  let needs_source_rescan=source_fence(source).is_err();
- Ok(Some(ReactivatedCurrent{plan,current,needs_source_rescan}))
+ Ok(Some((ReactivatedCurrent{plan,current,needs_source_rescan},lease)))
 }
