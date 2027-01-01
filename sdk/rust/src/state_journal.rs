@@ -668,6 +668,9 @@ mod concurrent_existing_wps_authority_tests{
         // Synthetic fixture isolates the exact witness→main visibility gap;
         // never perform such a rename on a caller's real state.
         fs::rename(&main,&pending)?;
+        // Readers wait for a first start of the last two seconds only. Preparing
+        // this one may already have taken longer on a busy machine.
+        fs::OpenOptions::new().write(true).open(&marker)?.set_modified(std::time::SystemTime::now())?;
         let publisher=std::thread::spawn(move||->Result<()>{std::thread::sleep(std::time::Duration::from_millis(150));fs::rename(&pending,&main)?;Ok(())});
         let mut readers=Vec::new();
         for i in 0..3{
