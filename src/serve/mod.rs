@@ -772,7 +772,8 @@ async fn handle(app: App, req: Request) -> Response {
                     let Ok(p) = app.db.path(&key) else {
                         return with_security_headers(Code::FORBIDDEN.into_response(), false);
                     };
-                    let skip_redirect = app.db.3.preprocess.is_transformed_path(&p);
+                    // If in doubt the service reads the file itself, and reports the error.
+                    let skip_redirect = !app.db.stored_as_is(&p).await.unwrap_or(false);
                     if skip_redirect {
                         let mut r = app.dav.handle(req).await.map(Body::new);
                         browser::apply_preview_headers(&mut r, &key, force_dl);

@@ -702,6 +702,21 @@ impl Preprocessor {
         self.effective_for_rel(rel).active()
     }
 
+    /// Whether the store has the file under exactly this name and unchanged.
+    /// Only then may it be opened by name, or a client be sent to it. `.env` is
+    /// usually stored as `_csdot_.env`, for example.
+    pub(super) fn stored_as_is(&self, store: &Store, full_path: &str) -> Result<bool> {
+        if self.is_transformed_path(full_path) {
+            return Ok(false);
+        }
+        if !self.0.active {
+            return Ok(raw_stat(store, full_path)?.is_some_and(|st| st.file));
+        }
+        Ok(matches!(self.resolve_physical_entry(store, full_path)?,
+            Some(PhysicalMatch::Single { phys_path, stat, is_rclone_crypt_bin: false })
+                if phys_path == full_path && stat.file))
+    }
+
     /// A globally active naming/read preprocessor does not imply that every
     /// write needs a replayable ingress file. Native body streaming is safe
     /// only when this particular logical path has no transformed/aliased
@@ -1208,6 +1223,7 @@ impl Preprocessor {
         }
 
         // Pass 6: Remaining entries (decrypt filenames & adjust encrypted `.bin` sizes).
+        let mut single = BTreeSet::new();
         for (leaf, (full_p, mut st)) in by_leaf {
             if consumed.contains(&leaf) {
                 continue;
@@ -1278,14 +1294,20 @@ impl Preprocessor {
                     logical_leaf = mapped.to_owned();
                 }
             }
+            // `.env` and `_csdot_.env` are the same file to a client. Show the one
+            // that is read, which is the one with the name this service stores.
+            let read_first = self.0.ext_rules.stored(&logical_leaf, crate::processor_policy::NameMode::Plain)
+                .is_ok_and(|stored| stored == leaf.as_str());
             let logical_rel = if rel_dir.is_empty() {
                 logical_leaf
             } else {
                 format!("{rel_dir}/{logical_leaf}")
             };
-            logical_map
-                .entry(self.join_full(&logical_rel))
-                .or_insert(st);
+            let full = self.join_full(&logical_rel);
+            if read_first && single.contains(&full) || !logical_map.contains_key(&full) {
+                logical_map.insert(full.clone(), st);
+                single.insert(full);
+            }
         }
 
         // Pass 7: Expose read-only catalog entries under this directory.

@@ -189,6 +189,20 @@ impl Backend {
         })
         .await?
     }
+    pub async fn stored_as_is(&self, p: &str) -> Result<bool> {
+        let (pp, p) = (self.3.preprocess.clone(), p.to_owned());
+        self.call(move |s| pp.stored_as_is(s, &p)).await
+    }
+    /// The open file if this computer stores it as it is. Every part of a
+    /// response then comes from the same file, even if it is replaced meanwhile.
+    pub async fn local_file(&self, p: &str) -> Result<Option<std::fs::File>> {
+        let (pp, p) = (self.3.preprocess.clone(), p.to_owned());
+        self.call(move |s| {
+            let Store::Local(root) = s else { return Ok(None) };
+            if !pp.stored_as_is(s, &p)? { return Ok(None); }
+            Ok(Some(std::fs::File::open(crate::remote_store::local_path(root, &p)?)?))
+        }).await
+    }
     pub async fn read(&self, p: String, pos: u64, len: u64, verifier: super::preprocess::SplitVerifier) -> Result<bytes::Bytes> {
         let pp = self.3.preprocess.clone();
         self.call(move |s| {

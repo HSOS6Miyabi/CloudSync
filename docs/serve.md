@@ -133,6 +133,22 @@ The native S3 path signs one part URL at a time. Small files use a single part s
 
 The SQLite journal maps client upload IDs to keys and upstream IDs. On a non-native backend, parts are stored separately and streamed into the destination during completion. The gateway does not create another combined staging file. Preserve the state directory and use the same destination, prefix and bucket after a restart. Sessions idle for a day are eligible for cleanup at startup and hourly. Configure an upstream incomplete-multipart lifecycle rule as a backstop for abrupt termination or provider outages. Review abandoned hidden temporary siblings after a hard crash. Quotas exclude final destination files, SQLite metadata and provider-side storage. Memory settings govern transfer buffers, not total process RSS, protocol libraries, directory listings or OS file caches.
 
+### Files stored under another name
+
+Serve stores a name that begins with a dot with the prefix `_csdot_`, so `.env` becomes `_csdot_.env`. A rule for an extension adds `.clsy`. Clients always see the original name.
+
+If a folder contains both `.env` and `_csdot_.env`, clients see one file. The listing, the size and the content always come from the same stored file:
+
+| Client name | Shown | Hidden |
+|---|---|---|
+| `.env` | `_csdot_.env` | `.env` |
+| `a.clsy` | `a.clsy.clsy` | `a.clsy` |
+| `setup.exe`, without a rule for `exe` | `setup.exe` | `setup.exe.clsy` |
+
+The hidden file can be the newer one. Older versions put large uploads to an S3 storage under the plain name. Serve never removes the hidden file. It appears once the shown file is deleted. To keep the hidden version, save it from the storage itself before you upload or delete the file in Serve.
+
+With `--upload-mode direct`, the browser cannot upload such names.
+
 ## Operations
 
 - The listener defaults to loopback. For network access, terminate TLS in a reverse proxy. Preserve Host, URI, query, authorization, DAV Destination and S3 headers. Allow large streaming requests and the required HTTP methods. Apply access and rate limits at the proxy.

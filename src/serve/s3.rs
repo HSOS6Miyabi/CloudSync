@@ -174,19 +174,7 @@ impl S3 for BucketStore {
             )
         });
         let etag = self.tags.get(&p, &st);
-        let body = if !self.db.pp().is_transformed_path(&p)
-            && matches!(self.db.0.as_ref(), crate::remote_store::Store::Local(_))
-        {
-            let crate::remote_store::Store::Local(root) = self.db.0.as_ref() else {
-                unreachable!()
-            };
-            // Read every chunk of a range from the same file, even if the
-            // published pathname is replaced during the response.
-            let root = root.clone();
-            let file = crate::transfer::dispatch::spawn(move || {
-                let path = crate::remote_store::local_path(&root, &p)?;
-                Ok::<_, anyhow::Error>(std::fs::File::open(path)?)
-            }).await.map_err(internal)?.map_err(internal)?;
+        let body = if let Some(file) = self.db.local_file(&p).await.map_err(internal)? {
             let file=cloudsync_transfer_io::file::Source::file(file,range.start).map_err(internal)?;
             StreamingBlob::wrap(file.stream(len,|_,_|Ok(())))
         } else {
@@ -565,8 +553,8 @@ impl S3 for BucketStore {
         if let (Some(native), Some(up)) = (&self.db.3.native, &upload.remote) {
             let dest_full = self.path(&i.bucket, &dest)?;
             let src_full = self.path(bucket, key)?;
-            if !self.db.pp().is_transformed_path(&src_full)
-                && !self.db.pp().is_transformed_path(&dest_full)
+            if !self.db.pp().is_transformed_path(&dest_full)
+                && self.db.stored_as_is(&src_full).await.map_err(internal)?
             {
                 let (src, st) = self.file(bucket, key).await?;
                 if !conditions(
