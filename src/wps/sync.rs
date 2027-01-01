@@ -5842,6 +5842,88 @@ impl WpsSync {
         Self::activity(path,"downloaded",crate::sync_protocol::ItemKind::File,receipt.size);Ok(())
     }
 
+    /// Saved-seed has its own prequalified existing parent and verified
+    /// upload baseline. Decode into the one native final candidate, then
+    /// retain that same held handle through no-clobber rename and baseline.
+    #[cfg(windows)]
+    fn apply_seed_only_owned_download(&mut self,path:&str,node:&RemoteNode,
+        progress:Option<&TransferProgress>,parent:fs::File)->Result<()>{
+        ensure!(self.seed_only_scope.is_some()&&Self::placeholder_eligible(path),
+            "saved-seed ordinary download qualification unavailable");
+        let dest=self.w.path(path)?;
+        let dir=dest.parent().context("saved-seed download parent unavailable")?;
+        seed_only_verify_parent(&parent,dir,false)?;
+        ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+            "saved-seed destination not known absent");
+        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;
+        self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
+        let owner=|stage:&Path,file:&fs::File|->Result<()>{
+            seed_only_verify_parent(&parent,dir,false)?;
+            ensure!(stage.parent()==Some(dir),"saved-seed final candidate outside held parent");
+            seed_only_held_path_matches(file,stage)
+        };
+        let owned=self.client.download_seed_only_owned_exact(node.group_id,node.id,node.size,|cap|{
+            seed_only_verify_parent(&parent,dir,false)?;
+            let stage=dir.join(format!(".cloudsync-download-{}",crate::model::new_id()));
+            // Same storage ACL policy as previous saved-seed publication.
+            // Native create-new non-delete-on-close; no second payload.
+            let file=crate::managed_local_security::open_move_io(&stage,true)?;
+            crate::owned_native_final_stage::NativeOwnedFinalStage::bind_created(file,stage,cap,&owner)
+        },progress)?;
+        let receipt=owned.receipt.clone();
+        let checked=(||->Result<()>{
+            Self::verify_listed_payload(path,node,receipt.stored_size,&receipt.stored_sha1)?;
+            ensure!(receipt.codec=="plain","saved-seed download unexpectedly transformed");
+            let base=self.baseline.get(path).context("saved-seed prior upload baseline unavailable")?;
+            ensure!(base.hash==receipt.hash&&base.size==receipt.size&&base.upload_revision.is_some(),
+                "saved-seed downloaded bytes differ from verified upload");
+            let current=self.seed_only_snapshot()?;
+            let now=current.get(path).context("saved-seed remote item changed")?;
+            ensure!(now.id==node.id&&now.fver==node.fver&&now.group_id==node.group_id&&now.parent_id==node.parent_id
+                &&now.size==node.size&&now.fsha==node.fsha,"saved-seed remote download identity changed");
+            self.ensure_local_unchanged(path,None)?;
+            seed_only_verify_parent(&parent,dir,false)?;
+            Ok(())
+        })();
+        if let Err(error)=checked{
+            owned.abort().context("saved-seed unpublished candidate cleanup uncertain; retain")?;
+            return Err(error)
+        }
+        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadPublication;
+        let (file,stage,physical)=owned.into_stage()?.into_held()?;
+        // SDK has already performed complete native readback. The same handle
+        // remains exclusive. A late creator is never overwritten or removed.
+        seed_only_verify_parent(&parent,dir,false)?;
+        seed_only_held_path_matches(&file,&stage)?;
+        ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+            "saved-seed download target appeared; retain candidate");
+        crate::managed_local_security::rename_locked(&file,&dest)?;
+        seed_only_held_path_matches(&file,&dest)?;
+        let mut held=SeedOnlyHeldDownload{file,_parent:parent,path:dest.clone(),physical};
+        let local=held.entry(&dest,&receipt.hash,receipt.size)?;
+        ensure!(local.kind=="file"&&local.hash==receipt.hash&&local.size==receipt.size,
+            "saved-seed native final content failed verification");
+        let mut base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
+        base.stored_codec=Some("plain".into());
+        if let Some(old)=self.baseline.get(path){
+            if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref()
+                .is_some_and(|r|r.hash==local.hash&&r.size==local.size){
+                base.upload_revision=old.upload_revision.clone();
+            }
+        }
+        ensure!(base.upload_revision.is_some(),"saved-seed download cannot adopt an unconfirmed upload revision");
+        self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadBaseline;
+        let current=held.entry(&dest,&receipt.hash,receipt.size)?;
+        ensure!(current.file_key==local.file_key&&current.modified==local.modified,"saved-seed held baseline changed");
+        replace_baseline_tree_atomic(&mut self.db,&mut self.baseline,path,base)?;
+        let _=crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state,path);
+        self.discovered_codecs.remove(&path.replace('\\',"/").to_lowercase());
+        self.seed_only_download_held=Some(held);
+        self.seed_only_download_witness=Some((receipt.size,receipt.hash));
+        Self::activity(path,"downloaded",crate::sync_protocol::ItemKind::File,receipt.size);
+        Ok(())
+    }
+
     fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>,reviewed:bool,prefetched:Option<(wps365_sdk::Download,&'static str)>)->Result<()>{
         *created_feedback_id=None;
         let node = self.resolve_remote_node(remote, path, "file")?;
@@ -5875,6 +5957,12 @@ impl WpsSync {
             Some(self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(parent)?)
         }else{None};
         #[cfg(windows)]
+        if seed_only{
+            ensure!(prefetched.is_none()&&!reviewed,"invalid saved-seed prefetched/conflict transfer");
+            return self.apply_seed_only_owned_download(path,&node,progress,
+                seed_parent_lease.context("saved-seed held download parent unavailable")?)
+        }
+        #[cfg(windows)]
         if !seed_only&&!(reviewed&&self.provider.is_some()){
             if let Some(expected)=expected_local{
                 ensure!(prefetched.is_none(),"existing replacement cannot consume an intermediate download");
@@ -5885,8 +5973,9 @@ impl WpsSync {
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
             (committed, codec)
         }else if seed_only{
-            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadRequest;self.seed_only_diag_revision=SeedOnlyRevisionObservation::ExistingConfirmed;
-            (self.client.download_seed_only_exact(node.group_id,node.id,&self.w.work,node.size,progress)?, "plain")
+            // The Windows qualified single-final-stage branch returned above.
+            // No legacy fallback may create an intermediate payload.
+            bail!("saved-seed download requires the supported native owned final stage")
         }else{
             let recorded_codec = self.baseline.get(path).and_then(|b| b.stored_codec.as_deref());
             match transfers::fetch_with_codec(&self.client,&node,path,recorded_codec,&self.w.work,progress) {
@@ -5981,11 +6070,7 @@ impl WpsSync {
         let downloaded_size = download.size;
         let mut created_stage_id=None;
         let mut held_download:Option<SeedOnlyHeldDownload>=if seed_only{
-            self.seed_only_diag_phase=SeedOnlyDiagnosticPhase::DownloadPublication;
-            #[cfg(windows)]
-            {Some(seed_only_publish_held_download(download.file,&dest,seed_parent_lease.context("saved-seed held download parent unavailable")?,&expected_hash,downloaded_size)?)}
-            #[cfg(not(windows))]
-            {bail!("saved-seed held download unsupported")}
+            bail!("saved-seed native owned final stage required")
         }else if reviewed && self.provider.is_some(){
             #[cfg(windows)]
             {
