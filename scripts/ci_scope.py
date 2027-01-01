@@ -87,14 +87,14 @@ def changes(base):
 
 
 def tested_base(repo, branch):
-    """Newest pushed commit whose run was not cancelled before the platform jobs.
+    """Newest commit whose run was not cancelled before the platform jobs.
 
     Comparing with the previous push would lose the changes of a cancelled run.
     """
     def api(path):
         return json.loads(subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True).stdout)
 
-    runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch={branch}&event=push&status=completed&per_page=30")
+    runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch={branch}&status=completed&per_page=30")
     for run in runs["workflow_runs"]:
         if str(run["id"]) == os.environ.get("GITHUB_RUN_ID") or run["conclusion"] not in ("success", "failure"):
             continue
@@ -109,7 +109,8 @@ def tested_base(repo, branch):
 def main():
     event = os.environ["GITHUB_EVENT_NAME"]
     # A signed release calls this workflow from a push, so the event is not enough.
-    full = os.environ.get("SIGN_RELEASE") == "true" or event not in ("push", "pull_request")
+    pushed = event in ("push", "pull_request") or os.environ.get("TIER") == "push"
+    full = os.environ.get("SIGN_RELEASE") == "true" or not pushed
     files, base, moved, origin = None, None, set(), {}
     if not full:
         if event == "pull_request":

@@ -8,6 +8,11 @@ on:
     - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
+      tier:
+        description: 'full runs everything, push runs what a push of the untested commits would'
+        type: choice
+        options: [full, push]
+        default: full
       capture_retirement_ui:
         description: 'Capture isolated removal dialogs and outcomes on hosted Windows'
         type: boolean
@@ -27,10 +32,10 @@ on:
       CLOUDSYNC_SIGNING_PASSWORD:
         required: false
 concurrency:
-  # A newer push replaces the run of the same ref. Nightly, manual and signed runs
-  # have their own group and are never cancelled.
-  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || github.event_name }}
-  cancel-in-progress: ${{ !inputs.sign_release && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+  # A newer push replaces the run of the same ref, also one that untested-main.yml
+  # started. Nightly, manual and signed runs have their own group and are never cancelled.
+  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || inputs.tier == 'push' && 'push' || github.event_name }}
+  cancel-in-progress: ${{ !inputs.sign_release && (github.event_name == 'push' || github.event_name == 'pull_request' || inputs.tier == 'push') }}
 permissions:
   contents: read
 env:
@@ -67,6 +72,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SIGN_RELEASE: ${{ inputs.sign_release }}
+          TIER: ${{ inputs.tier }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
   source-policy:
