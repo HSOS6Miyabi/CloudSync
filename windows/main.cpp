@@ -12567,7 +12567,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         addProfile.IsEnabled(workspace_name_ui::valid_syntax(std::wstring(newProfile.Text())));
         managedNewProfileName=newProfile;managedEntryChecking=false;managedEntryChecked=false;managedAddButton=button(hstring(ui::chinese()?L"添加受管理本地仓库（手动）":L"Add managed Local repository (manual)"));Automation::AutomationProperties::SetAutomationId(managedAddButton,L"AddManagedLocalProfile");managedAddButton.IsEnabled(false);managedAddButton.Visibility(Visibility::Collapsed);managedEntryHint=raw_text(hstring(ui::chinese()?L"进入此页面时检查配套能力。":L"Companion support is checked when this page opens."),12);
         managedAddButton.Click([this,newProfile,action=managedAddButton](auto&&,auto&&){open_new_managed_profile(std::wstring(newProfile.Text()),action);});addBody.Children().Append(managedAddButton);managedEntryHint.TextWrapping(TextWrapping::Wrap);addBody.Children().Append(managedEntryHint);
-        packedM2EntryChecking=false;packedM2AddButton=button(hstring(ui::chinese()?L"添加受管理 Data Pack 工作区（marker2 持续聚合）":L"Add Data Pack workspace (marker2 continuous)"));Automation::AutomationProperties::SetAutomationId(packedM2AddButton,L"AddManagedPackedProfile");packedM2AddButton.IsEnabled(false);packedM2AddButton.Visibility(Visibility::Collapsed);packedM2EntryHint=raw_text(hstring(ui::chinese()?L"进入此页面时检查 marker2 持续聚合能力。":L"Marker2 Data Pack support is checked when this page opens."),12);packedM2EntryHint.TextWrapping(TextWrapping::Wrap);packedM2AddButton.Click([this,newProfile,action=packedM2AddButton](auto&&,auto&&){open_new_packed_m2_profile(std::wstring(newProfile.Text()),action);});addBody.Children().Append(packedM2AddButton);addBody.Children().Append(packedM2EntryHint);
+        packedM2EntryChecking=false;packedM2AddButton=button(hstring(ui::chinese()?L"添加受管理 Data Pack 工作区（实验性特性）":L"Add Data Pack workspace (Experimental)"));Automation::AutomationProperties::SetAutomationId(packedM2AddButton,L"AddManagedPackedProfile");packedM2AddButton.IsEnabled(false);packedM2AddButton.Visibility(Visibility::Collapsed);packedM2EntryHint=raw_text(hstring(ui::chinese()?L"进入此页面时检查 marker2 持续聚合能力。":L"Marker2 Data Pack support is checked when this page opens."),12);packedM2EntryHint.TextWrapping(TextWrapping::Wrap);packedM2AddButton.Click([this,newProfile,action=packedM2AddButton](auto&&,auto&&){open_new_packed_m2_profile(std::wstring(newProfile.Text()),action);});addBody.Children().Append(packedM2AddButton);addBody.Children().Append(packedM2EntryHint);
         workspaceAddExpander.Content(addBody);profiles.Children().Append(workspaceAddExpander);
         accountPage.Children().Append(setting_card(L"Workspaces",L"Each workspace has its own connection and settings.",profiles));
         auto connection=StackPanel();connection.Spacing(12);
@@ -16529,7 +16529,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                 hint.Text(hstring(ui::chinese()?L"该名称已存在于本地配置；若对应旧工作区已移除，可点击“创建新工作区”复用名称。":L"This name already exists locally. If retired, click Create new workspace to reuse the name."));
                 hint.Foreground(warning_brush(theme));
             }else{
-                hint.Text(hstring(ui::chinese()?L"名称格式有效，可创建普通工作区或打包工作区 (Data Pack)。":L"Name looks good — ready to create a standard or Data Pack workspace."));
+                hint.Text(hstring(ui::chinese()?L"名称格式有效，可创建普通工作区或实验性打包工作区 (Data Pack)。":L"Name looks good — ready to create a standard or experimental Data Pack workspace."));
                 hint.Foreground(success_brush(theme));
             }
         }
@@ -17039,7 +17039,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         add.HorizontalAlignment(HorizontalAlignment::Stretch);add.Padding({12,8,12,8});
         Automation::AutomationProperties::SetAutomationId(add,L"WorkspaceChooserCreate");add.IsEnabled(false);
 
-        auto addM2=button(hstring(ui::chinese()?L"创建打包工作区 (Data Pack)":L"Create Data Pack workspace"));
+        auto addM2=button(hstring(ui::chinese()?L"创建打包工作区（实验性特性）":L"Create Data Pack workspace (Experimental)"));
         addM2.HorizontalAlignment(HorizontalAlignment::Stretch);addM2.Padding({12,8,12,8});
         Automation::AutomationProperties::SetAutomationId(addM2,L"WorkspaceChooserCreateMarker2");addM2.IsEnabled(false);
         ToolTipService::SetToolTip(addM2,box_value(hstring(ui::chinese()?L"创建采用不可变打包对象与认证清单的受管理本地工作区":L"Create a managed workspace using immutable packed objects and an authenticated manifest")));

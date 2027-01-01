@@ -1380,16 +1380,20 @@ void packed_m2_render_setup() {
     Automation::AutomationProperties::SetAutomationId(root, L"Marker2SetupRoot");
 
     root.Children().Append(raw_text(hstring(packed_m2_tr(
-        L"Set up Data Pack (marker2) Continuous Small-File Workspace",
-        L"启用 Data Pack (marker2) 小文件持续聚合工作区")), 21, true));
+        L"Set up Data Pack (marker2) Small-File Workspace (Experimental)",
+        L"启用 Data Pack (marker2) 小文件持续聚合工作区（实验性特性）")), 21, true));
     root.Children().Append(raw_subdued(hstring(packed_m2_tr(
         L"Explicitly adopts marker2 directory Data Packs (Compress -> Encrypt -> Pack, 8/16/32 MiB targets, >=2 records per pack). Singletons wait safely with 0 stage writes and never fall back to Raw. Strictly isolated from legacy V1 ManagedLocal.",
         L"显式采用 marker2 同目录小文件 Data Pack（逐文件压缩 -> 加密 -> 聚合成 8/16/32 MiB 大包，每包 >=2 条记录）。不足 2 条的单文件显式待凑对（零 Stage 写入、绝不回退 Raw），与旧版 V1 完全隔离，使用独立持久控制边界与专属 DPAPI 凭据。")), 13));
+    auto experimentalNote=raw_text(hstring(packed_m2_tr(
+        L"Experimental packing: with provider-native recycle, packed items do not have history or recycle; only member references are unlisted and garbage collected. With qualified CloudSync-owned recycle, archived/trash members use logical references and physical reclamation waits for garbage collection.",
+        L"实验性打包：选择供应商原生回收路径时，已打包文件不支持历史或回收，仅移除成员引用并垃圾回收；选择已核验的 CloudSync 自有回收路径时，历史与回收按逻辑引用管理，物理空间等待垃圾回收。")),13);
+    experimentalNote.TextWrapping(TextWrapping::Wrap);root.Children().Append(experimentalNote);
 
     packedM2ModeCombo = ComboBox();
     packedM2ModeCombo.Header(box_value(hstring(packed_m2_tr(L"Enrollment Mode", L"登记模式"))));
     packedM2ModeCombo.HorizontalAlignment(HorizontalAlignment::Stretch);
-    packedM2ModeCombo.Items().Append(box_value(hstring(packed_m2_tr(L"Create & enable new Marker2 Data Pack workspace", L"新建并启用全新 Marker2 Data Pack 持续聚合工作区"))));
+    packedM2ModeCombo.Items().Append(box_value(hstring(packed_m2_tr(L"Create & enable new Marker2 Data Pack workspace (Experimental)", L"新建并启用全新 Marker2 Data Pack 持续聚合工作区（实验性特性）"))));
     packedM2ModeCombo.Items().Append(box_value(hstring(packed_m2_tr(L"Review & enroll existing Marker2 batch state", L"审查并接入已有 Marker2 批次状态目录"))));
     packedM2ModeCombo.SelectedIndex(0);
     Automation::AutomationProperties::SetAutomationId(packedM2ModeCombo, L"Marker2SetupMode");

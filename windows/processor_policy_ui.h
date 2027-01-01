@@ -2625,8 +2625,9 @@ inline void populate_editor_cards(
         // Tile 4: Small-File Data Pack
         auto packTile = make_toggle_tile(
             state->defaultPack,
-            tr_text(L"Small-file data pack", L"小文件打包"),
-            tr_text(L"Enable immutable small-file packing", L"启用不可变小文件打包"),
+            tr_text(L"Small-file data pack (Experimental)", L"小文件打包（实验性特性）"),
+            tr_text(L"Experimental immutable small-file packing. When provider-native recycle is selected, packed items do not support history or recycle; member references are unlisted and garbage collected. With qualified CloudSync-owned recycle, history/trash use logical references and physical space is reclaimed by garbage collection.",
+                L"实验性不可变小文件打包。选择供应商原生回收站时，已打包文件不支持历史或回收，仅移除成员引用并由垃圾回收释放空间；选择已核验的 CloudSync 自有回收站时，历史和回收按逻辑引用管理，物理空间由垃圾回收释放。"),
             L"DefaultDataPack");
 
         // Tile 5: Encrypted Self-Hosted Preview
@@ -2820,15 +2821,18 @@ inline void populate_editor_cards(
                 live->ruleCrypt.SelectedIndex(0);
         });
 
-        auto rulePackHeader = tr_text(L"Data pack override", L"小文件打包覆写");
+        auto rulePackHeader = tr_text(L"Data pack override (Experimental)", L"小文件打包覆写（实验性特性）");
         state->rulePack = ComboBox();
         state->rulePack.Header(box_value(hstring(rulePackHeader)));
         state->rulePack.HorizontalAlignment(HorizontalAlignment::Stretch);
         Automation::AutomationProperties::SetAutomationId(state->rulePack, L"RuleDataPack");
         Automation::AutomationProperties::SetName(state->rulePack, hstring(rulePackHeader));
+        ToolTipService::SetToolTip(state->rulePack,box_value(hstring(tr_text(
+            L"With native recycle selected, packed items have no history or recycle; only member references and garbage collection. Qualified CloudSync-owned recycle uses logical references.",
+            L"选择原生回收路径时，已打包文件不支持历史或回收，仅移除成员引用并垃圾回收；已核验的 CloudSync 自有回收路径按逻辑引用管理。"))));
         for (auto const& item : {
                  tr_text(L"Inherit default", L"继承默认"),
-                 tr_text(L"On (pack)", L"开启打包"),
+                 tr_text(L"On (experimental packing)", L"开启实验性打包"),
                  tr_text(L"Off", L"关闭打包")})
             state->rulePack.Items().Append(box_value(hstring(item)));
         state->rulePack.SelectedIndex(0);
