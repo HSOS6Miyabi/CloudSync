@@ -283,11 +283,8 @@ impl std::io::Read for DirectWireReader{
 }
 impl DirectUploadInput {
     fn ordinary(path:&Path,root:&Path)->Result<Self>{
-        let held=if crate::cloud::is_placeholder(path){
-            crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(path,root)?
-        }else if crate::links::is_approved_hardlink(path,root){
-            crate::upload_source::StableUploadSource::open_approved_hardlink(path,root)?
-        }else{crate::upload_source::StableUploadSource::open(path)?};
+        let held=crate::upload_source::StableUploadSource::open_workspace(path,root,
+            crate::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?;
         Ok(Self{held:std::sync::Arc::new(held),_generated:None,wire:None})
     }
     fn generated(temp:tempfile::NamedTempFile)->Result<Self>{
@@ -301,12 +298,6 @@ impl DirectUploadInput {
         self.wire=Some(DirectWireReader{wire,offset:0});
         Ok(Some((codec.into(),crate::ordinary_file::Identity{size,digest})))
     }
-}
-fn verified_source_buffer_len(expected:u64)->usize{
-    // A small file does not need a 1 MiB zero-initialized copy buffer.
-    // Keep a nonzero floor even for expected empty files: the copy still
-    // reads until EOF, so an unexpected growth cannot be silently accepted.
-    expected.clamp(4096,1024*1024) as usize
 }
 // Observe the exact predecessor of an ordinary FTP/FTPS pending file
 // publication before any remote stage or rename. Standard FTP has no CAS;
@@ -902,18 +893,7 @@ impl Direct{
         // This is the pre-dispatch admission (also protects directory type
         // replacements), not a retained copy. Publication itself rechecks
         // streamed bytes before commit because other apps may still write.
-        let reader=source.held.open_reader()?;
-        let mut f=cloudsync_transfer_io::file::Reader::new(&reader,0)?;
-        let mut h=blake3::Hasher::new();let mut size=0u64;
-        let mut b=vec![0;verified_source_buffer_len(e.size)];
-        loop{
-            let n=f.read(&mut b)?;if n==0{break}
-            size=size.checked_add(n as u64).context("source size overflow")?;
-            if size>e.size{return Err(crate::upload_source::UploadSourceError::Changed.into())}
-            h.update(&b[..n]);
-        }
-        if size!=e.size||h.finalize().to_hex().as_str()!=e.hash{return Err(crate::upload_source::UploadSourceError::Changed.into())}
-        source.held.verify_unchanged()?;
+        source.held.verify_expected_entry(e)?;
         Ok(source)
     }
 
@@ -2336,13 +2316,6 @@ mod tests{
         assert_eq!(fs::read(remote.join("files/a-blocked"))?,b"new unavailable a");
         assert_eq!(fs::read(remote.join("files/z-healthy"))?,b"new healthy z");
         Ok(())
-    }
-    #[test]
-    fn verified_source_buffer_is_nonzero_bounded_and_keeps_large_path(){
-        for (expected,buffer) in [(0,4096),(1,4096),(32,4096),(4096,4096),(4097,4097),
-            (1024*1024-1,1024*1024-1),(1024*1024,1024*1024),(1024*1024+1,1024*1024),(u64::MAX,1024*1024)]{
-            assert_eq!(verified_source_buffer_len(expected),buffer);
-        }
     }
     #[test]
     fn verified_source_eof_drift_rejected_without_publication()->Result<()>{

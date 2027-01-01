@@ -86,11 +86,38 @@ pub fn scan_deferred(path:&Path,error:&(dyn std::error::Error+'static))->Option<
     if matches!(result,Some(UploadSourceError::Busy)){mark_waiting(path);}
     result
 }
+/// Capabilities of the owning workspace, never inferred from backend name.
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct WorkspaceSourcePolicy{
+    pub resident_cloud:bool,
+    pub approved_hardlinks:bool,
+}
 #[derive(Debug)]
 pub struct StableUploadSource{source:StableSource}
 impl StableUploadSource{
     pub fn open(path:&Path)->Result<Self>{
         Self::open_with(path,StableSource::open)
+    }
+    /// Shared admission selection. Callers have already resolved/authorized
+    /// the ordinary workspace pathname. Special sources must additionally
+    /// pass their exact physical root/ownership policy, without fallback.
+    pub(crate) fn open_workspace(path:&Path,root:&Path,policy:WorkspaceSourcePolicy)->Result<Self>{
+        if crate::cloud::is_placeholder(path){
+            if !policy.resident_cloud{return Err(UploadSourceError::Unknown("resident placeholder admission not enabled".into()));}
+            return Self::open_qualified_resident_placeholder(path,root);
+        }
+        if policy.approved_hardlinks&&crate::links::is_approved_hardlink(path,root){
+            return Self::open_approved_hardlink(path,root);
+        }
+        Self::open(path)
+    }
+    /// Exact current logical source on a no-body/subset precommit path.
+    /// Expected digest originates from the trusted local entry/manifest, not
+    /// a metadata-only observation. Reuses the actual independent readback.
+    pub(crate) fn verify_expected_entry(&self,entry:&crate::model::Entry)->Result<()>{
+        if entry.kind!="file"||!entry.valid(){return Err(UploadSourceError::Unknown("invalid expected upload entry".into()));}
+        let digest=blake3::Hash::from_hex(&entry.hash).map_err(|_|UploadSourceError::Unknown("expected upload digest invalid".into()))?;
+        self.verify_no_body_content(ContentDigest::new(entry.size,digest))
     }
     pub fn open_approved_hardlink(path:&Path,workspace_root:&Path)->Result<Self>{
         let root=workspace_root.to_path_buf();

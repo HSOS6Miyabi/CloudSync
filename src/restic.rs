@@ -578,11 +578,8 @@ struct LocalContentProof{
     consumed:crate::upload_source::ActualConsumedContent,
 }
 fn open_local_backup_source(path:&Path,root:&Path)->Result<crate::upload_source::StableUploadSource>{
-    Ok(if crate::cloud::is_placeholder(path){
-        crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(path,root)?
-    }else if crate::links::is_approved_hardlink(path,root){
-        crate::upload_source::StableUploadSource::open_approved_hardlink(path,root)?
-    }else{crate::upload_source::StableUploadSource::open(path)?})
+    Ok(crate::upload_source::StableUploadSource::open_workspace(path,root,
+        crate::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?)
 }
 impl Verification{
     fn record(&self,error:&(dyn std::error::Error+'static)){

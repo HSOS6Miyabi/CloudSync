@@ -4,6 +4,15 @@ use super::*;
 use std::sync::Arc;
 type Interrupt<'a> = Option<&'a (dyn Fn() -> bool + Sync)>;
 
+/// Parallel protocol chunks may be cached or reused remotely, and their
+/// independent per-chunk hashes are not a complete ordered logical BLAKE3
+/// receipt. Verify actual current complete source before dispatching commit.
+/// Known prior committed results bypass this helper in finish_push.
+fn dispatch_verified_source<T>(source:Option<&crate::upload_source::StableUploadSource>,
+    expected:&Entry,dispatch:impl FnOnce()->Result<T>)->Result<T>{
+    if let Some(source)=source{source.verify_expected_entry(expected)?;}
+    dispatch()
+}
 enum Plan {
     Committed(Entry),
     Metadata(Mutation),
@@ -208,13 +217,8 @@ impl Client {
         let (mf, projected, held) = match link {
             Some((_, bytes, entry)) => (Manifest::for_link(&entry), Some(bytes), None),
             None => {
-                let held=if self.cloud.is_some()&&crate::cloud::is_placeholder(&source){
-                    crate::upload_source::StableUploadSource::open_qualified_resident_placeholder(&source,&self.w.root)?
-                }else if crate::links::is_approved_hardlink(&source,&self.w.root){
-                    crate::upload_source::StableUploadSource::open_approved_hardlink(&source,&self.w.root)?
-                }else{
-                    crate::upload_source::StableUploadSource::open(&source)?
-                };
+                let held=crate::upload_source::StableUploadSource::open_workspace(&source,&self.w.root,
+                    crate::upload_source::WorkspaceSourcePolicy{resident_cloud:self.cloud.is_some(),approved_hardlinks:true})?;
                 ensure!(held.len()==e.size,"local file changed");
                 let mf = match crate::catalog::manifest_for(&self.db.db, &e.hash)? {
                     Some(m) => m,
@@ -274,8 +278,7 @@ impl Client {
                 "missing local name reappeared before commit"
             );
         }
-        if let Some(source)=held.as_ref(){source.verify_unchanged()?;}
-        let out: Entry = self.post("/v1/commit", &m)?;
+        let out: Entry=dispatch_verified_source(held.as_ref(),e,||self.post("/v1/commit",&m))?;
         ensure!(out.same(e), "commit mismatch");
         Ok(out)
     }
@@ -564,4 +567,41 @@ impl Client {
         }
         Ok(outcomes)
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn actual_same_native_stamp_mmap_no_body_commit_never_dispatches()->Result<()>{
+ use std::{io::Write,net::{TcpListener,TcpStream},os::windows::{fs::OpenOptionsExt,io::AsRawHandle}};
+ use windows_sys::Win32::{Foundation::CloseHandle,System::Memory::{CreateFileMappingW,MapViewOfFile,FlushViewOfFile,UnmapViewOfFile,PAGE_READWRITE,FILE_MAP_WRITE}};
+ const M:usize=1024*1024;const LEN:usize=512*M;
+ let d=tempfile::tempdir()?;let path=d.path().join("source.bin");
+ let mut writer=fs::OpenOptions::new().create_new(true).read(true).write(true).share_mode(7).open(&path)?;
+ let mut b=vec![b'A';M];for _ in 0..512{writer.write_all(&b)?;}writer.sync_all()?;
+ let mapping=unsafe{CreateFileMappingW(writer.as_raw_handle() as _,std::ptr::null(),PAGE_READWRITE,0,0,std::ptr::null())};
+ ensure!(!mapping.is_null(),"fixture map failed");let view=unsafe{MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,LEN)};
+ ensure!(!view.Value.is_null(),"fixture view failed");
+ struct MapGuard(windows_sys::Win32::Foundation::HANDLE,windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS);
+ impl Drop for MapGuard{fn drop(&mut self){unsafe{UnmapViewOfFile(self.1);CloseHandle(self.0);}}}
+ let _map=MapGuard(mapping,view);
+ unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'B',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture initial flush");}
+ b.fill(b'B');let mut h=blake3::Hasher::new();for _ in 0..512{h.update(&b);}
+ let expected=Entry{kind:"file".into(),size:LEN as u64,hash:h.finalize().to_hex().to_string(),..Default::default()};
+ let source=crate::upload_source::StableUploadSource::open_workspace(&path,d.path(),crate::upload_source::WorkspaceSourcePolicy{resident_cloud:true,approved_hardlinks:true})?;
+ let before=fs::metadata(&path)?.modified()?;
+ let listener=TcpListener::bind("127.0.0.1:0")?;listener.set_nonblocking(true)?;let addr=listener.local_addr()?;
+ let mut sent=0u32;
+ // Positive actual loopback dispatch represents the same closure used for the
+ // real request; no special receipt fabricated by this fixture.
+ dispatch_verified_source(Some(&source),&expected,||{let mut c=TcpStream::connect(addr)?;c.write_all(b"COMMIT")?;sent+=1;Ok(())})?;
+ let (conn,_)=listener.accept()?;drop(conn);assert_eq!(sent,1);
+ unsafe{std::ptr::write_bytes(view.Value.cast::<u8>(),b'C',LEN);ensure!(FlushViewOfFile(view.Value,LEN)!=0,"fixture second flush");}
+ assert_eq!(before,fs::metadata(&path)?.modified()?,"same mtime fixture required");
+ source.verify_unchanged().expect("same native stamp and identity fixture required");
+ let error=dispatch_verified_source(Some(&source),&expected,||{let mut c=TcpStream::connect(addr)?;c.write_all(b"COMMIT")?;sent+=1;Ok(())}).unwrap_err();
+ assert!(cloudsync_transfer_io::source::is_deferred(error.as_ref()));assert_eq!(sent,1);
+ assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+ assert_eq!(d.path().read_dir()?.count(),1);
+ println!("CS no-body 512MiB exact same metadata/native guard passes, current independent B3 rejects changed source; actual loopback commit never dispatched");
+ Ok(())
 }
