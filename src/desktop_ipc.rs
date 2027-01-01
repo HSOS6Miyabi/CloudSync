@@ -81,6 +81,8 @@ pub const OP_CLI_JSON_RPC: u8 = 8;
 pub const OP_KEY_BACKUP: u8 = 9;
 /// Only on verified owner endpoints, never the general desktop dispatcher.
 pub const OP_OWNER_CONTROL: u8 = 10;
+/// Ordinary processor edit is accepted only on actual owner role endpoint.
+pub const OP_OWNER_POLICY_EDIT: u8 = 11;
 
 pub const STORAGE_USAGE_KIND_AUTO: u8 = 0;
 pub const STORAGE_USAGE_KIND_LOCAL_ROOT: u8 = 1;

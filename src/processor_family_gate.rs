@@ -74,8 +74,16 @@ fn full_directory_identity(path:&std::path::Path)->Result<String>{
 /// Correlation only. The pipe name is not a credential or writer grant.
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub(crate) struct OwnerControlEndpoint([u8;32]);
+/// Role is only endpoint correlation. The actual registered owner remains
+/// the sole permission to host and execute controls.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum OwnerControlRole{ManagedMarker2,ManagedV4,OrdinaryPolicy}
 impl OwnerControlEndpoint{
  pub(crate) fn bytes(self)->[u8;32]{self.0}
+ pub(crate) fn with_role(self,role:OwnerControlRole)->Self{
+  let mut h=blake3::Hasher::new_derive_key("CloudSync owner control role endpoint v1");
+  h.update(&self.0);h.update(&[match role{OwnerControlRole::ManagedMarker2=>1,OwnerControlRole::ManagedV4=>2,OwnerControlRole::OrdinaryPolicy=>3}]);Self(*h.finalize().as_bytes())
+ }
 }
 fn owner_control_endpoint(binding:&FamilyOwnerBinding,family:ProcessorFamily,mode:&str,cloud:bool)->Result<OwnerControlEndpoint>{
  let digest=blake3::hash(&serde_json::to_vec(&("CloudSync/owner-control/v1",binding,family_text(family),mode,cloud))?);

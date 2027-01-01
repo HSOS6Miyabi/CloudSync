@@ -4,6 +4,7 @@
 //! Endpoint digest is correlation only, not a secret or authority grant.
 use crate::{desktop_ipc as frame,processor_family_gate::{OwnerControlEndpoint,OwnerControlHost,OwnerControlObservation}};
 use anyhow::{ensure,Context,Result};
+pub use crate::processor_family_gate::OwnerControlRole;
 use std::time::{Duration,Instant};
 use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{ClientOptions,NamedPipeServer,ServerOptions},sync::{mpsc,oneshot}};
 const SLOTS:usize=4;
@@ -115,29 +116,54 @@ fn pipe_name(endpoint:OwnerControlEndpoint)->String{
 struct Pending{request:Request,until:Instant,reply:oneshot::Sender<Reply>}
 /// Listener cannot execute actual work. Only the worker with the exclusive
 /// host capability owns this receiver. Pending requests expire before dispatch.
-pub(crate) struct OwnerControlQueue{_host:OwnerControlHost,receiver:mpsc::Receiver<Pending>,tasks:Vec<tokio::task::JoinHandle<()>>}
+pub(crate) struct OwnerControlQueue{
+ _host:OwnerControlHost,receiver:Option<mpsc::Receiver<Pending>>,policy_receiver:Option<mpsc::Receiver<PendingPolicy>>,
+ tasks:Vec<tokio::task::JoinHandle<()>>
+}
 impl Drop for OwnerControlQueue{fn drop(&mut self){for task in &self.tasks{task.abort();}}}
 impl OwnerControlQueue{
- pub(crate) fn start(host:OwnerControlHost)->Result<Self>{
-  let endpoint=host.endpoint();let name=pipe_name(endpoint);let runtime=cloudsync_transfer_io::runtime()?;
-  let mut pipes=Vec::new();
-  {let _enter=runtime.enter();
-   for slot in 0..SLOTS{
-    pipes.push(ServerOptions::new().first_pipe_instance(slot==0).reject_remote_clients(true).create(&name)?);
-   }
-  }
+ pub(crate) fn start(host:OwnerControlHost,role:OwnerControlRole)->Result<Self>{
+  ensure!(role!=OwnerControlRole::OrdinaryPolicy,"ordinary policy role requires typed policy mailbox");
+  let endpoint=host.endpoint().with_role(role);let runtime=cloudsync_transfer_io::runtime()?;
+  let pipes=owner_pipes(endpoint)?;
   let (sender,receiver)=mpsc::channel(QUEUE);
   let tasks=pipes.into_iter().map(|pipe|{
    let sender=sender.clone();runtime.spawn(listener(pipe,endpoint,sender))
   }).collect();
-  Ok(Self{_host:host,receiver,tasks})
+  Ok(Self{_host:host,receiver:Some(receiver),policy_receiver:None,tasks})
+ }
+ pub(crate) fn start_policy(host:OwnerControlHost)->Result<Self>{
+  Self::start_policy_with_wake(host,None)
+ }
+ pub(crate) fn start_policy_with_wake(host:OwnerControlHost,wake:Option<mpsc::Sender<()>>)->Result<Self>{
+  let endpoint=host.endpoint().with_role(OwnerControlRole::OrdinaryPolicy);
+  let runtime=cloudsync_transfer_io::runtime()?;let pipes=owner_pipes(endpoint)?;
+  let (sender,receiver)=mpsc::channel(QUEUE);
+  let tasks=pipes.into_iter().map(|pipe|{let sender=sender.clone();let wake=wake.clone();runtime.spawn(policy_listener(pipe,endpoint,sender,wake))}).collect();
+  Ok(Self{_host:host,receiver:None,policy_receiver:Some(receiver),tasks})
+ }
+ /// Called only at an actual provider safe boundary, not on a pipe listener.
+ /// Delivery is not authorization: the callback validates immutable family,
+ /// admitted config, actual authenticated scope and all expected revisions.
+ pub(crate) fn service_policy(&mut self,mut handle:impl FnMut(PolicyEditCommand)->PolicyResult)->bool{
+  let Some(receiver)=self.policy_receiver.as_mut()else{return false};
+  let mut serviced=false;
+  for _ in 0..QUEUE{
+   let Ok(pending)=receiver.try_recv()else{break};
+   if pending.reply.is_closed()||Instant::now()>=pending.until{continue}
+   serviced=true;
+   let result=handle(pending.request.command);
+   let _=pending.reply.send(result);
+  }
+  serviced
  }
  /// At most QUEUE current requests in one safe boundary. The supplied
  /// closure must use the actual held owner and same locked current ledger
  /// for observe+CAS+append/readback; it never runs on a network task.
  pub(crate) fn service(&mut self,mut handle:impl FnMut(Action,Option<Stamp>)->Result<Reply>){
+  let Some(receiver)=self.receiver.as_mut()else{return};
   for _ in 0..QUEUE{
-   let Ok(pending)=self.receiver.try_recv() else{break};
+   let Ok(pending)=receiver.try_recv() else{break};
    if pending.reply.is_closed()||Instant::now()>=pending.until{continue;}
    // Error after entering the owner callback is conservatively unknown;
    // caller must explicitly return HeldBeforeAttempt if positively proved.
@@ -147,6 +173,12 @@ impl OwnerControlQueue{
    let _=pending.reply.send(reply);
   }
  }
+}
+fn owner_pipes(endpoint:OwnerControlEndpoint)->Result<Vec<NamedPipeServer>>{
+ let name=pipe_name(endpoint);let runtime=cloudsync_transfer_io::runtime()?;
+ let mut pipes=Vec::new();let _enter=runtime.enter();
+ for slot in 0..SLOTS{pipes.push(ServerOptions::new().first_pipe_instance(slot==0).reject_remote_clients(true).create(&name)?);}
+ Ok(pipes)
 }
 async fn listener(mut pipe:NamedPipeServer,endpoint:OwnerControlEndpoint,sender:mpsc::Sender<Pending>){
  loop{
@@ -175,9 +207,10 @@ async fn serve_one(pipe:&mut NamedPipeServer,endpoint:OwnerControlEndpoint,sende
 pub enum ClientOutcome{Reply(Reply),UnavailableBeforeDispatch,UnknownAfterDispatch}
 /// Verify the existing *read-only* registration before contacting this exact
 /// local owner. Never open a writer route or replay after sending bytes.
-pub fn call(observation:&OwnerControlObservation,action:Action,expected:Option<Stamp>)->Result<ClientOutcome>{
+pub fn call(observation:&OwnerControlObservation,role:OwnerControlRole,action:Action,expected:Option<Stamp>)->Result<ClientOutcome>{
  observation.verify_current()?;
- let endpoint=observation.endpoint();let request=Request::new(endpoint,action,expected)?;
+ ensure!(role!=OwnerControlRole::OrdinaryPolicy,"ordinary policy role requires typed policy request");
+ let endpoint=observation.endpoint().with_role(role);let request=Request::new(endpoint,action,expected)?;
  let wire=frame::encode_request(frame::OP_OWNER_CONTROL,&request.encode())?;
  let runtime=cloudsync_transfer_io::runtime()?;
  let result=cloudsync_transfer_io::wait_on(runtime,async{
@@ -198,16 +231,112 @@ pub fn call(observation:&OwnerControlObservation,action:Action,expected:Option<S
  Ok(result)
 }
 /// Explicit status-then-control CAS, never retry after mutation dispatch.
-pub fn call_latest(observation:&OwnerControlObservation,action:Action)->Result<ClientOutcome>{
- let observed=call(observation,Action::Status,None)?;
+pub fn call_latest(observation:&OwnerControlObservation,role:OwnerControlRole,action:Action)->Result<ClientOutcome>{
+ let observed=call(observation,role,Action::Status,None)?;
  if action==Action::Status{return Ok(observed)}
  let stamp=match observed{
   ClientOutcome::Reply(Reply{disposition:Disposition::Observed,observed:Some(stamp)})=>stamp,
   other=>return Ok(other),
  };
  if stamp.claim==[0;32]{return Ok(ClientOutcome::Reply(Reply::held(Some(stamp))))}
- call(observation,action,Some(stamp))
+ call(observation,role,action,Some(stamp))
 }
+
+const POLICY_REQUEST_CAP:usize=64*1024;
+const POLICY_REPLY_CAP:usize=1024*1024;
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="action",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum PolicyEditWire{
+ History{request:HistoryEditWire},
+ Recycle{request:RecycleEditWire},
+ InitializeOwnerPolicy,
+}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum HistoryEditWire{Observe}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum RecycleEditWire{Observe}
+#[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PolicyEditCommand{
+ pub expected_control_generation:u64,
+ pub expected_revision:u64,
+ pub expected_split_revision:u64,
+ pub target:Option<String>,
+ pub edit:PolicyEditWire,
+}
+impl PolicyEditCommand{
+ pub(crate) fn validate_wire(&self)->Result<()>{
+  ensure!(self.target.is_none(),"ordinary management is a workspace-wide request");
+  if matches!(self.edit,PolicyEditWire::InitializeOwnerPolicy){ensure!((self.expected_control_generation,self.expected_revision,self.expected_split_revision)==(0,0,0),"initial seed requires exact absent generation")}
+  Ok(())
+ }
+}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyRequest{endpoint:[u8;32],id:[u8;16],command:PolicyEditCommand}
+#[derive(Debug,serde::Serialize,serde::Deserialize)]
+#[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+#[derive(serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}
+struct PendingPolicy{request:PolicyRequest,until:Instant,reply:oneshot::Sender<PolicyResult>}
+async fn policy_listener(mut pipe:NamedPipeServer,endpoint:OwnerControlEndpoint,sender:mpsc::Sender<PendingPolicy>,wake:Option<mpsc::Sender<()>>){
+ loop{
+  if pipe.connect().await.is_err(){break}
+  let _=policy_serve_one(&mut pipe,endpoint,&sender,wake.as_ref()).await;
+  if pipe.disconnect().is_err(){break}
+ }
+}
+async fn policy_serve_one(pipe:&mut NamedPipeServer,endpoint:OwnerControlEndpoint,sender:&mpsc::Sender<PendingPolicy>,wake:Option<&mpsc::Sender<()>>)->Result<()>{
+ let mut head=[0;frame::HEADER_LEN];tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut head)).await??;
+ let head=frame::decode_request_header(&head)?;
+ ensure!(head.op==frame::OP_OWNER_POLICY_EDIT&&head.payload_len>0&&head.payload_len<=POLICY_REQUEST_CAP,"invalid owner policy frame");
+ let mut payload=vec![0u8;head.payload_len];tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut payload)).await??;
+ let request:PolicyRequest=serde_json::from_slice(&payload)?;
+ ensure!(request.endpoint==endpoint.bytes()&&request.id!=[0;16],"owner policy endpoint/correlation differs");
+ // Validate before admission. Worker still parses/revalidates after receipt.
+ request.command.validate_wire()?;
+ let id=request.id;let (reply,receive)=oneshot::channel();
+ let pending=PendingPolicy{request,until:Instant::now()+CONTROL_TIMEOUT,reply};
+ let result=match sender.try_send(pending){
+  Ok(())=>{if let Some(wake)=wake{let _=wake.try_send(());}match tokio::time::timeout(CONTROL_TIMEOUT,receive).await{Ok(Ok(r))=>r,_=>PolicyResult::UnknownAfterAttempt}},
+  Err(_)=>PolicyResult::HeldBeforeAttempt
+ };
+ let mut raw=serde_json::to_vec(&PolicyReply{endpoint:endpoint.bytes(),id,result})?;
+ if raw.len()>POLICY_REPLY_CAP{raw=serde_json::to_vec(&PolicyReply{endpoint:endpoint.bytes(),id,result:PolicyResult::UnknownAfterAttempt})?;}
+ let wire=frame::encode_response_frame(frame::OP_OWNER_POLICY_EDIT,&frame::Response{status:frame::STATUS_OK,payload:raw})?;
+ tokio::time::timeout(FRAME_TIMEOUT,pipe.write_all(&wire)).await??;Ok(())
+}
+pub(crate) enum PolicyClientOutcome{Reply(PolicyResult),UnavailableBeforeDispatch,UnknownAfterDispatch}
+/// The observation only selects the existing owner endpoint. The caller
+/// sends typed policy metadata and exact expected generation, never a Config,
+/// path authority or token. Unknown after bytes may reach owner is not retried.
+pub(crate) fn call_policy(observation:&OwnerControlObservation,command:PolicyEditCommand)->Result<PolicyClientOutcome>{
+ observation.verify_current()?;command.validate_wire()?;
+ let endpoint=observation.endpoint().with_role(OwnerControlRole::OrdinaryPolicy);
+ let mut id=[0;16];getrandom::fill(&mut id).map_err(|_|anyhow::anyhow!("owner policy correlation unavailable"))?;
+ let request=PolicyRequest{endpoint:endpoint.bytes(),id,command};let raw=serde_json::to_vec(&request)?;
+ ensure!(raw.len()<=POLICY_REQUEST_CAP,"owner policy command exceeds bound");
+ let wire=frame::encode_request(frame::OP_OWNER_POLICY_EDIT,&raw)?;let runtime=cloudsync_transfer_io::runtime()?;
+ let result=cloudsync_transfer_io::wait_on(runtime,async{
+  let mut pipe=match ClientOptions::new().open(pipe_name(endpoint)){Ok(p)=>p,Err(_)=>return PolicyClientOutcome::UnavailableBeforeDispatch};
+  if !matches!(tokio::time::timeout(FRAME_TIMEOUT,pipe.write_all(&wire)).await,Ok(Ok(()))){return PolicyClientOutcome::UnknownAfterDispatch}
+  let mut head=[0;frame::HEADER_LEN];
+  if !matches!(tokio::time::timeout(CONTROL_TIMEOUT+FRAME_TIMEOUT,pipe.read_exact(&mut head)).await,Ok(Ok(_))){return PolicyClientOutcome::UnknownAfterDispatch}
+  let head=match frame::decode_response_header(&head){Ok(h)=>h,Err(_)=>return PolicyClientOutcome::UnknownAfterDispatch};
+  if head.status!=frame::STATUS_OK||head.op!=frame::OP_OWNER_POLICY_EDIT||head.payload_len==0||head.payload_len>POLICY_REPLY_CAP{return PolicyClientOutcome::UnknownAfterDispatch}
+  let mut payload=vec![0u8;head.payload_len];
+  if !matches!(tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut payload)).await,Ok(Ok(_))){return PolicyClientOutcome::UnknownAfterDispatch}
+  match serde_json::from_slice::<PolicyReply>(&payload){Ok(reply) if reply.endpoint==endpoint.bytes()&&reply.id==id=>PolicyClientOutcome::Reply(reply.result),
+   _=>PolicyClientOutcome::UnknownAfterDispatch}
+ });
+ if observation.verify_current().is_err(){return Ok(match result{PolicyClientOutcome::UnavailableBeforeDispatch=>result,_=>PolicyClientOutcome::UnknownAfterDispatch})}
+ Ok(result)
+}
+
 #[cfg(test)]
 mod tests{
  use super::*;
