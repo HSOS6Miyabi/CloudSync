@@ -309,19 +309,15 @@ impl Drop for DownloadStage {
     }
 }
 
-/// Ownership of the stage passes to the caller only after both metadata and
-/// bytes agree. Workspace::apply verifies the BLAKE3 again before publication,
-/// and hard-linking preserves the native remote `modifiedTime` applied below.
-pub(super) fn download_decoded(
-    client: &Client,
-    w: &Workspace,
-    item: &Item,
-    display_path: &str,
-    policy_path: &str,
-    previous: &Entry,
-    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
-    recorded_codec: Option<&str>,
-) -> Result<(DownloadStage, Entry, &'static str, cloudsync_base::transfer::FileProgress)> {
+/// One validated selected remote generation for a single download attempt.
+pub(super) struct DownloadBasis {
+    current: Item,
+    size: u64,
+}
+impl DownloadBasis {
+    pub(super) fn stored_bytes(&self) -> u64 { self.size }
+}
+pub(super) fn prepare_download(client:&Client,item:&Item)->Result<DownloadBasis>{
     super::listing::validate_metadata(item)?;
     ensure!(
         valid_id(&item.id)
@@ -341,6 +337,21 @@ pub(super) fn download_decoded(
         current.same(item),
         "Google Drive file changed before download"
     );
+    Ok(DownloadBasis{current,size})
+}
+
+/// Stream exactly this selected revision into a caller-owned unpublished
+/// final output. The caller alone controls its held native identity, ACL,
+/// file publication and durable receipt; this function never creates a file.
+/// Caller verifies its workspace owner before creating/opening the output.
+pub(super) fn download_into<W:Write>(
+    client:&Client,w:&Workspace,item:&Item,basis:DownloadBasis,
+    display_path:&str,policy_path:&str,previous:&Entry,
+    transforms:Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
+    recorded_codec:Option<&str>,out:&mut W,
+)->Result<(Entry,&'static str,cloudsync_base::transfer::FileProgress)>{
+    let DownloadBasis{current,size}=basis;
+    ensure!(current.same(item),"Google Drive download basis differs");
     let route = format!("/drive/v3/files/{}", item.id);
     let etag = current.etag.as_deref();
     let request = |range: Option<(u64, u64)>| client.send_with_retry(RetryPolicy::Read, || {
@@ -356,16 +367,10 @@ pub(super) fn download_decoded(
         }
         Ok(request)
     });
-    w.verify()?;
-    let stage = tempfile::Builder::new()
-        .prefix("google-drive-download-")
-        .rand_bytes(32)
-        .tempfile_in(&w.work)?;
     let mut progress = cloudsync_base::transfer::FileProgress::start(&w.root, display_path, false, size,
         previous.exists().then_some(previous.file_key.as_str()));
     let feedback_path=w.path(policy_path).ok();
-    let mut out=cloudsync_transfer_io::file::Writer::new(stage.as_file(),0)?;
-    let mut logical=LogicalSink::new(&mut out);
+    let mut logical=LogicalSink::new(out);
     let mut decoder=cloudsync_base::storage_transforms::LogicalDownloadWriter::new(
         transforms,recorded_codec,feedback_path.as_deref(),policy_path,size,&mut logical)?;
     // The Drive-native wire checksum adapter is also used by uploads.
@@ -409,6 +414,32 @@ pub(super) fn download_decoded(
     if detected=="plain"{
         ensure!(entry.size==size,"Google Drive plain stored/logical extent differs");
     }
+    Ok((entry,detected,progress))
+}
+
+/// Ownership of the stage passes to the caller only after both metadata and
+/// bytes agree. Workspace::apply verifies the BLAKE3 again before publication,
+/// and hard-linking preserves the native remote `modifiedTime` applied below.
+pub(super) fn download_decoded(
+    client: &Client,
+    w: &Workspace,
+    item: &Item,
+    display_path: &str,
+    policy_path: &str,
+    previous: &Entry,
+    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
+    recorded_codec: Option<&str>,
+) -> Result<(DownloadStage, Entry, &'static str, cloudsync_base::transfer::FileProgress)> {
+    let basis=prepare_download(client,item)?;
+    w.verify()?;
+    let stage = tempfile::Builder::new()
+        .prefix("google-drive-download-")
+        .rand_bytes(32)
+        .tempfile_in(&w.work)?;
+    let (entry,detected,progress)={
+        let mut out=cloudsync_transfer_io::file::Writer::new(stage.as_file(),0)?;
+        download_into(client,w,item,basis,display_path,policy_path,previous,transforms,recorded_codec,&mut out)?
+    };
     if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
         stage.as_file().set_modified(modified)?;
     }
