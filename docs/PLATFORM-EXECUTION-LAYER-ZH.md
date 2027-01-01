@@ -9,6 +9,12 @@
 * 采用 Rust 公共类型、编译期确定平台实现：使用 cfg(windows)、cfg(target_os = "macos")、cfg(target_os = "linux") 选择平台模块，必要的 trait 通过静态类型参数/编译期具体类型实现；公共→平台薄执行接口全部采用直接具体调用并标注适当内联（inline），不额外构造运行时执行层。系统调用照常由 OS/内核完成，不能承诺内联进内核，也不能保证任意跨模块优化或底层 FFI 实现被编译器内联。禁止为此引入运行时 dyn trait object/vtable、每文件重复 OS 分派、反射或插件查找等不必要开销。平台适配器仅薄封装本机机制，不拥有远端同步 workflow。此要求针对平台执行分派，不要求将既有合法服务端协议选择、异步 I/O 或未知能力硬编码成假成功。
 * 真实返回结果明确区分 Supported/Unsupported/Unknown、实际完成/无副作用/未知；能力广告不是成功结果。没有支持或证据时 HOLD 或使用既有已核实适用的普通非占位路径，不能把 no-op、假成功、路径猜测或平台兼容 stub 当成真实执行。
 
+## Windows-first 性能红线（03:44 用户确认）
+
+平台接口仍然围绕现有 Windows 产品设计，跨平台能力抽象**不得增加 Windows 执行开销**。公共→Windows 具体实现直接静态调用、薄 inline，不新增运行时平台分派、对象分配、clone、锁、跨线程/IPC、元数据查询、系统调用或额外 payload copy；保留原来实际执行顺序和必要系统调用次数。不能为了将来 macOS/Linux 对齐而在 Windows 热路径额外搬运数据或重复探测。仅在本来业务语义明确需要的新操作时才允许其必要成本，不能把新的业务操作成本冒称平台抽象本身零开销。
+
+性能结论必须对同一工作负载、实际旧/新 Windows release 或明确一致配置的产物开展 baseline/post 对照，分别记录实际运行时间、CPU/内存、alloc/锁/IPC/元数据与系统调用次数、实际磁盘/网络 I/O 与 stage 生命周期、CFAPI 占位/水合/notification 回归；采用真实 512 MiB 冷文件及小文件/目录混合负载，重复样本与条件一致，旧/新二进制与源版本可追溯。静态编译、生成代码或仅函数 inline 标记不等于运行时性能验收，不能用编译时间替代，不能未实测宣称零开销。未来平台未实现能力不迫使 Windows 开销变高。
+
 ## 当前实际源与规划
 
 - Windows：现有 src/cloud_native.rs 使用 cfg(windows) 选择 src/cloud_native_windows.rs；src/cloud_windows.rs 与本机桥接承担现有 CFAPI/Windows Shell 占位、水合、状态和进度等。NTFS 实际本机身份/句柄、ACL、同卷安全移动以及非干扰源占用判断应通过共同平台接口薄接真实本机实现；不复制已有算法。当前 src/cloud.rs façade 的非 Windows provider start/hydrate/revert/unregister 明确 unavailable，部分展示探针仍 no-op/false；shared transfer-io 已有 Windows IOCP/Unix 文件 backend，但 Native replacement/OwnedFinalStage 当前 Windows-only，Linux POSIX 候选未完成 runtime 证明。本轮共同 façade 首批只迁移真实 shell presentation 入口，独立 DPAPI 密钥解析不伪装通用能力。当前具体版本功能与测试范围按各实际回执，不推断每项都已组合通过。
