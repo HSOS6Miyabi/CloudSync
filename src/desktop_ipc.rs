@@ -1992,7 +1992,11 @@ mod tests {
         let file = ws_root.join("文档 1.txt");
         std::fs::write(&file, b"hello").unwrap();
         let registry_dir = registry_base.join("CloudSync").join("Workspaces");
-        std::fs::create_dir_all(&registry_dir).unwrap();
+        let mut private = std::fs::DirBuilder::new();
+        private.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.create(&registry_dir).unwrap();
         let id = |p: &Path| -> String { crate::model::file_key(p, &std::fs::symlink_metadata(p).unwrap()) };
         let root_canon = std::fs::canonicalize(&ws_root).unwrap();
         let state_canon = std::fs::canonicalize(&ws_state).unwrap();
