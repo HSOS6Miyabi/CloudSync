@@ -25,44 +25,13 @@ impl Folder {
 }
 
 #[cfg(windows)]
-struct DirectoryRead {
-    token: usize,
-    stamp: i64,
-}
-
-#[cfg(windows)]
-impl DirectoryRead {
-    fn begin(path: &Path, scope: &NativeWitness, target: &NativeWitness) -> Option<Self> {
-        use std::os::windows::ffi::OsStrExt;
-        unsafe extern "C" {
-            fn cs_begin_directory_transfer(
-                path: *const u16, stamp: *mut i64, volume: u64, file_id: u64, root_id: u64,
-            ) -> *mut std::ffi::c_void;
-        }
-        let (root_volume, root_id) = scope.physical_id()?;
-        let (volume, file_id) = target.physical_id()?;
-        if volume != root_volume || file_id == root_id {
-            return None;
-        }
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut stamp = 0;
-        // The native side checks both the opened object and its CF sync root.
-        let token = unsafe {
-            cs_begin_directory_transfer(wide.as_ptr(), &mut stamp, volume, file_id, root_id)
-        };
-        (!token.is_null()).then(|| Self { token: token.expose_provenance(), stamp })
-    }
-}
-
-#[cfg(windows)]
-impl Drop for DirectoryRead {
-    fn drop(&mut self) {
-        unsafe extern "C" {
-            fn cs_end_directory_read(token: *mut std::ffi::c_void, stamp: i64);
-        }
-        // Only the plan owns this token, never an SDK-retained callback.
-        unsafe { cs_end_directory_read(std::ptr::with_exposed_provenance_mut(self.token), self.stamp) }
-    }
+fn begin_directory_transfer(path:&Path,scope:&NativeWitness,target:&NativeWitness)->Option<crate::platform::NativeDirectoryTransfer>{
+    let(root_volume,root_id)=scope.physical_id()?;
+    let(volume,file_id)=target.physical_id()?;
+    if volume!=root_volume||file_id==root_id{return None}
+    // The native side still independently checks the opened object and
+    // its CF sync root, using these same verified physical identities.
+    crate::platform::NativeDirectoryTransfer::begin(path,volume,file_id,root_id)
 }
 
 // The same render fence protects all siblings. Keep committed bytes separate
@@ -169,7 +138,7 @@ impl Direction {
     #[cfg(windows)]
     activities: BTreeMap<PathBuf, cloud::DirectoryActivity>,
     #[cfg(windows)]
-    directory_reads: BTreeMap<PathBuf, Option<DirectoryRead>>,
+    directory_reads: BTreeMap<PathBuf, Option<crate::platform::NativeDirectoryTransfer>>,
     #[cfg(windows)]
     owned_root: Option<bool>,
     // Never hold the event mutex across Shell calls. Fence a previously
@@ -942,7 +911,7 @@ impl ExplorerPlan {
                 for (parent, _, witness) in &folders {
                     if parent != &root && witness.bound() {
                         self.directory_reads.entry(parent.clone())
-                            .or_insert_with(|| DirectoryRead::begin(parent, scope, witness));
+                            .or_insert_with(|| begin_directory_transfer(parent, scope, witness));
                     }
                 }
             }

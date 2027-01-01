@@ -100,6 +100,12 @@ pub fn processor_indicators(path:&Path,mask:u32)->Result<PresentationReceipt>{
 /// workflow fixes complete/clear/upload intent, not the OS implementation.
 /// Unit success is not a completed transfer or a native acceptance proof.
 pub(crate) use selected::display_transfer;
+// Native callback and transfer leases use the same Windows ABI but retain
+// their existing distinct pointer ownership/threading contracts.
+#[cfg(windows)]
+#[doc(hidden)] pub use selected::NativeDirectoryRead;
+#[cfg(windows)]
+pub(crate) use selected::NativeDirectoryTransfer;
 /// Managed desktop secret lookup only. OS-specific retrieval is static;
 /// the caller's shared purpose policy runs BEFORE any plaintext is returned.
 #[inline]

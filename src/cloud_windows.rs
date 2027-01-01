@@ -75,8 +75,6 @@ extern "C"{
     fn cs_create(dir:*const u16,name:*const u16,size:i64,id:*const u8,len:u32)->i32;
     fn cs_create_version(dir:*const u16,name:*const u16,size:i64,modified:u64,id:*const u8,len:u32)->i32;
     fn cs_replace(p:*const u16,old:*const u8,oldlen:u32,id:*const u8,len:u32,size:i64,remove:i32)->i32;
-    fn cs_begin_directory_read(path:*const u16,stamp:*mut i64)->*mut c_void;
-    fn cs_end_directory_read(handle:*mut c_void,stamp:i64);
     fn cs_mark(p:*const u16,id:*const u8,len:u32,size:u64,modified:u64,volume:u64,file_id:u64)->i32;
     fn cs_repin_resident(p:*const u16,expected:*const u8,len:u32)->i32;
     fn cs_migrate_resident_v1(p:*const u16,old_v1:*const u8,old_len:u32,new_v2:*const u8,new_len:u32)->i32;
@@ -1564,15 +1562,8 @@ extern "C" fn read_range(ctx:*mut c_void,id:*const u8,n:u32,offset:i64,data:*mut
         let target=id.path.split('/').filter(|s|!s.is_empty()).fold(net.root.clone(),|acc,seg|acc.join(seg));
         let _active=DirectoryActivity::begin(&id.path);
         let ancestors=ancestor_dirs_to_root(&target,&net.root);
-        struct DirectoryRead(*mut c_void,i64);
-        impl Drop for DirectoryRead{
-            fn drop(&mut self){unsafe{cs_end_directory_read(self.0,self.1)}}
-        }
-        let _directory_reads:Vec<_>=ancestors.iter().filter_map(|path|{
-            let mut stamp=0;
-            let h=unsafe{cs_begin_directory_read(wide(path).as_ptr(),&mut stamp)};
-            (!h.is_null()).then(||DirectoryRead(h,stamp))
-        }).collect();
+        let _directory_reads:Vec<_>=ancestors.iter().filter_map(|path|
+            crate::platform::NativeDirectoryRead::begin(path)).collect();
         hydration::run(request,start,len,|progress|{
             let m:Manifest=net.http.get(format!("{}/v1/manifest",net.endpoint)).bearer_auth(&net.token).query(&[("path",&id.path),("hash",&id.entry.hash),("object_id",&id.entry.object_id)]).send_io()?.error_for_status()?.json()?;
             ensure!(m.valid()&&m.entry().same(&id.entry),"version unavailable");

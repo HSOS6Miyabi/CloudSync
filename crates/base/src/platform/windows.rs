@@ -36,6 +36,11 @@ pub(super) fn processor_indicators(path:&Path,mask:u32)->Result<PresentationRece
 // its upload indicator. This Windows export is the original function item.
 pub use crate::cloud_native::shell_display_transfer as display_transfer;
 
+#[path="windows_directory_transfer.rs"]
+mod directory_transfer;
+pub use directory_transfer::NativeDirectoryRead;
+pub(crate) use directory_transfer::NativeDirectoryTransfer;
+
 #[path="windows_secret.rs"]
 mod secret;
 #[inline]
