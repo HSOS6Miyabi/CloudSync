@@ -6,6 +6,8 @@ use super::*;
 use crate::large_file_streaming_chunk::{ExternalChunkFormat,LargeSplitConfig};
 use wps365_sdk::transform::{CompressModeV2,RcloneCrypt};
 use zeroize::Zeroizing;
+use crate::managed_local_profile::{ManagedFamilyLease,ManagedFamilyPreflight};
+use std::sync::Arc;
 const PUBLIC:&str="v4-public.json";
 const PROFILE:&str="v4-profile.sealed";
 const JOURNAL:&str="journal";
@@ -56,12 +58,14 @@ impl ContentSecret{
     fn material(&self)->ContentKeyMaterial<'_>{ContentKeyMaterial::new(1,&self.crypt,&self.password,self.salt.as_ref().map(|s|s.as_str()))}
 }
 struct Owner{
+    family:Option<Arc<ManagedFamilyLease>>,
     public:PublicV4,workspace:PathBuf,state:PathBuf,repository:PathBuf,selected:String,logical_id:String,
     workspace_id:String,state_id:String,workspace_lease:RootLease,state_lease:RootLease,
     public_blob:Blob,profile:Option<(ProfileV4,Blob)>,allow_init:bool,
 }
 impl Owner{
     fn current(&self)->Result<()>{
+        if let Some(family)=&self.family{family.verify_layout_scope(&self.workspace,&self.state,&self.repository)?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
         self.workspace_lease.verify()?;self.state_lease.verify()?;self.public_blob.check(&self.state_lease)?;
         ensure!(security::identity(&self.workspace,true)?==self.workspace_id&&security::identity(&self.state,true)?==self.state_id,
             "V4 owner root changed");
@@ -104,6 +108,13 @@ fn exact_profile_state_names(state:&Path)->Result<()>{
     }
 }
 fn open_owner(state:&Path,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManifestCodecV4)>{
+    ensure!(cfg!(test),"registered CloudSync family route required");open_owner_with_family(state,secret,None)
+}
+fn open_owner_registered(family:Arc<ManagedFamilyLease>,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManifestCodecV4)>{
+    let state=family.existing_layout()?;open_owner_with_family(&state,secret,Some(family))
+}
+fn open_owner_with_family(state:&Path,secret:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<(Owner,CatalogKey,LargeChunkManifestCodecV4)>{
+    if let Some(family)=&family{family.verify_layout_scope(&family.workspace().root,state,family.repository())?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
     let state=security::existing_dir(state)?;let state_lease=RootLease::open(&state)?;
     exact_profile_state_names(&state)?;
     let(public_blob,bytes)=Blob::open(state.join(PUBLIC),&state_lease,8192)?;
@@ -113,22 +124,26 @@ fn open_owner(state:&Path,secret:&str)->Result<(Owner,CatalogKey,LargeChunkManif
             .map_err(|_|anyhow::anyhow!("V4 binding"))?,"V4 public identity");
     let key=CatalogKey::new(secret,&public.parameters,&public.binding,&public.repo_id)?;
     let codec=LargeChunkManifestCodecV4::new(secret,&public.parameters,&public.binding,&public.repo_id)?;
-    let owner=finish_open_owner(state,state_lease,public_blob,public,&key)?;
+    let owner=finish_open_owner(state,state_lease,public_blob,public,&key,family)?;
     Ok((owner,key,codec))
 }
 // Controlled watcher reopens ordinary held profile handles at poll/control
 // boundaries without deriving unchanged keys every tick. Raw public identity
 // and exact authenticated profile are pinned by its original owner first.
 fn reopen_owner_pinned(state:&Path,key:&CatalogKey,public_expected:&PublicV4,public_id:&str,public_digest:&str)->Result<Owner>{
+    ensure!(cfg!(test),"registered CloudSync family route required");reopen_owner_pinned_with_family(state,key,public_expected,public_id,public_digest,None)
+}
+fn reopen_owner_pinned_with_family(state:&Path,key:&CatalogKey,public_expected:&PublicV4,public_id:&str,public_digest:&str,family:Option<Arc<ManagedFamilyLease>>)->Result<Owner>{
+    if let Some(family)=&family{family.verify_layout_scope(&family.workspace().root,state,family.repository())?;}else{ensure!(cfg!(test),"registered CloudSync family route required");}
     let state=security::existing_dir(state)?;let state_lease=RootLease::open(&state)?;
     exact_profile_state_names(&state)?;
     let(public_blob,bytes)=Blob::open(state.join(PUBLIC),&state_lease,8192)?;
     let public:PublicV4=serde_json::from_slice(&bytes)?;
     ensure!(&public==public_expected&&public_blob.id==public_id&&public_blob.digest==public_digest&&
         key.binding==public.binding&&key.repo_id==public.repo_id,"V4 controlled watch pinned public identity changed");
-    finish_open_owner(state,state_lease,public_blob,public,key)
+    finish_open_owner(state,state_lease,public_blob,public,key,family)
 }
-fn finish_open_owner(state:PathBuf,state_lease:RootLease,public_blob:Blob,public:PublicV4,key:&CatalogKey)->Result<Owner>{
+fn finish_open_owner(state:PathBuf,state_lease:RootLease,public_blob:Blob,public:PublicV4,key:&CatalogKey,family:Option<Arc<ManagedFamilyLease>>)->Result<Owner>{
     let(blob,wire)=Blob::open(state.join(PROFILE),&state_lease,META_CAP)?;
     let profile:ProfileV4=key.open(PROFILE_DOMAIN,&public.repo_id,&wire)?;
     ensure!(profile.version==4&&profile.public==public&&profile.state==state&&path_allowed(&profile.selected)&&
@@ -141,27 +156,44 @@ fn finish_open_owner(state:PathBuf,state_lease:RootLease,public_blob:Blob,public
         (profile.transform.encrypt||profile.content_key_tag.is_none()),"V4 fixed first profile recipe changed");
     disjoint(&[&profile.workspace,&state,&profile.repository])?;
     check_path_budget(&state,&profile.repository,&profile.workspace,&profile.selected)?;
+    if let Some(family)=&family{family.verify_layout_scope(&profile.workspace,&state,&profile.repository)?;}
     let workspace_lease=RootLease::open(&profile.workspace)?;
-    let owner=Owner{public,workspace:profile.workspace.clone(),state,repository:profile.repository.clone(),selected:profile.selected.clone(),
+    let owner=Owner{family,public,workspace:profile.workspace.clone(),state,repository:profile.repository.clone(),selected:profile.selected.clone(),
         logical_id:profile.logical_id.clone(),workspace_id:profile.workspace_id.clone(),state_id:profile.state_id.clone(),
         workspace_lease,state_lease,public_blob,profile:Some((profile,blob)),allow_init:false};
     owner.current()?;Ok(owner)
 }
 pub(crate) fn init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(cfg!(test),"registered CloudSync family route required");
     ensure!(execute&&path_allowed(selected)&&matches!(part,4194304|8388608),"V4 explicit first profile selection/part required");
     let secret=master()?;let content=ContentSecret::load(encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     init_owned(state,workspace,repository,selected,compression,encrypt,part,execute,&secret,material.as_ref())
 }
 fn init_owned(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool,
     secret:&str,material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
+    ensure!(cfg!(test),"registered CloudSync family route required");
+    Ok(init_owned_inner(state,workspace,repository,selected,compression,encrypt,part,execute,secret,material,None)?.0)
+}
+pub(crate) fn init_registered(preflight:ManagedFamilyPreflight,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
+    let secret=master()?;let content=ContentSecret::load(encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    Ok(init_registered_owner(preflight,selected,compression,encrypt,part,execute,&secret,material.as_ref())?.0)
+}
+fn init_registered_owner(preflight:ManagedFamilyPreflight,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool,secret:&str,material:Option<&ContentKeyMaterial<'_>>)->Result<(serde_json::Value,Arc<ManagedFamilyLease>)>{
+    preflight.require_selected_creation()?;
+    let state=preflight.state().join("managed-layout");let workspace=preflight.root().to_path_buf();let repository=preflight.repository().to_path_buf();
+    let (value,family)=init_owned_inner(&state,&workspace,&repository,selected,compression,encrypt,part,execute,secret,material,Some(preflight))?;
+    Ok((value,family.context("V4 registered owner missing")?))
+}
+fn init_owned_inner(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool,
+    secret:&str,material:Option<&ContentKeyMaterial<'_>>,preflight:Option<ManagedFamilyPreflight>)->Result<(serde_json::Value,Option<Arc<ManagedFamilyLease>>)>{
     ensure!(execute&&path_allowed(selected)&&matches!(part,4194304|8388608)&&encrypt==material.is_some(),"V4 explicit first profile selection/part required");
     let compression=match compression{"off"=>CompressModeV2::Off,"gzip"=>CompressModeV2::Gzip,"zstd"=>CompressModeV2::Zstd,_=>anyhow::bail!("V4 compression choice")};
     let transform=CombinedTransformSpec::combined(compression,6,encrypt,encrypt.then_some(1));transform.clone().validate()?;
     let route=StreamingRouteV4::FreshLocalStreaming{split:LargeSplitConfig{format:ExternalChunkFormat::rclone_default(None),threshold_bytes:part,part_bytes:part}};
-    let state=security::existing_dir(state)?;let workspace=security::existing_dir(workspace)?;let repository=security::new_path(repository)?;
+    let state=if preflight.is_some(){state.to_path_buf()}else{security::existing_dir(state)?};let workspace=security::existing_dir(workspace)?;let repository=security::new_path(repository)?;
     disjoint(&[&workspace,&state,&repository])?;check_path_budget(&state,&repository,&workspace,selected)?;
-    let workspace_lease=RootLease::open(&workspace)?;let state_lease=RootLease::open(&state)?;
-    exact_names(&state,&[])?;absent(&workspace.join(".cloudsync-managed-state"))?;
+    let workspace_lease=RootLease::open(&workspace)?;
+    if preflight.is_none(){exact_names(&state,&[])?;}absent(&workspace.join(".cloudsync-managed-state"))?;
     for legacy in ["ordinary-pair.sqlite","pair.lock","profile.json","managed-profile-public.json","repository.json"]{
         absent(&workspace.join(legacy))?;
     }
@@ -170,12 +202,18 @@ fn init_owned(state:&Path,workspace:&Path,repository:&Path,selected:&str,compres
     let binding=Binding::new("managed-local-v4",&repo_id,&repo_id).map_err(|_|anyhow::anyhow!("V4 binding"))?;
     let public=PublicV4{version:4,binding,repo_id,parameters:PublicParameters::generate(1)?};
     let key=CatalogKey::new(secret,&public.parameters,&public.binding,&public.repo_id)?;
+    let family=match preflight{Some(preflight)=>{
+        let family=Arc::new(preflight.open()?);
+        ensure!(family.create_layout()?==state,"V4 new layout differs");
+        family.verify_layout_scope(&workspace,&state,&repository)?;Some(family)
+    },None=>{ensure!(cfg!(test),"registered CloudSync family route required");None}};
+    let state_lease=RootLease::open(&state)?;exact_names(&state,&[])?;
     // First create is retained even if later initialization fails; no existing
     // state or repository is reused or erased on retry.
     let public_blob=Blob::create(state.join(PUBLIC),&state_lease,&serde_json::to_vec(&public)?)?;
     let workspace_id=security::identity(&workspace,true)?;let state_id=security::identity(&state,true)?;
     let logical_id=logical_id(&public,selected);
-    let owner=Owner{public:public.clone(),workspace,state,repository,selected:selected.to_owned(),logical_id,
+    let owner=Owner{family:family.clone(),public:public.clone(),workspace,state,repository,selected:selected.to_owned(),logical_id,
         workspace_id,state_id,workspace_lease,state_lease,public_blob,profile:None,allow_init:true};
     owner.current()?;
     security::create_private(&owner.state.join(JOURNAL))?;security::create_private(&owner.state.join(SCRATCH))?;
@@ -188,8 +226,8 @@ fn init_owned(state:&Path,workspace:&Path,repository:&Path,selected:&str,compres
     let mut blob=Blob::create(owner.state.join(PROFILE),&owner.state_lease,&key.seal(PROFILE_DOMAIN,&public.repo_id,&profile)?)?;
     ensure!(key.open::<ProfileV4>(PROFILE_DOMAIN,&public.repo_id,&blob.read(&owner.state_lease)?)?==profile,"V4 initialized profile readback");
     store.guard()?;exact_names(&owner.state,&[PUBLIC,PROFILE,JOURNAL,SCRATCH])?;
-    Ok(serde_json::json!({"mode":"managed_streaming_v4","status":"fresh_initialized","generation":0,"selection_revision":REVISION,
-        "automatic_sync":false,"baseline_observed":false,"explorer_badge_published":false}))
+    Ok((serde_json::json!({"mode":"managed_streaming_v4","status":"fresh_initialized","generation":0,"selection_revision":REVISION,
+        "automatic_sync":false,"baseline_observed":false,"explorer_badge_published":false}),family))
 }
 fn material_matches(p:&ProfileV4,material:Option<&ContentKeyMaterial<'_>>)->Result<()>{
     ensure!(p.content_key_tag==material.map(|m|m.key_tag.clone())&&p.transform.encrypt==material.is_some(),"V4 content key differs");Ok(())
@@ -197,6 +235,14 @@ fn material_matches(p:&ProfileV4,material:Option<&ContentKeyMaterial<'_>>)->Resu
 pub(crate) fn put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit first put required");
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(path==p.selected,"V4 path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    put_owned(&owner,&key,&codec,path,material.as_ref())
+}
+pub(crate) fn put_first_registered(family:ManagedFamilyLease,path:&str,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&path_allowed(path),"V4 explicit first put required");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(path==p.selected,"V4 path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
@@ -228,6 +274,14 @@ fn open_owner_read_retry(state:&Path,secret:&str)->Result<(Owner,CatalogKey,Larg
 pub(crate) fn read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit first read required");let secret=master()?;
     let(owner,key,codec)=open_owner_read_retry(state,&secret)?;let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(path==p.selected,"V4 path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_owned(&owner,&key,&codec,path,output,material.as_ref())
+}
+pub(crate) fn read_first_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;
+    ensure!(execute&&path_allowed(path),"V4 explicit first read required");let secret=master()?;
+    let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(path==p.selected,"V4 path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     read_owned(&owner,&key,&codec,path,output,material.as_ref())
@@ -353,6 +407,14 @@ pub(crate) fn sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     sync_next_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
 }
+pub(crate) fn sync_next_registered(family:ManagedFamilyLease,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&expected==1&&path_allowed(path),"V4 explicit second selected sync requires expected generation1");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 next path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    sync_next_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
+}
 fn sync_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,expected:u64,
     material:Option<&ContentKeyMaterial<'_>>,fault:u8)->Result<serde_json::Value>{
     use super::successor::SecondOutcome;
@@ -372,6 +434,14 @@ fn sync_next_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4
 pub(crate) fn read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit second cold read required");
     let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_next_owned(&owner,&key,&codec,path,output,material.as_ref())
+}
+pub(crate) fn read_next_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;
+    ensure!(execute&&path_allowed(path),"V4 explicit second cold read required");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;ensure!(p.selected==path,"V4 next read path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     read_next_owned(&owner,&key,&codec,path,output,material.as_ref())
@@ -668,6 +738,14 @@ pub(crate) fn sync_third(state:&Path,path:&str,expected:u64,execute:bool)->Resul
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     sync_third_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
 }
+pub(crate) fn sync_third_registered(family:ManagedFamilyLease,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&expected==2&&path_allowed(path),"V4 explicit third selected sync requires expected generation2");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 third path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    sync_third_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
+}
 fn sync_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,expected:u64,
     material:Option<&ContentKeyMaterial<'_>>,fault:u8)->Result<serde_json::Value>{
     use super::successor::chain::ThirdOutcome;
@@ -692,6 +770,15 @@ pub(crate) fn read_third(state:&Path,path:&str,output:&Path,execute:bool)->Resul
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     read_third_owned(&owner,&key,&codec,path,output,material.as_ref())
 }
+pub(crate) fn read_third_registered(family:ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;
+    ensure!(execute&&path_allowed(path),"V4 explicit third cold read required");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 third read path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_third_owned(&owner,&key,&codec,path,output,material.as_ref())
+}
 fn read_third_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,path:&str,output:&Path,
     material:Option<&ContentKeyMaterial<'_>>)->Result<serde_json::Value>{
     let(p,blob)=owner.profile.as_ref().context("V4 authenticated profile required")?;
@@ -708,6 +795,15 @@ pub(crate) fn sync_generation(state:&Path,path:&str,expected:u64,execute:bool)->
     use super::successor::chain::MAX_CHAIN_GENERATIONS;
     ensure!(execute&&(1..=MAX_CHAIN_GENERATIONS).contains(&expected)&&path_allowed(path),"V4 explicit generation sync requires expected 1..=8 and execute");
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 generation sync path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    sync_generation_owned(&owner,&key,&codec,path,expected,material.as_ref(),0)
+}
+pub(crate) fn sync_generation_registered(family:ManagedFamilyLease,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{
+    use super::successor::chain::MAX_CHAIN_GENERATIONS;
+    ensure!(execute&&(1..=MAX_CHAIN_GENERATIONS).contains(&expected)&&path_allowed(path),"V4 explicit generation sync requires expected 1..=8 and execute");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 generation sync path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
@@ -736,6 +832,15 @@ fn sync_generation_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestC
 pub(crate) fn read_generation(state:&Path,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute&&path_allowed(path),"V4 explicit generation cold read required");
     let secret=master()?;let(owner,key,codec)=open_owner_read_retry(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
+    ensure!(p.selected==path,"V4 generation read path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    read_generation_owned(&owner,&key,&codec,path,generation,output,material.as_ref())
+}
+pub(crate) fn read_generation_registered(family:ManagedFamilyLease,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{
+    family.validate_detached_output(output)?;
+    ensure!(execute&&path_allowed(path),"V4 explicit generation cold read required");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(Arc::new(family),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 authenticated profile required")?;
     ensure!(p.selected==path,"V4 generation read path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);

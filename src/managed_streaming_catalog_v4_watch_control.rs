@@ -606,9 +606,24 @@ pub(in super::super) fn cli_control_path(state:&Path)->Result<serde_json::Value>
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"fixed_profile_admission_path","control_path":path,
         "admission_occupied":occupied,"live_process_observed":false,"automatic_sync":false}))
 }
+pub(in super::super) fn cli_control_path_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    let secret=master()?;let(owner,_,_)=open_owner_registered(family.clone(),&secret)?;let path=fixed_path(&owner)?;
+    let occupied=|p:&Path|->Result<bool>{match fs::symlink_metadata(p){Ok(_)=>Ok(true),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}};
+    let occupied=occupied(&path)?||occupied(&owner.state.join(WATCH_ADMISSION))?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"fixed_profile_admission_path","control_path":path,
+        "admission_occupied":occupied,"live_process_observed":false,"automatic_sync":false}))
+}
 pub(in super::super) fn cli_control_init(state:&Path,path:&Path,execute:bool)->Result<serde_json::Value>{
     ensure!(execute,"V4 watch control initialization requires explicit execute");
     let secret=master()?;let(owner,key,_)=open_owner(state,&secret)?;initialize(&owner,&key,path)?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"control_ready","request_recorded":false,
+        "live_process_observed":false,"automatic_sync":false}))
+}
+pub(in super::super) fn cli_control_init_registered(family:ManagedFamilyLease,path:&Path,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(execute,"V4 watch control initialization requires explicit execute");
+    let secret=master()?;let(owner,key,_)=open_owner_registered(family.clone(),&secret)?;initialize(&owner,&key,path)?;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"control_ready","request_recorded":false,
         "live_process_observed":false,"automatic_sync":false}))
 }
@@ -636,8 +651,42 @@ pub(in super::super) fn cli_control_request(state:&Path,path:&Path,action:&str,e
             "request_recorded":false,"scheduler_observed":false,"live_process_observed":false,"automatic_sync":false}),
     })
 }
+pub(in super::super) fn cli_control_request_registered(family:ManagedFamilyLease,path:&Path,action:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(execute,"V4 watch control request requires explicit execute");
+    let kind=request_kind(action)?;let secret=master()?;
+    // A current product poll can hold the authenticated profile exclusively.
+    // Retry ONLY acquiring that owner before any request append; never replay
+    // an attempted event. If still busy, no durable request is asserted.
+    let start=std::time::Instant::now();
+    let(owner,key,_)=loop{
+        match open_owner_registered(family.clone(),&secret){
+            Ok(value)=>break value,
+            Err(e) if busy(&e)&&start.elapsed()<std::time::Duration::from_secs(30)=>std::thread::sleep(std::time::Duration::from_millis(250)),
+            Err(e)=>return Err(e.context("V4 watch control request not recorded; current owner unavailable")),
+        }
+    };
+    let control=Control::open(&owner,&key,path)?;
+    let result=control.request(kind)?;
+    Ok(match result{
+        AppendOutcome::DurablyRecorded(state)=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":format!("{action}_requested"),
+            "phase":phase_name(state.phase),"sequence":state.sequence,"request_recorded":true,"scheduler_observed":false,
+            "live_process_observed":false,"automatic_sync":false}),
+        AppendOutcome::UncertainAfterAttempt=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"held_after_attempt",
+            "request_recorded":false,"scheduler_observed":false,"live_process_observed":false,"automatic_sync":false}),
+    })
+}
 pub(in super::super) fn cli_control_rearm_review(state:&Path,path:&Path)->Result<serde_json::Value>{
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_first(&codec,material.as_ref())?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_first_review_only","review":proof,
+        "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
+}
+pub(in super::super) fn cli_control_rearm_review_registered(family:ManagedFamilyLease,path:&Path)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_first(&codec,material.as_ref())?;
@@ -659,9 +708,35 @@ pub(in super::super) fn cli_control_rearm_first(state:&Path,path:&Path,terminal:
             "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}),
     })
 }
+pub(in super::super) fn cli_control_rearm_first_registered(family:ManagedFamilyLease,path:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(execute&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),"V4 first rearm requires explicit reviewed digests and execute");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;
+    let outcome=control.rearm_first(&codec,material.as_ref(),terminal,catalog,baseline)?;
+    Ok(match outcome{
+        AppendOutcome::DurablyRecorded(state)=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_ready",
+            "epoch":state.epoch,"phase":phase_name(state.phase),"sequence":state.sequence,"live_process_observed":false,
+            "automatic_sync":false,"automatic_restart":false}),
+        AppendOutcome::UncertainAfterAttempt=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"held_after_attempt",
+            "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}),
+    })
+}
 pub(in super::super) fn cli_control_rearm_later_review(state:&Path,path:&Path,generation:u64)->Result<serde_json::Value>{
     ensure!(matches!(generation,2|3),"V4 later rearm review requires explicit generation2 or3");
     let secret=master()?;let(owner,key,codec)=open_owner(state,&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_later(&codec,material.as_ref(),generation)?;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_later_review_only","review":proof,
+        "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}))
+}
+pub(in super::super) fn cli_control_rearm_later_review_registered(family:ManagedFamilyLease,path:&Path,generation:u64)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(matches!(generation,2|3),"V4 later rearm review requires explicit generation2 or3");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
     let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
     let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
     let control=Control::open(&owner,&key,path)?;let proof=control.review_rearm_later(&codec,material.as_ref(),generation)?;
@@ -684,8 +759,33 @@ pub(in super::super) fn cli_control_rearm_later(state:&Path,path:&Path,generatio
             "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}),
     })
 }
+pub(in super::super) fn cli_control_rearm_later_registered(family:ManagedFamilyLease,path:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(execute&&matches!(generation,2|3)&&opaque(terminal)&&opaque(catalog)&&opaque(baseline),
+        "V4 later rearm requires explicit generation and reviewed digests and execute");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 later rearm authenticated profile")?;
+    let content=ContentSecret::load(p.transform.encrypt)?;let material=content.as_ref().map(ContentSecret::material);
+    let control=Control::open(&owner,&key,path)?;
+    let outcome=control.rearm_later(&codec,material.as_ref(),generation,terminal,catalog,baseline)?;
+    Ok(match outcome{
+        AppendOutcome::DurablyRecorded(state)=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"rearm_ready",
+            "epoch":state.epoch,"phase":phase_name(state.phase),"sequence":state.sequence,"live_process_observed":false,
+            "automatic_sync":false,"automatic_restart":false}),
+        AppendOutcome::UncertainAfterAttempt=>serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"held_after_attempt",
+            "live_process_observed":false,"automatic_sync":false,"automatic_restart":false}),
+    })
+}
 pub(in super::super) fn cli_control_status(state:&Path,path:&Path)->Result<serde_json::Value>{
     let secret=master()?;let(owner,key,_)=open_owner(state,&secret)?;let control=Control::open(&owner,&key,path)?;
+    let current=control.head()?.state;
+    Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"retained_control_observed","phase":phase_name(current.phase),
+        "sequence":current.sequence,"epoch":current.epoch,"scheduler_observed":matches!(current.phase,Phase::Paused|Phase::Stopped|Phase::Finished),
+        "live_process_observed":false,"automatic_sync":false}))
+}
+pub(in super::super) fn cli_control_status_registered(family:ManagedFamilyLease,path:&Path)->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    let secret=master()?;let(owner,key,_)=open_owner_registered(family.clone(),&secret)?;let control=Control::open(&owner,&key,path)?;
     let current=control.head()?.state;
     Ok(serde_json::json!({"mode":"managed_streaming_v4_watch_control","status":"retained_control_observed","phase":phase_name(current.phase),
         "sequence":current.sequence,"epoch":current.epoch,"scheduler_observed":matches!(current.phase,Phase::Paused|Phase::Stopped|Phase::Finished),
@@ -700,6 +800,18 @@ pub(in super::super) fn cli_watch_controlled(state:&Path,selected:&str,path:&Pat
     ensure!(p.selected==selected,"V4 controlled watcher path not selected");
     let content=ContentSecret::load(p.transform.encrypt)?;
     watch_controlled_loop(owner,key,codec,state,selected,path,content.as_ref(),interval,max_polls,limit,
+        |_|{std::thread::sleep(std::time::Duration::from_secs(1));Ok(())})
+}
+pub(in super::super) fn cli_watch_controlled_registered(family:ManagedFamilyLease,selected:&str,path:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)
+    ->Result<serde_json::Value>{
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    ensure!(execute&&path_allowed(selected)&&(2..=300).contains(&interval)&&(1..=MAX_POLLS).contains(&max_polls)&&
+        (DEFAULT_GENERATION..=MAX_GENERATION).contains(&limit),"V4 controlled watcher explicit scope/budget");
+    let secret=master()?;let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 controlled watcher authenticated profile")?;
+    ensure!(p.selected==selected,"V4 controlled watcher path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;
+    watch_controlled_loop(owner,key,codec,&state,selected,path,content.as_ref(),interval,max_polls,limit,
         |_|{std::thread::sleep(std::time::Duration::from_secs(1));Ok(())})
 }
 fn watch_controlled_loop(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCodecV4,state:&Path,selected:&str,path:&Path,
@@ -717,12 +829,12 @@ fn watch_controlled_loop(initial:Owner,key:CatalogKey,codec:LargeChunkManifestCo
         _=>return Ok(serde_json::json!({"mode":"managed_streaming_v4","status":"control_claim_unknown","terminal_hold":true,
             "automatic_sync":false,"automatic_background":false,"watch_active":false,"control_terminal_observed":false,"events":[]})),
     };
-    drop(control);drop(initial);
+    let family=initial.family.clone();drop(control);drop(initial);
     let mut events=Vec::<WatchEvent>::new();let mut ticks=0u64;let max_ticks=u64::from(max_polls)*interval+300;
     let mut remaining=0u64;let mut finished:Option<(&str,bool)>=None;let mut phase=Phase::Running;
     let mut terminal_observed=false;
     let (status,terminal_hold)=loop{
-        let owner=match reopen_owner_pinned(state,&key,&public,&pin.public_id,&public_digest){
+        let owner=match reopen_owner_pinned_with_family(state,&key,&public,&pin.public_id,&public_digest,family.clone()){
             Ok(value)=>value,
             Err(e) if busy(&e)&&ticks<max_ticks=>{ticks+=1;if wait_tick(ticks).is_err(){break ("control_wait_error_hold",true)}continue;},
             Err(e) if busy(&e)=>break ("control_busy_hold",true),

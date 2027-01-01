@@ -79,69 +79,69 @@ pub fn managed_packed_data_desktop_read(state:&Path,path:&str,output:&Path,gener
  #[cfg(windows)]
  pub(crate) use streaming_catalog_v4_attachment::session::with_current_latest_layout as with_current_latest_streaming_v4_layout;
  #[cfg(windows)]
- pub fn managed_streaming_v4_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{
+ pub fn managed_streaming_v4_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");
     streaming_catalog_v4_attachment::session::init(state,workspace,repository,selected,compression,encrypt,part,execute)
  }
  #[cfg(windows)]
- pub fn managed_streaming_v4_put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::put_first(state,path,execute)}
+ pub fn managed_streaming_v4_put_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::put_first(state,path,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_first(state,path,output,execute)}
+ pub fn managed_streaming_v4_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::read_first(state,path,output,execute)}
    #[cfg(windows)]
- pub fn managed_streaming_v4_sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_next(state,path,expected,execute)}
+ pub fn managed_streaming_v4_sync_next(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::sync_next(state,path,expected,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_next(state,path,output,execute)}
+ pub fn managed_streaming_v4_read_next(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::read_next(state,path,output,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_sync_third(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_third(state,path,expected,execute)}
+ pub fn managed_streaming_v4_sync_third(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::sync_third(state,path,expected,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_read_third(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_third(state,path,output,execute)}
+ pub fn managed_streaming_v4_read_third(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::read_third(state,path,output,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_sync_generation(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_generation(state,path,expected,execute)}
+ pub fn managed_streaming_v4_sync_generation(state:&Path,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::sync_generation(state,path,expected,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_read_generation(state:&Path,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_generation(state,path,generation,output,execute)}
+ pub fn managed_streaming_v4_read_generation(state:&Path,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::read_generation(state,path,generation,output,execute)}
    #[cfg(windows)]
- pub fn managed_streaming_v4_watch(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch(state,path,interval_seconds,max_polls,execute)}
+ pub fn managed_streaming_v4_watch(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_watch(state,path,interval_seconds,max_polls,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_with_limit(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_with_limit(state,path,interval_seconds,max_polls,generation_limit,execute)}
+ pub fn managed_streaming_v4_watch_with_limit(state:&Path,path:&str,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_watch_with_limit(state,path,interval_seconds,max_polls,generation_limit,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_init(state:&Path,control:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_init(state,control,execute)}
+ pub fn managed_streaming_v4_watch_control_init(state:&Path,control:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_init(state,control,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_path(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_path(state)}
+ pub fn managed_streaming_v4_watch_control_path(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_path(state)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_request(state:&Path,control:&Path,action:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_request(state,control,action,execute)}
+ pub fn managed_streaming_v4_watch_control_request(state:&Path,control:&Path,action:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_request(state,control,action,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_status(state:&Path,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_status(state,control)}
+ pub fn managed_streaming_v4_watch_control_status(state:&Path,control:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_status(state,control)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_controlled(state:&Path,path:&str,control:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_controlled(state,path,control,interval,max_polls,limit,execute)}
+ pub fn managed_streaming_v4_watch_controlled(state:&Path,path:&str,control:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_watch_controlled(state,path,control,interval,max_polls,limit,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_rearm_review(state:&Path,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_review(state,control)}
+ pub fn managed_streaming_v4_watch_control_rearm_review(state:&Path,control:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_rearm_review(state,control)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_rearm_first(state:&Path,control:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_first(state,control,terminal,catalog,baseline,execute)}
+ pub fn managed_streaming_v4_watch_control_rearm_first(state:&Path,control:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_rearm_first(state,control,terminal,catalog,baseline,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_rearm_later_review(state:&Path,control:&Path,generation:u64)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later_review(state,control,generation)}
+ pub fn managed_streaming_v4_watch_control_rearm_later_review(state:&Path,control:&Path,generation:u64)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later_review(state,control,generation)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_watch_control_rearm_later(state:&Path,control:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later(state,control,generation,terminal,catalog,baseline,execute)}
+ pub fn managed_streaming_v4_watch_control_rearm_later(state:&Path,control:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later(state,control,generation,terminal,catalog,baseline,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_init(state,workspace,repository,selected,compression,encrypt,part,execute)}
+ pub fn managed_streaming_v4_ordinary_init(state:&Path,workspace:&Path,repository:&Path,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_init(state,workspace,repository,selected,compression,encrypt,part,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_enable(state:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_enable(state,execute)}
+ pub fn managed_streaming_v4_ordinary_enable(state:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_enable(state,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_run(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_run(state,interval_seconds,max_polls,generation_limit,execute)}
+ pub fn managed_streaming_v4_ordinary_run(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_run(state,interval_seconds,max_polls,generation_limit,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_start_background(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_start_background(state,interval_seconds,max_polls,generation_limit,execute)}
+ pub fn managed_streaming_v4_ordinary_start_background(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_start_background(state,interval_seconds,max_polls,generation_limit,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_worker(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_worker(state,interval_seconds,max_polls,generation_limit,execute)}
+ pub fn managed_streaming_v4_ordinary_worker(state:&Path,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_worker(state,interval_seconds,max_polls,generation_limit,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_control(state,action,execute)}
+ pub fn managed_streaming_v4_ordinary_control(state:&Path,action:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_control(state,action,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_status(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_status(state)}
+ pub fn managed_streaming_v4_ordinary_status(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_status(state)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_reconcile_review(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile_review(state)}
+ pub fn managed_streaming_v4_ordinary_reconcile_review(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile_review(state)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_reconcile(state:&Path,expected_epoch:u64,expected_sequence:u64,expected_generation:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile(state,expected_epoch,expected_sequence,expected_generation,execute)}
+ pub fn managed_streaming_v4_ordinary_reconcile(state:&Path,expected_epoch:u64,expected_sequence:u64,expected_generation:u64,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile(state,expected_epoch,expected_sequence,expected_generation,execute)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_rearm_review(state:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_review(state)}
+ pub fn managed_streaming_v4_ordinary_rearm_review(state:&Path)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_review(state)}
  #[cfg(windows)]
- pub fn managed_streaming_v4_ordinary_rearm(state:&Path,expected_generation:u64,terminal:&str,catalog:&str,baseline:&str,source_digest:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm(state,expected_generation,terminal,catalog,baseline,source_digest,execute)}
+ pub fn managed_streaming_v4_ordinary_rearm(state:&Path,expected_generation:u64,terminal:&str,catalog:&str,baseline:&str,source_digest:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm(state,expected_generation,terminal,catalog,baseline,source_digest,execute)}
  #[cfg(windows)]
  pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]
@@ -200,6 +200,64 @@ pub fn managed_packed_data_enrollment_review_registered(family:crate::managed_lo
 pub fn managed_packed_data_replace_registered(family:crate::managed_local_profile::ManagedFamilyLease,changed:&str,sibling:&str,prior_catalog:&str,prior_baseline:&str,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_replace_registered(family,changed,sibling,prior_catalog,prior_baseline,execute)}
 #[cfg(windows)]
 pub fn managed_packed_data_read_replaced_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{packed_catalog_successor::fresh::cli::batch::next_cli::replacement_cli::cli_read_replaced_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_init_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::init_registered(preflight,selected,compression,encrypt,part,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_put_first_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::put_first_registered(family,path,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_read_first_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_first_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_sync_next_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_next_registered(family,path,expected,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_read_next_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_next_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_sync_third_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_third_registered(family,path,expected,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_read_third_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_third_registered(family,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_sync_generation_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,expected:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::sync_generation_registered(family,path,expected,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_read_generation_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,generation:Option<u64>,output:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::read_generation_registered(family,path,generation,output,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_with_limit_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_registered(family,path,interval_seconds,max_polls,generation_limit,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_path_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_path_registered(family)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_init_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_init_registered(family,control,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_request_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path,action:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_request_registered(family,control,action,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_status_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_status_registered(family,control)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_controlled_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,control:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_watch_controlled_registered(family,path,control,interval,max_polls,limit,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_rearm_review_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_review_registered(family,control)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_rearm_first_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_first_registered(family,control,terminal,catalog,baseline,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_rearm_later_review_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path,generation:u64)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later_review_registered(family,control,generation)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_watch_control_rearm_later_registered(family:crate::managed_local_profile::ManagedFamilyLease,control:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::cli_control_rearm_later_registered(family,control,generation,terminal,catalog,baseline,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_init_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,selected:&str,compression:&str,encrypt:bool,part:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_init_registered(preflight,selected,compression,encrypt,part,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_enable_registered(family:crate::managed_local_profile::ManagedFamilyLease,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_enable_registered(family,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_run_registered(family:crate::managed_local_profile::ManagedFamilyLease,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_run_registered(family,interval_seconds,max_polls,generation_limit,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_worker_registered(family:crate::managed_local_profile::ManagedFamilyLease,interval_seconds:u64,max_polls:u32,generation_limit:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_worker_registered(family,interval_seconds,max_polls,generation_limit,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_control_registered(family:crate::managed_local_profile::ManagedFamilyLease,action:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_control_registered(family,action,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_status_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_status_registered(family)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_reconcile_review_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile_review_registered(family)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_reconcile_registered(family:crate::managed_local_profile::ManagedFamilyLease,expected_epoch:u64,expected_sequence:u64,expected_generation:u64,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_reconcile_registered(family,expected_epoch,expected_sequence,expected_generation,execute)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_rearm_review_registered(family:crate::managed_local_profile::ManagedFamilyLease)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_review_registered(family)}
+#[cfg(windows)]
+pub fn managed_streaming_v4_ordinary_rearm_registered(family:crate::managed_local_profile::ManagedFamilyLease,expected_generation:u64,terminal:&str,catalog:&str,baseline:&str,source_digest:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm_registered(family,expected_generation,terminal,catalog,baseline,source_digest,execute)}
 const MANIFEST_MAX:usize=16*1024*1024+65536;
 const PACK_MAX:u64=32*1024*1024;
 const RANGE_MAX:u64=9*1024*1024;

@@ -287,12 +287,16 @@ fn watch_owned(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecr
 }
 fn watch_owned_with_limit(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,limit:u64,
     initial_pin:Option<ProfilePin>,mut between_polls:impl FnMut(u32)->Result<()>)->Result<serde_json::Value>{
+    watch_owned_bound(state,selected,secret,content,interval_seconds,max_polls,limit,initial_pin,between_polls,None)
+}
+fn watch_owned_bound(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,limit:u64,
+    initial_pin:Option<ProfilePin>,mut between_polls:impl FnMut(u32)->Result<()>,family:Option<Arc<ManagedFamilyLease>>)->Result<serde_json::Value>{
     ensure!(path_allowed(selected)&&(DEFAULT_GENERATION..=MAX_GENERATION).contains(&limit)&&(2..=300).contains(&interval_seconds)&&(1..=MAX_POLLS).contains(&max_polls),
         "V4 watch explicit selected interval/poll budget");
     let mut pinned=initial_pin;let mut events=Vec::new();
     for poll in 1..=max_polls{
         let observed=(||->Result<WatchEvent>{
-            let(owner,key,codec)=open_owner(state,secret)?;
+            let(owner,key,codec)=open_owner_with_family(state,secret,family.clone())?;
             let(p,_)=owner.profile.as_ref().context("V4 watch authenticated profile")?;
             ensure!(selected==p.selected,"V4 watch path not selected");
             let pin=ProfilePin::current(&owner)?;
@@ -339,7 +343,34 @@ pub(crate) fn cli_watch_with_limit(state:&Path,selected:&str,interval_seconds:u6
     watch_owned_with_limit(state,selected,&secret,content.as_ref(),interval_seconds,max_polls,limit,Some(initial_pin),
         |_|{std::thread::sleep(std::time::Duration::from_secs(interval_seconds));Ok(())})
 }
+pub(crate) fn cli_watch_registered(family:ManagedFamilyLease,selected:&str,interval_seconds:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{
+    ensure!(execute&&path_allowed(selected)&&(DEFAULT_GENERATION..=MAX_GENERATION).contains(&limit)&&(2..=300).contains(&interval_seconds)&&(1..=MAX_POLLS).contains(&max_polls),
+        "V4 watch requires explicit execute and bounded interval/polls");
+    let state=family.existing_layout()?;let family=Arc::new(family);
+    let secret=master()?;
+    // Only the authorized sealed profile decides whether a content key is
+    // needed. Capture this first pin and require same profile when polling.
+    let(owner,key,codec)=open_owner_registered(family.clone(),&secret)?;
+    let(p,_)=owner.profile.as_ref().context("V4 watch authenticated profile")?;
+    ensure!(p.selected==selected,"V4 watch path not selected");
+    let content=ContentSecret::load(p.transform.encrypt)?;
+    let initial_pin=ProfilePin::current(&owner)?;
+    drop(owner);drop(key);drop(codec);
+    // Pin before releasing profile from CLI secret discovery; the first
+    // poll must reopen this exact authority before touching selected source.
+    watch_owned_bound(&state,selected,&secret,content.as_ref(),interval_seconds,max_polls,limit,Some(initial_pin),
+        |_|{std::thread::sleep(std::time::Duration::from_secs(interval_seconds));Ok(())},Some(family))
+}
 
+pub(crate) fn cli_control_path_registered(family:ManagedFamilyLease)->Result<serde_json::Value>{control::cli_control_path_registered(family)}
+pub(crate) fn cli_control_init_registered(family:ManagedFamilyLease,path:&Path,execute:bool)->Result<serde_json::Value>{control::cli_control_init_registered(family,path,execute)}
+pub(crate) fn cli_control_request_registered(family:ManagedFamilyLease,path:&Path,action:&str,execute:bool)->Result<serde_json::Value>{control::cli_control_request_registered(family,path,action,execute)}
+pub(crate) fn cli_control_status_registered(family:ManagedFamilyLease,path:&Path)->Result<serde_json::Value>{control::cli_control_status_registered(family,path)}
+pub(crate) fn cli_control_rearm_review_registered(family:ManagedFamilyLease,path:&Path)->Result<serde_json::Value>{control::cli_control_rearm_review_registered(family,path)}
+pub(crate) fn cli_control_rearm_first_registered(family:ManagedFamilyLease,path:&Path,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{control::cli_control_rearm_first_registered(family,path,terminal,catalog,baseline,execute)}
+pub(crate) fn cli_control_rearm_later_review_registered(family:ManagedFamilyLease,path:&Path,generation:u64)->Result<serde_json::Value>{control::cli_control_rearm_later_review_registered(family,path,generation)}
+pub(crate) fn cli_control_rearm_later_registered(family:ManagedFamilyLease,path:&Path,generation:u64,terminal:&str,catalog:&str,baseline:&str,execute:bool)->Result<serde_json::Value>{control::cli_control_rearm_later_registered(family,path,generation,terminal,catalog,baseline,execute)}
+pub(crate) fn cli_watch_controlled_registered(family:ManagedFamilyLease,selected:&str,path:&Path,interval:u64,max_polls:u32,limit:u64,execute:bool)->Result<serde_json::Value>{control::cli_watch_controlled_registered(family,selected,path,interval,max_polls,limit,execute)}
 pub(super) fn ensure_cold_output_disjoint(owner:&Owner,parent:&Path)->Result<()>{control::ensure_cold_output_disjoint(owner,parent)}
 pub(super) fn ensure_uncontrolled_mutation(owner:&Owner)->Result<()>{control::ensure_uncontrolled_mutation(owner)}
 pub(crate) fn cli_control_path(state:&Path)->Result<serde_json::Value>{control::cli_control_path(state)}

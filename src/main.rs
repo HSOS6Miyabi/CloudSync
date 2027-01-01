@@ -215,7 +215,7 @@ enum Command{
     ManagedPackedData{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedPackedDataCommand},
     /// Explicit fresh selected V4 streaming repository. No automatic sync or old profile adoption.
     #[cfg(windows)]
-    ManagedStreamingV4{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
+    ManagedStreamingV4{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedStreamingV4Command},
     /// Explicit Joint V3 (7-definition) Explorer SyncRoot lifecycle: create, status, join, stop, rearm, retire, rejoin.
     #[cfg(windows)]
     JointV3{#[arg(long)]state:PathBuf,#[arg(long)]root:PathBuf,#[command(subcommand)]command:JointV3Command},
@@ -1131,6 +1131,13 @@ fn preflight_managed_workspace(a:&Args)->Result<Option<cloudsync::managed_local_
                 _=>None,
             };(root,state,storage,c)
         },
+        Command::ManagedStreamingV4{root,state,storage,command}=>{
+            let c=match command{
+                ManagedStreamingV4Command::Init{workspace,repository,..}
+                |ManagedStreamingV4Command::OrdinaryInit{workspace,repository,..}=>Some((workspace,repository,true,false)),
+                _=>None,
+            };(root,state,storage,c)
+        },
         _=>return Ok(None),
     };
     ensure!(!a.transition_cloud_mode,"Managed local has no CF online-only mode transition");
@@ -1217,7 +1224,7 @@ fn run()->Result<()>{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
         }else if {
-            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..}|Command::ManagedSplitV3{..}|Command::ManagedPackedData{..})}
+            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..}|Command::ManagedSplitV3{..}|Command::ManagedPackedData{..}|Command::ManagedStreamingV4{..})}
             #[cfg(not(windows))] {false}
         }{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Managed workspace requires CloudSync family");
@@ -1493,39 +1500,40 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
-    if let Command::ManagedStreamingV4{state,command}=&a.command{
+    if let Command::ManagedStreamingV4{command,..}=&a.command{
+        let preflight=managed_workspace_route.take().ok_or_else(||anyhow::anyhow!("Managed V4 family route unavailable"))?;
         let out=match command{
-            ManagedStreamingV4Command::Init{workspace,repository,select,compression,content_crypt,part_profile,execute}=>
-                cloudsync::local_managed_repository::managed_streaming_v4_init(state,workspace,repository,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
-            ManagedStreamingV4Command::PutFirst{path,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_put_first(state,path,*execute)?,
-            ManagedStreamingV4Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_first(state,path,output,*execute)?,
-            ManagedStreamingV4Command::SyncNext{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_next(state,path,*expected,*execute)?,
-            ManagedStreamingV4Command::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_next(state,path,output,*execute)?,
-            ManagedStreamingV4Command::SyncThird{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_third(state,path,*expected,*execute)?,
-            ManagedStreamingV4Command::ReadThird{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_third(state,path,output,*execute)?,
-            ManagedStreamingV4Command::WatchSelected{path,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_with_limit(state,path,*interval_seconds,*max_polls,*generation_limit,*execute)?,
-            ManagedStreamingV4Command::WatchControlPath=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_path(state)?,
-            ManagedStreamingV4Command::WatchControlInit{control,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_init(state,control,*execute)?,
-            ManagedStreamingV4Command::WatchControlRequest{control,action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_request(state,control,action,*execute)?,
-            ManagedStreamingV4Command::WatchControlStatus{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_status(state,control)?,
-            ManagedStreamingV4Command::WatchSelectedControlled{path,control,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_controlled(state,path,control,*interval_seconds,*max_polls,*generation_limit,*execute)?,
-            ManagedStreamingV4Command::SyncGeneration{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_generation(state,path,*expected,*execute)?,
-            ManagedStreamingV4Command::ReadGeneration{path,generation,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_generation(state,path,*generation,output,*execute)?,
-            ManagedStreamingV4Command::WatchControlRearmReview{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_review(state,control)?,
-            ManagedStreamingV4Command::WatchControlRearmFirst{control,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_first(state,control,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
-            ManagedStreamingV4Command::WatchControlRearmLaterReview{control,generation}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later_review(state,control,*generation)?,
-            ManagedStreamingV4Command::WatchControlRearmLater{control,generation,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later(state,control,*generation,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
-            ManagedStreamingV4Command::OrdinaryInit{workspace,repository,select,compression,content_crypt,part_profile,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_init(state,workspace,repository,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
-            ManagedStreamingV4Command::OrdinaryEnable{execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_enable(state,*execute)?,
-            ManagedStreamingV4Command::OrdinaryRun{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_run(state,*interval_seconds,*max_polls,*generation_limit,*execute)?,
-            ManagedStreamingV4Command::OrdinaryStart{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_start_background(state,*interval_seconds,*max_polls,*generation_limit,*execute)?,
-            ManagedStreamingV4Command::OrdinaryWorker{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker(state,*interval_seconds,*max_polls,*generation_limit,*execute)?,
-            ManagedStreamingV4Command::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_control(state,action,*execute)?,
-            ManagedStreamingV4Command::OrdinaryStatus=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_status(state)?,
-            ManagedStreamingV4Command::OrdinaryReconcileReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_review(state)?,
-            ManagedStreamingV4Command::OrdinaryReconcile{expected_epoch,expected_sequence,expected_generation,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile(state,*expected_epoch,*expected_sequence,*expected_generation,*execute)?,
-            ManagedStreamingV4Command::OrdinaryRearmReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm_review(state)?,
-            ManagedStreamingV4Command::OrdinaryRearm{expected_generation,terminal_event_digest,catalog_digest,baseline_digest,source_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm(state,*expected_generation,terminal_event_digest,catalog_digest,baseline_digest,source_digest,*execute)?,
+            ManagedStreamingV4Command::Init{select,compression,content_crypt,part_profile,execute,..}=>
+                cloudsync::local_managed_repository::managed_streaming_v4_init_registered(preflight,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
+            ManagedStreamingV4Command::PutFirst{path,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_put_first_registered(preflight.open_existing()?,path,*execute)?,
+            ManagedStreamingV4Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_first_registered(preflight.open_existing()?,path,output,*execute)?,
+            ManagedStreamingV4Command::SyncNext{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_next_registered(preflight.open_existing()?,path,*expected,*execute)?,
+            ManagedStreamingV4Command::ReadNext{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_next_registered(preflight.open_existing()?,path,output,*execute)?,
+            ManagedStreamingV4Command::SyncThird{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_third_registered(preflight.open_existing()?,path,*expected,*execute)?,
+            ManagedStreamingV4Command::ReadThird{path,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_third_registered(preflight.open_existing()?,path,output,*execute)?,
+            ManagedStreamingV4Command::WatchSelected{path,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_with_limit_registered(preflight.open_existing()?,path,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::WatchControlPath=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_path_registered(preflight.open_existing()?)?,
+            ManagedStreamingV4Command::WatchControlInit{control,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_init_registered(preflight.open_existing()?,control,*execute)?,
+            ManagedStreamingV4Command::WatchControlRequest{control,action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_request_registered(preflight.open_existing()?,control,action,*execute)?,
+            ManagedStreamingV4Command::WatchControlStatus{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_status_registered(preflight.open_existing()?,control)?,
+            ManagedStreamingV4Command::WatchSelectedControlled{path,control,interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_controlled_registered(preflight.open_existing()?,path,control,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::SyncGeneration{path,expected,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_sync_generation_registered(preflight.open_existing()?,path,*expected,*execute)?,
+            ManagedStreamingV4Command::ReadGeneration{path,generation,output,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_read_generation_registered(preflight.open_existing()?,path,*generation,output,*execute)?,
+            ManagedStreamingV4Command::WatchControlRearmReview{control}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_review_registered(preflight.open_existing()?,control)?,
+            ManagedStreamingV4Command::WatchControlRearmFirst{control,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_first_registered(preflight.open_existing()?,control,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
+            ManagedStreamingV4Command::WatchControlRearmLaterReview{control,generation}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later_review_registered(preflight.open_existing()?,control,*generation)?,
+            ManagedStreamingV4Command::WatchControlRearmLater{control,generation,terminal_event_digest,catalog_digest,baseline_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_watch_control_rearm_later_registered(preflight.open_existing()?,control,*generation,terminal_event_digest,catalog_digest,baseline_digest,*execute)?,
+            ManagedStreamingV4Command::OrdinaryInit{select,compression,content_crypt,part_profile,execute,..}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_init_registered(preflight,select,compression,*content_crypt,part_profile.bytes(),*execute)?,
+            ManagedStreamingV4Command::OrdinaryEnable{execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_enable_registered(preflight.open_existing()?,*execute)?,
+            ManagedStreamingV4Command::OrdinaryRun{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_run_registered(preflight.open_existing()?,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::OrdinaryStart{..}=>anyhow::bail!("detached Managed worker requires explicit owner propagation; retain state"),
+            ManagedStreamingV4Command::OrdinaryWorker{interval_seconds,max_polls,generation_limit,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_worker_registered(preflight.open_existing()?,*interval_seconds,*max_polls,*generation_limit,*execute)?,
+            ManagedStreamingV4Command::OrdinaryControl{action,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_control_registered(preflight.open_existing()?,action,*execute)?,
+            ManagedStreamingV4Command::OrdinaryStatus=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_status_registered(preflight.open_existing()?)?,
+            ManagedStreamingV4Command::OrdinaryReconcileReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_review_registered(preflight.open_existing()?)?,
+            ManagedStreamingV4Command::OrdinaryReconcile{expected_epoch,expected_sequence,expected_generation,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_reconcile_registered(preflight.open_existing()?,*expected_epoch,*expected_sequence,*expected_generation,*execute)?,
+            ManagedStreamingV4Command::OrdinaryRearmReview=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm_review_registered(preflight.open_existing()?)?,
+            ManagedStreamingV4Command::OrdinaryRearm{expected_generation,terminal_event_digest,catalog_digest,baseline_digest,source_digest,execute}=>cloudsync::local_managed_repository::managed_streaming_v4_ordinary_rearm_registered(preflight.open_existing()?,*expected_generation,terminal_event_digest,catalog_digest,baseline_digest,source_digest,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt"&&out["terminal_hold"].as_bool()!=Some(true),
@@ -2636,11 +2644,11 @@ fn managed_local_fresh_raw_export_cli_requires_explicit_execute_and_fixed_profil
 #[test]
 fn managed_streaming_v4_watch_cli_requires_explicit_execute(){
  std::thread::Builder::new().name("v4-watch-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin",
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected","--path","a.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected","--path","a.bin",
         "--interval-seconds","2","--max-polls","4","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelected{interval_seconds:2,max_polls:4,execute:true,..},..}));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected","--path","a.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelected{interval_seconds:10,max_polls:60,execute:true,..},..}));
  }).expect("V4 watch parser fixture spawn").join().expect("V4 watch parser assertions");
 }
@@ -2648,12 +2656,12 @@ fn managed_streaming_v4_watch_cli_requires_explicit_execute(){
 #[test]
 fn managed_streaming_v4_second_cli_explicit_generation_and_execute(){
  std::thread::Builder::new().name("v4-next-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-next","--path","a.bin","--execute"]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-next","--path","a.bin","--expected","1"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-next","--path","a.bin","--expected","1","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-next","--path","a.bin","--execute"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-next","--path","a.bin","--expected","1"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-next","--path","a.bin","--expected","1","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::SyncNext{expected:1,execute:true,..},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-next","--path","a.bin","--output","new.bin"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-next","--path","a.bin","--output","new.bin","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-next","--path","a.bin","--output","new.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-next","--path","a.bin","--output","new.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadNext{execute:true,..},..}));
  }).expect("V4 next parser fixture spawn").join().expect("V4 next parser assertions");
 }
@@ -2661,18 +2669,18 @@ fn managed_streaming_v4_second_cli_explicit_generation_and_execute(){
 #[test]
 fn managed_streaming_v4_distinct_cli_requires_execute_and_explicit_profile(){
  std::thread::Builder::new().name("v4-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    let init=["cloudsync","managed-streaming-v4","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
+    let init=["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
     assert!(Args::try_parse_from(init).is_err());let mut exact=init.to_vec();exact.push("--execute");
     assert!(matches!(Args::try_parse_from(exact).unwrap().command,Command::ManagedStreamingV4{command:ManagedStreamingV4Command::Init{
         content_crypt:false,part_profile:ManagedSplitV3PartProfile::Standard4MiB,execute:true,compression,..},..} if compression=="off"));
     let mut combined=init.to_vec();combined.extend(["--compression","gzip","--content-crypt","--part-profile","standard-8-mib","--execute"]);
     assert!(matches!(Args::try_parse_from(combined).unwrap().command,Command::ManagedStreamingV4{command:ManagedStreamingV4Command::Init{
         content_crypt:true,part_profile:ManagedSplitV3PartProfile::Standard8MiB,execute:true,compression,..},..} if compression=="gzip"));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","put-first","--path","fresh.bin"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","put-first","--path","fresh.bin","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-first","--path","fresh.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","put-first","--path","fresh.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::PutFirst{execute:true,..},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadFirst{execute:true,..},..}));
     assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,
         Command::ManagedSplitV3{..}));
@@ -2816,12 +2824,12 @@ fn managed_packed_replacement_cli_requires_explicit_pair_prior_seals_and_execute
 #[test]
 fn managed_streaming_v4_third_cli_requires_explicit_generation_and_execute(){
  std::thread::Builder::new().name("v4-third-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-third","--path","a.bin","--execute"]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-third","--path","a.bin","--expected","2"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-third","--path","a.bin","--expected","2","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-third","--path","a.bin","--execute"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-third","--path","a.bin","--expected","2"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-third","--path","a.bin","--expected","2","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::SyncThird{expected:2,execute:true,..},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-third","--path","a.bin","--output","new.bin"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-third","--path","a.bin","--output","new.bin","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-third","--path","a.bin","--output","new.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-third","--path","a.bin","--output","new.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadThird{execute:true,..},..}));
  }).expect("V4 third parser fixture spawn").join().expect("V4 third parser assertions");
 }
@@ -2830,11 +2838,11 @@ fn managed_streaming_v4_third_cli_requires_explicit_generation_and_execute(){
 #[test]
 fn managed_streaming_v4_watch_third_requires_explicit_generation_limit(){
  std::thread::Builder::new().name("v4-third-watch-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected","--path","a.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelected{generation_limit:2,..},..}));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--generation-limit","3","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected","--path","a.bin","--generation-limit","3","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelected{generation_limit:3,execute:true,..},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected","--path","a.bin","--generation-limit","3"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected","--path","a.bin","--generation-limit","3"]).is_err());
  }).expect("V4 third watch parser fixture spawn").join().expect("V4 third watch parser assertions");
 }
 
@@ -2842,13 +2850,13 @@ fn managed_streaming_v4_watch_third_requires_explicit_generation_limit(){
 #[test]
 fn managed_streaming_v4_watch_control_cli_explicit_request_and_start(){
  std::thread::Builder::new().name("v4-watch-control-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-init","--control","control"]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-request","--control","control","--action","stop"]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-request","--control","control","--action","other","--execute"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-control-request","--control","control","--action","stop","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-control-init","--control","control"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-control-request","--control","control","--action","stop"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-control-request","--control","control","--action","other","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-control-request","--control","control","--action","stop","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchControlRequest{execute:true,..},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected-controlled","--path","a.bin","--execute"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","watch-selected-controlled","--path","a.bin","--control","control","--generation-limit","3","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected-controlled","--path","a.bin","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","watch-selected-controlled","--path","a.bin","--control","control","--generation-limit","3","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::WatchSelectedControlled{generation_limit:3,execute:true,..},..}));
  }).expect("V4 watch control CLI fixture spawn").join().expect("V4 watch control CLI fixture assertions");
 }
@@ -2920,29 +2928,29 @@ fn wps_local_replace_settle_cli_requires_execute_and_all_review_fields(){
 #[test]
 fn p4_marker4_ordinary_and_chain_cli_requires_explicit_execute_and_digests(){
  std::thread::Builder::new().name("p4-v4-ordinary-cli-fixture".into()).stack_size(32*1024*1024).spawn(||{
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-init","--workspace","w","--repository","r","--select","a.bin"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-init","--workspace","w","--repository","r","--select","a.bin","--compression","zstd","--content-crypt","--part-profile","standard-8-mib","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-init","--workspace","w","--repository","r","--select","a.bin"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-init","--workspace","w","--repository","r","--select","a.bin","--compression","zstd","--content-crypt","--part-profile","standard-8-mib","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryInit{content_crypt:true,part_profile,execute:true,..},..} if part_profile.bytes()==8*1024*1024));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-start"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-start","--interval-seconds","1","--generation-limit","8","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-start"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-start","--interval-seconds","1","--generation-limit","8","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryStart{interval_seconds:1,max_polls:0,generation_limit:8,execute:true},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-control","--action","pause"]).is_err());
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-control","--action","invalid","--execute"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-control","--action","resume","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-control","--action","pause"]).is_err());
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-control","--action","invalid","--execute"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-control","--action","resume","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryControl{action,execute:true},..} if action=="resume"));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-status"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-status"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryStatus,..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-reconcile","--expected-epoch","1","--expected-sequence","2","--expected-generation","2"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-reconcile","--expected-epoch","1","--expected-sequence","2","--expected-generation","2","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-reconcile","--expected-epoch","1","--expected-sequence","2","--expected-generation","2"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-reconcile","--expected-epoch","1","--expected-sequence","2","--expected-generation","2","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryReconcile{expected_epoch:1,expected_sequence:2,expected_generation:2,execute:true},..}));
-    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-rearm","--expected-generation","4","--terminal-event-digest","t","--catalog-digest","c","--baseline-digest","b","--source-digest","s"]).is_err());
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","ordinary-rearm","--expected-generation","4","--terminal-event-digest","t","--catalog-digest","c","--baseline-digest","b","--source-digest","s","--execute"]).unwrap().command,
+    assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-rearm","--expected-generation","4","--terminal-event-digest","t","--catalog-digest","c","--baseline-digest","b","--source-digest","s"]).is_err());
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","ordinary-rearm","--expected-generation","4","--terminal-event-digest","t","--catalog-digest","c","--baseline-digest","b","--source-digest","s","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::OrdinaryRearm{expected_generation:4,execute:true,..},..}));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","sync-generation","--path","a.bin","--expected","4","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-generation","--path","a.bin","--expected","4","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::SyncGeneration{expected:4,execute:true,..},..}));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-generation","--path","a.bin","--generation","2","--output","out.bin","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-generation","--path","a.bin","--generation","2","--output","out.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadGeneration{generation:Some(2),execute:true,..},..}));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-generation","--path","a.bin","--output","latest.bin","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-generation","--path","a.bin","--output","latest.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadGeneration{generation:None,execute:true,..},..}));
  }).expect("P4 V4 ordinary CLI fixture spawn").join().expect("P4 V4 ordinary CLI fixture assertions");
 }
