@@ -4511,6 +4511,8 @@ mod od_gd_destination_tests {
 #[cfg(test)]
 #[test]
 fn s3_parent_listing_error_is_not_absence()->Result<()>{
+ // Credentials name environment variables, never values.
+ std::env::set_var("CLOUDSYNC_TEST_S3_CREDENTIAL","fixture");
  use axum::response::IntoResponse;
  use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
  let runtime=cloudsync_transfer_io::runtime()?;
@@ -4530,7 +4532,7 @@ fn s3_parent_listing_error_is_not_absence()->Result<()>{
   }});
   let _=axum::serve(listener,app).await;
  });
- let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"fixture".into()),("secret_access_key".into(),"fixture-secret".into())])};
+ let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
  let store=cfg.open()?;
  let result=store.stat_dir_or_file("parent/absent");
  assert!(result.is_err(),"unknown parent directory listing became false absence: {result:?}");

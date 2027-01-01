@@ -1899,9 +1899,14 @@ mod tests {
         std::fs::create_dir_all(&mount_dir).unwrap();
         std::fs::create_dir_all(&local).unwrap();
         let old_mount = std::env::var_os("CLOUDSYNC_MOUNT_STATE_DIR");
-        let old_local = std::env::var_os("LOCALAPPDATA");
+        // Where Registry::user looks. It follows no links on Unix.
+        let local = local.canonicalize().unwrap();
+        let (registry_var, registry_base) = if cfg!(windows) { ("LOCALAPPDATA", local.clone()) }
+            else if cfg!(target_os = "macos") { ("HOME", local.join("Library/Application Support")) }
+            else { ("XDG_STATE_HOME", local.clone()) };
+        let old_local = std::env::var_os(registry_var);
         std::env::set_var("CLOUDSYNC_MOUNT_STATE_DIR", &mount_dir);
-        std::env::set_var("LOCALAPPDATA", &local);
+        std::env::set_var(registry_var, &local);
 
         // --- mount_status: stale records exercise every optional field.
         write_record(&mount_dir, &sample_record("Z:", 0x7fff_fff0));
@@ -1986,14 +1991,15 @@ mod tests {
         std::fs::create_dir_all(&ws_state).unwrap();
         let file = ws_root.join("文档 1.txt");
         std::fs::write(&file, b"hello").unwrap();
-        let registry_dir = local.join("CloudSync").join("Workspaces");
+        let registry_dir = registry_base.join("CloudSync").join("Workspaces");
         std::fs::create_dir_all(&registry_dir).unwrap();
         let id = |p: &Path| -> String { crate::model::file_key(p, &std::fs::symlink_metadata(p).unwrap()) };
         let root_canon = std::fs::canonicalize(&ws_root).unwrap();
         let state_canon = std::fs::canonicalize(&ws_state).unwrap();
         let record = json!({
             "profile": "smoke", "root": root_canon, "state": state_canon, "mode": "native",
-            "cloud": false, "root_id": id(&root_canon), "state_id": id(&state_canon)
+            "cloud": false, "processor_family": "cloudsync",
+            "root_id": id(&root_canon), "state_id": id(&state_canon)
         });
         std::fs::write(registry_dir.join("smoke.json"), serde_json::to_vec(&record).unwrap()).unwrap();
         let cli_selection = Registry::user().unwrap().select(&file).unwrap();
@@ -2026,8 +2032,8 @@ mod tests {
             None => std::env::remove_var("CLOUDSYNC_MOUNT_STATE_DIR"),
         }
         match old_local {
-            Some(v) => std::env::set_var("LOCALAPPDATA", v),
-            None => std::env::remove_var("LOCALAPPDATA"),
+            Some(v) => std::env::set_var(registry_var, v),
+            None => std::env::remove_var(registry_var),
         }
     }
 

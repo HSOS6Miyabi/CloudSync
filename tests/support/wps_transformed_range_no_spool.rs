@@ -106,6 +106,10 @@ fn owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision(){
     drop(watcher);assert!(created.is_empty(),"transformed range created private disk objects: {created:?}");
     let after:std::collections::BTreeSet<_>=fs::read_dir(&scratch).unwrap().map(|e|e.unwrap().file_name()).collect();
     assert_eq!(before,after,"transformed range left private temp objects");
-    assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+    // The client hangs up in the middle of a body when it refuses a key or a
+    // version. Whether the server still notices depends on timing.
+    let hung_up=|e:&String|["os error 32","os error 104","os error 54","os error 10053","os error 10054"].iter().any(|code|e.contains(code));
+    let errors:Vec<_>=h.server.protocol_errors().into_iter().filter(|e|!hung_up(e)).collect();
+    assert!(errors.is_empty(),"{errors:?}");
     eprintln!("actual transformed 512MiB two private slices and digest-only observation exact, one strong/two weak wire GETs, chunked export verified/short held, wrong key held, temp creates=0; wire={stored_len}");
 }
