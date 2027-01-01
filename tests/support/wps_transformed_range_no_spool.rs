@@ -1,0 +1,71 @@
+//! Actual owned loopback transformed WPS read-range fixture. Both large
+//! plaintext and its compressed/crypt object are synthetic in-memory only.
+//! The child receives a private TEMP/TMP and watches it during the read; this
+//! catches even a short-lived tempdir or intermediate stage creation.
+use super::*;
+use notify::{EventKind,RecursiveMode,Watcher};
+use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
+
+#[test]
+fn owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision(){
+    const NAME:&str="transformed_range_no_spool::owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision";
+    const ENV:&str="CLOUDSYNC_OWNED_RANGE_NO_SPOOL_CHILD";
+    if std::env::var(ENV).as_deref()!=Ok("1"){
+        let temp=tempfile::tempdir().unwrap();let scratch=temp.path().join("private-temp");fs::create_dir(&scratch).unwrap();
+        let status=std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME,"--exact","--nocapture","--test-threads=1"])
+            .env(ENV,"1").env("TEMP",&scratch).env("TMP",&scratch).env("TMPDIR",&scratch)
+            .env("CLOUDSYNC_OWNED_RANGE_TEMP",&scratch).status().unwrap();
+        assert!(status.success(),"owned transformed range child exit {status}");return;
+    }
+    let scratch=PathBuf::from(std::env::var_os("CLOUDSYNC_OWNED_RANGE_TEMP").expect("private child temp"));
+    assert_eq!(std::env::temp_dir().canonicalize().unwrap(),scratch.canonicalize().unwrap(),"test must see private TEMP");
+    let h=Harness::with_server(MockWps::start_empty_transfer_concurrent());
+    state_lock(&h.server.state).current_kso=Some("fixture-fixed".into());
+    let mut config=h.config.clone();
+    config.options.insert("transform_encrypt".into(),"true".into());
+    config.options.insert("transform_compress".into(),"gzip".into());
+    config.options.insert("transform_crypt_password".into(),"synthetic-range-key".into());
+    config.options.insert("transform_crypt_password2".into(),"synthetic-range-salt".into());
+    let mut plain=vec![0u8;512*1024*1024];let mut random=0xe313ad578911235bu64;
+    for (i,chunk) in plain.chunks_mut(1024*1024).enumerate(){if i%2==1{for cell in chunk.chunks_exact_mut(8){random^=random<<13;random^=random>>7;random^=random<<17;cell.copy_from_slice(&random.to_le_bytes());}}}
+    let transform=TransformV2::new(TransformConfigV2{encrypt:true,compress:CompressModeV2::Gzip,
+        crypt_password:"synthetic-range-key".into(),crypt_password2:Some("synthetic-range-salt".into()),gzip_level:3}).unwrap();
+    let wire=transform.encode_bytes(&plain).unwrap();
+    assert!(wire.len()>128*1024*1024&&wire.len()<plain.len(),"actual large transform wire {}/{}",wire.len(),plain.len());
+    let name="range-512mib.bin";let path="Root/range-512mib.bin";
+    let file=h.server.fixture_add_file(ROOT_ID,name,&wire);let stored_len=wire.len() as u64;drop(wire);
+    let client=WpsClient::from_owned_large_transformed_fixture(&h.server.fixture_listener,&config).unwrap();
+    let before:std::collections::BTreeSet<_>=fs::read_dir(&scratch).unwrap().map(|e|e.unwrap().file_name()).collect();
+    let (tx,rx)=std::sync::mpsc::channel();
+    let mut watcher=notify::recommended_watcher(move |event:notify::Result<notify::Event>|{let _=tx.send(event);}).unwrap();
+    watcher.watch(&scratch,RecursiveMode::Recursive).unwrap();
+    let at=plain.len()-3*1024*1024+123;let len=65537;
+    let mut reports=Vec::new();let started=h.server.blob_downloads().len();
+    let actual=client.read_range_observed_for_path(GROUP_ID,file,path,at as u64,len,Some(plain.len() as u64),|n|reports.push(n)).unwrap();
+    assert_eq!(actual,&plain[at..at+len]);assert_eq!(reports,vec![len]);
+    assert_eq!(h.server.blob_downloads().len(),started+1,"strong SHA1+revision wire verified in one GET");
+    // Missing provider SHA1 is a real weak metadata case. Exactly one
+    // additional whole wire replay into a digest-only sink proves the slice.
+    state_lock(&h.server.state).empty_checksum_target=Some(name.into());
+    let started=h.server.blob_downloads().len();let at2=341*1024*1024+17;let len2=8193;
+    let actual=client.read_range_observed_for_path(GROUP_ID,file,path,at2 as u64,len2,Some(stored_len),|_|{}).unwrap();
+    assert_eq!(actual,&plain[at2..at2+len2]);assert_eq!(h.server.blob_downloads().len(),started+2,"weak revision must independently replay raw wire");
+    let mut wrong=config.clone();wrong.options.insert("transform_crypt_password".into(),"synthetic-wrong-range-key".into());
+    let wrong=WpsClient::from_owned_large_transformed_fixture(&h.server.fixture_listener,&wrong).unwrap();
+    assert!(wrong.read_range_observed_for_path(GROUP_ID,file,path,17,100,Some(stored_len),|_|{}).is_err(),"wrong key returned logical bytes");
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(400);let mut created=Vec::new();
+    while std::time::Instant::now()<deadline{
+        match rx.recv_timeout(std::time::Duration::from_millis(25)){
+            Ok(Ok(event)) if matches!(event.kind,EventKind::Create(_))=>created.extend(event.paths),
+            Ok(Err(error))=>panic!("private temp watcher lost evidence: {error}"),
+            Ok(Ok(_))|Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+            Err(e)=>panic!("private temp watcher disconnected: {e}"),
+        }
+    }
+    drop(watcher);assert!(created.is_empty(),"transformed range created private disk objects: {created:?}");
+    let after:std::collections::BTreeSet<_>=fs::read_dir(&scratch).unwrap().map(|e|e.unwrap().file_name()).collect();
+    assert_eq!(before,after,"transformed range left private temp objects");
+    assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
+    eprintln!("actual transformed 512MiB two private slices exact, one strong/two weak wire GETs, wrong key held, temp creates=0; wire={stored_len}");
+}

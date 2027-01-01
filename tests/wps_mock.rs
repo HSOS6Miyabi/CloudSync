@@ -8720,3 +8720,7 @@ fn wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib() {
     assert!(!history.exists()||fs::read_dir(&history).unwrap().all(|entry|entry.unwrap().path().extension().and_then(|x|x.to_str())!=Some("revision")));
     assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
 }
+
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[path="support/wps_transformed_range_no_spool.rs"]
+mod transformed_range_no_spool;
