@@ -468,7 +468,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
                                             match choice {
                                                 crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
                                                     #[cfg(windows)]
-                                                    crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                    crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
                                                     pass.index.remove(&path)?;
                                                     reupload_roots.push(path.clone());
                                                     pass.reconcile(&path, None)
@@ -478,7 +478,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
                                                 crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
                                                     crate::sync_decision::exclude_local_dir(&w.state, &path)?;
                                                     #[cfg(windows)]
-                                                    crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                    crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
                                                     for p in base.keys().filter(|p| under(p, &path)) {
                                                         pass.index.remove(p)?;
                                                     }
@@ -488,7 +488,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
                                                 crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
                                                     if crate::sync_decision::move_dir_to_recycle_bin(&w.root, &path, file_key).is_ok() {
                                                         #[cfg(windows)]
-                                                        crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                        crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
                                                         for p in base.keys().filter(|p| under(p, &path)) {
                                                             pass.index.remove(p)?;
                                                         }
@@ -1442,8 +1442,8 @@ impl Pass<'_> {
                                 && media::hashes(self.w, path, &local)?.matches(item);
                             if !same {
                                 let fp = self.w.root.join(path);
-                                crate::cloud::shell_sync_status(&fp, crate::cloud::ShellSyncState::Conflict);
-                                crate::cloud::notify_sync_result(&fp);
+                                crate::platform::publish_file_feedback(&fp, crate::platform::FileFeedback::Conflict);
+                                crate::platform::refresh_file(&fp);
                             }
                             if !same {
                                 ensure!(self.review.active(), "content conflict, both versions retained");
@@ -1472,8 +1472,8 @@ impl Pass<'_> {
                                     Choice::Latest => unreachable!(),
                                 }
                                 let fp = self.w.path(path)?;
-                                crate::cloud::shell_clear_warning(&fp);
-                                crate::cloud::notify_sync_result(&fp);
+                                crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
+                                crate::platform::refresh_file(&fp);
                             }
                         }
                     }

@@ -216,7 +216,7 @@ impl Mounted{
                 let rel=item.rel.clone();let path=item.path.clone();let meta=&item.metadata;
                 if item.excluded{
                     if cloud::probe_pending_status(&path,false).is_pending(){
-                        cloud::shell_feedback_status(&path,cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Excluded));
+                        crate::platform::publish_file_feedback(&path,crate::platform::FileFeedback::Excluded);
                         outcome.healed_excluded=outcome.healed_excluded.saturating_add(1);
                     }
                     continue;
@@ -378,8 +378,8 @@ impl Mounted{
         if self.provider.is_some() && !key.is_empty() && self.w.verify().is_ok()
             && cloud::owned_root(&self.w.root).unwrap_or(false)
             && fs::symlink_metadata(path).is_ok_and(|m|!m.file_type().is_symlink() && model::file_key(path,&m)==key){
-            cloud::shell_sync_status(path,cloud::ShellSyncState::Conflict);
-            cloud::notify_sync_result(path);
+            crate::platform::publish_file_feedback(path,crate::platform::FileFeedback::Conflict);
+            crate::platform::refresh_file(path);
         }
         anyhow::anyhow!(message)
     }

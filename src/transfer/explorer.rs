@@ -313,7 +313,7 @@ fn observed_display(
             // Directory totals can be abandoned on error or interrupted
             // before reaching 100%. Invalidate the actual item in either case.
             if phase == DisplayPhase::Clear && path.is_dir() {
-                cloud::notify_sync_result(path);
+                crate::platform::refresh_file(path);
             }
         },
     );
@@ -382,23 +382,23 @@ fn event(path: &str, phase: &str, direction: Direction, completed: u64, total: O
 /// request; neither action is evidence of a successful synchronization.
 fn terminal_feedback_with(
     path: &Path,
-    state: cloud::ShellSyncState,
-    publish: impl FnOnce(&Path, cloud::ShellSyncState),
+    state: crate::platform::FileFeedback,
+    publish: impl FnOnce(&Path, crate::platform::FileFeedback),
     refresh: impl FnOnce(&Path),
 ) {
-    use cloud::ShellSyncState::*;
+    use crate::platform::FileFeedback::*;
     if !matches!(state, Conflict | PermanentError) {
         return;
     }
     publish(path, state);
     refresh(path);
 }
-pub(crate) fn terminal_feedback(path: &Path, state: cloud::ShellSyncState) {
+pub(crate) fn terminal_feedback(path: &Path, state: crate::platform::FileFeedback) {
     terminal_feedback_with(
         path,
         state,
-        cloud::shell_sync_status,
-        cloud::notify_sync_result,
+        crate::platform::publish_file_feedback,
+        crate::platform::refresh_file,
     );
 }
 // Snapshot the planned target before execution. For active data transfers
@@ -441,7 +441,7 @@ pub(crate) fn stopped_feedback(path: &Path, witness: Option<&FailureFeedbackWitn
             || display(path, 0, 0, DisplayPhase::Clear),
         );
     }
-    cloud::notify_sync_result(path);
+    crate::platform::refresh_file(path);
 }
 impl FailureFeedbackWitness {
     /// Apply a status only to the file and root that started this attempt.
@@ -472,7 +472,7 @@ pub(crate) fn failure_feedback(
         },
         || observe_native_identity(path),
         publish,
-        cloud::notify_sync_result,
+        crate::platform::refresh_file,
     );
 }
 // A verified upload keeps its original local identity; no fresh path adoption
@@ -481,10 +481,10 @@ pub(crate) fn failure_feedback(
 fn verified_unchanged_upload_feedback_with(
     path: &Path,
     witness: Option<&FailureFeedbackWitness>,
-    feedback: Option<cloud::ShellFeedbackState>,
+    feedback: Option<crate::platform::FileFeedback>,
     scope_current: impl FnOnce() -> NativeIdentity,
     target_current: impl FnOnce() -> NativeIdentity,
-    publish: impl FnOnce(&Path, cloud::ShellFeedbackState),
+    publish: impl FnOnce(&Path, crate::platform::FileFeedback),
     refresh: impl FnOnce(&Path),
 ) {
     let Some(state) = feedback else { return };
@@ -498,7 +498,7 @@ fn verified_unchanged_upload_feedback_with(
 pub(crate) fn verified_unchanged_upload_feedback(
     path: &Path,
     witness: Option<&FailureFeedbackWitness>,
-    feedback: Option<cloud::ShellFeedbackState>,
+    feedback: Option<crate::platform::FileFeedback>,
 ) {
     verified_unchanged_upload_feedback_with(
         path,
@@ -510,8 +510,8 @@ pub(crate) fn verified_unchanged_upload_feedback(
             })
         },
         || observe_native_identity(path),
-        cloud::shell_feedback_status,
-        cloud::notify_sync_result,
+        crate::platform::publish_file_feedback,
+        crate::platform::refresh_file,
     );
 }
 #[cfg(test)]
@@ -523,7 +523,7 @@ mod failure_tests {
             verified_unchanged_upload_feedback_with, FailureFeedbackWitness, NativeIdentity,
             NativeWitness,
         };
-        use crate::cloud::{ShellFeedbackState as Feedback, ShellSyncState as State};
+        use crate::platform::FileFeedback as Feedback;
         use std::{
             cell::RefCell,
             path::{Path, PathBuf},
@@ -547,7 +547,7 @@ mod failure_tests {
             calls.borrow_mut().push(None);
         };
         for feedback in [
-            Feedback::Legacy(State::Clear),
+            Feedback::ClearTransfer,
             Feedback::RepresentationPending,
         ] {
             let w = make();
@@ -731,10 +731,10 @@ mod failure_tests {
     }
     #[test]
     fn terminal_diagnostic_and_refresh_remain_independent() {
-        use crate::cloud::ShellSyncState::*;
+        use crate::platform::FileFeedback::*;
         use std::{cell::RefCell, path::Path};
         let path = Path::new("synthetic-row");
-        for state in [PermanentError, Conflict, Clear, Excluded] {
+        for state in [PermanentError, Conflict, ClearTransfer, Excluded] {
             let calls = RefCell::new(Vec::new());
             // The real advisory status wrapper has no success return value:
             // even an unconfirmed property publication must still refresh.
@@ -784,7 +784,7 @@ fn move_refresh_targets<'a>(root: &Path, old: &'a Path, new: &'a Path) -> Vec<&'
 /// disappeared; it does not set/clear sync flags or infer object identity.
 pub(crate) fn refresh_confirmed_move(root: &Path, old: &Path, new: &Path) {
     for path in move_refresh_targets(root, old, new) {
-        cloud::notify_sync_result(path);
+        crate::platform::refresh_file(path);
     }
 }
 fn relative(path: &Path, root: &Path) -> String {

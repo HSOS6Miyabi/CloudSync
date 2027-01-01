@@ -1170,7 +1170,7 @@ impl Sync {
                                 match review.local_retained(path, info)? {
                                     crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
                                         #[cfg(windows)]
-                                        crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                        crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
                                         let prefix = format!("{path}/");
                                         retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
                                         retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
@@ -1181,7 +1181,7 @@ impl Sync {
                                     crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
                                         crate::sync_decision::exclude_local_dir(&self.state.workspace.state, path)?;
                                         #[cfg(windows)]
-                                        crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                        crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
                                         let prefix = format!("{path}/");
                                         retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
                                         retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
@@ -1197,7 +1197,7 @@ impl Sync {
                                         let key = l.map(|e| e.local_id.as_str()).unwrap_or("");
                                         if crate::sync_decision::move_dir_to_recycle_bin(&self.state.workspace.root, path, key).is_ok() {
                                             #[cfg(windows)]
-                                            crate::cloud::shell_feedback_status(&full, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                            crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
                                             let prefix = format!("{path}/");
                                             retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
                                             retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
@@ -1460,7 +1460,7 @@ impl Sync {
                         self.local.verify_file(path,entry)?;
                         if hash.finalize().to_hex().as_str()==entry.hash {
                             next.insert(path.clone(),entry.clone());
-                            crate::cloud::shell_clear_warning(&fp);
+                            crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
                             continue;
                         }
                     }
@@ -1470,8 +1470,8 @@ impl Sync {
                             next.insert(path.clone(),prior.clone());
                             snapshot.review_base.insert(path.clone(),last.clone());
                         }
-                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
-                        crate::cloud::notify_sync_result(&fp);
+                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
+                        crate::platform::refresh_file(&fp);
                         continue;
                     }
                     let live = self.drive.get(&item.id)?.context("OneDrive conflict target missing")?;
@@ -1563,8 +1563,8 @@ impl Sync {
             };
             if choice.is_some() {
                 let fp = self.state.workspace.path(path)?;
-                crate::cloud::shell_clear_warning(&fp);
-                crate::cloud::notify_sync_result(&fp);
+                crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
+                crate::platform::refresh_file(&fp);
             }
             next.insert(path.clone(), entry);
         }

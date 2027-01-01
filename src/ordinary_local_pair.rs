@@ -224,8 +224,8 @@ impl LocalPair{
       stamp_l.map_or(0,|d|d.as_secs()),stamp_r.map_or(0,|d|d.as_secs() as i64),true,true)?;
     let Some((decision,copy))=approved else {
       if matches!(left,Seen::File(_)){
-        crate::cloud::shell_sync_status(&local,crate::cloud::ShellSyncState::Conflict);
-        crate::cloud::notify_sync_result(&local);
+        crate::platform::publish_file_feedback(&local,crate::platform::FileFeedback::Conflict);
+        crate::platform::refresh_file(&local);
       }
       return Ok(Plan::Deferred)
     };
@@ -274,8 +274,8 @@ impl LocalPair{
   self.finish(path,r.after.as_ref())?;
   if reviewed{
     let fp=self.path(Side::Local,path,false)?;
-    crate::cloud::shell_clear_warning(&fp);
-    crate::cloud::notify_sync_result(&fp);
+    crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
+    crate::platform::refresh_file(&fp);
   }
   Ok(action)
  }

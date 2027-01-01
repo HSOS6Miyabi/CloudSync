@@ -669,8 +669,8 @@ impl Local {
             Entry::read(&mut read_file(&dest.path)?, &mut io::sink())? == entry,
             "published conflict file changed"
         );
-        crate::cloud::shell_sync_status(&conflict.path, crate::cloud::ShellSyncState::Conflict);
-        crate::cloud::notify_sync_result(&conflict.path);
+        crate::platform::publish_file_feedback(&conflict.path, crate::platform::FileFeedback::Conflict);
+        crate::platform::refresh_file(&conflict.path);
         Ok(entry)
     }
 

@@ -601,8 +601,8 @@ impl Action {
 // A verified removal no longer owns the old pathname. Do not clear/write
 // its volatile status: the item is absent, or that name might already belong
 // to a new object. The existing advisory view refresh remains independent.
-fn verified_action_feedback_with(path:&Path,refresh_only:bool,feedback:Option<cloud::ShellFeedbackState>,
-    publish:impl FnOnce(&Path,cloud::ShellFeedbackState),refresh:impl FnOnce(&Path)){
+fn verified_action_feedback_with(path:&Path,refresh_only:bool,feedback:Option<crate::platform::FileFeedback>,
+    publish:impl FnOnce(&Path,crate::platform::FileFeedback),refresh:impl FnOnce(&Path)){
     if let Some(state)=feedback{
         if !refresh_only{publish(path,state);}
         refresh(path);
@@ -624,7 +624,7 @@ fn verified_removal_refreshes_without_writing_unowned_path_status(){
         assert_eq!(action.namespace_removal(),removed);
         for(success,pending) in [(true,false),(true,true),(false,false),(false,true)]{
             let calls=RefCell::new(Vec::new());
-            let feedback=cloud::ShellFeedbackState::after_verified_action(success,pending);
+            let feedback=crate::platform::FileFeedback::after_verified_action(success,pending);
             verified_action_feedback_with(path,removed,feedback,
                 |target,state|{assert_eq!(target,path);assert_eq!(Some(state),feedback);calls.borrow_mut().push("status");},
                 |target|{assert_eq!(target,path);calls.borrow_mut().push("refresh");});
@@ -5371,7 +5371,7 @@ impl WpsSync {
         self.read_upload_revision(r,&mut t)?;
         t.as_file().sync_all()?;
         #[cfg(windows)] crate::managed_local_security::private_file(t.path())?;
-        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",crate::sync_protocol::ItemKind::File,r.size);if self.provider.is_some(){super::explorer_progress::terminal_feedback(&dest,cloud::ShellSyncState::Conflict);}Ok(())
+        t.persist_noclobber(&dest).map_err(|e|anyhow!("publish retained upload conflict: {}",e.error))?;let after=self.w.inspect(&copy,None,true)?;ensure!(after.kind=="file"&&after.hash==r.hash&&after.size==r.size,"retained upload verification failed");Self::activity(&copy,"conflict",crate::sync_protocol::ItemKind::File,r.size);if self.provider.is_some(){super::explorer_progress::terminal_feedback(&dest,crate::platform::FileFeedback::Conflict);}Ok(())
     }
 
     // Seed-only acceptance cannot adopt an existing same-name object after a
@@ -6464,7 +6464,7 @@ impl WpsSync {
                 let plan=ExplorerPlan::new(&self.w.root,std::iter::empty(),true);
                 let witness=plan.failure_witness(&target,Some(&entry.file_key));
                 super::explorer_progress::verified_unchanged_upload_feedback(
-                    &target,witness.as_ref(),Some(cloud::ShellFeedbackState::RepresentationPending));
+                    &target,witness.as_ref(),Some(crate::platform::FileFeedback::RepresentationPending));
                 retry.insert(name);
             }
         }
@@ -6557,7 +6557,7 @@ impl WpsSync {
                 Self::activity(&conflict, "preserved", crate::sync_protocol::ItemKind::File, le.size);
             } else {
                 Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
-                super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);
+                super::explorer_progress::terminal_feedback(&target,crate::platform::FileFeedback::Conflict);
             }
             let downloaded_size = download.size;
             let expected_hash = download.hash.clone();
@@ -6586,7 +6586,7 @@ impl WpsSync {
             let target = self.w.path(&conflict)?;
             move_wps_conflict_copy(&original, &target).with_context(|| format!("preserve local conflict copy {path}"))?;
             Self::activity(&conflict, "conflict", crate::sync_protocol::ItemKind::File, le.size);
-            super::explorer_progress::terminal_feedback(&target,cloud::ShellSyncState::Conflict);
+            super::explorer_progress::terminal_feedback(&target,crate::platform::FileFeedback::Conflict);
             self.remove_baseline_tree(path)?;
             remove_baseline_subtree(&mut self.baseline, path);
             if re.kind == "dir" {
@@ -7165,13 +7165,13 @@ impl WpsSync {
                         continue;
                     }
                     if !self.is_synced_path(&rules, &rel) {
-                        if let Ok(true) = cloud::shell_processor_badges(&path, 0) {
+                        if let Ok(true) = crate::platform::processor_indicators(&path, 0).map(|receipt|receipt.confirmed()) {
                             outcome.healed_badges = outcome.healed_badges.saturating_add(1);
                         }
                         if cloud::probe_pending_status(&path, false).is_pending() {
-                            cloud::shell_feedback_status(
+                            crate::platform::publish_file_feedback(
                                 &path,
-                                cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Excluded),
+                                crate::platform::FileFeedback::Excluded,
                             );
                             outcome.healed_excluded = outcome.healed_excluded.saturating_add(1);
                         }
@@ -7233,7 +7233,7 @@ impl WpsSync {
                             false,
                             false,
                         );
-                        if matches!(cloud::shell_processor_badges(&path, mask), Ok(true)) {
+                        if matches!(crate::platform::processor_indicators(&path, mask).map(|receipt|receipt.confirmed()), Ok(true)) {
                             outcome.healed_badges = outcome.healed_badges.saturating_add(1);
                         }
                     } else {
@@ -7256,7 +7256,7 @@ impl WpsSync {
                         .and_then(|p| p.resolve_directory(&rel_dir).ok())
                         .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
                         .unwrap_or(0);
-                    if matches!(cloud::shell_processor_badges(&abs_dir, dir_mask), Ok(true)) {
+                    if matches!(crate::platform::processor_indicators(&abs_dir, dir_mask).map(|receipt|receipt.confirmed()), Ok(true)) {
                         outcome.healed_badges = outcome.healed_badges.saturating_add(1);
                     }
                 }
@@ -7732,7 +7732,7 @@ impl WpsSync {
                 report.local_retained_dirs.insert(action_path.clone(), info);
                 report.protect_ancestors(&action_path);
                 Self::activity(&action_path, "retained-local-dir", crate::sync_protocol::ItemKind::Dir, 0);
-                cloud::shell_feedback_status(&target, cloud::ShellFeedbackState::Legacy(cloud::ShellSyncState::Conflict));
+                crate::platform::publish_file_feedback(&target, crate::platform::FileFeedback::Conflict);
                 continue;
             }
             // Only a durable unresolved record qualifies. A request rejected
@@ -7814,7 +7814,7 @@ impl WpsSync {
                     super::explorer_progress::resolve_action_feedback(&self.db,&target,
                         current.as_ref().or(failure_witness.as_ref()),planned_file_key.as_deref());
                 }
-                let feedback=cloud::ShellFeedbackState::after_verified_action(result.is_ok(),representation_pending);
+                let feedback=crate::platform::FileFeedback::after_verified_action(result.is_ok(),representation_pending);
                 if feedback.is_some()&&representation_pending{
                     eprintln!("WPS upload committed; Explorer representation pending.");
                 }
@@ -7838,7 +7838,7 @@ impl WpsSync {
                     super::explorer_progress::verified_unchanged_upload_feedback(&target,witness,feedback);
                 }else{
                     verified_action_feedback_with(&target,refresh_only,feedback,
-                        cloud::shell_feedback_status,cloud::notify_sync_result);
+                        crate::platform::publish_file_feedback,crate::platform::refresh_file);
                 }
             }
             match result {
@@ -8893,7 +8893,7 @@ pub fn clear_reviewed_pending_reconciliation(
         if let Ok(full) = ws.path(rel) {
             let witness = explorer.failure_witness(&full, Some(key));
             super::explorer_progress::resolve_action_feedback(&db, &full, witness.as_ref(), Some(key));
-            cloud::notify_sync_result(&full);
+            crate::platform::refresh_file(&full);
         }
     }
     Ok(serde_json::json!({

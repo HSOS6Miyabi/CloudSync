@@ -1179,12 +1179,12 @@ impl WpsSync {
                                     witness.as_ref(),
                                     Some(&entry.file_key),
                                 );
-                                cloud::notify_sync_result(&target);
+                                crate::platform::refresh_file(&target);
                                 if representation_pending {
                                     super::super::explorer_progress::verified_unchanged_upload_feedback(
                                         &target,
                                         witness.as_ref(),
-                                        Some(cloud::ShellFeedbackState::RepresentationPending),
+                                        Some(crate::platform::FileFeedback::RepresentationPending),
                                     );
                                 }
                             }
@@ -1232,7 +1232,7 @@ impl WpsSync {
                                     super::super::explorer_progress::verified_unchanged_upload_feedback(
                                         &target,
                                         witness.as_ref(),
-                                        Some(cloud::ShellFeedbackState::RepresentationPending),
+                                        Some(crate::platform::FileFeedback::RepresentationPending),
                                     );
                                 }
                             }
@@ -1242,7 +1242,7 @@ impl WpsSync {
                                 witness.as_ref(),
                                 Some(&entry.file_key),
                             );
-                            cloud::notify_sync_result(&target);
+                            crate::platform::refresh_file(&target);
                         }
                         Self::activity(
                             path,

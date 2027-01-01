@@ -2030,7 +2030,7 @@ fn save_workspace_explorer_state(
                             if eff.pack { mask |= crate::storage_transforms::BADGE_PACK; }
                             if eff.self_preview { mask |= crate::storage_transforms::BADGE_PREVIEW; }
                             if split_on { mask |= crate::storage_transforms::BADGE_SPLIT; }
-                            let _ = crate::cloud::shell_processor_badges(&full, mask);
+                            let _ = crate::platform::processor_indicators(&full, mask);
                         }
                     }
                 }
@@ -2355,7 +2355,7 @@ fn refresh_immediate_policy_badges(
             if let Ok(eff) = policy.resolve(binding, &probe, true, true) {
                 let split = split_policy.resolve(binding, &probe).unwrap_or(SplitSettingV2::Off);
                 let mask = mask_from_policy_and_split(eff, split);
-                let _ = crate::cloud::shell_processor_badges(&abs, mask);
+                let _ = crate::platform::processor_indicators(&abs, mask);
             }
         }
         let Ok(entries) = fs::read_dir(&abs) else {

@@ -28,7 +28,7 @@ pub(crate) fn mark_waiting(path:&Path){
     let generation=pending.next;pending.paths.insert(key,generation);
     // Serialize only this internal display fact (not a user file handle) so
     // a concurrent successful scan cannot overtake a later Busy report.
-    crate::cloud::shell_waiting_upload(path);
+    crate::platform::publish_file_feedback(path,crate::platform::FileFeedback::WaitingUpload);
 }
 /// Call only after a successful ordinary leaf observation/read. The scan's
 /// exact file key and size must still identify a newly admitted shared-readable
@@ -76,7 +76,7 @@ fn resolve_waiting(path:&Path,observed:Option<u64>)->bool{
     let mut pending=BUSY_SCANS.lock().unwrap_or_else(|e|e.into_inner());
     if pending.paths.get(&key).copied()!=observed{return false}
     pending.paths.remove(&key);
-    crate::cloud::shell_clear_waiting_upload(path);
+    crate::platform::publish_file_feedback(path,crate::platform::FileFeedback::ResolvedWaitingUpload);
     true
 }
 

@@ -1082,8 +1082,8 @@ impl Client{
                             }
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
-                                    crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
-                                    crate::cloud::notify_sync_result(&fp);
+                                    crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
+                                    crate::platform::refresh_file(&fp);
                                 }
                             }
                         }
@@ -1144,8 +1144,8 @@ impl Client{
         self.finish_reconcile(s,p,&l,&b,result,action)?;
         if self.review.active()&&self.cloud.is_some()&&l.kind=="file"&&b.kind!="dir"{
             let fp=self.w.path(p)?;
-            crate::cloud::shell_clear_warning(&fp);
-            crate::cloud::notify_sync_result(&fp);
+            crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
+            crate::platform::refresh_file(&fp);
         }
         Ok(pushed)
     }
@@ -1259,8 +1259,8 @@ impl Client{
                                 insert_joint_diagnostic_bounded(&mut map,p.to_string(),JointDiagnostic::at_event(JointDiagKind::Conflict(cp),&post_key,current_joint_file_id(&self.w,p)),MAX_JOINT_DIAGNOSTICS,|k|current_joint_file_id(&self.w,k));
                             }
                         }
-                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
-                        crate::cloud::notify_sync_result(&fp);
+                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
+                        crate::platform::refresh_file(&fp);
                     }
                 }
             }
@@ -1529,8 +1529,8 @@ impl Client{
                 let Some(choice)=self.review.file(&path,item)? else {
                     d::done(&self.db,&path)?;
                     if self.cloud.is_some() {
-                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
-                        crate::cloud::notify_sync_result(&fp);
+                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
+                        crate::platform::refresh_file(&fp);
                     }
                     continue;
                 };
@@ -1711,8 +1711,8 @@ impl Client{
                             }
                             if let Ok(fp)=self.w.path(&p){
                                 if fp.exists(){
-                                    crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::PermanentError);
-                                    crate::cloud::notify_sync_result(&fp);
+                                    crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::PermanentError);
+                                    crate::platform::refresh_file(&fp);
                                 }
                             }
                         }

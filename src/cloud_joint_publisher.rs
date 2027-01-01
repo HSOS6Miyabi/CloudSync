@@ -1304,7 +1304,7 @@ mod joint_queue_workspace_tests {
                     let hr=unsafe{cs_cache_policy(path.as_ptr(),std::ptr::null(),0,1)};
                     ensure!(hr>=0,"owned V2 exclusion: {hr:#x}");
                     ensure!(cloud::placeholder_is_excluded(&file)?==Some(true));
-                    cloud::shell_sync_status(&file,cloud::ShellSyncState::Excluded);
+                    crate::platform::publish_file_feedback(&file,crate::platform::FileFeedback::Excluded);
                     let flags=cloud::shell_read_sync_flags(&file)?.unwrap_or_default();
                     ensure!(flags&0x104==0x100,"owned V2 exclusion flags={flags:#x}");
                 }

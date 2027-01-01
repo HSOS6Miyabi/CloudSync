@@ -1147,9 +1147,9 @@ impl Review {
         for path in self.local_retained_items.keys().take(20) {
             sync_protocol::emit_activity(path, "retained-local-dir", sync_protocol::ItemKind::Dir, 0, now);
             #[cfg(windows)]
-            crate::cloud::shell_feedback_status(
+            crate::platform::publish_file_feedback(
                 &self.root.join(path.replace('/', "\\")),
-                crate::cloud::ShellFeedbackState::Legacy(crate::cloud::ShellSyncState::Conflict),
+                crate::platform::FileFeedback::Conflict,
             );
         }
         sync_protocol::emit_sync_summary(files, bytes, Some(&data));

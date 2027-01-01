@@ -75,9 +75,9 @@ pub(super) fn action_failure_feedback(
             }
         }
         if permanent {
-            cloud::shell_sync_status(path, cloud::ShellSyncState::PermanentError);
+            crate::platform::publish_file_feedback(path, crate::platform::FileFeedback::PermanentError);
         } else {
-            cloud::shell_feedback_status(path, cloud::ShellFeedbackState::RetryWarning);
+            crate::platform::publish_file_feedback(path, crate::platform::FileFeedback::RetryWarning);
         }
     });
 }
@@ -98,14 +98,14 @@ pub(super) fn resolve_action_feedback(
         return;
     };
     let state = match bits {
-        0x10 => cloud::ShellFeedbackState::ResolvedError,
-        0x80 => cloud::ShellFeedbackState::ResolvedWarning,
-        0x90 => cloud::ShellFeedbackState::ResolvedBoth,
+        0x10 => crate::platform::FileFeedback::ResolvedError,
+        0x80 => crate::platform::FileFeedback::ResolvedWarning,
+        0x90 => crate::platform::FileFeedback::ResolvedBoth,
         _ => return,
     };
     if let Some(w) = witness {
         w.publish(path, ||{
-                cloud::shell_feedback_status(path,state);
+                crate::platform::publish_file_feedback(path,state);
                 #[cfg(windows)]
                 if !matches!(cloud::shell_read_sync_flags(path),Ok(Some(flags)) if flags & bits as u32 == 0) {
                     return;

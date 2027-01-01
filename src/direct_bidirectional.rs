@@ -2553,8 +2553,8 @@ impl Direct {
                 let Some((selected,copy))=self.review.ordinary_plan(&p,base.as_ref(),&left,&right,plan,&facts,
                     modified.map_or(0,|d|d.as_secs()),remote_time as i64,can_update,can_delete)? else {
                     if l.is_some() {
-                        crate::cloud::shell_sync_status(&fp,crate::cloud::ShellSyncState::Conflict);
-                        crate::cloud::notify_sync_result(&fp);
+                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
+                        crate::platform::refresh_file(&fp);
                     }
                     deferred_prefixes.insert(p);
                     continue;
@@ -2793,8 +2793,8 @@ impl Direct {
             if reviewed_edit {
                 ensure!(!conflict_paths.contains(&p),"Direct file changed while applying a reviewed conflict");
                 let fp=self.w.path(&p)?;
-                crate::cloud::shell_clear_warning(&fp);
-                crate::cloud::notify_sync_result(&fp);
+                crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
+                crate::platform::refresh_file(&fp);
             }
         }
 
@@ -2861,7 +2861,7 @@ impl Direct {
                                             self.store.mkdir(&remote_dir_key)?;
                                             self.remove_baseline_row(&dir, None)?;
                                             #[cfg(windows)]
-                                            crate::cloud::shell_feedback_status(&local_dir_path, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                            crate::platform::publish_file_feedback(&local_dir_path, crate::platform::FileFeedback::ResolvedWarning);
                                             applied += 1;
                                             continue;
                                         }
@@ -2869,14 +2869,14 @@ impl Direct {
                                             crate::sync_decision::exclude_local_dir(&self.w.state, &dir)?;
                                             self.remove_baseline_row(&dir, None)?;
                                             #[cfg(windows)]
-                                            crate::cloud::shell_feedback_status(&local_dir_path, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                            crate::platform::publish_file_feedback(&local_dir_path, crate::platform::FileFeedback::ResolvedWarning);
                                             continue;
                                         }
                                         crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
                                             if crate::sync_decision::move_dir_to_recycle_bin(&self.w.root, &dir, &key).is_ok() {
                                                 self.remove_baseline_row(&dir, None)?;
                                                 #[cfg(windows)]
-                                                crate::cloud::shell_feedback_status(&local_dir_path, crate::cloud::ShellFeedbackState::ResolvedWarning);
+                                                crate::platform::publish_file_feedback(&local_dir_path, crate::platform::FileFeedback::ResolvedWarning);
                                                 applied += 1;
                                                 continue;
                                             }
