@@ -21,12 +21,21 @@ pub(crate) struct Oracle {
     ignores_if_match: bool,
     last_modified: Option<String>,
     keeps_destination_lock: bool,
+    /// Answers one PUT whose key contains the text with this status.
+    fail_put: Option<FailedPut>,
     /// Key, version ID and If-Match of every delete request.
     deletes: Vec<(String, Option<String>, Option<String>)>,
 }
 
 fn longest_tag() -> String {
     format!("\"{}\"", "\\".repeat(254))
+}
+
+struct FailedPut {
+    key: &'static str,
+    status: u16,
+    /// The object is stored although the answer is an error.
+    stored: bool,
 }
 
 impl Oracle {
@@ -63,6 +72,11 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     {
         return res.status(412).body(Body::empty()).unwrap();
     }
+    let failed = (parts.method == Method::PUT && s.fail_put.as_ref().is_some_and(|f| key.contains(f.key)))
+        .then(|| s.fail_put.take().unwrap());
+    if let Some(f) = failed.as_ref().filter(|f| !f.stored) {
+        return res.status(f.status).body(Body::empty()).unwrap();
+    }
     if parts.method == Method::PUT && key.contains("/generations/") {
         if let Some(hook) = s.on_manifest_put.take() {
             hook();
@@ -76,6 +90,9 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
             format!("\"{}\"", hash_b3(&bytes))
         };
         s.objects.insert(key.into(), (bytes.to_vec(), tag.clone()));
+        if let Some(f) = failed {
+            return res.status(f.status).body(Body::empty()).unwrap();
+        }
         return res.header("etag", tag).body(Body::empty()).unwrap();
     }
     if parts.method == Method::DELETE && s.keeps_destination_lock && key.ends_with("/write.lock") {
@@ -141,19 +158,7 @@ pub(crate) fn fixture(dir: &Path) -> Result<(P6SessionCatalogAdapter, Arc<Mutex<
         let app = Router::new().fallback(move |req| serve(state.clone(), req));
         axum::serve(listener, app).await.unwrap();
     });
-    let op = opendal::Operator::from_iter::<opendal::services::S3>([
-        ("endpoint", endpoint.as_str()), ("bucket", "fixture"), ("root", "/route/"),
-        ("region", "us-east-1"), ("access_key_id", "local"), ("secret_access_key", "fixture"),
-        ("disable_config_load", "true"), ("disable_ec2_metadata", "true"),
-        ("enable_virtual_host_style", "false"),
-    ].into_iter().map(|(k, v)| (k.into(), v.into())))?;
-    let client = reqwest013::Client::builder().no_proxy().build()?;
-    let transport = opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client));
-    let store = Store::Remote {
-        op: op.with_context(opendal::OperationContext::new().with_http_transport(transport)),
-        runtime, multipart: None, webdav_empty: None, webdav_trust: None,
-        s3_condition_qualification: Default::default(),
-    };
+    let store = storage(&endpoint, runtime)?;
     let binding = Binding::new("s3", "fixture", "route").unwrap();
     let cfg = DirectS3RouteEnableRequest {
         expected_selection_revision: 0,
@@ -167,6 +172,22 @@ pub(crate) fn fixture(dir: &Path) -> Result<(P6SessionCatalogAdapter, Arc<Mutex<
     }.build_config(&binding, "fixture")?;
     let adapter = P6SessionCatalogAdapter::new_with_qualified(store, cfg, dir, Some("test".into()), true)?;
     Ok((adapter, oracle))
+}
+
+fn storage(endpoint: &str, runtime: Arc<tokio::runtime::Runtime>) -> Result<Store> {
+    let op = opendal::Operator::from_iter::<opendal::services::S3>([
+        ("endpoint", endpoint), ("bucket", "fixture"), ("root", "/route/"),
+        ("region", "us-east-1"), ("access_key_id", "local"), ("secret_access_key", "fixture"),
+        ("disable_config_load", "true"), ("disable_ec2_metadata", "true"),
+        ("enable_virtual_host_style", "false"),
+    ].into_iter().map(|(k, v)| (k.into(), v.into())))?;
+    let client = reqwest013::Client::builder().no_proxy().build()?;
+    let transport = opendal::HttpTransporter::new(opendal_http_transport_reqwest::ReqwestTransport::new(client));
+    Ok(Store::Remote {
+        op: op.with_context(opendal::OperationContext::new().with_http_transport(transport)),
+        runtime, multipart: None, webdav_empty: None, webdav_trust: None,
+        s3_condition_qualification: Default::default(),
+    })
 }
 
 fn pair(rev: u64) -> Vec<LogicalPackInput> {
@@ -560,8 +581,8 @@ fn direct_s3_prepared_remote_split_no_spool_and_source_fence() -> Result<()> {
         if change_before_head {
             assert!(result.is_err(),"changed source must withhold remote head CAS");
             assert!(matches!(session.reopen_split_inspect()?,
-                SplitReopenStatus::HeldAtPartBody{..}),
-                "the intent must be retained and show that no head request was sent");
+                SplitReopenStatus::HeldAtManifest{..}),
+                "the intent must be retained");
             assert!(session.resolve_interrupted()?.is_none());
             assert!(matches!(session.reopen_split_inspect()?,SplitReopenStatus::CleanIdle{..}));
             println!("DIRECT-S3-REMOTE-SPLIT source changed, actual loopback head withheld; no local body files");

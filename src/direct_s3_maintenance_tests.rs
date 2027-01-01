@@ -198,17 +198,23 @@ fn endless_updates_keep_one_listed_pack_and_all_history() -> Result<()> {
     Ok(())
 }
 
+/// The same device with a policy that stores files above 5 MiB in parts.
 #[cfg(windows)]
-#[test]
-fn interrupted_large_files_continue_after_a_restart() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (mut d, _) = device(dir.path())?;
+fn splitting(d: Device) -> Result<Device> {
     let mut adapter = reopen(&d.adapter)?;
     adapter.config.split = LargeFileSplitPolicyV2::new(adapter.config.binding.clone(), 1, SplitSettingV2::Configured {
         format: SplitFormatV2::RcloneSimpleJson, threshold_bytes: 5 << 20, part_bytes: 4 << 20,
     }, vec![])?;
     adapter.config.expected_split_revision = adapter.config.split.revision();
-    d.adapter = Arc::new(adapter);
+    Ok(Device { adapter: Arc::new(adapter), root: d.root })
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_large_files_continue_after_a_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (d, _) = device(dir.path())?;
+    let mut d = splitting(d)?;
     fs::create_dir_all(d.root.join("big"))?;
     for (step, fault) in [SplitFaultBoundary::DisconnectAfterPartBody, SplitFaultBoundary::DisconnectAfterManifest,
         SplitFaultBoundary::DisconnectAtHeadLostResponse, SplitFaultBoundary::DisconnectBeforeBaseline].into_iter().enumerate()
@@ -224,12 +230,6 @@ fn interrupted_large_files_continue_after_a_restart() -> Result<()> {
                 threshold_bytes: 5 << 20, part_bytes: 4 << 20 }),
             d.adapter.config.limits.to_large_scale_limits()?, &codec, fault)?;
         assert!(matches!(out, SplitPublishOutcome::InterruptedHold { .. }));
-        if fault == SplitFaultBoundary::DisconnectAfterManifest {
-            // The head request may have been sent: only the head can prove it.
-            assert!(d.pass().unwrap_err().to_string().contains("HeldAtManifest"));
-            fs::remove_dir_all(d.adapter.split_state_dir().join("s3-data-split-journal"))?;
-            continue;
-        }
         let report = d.pass().with_context(|| format!("{fault:?}"))?;
         assert_eq!(report.split_files, 1, "{fault:?}: {:?}", report.file_outcomes);
         let record = d.adapter.lookup_committed("big/file.bin")?.unwrap();
@@ -838,4 +838,159 @@ fn a_removal_needs_a_time_that_the_storage_confirms() -> Result<()> {
     oracle.lock().unwrap().last_modified = Some("Thu, 01 Jan 2026 00:00:00 GMT".into());
     assert_eq!(lock.stored_at()?, storage);
     lock.release()
+}
+
+fn fail_put(oracle: &Mutex<Oracle>, key: &'static str, status: u16, stored: bool) {
+    oracle.lock().unwrap().fail_put = Some(FailedPut { key, status, stored });
+}
+
+#[test]
+fn a_refused_head_request_is_tried_again_by_the_next_pass() -> Result<()> {
+    for status in [400, 403, 404, 409, 412, 429] {
+        let dir = tempfile::tempdir()?;
+        let (mut d, oracle) = device(dir.path())?;
+        for round in ["first", "second"] {
+            fail_put(&oracle, "/head", status, false);
+            assert!(d.pass().is_err(), "{status} {round}");
+            assert!(oracle.lock().unwrap().fail_put.is_none(), "{status} {round} not hit");
+            assert_eq!(d.pass().with_context(|| format!("{status} {round}"))?.packed_files, 2);
+            d.assert_readable()?;
+            d.write("docs/a", "a2")?;
+            d.write("docs/b", "b2")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_head_result_pauses_uploads_and_says_why() -> Result<()> {
+    for status in [408, 500, 503] {
+        let dir = tempfile::tempdir()?;
+        let (mut d, oracle) = device(dir.path())?;
+        d.pass()?;
+        d.write("docs/a", "a2")?;
+        d.write("docs/b", "b2")?;
+        fail_put(&oracle, "/head", status, false);
+        let first = format!("{:#}", d.pass().unwrap_err());
+        let puts = oracle.lock().unwrap().pack_puts;
+        let later = format!("{:#}", d.pass().unwrap_err());
+        let shown = d.adapter.inspect_unresolved_hold()?.context("hold is not shown")?;
+        for text in [&first, &later, &shown] {
+            assert!(text.contains("uploads to this destination are paused") && text.contains(&format!("HTTP {status}")), "{text}");
+        }
+        assert_eq!(oracle.lock().unwrap().pack_puts, puts, "{status} was sent again");
+
+        // The storage did carry it out, only the answer was wrong.
+        let dir = tempfile::tempdir()?;
+        let (mut d, oracle) = device(dir.path())?;
+        fail_put(&oracle, "/head", status, true);
+        assert!(d.pass().is_err());
+        let puts = oracle.lock().unwrap().pack_puts;
+        let report = d.pass()?;
+        assert_eq!((report.packed_files, report.already_committed_files), (0, 2), "{status}");
+        assert_eq!(oracle.lock().unwrap().pack_puts, puts);
+        d.assert_readable()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_request_without_a_connection_was_not_sent() -> Result<()> {
+    use crate::remote_store::{direct_s3_pack_split::{s3_conditional_put_once, PutNotApplied}, s3_data_pack_scope::Condition};
+    crate::remote_store::initialize_tls();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?);
+    let Store::Remote { op, runtime, .. } = storage(&format!("http://127.0.0.1:{port}"), runtime)? else { bail!("not remote") };
+    let error = s3_conditional_put_once(&op, &runtime, "data-pack/x", b"x", &Condition::IfNoneMatchStar).unwrap_err();
+    assert!(error.is::<PutNotApplied>() && format!("{error:#}").contains("no connection to the storage"), "{error:#}");
+
+    // A server that closes the connection may have read the request first.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        std::io::Read::read(&mut stream, &mut [0; 4096]).unwrap();
+    });
+    let Store::Remote { op, runtime, .. } = storage(&format!("http://127.0.0.1:{port}"), runtime)? else { bail!("not remote") };
+    let error = s3_conditional_put_once(&op, &runtime, "data-pack/x", b"x", &Condition::IfNoneMatchStar).unwrap_err();
+    assert!(!error.is::<PutNotApplied>(), "{error:#}");
+    server.join().unwrap();
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn a_failed_large_file_does_not_hold_the_others() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (d, oracle) = device(dir.path())?;
+    let mut d = splitting(d)?;
+    fs::create_dir_all(d.root.join("big"))?;
+    let mut seed = 0u8;
+    let mut change = |d: &Device| -> Result<()> {
+        seed += 1;
+        for name in ["x", "y"] {
+            let mut data = vec![0; 9 << 20];
+            blake3::Hasher::new().update(&[seed]).update(name.as_bytes()).finalize_xof().fill(&mut data);
+            fs::write(d.root.join("big").join(name), &data)?;
+        }
+        d.write("docs/a", &format!("a{seed}"))?;
+        d.write("docs/b", &format!("b{seed}"))
+    };
+    let committed = |d: &Device| -> Result<u64> {
+        Ok(d.adapter.lookup_committed("docs/a")?.context("docs/a")?.logical_bytes)
+    };
+    // The head request was never sent, or was refused.
+    for (round, (key, status)) in [("/data-split/", 503), ("/generations/", 503), ("/generations/", 403), ("/head", 403)].into_iter().enumerate() {
+        change(&d)?;
+        fail_put(&oracle, key, status, false);
+        let error = format!("{:#}", d.pass().unwrap_err());
+        assert!(error.contains("tried again by the next sync"), "{key} {status}: {error}");
+        assert!(oracle.lock().unwrap().fail_put.is_none(), "{key} {status} not hit");
+        committed(&d)?;
+        let report = d.pass().with_context(|| format!("{key} {status}"))?;
+        assert_eq!((report.split_files, report.packed_files, report.already_committed_files), (2, 0, 2), "{key} {status}");
+        for name in ["big/x", "big/y"] {
+            let out = dir.path().join(format!("{}-{round}", name.replace('/', "-")));
+            d.adapter.cold_read_committed(&d.adapter.lookup_committed(name)?.unwrap(), &out)?;
+            assert!(fs::read(&out)? == fs::read(d.root.join(name))?, "{name}");
+        }
+    }
+    // Unknown: nothing more is sent, and the reason is shown.
+    change(&d)?;
+    fail_put(&oracle, "/head", 503, false);
+    assert!(format!("{:#}", d.pass().unwrap_err()).contains("paused"));
+    let error = format!("{:#}", d.pass().unwrap_err());
+    assert!(error.contains("paused") && error.contains("HTTP 503"), "{error}");
+    Ok(())
+}
+
+/// Older versions wrote no marker before the split head request, so their
+/// journals cannot prove that it was never sent.
+#[cfg(windows)]
+#[test]
+fn a_split_journal_of_an_older_version_stays_held() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (d, oracle) = device(dir.path())?;
+    let d = splitting(d)?;
+    fs::create_dir_all(d.root.join("big"))?;
+    fs::write(d.root.join("big/x"), vec![7; 9 << 20])?;
+    let journal = d.adapter.split_state_dir().join("s3-data-split-journal");
+    let saved = dir.path().join("intent");
+    let source = journal.join("active-split-intent.json");
+    let (from, to) = (source.clone(), saved.clone());
+    // Keep the journal as it is right before the envelope request.
+    oracle.lock().unwrap().on_manifest_put = Some(Box::new(move || { fs::copy(&from, &to).unwrap(); }));
+    d.adapter.open_split_session()?.resolve_interrupted()?;
+    let mut d = d;
+    d.pass()?;
+    let mut intent: serde_json::Value = serde_json::from_slice(&fs::read(&saved)?)?;
+    let generation = intent["generation"].as_u64().unwrap();
+    intent["generation"] = (generation + 1).into();
+    assert_eq!(intent.as_object_mut().unwrap().remove("marks_head_request"), Some(true.into()));
+    fs::write(&source, serde_json::to_vec(&intent)?)?;
+    fs::write(journal.join("active-split-parts-receipt.json"), serde_json::to_vec(&intent["members"])?)?;
+    let error = format!("{:#}", d.pass().unwrap_err());
+    assert!(error.contains("paused"), "{error}");
+    assert!(source.exists());
+    Ok(())
 }
