@@ -496,16 +496,21 @@ mod tests{
         assert_eq!(next["new/sub/note.txt"].hash,crate::model::digest(b"hello"));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix,windows))]
+    #[cfg_attr(windows,ignore="requires real Windows symbolic-link privilege")]
     #[test]
     fn link_event_never_reads_the_target(){
+        fn make_link(target:&Path,link:&Path){
+            #[cfg(unix)] std::os::unix::fs::symlink(target,link).unwrap();
+            #[cfg(windows)] std::os::windows::fs::symlink_file(target,link).unwrap();
+        }
         let t=tempfile::tempdir().unwrap();let root=t.path().join("data");fs::create_dir_all(root.join("dir")).unwrap();
         let outside=t.path().join("outside.txt");fs::write(&outside,b"outside content").unwrap();
         let w=Workspace::open(&root,&t.path().join("state")).unwrap();
         let before=w.scan(&Entries::new(),true).unwrap();
         for (link,event,listed) in [("link","link","link.strma"),("named.strm","named.strm","named.strm.strma"),("dir/link","dir","dir/link.strma")]{
             let observe=|old:&Entries|scan_paths(&w,old,BTreeMap::from([(event.into(),true)]),false,&mut |_|Ok(())).unwrap();
-            std::os::unix::fs::symlink(&outside,root.join(link)).unwrap();
+            make_link(&outside,&root.join(link));
             let next=observe(&before);
             assert_eq!(next,w.scan(&before,true).unwrap(),"{link}");
             let mut full=Entries::new();w.scan_each(true,|_|Ok(None),|n,e,_|{full.insert(n,e);Ok(())}).unwrap();
@@ -516,13 +521,13 @@ mod tests{
             assert_eq!(observe(&next),w.scan(&before,true).unwrap(),"{link} removed");
             let inside=root.join("inside");
             // The target may be missing: projection never dereferences it.
-            std::os::unix::fs::symlink(&inside,root.join(link)).unwrap();
+            make_link(&inside,&root.join(link));
             let retargeted=observe(&next);
             assert_eq!(retargeted,w.scan(&before,true).unwrap(),"{link} retargeted in-root");
             assert!(!retargeted.contains_key(listed));
             assert!(retargeted.contains_key(&format!("{link}.strm")));
             fs::remove_file(root.join(link)).unwrap();
-            std::os::unix::fs::symlink(&outside,root.join(link)).unwrap();
+            make_link(&outside,&root.join(link));
             let external=observe(&retargeted);
             assert_eq!(external,w.scan(&before,true).unwrap(),"{link} retargeted outside");
             assert!(external.contains_key(listed));
