@@ -49,3 +49,74 @@ pub(crate) fn inspect_direct_management_roots(observed:&crate::direct::DirectRem
 pub(crate) fn inspect_direct_local_probe_readiness(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<local::DirectLocalProbeReadiness>{
  match observed.store(){crate::remote_store::Store::Local(_)=>local::inspect_direct_local_probe_readiness(observed),_=>anyhow::bail!("actual Store scoped owned capability probe unavailable")}
 }
+
+// Shared ordinary stored representation boundary. Actual driver/index adapter
+// supplies a previously committed single-object baseline, not policy defaults.
+// This baseline by itself cannot authorize a provider mutation, assign a new
+// logical ID, or enroll history/recycle scope.
+pub(crate) struct OrdinaryStoredBaseline{
+ logical:String,stored_relative:String,physical_id:String,logical_bytes:u64,logical_b3:String,
+ stamp:crate::remote_store::Stat,
+}
+impl OrdinaryStoredBaseline{
+ pub(crate) fn from_direct_plain_index(logical:String,physical_id:String,logical_bytes:u64,
+  logical_b3:String,stamp:crate::remote_store::Stat)->Result<Self>{
+  ensure!(crate::model::valid_path(&logical)&&!crate::model::has_reserved_dot_segment(&logical)&&
+   !physical_id.is_empty()&&physical_id.len()<=1024&&!physical_id.chars().any(char::is_control)&&
+   crate::ordinary_file::valid_digest(&logical_b3)&&stamp.file&&stamp.size==logical_bytes&&stamp.modified.is_some(),
+   "committed ordinary stored member baseline incomplete");
+  let stored_relative=crate::extension_rules::ordinary_files_namespace_path(&logical)?;
+  Ok(Self{logical,stored_relative,physical_id,logical_bytes,logical_b3,stamp})
+ }
+ pub(crate) fn logical(&self)->&str{&self.logical}
+ pub(crate) fn stored_relative(&self)->&str{&self.stored_relative}
+ pub(crate) fn physical_id(&self)->&str{&self.physical_id}
+ pub(crate) fn logical_bytes(&self)->u64{self.logical_bytes}
+ pub(crate) fn logical_b3(&self)->&str{&self.logical_b3}
+ pub(crate) fn stamp(&self)->&crate::remote_store::Stat{&self.stamp}
+}
+/// Actual one-object membership proof produced by a platform adapter only
+/// after matching the committed logical and physical identity + all bytes.
+/// Physical stored relative differs from logical relative on Direct. Never
+/// treat this native metadata observation as a persistent stable logical ID
+/// or as a held destructive namespace lease.
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize)]
+pub(crate) struct OrdinaryStoredMember{
+ scope:[u8;32],owner:[u8;32],root_id:String,logical:String,
+ stored_relative:String,object_id:String,object_version:String,
+ stored_bytes:u64,stored_b3:String,
+}
+impl OrdinaryStoredMember{
+ fn from_actual_plain(scope:[u8;32],owner:[u8;32],root_id:&str,baseline:&OrdinaryStoredBaseline,
+  actual:&HistoryObjectReceipt,content:&crate::ordinary_file::Identity)->Result<Self>{
+  ensure!(scope!=[0;32]&&owner!=[0;32]&&!root_id.is_empty()&&
+   actual.relative==baseline.stored_relative&&actual.object_id==baseline.physical_id&&
+   actual.stored_bytes==Some(baseline.logical_bytes)&&content.size==baseline.logical_bytes&&content.digest==baseline.logical_b3,
+   "actual ordinary stored member differs from committed baseline");
+  actual.validate()?;
+  Ok(Self{scope,owner,root_id:root_id.into(),logical:baseline.logical.clone(),stored_relative:baseline.stored_relative.clone(),
+   object_id:actual.object_id.clone(),object_version:actual.object_version.clone(),stored_bytes:content.size,stored_b3:content.digest.clone()})
+ }
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn root_id(&self)->&str{&self.root_id}
+ pub(crate) fn logical(&self)->&str{&self.logical}
+ pub(crate) fn stored_relative(&self)->&str{&self.stored_relative}
+ pub(crate) fn object_id(&self)->&str{&self.object_id}
+ pub(crate) fn object_version(&self)->&str{&self.object_version}
+ pub(crate) fn stored_bytes(&self)->u64{self.stored_bytes}
+ pub(crate) fn stored_b3(&self)->&str{&self.stored_b3}
+}
+
+impl OrdinaryStoredMember{
+ /// Actual held content proof becomes a committed-membership candidate for
+ /// the one shared durable logical-ID ledger. No path-derived logical ID.
+ pub(crate) fn published_member(&self)->Result<crate::remote_history_logical_identity::PublishedMember>{
+  use crate::remote_history_logical_identity::{PublishedMember,StoredMember};
+  let logical_b3:[u8;32]=::hex::decode(&self.stored_b3)?.try_into().map_err(|_|anyhow::anyhow!("ordinary content digest extent"))?;
+  let proof=*blake3::hash(&serde_json::to_vec(&("CS/ordinary-committed-membership/v1",self))?).as_bytes();
+  Ok(PublishedMember{logical_relative:self.logical.clone(),logical_len:self.stored_bytes,logical_b3,
+   stored:StoredMember::Ordinary{stored_relative:self.stored_relative.clone(),object_id:self.object_id.clone(),object_version:self.object_version.clone(),stored_bytes:self.stored_bytes},
+   committed_membership_proof:proof})
+ }
+}

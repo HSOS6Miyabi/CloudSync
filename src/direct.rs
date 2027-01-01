@@ -353,6 +353,7 @@ pub(crate) struct DirectRemoteManagementOwner<'a>{
  workspace:&'a Workspace,verified:&'a crate::processor_family_gate::VerifiedProcessorFamily,
  config:&'a Config,store:&'a Store,storage:&'a Path,owner_marker:&'a [u8],
  epoch:String,destination:String,config_scope:String,
+ index:&'a Connection,mode:DirectMode,
 }
 #[cfg(windows)]
 impl DirectRemoteManagementOwner<'_>{
@@ -365,6 +366,17 @@ impl DirectRemoteManagementOwner<'_>{
  pub(crate) fn epoch(&self)->&str{&self.epoch}
  pub(crate) fn destination(&self)->&str{&self.destination}
  pub(crate) fn config_scope(&self)->&str{&self.config_scope}
+ /// Committed plain baseline only, never a native movement authorization.
+ pub(crate) fn ordinary_plain_baseline(&self,logical:&str)->Result<crate::remote_history_transport::OrdinaryStoredBaseline>{
+   ensure!(self.mode==DirectMode::OneWay&&matches!(self.store,Store::Local(_)),"Direct ordinary plain baseline mode is not qualified");
+   let (entry,stamp,physical):(String,String,String)=self.index.query_row(
+     "SELECT f.entry,f.stamp,i.physical FROM direct_files f JOIN direct_delete_identity i ON i.path=f.path WHERE f.path=?1 AND NOT EXISTS(SELECT 1 FROM direct_oneway_transform_v1 t WHERE t.path=f.path)",
+     [logical],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("committed plain Direct baseline absent")?;
+   let entry:Entry=serde_json::from_str(&entry)?;let stamp:Stat=serde_json::from_str(&stamp)?;
+   ensure!(entry.kind=="file"&&entry.valid()&&stamp.file&&stamp.size==entry.size&&!physical.is_empty(),"Direct ordinary baseline identity is incomplete");
+   crate::remote_history_transport::OrdinaryStoredBaseline::from_direct_plain_index(logical.to_owned(),physical,entry.size,entry.hash,stamp)
+ }
+
 }
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
@@ -914,11 +926,8 @@ impl Direct{
         Ok(rules)
     }
     fn remote_path(p:&str)->String{format!("files/{p}")}
-    fn remote_file_path(p:&str)->Result<String>{
-        let (parent,leaf)=match p.rsplit_once('/'){Some((d,f))=>(d,f),None=>("",p)};
-        let stored=crate::extension_rules::plain_file(leaf)?;
-        Ok(if parent.is_empty(){format!("files/{stored}")}else{format!("files/{parent}/{stored}")})
-    }
+    #[inline]
+    fn remote_file_path(p:&str)->Result<String>{crate::extension_rules::ordinary_files_namespace_path(p)}
     fn logical_file_from_remote(raw:&str)->Result<String>{
         let (parent,leaf)=match raw.rsplit_once('/'){Some((d,f))=>(d,f),None=>("",raw)};
         let logical=crate::extension_rules::project_leaf(leaf,false,None)?;
@@ -1731,7 +1740,7 @@ impl Direct{
           digest.update(&u64::try_from(v.len())?.to_le_bytes());digest.update(v);
         }
         Ok(DirectRemoteManagementOwner{workspace:&self.w,verified,config,store:&self.store,storage,
-           owner_marker:&self.owner,epoch,destination,config_scope:digest.finalize().to_hex().to_string()})
+           owner_marker:&self.owner,epoch,destination,index:&self.db.db,mode:self.mode,config_scope:digest.finalize().to_hex().to_string()})
     }
     /// Only at an actual safe watcher boundary, and only on a queued request.
     /// The actual Store owner marker/revision is independently checked before

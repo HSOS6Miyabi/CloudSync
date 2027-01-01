@@ -195,6 +195,15 @@ fn safe_leaf(leaf: &str) -> bool {
         && !leaf.eq_ignore_ascii_case(crate::model::WORK)
 }
 
+/// Existing ordinary live-object layout shared with management. This maps
+/// names only; catalog/identity proof is needed to establish one object.
+#[inline]
+#[doc(hidden)] pub fn ordinary_files_namespace_path(p:&str)->Result<String>{
+    let (parent,leaf)=match p.rsplit_once('/'){Some((d,f))=>(d,f),None=>("",p)};
+    let stored=plain_file(leaf)?;
+    Ok(if parent.is_empty(){format!("files/{stored}")}else{format!("files/{parent}/{stored}")})
+}
+
 #[doc(hidden)] pub fn plain_file(leaf: &str) -> Result<Cow<'_, str>> {
     worker().stored(leaf, NameMode::Plain)
 }
@@ -358,4 +367,16 @@ mod tests {
             .is_err());
         assert!(rules.stored("../x.exe", NameMode::Plain).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_files_layout_reuses_plain_leaf_projection()->Result<()>{
+ for logical in ["ordinary.txt","folder/.gitignore","_csdot_literal","a/b.txt"]{
+  let (parent,leaf)=logical.rsplit_once('/').unwrap_or(("",logical));
+  let stored=plain_file(leaf)?;
+  let expected=if parent.is_empty(){format!("files/{stored}")}else{format!("files/{parent}/{stored}")};
+  assert_eq!(ordinary_files_namespace_path(logical)?,expected);
+ }
+ Ok(())
 }

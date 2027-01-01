@@ -712,6 +712,40 @@ pub(crate) fn inspect_direct_local_probe_readiness(observed:&crate::direct::Dire
   *blake3::hash(expected).as_bytes(),&roots.history,&roots.trash))?;
  Ok(DirectLocalProbeReadiness{roots,control_parent_id,proof,_parents:parents,_marker:marker})
 }
+/// Ordinary Direct Local membership proof. Read an exact already committed
+/// physical file once, into a bounded hash, not another file. No workflow,
+/// layout inference, native capability enrollment, or destructive authority.
+fn qualify_local_plain_member(root:&Path,root_id:&str,scope:[u8;32],owner:[u8;32],
+ baseline:&OrdinaryStoredBaseline)->Result<OrdinaryStoredMember>{
+ let(path,parents)=direct_local_path_lease(root,baseline.stored_relative())?.context("ordinary stored object parent absent")?;
+ let root_index=root.ancestors().count().checked_sub(1).context("ordinary stored root ancestor")?;
+ let root_handle=parents.get(root_index).context("ordinary stored object's actual root not held")?;
+ ensure!(crate::model::ordinary_directory_full_identity_handle(root_handle)?==root_id,"ordinary stored root changed");
+ let mut file=open_observe(&path)?;
+ let before=receipt(&file,baseline.stored_relative())?;
+ let m=file.metadata()?;
+ let actual_stamp=crate::remote_store::Stat{file:m.is_file(),size:m.len(),
+  modified:m.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|t|t.as_nanos().to_string())};
+ ensure!(before.object_id==baseline.physical_id()&&before.stored_bytes==Some(baseline.logical_bytes())&&
+  &actual_stamp==baseline.stamp(),"ordinary stored predecessor native identity or committed stamp changed");
+ let content=crate::ordinary_file::copy_checked(&mut file,&mut std::io::sink(),baseline.logical_bytes())?;
+ let after=receipt(&file,baseline.stored_relative())?;
+ security::locked_path_matches(&file,&path)?;
+ ensure!(before==after,"ordinary stored object changed during content observation");
+ OrdinaryStoredMember::from_actual_plain(scope,owner,root_id,baseline,&after,&content)
+}
+/// This is intentionally queued-owner-only. The root observation must have
+/// been obtained from the same exact opaque Direct owner. An ordinary
+/// membership does not supply a logical group ID, or permit move/delete.
+pub(crate) fn inspect_direct_local_ordinary_member(observed:&crate::direct::DirectRemoteManagementOwner<'_>,
+ roots:&DirectLocalManagementRoots,logical:&str)->Result<OrdinaryStoredMember>{
+ let root=root_for(observed.store())?;
+ let root_id=crate::model::ordinary_directory_full_identity(&root)?;
+ let(scope,owner)=observed.verified().remote_management_binding_keys(observed.destination(),&root_id,observed.config_scope())?;
+ ensure!(root_id==roots.root_id&&scope==roots.scope&&owner==roots.owner,"ordinary membership owner/root observation differs");
+ let baseline=observed.ordinary_plain_baseline(logical)?;
+ qualify_local_plain_member(&root,&root_id,scope,owner,&baseline)
+}
 pub(crate) struct LocalHistoryTransport{root:PathBuf,proof:ScopeProof,scope:[u8;32],owner:[u8;32]}
 impl LocalHistoryTransport{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,proof:&ScopeProof,scope:[u8;32],owner:[u8;32])->Result<Self>{
@@ -1157,5 +1191,29 @@ fn native_move_close_generation_does_not_accept_external_same_length_write()->Re
  assert!(result.is_err());assert!(!root.join("source/a").exists());
  assert_eq!(fs::read(root.join("target/a"))?,b"external");
  let file=open_observe(&root.join("target/a"))?;assert_eq!(receipt(&file,"target/a")?.object_id,before.object_id);
+ Ok(())
+}
+
+
+#[cfg(test)]
+#[test]
+fn qualified_ordinary_member_uses_encoded_live_path_and_exact_content()->Result<()>{
+ let d=tempfile::tempdir()?;let root=d.path().canonicalize()?;
+ fs::create_dir(root.join("files"))?;
+ let logical=".fixture";let physical=crate::extension_rules::ordinary_files_namespace_path(logical)?;
+ assert_ne!(physical,logical);
+ let path=root.join(&physical);fs::write(&path,b"actual owned bytes")?;
+ fs::write(root.join(logical),b"unrelated same logical name")?;
+ let store=Store::Local(root.clone());let root_id=crate::model::ordinary_directory_full_identity(&root)?;
+ let file=open_observe(&path)?;let id=direct_local_file_id(&file)?;drop(file);
+ let stamp=store.stat(&physical)?.context("synthetic stored stat")?;
+ let baseline=OrdinaryStoredBaseline::from_direct_plain_index(logical.into(),id.clone(),18,blake3::hash(b"actual owned bytes").to_hex().to_string(),stamp.clone())?;
+ let member=qualify_local_plain_member(&root,&root_id,[61;32],[62;32],&baseline)?;
+ assert_eq!(member.logical(),logical);assert_eq!(member.stored_relative(),physical);assert_eq!(member.object_id(),id);
+ let wrong=OrdinaryStoredBaseline::from_direct_plain_index(logical.into(),id,18,blake3::hash(b"wrong content data").to_hex().to_string(),stamp)?;
+ assert!(qualify_local_plain_member(&root,&root_id,[61;32],[62;32],&wrong).is_err());
+ assert_eq!(fs::read(root.join(logical))?,b"unrelated same logical name");
+ assert_eq!(fs::read(&path)?,b"actual owned bytes");
+ assert_eq!(fs::read_dir(root.join("files"))?.count(),1);
  Ok(())
 }
