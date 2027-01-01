@@ -113,6 +113,186 @@ std::optional<recycle_settings_ui::Policy> recycle_page_draft() const{
     }
     if(!valid_policy(next))return {};return next;
 }
+// Typed request serializer for the exact common owner visitor. UInt64 values
+// are emitted as integer JSON tokens, not rounded through WinRT double.
+// No send happens here. The live bridge must qualify the operation first.
+static std::optional<std::string> recycle_request_json(recycle_settings_ui::Request const& r,bool actualTransportQualified){
+    using namespace recycle_settings_ui;
+    if(!request_valid(r,actualTransportQualified))return {};
+    using V=Windows::Data::Json::JsonValue;
+    auto quoteJson=[](std::wstring_view value){return to_string(V::CreateStringValue(hstring(value)).Stringify());};
+    std::string json="{";
+    auto append=[&](char const* key,std::string value){
+        if(json.size()>1)json+=',';
+        json+='"';json+=key;json+="\":";json+=value;
+    };
+    auto str=[&](char const* key,std::wstring_view value){append(key,quoteJson(value));};
+    auto num=[&](char const* key,uint64_t value){append(key,std::to_string(value));};
+    str("action",action_wire(r.operation));str("root",r.binding.root);str("state",r.binding.state);str("storage",r.binding.storage);
+    num("expected_control_generation",r.binding.revision.control);num("expected_revision",r.binding.revision.policy);num("expected_split_revision",r.binding.revision.split);
+    if(r.origin)str("recycle_origin",origin_wire(*r.origin));
+    if(r.policy){
+        auto const& p=*r.policy;
+        append("recycle_enabled",p.requested?(*p.requested?"true":"false"):"null");
+        str("recycle_strategy",strategy_wire(p.strategy));
+        std::string retention="{";
+        if(p.retentionDays)retention+="\"days\":"+std::to_string(*p.retentionDays);
+        if(p.retentionMaxBytes){if(retention.size()>1)retention+=',';retention+="\"max_bytes\":"+std::to_string(*p.retentionMaxBytes);}
+        retention+='}';append("recycle_retention",std::move(retention));
+        num("recycle_delete_delay_seconds",p.deleteDelaySeconds);
+        // history_recent_delete_seconds belongs to the separate history
+        // PolicyInput; never silently send it as a recycle change.
+    }
+    if(!r.groupToken.empty())str("recycle_group_token",r.groupToken);
+    if(!r.previewToken.empty())str("recycle_preview_token",r.previewToken);
+    if(r.operation==Operation::List){num("recycle_page_limit",r.pageLimit);if(!r.cursor.empty())str("recycle_cursor",r.cursor);}
+    if(!r.alternateRelative.empty())str("alternate_restore_relative",r.alternateRelative);
+    if(mutation(r.operation))append("confirm_irreversible",r.confirmIrreversible?"true":"false");
+    json+='}';return json;
+}
+winrt::Windows::Foundation::IAsyncOperation<bool> recycle_confirm_preview(
+    recycle_settings_ui::PreviewReceipt receipt,recycle_settings_ui::Request requested,
+    recycle_settings_ui::Binding current,bool actualTransportQualified){
+    using namespace recycle_settings_ui;
+    // Validate the exact shape before showing a dialog. This does NOT grant
+    // the user confirmation bit; it only rejects an unusable receipt.
+    if(!confirmed_request(receipt,requested,current,true,actualTransportQualified)||quitting||rebuilding||!settings)co_return false;
+    auto lifetime=get_strong();const auto pageEpoch=recyclePageEpoch;
+    ContentDialog dialog;
+    auto root=settings.Content().try_as<FrameworkElement>();if(!root)co_return false;
+    dialog.XamlRoot(root.XamlRoot());dialog.RequestedTheme(root.ActualTheme());
+    const bool destructive=receipt.irreversibleRequired||requested.operation==Operation::PermanentDelete||requested.operation==Operation::Empty;
+    dialog.Title(box_value(hstring(destructive?(ui::chinese()?L"确认永久删除":L"Confirm permanent deletion"):
+        (ui::chinese()?L"确认回收站操作":L"Confirm recycle operation"))));
+    std::wstring text;
+    if(requested.origin)text+=*requested.origin==Origin::Native?(ui::chinese()?L"来源：供应商原生":L"Origin: provider native"):
+        (ui::chinese()?L"来源：CloudSync 自有":L"Origin: CloudSync-owned");
+    if(receipt.count)text+=std::wstring(L"\n")+(ui::chinese()?L"已核验项目数：":L"Verified item count: ")+std::to_wstring(*receipt.count);
+    if(receipt.storedBytes)text+=std::wstring(L"\n")+(ui::chinese()?L"已核验存储字节：":L"Verified stored bytes: ")+std::to_wstring(*receipt.storedBytes);
+    else if(destructive)text+=ui::chinese()?L"\n存储大小无法可靠核验。":L"\nStored size could not be reliably verified.";
+    if(destructive)text+=ui::chinese()?L"\n仅此工作区预览中的项目将永久删除，无法恢复。":L"\nOnly the previewed items in this workspace are permanently deleted. This cannot be undone.";
+    else text+=ui::chinese()?L"\n当前对象及其他来源不受影响。":L"\nOther objects and recycle origins remain unaffected.";
+    auto content=raw_text(hstring(text),14);content.TextWrapping(TextWrapping::Wrap);dialog.Content(content);
+    dialog.PrimaryButtonText(hstring(destructive?(ui::chinese()?L"确认永久删除":L"Permanently delete"):(ui::chinese()?L"确认":L"Confirm")));
+    dialog.CloseButtonText(hstring(ui::chinese()?L"取消":L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
+    auto disposition=co_await dialog.ShowAsync();
+    // A reconnect or page change invalidates this confirmation. Caller must
+    // still compare the exact actual binding and preview again before dispatch.
+    co_return disposition==ContentDialogResult::Primary&&!quitting&&!rebuilding&&pageEpoch==recyclePageEpoch&&
+        child&&activeRoot.wstring()==current.root&&activeState.wstring()==current.state&&activeProcessorConfig==current.storage;
+}
+// The owner IPC sends exact revision/ControlGeneration fields. The first
+// read-only preview is not mutation authority; no fallback to a standalone
+// CLI or provider account-wide listing. No user account/credentials in JSON.
+winrt::fire_and_forget recycle_page_observe(){
+    auto lifetime=get_strong();winrt::apartment_context uiThread;
+    if(quitting||rebuilding||!recyclePage.enabled||recyclePage.busy)co_return;
+    if(!child||activeRoot.empty()||activeState.empty()||activeProcessorConfig.empty()){
+        recycle_page_load({});co_return;
+    }
+    using J=Windows::Data::Json::JsonObject;using V=Windows::Data::Json::JsonValue;
+    using T=Windows::Data::Json::JsonValueType;
+    using namespace recycle_settings_ui;
+    const auto generation=++recyclePageEpoch;
+    const auto boundRoot=activeRoot.wstring(),boundState=activeState.wstring(),boundStorage=activeProcessorConfig;
+    recyclePage.busy=true;recycle_page_update_access();
+    Snapshot decoded;
+    co_await winrt::resume_background();
+    try{
+        auto request=[&](wchar_t const* action){
+            J j;j.Insert(L"action",V::CreateStringValue(action));j.Insert(L"root",V::CreateStringValue(hstring(boundRoot)));
+            j.Insert(L"state",V::CreateStringValue(hstring(boundState)));j.Insert(L"storage",V::CreateStringValue(hstring(boundStorage)));return j;
+        };
+        auto integer=[](J const& j,wchar_t const* key)->std::optional<uint64_t>{
+            if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=T::Number)return {};
+            double n=j.GetNamedNumber(key);if(!std::isfinite(n)||n<0||n>9007199254740991.0||std::floor(n)!=n)return {};
+            return static_cast<uint64_t>(n);
+        };
+        auto boolean=[](J const& j,wchar_t const* key)->std::optional<bool>{
+            if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=T::Boolean)return {};
+            return j.GetNamedBoolean(key);
+        };
+        auto string=[](J const& j,wchar_t const* key)->std::wstring{
+            if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=T::String)return {};
+            return std::wstring(j.GetNamedString(key));
+        };
+        auto get=[&](J const& j){
+            std::string response;std::wstring error;
+            if(!desktop_ipc::processor_policy_json(to_string(j.Stringify()),response,error,60000)||response.empty())
+                throw std::runtime_error("owner observation held");
+            return J::Parse(to_hstring(response));
+        };
+        const auto prior=get(request(L"get"));
+        auto cg=integer(prior,L"control_generation"),rev=integer(prior,L"policy_revision"),split=integer(prior,L"split_revision");
+        if(!cg||!rev||!split)throw std::runtime_error("current revision not observed");
+        auto query=request(L"recycle-observe");
+        query.Insert(L"expected_control_generation",V::CreateNumberValue(static_cast<double>(*cg)));
+        query.Insert(L"expected_revision",V::CreateNumberValue(static_cast<double>(*rev)));
+        query.Insert(L"expected_split_revision",V::CreateNumberValue(static_cast<double>(*split)));
+        const auto result=get(query);
+        if(integer(result,L"expected_control_generation")!=cg||integer(result,L"expected_revision")!=rev||
+           integer(result,L"expected_split_revision")!=split)throw std::runtime_error("owner observation revision changed");
+        auto current=result.GetNamedObject(L"current"),status=result.GetNamedObject(L"status"),ops=status.GetNamedObject(L"operations");
+        auto route=string(status,L"route");
+        if(route==L"native_required")decoded.route=Route::NativeRequired;else if(route==L"native_disabled")decoded.route=Route::NativeDisabled;
+        else if(route==L"managed_off")decoded.route=Route::ManagedOff;else if(route==L"managed_enabled")decoded.route=Route::ManagedEnabled;
+        else if(route==L"managed_qualification_hold")decoded.route=Route::ManagedQualificationHold;
+        else if(route==L"presence_unknown_hold")decoded.route=Route::PresenceUnknownHold;
+        else if(route==L"restic_qualification_hold")decoded.route=Route::ResticQualificationHold;
+        else if(route==L"scope_unknown_hold")decoded.route=Route::ScopeUnknownHold;
+        else throw std::runtime_error("unknown recycle route");
+        auto native=string(status,L"native_presence");
+        if(native==L"present")decoded.native=Presence::Present;else if(native==L"absent")decoded.native=Presence::Absent;
+        else if(native!=L"unknown")throw std::runtime_error("unknown recycle presence");
+        auto evidence=[&](wchar_t const* key){auto value=string(ops,key);
+            if(value==L"qualified")return Evidence::Qualified;if(value==L"advertised")return Evidence::Advertised;
+            if(value==L"unsupported")return Evidence::Unsupported;if(value==L"unknown")return Evidence::Unknown;
+            throw std::runtime_error("unknown operation evidence");};
+        decoded.operations={evidence(L"send"),evidence(L"list"),evidence(L"preview"),evidence(L"restore"),evidence(L"permanent_delete"),evidence(L"purge")};
+        decoded.effectiveEnabled=boolean(status,L"effective_enabled");
+        decoded.policy.requested=boolean(current,L"recycle_enabled");
+        const auto strategy=parse_strategy(string(current,L"recycle_strategy"));
+        const auto requested=parse_strategy(string(status,L"requested_strategy"));
+        decoded.policy.strategyKnown=strategy&&requested&&strategy==requested;
+        if(decoded.policy.strategyKnown)decoded.policy.strategy=*strategy;
+        auto selected=parse_strategy(string(status,L"selected_strategy"));
+        if(selected&&*selected!=Strategy::ProviderDefault)decoded.selectedStrategy=selected;
+        auto parseOps=[&](J const& group){
+            auto ev=[&](wchar_t const* key){auto value=string(group,key);
+                if(value==L"qualified")return Evidence::Qualified;if(value==L"advertised")return Evidence::Advertised;
+                if(value==L"unsupported")return Evidence::Unsupported;if(value==L"unknown")return Evidence::Unknown;
+                throw std::runtime_error("unknown origin operation evidence");};
+            return Operations{ev(L"send"),ev(L"list"),ev(L"preview"),ev(L"restore"),ev(L"permanent_delete"),ev(L"purge")};
+        };
+        decoded.nativeOperations=parseOps(status.GetNamedObject(L"native_operations"));
+        decoded.managedOperations=parseOps(status.GetNamedObject(L"managed_operations"));
+        auto retention=current.GetNamedObject(L"recycle_retention");
+        auto days=integer(retention,L"days"),bytes=integer(retention,L"max_bytes");
+        if(days){if(*days>UINT32_MAX)throw std::runtime_error("retention range");decoded.policy.retentionDays=static_cast<uint32_t>(*days);}
+        if(bytes)decoded.policy.retentionMaxBytes=*bytes;
+        auto delay=integer(current,L"recycle_delete_delay_seconds"),window=integer(result,L"history_recent_delete_seconds");
+        if(!delay||*delay<1||*delay>300)throw std::runtime_error("delay range");
+        decoded.policy.deleteDelaySeconds=static_cast<uint32_t>(*delay);
+        if(window){if(*window<1||*window>604800)throw std::runtime_error("window range");decoded.policy.historyRecentSeconds=static_cast<uint32_t>(*window);}
+        decoded.recentReactivation=window?parse_recent_status(string(result,L"recent_reactivation_status")):RecentReactivation::Unqualified;
+        decoded.strategyLockedNative=boolean(status,L"strategy_locked_native").value_or(false);
+        decoded.canToggleOn=boolean(status,L"can_toggle_on").value_or(false);
+        decoded.canToggleOff=boolean(status,L"can_toggle_off").value_or(false);
+        decoded.canSelectNative=boolean(status,L"can_select_native").value_or(false);
+        decoded.canSelectManaged=boolean(status,L"can_select_managed").value_or(false);
+        // This bridge is read-only. Do not treat status.view or even a
+        // positive capability as a complete inventory/approved mutation.
+        decoded.view=View::Unavailable;decoded.completeInventory=false;decoded.policyEditable=false;
+        decoded.observed=true;decoded.ownerQualified=true;
+    }catch(...){decoded={};}
+    co_await uiThread;
+    if(quitting||rebuilding||generation!=recyclePageEpoch||!recyclePage.enabled)co_return;
+    recyclePage.busy=false;
+    if(!child||activeRoot.wstring()!=boundRoot||activeState.wstring()!=boundState||activeProcessorConfig!=boundStorage){
+        recycle_page_load({});co_return;
+    }
+    recycle_page_load(decoded);
+}
 StackPanel build_recycle_settings_page(){
     ++recyclePageEpoch;recyclePage=RecyclePageControls{};
     auto label=[](wchar_t const* en,wchar_t const* zh){return hstring(ui::chinese()?zh:en);};
@@ -195,5 +375,6 @@ StackPanel build_recycle_settings_page(){
     });
     recyclePage.erase.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.previewErase&&recycle_settings_ui::access(self->recyclePage.snapshot,self->recyclePage.rows.SelectedIndex()>=0).permanentDelete)self->recyclePage.previewErase();});
     recyclePage.purge.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.previewPurge&&recycle_settings_ui::access(self->recyclePage.snapshot,false).purge)self->recyclePage.previewPurge();});
+    recyclePage.observe=[weak]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_observe();};
     recycle_page_load({});return result;
 }

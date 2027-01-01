@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <sddl.h>
 #include "recycle_settings_contract.h"
+#include "recycle_settings_request.h"
 #include "../native/workspace_retirement_idle.h"
 #ifdef CLOUDSYNC_WPS_PENDING_RECOVERY_ONLY
 #error Historical owner-specific pending recovery was retired; no generic replacement authority.
@@ -13001,6 +13002,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             if(i==1){self->refresh_managed_entry();self->refresh_packed_m2_entry();self->refresh_workspace_retire_action();}
             if(i==0){self->refresh_direct_selection_controls();self->refresh_sync_page_controls();}
             if(i==2){self->refresh_preprocessors_page();}
+            if(i==3&&self->recyclePage.observe){self->recyclePage.observe();}
             if(i>=0&&static_cast<size_t>(i)<self->pageScrollers.size()){self->pageHost.Content(self->pageScrollers[static_cast<size_t>(i)]);}
         });
         auto bottom=Grid();bottom.Padding({18,10,18,10});bottom.ColumnSpacing(10);col_def(bottom,GridUnitType::Star);col_def(bottom,GridUnitType::Auto);col_def(bottom,GridUnitType::Auto);
