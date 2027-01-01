@@ -634,6 +634,10 @@ impl Direct{
         self.reloader.set_storage_path_verified(storage.to_path_buf(),config)
             .context(DirectFamilyRouteHold)?;
         if self.s3_processor_route.is_some() {
+            // The registered explicit Pack runtime retains its actual config
+            // for read-only owner observation, not ordinary mutation policy.
+            #[cfg(windows)]
+            if self.registered_family.is_some(){self.admitted_config=Some(config.clone());}
             return Ok(());
         }
         self.transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
@@ -1762,6 +1766,11 @@ impl Direct{
         // Dedicated packed/split owner catalog is not this ordinary
         // policy scope; never reinterpret its config or history.
         ensure!(self.s3_processor_route.is_none(),"Direct packed policy owner separate");
+        self.observe_actual_direct_owner()
+    }
+
+    #[cfg(windows)]
+    fn observe_actual_direct_owner(&self)->Result<DirectRemoteManagementOwner<'_>>{
         let verified=self.registered_family.as_ref().context("Direct actual registered owner missing")?;
         let storage=self.reloader.storage_path().context("Direct actual configuration path missing")?;
         let config=self.admitted_config.as_ref().context("Direct admitted configuration missing")?;
@@ -1902,10 +1911,68 @@ impl Direct{
         if let Some(writer)=writer{if writer.release().is_err(){return PolicyResult::UnknownAfterAttempt}}
         response
     }
+    /// Existing OP11 observation wire only. Actual packed route deliberately
+    /// refuses every ordinary history/recycle mutation, qualification or
+    /// policy seed. A missing/unknown reference catalog is null/HOLD, not an
+    /// empty inventory or a provider-native capability.
+    #[cfg(windows)]
+    fn observe_packed_reference_owner(&self,command:&crate::owner_control_ipc::PolicyEditCommand)->Result<crate::owner_control_ipc::PolicyResult>{
+        use crate::owner_control_ipc::{PolicyEditWire,HistoryEditWire,RecycleEditWire,PolicyResult};
+        ensure!(matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}|PolicyEditWire::Recycle{request:RecycleEditWire::Observe}),
+            "packed reference owner currently observation only");
+        command.validate_wire()?;
+        ensure!(self.mode==DirectMode::OneWay&&self.store.is_s3(),"actual packed reference observer route unavailable");
+        let attachment=self.s3_processor_route.as_ref().context("actual attached Pack route absent")?;
+        let actual=self.observe_actual_direct_owner()?;
+        let config=&attachment.config;
+        let read_route=||->Result<_>{
+            let stored=crate::direct_s3_processor_route::DirectS3RouteConfig::load_if_present(&self.w.state)?.context("actual persisted Pack route absent")?;
+            ensure!(&stored==config&&stored.enabled&&stored.binding==self.selection_binding&&stored.destination_digest==blake3::hash(actual.destination().as_bytes()).to_hex().as_str(),
+                "actual persisted Pack route binding drift");
+            let policy=crate::allow_roots::LocalPolicyStore::open(self.w.state.clone(),self.selection_binding.clone()).map_err(|e|anyhow::anyhow!("reference selected owner state: {e:?}"))?
+                .load().map_err(|e|anyhow::anyhow!("reference selected owner policy: {e:?}"))?;
+            ensure!(policy.revision()==config.expected_selection_revision&&config.policy.revision()==config.expected_policy_revision&&config.split.revision()==config.expected_split_revision,"actual Pack route revisions changed");
+            Ok(policy.selection().clone())
+        };
+        // Keep established wire generation/correlation. Ordinary capability
+        // and management fields remain distinct from packed readonly evidence.
+        let observe_base=|a:&DirectRemoteManagementOwner<'_>|crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
+            a.workspace(),a.verified(),a.storage(),a.config(),a.config_scope(),command,a.store().recycle_advertisement(),a.store().history_transport_advertisement());
+        let mut result=observe_base(&actual)?;
+        let inventory=match read_route(){
+            Ok(selection)=>{
+                let observed=attachment.adapter.observe_reference_inventory(config,&selection);
+                let after=self.observe_actual_direct_owner()?;
+                ensure!(after.config_scope()==actual.config_scope()&&read_route()?==selection,"actual reference registered owner or selection changed");
+                // Reobserve exact existing IPC policy generations; never
+                // bless a response after the common owner policy changed.
+                result=observe_base(&after)?;
+                observed.ok().flatten()
+            },
+            Err(_)=>None,
+        };
+        let snapshot=match &mut result{
+            PolicyResult::HistoryObserved{snapshot}|PolicyResult::RecycleObserved{snapshot}=>snapshot,
+            _=>anyhow::bail!("unexpected reference Observe wire result"),
+        };
+        snapshot["reference_inventory_state"]=serde_json::json!(if inventory.is_some(){"verified_readonly"}else{"hold"});
+        snapshot["reference_inventory"]=serde_json::to_value(inventory)?;
+        snapshot["reference_inventory_origin"]=serde_json::json!("cloudsync_owned_pack_reference");
+        snapshot["reference_management_mutation_supported"]=serde_json::json!(false);
+        snapshot["initial_policy_seed_supported"]=serde_json::json!(false);
+        snapshot["management_policy_inactive_retention_supported"]=serde_json::json!(false);
+        snapshot["qualification_preview_supported"]=serde_json::json!(false);
+        snapshot["qualification_purposes"]=serde_json::json!([]);
+        Ok(result)
+    }
+
     #[cfg(windows)]
     fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
         queue.service_policy(|command|{
+            if self.s3_processor_route.is_some(){
+                return self.observe_packed_reference_owner(&command).unwrap_or(PolicyResult::HeldBeforeAttempt)
+            }
             if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
             if matches!(&command.edit,PolicyEditWire::ManagementPolicy{..}){return self.service_inactive_retention_setting(slot,&command)}
             if matches!(&command.edit,PolicyEditWire::InitializeOwnerPolicy){
@@ -1979,7 +2046,7 @@ impl Direct{
         #[cfg(windows)]
         let mut qualification_slot=crate::owner_control_ipc::QualificationPreviewSlot::default();
         #[cfg(windows)]
-        let mut policy_queue=if self.s3_processor_route.is_none()&&matches!(self.mode,DirectMode::OneWay|DirectMode::Bidirectional){
+        let mut policy_queue=if matches!(self.mode,DirectMode::OneWay|DirectMode::Bidirectional){
             match (&self.registered_family,&self.admitted_config){
                 (Some(verified),Some(config))=>verified.owner_control_host(&self.w,config,"direct",false)
                     .and_then(|host|crate::owner_control_ipc::OwnerControlQueue::start_policy_with_wake(host,Some(local_tx.clone()))).ok(),
@@ -2017,7 +2084,7 @@ impl Direct{
             // The ordinary stop marker above still lets the user disconnect.
             if sftp_identity_hold||webdav_move_hold||s3_publication_hold{cloudsync_transfer_io::sleep(Duration::from_millis(250));continue;}
             #[cfg(windows)]
-            if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot){self.refresh_management_request()?;}}
+            if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot)&&self.s3_processor_route.is_none(){self.refresh_management_request()?;}}
             if controls.observe_pause(&mut paused)?{
                 if !paused{verify_boundary=true;}
                 sync_protocol::emit_sync_paused(paused);
@@ -2230,7 +2297,7 @@ impl Direct{
                 }
                 let signaled=local_rx.wait(Duration::from_millis(250));
                 #[cfg(windows)]
-                if signaled{if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot){self.refresh_management_request()?;}}}
+                if signaled{if let Some(queue)=policy_queue.as_mut(){if self.service_remote_management_owner(queue,&mut qualification_slot)&&self.s3_processor_route.is_none(){self.refresh_management_request()?;}}}
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
                     local_rx.clear();
                     local_rx.debounce(
