@@ -184,7 +184,7 @@ mod contract_tests{
  /// Isolated state.db metadata fixture only. Actual provider move/delete and
  /// restart crash-injection are separate product acceptance.
  #[test]fn per_path_four_second_delay_freezes_due_and_reappears_before_arm()->Result<()>{
-  let scope=[1;32];let owner=[2;32];let mut delay=RemoteDeleteDelay::open(Connection::open_in_memory()?,scope,owner)?;
+  let scope=[1;32];let owner=[2;32];let state=tempfile::tempdir()?;let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(state.path())?,scope,owner)?;
   let a=intent("a.txt",3);let b=intent("b.txt",4);
   assert_eq!(delay.observe_missing(&a,1000,4,[5;32])?,DelayObservation::Waiting{due_ms:5000});
   assert_eq!(delay.observe_missing(&a,1200,1,[5;32])?,DelayObservation::Waiting{due_ms:5000});
@@ -197,7 +197,7 @@ mod contract_tests{
   Ok(())
  }
  #[test]fn linked_group_completion_cas_preserves_unknown_and_blocks_repeat()->Result<()>{
-  let scope=[1;32];let owner=[2;32];let mut delay=RemoteDeleteDelay::open(Connection::open_in_memory()?,scope,owner)?;
+  let scope=[1;32];let owner=[2;32];let state=tempfile::tempdir()?;let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(state.path())?,scope,owner)?;
   let a=intent("file.txt",3);delay.observe_missing(&a,1000,4,[5;32])?;
   let ticket=delay.arm_due(&a,5000,4,[5;32],[6;32])?;
   let op="a".repeat(32);
