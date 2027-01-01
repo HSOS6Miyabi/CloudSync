@@ -37,6 +37,29 @@ impl StageLocation{
             Self::TargetParent=>target.parent().context("replacement stage parent missing")?.join(stage_leaf)})
     }
 }
+/// Metadata produced by an actual completed provider download/decoder.
+/// Logical size/BLAKE3 already live in the sealed native FileWitness; never
+/// duplicate or copy payload. The remote basis is bound to the exact canonical
+/// reservation metadata, not re-inferred from a provider path on restart.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeDownloadProjection{
+    remote_basis_b3:String,stored_bytes:u64,codec:String,
+}
+impl NativeDownloadProjection{
+    fn from_verified_remote(remote:&impl Serialize,stored_bytes:u64,codec:&str)->Result<Self>{
+        let result=Self{remote_basis_b3:blake3::hash(&serde_json::to_vec(remote)?).to_hex().to_string(),
+            stored_bytes,codec:codec.into()};
+        result.validate()?;Ok(result)
+    }
+    fn validate(&self)->Result<()>{
+        ensure!(hex(&self.remote_basis_b3,64)&&matches!(self.codec.as_str(),
+            "plain"|"gzip"|"zstd"|"crypt"|"gzip+crypt"|"zstd+crypt"),"invalid native download projection metadata");
+        Ok(())
+    }
+    pub fn stored_bytes(&self)->u64{self.stored_bytes}
+    pub fn codec(&self)->&str{&self.codec}
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeReplacementIntent{
@@ -45,6 +68,7 @@ pub struct NativeReplacementIntent{
     root:DirectoryWitness,work:DirectoryWitness,parents:Vec<DirectoryWitness>,
     stage_leaf:String,quarantine_leaf:String,history_leaf:String,
     old:FileWitness,new:FileWitness,old_acl:security::HistoryAclTransition,
+    #[serde(default,skip_serializing_if="Option::is_none")] download_projection:Option<NativeDownloadProjection>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,8 +153,11 @@ pub struct NativeReplacementReservation<R>{
 #[serde(deny_unknown_fields)]
 pub struct NativeBoundCandidate{
     reservation_b3:String,physical:String,private_acl:String,parent:DirectoryWitness,
+    // Only an alias filter; never substitutes for full physical/ACL proof.
+    #[serde(default,skip_serializing_if="Option::is_none")] scan_key:Option<String>,
 }
 impl NativeBoundCandidate{
+    pub fn scan_key(&self)->Option<&str>{self.scan_key.as_deref()}
     pub fn matches_bound_identity(&self,id:&str,acl:&str)->bool{
         self.physical==id&&self.private_acl==acl
     }
@@ -190,7 +217,8 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         held.verify_unchanged()?;
         self.qualified_paths(owner)?;
         let candidate=NativeBoundCandidate{reservation_b3:self.digest()?,physical:security::full_file_identity_handle(&file)?,
-            private_acl:security::acl_fingerprint_handle(&file)?,parent:DirectoryWitness::capture(paths.stage.parent().context("stage parent missing")?)?};
+            private_acl:security::acl_fingerprint_handle(&file)?,parent:DirectoryWitness::capture(paths.stage.parent().context("stage parent missing")?)?,
+            scan_key:Some(model::ordinary_handle_identity(&file,false)?)};
         ensure!(candidate.physical!=self.old.full_id,"replacement candidate aliases old generation");
         journal.bind_candidate(&self.op,&self.target,self,&candidate)?;
         Ok((file,candidate,paths.stage))
@@ -316,7 +344,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     pub fn seal_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
-        self.seal_candidate_content(journal,bound,candidate,digest,len,None,owner)
+        self.seal_candidate_content(journal,bound,candidate,digest,len,None,None,owner)
     }
     /// Multi-request upload already carries a canonical chunk manifest.
     /// One held-stage pass proves *both* each chunk and the whole BLAKE3.
@@ -324,11 +352,23 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         candidate:&cloudsync_transfer_io::file::Exclusive,manifest:&model::Manifest,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
         ensure!(manifest.valid(),"invalid replacement manifest");
-        self.seal_candidate_content(journal,bound,candidate,&manifest.hash,manifest.size,Some(manifest),owner)
+        self.seal_candidate_content(journal,bound,candidate,&manifest.hash,manifest.size,Some(manifest),None,owner)
+    }
+    /// Called only by a provider owner after exact stored bytes/version and
+    /// logical decode completion have been confirmed. Its actual codec and
+    /// stored length are sealed in the same durable native intent, before
+    /// any rename. Recovery cannot reconstruct these facts from a path.
+    pub fn seal_download_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+        candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,
+        stored_bytes:u64,codec:&str,owner:&dyn Fn()->Result<()>)
+        ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
+        let projection=NativeDownloadProjection::from_verified_remote(&self.remote,stored_bytes,codec)?;
+        ensure!(codec!="plain"||stored_bytes==len,"plain download stored/logical extent mismatch");
+        self.seal_candidate_content(journal,bound,candidate,digest,len,None,Some(projection),owner)
     }
     fn seal_candidate_content(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,manifest:Option<&model::Manifest>,
-        owner:&dyn Fn()->Result<()>)->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
+        download_projection:Option<NativeDownloadProjection>,owner:&dyn Fn()->Result<()>)->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
         let (saved,actual,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
         ensure!(&saved==self&&actual.as_ref()==Some(bound)&&phase==-1&&hex(digest,64),"replacement binding or sealed digest unqualified");
         let paths=self.qualified_paths(owner)?;
@@ -360,7 +400,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         let intent=NativeReplacementIntent{version:3,scope:self.scope.clone(),op:self.op.clone(),target:self.target.clone(),
             stage_location:StageLocation::TargetParent,root:self.root.clone(),work:self.work.clone(),parents:self.parents.clone(),
             stage_leaf:self.stage_leaf.clone(),quarantine_leaf:self.quarantine_leaf.clone(),history_leaf:self.history_leaf.clone(),
-            old:self.old.clone(),new,old_acl};
+            old:self.old.clone(),new,old_acl,download_projection};
         intent.paths(owner)?;
         journal.seal_candidate(&self.op,&self.target,self,bound,&intent)?;
         Ok(intent)
@@ -373,6 +413,8 @@ impl<R:Serialize> NativeReplacementReservation<R>{
 pub enum NativeCandidateProvenance{NotTransactionName,OwnedActive,UnqualifiedRetain}
 pub fn is_target_parent_candidate_name(path:&Path)->bool{
     let Some(leaf)=path.file_name().and_then(|s|s.to_str()) else{return false};
+    // Ordinary leaf names never allocate a lowercase String.
+    if !leaf.as_bytes().first().is_some_and(|b|*b==b'.'){return false}
     let leaf=leaf.to_ascii_lowercase();
     [".cloudsync-localapply-stage-",".cloudsync-localapply-quarantine-"].iter().any(|prefix|
         leaf.strip_prefix(prefix).and_then(|x|x.strip_suffix(".tmp")).is_some_and(|op|hex(op,64)))
@@ -425,9 +467,85 @@ pub fn recognize_target_parent_candidate(journal:&ReplacementJournal,w:&model::W
     reservation.qualified_paths(owner)?;
     Ok(OwnedActive)
 }
+/// Both exact native file generations remain held only through the short
+/// derived baseline/index commit. This is not an upload/source lock, and
+/// dropping it cannot remove either published file or archive.
+pub struct NativeDownloadProjectionHold{
+    previous:model::Entry,current:model::Entry,metadata:NativeDownloadProjection,
+    _visible:File,_archive:File,
+}
+impl NativeDownloadProjectionHold{
+    pub fn previous(&self)->&model::Entry{&self.previous}
+    pub fn current(&self)->&model::Entry{&self.current}
+    pub fn metadata(&self)->&NativeDownloadProjection{&self.metadata}
+}
+fn projection_readback(witness:&FileWitness,path:&Path,acl:&str)->Result<(File,model::Entry)>{
+    // A short, final read-only publication fence (not used while receiving).
+    // Same old history/readback primitive as native Server projection.
+    let file=model::open_history_read(path)?;
+    witness.verify_handle(&file,acl)?;security::locked_path_matches(&file,path)?;
+    let before=file.metadata()?;
+    let measured=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),witness.bytes)?;
+    let after=file.metadata()?;
+    ensure!(measured.size==witness.bytes&&measured.digest==witness.b3
+        &&before.len()==after.len()&&before.modified()?==after.modified()?,"native download projection bytes changed");
+    witness.verify_handle(&file,acl)?;security::locked_path_matches(&file,path)?;
+    let modified=after.modified()?.duration_since(std::time::UNIX_EPOCH).ok()
+        .map(|d|d.as_nanos().min(u64::MAX as u128)as u64).unwrap_or_default();
+    let entry=model::Entry{kind:"file".into(),size:witness.bytes,hash:witness.b3.clone(),
+        file_key:witness.legacy_key.clone(),modified,..model::Entry::default()};
+    Ok((file,entry))
+}
 impl NativeReplacementIntent{
+    /// A committed projection is meaningful only for the exact provider
+    /// remote basis originally reserved. The caller independently qualifies
+    /// this remote generation and the actual visible/archived native files,
+    /// then commits its own durable baseline before projected phase.
+    pub fn download_projection_for_remote(&self,remote:&impl Serialize)->Result<(&NativeDownloadProjection,u64,&str)>{
+        let projection=self.download_projection.as_ref().context("native download projection metadata absent")?;
+        projection.validate()?;
+        ensure!(projection.remote_basis_b3==blake3::hash(&serde_json::to_vec(remote)?).to_hex().as_str()
+            &&(projection.codec!="plain"||projection.stored_bytes==self.new.bytes),"native download projection remote or extent differs");
+        Ok((projection,self.new.bytes,&self.new.b3))
+    }
+    /// Metadata-only summary of a positively committed native receipt. No
+    /// claim that a later visible generation is still current. Driver uses it
+    /// to construct a pending baseline row, then hold_download_projection
+    /// must requalify both actual native files at the durable baseline commit.
+    pub fn download_receipt_entry(&self,receipt:&NativeReplacementReceipt,
+        remote:&impl Serialize)->Result<model::Entry>{
+        self.download_projection_for_remote(remote)?;
+        ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
+            &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
+            &&receipt.old_history_leaf==self.history_leaf,"native download receipt summary differs");
+        Ok(model::Entry{kind:"file".into(),file_key:self.new.legacy_key.clone(),size:self.new.bytes,
+            hash:self.new.b3.clone(),..model::Entry::default()})
+    }
+    /// Shared driver projection after native commit. Provider owner must
+    /// independently requalify the exact reserved remote version first.
+    /// Read each actual visible/archive generation once under the existing
+    /// short publication fence; no extra scan or pathname-only receipt.
+    pub fn hold_download_projection(&self,receipt:&NativeReplacementReceipt,w:&model::Workspace,
+        remote:&impl Serialize,owner:&dyn Fn()->Result<()>)->Result<NativeDownloadProjectionHold>{
+        w.require_exclusive_owner()?;
+        ensure!(receipt.intent_b3==self.intent_b3()?&&receipt.target==self.target
+            &&receipt.new_visible==self.new&&receipt.old_archived==self.old.with_acl(&self.old_acl.archive_acl)
+            &&receipt.old_history_leaf==self.history_leaf,"native download projection receipt differs");
+        let (metadata,_,_)=self.download_projection_for_remote(remote)?;
+        let paths=self.paths(owner)?;
+        ensure!(self.root.path==utf8(&w.root)?&&self.work.path==utf8(&w.work)?,"native download projection owner differs");
+        let (visible,current)=projection_readback(&self.new,&paths.target,&self.new.acl)?;
+        let(archive,previous)=projection_readback(&self.old,&paths.archive,&self.old_acl.archive_acl)?;
+        security::history_acl_verify(&archive,&self.old_acl)?;
+        self.paths(owner)?;w.verify()?;
+        Ok(NativeDownloadProjectionHold{previous,current,metadata:metadata.clone(),_visible:visible,_archive:archive})
+    }
     fn paths(&self,owner:&dyn Fn()->Result<()>)->Result<ReplacementPaths>{
         owner()?;
+        if let Some(projection)=&self.download_projection{
+            projection.validate()?;
+            ensure!(projection.codec!="plain"||projection.stored_bytes==self.new.bytes,"native download projection extent differs");
+        }
         ensure!(self.version==3&&hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)
             &&leaf(&self.stage_leaf)&&leaf(&self.quarantine_leaf)&&leaf(&self.history_leaf)
             &&self.stage_leaf==self.stage_location.leaf(&self.op)
@@ -484,7 +602,7 @@ impl NativeReplacementIntent{
         held.verify_unchanged()?;
         let intent=Self{version:3,scope:scope.into(),op:op.into(),target:target.into(),
             root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,
-            stage_location:StageLocation::Work,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl};
+            stage_location:StageLocation::Work,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl,download_projection:None};
         intent.paths(owner)?;
         Ok(intent)
     }
@@ -701,7 +819,7 @@ mod same_parent_replacement_tests{
         let mut h=blake3::Hasher::new();let block=vec![0x7bu8;1024*1024];
         for _ in 0..512{file.writer_at(file.metadata()?.len()).write_all(&block)?;h.update(&block);}
         file.sync_all()?;let b3=h.finalize().to_hex().to_string();
-        let intent=reservation.seal_candidate(&mut journal,&bound,&file,&b3,512*1024*1024,&owner)?;
+        let intent=reservation.seal_download_candidate(&mut journal,&bound,&file,&b3,512*1024*1024,512*1024*1024,"plain",&owner)?;
         assert_eq!(security::full_file_identity_handle(&file)?,actual_id);
         assert_eq!(security::acl_fingerprint_handle(&file)?,old_acl);drop(file);
         let receipt=intent.recover(&mut journal,&owner,&mut |_|Ok(()))?;
@@ -713,6 +831,18 @@ mod same_parent_replacement_tests{
         let archived=File::open(w.work.join(format!("retired-{history}")))?;
         assert_eq!(security::full_file_identity_handle(&archived)?,old_id);
         assert!(!stage_path.exists());assert!(!w.root.join(format!(".cloudsync-localapply-quarantine-{op}.tmp")).exists());
+        drop(archived);drop(journal);
+        let conn=crate::owned_workspace_state::open_owned_workspace_state(&w,false)?.context("fixture existing state missing")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(&op,"file.bin")?;
+        assert_eq!(record.phase,Phase::Committed);assert_eq!(record.receipt.as_ref(),Some(&receipt));
+        let projection_hold=record.intent.hold_download_projection(&receipt,&w,reservation.remote_basis(),&owner)?;
+        assert_eq!(projection_hold.previous().hash,old.hash);
+        assert_eq!(projection_hold.current().hash,b3);
+        let (projection,logical_size,logical_b3)=record.intent.download_projection_for_remote(reservation.remote_basis())?;
+        assert_eq!(projection.codec(),"plain");assert_eq!(projection.stored_bytes(),512*1024*1024);
+        assert_eq!(logical_size,512*1024*1024);assert_eq!(logical_b3,b3.as_str());
+        assert!(record.intent.download_projection_for_remote(&serde_json::json!({"synthetic_remote_revision":8})).is_err());
         journal.projected(&op,&receipt,&"d".repeat(64))?;Ok(())
     }
 }
