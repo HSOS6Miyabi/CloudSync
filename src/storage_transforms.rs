@@ -928,7 +928,7 @@ pub(crate) fn report_decrypt_error(
 ) {
     if let Some(p) = local_path {
         if fs::symlink_metadata(p).is_ok() {
-            crate::cloud::shell_decrypt_error(p);
+            let _ = crate::platform::file_feedback(p,crate::platform::FileFeedback::DecryptFailed);
         }
     }
     let should_toast = if accessed_by_user {
@@ -972,7 +972,7 @@ pub(crate) fn report_decrypt_error(
 pub(crate) fn clear_decrypt_error(local_path: Option<&Path>) {
     if let Some(p) = local_path {
         if fs::symlink_metadata(p).is_ok() {
-            crate::cloud::shell_clear_decrypt_error(p);
+            let _ = crate::platform::file_feedback(p,crate::platform::FileFeedback::DecryptResolved);
         }
     }
 }
@@ -1056,18 +1056,22 @@ pub(crate) fn mask_from_effective_for_path(
     mask_from_effective(eff, split, pack, preview)
 }
 
-/// Session-local cache of published Explorer preprocessor badges so steady-state
-/// passes perform zero COM calls for unchanged items.
+/// Session-local cache of positively published platform preprocessor indicators;
+/// unchanged items cause no further native calls. Unimplemented adapters never
+/// create a positive cache entry.
 #[derive(Default)]
-pub(crate) struct ExplorerBadgeCache {
+pub(crate) struct ProcessorPresentationCache {
     last: HashMap<PathBuf, u32>,
 }
 
-impl ExplorerBadgeCache {
+/// Host compatibility alias while shared provider call sites migrate.
+pub(crate) type ExplorerBadgeCache=ProcessorPresentationCache;
+
+impl ProcessorPresentationCache {
     pub(crate) const MAX_ENTRIES: usize = 262_144;
 
     pub(crate) fn update(&mut self, path: &Path, mask: u32) {
-        self.update_with(path, mask, crate::cloud::shell_processor_badges);
+        self.update_with(path,mask,|p,m|crate::platform::processor_indicators(p,m).map(|receipt|receipt.confirmed()));
     }
 
     pub(crate) fn update_with<F>(&mut self, path: &Path, mask: u32, writer: F)
@@ -1078,8 +1082,8 @@ impl ExplorerBadgeCache {
         if self.last.get(path).copied() == Some(mask) {
             return;
         }
-        // Only cache masks that Explorer actually accepted (S_OK -> Ok(true)).
-        // S_FALSE (Ok(false)) or COM errors must remain retryable on the next pass.
+        // Only cache a platform-confirmed presentation (Windows S_OK).
+        // Declined/unavailable/errors remain uncached, never false success.
         if matches!(writer(path, mask), Ok(true)) {
             self.insert_cached(path.to_path_buf(), mask);
         }

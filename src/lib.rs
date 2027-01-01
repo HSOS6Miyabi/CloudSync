@@ -5,6 +5,7 @@ pub mod client;
 pub mod pause_hydration;
 pub mod cloud;
 pub(crate) mod cloud_native;
+pub(crate) mod platform;
 pub(crate) mod repository_reference;
 pub mod listener;
 pub mod observer;
