@@ -212,7 +212,18 @@
             Name = 'wps-loopback'
             Platform = 'any'
             Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
-            Except = 'wps-hold'
+            Except = @('wps-hold', 'wps-large')
+        }
+        # Beside the other tests these outlive the session of the fixture.
+        @{
+            Name = 'wps-large'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
+            Skip = $false
+            Tests = @(
+                'wps_live_upload_no_plain_or_wire_snapshot_512mib'
+                'wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib'
+            )
         }
         # A conflict copy needs an atomic move that does not exist yet. Until then CloudSync
         # holds instead of overwriting: docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 13.

@@ -150,8 +150,8 @@ jobs:
     # The parts compile different targets of the same crate, so splitting them
     # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
     # Windows runs one slow module of the unit tests (managed) on its own, and the
-    # comparison with rclone beyond 1 GiB (large-file) when that code changed. recycle
-    # needs the whole library with another feature, so it compiles beside wps.
+    # comparison with rclone beyond 1 GiB (large-file) when that code changed. wps-extra
+    # needs the whole library with another feature, and has the 512 MiB uploads.
     # Every leg finishes, because the next push is compared with what was tested.
     strategy:
       fail-fast: false
@@ -190,7 +190,11 @@ jobs:
             }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
             wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run }
-            recycle { cargo test --locked --workspace --features owned-wps-recycle-fixture --lib --no-run }
+            'wps-extra' {
+              cargo test --locked --workspace --features owned-wps-recycle-fixture --lib --no-run
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run
+            }
             'large-file' { cargo test --locked --workspace --test p5_large_file_streaming_acceptance --no-run }
           }
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
@@ -206,7 +210,7 @@ jobs:
       # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
       # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' && matrix.part != 'recycle' && matrix.part != 'large-file' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' && matrix.part != 'wps-extra' && matrix.part != 'large-file' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
       # Uses real Registry::register instead of malformed Native CLI startup.
@@ -281,9 +285,13 @@ jobs:
         run: |
           cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
       - name: Verify local recycle journal guards without invoking the Windows Shell
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'recycle' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
+      - name: Upload 512 MiB to the WPS loopback service without a copy
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps-extra' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-large
       # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
       - name: Verify native Cloud Filter synchronization
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
@@ -443,7 +451,7 @@ jobs:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -492,12 +500,14 @@ jobs:
           Assert-ShippingTransportAgent (Resolve-Path target/${{ matrix.target }}/release/cloudsync.exe).Path
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
-      - name: Verify the binary IPC client against the shipping agent
+      - name: Build the binary IPC client for desktop-behavior
         shell: pwsh
-        run: |
-          cmake --build windows/build --config Release --target CloudSyncTests_agent
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir windows/build -C Release -L agent --no-tests=error --output-on-failure
+        run: cmake --build windows/build --config Release --target CloudSyncIpcTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-ipc-test-${{ matrix.arch }}
+          path: windows/build/Release/CloudSyncIpcTest.exe
+          if-no-files-found: error
       - if: matrix.arch == 'x64'
         uses: actions/upload-artifact@v4
         with:
@@ -578,7 +588,7 @@ jobs:
   installer:
     needs: desktop
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -636,7 +646,7 @@ jobs:
   installer-smoke:
     needs: desktop
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -752,6 +762,16 @@ jobs:
         with:
           name: cloudsync-desktop-${{ matrix.arch }}
           path: windows/build/Release
+      - uses: actions/download-artifact@v4
+        id: ipc
+        with:
+          name: cloudsync-ipc-test-${{ matrix.arch }}
+          path: ipc-test
+      - name: Verify the binary IPC client against the shipping agent
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && steps.ipc.outcome == 'success' }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: ./ipc-test/CloudSyncIpcTest.exe (Resolve-Path windows/build/Release/cloudsync.exe).Path
       - name: Launch WinUI 3 and validate the settings and activity center
         id: screenshots
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}

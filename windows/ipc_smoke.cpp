@@ -146,7 +146,7 @@ int wmain(int argc,wchar_t** argv){
         auto registry=local/L"CloudSync"/L"Workspaces";fs::create_directories(registry,ec);
         auto jesc=[](std::wstring const& value){return wide(json_escape(value));};
         std::wstring registryJson=L"{\"profile\":\"smoke\",\"root\":\""+jesc(rootCanon)+L"\",\"state\":\""+jesc(stateCanon)+
-            L"\",\"mode\":\"native\",\"cloud\":false,\"root_id\":\""+file_key(wsRoot)+L"\",\"state_id\":\""+file_key(wsState)+L"\"}";
+            L"\",\"mode\":\"native\",\"cloud\":false,\"processor_family\":\"cloudsync\",\"root_id\":\""+file_key(wsRoot)+L"\",\"state_id\":\""+file_key(wsState)+L"\"}";
         {std::ofstream f(registry/L"smoke.json",std::ios::binary);f<<utf8(registryJson);}
 
         // ---- binary mount_status -------------------------------------
@@ -204,7 +204,7 @@ int wmain(int argc,wchar_t** argv){
         auto storageCfgPath=temp/L"local-storage.json";
         {
             std::ofstream f(storageCfgPath,std::ios::binary);
-            f<<"{\"backend\":\"local\",\"options\":{\"root\":\""<<json_escape(storageRemoteDir.wstring())<<"\"}}";
+            f<<"{\"backend\":\"local\",\"processor_family\":\"cloudsync\",\"options\":{\"root\":\""<<json_escape(storageRemoteDir.wstring())<<"\"}}";
         }
         std::string usageV2StorageJson;std::wstring usageV2StorageErr;
         bool v2StorageOk=desktop_ipc::storage_usage_json(wsRoot.wstring(),storageCfgPath.wstring(),wsState.wstring(),usageV2StorageJson,usageV2StorageErr);

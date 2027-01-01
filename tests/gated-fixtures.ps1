@@ -162,7 +162,7 @@ function Invoke-FilteredTests([hashtable]$Entry) {
 
 # --skip takes any part of a name, so a name must not cover a second test.
 function Invoke-OtherTests([hashtable]$Entry) {
-    $names = @($active | Where-Object { $_.Name -ceq $Entry.Except } | ForEach-Object { $_.Tests })
+    $names = @($active | Where-Object { $_.Name -cin $Entry.Except } | ForEach-Object { $_.Tests })
     if (!$names) { return "the suite $($Entry.Except) lists no test" }
     $output = @(& cargo @options @($Entry.Select) -- --list 2>&1 | ForEach-Object { $_.ToString() })
     if ($LASTEXITCODE -ne 0) { $output | Out-Host; return 'the tests cannot be listed' }
