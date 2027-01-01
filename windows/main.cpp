@@ -241,7 +241,7 @@ std::wstring baseSettings=L"Software\\CloudSync\\Desktop";
 std::wstring startupKey=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 fs::path smokeDirectory;
 std::wstring smokeRetiredName;
-bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false;
+bool smokeCleanup=false,smokeRetryNoticeOnly=false,smokeWpsAttentionOnly=false,smokeAccountFieldsOnly=false,smokeRecycleOnly=false,smokeFamilyWizardOnly=false;
 std::atomic_bool smokePassed{false};
 std::atomic_bool smokeRetainDirectory{false};
 std::wstring profileId=L"default",settingsPath=baseSettings,historySelection;
@@ -3030,6 +3030,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
 #include "shell_actions_ui.h"
 #include "transfer_settings_ui.h"
 #include "recycle_settings_page.h"
+#include "recycle_settings_ui_fixture.h"
 #include "transfer_pressure_ui.h"
 #include "extension_rules_ui.h"
 #include "sync_recovery_ui.h"
@@ -14146,6 +14147,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         }else passed=false;
         smokePassed=passed;try{settings.Close();}catch(...){smokePassed=false;}Application::Current().Exit();
     }
+    #include "processor_family_real_ui_fixture.h"
     winrt::fire_and_forget smoke_test(){
         auto lifetime=get_strong();winrt::apartment_context ui;
         auto report=[](std::string const& value){
@@ -17444,6 +17446,20 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         if(std::wstring_view(GetCommandLineW()).find(L"--smoke-status-icons-only")!=std::wstring_view::npos){smoke_status_cloud_icons();return;}
         smoke_sync_recovery();return;
 #endif
+        if(smokeRecycleOnly){
+            smoke=!smokeDirectory.empty();
+            if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("recycle fixture admission missing");
+            settings=Window();settings.Title(L"CloudSync isolated recycle page fixture");fit_settings(settings,940,740);
+            settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
+            settings.Activate();smoke_recycle_settings_only();return;
+        }
+        if(smokeFamilyWizardOnly){
+            smoke=!smokeDirectory.empty();
+            if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("family wizard fixture admission missing");
+            settings=Window();settings.Title(L"CloudSync isolated family wizard");fit_settings(settings,940,740);
+            settings.Content(Grid());settings.Closed([](auto&&,auto&&){Application::Current().Exit();});
+            settings.Activate();smoke_family_wizard_only();return;
+        }
         if(smokeAccountFieldsOnly){
             smoke=!smokeDirectory.empty();
             if(!smoke||!profileId.starts_with(L"smoke-"))throw std::runtime_error("account folder smoke admission missing");
@@ -17862,13 +17878,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,LPWSTR,int){
         smokeRetryNoticeOnly=has(L"--smoke-wizard-retry-notice");
         smokeWpsAttentionOnly=has(L"--smoke-wps-attention-only");
         smokeAccountFieldsOnly=has(L"--smoke-account-fields");
-        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly;
+        smokeRecycleOnly=has(L"--smoke-recycle-settings-only");
+        smokeFamilyWizardOnly=has(L"--smoke-family-wizard-only");
+        smoke=has(L"--smoke-test")||smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly;
         if(smoke){
             if(args.size()!=1)return 64;
             isolation.initialize();
             wchar_t census[16]{};
             auto length=GetEnvironmentVariableW(L"CS_EXPECT_RETIRE_CENSUS",census,16);
-            if(smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly){
+            if(smokeRetryNoticeOnly||smokeWpsAttentionOnly||smokeAccountFieldsOnly||smokeRecycleOnly||smokeFamilyWizardOnly){
                 if(length||smokeDirectory.empty()||!profileId.starts_with(L"smoke-"))return 64;
                 // No profile loading, retirement query, global presence mutex,
                 // shell forwarding, ordinary agent, tray or network setup.

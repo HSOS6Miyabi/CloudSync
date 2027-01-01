@@ -13,12 +13,32 @@ winrt::fire_and_forget first_use_managed_local_native_test(){
         check(!fs::exists(fixture),"fixture already exists");fs::create_directory(fixture);
         auto workspace=fixture/L"workspace",repository=fixture/L"repository",state=fixture/L"state",secondWorkspace=fixture/L"second-workspace",secondState=fixture/L"second-state",wrongWorkspace=fixture/L"wrong-workspace",wrongState=fixture/L"wrong-state";
         for(auto const& p:{workspace,secondWorkspace,wrongWorkspace})fs::create_directory(p);
+        // Every synthetic owner has an explicit stable profile/config/root/state
+        // tuple. In particular, the second and wrong-master attempts must
+        // reach repository authentication, not fail on the first owner's fence.
+        struct FixtureOwner {fs::path state,workspace,storage;std::wstring profile;};
+        auto tag=L"dot-first-use-test-managed-"+std::to_wstring(GetCurrentProcessId());
+        FixtureOwner first{state,workspace,fixture/L"storage-first.json",profileId},
+            second{secondState,secondWorkspace,fixture/L"storage-second.json",tag+L"-second"},
+            wrong{wrongState,wrongWorkspace,fixture/L"storage-wrong.json",tag+L"-wrong"};
+        check(first.profile!=second.profile&&first.profile!=wrong.profile&&second.profile!=wrong.profile,"fixture profiles overlap");
+        for(auto const* owner:{&first,&second,&wrong}){
+            check(managed_master_cache::valid_profile(owner->profile)&&!fs::exists(owner->storage),"invalid isolated owner");
+            StorageJson config;
+            config.Insert(L"backend",StorageValue::CreateStringValue(L"local"));
+            config.Insert(L"processor_family",StorageValue::CreateStringValue(L"cloudsync"));
+            config.Insert(L"options",storage_object({{L"root",repository.wstring()}}));
+            config.Insert(L"credentials",StorageJson{});
+            std::ofstream out(owner->storage,std::ios::binary);auto raw=to_string(config.Stringify());
+            out.write(raw.data(),static_cast<std::streamsize>(raw.size()));out.close();
+            check(static_cast<bool>(out),"cannot write isolated owner configuration");
+        }
         std::wstring master=L"synthetic-managed-native-shared-passphrase-v1-62";mf::Wipe masterWipe{master};
         auto prior=settings.Content();auto form=std::make_shared<managed_setup_ui::Form>(false);TextBlock label=raw_text(L"Developer fixture only; awaiting valid native setup",13);form->body.Children().Append(label);
         settings.Content(form->view);settings.Activate();
         struct FixtureAction : std::enable_shared_from_this<FixtureAction>{
             std::shared_ptr<managed_setup_ui::Form> form;TextBlock label{nullptr};
-            fs::path fixture,repository,workspace,state;Command command=Command::Init;bool busy=false,finished=false;mf::Result result;
+            fs::path fixture,repository,workspace,state,storage;std::wstring ownerProfile;Command command=Command::Init;bool busy=false,finished=false;mf::Result result;
             winrt::fire_and_forget execute(){
                 auto lifetime=shared_from_this();winrt::apartment_context ui;
                 if(busy||!form->valid())co_return;
@@ -28,7 +48,7 @@ winrt::fire_and_forget first_use_managed_local_native_test(){
                 auto supplied=form->take_master();mf::Wipe wipe{supplied};busy=true;finished=false;form->set_running(true);
                 auto verb=command;auto root=workspace,index=state;label.Text(L"Running isolated local operation…");
                 mf::Result observed;co_await winrt::resume_background();
-                try{observed=mf::run(verb,fixture,index,root,repository,std::move(supplied));}
+                try{observed=mf::run(verb,fixture,index,root,repository,ownerProfile,storage,std::move(supplied));}
                 catch(std::exception const& e){ // fixed own-helper exceptions only; never report raw stream text.
                     std::string why=e.what();
                     if(why=="invalid synthetic master")observed.failure="invalid-synthetic-input";
@@ -48,13 +68,17 @@ winrt::fire_and_forget first_use_managed_local_native_test(){
         auto select=[](RadioButton const& value){auto peer=Peers::FrameworkElementAutomationPeer::CreatePeerForElement(value);auto selection=peer.GetPattern(Peers::PatternInterface::SelectionItem).try_as<Provider::ISelectionItemProvider>();if(!selection||!value.IsEnabled())throw std::runtime_error("managed native mode unavailable");selection.Select();};
         auto run=[&](Command verb,fs::path const& index,fs::path const& root,std::wstring const& value)->winrt::Windows::Foundation::IAsyncAction{
             auto originalStep=step;
+            auto const* owner=index==first.state&&root==first.workspace?&first:
+                index==second.state&&root==second.workspace?&second:
+                index==wrong.state&&root==wrong.workspace?&wrong:nullptr;
+            check(owner!=nullptr,"fixture owner scope mismatch");
             if(verb==Command::List){
                 // Listing is an actual authenticated verification, not a new
                 // setup action or a claim that automatic synchronization runs.
-                mf::Result observed;co_await winrt::resume_background();try{observed=mf::run(verb,fixture,index,root,repository,value);}catch(...){}co_await ui;
+                mf::Result observed;co_await winrt::resume_background();try{observed=mf::run(verb,fixture,index,root,repository,owner->profile,owner->storage,value);}catch(...){}co_await ui;
                 action->result=std::move(observed);co_return;
             }
-            action->command=verb;action->state=index;action->workspace=root;action->finished=false;
+            action->command=verb;action->state=index;action->workspace=root;action->ownerProfile=owner->profile;action->storage=owner->storage;action->finished=false;
             step=originalStep+" (native mode and paths)";
             select(verb==Command::Init?form->create:form->attach);form->workspace.Text(hstring(root.wstring()));form->repository.Text(hstring(repository.wstring()));
             if(verb==Command::Init){check(!form->contentCrypt.IsEnabled(),"crypt enabled before key input");form->compression.SelectedIndex(2);}

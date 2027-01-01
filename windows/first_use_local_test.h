@@ -7,10 +7,11 @@ winrt::Windows::Foundation::IAsyncAction first_use_safety_review_only(){
     auto temp=fs::temp_directory_path(),fixture=temp/(L"cloudsync-first-use-review-only-"+profileId+L"-"+std::to_wstring(GetCurrentProcessId()));
     if(!setup_ui::path_within(fixture.wstring(),temp.wstring())||!fs::create_directory(fixture))
         throw std::runtime_error("review-only fixture directory must be freshly created");
-    auto local=fixture/L"local",remote=fixture/L"remote",config=fixture/L"local.json",wpsConfig=fixture/L"wps.json";
+    auto local=fixture/L"local",remote=fixture/L"remote",config=fixture/L"local.json",wpsConfig=fixture/L"wps.json",resticConfig=fixture/L"restic.json";
     if(!fs::create_directory(local)||!fs::create_directory(remote))throw std::runtime_error("review-only fixture roots unavailable");
-    {std::ofstream out(config,std::ios::binary);out<<"{\"backend\":\"local\",\"options\":{}}";if(!out)throw std::runtime_error("synthetic config failed");}
-    {std::ofstream out(wpsConfig,std::ios::binary);out<<"{\"backend\":\"wps\",\"options\":{}}";if(!out)throw std::runtime_error("synthetic WPS config failed");}
+    {std::ofstream out(config,std::ios::binary);out<<R"({"backend":"local","processor_family":"cloudsync","options":{}})";if(!out)throw std::runtime_error("synthetic config failed");}
+    {std::ofstream out(wpsConfig,std::ios::binary);out<<R"({"backend":"wps","processor_family":"cloudsync","options":{}})";if(!out)throw std::runtime_error("synthetic WPS config failed");}
+    {std::ofstream out(resticConfig,std::ios::binary);out<<R"({"backend":"local","processor_family":"restic","options":{}})";if(!out)throw std::runtime_error("synthetic Restic config failed");}
     auto parent=settings.Content().try_as<Grid>();if(!parent)throw std::runtime_error("review-only host unavailable");
     Grid isolated;parent.Children().Append(isolated);
     auto counter=std::make_shared<unsigned>(0);
@@ -28,10 +29,11 @@ winrt::Windows::Foundation::IAsyncAction first_use_safety_review_only(){
             for(int width:{940,640}){
                 fit_settings(settings,width,width==940?740:540);
                 for(int modeIndex:{0,1,2,3}){
-                    setup_ui::Initial initial;initial.configured=true;initial.mode_index=modeIndex;
+                    setup_ui::Initial initial;initial.configured=true;initial.mode_index=modeIndex==2?1:modeIndex;
+                    initial.processor_family=modeIndex==2?processor_family_ui::Family::Restic:processor_family_ui::Family::CloudSync;
                     initial.root=local.wstring();initial.state=setup_ui::default_index_directory(initial.root);
                     initial.server_url=L"http://127.0.0.1:1";initial.token=L"synthetic-review-only-token";
-                    initial.storage_config=(modeIndex==3?wpsConfig:config).wstring();
+                    initial.storage_config=(modeIndex==3?wpsConfig:modeIndex==2?resticConfig:config).wstring();
                     initial.restic_label=L"synthetic review";initial.restic_password=L"synthetic-review-only-password";
                     setup_ui::Host detached;
                     detached.theme=[this]{return settings_theme();};
@@ -40,7 +42,7 @@ winrt::Windows::Foundation::IAsyncAction first_use_safety_review_only(){
                     detached.mount=[counter]{++*counter;};detached.connected=[counter](bool){++*counter;};
                     wizard=std::make_shared<setup_ui::WizardUi>(std::move(detached));
                     wizard->build(isolated);wizard->open(initial);
-                    for(auto expected:{setup_ui::Step::Configure,setup_ui::Step::Folder,setup_ui::Step::Safety}){
+                    for(auto expected:{setup_ui::Step::Family,setup_ui::Step::Configure,setup_ui::Step::Encryption,setup_ui::Step::Folder,setup_ui::Step::Safety}){
                         wizard->next();if(wizard->step()!=expected)throw std::runtime_error("review-only unexpected wizard stage");
                         co_await winrt::resume_after(std::chrono::milliseconds(100));co_await uiThread;
                     }
@@ -51,6 +53,11 @@ winrt::Windows::Foundation::IAsyncAction first_use_safety_review_only(){
                     if(wizard->delete_toggle().IsOn()!=(modeIndex==0)||wizard->on_demand_toggle().IsOn()!=(modeIndex==2)||
                        wizard->mount_toggle().IsOn()||!wizard->conflict_keep_both())
                         throw std::runtime_error("review-only safety defaults changed");
+                    if(modeIndex==1){
+                        auto existing=wizard->direct_existing_button();
+                        if(!existing)throw std::runtime_error("review-only direct start choice missing");
+                        existing.IsChecked(true);
+                    }
                     wizard->next();if(wizard->step()!=setup_ui::Step::Review)throw std::runtime_error("review-only did not reach Review");
                     co_await winrt::resume_after(std::chrono::milliseconds(120));co_await uiThread;
                     std::function<FrameworkElement(DependencyObject const&,wchar_t const*)> find;
@@ -156,6 +163,7 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
             if(!wpsDiagnostic&&(!current_transfer_progress().active||current_transfer_progress().known||!testTaskbarUnknownApplied))
                 throw std::runtime_error("unknown-length taskbar indeterminate control failed");
             clear_current_transfers();
+            setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Encryption)throw std::runtime_error("WPS encryption step unavailable");
             setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("WPS folder step unavailable");
             setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Safety||setupWizard->delete_toggle().IsOn()||setupWizard->on_demand_toggle().IsOn())throw std::runtime_error("unsafe WPS synthetic fixture options");
             setupWizard->next();if(setupWizard->step()!=setup_ui::Step::Review)throw std::runtime_error("WPS Review unavailable");
@@ -367,16 +375,20 @@ winrt::fire_and_forget first_use_local_test(bool expectFailure,bool resumeOnly,b
             for(auto block:{&before,&dedicated,&after})SecureZeroMemory(block->data(),block->size()*sizeof(wchar_t));
             if(!scope)throw std::runtime_error("FTPS certificate trust was not scoped to the dedicated child");
         }
-        auto card0=setupWizard->mode_card(0),card2=setupWizard->mode_card(2);
+        auto card0=setupWizard->mode_card(0),card2=setupWizard->mode_card(1);
         auto upper=card0.TransformToVisual(setupWizard->root()).TransformPoint({0,0}),lower=card2.TransformToVisual(setupWizard->root()).TransformPoint({0,0});
         if(lower.Y<upper.Y+card0.ActualHeight())throw std::runtime_error("Welcome mode cards overlap");
         setupWizard->mode_button(1).IsChecked(true);
         if(!setupWizard->mode_chosen()||setupWizard->mode()!=setup_ui::Mode::Direct)throw std::runtime_error("direct choice not applied");
         setupWizard->next();
+        if(setupWizard->step()!=setup_ui::Step::Family||setupWizard->family()!=processor_family_ui::Family::CloudSync)throw std::runtime_error("first-use default family step not reached");
+        setupWizard->next();
         if(setupWizard->step()!=setup_ui::Step::Configure)throw std::runtime_error("configuration step not reached");
         // Use the same post-picker callback as the real normal file chooser,
         // with our one known synthetic file (no shell dialog automation).
         setupWizard->on_external_storage_config(configuration.wstring());setupWizard->next();
+        if(setupWizard->step()!=setup_ui::Step::Encryption)throw std::runtime_error("first-use encryption step not reached");
+        setupWizard->next();
         if(setupWizard->step()!=setup_ui::Step::Folder)throw std::runtime_error("folder step not reached");
         setupWizard->root_box().Text(hstring(local.wstring()));
         if(std::wstring(setupWizard->state_box().Text())!=setup_ui::default_index_directory(local.wstring()))
