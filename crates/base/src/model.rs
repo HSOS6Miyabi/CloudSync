@@ -1871,9 +1871,21 @@ mod independent_history_tests{
 /// Retain the qualified ordinary directory handle while querying it.
 #[cfg(windows)]
 #[doc(hidden)] pub fn ordinary_directory_full_identity(path:&Path)->Result<String>{
+    let file=ordinary_directory_lease(path)?;
+    full_identity_of_qualified_directory(&file)
+}
+/// Existing held parent: verify ordinary type, then query full native ID.
+/// Path opener above already checks the handle, so its hot path is unchanged.
+#[cfg(windows)]
+#[doc(hidden)] pub fn ordinary_directory_full_identity_handle(file:&File)->Result<String>{
+    let _=ordinary_handle_identity(file,true)?;
+    full_identity_of_qualified_directory(file)
+}
+#[cfg(windows)]
+#[inline]
+fn full_identity_of_qualified_directory(file:&File)->Result<String>{
     use std::{os::windows::io::AsRawHandle,fmt::Write as _};
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO};
-    let file=ordinary_directory_lease(path)?;
     let mut info:FILE_ID_INFO=unsafe{std::mem::zeroed()};
     ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,
         (&mut info as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
@@ -1887,7 +1899,9 @@ mod independent_history_tests{
 fn native_directory_full_identity_distinguishes_replacement()->Result<()>{
     let d=tempfile::tempdir()?;let p=d.path().join("first");let moved=d.path().join("moved");
     fs::create_dir(&p)?;let first=ordinary_directory_full_identity(&p)?;
-    assert_eq!(first.len(),49);fs::rename(&p,&moved)?;
+    assert_eq!(first.len(),49);
+    let held=ordinary_directory_lease(&p)?;assert_eq!(ordinary_directory_full_identity_handle(&held)?,first);drop(held);
+    fs::rename(&p,&moved)?;
     assert_eq!(ordinary_directory_full_identity(&moved)?,first);
     fs::create_dir(&p)?;assert_ne!(ordinary_directory_full_identity(&p)?,first);Ok(())
 }
