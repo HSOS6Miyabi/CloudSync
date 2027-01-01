@@ -5,6 +5,8 @@ mod coop;
 #[cfg(all(windows, any(target_arch = "aarch64", feature = "windows-fibers")))]
 #[path = "fiber.rs"]
 mod coroutine;
+#[cfg(debug_assertions)]
+pub mod fault;
 pub mod file;
 pub mod owned_final_stage;
 pub mod http;

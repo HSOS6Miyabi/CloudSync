@@ -88,6 +88,11 @@ impl Port {
         self.file.as_ref().expect("active completion handle")
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn file(&self) -> &File {
+        self.handle()
+    }
+
     pub(super) fn bind(file: File) -> io::Result<Arc<Self>> {
         let h = file.as_raw_handle();
         let io = unsafe { CreateThreadpoolIo(h, Some(completed), ptr::null_mut(), ptr::null()) };

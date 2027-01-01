@@ -126,6 +126,11 @@ impl Port {
         Ok(Arc::new(port))
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
+
     pub(super) async fn perform(&self, at: u64, data: Vec<u8>, write: bool) -> Reply {
         let end = at.checked_add(data.len() as u64);
         if end.is_none_or(|end| end > i64::MAX as u64) {

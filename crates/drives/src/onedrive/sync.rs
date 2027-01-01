@@ -1365,14 +1365,12 @@ impl Sync {
                             if first_isolated_err.is_none() {
                                 first_isolated_err = Some(e);
                             }
-                            // Preserve prior baseline (and prior review_base if remote changed)
-                            // so `state::validate()` stays 100% consistent and next pass retries `p`.
+                            // The next pass compares with the same baseline and the same
+                            // remote revision as this one, whatever their sizes are.
                             if let Some(prev) = baseline.get(p) {
                                 next.insert(p.to_owned(), prev.clone());
-                                if let Some(prior_item) = old.get(p) {
-                                    if remote.get(p).is_some_and(|r| r.size != prev.stored_size.unwrap_or(prev.size)) {
-                                        snapshot.review_base.insert(p.to_owned(), prior_item.clone());
-                                    }
+                                if let (Some(_), Some(prior_item)) = (remote.get(p), old.get(p)) {
+                                    snapshot.review_base.insert(p.to_owned(), prior_item.clone());
                                 }
                             }
                         }
