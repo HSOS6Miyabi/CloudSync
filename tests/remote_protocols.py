@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 import boto3
 from botocore.exceptions import ClientError
@@ -193,95 +194,112 @@ def exercise(directory, backend, options, read, head=None):
     f = source / "sample"
     f.write_bytes(b"version one")
     (source / "skip.tmp").write_text("temporary")
-    args = (EXE, "direct", "--root", source, "--state", directory / "state",
-            "--storage", config("direct"), "--once")
     run(EXE, "storage-test", "--storage", config("direct"), "--write")
-    if backend == "sftp":
-        # Held until a server can prove path confinement: refused before any
-        # workspace, credential or transfer work. See
-        # docs/DIRECT-SFTP-CONFINEMENT-HOLD-20261229-ZH.md.
-        result = subprocess.run([str(a) for a in (*args, "--initialize", "--delete-remote")],
-                                env=ENV, capture_output=True, text=True, timeout=180)
-        assert result.returncode == 1
-        assert any(line.startswith("Error: SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: ")
-                   for line in result.stderr.splitlines()), result.stderr
-        assert not os.path.lexists(directory / "state")
-        assert not (directory / "remote" / "direct" / "files").exists()
-        assert f.read_bytes() == b"version one"
-        print("EXPECTED HOLD: Direct over SFTP is refused without proven path confinement", flush=True)
-    else:
-        exercise_direct(directory, backend, args, source, f, read, head)
-    f.write_bytes(b"restic payload")
-    base = (EXE, "restic", "--storage", config("repository"))
-    run(*base, "init")
-    restic_state = directory / "restic-state"
-    if backend == "ftps":
-        # The repository was just created in this owned loopback fixture.
-        # TLS backup deliberately refuses an unbound state, so perform its
-        # normal explicit first-time binding, never legacy revalidation.
-        assert not os.path.lexists(restic_state)
-        def profile(*args):
-            result = subprocess.run([str(a) for a in (*base, *args)], env=ENV,
-                                    check=True, timeout=180, stdout=subprocess.PIPE)
-            value = json.loads(result.stdout)
-            assert isinstance(value, dict) and set(value) == {"repository", "destination", "trust"}
-            def hex64(v):
-                return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
-            assert hex64(value["repository"]) and hex64(value["destination"])
-            trust = value["trust"]
-            assert isinstance(trust, str) and trust.startswith("cs-trust-v1:") and hex64(trust.removeprefix("cs-trust-v1:"))
-            return value
-        observed = profile("backup-profile-inspect")
-        bound = profile("bind-backup-profile", "--root", source, "--state", restic_state,
-                        "--expected-repository", observed["repository"])
-        assert bound == observed
-        marker = restic_state / "restic-backup-trust.v1"
-        expected_marker = ("version=1\ndestination={destination}\nrepository={repository}\ntrust={trust}\n"
-                           .format(**observed).encode("ascii"))
-        def verify_marker():
-            meta = marker.lstat()
-            assert stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
-            assert not getattr(meta, "st_file_attributes", 0) & 0x400
-            assert meta.st_size == len(expected_marker)
-            assert marker.read_bytes() == expected_marker
-        verify_marker()
-        print("FTPS BACKUP PROFILE BOUND: exact authenticated repository and TLS trust", flush=True)
-    run(*base, "backup", "--root", source, "--state", restic_state, "--label", "integration")
-    if backend == "ftps":
-        verify_marker()
-    for _ in range(3 if backend in ("ftp", "ftps") else 1):
-        run(*base, "check", "--read-data")
-    output = directory / "export"
-    run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output)
-    assert output.read_bytes() == b"restic payload"
-    # The Rust test sets this child-only mode itself. An inherited mode would
-    # bypass the parent process-boundary assertions.
-    mutex_env = dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex")))
-    mutex_env.pop("CLOUDSYNC_LOCK_PROCESS_MODE", None)
-    if backend == "ftps":
-        # Only the test executable and its own child processes trust the fixture CA.
-        ca_file = Path(options["tls_ca_file"])
-        ca_meta = ca_file.lstat()
-        assert ca_file.is_absolute() and ca_file == ca_file.resolve()
-        assert ca_file.parent == directory.resolve() and ca_file.name == "ca.crt"
-        assert stat.S_ISREG(ca_meta.st_mode) and ca_meta.st_nlink == 1
-        assert 0 < ca_meta.st_size <= 1024 * 1024
-        mutex_env.update(SSL_CERT_FILE=str(ca_file), SSL_CERT_DIR="")
-    names = {
-        "concurrent_sftp_directory_creation", "concurrent_webdav_directory_creation",
-        "independent_remote_connections_exclude_competing_writers",
-        "writer_ownership_survives_process_boundaries",
-    }
-    listing = subprocess.run([str(MUTEX_TEST), "--list"], env=mutex_env,
-                             check=True, timeout=60, stdout=subprocess.PIPE, text=True)
-    actual = [line.removesuffix(": test") for line in listing.stdout.splitlines() if line.endswith(": test")]
-    assert len(actual) == len(names) and set(actual) == names
-    result = subprocess.run([str(MUTEX_TEST), "--nocapture"], env=mutex_env,
-                            timeout=600, stdout=subprocess.PIPE, text=True)
-    print(result.stdout, end="", flush=True)
-    result.check_returncode()
-    assert any(line.startswith("test result: ok. 4 passed; 0 failed; 0 ignored;")
-               for line in result.stdout.splitlines())
+
+    def direct():
+        args = (EXE, "direct", "--root", source, "--state", directory / "state",
+                "--storage", config("direct"), "--once")
+        if backend == "sftp":
+            # Held until a server can prove path confinement: refused before any
+            # workspace, credential or transfer work. See
+            # docs/DIRECT-SFTP-CONFINEMENT-HOLD-20261229-ZH.md.
+            result = subprocess.run([str(a) for a in (*args, "--initialize", "--delete-remote")],
+                                    env=ENV, capture_output=True, text=True, timeout=180)
+            assert result.returncode == 1
+            assert any(line.startswith("Error: SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: ")
+                       for line in result.stderr.splitlines()), result.stderr
+            assert not os.path.lexists(directory / "state")
+            assert not (directory / "remote" / "direct" / "files").exists()
+            assert f.read_bytes() == b"version one"
+            print("EXPECTED HOLD: Direct over SFTP is refused without proven path confinement", flush=True)
+        else:
+            exercise_direct(directory, backend, args, source, f, read, head)
+
+    def restic():
+        f.write_bytes(b"restic payload")
+        base = (EXE, "restic", "--storage", config("repository"))
+        run(*base, "init")
+        restic_state = directory / "restic-state"
+        if backend == "ftps":
+            # The repository was just created in this owned loopback fixture.
+            # TLS backup deliberately refuses an unbound state, so perform its
+            # normal explicit first-time binding, never legacy revalidation.
+            assert not os.path.lexists(restic_state)
+            def profile(*args):
+                result = subprocess.run([str(a) for a in (*base, *args)], env=ENV,
+                                        check=True, timeout=180, stdout=subprocess.PIPE)
+                value = json.loads(result.stdout)
+                assert isinstance(value, dict) and set(value) == {"repository", "destination", "trust"}
+                def hex64(v):
+                    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+                assert hex64(value["repository"]) and hex64(value["destination"])
+                trust = value["trust"]
+                assert isinstance(trust, str) and trust.startswith("cs-trust-v1:") and hex64(trust.removeprefix("cs-trust-v1:"))
+                return value
+            observed = profile("backup-profile-inspect")
+            bound = profile("bind-backup-profile", "--root", source, "--state", restic_state,
+                            "--expected-repository", observed["repository"])
+            assert bound == observed
+            marker = restic_state / "restic-backup-trust.v1"
+            expected_marker = ("version=1\ndestination={destination}\nrepository={repository}\ntrust={trust}\n"
+                               .format(**observed).encode("ascii"))
+            def verify_marker():
+                meta = marker.lstat()
+                assert stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                assert not getattr(meta, "st_file_attributes", 0) & 0x400
+                assert meta.st_size == len(expected_marker)
+                assert marker.read_bytes() == expected_marker
+            verify_marker()
+            print("FTPS BACKUP PROFILE BOUND: exact authenticated repository and TLS trust", flush=True)
+        run(*base, "backup", "--root", source, "--state", restic_state, "--label", "integration")
+        if backend == "ftps":
+            verify_marker()
+        for _ in range(3 if backend in ("ftp", "ftps") else 1):
+            run(*base, "check", "--read-data")
+        output = directory / "export"
+        run(*base, "export", "--snapshot", "latest", "--path", "workspace/sample", "--output", output)
+        assert output.read_bytes() == b"restic payload"
+
+    def locks():
+        # The Rust test sets this child-only mode itself. An inherited mode would
+        # bypass the parent process-boundary assertions.
+        mutex_env = dict(ENV, CLOUDSYNC_MUTEX_TEST_CONFIG=str(config("mutex")))
+        mutex_env.pop("CLOUDSYNC_LOCK_PROCESS_MODE", None)
+        if backend == "ftps":
+            # Only the test executable and its own child processes trust the fixture CA.
+            ca_file = Path(options["tls_ca_file"])
+            ca_meta = ca_file.lstat()
+            assert ca_file.is_absolute() and ca_file == ca_file.resolve()
+            assert ca_file.parent == directory.resolve() and ca_file.name == "ca.crt"
+            assert stat.S_ISREG(ca_meta.st_mode) and ca_meta.st_nlink == 1
+            assert 0 < ca_meta.st_size <= 1024 * 1024
+            mutex_env.update(SSL_CERT_FILE=str(ca_file), SSL_CERT_DIR="")
+        names = {
+            "concurrent_sftp_directory_creation", "concurrent_webdav_directory_creation",
+            "independent_remote_connections_exclude_competing_writers",
+            "writer_ownership_survives_process_boundaries",
+        }
+        listing = subprocess.run([str(MUTEX_TEST), "--list"], env=mutex_env,
+                                 check=True, timeout=60, stdout=subprocess.PIPE, text=True)
+        actual = [line.removesuffix(": test") for line in listing.stdout.splitlines() if line.endswith(": test")]
+        assert len(actual) == len(names) and set(actual) == names
+        result = subprocess.run([str(MUTEX_TEST), "--nocapture"], env=mutex_env,
+                                timeout=600, stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end="", flush=True)
+        result.check_returncode()
+        assert any(line.startswith("test result: ok. 4 passed; 0 failed; 0 ignored;")
+                   for line in result.stdout.splitlines())
+
+    # The result of one stage must not hide the others.
+    failed = []
+    for stage in (direct, restic, locks):
+        try:
+            stage()
+        except Exception:
+            traceback.print_exc()
+            failed.append(stage.__name__)
+    if failed:
+        raise RuntimeError(f"{backend} failed: {', '.join(failed)}")
     print("PASS", backend, flush=True)
 
 def test(directory, backend):

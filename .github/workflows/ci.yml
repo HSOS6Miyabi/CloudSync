@@ -364,11 +364,29 @@ jobs:
           name: cloudsync-core-ubuntu-latest
           path: target/release/cloudsync
           if-no-files-found: error
-      - run: |
+  # Not part of linux-release: the storage protocols need only the program, so a
+  # failure here must not skip them.
+  linux-interop:
+    needs: linux-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cloudsync-core-ubuntu-latest
+          path: target/release
+      - name: Install nginx and Restic
+        id: tools
+        run: |
+          chmod +x target/release/cloudsync
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y nginx restic
-          bash tests/nginx-unix.sh
-          bash tests/restic-compat.sh target/release/cloudsync
+      - name: Serve through nginx and a Unix socket
+        run: bash tests/nginx-unix.sh
+      - name: Exchange repositories with Restic
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: bash tests/restic-compat.sh target/release/cloudsync
   macos-release:
     needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
@@ -763,7 +781,7 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, macos-release, desktop]
+    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, linux-interop, macos-release, desktop]
     if: needs.tracked-sources.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
