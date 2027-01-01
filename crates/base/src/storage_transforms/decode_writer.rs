@@ -257,6 +257,12 @@ impl<'a,W:Write> LogicalDownloadWriter<'a,W> {
         let non_plain=recorded_codec.is_some_and(|c|!c.is_empty()&&c!="plain");
         let state=match transforms{
             Some(tx)=>LogicalMode::Configured(DecodeWriter::new(Some(tx),path,recorded_codec,stored_len,out)),
+            // Compression is not encryption. The existing common decoder
+            // qualifies actual CSCOMP/legacy compression and rejects crypt
+            // headers without a key; preserve the recorded codec for legacy
+            // gzip rather than opening a raw second-stage or guessing plain.
+            None if matches!(recorded_codec,Some("gzip"|"zstd"))=>
+                LogicalMode::Configured(DecodeWriter::new(None,path,recorded_codec,stored_len,out)),
             None if !non_plain=>LogicalMode::Auto(SelfDescribingGuardWriter::new(out,stored_len,local_path,path)),
             None=>{
                 super::report_decrypt_error(local_path,path,super::DecryptFailureKind::MissingKey,false);
@@ -316,6 +322,38 @@ mod tests {
         assert!(cursor.write_all(&bytes).is_err());
         assert!(cursor.write_all(&bytes).is_err());
         assert!(cursor.finish().is_err());
+    }
+
+    #[test]
+    fn shared_recorded_compression_without_key_decodes_but_crypt_never_passes()->Result<()>{
+        use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
+        let plain=vec![b'Q';128*1024];
+        let encode=|compress,encrypt|TransformV2::new(TransformConfigV2{
+            compress,encrypt,crypt_password:"fixture password".into(),..Default::default()
+        })?.encode_bytes(&plain);
+        for (mode,tag) in [(CompressModeV2::Gzip,"gzip"),(CompressModeV2::Zstd,"zstd")]{
+            let wire=encode(mode,false)?;
+            let mut out=Vec::new();
+            let mut cursor=LogicalDownloadWriter::new(None,Some(tag),None,"fixture.bin",wire.len() as u64,&mut out)?;
+            cursor.write_all(&wire)?;
+            assert_eq!(cursor.finish()?,tag);
+            assert_eq!(out,plain);
+            let crypt=encode(mode,true)?;
+            let mut out=Vec::new();
+            let mut cursor=LogicalDownloadWriter::new(None,Some(tag),None,"fixture.bin",crypt.len() as u64,&mut out)?;
+            cursor.write_all(&crypt)?;
+            assert!(cursor.finish().is_err(),"actual crypt must not be mistaken for compression");
+            assert!(out.is_empty(),"crypt without a key wrote bytes");
+        }
+        let mut legacy=Vec::new();
+        wps365_sdk::transform::gzip_compress(&plain[..],&mut legacy,1)?;
+        let mut out=Vec::new();
+        let mut cursor=LogicalDownloadWriter::new(None,Some("gzip"),None,"fixture.bin",legacy.len() as u64,&mut out)?;
+        cursor.write_all(&legacy)?;assert_eq!(cursor.finish()?,"gzip");assert_eq!(out,plain);
+        let mut sink=Vec::new();
+        assert!(LogicalDownloadWriter::new(None,Some("zstd+crypt"),None,"fixture.bin",0,&mut sink).is_err());
+        assert!(sink.is_empty());
+        Ok(())
     }
 
     fn workspace(password: &str) -> WorkspaceTransforms {
