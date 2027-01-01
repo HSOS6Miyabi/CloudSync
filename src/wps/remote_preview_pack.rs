@@ -552,6 +552,15 @@ impl LocalStagingPackStore {
     }
 }
 
+/// A staged pack is only the source of its upload. Nothing reads it later.
+impl Drop for LocalStagingPackStore {
+    fn drop(&mut self) {
+        for (_, path) in self.packs.get_mut().values() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl PackStore for LocalStagingPackStore {
     fn verified_range_and_conditional_commit(&self) -> bool {
         true
@@ -3120,6 +3129,10 @@ mod tests {
         drop(observed);drop(stage);
         assert!(!old.exists());assert!(dest.exists());
         assert_eq!(fs::read_dir(root.join("store"))?.count(),1);
+        // The next run keeps what it did not stage itself.
+        let other=root.join("store").join(format!("pack-{}.pack",blake3_hex(b"other")));fs::write(&other,b"x")?;
+        drop(store);
+        assert!(!dest.exists()&&other.exists());
         Ok(())
     }
 

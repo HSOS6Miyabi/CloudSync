@@ -1278,6 +1278,7 @@ impl Direct{
         let _shell_results=rules.publish_shell_scope(&self.w.state,None);
         let changed=clientdb::configure_rules(&self.db,&rules)?;
         if self.s3_processor_route.is_some(){
+            crate::direct_s3_processor_route::remove_stale_stages(&self.w.state);
             let (scan_mode,cursor)=journal::plan_client(&self.w,&self.db,Scan::Full(force||changed),!force&&!changed)?;
             let scan_mode=if verify_boundary&&cursor.is_none(){Scan::Full(true)}else{scan_mode};
             clientdb::observe_filtered(&self.w,&self.db,scan_mode,&rules)?;
