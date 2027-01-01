@@ -52,8 +52,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use crypto_secretbox::aead::{AeadInPlace, KeyInit};
 use crypto_secretbox::{Nonce, Tag, XSalsa20Poly1305};
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
@@ -612,6 +611,42 @@ fn gzip_header(level: u32) -> [u8; 10] {
     header
 }
 
+// Encode exactly one raw deflate block stream with an explicit complete
+// flush. flate2 1.1.11's write::DeflateEncoder::flush_finish can return a
+// partial level-1 Sync flush on high-entropy 1 MiB inputs. Concatenating a
+// nonfinal incomplete block corrupts every subsequent byte/index offset.
+// Keep the same requested level, independent dictionary and sgzip framing.
+// The backend must consume all input and leave output room after Sync,
+// including the byte-aligned empty stored-block marker. A full output or
+// no-progress backend is never treated as a completed block.
+fn gzip_deflate_block(input:&[u8],level:u32,last:bool,mut output:Vec<u8>)->Result<Vec<u8>>{
+    ensure!((1..=9).contains(&level)&&input.len()<=GZIP_BLOCK_SIZE,"invalid gzip block bounds");
+    let bound=GZIP_BLOCK_SIZE.checked_mul(2).and_then(|v|v.checked_add(64)).context("gzip block capacity overflow")?;
+    output.clear();output.resize(bound,0);
+    let mut encoder=Compress::new(Compression::new(level),false);
+    let flush=if last{FlushCompress::Finish}else{FlushCompress::Sync};
+    loop{
+        let before_in=usize::try_from(encoder.total_in())?;
+        let before_out=usize::try_from(encoder.total_out())?;
+        ensure!(before_in<=input.len()&&before_out<bound,"gzip block encoder exceeded bounds");
+        let status=encoder.compress(&input[before_in..],&mut output[before_out..],flush).context("complete gzip block flush")?;
+        let used_in=usize::try_from(encoder.total_in())?;
+        let used_out=usize::try_from(encoder.total_out())?;
+        ensure!(used_in<=input.len()&&used_out<=bound,"gzip block encoder exceeded bounds");
+        if last&&status==Status::StreamEnd{
+            ensure!(used_in==input.len(),"final gzip block truncated input");
+            output.truncate(used_out);return Ok(output);
+        }
+        ensure!(status!=Status::StreamEnd,"nonfinal gzip block unexpectedly ended");
+        if !last&&status==Status::Ok&&used_in==input.len()&&used_out<bound
+            &&output[..used_out].ends_with(&[0,0,0xff,0xff]){
+            output.truncate(used_out);return Ok(output);
+        }
+        ensure!(used_in>before_in||used_out>before_out,"gzip block flush made no progress");
+        ensure!(used_out<bound,"gzip block output exceeds bounded capacity");
+    }
+}
+
 /// Compress `input` into an rclone-`sgzip`-framed gzip stream written to
 /// `output`. Returns `(plaintext_size, block_data)` where `block_data` is the
 /// sgzip block table (header length first, then each compressed block length).
@@ -631,10 +666,7 @@ pub fn gzip_compress<R: Read, W: Write>(input: R, mut output: W, level: u32) -> 
     loop {
         let count = read_full(&mut reader, &mut buffer).context("read gzip plaintext")?;
         let last = if count < GZIP_BLOCK_SIZE { true } else { reader.fill_buf().context("probe gzip input")?.is_empty() };
-        compressed_buf.clear();
-        let mut encoder = DeflateEncoder::new(compressed_buf, Compression::new(level));
-        encoder.write_all(&buffer[..count]).context("compress gzip block")?;
-        compressed_buf = if last { encoder.finish().context("finish gzip block")? } else { encoder.flush_finish().context("flush gzip block")? };
+        compressed_buf=gzip_deflate_block(&buffer[..count],level,last,compressed_buf)?;
         ensure!(compressed_buf.len() <= u32::MAX as usize, "gzip block too large");
         output.write_all(&compressed_buf).context("write gzip block")?;
         block_data.push(compressed_buf.len() as u32);
@@ -1374,8 +1406,7 @@ impl Read for GzipUploadReader{
         if self.read>self.len || (!last&&n!=GZIP_BLOCK_SIZE){return Err(stream_error("gzip input changed"))}
         if last{let mut probe=[0u8;1];if self.inner.read(&mut probe)?!=0{return Err(stream_error("gzip input grew"))}}
         self.crc.as_mut().ok_or_else(||stream_error("gzip finished"))?.update(&buf[..n]);
-        let mut encoder=DeflateEncoder::new(Vec::new(),Compression::new(self.level));encoder.write_all(&buf[..n])?;
-        let mut frame=if last{encoder.finish()?}else{encoder.flush_finish()?};
+        let mut frame=gzip_deflate_block(&buf[..n],self.level,last,Vec::new()).map_err(std::io::Error::other)?;
         if last{frame.extend_from_slice(&self.crc.take().unwrap().finalize().to_le_bytes());frame.extend_from_slice(&(self.read as u32).to_le_bytes());self.done=true;}
         self.pending=std::io::Cursor::new(frame);self.pending.read(out)
     }
@@ -2748,3 +2779,66 @@ include!("recovery_precrypt.rs");
 #[path = "transform_name_crypt.rs"]
 pub mod name_crypt;
 pub use name_crypt::{NameEncoding, NameEncryptionMode, RcloneNameCipher};
+
+#[cfg(test)]
+mod gzip_complete_flush_tests{
+    use super::*;
+    fn alternating(blocks:usize,tail:usize)->Vec<u8>{
+        let mut result=Vec::new();let mut block=vec![0;GZIP_BLOCK_SIZE];let mut rng=0x92de8472f19b792du64;
+        for i in 0..blocks{
+            if i%2==0{for c in block.chunks_exact_mut(8){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;c.copy_from_slice(&rng.to_le_bytes());}}
+            else{block.fill(0);block[..8].copy_from_slice(&(i as u64).to_le_bytes());}
+            result.extend_from_slice(&block);
+        }
+        result.extend((0..tail).map(|i|(i%251)as u8));result
+    }
+    fn verify_both_wire_and_index(data:&[u8],level:u32)->Result<()>{
+        let mut gzip=Vec::new();let (length,index)=gzip_compress(data,&mut gzip,level)?;
+        assert_eq!(length,data.len() as u64);assert_eq!(index[0],10);
+        assert_eq!(index.iter().map(|n|*n as usize).sum::<usize>()+8,gzip.len());
+        let mut standard=Vec::new();flate2::read::GzDecoder::new(&gzip[..]).read_to_end(&mut standard)?;
+        assert_eq!(standard,data,"independent standard gzip level {level}");
+        let mut other=Vec::new();
+        let mut streaming=GzipUploadReader{inner:Box::new(std::io::Cursor::new(data.to_vec())),len:data.len() as u64,read:0,
+            level,crc:Some(crc32fast::Hasher::new()),pending:std::io::Cursor::new(gzip_header(level).to_vec()),done:false};
+        streaming.read_to_end(&mut other)?;assert_eq!(other,gzip,"push/pull sgzip representation differs");
+        let mut offset=index[0] as usize;
+        for (i,n) in index[1..].iter().enumerate(){
+            let mut deflate=gzip[offset..offset+*n as usize].to_vec();offset+=*n as usize;
+            if i+1<index.len()-1{
+                assert!(deflate.ends_with(&[0,0,0xff,0xff]),"nonfinal block not byte aligned");
+                // Stop this independent raw random-read member with an
+                // empty final block; input begins exactly at recorded offset.
+                deflate.extend_from_slice(&[1,0,0,0xff,0xff]);
+            }
+            let mut decoded=Vec::new();flate2::read::DeflateDecoder::new(&deflate[..]).read_to_end(&mut decoded)?;
+            let start=i*GZIP_BLOCK_SIZE;let end=(start+GZIP_BLOCK_SIZE).min(data.len());
+            assert_eq!(decoded,&data[start..end],"indexed independent block {i}, level {level}");
+        }
+        assert_eq!(offset+8,gzip.len());Ok(())
+    }
+    #[test]fn level_1_through_9_alternating_high_entropy_exact_old_new_and_index()->Result<()>{
+        let data=alternating(8,12345);
+        for level in 1..=9{verify_both_wire_and_index(&data,level)?;}
+        Ok(())
+    }
+    #[test]fn exact_final_boundary_and_empty_every_level()->Result<()>{
+        for level in 1..=9{
+            for data in [Vec::new(),alternating(0,1),alternating(1,0),alternating(1,1)]{
+                verify_both_wire_and_index(&data,level)?;
+            }
+        }
+        Ok(())
+    }
+    #[test]fn previously_valid_legacy_sgzip_still_decodes()->Result<()>{
+        use flate2::write::DeflateEncoder;
+        let data=alternating(3,12345);let mut old=gzip_header(6).to_vec();let blocks=data.chunks(GZIP_BLOCK_SIZE).len();
+        for (i,block) in data.chunks(GZIP_BLOCK_SIZE).enumerate(){
+            let mut encoder=DeflateEncoder::new(Vec::new(),Compression::new(6));encoder.write_all(block)?;
+            let block=if i+1==blocks{encoder.finish()?}else{encoder.flush_finish()?};old.extend_from_slice(&block);
+        }
+        old.extend_from_slice(&crc32fast::hash(&data).to_le_bytes());old.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        let mut clear=Vec::new();gzip_decompress(&old[..],&mut clear)?;assert_eq!(clear,data);
+        Ok(())
+    }
+}
