@@ -15006,16 +15006,25 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     if(std::wstring(unbox_value<hstring>(languagePicker.Header())).find(chinese?L"显示语言":L"Display language")==std::wstring::npos)return false;
                     return std::wstring(settings.Title()).find(titlePart)!=std::wstring::npos;
                 };
+                // The rebuild has no completion event. Name what is missing after ten seconds.
+                auto languageState=[&](const char* failure){
+                    return std::string(failure)+": chinese="+(ui::chinese()?"1":"0")+" picker="+(languagePicker?std::to_string(languagePicker.SelectedIndex()):"none")+
+                        " header="+(languagePicker?to_string(unbox_value<hstring>(languagePicker.Header())):"")+" title="+to_string(settings.Title());
+                };
                 if(ui::chinese()){
-                    languagePicker.SelectedIndex(0);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
-                    if(!languageApplied(false,L"Settings"))throw std::runtime_error("Switching to English did not rebuild the UI");
-                    languagePicker.SelectedIndex(1);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
-                    if(!languageApplied(true,L"设置"))throw std::runtime_error("Switching back to Simplified Chinese did not rebuild the UI");
+                    languagePicker.SelectedIndex(0);
+                    for(int i=0;i<50&&!languageApplied(false,L"Settings");++i){co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;}
+                    if(!languageApplied(false,L"Settings"))throw std::runtime_error(languageState("Switching to English did not rebuild the UI"));
+                    languagePicker.SelectedIndex(1);
+                    for(int i=0;i<50&&!languageApplied(true,L"设置");++i){co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;}
+                    if(!languageApplied(true,L"设置"))throw std::runtime_error(languageState("Switching back to Simplified Chinese did not rebuild the UI"));
                 }else{
-                    languagePicker.SelectedIndex(1);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
-                    if(!languageApplied(true,L"设置"))throw std::runtime_error("Switching to Simplified Chinese did not rebuild the UI");
-                    languagePicker.SelectedIndex(0);co_await winrt::resume_after(std::chrono::milliseconds(700));co_await ui;
-                    if(!languageApplied(false,L"Settings"))throw std::runtime_error("Switching back to English did not rebuild the UI");
+                    languagePicker.SelectedIndex(1);
+                    for(int i=0;i<50&&!languageApplied(true,L"设置");++i){co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;}
+                    if(!languageApplied(true,L"设置"))throw std::runtime_error(languageState("Switching to Simplified Chinese did not rebuild the UI"));
+                    languagePicker.SelectedIndex(0);
+                    for(int i=0;i<50&&!languageApplied(false,L"Settings");++i){co_await winrt::resume_after(std::chrono::milliseconds(200));co_await ui;}
+                    if(!languageApplied(false,L"Settings"))throw std::runtime_error(languageState("Switching back to English did not rebuild the UI"));
             }
             }
             // OneDrive-style storage capacity + Cloud drive (WinFsp mount) state.
