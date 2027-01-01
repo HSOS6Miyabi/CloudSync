@@ -28,6 +28,8 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 - 平台任务只等待 `tracked-sources`。策略检查和编译检查失败不会隐藏平台结果，但仍会阻止打包。
 - 新推送会取消同一分支上尚未结束的推送运行。每晚、手动和签名运行各自分组，不会被取消。
 - `core` 每个平台拆成三个并行任务：`lib`（单元测试）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例）。Windows 上很慢的 `local_managed_repository` 单独作为 `managed` 运行。三者编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
+- Windows x64 的 `wps-extra` 单独运行 WPS 回收站用例和 512 MiB 上传。前者需要用另一个特性重新编译整个库，后者不能与其他用例同时运行。
+- `linux-release` 和 `desktop` 只负责构建和打包。启动程序的检查在 `linux-interop` 和 `desktop-behavior` 中运行，失败时不会跳过存储协议和安装器任务，但签名发布仍需要它们通过。
 - 各测试二进制按顺序运行。同时运行四个可以省一分钟左右，但部分用例对负载敏感，每轮都有不同的用例失败。
 - `tracked-sources` 运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
 - 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
