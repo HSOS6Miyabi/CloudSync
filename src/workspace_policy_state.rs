@@ -458,6 +458,31 @@ mod tests {
         serde_json::from_value(serde_json::json!({"binding":binding,"revision":revision,"default":Effective::default(),"rules":[]})).unwrap()
     }
     #[cfg(windows)]
+    #[test] fn actual_owned_inactive_retention_cas_preserves_content_and_prior_evidence()->Result<()>{
+        use crate::owner_control_ipc::ManagementPolicyChange;
+        let d=tempfile::tempdir()?;let root=d.path().join("root");fs::create_dir(&root)?;
+        let state=d.path().join("state");let w=crate::model::Workspace::open(&root,&state)?;
+        let binding=Binding::new("direct","synthetic-instance","synthetic-root").unwrap();
+        let policy=fixture_policy(binding.clone(),3);let split=LargeFileSplitPolicyV2::off(binding);
+        save_pair(&w.state,policy,5,false,Some(&split))?;
+        let conn=open_owned_workspace_state(&w,false)?.context("fixture existing authority")?;
+        let(old,old_split)=read_bundle(&conn)?;let old=old.context("fixture old policy")?;drop(conn);
+        let draft=InitialManagementPolicyDraft::prepare(old.clone(),old_split,ManagementPolicyChange::ConfigureInactiveHistoryRetention{max_versions:Some(7)},(5,3,split.revision()))?;
+        draft.commit_inactive_retention(&w,[1;32],[2;32])?;
+        assert!(draft.commit_inactive_retention(&w,[1;32],[2;32]).is_err());
+        let conn=open_owned_workspace_state(&w,false)?.context("fixture existing authority")?;
+        let(next,next_split)=read_bundle(&conn)?;let next=next.context("fixture next policy")?;
+        assert_eq!(next.control_generation,6);assert_eq!(next.policy.revision(),3);
+        assert_eq!(next.policy.history_max_versions(),Some(7));assert!(!next.policy.history_enabled());
+        assert_eq!(next.policy.recycle_enabled(),old.policy.recycle_enabled());
+        assert_eq!(next.policy.recycle_strategy(),old.policy.recycle_strategy());assert_eq!(next_split.as_ref(),Some(&split));
+        let next_draft=InitialManagementPolicyDraft::prepare(next,next_split,ManagementPolicyChange::ConfigureInactiveRecycleRetention{retention:cloudsync_base::remote_recycle::RecycleRetention{days:Some(14),max_bytes:None}},(6,3,split.revision()))?;
+        conn.execute_batch("CREATE TABLE remote_owned_capability_probe (orphan INTEGER)")?;drop(conn);
+        assert!(next_draft.commit_inactive_retention(&w,[1;32],[2;32]).is_err());
+        let conn=open_owned_workspace_state(&w,false)?.context("fixture existing authority")?;
+        assert_eq!(read_bundle(&conn)?.0.unwrap().control_generation,6);Ok(())
+    }
+    #[cfg(windows)]
     #[test] fn initial_management_draft_preserves_content_and_stale_cas_holds()->Result<()>{
         use crate::owner_control_ipc::ManagementPolicyChange;
         let d=tempfile::tempdir()?;let binding=Binding::new("direct","synthetic-epoch","synthetic-root").unwrap();
