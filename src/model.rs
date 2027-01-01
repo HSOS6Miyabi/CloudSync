@@ -1308,6 +1308,15 @@ impl Workspace {
         Ok(Entry{kind:"file".into(),size:count,hash:a.new.hash.clone(),modified:source.modified_ns(),
             file_key:source.legacy_file_key().to_owned(),..Entry::default()})
     }
+    /// A server caller has independently qualified a *committed* ordinary
+    /// publication receipt and its retained source-stage metadata. Reading
+    /// the current visible alias may use the same native two-name/two-link
+    /// check as a pending Apply, but this grants no cleanup or mutation right.
+    pub(crate) fn inspect_committed_publish_alias(&self,path:&str,entry:&Entry,id:&str)->Result<Entry>{
+        ensure!(entry.valid()&&entry.kind=="file"&&valid_hash(id),"invalid committed alias identity");
+        self.inspect_apply_destination(&Apply{path:path.to_owned(),old:Entry::default(),
+            new:entry.clone(),stage:format!("publish-{id}"),backup:String::new()})
+    }
     /// Clear only the exact journal-owned stage alias after successful
     /// publication, while the journal is still durable. A cleanup failure
     /// leaves recovery intent intact; never blindly unlink a substituted

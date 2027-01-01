@@ -1120,7 +1120,7 @@ impl Server{
             };
             eprintln!("INDEX STARTUP notifications_ready_ms={}",startup.elapsed().as_millis());
             let (mode,cursor)=crate::journal::plan_server(&w,&db,crate::observer::Scan::Full(true),true)?;
-            Self::observe_mode(&w,&mut db,mode)?;
+            Self::observe_mode(&w,&mut db,mode,upload_state.as_deref().context("server upload authority missing")?)?;
             crate::journal::save(&db,cursor.as_ref())?;
             crate::catalog::prune(&db.db)?;crate::storage::prune_history(&w,&db,&storage)?;
             (db,None,Vec::new(),None,observer)
@@ -1157,15 +1157,77 @@ impl Server{
     pub fn refresh_paths(&self,paths:std::collections::BTreeMap<String,bool>)->Result<()>{
         self.refresh_scan(crate::observer::Scan::Paths(paths),true)
     }
+    /// A fully committed old independent publication can retain its private
+    /// candidate alias and original upload across a crash before cleanup.
+    /// The previous durable receipt is the only authority for reading that
+    /// current visible exact-two-link alias. This is a read-only admission:
+    /// never delete a candidate merely because its name or bytes match.
+    fn qualified_committed_publish_alias(w:&Workspace,state:&server_upload_state::UploadState,
+        db:&rusqlite::Connection,path:&str,old:&Entry)->Result<Option<(Entry,Manifest)>>{
+        if old.kind!="file"||!old.valid()||old.file_key.is_empty()||old.object_id.is_empty(){return Ok(None)}
+        let revision=i64::try_from(old.revision)?;
+        let mut q=db.prepare_cached("SELECT id,mutation,entry FROM receipts
+            WHERE json_extract(mutation,'$.path')=?1 AND json_extract(entry,'$.revision')=?2 LIMIT 2")?;
+        let mut rows=q.query(rusqlite::params![path,revision])?;
+        let Some(row)=rows.next()? else{return Ok(None)};
+        let id:String=row.get(0)?;let raw_mutation:String=row.get(1)?;let raw_entry:String=row.get(2)?;
+        ensure!(rows.next()?.is_none(),"ambiguous committed upload alias receipt");
+        if !valid_hash(&id){return Ok(None)}
+        let m:Mutation=serde_json::from_str(&raw_mutation)?;
+        let receipt:Entry=serde_json::from_str(&raw_entry)?;
+        let epoch:String=db.query_row("SELECT value FROM meta WHERE key='epoch'",[],|r|r.get(0))?;
+        ensure!(serde_json::to_string(&m)?==raw_mutation&&serde_json::to_string(&receipt)?==raw_entry
+            &&m.id==id&&m.path==path&&m.epoch==epoch&&m.basis<old.revision
+            &&m.entry.same(old)&&receipt==old.wire(),"committed upload receipt not exact current observation");
+        let Some(meta)=state.get(&id)? else{return Ok(None)};
+        let Some(owner)=meta.owner.as_ref().filter(|_|meta.ready) else{return Ok(None)};
+        let raw=state.raw(&id,&meta.digest)?;
+        expired_upload_description(&raw,&id)?;
+        let u:Upload=serde_json::from_slice(&raw)?;
+        ensure!(serde_json::to_string(&u.mutation)?==raw_mutation&&u.manifest.entry().same(old),
+            "committed upload descriptor differs from receipt");
+        let original=w.work.join(format!("upload-{id}"));
+        let candidate=w.work.join(format!("publish-{id}"));
+        if !committed_stage_presence(w,&original)?||!committed_stage_presence(w,&candidate)?{return Ok(None)}
+        // The original independently protected upload has a durable native
+        // file ID+ACL. Only metadata is read from its body; never copy it.
+        let source=cloudsync_transfer_io::source::StableSource::open(&original)?;
+        ensure!(source.len()==u.manifest.size,"original upload extent differs");
+        let f=source.open_reader()?;owner.verify(&f)?;source.verify_unchanged()?;
+        let visible=w.path(path)?;
+        let candidate_meta=fs::symlink_metadata(&candidate)?;
+        let live_meta=fs::symlink_metadata(&visible)?;
+        ensure!(file_key(&candidate,&candidate_meta)==old.file_key&&file_key(&visible,&live_meta)==old.file_key,
+            "committed alias is not the indexed live generation");
+        // Shared helper requires exact two aliases, full native identity,
+        // normal/no-reparse handles and actual B3, then rechecks path and EOF.
+        let current=w.inspect_committed_publish_alias(path,old,&id)?;
+        ensure!(current.same(old)&&current.file_key==old.file_key&&current.modified==old.modified,
+            "committed upload alias changed; retain old receipt and evidence");
+        source.verify_unchanged()?;owner.verify(&f)?;w.verify()?;
+        let latest=state.get(&id)?.context("committed upload descriptor disappeared")?;
+        ensure!(latest.digest==meta.digest&&latest.owner==meta.owner&&latest.ready,
+            "committed upload descriptor generation changed");
+        // Catalog the already authenticated manifest. Actual current whole
+        // BLAKE3 coverage above confirms the corresponding logical content.
+        Ok(Some((current,u.manifest)))
+    }
     /// Returns whether a complete filesystem verification was performed.
-    fn observe_mode(w:&Workspace,db:&mut Index,mode:crate::observer::Scan)->Result<bool>{
+    fn observe_mode(w:&Workspace,db:&mut Index,mode:crate::observer::Scan,state:&server_upload_state::UploadState)->Result<bool>{
         use crate::observer::Scan;
         match mode{
-            Scan::Full(force)=>{db.observe_filesystem(w,force)?;Ok(force)}
+            Scan::Full(force)=>{
+                db.observe_filesystem_receipt_aliases(w,force,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old))?;
+                Ok(force)
+            }
             Scan::Unchanged=>{w.verify()?;Ok(false)}
             Scan::Paths(paths)=>match db.observe_paths(w,paths){
                 Ok(_)=>Ok(false),
-                Err(e)=>{eprintln!("Incremental observation requires directory verification: {e:#}");db.observe_filesystem(w,true)?;Ok(true)}
+                Err(e)=>{
+                    eprintln!("Incremental observation requires directory verification: {e:#}");
+                    db.observe_filesystem_receipt_aliases(w,true,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old))?;
+                    Ok(true)
+                }
             }
         }
     }
@@ -1196,7 +1258,7 @@ impl Server{
         self.w.require_exclusive_owner()?;
         let mut db=self.db.lock().unwrap();db.recover(&self.w)?;
         let (mode,cursor)=crate::journal::plan_server(&self.w,&db,mode,resume)?;
-        let scrub=Self::observe_mode(&self.w,&mut db,mode)?;
+        let scrub=Self::observe_mode(&self.w,&mut db,mode,self.upload_state()?)?;
         crate::journal::save(&db,cursor.as_ref())?;
         if db.seq()?!=*self.notice.borrow(){self.notice.send_replace(db.seq()?);}
         if scrub{

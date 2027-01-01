@@ -530,6 +530,29 @@ impl Index{
             let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
         },|p,e,m|visit(p,e,m)))
     }
+    /// Server's retained committed publish aliases are not ordinary shared
+    /// user hardlinks. Classify only actual Changed source observations via
+    /// the server's durable exact-receipt qualifier; any unknown/path-race
+    /// remains a failed census, never a missing row or a successful receipt.
+    pub(crate) fn observe_filesystem_receipt_aliases(&mut self,w:&Workspace,force:bool,
+        mut qualify:impl FnMut(&Connection,&str,&Entry)->Result<Option<(Entry,Manifest)>>)->Result<bool>{
+        self.observe_stream(|db,visit|{
+            let deferred=w.scan_each_filtered_deferred(force,|p|{
+                let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
+            },|p,e,m|visit(p,e,m),|_,_|true)?;
+            for (p,error) in deferred{
+                let old=get_entry(db,&p)?;
+                if matches!(error,crate::upload_source::UploadSourceError::Changed){
+                    if let Some((entry,manifest))=qualify(db,&p,&old)?{
+                        visit(p,entry,Some(manifest))?;
+                        continue;
+                    }
+                }
+                return Err(error.into());
+            }
+            w.verify()
+        })
+    }
     /// Reconcile only affected paths, staging complete affected subtrees before
     /// committing. Unrelated rows are neither enumerated nor deserialized.
     pub fn observe_paths(&mut self,w:&Workspace,paths:BTreeMap<String,bool>)->Result<bool>{
