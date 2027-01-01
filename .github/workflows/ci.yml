@@ -36,6 +36,8 @@ concurrency:
   # started. Nightly, manual and signed runs have their own group and are never cancelled.
   group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || inputs.tier == 'push' && 'push' || github.event_name }}
   cancel-in-progress: ${{ !inputs.sign_release && (github.event_name == 'push' || github.event_name == 'pull_request' || inputs.tier == 'push') }}
+# release.yml grants no more than this. A job here that asks for more makes GitHub
+# reject the whole signed release.
 permissions:
   contents: read
 env:
@@ -51,9 +53,6 @@ jobs:
   tracked-sources:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
     outputs:
       full: ${{ steps.scope.outputs.full }}
       code: ${{ steps.scope.outputs.code }}
@@ -162,10 +161,9 @@ jobs:
           switch ('${{ matrix.part }}') {
             lib { cargo test --locked --workspace --lib --no-run }
             managed {
-              cargo test --locked --workspace --lib --no-run
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              # These tests start target/debug/cloudsync.exe.
-              cargo build --locked --workspace --bin cloudsync
+              # These tests start target/debug/cloudsync.exe. Cargo builds it for any
+              # integration test, in parallel with the library; this one is empty here.
+              cargo test --locked --workspace --lib --test unix_socket --no-run
             }
             integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
             wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run }
@@ -214,6 +212,10 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
+      - name: Verify 512 MiB transfers and backups of the library
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && needs.tracked-sources.outputs.large_file == 'true' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file-library
       - name: Verify exact owned storage quota restore fixture
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
         shell: pwsh

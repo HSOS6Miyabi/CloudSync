@@ -21,7 +21,7 @@ DESKTOP = re.compile(
 ARM64 = re.compile(
     r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|sdk/vendor/"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
-LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.)[^/]*rs$")
+LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
 MACOS = re.compile(r"(.*/)?build\.rs$|\.cargo/|sdk/vendor/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 VERSION = re.compile(r"^[-+]version *= ", re.M)

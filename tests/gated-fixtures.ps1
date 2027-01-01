@@ -158,7 +158,7 @@ function Invoke-FilteredTests([hashtable]$Entry) {
 function Invoke-TestBatch([hashtable]$Entry) {
     $names = @($Entry.Tests)
     $total = $names.Count
-    $output = @(& cargo @options @($Entry.Select) -- --exact --test-threads=1 --color never @names 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(& cargo @options @($Entry.Select) -- --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })
