@@ -25,6 +25,7 @@ mod remote_history_journal;
 mod remote_delete_delay;
 pub(crate) mod remote_history_transport;
 pub(crate) mod remote_recycle_transport;
+pub(crate) mod storage_management_advertisement;
 pub(crate) use cloudsync_base::rename;
 pub mod storage;
 pub mod update;

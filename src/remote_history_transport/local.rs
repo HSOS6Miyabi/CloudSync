@@ -214,6 +214,363 @@ pub(crate) fn inspect_reserved_root(store:&Store,scope:[u8;32],owner:[u8;32],roo
  let(proof,_lease)=inspect_marker(&root,scope,owner,Some(nonce))?;
  ensure!(proof.root_id==root_id,"reserved history root changed");Ok(proof)
 }
+use crate::remote_history_journal::{TrashRootProof,FreshTrashRootReservation,
+ TrashDirectoryReservation,OwnedTrashAuthority};
+fn trash_receipt(native:NativeNamespaceProof)->TrashRootProof{
+ TrashRootProof{root_id:native.root_id,trash_folder_id:native.namespace_id,
+  marker_id:native.marker_id,marker_version:native.marker_version,marker_b3:native.marker_b3}
+}
+fn observation_digest<T:serde::Serialize>(value:T)->Result<[u8;32]>{
+ Ok(*blake3::hash(&serde_json::to_vec(&value)?).as_bytes())
+}
+pub(crate) fn observe_fresh_trash_root(store:&Store)->Result<Option<(String,[u8;32])>>{
+ let Some(id)=observe_fresh_namespace(store,LocalOwnedNamespace::Trash)? else{return Ok(None)};
+ let proof=observation_digest(("owned-trash-root-absence-v1",&id))?;
+ Ok(Some((id,proof)))
+}
+pub(crate) fn create_fresh_trash_root(store:&Store,ticket:&FreshTrashRootReservation)->Result<(TrashRootProof,[u8;32])>{
+ let native=create_fresh_namespace(store,LocalOwnedNamespace::Trash,ticket.scope(),ticket.owner(),ticket.root_id(),ticket.marker_nonce())?;
+ let proof=trash_receipt(native);
+ let readback=observation_digest(("owned-trash-root-created-v1",ticket.scope(),ticket.owner(),ticket.marker_nonce(),&proof))?;
+ Ok((proof,readback))
+}
+pub(crate) fn inspect_reserved_trash_root(store:&Store,scope:[u8;32],owner:[u8;32],root_id:&str,nonce:&str)->Result<(TrashRootProof,[u8;32])>{
+ let root=root_for(store)?;
+ let(native,_lease)=inspect_namespace_marker(LocalOwnedNamespace::Trash,&root,scope,owner,Some(nonce))?;
+ let proof=trash_receipt(native);ensure!(proof.root_id==root_id,"reserved trash root changed");
+ let readback=observation_digest(("owned-trash-root-created-v1",scope,owner,nonce,&proof))?;
+ Ok((proof,readback))
+}
+fn trash_directory_valid(relative:&str)->Result<()>{
+ let mut parts=relative.split('/');let group=parts.next().context("trash group missing")?;
+ ensure!(group.len()==32&&group.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&
+  parts.next().is_none_or(|p|matches!(p,"current"|"history"))&&
+  crate::model::valid_path(relative)&&!crate::model::has_reserved_dot_segment(relative)&&relative.split('/').count()<=128,
+  "invalid owned trash directory");
+ Ok(())
+}
+pub(crate) struct LocalOwnedTrashTransport{root:PathBuf,proof:TrashRootProof,scope:[u8;32],owner:[u8;32]}
+impl LocalOwnedTrashTransport{
+ pub(crate) fn open(store:&Store,journal:&HistoryJournal,authority:&OwnedTrashAuthority)->Result<Self>{
+  let root=root_for(store)?;
+  let proof=authority.proof().clone();let scope=authority.scope();let owner=authority.owner();
+  let current=journal.require_owned_trash_root(&proof)?;
+  ensure!(current.scope()==scope&&current.owner()==owner,"trash journal scope changed");
+  let this=Self{root,proof,scope,owner};let _=this.lease()?;Ok(this)
+ }
+ fn lease(&self)->Result<RootLease>{
+  let(native,lease)=inspect_namespace_marker(LocalOwnedNamespace::Trash,&self.root,self.scope,self.owner,None)?;
+  ensure!(trash_receipt(native)==self.proof,"owned trash marker/root changed");Ok(lease)
+ }
+ fn verify_directory(&self,journal:&HistoryJournal,relative:&str)->Result<String>{
+  let current=journal.require_owned_trash_root(&self.proof)?;
+  ensure!(current.scope()==self.scope&&current.owner()==self.owner,"trash journal scope changed");
+  if relative.is_empty(){return Ok(self.proof.trash_folder_id.clone());}
+  trash_directory_valid(relative)?;
+  let mut parent=self.proof.trash_folder_id.clone();let mut path=String::new();
+  for segment in relative.split('/'){
+   if !path.is_empty(){path.push('/');}path.push_str(segment);
+   let full=format!("{}/{}",LocalOwnedNamespace::Trash.directory(),path);
+   let id=crate::model::ordinary_directory_full_identity(&local_path(&self.root,&full)?)?;
+   journal.require_trash_directory(&self.proof,&path,&id,&parent)?;parent=id;
+  }
+  Ok(parent)
+ }
+ pub(crate) fn observe_fresh_directory(&self,journal:&HistoryJournal,relative:&str)->Result<Option<(String,[u8;32])>>{
+  trash_directory_valid(relative)?;
+  let _root=self.lease()?;
+  let full=format!("{}/{}",LocalOwnedNamespace::Trash.directory(),relative);
+  let(path,parents)=direct_local_path_lease(&self.root,&full)?.context("trash directory parent missing")?;
+  let id=self.verify_directory(journal,relative.rsplit_once('/').map_or("",|(p,_)|p))?;
+  ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("trash held parent")?)?==id,"trash directory parent changed");
+  if !absent(&path)?{return Ok(None)}
+  Ok(Some((id.clone(),observation_digest(("owned-trash-dir-absence-v1",self.scope,self.owner,relative,&id))?)))
+ }
+ pub(crate) fn create_owned_directory(&self,journal:&HistoryJournal,ticket:&TrashDirectoryReservation)->Result<(String,[u8;32])>{
+  ensure!(ticket.scope()==self.scope&&ticket.owner()==self.owner,"trash directory ticket scope changed");
+  let relative=ticket.relative();trash_directory_valid(relative)?;let _root=self.lease()?;
+  let full=format!("{}/{}",LocalOwnedNamespace::Trash.directory(),relative);
+  let(path,parents)=direct_local_path_lease(&self.root,&full)?.context("trash directory parent missing")?;
+  let held=parents.last().context("trash held parent")?;
+  let parent=self.verify_directory(journal,relative.rsplit_once('/').map_or("",|(p,_)|p))?;
+  ensure!(parent==ticket.parent_id()&&crate::model::ordinary_directory_full_identity_handle(held)?==parent&&absent(&path)?,"trash directory target/parent changed");
+  let created=create_directory(held,path.file_name().context("trash directory leaf")?)?;
+  let id=crate::model::ordinary_directory_full_identity_handle(&created)?;
+  ensure!(crate::model::ordinary_directory_full_identity(&path)?==id,"new trash directory changed");
+  crate::model::sync_dir(path.parent().context("trash parent directory")?)?;
+  let proof=observation_digest(("owned-trash-dir-created-v1",self.scope,self.owner,relative,&parent,&id))?;
+  Ok((id,proof))
+ }
+}
+
+use crate::remote_history_journal::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,RecentHistoryAuthority};
+use crate::remote_recycle_transport::{OwnedRecycleLeafPlan,owned_group_leaf_plan,owned_reactivation_leaf_plan};
+use cloudsync_base::remote_history::{HistoryGroupAction,HistoryGroupLocation,HistoryGroupReceipt,HistoryGroupMember,
+ GroupDeleteKind,QualifiedHistoryGroup,QualifiedHistoryReactivation};
+impl LocalOwnedTrashTransport{
+ fn parent_for(&self,journal:&HistoryJournal,history:Option<&LocalHistoryTransport>,relative:&str)->Result<String>{
+  let expected=if let Some(tail)=relative.strip_prefix(".cloudsync-trash/"){
+   let(parent,_)=tail.rsplit_once('/').context("trash member missing parent")?;
+   self.verify_directory(journal,parent)?
+  }else if relative.starts_with(".cloudsync-history/"){
+   let history=history.context("history parent has no actual owner")?;
+   let _=history.archive_path(relative)?;
+   history.verify_archive_parent(journal,relative)?
+  }else{
+   let _=archive_path(relative,0)?;
+   let(_,parents)=direct_local_path_lease(&self.root,relative)?.context("ordinary group parent missing")?;
+   crate::model::ordinary_directory_full_identity_handle(parents.last().context("ordinary group parent")?)?
+  };
+  Ok(expected)
+ }
+ fn perform_owned_leaf(&self,journal:&HistoryJournal,history:Option<&LocalHistoryTransport>,
+ plan:OwnedRecycleLeafPlan,member:&HistoryGroupMember,source_id:&str,source_version:&str,op:&str,ordinal:usize)->Result<HistoryGroupReceipt>{
+  let _trash=self.lease()?;
+  let _history=history.map(|h|h.lease()).transpose()?;
+  let cap=journal.require_owned_trash_root(&self.proof)?;
+  ensure!(cap.scope()==self.scope&&cap.owner()==self.owner,"trash journal authority changed");
+  let expected_bytes=match member{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
+  let(action,location,old,new)=match plan{
+   OwnedRecycleLeafPlan::Move{source,target,action}=>{
+    let sp=self.parent_for(journal,history,&source)?;
+    let tp=self.parent_for(journal,history,&target)?;
+    let(old,new)=move_exact_leaf(&self.root,&source,&target,Some(&sp),&tp,source_id,source_version,expected_bytes)?;
+    let loc=if action==HistoryGroupAction::Recycle{
+     HistoryGroupLocation::Recycled{locator:target,object_id:new.object_id.clone(),object_version:new.object_version.clone()}
+    }else{
+     HistoryGroupLocation::Restored{relative:target,object_id:new.object_id.clone(),object_version:new.object_version.clone(),stored_bytes:new.stored_bytes}
+    };
+    (action,loc,old,Some(new))
+   },
+   OwnedRecycleLeafPlan::Purge{source}=>{
+    ensure!(source.starts_with(".cloudsync-trash/"),"purge outside owned trash");
+    let parent=self.parent_for(journal,history,&source)?;
+    let old=delete_exact_leaf(&self.root,&source,&parent,source_id,source_version,expected_bytes)?;
+    (HistoryGroupAction::PurgeRecycle,HistoryGroupLocation::PermanentlyAbsent,old,None)
+   }
+  };
+  let _=self.lease()?;if let Some(h)=history{let _=h.lease()?;}
+  let proof=observation_digest(("owned-trash-leaf-native-v1",self.scope,self.owner,op,ordinal,action,&old,&new,&location))?;
+  Ok(HistoryGroupReceipt{action,source_id:source_id.into(),source_version:source_version.into(),location,proof})
+ }
+ pub(crate) fn dispatch_owned_member(&self,journal:&HistoryJournal,actual_history:Option<&LocalHistoryTransport>,
+ ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup)->Result<HistoryGroupReceipt>{
+  qualification.require(self.scope,GroupDeleteKind::Recycle)?;
+  ensure!(ticket.scope()==self.scope&&ticket.owner()==self.owner&&ticket.owned_trash()==Some(&self.proof),"owned member origin differs");
+  if let Some(h)=actual_history{
+   ensure!(h.root==self.root&&h.scope==self.scope&&h.owner==self.owner,"actual history scope differs");
+   let _=h.lease()?;
+  }
+  let binding=journal.resume_group_history_authority(ticket.op(),&self.proof.root_id,actual_history.map(|h|&h.proof))?;
+  ensure!(binding.history_proof().is_none_or(|p|actual_history.is_some_and(|h|&h.proof==p)),"group history binding changed");
+  let plan=owned_group_leaf_plan(&ticket)?;
+  self.perform_owned_leaf(journal,actual_history,plan,ticket.member(),ticket.source_id(),ticket.source_version(),ticket.op(),ticket.ordinal())
+ }
+ pub(crate) fn dispatch_owned_reactivation(&self,journal:&HistoryJournal,history:&LocalHistoryTransport,
+ authority:&RecentHistoryAuthority,ticket:ArmedHistoryReactivationMember,qualification:&QualifiedHistoryReactivation)->Result<HistoryGroupReceipt>{
+  qualification.require_scope(self.scope)?;journal.require_recent_history_authority(authority)?;
+  ensure!(authority.scope()==self.scope&&authority.owner()==self.owner&&authority.trash()==&self.proof&&
+   authority.history()==&history.proof&&history.root==self.root&&history.scope==self.scope&&history.owner==self.owner&&
+   ticket.scope()==self.scope&&ticket.owner()==self.owner&&ticket.trash()==&self.proof,
+   "owned reactivation scope or processor authority changed");
+  let plan=owned_reactivation_leaf_plan(&ticket)?;
+  self.perform_owned_leaf(journal,Some(history),plan,ticket.member(),ticket.source_id(),ticket.source_version(),ticket.op(),ticket.ordinal())
+ }
+}
+
+use cloudsync_base::remote_recycle::{RecycledGroupOrigin,RecycledGroupRecord,RecycleGroupInventory,RecycleAdvertisement};
+use cloudsync_base::remote_history::{HistoryGroupRestorePlan,ReactivateHistoryPlan};
+use crate::remote_recycle_transport::{GroupMutationTransport,RecycleTransport,RecycledObject,owned_recycle_inventory};
+
+impl LocalOwnedTrashTransport {
+ fn census_leaves(&self,journal:&HistoryJournal)->Result<Vec<HistoryObjectReceipt>>{
+  let _root=self.lease()?;
+  fn walk(t:&LocalOwnedTrashTransport,j:&HistoryJournal,inside:&str,depth:usize,seen:&mut usize,out:&mut Vec<HistoryObjectReceipt>)->Result<()>{
+   ensure!(depth<=128,"trash census depth exceeds bound");
+   let prefix=LocalOwnedNamespace::Trash.directory();
+   let relative=if inside.is_empty(){prefix.to_owned()}else{format!("{prefix}/{inside}")};
+   let expected=t.verify_directory(j,inside)?;
+   let(folder,_parents)=direct_local_path_lease(&t.root,&relative)?.context("trash census ancestor unavailable")?;
+   let held=crate::model::ordinary_directory_lease(&folder)?;
+   ensure!(crate::model::ordinary_directory_full_identity_handle(&held)?==expected,"trash census directory changed");
+   for entry in fs::read_dir(&folder)?{
+    let entry=entry?;let leaf=entry.file_name().into_string().map_err(|_|anyhow::anyhow!("non-Unicode trash entry"))?;
+    if inside.is_empty()&&leaf==LocalOwnedNamespace::Trash.marker(){continue}
+    *seen=seen.checked_add(1).context("trash count overflow")?;ensure!(*seen<=MAX_HISTORY_ENTRIES,"trash census limit");
+    let child=if inside.is_empty(){leaf}else{format!("{inside}/{leaf}")};
+    let full=format!("{prefix}/{child}");
+    if entry.file_type()?.is_dir(){walk(t,j,&child,depth+1,seen,out)?;}
+    else{
+     let(parent,_)=child.rsplit_once('/').context("trash leaf lacks owned group directory")?;
+     let expected_parent=t.verify_directory(j,parent)?;
+     let(path,parents)=direct_local_path_lease(&t.root,&full)?.context("trash leaf parent unavailable")?;
+     ensure!(crate::model::ordinary_directory_full_identity_handle(parents.last().context("trash leaf held parent")?)?==expected_parent,"trash census parent changed");
+     let file=open_observe(&path)?;let record=receipt(&file,&full)?;
+     security::locked_path_matches(&file,&path)?;ensure!(receipt(&file,&full)?==record,"trash leaf changed during census");out.push(record);
+    }
+   }
+   ensure!(crate::model::ordinary_directory_full_identity(&folder)?==expected,"trash directory replaced during census");
+   Ok(())
+  }
+  let read=||->Result<Vec<HistoryObjectReceipt>>{let mut rows=Vec::new();let mut seen=0;walk(self,journal,"",0,&mut seen,&mut rows)?;rows.sort_by(|a,b|a.relative.cmp(&b.relative));Ok(rows)};
+  let first=read()?;let second=read()?;ensure!(first==second,"trash census changed");let _=self.lease()?;Ok(second)
+ }
+}
+
+/// Scoped adapter for ordinary stored leaves only. Driver advertises its true
+/// capabilities; this wrapper never chooses a recycle strategy or grants a
+/// qualification. A configured logical transform needs its shared decoder;
+/// no generic raw-byte preview is exposed as logical plaintext.
+pub(crate) struct LocalOwnedRecycleAdapter{
+ trash:LocalOwnedTrashTransport,history:Option<LocalHistoryTransport>,advertisement:RecycleAdvertisement,
+}
+impl LocalOwnedRecycleAdapter{
+ pub(crate) fn open(store:&Store,journal:&HistoryJournal,authority:&OwnedTrashAuthority,history_proof:Option<&ScopeProof>)->Result<Self>{
+  let trash=LocalOwnedTrashTransport::open(store,journal,authority)?;
+  let history=history_proof.map(|p|LocalHistoryTransport::open(store,journal,p,authority.scope(),authority.owner())).transpose()?;
+  if let Some(h)=&history{ensure!(h.proof.root_id==trash.proof.root_id,"local history/trash scope differs");}
+  Ok(Self{trash,history,advertisement:store.recycle_advertisement()})
+ }
+ fn current_records(&self,journal:&HistoryJournal)->Result<(u64,Vec<RecycledGroupRecord>)>{
+  let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
+  journal.recycle_group_metadata_census(&self.trash.proof.root_id,self.history.as_ref().map(|h|&h.proof),RecycledGroupOrigin::Managed)
+ }
+ fn observe_target_pairs(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,targets:&[String])->Result<Vec<(HistoryObjectReceipt,String,String,String)>>{
+  ensure!(record.plan.members.len()==record.receipts.len()&&targets.len()==record.receipts.len(),"restore member/target count differs");
+  let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
+  let mut observed=Vec::new();
+  for((member,old),target)in record.plan.members.iter().zip(&record.receipts).zip(targets){
+   let HistoryGroupLocation::Recycled{locator,object_id,object_version}=&old.location else{bail!("restore locator absent")};
+   let kind=match member{HistoryGroupMember::Current(_)=>cloudsync_base::remote_recycle::RecycleMemberKind::Current,
+    HistoryGroupMember::Archived(_)=>cloudsync_base::remote_recycle::RecycleMemberKind::History};
+   ensure!(*locator==cloudsync_base::remote_recycle::recycle_group_member_path(&record.group_op,kind,member.relative())?,
+    "restore source is not the exact owned group locator");
+
+   let sp=self.trash.parent_for(journal,self.history.as_ref(),locator)?;
+   let tp=self.trash.parent_for(journal,self.history.as_ref(),target)?;
+   let(source,sp_handles)=direct_local_path_lease(&self.trash.root,locator)?.context("restore source parent absent")?;
+   let(destination,tp_handles)=direct_local_path_lease(&self.trash.root,target)?.context("restore target parent absent")?;
+   ensure!(crate::model::ordinary_directory_full_identity_handle(sp_handles.last().context("restore source parent")?)?==sp&&
+    crate::model::ordinary_directory_full_identity_handle(tp_handles.last().context("restore target parent")?)?==tp&&absent(&destination)?,"restore target occupied or parent changed");
+   let file=open_observe(&source)?;let fresh=receipt(&file,locator)?;
+   let bytes=match member{HistoryGroupMember::Current(v)=>v.stored_bytes,HistoryGroupMember::Archived(v)=>v.stored_bytes};
+   ensure!(&fresh.object_id==object_id&&&fresh.object_version==object_version&&bytes.is_none_or(|n|fresh.stored_bytes==Some(n))&&receipt(&file,locator)?==fresh&&absent(&destination)?,"restore predecessor or target changed");
+   observed.push((fresh,target.clone(),sp,tp));
+  }
+  let _=self.trash.lease()?;if let Some(h)=&self.history{let _=h.lease()?;}
+  Ok(observed)
+ }
+}
+impl GroupMutationTransport for LocalOwnedRecycleAdapter{
+ fn scope(&self)->[u8;32]{self.trash.scope}
+ fn owner(&self)->[u8;32]{self.trash.owner}
+ fn root_id(&self)->&str{&self.trash.proof.root_id}
+ fn mutate_group_member(&self,journal:&HistoryJournal,ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup)->Result<HistoryGroupReceipt>{
+  self.trash.dispatch_owned_member(journal,self.history.as_ref(),ticket,qualification)
+ }
+}
+impl RecycleTransport for LocalOwnedRecycleAdapter{
+ fn origin(&self)->RecycledGroupOrigin{RecycledGroupOrigin::Managed}
+ fn history_proof(&self)->Option<&ScopeProof>{self.history.as_ref().map(|h|&h.proof)}
+ fn advertisement(&self)->RecycleAdvertisement{self.advertisement}
+ fn census(&self,journal:&HistoryJournal)->Result<RecycleGroupInventory>{
+  let before=self.current_records(journal)?;
+  let actual=self.trash.census_leaves(journal)?;
+  let after=self.current_records(journal)?;
+  ensure!(before==after,"trash metadata changed during physical census");
+  owned_recycle_inventory(self.scope(),self.owner(),after.0,after.1,actual)
+ }
+ fn restore_preflight(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<[u8;32]>{
+  ensure!(record.origin==RecycledGroupOrigin::Managed&&record.plan.restore_plan(plan.choice.clone())?==*plan,"restore plan differs");
+  ensure!(record.plan.scope==self.scope()&&record.plan.owner==self.owner(),"restore group owner changed");
+  let observed=self.observe_target_pairs(journal,record,&plan.target_relatives)?;
+  // Deterministic metadata proof, no timestamps from this read. The same
+  // preflight must run again before confirmation, arm, and conditional move.
+  observation_digest(("owned-restore-targets-v1",self.scope(),self.owner(),&self.trash.proof,&record.group_op,plan,observed))
+ }
+ fn reactivate_preflight(&self,journal:&HistoryJournal,authority:&RecentHistoryAuthority,record:&RecycledGroupRecord,plan:&ReactivateHistoryPlan)->Result<[u8;32]>{
+  journal.require_recent_history_authority(authority)?;
+  let history=self.history.as_ref().context("reactivation history actual owner absent")?;
+  ensure!(authority.scope()==self.scope()&&authority.owner()==self.owner()&&authority.trash()==&self.trash.proof&&authority.history()==&history.proof&&
+   plan.scope==self.scope()&&plan.owner==self.owner()&&plan.logical_id==record.plan.logical_id&&plan.group_op==record.group_op,
+   "reactivation owner/plan differs");
+  ensure!(record.origin==RecycledGroupOrigin::Managed&&record.plan.scope==self.scope()&&record.plan.owner==self.owner(),"reactivation group owner changed");
+  ensure!(record.plan.members.len()==plan.target_relatives.len(),"reactivation target count differs");
+  for(member,target)in record.plan.members.iter().zip(&plan.target_relatives){
+   let expected=match member{HistoryGroupMember::Archived(v)=>v.archive_relative.clone(),
+    HistoryGroupMember::Current(v)=>{ensure!(v.relative.to_lowercase()==plan.new_current_relative.to_lowercase(),"reactivation current path differs");archive_path(&v.relative,plan.new_archive_unix_ms)?}};
+   ensure!(&expected==target,"reactivation archive target differs");
+  }
+  let observed=self.observe_target_pairs(journal,record,&plan.target_relatives)?;
+  let _=archive_path(&plan.new_current_relative,0)?;
+  let(parent_path,parent_handles)=direct_local_path_lease(&self.trash.root,&plan.new_current_relative)?.context("new current ancestor absent")?;
+  let parent=crate::model::ordinary_directory_full_identity_handle(parent_handles.last().context("new current held parent")?)?;
+  ensure!(absent(&parent_path)?,"new current destination occupied");
+  let _=self.trash.lease()?;let _=history.lease()?;
+  observation_digest(("owned-reactivate-targets-v1",self.scope(),self.owner(),&self.trash.proof,&history.proof,plan,observed,parent))
+ }
+ fn preview_range(&self,_item:&RecycledObject,_offset:u64,_length:u64,_out:&mut dyn Write)->Result<u64>{
+  bail!("logical recycle preview needs a qualified shared logical decoder")
+ }
+ fn reactivate_member(&self,journal:&HistoryJournal,authority:&RecentHistoryAuthority,ticket:ArmedHistoryReactivationMember,qualification:&QualifiedHistoryReactivation)->Result<HistoryGroupReceipt>{
+  self.trash.dispatch_owned_reactivation(journal,self.history.as_ref().context("owned history missing")?,authority,ticket,qualification)
+ }
+}
+
+use crate::remote_history_journal::GroupHistoryAuthority;
+/// Local permanent-only group adapter. No creation or access of a recycle
+/// root, and no fabricated recycle origin/inventory capability.
+pub(crate) struct LocalPermanentGroupAdapter{
+ root:PathBuf,root_id:String,scope:[u8;32],owner:[u8;32],history:Option<LocalHistoryTransport>,
+}
+impl LocalPermanentGroupAdapter{
+ pub(crate) fn open(store:&Store,journal:&HistoryJournal,authority:&GroupHistoryAuthority)->Result<Self>{
+  journal.require_group_binding(authority)?;
+  let root=root_for(store)?;
+  let root_id=crate::model::ordinary_directory_full_identity(&root)?;
+  ensure!(root_id==authority.root_id(),"permanent group actual root changed");
+  let history=authority.history_proof().map(|proof|LocalHistoryTransport::open(store,journal,proof,authority.scope(),authority.owner())).transpose()?;
+  if history.is_none(){ensure!(observe_fresh_root(store)?.as_deref()==Some(root_id.as_str()),"history absence unconfirmed");}
+  Ok(Self{root,root_id,scope:authority.scope(),owner:authority.owner(),history})
+ }
+}
+impl GroupMutationTransport for LocalPermanentGroupAdapter{
+ fn scope(&self)->[u8;32]{self.scope}
+ fn owner(&self)->[u8;32]{self.owner}
+ fn root_id(&self)->&str{&self.root_id}
+ fn mutate_group_member(&self,journal:&HistoryJournal,ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup)->Result<HistoryGroupReceipt>{
+  qualification.require(self.scope,GroupDeleteKind::Permanent)?;
+  ensure!(ticket.scope()==self.scope&&ticket.owner()==self.owner&&ticket.action()==HistoryGroupAction::PermanentDelete&&
+   ticket.owned_trash().is_none()&&ticket.recycle_locator().is_none(),"permanent group ticket differs");
+  let root=crate::model::ordinary_directory_lease(&self.root)?;
+  ensure!(crate::model::ordinary_directory_full_identity_handle(&root)?==self.root_id,"permanent group actual root changed");
+  let _history_lease=self.history.as_ref().map(|h|h.lease()).transpose()?;
+  let applicable=journal.resume_group_history_authority(ticket.op(),&self.root_id,self.history.as_ref().map(|h|&h.proof))?;
+  let relative=ticket.member().relative();
+  let(parent,bytes)=match ticket.member(){
+   HistoryGroupMember::Archived(v)=>{
+    let history=self.history.as_ref().context("permanent archived member lacks owned history root")?;
+    ensure!(applicable.history_proof()==Some(&history.proof),"permanent archive authority changed");
+    let _=history.archive_path(relative)?;
+    (history.verify_archive_parent(journal,relative)?,v.stored_bytes)
+   }
+   HistoryGroupMember::Current(v)=>{
+    let _=archive_path(relative,0)?;
+    if applicable.history_proof().is_none(){
+     let(path,_parents)=direct_local_path_lease(&self.root,HISTORY_ROOT)?.context("history absence parent missing")?;
+     ensure!(absent(&path)?,"unexpected history root during current-only permanent group");
+    }
+    let(_,parents)=direct_local_path_lease(&self.root,relative)?.context("permanent current parent missing")?;
+    (crate::model::ordinary_directory_full_identity_handle(parents.last().context("permanent current held parent")?)?,v.stored_bytes)
+   }
+  };
+  let old=delete_exact_leaf(&self.root,relative,&parent,ticket.source_id(),ticket.source_version(),bytes)?;
+  let proof=observation_digest(("native-permanent-group-leaf-v1",self.scope,self.owner,ticket.op(),ticket.ordinal(),&old))?;
+  Ok(HistoryGroupReceipt{action:HistoryGroupAction::PermanentDelete,source_id:old.object_id,source_version:old.object_version,
+   location:HistoryGroupLocation::PermanentlyAbsent,proof})
+ }
+}
+
 pub(crate) struct LocalHistoryTransport{root:PathBuf,proof:ScopeProof,scope:[u8;32],owner:[u8;32]}
 impl LocalHistoryTransport{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,proof:&ScopeProof,scope:[u8;32],owner:[u8;32])->Result<Self>{
@@ -417,6 +774,143 @@ fn common_native_move_no_clobber_and_exact_file_identity()->Result<()>{
 
 #[cfg(test)]
 #[test]
+fn local_owned_trash_root_and_directory_ledger_reject_unknown_children()->Result<()>{
+ use cloudsync_base::remote_recycle::{ScopedOwnedRecycleCapabilities,RecycleOperations,RecycleOpEvidence};
+ let d=tempfile::tempdir()?;let root=d.path().join("data");let state=d.path().join("state");
+ fs::create_dir(&root)?;fs::create_dir(&state)?;
+ let root=root.canonicalize()?;let store=Store::Local(root.clone());let scope=[21;32];let owner=[22;32];
+ let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ // Synthetic qualification only for this fixture, not a selected user's Local store.
+ let cap=ScopedOwnedRecycleCapabilities{scope,operations:RecycleOperations::all(RecycleOpEvidence::Qualified)};
+ let (root_id,absence)=observe_fresh_trash_root(&store)?.context("fresh trash root")?;
+ let nonce="abcdef0123456789abcdef0123456789";
+ journal.reserve_trash_root(&root_id,nonce,absence,&cap)?;
+ let ticket=journal.arm_trash_root_create(&root_id,nonce,absence)?;
+ let(proof,creation)=create_fresh_trash_root(&store,&ticket)?;
+ journal.verify_created_trash_root(ticket,&proof,absence,creation)?;
+ let auth=journal.require_owned_trash_root(&proof)?;
+ let transport=LocalOwnedTrashTransport::open(&store,&journal,&auth)?;
+ let group="1234567890abcdef1234567890abcdef";
+ let(parent,absence)=transport.observe_fresh_directory(&journal,group)?.context("fresh group")?;
+ journal.reserve_trash_directory(&proof,group,&parent,absence)?;
+ let ticket=journal.arm_trash_directory_create(&proof,group,&parent)?;
+ let (id,created)=transport.create_owned_directory(&journal,&ticket)?;
+ journal.verify_created_trash_directory(&proof,ticket,&id,created)?;
+ assert!(transport.observe_fresh_directory(&journal,&format!("{group}/current"))?.is_some());
+ fs::create_dir(root.join(".cloudsync-trash").join(group).join("history"))?;
+ assert!(transport.observe_fresh_directory(&journal,&format!("{group}/history/foreign")).is_err());
+ assert!(observe_fresh_trash_root(&store)?.is_none());
+ assert!(inspect_reserved_trash_root(&store,scope,owner,&root_id,"1234567890abcdef1234567890abcdef").is_err());
+ Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
+ use cloudsync_base::remote_history::{HistoryInventory,CurrentFileVersion,HistoryGroupObservation,GroupRestoreChoice,history_status,HistoryFamily,ProviderHistory};
+ use cloudsync_base::storage_capability::NativeMoveAvailability;
+ use cloudsync_base::remote_recycle::RecyclePurgeSelection;
+ use crate::remote_delete_delay::{RemoteDeleteDelay,PendingDeleteIntent,DelayObservation};
+ use crate::remote_history_journal::recycle_flow::{recycle_current_group,restore_group};
+ use cloudsync_base::remote_recycle::{ScopedOwnedRecycleCapabilities,RecycleOperations,RecycleOpEvidence,
+  NativeRecyclePresence,RecycleAdvertisement,RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy};
+ let d=tempfile::tempdir()?;let root=d.path().join("data");let state=d.path().join("state");
+ fs::create_dir(&root)?;fs::create_dir(&state)?;let root=root.canonicalize()?;
+ let store=Store::Local(root.clone());let scope=[31;32];let owner=[32;32];
+ let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ let cap=ScopedOwnedRecycleCapabilities{scope,operations:RecycleOperations::all(RecycleOpEvidence::Qualified)};
+ let status=recycle_status_for_strategy(false,scope,RecycleAdvertisement{native_presence:NativeRecyclePresence::Present,
+  operations:RecycleOperations::all(RecycleOpEvidence::Advertised)},None,Some(cap),RecycleStrategy::MoveToOwnedTrash,
+  Some(true),RecycleViewOrigin::ManagedScopedInventory);
+ let (root_id,absence)=observe_fresh_trash_root(&store)?.context("fresh trash root")?;
+ let nonce="abcdef0123456789abcdef0123456789";
+ journal.reserve_trash_root(&root_id,nonce,absence,&cap)?;
+ let t=journal.arm_trash_root_create(&root_id,nonce,absence)?;
+ let(proof,create)=create_fresh_trash_root(&store,&t)?;
+ journal.verify_created_trash_root(t,&proof,absence,create)?;
+ let auth=journal.require_owned_trash_root(&proof)?;
+ let transport=LocalOwnedTrashTransport::open(&store,&journal,&auth)?;
+ let route=journal.bind_owned_trash_route(&proof,&cap,&status)?;
+ let op="1234567890abcdef1234567890abcdef";
+ for relative in [op.to_owned(),format!("{op}/current")]{
+  let(parent,abs)=transport.observe_fresh_directory(&journal,&relative)?.context("fresh group child")?;
+  journal.reserve_trash_directory(&proof,&relative,&parent,abs)?;
+  let t=journal.arm_trash_directory_create(&proof,&relative,&parent)?;
+  let(id,created)=transport.create_owned_directory(&journal,&t)?;
+  journal.verify_created_trash_directory(&proof,t,&id,created)?;
+ }
+ let history_absence=observe_fresh_root(&store)?.context("actual history absent")?;
+ assert_eq!(history_absence,root_id);
+ let group_auth=journal.bind_group_no_owned_history(&root_id,observation_digest(("fixture-history-absence",&root_id))?)?;
+ let qualification=QualifiedHistoryGroup::measured(HistoryGroupObservation{scope,exact_member_id_version:true,no_payload_copy:true,
+  native_recycle_no_clobber:true,native_restore_no_clobber:true,permanent_delete_exact:true,exact_readbacks_and_negative_guards:true})?;
+ fs::write(root.join("original.bin"),b"synthetic content")?;
+ let f=open_observe(&root.join("original.bin"))?;let old=receipt(&f,"original.bin")?;drop(f);
+ let(seq,versions)=journal.group_archive_metadata_census(&group_auth)?;
+ let history_inventory=HistoryInventory::from_complete_observation(scope,owner,seq,versions,true)?;
+ let current=CurrentFileVersion{
+  logical_id:[33;32],relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
+ let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
+  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
+ // Separate synthetic local source namespace, not the remote Store's path.
+ let local=d.path().join("local");fs::create_dir(&local)?;
+ let local_absence=||->Result<[u8;32]>{
+  ensure!(absent(&local.join("original.bin"))?,"fixture local path is present");
+  observation_digest(("fixture-owned-local-absence",crate::model::ordinary_directory_full_identity(&local)?,"original.bin"))
+ };
+ let live_predecessor=||->Result<[u8;32]>{
+  let file=open_observe(&root.join("original.bin"))?;let fresh=receipt(&file,"original.bin")?;
+  ensure!(fresh==old,"fixture remote predecessor changed");
+  observation_digest(("fixture-remote-live",&fresh))
+ };
+ let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ assert_eq!(delay.observe_missing(&pending,1000,4,local_absence()?)?,DelayObservation::Waiting{due_ms:5000});
+ assert!(delay.arm_due(&pending,4999,4,local_absence()?,live_predecessor()?).is_err());
+ assert!(root.join("original.bin").exists());
+ let ticket=delay.arm_due(&pending,5000,4,local_absence()?,live_predecessor()?)?;
+ let adapter=LocalOwnedRecycleAdapter::open(&store,&journal,&auth,None)?;
+ let hstatus=history_status(HistoryFamily::CloudSync,ProviderHistory::Unsupported,NativeMoveAvailability::Unsupported,scope,None,false,None,false);
+ let (plan,group_proof)=recycle_current_group(&mut journal,&adapter,&group_auth,&history_inventory,&hstatus,&status,Some(&route),None,
+  &qualification,ticket,op,current,||Ok(5001),3600)?;
+ assert_ne!(group_proof,[0;32]);
+ assert_eq!(journal.delayed_group_completion_proof(op)?,group_proof);
+ assert_eq!(delay.observe_missing(&pending,5002,4,local_absence()?)?,DelayObservation::AlreadyConfirmed);
+ assert!(delay.due_paths(5003,4,16)?.is_empty());
+ assert!(absent(&root.join("original.bin"))?);
+ fs::write(root.join("original.bin"),b"foreign new content")?;
+ let inventory=adapter.census(&journal)?;
+ let record=inventory.select_group(op)?.clone();
+ assert_eq!(inventory.records().len(),1);
+ let original_target=plan.restore_plan(GroupRestoreChoice::Original)?;
+ assert!(adapter.restore_preflight(&journal,&record,&original_target).is_err());
+ let target=plan.restore_plan(GroupRestoreChoice::Alternate{relative:"restored.bin".into(),explicit_user_choice:true})?;
+ assert!(absent(&root.join("restored.bin"))?);
+ let preflight=adapter.restore_preflight(&journal,&record,&target)?;
+ assert_eq!(adapter.restore_preflight(&journal,&record,&target)?,preflight);
+ fs::write(root.join("restored.bin"),b"intervening target")?;
+ assert!(adapter.restore_preflight(&journal,&record,&target).is_err());
+ fs::remove_file(root.join("restored.bin"))?;
+ let preflight=adapter.restore_preflight(&journal,&record,&target)?;
+ let inventory_digest=inventory.purge_preview(&RecyclePurgeSelection::All)?.digest;
+ let restored=restore_group(&mut journal,&adapter,&qualification,op,&inventory_digest,preflight,
+  target.choice.clone(),||Ok(5004),3600)?;
+ assert_eq!(restored.action,HistoryGroupAction::Restore);
+ assert_eq!(restored.member_count,plan.members.len());
+ assert_eq!(restored.group_op,op);
+ assert_ne!(restored.proof,[0;32]);
+ let f=open_observe(&root.join("restored.bin"))?;
+ assert_eq!(direct_local_file_id(&f)?,old.object_id);drop(f);
+ assert_eq!(fs::read(root.join("restored.bin"))?,b"synthetic content");
+ assert_eq!(fs::read(root.join("original.bin"))?,b"foreign new content");
+ assert!(absent(&root.join(".cloudsync-history"))?);
+ assert!(adapter.census(&journal)?.records().is_empty());
+ fs::write(root.join(".cloudsync-trash").join(op).join("current").join("foreign.bin"),b"unregistered bytes")?;
+ assert!(adapter.census(&journal).is_err());
+ Ok(())
+}
+
+#[cfg(test)]
+#[test]
 fn common_native_permanent_leaf_stale_refuses_unrelated_survives()->Result<()>{
  let d=tempfile::tempdir()?;let root=d.path().canonicalize()?;
  fs::write(root.join("owned.bin"),b"owned synthetic bytes")?;
@@ -428,5 +922,53 @@ fn common_native_permanent_leaf_stale_refuses_unrelated_survives()->Result<()>{
  assert_eq!(delete_exact_leaf(&root,"owned.bin",&parent,&expected.object_id,&expected.object_version,expected.stored_bytes)?,expected);
  assert!(absent(&root.join("owned.bin"))?);
  assert_eq!(fs::read(root.join("foreign.bin"))?,b"foreign");
+ Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Result<()>{
+ use cloudsync_base::remote_history::{HistoryInventory,CurrentFileVersion,HistoryGroupObservation};
+ use cloudsync_base::remote_recycle::{RecycleOperations,RecycleOpEvidence,NativeRecyclePresence,RecycleAdvertisement,
+  RecycleStrategy,RecycleViewOrigin,recycle_status_for_strategy};
+ use crate::remote_delete_delay::{RemoteDeleteDelay,PendingDeleteIntent,DelayObservation};
+ use crate::remote_history_journal::recycle_flow::permanently_delete_current_group;
+ let d=tempfile::tempdir()?;let root=d.path().join("remote");let state=d.path().join("state");let local=d.path().join("local");
+ fs::create_dir(&root)?;fs::create_dir(&state)?;fs::create_dir(&local)?;
+ let root=root.canonicalize()?;let store=Store::Local(root.clone());let scope=[41;32];let owner=[42;32];
+ let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ let root_id=observe_fresh_root(&store)?.context("actual history root absent")?;
+ let authority=journal.bind_group_no_owned_history(&root_id,observation_digest(("fixture-absent-history",&root_id))?)?;
+ let adapter=LocalPermanentGroupAdapter::open(&store,&journal,&authority)?;
+ let qualification=QualifiedHistoryGroup::measured(HistoryGroupObservation{scope,exact_member_id_version:true,no_payload_copy:true,
+  native_recycle_no_clobber:false,native_restore_no_clobber:false,permanent_delete_exact:true,exact_readbacks_and_negative_guards:true})?;
+ // Synthetic advertised absence for this fixture only. Product does not
+ // infer native recycle presence/absence from the local backend name.
+ let status=recycle_status_for_strategy(false,scope,RecycleAdvertisement{native_presence:NativeRecyclePresence::Absent,
+  operations:RecycleOperations::all(RecycleOpEvidence::Unsupported)},None,None,RecycleStrategy::ProviderDefault,
+  Some(false),RecycleViewOrigin::Unavailable);
+ fs::write(root.join("owned.bin"),b"synthetic owned bytes")?;fs::write(root.join("foreign.bin"),b"foreign bytes")?;
+ let f=open_observe(&root.join("owned.bin"))?;let before=receipt(&f,"owned.bin")?;drop(f);
+ let current=CurrentFileVersion{logical_id:[43;32],relative:"owned.bin".into(),object_id:before.object_id.clone(),
+  object_version:before.object_version.clone(),stored_bytes:before.stored_bytes};
+ let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
+  expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-baseline",&current))?};
+ let local_absence=||->Result<[u8;32]>{
+  ensure!(absent(&local.join("owned.bin"))?,"fixture local file present");
+  observation_digest(("fixture-local-absence",crate::model::ordinary_directory_full_identity(&local)?,"owned.bin"))
+ };
+ let mut delay=RemoteDeleteDelay::open(cloudsync_workspace_state::open(&state)?,scope,owner)?;
+ assert_eq!(delay.observe_missing(&pending,1000,4,local_absence()?)?,DelayObservation::Waiting{due_ms:5000});
+ let f=open_observe(&root.join("owned.bin"))?;let live=receipt(&f,"owned.bin")?;drop(f);assert_eq!(live,before);
+ let ticket=delay.arm_due(&pending,5000,4,local_absence()?,observation_digest(("fixture-remote-live",&live))?)?;
+ let(seq,versions)=journal.group_archive_metadata_census(&authority)?;
+ let inventory=HistoryInventory::from_complete_observation(scope,owner,seq,versions,true)?;
+ let op="42424242424242424242424242424242";
+ let(plan,proof)=permanently_delete_current_group(&mut journal,&adapter,&authority,&inventory,&status,&qualification,ticket,op,current,||Ok(5001),3600)?;
+ assert_eq!(plan.members.len(),1);assert_ne!(proof,[0;32]);
+ assert_eq!(journal.delayed_group_completion_proof(op)?,proof);
+ assert!(absent(&root.join("owned.bin"))?);assert_eq!(fs::read(root.join("foreign.bin"))?,b"foreign bytes");
+ assert!(absent(&root.join(".cloudsync-trash"))?);assert!(absent(&root.join(".cloudsync-history"))?);
+ assert!(delay.due_paths(5002,4,16)?.is_empty());
  Ok(())
 }
