@@ -48,10 +48,11 @@ impl LocalIngress{
   let mut active=ACTIVE.lock().unwrap_or_else(|e|e.into_inner());
   ensure!(!active.contains_key(&registration_key),"ingress stage name collision");
   let stage=match security::open_move_io(&path,true){Ok(s)=>s,Err(e)=>{drop(active);drop(parents);let _=journal.cancel_uncreated(&op,&stage_rel);return Err(e)}};
-  let native_id=match crate::remote_store::direct_local_file_id(&stage){Ok(id)=>id,Err(e)=>{let _=security::delete_locked(&stage);return Err(e)}};
+  let receipt=match journal.capture_created(&stage_rel,&path,&stage,&parents){Ok(r)=>r,Err(e)=>{let _=security::delete_locked(&stage);return Err(e)}};
+  let native_id=receipt.native().to_owned();
   active.insert(registration_key.clone(),native_id.clone());drop(active);drop(parents);
   let registration=ActiveRegistration(registration_key);
-  if let Err(e)=journal.created(&op,&native_id){
+  if let Err(e)=journal.created(&op,&receipt){
    // No successful native publication has been dispatched. Cleanup solely
    // the actual held stage; uncertain metadata keeps its existing row.
    let _=security::delete_locked(&stage);drop(stage);drop(registration);return Err(e)

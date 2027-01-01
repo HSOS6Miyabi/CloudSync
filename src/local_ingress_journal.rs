@@ -6,6 +6,8 @@ use std::{fs::File,path::{Path,PathBuf},sync::{Arc,Mutex}};
 use crate::managed_local_security as security;
 const RESERVED:i64=0;const CREATED:i64=1;const SEALED:i64=2;const ARMED:i64=3;const COMMITTED:i64=4;const ABANDONED:i64=5;const CLEANUP_ARMED:i64=6;
 pub(crate) struct RawJournal{conn:Mutex<Connection>,scope:String,root:PathBuf,root_id:String}
+pub(crate) struct CreatedReceipt{stage_relative:String,native:String,root_full:String,parent_full:String,acl:String}
+impl CreatedReceipt{pub(crate) fn native(&self)->&str{&self.native}}
 struct Row{op:String,root_id:String,parent_id:String,target:String,stage:String,phase:i64,native:Option<String>,len:Option<u64>,b3:Option<String>}
 fn present(path:&Path)->Result<bool>{match path.symlink_metadata(){Ok(_)=>Ok(true),Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(false),Err(e)=>Err(e.into())}}
 fn same_native(f:&File,id:&str)->Result<bool>{Ok(crate::remote_store::direct_local_file_id(f)?==id)}
@@ -20,6 +22,11 @@ impl RawJournal{
   cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress",1,|tx|{
    tx.execute_batch("CREATE TABLE local_ingress_intent(op TEXT PRIMARY KEY,scope TEXT NOT NULL,root_id TEXT NOT NULL,parent_id TEXT NOT NULL,target TEXT NOT NULL,target_guard TEXT NOT NULL,stage TEXT NOT NULL,stage_guard TEXT NOT NULL,native TEXT,len INTEGER,b3 TEXT,phase INTEGER NOT NULL CHECK(phase BETWEEN 0 AND 6),UNIQUE(scope,stage)); CREATE UNIQUE INDEX local_ingress_active_target ON local_ingress_intent(scope,target_guard) WHERE phase NOT IN (4,5);")?;Ok(())
   })?;ensure!(conn.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='local_ingress_intent'",[],|r|r.get::<_,i64>(0))?==1,"raw ingress schema incomplete");
+  // Never infer a new ownership receipt for a legacy pending stage. The
+  // additive component is in the same authority and retains those rows as HOLD.
+  cloudsync_workspace_state::ensure_schema(&mut conn,"serve_raw_ingress_owner",1,|tx|{
+   tx.execute_batch("CREATE TABLE local_ingress_owned_receipt(op TEXT PRIMARY KEY,scope TEXT NOT NULL,native TEXT NOT NULL,root_full TEXT NOT NULL,parent_full TEXT NOT NULL,acl TEXT NOT NULL); CREATE INDEX local_ingress_pending_scope ON local_ingress_intent(scope,op) WHERE phase NOT IN(4,5);")?;Ok(())
+  })?;
   let journal=Arc::new(Self{conn:Mutex::new(conn),scope:scope.into(),root,root_id});
   journal.recover()?;Ok(journal)
  }
@@ -30,7 +37,33 @@ impl RawJournal{
   let op=crate::model::new_id();let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
   tx.execute("INSERT INTO local_ingress_intent VALUES(?1,?2,?3,?4,?5,?6,?7,?8,NULL,NULL,NULL,0)",params![op,self.scope,self.root_id,parent_id,target,target.to_lowercase(),stage,stage.to_lowercase()])?;tx.commit()?;Ok(op)
  }
- pub(crate) fn created(&self,op:&str,native:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET native=?3,phase=1 WHERE op=?1 AND scope=?2 AND phase=0",params![op,self.scope,native])}
+ /// Called only with the original CREATE_NEW handle and the already-held
+ /// actual ancestor chain, before any body I/O. No path reopening or guessing.
+ pub(crate) fn capture_created(&self,stage_relative:&str,path:&Path,stage:&File,parents:&[File])->Result<CreatedReceipt>{
+  ensure!(path.starts_with(&self.root)&&path!=self.root&&crate::remote_store::local_path(&self.root,stage_relative)?==path,"stage outside owned ingress root or differs from reserved locator");
+  security::locked_path_matches(stage,path)?;
+  let(root_full,parent_full)=self.held_directory_ids(path,parents)?;
+  let native=crate::remote_store::direct_local_file_id(stage)?;
+  let acl=security::acl_fingerprint_handle(stage)?;
+  Ok(CreatedReceipt{stage_relative:stage_relative.to_owned(),native,root_full,parent_full,acl})
+ }
+ fn held_directory_ids(&self,path:&Path,parents:&[File])->Result<(String,String)>{
+  ensure!(path.starts_with(&self.root)&&path!=self.root&&parents.len()==path.parent().context("ingress parent")?.ancestors().count(),"ingress ancestor chain differs");
+  let root_index=self.root.ancestors().count().checked_sub(1).context("ingress root chain")?;
+  let root=parents.get(root_index).context("ingress held root")?;
+  ensure!(crate::model::ordinary_handle_identity(root,true)?==self.root_id,"ingress held root differs");
+  Ok((crate::model::ordinary_directory_full_identity_handle(root)?,crate::model::ordinary_directory_full_identity_handle(parents.last().context("ingress held parent")?)?))
+ }
+ pub(crate) fn created(&self,op:&str,receipt:&CreatedReceipt)->Result<()>{
+  let mut c=self.conn.lock().unwrap_or_else(|e|e.into_inner());let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  ensure!(tx.execute("UPDATE local_ingress_intent SET native=?3,phase=1 WHERE op=?1 AND scope=?2 AND phase=0 AND stage=?4 AND root_id=?5",params![op,self.scope,receipt.native,receipt.stage_relative,self.root_id])?==1,"raw ingress create receipt mismatch");
+  tx.execute("INSERT INTO local_ingress_owned_receipt VALUES(?1,?2,?3,?4,?5,?6)",params![op,self.scope,receipt.native,receipt.root_full,receipt.parent_full,receipt.acl])?;tx.commit()?;Ok(())
+ }
+ fn owned_receipt(&self,op:&str,native:&str,stage_relative:&str)->Result<CreatedReceipt>{
+  let c=self.conn.lock().unwrap_or_else(|e|e.into_inner());
+  c.query_row("SELECT native,root_full,parent_full,acl FROM local_ingress_owned_receipt WHERE op=?1 AND scope=?2 AND native=?3",params![op,self.scope,native],|r|Ok(CreatedReceipt{stage_relative:stage_relative.to_owned(),native:r.get(0)?,root_full:r.get(1)?,parent_full:r.get(2)?,acl:r.get(3)?})).optional()?.context("no exact durable ingress ownership receipt; preserve legacy or unknown stage")
+ }
+
  pub(crate) fn seal(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET len=?4,b3=?5,phase=2 WHERE op=?1 AND scope=?2 AND phase=1 AND native=?3",params![op,self.scope,native,len,b3])}
  pub(crate) fn arm(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=3 WHERE op=?1 AND scope=?2 AND phase=2 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
  pub(crate) fn commit(&self,op:&str,native:&str,len:u64,b3:&str)->Result<()>{self.cas("UPDATE local_ingress_intent SET phase=4 WHERE op=?1 AND scope=?2 AND phase=3 AND native=?3 AND len=?4 AND b3=?5",params![op,self.scope,native,len,b3])}
@@ -64,15 +97,22 @@ impl RawJournal{
    let source=cloudsync_transfer_io::source::StableSource::open(&target)?;let reader=source.open_reader()?;ensure!(same_native(&reader,native)?,"raw ingress final is a different native instance");
    let expected=cloudsync_transfer_io::source::ContentDigest::new(len,blake3::Hash::from_hex(b3)?);source.verify_no_body_content(expected)?;ensure!(!present(&stage)?,"raw ingress stage reappeared");return self.commit(&row.op,native,len,b3)
   }
-  if row.phase==CLEANUP_ARMED&&!present(&stage)?{return self.cleanup_done(&row.op,native)}
+  let ownership=self.owned_receipt(&row.op,native,&row.stage)?;
+  if row.phase==CLEANUP_ARMED&&!present(&stage)?{
+   let(_,parents)=crate::remote_store::direct_local_path_lease(&self.root,&row.stage)?.context("raw ingress cleanup parent missing")?;
+   let(root_full,parent_full)=self.held_directory_ids(&stage,&parents)?;
+   ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&!present(&stage)?,"raw ingress cleanup absence generation unknown");
+   drop(parents);return self.cleanup_done(&row.op,native)
+  }
   ensure!(matches!(row.phase,CREATED|SEALED|CLEANUP_ARMED)&&present(&stage)?,"raw ingress candidate missing or unqualified");
   // Open only the exact unpublished stage, not user destination/source. An
   // already-live writer/other instance refuses this owned stage handle.
-  let mut owned=security::open_move_locked(&stage,false)?;ensure!(same_native(&owned,native)?,"raw ingress stage replaced; do not delete");security::locked_path_matches(&owned,&stage)?;
+  let mut owned=security::open_move_locked(&stage,false)?;ensure!(same_native(&owned,native)?&&security::acl_fingerprint_handle(&owned)?==ownership.acl,"raw ingress stage identity or ACL differs; do not delete");security::locked_path_matches(&owned,&stage)?;
   if let(Some(len),Some(b3))=(row.len,row.b3.as_deref()){let actual=crate::ordinary_file::copy_checked(&mut owned,&mut std::io::sink(),len)?;ensure!(actual.digest==b3,"raw ingress sealed candidate differs");}
+  {let(_,parents)=crate::remote_store::direct_local_path_lease(&self.root,&row.stage)?.context("raw ingress cleanup parent missing")?;let(root_full,parent_full)=self.held_directory_ids(&stage,&parents)?;ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full,"raw ingress cleanup ownership scope differs");security::locked_path_matches(&owned,&stage)?;}
   self.arm_cleanup_known_unpublished(&row.op,native,false)?;
   let(_,parents)=crate::remote_store::direct_local_path_lease(&self.root,&row.stage)?.context("raw ingress cleanup parent missing")?;
-  ensure!(crate::model::ordinary_handle_identity(parents.last().context("raw ingress cleanup parent")?,true)?==row.parent_id&&same_native(&owned,native)?,"raw ingress cleanup generation changed");security::locked_path_matches(&owned,&stage)?;
+  let(root_full,parent_full)=self.held_directory_ids(&stage,&parents)?;ensure!(root_full==ownership.root_full&&parent_full==ownership.parent_full&&crate::model::ordinary_handle_identity(parents.last().context("raw ingress cleanup parent")?,true)?==row.parent_id&&same_native(&owned,native)?&&security::acl_fingerprint_handle(&owned)?==ownership.acl,"raw ingress cleanup generation changed");security::locked_path_matches(&owned,&stage)?;
   security::delete_locked(&owned)?;drop(owned);drop(parents);ensure!(!present(&stage)?,"raw ingress cleanup result unknown");self.cleanup_done(&row.op,native)
  }
 }
@@ -82,25 +122,46 @@ fn open_attributes(path:&Path)->Result<File>{use std::os::windows::fs::OpenOptio
 #[cfg(test)] mod tests{
  use super::*;use std::io::Write;
  fn setup()->Result<(tempfile::TempDir,PathBuf,PathBuf,String)>{let d=tempfile::tempdir()?;let root=d.path().join("data");let state=d.path().join("metadata");std::fs::create_dir(&root)?;std::fs::create_dir(&state)?;let scope=blake3::hash(b"synthetic raw ingress authority").to_hex().to_string();Ok((d,root,state,scope))}
+ fn record_created(j:&RawJournal,op:&str,f:&File)->Result<()>{let(path,parents)=crate::remote_store::direct_local_path_lease(&j.root,"stage")?.context("fixture stage parent")?;let receipt=j.capture_created("stage",&path,f,&parents)?;drop(parents);j.created(op,&receipt)}
  fn phase(j:&RawJournal,op:&str)->Result<i64>{Ok(j.conn.lock().unwrap().query_row("SELECT phase FROM local_ingress_intent WHERE op=?1",[op],|r|r.get(0))?)}
  #[test]fn real_restart_only_exact_unpublished_native_cleanup()->Result<()>{
   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
-  let op=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;j.created(&op,&native)?;f.writer().write_all(b"partial")?;f.sync_all()?;assert!(j.owns_exact_pending("stage")?);drop(f);drop(j);
+  let op=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;record_created(&j,&op,&f)?;f.writer().write_all(b"partial")?;f.sync_all()?;assert!(j.owns_exact_pending("stage")?);drop(f);drop(j);
   std::fs::write(root.join("target"),b"unrelated target")?;let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,ABANDONED);assert!(!root.join("stage").exists());assert_eq!(std::fs::read(root.join("target"))?,b"unrelated target");Ok(())
  }
  #[test]fn real_restart_armed_final_native_readback_reconciles_without_retry()->Result<()>{
   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;let op=j.reserve(&root,"target","stage",&parent)?;
-  let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;j.created(&op,&native)?;f.writer().write_all(b"owned body")?;f.sync_all()?;let h=blake3::hash(b"owned body").to_hex().to_string();j.seal(&op,&native,10,&h)?;j.arm(&op,&native,10,&h)?;security::rename_locked(&f,&root.join("target"))?;drop(f);drop(j);
+  let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;record_created(&j,&op,&f)?;f.writer().write_all(b"owned body")?;f.sync_all()?;let h=blake3::hash(b"owned body").to_hex().to_string();j.seal(&op,&native,10,&h)?;j.arm(&op,&native,10,&h)?;security::rename_locked(&f,&root.join("target"))?;drop(f);drop(j);
   let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,COMMITTED);assert!(!root.join("stage").exists());assert_eq!(crate::remote_store::direct_local_file_id(&File::open(root.join("target"))?)?,native);assert_eq!(std::fs::read(root.join("target"))?,b"owned body");Ok(())
  }
  #[test]fn real_restart_foreign_same_bytes_and_unknown_stage_not_hidden_or_deleted()->Result<()>{
   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
-  let op=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;j.created(&op,&native)?;f.writer().write_all(b"same bytes")?;f.sync_all()?;let h=blake3::hash(b"same bytes").to_hex().to_string();j.seal(&op,&native,10,&h)?;drop(f);drop(j);
+  let op=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;record_created(&j,&op,&f)?;f.writer().write_all(b"same bytes")?;f.sync_all()?;let h=blake3::hash(b"same bytes").to_hex().to_string();j.seal(&op,&native,10,&h)?;drop(f);drop(j);
   std::fs::rename(root.join("stage"),root.join("original"))?;std::fs::write(root.join("stage"),b"same bytes")?;let j=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&j,&op)?,SEALED);assert!(!j.owns_exact_pending("stage")?);assert_ne!(crate::remote_store::direct_local_file_id(&File::open(root.join("stage"))?)?,native);assert_eq!(std::fs::read(root.join("stage"))?,b"same bytes");assert_eq!(std::fs::read(root.join("original"))?,b"same bytes");Ok(())
  }
  #[test]fn real_parallel_startup_does_not_cancel_uncreated_reserve()->Result<()>{
   let(_d,root,state,scope)=setup()?;let owner=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
   let op=owner.reserve(&root,"target","stage",&parent)?;let other=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&other,&op)?,RESERVED);assert!(!root.join("stage").exists());
-  let f=security::open_move_io(&root.join("stage"),true)?;let id=crate::remote_store::direct_local_file_id(&f)?;owner.created(&op,&id)?;assert_eq!(phase(&other,&op)?,CREATED);assert!(other.owns_exact_pending("stage")?);drop(f);Ok(())
+  let f=security::open_move_io(&root.join("stage"),true)?;let id=crate::remote_store::direct_local_file_id(&f)?;record_created(&owner,&op,&f)?;assert_eq!(phase(&other,&op)?,CREATED);assert!(other.owns_exact_pending("stage")?);drop(f);Ok(())
  }
+ #[test]fn real_owned_ingress_recovery_retains_active_armed_and_legacy_stages()->Result<()>{
+  for kind in ["active","armed","legacy","acl_changed","parent_changed"]{
+   let(_d,root,state,scope)=setup()?;let j=RawJournal::open(&state,&root,"",&scope)?;let parent=security::identity(&root,true)?;
+   let op=j.reserve(&root,"target","stage",&parent)?;let f=security::open_move_io(&root.join("stage"),true)?;let native=crate::remote_store::direct_local_file_id(&f)?;record_created(&j,&op,&f)?;f.writer().write_all(b"owned body")?;f.sync_all()?;
+   if kind=="active"{
+    let other=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&other,&op)?,CREATED);assert_eq!(crate::remote_store::direct_local_file_id(&f)?,native);drop(other);drop(f);drop(j);
+    let recovered=RawJournal::open(&state,&root,"",&scope)?;assert_eq!(phase(&recovered,&op)?,ABANDONED);assert!(!root.join("stage").exists());continue
+   }
+   if kind=="armed"{let h=blake3::hash(b"owned body").to_hex().to_string();j.seal(&op,&native,10,&h)?;j.arm(&op,&native,10,&h)?;}
+   // Synthetic persisted evidence mismatch, not a mutation of any actual user ACL.
+   if kind=="legacy"{j.conn.lock().unwrap().execute("DELETE FROM local_ingress_owned_receipt WHERE op=?1",[&op])?;}
+   if kind=="acl_changed"{j.conn.lock().unwrap().execute("UPDATE local_ingress_owned_receipt SET acl=?2 WHERE op=?1",params![op,blake3::hash(b"foreign acl").to_hex().to_string()])?;}
+   if kind=="parent_changed"{j.conn.lock().unwrap().execute("UPDATE local_ingress_owned_receipt SET parent_full=?2 WHERE op=?1",params![op,"0000000000000001:00000000000000000000000000000001"])?;}
+   drop(f);drop(j);let recovered=RawJournal::open(&state,&root,"",&scope)?;
+   assert_eq!(phase(&recovered,&op)?,if kind=="armed"{ARMED}else{CREATED},"{kind}");
+   assert_eq!(crate::remote_store::direct_local_file_id(&File::open(root.join("stage"))?)?,native);
+   assert_eq!(std::fs::read(root.join("stage"))?,b"owned body");assert!(!root.join("target").exists());
+  }Ok(())
+ }
+
 }
