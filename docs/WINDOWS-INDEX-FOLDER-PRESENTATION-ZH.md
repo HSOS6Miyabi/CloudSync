@@ -25,6 +25,9 @@
 - 用户纠正后的V14真实PS5.1生成：紫白247 ICO SHA714336358AF3EBE9715681F4151955BB4E0551D38F262915491DB3F515C26353；蓝白248 SHA059AF7E3A52CAC9CD522CE650435669C5FE2C99228EB2FB103B14133983E3EE3；两组各10原生尺寸16/20/24/28/32/40/48/64/128/256，所有横向alpha边界精确、外部半透明白halo0。独立CMake x64 resource-only实际PE逐帧读回两组与ICO精确匹配，旧V12 77组完整保留；不是完整Desktop产品运行验收。真实资源248选择fixture返回 `,-248`、缺248的旧V13返回 `,0`。
 - R6（合并上游前）实际产品测试6/6自然0：完整Workspace owner/只读不写、foreign保留、DirectS3严格两项、CFAPI真实注册排除后重开、EX实际239属性出现/解除/保留独立冲突0x281。CFAPI使用V13仅证明247资源有效与行为，不证明最终V14颜色的正式产品PE。
 
+- 最终V14完整产品 x64 CMake Release 自然0：CloudSyncDesktop.exe 10718208B SHA63C0D20B4ED13ABF102987EA478104B800755546251BCCFDDDA2B4D72363189E；真实PE资源逐帧读回原V12全部77组无任何变化、247/248两组各10帧字节精确匹配已验ICO，验收报告 SHAAC253C7B989DD58426CD4628DCACCAB3D637CB68C503424C47F54C8C835E68B3/133186。旧V12/V13实物保留。
+- 针对最终V14产品PE，真实独立Shell COM：新内部目录H/S attrs0x16、INI0x26，zh-CN/en-US线程均显示指定中文、IExtractIconW位置精确为 V14 Desktop,-247、两尺寸HICON成功。仅合成目录，无安装或真实用户路径变更。
+- R7合并后实际产品native+shell_lifetime测试exe SHAD0133FB50037ADE3B5E91D2B814734563482F3762C5EB3E600E9A2BC868AAFA0：同一合成测试父进程+两子进程自然0，旧V13安装伴随资源的既有普通根 WinRT ById/ByFolder 实际保持旧模块,0；V14新注册根 WinRT ById/ByFolder 真实读取新模块,-248、两尺寸HICON解码成功；旧根重连不强迁，所有普通同步根H/S clear且无desktop.ini，两根真实注销且Registry/CFAPI/ById/ByFolder均确认absence。实际回执 SHA D9CC8CC70A5D8D4B3E4C8B20B735C6B6193F352703C60CB96514629BFE544BF5。R7独立EX239亦自然0：真实Busy、239出现、释放后239消失且独立冲突flags0x281保留。未运行真实用户workspace。
 以下为被用户否决的V13蓝文件夹紫云历史验收，仅供工程变更追溯，不是最终设计。
 
 - 真实 Windows PowerShell 5.1 构建资产：ICO SHA B41E1988A00FE5C6F2565F44AB6EB010003E3815811B96BB85174E58D4EB02FB，10帧16/20/24/28/32/40/48/64/128/256。全部alpha横向0..size-1、自然folder纵向比例、白半透明halo=0、角透明。生产生成器预览 SHA 2AF3556CD2E981A3DAF08917E5F5066FB27320015D424C6FA9F5C95102BAF910。
