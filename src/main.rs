@@ -209,7 +209,7 @@ enum Command{
     ManagedLocal{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedLocalCommand},
     /// Explicit internal split catalog V3 (new private profile only; first selected file, no legacy migration).
     #[cfg(windows)]
-    ManagedSplitV3{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedSplitV3Command},
+    ManagedSplitV3{#[arg(long)]root:PathBuf,#[arg(long)]state:PathBuf,#[arg(long)]storage:PathBuf,#[command(subcommand)]command:ManagedSplitV3Command},
     /// Explicit first two-file Data Pack in a new private isolated Local repository.
     #[cfg(windows)]
     ManagedPackedData{#[arg(long)]state:PathBuf,#[command(subcommand)]command:ManagedPackedDataCommand},
@@ -1115,6 +1115,10 @@ fn preflight_managed_workspace(a:&Args)->Result<Option<cloudsync::managed_local_
                 _=>None,
             };(root,state,storage,c)
         },
+        Command::ManagedSplitV3{root,state,storage,command}=>{
+            let c=match command{ManagedSplitV3Command::Init{workspace,repository,..}=>Some((workspace,repository,true,false)),_=>None};
+            (root,state,storage,c)
+        },
         _=>return Ok(None),
     };
     ensure!(!a.transition_cloud_mode,"Managed local has no CF online-only mode transition");
@@ -1201,7 +1205,7 @@ fn run()->Result<()>{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
         }else if {
-            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..})}
+            #[cfg(windows)] {matches!(&a.command,Command::ManagedLocal{..}|Command::ManagedSplitV3{..})}
             #[cfg(not(windows))] {false}
         }{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Managed workspace requires CloudSync family");
@@ -1536,11 +1540,12 @@ fn run()->Result<()>{
         return Ok(())
     }
     #[cfg(windows)]
-    if let Command::ManagedSplitV3{state,command}=&a.command{
+    if let Command::ManagedSplitV3{command,..}=&a.command{
+        let preflight=managed_workspace_route.take().ok_or_else(||anyhow::anyhow!("Managed V3 family route unavailable"))?;
         let out=match command{
-            ManagedSplitV3Command::Init{workspace,repository,select,part_profile,execute}=>cloudsync::local_managed_repository::managed_split_v3_init_with_part(state,workspace,repository,select.clone(),*execute,part_profile.bytes())?,
-            ManagedSplitV3Command::SyncFirst{path,execute}=>cloudsync::local_managed_repository::managed_split_v3_sync_first(state,path,*execute)?,
-            ManagedSplitV3Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_split_v3_read_first(state,path,output,*execute)?,
+            ManagedSplitV3Command::Init{select,part_profile,execute,..}=>cloudsync::local_managed_repository::managed_split_v3_init_registered(preflight,select.clone(),*execute,part_profile.bytes())?,
+            ManagedSplitV3Command::SyncFirst{path,execute}=>cloudsync::local_managed_repository::managed_split_v3_sync_registered(preflight.open_existing()?,path,*execute)?,
+            ManagedSplitV3Command::ReadFirst{path,output,execute}=>cloudsync::local_managed_repository::managed_split_v3_read_registered(preflight.open_existing()?,path,output,*execute)?,
         };
         println!("{}",serde_json::to_string(&out)?);
         ensure!(out["status"]!="held_after_attempt"&&out["status"]!="held_retained_state"&&out["status"]!="held_output_attempt","V3 selected state unresolved; inspect retained state, do not replay");
@@ -2656,7 +2661,7 @@ fn managed_streaming_v4_distinct_cli_requires_execute_and_explicit_profile(){
     assert!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
     assert!(matches!(Args::try_parse_from(["cloudsync","managed-streaming-v4","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,
         Command::ManagedStreamingV4{command:ManagedStreamingV4Command::ReadFirst{execute:true,..},..}));
-    assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,
+    assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,
         Command::ManagedSplitV3{..}));
  }).expect("V4 parser fixture spawn").join().expect("V4 parser fixture assertions");
 }
@@ -2664,16 +2669,16 @@ fn managed_streaming_v4_distinct_cli_requires_execute_and_explicit_profile(){
 #[test]
 fn managed_split_v3_explicit_cli_is_distinct_and_requires_execute(){
  on_cli_stack(||{
- let init=["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
+ let init=["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin"];
  assert!(Args::try_parse_from(init).is_err());let mut exact=init.to_vec();exact.push("--execute");
  assert!(matches!(Args::try_parse_from(exact).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::Init{part_profile:ManagedSplitV3PartProfile::Standard4MiB,execute:true,..},..}));
- assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-8-mib","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::Init{part_profile:ManagedSplitV3PartProfile::Standard8MiB,execute:true,..},..}));
- assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-16-mib","--execute"]).is_err());
- assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin"]).is_err());
- assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::SyncFirst{path,execute:true},..} if path=="fresh.bin"));
+ assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-8-mib","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::Init{part_profile:ManagedSplitV3PartProfile::Standard8MiB,execute:true,..},..}));
+ assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","init","--workspace","workspace","--repository","repo","--select","fresh.bin","--part-profile","standard-16-mib","--execute"]).is_err());
+ assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-first","--path","fresh.bin"]).is_err());
+ assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-first","--path","fresh.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::SyncFirst{path,execute:true},..} if path=="fresh.bin"));
  assert!(Args::try_parse_from(["cloudsync","managed-local","--root","fixture-root","--storage","fixture-storage.json","--state","state","sync-first","--path","fresh.bin","--execute"]).is_err());
- assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
- assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::ReadFirst{path,execute:true,..},..} if path=="fresh.bin"));
+ assert!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-first","--path","fresh.bin","--output","new.bin"]).is_err());
+ assert!(matches!(Args::try_parse_from(["cloudsync","managed-split-v3","--root","fixture-root","--storage","fixture-storage.json","--state","state","read-first","--path","fresh.bin","--output","new.bin","--execute"]).unwrap().command,Command::ManagedSplitV3{command:ManagedSplitV3Command::ReadFirst{path,execute:true,..},..} if path=="fresh.bin"));
  });
 }
 

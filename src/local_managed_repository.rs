@@ -143,13 +143,19 @@ pub fn managed_packed_data_desktop_read(state:&Path,path:&str,output:&Path,gener
  #[cfg(windows)]
  pub fn managed_streaming_v4_ordinary_rearm(state:&Path,expected_generation:u64,terminal:&str,catalog:&str,baseline:&str,source_digest:&str,execute:bool)->Result<serde_json::Value>{streaming_catalog_v4_attachment::session::watch::ordinary::cli_ordinary_rearm(state,expected_generation,terminal,catalog,baseline,source_digest,execute)}
  #[cfg(windows)]
- pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
+ pub fn managed_split_v3_init(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");split_catalog_v3::attachment::selection::session::cli_init(state,workspace,repository,selected,execute)}
  #[cfg(windows)]
- pub fn managed_split_v3_init_with_part(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool,part:u64)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init_with_part(state,workspace,repository,selected,execute,part)}
+ pub fn managed_split_v3_init_with_part(state:&Path,workspace:&Path,repository:&Path,selected:Vec<String>,execute:bool,part:u64)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");split_catalog_v3::attachment::selection::session::cli_init_with_part(state,workspace,repository,selected,execute,part)}
  #[cfg(windows)]
- pub fn managed_split_v3_sync_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_sync_first(state,path,execute)}
+ pub fn managed_split_v3_sync_first(state:&Path,path:&str,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");split_catalog_v3::attachment::selection::session::cli_sync_first(state,path,execute)}
  #[cfg(windows)]
- pub fn managed_split_v3_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cold::cli_read_first(state,path,output,execute)}
+ pub fn managed_split_v3_read_first(state:&Path,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{ensure!(cfg!(test),"registered CloudSync family route required");split_catalog_v3::attachment::selection::session::cold::cli_read_first(state,path,output,execute)}
+#[cfg(windows)]
+pub fn managed_split_v3_init_registered(preflight:crate::managed_local_profile::ManagedFamilyPreflight,selected:Vec<String>,execute:bool,part:u64)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_init_registered(preflight,selected,execute,part)}
+#[cfg(windows)]
+pub fn managed_split_v3_sync_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cli_sync_registered(family,path,execute)}
+#[cfg(windows)]
+pub fn managed_split_v3_read_registered(family:crate::managed_local_profile::ManagedFamilyLease,path:&str,output:&Path,execute:bool)->Result<serde_json::Value>{split_catalog_v3::attachment::selection::session::cold::cli_read_registered(family,path,output,execute)}
 const MANIFEST_MAX:usize=16*1024*1024+65536;
 const PACK_MAX:u64=32*1024*1024;
 const RANGE_MAX:u64=9*1024*1024;

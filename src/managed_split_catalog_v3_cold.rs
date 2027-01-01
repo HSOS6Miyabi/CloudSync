@@ -340,11 +340,23 @@ pub(crate) fn cli_read_first(
     output: &Path,
     execute: bool,
 ) -> Result<serde_json::Value> {
+    anyhow::bail!("registered CloudSync family route required")
+}
+pub(crate) fn cli_read_registered(
+    family: crate::managed_local_profile::ManagedFamilyLease,
+    path: &str,
+    output: &Path,
+    execute: bool,
+) -> Result<serde_json::Value> {
     ensure!(execute, "V3 explicit cold read execute required");
-    let state = security::existing_dir(state)?;
+    family.validate_detached_output(output)?;
+    let state = family.existing_layout()?;
+    let family=std::sync::Arc::new(family);
     let master = cli_master()?;
     let p = read_authenticated_bootstrap(&state, &master)?;
+    family.verify_layout_scope(&p.workspace,&p.state,&p.repository)?;
     let authority = ExplicitV3Authority::new(
+        family,
         &p.workspace,
         &p.state,
         &p.repository,

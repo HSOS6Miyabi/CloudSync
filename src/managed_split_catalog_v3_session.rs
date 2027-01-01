@@ -193,6 +193,25 @@ impl<'a, A: Authority> FirstV3Session<'a, A> {
         execute: bool,
         part: u64,
     ) -> Result<Self> {
+        let params=PublicParameters::generate(1)?;
+        let key=CatalogKey::new(master,&params,&binding,repo_id)?;
+        Self::initialize_with_part_prepared(workspace,state,repository,binding,repo_id,master,params,key,selection,authority,opt,execute,part)
+    }
+    pub(in super::super::super::super) fn initialize_with_part_prepared(
+        workspace: &Path,
+        state: &Path,
+        repository: &Path,
+        binding: Binding,
+        repo_id: &str,
+        master: &str,
+        params:PublicParameters,
+        key:CatalogKey,
+        selection: Selection,
+        authority: &'a A,
+        opt: SplitCatalogOptInV3,
+        execute: bool,
+        part: u64,
+    ) -> Result<Self> {
         ensure!(raw_part_supported(part), "unsupported V3 Raw part profile");
         ensure!(
             execute && opt == SplitCatalogOptInV3::FreshInternalRepository && opaque(repo_id),
@@ -208,14 +227,12 @@ impl<'a, A: Authority> FirstV3Session<'a, A> {
             "V3 profile state must be fresh and empty"
         );
         absent(repository)?;
-        let params = PublicParameters::generate(1)?;
         let public = PublicV3 {
             version: 3,
             binding: binding.clone(),
             repo_id: repo_id.to_owned(),
             parameters: params.clone(),
         };
-        let key = CatalogKey::new(master, &params, &binding, repo_id)?;
         let repo = FirstLocalV3::initialize(repository, binding.clone(), repo_id, authority, opt)?;
         workspace_lease.verify()?;
         state_lease.verify()?;
@@ -590,6 +607,7 @@ impl<'a, A: Authority> FirstV3Session<'a, A> {
 // Explicit CLI authority is minted only from a user-provided fresh init scope or
 // an authenticated persisted V3 profile. It grants no legacy/profile adoption.
 struct ExplicitV3Authority {
+    family: std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>,
     workspace: PathBuf,
     state: PathBuf,
     repository: PathBuf,
@@ -604,6 +622,7 @@ struct ExplicitV3Authority {
 }
 impl ExplicitV3Authority {
     fn new(
+        family: std::sync::Arc<crate::managed_local_profile::ManagedFamilyLease>,
         workspace: &Path,
         state: &Path,
         repository: &Path,
@@ -612,12 +631,14 @@ impl ExplicitV3Authority {
         selection: Selection,
         allow_init: bool,
     ) -> Result<Self> {
+        family.verify_layout_scope(workspace,state,repository)?;
         explicit_selection(&selection)?;
         disjoint_paths(&[workspace, state, repository])?;
         let workspace_lease = RootLease::open(workspace)?;
         let state_lease = RootLease::open(state)?;
         no_legacy_workspace(workspace)?;
         Ok(Self {
+            family,
             workspace: workspace.to_owned(),
             state: state.to_owned(),
             repository: repository.to_owned(),
@@ -632,6 +653,7 @@ impl ExplicitV3Authority {
         })
     }
     fn current(&self) -> Result<()> {
+        self.family.verify_layout_scope(&self.workspace,&self.state,&self.repository)?;
         self.workspace_lease.verify()?;
         self.state_lease.verify()?;
         no_legacy_workspace(&self.workspace)?;
@@ -745,18 +767,33 @@ pub(crate) fn cli_init_with_part(
     execute: bool,
     part: u64,
 ) -> Result<serde_json::Value> {
+    anyhow::bail!("registered CloudSync family route required")
+}
+pub(crate) fn cli_init_registered(
+    preflight: crate::managed_local_profile::ManagedFamilyPreflight,
+    selected: Vec<String>,
+    execute: bool,
+    part: u64,
+) -> Result<serde_json::Value> {
     ensure!(execute && raw_part_supported(part), "V3 explicit initialization execute and supported Raw profile required");
     let selection = Selection::Only(selected)
         .checked()
         .map_err(|_| anyhow::anyhow!("invalid explicit V3 selection"))?;
     explicit_selection(&selection)?;
-    let workspace = security::existing_dir(workspace)?;
-    let state = security::existing_dir(state)?;
-    let repository = security::new_path(repository)?;
+    preflight.require_selected_creation()?;
+    let workspace = preflight.root().to_path_buf();
+    let repository = preflight.repository().to_path_buf();
+    no_legacy_workspace(&workspace)?;
     let repo_id = fresh_id()?;
     let binding = Binding::new("managed-local-v3", &repo_id, &repo_id)
         .map_err(|_| anyhow::anyhow!("V3 binding"))?;
+    let master=cli_master()?;
+    let params=PublicParameters::generate(1)?;
+    let key=CatalogKey::new(&master,&params,&binding,&repo_id)?;
+    let family=std::sync::Arc::new(preflight.open()?);
+    let state=family.create_layout()?;
     let authority = ExplicitV3Authority::new(
+        family,
         &workspace,
         &state,
         &repository,
@@ -765,14 +802,14 @@ pub(crate) fn cli_init_with_part(
         selection.clone(),
         true,
     )?;
-    let master = cli_master()?;
-    let session = FirstV3Session::initialize_with_part(
+    let session = FirstV3Session::initialize_with_part_prepared(
         &workspace,
         &state,
         &repository,
         binding,
         &repo_id,
         &master,
+        params, key,
         selection,
         &authority,
         SplitCatalogOptInV3::FreshInternalRepository,
@@ -785,20 +822,26 @@ pub(crate) fn cli_init_with_part(
     )
 }
 pub(crate) fn cli_sync_first(state: &Path, path: &str, execute: bool) -> Result<serde_json::Value> {
+    anyhow::bail!("registered CloudSync family route required")
+}
+pub(crate) fn cli_sync_registered(family: crate::managed_local_profile::ManagedFamilyLease, path: &str, execute: bool) -> Result<serde_json::Value> {
     ensure!(execute, "V3 explicit first selected sync execute required");
     ensure!(
         valid_path(path) && !path.contains('/') && path.is_ascii() && !reserved_v3_path(path),
         "V3 root-level ASCII path required"
     );
-    let state = security::existing_dir(state)?;
+    let state = family.existing_layout()?;
+    let family=std::sync::Arc::new(family);
     let master = cli_master()?;
     let p = read_authenticated_bootstrap(&state, &master)?;
+    family.verify_layout_scope(&p.workspace,&p.state,&p.repository)?;
     // No source open for a path excluded by actual authenticated profile.
     ensure!(
         ManagedScopeGate::checked(Some(p.selection.clone()))?.file(path, false)?,
         "V3 selected source outside authenticated profile"
     );
     let authority = ExplicitV3Authority::new(
+        family,
         &p.workspace,
         &p.state,
         &p.repository,
