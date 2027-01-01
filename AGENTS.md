@@ -47,6 +47,7 @@
 | **新增或改造存储后端**（Rust 核心 + 二进制 IPC + WinUI 3 + 验收清单） | [docs/ADDING_A_STORAGE_BACKEND.md](docs/ADDING_A_STORAGE_BACKEND.md) |
 | **查看 2026-12-30 数据安全与同步死锁审计报告** | [docs/AUDIT-CRITICAL-FIXES-20261230-ZH.md](docs/AUDIT-CRITICAL-FIXES-20261230-ZH.md) |
 | **使用或维护 `cloudsync serve`，扩展 Linux WebUI 同步盘** | [当前 Serve](docs/serve.md) · [Linux 接手范围、接口草案、TODO 与验收](docs/SERVE-LINUX-SYNC-DRIVE-HANDOFF-ZH.md) |
+| **新增测试、选择测试层次、本机运行与 CI 阶段** | [测试分层与 CI](docs/TESTING-ZH.md) |
 | **核查 CI 测试环境前提与流程** | [.github/workflows/ci.yml](.github/workflows/ci.yml)、[tests/hosted-core-temp.ps1](tests/hosted-core-temp.ps1) |
 
 ## 常用速查

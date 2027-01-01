@@ -1,9 +1,7 @@
 name: Nightly checks
-# Too slow for every push. ci.yml calls this file for a signed release, so a
-# release still has to pass all of it.
+# Too slow for every push. ci.yml calls this file in its full tier: every night,
+# on manual runs and for a signed release, which has to pass all of it.
 on:
-  schedule:
-    - cron: '17 18 * * *'
   workflow_dispatch:
   workflow_call:
 concurrency:

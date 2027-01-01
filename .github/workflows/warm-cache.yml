@@ -37,6 +37,10 @@ jobs:
         include:
           - os: ubuntu-latest
             key: check
+          - os: macos-latest
+            key: check
+          - os: windows-11-arm
+            key: check
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:

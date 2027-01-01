@@ -1,13 +1,15 @@
 #requires -Version 7.2
 # Runs the tests listed in gated-fixtures.psd1. Used by every CI job that needs
 # them, so the skip list and the exact runs cannot drift apart.
-#   -Core   all targets, minus the tests that have their own exact run
-#   -Suite  each listed test alone. Required coverage: a renamed, ignored or
-#           filtered-out test fails here instead of passing with zero tests run
+#   -Core   lib (the unit tests), integration (every other target) or all, minus
+#           the tests that have their own exact run
+#   -Suite  the listed tests only, one process each or one for a Batch entry.
+#           Required coverage: a renamed, ignored or filtered-out test fails here
+#           instead of passing with zero tests run
 #   -List   prints the names that -Core skips, or that -Suite runs, and stops
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, ParameterSetName = 'Core')][switch]$Core,
+    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','integration')][string]$Core,
     [Parameter(Mandatory, ParameterSetName = 'Suite')][string]$Suite,
     # The optimized profile and features of the shipping agent, in the directory
     # of its explicit target. Everything else uses the host build, so that one
@@ -26,7 +28,8 @@ if ($hosted -and $IsWindows) { $platforms += 'hosted-windows' }
 
 $table = @((Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'gated-fixtures.psd1')).Suites)
 foreach ($entry in $table) {
-    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or !$entry.Tests) {
+    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or !$entry.Tests -or
+        ($entry.Batch -and ($entry.Runner -or $entry.Ignored -or $entry.NoCapture -or $entry.Evidence))) {
         throw "Malformed fixture suite $($entry.Name)"
     }
 }
@@ -42,7 +45,14 @@ if ($Core) {
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
     $filters = @($skips | ForEach-Object { '--skip'; $_ })
     # One failing binary must not hide the results of the others.
-    & cargo @options --all-targets --no-fail-fast -- @filters
+    $targets = @(switch ($Core) {
+        'all' { '--all-targets' }
+        'lib' { '--lib' }
+        # --benches would select the library again. --test=* is one word because
+        # PowerShell on Unix expands a separate * to file names.
+        'integration' { '--bins', '--examples', '--test=*' }
+    })
+    & cargo @options @targets --no-fail-fast -- @filters
     exit $LASTEXITCODE
 }
 
@@ -91,6 +101,34 @@ function Invoke-ExactTest([hashtable]$Entry, [string]$Test) {
     }
 }
 
+# One process for every name of the entry. Returns the reason for each name that
+# is not proven to have run and passed. Output of a test can separate its name
+# from its result, so the proof is: every name was started, and libtest counted
+# exactly that many passes without a failure or an ignored test.
+function Invoke-TestBatch([hashtable]$Entry) {
+    $names = @($Entry.Tests)
+    $total = $names.Count
+    $output = @(& cargo @options @($Entry.Select) -- --exact --test-threads=1 --color never @names 2>&1 | ForEach-Object { $_.ToString() })
+    $code = $LASTEXITCODE
+    $output | Out-Host
+    $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })
+    $passed = $code -eq 0 -and
+        @($output -cmatch "^running $total tests?$").Count -eq 1 -and
+        @($output -cmatch "^test result: ok\. $total passed; 0 failed; 0 ignored;").Count -eq 1
+    # libtest ends a failed run with the failed names, indented by four spaces.
+    $listed = @($output | ForEach-Object { if ($_ -cmatch '^    (\S+)$') { $Matches[1] } })
+    $reasons = [ordered]@{}
+    foreach ($name in $names) {
+        if ($name -cnotin $started) { $reasons[$name] = 'the test was not executed' }
+        elseif ($name -cin $listed) { $reasons[$name] = 'failed' }
+    }
+    # A crash or an unexpected count names no test. Nothing is proven then.
+    if (!$passed -and !$reasons.Count) {
+        foreach ($name in $names) { $reasons[$name] = "no proof that it passed, cargo exited with $code" }
+    }
+    return $reasons
+}
+
 $count = 0
 $failed = [Collections.Generic.List[string]]::new()
 foreach ($entry in $entries) {
@@ -101,9 +139,10 @@ foreach ($entry in $entries) {
             $saved[$key] = [Environment]::GetEnvironmentVariable($key)
             [Environment]::SetEnvironmentVariable($key, $settings[$key])
         }
+        $batch = if ($entry.Batch) { Invoke-TestBatch $entry }
         foreach ($test in $entry.Tests) {
             $count++
-            $reason = Invoke-ExactTest $entry $test
+            $reason = if ($entry.Batch) { $batch[$test] } else { Invoke-ExactTest $entry $test }
             if ($reason) {
                 # Run the rest as well: one failure must not hide another.
                 $failed.Add("$test ($reason)")

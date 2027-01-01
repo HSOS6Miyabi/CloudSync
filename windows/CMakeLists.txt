@@ -488,3 +488,93 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/od_gd_ui_ux_audit_test.cpp")
     target_compile_features(CloudSyncOdGdUiUxAuditTest PRIVATE cxx_std_20)
     target_compile_options(CloudSyncOdGdUiUxAuditTest PRIVATE /utf-8 /W4 /WX /UNDEBUG)
 endif()
+
+# CTest registration. Build CloudSyncTests_<label>, then run
+# `ctest --test-dir <build> -C Release -L <label>`:
+#   pure    in memory only; safe on any machine
+#   system  starts processes, opens pipes, windows or loopback sockets, or writes
+#           DPAPI blobs and HKCU test keys; meant for disposable CI machines
+#   agent   needs cloudsync.exe next to CloudSyncDesktop.exe
+# Programs that need an interactive desktop (NotificationLive, SelectiveDecryptUi),
+# their own arguments (ThumbnailDocVideoFixture) or a driver script stay unregistered.
+enable_testing()
+add_custom_target(CloudSyncTests_pure)
+add_custom_target(CloudSyncTests_system)
+add_custom_target(CloudSyncTests_agent)
+function(cloudsync_test label target)
+    # Release defines NDEBUG, which turns assert() into nothing.
+    target_compile_options(${target} PRIVATE /UNDEBUG)
+    add_dependencies(CloudSyncTests_${label} ${target})
+    add_test(NAME ${target} COMMAND ${target} ${ARGN})
+    set_tests_properties(${target} PROPERTIES LABELS ${label} TIMEOUT 120)
+endfunction()
+function(cloudsync_test_program target source)
+    add_executable(${target} EXCLUDE_FROM_ALL ${source})
+    target_compile_options(${target} PRIVATE /utf-8 /W4)
+    target_link_libraries(${target} PRIVATE ${ARGN})
+endfunction()
+
+cloudsync_test_program(CloudSyncHydrationAdmissionTest ../native/hydration_admission_test.cpp)
+cloudsync_test_program(CloudSyncExplorerSchemaStatusViewTest ../tests/explorer-schema-status-view.cpp)
+cloudsync_test_program(CloudSyncExplorerProcessingNoticeTest ../tests/explorer_processing_notice.cpp)
+cloudsync_test_program(CloudSyncManagedPackedDataManualTest ../tests/managed-packed-data-manual-contract.cpp WindowsApp)
+cloudsync_test_program(CloudSyncManagedPackedDataNextTest ../tests/managed-packed-data-next-contract.cpp WindowsApp)
+cloudsync_test_program(CloudSyncManagedPackedDesktopRouteTest ../tests/managed-packed-desktop-route.cpp)
+cloudsync_test_program(CloudSyncManagedPackedMasterGrantTest ../tests/managed-packed-master-grant.cpp)
+cloudsync_test_program(CloudSyncManagedSplitLayoutReceiptTest ../tests/managed-split-layout-receipt.cpp WindowsApp)
+cloudsync_test_program(CloudSyncThumbnailContractAuditTest ../tests/native_thumbnail_perf_and_contract_audit.cpp)
+cloudsync_test_program(CloudSyncSettingsWindowLayoutTest ../tests/settings_window_layout.cpp)
+cloudsync_test_program(CloudSyncShellActivationTest ../tests/shell_activation.cpp user32)
+cloudsync_test_program(CloudSyncThumbnailLocalResultFenceTest ../tests/thumbnail_local_result_fence.cpp)
+cloudsync_test_program(CloudSyncThumbnailVersionLoopbackTest ../tests/thumbnail_version_loopback.cpp
+    ole32 shell32 shlwapi gdi32 user32 windowscodecs winhttp crypt32 advapi32 uuid ws2_32 CldApi)
+target_compile_definitions(CloudSyncThumbnailVersionLoopbackTest PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+cloudsync_test_program(CloudSyncUiLanguageWpsExistingEditorTest ../tests/ui_language_wps_existing_editor.cpp)
+cloudsync_test_program(CloudSyncWebdavMoveNoticeTest ../tests/webdav_move_notice.cpp)
+cloudsync_test_program(CloudSyncJointReadbackShapeTest ../tests/windows-joint-readback-shape.cpp)
+cloudsync_test_program(CloudSyncJointRegistrationTest ../tests/windows-joint-registration.cpp)
+cloudsync_test_program(CloudSyncJointRegistrationV3Test ../tests/windows-joint-registration-v3.cpp)
+cloudsync_test_program(CloudSyncWizardCloseGateTest ../tests/wizard-close-gate.cpp)
+cloudsync_test_program(CloudSyncWizardFolderPathEditTest ../tests/wizard-folder-path-edit.cpp)
+cloudsync_test_program(CloudSyncUiUxDefectsAuditTest audit_ui_ux_defects_test.cpp)
+cloudsync_test_program(CloudSyncDirectProviderUiContractTest direct_provider_ui_contract_test.cpp)
+cloudsync_test_program(CloudSyncLaunchPathSnapshotTest launch_path_snapshot_test.cpp)
+cloudsync_test_program(CloudSyncManagedSelectionReceiptTest managed_selection_settings_receipt_test.cpp)
+cloudsync_test_program(CloudSyncProcessorPolicyCapabilityTest processor_policy_capability_test.cpp WindowsApp)
+cloudsync_test_program(CloudSyncSftpCapabilityStatusTest sftp_capability_status_test.cpp WindowsApp)
+cloudsync_test_program(CloudSyncSharedInfraTest shared_infra_test.cpp bcrypt advapi32 shell32)
+cloudsync_test_program(CloudSyncShellGenerationPathTest shell_generation_path_test.cpp)
+cloudsync_test_program(CloudSyncSftpLiteralValidationTest storage_sftp_literal_validation_test.cpp)
+cloudsync_test_program(CloudSyncTransportCapabilitiesTest transport_capabilities_test.cpp WindowsApp)
+cloudsync_test_program(CloudSyncWizardFooterLayoutTest wizard_footer_layout_test.cpp)
+cloudsync_test_program(CloudSyncWpsTargetFixtureTest wps_test_target_fixture.cpp)
+
+foreach(name
+    AgentExitDrainContract AgentLineFramerContract AgentPipeReplayContract ConflictPendingDecision
+    DirectDeletionLanguage DirectProviderUiContract DualCapacityView ExplorerItemStatusContract
+    ExplorerJointProcessorProjection ExplorerJointV3DesktopRoute ExplorerProcessingNotice
+    ExplorerSchemaStatusView HydrationAdmission JointReadbackShape JointRegistration JointRegistrationV3
+    LaunchPathSnapshot ManagedActiveContract ManagedPackedDataManual ManagedPackedDataNext
+    ManagedPackedDesktopRoute ManagedSelectionReceipt ManagedSplitLayoutReceipt
+    NativeAdvisoryLaunchAdmission NotificationPayload OdGdUiUxAudit OdGdWorkspaceContract
+    ProcessorPolicyCapability R27WorkspaceOptions RecoveryGuidance SearchScopeReadiness
+    SettingsWindowLayout SftpCapabilityStatus SftpLiteralValidation ShellGenerationPath
+    ThumbnailContractAudit ThumbnailLocalPriorityContract ThumbnailLocalResultFence
+    TransferAdvisoryV2Receiver TransparentNameCrypt TransportCapabilities UiLanguageWpsExistingEditor
+    UiUxDefectsAudit WebdavMoveNotice WizardCloseGate WizardFolderPathEdit WizardFooterLayout
+    WpsExistingEditContract WpsTargetFixture)
+    cloudsync_test(pure CloudSync${name}Test)
+endforeach()
+if(MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
+    cloudsync_test(pure CloudSyncThumbnailSimdTest)
+endif()
+foreach(name
+    CloudDriveConfig DesktopCloudMediaHttp ManagedMasterBinding ManagedPackedMasterGrant
+    NotificationRouting SharedInfra ShellActivation WorkspaceNameReuse)
+    cloudsync_test(system CloudSync${name}Test)
+endforeach()
+set(THUMBNAIL_FIXTURE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/cloud_thumbnail_test.png")
+cloudsync_test(system CloudSyncShellTest $<TARGET_FILE:CloudSyncShell>)
+cloudsync_test(system CloudSyncThumbnailTest $<TARGET_FILE:CloudSyncThumbnail> "${THUMBNAIL_FIXTURE}")
+cloudsync_test(system CloudSyncThumbnailVersionLoopbackTest "${THUMBNAIL_FIXTURE}")
+cloudsync_test(agent CloudSyncIpcTest $<TARGET_FILE_DIR:CloudSyncDesktop>/cloudsync.exe)

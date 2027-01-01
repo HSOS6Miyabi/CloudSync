@@ -7,6 +7,8 @@
 # Skip      $false when the core run must not filter the test out: it is either
 #           #[ignore]d there already or is meant to run in both places
 # Env       set for this suite only
+# Batch     $true runs all names of the entry in one process, for fixtures that
+#           only share the suite environment. Each name still has to pass
 # Evidence  a line the test must print, or the name of a check in the runner
 # Runner    script that prepares a private volume for the test
 @{
@@ -16,6 +18,7 @@
             Platform = 'any'
             Select = @('--lib')
             Env = @{ CLOUDSYNC_USN_ACCESS = 'off' }
+            Batch = $true
             Tests = @(
                 'immutable_pack::full_preview_fallback::tests::explicit_full_pack_fallback_encrypted_record_bounds_and_cancel_no_protocol_claim'
                 'immutable_pack::remote_preview_http::tests::authenticated_provider_preview_http_exact_range_no_redirect_or_fallback'
@@ -28,6 +31,7 @@
             Platform = 'windows'
             Select = @('--lib')
             Env = @{ CLOUDSYNC_USN_ACCESS = 'off' }
+            Batch = $true
             Tests = @(
                 'direct::tests::direct_directory_to_file_unavailable_source_keeps_prior_remote_tree'
                 'index::native_indexed_preview_exact_metadata_refuses_stale_rename_and_delete'

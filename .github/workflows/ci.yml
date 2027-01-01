@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The full tier: every platform, the installers and the scale tests.
+  schedule:
+    - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
       capture_retirement_ui:
@@ -24,10 +27,10 @@ on:
       CLOUDSYNC_SIGNING_PASSWORD:
         required: false
 concurrency:
-  # A newer push replaces the run of the same ref. Manual runs have their own
-  # group, and a signed release run is never cancelled.
-  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || github.event_name == 'workflow_dispatch' && 'manual' || 'test' }}
-  cancel-in-progress: ${{ !inputs.sign_release && github.event_name != 'workflow_dispatch' }}
+  # A newer push replaces the run of the same ref. Nightly, manual and signed runs
+  # have their own group and are never cancelled.
+  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || github.event_name }}
+  cancel-in-progress: ${{ !inputs.sign_release && (github.event_name == 'push' || github.event_name == 'pull_request') }}
 permissions:
   contents: read
 env:
@@ -35,15 +38,35 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
-  # The first three jobs gate the rest: an untracked build input, a policy
-  # violation or a compile error stops the run before the expensive platforms start.
+  # scripts/ci_scope.py chooses the tier. Pushes and pull requests run Linux and
+  # Windows x64, and a specific change adds its platform. Nightly, manual and
+  # signed runs run every job. No job waits for a compile check: the platforms
+  # start at once, and compile-check is only the first verdict.
   tracked-sources:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      full: ${{ steps.scope.outputs.full }}
+      code: ${{ steps.scope.outputs.code }}
+      core: ${{ steps.scope.outputs.core }}
+      desktop: ${{ steps.scope.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - name: Require every referenced build input to be tracked
         run: python3 scripts/check_tracked_sources.py
+      - name: Choose the jobs for this change
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGN_RELEASE: ${{ inputs.sign_release }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci_scope.py | tee -a "$GITHUB_OUTPUT"
   source-policy:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -60,10 +83,33 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/no-classic-messageboxes.ps1
+      - name: Check the installer launch entries
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: ./tests/windows-installer-launch.ps1
+  scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python tests/test_ci_scope.py -v
+      - run: python tests/test_package_release.py -v
+      - run: python tests/test_release_transport.py -v
+      - run: python tests/test_release_plan.py -v
+  # The first verdict, and the only build of macOS and ARM64 on most pushes.
   compile-check:
     needs: tracked-sources
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    if: needs.tracked-sources.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -71,12 +117,21 @@ jobs:
         with:
           key: check
       - run: cargo check --locked --all-targets
+      # A root test run leaves this crate out. Windows x64 runs it in core.
+      - name: Test the file backend of this platform
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p cloudsync-transfer-io --lib
   core:
-    needs: [source-policy, compile-check]
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.code == 'true'
+    # The parts compile different targets of the same crate, so splitting them
+    # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
+    # Every leg finishes, because the next push is compared with what was tested.
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest, windows-11-arm]
+        os: ${{ fromJSON(needs.tracked-sources.outputs.core) }}
+        part: [lib, integration, wps]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -87,109 +142,124 @@ jobs:
           key: dev
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
-      - name: Compile all core test targets
+      - name: Compile the test targets of this part
         id: compile
-        run: cargo test --locked --all-targets --no-run
+        shell: pwsh
+        run: |
+          switch ('${{ matrix.part }}') {
+            lib { cargo test --locked --lib --no-run }
+            integration { cargo test --locked --bins --examples '--test=*' --no-run }
+            wps { cargo test --locked --features owned-wps-loopback-fixture --test wps_mock --no-run }
+          }
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite retirement-volume
       # Names and platforms live in tests/gated-fixtures.psd1. The fixtures left out
       # here run one by one below, including when the other tests fail.
       - name: Core tests except separately gated owned fixtures
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part != 'wps' }}
         shell: pwsh
-        run: ./tests/gated-fixtures.ps1 -Core
+        run: ./tests/gated-fixtures.ps1 -Core ${{ matrix.part }}
       # Uses real Registry::register instead of malformed Native CLI startup.
       - name: Verify legitimate pre-open registrations retain and retire actual local data
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
       - name: Run the scale tests at a small size
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Linux' }}
         run: cargo test --locked --test scale --test client_scale -- --ignored --nocapture
         env:
           CLOUDSYNC_BENCH_RECORDS: '20000'
           CLOUDSYNC_BENCH_FILES: '5000'
           CLOUDSYNC_CLIENT_BENCH_FILES: '2000'
       - name: Verify owned fixtures with explicit USN-off
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite usn-off
       - name: Verify exact owned WPS private child, history and recovery
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-private
       - name: Verify exact owned preview plaintext and WPS upload archive
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite preview-archive
       - name: Collect owned current-user creation diagnostic (not business acceptance)
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/hosted-owner-diagnostic.ps1
       - name: Verify exact owned storage quota restore fixture
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite storage-quota
       - name: Verify four exact owned native transport fixtures
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite native-transport
       - name: Verify exact owned storage history fixture with explicit USN-off
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite storage-history
       - name: Verify exact owned WPS namespace rename and move
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite wps-namespace
       - name: Verify standalone WPS SDK state and one-attempt deletion
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: |
           cargo test --locked -p wps365-sdk --lib --features owned-wps-loopback-fixture sync:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --features owned-wps-loopback-fixture --test wps_mock -- sdk_syncer_ wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete --test-threads=1
+      - name: Test the Windows file backend with both coroutine implementations
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        run: |
+          cargo test --locked -p cloudsync-transfer-io --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
       - name: Verify local recycle journal guards without invoking the Windows Shell
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: cargo test --locked --features owned-wps-recycle-fixture --lib recycle
       # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
       - name: Verify native Cloud Filter synchronization
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
         run: cargo test --locked --test sync cloud_filter -- --nocapture --test-threads=1
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: ${{ runner.arch == 'ARM64' && '1' || '0' }}
       - name: Verify Restic Hydration on native Windows Cloud Files
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && needs.tracked-sources.outputs.full == 'true' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify WPS detach ownership, offline retries and request handling
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: cargo test --locked --test wps_cloud_files detach -- --nocapture --test-threads=1
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_USN_ACCESS: 'off'
       - name: Verify Restic Reconnect on native Windows Cloud Files
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && needs.tracked-sources.outputs.full == 'true' }}
         shell: pwsh
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
+      - name: Verify NTFS journal replay of the library with volume access
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        run: cargo test --locked --lib journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
+        env:
+          CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - name: Verify NTFS journal replay with volume access
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        run: |
-          cargo test --locked --lib journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --test sync ntfs_usn_ -- --nocapture
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
+        run: cargo test --locked --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - name: Verify NTFS journal replay with limited access
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'ARM64' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'ARM64' }}
         run: cargo test --locked --test sync ntfs_usn_ -- --nocapture
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
           CLOUDSYNC_USN_ACCESS: limited
       - name: Verify native Windows 11 Explorer menu and availability status
         id: explorer
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && runner.os == 'Windows' && runner.arch == 'ARM64' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'ARM64' && needs.tracked-sources.outputs.full == 'true' }}
         shell: powershell
         env:
           OBSERVE_STATUS: ${{ inputs.observe_explorer_status }}
@@ -204,7 +274,8 @@ jobs:
           path: dist/explorer-review/
           if-no-files-found: warn
   linux-release:
-    needs: [source-policy, compile-check]
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -230,7 +301,8 @@ jobs:
           bash tests/nginx-unix.sh
           bash tests/restic-compat.sh target/release/cloudsync
   macos-release:
-    needs: [source-policy, compile-check]
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.full == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -250,8 +322,34 @@ jobs:
           name: cloudsync-core-macos-latest
           path: target/release/cloudsync
           if-no-files-found: error
+  # The push tier builds and tests the desktop without the agent. Building the
+  # agent takes most of the desktop job, which needs it for everything else.
+  desktop-build:
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.desktop == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/configure-desktop
+        with:
+          arch: x64
+      - name: Build the desktop
+        run: cmake --build windows/build --config Release --parallel
+      # pure tests only assert. system tests use processes, windows, loopback
+      # sockets and HKCU test keys. Labels are set in windows/CMakeLists.txt.
+      - name: Run the native C++ tests
+        shell: pwsh
+        run: |
+          cmake --build windows/build --config Release --parallel --target CloudSyncTests_pure CloudSyncTests_system
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir windows/build -C Release -L '^(pure|system)$' --no-tests=error --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
+          if (-not $?) { exit 1 }
   desktop:
-    needs: [source-policy, compile-check]
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.full == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -282,41 +380,14 @@ jobs:
           cache: ${{ !inputs.sign_release }}
       - name: Build the desktop
         run: cmake --build windows/build --config Release --parallel
-      - name: Verify x64 thumbnail SIMD parity and target baseline
-        if: matrix.arch == 'x64'
+      # pure tests only assert. system tests use processes, windows, loopback
+      # sockets and HKCU test keys. Labels are set in windows/CMakeLists.txt.
+      - name: Run the native C++ tests
         shell: pwsh
         run: |
-          & ./tests/windows-installer-launch.ps1
-          cmake --build windows/build --config Release --target CloudSyncThumbnailSimdTest
+          cmake --build windows/build --config Release --parallel --target CloudSyncTests_pure CloudSyncTests_system
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncThumbnailSimdTest.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify workspace display name reuse
-        shell: pwsh
-        run: |
-          cmake --build windows/build --config Release --target CloudSyncWorkspaceNameReuseTest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncWorkspaceNameReuseTest.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify notification content, rate limits and routing after display name reuse
-        shell: pwsh
-        run: |
-          cmake --build windows/build --config Release --target CloudSyncNotificationPayloadTest CloudSyncNotificationRoutingTest CloudSyncRecoveryGuidanceTest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncNotificationPayloadTest.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncRecoveryGuidanceTest.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncNotificationRoutingTest.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify native Explorer command COM classes
-        shell: pwsh
-        run: |
-          cmake --build windows/build --config Release --target CloudSyncShellTest CloudSyncThumbnailTest
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncShellTest.exe (Resolve-Path windows/build/Release/CloudSyncShell.dll).Path
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & windows/build/Release/CloudSyncThumbnailTest.exe (Resolve-Path windows/build/Release/CloudSyncThumbnail.dll).Path (Resolve-Path tests/fixtures/cloud_thumbnail_test.png).Path
+          ctest --test-dir windows/build -C Release -L '^(pure|system)$' --no-tests=error --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
@@ -329,6 +400,12 @@ jobs:
           Assert-ShippingTransportAgent (Resolve-Path target/${{ matrix.target }}/release/cloudsync.exe).Path
       - shell: pwsh
         run: Copy-Item target/${{ matrix.target }}/release/cloudsync.exe windows/build/Release/
+      - name: Verify the binary IPC client against the shipping agent
+        shell: pwsh
+        run: |
+          cmake --build windows/build --config Release --target CloudSyncTests_agent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir windows/build -C Release -L agent --no-tests=error --output-on-failure
       - name: Launch WinUI 3 and validate the settings and activity center
         id: screenshots
         shell: pwsh
@@ -554,7 +631,8 @@ jobs:
           path: ${{ runner.temp }}/installer-smoke-evidence
           if-no-files-found: warn
   storage-mutex-build:
-    needs: [source-policy, compile-check]
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -598,10 +676,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/protocol-tests"
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ./storage_mutex ${{ matrix.backend }}'
-  # A signed release must also pass the checks that other runs leave to the night.
   nightly:
-    if: ${{ inputs.sign_release }}
-    needs: [source-policy, compile-check]
+    needs: [tracked-sources, source-policy]
+    if: needs.tracked-sources.outputs.full == 'true'
     uses: ./.github/workflows/nightly.yml
   signed-update:
     needs: desktop
@@ -617,7 +694,8 @@ jobs:
             exit 1
           fi
   release-package:
-    needs: [source-policy, core, linux-release, macos-release, desktop]
+    needs: [tracked-sources, source-policy, scripts, compile-check, core, linux-release, macos-release, desktop]
+    if: needs.tracked-sources.outputs.full == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -626,9 +704,6 @@ jobs:
         with:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
-      - run: python tests/test_package_release.py -v
-      - run: python tests/test_release_transport.py -v
-      - run: python tests/test_release_plan.py -v
       - uses: actions/download-artifact@v4
         with:
           path: artifacts

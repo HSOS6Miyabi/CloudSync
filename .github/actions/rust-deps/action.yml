@@ -29,6 +29,12 @@ runs:
         if [ '${{ inputs.key }}' = release-h3 ] && [ '${{ runner.os }}' = Windows ]; then
           args="$args --target $(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
         fi
+        # Test executables link a third faster this way. Nothing built here ships.
+        # The variable is part of the key and applies to the rest of the job.
+        if [ '${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}' = dev-Windows-X64 ]; then
+          export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV"
+        fi
         digest() { tr -d '\r' | git hash-object --stdin | cut -c1-12; }
         build=$({ rustc -vV; echo "$args"; env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL|CARGO_TARGET_|RUSTFLAGS)' | sort
           git ls-files -s -- sdk/vendor .cargo; } | digest)
