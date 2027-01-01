@@ -942,8 +942,11 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     let mut opts=BackupOptions::default();
     opts.no_scan=true;
     opts.as_path=Some(PathBuf::from("workspace"));
-    opts.parent_opts.skip_if_unchanged=true;
-    if let Some((parent,"workspace"))=base{opts.parent_opts.parents=vec![parent.to_owned()];}
+    // Rustic metadata reuse can miss long-lived mmap writes with unchanged
+    // native stamps/USN. Full ordinary leaves need real consumed B3 proof.
+    // Clean mounted remote references stay repository references.
+    opts.parent_opts.force=true;
+    opts.parent_opts.skip_if_unchanged=false;
     opts.excludes.iglobs.push(format!("!{}",model::WORK));
     for p in rules.literals(){opts.excludes.iglobs.push(format!("!/{}",escape_glob(p)));}
     for p in rules.globs(){opts.excludes.iglobs.push(if p.contains('/'){format!("!/{p}")}else{format!("!{p}")});}
@@ -955,7 +958,7 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     };
     let source=CheckedSource{inner:source,root:w.root.clone(),rules,verify:verify.clone(),session,preserved};
     let mut sn=SnapshotOptions::default();sn.label=Some(label.into());sn.host=Some(label.into());sn.command=Some("CloudSync workspace backup".into());
-    let snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
+    let mut snap=repo.archive(&opts,&source,sn.to_snapshot()?,std::slice::from_ref(&w.root))?;
     w.verify()?;
     if verify.deferred.load(Ordering::Relaxed)&&!verify.hard.load(Ordering::Relaxed){
         return Err(crate::upload_source::UploadSourceError::Changed.into())
@@ -964,13 +967,29 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
     if let Some(summary)=&snap.summary{
         ensure!(summary.total_files_processed==verify.files.load(Ordering::Relaxed),"incomplete snapshot; publication refused");
     }
-    // Only actually streamed local files have a consumed proof in full
-    // scans; existing metadata-parent reuse and clean references retain
-    // their independent prior-version semantics. Incremental explicitly
-    // dirty sources forbid metadata-only reuse (see delta).
-    verify.verify_local_content(false)?;
+    verify.verify_local_content(true)?;
+    // Default Rustic grouping is hostname+label+paths. Reuse only the exact
+    // prior group, or the explicitly named whole-workspace base. The initial
+    // archive snapshot is private in the intercepted pending backend.
+    let parent=if let Some((parent,"workspace"))=base{
+        Some(repo.get_snapshot_from_str(parent,|_|true)?)
+    }else{
+        repo.get_matching_snapshots(|s|s.label==snap.label&&s.hostname==snap.hostname&&s.paths==snap.paths)?
+            .into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id)))
+    };
+    if let Some(previous)=&parent{
+        if previous.tree==snap.tree{
+            pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
+            verify_head()?;native.verify()?;
+            return Ok(recovered)
+        }
+        snap.parent=Some(previous.id);snap.parents=vec![previous.id];
+        pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
+        repo.save_snapshots(vec![snap.clone()])?;
+    }
     let publication=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take();
     if let Some((p,b))=publication{
+        snap.id=p.strip_prefix("snapshots/").context("invalid snapshot object path")?.parse()?;
         verify_head()?;native.verify()?;
         let snapshot=snapshot(&snap);
         publication::publish(w,&store,repo.config().id.to_hex().as_str(),label,&p,&b,&snapshot,mounted.then_some(expected))?;
