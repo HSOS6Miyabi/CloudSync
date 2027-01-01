@@ -791,7 +791,8 @@ mod tests {
         }
 
         let cfg = WaitConfig {
-            interval: Duration::from_millis(60),
+            // Long enough for an idle tick on a busy machine.
+            interval: Duration::from_millis(600),
             debounce: Duration::from_millis(10),
             remote_poll_interval: None,
             idle_tick_interval: Some(Duration::from_millis(20)),

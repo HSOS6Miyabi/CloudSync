@@ -1577,8 +1577,10 @@ struct CompleteDownloadReader<'a,R>{
 }
 impl<'a,R> CompleteDownloadReader<'a,R>{
     fn new(input:R,cap:Option<u64>,progress:Option<&'a TransferProgress>,display:Option<u64>)->Self{
+        // The time the first report takes counts towards the next one.
+        let last=Instant::now();
         if let (Some(cb),Some(total))=(progress,display){cb(0,total);}
-        Self{input,cap,total:0,sha1:protocol_digest::Sha1::new(),blake:blake3::Hasher::new(),progress,display,last:Instant::now(),eof:false,failed:false}
+        Self{input,cap,total:0,sha1:protocol_digest::Sha1::new(),blake:blake3::Hasher::new(),progress,display,last,eof:false,failed:false}
     }
     fn should_retry(&self)->bool{self.failed||self.eof&&self.cap.is_some_and(|n|n!=self.total)}
 }

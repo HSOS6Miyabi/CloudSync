@@ -3090,6 +3090,19 @@ fn local_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
+/// An upload keeps its identity and exact digest, never a second copy of the file
+/// (docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md).
+#[cfg(feature="owned-wps-loopback-fixture")]
+fn assert_upload_recorded(state: &Path, id: &str, data: &[u8]) {
+    let db = rusqlite::Connection::open_with_flags(state.join("wps-sync.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let source: String = db.query_row("SELECT value FROM wps_meta WHERE key=?1", [format!("upload_source_v2_{id}")], |r| r.get(0)).unwrap();
+    let source: Value = serde_json::from_str(&source).unwrap();
+    assert_eq!(source["metadata_only"], true);
+    assert_eq!(source["revision"]["hash"], *blake3::hash(data).to_hex().to_string());
+    assert_eq!(source["revision"]["size"], data.len());
+    assert!(!state.join("wps-upload-history-v1").join(format!("{id}.revision")).exists(), "upload left a second copy");
+}
+
 fn baseline_rows(state: &Path) -> BTreeMap<String, Value> {
     let db = rusqlite::Connection::open(state.join("wps-sync.db")).expect("open WPS sync state database");
     let mut statement = db.prepare("SELECT path,data FROM wps_base ORDER BY path").expect("prepare WPS baseline query");
@@ -4277,7 +4290,8 @@ fn wps_missing_checksum_verifies_bytes_and_restart_keeps_receipt(){
     assert!(h.server.blob_downloads().len()>before,"listing without checksum needs full read-back");
     let receipt=baseline_rows(&h.state)[path]["upload_revision"].clone();
     let id=receipt["id"].as_str().expect("confirmed receipt");
-    assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{id}.revision"))).unwrap(),data);
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    assert_upload_recorded(&h.state,id,data);
     let commits=h.server.commits().len();drop(sync);
     state_lock(&h.server.state).omit_listing_sha=false;
     let mut restarted=h.open_upload();sync_ok(&h,&mut restarted);
@@ -4301,14 +4315,9 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_requires_reconciliatio
         return;
     }
     let error=sync.sync(false).expect_err("confirmation failure must surface");
-    // Only Windows can hold the source, so only Windows reads uploaded bytes back.
-    let refusal=if cfg!(windows){"WPS readback storage status unverified"}else{"ordinary held readback unavailable; preserve pending"};
-    assert!(format!("{error:#}").contains(refusal),"{error:#}");
-    let commits=h.server.commits();assert_eq!(commits.len(),before+1);let confirmed=&commits[before];assert_eq!(confirmed.name,"receipt-interrupted.txt");assert_eq!(confirmed.parent_id,ROOT_ID);let failed=state_lock(&h.server.state).receipt_failed_blobs.clone();assert_eq!(!failed.is_empty(),cfg!(windows),"target verification fault must trigger");assert!(failed.iter().all(|id|*id==confirmed.id),"fault must match committed target");assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get(path).map(Vec::as_slice),Some(data.as_slice()));assert_eq!(h.read_local(path),data);
+    assert!(format!("{error:#}").contains("WPS readback storage status unverified"),"{error:#}");
+    let commits=h.server.commits();assert_eq!(commits.len(),before+1);let confirmed=&commits[before];assert_eq!(confirmed.name,"receipt-interrupted.txt");assert_eq!(confirmed.parent_id,ROOT_ID);let failed=state_lock(&h.server.state).receipt_failed_blobs.clone();assert!(!failed.is_empty(),"target verification fault must trigger");assert!(failed.iter().all(|id|*id==confirmed.id),"fault must match committed target");assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get(path).map(Vec::as_slice),Some(data.as_slice()));assert_eq!(h.read_local(path),data);
     assert!(baseline_rows(&h.state).get(path).is_none(),"unconfirmed bytes cannot advance baseline");
-    let archive=h.state.join("wps-upload-history-v1");
-    let files:Vec<_>=fs::read_dir(&archive).unwrap().map(|e|fs::read(e.unwrap().path()).unwrap()).collect();
-    assert_eq!(files.iter().filter(|v|v.as_slice()==data).count(),1,"pending archived original retained");
     let pending=||{
         let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let mut query=db.prepare("SELECT id,group_id,parent_id,remote_name,expected_id,expected_ver,hash,size,confirmed_id,confirmed_ver FROM wps_upload_revision WHERE path=?1").unwrap();
@@ -4324,6 +4333,8 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_requires_reconciliatio
     assert_eq!((old.1,old.2,old.3.as_str(),old.4,old.5),(GROUP_ID,ROOT_ID,"receipt-interrupted.txt",0,0));
     assert_eq!(old.6,blake3::hash(data).to_hex().to_string());
     assert_eq!((old.7,old.8,old.9),(data.len() as u64,None,None));
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    assert_upload_recorded(&h.state,&old.0,data);
     drop(sync);
     {
         let mut st=state_lock(&h.server.state);
@@ -4338,7 +4349,8 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_requires_reconciliatio
     assert_eq!(h.server.commits().len(),before+1,"do not repeat an uncertain committed upload");
     assert_eq!(h.read_local(path),data);
     assert_eq!(pending(),old);
-    assert_eq!(fs::read(archive.join(format!("{}.revision",old.0))).unwrap(),data);
+    #[cfg(feature="owned-wps-loopback-fixture")]
+    assert_upload_recorded(&h.state,&old.0,data);
     assert!(!baseline_rows(&h.state).contains_key(path));
     assert_eq!(h.server.node(confirmed.id).unwrap().content,data);
     assert!(h.server.protocol_errors().is_empty());
@@ -5341,7 +5353,7 @@ fn run_one_click_fixture(test: &str, folder: bool, upload: bool, changed: bool) 
         assert_eq!(h.server.blob_downloads()[downloads..].iter().filter(|&&v| v==id).count(), 1);
         assert_eq!(h.read_local(path), data);
         assert_eq!(h.server.node(id).unwrap().content, current);
-        assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{revision}.revision"))).unwrap(), data);
+        assert_upload_recorded(&h.state, &revision, data);
         assert_eq!(db.query_row("SELECT count(*) FROM wps_upload_revision WHERE id=?1 AND confirmed_id IS NULL",
             [&revision], |r| r.get::<_, i64>(0)).unwrap(), i64::from(changed));
         assert_eq!(db.query_row("SELECT count(*) FROM wps_meta WHERE key=?1",
@@ -6103,8 +6115,7 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     assert_eq!((old.8,old.9),(None,None));
     assert_eq!(old.6,hash);assert_eq!(old.7,data.len() as u64);
     assert!(old.0.len()==32&&old.0.bytes().all(|v|v.is_ascii_hexdigit()));
-    let archive=h.state.join("wps-upload-history-v1").join(format!("{}.revision",old.0));
-    assert_eq!(fs::read(&archive).unwrap(),data);
+    assert_upload_recorded(&h.state,&old.0,data);
     drop(sync);
     // The old candidate becomes readable again, but this is only current
     // same-ID content evidence; it does not settle the lost verification.
@@ -6128,7 +6139,7 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     assert_eq!(h.server.delete_requests().len(),prior_deletes);
     assert_eq!(pending(),old);
     assert!(!baseline_rows(&h.state).contains_key(path));
-    assert_eq!(h.read_local(path),data);assert_eq!(fs::read(archive).unwrap(),data);
+    assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,data);
     let final_node=h.server.node(actual.id).unwrap();
     assert_eq!((final_node.id,final_node.fver,final_node.content),(node.id,node.fver,node.content));
     assert!(h.server.protocol_errors().is_empty());
@@ -6164,8 +6175,7 @@ fn owned_loopback_pending_file_allows_unrelated_download_and_conflict_but_holds_
     assert_eq!((old.8,old.9),(None,None));
     assert_eq!(old.6,blake3::hash(data).to_hex().to_string());assert_eq!(old.7,data.len() as u64);
     assert!(old.0.len()==32&&old.0.bytes().all(|c|c.is_ascii_hexdigit()));
-    let archive=h.state.join("wps-upload-history-v1").join(format!("{}.revision",old.0));
-    assert_eq!(fs::read(&archive).unwrap(),data);
+    assert_upload_recorded(&h.state,&old.0,data);
     assert!(!baseline_rows(&h.state).contains_key(path));
     drop(sync);
     let download_path="Root/docs/nested.txt";let download=b"own independent newer remote download";
@@ -6199,7 +6209,7 @@ fn owned_loopback_pending_file_allows_unrelated_download_and_conflict_but_holds_
     assert_eq!(h.server.commits().len(),commits_before+1);
     assert_eq!(h.server.commit_bodies().len(),bodies_before+1);
     assert_eq!(h.server.delete_requests().len(),deletes_before);
-    assert_eq!(pending(),old);assert_eq!(h.read_local(path),data);assert_eq!(fs::read(archive).unwrap(),data);
+    assert_eq!(pending(),old);assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,data);
     let original_after=h.server.node(original.id).unwrap();
     assert_eq!((original_after.id,original_after.fver,original_after.content),(original_node.id,original_node.fver,original_node.content));
     assert!(h.server.protocol_errors().is_empty());
@@ -6238,8 +6248,7 @@ fn owned_loopback_pending_file_conflict_allows_unrelated_sibling_upload_but_hold
     assert_eq!((old.8,old.9),(None,None));
     assert_eq!(old.6,blake3::hash(data).to_hex().to_string());assert_eq!(old.7,data.len() as u64);
     assert!(old.0.len()==32&&old.0.bytes().all(|c|c.is_ascii_hexdigit()));
-    let archive=h.state.join("wps-upload-history-v1").join(format!("{}.revision",old.0));
-    assert_eq!(fs::read(&archive).unwrap(),data);
+    assert_upload_recorded(&h.state,&old.0,data);
     assert!(!baseline_rows(&h.state).contains_key(path));
     drop(sync);
     h.write_local(sibling_path,sibling);
@@ -6257,7 +6266,7 @@ fn owned_loopback_pending_file_conflict_allows_unrelated_sibling_upload_but_hold
     assert_eq!(h.server.commit_bodies().len(),bodies_before+2);
     assert_eq!(h.server.delete_requests().len(),deletes_before);
     assert!(!h.server.blob_downloads()[prior_blobs..].contains(&original.id));
-    assert_eq!(pending(),old);assert_eq!(h.read_local(path),data);assert_eq!(fs::read(archive).unwrap(),data);
+    assert_eq!(pending(),old);assert_eq!(h.read_local(path),data);assert_upload_recorded(&h.state,&old.0,data);
     let original_after=h.server.node(original.id).unwrap();
     assert_eq!((original_after.id,original_after.fver,original_after.content),(original_node.id,original_node.fver,original_node.content));
     assert!(h.server.protocol_errors().is_empty());
@@ -6586,7 +6595,7 @@ fn owned_host_rapid_disabled_uncertain_commit(disconnect:bool){
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?))).unwrap();
         let row=pending();assert_eq!(row.1,blake3::hash(RAPID_FIXTURE_BYTES).to_hex().to_string());
         assert_eq!(row.2,RAPID_FIXTURE_BYTES.len() as u64);assert_eq!((row.3,row.4),(None,None));
-        assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{}.revision",row.0))).unwrap(),RAPID_FIXTURE_BYTES);
+        assert_upload_recorded(&h.state,&row.0,RAPID_FIXTURE_BYTES);
         let before_retry=h.server.requests().len();
         sync.sync(false).expect_err("same-process pending revision must remain held");
         drop(sync);
@@ -8694,6 +8703,10 @@ fn a_confirmed_upload_leaves_no_evidence_of_an_unfinished_one() {
     let h=Harness::empty();
     let mut sync=h.open_upload();
     h.write_local("Root/finished.txt",b"finished upload");
+    if !cfg!(feature="owned-wps-loopback-fixture"){
+        assert_custom_upload_denied(&h,&mut sync,"Root/finished.txt",b"finished upload");
+        return;
+    }
     sync_ok(&h,&mut sync);
     assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/finished.txt").map(Vec::as_slice),Some(&b"finished upload"[..]));
     // One file left here stops a damaged index from being rebuilt.

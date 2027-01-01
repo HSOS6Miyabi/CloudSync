@@ -1462,7 +1462,9 @@ struct CryptDecodeReader<'a,R>{inner:R,crypt:&'a RcloneCrypt,nonce:[u8;24],pendi
 impl<'a,R:Read> CryptDecodeReader<'a,R>{
     fn new(mut inner:R,crypt:&'a RcloneCrypt,limit:u64)->Result<Self>{
         let mut header=[0u8;CRYPT_HEADER_SIZE];let n=read_full(&mut inner,&mut header)?;
-        ensure!(n==CRYPT_HEADER_SIZE&&&header[..CRYPT_MAGIC.len()]==CRYPT_MAGIC,"invalid rclone crypt header");
+        ensure!(n==CRYPT_HEADER_SIZE,"rclone crypt: file is too short to be encrypted ({n} bytes)");
+        // Callers recognize a wrong key by this text, as in RcloneCrypt::decrypt.
+        ensure!(&header[..CRYPT_MAGIC.len()]==CRYPT_MAGIC,"rclone crypt: not an encrypted file - bad magic string");
         Ok(Self{inner,crypt,nonce:header[CRYPT_MAGIC.len()..].try_into().expect("nonce length"),pending:std::io::Cursor::new(Vec::new()),remaining_budget:limit,done:false,failed:false})
     }
 }

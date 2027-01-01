@@ -521,6 +521,8 @@ mod tests {
 #[cfg(test)]mod capability_hold_real_tests{
  use super::*;use crate::remote_store::OpenStore;
  #[test]fn unsupported_s3_native_move_never_addresses_existing_objects()->Result<()>{
+  // Credentials name environment variables, never values.
+  std::env::set_var("CLOUDSYNC_TEST_S3_CREDENTIAL","fixture");
   use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
   let runtime=cloudsync_transfer_io::runtime()?;
   let listener=cloudsync_transfer_io::wait_on(runtime,tokio::net::TcpListener::bind("127.0.0.1:0"))?;
@@ -535,7 +537,7 @@ mod tests {
   });
   let config=crate::remote_store::Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"s3".into(),options:std::collections::BTreeMap::from([
    ("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),
-   ("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"fixture".into()),("secret_access_key".into(),"fixture-secret".into())])};
+   ("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into()),("secret_access_key".into(),"CLOUDSYNC_TEST_S3_CREDENTIAL".into())])};
   let store=config.open()?;seen.store(0,Ordering::SeqCst);
   let err=transfer(&store,"source","old",true).unwrap_err();
   assert!(matches!(err.downcast_ref::<crate::storage_capability::NamespaceMutationHold>(),Some(crate::storage_capability::NamespaceMutationHold::NativeMoveUnavailable)));

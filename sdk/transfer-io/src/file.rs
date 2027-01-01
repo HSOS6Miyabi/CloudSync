@@ -609,13 +609,14 @@ mod contract_tests {
             let sizes = super::super::wait(async {
                 let reads = (0..64u64).map(|i| reader.read_at(i * STEP as u64, STEP));
                 let mut held = Box::pin(futures_util::future::join_all(reads));
-                std::future::poll_fn(|cx| {
-                    assert!(std::future::Future::poll(held.as_mut(), cx).is_pending());
-                    std::task::Poll::Ready(())
-                })
-                .await;
+                // Cached data may already be complete after the first poll.
+                let first = futures_util::poll!(held.as_mut());
                 let last = super::super::coop::wait_file(reader.read_at(0, 9)).unwrap().len();
-                (last, held.await.into_iter().map(|data| data.unwrap().len()).sum::<usize>())
+                let held = match first {
+                    std::task::Poll::Ready(held) => held,
+                    std::task::Poll::Pending => held.await,
+                };
+                (last, held.into_iter().map(|data| data.unwrap().len()).sum::<usize>())
             });
             done.send(sizes).unwrap();
         });
