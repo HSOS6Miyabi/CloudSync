@@ -107,6 +107,18 @@ fn insert_receipt(tx:&Transaction<'_>,receipt:&IdentityReceipt)->Result<()>{
  tx.execute("INSERT INTO remote_history_logical_receipt(scope,logical_id,sequence,owner,raw,b3) VALUES(?1,?2,?3,?4,?5,?6)",params![hex::encode(v.scope),hex::encode(v.logical_id),i64::try_from(v.sequence)?,hex::encode(v.owner),raw,b3])?;
  Ok(())
 }
+/// Reuse exact committed logical ID mapping without path-derived enrollment.
+pub(crate) fn require_ordinary_version(tx:&Connection,scope:[u8;32],owner:[u8;32],logical_id:[u8;32],relative:&str,object_id:&str,object_version:&str,stored_bytes:Option<u64>,state:IdentityState)->Result<LogicalIdentity>{
+ valid_scope(scope,owner)?;
+ let row=tx.query_row("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND logical_id=?2",params![hex::encode(scope),hex::encode(logical_id)],read_row_sql)?;
+ let value=read_row(row,scope,owner)?;
+ ensure!(value.state==state&&value.member.logical_relative==relative,"logical version state/path mismatch");
+ match &value.member.stored{
+  StoredMember::Ordinary{object_id:id,object_version:ver,stored_bytes:n,..}=>ensure!(id==object_id&&ver==object_version&&stored_bytes==Some(*n),"logical version exact provider membership mismatch"),
+  _=>anyhow::bail!("packed member requires qualified catalog reference transition"),
+ }
+ Ok(value)
+}
 fn require_current(tx:&Transaction<'_>,v:&LogicalIdentity)->Result<()>{
  let row=tx.query_row("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND logical_id=?2",params![hex::encode(v.scope),hex::encode(v.logical_id)],read_row_sql)?;
  ensure!(read_row(row,v.scope,v.owner)?==*v,"stale logical identity CAS");Ok(())

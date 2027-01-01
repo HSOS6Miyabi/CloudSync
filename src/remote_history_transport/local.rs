@@ -805,6 +805,23 @@ fn local_owned_trash_root_and_directory_ledger_reject_unknown_children()->Result
 }
 
 #[cfg(test)]
+fn enroll_fixture_plain_member(journal:&mut HistoryJournal,root:&Path,scope:[u8;32],owner:[u8;32],relative:&str,expected:&[u8],actual_root_id:&str)->Result<(HistoryObjectReceipt,crate::remote_history_logical_identity::LogicalIdentity)>{
+ use crate::remote_history_logical_identity::{PublishedMember,StoredMember,NewIdentityAdmission};
+ let mut f=open_observe(&root.join(relative))?;let before=receipt(&f,relative)?;
+ let mut bytes=Vec::new();(&mut f).take(1024).read_to_end(&mut bytes)?;
+ ensure!(bytes.as_slice()==expected&&before.stored_bytes==Some(bytes.len() as u64)&&receipt(&f,relative)?==before,"fixture committed member readback changed");
+ let b3=*blake3::hash(&bytes).as_bytes();
+ let member=PublishedMember{logical_relative:relative.into(),logical_len:bytes.len() as u64,logical_b3:b3,
+  committed_membership_proof:observation_digest(("fixture-committed-logical-member",scope,owner,actual_root_id,&before,b3))?,
+  stored:StoredMember::Ordinary{stored_relative:relative.into(),object_id:before.object_id.clone(),object_version:before.object_version.clone(),stored_bytes:bytes.len() as u64}};
+ // Isolated fresh fixture root and state, verified actual group history
+ // absence before admission; no path/hash-derived ID or legacy adoption.
+ ensure!(journal.observe_committed_identity(&member)?.is_none(),"fixture logical member already enrolled");
+ let absence_proof=observation_digest(("fixture-fresh-logical-absence",scope,owner,actual_root_id,relative))?;
+ let identity=journal.admit_committed_identity(member,NewIdentityAdmission::FirstKnownCommitted{absence_proof})?;
+ assert_ne!(identity.logical_id,[0;32]);Ok((before,identity))
+}
+#[cfg(test)]
 #[test]
 fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
  use cloudsync_base::remote_history::{HistoryInventory,CurrentFileVersion,HistoryGroupObservation,GroupRestoreChoice,history_status,HistoryFamily,ProviderHistory};
@@ -845,11 +862,11 @@ fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
  let qualification=QualifiedHistoryGroup::measured(HistoryGroupObservation{scope,exact_member_id_version:true,no_payload_copy:true,
   native_recycle_no_clobber:true,native_restore_no_clobber:true,permanent_delete_exact:true,exact_readbacks_and_negative_guards:true})?;
  fs::write(root.join("original.bin"),b"synthetic content")?;
- let f=open_observe(&root.join("original.bin"))?;let old=receipt(&f,"original.bin")?;drop(f);
+ let(old,logical)=enroll_fixture_plain_member(&mut journal,&root,scope,owner,"original.bin",b"synthetic content",&root_id)?;
  let(seq,versions)=journal.group_archive_metadata_census(&group_auth)?;
  let history_inventory=HistoryInventory::from_complete_observation(scope,owner,seq,versions,true)?;
  let current=CurrentFileVersion{
-  logical_id:[33;32],relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
+  logical_id:logical.logical_id,relative:"original.bin".into(),object_id:old.object_id.clone(),object_version:old.object_version.clone(),stored_bytes:old.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
   expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-existing-baseline",&current))?};
  // Separate synthetic local source namespace, not the remote Store's path.
@@ -899,7 +916,11 @@ fn local_ordinary_common_delayed_recycle_and_restore_same_inode()->Result<()>{
  assert_eq!(restored.group_op,op);
  assert_ne!(restored.proof,[0;32]);
  let f=open_observe(&root.join("restored.bin"))?;
- assert_eq!(direct_local_file_id(&f)?,old.object_id);drop(f);
+ assert_eq!(direct_local_file_id(&f)?,old.object_id);
+ let actual=receipt(&f,"restored.bin")?;drop(f);
+ let conn=cloudsync_workspace_state::open(&state)?;
+ let after=crate::remote_history_logical_identity::require_ordinary_version(&conn,scope,owner,logical.logical_id,"restored.bin",&actual.object_id,&actual.object_version,actual.stored_bytes,crate::remote_history_logical_identity::IdentityState::Live)?;
+ assert_eq!(after.sequence,logical.sequence+2);assert_eq!(after.member.logical_b3,logical.member.logical_b3);
  assert_eq!(fs::read(root.join("restored.bin"))?,b"synthetic content");
  assert_eq!(fs::read(root.join("original.bin"))?,b"foreign new content");
  assert!(absent(&root.join(".cloudsync-history"))?);
@@ -948,8 +969,8 @@ fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Resul
   operations:RecycleOperations::all(RecycleOpEvidence::Unsupported)},None,None,RecycleStrategy::ProviderDefault,
   Some(false),RecycleViewOrigin::Unavailable);
  fs::write(root.join("owned.bin"),b"synthetic owned bytes")?;fs::write(root.join("foreign.bin"),b"foreign bytes")?;
- let f=open_observe(&root.join("owned.bin"))?;let before=receipt(&f,"owned.bin")?;drop(f);
- let current=CurrentFileVersion{logical_id:[43;32],relative:"owned.bin".into(),object_id:before.object_id.clone(),
+ let(before,logical)=enroll_fixture_plain_member(&mut journal,&root,scope,owner,"owned.bin",b"synthetic owned bytes",&root_id)?;
+ let current=CurrentFileVersion{logical_id:logical.logical_id,relative:"owned.bin".into(),object_id:before.object_id.clone(),
   object_version:before.object_version.clone(),stored_bytes:before.stored_bytes};
  let pending=PendingDeleteIntent{logical_id:current.logical_id,relative:current.relative.clone(),expected_remote_id:current.object_id.clone(),
   expected_remote_version:current.object_version.clone(),baseline_proof:observation_digest(("fixture-baseline",&current))?};
@@ -968,6 +989,9 @@ fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Resul
  assert_eq!(plan.members.len(),1);assert_ne!(proof,[0;32]);
  assert_eq!(journal.delayed_group_completion_proof(op)?,proof);
  assert!(absent(&root.join("owned.bin"))?);assert_eq!(fs::read(root.join("foreign.bin"))?,b"foreign bytes");
+ let conn=cloudsync_workspace_state::open(&state)?;
+ let after=crate::remote_history_logical_identity::require_ordinary_version(&conn,scope,owner,logical.logical_id,"owned.bin",&before.object_id,&before.object_version,before.stored_bytes,crate::remote_history_logical_identity::IdentityState::PermanentlyDeleted)?;
+ assert_eq!(after.sequence,logical.sequence+1);
  assert!(absent(&root.join(".cloudsync-trash"))?);assert!(absent(&root.join(".cloudsync-history"))?);
  assert!(delay.due_paths(5002,4,16)?.is_empty());
  Ok(())

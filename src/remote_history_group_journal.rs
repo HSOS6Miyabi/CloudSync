@@ -168,6 +168,10 @@ impl HistoryJournal{
    &&archived.iter().all(|m|m.object_id()!=current.object_id),"history group incomplete or current/archive alias");
   let(raw,b3)=canonical(plan)?;let(hb,hbb)=canonical(&authority.binding)?;let scope=hex(self.scope);
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  use crate::remote_history_logical_identity as ids;
+  ids::require_ordinary_version(&tx,self.scope,self.owner,current.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,ids::IdentityState::Live)?;
+  let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_intent WHERE scope=?1 AND logical_guard=?2 AND phase<4)",params![scope,hex(plan.logical_id)],|r|r.get(0))?;
+  ensure!(!active,"history replacement remains pending for this logical file");
   tx.execute("INSERT INTO remote_history_recycle_group(scope,owner,op,logical_guard,raw,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,0)",params![scope,hex(self.owner),op,hex(plan.logical_id),raw,b3])?;
   let(trash,trash_b3)=owned_trash.map(|(a,b)|(Some(a),Some(b))).unwrap_or((None,None));
   tx.execute("INSERT INTO remote_history_group_origin(scope,owner,op,owned_trash,owned_trash_b3,history_binding,history_binding_b3) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![scope,hex(self.owner),op,trash,trash_b3,hb,hbb])?;
@@ -203,6 +207,7 @@ impl HistoryJournal{
  }
  pub(crate) fn arm_group_member(&mut self,authority:&GroupHistoryAuthority,cap:&QualifiedHistoryGroup,op:&str,plan:&HistoryDeleteGroup,ordinal:usize)->Result<ArmedHistoryGroupMember>{
   cap.require(self.scope,plan.kind)?;let phase=self.group(authority,op,plan)?;let action=phase.active_action(plan.kind)?;
+  logical_group_version(&self.conn,self.scope,self.owner,plan,if phase==Phase::Deleting{crate::remote_history_logical_identity::IdentityState::Live}else{crate::remote_history_logical_identity::IdentityState::Recycled})?;
   let member=plan.members.get(ordinal).context("history group ordinal")?;
   let(source_id,source_version,recycle_locator)=self.member_source(op,ordinal,action,member)?;
   let owned_trash=self.group_owned_trash(op)?;
@@ -230,6 +235,8 @@ impl HistoryJournal{
  /// target absent under its verified parent BEFORE any dispatch. Purge
  /// requires the existing explicit irreversible whole-object confirmation.
  pub(crate) fn begin_group_restore(&mut self,authority:&GroupHistoryAuthority,cap:&QualifiedHistoryGroup,op:&str,plan:&HistoryDeleteGroup,target:&HistoryGroupRestorePlan,preflight:[u8;32])->Result<()>{
+  let prior=logical_group_version(&self.conn,self.scope,self.owner,plan,crate::remote_history_logical_identity::IdentityState::Recycled)?;
+  ensure!(matches!(&prior.member.stored,crate::remote_history_logical_identity::StoredMember::Ordinary{stored_relative,..} if stored_relative==&prior.member.logical_relative),"encoded restore requires actual physical target mapping; HOLD before dispatch");
   cap.require(self.scope,GroupDeleteKind::Recycle)?; self.require_no_reactivation(op)?;
   ensure!(plan.kind==GroupDeleteKind::Recycle&&self.group(authority,op,plan)?==Phase::Recycled&&preflight!=[0;32]
     &&plan.restore_plan(target.choice.clone())?==*target,"history group restore target or preflight differs");
@@ -242,6 +249,7 @@ impl HistoryJournal{
  pub(crate) fn begin_group_followup(&mut self,authority:&GroupHistoryAuthority,cap:&QualifiedHistoryGroup,op:&str,plan:&HistoryDeleteGroup,action:HistoryGroupAction,preflight:[u8;32],irreversible_confirmed:bool)->Result<()>{
   cap.require(self.scope,GroupDeleteKind::Recycle)?;self.require_no_reactivation(op)?;ensure!(plan.kind==GroupDeleteKind::Recycle&&self.group(authority,op,plan)?==Phase::Recycled&&preflight!=[0;32],"history group followup preflight invalid");
   if action==HistoryGroupAction::Restore{return self.begin_group_restore(authority,cap,op,plan,&plan.restore_plan(GroupRestoreChoice::Original)?,preflight)}
+  logical_group_version(&self.conn,self.scope,self.owner,plan,crate::remote_history_logical_identity::IdentityState::Recycled)?;
   let phase=match action{HistoryGroupAction::PurgeRecycle if irreversible_confirmed=>Phase::Purging,_=>anyhow::bail!("history group followup not explicitly authorized")};
   ensure!(self.conn.execute("UPDATE remote_history_recycle_group SET phase=?3,followup_proof=?4 WHERE scope=?1 AND op=?2 AND phase=1",params![hex(self.scope),op,phase as i64,hex(preflight)])?==1,"history group followup CAS refused");Ok(())
  }
@@ -315,7 +323,7 @@ impl HistoryJournal{
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   let count:usize=tx.query_row(&format!("SELECT count(*) FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND {state}=2"),params![scope,op],|r|r.get(0))?;
   ensure!(count==plan.members.len(),"history group incomplete; retain");
-  let mut member_receipts=Vec::new();
+  let mut member_receipts=Vec::new();let mut restored_current=None;
   for (ordinal,member) in plan.members.iter().enumerate(){
    let(raw,b3):(Vec<u8>,String)=tx.query_row(&format!("SELECT {col},{col_b3} FROM remote_history_group_member WHERE scope=?1 AND op=?2 AND ordinal=?3 AND {state}=2"),params![scope,op,ordinal],|r|Ok((r.get(0)?,r.get(1)?)))?;
    let receipt:HistoryGroupReceipt=decode(&raw,&b3)?;member_receipts.push(b3.clone());
@@ -327,6 +335,11 @@ impl HistoryJournal{
      match old.location{HistoryGroupLocation::Recycled{object_id,object_version,..}=>(object_id,object_version),_=>anyhow::bail!("history group recycle receipt missing")}}
    ;
    if let Some(target)=&restore{receipt.validate_restore_to(&id,&version,member,target.target_relatives.get(ordinal).context("restore target ordinal")?)?;}else{receipt.validate(action,&id,&version,member)?;}
+   if let HistoryGroupMember::Current(_)=member{
+    if let HistoryGroupLocation::Restored{relative,object_id,object_version,stored_bytes}=&receipt.location{
+     restored_current=Some((relative.clone(),object_id.clone(),object_version.clone(),*stored_bytes));
+    }
+   }
    if let HistoryGroupMember::Archived(v)=member{
     let(old,old_b3)=canonical(v)?;let guard=v.archive_relative.to_lowercase();
     match receipt.location{
@@ -367,6 +380,20 @@ impl HistoryJournal{
   let actual=group_action_receipt(self.scope,self.owner,op,origin,action,confirmed_now_ms,plan,&member_receipts,preflight.as_deref(),target_digest.as_deref())?;
   let(raw,b3)=canonical(&actual)?;let action_key=group_action_key(action)?;
   tx.execute("INSERT INTO remote_history_group_action_receipt(scope,owner,op,action,raw,b3) VALUES(?1,?2,?3,?4,?5,?6)",params![scope,hex(self.owner),op,action_key,raw,b3])?;
+  use crate::remote_history_logical_identity as ids;
+  let prior=logical_group_version(&tx,self.scope,self.owner,plan,if phase==Phase::Deleting{ids::IdentityState::Live}else{ids::IdentityState::Recycled})?;
+  let (id_action,new_member)=match action{
+   HistoryGroupAction::Recycle=>(ids::IdentityAction::Recycle,None),
+   HistoryGroupAction::PermanentDelete|HistoryGroupAction::PurgeRecycle=>(ids::IdentityAction::PermanentDelete,None),
+   HistoryGroupAction::Restore=>{
+    let (relative,object_id,object_version,bytes)=restored_current.context("exact restored current absent")?;
+    ensure!(matches!(&prior.member.stored,ids::StoredMember::Ordinary{stored_relative,..} if stored_relative==&prior.member.logical_relative),"encoded restore actual physical mapping absent");
+    let v=ids::PublishedMember{logical_relative:relative.clone(),logical_len:prior.member.logical_len,logical_b3:prior.member.logical_b3,committed_membership_proof:actual.proof,stored:ids::StoredMember::Ordinary{stored_relative:relative,object_id,object_version,stored_bytes:bytes.context("restored current extent missing")?}};
+    (ids::IdentityAction::Restore,Some(v))
+   }
+   _=>anyhow::bail!("reactivation uses its own terminal transaction")
+  };
+  ids::settle(&tx,&prior,id_action,new_member,actual.proof)?;
   if next==Phase::Recycled&&recent.is_some(){
    let current=match plan.members.last(){Some(HistoryGroupMember::Current(v))=>v,_=>anyhow::bail!("recent group current absent")};
    let receipt=RecentDeletedGroup{scope:self.scope,owner:self.owner,logical_id:plan.logical_id,original_relative:current.relative.clone(),group_op:op.into(),confirmed_unix_ms:confirmed_now_ms};
@@ -420,6 +447,7 @@ impl HistoryJournal{
   ensure!(&decode::<ReactivateHistoryPlan>(&raw,&b3)?==plan&&source==hex(source_proof),"reactivation plan or local stable source changed");Ok(phase)
  }
  pub(crate) fn begin_reactivation(&mut self,authority:&RecentHistoryAuthority,cap:&QualifiedHistoryReactivation,group:&HistoryDeleteGroup,plan:&ReactivateHistoryPlan,now_ms:u64,window_seconds:u32,preflight:[u8;32],source_plan:&flow::ReplacementSourcePlan)->Result<()>{
+  logical_group_version(&self.conn,self.scope,self.owner,group,crate::remote_history_logical_identity::IdentityState::Recycled)?;
   cap.require_scope(self.scope)?;let source_proof=reactivation_source_binding(source_plan)?;
   ensure!(source_plan.logical_id==plan.logical_id&&source_plan.relative==plan.new_current_relative&&identity(&source_plan.native_source_identity)&&source_plan.logical_blake3!=[0;32]&&source_plan.source_proof!=[0;32],"reactivation exact source plan differs");
   self.require_recent_history_authority(authority)?;ensure!(self.group_owned_trash(&plan.group_op)?.as_ref()==Some(authority.trash()),"reactivation origin not CS owned");
@@ -463,7 +491,11 @@ impl HistoryJournal{
  }
  /// Positive actual new-current publication (under retained logical ID)
  /// only. Unknown leaves phase=1 and no caller may issue another ticket.
- pub(crate) fn finish_reactivation(&mut self,authority:&RecentHistoryAuthority,group:&HistoryDeleteGroup,plan:&ReactivateHistoryPlan,source_proof:[u8;32],current:&CurrentFileVersion,exact_publication_proof:[u8;32])->Result<()>{
+ pub(crate) fn finish_reactivation(&mut self,authority:&RecentHistoryAuthority,group:&HistoryDeleteGroup,plan:&ReactivateHistoryPlan,source_proof:[u8;32],current:&CurrentFileVersion,publication:&flow::VerifiedReplacement)->Result<()>{
+  let exact_publication_proof=publication.exact_publication_proof;
+  let retained_source=self.reactivation_source_plan(&plan.group_op)?;
+  ensure!(reactivation_source_binding(&retained_source)?==source_proof&&publication.logical_id==retained_source.logical_id&&publication.logical_bytes==retained_source.logical_bytes&&publication.logical_blake3==retained_source.logical_blake3,"reactivation publication logical source proof differs");
+  ensure!(publication.logical_id==current.logical_id&&publication.object.relative==current.relative&&publication.object.object_id==current.object_id&&publication.object.object_version==current.object_version&&publication.object.stored_bytes==current.stored_bytes,"reactivation logical membership and receipt differ");
   ensure!(self.reactivation(authority,group,plan,source_proof)?==1&&exact_publication_proof!=[0;32]&&current.logical_id==plan.logical_id&&current.relative==plan.new_current_relative&&identity(&current.object_id)&&identity(&current.object_version),"reactivation publication not verified");
   let mut versions=Vec::new();
   for(ordinal,member) in group.members.iter().enumerate(){
@@ -488,6 +520,9 @@ impl HistoryJournal{
   let(raw,b3)=canonical(current)?;
   tx.execute("INSERT INTO remote_history_reactivation_result(scope,op,raw,b3,proof) VALUES(?1,?2,?3,?4,?5)",params![scope,plan.group_op,raw,b3,hex(exact_publication_proof)])?;
   ensure!(tx.execute("UPDATE remote_history_reactivation SET phase=2 WHERE scope=?1 AND op=?2 AND phase=1",params![scope,plan.group_op])?==1&&tx.execute("UPDATE remote_history_recycle_group SET phase=4 WHERE scope=?1 AND op=?2 AND phase=1",params![scope,plan.group_op])?==1,"reactivation terminal CAS refused");
+  use crate::remote_history_logical_identity as ids;
+  let prior=logical_group_version(&tx,self.scope,self.owner,group,ids::IdentityState::Recycled)?;
+  ids::settle(&tx,&prior,ids::IdentityAction::Reactivate,Some(publication.membership()?),exact_publication_proof)?;
   tx.execute("DELETE FROM remote_history_recent_lookup WHERE scope=?1 AND op=?2",params![scope,plan.group_op])?;tx.commit()?;Ok(())
  }
 }
@@ -542,6 +577,10 @@ impl HistoryJournal{
  }
 }
 
+fn logical_group_version(conn:&Connection,scope:[u8;32],owner:[u8;32],group:&HistoryDeleteGroup,state:crate::remote_history_logical_identity::IdentityState)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
+ let current=match group.members.last(){Some(HistoryGroupMember::Current(v))=>v,_=>anyhow::bail!("logical group current absent")};
+ crate::remote_history_logical_identity::require_ordinary_version(conn,scope,owner,group.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,state)
+}
 fn group_action_key(action:HistoryGroupAction)->Result<&'static str>{Ok(match action{
  HistoryGroupAction::Recycle=>"recycle",HistoryGroupAction::PermanentDelete=>"permanent_delete",
  HistoryGroupAction::Restore=>"restore",HistoryGroupAction::PurgeRecycle=>"purge_recycle",

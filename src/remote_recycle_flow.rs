@@ -174,7 +174,7 @@ pub(crate) fn reactivate_recent_group<T:RecycleTransport,H:HistoryTransport>(
  ensure!(current.logical_id==source.logical_id&&current.logical_bytes==source.logical_bytes&&current.logical_blake3==source.logical_blake3&&current.object.relative==source.relative&&current.exact_publication_proof!=[0;32],"reactivation current result differs");
  ensure!(history_transport.observe_original(&source.relative)?==Some(current.object.clone()),"reactivation actual current readback differs");
  let receipt=CurrentFileVersion{logical_id:current.logical_id,relative:current.object.relative.clone(),object_id:current.object.object_id.clone(),object_version:current.object.object_version.clone(),stored_bytes:current.object.stored_bytes};
- journal.finish_reactivation(authority,&record.plan,&plan,source_binding,&receipt,current.exact_publication_proof)?;
+ journal.finish_reactivation(authority,&record.plan,&plan,source_binding,&receipt,&current)?;
  let needs_source_rescan=source_fence(source).is_err();
  Ok(Some(ReactivatedCurrent{plan,current,needs_source_rescan}))
 }

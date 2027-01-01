@@ -190,6 +190,7 @@ impl HistoryJournal{
       PRIMARY KEY(scope,path_guard),CHECK((phase=2)=(directory_id IS NOT NULL))
     ) WITHOUT ROWID;
     CREATE UNIQUE INDEX remote_history_directory_id ON remote_history_directory(scope,directory_id) WHERE phase=2;")?;Ok(())})?;
+  crate::remote_history_logical_identity::ensure_schema(&mut conn)?;
   group::ensure_group_schema(&mut conn)?;
   trash::ensure_trash_schema(&mut conn)?;
   flow::ensure_workflow_schema(&mut conn)?;
@@ -261,6 +262,16 @@ impl HistoryJournal{
   let saved:Option<String>=self.conn.query_row("SELECT directory_id FROM remote_history_directory WHERE scope=?1 AND path_guard=?2 AND relative=?3 AND parent_id=?4 AND phase=2",params![hex(self.scope),relative.to_lowercase(),relative,parent_id],|r|r.get(0)).optional()?;
   ensure!(saved.as_deref()==Some(directory_id),"history directory not owned or identity changed");Ok(())
  }
+ /// Actual owner already holds and verifies committed native/member proof.
+ /// No automatic adoption, no admission from a path-only watcher event.
+ pub(crate) fn admit_committed_identity(&mut self,member:crate::remote_history_logical_identity::PublishedMember,admission:crate::remote_history_logical_identity::NewIdentityAdmission)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let result=crate::remote_history_logical_identity::enroll(&tx,self.scope,self.owner,member,admission)?;
+  tx.commit()?;Ok(result)
+ }
+ pub(crate) fn observe_committed_identity(&self,member:&crate::remote_history_logical_identity::PublishedMember)->Result<Option<crate::remote_history_logical_identity::LogicalIdentity>>{
+  crate::remote_history_logical_identity::lookup_live(&self.conn,self.scope,self.owner,member)
+ }
  pub(crate) fn reserve_archive(&mut self,proof:&ScopeProof,cap:&QualifiedHistoryMove,op:&str,intent:&ArchiveIntent)->Result<()>{
   self.require_owned_root(proof)?;cap.require_scope(self.scope)?;intent.validate()?;ensure!(op_id(op),"history op invalid");
   if let Some((parent,_))=intent.original_relative.rsplit_once('/'){
@@ -269,6 +280,7 @@ impl HistoryJournal{
   }
   let(raw,b3)=canonical(intent)?;let scope=hex(self.scope);let logical=hex(intent.logical_id);let archive=intent.archive_relative.to_lowercase();
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  crate::remote_history_logical_identity::require_ordinary_version(&tx,self.scope,self.owner,intent.logical_id,&intent.original_relative,&intent.old_id,&intent.old_version,intent.stored_bytes,crate::remote_history_logical_identity::IdentityState::Live)?;
   let occupied:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_archive WHERE scope=?1 AND archive_guard=?2) OR EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND target_guard=?2 AND phase<2)",params![scope,archive],|r|r.get(0))?;
   ensure!(!occupied,"history archive name already reserved in durable history");
   let purging:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_purge p JOIN remote_history_archive a
@@ -286,7 +298,9 @@ impl HistoryJournal{
   ensure!(self.conn.execute("UPDATE remote_history_intent SET phase=?5,final_proof=?6 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND phase=?7",params![hex(self.scope),op,raw,b3,to as i64,final_proof.map(hex),from as i64])?==1,"history phase CAS refused");Ok(())
  }
  pub(crate) fn arm_archive(&mut self,proof:&ScopeProof,cap:&QualifiedHistoryMove,op:&str,intent:&ArchiveIntent)->Result<ArmedHistoryMove>{
-  cap.require_scope(self.scope)?;self.advance(proof,op,intent,ArchivePhase::Prepared,ArchivePhase::MoveArmed,None)?;
+  cap.require_scope(self.scope)?;
+  crate::remote_history_logical_identity::require_ordinary_version(&self.conn,self.scope,self.owner,intent.logical_id,&intent.original_relative,&intent.old_id,&intent.old_version,intent.stored_bytes,crate::remote_history_logical_identity::IdentityState::Live)?;
+  self.advance(proof,op,intent,ArchivePhase::Prepared,ArchivePhase::MoveArmed,None)?;
   Ok(ArmedHistoryMove{scope:self.scope,owner:self.owner,op:op.to_owned(),intent:intent.clone()})
  }
  pub(crate) fn definite_no_move(&mut self,proof:&ScopeProof,op:&str,intent:&ArchiveIntent,positive_no_move:[u8;32])->Result<()>{

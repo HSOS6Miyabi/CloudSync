@@ -24,9 +24,15 @@ impl ReplacementSourcePlan{
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerifiedReplacement{
  pub logical_id:[u8;32],pub logical_bytes:u64,pub logical_blake3:[u8;32],
- pub object:HistoryObjectReceipt,pub exact_publication_proof:[u8;32],
+ pub object:HistoryObjectReceipt,pub stored_relative:String,pub exact_publication_proof:[u8;32],
 }
 impl VerifiedReplacement{
+ pub(crate) fn membership(&self)->Result<crate::remote_history_logical_identity::PublishedMember>{
+  self.object.validate()?;
+  ensure!(wps365_sdk::model::valid_path(&self.stored_relative)&&!wps365_sdk::model::has_reserved_dot_segment(&self.stored_relative),"actual published physical path missing");
+  Ok(crate::remote_history_logical_identity::PublishedMember{logical_relative:self.object.relative.clone(),logical_len:self.logical_bytes,logical_b3:self.logical_blake3,committed_membership_proof:self.exact_publication_proof,
+   stored:crate::remote_history_logical_identity::StoredMember::Ordinary{stored_relative:self.stored_relative.clone(),object_id:self.object.object_id.clone(),object_version:self.object.object_version.clone(),stored_bytes:self.object.stored_bytes.context("replacement actual stored extent missing")?}})
+ }
  fn validate(&self,source:&ReplacementSourcePlan,intent:&ArchiveIntent,archive:&ArchivedVersion)->Result<()>{
   self.object.validate()?;
   ensure!(self.logical_id==source.logical_id&&self.logical_bytes==source.logical_bytes&&self.logical_blake3==source.logical_blake3&&self.object.relative==intent.original_relative&&self.object.object_id!=archive.object_id&&self.exact_publication_proof!=[0;32],"replacement logical/current readback differs");Ok(())
@@ -64,6 +70,9 @@ impl HistoryJournal{
   let scope=hex(self.scope);let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   ensure!(tx.execute("UPDATE remote_history_replace_source SET receipt=?6,receipt_b3=?7 WHERE scope=?1 AND owner=?2 AND op=?3 AND raw=?4 AND b3=?5 AND receipt IS NULL",params![scope,hex(self.owner),op,s,sb,c,cb])?==1,"replacement receipt CAS refused");
   ensure!(tx.execute("UPDATE remote_history_intent SET phase=4,final_proof=?6 WHERE scope=?1 AND op=?2 AND raw=?3 AND b3=?4 AND archive=?5 AND archive_b3=?7 AND phase=3",params![scope,op,raw,b3,a,hex(current.exact_publication_proof),ab])?==1,"replacement settle CAS refused");
+  use crate::remote_history_logical_identity as ids;
+  let prior=ids::require_ordinary_version(&tx,self.scope,self.owner,intent.logical_id,&intent.original_relative,&intent.old_id,&intent.old_version,intent.stored_bytes,ids::IdentityState::Live)?;
+  ids::settle(&tx,&prior,ids::IdentityAction::Replace,Some(current.membership()?),current.exact_publication_proof)?;
   tx.commit()?;Ok(())
  }
 }
