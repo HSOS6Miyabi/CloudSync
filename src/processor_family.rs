@@ -18,12 +18,17 @@ impl ProcessorFamily{
         match self{Self::CloudSync=>"cloudsync",Self::Restic=>"restic"}
     }
 }
+// Only the actual registry-issued opaque token may implement the public
+// proof interface. Downstream callers cannot fabricate a family authority.
+pub(crate) mod sealed {
+    pub trait VerifiedWorkspaceFamilySealed {}
+}
 /// Proof from the workspace registry that one acquired workspace has an immutable
 /// processor family. Only `processor_family_gate::VerifiedProcessorFamily`
 /// implements it. The drives take the proof this way because they belong to a
 /// lower layer than the registry.
 #[doc(hidden)]
-pub trait VerifiedWorkspaceFamily{
+pub trait VerifiedWorkspaceFamily: sealed::VerifiedWorkspaceFamilySealed{
     fn require_cloudsync(&self)->anyhow::Result<()>;
     fn verify_workspace(&self,workspace:&crate::model::Workspace,config:&crate::storage_config::Config)->anyhow::Result<()>;
     fn was_fresh_enrollment(&self)->bool;
