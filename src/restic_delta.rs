@@ -123,6 +123,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
         ensure!(head.is_some_and(|head|head.id==original.id),"repository head changed; refresh workspace before publishing");Ok(())
     };
     verify_head()?;
+    let held=HeldFiles::new(Some(session.clone()),Some((base,"workspace")),label,||anyhow::bail!("repository session unavailable"));
     let mut plan=Plan::default();
     let mut sources=Vec::new();
     for (path,(full,kind)) in &selected{
@@ -143,7 +144,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
         for path in rules.literals(){options.excludes.iglobs.push(format!("!/{}",escape_glob(path)));}
         for path in rules.globs(){options.excludes.iglobs.push(if path.contains('/'){format!("!/{path}")}else{format!("!{path}")});}
         let source=LocalSource::new(LocalSourceSaveOptions::default(),&options.excludes,&LocalSourceFilterOptions::default(),&sources)?;
-        let source=CheckedSource{inner:source,root:w.root.clone(),rules:rules.clone(),verify:verification.clone(),session:Some(session),preserved:None};
+        let source=CheckedSource{inner:source,root:w.root.clone(),rules:rules.clone(),verify:verification.clone(),session:Some(session),preserved:None,held:held.clone()};
         partial=repo.archive(&options,&source,partial,std::slice::from_ref(&w.root))?;
         if verification.deferred.load(Ordering::Relaxed)&&!verification.hard.load(Ordering::Relaxed){
             return Err(crate::upload_source::UploadSourceError::Changed.into())
@@ -163,7 +164,7 @@ pub fn backup_changed(w:&Workspace,config:&Config,label:&str,session:SharedSessi
     // its parent, otherwise the watcher would acknowledge a missed change.
     verification.verify_local_content(true)?;
     if tree==original.tree{return Ok(None)}
-    partial.tree=tree;partial.parent=Some(original.id);partial.paths=original.paths.clone();
+    partial.tree=tree;partial.parent=Some(original.id);partial.description=held.description()?;partial.paths=original.paths.clone();
     refreshed.save_snapshots(vec![partial.clone()])?;
     let (path,bytes)=pending.lock().map_err(|_|anyhow::anyhow!("snapshot publication unavailable"))?.take().context("missing incremental snapshot publication")?;
     partial.id=path.strip_prefix("snapshots/").context("invalid snapshot object path")?.parse()?;
