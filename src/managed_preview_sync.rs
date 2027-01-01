@@ -617,6 +617,7 @@ impl ManagedSession {
             "deferred": counts.deferred,
             "scan_complete": pass.is_ok(),
             "cleanup_complete": pass.unwrap_or(false),
+            "removed_packs": counts.removed_packs,
         });
         Ok(result)
     }

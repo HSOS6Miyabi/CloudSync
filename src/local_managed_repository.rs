@@ -329,6 +329,24 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
   let s=LocalLogical{repo:self,logical_id:logical_id.to_owned(),path:path.to_owned(),auth_path:auth_path.to_owned(),historical,max_object,di,ids};s.check()?;Ok(s)
  }
  pub fn latest_pack(&self)->Result<u64>{self.pack_guard()?;latest(&self.root.join("pack-generations"))}
+ /// Identity of a stored pack file, or None if it does not exist.
+ pub(crate) fn preview_pack_file_id(&self,pack:&str)->Result<Option<String>>{
+  ensure!(opaque(pack),"invalid pack ID");let path=self.root.join("packs").join(pack);
+  match fs::symlink_metadata(&path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),Ok(_)=>crate::managed_local_security::identity(&path,false).map(Some)}
+ }
+ /// Permanently removes one Preview pack. The file is opened exclusively,
+ /// compared with its name, length, identity and content, and removed through
+ /// that handle. Anything unexpected, including a reader, keeps it.
+ #[cfg(windows)]
+ pub(crate) fn remove_preview_pack(&self,p:&PackInfo,file_id:&str,unchanged:impl Fn()->Result<()>)->Result<()>{
+  use crate::managed_local_security as sec;
+  self.pack_guard()?;
+  ensure!(p.domain==crate::immutable_pack::Domain::Preview&&p.class.domain==p.domain&&p.class.binding_id==self.pack_binding()?&&opaque(&p.id),"only a preview pack of this repository can be removed");
+  let path=self.root.join("packs").join(&p.id);let mut f=sec::open_move_locked(&path,false)?;
+  sec::locked_path_matches(&f,&path)?;ensure!(sec::locked_id(&f)?==file_id&&f.metadata()?.len()==p.len,"preview pack identity changed");
+  ensure!(crate::ordinary_file::copy_checked(&mut f,&mut std::io::sink(),p.len)?.digest==p.id,"preview pack content differs from its ID");
+  unchanged()?;self.pack_guard()?;sec::delete_locked(&f)
+ }
  /// Reads previews at the head. Another device may publish a newer generation
  /// during the read and later remove a pack only the older one names, so a
  /// failed read is repeated once if the head moved. A pack that is gone even

@@ -1,6 +1,6 @@
 //! One explicit preview publication pass: the catalog and the pack manifest are
 //! read once, previews are committed in batches, and a closing generation drops
-//! entries of deleted files and merges small packs. It deletes no pack.
+//! entries of deleted files and merges small packs. Packs that stay unused are removed later, see `reclaim`.
 use super::*;
 use crate::immutable_pack::{self, Domain, GroupMode, Manifest, PackBuilder};
 use crate::pack_maintenance::{plan_reclaim, Limits as ReclaimLimits, PackUse};
@@ -13,6 +13,9 @@ use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
 };
+
+#[path = "managed_preview_reclaim.rs"]
+mod reclaim;
 
 /// Limits of `publish_preview_batch`.
 const BATCH_ITEMS: usize = 128;
@@ -204,6 +207,7 @@ pub(super) struct Counts {
     pub(super) published: usize,
     pub(super) hits: usize,
     pub(super) deferred: usize,
+    pub(super) removed_packs: usize,
 }
 enum Step {
     Hit,
@@ -527,6 +531,16 @@ impl<'a, 's> Pass<'a, 's> {
     }
 }
 
+#[cfg(test)]
+thread_local! {static FIXTURE_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };}
+fn now_ms() -> Result<u64> {
+    #[cfg(test)]
+    if let Some(now) = FIXTURE_NOW.get() {
+        return Ok(now);
+    }
+    Ok(u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis())?)
+}
+
 impl ManagedSession {
     /// Modification time of an ordinary, fully local source of the catalog's
     /// size. Its content is hashed when it is rendered.
@@ -637,7 +651,14 @@ impl ManagedSession {
             }
         }
         pass.flush(counts)?;
-        Ok(pass.tidy().is_ok())
+        // Neither step can undo or fail the committed previews.
+        let cleanup = pass.tidy().and_then(|()| pass.reclaim(now_ms()?));
+        counts.removed_packs = cleanup.as_ref().map_or(0, |done| done.packs);
+        #[cfg(test)]
+        if let Err(err) = &cleanup {
+            eprintln!("preview cleanup stopped: {err:#}");
+        }
+        Ok(cleanup.is_ok())
     }
 }
 
@@ -873,6 +894,161 @@ mod tests {
         // The next pass renders it again.
         assert_eq!(f.pass()?, (1, 0, 0));
         assert_eq!(Fixture::shade(&f.session, path)?, 90);
+        Ok(())
+    }
+
+    const DAY: u64 = 24 * 3_600_000;
+    impl Fixture {
+        /// One pass on the given day, after an edit that advances the head.
+        fn day(&self, day: f64, shade: u8) -> Result<usize> {
+            self.put("Projects/A/edited.png", shade)?;
+            self.idle_day(day)
+        }
+        fn idle_day(&self, day: f64) -> Result<usize> {
+            FIXTURE_NOW.set(Some((day * DAY as f64) as u64));
+            let mut counts = Counts::default();
+            let clean = self.session.publish_previews(&SyncReport::default(), &mut counts, None);
+            FIXTURE_NOW.set(None);
+            ensure!(counts.deferred == 0, "a preview was deferred");
+            clean?;
+            Ok(counts.removed_packs)
+        }
+        fn stored(&self) -> Result<BTreeSet<String>> {
+            fs::read_dir(self.repo.join("packs"))?
+                .map(|e| e?.file_name().into_string().map_err(|_| anyhow::anyhow!("pack name")))
+                .collect()
+        }
+        /// A day 1000 repository with one replaced pack, and that pack's name.
+        fn replaced() -> Result<(Self, String)> {
+            let f = Self::new()?;
+            f.put("Projects/B/kept.png", 7)?;
+            f.day(1000.0, 10)?;
+            let before = f.head()?;
+            f.day(1000.1, 11)?;
+            let used: BTreeSet<_> = f.head()?.entries.values().map(|e| e.pack_id.clone()).collect();
+            let old = before.packs.keys().find(|id| !used.contains(*id)).context("replaced pack")?.clone();
+            Ok((f, old))
+        }
+    }
+
+    #[test]
+    fn unused_packs_are_removed_only_after_a_week_and_later_generations() -> Result<()> {
+        let (f, old) = Fixture::replaced()?;
+        // Without a newer generation no wait is long enough.
+        for day in [1002.0, 1004.0, 1006.0, 1008.0, 1010.0] {
+            assert_eq!(f.idle_day(day)?, 0);
+        }
+        assert_eq!(f.day(1010.1, 12)?, 1);
+        assert!(!f.stored()?.contains(&old));
+        // Pack 11 was replaced on day 1010 and waits on its own.
+        for day in [1012.0, 1014.0, 1016.0] {
+            assert_eq!(f.day(day, day as u8)?, 0);
+        }
+        assert_eq!(f.day(1017.2, 13)?, 1);
+        assert_eq!(Fixture::shade(&f.session, "Projects/A/edited.png")?, 13);
+        assert_eq!(Fixture::shade(&f.session, "Projects/B/kept.png")?, 7);
+        let head = f.head()?;
+        assert!(head.packs.keys().all(|id| f.stored().is_ok_and(|s| s.contains(id))));
+        // Every generation file is still there.
+        assert_eq!(fs::read_dir(f.repo.join("pack-generations"))?.count() as u64, head.generation);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_the_clock_never_shortens_the_wait_to_one_jump() -> Result<()> {
+        let (f, old) = Fixture::replaced()?;
+        // A plausible jump counts three days, a longer one starts over.
+        f.day(1029.0, 20)?;
+        f.day(1029.1, 21)?;
+        f.day(1029.2, 22)?;
+        assert!(f.stored()?.contains(&old));
+        f.day(1100.0, 23)?;
+        f.day(1103.0, 24)?;
+        f.day(1106.0, 25)?;
+        // Backwards: also starts over.
+        f.day(900.0, 26)?;
+        f.day(903.0, 27)?;
+        f.day(906.0, 28)?;
+        assert!(f.stored()?.contains(&old));
+        // Many runs within one hour are one run and no time.
+        for shade in 30..36 {
+            f.day(906.01, shade)?;
+        }
+        assert!(f.stored()?.contains(&old));
+        assert!(f.day(907.2, 40)? >= 1);
+        assert!(!f.stored()?.contains(&old));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_generation_or_a_busy_or_changed_pack_is_kept() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (f, old) = Fixture::replaced()?;
+        for day in [1003.0, 1006.0] {
+            f.day(day, day as u8)?;
+        }
+        let first = f.repo.join("pack-generations").join(format!("generation-{:020}", 1));
+        let good = fs::read(&first)?;
+        let mut bad = good.clone();
+        bad[good.len() / 2] ^= 1;
+        fs::write(&first, &bad)?;
+        f.day(1009.0, 50)?;
+        assert!(f.stored()?.contains(&old));
+        fs::write(&first, &good)?;
+
+        let pack = f.repo.join("packs").join(&old);
+        let reader = fs::OpenOptions::new().read(true).share_mode(7).open(&pack)?;
+        f.day(1010.0, 51)?;
+        assert!(f.stored()?.contains(&old));
+        drop(reader);
+        // Same name and length, other bytes: not the pack we recorded.
+        let bytes = fs::read(&pack)?;
+        let mut other = bytes.clone();
+        other[0] ^= 1;
+        fs::write(&pack, &other)?;
+        f.day(1010.1, 52)?;
+        assert!(f.stored()?.contains(&old));
+        fs::write(&pack, &bytes)?;
+        assert!(f.day(1010.2, 53)? >= 1);
+        assert!(!f.stored()?.contains(&old));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reader_on_another_device_never_sees_damage_while_packs_are_removed() -> Result<()> {
+        let f = Fixture::new()?;
+        f.put("Projects/B/kept.png", 7)?;
+        f.day(1000.0, 1)?;
+        let other = security::new_path(&f.base.join("other"))?;
+        security::create_private(&other)?;
+        let reader = Fixture::session(&f.base.join("other-state"), &other, &f.repo, &f.public)?;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (removed, reads) = std::thread::scope(|scope| -> Result<(usize, usize)> {
+            let (stop, reader) = (&stop, &reader);
+            let reads = scope.spawn(move || -> Result<usize> {
+                let mut reads = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match reader.read_packed_preview("Projects/B/kept.png") {
+                        Ok(_) => reads += 1,
+                        // The catalog itself moves with every edit.
+                        Err(e) => {
+                            let text = format!("{e:#}");
+                            ensure!(
+                                !["integrity", "corrupt", "authenticat", "mismatch"].iter().any(|w| text.contains(w)),
+                                "reader saw damage: {text}"
+                            );
+                        }
+                    }
+                }
+                Ok(reads)
+            });
+            let removed = (1..12u8).try_fold(0, |sum, i| anyhow::Ok(sum + f.day(1000.0 + 3.0 * f64::from(i), i)?));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok((removed?, reads.join().map_err(|_| anyhow::anyhow!("reader panicked"))??))
+        })?;
+        assert!(removed >= 5, "{removed} packs removed");
+        assert!(reads > 0);
+        assert_eq!(Fixture::shade(&reader, "Projects/B/kept.png")?, 7);
         Ok(())
     }
 }
