@@ -1825,6 +1825,12 @@ impl ReferenceUnlistIntent{
     pub(crate) fn relative(&self)->&str{&self.relative}
     pub(crate) fn logical_b3(&self)->&str{&self.logical_b3}
     pub(crate) fn prior_projection_b3(&self)->&str{&self.prior_projection_b3}
+    /// Receipt of exact terminal visibility and the prior local row. The
+    /// caller persists this alongside its existing catalog CAS, not a new DB.
+    pub(crate) fn projection_receipt(&self,head:&Head)->Result<String>{
+        ensure!(head.valid(),"reference metadata terminal head invalid");
+        Ok(hash_bytes(&serde_json::to_vec(&("CS/Pack/reference-unlist-projection/v1",self,head))?))
+    }
     fn plan(&self,prior:&immutable_pack::reference_lifecycle::ReferenceManifest)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,ReferenceClass};
         ensure!(valid_hex64(&self.prior_projection_b3)&&self.prior_projection_b3!="0".repeat(64),"exact prior Pack projection digest required");
@@ -2653,7 +2659,7 @@ impl DirectS3DataPackSession {
             reference_successor:None,reference_paths:mutation.reference_schema.map(|_|id_to_path),
             stages: qualified_stages, entries: qualified_entries, moved: Vec::new(),
             dropped: BTreeSet::new(), held_singleton_paths,
-        }, codec, fault, mutation, committed_entries, source_fence, &mut || Ok(()))
+        }, codec, fault, mutation, committed_entries, source_fence, &mut || Ok(()),None)
     }
 
     /// Publishes a generation without these records, given as logical ID to
@@ -2698,7 +2704,7 @@ impl DirectS3DataPackSession {
         }
         Ok(Some(self.commit_generation(Some(prior), GenerationChange {
             reference_successor:None,reference_paths:None, stages: Vec::new(), entries: Vec::new(), moved: Vec::new(), dropped, held_singleton_paths: Vec::new(),
-        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone))?))
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone),None)?))
     }
 
     /// Actual native-selected packed current unlist. Existing owner supplies
@@ -2710,7 +2716,7 @@ impl DirectS3DataPackSession {
         history:&cloudsync_base::remote_history::HistoryStatus,recycle:&cloudsync_base::remote_recycle::RecycleStatus,
         logical_id:&str,revision:u64,relative:&str,logical_b3:&str,prior_projection_b3:&str,
         codec:&impl RecordCodec,fault:PackFaultBoundary,source_fence:&dyn Fn()->Result<()>,
-        settle:&mut dyn FnMut()->Result<()>,
+        settle:&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>,
     )->Result<PackPublishOutcome>{
         use immutable_pack::reference_lifecycle::{PackedCurrentManagement,packed_current_management};
         ensure!(!self.v2_only&&packed_current_management(history,recycle)?==PackedCurrentManagement::NativeUnlist,"native selected Pack reference unlist not qualified");
@@ -2725,7 +2731,7 @@ impl DirectS3DataPackSession {
         mutation.reference_schema=Some(2);
         self.commit_generation(Some((head,wire)),GenerationChange{
             reference_successor:Some(ReferenceMetadataSuccessor{unlist,prior,next}),reference_paths:None,stages:Vec::new(),entries:Vec::new(),moved:Vec::new(),dropped:BTreeSet::new(),held_singleton_paths:Vec::new(),
-        },codec,fault,&mut mutation,&mut BTreeMap::new(),Some(source_fence),settle)
+        },codec,fault,&mut mutation,&mut BTreeMap::new(),Some(source_fence),&mut ||Ok(()),Some(settle))
     }
 
     /// Merges small packs of one directory, or of small sibling directories if
@@ -2795,7 +2801,7 @@ impl DirectS3DataPackSession {
         }
         Ok(Some(self.commit_generation(Some(prior.clone()), GenerationChange {
             reference_successor:None,reference_paths:None, stages, entries: Vec::new(), moved, dropped: BTreeSet::new(), held_singleton_paths: Vec::new(),
-        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence, &mut || Ok(()))?))
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence, &mut || Ok(()),None)?))
     }
 
     /// Stored records of one pack, in offset order, with one range per run.
@@ -2841,6 +2847,7 @@ impl DirectS3DataPackSession {
         committed_entries: &mut BTreeMap<String, Entry>,
         source_fence: Option<&dyn Fn() -> Result<()>>,
         settle: &mut dyn FnMut() -> Result<()>,
+        reference_settle:Option<&mut dyn FnMut(&ReferenceUnlistIntent,&Head)->Result<()>>,
     ) -> Result<PackPublishOutcome> {
         let GenerationChange {
             reference_successor,reference_paths, stages: qualified_stages, entries: qualified_entries, moved, dropped, held_singleton_paths,
@@ -3269,7 +3276,11 @@ impl DirectS3DataPackSession {
         baseline.head = confirmed_head.clone();
         baseline.pack_etags = all_pack_etags.clone();
         baseline.check_size()?;
-        settle()?;
+        match (intent.reference_unlist.as_ref(),reference_settle){
+            (None,None)=>settle()?,
+            (Some(action),Some(project))=>project(action,&confirmed_head)?,
+            _=>bail!("reference Pack terminal projection callback differs from durable intent"),
+        }
         let baseline_digest = if mutation.is_v2() {
             mutation.write(&self.latest_baseline_path(), &baseline)?
         } else {

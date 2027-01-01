@@ -871,6 +871,10 @@ struct PersistedAdapterCatalog {
     repo_id: String,
     records: BTreeMap<String, CommittedRouteRecord>,
     pack_revisions: BTreeMap<String, u64>,
+    /// One bounded latest reference projection receipt, atomically recorded
+    /// with its existing catalog row removal. No additional database.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    reference_projection_receipt:Option<String>,
 }
 
 // Size a standalone one-record catalog in the writer's encoding. Summing these
@@ -984,17 +988,29 @@ impl PersistedAdapterCatalog {
 
 /// Pure mutation of the existing locked catalog snapshot; no second
 /// catalog, path-derived allocation, remote action or data copy.
-fn remove_exact_reference_projection(cat:&mut PersistedAdapterCatalog,relative:&str,id:&str,revision:u64,b3:&str,expected_prior_b3:&str,allow_already_projected:bool)->Result<()>{
+fn remove_exact_reference_projection(cat:&mut PersistedAdapterCatalog,relative:&str,id:&str,revision:u64,b3:&str,expected_prior_b3:&str,terminal_receipt:&str,allow_already_projected:bool)->Result<()>{
     let key=relative.to_lowercase();
     let Some(row)=cat.records.get(&key) else{
-        ensure!(allow_already_projected&&!cat.pack_revisions.contains_key(id)&&!cat.records.values().any(|r|r.logical_id==id),"reference Pack projection absent or inconsistent");
+        ensure!(allow_already_projected&&cat.reference_projection_receipt.as_deref()==Some(terminal_receipt)&&!cat.pack_revisions.contains_key(id)&&!cat.records.values().any(|r|r.logical_id==id),"reference Pack absent projection lacks exact terminal receipt; HOLD");
         return Ok(())
     };
     let CommittedLayoutPointer::DataPack{logical_id,logical_revision,..}=&row.layout else{bail!("reference Pack projection not ordinary packed member")};
     ensure!(row.relative_path==relative&&row.canonical_path==key&&row.logical_id==id&&logical_id==id&&*logical_revision==revision&&row.logical_blake3==b3
         &&blake3::hash(&serde_json::to_vec(row)?).to_hex().as_str()==expected_prior_b3&&cat.pack_revisions.get(id)==Some(&revision)
         &&cat.records.values().filter(|r|r.logical_id==id).count()==1,"reference Pack projection predecessor changed; HOLD");
-    cat.records.remove(&key);cat.pack_revisions.remove(id);Ok(())
+    cat.records.remove(&key);cat.pack_revisions.remove(id);cat.reference_projection_receipt=Some(terminal_receipt.into());Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reference_absent_projection_requires_exact_terminal_receipt()->Result<()>{
+    let mut cat=PersistedAdapterCatalog::default();let id="a".repeat(64);let b3="b".repeat(64);let prior="c".repeat(64);let terminal="d".repeat(64);
+    assert!(remove_exact_reference_projection(&mut cat,"file",&id,1,&b3,&prior,&terminal,true).is_err());
+    cat.reference_projection_receipt=Some("e".repeat(64));
+    assert!(remove_exact_reference_projection(&mut cat,"file",&id,1,&b3,&prior,&terminal,true).is_err());
+    cat.reference_projection_receipt=Some(terminal.clone());
+    remove_exact_reference_projection(&mut cat,"file",&id,1,&b3,&prior,&terminal,true)?;
+    Ok(())
 }
 
 impl CatalogUpdate<'_> {
@@ -1111,6 +1127,7 @@ impl P6SessionCatalogAdapter {
                 repo_id: self.config.repo_id.clone(),
                 records: BTreeMap::new(),
                 pack_revisions: BTreeMap::new(),
+                reference_projection_receipt:None,
             };
             *cache_guard = None;
             return Ok(f(&empty));
@@ -1153,6 +1170,7 @@ impl P6SessionCatalogAdapter {
                 repo_id: self.config.repo_id.clone(),
                 records: BTreeMap::new(),
                 pack_revisions: BTreeMap::new(),
+                reference_projection_receipt:None,
             }
         } else {
             let stamp = Self::file_stamp(&p);
@@ -1272,14 +1290,15 @@ impl P6SessionCatalogAdapter {
         ensure!(logical_id==&record.logical_id&&record.canonical_path==record.relative_path.to_lowercase(),"reference Pack exact logical index row differs");
         let row_digest=blake3::hash(&serde_json::to_vec(record)?).to_hex().to_string();
         let codec=self.pack_codec()?;let session=self.open_pack_session()?;
-        let reserved=self.reserve_catalog_update(0)?;
+        let reserved=self.reserve_catalog_update(256)?;
+        ensure!(reserved.prior_digest.is_some(),"reference Pack existing catalog absent");
         ensure!(reserved.catalog.records.get(&record.canonical_path)==Some(record)&&reserved.catalog.pack_revisions.get(logical_id)==Some(logical_revision),"reference Pack committed index predecessor changed");
         let update=std::cell::RefCell::new(Some(reserved));
         let fence=||->Result<()>{self.verify_owner_snapshot_fields(owner)?;update.borrow().as_ref().context("reference Pack projection already used")?.verify_current()?;still_missing()};
-        let mut settle=||->Result<()>{
+        let mut settle=|action:&crate::remote_store::direct_s3_pack_split::ReferenceUnlistIntent,head:&Head|->Result<()>{
             self.verify_owner_snapshot_fields(owner)?;
             update.borrow_mut().take().context("reference Pack projection already consumed")?.commit(|cat|{
-                remove_exact_reference_projection(cat,&record.relative_path,logical_id,*logical_revision,&record.logical_blake3,&row_digest,false)
+                remove_exact_reference_projection(cat,&record.relative_path,logical_id,*logical_revision,&record.logical_blake3,&row_digest,&action.projection_receipt(head)?,false)
             })
         };
         let outcome=session.publish_reference_current_unlist(history,recycle,logical_id,*logical_revision,&record.relative_path,&record.logical_blake3,&row_digest,codec,PackFaultBoundary::None,&fence,&mut settle)?;
@@ -1295,10 +1314,18 @@ impl P6SessionCatalogAdapter {
     pub(crate) fn recover_reference_current_unlist(&self,owner:&RouteOwnerSnapshot)->Result<crate::remote_store::direct_s3_pack_split::ReferenceMetadataRecovery>{
         self.verify_owner_snapshot(owner)?;
         let codec=self.pack_codec()?;let session=self.open_pack_session()?;
-        session.resolve_reference_interrupted(codec,|action,combined,_head|{
+        session.resolve_reference_interrupted(codec,|action,combined,head|{
             self.verify_owner_snapshot_fields(owner)?;
             ensure!(!combined.catalog().references().iter().any(|r|r.member.identity.logical_id==action.logical_id()&&r.class==crate::immutable_pack::reference_lifecycle::ReferenceClass::Live),"confirmed unlisted Pack logical member still live");
-            self.reserve_catalog_update(0)?.commit(|cat|remove_exact_reference_projection(cat,action.relative(),action.logical_id(),action.revision(),action.logical_b3(),action.prior_projection_b3(),true))
+            let receipt=action.projection_receipt(head)?;
+            let reserved=self.reserve_catalog_update(256)?;
+            ensure!(reserved.prior_digest.is_some(),"reference Pack existing projection catalog absent");
+            if !reserved.catalog.records.contains_key(&action.relative().to_lowercase()){
+                reserved.verify_current()?;
+                ensure!(reserved.catalog.reference_projection_receipt.as_deref()==Some(receipt.as_str())&&!reserved.catalog.pack_revisions.contains_key(action.logical_id())&&!reserved.catalog.records.values().any(|r|r.logical_id==action.logical_id()),"absent reference Pack row lacks exact durable projection receipt");
+                return Ok(());
+            }
+            reserved.commit(|cat|remove_exact_reference_projection(cat,action.relative(),action.logical_id(),action.revision(),action.logical_b3(),action.prior_projection_b3(),&receipt,false))
         })
     }
 
