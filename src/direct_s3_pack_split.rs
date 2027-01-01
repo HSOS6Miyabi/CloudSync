@@ -1710,6 +1710,11 @@ impl DataPackScopeOwner for AuthenticatedPackSessionOwner {
             && next.generation == immutable.generation
             && next.binding_id == cur.binding_id)
     }
+    fn authorizes_reference_transition(&self,op:&Operator,scope:&Scope,next:&immutable_pack::reference_lifecycle::ReferenceManifest,immutable:&HistoricalSeal)->Result<bool>{
+        // The retained digest is of the entire authenticated envelope, not
+        // only the live projection; legacy owner types default to refusal.
+        self.authorizes_transition(op,scope,next.manifest(),immutable)
+    }
     fn authorizes_selected(
         &self,
         _op: &Operator,
@@ -3175,6 +3180,21 @@ impl DirectS3DataPackSession {
         self.cold_read_with_observed_head(&head, &head.manifest, &wire.pack_etags, logical_id, codec)
     }
 
+    /// Exact V2 live-reference cold projection, no legacy fallback and no
+    /// whole-pack reconstruction. Explicitly called for V2 only.
+    pub(crate) fn cold_read_reference_current_record(&self,logical_id:&str,codec:&impl RecordCodec)->Result<ColdRecordReadReceipt>{
+        let(head,wire)=self.observe_remote_head_readonly()?.context("Data Pack reference head absent")?;
+        let(op,runtime)=self.s3_parts()?;
+        let scope=self.build_scope(Some(head.clone()))?;
+        let key=scope.historical_key(&head.manifest)?;
+        let body=s3_conditional_get_full_once(op,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
+            .map_err(|e|anyhow::anyhow!("read current Data Pack reference manifest failed: {e}"))?;
+        let combined=s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&body,codec)?;
+        wire.require_manifest_pack_closure(combined.manifest())?;
+        let result=self.cold_read_with_verified_manifest_kind(&scope,&head,&head.manifest,&body,combined.manifest(),&wire.pack_etags,logical_id,codec,true)?;
+        ensure!(self.observe_remote_head_readonly()?.is_some_and(|(actual,actual_wire)|actual==head&&actual_wire==wire),"Data Pack reference head changed during cold projection");
+        Ok(result)
+    }
     pub fn cold_read_historical_record(
         &self,
         historical_seal: &HistoricalSeal,
@@ -3241,6 +3261,10 @@ impl DirectS3DataPackSession {
         logical_id: &str,
         codec: &impl RecordCodec,
     ) -> Result<ColdRecordReadReceipt> {
+        self.cold_read_with_verified_manifest_kind(scope,current_head,target_seal,m_wire,manifest,pack_etags,logical_id,codec,false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn cold_read_with_verified_manifest_kind(&self,scope:&Scope,current_head:&Head,target_seal:&HistoricalSeal,m_wire:&[u8],manifest:&Manifest,pack_etags:&BTreeMap<String,String>,logical_id:&str,codec:&impl RecordCodec,reference:bool)->Result<ColdRecordReadReceipt>{
         ensure!(valid_hex64(logical_id), "invalid logical_id");
         let (op, _) = self.s3_parts()?;
         let(entry,pack)=immutable_pack::select_manifest_member(manifest,logical_id,Domain::Data)?;
@@ -3263,8 +3287,9 @@ impl DirectS3DataPackSession {
             authorized_next_digest: Mutex::new(None),
             authorized_selected: Mutex::new(Some(selected.clone())),
         });
-        let range_plan =
-            s3_data_pack_scope::authorize_range(op, owner.as_ref(), &selected, m_wire, codec)?;
+        let range_plan=if reference{
+            s3_data_pack_scope::authorize_reference_current_range(op,owner.as_ref(),&selected,m_wire,codec)?
+        }else{s3_data_pack_scope::authorize_range(op,owner.as_ref(),&selected,m_wire,codec)?};
         let (stored_slice, wire_receipt) =
             execute_authorized_data_pack_range(&self.store, owner, &range_plan)?;
         let plaintext =

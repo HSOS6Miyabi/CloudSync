@@ -138,6 +138,13 @@ pub trait Owner {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// V2 authorization is explicit: a legacy owner that only understands
+    /// the live projection cannot authorize a combined reference generation.
+    fn authorizes_reference_transition(
+        &self,_op:&Operator,_scope:&Scope,
+        _next:&immutable_pack::reference_lifecycle::ReferenceManifest,
+        _immutable:&HistoricalSeal,
+    )->Result<bool>{Ok(false)}
     fn authorizes_selected(
         &self,
         _op: &Operator,
@@ -296,6 +303,18 @@ pub fn authorize_head(
     Ok(p)
 }
 
+/// The immutable V2 envelope must have actual independently verified bytes
+/// and ETag. Reuse the identical S3 predecessor-conditioned HeadPlan; only
+/// the authenticated content and owner authorization differ.
+pub(crate) fn authorize_reference_head(op:&Operator,owner:&impl Owner,seal:&HistoricalSeal,wire:&[u8],codec:&impl RecordCodec)->Result<HeadPlan>{
+    let s=current(op,owner)?;
+    let c=op.info().capability();
+    ensure!(c.write&&c.write_with_if_match&&c.write_with_if_not_exists,"native S3 conditional writes unavailable");
+    let next=verify_reference_manifest(&s,seal,wire,codec)?;
+    let plan=head_plan(&s,seal)?;
+    ensure!(owner.authorizes_reference_transition(op,&s,&next,seal)?&&current(op,owner)?==s,"Data Pack reference transition not authorized/current");
+    Ok(plan)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selected {
     pub catalog_generation: u64,
@@ -426,6 +445,20 @@ pub fn authorize_range(
         "Data pack selected owner changed"
     );
     Ok(p)
+}
+
+/// Actual live V2 member: authenticate the combined envelope, not a
+/// legacy manifest or fabricated projection. Reuse exact common 206 plan.
+pub(crate) fn authorize_reference_current_range(op:&Operator,owner:&impl Owner,v:&Selected,wire:&[u8],codec:&impl RecordCodec)->Result<RangePlan>{
+    let s=current(op,owner)?;
+    let head=s.head.as_ref().context("Data Pack reference current head absent")?;
+    ensure!(v.historical==head.manifest&&v.catalog_generation==head.manifest.generation&&v.catalog_seal==head.manifest.digest&&v.baseline_seal==head.pointer_digest,"reference current selection differs from owner head");
+    let combined=verify_reference_manifest(&s,&v.historical,wire,codec)?;
+    let (reference,pack)=combined.catalog().select(&v.entry.identity.logical_id,v.entry.identity.logical_revision,&combined.manifest().packs)?;
+    ensure!(reference.class==immutable_pack::reference_lifecycle::ReferenceClass::Live&&reference.member==v.entry&&pack==&v.pack,"reference current member not live/exact");
+    let plan=range_plan(&s,v,combined.manifest())?;
+    ensure!(owner.authorizes_selected(op,&s,v)?&&current(op,owner)?==s,"Data Pack reference selected owner changed");
+    Ok(plan)
 }
 
 #[cfg(test)]
