@@ -3,7 +3,7 @@
 use super::{
     changes::check_token, listing::validate_metadata, valid_id, Item, Record, Scope, Tree,
 };
-use crate::model::{self, valid_path, Apply, Workspace};
+use cloudsync_base::model::{self, valid_path, Apply, Workspace};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::{
@@ -43,7 +43,7 @@ fn check_record(path: &str, row: &Record) -> Result<()> {
     validate_metadata(item)?;
     ensure!(
         valid_path(path)
-            && crate::extension_rules::bound_leaf(path.rsplit('/').next().unwrap_or(""),&item.name,item.folder())
+            && cloudsync_base::extension_rules::bound_leaf(path.rsplit('/').next().unwrap_or(""),&item.name,item.folder())
             && !item.trashed
             && !item.unsupported()
             && item.parents.len() == 1
@@ -114,11 +114,11 @@ impl Index {
             // interrupted authority. SQLite opens this exact existing file.
             fs::OpenOptions::new().write(true).create_new(true).open(&db_path)?.sync_all()?;
         }
-        let gate=||crate::db_recovery::staged_work_safety(&w.work,&w.state);
+        let gate=||cloudsync_base::db_recovery::staged_work_safety(&w.work,&w.state);
         let recovered=if owned.is_some(){
-            crate::db_recovery::open_existing_sqlite_strict(&db_path,&w.state,"google-drive",true,gate)?
+            cloudsync_base::db_recovery::open_existing_sqlite_strict(&db_path,&w.state,"google-drive",true,gate)?
         }else{
-            crate::db_recovery::open_or_recover_sqlite(&db_path,&w.state,"google-drive",true,gate)?
+            cloudsync_base::db_recovery::open_or_recover_sqlite(&db_path,&w.state,"google-drive",true,gate)?
         };
         let mut db = recovered.conn;
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
@@ -387,7 +387,7 @@ impl Index {
                 Ok(r) => Ok(Some(r)),
                 Err(_) => {
                     let _ = self.0.execute("DELETE FROM baseline WHERE path=?1", [path]);
-                    crate::sync_protocol::emit_auto_repair("google-drive-index", "dropped-corrupt-row", true, "baseline");
+                    cloudsync_base::sync_protocol::emit_auto_repair("google-drive-index", "dropped-corrupt-row", true, "baseline");
                     Ok(None)
                 }
             },
@@ -405,7 +405,7 @@ impl Index {
     /// Move the entire prefix in one transaction, without treating user names
     /// as SQL LIKE patterns. Descendant IDs and parent IDs stay unchanged.
     pub(super) fn relocate(&self, old: &str, new: &str, remote: &Item) -> Result<()> {
-        crate::moves::validate_paths(old, new)?;
+        cloudsync_base::reconcile::validate_paths(old, new)?;
         let tx = self.0.unchecked_transaction()?;
         let raw: String = tx.query_row(
             "SELECT record FROM baseline WHERE path=?1 AND id=?2",
@@ -544,7 +544,7 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{new_id, Entry};
+    use cloudsync_base::model::{new_id, Entry};
 
     #[test]
     fn registered_index_never_creates_on_existing_loss_and_fresh_reuses_owner()->Result<()>{
@@ -800,7 +800,7 @@ mod tests {
             let (_tmp, w, scope) = fixture()?;
             let path = w.state.join(DB);
             Index::open(&w, &scope, "account")?.put("Dir", &folder("d1", "Dir"))?;
-            crate::db_recovery::break_schema_entry(&path, broken);
+            cloudsync_base::db_recovery::break_schema_entry(&path, broken);
             if case == "staged" {
                 fs::write(w.work.join("google-drive-download-1"), b"partial")?;
             }

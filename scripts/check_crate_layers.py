@@ -17,7 +17,8 @@ SDK = {"wps365-sdk", "cloudsync-transfer-io", "protocol-digest", "cloudsync-work
 # Lowest layer first. The value is everything that the crate may name.
 LAYERS = {
     "cloudsync-base": SDK,
-    "cloudsync": SDK | {"cloudsync-base"},
+    "cloudsync-drives": SDK | {"cloudsync-base"},
+    "cloudsync": SDK | {"cloudsync-base", "cloudsync-drives"},
 }
 
 

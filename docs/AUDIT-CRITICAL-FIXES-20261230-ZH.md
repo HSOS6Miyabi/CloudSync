@@ -268,8 +268,8 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | HIGH | **SFTP 无法覆盖已存在的文件。** `Store::publish` 的 SFTP 分支用带 OVERWRITE 标志的 `rename`，但 libssh2 只在 SFTP v5 以上才发送标志，OpenSSH 是 v3，标准 rename 遇到已存在的目标会失败。受影响的调用：`cloudsync/refs/<epoch>.json` 的第二次写入、VFS 桥保存已有文件 | `src/remote_store.rs`（`Store::publish`、`put_bytes`）；`src/restic_workspace.rs:188,230`；`src/vfs_mount/bridge.rs:453,532` | 协议层复现：对本机 OpenSSH `sftp-server`，传统 rename 覆盖已有文件返回 Failure，`posix-rename` 成功。没有通过 CloudSync 端到端复现。失败是 fail-closed 的，不丢数据，但 Linux / macOS 上 SFTP 直连模式下「更新已有文件」可能永远不成功。`ssh2 0.9.7` 没有暴露 posix-rename，修复方式见 7.2 |
 | HIGH | **交互式安装会清空整个 `%ProgramData%\CloudSync`。** 所有权探测失败时，`WriteCleanPriorInstallHelperScript` 删除整个目录，包括不属于本次安装的数据 | `windows/installer/CloudSyncMachine.iss`（提交 `7bf43f9` 引入） | 已核对。无法在这里运行 Inno Setup。建议探测失败时中止而不是清理，或只删除本安装登记过的文件 |
 | HIGH | Restic 恢复流程在仓库回滚、树和数据包已经消失之后，仍然重新发布快照元数据 | `src/restic_publication.rs:11-75`；`src/restic.rs:766-824` | 仅静态 |
-| HIGH | OneDrive：新文件可能被上传到一个已经移出所选子树的文件夹（竞态） | `src/onedrive/sync.rs:364-399`；`src/onedrive/upload.rs:62-133` | 仅静态 |
-| HIGH | Google Drive：被限流（429）后重试替换请求时不再校验修订版本 | `src/google_drive/writes.rs:545-590`；`src/google_drive/http.rs:393-452` | 仅静态，代理自评置信度中等 |
+| HIGH | OneDrive：新文件可能被上传到一个已经移出所选子树的文件夹（竞态） | `crates/drives/src/onedrive/sync.rs:364-399`；`crates/drives/src/onedrive/upload.rs:62-133` | 仅静态 |
+| HIGH | Google Drive：被限流（429）后重试替换请求时不再校验修订版本 | `crates/drives/src/google_drive/writes.rs:545-590`；`crates/drives/src/google_drive/http.rs:393-452` | 仅静态，代理自评置信度中等 |
 | HIGH | Rust SDK：上传成功但响应里没有文件标识时，按「同名 + 同大小」在父目录里认领条目，可能认领到别人刚写入的另一个版本 | `sdk/rust/src/client.rs:361-387,5315-5319,5455-5472`；`sdk/rust/src/sync.rs` | 已核对。需要定义「结果未知」的待定状态，属于协议设计 |
 | HIGH | S3 路由：正在运行的 Direct 代理不读取已保存的处理器策略变更 | `src/direct_s3_route_runtime.rs:1959-1987` | 仅静态 |
 | HIGH | S3 路由：对已有数据的路由重新执行 enable，会替换路由标识并报告空目录 | `src/direct_s3_route_cli.rs:608-689` | 仅静态 |
@@ -296,10 +296,10 @@ f03 去掉了一个 `#[cfg(windows)]` 条件，Windows 上的代码路径不变�
 | `Ftp::stat_native` 每次 stat 都重新解析父目录的整个 `LIST`：前导空格的文件名、无法解析的兄弟条目会让同步失败；超过 6 个月的 mtime 会误判 | `src/remote_store.rs:3136-3157` | 仅静态 |
 | 直连存储桥 `/vfs/rename` 没有检查「移入自身或子目录」，会造成 64 层递归复制（Go 侧已在 f05 拒绝，Rust 桥侧没改） | `src/vfs_mount/bridge.rs:560-665` | 已核对 |
 | `wps_bridge` 把整个读取范围缓存在内存里，没有上限，并且在全部网络 I/O 期间持有全局锁 | `src/vfs_mount/wps_bridge.rs:781-900` | 仅静态 |
-| Google Drive：不支持硬链接的卷上，原文件被移走后每一轮都失败 | `src/google_drive/sync.rs`；`crates/base/src/model.rs:972-1025` | 仅静态 |
-| Google Drive：续传偏移倒退时，一次上传可以无限期进行 | `src/google_drive/writes.rs:162-506` | 仅静态 |
-| OneDrive：成功发布的检查点可以超过自己的重开上限 | `src/onedrive/state.rs` | 仅静态 |
-| OneDrive：部分合法的多字节文件名无法生成冲突副本名 | `src/onedrive/sync.rs:381-559`；`src/onedrive/local.rs` | 仅静态 |
+| Google Drive：不支持硬链接的卷上，原文件被移走后每一轮都失败 | `crates/drives/src/google_drive/sync.rs`；`crates/base/src/model.rs:972-1025` | 仅静态 |
+| Google Drive：续传偏移倒退时，一次上传可以无限期进行 | `crates/drives/src/google_drive/writes.rs:162-506` | 仅静态 |
+| OneDrive：成功发布的检查点可以超过自己的重开上限 | `crates/drives/src/onedrive/state.rs` | 仅静态 |
+| OneDrive：部分合法的多字节文件名无法生成冲突副本名 | `crates/drives/src/onedrive/sync.rs:381-559`；`crates/drives/src/onedrive/local.rs` | 仅静态 |
 | S3 路由：先暂存整棵待处理的树，之后才应用批量或 Pack 限制 | `src/direct_s3_route_runtime.rs` | 仅静态 |
 | S3 路由：状态 JSON 内嵌记录，可能撞上自己的大小上限（f14 之后是报错，而不是写出不可读的文件） | `src/direct_s3_route_runtime.rs` | 已核对 |
 | WPS 宿主：上传前的版本冲突让文件一直停留在待对账状态 | `src/wps/sync.rs:3880-3940,4708-4778` | 仅静态 |

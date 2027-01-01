@@ -101,9 +101,9 @@ impl Drive {
             drop(response);
             // Graph authorizes a single version. Only the independent storage
             // requests receive Range, and they never carry Graph credentials.
-            if !partial && crate::transfer::threads_for(item.size)>1 {
+            if !partial && cloudsync_base::transfer::threads_for(item.size)>1 {
                 let mut verified=VerifyingWriter::new(out,&hashes);
-                if crate::transfer::try_http_ranges(item.size, |start,stop|{
+                if cloudsync_base::transfer::try_http_ranges(item.size, |start,stop|{
                     self.http.external_stream(Method::GET,url.as_str(),|r|{
                         r.header(header::ACCEPT_ENCODING,"identity")
                             .header(header::RANGE,format!("bytes={start}-{stop}"))
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn redirected_download_checks_range_auth_and_final_version() {
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn temporary_redirect_works_and_chained_redirect_is_refused() {
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn full_download_verifies_native_file_hashes_and_rejects_corruption() {
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))

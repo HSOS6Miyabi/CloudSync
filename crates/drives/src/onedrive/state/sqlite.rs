@@ -6,13 +6,13 @@ All entry points require the real Workspace instance lease held by State.
 */
 use super::{ordinary, open_state_file, checksum, validate, Baseline, Binding, Snapshot, State, INDEX};
 use super::super::Item;
-use crate::model::{file_key, sync_dir};
+use cloudsync_base::model::{file_key, sync_dir};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{BufReader, ErrorKind}, path::Path};
 
-pub(super) const DB: &str = crate::storage_config::ONEDRIVE_INDEX_NAME;
+pub(super) const DB: &str = cloudsync_base::storage_config::ONEDRIVE_INDEX_NAME;
 pub(super) const MIGRATION: &str = ".onedrive-v1-stage-sqlite-migration-";
 const SCHEMA: &str = "
 CREATE TABLE authority(singleton INTEGER PRIMARY KEY CHECK(singleton=1), binding TEXT NOT NULL,
@@ -88,11 +88,11 @@ fn identity(path:&Path)->Result<String>{
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_SHARE_DELETE};
         let f=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
-        crate::managed_local_security::locked_path_matches(&f,path)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&f,path)?;
         use std::os::windows::fs::MetadataExt;
         ensure!(f.metadata()?.file_attributes()&(0x40|0x400|0x1000|0x40000|0x100000|0x400000)==0,
                 "unexpected SQLite file attributes");
-        return crate::model::ordinary_handle_identity(&f,false);
+        return cloudsync_base::model::ordinary_handle_identity(&f,false);
     }
     #[cfg(not(windows))]
     {
@@ -145,8 +145,8 @@ fn read(db:&Connection,binding:&Binding)->Result<(String,i64,Option<Snapshot>,Ba
         "SELECT binding,origin_kind,origin_digest,content_digest,generation FROM authority WHERE singleton=1",[],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let saved:Binding=serde_json::from_str(&raw)?;
-    ensure!(saved==*binding && matches!(origin_kind.as_str(),"legacy-v1"|"fresh-v2") && generation>0 && crate::model::valid_hash(&legacy_digest)
-            && crate::model::valid_hash(&expected),"SQLite owner/digest/generation mismatch");
+    ensure!(saved==*binding && matches!(origin_kind.as_str(),"legacy-v1"|"fresh-v2") && generation>0 && cloudsync_base::model::valid_hash(&legacy_digest)
+            && cloudsync_base::model::valid_hash(&expected),"SQLite owner/digest/generation mismatch");
     let (cursor,aux):(Option<String>,Option<String>)=db.query_row("SELECT cursor,auxiliary FROM snapshot WHERE singleton=1",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let mut items=BTreeMap::new();
     {

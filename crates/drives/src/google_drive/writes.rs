@@ -36,7 +36,7 @@ fn check_target(id: &str, parent: &str, name: &str) -> Result<()> {
         "invalid Google Drive mutation target"
     );
     ensure!(
-        !name.contains('/') && crate::model::valid_path(name),
+        !name.contains('/') && cloudsync_base::model::valid_path(name),
         "invalid Google Drive child name"
     );
     Ok(())
@@ -111,7 +111,7 @@ pub(super) struct StableReceipt {
     native: Option<NativeSent>,
     // The HTTP layer intentionally redacts transport exception details. Retain
     // only actual local typed evidence when a streaming request body aborts.
-    deferred: Option<crate::upload_source::UploadSourceError>,
+    deferred: Option<cloudsync_base::upload_source::UploadSourceError>,
 }
 impl NativeSent {
     fn new() -> Self { Self { sha256: protocol_digest::Sha256::new(), md5: protocol_digest::Md5::new() } }
@@ -126,9 +126,9 @@ impl NativeSent {
 
 #[derive(Clone)]
 pub(super) enum UploadSource {
-    Stable(std::sync::Arc<crate::upload_source::StableUploadSource>, String, std::sync::Arc<std::sync::Mutex<StableReceipt>>),
+    Stable(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>, String, std::sync::Arc<std::sync::Mutex<StableReceipt>>),
     Projection(bytes::Bytes),
-    Streaming(std::sync::Arc<std::sync::Mutex<crate::storage_transforms::UploadWire>>, Option<std::sync::Arc<crate::upload_source::StableUploadSource>>),
+    Streaming(std::sync::Arc<std::sync::Mutex<cloudsync_base::storage_transforms::UploadWire>>, Option<std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>>),
     #[cfg(test)]
     File(std::sync::Arc<std::fs::File>),
     #[cfg(all(test, windows))]
@@ -136,20 +136,20 @@ pub(super) enum UploadSource {
 }
 
 impl UploadSource {
-    pub(super) fn from_stable(source: crate::upload_source::StableUploadSource, expected_digest: String) -> Self {
+    pub(super) fn from_stable(source: cloudsync_base::upload_source::StableUploadSource, expected_digest: String) -> Self {
         Self::Stable(std::sync::Arc::new(source), expected_digest, std::sync::Arc::new(std::sync::Mutex::new(StableReceipt::default())))
     }
-    pub(super) fn from_stream(wire: crate::storage_transforms::UploadWire, source: Option<std::sync::Arc<crate::upload_source::StableUploadSource>>) -> Self {
+    pub(super) fn from_stream(wire: cloudsync_base::storage_transforms::UploadWire, source: Option<std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>>) -> Self {
         Self::Streaming(std::sync::Arc::new(std::sync::Mutex::new(wire.with_drive_hashes())), source)
     }
     pub(super) fn from_parts(parts: &[bytes::Bytes]) -> Result<Self> {
-        Ok(Self::from_stream(crate::storage_transforms::UploadWire::from_parts(parts)?, None))
+        Ok(Self::from_stream(cloudsync_base::storage_transforms::UploadWire::from_parts(parts)?, None))
     }
     pub(super) fn from_projection(bytes: bytes::Bytes) -> Self { Self::Projection(bytes) }
     pub(super) fn projection(&self) -> Option<&[u8]> {
         if let Self::Projection(bytes) = self { Some(bytes) } else { None }
     }
-    pub(super) fn stable(&self) -> Option<(std::sync::Arc<crate::upload_source::StableUploadSource>, &str)> {
+    pub(super) fn stable(&self) -> Option<(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>, &str)> {
         if let Self::Stable(source, digest, _) = self { Some((source.clone(), digest)) } else { None }
     }
     pub(super) fn size(&self) -> Result<u64> {
@@ -190,11 +190,11 @@ impl UploadSource {
         }
         Ok(())
     }
-    fn take_deferred(&self) -> Option<crate::upload_source::UploadSourceError> {
+    fn take_deferred(&self) -> Option<cloudsync_base::upload_source::UploadSourceError> {
         if let Self::Stable(_, _, receipt) = self { receipt.lock().ok()?.deferred.take() } else { None }
     }
     fn local_read_failure(&self, error: anyhow::Error) -> anyhow::Error {
-        use crate::upload_source::UploadSourceError;
+        use cloudsync_base::upload_source::UploadSourceError;
         let held = match self {
             Self::Stable(source, _, _) | Self::Streaming(_, Some(source)) => source,
             _ => return error,
@@ -202,7 +202,7 @@ impl UploadSource {
         let definite_eof = matches!(self, Self::Stable(..)) && error.downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof);
         let deferred = if definite_eof { Some(UploadSourceError::Changed) }
-            else { crate::upload_source::scan_deferred(held.path(), error.as_ref()) };
+            else { cloudsync_base::upload_source::scan_deferred(held.path(), error.as_ref()) };
         let Some(deferred) = deferred else { return error; };
         if let Self::Stable(_, _, receipt) = self {
             let typed_copy = match &deferred {
@@ -224,7 +224,7 @@ impl UploadSource {
         self.verify_held()?;
         if let Self::Stable(_, expected, _) = self {
             if hasher.finalize().to_hex().as_str() != expected {
-                return Err(crate::upload_source::UploadSourceError::Changed.into());
+                return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
             }
         }
         if let Self::Projection(bytes) = self {
@@ -237,7 +237,7 @@ impl UploadSource {
     pub(super) fn create_temp(dir: &std::path::Path) -> Result<Self> {
         #[cfg(windows)]
         {
-            let path = dir.join(format!(".google-drive-stage-{}", crate::model::new_id()));
+            let path = dir.join(format!(".google-drive-stage-{}", cloudsync_base::model::new_id()));
             Ok(Self::Exclusive(std::sync::Arc::new(
                 cloudsync_transfer_io::file::Exclusive::create_temp(&path)?,
             )))
@@ -338,7 +338,7 @@ fn held_source_stream_checks_digest_before_last_chunk() -> Result<()> {
     let p = dir.path().join("ordinary.bin");
     std::fs::write(&p, b"source")?;
     let make = |expected: &[u8]| -> Result<UploadSource> {
-        Ok(UploadSource::from_stable(crate::upload_source::StableUploadSource::open(&p)?,
+        Ok(UploadSource::from_stable(cloudsync_base::upload_source::StableUploadSource::open(&p)?,
             blake3::hash(expected).to_hex().to_string()))
     };
     let source = make(b"source")?;

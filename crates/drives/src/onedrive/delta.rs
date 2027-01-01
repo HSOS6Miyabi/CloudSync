@@ -36,7 +36,7 @@ impl Snapshot {
             let previous = prior.and_then(|old| old.items.get(&item.id)
                 .filter(|p| !p.folder && p.name==item.name)
                 .map(|p|old.logical_names.get(&p.id).unwrap_or(&p.name).as_str()));
-            let logical=crate::extension_rules::project_leaf(&item.name,false,previous)?;
+            let logical=cloudsync_base::extension_rules::project_leaf(&item.name,false,previous)?;
             if logical!=item.name { self.logical_names.insert(item.id.clone(),logical.to_owned()); }
         }
         Ok(())
@@ -59,7 +59,7 @@ impl Snapshot {
             for child in children.remove(id).into_iter().flatten() {
                 let name=self.logical_names.get(&child.id).unwrap_or(&child.name);
                 validate_name(name)?;
-                ensure!(crate::extension_rules::bound_leaf(name,&child.name,child.folder),
+                ensure!(cloudsync_base::extension_rules::bound_leaf(name,&child.name,child.folder),
                     "invalid OneDrive filename binding");
                 ensure!(
                     names.insert(name.to_lowercase()),

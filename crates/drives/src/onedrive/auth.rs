@@ -55,7 +55,7 @@ impl Drop for PersistedToken {
 
 fn source_hash(refresh: Option<&str>, pending_device: bool) -> Option<String> {
     if let Some(tok) = refresh {
-        Some(crate::model::digest(tok.as_bytes()))
+        Some(cloudsync_base::model::digest(tok.as_bytes()))
     } else if pending_device {
         Some("device_login".to_owned())
     } else {
@@ -100,7 +100,7 @@ fn persist_rotated_refresh_token(
     stage
         .persist(path)
         .map_err(|_| anyhow!("cannot persist OneDrive token cache"))?;
-    let _ = crate::model::sync_dir(parent);
+    let _ = cloudsync_base::model::sync_dir(parent);
     Ok(())
 }
 
@@ -437,8 +437,8 @@ impl Auth {
                             .headers()
                             .get(RETRY_AFTER)
                             .and_then(|v| v.to_str().ok())
-                            .and_then(|raw| crate::sync_runtime::parse_retry_after(raw, cap_delay));
-                        let delay = crate::sync_runtime::jittered_backoff(
+                            .and_then(|raw| cloudsync_base::sync_runtime::parse_retry_after(raw, cap_delay));
+                        let delay = cloudsync_base::sync_runtime::jittered_backoff(
                             base_delay,
                             attempt,
                             retry_after,
@@ -457,7 +457,7 @@ impl Auth {
                 Err(err) => {
                     let transient = err.is_timeout() || err.is_connect() || err.is_request();
                     if transient && attempt < MAX_REFRESH_RETRIES {
-                        let delay = crate::sync_runtime::jittered_backoff(
+                        let delay = cloudsync_base::sync_runtime::jittered_backoff(
                             base_delay,
                             attempt,
                             None,

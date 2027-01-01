@@ -7,7 +7,7 @@ mod http;
 mod items;
 mod local;
 mod state;
-pub(crate) use state::SQLITE_INDEX_NAME;
+#[doc(hidden)] pub use state::SQLITE_INDEX_NAME;
 mod store;
 mod sync;
 mod upload;
@@ -16,7 +16,7 @@ pub(crate) mod wire_tests;
 
 pub use sync::Sync;
 
-use crate::remote_store::Config;
+use cloudsync_base::storage_config::Config;
 use anyhow::{bail, ensure, Context, Result};
 use hashes::FileHashes;
 use reqwest::Method;
@@ -74,7 +74,7 @@ fn segment(value: &str) -> String {
 
 fn validate_name(name: &str) -> Result<()> {
     ensure!(
-        crate::model::valid_path(name)
+        cloudsync_base::model::valid_path(name)
             && !name.contains('/')
             && !name.starts_with(' ')
             && name.encode_utf16().count() <= 255
@@ -523,7 +523,7 @@ fn parse_quota(info: &Value, drive_type: String) -> Result<QuotaUsage> {
 /// without creating a full synchronization session.
 pub fn storage_usage(config: &Config) -> Result<QuotaUsage> {
     let options = options(config)?;
-    crate::remote_store::initialize_tls();
+    cloudsync_base::storage_config::initialize_tls();
     let http = http::Http::new(&options)?;
     let requested = options.get("drive_id").map(String::as_str);
     let expected = options.get("account_type").map_or("auto", String::as_str);
@@ -538,8 +538,8 @@ pub fn storage_usage(config: &Config) -> Result<QuotaUsage> {
 }
 
 impl Drive {
-    #[cfg(test)]
-    pub(crate) fn offline() -> Self {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)] pub fn offline() -> Self {
         let token = std::collections::HashMap::from([("access_token".into(), "fixture".into())]);
         Self {
             http: http::Http::new(&token).unwrap(),
@@ -555,7 +555,7 @@ impl Drive {
     /// Actual discovery result must agree before new workspace enrollment.
     /// This is a read-only transport scope check, not a creation permit.
     pub fn verify_family_destination(&self,config:&Config)->Result<()>{
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(config.backend=="onedrive"&&config.options.get("drive_id").is_some_and(|id|id==&self.drive_id),
             "OneDrive authenticated drive differs from explicit family destination");
         Ok(())
@@ -575,7 +575,7 @@ impl Drive {
     }
 
     fn connect(options: Options) -> Result<Self> {
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let http = http::Http::new(&options)?;
         let requested = options.get("drive_id").map(String::as_str);
         let expected = options.get("account_type").map_or("auto", String::as_str);
@@ -898,7 +898,7 @@ mod tests {
         let mut creds = std::collections::BTreeMap::new();
         creds.insert("transform_crypt_password".into(), "NONEXISTENT_ONEDRIVE_TEST_KEY".into());
         let cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,
             backend: "onedrive".into(),
             options: opts,

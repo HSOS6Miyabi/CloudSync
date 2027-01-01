@@ -1,8 +1,7 @@
 //! Exercise the real HTTP, delta, local publication, and durable sync paths together.
 //! The fixture only speaks Graph over loopback and uses no environment credentials.
-use crate::remote_store::OpenStore;
 use super::{storage_usage, Drive, QuotaUsage, Sync as OneDriveSync};
-use crate::remote_store::Config;
+use cloudsync_base::storage_config::Config;
 use anyhow::Result;
 use axum::{
     body::Bytes,
@@ -390,7 +389,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(account: &'static str) -> Result<Self> {
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -398,7 +397,7 @@ impl Fixture {
         let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
         let origin = format!("http://{}", socket.local_addr()?);
         let config = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([
@@ -451,7 +450,7 @@ fn occupied_leaf_defers_without_false_delete_and_healthy_upload_continues() -> R
     let lock = fs::OpenOptions::new().read(true).share_mode(0).open(f.root.join("busy.bin"))?;
     fs::write(f.root.join("healthy.bin"), b"healthy new bytes")?;
     let pending = sync.sync_once().expect_err("the occupied leaf must remain pending");
-    assert!(crate::upload_source::is_deferred(pending.as_ref()));
+    assert!(cloudsync_base::upload_source::is_deferred(pending.as_ref()));
     {
         let graph = f.remote();
         assert_eq!(graph.files["busy"].1, b"original");
@@ -657,18 +656,18 @@ fn divergent_edits_preserve_both_and_converge() -> Result<()> {
 }
 
 #[test]
-fn generic_store_and_connection_probe_use_the_bound_drive() -> Result<()> {
+fn store_primitives_and_connection_probe_use_the_bound_drive() -> Result<()> {
     let mut f = Fixture::new("business")?;
     f.config.options.insert("drive_id".into(), "drive".into());
-    let store = f.config.open()?;
-    store.put_bytes("a.txt", b"first")?;
-    assert_eq!(store.read_all("a.txt")?, b"first");
-    store.put_bytes("a.txt", b"second")?;
-    super::Drive::open(&f.config)?.connection_test(true)?;
-    assert_eq!(store.list("")?, ["a.txt"]);
-    assert_eq!(store.read_all("a.txt")?, b"second");
-    store.delete_file("a.txt")?;
-    assert!(store.stat("a.txt")?.is_none());
+    let drive = super::Drive::open(&f.config)?;
+    drive.store_publish_parts("a.txt", &[bytes::Bytes::from_static(b"first")])?;
+    assert_eq!(drive.store_read("a.txt", 0, 5)?, b"first");
+    drive.store_publish_parts("a.txt", &[bytes::Bytes::from_static(b"second")])?;
+    drive.connection_test(true)?;
+    assert_eq!(drive.store_list("")?, [("a.txt".to_string(), false)]);
+    assert_eq!(drive.store_read("a.txt", 0, 6)?, b"second");
+    drive.store_delete("a.txt", false)?;
+    assert!(drive.store_stat("a.txt")?.is_none());
     Ok(())
 }
 
@@ -1225,7 +1224,7 @@ fn native_quota_reads_graph_drive_quota_facet() -> Result<()> {
 // ---------------------------------------------------------------------------
 #[cfg(windows)]
 pub(crate) mod test_pipe {
-    use crate::sync_protocol::{self, decode_header, EventKind, EVENT_HEADER_LEN};
+    use cloudsync_base::sync_protocol::{self, decode_header, EventKind, EVENT_HEADER_LEN};
     use anyhow::{ensure, Context, Result};
     use serde_json::Value;
     use std::{
@@ -1541,7 +1540,7 @@ fn multipage_delta_pagination_cross_page_hierarchy_and_failed_page_safety() -> R
     runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
 
     let config = Config {
-        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
         restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
@@ -1623,7 +1622,7 @@ fn same_name_replacement_preserves_both_and_403_fails_closed() -> Result<()> {
     });
     denied_runtime.spawn(async move { axum::serve(socket, denied_router).await.unwrap() });
     let denied_cfg = Config {
-        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
         restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
@@ -1645,9 +1644,9 @@ fn same_name_replacement_preserves_both_and_403_fails_closed() -> Result<()> {
 
 #[test]
 fn parallel_range_download_overlapping_206_and_200_fallback() -> Result<()> {
-    crate::remote_store::initialize_tls();
+    cloudsync_base::storage_config::initialize_tls();
     let size: usize = 32 << 20; // Default threshold_mib=32 -> threads_for(32 MiB) == 2.
-    assert!(crate::transfer::threads_for(size as u64) >= 2);
+    assert!(cloudsync_base::transfer::threads_for(size as u64) >= 2);
     let payload: Arc<Vec<u8>> = Arc::new(
         (0..size)
             .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
@@ -1777,7 +1776,7 @@ fn parallel_range_download_overlapping_206_and_200_fallback() -> Result<()> {
 #[cfg(windows)]
 #[test]
 fn review_conflict_five_choices_and_cursor_hold_across_pending_decision() -> Result<()> {
-    use crate::sync_decision::Review;
+    use cloudsync_base::sync_decision::Review;
     use std::time::Duration;
 
     let session = test_pipe::acquire();
@@ -1935,7 +1934,7 @@ fn review_conflict_five_choices_and_cursor_hold_across_pending_decision() -> Res
 #[cfg(windows)]
 #[test]
 fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
-    use crate::sync_decision::Review;
+    use cloudsync_base::sync_decision::Review;
     use std::time::Duration;
 
     let session = test_pipe::acquire();
@@ -2011,7 +2010,7 @@ fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
 #[cfg(windows)]
 #[test]
 fn local_retained_exclude_preserves_local_and_keep_reuploads() -> Result<()> {
-    use crate::sync_decision::Review;
+    use cloudsync_base::sync_decision::Review;
     use std::time::Duration;
     let f = Fixture::new("personal")?;
     let session = test_pipe::acquire();

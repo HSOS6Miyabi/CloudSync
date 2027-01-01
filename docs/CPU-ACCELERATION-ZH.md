@@ -40,12 +40,12 @@
 
 | 位置 | 加速路径与限制 |
 |---|---|
-| [QuickXorHash](../src/onedrive/hashes/periodic.rs) | 每 160 字节回到同一相位。AVX2 折叠 5 × 32 B，AVX-512F 可用时在 64 KiB 至 1 MiB 读块上按 5 × 64 B 折叠双周期。先按所选宽度剥离前缀，单周期尾部仍为 32 B 对齐。保留原始长度和跨调用相位。原型中大到 128 MiB 时加宽收益不足 2%，直接跨缓存行加载还会变慢。 |
+| [QuickXorHash](../crates/drives/src/onedrive/hashes/periodic.rs) | 每 160 字节回到同一相位。AVX2 折叠 5 × 32 B，AVX-512F 可用时在 64 KiB 至 1 MiB 读块上按 5 × 64 B 折叠双周期。先按所选宽度剥离前缀，单周期尾部仍为 32 B 对齐。保留原始长度和跨调用相位。原型中大到 128 MiB 时加宽收益不足 2%，直接跨缓存行加载还会变慢。 |
 | [分块候选](../crates/base/src/model.rs)、[熵计数](../sdk/rust/src/transform/histogram.rs) | 64 B 对齐的整行比较可生成 AVX2 广播、异或、测试。Gear 必须保留 64 字节过渡和固定点命中的所有候选。直方图仅在整行相同时批量计数。一般输入重复索引不能用简单 scatter 覆盖，四表方案在随机数据上实测慢约 6%。 |
 | [预览像素](../src/preview_pack/pixels.rs) | L、LA、RGB、RGBA 按 32 B 对齐读取，RGB 每组 96 B，错位 LA/RGBA 在寄存器里重排。首尾按完整像素计算，保持透明判断、整数亮度和平方和。短于 64 像素时用标量，避免重排需要的前瞻跨界。 |
 | [Explorer 缩略图](../native/thumbnail_bgra.h) | 自有 BGRA 缓冲区对齐分配。外部 GDI DIB 与网格子区步长为 4 B，只有地址 p 满足 p mod 4 = 0 时，p + 4k 才可能被 32 整除。偏 4 B 先算 7 个像素，偏 1 B 无整像素解，此时或余下不足 8 像素时按标量处理。可见性掩码用 POPCNT、TZCNT、LZCNT。BMI1/BMI2 还可由编译器选择，不能手工假设每次都生成。 |
 | [ZIP](../src/serve/zip_stream.rs)、PNG 测试数据 | 使用 crc32fast 的 IEEE CRC32。库可按能力选择 PCLMULQDQ、VPCLMULQDQ 等。SSE4.2 CRC32 指令计算 CRC32C，不能替换 ZIP/PNG 校验。S3 的 CRC32C 单独由依赖处理。 |
-| [multipart 边界](../src/google_drive/writes.rs)、[修复标记](../crates/base/src/sync_autorepair.rs) | 自有搜索窗口起始地址按 64 B 对齐。堆上多留 63 B 再切片，栈上用 align(64)。memchr 的 memmem 查找器复用预处理结果。读取位置取决于变长重叠，匹配可能从任意字节开始，交给支持任意切片的库，禁止向上取整跳过匹配。 |
+| [multipart 边界](../crates/drives/src/google_drive/writes.rs)、[修复标记](../crates/base/src/sync_autorepair.rs) | 自有搜索窗口起始地址按 64 B 对齐。堆上多留 63 B 再切片，栈上用 align(64)。memchr 的 memmem 查找器复用预处理结果。读取位置取决于变长重叠，匹配可能从任意字节开始，交给支持任意切片的库，禁止向上取整跳过匹配。 |
 | 哈希、TLS 与密钥备份 | BLAKE3 有 AVX2/AVX-512 路径。必要 SHA 与 MD 的分派见上节。ring 的 AES-GCM 按条件分派 AES-NI、PCLMULQDQ 或 VAES、VPCLMULQDQ。rclone 兼容内容加密使用 XSalsa20/Poly1305，不能换成 AES。第三方库内部自行处理对齐与尾部，外部传入切片不保证地址，禁止为凑齐地址改动消息。 |
 | 压缩与模型推理 | Zstd 核查 C 构建和 BMI2 条件。flate2/miniz_oxide 的校验加速不代表整个 Deflate 已向量化。AMX、VNNI、Arm SME 适用于相应矩阵或点积任务。现有同步、分块和校验没有可直接替换的矩阵内核。预览亮度含 587 系数与逐像素截断，不能直接套用 8 位点积。推理需按实际 WinML/ONNX 执行提供程序、模型类型、精度及 OS 状态另验，未证明启用。 |
 | [传输缓冲区](../sdk/transfer-io/src/file.rs) | 一次读满 ≤128 KiB 时直接移交完成缓冲区，短读续读。内核完成缓冲区返回 Vec<u8>，其分配契约仅要求 1 B 对齐，不能把更高对齐分配伪造成 Vec 再按不同布局释放。直接移交无需向量复制，后续消费者在自己的切片上处理对齐。只有大块写后不立即读的候选才评估 `_mm256_stream_si256`（`vmovntdq`），需对齐、正确的 fence 与可见性验证。 |

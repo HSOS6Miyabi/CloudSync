@@ -1,7 +1,7 @@
 //! Native Drive v3 storage and two-way synchronization of ordinary files.
-use crate::{
+use cloudsync_base::{
     model::{Entry, Workspace},
-    remote_store::Config,
+    storage_config::Config,
     sync_protocol,
     sync_runtime::ControlFiles,
 };
@@ -150,7 +150,7 @@ pub(super) fn format_system_time_rfc3339(time: SystemTime) -> Option<String> {
 }
 
 /// Strictly parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into `SystemTime`.
-pub(super) fn parse_rfc3339(s: &str) -> Option<SystemTime> {
+#[doc(hidden)] pub fn parse_rfc3339(s: &str) -> Option<SystemTime> {
     let b = s.as_bytes();
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
         return None;
@@ -353,17 +353,17 @@ impl Drive {
         delete_remote: bool,
     ) -> Result<()> {
         ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
-        if let Some(path)=storage{Config::read(path)?.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;}
+        if let Some(path)=storage{Config::read(path)?.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;}
         let w=Workspace::open(root,state)?;
         self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,false)
     }
     /// Production registered sync consumes the gate's exact acquired owner.
     pub fn run_owned_with_storage(
-        self,w:Workspace,verified:&impl crate::processor_family::VerifiedWorkspaceFamily,config:&Config,
+        self,w:Workspace,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
         storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,
     )->Result<()>{
         ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         verified.require_cloudsync()?;
         verified.verify_workspace(&w,config)?;
         self.verify_family_destination(config)?;
@@ -388,7 +388,7 @@ impl Drive {
         if transforms.is_none() {
             if let Some(storage_path) = storage {
                 let cfg = Config::read(storage_path)?;
-                transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+                transforms = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(
                     Some(storage_path),
                     &cfg.backend,
                     &cfg.options,
@@ -397,13 +397,13 @@ impl Drive {
                 .map(std::sync::Arc::new);
             }
         }
-        let mut reloader = crate::storage_transforms::TransformReloader::new(w.state.clone(), storage.map(Path::to_path_buf));
-        let mut badges = crate::storage_transforms::ExplorerBadgeCache::default();
-        let (local_tx, mut local_rx) = crate::observer::wake_channel();
+        let mut reloader = cloudsync_base::storage_transforms::TransformReloader::new(w.state.clone(), storage.map(Path::to_path_buf));
+        let mut badges = cloudsync_base::storage_transforms::ExplorerBadgeCache::default();
+        let (local_tx, mut local_rx) = cloudsync_base::observer::wake_channel();
         let observer = if once {
             None
         } else {
-            match crate::observer::Observer::start(&w.root, move || {
+            match cloudsync_base::observer::Observer::start(&w.root, move || {
                 let _ = local_tx.try_send(());
             }) {
                 Ok(o) => Some(o),
@@ -414,10 +414,10 @@ impl Drive {
             }
         };
         let controls = ControlFiles::new(&w.state);
-        let mut review = crate::sync_decision::Review::default();
-        let mut auto_repair = crate::sync_autorepair::AutoRepair::new("google-drive", w.state.clone());
-        let mut backoff = crate::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
-        let mut pending_audit = crate::cloud::PendingAuditScheduler::new();
+        let mut review = cloudsync_base::sync_decision::Review::default();
+        let mut auto_repair = cloudsync_base::sync_autorepair::AutoRepair::new("google-drive", w.state.clone());
+        let mut backoff = cloudsync_base::sync_runtime::RetryBackoff::new(Duration::from_secs(300));
+        let mut pending_audit = cloudsync_base::cloud_native::PendingAuditScheduler::new();
         let mut audit_startup_done = false;
         let mut paused = false;
         let mut token = None;
@@ -450,7 +450,7 @@ impl Drive {
                 if !once { review.begin(&w.root,&w.state,observer.as_ref()); }
                 if let Ok(Some(prepared)) = reloader.prepare_reload() {
                     let cfg = &prepared.config;
-                    match crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
+                    match cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                         Ok(next) => {
                             let ok = (|| -> bool {
                                 let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) else { return true; };
@@ -470,35 +470,35 @@ impl Drive {
                 let mut result = sync::sync_with_review_and_transforms_mode(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = result {
-                    if once || auto_retries >= 3 || crate::upload_source::is_deferred(e.as_ref()) {
+                    if once || auto_retries >= 3 || cloudsync_base::upload_source::is_deferred(e.as_ref()) {
                         break;
                     }
                     let delay = match auto_repair.plan(e) {
-                        crate::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
+                        cloudsync_base::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
                             match kind {
-                                crate::sync_autorepair::ErrorKind::AuthExpired => {
+                                cloudsync_base::sync_autorepair::ErrorKind::AuthExpired => {
                                     client.invalidate_cached_token();
                                 }
-                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
+                                cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor => {
                                     token = None;
                                     if let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) {
                                         let _ = idx.clear_change_state();
                                     }
                                 }
-                                crate::sync_autorepair::ErrorKind::NetworkOrTransport
-                                | crate::sync_autorepair::ErrorKind::RateLimitOrService
-                                | crate::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
+                                cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
+                                | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                                | cloudsync_base::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
                                     token = None;
                                 }
-                                crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                cloudsync_base::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
                                     if let Some(path) = storage {
                                         if let Ok(mut cfg) = Config::read(path) {
-                                            let _ = crate::sync_autorepair::auto_repair_storage_config(path, Some(&w.state), &mut cfg);
+                                            let _ = cloudsync_base::sync_autorepair::auto_repair_storage_config(path, Some(&w.state), &mut cfg);
                                         }
                                     }
                                     if let Ok(Some(prepared)) = reloader.prepare_reload() {
                                         let cfg = &prepared.config;
-                                        if let Ok(next) = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
+                                        if let Ok(next) = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                                             let ok = (|| -> bool {
                                                 let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) else { return true; };
                                                 let Ok(base) = idx.load() else { return true; };
@@ -517,7 +517,7 @@ impl Drive {
                                         }
                                     }
                                 }
-                                crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
+                                cloudsync_base::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
                                     badges.clear();
                                     badges_dirty = true;
                                 }
@@ -525,8 +525,8 @@ impl Drive {
                             }
                             delay
                         }
-                        crate::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => break,
-                        crate::sync_autorepair::RepairDecision::Escalate { .. } => break,
+                        cloudsync_base::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => break,
+                        cloudsync_base::sync_autorepair::RepairDecision::Escalate { .. } => break,
                     };
                     auto_retries += 1;
                     if controls.stop_pending().unwrap_or(true) {
@@ -544,8 +544,8 @@ impl Drive {
                         last_error = false;
                         backoff.record_ok();
                         auto_repair.record_ok();
-                        if cfg!(windows) && badges_dirty && crate::cloud::owned_root(&w.root).unwrap_or(false) {
-                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
+                        if cfg!(windows) && badges_dirty && cloudsync_base::cloud_native::owned_root(&w.root).unwrap_or(false) {
+                            if let (Ok(rules), Ok(idx)) = (cloudsync_base::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
                                 if let Ok(base) = idx.load() {
                                     for (p, rec) in &base {
                                         if let Ok(full) = w.path(p) {
@@ -554,9 +554,9 @@ impl Drive {
                                                 continue;
                                             }
                                             let mask = if rec.local.kind == "dir" {
-                                                transforms.as_deref().and_then(|t| t.policy().resolve_directory(p).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0)
+                                                transforms.as_deref().and_then(|t| t.policy().resolve_directory(p).ok()).map(|eff| cloudsync_base::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0)
                                             } else {
-                                                crate::storage_transforms::mask_from_codec_for_path(p, rec.stored_codec.as_deref(), false, false, false)
+                                                cloudsync_base::storage_transforms::mask_from_codec_for_path(p, rec.stored_codec.as_deref(), false, false, false)
                                             };
                                             badges.update(&full, mask);
                                         }
@@ -567,27 +567,27 @@ impl Drive {
                         }
                         sync_protocol::emit_sync_ok();
                         #[cfg(windows)]
-                        if !audit_startup_done && crate::cloud::owned_root(&w.root).unwrap_or(false) {
+                        if !audit_startup_done && cloudsync_base::cloud_native::owned_root(&w.root).unwrap_or(false) {
                             audit_startup_done = true;
-                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
+                            if let (Ok(rules), Ok(idx)) = (cloudsync_base::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
                                 if let Ok(base) = idx.load() {
-                                    let _ = crate::cloud::audit_pending_generic(
+                                    let _ = cloudsync_base::cloud_native::audit_pending_generic(
                                         "google-drive", &w.root, &rules, &mut pending_audit, true,
                                         |rel| base.get(rel).filter(|r| r.local.kind == "file").map(|r| r.local.clone()),
-                                        |rel| base.get(rel).map(|r| crate::storage_transforms::mask_from_codec_for_path(rel, r.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
-                                        |rel| transforms.as_deref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
-                                        crate::cloud::settle_synced_directory_now,
+                                        |rel| base.get(rel).map(|r| cloudsync_base::storage_transforms::mask_from_codec_for_path(rel, r.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                                        |rel| transforms.as_deref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| cloudsync_base::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                                        cloudsync_base::cloud_native::settle_synced_directory_now,
                                     );
                                 }
                             }
                         }
                     }
-                    Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                    Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref()) => {
                         if once { return Err(e); }
                         last_error = false;
                         backoff.record_ok();
                         auto_repair.record_ok();
-                        crate::upload_source::emit_sync_deferred();
+                        cloudsync_base::upload_source::emit_sync_deferred();
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {
@@ -607,7 +607,7 @@ impl Drive {
                 backoff.next_wait(Duration::from_secs(interval))
             };
             if !paused {
-                if let Some(due) = crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&w.state) {
+                if let Some(due) = cloudsync_base::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&w.state) {
                     wait_dur = wait_dur.min(due.max(Duration::from_millis(250)));
                 }
             }
@@ -615,21 +615,21 @@ impl Drive {
             let mut poll = wait_started + Duration::from_secs(5);
             while Instant::now() < until
                 && !controls.stop_pending()?
-                && (paused || (!review.requested() && !controls.sync_pending()? && !crate::storage_transforms::policy_reload_pending(&w.state)))
+                && (paused || (!review.requested() && !controls.sync_pending()? && !cloudsync_base::storage_transforms::policy_reload_pending(&w.state)))
             {
                 if controls.pause_active()? != paused {
                     break;
                 }
                 #[cfg(windows)]
-                if !paused && !last_error && pending_audit.should_run(Instant::now()) && crate::cloud::owned_root(&w.root).unwrap_or(false) {
-                    if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
+                if !paused && !last_error && pending_audit.should_run(Instant::now()) && cloudsync_base::cloud_native::owned_root(&w.root).unwrap_or(false) {
+                    if let (Ok(rules), Ok(idx)) = (cloudsync_base::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
                         if let Ok(base) = idx.load() {
-                            if crate::cloud::audit_pending_generic(
+                            if cloudsync_base::cloud_native::audit_pending_generic(
                                 "google-drive", &w.root, &rules, &mut pending_audit, false,
                                 |rel| base.get(rel).filter(|r| r.local.kind == "file").map(|r| r.local.clone()),
-                                |rel| base.get(rel).map(|r| crate::storage_transforms::mask_from_codec_for_path(rel, r.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
-                                |rel| transforms.as_deref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
-                                crate::cloud::settle_synced_directory_now,
+                                |rel| base.get(rel).map(|r| cloudsync_base::storage_transforms::mask_from_codec_for_path(rel, r.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                                |rel| transforms.as_deref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| cloudsync_base::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                                cloudsync_base::cloud_native::settle_synced_directory_now,
                             ).needs_resync { break; }
                         }
                     }
@@ -657,8 +657,8 @@ impl Drive {
                 {
                     local_rx.clear();
                     local_rx.debounce(
-                        crate::observer::LOCAL_DEBOUNCE,
-                        crate::observer::LOCAL_DEBOUNCE_MAX,
+                        cloudsync_base::observer::LOCAL_DEBOUNCE,
+                        cloudsync_base::observer::LOCAL_DEBOUNCE_MAX,
                         || {
                             controls.stop_pending().unwrap_or(true)
                                 || controls.sync_pending().unwrap_or(false)
@@ -668,7 +668,7 @@ impl Drive {
                     let scan = observer
                         .as_ref()
                         .map(|obs| obs.take(false))
-                        .unwrap_or(crate::observer::Scan::Unchanged);
+                        .unwrap_or(cloudsync_base::observer::Scan::Unchanged);
                     if drive_has_local_change(&w, &scope, &account, scan) {
                         break;
                     }
@@ -682,14 +682,14 @@ fn drive_has_local_change(
     w: &Workspace,
     scope: &Scope,
     account: &str,
-    scan: crate::observer::Scan,
+    scan: cloudsync_base::observer::Scan,
 ) -> bool {
-    use crate::observer::Scan;
+    use cloudsync_base::observer::Scan;
     match scan {
         Scan::Unchanged => false,
         Scan::Full(_) => true,
         Scan::Paths(paths) => {
-            let Ok(rules) = crate::exclusions::Rules::read(&w.state) else { return true; };
+            let Ok(rules) = cloudsync_base::exclusions::Rules::read(&w.state) else { return true; };
             let Ok(index) = index::Index::open(w, scope, account) else { return true; };
             for (path, _) in paths {
                 if rules.excludes(&path) {

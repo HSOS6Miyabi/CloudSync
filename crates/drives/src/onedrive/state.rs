@@ -1,9 +1,9 @@
 //! A delta cursor is meaningful only together with the exact tree and the
 //! reconciled local baseline. Commit all three in one SQLite generation.
 mod sqlite;
-pub(crate) const SQLITE_INDEX_NAME: &str = sqlite::DB;
+#[doc(hidden)] pub const SQLITE_INDEX_NAME: &str = sqlite::DB;
 use super::{delta::Snapshot, local::Entry, Drive};
-use crate::model::{file_key, proposed_path, valid_hash, valid_path, Workspace};
+use cloudsync_base::model::{file_key, proposed_path, valid_hash, valid_path, Workspace};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -73,8 +73,8 @@ fn open_state_file(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        crate::model::ordinary_handle_identity(&file, false)?;
-        crate::managed_local_security::locked_path_matches(&file, path)?;
+        cloudsync_base::model::ordinary_handle_identity(&file, false)?;
+        cloudsync_base::managed_local_security::locked_path_matches(&file, path)?;
         ensure!(
             file.metadata()?.file_attributes() & (0x40 | 0x400 | 0x1000 | 0x40000 | 0x100000 | 0x400000)
                 == 0,
@@ -198,7 +198,7 @@ fn validate(root_id: &str, snapshot: &Snapshot, baseline: &Baseline) -> Result<(
     let paths = snapshot.paths(root_id)?;
     for (path, prior) in &snapshot.review_base {
         ensure!(valid_path(path) && !prior.id.is_empty() && !prior.etag.is_empty()
-            && crate::extension_rules::bound_leaf(path.rsplit('/').next().unwrap_or(""),&prior.name,prior.folder)
+            && cloudsync_base::extension_rules::bound_leaf(path.rsplit('/').next().unwrap_or(""),&prior.name,prior.folder)
             && baseline.contains_key(path) && paths.get(path).is_some_and(|r|r.folder==prior.folder),
             "inconsistent OneDrive review baseline");
     }
@@ -259,7 +259,7 @@ fn restore_last_good<T>(
     damaged: anyhow::Error,
     load: impl Fn(&Path) -> Result<T>,
 ) -> Result<T> {
-    crate::db_recovery::quarantine_file(state, primary, false)
+    cloudsync_base::db_recovery::quarantine_file(state, primary, false)
         .with_context(|| format!("{damaged:#}; original kept, it could not be backed up"))?;
     let backup = state.join("onedrive-v1.last-good.json");
     if !backup.is_file() {
@@ -269,7 +269,7 @@ fn restore_last_good<T>(
         return Err(damaged);
     };
     fs::copy(&backup, primary).context("restore the last good OneDrive index")?;
-    crate::sync_protocol::emit_auto_repair(
+    cloudsync_base::sync_protocol::emit_auto_repair(
         "onedrive-index",
         "restored-last-good-backup",
         true,
@@ -308,7 +308,7 @@ impl State {
         separate(&root, &state)?;
         check_layout(&state, initialize)?;
         #[cfg(windows)]
-        let _lease = crate::model::ordinary_directory_lease(&state)?;
+        let _lease = cloudsync_base::model::ordinary_directory_lease(&state)?;
         let workspace=match owned{Some(workspace)=>{workspace.require_exclusive_owner()?;workspace},None=>Workspace::open(&root,&state)?};
         ensure!(
             workspace.root == root && workspace.state == state,

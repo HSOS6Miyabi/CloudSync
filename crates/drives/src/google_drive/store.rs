@@ -7,7 +7,7 @@ use super::{
     media::transfer,
     Item, Scope,
 };
-use crate::{model::valid_path, ordinary_file::Identity, remote_store::Stat};
+use cloudsync_base::{model::valid_path, ordinary_file::Identity, storage_config::Stat};
 use anyhow::{ensure, Context, Result};
 use reqwest::{header, Method, StatusCode};
 use std::{collections::HashSet, io::Write, path::Path};
@@ -16,7 +16,7 @@ pub struct Drive {
     pub(super) client: Client,
     pub(super) scope: Scope,
     pub(super) account: String,
-    pub(super) transforms: Option<std::sync::Arc<crate::storage_transforms::WorkspaceTransforms>>,
+    pub(super) transforms: Option<std::sync::Arc<cloudsync_base::storage_transforms::WorkspaceTransforms>>,
 }
 
 fn file_size(item: &Item) -> Result<u64> {
@@ -32,8 +32,8 @@ fn file_size(item: &Item) -> Result<u64> {
 }
 
 impl Drive {
-    #[cfg(test)]
-    pub(crate) fn offline() -> Self {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)] pub fn offline() -> Self {
         Self {
             client: Client::for_test("http://127.0.0.1:1"),
             scope: Scope { root_id: "r".into(), drive_id: None },
@@ -41,12 +41,12 @@ impl Drive {
             transforms: None,
         }
     }
-    pub fn open(config: &crate::remote_store::Config) -> Result<Self> {
+    pub fn open(config: &cloudsync_base::storage_config::Config) -> Result<Self> {
         Self::open_with_storage(config, None)
     }
-    pub fn open_with_storage(config: &crate::remote_store::Config, storage_path: Option<&Path>) -> Result<Self> {
+    pub fn open_with_storage(config: &cloudsync_base::storage_config::Config, storage_path: Option<&Path>) -> Result<Self> {
         config.validate_processor_family()?;
-        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+        let transforms = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path,
             &config.backend,
             &config.options,
@@ -63,8 +63,8 @@ impl Drive {
     }
 
     /// Actual authenticated Drive scope, required before new workspace binding.
-    pub fn verify_family_destination(&self,config:&crate::remote_store::Config)->Result<()>{
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+    pub fn verify_family_destination(&self,config:&cloudsync_base::storage_config::Config)->Result<()>{
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(config.backend=="google-drive"&&config.options.get("root_id").is_some_and(|id|id==&self.scope.root_id)
             &&config.options.get("drive_id")==self.scope.drive_id.as_ref(),
             "Google Drive authenticated folder differs from explicit family destination");
@@ -135,7 +135,7 @@ impl Drive {
         Ok(())
     }
 
-    pub(crate) fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
+    #[doc(hidden)] pub fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
         let Some(item) = self.walk(path, false)? else {
             return Ok(None);
         };
@@ -146,7 +146,7 @@ impl Drive {
         }))
     }
 
-    pub(crate) fn store_mkdir(&self, path: &str) -> Result<()> {
+    #[doc(hidden)] pub fn store_mkdir(&self, path: &str) -> Result<()> {
         let dir = self
             .walk(path, true)?
             .context("Google Drive folder missing")?;
@@ -154,7 +154,7 @@ impl Drive {
         self.verify_path(path, &dir)
     }
 
-    pub(crate) fn store_list(&self, path: &str) -> Result<Vec<(String, bool)>> {
+    #[doc(hidden)] pub fn store_list(&self, path: &str) -> Result<Vec<(String, bool)>> {
         let Some(dir) = self.walk(path, false)? else {
             return Ok(Vec::new());
         };
@@ -253,7 +253,7 @@ impl Drive {
         })
     }
 
-    pub(crate) fn store_read(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+    #[doc(hidden)] pub fn store_read(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         ensure!(
             len <= 128 * 1024 * 1024,
             "Google Drive read exceeds memory limit"
@@ -265,7 +265,7 @@ impl Drive {
         Ok(bytes)
     }
 
-    pub(crate) fn store_copy(
+    #[doc(hidden)] pub fn store_copy(
         &self,
         path: &str,
         size: u64,
@@ -274,19 +274,19 @@ impl Drive {
         self.download(path, 0, size, true, out)
     }
 
-    pub(crate) fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
-        let held=crate::upload_source::StableUploadSource::open(source)?;
+    #[doc(hidden)] pub fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
+        let held=cloudsync_base::upload_source::StableUploadSource::open(source)?;
         let file=held.open_reader()?;
         let metadata=file.metadata()?;
         let modified_time=metadata.modified().ok().and_then(format_system_time_rfc3339);
-        let identity=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),held.len())?;
+        let identity=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),held.len())?;
         ensure!(identity.size==held.len(),"Google Drive source length changed");
         held.verify_unchanged()?;
         let size=identity.size;
         self.store_publish_source(path,super::writes::UploadSource::from_stable(held,identity.digest),size,modified_time.as_deref())
     }
 
-    pub(crate) fn store_publish_parts(&self,path:&str,parts:&[bytes::Bytes])->Result<()>{
+    #[doc(hidden)] pub fn store_publish_parts(&self,path:&str,parts:&[bytes::Bytes])->Result<()>{
         let source=super::writes::UploadSource::from_parts(parts)?;
         let size=source.size()?;
         self.store_publish_source(path,source,size,None)
@@ -329,7 +329,7 @@ impl Drive {
         self.verify_path(path, &uploaded)
     }
 
-    pub(crate) fn store_delete(&self, path: &str, _allow_empty_folder: bool) -> Result<()> {
+    #[doc(hidden)] pub fn store_delete(&self, path: &str, _allow_empty_folder: bool) -> Result<()> {
         let Some(item) = self.walk(path, false)? else {
             return Ok(());
         };

@@ -7,10 +7,10 @@ use super::{
     changes::Change, format_rfc3339, http::Client, index::Index, listing::validate_metadata, media,
     valid_id, Item, Record, Scope, Tree,
 };
-use crate::{
+use cloudsync_base::{
     exclusions::Rules,
     model::{self, Apply, Entries, Entry, Workspace},
-    moves,
+    reconcile, rename,
     reconcile::under,
     sync_protocol::{self, ItemKind},
     sync_decision::{Choice, Item as ReviewItem, MissingChoice, Review},
@@ -182,7 +182,7 @@ fn project_tree(raw:Tree,base:&Baseline)->Result<Tree> {
     let mut seen=std::collections::HashSet::new();
     for (path,item) in raw {
         let prior=by_id.get(&item.id).filter(|(_,name)|*name==&item.name).map(|(s,_)|*s);
-        let local=crate::extension_rules::project_leaf(&item.name,item.folder(),prior)?;
+        let local=cloudsync_base::extension_rules::project_leaf(&item.name,item.folder(),prior)?;
         let key=format!("{}{}", &path[..path.len()-leaf(&path).len()],local);
         ensure!(model::valid_path(&key) && seen.insert(key.to_lowercase()),
             "Google Drive extension rule collision");
@@ -204,7 +204,7 @@ fn wire_tree(logical:&Tree)->Result<Tree> {
 fn upload_name<'a>(path:&'a str,existing:Option<&'a Item>)->Result<std::borrow::Cow<'a,str>> {
     match existing {
         Some(item)=>Ok(std::borrow::Cow::Borrowed(&item.name)),
-        None=>crate::extension_rules::plain_file(leaf(path)),
+        None=>cloudsync_base::extension_rules::plain_file(leaf(path)),
     }
 }
 
@@ -272,7 +272,7 @@ pub(super) fn sync_with_review_and_transforms(
     w: &Workspace,
     scope: &Scope,
     account: &str,
-    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     delete_local: bool,
     delete_remote: bool,
     review: &mut Review,
@@ -281,23 +281,23 @@ pub(super) fn sync_with_review_and_transforms(
 }
 pub(super) fn sync_with_review_and_transforms_mode(
     client:&Client,w:&Workspace,scope:&Scope,account:&str,
-    transforms:Option<&crate::storage_transforms::WorkspaceTransforms>,
+    transforms:Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     delete_local:bool,delete_remote:bool,review:&mut Review,registered:bool,
 )->Result<()>{
     let index = Index::open_for_sync(w, scope, account,registered)?;
     let rules = Rules::read(&w.state)?;
-    use crate::transfer::{Capabilities,Method};
+    use cloudsync_base::transfer::{Capabilities,Method};
     Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
     let _shell_results=rules.publish_shell_scope(&w.state,None);
     index.recover_apply(w)?;
     let (remote, next_token, next_inc_passes) = load_remote_tree(client, scope, &index)?;
     let remote=project_tree(remote,&index.load()?)?;
     let due_reconcile_jobs =
-        crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&w.state)
+        cloudsync_base::storage_transforms::PreprocessorReconcileQueue::due_jobs(&w.state)
             .unwrap_or_default();
     let (local, scan_deferred) = scan(w)?;
     let scan_incomplete = !scan_deferred.is_empty();
-    let mut scan_holds = crate::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
+    let mut scan_holds = cloudsync_base::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
     let mut first_scan_deferred = scan_deferred.into_values().next().map(anyhow::Error::from);
     let mut pass = Pass {
         review,
@@ -357,8 +357,8 @@ pub(super) fn sync_with_review_and_transforms_mode(
         let mut retained = Vec::<String>::new();
         let mut reupload_roots = Vec::<String>::new();
         let mut queue=paths.into_iter().peekable();
-        let mut pool=crate::transfer::FileBatches::default();
-        let limit=crate::transfer::limits().files;
+        let mut pool=cloudsync_base::transfer::FileBatches::default();
+        let limit=cloudsync_base::transfer::limits().files;
         let mut first_deferred: Option<anyhow::Error> = first_scan_deferred.take();
         while let Some(path)=queue.next(){
             if held_by_scan(&path) { continue; }
@@ -455,10 +455,10 @@ pub(super) fn sync_with_review_and_transforms_mode(
                         _ => {
                             if has_local && !has_remote && !is_empty_dir && pass.review.active() {
                                 if let Ok(full) = w.path(&path) {
-                                    let (children, has_special) = crate::sync_decision::count_local_dir_children(&full);
+                                    let (children, has_special) = cloudsync_base::sync_decision::count_local_dir_children(&full);
                                     let blocked = if has_special { "reparse-or-symlink" } else { "" };
                                     let file_key = pass.local.get(&path).map(|e| e.file_key.as_str()).unwrap_or("");
-                                    if let Ok(info) = crate::sync_decision::LocalRetainedInfo::capture(
+                                    if let Ok(info) = cloudsync_base::sync_decision::LocalRetainedInfo::capture(
                                         &(path.as_str(), file_key, &record.remote.id),
                                         children,
                                         false,
@@ -466,29 +466,29 @@ pub(super) fn sync_with_review_and_transforms_mode(
                                     ) {
                                         if let Ok(choice) = pass.review.local_retained(&path, info) {
                                             match choice {
-                                                crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
+                                                cloudsync_base::sync_decision::LocalRetainedChoice::KeepAndUpload => {
                                                     #[cfg(windows)]
-                                                    crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
+                                                    cloudsync_base::platform::publish_file_feedback(&full, cloudsync_base::platform::FileFeedback::ResolvedWarning);
                                                     pass.index.remove(&path)?;
                                                     reupload_roots.push(path.clone());
                                                     pass.reconcile(&path, None)
                                                         .with_context(|| format!("Google Drive recreate retained folder at {path}"))?;
                                                     continue;
                                                 }
-                                                crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
-                                                    crate::sync_decision::exclude_local_dir(&w.state, &path)?;
+                                                cloudsync_base::sync_decision::LocalRetainedChoice::ExcludeLocal => {
+                                                    cloudsync_base::sync_decision::exclude_local_dir(&w.state, &path)?;
                                                     #[cfg(windows)]
-                                                    crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
+                                                    cloudsync_base::platform::publish_file_feedback(&full, cloudsync_base::platform::FileFeedback::ResolvedWarning);
                                                     for p in base.keys().filter(|p| under(p, &path)) {
                                                         pass.index.remove(p)?;
                                                     }
                                                     retained.push(path);
                                                     continue;
                                                 }
-                                                crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
-                                                    if crate::sync_decision::move_dir_to_recycle_bin(&w.root, &path, file_key).is_ok() {
+                                                cloudsync_base::sync_decision::LocalRetainedChoice::RecycleLocal => {
+                                                    if cloudsync_base::sync_decision::move_dir_to_recycle_bin(&w.root, &path, file_key).is_ok() {
                                                         #[cfg(windows)]
-                                                        crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
+                                                        cloudsync_base::platform::publish_file_feedback(&full, cloudsync_base::platform::FileFeedback::ResolvedWarning);
                                                         for p in base.keys().filter(|p| under(p, &path)) {
                                                             pass.index.remove(p)?;
                                                         }
@@ -496,7 +496,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
                                                         continue;
                                                     }
                                                 }
-                                                crate::sync_decision::LocalRetainedChoice::Hold => {}
+                                                cloudsync_base::sync_decision::LocalRetainedChoice::Hold => {}
                                             }
                                         }
                                     }
@@ -512,7 +512,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
             }
             match pass.reconcile(&path, row).with_context(|| format!("Google Drive sync at {path}")) {
                 Ok(()) => {},
-                Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref()) => {
                     if first_deferred.is_none() { first_deferred = Some(e); }
                 }
                 Err(e) => return Err(e),
@@ -535,7 +535,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
                 (f + 1, b.saturating_add(e.size))
             });
         if !pass.due_reconcile_jobs.is_empty() {
-            let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(
+            let _ = cloudsync_base::storage_transforms::PreprocessorReconcileQueue::complete_jobs(
                 &pass.w.state,
                 &pass.due_reconcile_jobs,
             );
@@ -557,7 +557,7 @@ fn a_file_with_a_foreign_hard_link_is_deferred_not_absent() -> Result<()> {
     fs::hard_link(root.join("linked.bin"), temp.path().join("outside"))?;
     let (entries, deferred) = scan(&w)?;
     assert!(entries.contains_key("healthy.bin") && !entries.contains_key("linked.bin"));
-    assert!(matches!(deferred.get("linked.bin"), Some(crate::upload_source::UploadSourceError::Linked)));
+    assert!(matches!(deferred.get("linked.bin"), Some(cloudsync_base::upload_source::UploadSourceError::Linked)));
     fs::remove_file(temp.path().join("outside"))?;
     assert!(scan(&w)?.0.contains_key("linked.bin"));
     Ok(())
@@ -577,13 +577,13 @@ fn occupied_scan_leaf_is_explicitly_deferred_not_absent() -> Result<()> {
     let (entries, deferred) = scan(&w)?;
     assert!(entries.contains_key("healthy.bin"));
     assert!(!entries.contains_key("occupied.bin"));
-    assert!(matches!(deferred.get("occupied.bin"), Some(crate::upload_source::UploadSourceError::Busy)));
+    assert!(matches!(deferred.get("occupied.bin"), Some(cloudsync_base::upload_source::UploadSourceError::Busy)));
     drop(lock);
     assert!(scan(&w)?.0.contains_key("occupied.bin"));
     Ok(())
 }
 
-fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source::UploadSourceError>)> {
+fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, cloudsync_base::upload_source::UploadSourceError>)> {
     w.verify()?;
     let mut entries = Entries::new();
     let mut deferred = BTreeMap::new();
@@ -608,7 +608,7 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
             let md = match fs::symlink_metadata(&full) {
                 Ok(metadata) => metadata,
                 Err(error) if entry.file_type().ok().is_some_and(|kind| kind.is_file()) => {
-                    match crate::upload_source::scan_deferred(&full, &error) {
+                    match cloudsync_base::upload_source::scan_deferred(&full, &error) {
                         Some(waiting) => { deferred.insert(path, waiting); continue; }
                         None => return Err(error.into()),
                     }
@@ -617,7 +617,7 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
             };
             if md.file_type().is_symlink() {
                 if let Some((strm_rel, _bytes, strm_entry)) =
-                    crate::links::inspect_symlink_as_strm(&full, &path, &w.root)?
+                    cloudsync_base::links::inspect_symlink_as_strm(&full, &path, &w.root)?
                 {
                     ensure!(
                         !entries.contains_key(&strm_rel),
@@ -627,8 +627,8 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
                     continue;
                 }
             }
-            let approved_junction = crate::links::is_approved_junction(&full, &w.root);
-            let approved_hardlink = !approved_junction && crate::links::is_approved_hardlink(&full, &w.root);
+            let approved_junction = cloudsync_base::links::is_approved_junction(&full, &w.root);
+            let approved_hardlink = !approved_junction && cloudsync_base::links::is_approved_hardlink(&full, &w.root);
             if approved_junction {
                 let target_md = fs::metadata(&full)?;
                 entries.insert(
@@ -659,19 +659,19 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
                     let f = fs::File::open(&full)?;
                     let target_md = f.metadata()?;
                     let mut reader = cloudsync_transfer_io::file::Reader::new(&f, 0)?;
-                    let id = match crate::ordinary_file::copy_checked(&mut reader, &mut std::io::sink(), target_md.len()) {
+                    let id = match cloudsync_base::ordinary_file::copy_checked(&mut reader, &mut std::io::sink(), target_md.len()) {
                         Ok(id) => id,
                         Err(error) => {
                             if f.metadata().ok().is_some_and(|after| after.len() != target_md.len()
                                 || after.modified().ok() != target_md.modified().ok()) {
-                                return Err(crate::upload_source::UploadSourceError::Changed.into());
+                                return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
                             }
                             return Err(error);
                         }
                     };
                     let after = f.metadata()?;
                     if after.len() != id.size || target_md.modified()? != after.modified()? {
-                        return Err(crate::upload_source::UploadSourceError::Changed.into());
+                        return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
                     }
                     let modified = target_md.modified()?.duration_since(UNIX_EPOCH).ok()
                         .map(|d|d.as_nanos().min(u64::MAX as u128) as u64).unwrap_or_default();
@@ -686,7 +686,7 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
                 })();
                 match result {
                     Ok(entry) => { entries.insert(path, entry); }
-                    Err(error) => match crate::upload_source::scan_deferred(&full, error.as_ref()) {
+                    Err(error) => match cloudsync_base::upload_source::scan_deferred(&full, error.as_ref()) {
                         Some(waiting) => { deferred.insert(path, waiting); }
                         None => return Err(error),
                     }
@@ -695,14 +695,14 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
             }
             let item = match w.inspect(&path, None, true) {
                 Ok(item) => item,
-                Err(error) if md.is_file() => match crate::upload_source::scan_deferred(&full, error.as_ref()) {
+                Err(error) if md.is_file() => match cloudsync_base::upload_source::scan_deferred(&full, error.as_ref()) {
                     Some(waiting) => { deferred.insert(path, waiting); continue; }
                     None => return Err(error),
                 },
                 Err(error) => return Err(error),
             };
             if md.is_file() && (!item.exists() || item.file_key.is_empty()) {
-                deferred.insert(path, crate::upload_source::UploadSourceError::Changed);
+                deferred.insert(path, cloudsync_base::upload_source::UploadSourceError::Changed);
                 continue;
             }
             ensure!(
@@ -712,7 +712,7 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, crate::upload_source
             if md.is_dir() {
                 stack.push(full);
             } else {
-                crate::upload_source::scan_resolved(&full, &item.file_key, item.size);
+                cloudsync_base::upload_source::scan_resolved(&full, &item.file_key, item.size);
             }
             entries.insert(path, item);
         }
@@ -725,9 +725,9 @@ struct RemoteView<'a>{
     client:&'a Client,
     scope:&'a Scope,
     remote:&'a Tree,
-    transforms:Option<&'a crate::storage_transforms::WorkspaceTransforms>,
+    transforms:Option<&'a cloudsync_base::storage_transforms::WorkspaceTransforms>,
 }
-type Transferred=(Entry,Item,Option<String>,Option<media::DownloadStage>,crate::transfer::FileProgress);
+type Transferred=(Entry,Item,Option<String>,Option<media::DownloadStage>,cloudsync_base::transfer::FileProgress);
 
 impl RemoteView<'_>{
     // Resolve every ancestor again by ID before a write. A still-accessible
@@ -780,7 +780,7 @@ impl RemoteView<'_>{
                 .is_some_and(|old| old.id == child.id && old.name == child.name);
             let prior = if known(&child.name) { Some(child.name.as_str()) }
                 else { child.name.rsplit_once('.').map(|(base,_)|base).filter(|s| known(s)) };
-            let projected = crate::extension_rules::project_leaf(&child.name, child.folder(), prior)?;
+            let projected = cloudsync_base::extension_rules::project_leaf(&child.name, child.folder(), prior)?;
             ensure!(projected.to_lowercase() != target, "Google Drive logical name collision");
         }
         ensure!(matched == expected.is_some(), "Google Drive path changed during sync");
@@ -808,7 +808,7 @@ impl RemoteView<'_>{
                 ensure!(w.inspect(path,None,true)?==local,"local projection changed before upload");
             }
             let modified=format_rfc3339(local.modified);
-            let mut progress=crate::transfer::FileProgress::start(&w.root,path,true,upload_size,Some(&local.file_key));
+            let mut progress=cloudsync_base::transfer::FileProgress::start(&w.root,path,true,upload_size,Some(&local.file_key));
             let result=self.client.upload_observed(&id,&parent,&upload_name(path,existing)?,existing,source,upload_size,modified.as_deref(),
                 &mut |done|progress.position(done))?;
             ensure!(hashes.as_ref().is_none_or(|h| h.matches(&result)),"Google Drive upload checksum mismatch");
@@ -827,13 +827,13 @@ impl RemoteView<'_>{
                 if detected!="plain"{stored_codec=Some(detected.to_string());}
             }else if need_codec{
                 let lp=w.path(path).ok();
-                crate::storage_transforms::report_decrypt_error(lp.as_deref(),path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
+                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(),path,cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,false);
                 anyhow::bail!("cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",recorded_codec.as_deref().unwrap_or("unknown"));
             }else{
                 match wps365_sdk::transform::probe_file_self_describing_header(&stage.path){
                     wps365_sdk::transform::SelfDescribingKind::RcloneCrypt=>{
                         let lp=w.path(path).ok();
-                        crate::storage_transforms::report_decrypt_error(lp.as_deref(),path,crate::storage_transforms::DecryptFailureKind::MissingKey,false);
+                        cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(),path,cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,false);
                         anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
                     }
                     wps365_sdk::transform::SelfDescribingKind::CsComp(_)=>{
@@ -856,7 +856,7 @@ struct Pass<'a> {
     w: &'a Workspace,
     client: &'a Client,
     scope: &'a Scope,
-    transforms: Option<&'a crate::storage_transforms::WorkspaceTransforms>,
+    transforms: Option<&'a cloudsync_base::storage_transforms::WorkspaceTransforms>,
     index: Index,
     rules: Rules,
     delete_local: bool,
@@ -864,7 +864,7 @@ struct Pass<'a> {
     local: Entries,
     remote: Tree,
     pending: BTreeMap<String, String>,
-    due_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
+    due_reconcile_jobs: Vec<cloudsync_base::storage_transforms::ReconcileJob>,
 }
 
 impl Pass<'_> {
@@ -969,7 +969,7 @@ impl Pass<'_> {
         }
     }
 
-    fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut crate::transfer::FileBatches)->Result<Option<anyhow::Error>>{
+    fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut cloudsync_base::transfer::FileBatches)->Result<Option<anyhow::Error>>{
         let at=|path:&str|format!("Google Drive sync at {path}");
         let mut jobs=Vec::with_capacity(batch.len());
         for (path,upload) in batch{
@@ -989,7 +989,7 @@ impl Pass<'_> {
         for result in results{
             let (path,done)=match result {
                 Ok(value)=>value,
-                Err(e) if crate::upload_source::is_deferred(e.as_ref())=>{
+                Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref())=>{
                     if first_deferred.is_none(){first_deferred=Some(e);}
                     continue;
                 }
@@ -1135,7 +1135,7 @@ impl Pass<'_> {
         let mut progress = None;
         let result = if let Some((source, upload_size, hashes)) = snapshot {
             let modified_time = format_rfc3339(local.modified);
-            let mut transfer = crate::transfer::FileProgress::start(
+            let mut transfer = cloudsync_base::transfer::FileProgress::start(
                 &self.w.root, path, true, upload_size, Some(&local.file_key),
             );
             let uploaded = self.client.upload_observed(
@@ -1199,7 +1199,7 @@ impl Pass<'_> {
                 }
             } else if need_codec {
                 let lp = self.w.path(path).ok();
-                crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
+                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
                 anyhow::bail!(
                     "cannot download transformed Google Drive file {path} ({}) without configured preprocessor key",
                     recorded_codec.unwrap_or("unknown")
@@ -1208,7 +1208,7 @@ impl Pass<'_> {
                 match wps365_sdk::transform::probe_file_self_describing_header(&stage.path) {
                     wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
                         let lp = self.w.path(path).ok();
-                        crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
+                        cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
                         anyhow::bail!("encrypted Google Drive file {path} requires decryption key");
                     }
                     wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
@@ -1246,7 +1246,7 @@ impl Pass<'_> {
     // Publish the verified remote bytes at a fresh sibling before replacing
     // the primary. A crash leaves the sibling as an ordinary local addition.
     fn preserve_remote_copy(&mut self, path: &str, item: &Item, recorded_codec: Option<&str>) -> Result<()> {
-        let copy = crate::sync_decision::sibling(path)?;
+        let copy = cloudsync_base::sync_decision::sibling(path)?;
         ensure!(!self.rules.excludes(&copy) && !self.local.contains_key(&copy)
             && !self.remote.contains_key(&copy), "conflict copy unavailable");
         self.check_child(&copy, None)?;
@@ -1259,7 +1259,7 @@ impl Pass<'_> {
             new = dec_entry;
         } else if need_codec {
             let lp = self.w.path(path).ok();
-            crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
+            cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
             anyhow::bail!(
                 "cannot decode transformed Google Drive conflict copy for {path} ({}) without configured preprocessor key",
                 recorded_codec.unwrap_or("unknown")
@@ -1268,7 +1268,7 @@ impl Pass<'_> {
             match wps365_sdk::transform::probe_file_self_describing_header(&stage.path) {
                 wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
                     let lp = self.w.path(path).ok();
-                    crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, crate::storage_transforms::DecryptFailureKind::MissingKey, false);
+                    cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey, false);
                     anyhow::bail!("encrypted Google Drive conflict copy for {path} requires decryption key");
                 }
                 wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
@@ -1417,8 +1417,8 @@ impl Pass<'_> {
                             .unwrap_or("plain");
                         self.due_reconcile_jobs
                             .iter()
-                            .any(|j| crate::storage_transforms::job_matches_file(j, path))
-                            && crate::storage_transforms::codec_mismatch(
+                            .any(|j| cloudsync_base::storage_transforms::job_matches_file(j, path))
+                            && cloudsync_base::storage_transforms::codec_mismatch(
                                 stored_codec.as_deref(),
                                 desired,
                             )
@@ -1442,8 +1442,8 @@ impl Pass<'_> {
                                 && media::hashes(self.w, path, &local)?.matches(item);
                             if !same {
                                 let fp = self.w.root.join(path);
-                                crate::platform::publish_file_feedback(&fp, crate::platform::FileFeedback::Conflict);
-                                crate::platform::refresh_file(&fp);
+                                cloudsync_base::platform::publish_file_feedback(&fp, cloudsync_base::platform::FileFeedback::Conflict);
+                                cloudsync_base::platform::refresh_file(&fp);
                             }
                             if !same {
                                 ensure!(self.review.active(), "content conflict, both versions retained");
@@ -1472,8 +1472,8 @@ impl Pass<'_> {
                                     Choice::Latest => unreachable!(),
                                 }
                                 let fp = self.w.path(path)?;
-                                crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
-                                crate::platform::refresh_file(&fp);
+                                cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::ResolvedWarning);
+                                cloudsync_base::platform::refresh_file(&fp);
                             }
                         }
                     }
@@ -1541,7 +1541,7 @@ impl Pass<'_> {
             .clone();
             let from_local = local == Some(old);
             let from_remote = remote == Some(old);
-            moves::validate_paths(old, &new)?;
+            reconcile::validate_paths(old, &new)?;
             ensure!(
                 !base.contains_key(&new)
                     && !self.pending.keys().any(|path| under(path, &new))
@@ -1610,7 +1610,7 @@ impl Pass<'_> {
                 ensure!(row.remote.same(&item), "Drive revision changed before move");
                 let wire = if item.folder() {std::borrow::Cow::Borrowed(leaf(&new))}
                     else if leaf(old)==leaf(&new) {std::borrow::Cow::Borrowed(item.name.as_str())}
-                    else {crate::extension_rules::plain_file(leaf(&new))?};
+                    else {cloudsync_base::extension_rules::plain_file(leaf(&new))?};
                 let parent = self.view().check_named_child(&new, None, &wire)?;
                 let result = self.client.move_item(&item, &parent, &wire)?;
                 self.check_child(&new, Some(&result))?;
@@ -1621,7 +1621,7 @@ impl Pass<'_> {
                     "Drive object changed during move"
                 );
                 if from_local {
-                    moves::rename_no_replace(&self.w.path(old)?, &self.w.path(&new)?)?;
+                    rename::rename_no_replace(&self.w.path(old)?, &self.w.path(&new)?)?;
                 }
                 item
             };

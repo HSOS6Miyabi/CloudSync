@@ -2,9 +2,9 @@
 //! ordinary files only. Never stream into a visible destination, and never
 //! overwrite the path of a concurrent writer, including on rollback.
 use super::validate_name;
-use crate::{
+use cloudsync_base::{
     model::{file_key, new_id, sync_dir, valid_path, WORK},
-    moves::rename_no_replace,
+    rename::rename_no_replace,
     ordinary_file::copy_checked,
 };
 use anyhow::{ensure, Context, Result};
@@ -64,17 +64,17 @@ impl Entry {
             Err(error) => {
                 if file.metadata().ok().is_some_and(|after| after.len() != before.len()
                     || after.modified().ok() != before.modified().ok()) {
-                    return Err(crate::upload_source::UploadSourceError::Changed.into());
+                    return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
                 }
                 return Err(error);
             }
         };
         let after = file.metadata()?;
         if id.size != before.len() || after.len() != id.size || before.modified()? != after.modified()? {
-            return Err(crate::upload_source::UploadSourceError::Changed.into());
+            return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
         }
         #[cfg(windows)]
-        let local_id = crate::model::ordinary_handle_identity(file, false)?;
+        let local_id = cloudsync_base::model::ordinary_handle_identity(file, false)?;
         #[cfg(not(windows))]
         let local_id = {
             let key = file_key(Path::new(""), &before);
@@ -167,13 +167,13 @@ fn read_file(path: &Path) -> Result<File> {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     }
     let file = options.open(path)?;
-    if crate::model::history_handle_key(&file)?.1 > 1 {
-        return Err(crate::upload_source::UploadSourceError::Linked.into());
+    if cloudsync_base::model::history_handle_key(&file)?.1 > 1 {
+        return Err(cloudsync_base::upload_source::UploadSourceError::Linked.into());
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        crate::model::ordinary_handle_identity(&file, false)?;
+        cloudsync_base::model::ordinary_handle_identity(&file, false)?;
         ensure!(
             file.metadata()?.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
             "OneDrive sync requires ordinary local files"
@@ -197,8 +197,8 @@ fn verify_stage(stage: &tempfile::NamedTempFile) -> Result<()> {
     let opened = stage.as_file();
     #[cfg(windows)]
     {
-        crate::model::ordinary_handle_identity(opened, false)?;
-        crate::managed_local_security::locked_path_matches(opened, stage.path())?;
+        cloudsync_base::model::ordinary_handle_identity(opened, false)?;
+        cloudsync_base::managed_local_security::locked_path_matches(opened, stage.path())?;
     }
     #[cfg(unix)]
     {
@@ -230,7 +230,7 @@ impl Target {
         }
     }
     fn hold_directory(&mut self, workspace_root: &Path) -> Result<()> {
-        if crate::links::is_approved_junction(&self.path, workspace_root) {
+        if cloudsync_base::links::is_approved_junction(&self.path, workspace_root) {
             ensure!(
                 fs::metadata(&self.path)?.is_dir(),
                 "local approved junction target isn't a directory"
@@ -256,7 +256,7 @@ impl Target {
         );
         #[cfg(windows)]
         self.leases
-            .push(crate::model::ordinary_directory_lease(&self.path)?);
+            .push(cloudsync_base::model::ordinary_directory_lease(&self.path)?);
         Ok(())
     }
 }
@@ -321,12 +321,12 @@ impl Local {
 
     #[cfg(test)]
     pub(super) fn scan(&self) -> Result<BTreeMap<String, Entry>> {
-        self.scan_included(&crate::exclusions::Rules::default())
+        self.scan_included(&cloudsync_base::exclusions::Rules::default())
     }
 
     pub(super) fn scan_included(
         &self,
-        rules: &crate::exclusions::Rules,
+        rules: &cloudsync_base::exclusions::Rules,
     ) -> Result<BTreeMap<String, Entry>> {
         let (entries, deferred) = self.scan_included_deferred(rules)?;
         if let Some((_, error)) = deferred.into_iter().next() { return Err(error.into()); }
@@ -336,8 +336,8 @@ impl Local {
     /// A denied/read-changing leaf is not an absent leaf. The sync planner
     /// consumes this separate set and guards structural actions accordingly.
     pub(super) fn scan_included_deferred(
-        &self, rules: &crate::exclusions::Rules,
-    ) -> Result<(BTreeMap<String, Entry>, BTreeMap<String, crate::upload_source::UploadSourceError>)> {
+        &self, rules: &cloudsync_base::exclusions::Rules,
+    ) -> Result<(BTreeMap<String, Entry>, BTreeMap<String, cloudsync_base::upload_source::UploadSourceError>)> {
         self.verify()?;
         let mut entries = BTreeMap::new();
         let mut deferred = BTreeMap::new();
@@ -388,10 +388,10 @@ impl Local {
                     continue;
                 }
                 let child_path = child.path();
-                let projection = match crate::links::inspect_symlink_as_strm(&child_path, &path, &self.root.path) {
+                let projection = match cloudsync_base::links::inspect_symlink_as_strm(&child_path, &path, &self.root.path) {
                     Ok(value) => value,
                     Err(error) if child.file_type().ok().is_some_and(|kind| kind.is_file()) => {
-                        match crate::upload_source::scan_deferred(&child_path, error.as_ref()) {
+                        match cloudsync_base::upload_source::scan_deferred(&child_path, error.as_ref()) {
                             Some(waiting) => { deferred.insert(path, waiting); continue; }
                             None => return Err(error),
                         }
@@ -418,13 +418,13 @@ impl Local {
                     }
                     continue;
                 }
-                let approved_junction = crate::links::is_approved_junction(&child_path, &self.root.path);
-                let approved_hardlink = !approved_junction && crate::links::is_approved_hardlink(&child_path, &self.root.path);
+                let approved_junction = cloudsync_base::links::is_approved_junction(&child_path, &self.root.path);
+                let approved_hardlink = !approved_junction && cloudsync_base::links::is_approved_hardlink(&child_path, &self.root.path);
                 let is_dir = if approved_junction { true } else {
                     match ordinary(&child_path) {
                         Ok(metadata) => metadata.is_dir(),
                         Err(error) if child.file_type().ok().is_some_and(|kind| kind.is_file()) => {
-                            match crate::upload_source::scan_deferred(&child_path, error.as_ref()) {
+                            match cloudsync_base::upload_source::scan_deferred(&child_path, error.as_ref()) {
                                 Some(waiting) => { deferred.insert(path, waiting); continue; }
                                 None => return Err(error),
                             }
@@ -454,14 +454,14 @@ impl Local {
                                 Err(error) => {
                                     if file.metadata().ok().is_some_and(|after| after.len() != m.len()
                                         || after.modified().ok() != m.modified().ok()) {
-                                        return Err(crate::upload_source::UploadSourceError::Changed.into());
+                                        return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
                                     }
                                     return Err(error);
                                 }
                             };
                             let after = file.metadata()?;
                             if id.size != m.len() || after.len() != id.size || after.modified()? != m.modified()? {
-                                return Err(crate::upload_source::UploadSourceError::Changed.into());
+                                return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
                             }
                             Ok(Entry { local_id: file_key(&child_path, &m), folder: false, hash: id.digest,
                                 size: id.size, stored_codec: None, stored_size: None })
@@ -472,7 +472,7 @@ impl Local {
                     })();
                     match result {
                         Ok(entry) => entry,
-                        Err(error) => match crate::upload_source::scan_deferred(&child_path, error.as_ref()) {
+                        Err(error) => match cloudsync_base::upload_source::scan_deferred(&child_path, error.as_ref()) {
                             Some(waiting) => { deferred.insert(path, waiting); continue; }
                             None => return Err(error),
                         }
@@ -484,11 +484,11 @@ impl Local {
                     #[cfg(windows)]
                     if let Some((volume, object)) = entry.local_id.split_once(':') {
                         if let (Ok(volume), Ok(object)) = (u64::from_str_radix(volume, 16), u64::from_str_radix(object, 16)) {
-                            crate::upload_source::scan_resolved(&child_path, &format!("{volume:x}:{object:x}"), entry.size);
+                            cloudsync_base::upload_source::scan_resolved(&child_path, &format!("{volume:x}:{object:x}"), entry.size);
                         }
                     }
                     #[cfg(not(windows))]
-                    crate::upload_source::scan_resolved(&child_path, &entry.local_id, entry.size);
+                    cloudsync_base::upload_source::scan_resolved(&child_path, &entry.local_id, entry.size);
                 }
                 entries.insert(path, entry);
             }
@@ -510,7 +510,7 @@ impl Local {
 
     pub(super) fn verify_file(&self, path: &str, expected: &Entry) -> Result<()> {
         if let Some((_, bytes, strm_entry)) =
-            crate::links::read_symlink_strm_for_rel(&self.root.path, path)?
+            cloudsync_base::links::read_symlink_strm_for_rel(&self.root.path, path)?
         {
             let actual = Entry {
                 local_id: strm_entry.file_key,
@@ -524,7 +524,7 @@ impl Local {
             return Ok(());
         }
         let source = self.target(path)?;
-        let mut file = if crate::links::is_approved_hardlink(&source.path, &self.root.path) {
+        let mut file = if cloudsync_base::links::is_approved_hardlink(&source.path, &self.root.path) {
             open_approved_hardlink(&source.path)?
         } else {
             read_file(&source.path)?
@@ -540,7 +540,7 @@ impl Local {
         ensure!(!expected.folder && expected.hash.len() == 64 && expected.hash.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid OneDrive upload intent");
         if let Some((_, bytes, strm_entry)) =
-            crate::links::read_symlink_strm_for_rel(&self.root.path, path)?
+            cloudsync_base::links::read_symlink_strm_for_rel(&self.root.path, path)?
         {
             let actual = Entry {
                 local_id: strm_entry.file_key,
@@ -555,8 +555,8 @@ impl Local {
             return Ok(super::upload::UploadSource::from_projection(bytes::Bytes::from(bytes)));
         }
         let source = self.target(path)?;
-        let held = crate::upload_source::StableUploadSource::open_workspace(
-            &source.path, &self.root.path, crate::upload_source::WorkspaceSourcePolicy {
+        let held = cloudsync_base::upload_source::StableUploadSource::open_workspace(
+            &source.path, &self.root.path, cloudsync_base::upload_source::WorkspaceSourcePolicy {
                 resident_cloud: false, approved_hardlinks: true,
             })?;
         // The old OneDrive index used zero-padded hex volume/file ID whereas
@@ -669,8 +669,8 @@ impl Local {
             Entry::read(&mut read_file(&dest.path)?, &mut io::sink())? == entry,
             "published conflict file changed"
         );
-        crate::platform::publish_file_feedback(&conflict.path, crate::platform::FileFeedback::Conflict);
-        crate::platform::refresh_file(&conflict.path);
+        cloudsync_base::platform::publish_file_feedback(&conflict.path, cloudsync_base::platform::FileFeedback::Conflict);
+        cloudsync_base::platform::refresh_file(&conflict.path);
         Ok(entry)
     }
 
@@ -733,7 +733,7 @@ fn move_file(from: &Path, to: &Path, expected: &Entry) -> Result<()> {
     #[cfg(windows)]
     let mut file = {
         use std::os::windows::fs::MetadataExt;
-        let f = crate::managed_local_security::open_move_locked(from, false)?;
+        let f = cloudsync_base::managed_local_security::open_move_locked(from, false)?;
         ensure!(
             f.metadata()?.file_attributes() & UNSUPPORTED_WINDOWS_ATTRS == 0,
             "OneDrive sync requires ordinary local files"
@@ -748,7 +748,7 @@ fn move_file(from: &Path, to: &Path, expected: &Entry) -> Result<()> {
     );
     #[cfg(windows)]
     {
-        crate::managed_local_security::rename_locked(&file, to)?;
+        cloudsync_base::managed_local_security::rename_locked(&file, to)?;
         sync_dir(from.parent().context("missing move source parent")?)?;
         sync_dir(to.parent().context("missing move destination parent")?)?;
     }
@@ -805,9 +805,9 @@ mod tests {
         fs::write(dir.path().join("healthy.bin"), b"healthy")?;
         fs::write(dir.path().join("linked.bin"), b"linked")?;
         fs::hard_link(dir.path().join("linked.bin"), outside.path().join("link"))?;
-        let (entries, deferred) = local.scan_included_deferred(&crate::exclusions::Rules::default())?;
+        let (entries, deferred) = local.scan_included_deferred(&cloudsync_base::exclusions::Rules::default())?;
         assert!(entries.contains_key("healthy.bin") && !entries.contains_key("linked.bin"));
-        assert!(matches!(deferred.get("linked.bin"), Some(crate::upload_source::UploadSourceError::Linked)));
+        assert!(matches!(deferred.get("linked.bin"), Some(cloudsync_base::upload_source::UploadSourceError::Linked)));
         fs::remove_file(outside.path().join("link"))?;
         assert!(local.scan()?.contains_key("linked.bin"));
         Ok(())
@@ -823,10 +823,10 @@ mod tests {
         let occupied = dir.path().join("occupied.bin");
         fs::write(&occupied, b"occupied")?;
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&occupied)?;
-        let (entries, deferred) = local.scan_included_deferred(&crate::exclusions::Rules::default())?;
+        let (entries, deferred) = local.scan_included_deferred(&cloudsync_base::exclusions::Rules::default())?;
         assert!(entries.contains_key("healthy.bin"));
         assert!(!entries.contains_key("occupied.bin"));
-        assert!(matches!(deferred.get("occupied.bin"), Some(crate::upload_source::UploadSourceError::Busy)));
+        assert!(matches!(deferred.get("occupied.bin"), Some(cloudsync_base::upload_source::UploadSourceError::Busy)));
         drop(lock);
         assert!(local.scan()?.contains_key("occupied.bin"));
         Ok(())

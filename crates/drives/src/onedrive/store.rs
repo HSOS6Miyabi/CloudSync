@@ -1,7 +1,7 @@
 //! Path-based storage and the connection probe share the native Graph client.
 //! The synchronization engine itself works with stable item IDs and delta.
 use super::{http, validate_name, Drive, Item};
-use crate::{ordinary_file::Identity, remote_store::Stat};
+use cloudsync_base::{ordinary_file::Identity, storage_config::Stat};
 use anyhow::{ensure, Context, Result};
 use std::{
     io::{self, Write},
@@ -45,7 +45,7 @@ impl Drive {
             "missing OneDrive connection test listing"
         );
         if write {
-            let name = format!(".cloudsync-connection-test-{}", crate::model::new_id());
+            let name = format!(".cloudsync-connection-test-{}", cloudsync_base::model::new_id());
             let bytes = b"CloudSync storage connection test";
             let mut source = super::upload::UploadSource::from_projection(bytes::Bytes::from_static(bytes));
             // Never clean up by name. A failed creation or ambiguous response
@@ -82,7 +82,7 @@ impl Drive {
         Ok(q.used_bytes.zip(q.total_bytes))
     }
 
-    pub(crate) fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
+    #[doc(hidden)] pub fn store_stat(&self, path: &str) -> Result<Option<Stat>> {
         Ok(self.lookup(path)?.map(|item| Stat {
             file: !item.folder,
             size: if item.folder { 0 } else { item.size },
@@ -90,12 +90,12 @@ impl Drive {
         }))
     }
 
-    pub(crate) fn store_mkdir(&self, path: &str) -> Result<()> {
+    #[doc(hidden)] pub fn store_mkdir(&self, path: &str) -> Result<()> {
         self.mkdir(path)?;
         Ok(())
     }
 
-    pub(crate) fn store_list(&self, path: &str) -> Result<Vec<(String, bool)>> {
+    #[doc(hidden)] pub fn store_list(&self, path: &str) -> Result<Vec<(String, bool)>> {
         let parent = if path.is_empty() {
             self.root_id.clone()
         } else {
@@ -126,14 +126,14 @@ impl Drive {
         Ok(item)
     }
 
-    pub(crate) fn store_read(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+    #[doc(hidden)] pub fn store_read(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let item = self.store_file(path)?;
         let mut bytes = allocate_read_buffer(item.size, offset, len)?;
         self.download(&item, offset, len, &mut bytes)?;
         Ok(bytes)
     }
 
-    pub(crate) fn store_copy(
+    #[doc(hidden)] pub fn store_copy(
         &self,
         path: &str,
         size: u64,
@@ -159,16 +159,16 @@ impl Drive {
         })
     }
 
-    pub(crate) fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
-        let held=crate::upload_source::StableUploadSource::open(source)?;
+    #[doc(hidden)] pub fn store_publish(&self, path: &str, source: &Path) -> Result<()> {
+        let held=cloudsync_base::upload_source::StableUploadSource::open(source)?;
         let file=held.open_reader()?;
-        let identity=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),held.len())?;
+        let identity=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),held.len())?;
         ensure!(identity.size==held.len(),"OneDrive source length changed");
         held.verify_unchanged()?;
         self.store_publish_source(path,super::upload::UploadSource::from_stable(held,identity.digest))
     }
 
-    pub(crate) fn store_publish_parts(&self,path:&str,parts:&[bytes::Bytes])->Result<()>{
+    #[doc(hidden)] pub fn store_publish_parts(&self,path:&str,parts:&[bytes::Bytes])->Result<()>{
         self.store_publish_source(path,super::upload::UploadSource::from_parts(parts)?)
     }
 
@@ -195,7 +195,7 @@ impl Drive {
         Ok(())
     }
 
-    pub(crate) fn store_delete(&self, path: &str, allow_empty_folder: bool) -> Result<()> {
+    #[doc(hidden)] pub fn store_delete(&self, path: &str, allow_empty_folder: bool) -> Result<()> {
         let Some(item) = self.lookup(path)? else {
             return Ok(());
         };
@@ -231,40 +231,7 @@ impl<W: Write> Write for DigestWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
-    use crate::remote_store::OpenDirectStore;
-    use crate::remote_store::OpenStore;
     use super::*;
-    use crate::remote_store::Config;
-
-    #[test]
-    fn generic_destination_requires_drive_and_ignores_credential_rotation() {
-        let mut config = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
-            restic_native_compression:None,
-            backend: "onedrive".into(),
-            options: Default::default(),
-            credentials: [("access_token".into(), "OLD".into())].into(),
-        };
-        assert!(config.destination_fingerprint().is_err());
-        assert!(config.open().is_err());
-        config.options.insert("drive_id".into(), "first".into());
-        let original = config.destination_fingerprint().unwrap();
-        config
-            .credentials
-            .insert("access_token".into(), "NEW".into());
-        assert_eq!(original, config.destination_fingerprint().unwrap());
-        config.options.insert("drive_id".into(), "second".into());
-        assert_ne!(original, config.destination_fingerprint().unwrap());
-        config.options.insert("drive_id".into(), "first".into());
-        config.options.insert("root".into(), "documents".into());
-        assert_ne!(original, config.destination_fingerprint().unwrap());
-        assert!(config
-            .open_direct()
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("native onedrive"));
-    }
 
     #[test]
     fn digest_counts_only_delivered_bytes() {

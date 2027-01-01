@@ -94,3 +94,34 @@ fn owned_registered_cfapi_work_name_icon_metadata_survives_local_exclusion(){
     assert!(!crate::cloud::owned_root(&root).unwrap()&&!crate::cloud::explorer_registered(&root).unwrap());
     cleanup.0=None;temp.disable_cleanup(false);
 }
+
+#[test]
+fn onedrive_generic_destination_requires_drive_and_ignores_credential_rotation() {
+    use crate::remote_store::{Config, OpenDirectStore, OpenStore};
+    let mut config = Config {
+        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
+        backend: "onedrive".into(),
+        options: Default::default(),
+        credentials: [("access_token".into(), "OLD".into())].into(),
+    };
+    assert!(config.destination_fingerprint().is_err());
+    assert!(config.open().is_err());
+    config.options.insert("drive_id".into(), "first".into());
+    let original = config.destination_fingerprint().unwrap();
+    config
+        .credentials
+        .insert("access_token".into(), "NEW".into());
+    assert_eq!(original, config.destination_fingerprint().unwrap());
+    config.options.insert("drive_id".into(), "second".into());
+    assert_ne!(original, config.destination_fingerprint().unwrap());
+    config.options.insert("drive_id".into(), "first".into());
+    config.options.insert("root".into(), "documents".into());
+    assert_ne!(original, config.destination_fingerprint().unwrap());
+    assert!(config
+        .open_direct()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("native onedrive"));
+}

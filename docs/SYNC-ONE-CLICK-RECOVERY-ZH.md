@@ -75,8 +75,8 @@
 |---|---|---|
 | WPS 365 普通文件与按需文件 | 批量询问文件、目录和文件冲突。可恢复、选择版本，确认后按对象身份提交删除。有上传回执和无回执的核对路径各自独立 | 本轮验证 WPS 和公共桌面路径，详见下节 |
 | [CloudSync Server](../src/client.rs) | 临时同步计划把缺失项、文件冲突隔离出来。按现有版本和工作区状态重新规划。非空目录保护 | 待实测 |
-| [OneDrive](../src/onedrive/sync.rs) | 保留待决定前的基线，避免增量游标前移把冲突变成单边修改。使用对象 ID 和版本核对 | 待实测 |
-| [Google Drive](../src/google_drive/sync.rs) | 清点缺失和文件冲突，按当前对象重查。「都保留」先保存另一版本，再处理原名 | 待实测 |
+| [OneDrive](../crates/drives/src/onedrive/sync.rs) | 保留待决定前的基线，避免增量游标前移把冲突变成单边修改。使用对象 ID 和版本核对 | 待实测 |
+| [Google Drive](../crates/drives/src/google_drive/sync.rs) | 清点缺失和文件冲突，按当前对象重查。「都保留」先保存另一版本，再处理原名 | 待实测 |
 | [Direct 双向](../src/direct_bidirectional.rs) 的本地目录、S3、WebDAV、SFTP | 普通文件计划共用选择策略。是否可覆盖、删除取决于存储目标能力及当前对象身份，不能确认时保留副本 | 待实测 |
 | [双本地目录](../src/ordinary_local_pair.rs) | 普通文件冲突与左侧已跟踪文件、目录缺失。保留副本及空目录保护 | 待实测 |
 | [Direct 单向镜像](../src/direct_missing_review.rs) | 仅在启用向目标传播删除且有索引时询问缺失。恢复文件需与上次发布内容完全一致。不会发现并下载其他目标端文件 | 待实测 |
@@ -165,7 +165,7 @@ windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans
   3. **移至系统回收站**（掩码 `2`）：仅对非受保护目录生效；含符号链接/重解析点/隐藏/系统项的目录在界面标注「已保护」并在批处理时自动跳过（保持 `0` Held）。
 - **共存规则**：当本地保留目录与待核对上传、缺失项同时存在时，`Fix::Verify` 优先作为主恢复按钮，同时保留「处理保留目录…」（`settingsLocalRetainedButton`）与「处理缺失项（N）」（`settingsMissingButton`）按钮并行可见，避免互相遮挡。
 - **WPS 规划与复核修复（`src/wps/sync.rs`）**：`plan()` 在发射 `Action::DeleteLocalDir` 时不再跳过自身子树（允许 Phase 3 先清理未变动的已同步子项，使真正变空的目录在 Phase 4 被安全移除）；`verify_remote_absence_for_local_delete` 向上回溯到父目录仍存在于远端（或为已选根）的最浅缺失祖先；非空或受保护目录仅按单路径记为 `retained_local_directory` 并在 Explorer 标黄警告，其余文件继续同步。
-- **覆盖驱动**：WPS（`src/wps/sync.rs`）、OneDrive（`src/onedrive/sync.rs`）、Google Drive（`src/google_drive/sync.rs`）、Direct 双向（`src/direct_bidirectional.rs`）统一接入；CloudSync Server（`src/client.rs`）现有 `remove_dir` 仅用于目录改文件的单层替换，不存在非空本地目录删除路径。
+- **覆盖驱动**：WPS（`src/wps/sync.rs`）、OneDrive（`crates/drives/src/onedrive/sync.rs`）、Google Drive（`crates/drives/src/google_drive/sync.rs`）、Direct 双向（`src/direct_bidirectional.rs`）统一接入；CloudSync Server（`src/client.rs`）现有 `remove_dir` 仅用于目录改文件的单层替换，不存在非空本地目录删除路径。
 
 
 

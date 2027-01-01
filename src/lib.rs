@@ -111,8 +111,8 @@ pub mod remote_store;
 pub(crate) use cloudsync_base::storage_config;
 pub use cloudsync_base::db_recovery;
 mod ssh_io;
-pub mod onedrive;
-pub mod google_drive;
+pub use cloudsync_drives::onedrive;
+pub use cloudsync_drives::google_drive;
 pub mod direct;
 pub mod wps;
 

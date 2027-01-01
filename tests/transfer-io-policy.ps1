@@ -90,8 +90,8 @@ $general = @{
 # and metadata. File::open conveys identity and can precede IOCP binding.
 $payload = '^(?:sdk/transfer-io/src/|sdk/rust/src/(?:client|parallel_\w+|strict_raw_range)\.rs$|' +
     'crates/base/src/transfer(?:/|\.rs$)|src/(?:(?:client_transfers|cloud_async_io|direct_transfer_window|direct_s3_member_upload|' +
-    'direct_s3_split_stream|remote_store|ftp_tokio|ssh_io|sftp_native|wps/sync/transfers|onedrive/(?:upload|download)|' +
-    'google_drive/(?:media|writes)|serve/(?:parts|stream))\.rs$))'
+    'direct_s3_split_stream|remote_store|ftp_tokio|ssh_io|sftp_native|wps/sync/transfers)\.rs$)|crates/drives/src/(?:onedrive/(?:upload|download)|' +
+    'google_drive/(?:media|writes))\.rs$|src/serve/(?:parts|stream)\.rs$)'
 $dataRules = @{
     'blocking payload helper' = '\bfs\s*::\s*(?:read|read_to_string|write|copy)\s*\('
     'unbounded transfer scheduling' = '\b(?:try_)?for_each_concurrent\s*\(\s*(?:None|0)\s*,|\bunbounded_channel\s*\('
@@ -126,7 +126,7 @@ foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
         if ($path -eq 'src/client_transfers.rs') {
             $rules['raw manifest input'] = '\bmanifest\s*\(\s*(?:std::fs::)?File::open\s*\('
         }
-        if ($path -eq 'src/onedrive/upload.rs') {
+        if ($path -eq 'crates/drives/src/onedrive/upload.rs') {
             $rules['raw upload verification'] = '\bio::copy\s*\(\s*file\s*,|\bverify_reader\s*\([^,]+,\s*&mut\s*\*file\s*\)'
         }
         if ($path -eq 'crates/base/src/model.rs') {

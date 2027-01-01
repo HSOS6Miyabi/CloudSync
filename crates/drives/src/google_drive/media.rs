@@ -3,7 +3,7 @@ use super::{
     http::{Client, RetryPolicy},
     parse_rfc3339, valid_id, Item,
 };
-use crate::model::{Entry, Workspace};
+use cloudsync_base::model::{Entry, Workspace};
 use anyhow::{ensure, Context, Result};
 use protocol_digest::Md5;
 use reqwest::{header, Method, StatusCode};
@@ -122,7 +122,7 @@ pub(super) fn open_ordinary_file(path: &Path) -> Result<File> {
 fn verify_ordinary_ancestors(w: &Workspace, target: &Path) -> Result<()> {
     for parent in target.ancestors().skip(1).take_while(|p| *p != w.root) {
         let md = fs::symlink_metadata(parent)?;
-        if crate::links::is_approved_junction(parent, &w.root) {
+        if cloudsync_base::links::is_approved_junction(parent, &w.root) {
             ensure!(
                 fs::metadata(parent)?.is_dir(),
                 "Google Drive approved junction target is not a directory"
@@ -162,12 +162,12 @@ fn read_local(w: &Workspace, path: &str, expected: &Entry, dst: impl Write) -> R
         expected.kind == "file" && expected.valid(),
         "expected an ordinary local file"
     );
-    if let Some((_, bytes, strm_entry)) = crate::links::read_symlink_strm_for_rel(&w.root, path)? {
+    if let Some((_, bytes, strm_entry)) = cloudsync_base::links::read_symlink_strm_for_rel(&w.root, path)? {
         return write_projected_link(&bytes, strm_entry, expected, dst);
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
-    let src = if crate::links::is_approved_hardlink(&target, &w.root) {
+    let src = if cloudsync_base::links::is_approved_hardlink(&target, &w.root) {
         let f = File::open(&target)?;
         let md = f.metadata()?;
         ensure!(
@@ -219,15 +219,15 @@ pub(super) fn snapshot(
     w.verify()?;
     ensure!(expected.kind == "file" && expected.valid(), "expected an ordinary local file");
     // Link projections are newly generated content, not a file snapshot.
-    if let Some((_, bytes, entry)) = crate::links::read_symlink_strm_for_rel(&w.root, path)? {
+    if let Some((_, bytes, entry)) = cloudsync_base::links::read_symlink_strm_for_rel(&w.root, path)? {
         ensure!(bytes.len() <= 64 * 1024, "generated link projection exceeds 64 KiB");
         let hashes = write_projected_link(&bytes, entry, expected, io::sink())?;
         return Ok((super::writes::UploadSource::from_projection(bytes::Bytes::from(bytes)), Some(hashes)));
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
-    let held = crate::upload_source::StableUploadSource::open_workspace(
-        &target, &w.root, crate::upload_source::WorkspaceSourcePolicy {
+    let held = cloudsync_base::upload_source::StableUploadSource::open_workspace(
+        &target, &w.root, cloudsync_base::upload_source::WorkspaceSourcePolicy {
             resident_cloud: false, approved_hardlinks: true,
         })?;
     ensure!(held.len() == expected.size && held.modified_ns() == expected.modified
@@ -248,7 +248,7 @@ pub(super) fn hash_file(path: &Path) -> Result<Hashes> {
 
 pub(super) fn encode_snapshot(
     _w: &Workspace,
-    transforms: &crate::storage_transforms::WorkspaceTransforms,
+    transforms: &cloudsync_base::storage_transforms::WorkspaceTransforms,
     path: &str,
     source: &super::writes::UploadSource,
     plain_size: u64,
@@ -278,7 +278,7 @@ pub(super) fn decode_stage_unconfigured(
         .prefix("google-drive-download-")
         .rand_bytes(32)
         .tempfile_in(&w.work)?;
-    let (_, detected) = match crate::storage_transforms::decode_any_file(
+    let (_, detected) = match cloudsync_base::storage_transforms::decode_any_file(
         None,
         path,
         None,
@@ -287,9 +287,9 @@ pub(super) fn decode_stage_unconfigured(
     ) {
         Ok(v) => v,
         Err(err) => {
-            if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+            if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
                 let lp = w.path(path).ok();
-                crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
+                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
             }
             return Err(err);
         }
@@ -300,7 +300,7 @@ pub(super) fn decode_stage_unconfigured(
     }
     decoded_tmp.as_file().sync_all()?;
     w.verify()?;
-    crate::model::sync_dir(&w.work)?;
+    cloudsync_base::model::sync_dir(&w.work)?;
     let leaf = decoded_tmp
         .path()
         .file_name()
@@ -319,7 +319,7 @@ pub(super) fn decode_stage_unconfigured(
 
 pub(super) fn decode_stage(
     w: &Workspace,
-    transforms: &crate::storage_transforms::WorkspaceTransforms,
+    transforms: &cloudsync_base::storage_transforms::WorkspaceTransforms,
     path: &str,
     recorded_codec: Option<&str>,
     item: &Item,
@@ -332,9 +332,9 @@ pub(super) fn decode_stage(
     let (_, detected) = match transforms.decode_to_file(path, recorded_codec, &wire.path, decoded_tmp.path()) {
         Ok(v) => v,
         Err(err) => {
-            if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
+            if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
                 let lp = w.path(path).ok();
-                crate::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
+                cloudsync_base::storage_transforms::report_decrypt_error(lp.as_deref(), path, kind, false);
             }
             return Err(err);
         }
@@ -345,7 +345,7 @@ pub(super) fn decode_stage(
     }
     decoded_tmp.as_file().sync_all()?;
     w.verify()?;
-    crate::model::sync_dir(&w.work)?;
+    cloudsync_base::model::sync_dir(&w.work)?;
     let leaf = decoded_tmp
         .path()
         .file_name()
@@ -386,7 +386,7 @@ pub(super) fn download(
     item: &Item,
     path: &str,
     previous: &Entry,
-) -> Result<(DownloadStage, Entry, crate::transfer::FileProgress)> {
+) -> Result<(DownloadStage, Entry, cloudsync_base::transfer::FileProgress)> {
     super::listing::validate_metadata(item)?;
     ensure!(
         valid_id(&item.id)
@@ -426,10 +426,10 @@ pub(super) fn download(
         .prefix("google-drive-download-")
         .rand_bytes(32)
         .tempfile_in(&w.work)?;
-    let mut progress = crate::transfer::FileProgress::start(&w.root, path, false, size,
+    let mut progress = cloudsync_base::transfer::FileProgress::start(&w.root, path, false, size,
         previous.exists().then_some(previous.file_key.as_str()));
     let mut sums = Checksums::default();
-    let hashes = if crate::transfer::try_http_ranges(size,
+    let hashes = if cloudsync_base::transfer::try_http_ranges(size,
         |start,end| request(Some((start,end))),
         |bytes| sums.write(&mut progress.writer(&mut stage),bytes))? {
         sums.finish(size)
@@ -466,7 +466,7 @@ pub(super) fn download(
         "Google Drive file changed during download"
     );
     w.verify()?;
-    crate::model::sync_dir(&w.work)?;
+    cloudsync_base::model::sync_dir(&w.work)?;
     let leaf = stage
         .path()
         .file_name()
@@ -608,7 +608,7 @@ mod tests {
             ("transform_encrypt".into(), "true".into()),
             ("transform_crypt_password".into(), "gd-test-passphrase-1234".into()),
         ]);
-        let tx = crate::storage_transforms::WorkspaceTransforms::from_config(
+        let tx = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(
             &opts,
             &std::collections::BTreeMap::new(),
         )?

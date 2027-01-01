@@ -295,7 +295,7 @@ impl Client {
                     "Google Drive child outside the selected folder"
                 );
                 ensure!(
-                    !item.name.contains('/') && crate::model::valid_path(&item.name),
+                    !item.name.contains('/') && cloudsync_base::model::valid_path(&item.name),
                     "Google Drive name cannot be represented locally"
                 );
                 ensure!(
@@ -348,7 +348,7 @@ impl Client {
                     "cycle or repeated ID in Google Drive tree"
                 );
                 let path = format!("{prefix}{}", item.name);
-                ensure!(crate::model::valid_path(&path), "invalid Google Drive path");
+                ensure!(cloudsync_base::model::valid_path(&path), "invalid Google Drive path");
                 if item.folder() {
                     pending.push((format!("{path}/"), item.id.clone(), depth + 1));
                 }

@@ -25,7 +25,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 
 1. **通用对象/文件协议（S3 / WebDAV / SFTP / FTP / Local 变体）**
    - 接入 `src/remote_store/`，复用 `direct`（直连同步）与 `restic`（加密备份仓库）管线；仅需在 `Config`、连接测试 `storage-test` 与容量查询 `src/vfs_mount/capacity.rs` 中补充协议分支。
-2. **独立云盘 / 专有 API 后端（类比 `src/onedrive/`、`src/google_drive/`、`src/wps/`）**
+2. **独立云盘 / 专有 API 后端（类比 `crates/drives/src/onedrive/`、`crates/drives/src/google_drive/`、`src/wps/`）**
    - 在 `src/<backend>/` 建立独立模块，保留其原生特性（如 delta cursor、对象 ID 追踪、远端回收站语义、原生秒传/分片上传、OAuth/Cookie 刷新等），同时**组合复用** `crates/base/src/sync_runtime.rs`、`crates/base/src/sync_protocol.rs`、`crates/base/src/workspace_paths.rs`、`crates/base/src/exclusions.rs` 等共享原语。
 
 下文以**独立云盘/专有同步后端**为例展开全链路步骤（通用协议后端可跳过独立子命令与独立 `WorkspaceMode` 步骤）。

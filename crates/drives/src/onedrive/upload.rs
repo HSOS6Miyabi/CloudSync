@@ -22,9 +22,9 @@ const SIMPLE_UPLOAD_LIMIT: u64 = 4 * 1024 * 1024;
 const CHUNK: u64 = 32 * 320 * 1024;
 
 pub(super) enum UploadSource {
-    Stable(std::sync::Arc<crate::upload_source::StableUploadSource>, String),
+    Stable(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>, String),
     Projection(Bytes),
-    Streaming(std::sync::Mutex<crate::storage_transforms::UploadWire>, Option<std::sync::Arc<crate::upload_source::StableUploadSource>>),
+    Streaming(std::sync::Mutex<cloudsync_base::storage_transforms::UploadWire>, Option<std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>>),
     #[cfg(test)]
     File(std::fs::File),
     #[cfg(all(test, windows))]
@@ -32,14 +32,14 @@ pub(super) enum UploadSource {
 }
 
 impl UploadSource {
-    pub(super) fn from_stable(source: crate::upload_source::StableUploadSource, expected_digest: String) -> Self {
+    pub(super) fn from_stable(source: cloudsync_base::upload_source::StableUploadSource, expected_digest: String) -> Self {
         Self::Stable(std::sync::Arc::new(source), expected_digest)
     }
-    pub(super) fn from_stream(wire: crate::storage_transforms::UploadWire, source: Option<std::sync::Arc<crate::upload_source::StableUploadSource>>) -> Self {
+    pub(super) fn from_stream(wire: cloudsync_base::storage_transforms::UploadWire, source: Option<std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>>) -> Self {
         Self::Streaming(std::sync::Mutex::new(wire), source)
     }
     pub(super) fn from_parts(parts: &[Bytes]) -> Result<Self> {
-        Ok(Self::from_stream(crate::storage_transforms::UploadWire::from_parts(parts)?, None))
+        Ok(Self::from_stream(cloudsync_base::storage_transforms::UploadWire::from_parts(parts)?, None))
     }
     pub(super) fn from_projection(bytes: Bytes) -> Self { Self::Projection(bytes) }
     pub(super) fn projection(&self) -> Option<&[u8]> {
@@ -52,7 +52,7 @@ impl UploadSource {
         Ok(None)
     }
     fn track_sent_blake3(&self) -> bool { !matches!(self, Self::Streaming(..)) }
-    pub(super) fn stable(&self) -> Option<(std::sync::Arc<crate::upload_source::StableUploadSource>, &str)> {
+    pub(super) fn stable(&self) -> Option<(std::sync::Arc<cloudsync_base::upload_source::StableUploadSource>, &str)> {
         if let Self::Stable(source, digest) = self { Some((source.clone(), digest)) } else { None }
     }
     pub(super) fn size(&self) -> Result<u64> {
@@ -72,7 +72,7 @@ impl UploadSource {
         self.verify_held()?;
         if let Self::Stable(_, expected) = self {
             if hasher.finalize().to_hex().as_str() != expected {
-                return Err(crate::upload_source::UploadSourceError::Changed.into());
+                return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
             }
         }
         if let Self::Projection(bytes) = self {
@@ -88,9 +88,9 @@ impl UploadSource {
         };
         if matches!(self, Self::Stable(..)) && error.downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof) {
-            return crate::upload_source::UploadSourceError::Changed.into();
+            return cloudsync_base::upload_source::UploadSourceError::Changed.into();
         }
-        match crate::upload_source::scan_deferred(held.path(), error.as_ref()) {
+        match cloudsync_base::upload_source::scan_deferred(held.path(), error.as_ref()) {
             Some(deferred) => deferred.into(), None => error,
         }
     }
@@ -98,7 +98,7 @@ impl UploadSource {
     pub(super) fn create_temp(dir: &std::path::Path) -> Result<Self> {
         #[cfg(windows)]
         {
-            let path = dir.join(format!(".onedrive-stage-{}", crate::model::new_id()));
+            let path = dir.join(format!(".onedrive-stage-{}", cloudsync_base::model::new_id()));
             Ok(Self::Exclusive(
                 cloudsync_transfer_io::file::Exclusive::create_temp(&path)?,
             ))
@@ -225,7 +225,7 @@ fn check_source(file: &UploadSource, before: &Metadata) -> Result<()> {
     file.verify_held()?;
     let after = file.metadata()?;
     if after.len() != before.len() || after.modified()? != before.modified()? {
-        return Err(crate::upload_source::UploadSourceError::Changed.into());
+        return Err(cloudsync_base::upload_source::UploadSourceError::Changed.into());
     }
     Ok(())
 }
@@ -520,7 +520,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let p = dir.path().join("ordinary.bin");
         std::fs::write(&p, b"source")?;
-        let stable = crate::upload_source::StableUploadSource::open(&p)?;
+        let stable = cloudsync_base::upload_source::StableUploadSource::open(&p)?;
         let source = UploadSource::from_stable(stable, blake3::hash(b"source").to_hex().to_string());
         let bytes = read_block(&source, 0, 6)?;
         let mut exact = blake3::Hasher::new(); exact.update(&bytes);
@@ -553,7 +553,7 @@ mod tests {
             sync::{Arc, Mutex},
         };
 
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -729,7 +729,7 @@ mod tests {
         use axum::{Json, Router};
         use std::collections::HashMap;
 
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -775,7 +775,7 @@ mod tests {
             sync::{Arc, Mutex},
         };
 
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -870,7 +870,7 @@ mod tests {
             sync::{Arc, Mutex},
         };
 
-        crate::remote_store::initialize_tls();
+        cloudsync_base::storage_config::initialize_tls();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()

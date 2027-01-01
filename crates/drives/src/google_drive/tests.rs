@@ -5,7 +5,7 @@
 //! `about.storageQuota`, OAuth `/token` refresh, `If-Match` ETags,
 //! `modifiedTime`, and rate-limit error envelopes.
 use super::*;
-use crate::model::Workspace;
+use cloudsync_base::model::Workspace;
 use axum::{
     body::Bytes,
     extract::{Query, State},
@@ -642,7 +642,7 @@ impl Fixture {
         let db = rusqlite::Connection::open(self.temp.path().join("state/google-drive.db"))?;
         let pending: i64 = db.query_row("SELECT count(*) FROM journal", [], |r| r.get(0))?;
         assert_eq!(pending, 0);
-        for entry in fs::read_dir(self.root.join(crate::model::WORK))? {
+        for entry in fs::read_dir(self.root.join(cloudsync_base::model::WORK))? {
             let name = entry?.file_name();
             assert!(
                 !name.to_string_lossy().starts_with("google-drive-download-"),
@@ -663,7 +663,7 @@ fn occupied_leaf_defers_without_false_delete_and_healthy_upload_continues() -> R
     let lock = fs::OpenOptions::new().read(true).share_mode(0).open(f.root.join("busy.bin"))?;
     fs::write(f.root.join("healthy.bin"), b"healthy new bytes")?;
     let pending = f.pass(true, true).expect_err("the occupied leaf must remain pending");
-    assert!(crate::upload_source::is_deferred(pending.as_ref()));
+    assert!(cloudsync_base::upload_source::is_deferred(pending.as_ref()));
     {
         let drive = f.drive();
         assert_eq!(drive.content["busy"], b"original");
@@ -694,11 +694,11 @@ fn transformed_drive_resumable_replays_partial_ack_and_decodes_exact_bytes() -> 
         ("transform_encrypt".into(),"true".into()),
         ("transform_crypt_password".into(),"synthetic-drive-password".into()),
     ]);
-    let transforms = crate::storage_transforms::WorkspaceTransforms::from_config(&options, &Default::default())?.unwrap();
+    let transforms = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&options, &Default::default())?.unwrap();
     let w = Workspace::open(&f.root,&f.temp.path().join("state"))?;
     let scope = Scope { root_id:ROOT.to_owned(), drive_id:None };
     super::sync::sync_with_review_and_transforms(&f.client,&w,&scope,ACCOUNT,Some(&transforms),false,false,
-        &mut crate::sync_decision::Review::default())?;
+        &mut cloudsync_base::sync_decision::Review::default())?;
     let wire = {
         let drive = f.drive();
         assert_eq!(drive.resumable_inits,1);
@@ -718,12 +718,12 @@ fn multipart_local_digest_failure_preserves_typed_deferred_across_redaction() ->
     let f = Fixture::new();
     let local = f.root.join("planned.bin");
     fs::write(&local,b"actual")?;
-    let held = crate::upload_source::StableUploadSource::open(&local)?;
+    let held = cloudsync_base::upload_source::StableUploadSource::open(&local)?;
     let source = super::writes::UploadSource::from_stable(held,blake3::hash(b"stale!").to_hex().to_string());
     let id = f.client.generate_id()?;
     let result = f.client.upload(&id,ROOT,"planned.bin",None,source,6,None);
     let error = result.expect_err("wrong source digest must stop multipart before completion");
-    assert!(crate::upload_source::is_deferred(error.as_ref()), "typed local evidence survives redacted HTTP failure");
+    assert!(cloudsync_base::upload_source::is_deferred(error.as_ref()), "typed local evidence survives redacted HTTP failure");
     assert!(!f.drive().files.contains_key(&id));
     Ok(())
 }
@@ -1013,7 +1013,7 @@ fn shared_store_roundtrip_and_boundaries() -> Result<()> {
     let mut out = Vec::new();
     let content = drive.store_copy("nest/item", 5, &mut out)?;
     assert_eq!(out, b"other");
-    assert_eq!(content.digest, crate::model::digest(b"other"));
+    assert_eq!(content.digest, cloudsync_base::model::digest(b"other"));
     drive.store_delete("nest/item", false)?;
     assert!(drive.store_stat("nest/item")?.is_none());
     assert_eq!(f.server.lock().unwrap().files[&id]["trashed"], true);
@@ -1180,7 +1180,7 @@ fn storage_quota_handles_unlimited_workspace_and_shared_drives_honestly() -> Res
     let env_key = "CLOUDSYNC_TEST_GDRIVE_SHARED_QUOTA_TOK";
     std::env::set_var(env_key, "dummy-token-value");
     let cfg = Config {
-        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
         restic_native_compression:None,
         backend: "google-drive".into(),
         options: [
@@ -2006,7 +2006,7 @@ fn native_google_docs_boundary_never_downloads_or_overwrites() -> Result<()> {
 #[test]
 fn parallel_range_download_overlapping_206_and_200_fallback_with_checksum() -> Result<()> {
     let size: usize = 32 << 20; // Default threshold_mib=32 -> threads_for(32 MiB) == 2.
-    assert!(crate::transfer::threads_for(size as u64) >= 2);
+    assert!(cloudsync_base::transfer::threads_for(size as u64) >= 2);
     let payload: Arc<Vec<u8>> = Arc::new(
         (0..size)
             .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
@@ -2147,7 +2147,7 @@ fn parallel_range_download_overlapping_206_and_200_fallback_with_checksum() -> R
 #[test]
 fn review_conflict_cursor_preservation_and_five_choices() -> Result<()> {
     use crate::onedrive::wire_tests::test_pipe;
-    use crate::sync_decision::Review;
+    use cloudsync_base::sync_decision::Review;
 
     let session = test_pipe::acquire();
     let f = Fixture::new();
@@ -2307,7 +2307,7 @@ fn review_conflict_cursor_preservation_and_five_choices() -> Result<()> {
 #[test]
 fn review_missing_item_restore_remove_and_protected_blocks() -> Result<()> {
     use crate::onedrive::wire_tests::test_pipe;
-    use crate::sync_decision::Review;
+    use cloudsync_base::sync_decision::Review;
 
     let session = test_pipe::acquire();
     let f = Fixture::new();
@@ -2423,7 +2423,7 @@ fn stale_uncreated_reservation_and_local_retained_keep_or_exclude() -> Result<()
             root_id: ROOT.into(),
             drive_id: None,
         };
-        use crate::sync_decision::Review;
+        use cloudsync_base::sync_decision::Review;
         let mut review = Review::default();
         session.clear();
         review.begin(&w.root, &w.state, None);

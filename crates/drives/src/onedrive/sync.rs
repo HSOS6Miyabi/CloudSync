@@ -6,8 +6,8 @@ use super::{
     state::{State, TOKEN_CACHE},
     Drive, Item,
 };
-use crate::{
-    remote_store::Config,
+use cloudsync_base::{
+    storage_config::Config,
     sync_protocol::{self, ItemKind},
     sync_decision::{Choice, Item as ReviewItem, MissingChoice, Review},
     sync_runtime::{
@@ -35,12 +35,12 @@ pub struct Sync {
     state: State,
     drive: Drive,
     local: Local,
-    transforms: Option<crate::storage_transforms::WorkspaceTransforms>,
-    reloader: crate::storage_transforms::TransformReloader,
-    badges: crate::storage_transforms::ExplorerBadgeCache,
+    transforms: Option<cloudsync_base::storage_transforms::WorkspaceTransforms>,
+    reloader: cloudsync_base::storage_transforms::TransformReloader,
+    badges: cloudsync_base::storage_transforms::ExplorerBadgeCache,
     badges_dirty: bool,
     active_reconcile_paths: BTreeSet<String>,
-    active_reconcile_jobs: Vec<crate::storage_transforms::ReconcileJob>,
+    active_reconcile_jobs: Vec<cloudsync_base::storage_transforms::ReconcileJob>,
     delete_local: bool,
     delete_remote: bool,
 }
@@ -65,7 +65,7 @@ fn upload_file(
     drive: &Drive,
     remote: &Remote,
     _work: &Path,
-    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     path: &str,
     entry: &Entry,
 ) -> Result<(Item, Option<String>, Option<u64>)> {
@@ -94,12 +94,12 @@ fn upload_file(
             } else { anyhow::bail!("OneDrive upload has no qualified transform source"); }
         }
     }
-    let mut progress = crate::transfer::FileProgress::start(
+    let mut progress = cloudsync_base::transfer::FileProgress::start(
         disk.root_path(), path, true, progress_size, Some(&entry.local_id),
     );
     let name = match remote.get(path) {
         Some(item)=>std::borrow::Cow::Borrowed(item.name.as_str()),
-        None=>crate::extension_rules::plain_file(split(path).1)?,
+        None=>cloudsync_base::extension_rules::plain_file(split(path).1)?,
     };
     let item = drive.upload_observed(
         parent_id(drive, remote, path)?, &name, remote.get(path), &mut file,
@@ -149,7 +149,7 @@ impl<'a, W: std::io::Write> SelfDescribingGuardWriter<'a, W> {
             let wire_tmp = self.spill.take().expect("spill file present");
             let wire_size = wire_tmp.as_file().metadata()?.len();
             let dec_tmp = tempfile::NamedTempFile::new_in(self.work)?;
-            let (_, detected) = crate::storage_transforms::decode_any_file(
+            let (_, detected) = cloudsync_base::storage_transforms::decode_any_file(
                 None,
                 self.rel_path,
                 None,
@@ -190,10 +190,10 @@ impl<W: std::io::Write> std::io::Write for SelfDescribingGuardWriter<'_, W> {
         self.checked = true;
         match wps365_sdk::transform::probe_self_describing_header(&self.prefix) {
             wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
-                crate::storage_transforms::report_decrypt_error(
+                cloudsync_base::storage_transforms::report_decrypt_error(
                     self.local_path,
                     self.rel_path,
-                    crate::storage_transforms::DecryptFailureKind::MissingKey,
+                    cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
                     false,
                 );
                 return Err(std::io::Error::other(format!(
@@ -235,7 +235,7 @@ impl<W: std::io::Write> std::io::Write for SelfDescribingGuardWriter<'_, W> {
 fn download_decoded_to_writer(
     drive: &Drive,
     work: &Path,
-    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     recorded_codec: Option<&str>,
     local_path: Option<&Path>,
     path: &str,
@@ -248,10 +248,10 @@ fn download_decoded_to_writer(
         return guard.finish();
     }
     let Some(tx) = transforms else {
-        crate::storage_transforms::report_decrypt_error(
+        cloudsync_base::storage_transforms::report_decrypt_error(
             local_path,
             path,
-            crate::storage_transforms::DecryptFailureKind::MissingKey,
+            cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
             false,
         );
         anyhow::bail!(
@@ -270,8 +270,8 @@ fn download_decoded_to_writer(
     let (_, detected) = match tx.decode_to_file(path, recorded_codec, wire_tmp.path(), dec_tmp.path()) {
         Ok(v) => v,
         Err(err) => {
-            if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
-                crate::storage_transforms::report_decrypt_error(local_path, path, kind, false);
+            if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
+                cloudsync_base::storage_transforms::report_decrypt_error(local_path, path, kind, false);
             }
             return Err(err);
         }
@@ -288,14 +288,14 @@ fn receive_file(
     disk: &Local,
     drive: &Drive,
     work: &Path,
-    transforms: Option<&crate::storage_transforms::WorkspaceTransforms>,
+    transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     recorded_codec: Option<&str>,
     path: &str,
     old: Option<&Entry>,
     item: &Item,
 ) -> Result<Entry> {
     let local_path = disk.root_path().join(path);
-    let mut progress = crate::transfer::FileProgress::start(
+    let mut progress = cloudsync_base::transfer::FileProgress::start(
         disk.root_path(), path, false, item.size, old.map(|e| e.local_id.as_str()),
     );
     let mut meta = (None, None);
@@ -341,7 +341,7 @@ fn check_paths(local: &Files, remote: &Remote, baseline: &Files) -> Result<()> {
         .map(|(p, l)| (p, l.folder))
         .chain(remote.iter().map(|(p, r)| (p, r.folder)))
     {
-        ensure!(crate::model::valid_path(path), "invalid OneDrive path");
+        ensure!(cloudsync_base::model::valid_path(path), "invalid OneDrive path");
         if let Some((previous, was_dir)) = seen.insert(path.to_lowercase(), (path, folder)) {
             ensure!(
                 previous == path,
@@ -372,7 +372,7 @@ fn check_paths_pre_moves(
 ) -> Result<()> {
     let mut local_lower = HashMap::new();
     for (path, entry) in local {
-        ensure!(crate::model::valid_path(path), "invalid OneDrive path");
+        ensure!(cloudsync_base::model::valid_path(path), "invalid OneDrive path");
         ensure!(
             local_lower.insert(path.to_lowercase(), path).is_none(),
             "OneDrive local case collision: {path}"
@@ -384,7 +384,7 @@ fn check_paths_pre_moves(
     }
     let mut remote_lower = HashSet::new();
     for (path, item) in remote {
-        ensure!(crate::model::valid_path(path), "invalid OneDrive path");
+        ensure!(cloudsync_base::model::valid_path(path), "invalid OneDrive path");
         ensure!(
             remote_lower.insert(path.to_lowercase()),
             "OneDrive remote case collision: {path}"
@@ -434,8 +434,8 @@ impl Sync {
         storage_path: Option<&Path>,
         initialize: bool,
     ) -> Result<Self> {
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
-        let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
+        let transforms = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path,
             &config.backend,
             &config.options,
@@ -456,7 +456,7 @@ impl Sync {
         root: &Path,
         state: &Path,
         drive: Drive,
-        transforms: Option<crate::storage_transforms::WorkspaceTransforms>,
+        transforms: Option<cloudsync_base::storage_transforms::WorkspaceTransforms>,
         initialize: bool,
     ) -> Result<Self> {
         let state = State::open(root, state, &drive, initialize)?;
@@ -465,11 +465,11 @@ impl Sync {
     /// Registered startup consumes the exact owner acquired by the common
     /// family gate. A verified existing family cannot initialize a new index.
     pub fn with_owned_drive(
-        workspace:crate::model::Workspace,
-        verified:&impl crate::processor_family::VerifiedWorkspaceFamily,
+        workspace:cloudsync_base::model::Workspace,
+        verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,
         config:&Config,drive:Drive,initialize:bool,
     )->Result<Self>{
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         verified.require_cloudsync()?;
         verified.verify_workspace(&workspace,config)?;
         ensure!(initialize==verified.was_fresh_enrollment(),"OneDrive index initialize requires actual fresh family enrollment");
@@ -477,16 +477,16 @@ impl Sync {
         let state=State::open_owned(workspace,&drive,initialize)?;
         Self::from_owned_state(state,drive,None)
     }
-    fn from_owned_state(state:State,drive:Drive,transforms:Option<crate::storage_transforms::WorkspaceTransforms>)->Result<Self>{
+    fn from_owned_state(state:State,drive:Drive,transforms:Option<cloudsync_base::storage_transforms::WorkspaceTransforms>)->Result<Self>{
         drive.attach_token_cache(state.workspace.state.join(TOKEN_CACHE));
         let local = Local::open(&state.workspace.root)?;
-        let reloader = crate::storage_transforms::TransformReloader::new(state.workspace.state.clone(), None);
+        let reloader = cloudsync_base::storage_transforms::TransformReloader::new(state.workspace.state.clone(), None);
         Ok(Self {
             state,
             drive,
             local,
             reloader,
-            badges: crate::storage_transforms::ExplorerBadgeCache::default(),
+            badges: cloudsync_base::storage_transforms::ExplorerBadgeCache::default(),
             badges_dirty: true,
             active_reconcile_paths: BTreeSet::new(),
             active_reconcile_jobs: Vec::new(),
@@ -501,9 +501,9 @@ impl Sync {
     }
 
     pub fn load_transforms_from_storage(&mut self, storage: &Path, config: &Config) -> Result<()> {
-        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         self.set_storage_config_path(storage.to_path_buf());
-        self.transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+        self.transforms = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(
             Some(storage),
             &config.backend,
             &config.options,
@@ -514,7 +514,7 @@ impl Sync {
         Ok(())
     }
 
-    pub fn set_transforms(&mut self, transforms: Option<crate::storage_transforms::WorkspaceTransforms>) {
+    pub fn set_transforms(&mut self, transforms: Option<cloudsync_base::storage_transforms::WorkspaceTransforms>) {
         self.transforms = transforms;
         self.badges.clear();
         self.badges_dirty = true;
@@ -526,7 +526,7 @@ impl Sync {
         };
         let cfg = &prepared.config;
         let storage_path = self.reloader.storage_path().map(Path::to_path_buf);
-        let next = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
+        let next = cloudsync_base::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path.as_deref(),
             &cfg.backend,
             &cfg.options,
@@ -548,10 +548,10 @@ impl Sync {
         Ok(())
     }
 
-    fn load_due_reconcile_paths(&mut self, rules: &crate::exclusions::Rules) {
+    fn load_due_reconcile_paths(&mut self, rules: &cloudsync_base::exclusions::Rules) {
         self.active_reconcile_paths.clear();
         self.active_reconcile_jobs.clear();
-        let Ok(jobs) = crate::storage_transforms::PreprocessorReconcileQueue::due_jobs(&self.state.workspace.state) else {
+        let Ok(jobs) = cloudsync_base::storage_transforms::PreprocessorReconcileQueue::due_jobs(&self.state.workspace.state) else {
             return;
         };
         if jobs.is_empty() {
@@ -561,7 +561,7 @@ impl Sync {
             if entry.folder || rules.excludes(path) {
                 continue;
             }
-            if !jobs.iter().any(|j| crate::storage_transforms::job_matches_file(j, path)) {
+            if !jobs.iter().any(|j| cloudsync_base::storage_transforms::job_matches_file(j, path)) {
                 continue;
             }
             let desired = self
@@ -569,19 +569,19 @@ impl Sync {
                 .as_ref()
                 .and_then(|t| t.codec_tag_for_path(path).ok())
                 .unwrap_or("plain");
-            if crate::storage_transforms::codec_mismatch(entry.stored_codec.as_deref(), desired) {
+            if cloudsync_base::storage_transforms::codec_mismatch(entry.stored_codec.as_deref(), desired) {
                 self.active_reconcile_paths.insert(path.clone());
             }
         }
         self.active_reconcile_jobs = jobs;
     }
 
-    fn publish_preprocessor_badges(&mut self, rules: &crate::exclusions::Rules, baseline: &Files) {
+    fn publish_preprocessor_badges(&mut self, rules: &cloudsync_base::exclusions::Rules, baseline: &Files) {
         if !self.badges_dirty {
             return;
         }
         #[cfg(windows)]
-        if !crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
+        if !cloudsync_base::cloud_native::owned_root(&self.state.workspace.root).unwrap_or(false) {
             return;
         }
         #[cfg(not(windows))]
@@ -598,10 +598,10 @@ impl Sync {
                         self.transforms
                             .as_ref()
                             .and_then(|t| t.policy().resolve_directory(path).ok())
-                            .map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false))
+                            .map(|eff| cloudsync_base::storage_transforms::mask_from_effective(eff, false, false, false))
                             .unwrap_or(0)
                     } else {
-                        crate::storage_transforms::mask_from_codec_for_path(
+                        cloudsync_base::storage_transforms::mask_from_codec_for_path(
                             path,
                             entry.stored_codec.as_deref(),
                             false,
@@ -620,13 +620,13 @@ impl Sync {
         self.delete_remote = remote;
     }
 
-    fn has_local_change_for_scan(&self, scan: crate::observer::Scan) -> bool {
-        use crate::observer::Scan;
+    fn has_local_change_for_scan(&self, scan: cloudsync_base::observer::Scan) -> bool {
+        use cloudsync_base::observer::Scan;
         match scan {
             Scan::Unchanged => false,
             Scan::Full(_) => true,
             Scan::Paths(paths) => {
-                let Ok(rules) = crate::exclusions::Rules::read(&self.state.workspace.state) else {
+                let Ok(rules) = cloudsync_base::exclusions::Rules::read(&self.state.workspace.state) else {
                     return true;
                 };
                 for (path, _) in paths {
@@ -671,11 +671,11 @@ impl Sync {
             (1..=86400).contains(&interval),
             "OneDrive interval must be 1..86400 seconds"
         );
-        let (local_tx, mut local_rx) = crate::observer::wake_channel();
+        let (local_tx, mut local_rx) = cloudsync_base::observer::wake_channel();
         let observer = if once {
             None
         } else {
-            match crate::observer::Observer::start(&self.state.workspace.root, move || {
+            match cloudsync_base::observer::Observer::start(&self.state.workspace.root, move || {
                 let _ = local_tx.try_send(());
             }) {
                 Ok(o) => Some(o),
@@ -688,8 +688,8 @@ impl Sync {
         let controls = ControlFiles::new(&self.state.workspace.state);
         let mut review = Review::default();
         let mut backoff = RetryBackoff::new(Duration::from_secs(300));
-        let mut auto_repair = crate::sync_autorepair::AutoRepair::new("onedrive", self.state.workspace.state.clone());
-        let mut pending_audit = crate::cloud::PendingAuditScheduler::new();
+        let mut auto_repair = cloudsync_base::sync_autorepair::AutoRepair::new("onedrive", self.state.workspace.state.clone());
+        let mut pending_audit = cloudsync_base::cloud_native::PendingAuditScheduler::new();
         let mut audit_startup_done = false;
         let mut paused = false;
         let mut last_error = false;
@@ -716,30 +716,30 @@ impl Sync {
                 let mut outcome = self.sync_review(&mut review);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = outcome {
-                    if once || auto_retries >= 3 || crate::upload_source::is_deferred(e.as_ref()) {
+                    if once || auto_retries >= 3 || cloudsync_base::upload_source::is_deferred(e.as_ref()) {
                         break;
                     }
                     let delay = match auto_repair.plan(e) {
-                        crate::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
+                        cloudsync_base::sync_autorepair::RepairDecision::RetryAfter { kind, delay } => {
                             match kind {
-                                crate::sync_autorepair::ErrorKind::AuthExpired => {
+                                cloudsync_base::sync_autorepair::ErrorKind::AuthExpired => {
                                     self.drive.invalidate_cached_token();
                                 }
-                                crate::sync_autorepair::ErrorKind::StaleRemoteCursor
-                                | crate::sync_autorepair::ErrorKind::NetworkOrTransport
-                                | crate::sync_autorepair::ErrorKind::RateLimitOrService
-                                | crate::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
+                                cloudsync_base::sync_autorepair::ErrorKind::StaleRemoteCursor
+                                | cloudsync_base::sync_autorepair::ErrorKind::NetworkOrTransport
+                                | cloudsync_base::sync_autorepair::ErrorKind::RateLimitOrService
+                                | cloudsync_base::sync_autorepair::ErrorKind::MultipartOrUploadContention => {
                                     self.state.snapshot = None;
                                 }
-                                crate::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
+                                cloudsync_base::sync_autorepair::ErrorKind::ConfigOrTransformDrift => {
                                     if let Some(path) = self.reloader.storage_path().map(Path::to_path_buf) {
                                         if let Ok(mut cfg) = Config::read(&path) {
-                                            let _ = crate::sync_autorepair::auto_repair_storage_config(&path, Some(&self.state.workspace.state), &mut cfg);
+                                            let _ = cloudsync_base::sync_autorepair::auto_repair_storage_config(&path, Some(&self.state.workspace.state), &mut cfg);
                                         }
                                     }
                                     let _ = self.reload_transforms_if_changed();
                                 }
-                                crate::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
+                                cloudsync_base::sync_autorepair::ErrorKind::CloudProviderOrShellDrift => {
                                     self.badges.clear();
                                     self.badges_dirty = true;
                                 }
@@ -747,8 +747,8 @@ impl Sync {
                             }
                             delay
                         }
-                        crate::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => break,
-                        crate::sync_autorepair::RepairDecision::Escalate { .. } => break,
+                        cloudsync_base::sync_autorepair::RepairDecision::BackoffWithPressure { .. } => break,
+                        cloudsync_base::sync_autorepair::RepairDecision::Escalate { .. } => break,
                     };
                     auto_retries += 1;
                     if controls.stop_pending().unwrap_or(true) {
@@ -768,28 +768,28 @@ impl Sync {
                         auto_repair.record_ok();
                         sync_protocol::emit_sync_ok();
                         #[cfg(windows)]
-                        if !audit_startup_done && crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
+                        if !audit_startup_done && cloudsync_base::cloud_native::owned_root(&self.state.workspace.root).unwrap_or(false) {
                             audit_startup_done = true;
-                            if let Ok(rules) = crate::exclusions::Rules::read(&self.state.workspace.state) {
+                            if let Ok(rules) = cloudsync_base::exclusions::Rules::read(&self.state.workspace.state) {
                                 let base = &self.state.baseline;
-                                let _ = crate::cloud::audit_pending_generic(
+                                let _ = cloudsync_base::cloud_native::audit_pending_generic(
                                     "onedrive", &self.state.workspace.root, &rules, &mut pending_audit, true,
-                                |rel| base.get(rel).filter(|e| !e.folder).map(|e| crate::model::Entry { kind: "file".into(), size: e.size, modified: 0, hash: e.hash.clone(), file_key: e.local_id.clone(), ..crate::model::Entry::default() }),
-                                |rel| base.get(rel).map(|e| crate::storage_transforms::mask_from_codec_for_path(rel, e.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
-                                |rel| self.transforms.as_ref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
-                                crate::cloud::settle_synced_directory_now,
+                                |rel| base.get(rel).filter(|e| !e.folder).map(|e| cloudsync_base::model::Entry { kind: "file".into(), size: e.size, modified: 0, hash: e.hash.clone(), file_key: e.local_id.clone(), ..cloudsync_base::model::Entry::default() }),
+                                |rel| base.get(rel).map(|e| cloudsync_base::storage_transforms::mask_from_codec_for_path(rel, e.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                                |rel| self.transforms.as_ref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| cloudsync_base::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                                cloudsync_base::cloud_native::settle_synced_directory_now,
                                 );
                             }
                         }
                     }
-                    Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                    Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref()) => {
                         if once { return Err(e); }
                         // The pass made all possible healthy progress. A local
                         // file still waiting for its owner is not a sync error.
                         last_error = false;
                         backoff.record_ok();
                         auto_repair.record_ok();
-                        crate::upload_source::emit_sync_deferred();
+                        cloudsync_base::upload_source::emit_sync_deferred();
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {
@@ -808,26 +808,26 @@ impl Sync {
                 backoff.next_wait(Duration::from_secs(interval))
             };
             if !paused {
-                if let Some(due) = crate::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&self.state.workspace.state) {
+                if let Some(due) = cloudsync_base::storage_transforms::PreprocessorReconcileQueue::next_due_delay(&self.state.workspace.state) {
                     wait_budget = wait_budget.min(due.max(Duration::from_millis(250)));
                 }
             }
             let start = Instant::now();
             while start.elapsed() < wait_budget
                 && !controls.stop_pending()?
-                && (paused || (!review.requested() && !controls.sync_pending()? && !crate::storage_transforms::policy_reload_pending(&self.state.workspace.state)))
+                && (paused || (!review.requested() && !controls.sync_pending()? && !cloudsync_base::storage_transforms::policy_reload_pending(&self.state.workspace.state)))
                 && controls.pause_active()? == paused
             {
                 #[cfg(windows)]
-                if !paused && !last_error && pending_audit.should_run(Instant::now()) && crate::cloud::owned_root(&self.state.workspace.root).unwrap_or(false) {
-                    if let Ok(rules) = crate::exclusions::Rules::read(&self.state.workspace.state) {
+                if !paused && !last_error && pending_audit.should_run(Instant::now()) && cloudsync_base::cloud_native::owned_root(&self.state.workspace.root).unwrap_or(false) {
+                    if let Ok(rules) = cloudsync_base::exclusions::Rules::read(&self.state.workspace.state) {
                         let base = &self.state.baseline;
-                        if crate::cloud::audit_pending_generic(
+                        if cloudsync_base::cloud_native::audit_pending_generic(
                             "onedrive", &self.state.workspace.root, &rules, &mut pending_audit, false,
-                            |rel| base.get(rel).filter(|e| !e.folder).map(|e| crate::model::Entry { kind: "file".into(), size: e.size, modified: 0, hash: e.hash.clone(), file_key: e.local_id.clone(), ..crate::model::Entry::default() }),
-                            |rel| base.get(rel).map(|e| crate::storage_transforms::mask_from_codec_for_path(rel, e.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
-                            |rel| self.transforms.as_ref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| crate::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
-                            crate::cloud::settle_synced_directory_now,
+                            |rel| base.get(rel).filter(|e| !e.folder).map(|e| cloudsync_base::model::Entry { kind: "file".into(), size: e.size, modified: 0, hash: e.hash.clone(), file_key: e.local_id.clone(), ..cloudsync_base::model::Entry::default() }),
+                            |rel| base.get(rel).map(|e| cloudsync_base::storage_transforms::mask_from_codec_for_path(rel, e.stored_codec.as_deref(), false, false, false)).unwrap_or(0),
+                            |rel| self.transforms.as_ref().and_then(|t| t.policy().resolve_directory(rel).ok()).map(|eff| cloudsync_base::storage_transforms::mask_from_effective(eff, false, false, false)).unwrap_or(0),
+                            cloudsync_base::cloud_native::settle_synced_directory_now,
                         ).needs_resync { break; }
                     }
                 }
@@ -836,8 +836,8 @@ impl Sync {
                 {
                     local_rx.clear();
                     local_rx.debounce(
-                        crate::observer::LOCAL_DEBOUNCE,
-                        crate::observer::LOCAL_DEBOUNCE_MAX,
+                        cloudsync_base::observer::LOCAL_DEBOUNCE,
+                        cloudsync_base::observer::LOCAL_DEBOUNCE_MAX,
                         || {
                             controls.stop_pending().unwrap_or(true)
                                 || controls.sync_pending().unwrap_or(false)
@@ -847,7 +847,7 @@ impl Sync {
                     let scan = observer
                         .as_ref()
                         .map(|obs| obs.take(false))
-                        .unwrap_or(crate::observer::Scan::Unchanged);
+                        .unwrap_or(cloudsync_base::observer::Scan::Unchanged);
                     if self.has_local_change_for_scan(scan) {
                         break;
                     }
@@ -873,9 +873,9 @@ impl Sync {
     fn sync_review(&mut self, review: &mut Review) -> Result<()> {
         self.state.workspace.verify()?;
         if let Err(e) = self.reload_transforms_if_changed() { eprintln!("OneDrive transform reload skipped: {e:#}"); }
-        let rules = crate::exclusions::Rules::read(&self.state.workspace.state)?;
+        let rules = cloudsync_base::exclusions::Rules::read(&self.state.workspace.state)?;
         self.load_due_reconcile_paths(&rules);
-        use crate::transfer::{Capabilities,Method};
+        use cloudsync_base::transfer::{Capabilities,Method};
         Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
         let _shell_results=rules.publish_shell_scope(&self.state.workspace.state,None);
         let prior = self.state.snapshot.as_ref();
@@ -891,7 +891,7 @@ impl Sync {
         }
         let (mut local, scan_deferred) = self.local.scan_included_deferred(&rules)?;
         let scan_incomplete = !scan_deferred.is_empty();
-        let mut scan_holds = crate::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
+        let mut scan_holds = cloudsync_base::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
         let mut first_scan_deferred = scan_deferred.into_values().next().map(anyhow::Error::from);
         // A remote resync may discard every old baseline and a remote move
         // may relocate the very occupied item. Keep the previous cursor/tree
@@ -1159,18 +1159,18 @@ impl Sync {
                         {
                             if folder && required.contains(path) && review.active() {
                                 let full = self.state.workspace.path(path)?;
-                                let (children, has_special) = crate::sync_decision::count_local_dir_children(&full);
+                                let (children, has_special) = cloudsync_base::sync_decision::count_local_dir_children(&full);
                                 let blocked = if has_special { "reparse-or-symlink" } else { "" };
-                                let info = crate::sync_decision::LocalRetainedInfo::capture(
+                                let info = cloudsync_base::sync_decision::LocalRetainedInfo::capture(
                                     &(path, l, prev),
                                     children,
                                     false,
                                     blocked,
                                 )?;
                                 match review.local_retained(path, info)? {
-                                    crate::sync_decision::LocalRetainedChoice::KeepAndUpload => {
+                                    cloudsync_base::sync_decision::LocalRetainedChoice::KeepAndUpload => {
                                         #[cfg(windows)]
-                                        crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
+                                        cloudsync_base::platform::publish_file_feedback(&full, cloudsync_base::platform::FileFeedback::ResolvedWarning);
                                         let prefix = format!("{path}/");
                                         retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
                                         retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
@@ -1178,10 +1178,10 @@ impl Sync {
                                         need_remote.insert(split(path).0.to_owned());
                                         continue;
                                     }
-                                    crate::sync_decision::LocalRetainedChoice::ExcludeLocal => {
-                                        crate::sync_decision::exclude_local_dir(&self.state.workspace.state, path)?;
+                                    cloudsync_base::sync_decision::LocalRetainedChoice::ExcludeLocal => {
+                                        cloudsync_base::sync_decision::exclude_local_dir(&self.state.workspace.state, path)?;
                                         #[cfg(windows)]
-                                        crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
+                                        cloudsync_base::platform::publish_file_feedback(&full, cloudsync_base::platform::FileFeedback::ResolvedWarning);
                                         let prefix = format!("{path}/");
                                         retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
                                         retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
@@ -1193,11 +1193,11 @@ impl Sync {
                                         }
                                         continue;
                                     }
-                                    crate::sync_decision::LocalRetainedChoice::RecycleLocal => {
+                                    cloudsync_base::sync_decision::LocalRetainedChoice::RecycleLocal => {
                                         let key = l.map(|e| e.local_id.as_str()).unwrap_or("");
-                                        if crate::sync_decision::move_dir_to_recycle_bin(&self.state.workspace.root, path, key).is_ok() {
+                                        if cloudsync_base::sync_decision::move_dir_to_recycle_bin(&self.state.workspace.root, path, key).is_ok() {
                                             #[cfg(windows)]
-                                            crate::platform::publish_file_feedback(&full, crate::platform::FileFeedback::ResolvedWarning);
+                                            cloudsync_base::platform::publish_file_feedback(&full, cloudsync_base::platform::FileFeedback::ResolvedWarning);
                                             let prefix = format!("{path}/");
                                             retire.retain(|p: &String| p != path && !p.starts_with(&prefix));
                                             retain_remote_missing.retain(|p: &String| p != path && !p.starts_with(&prefix));
@@ -1210,7 +1210,7 @@ impl Sync {
                                             continue;
                                         }
                                     }
-                                    crate::sync_decision::LocalRetainedChoice::Hold => {}
+                                    cloudsync_base::sync_decision::LocalRetainedChoice::Hold => {}
                                 }
                             }
                             retain_remote_missing.insert(path.clone());
@@ -1260,9 +1260,9 @@ impl Sync {
         }
         let mut next = Files::new();
         let mut persisted_retained_remote_missing = BTreeSet::new();
-        let mut workers=crate::transfer::FileBatches::default();
+        let mut workers=cloudsync_base::transfer::FileBatches::default();
         let mut remaining=paths.iter().peekable();
-        let file_limit=crate::transfer::limits().files;
+        let file_limit=cloudsync_base::transfer::limits().files;
         let mut pass_mutated = false;
         let mut first_isolated_err: Option<anyhow::Error> = None;
         let mut first_deferred: Option<anyhow::Error> = first_scan_deferred;
@@ -1347,7 +1347,7 @@ impl Sync {
                             sync_protocol::emit_activity(p,action,ItemKind::File,entry.size,now_unix_secs());
                             next.insert(p.to_owned(),entry);
                         }
-                        Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                        Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref()) => {
                             if first_deferred.is_none() { first_deferred = Some(e); }
                             if let Some(prev) = baseline.get(p) {
                                 next.insert(p.to_owned(), prev.clone());
@@ -1360,7 +1360,7 @@ impl Sync {
                                 }
                             }
                         }
-                        Err(e) if isolated_count < MAX_ISOLATED && crate::sync_autorepair::is_isolatable_local_file_error(&e) => {
+                        Err(e) if isolated_count < MAX_ISOLATED && cloudsync_base::sync_autorepair::is_isolatable_local_file_error(&e) => {
                             isolated_count += 1;
                             if first_isolated_err.is_none() {
                                 first_isolated_err = Some(e);
@@ -1460,7 +1460,7 @@ impl Sync {
                         self.local.verify_file(path,entry)?;
                         if hash.finalize().to_hex().as_str()==entry.hash {
                             next.insert(path.clone(),entry.clone());
-                            crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
+                            cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::ResolvedWarning);
                             continue;
                         }
                     }
@@ -1470,8 +1470,8 @@ impl Sync {
                             next.insert(path.clone(),prior.clone());
                             snapshot.review_base.insert(path.clone(),last.clone());
                         }
-                        crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::Conflict);
-                        crate::platform::refresh_file(&fp);
+                        cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::Conflict);
+                        cloudsync_base::platform::refresh_file(&fp);
                         continue;
                     }
                     let live = self.drive.get(&item.id)?.context("OneDrive conflict target missing")?;
@@ -1496,7 +1496,7 @@ impl Sync {
                     );
                     let (item, codec, wire_size) = match result {
                         Ok(value) => value,
-                        Err(e) if crate::upload_source::is_deferred(e.as_ref()) => {
+                        Err(e) if cloudsync_base::upload_source::is_deferred(e.as_ref()) => {
                             if first_deferred.is_none() { first_deferred = Some(e); }
                             if let Some(prev) = previous {
                                 next.insert(path.clone(), prev.clone());
@@ -1563,8 +1563,8 @@ impl Sync {
             };
             if choice.is_some() {
                 let fp = self.state.workspace.path(path)?;
-                crate::platform::publish_file_feedback(&fp,crate::platform::FileFeedback::ResolvedWarning);
-                crate::platform::refresh_file(&fp);
+                cloudsync_base::platform::publish_file_feedback(&fp,cloudsync_base::platform::FileFeedback::ResolvedWarning);
+                cloudsync_base::platform::refresh_file(&fp);
             }
             next.insert(path.clone(), entry);
         }
@@ -1658,7 +1658,7 @@ impl Sync {
         if !self.active_reconcile_jobs.is_empty() {
             let done = std::mem::take(&mut self.active_reconcile_jobs);
             self.active_reconcile_paths.clear();
-            let _ = crate::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.state.workspace.state, &done);
+            let _ = cloudsync_base::storage_transforms::PreprocessorReconcileQueue::complete_jobs(&self.state.workspace.state, &done);
         }
         review.summary(summary_files,summary_bytes,None);
         Ok(())
@@ -1671,7 +1671,7 @@ impl Sync {
         old: &mut Remote,
         baseline: &mut Files,
         protected: &HashSet<String>,
-        rules: &crate::exclusions::Rules,
+        rules: &cloudsync_base::exclusions::Rules,
     ) -> Result<()> {
         let mut added = HashMap::new();
         for (path, l) in local {
@@ -1727,7 +1727,7 @@ impl Sync {
             }
             let wire=if remote[&from].folder {std::borrow::Cow::Borrowed(name)}
                 else if split(&from).1==name {std::borrow::Cow::Borrowed(remote[&from].name.as_str())}
-                else {crate::extension_rules::plain_file(name)?};
+                else {cloudsync_base::extension_rules::plain_file(name)?};
             let (item, verify) =
                 self.drive
                     .move_item(&remote[&from], parent_id(&self.drive, remote, &to)?, &wire)?;
@@ -1785,7 +1785,7 @@ impl Sync {
         let conflict = format!(
             "{prefix}{} (OneDrive conflict {})",
             name.chars().take(90).collect::<String>(),
-            crate::model::new_id()
+            cloudsync_base::model::new_id()
         );
         let mut meta = (None, None);
         let local_path = self.local.root_path().join(path);

@@ -258,7 +258,7 @@ impl Http {
                         #[cfg(not(test))]
                         let (base_delay, cap_delay) =
                             (Duration::from_secs(1), Duration::from_secs(30));
-                        let delay = crate::sync_runtime::jittered_backoff(
+                        let delay = cloudsync_base::sync_runtime::jittered_backoff(
                             base_delay,
                             retries,
                             None,
@@ -328,7 +328,7 @@ fn retry_delay_at(
             // Reject values larger than 30s so control returns to the sync loop
             // instead of retrying before the server-requested Retry-After.
             let parsed =
-                crate::sync_runtime::parse_retry_after_at(text, now, Duration::from_secs(31))?;
+                cloudsync_base::sync_runtime::parse_retry_after_at(text, now, Duration::from_secs(31))?;
             if parsed > max_delay {
                 return None;
             }

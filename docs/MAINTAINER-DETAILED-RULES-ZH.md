@@ -71,7 +71,7 @@
 ## 目录速览
 
 - `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`crates/base/src/sync_runtime.rs`、`crates/base/src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
-- `crates/` — 从引擎拆出的 workspace crate。`crates/base/`（`cloudsync-base`）是最底层，含文件身份与普通文件访问 `model.rs`、事件协议 `sync_protocol.rs`、传输、策略、Explorer 与 CFAPI 基础调用和分块格式，并用 `crates/base/build.rs` 编译 `native/`。带 `#[doc(hidden)]` 的条目只供引擎内部的 crate 使用，不属于 `cloudsync` 的公共接口。`test-fixtures` 特性只能由 dev-dependencies 启用。依赖方向由 `scripts/check_crate_layers.py` 检查，新增 crate 须在其中登记。
+- `crates/` — 从引擎拆出的 workspace crate。`crates/base/`（`cloudsync-base`）是最底层，含文件身份与普通文件访问 `model.rs`、事件协议 `sync_protocol.rs`、传输、策略、Explorer 与 CFAPI 基础调用和分块格式，并用 `crates/base/build.rs` 编译 `native/`。带 `#[doc(hidden)]` 的条目只供引擎内部的 crate 使用，不属于 `cloudsync` 的公共接口。`test-fixtures` 特性只能由 dev-dependencies 启用。`crates/drives/`（`cloudsync-drives`）是 OneDrive 与 Google Drive 同步引擎，只依赖 `cloudsync-base` 与 SDK，单独测试用 `cargo test -p cloudsync-drives`。依赖方向由 `scripts/check_crate_layers.py` 检查，新增 crate 须在其中登记。
 - `sdk/rust/` — `wps365-sdk` 与 `nwafu-captcha`（另含 `sdk/java/`、`sdk/captcha/`）。
 - `native/` — CFAPI 占位符桥接（`cloud.cpp`）、Explorer 状态列与更新通知（`shell.cpp`）、签名校验、Explorer 云端缩略图 COM 提供程序（`shell_thumbnail.cpp`）。
 - `windows/` — **WinUI 3 桌面端源码直接在此目录下**（`main.cpp`、`shell_command.cpp`、`desktop_ipc.h`、`binary_event_pipe.h`、`process_runner.h`、`provider_registry.h`、`ui_guards.h`、`ui_language.h`、`assets/make-assets.ps1`）。

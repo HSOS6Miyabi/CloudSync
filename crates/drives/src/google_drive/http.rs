@@ -2,7 +2,7 @@
 //! unified rate-limit backoff, 401 refresh retry on safe quota reads, and
 //! same-origin resumable session routing.
 use super::writes::{RESUMABLE_CHUNK_SIZE, RESUMABLE_THRESHOLD};
-use crate::remote_store::Config;
+use cloudsync_base::storage_config::Config;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cloudsync_transfer_io::http::{Response,RequestIo};
 use tokio::sync::Mutex;
@@ -71,7 +71,7 @@ pub(super) struct Client {
 }
 
 fn transport() -> reqwest::ClientBuilder {
-    crate::remote_store::initialize_tls();
+    cloudsync_base::storage_config::initialize_tls();
     Http::builder()
         .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .connect_timeout(Duration::from_secs(15))
@@ -261,7 +261,7 @@ impl Client {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(super) fn for_test(base: &str) -> Self {
         let base = base.trim_end_matches('/');
         assert!(base
@@ -602,7 +602,7 @@ mod tests {
     #[test]
     fn rejects_unsafe_configuration_before_connecting() {
         let mut config = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,
             backend: "google-drive".into(),
             options: [("root_id".into(), "root".into())].into(),
@@ -962,7 +962,7 @@ mod tests {
         creds.insert("access_token".into(), env_name.into());
         creds.insert("transform_crypt_password".into(), "UNUSED_GD_TRANSFORM_KEY_ENV".into());
         let cfg = Config {
-            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            processor_family:cloudsync_base::processor_family::ProcessorFamily::CloudSync,
             restic_native_compression:None,
             backend: "google-drive".into(),
             options: opts,
