@@ -75,6 +75,18 @@ impl Policy{
  // Only an explicitly enrolled fresh Direct catalog may persist this initial
  // revision in its independent durable policy pair. It is not a write grant.
  pub(crate) fn for_initial_direct_processor_catalog(mut self)->Result<Self>{if self.revision!=0{return Err(Error::Conflict)}self.revision=1;self.checked()}
+ /// Transform-only draft retains workspace-wide remote management and every
+ /// future independent policy field. The caller reinstalls validated levels
+ /// and assigns the committed revision, exactly as for the previous drafts.
+ pub(crate) fn transform_rules_draft(&self,default:Effective,rules:Vec<Rule>)->Result<Self>{
+  let mut draft=self.clone();draft.default=default;draft.rules=rules;draft.revision=0;
+  draft.levels=WriteLevels::default();draft.level_only_since=None;draft.checked()
+ }
+ /// Preserve typed policy fields while assigning the owner's next revision.
+ /// The Direct level-only compatibility marker is recomputed by its caller.
+ pub(crate) fn materialize_owner_revision(&self,revision:u64)->Result<Self>{
+  let mut draft=self.clone();draft.revision=revision;draft.level_only_since=None;draft.checked()
+ }
  pub fn compression_level(&self, path:&str, directory:bool)->u8 {
   let path=path.to_lowercase();
   // Reverse normalized rule order finds the nearest explicit algorithm. A

@@ -725,7 +725,7 @@ fn upsert_rules_with_pack_options(
     if level.is_some() || patch.content_crypt.is_some() || patch.compress.is_some() || patch.pack.is_some() || patch.self_preview.is_some() {
         next_v1_rules.push(Rule { kind: edit.kind, path: folded.clone(), patch });
     }
-    let next_v1 = Policy::new(binding.clone(), current_v1.default_effective(), next_v1_rules)
+    let next_v1 = current_v1.transform_rules_draft(current_v1.default_effective(), next_v1_rules)
         .map_err(|e| anyhow::anyhow!("invalid processor policy rule: {e}"))?;
     let next_v1 = with_levels(next_v1, levels)?;
 
@@ -765,7 +765,7 @@ pub(crate) fn default_rules_with_pack(
     ensure!(current_v1.binding() == binding && current_v2.binding() == binding, "processor policy binding conflict");
     ensure!(current_v1.revision() == input.expected_revision, "processor policy revision conflict");
     ensure!(current_v2.revision() == input.expected_split_revision, "split policy revision conflict");
-    let next_v1 = Policy::new(binding.clone(), Effective {
+    let next_v1 = current_v1.transform_rules_draft(Effective {
         content_crypt: input.content_crypt, name: NameMode::Plain,
         compress: input.compression, pack, self_preview: input.self_preview,
     }, current_v1.rules().to_vec()).map_err(|e| anyhow::anyhow!("invalid default processor policy: {e}"))?;
@@ -818,6 +818,7 @@ fn remove_rule_pair_options(
     raw_path: &str,
     allow_cloud_reparse: bool,
 ) -> Result<(Policy, LargeFileSplitPolicyV2)> {
+    ensure!(current_v1.binding()==binding&&current_v2.binding()==binding,"processor policy binding conflict");
     ensure!(current_v1.revision() == expected_revision, "processor policy revision conflict");
     ensure!(current_v2.revision() == expected_split_revision, "split policy revision conflict");
     let (rel, _) =
@@ -835,7 +836,7 @@ fn remove_rule_pair_options(
         }
     }
     let next_v1_rules: Vec<Rule> = current_v1.rules().iter().filter(|r| r.path != folded).cloned().collect();
-    let next_v1 = Policy::new(binding.clone(), current_v1.default_effective(), next_v1_rules)
+    let next_v1 = current_v1.transform_rules_draft(current_v1.default_effective(), next_v1_rules)
         .map_err(|e| anyhow::anyhow!("invalid processor policy after rule removal: {e}"))?;
     let mut levels = current_v1.levels.clone();
     levels.files.remove(&folded);
@@ -1393,14 +1394,7 @@ fn with_levels(mut policy: Policy, levels: wps365_sdk::transform::WriteLevels) -
 }
 
 fn policy_with_revision(policy: &Policy, revision: u64) -> Result<Policy> {
-    let wire = serde_json::json!({
-        "binding": policy.binding(),
-        "revision": revision,
-        "default": policy.default_effective(),
-        "rules": policy.rules(),
-        "levels": &policy.levels,
-    });
-    serde_json::from_value(wire).context("materialize processor policy revision")
+    policy.materialize_owner_revision(revision).map_err(|e|anyhow::anyhow!("materialize processor policy revision: {e}"))
 }
 
 fn extract_string_map(val: Option<&serde_json::Value>) -> BTreeMap<String, String> {
@@ -2523,6 +2517,21 @@ pub(crate) fn desktop_set_default(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transform_draft_and_revision_preserve_independent_history_fields()->Result<()>{
+        let binding=Binding::new("cloudsync-workspace","fixture-state","fixture-root")
+            .map_err(|_|anyhow::anyhow!("binding"))?;
+        let mut raw=serde_json::to_value(Policy::new(binding,Effective::default(),vec![]).unwrap())?;
+        raw["history_enabled"]=false.into();raw["history_max_versions"]=3.into();
+        let policy:Policy=serde_json::from_value(raw)?;
+        let draft=policy.transform_rules_draft(Effective{compress:PCompression::Zstd,..Effective::default()},vec![])?;
+        let next=policy_with_revision(&draft,1)?;
+        assert_eq!(next.history_max_versions(),Some(3));assert!(!next.history_enabled());
+        assert_eq!(next.history_strategy(),policy.history_strategy());
+        assert_eq!(next.revision(),1);
+        Ok(())
+    }
+
 
     #[test]
     fn mask_from_policy_and_split_covers_all_five_badges() {
