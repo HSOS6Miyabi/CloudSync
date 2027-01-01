@@ -3367,6 +3367,31 @@ mod pin_reconcile_tests{
         drop(_shared);
         let _ = crate::managed_local_security::ordinary(&w.work, true)?;
         let _ = crate::managed_local_security::ordinary(&w.state, true)?;
+        // Verify processor policy IPC/control accepts an owned local-excluded `.cloudsync-work\index`
+        // (and returns processor_mask=3 for WPS transform backend) while still rejecting junctions.
+        let cfg_dir = sync_root_tempdir("cs-work-excluded-cfg-")?;
+        let wps_cfg = cfg_dir.path().join("wps-storage.json");
+        std::fs::write(&wps_cfg, r#"{"backend":"wps","options":{}}"#)?;
+        let snap = crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_get_with_storage(
+            &root, &state, Some(&wps_cfg), None,
+        )?;
+        assert_eq!(snap["execution_scope"], "wps_storage_transforms");
+        assert_eq!(snap["processor_mask"], 3);
+        let junction_target = cfg_dir.path().join("junction-target");
+        std::fs::create_dir_all(&junction_target)?;
+        let junction_state = cfg_dir.path().join("junction-state");
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&junction_state)
+            .arg(&junction_target)
+            .output()?;
+        assert!(
+            crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_get_with_storage(
+                &root, &junction_state, Some(&wps_cfg), None,
+            ).is_err(),
+            "junction state directory must still be rejected"
+        );
+        let _ = std::fs::remove_dir(&junction_state);
         hide_local_directory(&w.work)?;
 
         // Active Workspace + Index open must still allow hydrate/revert/unregister cleanly.

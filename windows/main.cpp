@@ -2594,7 +2594,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     struct QuickProcessorForm {
         processor_policy_ui::CliRequest binding;
         processor_policy_ui::PolicySnapshot snapshot;
-        ComboBox compression{nullptr},crypt{nullptr},split{nullptr},part{nullptr};
+        ComboBox compression{nullptr},crypt{nullptr};
         std::shared_ptr<processor_policy_ui::CompressionLevelEditor> level;
         TextBlock effective{nullptr},relative{nullptr},limit{nullptr};
         Button apply{nullptr},clear{nullptr};
@@ -2621,10 +2621,8 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             addPath.IsEnabled(ready&&snapshot.success);
             compression.IsEnabled(format&&(snapshot.processorMask&Compression));
             crypt.IsEnabled(format&&(snapshot.processorMask&Encryption));
-            split.IsEnabled(format&&(snapshot.processorMask&Split));
-            part.IsEnabled(split.IsEnabled()&&split.SelectedIndex()>=2);
             level->set_enabled(strength);
-            apply.IsEnabled(compression.IsEnabled()||crypt.IsEnabled()||split.IsEnabled()||strength);
+            apply.IsEnabled(compression.IsEnabled()||crypt.IsEnabled()||strength);
             clear.IsEnabled(level_only()?strength&&hasLevel:valid&&hasRule);
         }
         void load(processor_policy_ui::PolicySnapshot const& next){
@@ -2653,16 +2651,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             compression.SelectedIndex(rule.compression==L"off"?1:rule.compression==L"zstd"?2:rule.compression==L"gzip"?3:0);
             level->load(rule.compression,rule.compressionLevel);
             crypt.SelectedIndex(rule.contentCrypt==L"off"?1:rule.contentCrypt==L"on"?2:0);
-            split.SelectedIndex(processor_policy_ui::split_rule_index(rule.splitMode));
-            auto size=rule.splitPartBytes/processor_policy_ui::kMiB;
-            if(!size)size=256;
-            auto label=hstring(std::to_wstring(size)+L" MiB");
-            uint32_t index=0;
-            while(index<part.Items().Size()&&unbox_value<hstring>(part.Items().GetAt(index))!=label)++index;
-            if(index==part.Items().Size())part.Items().Append(box_value(label));
-            part.SelectedIndex(static_cast<int>(index));
-            auto splitVisibility=(next.processorMask&Split)?Visibility::Visible:Visibility::Collapsed;
-            split.Visibility(splitVisibility);part.Visibility(splitVisibility);
             std::wstring hint;
             fields.Visibility(target.isRoot?Visibility::Collapsed:Visibility::Visible);
             apply.Visibility(target.isRoot?Visibility::Collapsed:Visibility::Visible);
@@ -2793,17 +2781,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto ci=form->crypt.SelectedIndex();
                     req.contentCrypt=ci==1?L"off":ci==2?L"on":L"inherit";
                 }
-                if(form->split.IsEnabled()){
-                    auto previous=req.splitMode;
-                    req.splitMode=processor_policy_ui::split_rule_token(form->split.SelectedIndex());
-                    req.hasSplitSizing=req.splitMode==L"rclone"||req.splitMode==L"openlist";
-                    if(req.hasSplitSizing){
-                        auto mib=std::stoull(std::wstring(unbox_value<hstring>(form->part.SelectedItem())));
-                        req.splitPartBytes=mib*processor_policy_ui::kMiB;
-                        req.splitThresholdBytes=std::max(req.splitPartBytes,previous==req.splitMode?
-                            req.splitThresholdBytes:processor_policy_ui::kDefaultSplitThresholdBytes);
-                    }
-                }
             }
             form->busy=true;form->enable(false);form->notice.IsOpen(false);
             ++policySequence;
@@ -2876,18 +2853,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             cryptBox.Items().Append(box_value(hstring(l)));
         cryptBox.SelectedIndex(0);
 
-        auto splitBox=ComboBox();splitBox.HorizontalAlignment(HorizontalAlignment::Stretch);
-        splitBox.Header(box_value(hstring(ui::chinese()?L"大文件分块":L"Large file chunking")));
-        for(auto const* l:{ui::chinese()?L"继承上级设置":L"Inherit parent",ui::chinese()?L"关闭分块":L"Off",L"Rclone",L"OpenList"})
-            splitBox.Items().Append(box_value(hstring(l)));
-        splitBox.SelectedIndex(0);
-
-        auto partBox=ComboBox();partBox.HorizontalAlignment(HorizontalAlignment::Stretch);
-        partBox.Header(box_value(hstring(ui::chinese()?L"分块大小（4 MiB 整数倍）":L"Chunk size (4 MiB multiple)")));
-        static constexpr uint64_t kPartChoices[]={4,8,16,32,64,128,256};
-        for(auto m:kPartChoices)partBox.Items().Append(box_value(hstring(std::to_wstring(m)+L" MiB")));
-        partBox.SelectedIndex(6);
-
         auto clearRuleBtn=Button();clearRuleBtn.Content(box_value(hstring(ui::chinese()?L"清除此路径自定义规则（恢复继承）":L"Clear custom rule (inherit)")));
         clearRuleBtn.HorizontalAlignment(HorizontalAlignment::Stretch);clearRuleBtn.IsEnabled(false);
 
@@ -2904,7 +2869,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Grid::SetColumn(addPath,1);newPath.Children().Append(subPath);newPath.Children().Append(addPath);
         fieldLayout.Children().Append(newPath);
         form.Children().Append(compBox);form.Children().Append(compLevel->body);form.Children().Append(cryptBox);
-        form.Children().Append(splitBox);form.Children().Append(partBox);form.Children().Append(clearRuleBtn);
+        form.Children().Append(clearRuleBtn);
         auto formCard=Border();formCard.Padding({16,14,16,14});formCard.CornerRadius({10,10,10,10});
         formCard.Background(card_bg_brush(rootTheme));
         formCard.BorderBrush(card_border_brush(rootTheme));
@@ -2928,7 +2893,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         Grid::SetRow(footer,3);rootGrid.Children().Append(footer);
 
         auto editor=std::make_shared<QuickProcessorForm>();
-        editor->compression=compBox;editor->crypt=cryptBox;editor->split=splitBox;editor->part=partBox;
+        editor->compression=compBox;editor->crypt=cryptBox;
         editor->level=compLevel;editor->effective=effTxt;editor->relative=relTxt;editor->limit=limit;
         editor->apply=applyBtn;editor->clear=clearRuleBtn;editor->notice=noticeBar;editor->fields=form;editor->newPath=newPath;
         editor->subPath=subPath;editor->addPath=addPath;
@@ -2980,9 +2945,6 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
         };
         applyBtn.Click([save](auto&&,auto&&){save(false);});
         clearRuleBtn.Click([save](auto&&,auto&&){save(true);});
-        splitBox.SelectionChanged([weakForm](auto&&,auto&&){
-            if(auto e=weakForm.lock())e->part.IsEnabled(e->split.IsEnabled()&&e->split.SelectedIndex()>=2);
-        });
         win.Activate();
         auto handle=hwnd(win);
         if(IsIconic(handle))ShowWindow(handle,SW_RESTORE);

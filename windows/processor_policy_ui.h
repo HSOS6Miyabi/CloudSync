@@ -1454,10 +1454,6 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     ComboBox ruleCrypt{nullptr};
     ComboBox rulePack{nullptr};
     ComboBox rulePreview{nullptr};
-    ComboBox ruleSplit{nullptr};
-    Grid ruleSplitSizingRow{nullptr};
-    ComboBox ruleSplitPartMib{nullptr};
-    TextBox ruleSplitThresholdMib{nullptr};
     TextBlock ruleExtraScopeHint{nullptr};
     Button saveRuleBtn{nullptr};
     Button resetRuleBtn{nullptr};
@@ -1530,10 +1526,6 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         ruleCrypt = nullptr;
         rulePack = nullptr;
         rulePreview = nullptr;
-        ruleSplit = nullptr;
-        ruleSplitSizingRow = nullptr;
-        ruleSplitPartMib = nullptr;
-        ruleSplitThresholdMib = nullptr;
         ruleExtraScopeHint = nullptr;
         saveRuleBtn = nullptr;
         resetRuleBtn = nullptr;
@@ -1712,8 +1704,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
                  defaultPack.as<DependencyObject>(),
                  defaultPreview.as<DependencyObject>(),
                  rulePack.as<DependencyObject>(),
-                 rulePreview.as<DependencyObject>(),
-                 ruleSplit.as<DependencyObject>()}) {
+                 rulePreview.as<DependencyObject>()}) {
             if (!ctrl) continue;
             if (limitedTransformScope) {
                 ToolTipService::SetToolTip(ctrl, box_value(hstring(extraHintText)));
@@ -1745,9 +1736,6 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if (ruleCrypt) ruleCrypt.IsEnabled(canMutate && lastSnapshot.formatEditable);
         if (rulePack) rulePack.IsEnabled(supportsExtra);
         if (rulePreview) rulePreview.IsEnabled(supportsExtra);
-        if (ruleSplit) ruleSplit.IsEnabled(supportsExtra);
-        if (ruleSplitPartMib) ruleSplitPartMib.IsEnabled(supportsExtra);
-        if (ruleSplitThresholdMib) ruleSplitThresholdMib.IsEnabled(supportsExtra);
         if (ruleList) ruleList.IsEnabled(!value && configured);
     }
 
@@ -1772,9 +1760,6 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             defaultSplitDetail.Visibility(showDef ? Visibility::Visible : Visibility::Collapsed);
             if (showDef) update_default_split_detail_from_inputs();
         }
-        bool showRule = ruleSplit && ruleSplit.SelectedIndex() >= 2;
-        if (ruleSplitSizingRow)
-            ruleSplitSizingRow.Visibility(showRule ? Visibility::Visible : Visibility::Collapsed);
     }
 
     void load_rule_into_form(RuleItem const& item) {
@@ -1830,11 +1815,6 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         }
         if (rulePack) rulePack.SelectedIndex(tri_bool_index(item.pack));
         if (rulePreview) rulePreview.SelectedIndex(tri_bool_index(item.selfPreview));
-        if (ruleSplit) ruleSplit.SelectedIndex(split_rule_index(item.splitMode));
-        set_editable_combo_mib(ruleSplitPartMib, bytes_to_mib_display(item.splitPartBytes, kDefaultSplitPartBytes / kMiB));
-        if (ruleSplitThresholdMib) {
-            ruleSplitThresholdMib.Text(std::to_wstring(bytes_to_mib_display(item.splitThresholdBytes, kDefaultSplitThresholdBytes / kMiB)));
-        }
         update_split_sizing_visibility();
     }
 
@@ -2543,8 +2523,8 @@ inline void populate_editor_cards(
             theme, state->accentIcons));
 
         auto defaultHint = raw_text(hstring(tr_text(
-            L"All subfolders and files inherit these defaults unless overridden by a more specific folder or file rule below.",
-            L"未单独配置规则的子文件夹与文件默认继承此处策略；可在下方为特定目录或单文件单独覆写任意阶段。")), 12.5);
+            L"All subfolders and files inherit these defaults unless overridden below. Large-file splitting (V2) is workspace-global and automatically applies to any file exceeding the threshold to stay under single-file size limits.",
+            L"未单独配置规则的子文件夹与文件默认继承此处策略；大文件分块 (V2) 为工作区全局策略，开启后自动对超过阈值的文件生效以规避单文件大小上限，无需为单个文件单独设置。")), 12.5);
         apply_secondary_foreground(defaultHint);
         defaultSection.Children().Append(defaultHint);
 
@@ -2574,7 +2554,7 @@ inline void populate_editor_cards(
         // Tile 2: Large-File Split V2
         StackPanel splitTile;
         splitTile.Spacing(4);
-        auto defaultSplitHeader = tr_text(L"Large-file split (V2)", L"大文件分块 (V2)");
+        auto defaultSplitHeader = tr_text(L"Large-file split (V2, workspace global)", L"大文件分块 (V2，工作区全局)");
         state->defaultSplit = ComboBox();
         state->defaultSplit.Header(box_value(hstring(defaultSplitHeader)));
         state->defaultSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
@@ -2866,46 +2846,6 @@ inline void populate_editor_cards(
             state->rulePreview.Items().Append(box_value(hstring(item)));
         state->rulePreview.SelectedIndex(0);
 
-        StackPanel ruleSplitTile;
-        ruleSplitTile.Spacing(4);
-        auto ruleSplitHeader = tr_text(L"Large-file split override", L"大文件分块覆写");
-        state->ruleSplit = ComboBox();
-        state->ruleSplit.Header(box_value(hstring(ruleSplitHeader)));
-        state->ruleSplit.HorizontalAlignment(HorizontalAlignment::Stretch);
-        Automation::AutomationProperties::SetAutomationId(state->ruleSplit, L"RuleSplitMode");
-        Automation::AutomationProperties::SetName(state->ruleSplit, hstring(ruleSplitHeader));
-        for (auto const& item : {
-                 tr_text(L"Inherit default", L"继承默认"),
-                 tr_text(L"Off", L"关闭分块"),
-                 tr_text(L"rclone chunker (Simple JSON)", L"rclone (Simple JSON)"),
-                 tr_text(L"OpenList (.folder)", L"OpenList (.folder)")})
-            state->ruleSplit.Items().Append(box_value(hstring(item)));
-        state->ruleSplit.SelectedIndex(0);
-        state->ruleSplit.SelectionChanged([weak = weakState](auto&&, auto&&) {
-            if (auto live = weak.lock(); live && !live->closed) live->update_split_sizing_visibility();
-        });
-        ruleSplitTile.Children().Append(state->ruleSplit);
-
-        state->ruleSplitSizingRow = Grid();
-        state->ruleSplitSizingRow.ColumnSpacing(8);
-        state->ruleSplitSizingRow.Margin({0, 4, 0, 0});
-        col_def(state->ruleSplitSizingRow, GridUnitType::Star);
-        col_def(state->ruleSplitSizingRow, GridUnitType::Star);
-
-        state->ruleSplitPartMib = make_split_part_combobox(
-            L"RuleSplitPartMib",
-            tr_text(L"Chunk size (MiB, ×4)", L"分片大小（MiB，4 的整数倍）"));
-        Grid::SetColumn(state->ruleSplitPartMib, 0);
-        state->ruleSplitSizingRow.Children().Append(state->ruleSplitPartMib);
-
-        state->ruleSplitThresholdMib = make_split_threshold_textbox(
-            L"RuleSplitThresholdMib",
-            tr_text(L"Split threshold (MiB)", L"触发阈值（MiB）"));
-        Grid::SetColumn(state->ruleSplitThresholdMib, 1);
-        state->ruleSplitSizingRow.Children().Append(state->ruleSplitThresholdMib);
-        ruleSplitTile.Children().Append(state->ruleSplitSizingRow);
-        state->update_split_sizing_visibility();
-
         StackPanel ruleCompTile;
         ruleCompTile.Spacing(4);
         ruleCompTile.Children().Append(state->ruleCompression);
@@ -2918,13 +2858,12 @@ inline void populate_editor_cards(
         stageGrid.Children().Append(state->ruleCrypt);
         stageGrid.Children().Append(state->rulePack);
         stageGrid.Children().Append(state->rulePreview);
-        stageGrid.Children().Append(ruleSplitTile);
-        bind_responsive_two_column(stageGrid, {ruleCompTile, state->ruleCrypt, state->rulePack, state->rulePreview, ruleSplitTile}, 420.0);
+        bind_responsive_two_column(stageGrid, {ruleCompTile, state->ruleCrypt, state->rulePack, state->rulePreview}, 420.0);
         ruleSection.Children().Append(stageGrid);
 
         state->ruleExtraScopeHint = raw_text(hstring(tr_text(
-            L"Compression and Content encryption can be changed at any time on this backend. Large-file split (V2), Small-file data pack, and Self-hosted encrypted preview require multi-object catalog sync and are currently active only on Direct S3 managed routes and Managed Local repositories.",
-            L"当前存储后端已支持随时修改「压缩」与「内容加密」。「大文件分块 (V2)」「小文件打包」「加密缩略图自托管」属于多对象目录结构变换，目前仅在 Direct S3 托管路由与受管理本地仓库中生效，因此此处暂不可开启。")), 12);
+            L"Compression and Content encryption can be changed at any time on this backend. Small-file data pack and Self-hosted encrypted preview require multi-object catalog sync and are currently active only on Direct S3 managed routes and Managed Local repositories. Large-file split (V2) is configured globally in Section 1.",
+            L"当前存储后端已支持随时修改「压缩」与「内容加密」。「小文件打包」「加密缩略图自托管」属于多对象目录结构变换，目前仅在 Direct S3 托管路由与受管理本地仓库中生效，因此此处暂不可开启。「大文件分块 (V2)」请在上方「1. 工作区默认预处理规则」中全局配置。")), 12);
         apply_secondary_foreground(state->ruleExtraScopeHint);
         state->ruleExtraScopeHint.TextWrapping(TextWrapping::Wrap);
         state->ruleExtraScopeHint.Visibility(Visibility::Collapsed);
@@ -2961,19 +2900,8 @@ inline void populate_editor_cards(
                 if (req.contentCrypt == L"on" && live->keyPanel && !live->keyPanel->ready_or_guide()) return;
                 req.pack = tri_bool_token(live->rulePack.SelectedIndex());
                 req.selfPreview = tri_bool_token(live->rulePreview.SelectedIndex());
-                req.splitMode = split_rule_token(live->ruleSplit.SelectedIndex());
-                if (is_split_configured_mode(req.splitMode)) {
-                    uint64_t threshBytes = 0, partBytes = 0;
-                    std::wstring errCode;
-                    if (!validate_split_inputs(live->ruleSplitPartMib, live->ruleSplitThresholdMib,
-                                               threshBytes, partBytes, errCode)) {
-                        live->set_status(friendly_error(errCode), InfoBarSeverity::Warning);
-                        return;
-                    }
-                    req.hasSplitSizing = true;
-                    req.splitThresholdBytes = threshBytes;
-                    req.splitPartBytes = partBytes;
-                }
+                req.splitMode = L"inherit";
+                req.hasSplitSizing = false;
                 req.target = typed;
                 live->execute_async(std::move(req), true,
                                     tr_text(L"Path preprocessor rule saved.",
@@ -3321,9 +3249,6 @@ struct EmbeddedPageHost {
             if (state->ruleCrypt) state->ruleCrypt.SelectedIndex(0);
             if (state->rulePack) state->rulePack.SelectedIndex(0);
             if (state->rulePreview) state->rulePreview.SelectedIndex(0);
-            if (state->ruleSplit) state->ruleSplit.SelectedIndex(0);
-            set_editable_combo_mib(state->ruleSplitPartMib, kDefaultSplitPartBytes / kMiB);
-            if (state->ruleSplitThresholdMib) state->ruleSplitThresholdMib.Text(std::to_wstring(kDefaultSplitThresholdBytes / kMiB));
             state->update_split_sizing_visibility();
             if (state->previewPathInput) state->previewPathInput.Text(L"");
             if (state->surfaceSummary) {

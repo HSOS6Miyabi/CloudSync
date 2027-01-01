@@ -523,8 +523,8 @@ inline fs::path pick_link_destination(
     dlg->GetOptions(&opts);
     opts |= FOS_FORCEFILESYSTEM | FOS_DONTADDTORECENT | FOS_NOCHANGEDIR | FOS_NODEREFERENCELINKS | FOS_OVERWRITEPROMPT;
     dlg->SetOptions(opts);
-    dlg->SetTitle(zh ? (isDir ? L"选择目录链接保存位置" : L"选择文件链接保存位置")
-                     : (isDir ? L"Save directory link location" : L"Save file link location"));
+    dlg->SetTitle(zh ? (isDir ? L"选择目录联结保存位置" : L"选择文件链接保存位置")
+                     : (isDir ? L"Save Directory Junction location" : L"Save file link location"));
     dlg->SetFileName(sourcePath.filename().c_str());
     if (!defaultRoot.empty()) {
         com_ptr<IShellItem> folder;
@@ -605,8 +605,8 @@ inline bool handle_shell_link_command(
         if (check_existing_entity_link(sourcePath, existing)) {
             std::wstring where = !existing.linkPath.empty() ? existing.linkPath : wide_from_utf8(existing.tag.relPath);
             std::wstring body = zh
-                ? (L"此项目已通过目录链接或硬链接加入同步区：\n" + where + L"\n\n同一份实体只能存在一个实体链接。是否改为创建软链接（.strm 或 .strma 快捷方式）？")
-                : (L"This item is already linked into CloudSync:\n" + where + L"\n\nOnly one entity link is allowed per file or folder. Create a symbolic link (.strm or .strma) instead?");
+                ? (L"此项目已通过目录联结或硬链接加入同步区：\n" + where + L"\n\n同一份实体只能存在一个实体链接。是否改为创建软链接（.strm 或 .strma 快捷方式）？")
+                : (L"This item is already linked into CloudSync via a Directory Junction or hard link:\n" + where + L"\n\nOnly one entity link is allowed per file or folder. Create a symbolic link (.strm or .strma) instead?");
             int choice = show_modern_task_dialog(owner, L"CloudSync",
                 zh ? L"该项目已在同步区中" : L"Already linked in CloudSync",
                 body,
@@ -674,8 +674,8 @@ inline bool handle_shell_link_command(
         if (create_entity_link_into_workspace(dest, sourcePath, targetRoot, err)) {
             successOut = true;
             messageOut = zh
-                ? (isDir ? L"已创建目录链接，外部目录内容将加入同步。" : L"已创建硬链接，外部文件将加入同步。")
-                : (isDir ? L"Directory junction created; target contents will sync." : L"Hard link created; target file will sync.");
+                ? (isDir ? L"已创建目录联结，外部目录内容将加入同步。" : L"已创建硬链接，外部文件将加入同步。")
+                : (isDir ? L"Directory Junction created; target contents will sync." : L"Hard link created; target file will sync.");
         } else {
             messageOut = zh ? (L"创建链接失败：" + err) : (L"Failed to create link: " + err);
         }

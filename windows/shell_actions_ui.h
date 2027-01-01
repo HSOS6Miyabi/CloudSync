@@ -53,6 +53,13 @@ void receive_shell_scope(Windows::Data::Json::JsonObject const& payload){
        next.patterns==shellScope.patterns&&manual==shellManual){
         load_shell_policy();return;
     }
+    // Preserve already-known processor capability bits across same-workspace scope
+    // refreshes so a transient IPC reload never blanks Explorer quick toggles.
+    if(shellScopeKnown){
+        next.available=shellScope.available;
+        next.defaults=shellScope.defaults;
+        next.processors=shellScope.processors;
+    }
     shellScope=std::move(next);shellManual=std::move(manual);shellScopeKnown=true;
     ++shellGeneration;
     publish_shell_scope(true);
@@ -62,7 +69,7 @@ void receive_shell_scope(Windows::Data::Json::JsonObject const& payload){
 static unsigned processor_bits(processor_policy_ui::EffectiveView const& e){
     using namespace cloudsync::shell_decisions;
     return (e.compression!=L"off"?Compression:0u)|(e.contentCrypt?Encryption:0u)|
-           (e.splitMode!=L"off"?Split:0u)|(e.pack?Pack:0u)|(e.selfPreview?Preview:0u);
+           (e.pack?Pack:0u)|(e.selfPreview?Preview:0u);
 }
 void publish_shell_policy(processor_policy_ui::PolicySnapshot const& p){
     using namespace cloudsync::shell_decisions;
@@ -71,7 +78,8 @@ void publish_shell_policy(processor_policy_ui::PolicySnapshot const& p){
         return s;
     };
     if(!shellScopeKnown||!child||!p.success||strip_trailing(fold(p.workspaceRoot))!=strip_trailing(fold(activeRoot.wstring())))return;
-    shellScope.available=p.processorMask;
+    // Large-file splitting (Split) is workspace-global only; never expose per-item toggles.
+    shellScope.available=p.processorMask&~Split;
     shellScope.defaults=processor_bits(p.defaults);
     shellScope.processors.clear();
     for(auto const& rule:p.rules){
@@ -80,7 +88,7 @@ void publish_shell_policy(processor_policy_ui::PolicySnapshot const& p){
             if(value!=L"inherit"){item.mask|=flag;if(value!=L"off")item.enabled|=flag;}
         };
         apply(Compression,rule.compression);apply(Encryption,rule.contentCrypt);
-        apply(Split,rule.splitMode);apply(Pack,rule.pack);apply(Preview,rule.selfPreview);
+        apply(Pack,rule.pack);apply(Preview,rule.selfPreview);
         shellScope.processors.push_back(std::move(item));
     }
     publish_shell_scope(true);
@@ -101,14 +109,25 @@ winrt::fire_and_forget load_shell_policy(){
     auto request=shell_policy_request();
     try{
         co_await winrt::resume_background();
-        auto snapshot=processor_policy_ui::run_ipc(request);
-        if(!snapshot.success&&!quitting){
-            Sleep(250);
-            if(!quitting)snapshot=processor_policy_ui::run_ipc(request);
+        processor_policy_ui::PolicySnapshot snapshot;
+        constexpr DWORD backoffs[]={250,750,1500};
+        for(size_t attempt=0;;++attempt){
+            snapshot=processor_policy_ui::run_ipc(request);
+            if(snapshot.success||quitting||attempt>=std::size(backoffs))break;
+            Sleep(backoffs[attempt]);
         }
         co_await ui;
-        if(!quitting&&generation==shellGeneration&&sequence==policySequence)
-            publish_shell_policy(snapshot);
+        if(!quitting&&generation==shellGeneration&&sequence==policySequence){
+            if(snapshot.success){
+                publish_shell_policy(snapshot);
+            }else{
+                try{
+                    add_log((ui::chinese()?L"未能加载前处理器策略，右键快捷预处理项已暂缓显示：":
+                        L"Failed to load preprocessor policy; quick Explorer toggles deferred: ")+
+                        (snapshot.failure.empty()?L"unknown":snapshot.failure));
+                }catch(...){}
+            }
+        }
     }catch(...){/* Menu visibility must never depend on a responsive policy service. */}
 }
 cloudsync::shell_decisions::State shell_target_state(std::wstring const& target) const{
@@ -188,7 +207,7 @@ winrt::fire_and_forget quick_processor_toggle(std::wstring path,unsigned code){
     const bool zh=ui::chinese();
     const auto bit=code&AllProcessors;
     const bool enable=(code&128u)!=0;
-    if(quitting||!valid_processor_switch(code))co_return;
+    if(quitting||!valid_processor_switch(code)||bit==Split)co_return;
     auto invalid=zh?L"项目不在当前同步范围内或配置已改变。请检查工作区后再试。":
         L"The item is outside the active sync scope or its settings have changed. Check the workspace and try again.";
     auto uncertain=zh?L"无法确认规则是否已保存。请在前处理器中核对当前规则。":
@@ -367,7 +386,7 @@ winrt::fire_and_forget quick_processor_toggle_batch(std::vector<std::wstring> pa
     const bool zh=ui::chinese();
     const auto bit=code&AllProcessors;
     const bool enable=(code&128u)!=0;
-    if(quitting||!valid_processor_switch(code))co_return;
+    if(quitting||!valid_processor_switch(code)||bit==Split)co_return;
     try{
         unsigned okCount=0,skipCount=0,failCount=0;
         std::wstring firstErr;

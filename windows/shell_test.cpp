@@ -380,40 +380,42 @@ int wmain(int argc,wchar_t** argv){
             ComPtr<IEnumExplorerCommand> enumerator;check(rootCmd->EnumSubCommands(&enumerator));
             std::vector<ComPtr<IExplorerCommand>> children;
             for(;;){ComPtr<IExplorerCommand> cmd;ULONG fetched=0;auto hr=enumerator->Next(1,&cmd,&fetched);if(hr==S_FALSE||!fetched)break;check(hr);children.push_back(cmd);}
-            require(children.size()==22,"policy menu must contain 22 ordered entries");
+            require(children.size()==21,"policy menu must contain 21 ordered entries");
             GUID policyId{};check(children[7]->GetCanonicalName(&policyId));require(policyId==ids[7],"policy leaf order changed");
-            for(unsigned i=0;i<5;++i){GUID got{};check(children[8+i]->GetCanonicalName(&got));require(got==processorIds[i],"processor leaf canonical ID/order mismatch");}
-            GUID openId{};check(children[14]->GetCanonicalName(&openId));require(openId==ids[5],"Open CloudSync leaf must remain after reconcile");
-            for(unsigned i=0;i<5;++i){
+            constexpr unsigned expectedProcIdx[4]={0,1,3,4};
+            for(unsigned i=0;i<4;++i){GUID got{};check(children[8+i]->GetCanonicalName(&got));require(got==processorIds[expectedProcIdx[i]],"processor leaf canonical ID/order mismatch");}
+            for(auto const& child:children){GUID got{};check(child->GetCanonicalName(&got));require(got!=processorIds[2],"per-item Split toggle must not appear in Explorer submenu");}
+            GUID openId{};check(children[13]->GetCanonicalName(&openId));require(openId==ids[5],"Open CloudSync leaf must remain after reconcile");
+            for(unsigned i=0;i<4;++i){
                 expectMenuState(children[8+i],file.Get(),ECS_HIDDEN,"processor toggle visible outside included root");
                 expectMenuState(children[8+i],folder.Get(),ECS_ENABLED,"available processor toggle hidden inside configured root");
                 expectMenuState(children[8+i],nested.Get(),ECS_ENABLED,"available processor toggle hidden on scoped exception item");
                 verify_toggle_title(children[8+i].Get(),folder.Get(),i==0);
-                verify_toggle_title(children[8+i].Get(),nested.Get(),i==4);
+                verify_toggle_title(children[8+i].Get(),nested.Get(),i==3);
             }
             verify_toggle_title(children[8].Get(),nested.Get(),false);
             scope.epoch=L"v10-menu-e";scope.patterns.clear();
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},scope),"could not publish non-glob exclusion hint scope");
             require(decisionPublisher.accept_items(scope.epoch,encode_item_hints({{L'e',L"folder/nested.txt"}})),"could not accept explicit exclusion hint");
             expectMenuState(children[7],nested.Get(),ECS_HIDDEN,"explicit e hint left processor policy visible");
-            for(unsigned i=0;i<5;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"explicit e hint left a processor toggle visible");
+            for(unsigned i=0;i<4;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"explicit e hint left a processor toggle visible");
             scope.epoch=L"v10-menu-manual";
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {L"folder/nested.txt"},scope),"could not publish manual exclusion processor fixture");
             expectMenuState(children[7],nested.Get(),ECS_HIDDEN,"processor policy visible for manually excluded item");
             expectMenuState(children[2],nested.Get(),ECS_HIDDEN,"manual exclusion showed a second action besides undo");
             expectMenuState(children[3],nested.Get(),ECS_ENABLED,"manual exclusion did not show its undo action");
-            for(unsigned i=0;i<5;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"processor toggle visible for manually excluded item");
+            for(unsigned i=0;i<4;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"processor toggle visible for manually excluded item");
             scope.epoch=L"v10-menu-o";
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},scope),"could not publish outside hint scope");
             require(decisionPublisher.accept_items(scope.epoch,encode_item_hints({{L'o',L"folder/nested.txt"}})),"could not accept explicit outside hint");
             expectMenuState(children[7],nested.Get(),ECS_HIDDEN,"o hint left processor policy visible");
             expectMenuState(children[3],nested.Get(),ECS_HIDDEN,"o hint incorrectly offered an undo");
-            for(unsigned i=0;i<5;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"o hint left a processor toggle visible");
+            for(unsigned i=0;i<4;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"o hint left a processor toggle visible");
             scope.epoch=L"v10-menu-i";scope.patterns={L"**/nested.txt"};
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},scope),"could not publish explicit include hint scope");
             require(decisionPublisher.accept_items(scope.epoch,encode_item_hints({{L'i',L"folder/nested.txt"}})),"could not accept explicit include hint");
             expectMenuState(children[7],nested.Get(),ECS_ENABLED,"i hint did not keep policy visible despite stale glob match");
-            for(unsigned i=0;i<5;++i)expectMenuState(children[8+i],nested.Get(),ECS_ENABLED,"i hint did not keep processor toggles visible despite stale glob match");
+            for(unsigned i=0;i<4;++i)expectMenuState(children[8+i],nested.Get(),ECS_ENABLED,"i hint did not keep processor toggles visible despite stale glob match");
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{L"folder/nested.txt"}, {},scope),"could not publish live conflict-state change");
             expectMenuState(children[0],nested.Get(),ECS_ENABLED,"conflict change was not visible immediately through the open enumerator");
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},scope),"could not clear live conflict-state change");
@@ -424,12 +426,12 @@ int wmain(int argc,wchar_t** argv){
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {L"folder/nested.txt"},scope),"could not publish manual exclusion processor fixture");
             expectMenuState(children[7],nested.Get(),ECS_HIDDEN,"processor policy visible for manually excluded item");
             expectMenuState(children[3],nested.Get(),ECS_ENABLED,"manual exclusion undo action was hidden");
-            for(unsigned i=0;i<5;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"processor toggle visible for manually excluded item");
+            for(unsigned i=0;i<4;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"processor toggle visible for manually excluded item");
             scope.epoch=L"v10-menu-wildcard";
             scope.patterns={L"**/ne*.txt"};
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},scope),"could not publish recursive exclusion");
             expectMenuState(children[7],nested.Get(),ECS_HIDDEN,"processor policy visible for wildcard-excluded item");
-            for(unsigned i=0;i<5;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"processor toggle visible for wildcard-excluded item");
+            for(unsigned i=0;i<4;++i)expectMenuState(children[8+i],nested.Get(),ECS_HIDDEN,"processor toggle visible for wildcard-excluded item");
             auto included=[&](std::wstring const& relative){
                 return cloudsync::shell_decisions::query(testProfile,canonicalRoot.wstring(),relative).included;
             };
@@ -439,7 +441,7 @@ int wmain(int argc,wchar_t** argv){
             require(!included(L"folder/nested.txt")&&!included(L"folder/abc/nested.txt")&&included(L"folder/abc/chosen.txt"),"directory wildcard lost zero-level or nested match");
             scope.patterns.clear();
             require(decisionPublisher.publish(testProfile,canonicalRoot.wstring(),{}, {},scope),"could not restore processor fixture scope");
-            std::cout<<"PASS: processor scope / five toggles / stateful titles / menu order / excluded-item hiding\n";
+            std::cout<<"PASS: processor scope / four per-item toggles (Split global-only) / stateful titles / menu order / excluded-item hiding\n";
         }else{
         // 1. Verify root cascading secondary-menu command ({...7a40}).
         {
@@ -489,12 +491,12 @@ int wmain(int argc,wchar_t** argv){
             check(rootCmd->EnumSubCommands(&cacheEnum));
             std::vector<ComPtr<IExplorerCommand>> cacheSubs;
             for(;;){ComPtr<IExplorerCommand> c;ULONG got=0;if(cacheEnum->Next(1,&c,&got)!=S_OK||!got)break;cacheSubs.push_back(c);}
-            require(cacheSubs.size()==22,"cache probe requires 22 subcommands");
+            require(cacheSubs.size()==21,"cache probe requires 21 subcommands");
             set(registry,L"ShellRoot",(canonicalRoot/L"nonexistent-subdir").wstring());
-            check(cacheSubs[14]->GetState(file.Get(),FALSE,&fastState));
+            check(cacheSubs[13]->GetState(file.Get(),FALSE,&fastState));
             require(fastState==ECS_HIDDEN,"workspace cache did not invalidate immediately after ShellRoot change");
             set(registry,L"ShellRoot",canonicalRoot.wstring());
-            check(cacheSubs[14]->GetState(file.Get(),FALSE,&fastState));
+            check(cacheSubs[13]->GetState(file.Get(),FALSE,&fastState));
             require(fastState==ECS_ENABLED,"workspace cache did not observe restored ShellRoot immediately");
 
             // EnumSubCommands verification (Next, Skip, Reset, Clone, and enabled counts):
@@ -508,7 +510,7 @@ int wmain(int argc,wchar_t** argv){
                 check(hr);
                 subCmds.push_back(sub);
             }
-            require(subCmds.size()==22,"root menu must enumerate all 22 subcommands");
+            require(subCmds.size()==21,"root menu must enumerate all 21 subcommands");
             // Verify IObjectWithSite parity support on both root menu and submenu children.
             {
                 ComPtr<IObjectWithSite> rootSite,childSite;
@@ -534,12 +536,25 @@ int wmain(int argc,wchar_t** argv){
                 };
                 checkUniqueIcon(rootCmd.Get(),file.Get(),"root icon missing");
                 for(size_t idx=0;idx<subCmds.size();++idx){
-                    if(idx==20)continue;
+                    if(idx==19)continue;
                     checkUniqueIcon(subCmds[idx].Get(),file.Get(),"subcommand icon missing");
                 }
-                checkUniqueIcon(subCmds[20].Get(),folder.Get(),"junction icon missing");
-                checkUniqueIcon(subCmds[20].Get(),file.Get(),"hardlink icon missing");
-                require(usedIconIds.size()==22,"expected 22 unique icon IDs (root + 19 verbs + junction + hardlink)");
+                checkUniqueIcon(subCmds[19].Get(),folder.Get(),"junction icon missing");
+                checkUniqueIcon(subCmds[19].Get(),file.Get(),"hardlink icon missing");
+                require(usedIconIds.size()==21,"expected 21 unique icon IDs (root + 18 verbs + junction + hardlink)");
+            }
+            // Verify Directory Junction / 目录联结 terminology on entity link verb.
+            {
+                const bool zh=PRIMARYLANGID(GetUserDefaultUILanguage())==LANG_CHINESE;
+                auto checkLinkTitle=[&](IShellItemArray* target,wchar_t const* expected,char const* msg){
+                    PWSTR t=nullptr;check(subCmds[19]->GetTitle(target,&t));
+                    const bool ok=t&&std::wstring(t)==expected;
+                    CoTaskMemFree(t);
+                    require(ok,msg);
+                };
+                checkLinkTitle(folder.Get(),zh?L"创建目录联结":L"Create Directory Junction","folder link title must use 目录联结 / Directory Junction");
+                checkLinkTitle(mixed.Get(),zh?L"创建目录联结 / 硬链接":L"Create Directory Junction / Hard Link","mixed link title must use 目录联结 / Directory Junction");
+                checkLinkTitle(file.Get(),zh?L"创建硬链接":L"Create hard link","file link title mismatch");
             }
             // Multi-select root menu visibility (files, folders, mixed in/out of workspace).
             {
@@ -554,10 +569,10 @@ int wmain(int argc,wchar_t** argv){
             expectSubState(subCmds[4],folder.Get(),ECS_ENABLED,"cascade mount missing on workspace directory");
             expectSubState(subCmds[1],mixed.Get(),ECS_ENABLED,"mixed union must expose History");
             expectSubState(subCmds[6],mixed.Get(),ECS_ENABLED,"mixed union must expose Pin");
-            expectSubState(subCmds[15],mixed.Get(),ECS_ENABLED,"hydration separator must be visible in workspace");
-            for(unsigned h:{16u,17u,18u})expectSubState(subCmds[h],mixed.Get(),ECS_ENABLED,"hydration verb must be visible for workspace multi-select");
-            expectSubState(subCmds[19],file.Get(),ECS_ENABLED,"link separator must be visible in workspace");
-            expectSubState(subCmds[19],outside.Get(),ECS_HIDDEN,"link separator must be hidden outside workspace");
+            expectSubState(subCmds[14],mixed.Get(),ECS_ENABLED,"hydration separator must be visible in workspace");
+            for(unsigned h:{15u,16u,17u})expectSubState(subCmds[h],mixed.Get(),ECS_ENABLED,"hydration verb must be visible for workspace multi-select");
+            expectSubState(subCmds[18],file.Get(),ECS_ENABLED,"link separator must be visible in workspace");
+            expectSubState(subCmds[18],outside.Get(),ECS_HIDDEN,"link separator must be hidden outside workspace");
             decisionPublisher.clear();
             expectSubState(subCmds[0],file.Get(),ECS_HIDDEN,"conflict item must be hidden without snapshot evidence");
             expectSubState(subCmds[2],file.Get(),ECS_HIDDEN,"Exclude must be hidden without snapshot evidence");
@@ -565,7 +580,7 @@ int wmain(int argc,wchar_t** argv){
             expectSubState(subCmds[7],file.Get(),ECS_HIDDEN,"processor policy must be hidden without snapshot on ordinary file");
             expectSubState(subCmds[7],folder.Get(),ECS_HIDDEN,"processor policy must be hidden without snapshot on ordinary directory");
             expectSubState(subCmds[7],rootFolder.Get(),ECS_HIDDEN,"processor policy must be hidden without snapshot on workspace root");
-            for(unsigned i=8;i<13;++i)expectSubState(subCmds[i],folder.Get(),ECS_HIDDEN,"processor toggle must be hidden without available scope");
+            for(unsigned i=8;i<12;++i)expectSubState(subCmds[i],folder.Get(),ECS_HIDDEN,"processor toggle must be hidden without available scope");
             const auto hintPath=canonicalOutside.wstring();
             auto volumeEvent=std::make_unique<NamedEventLease>(mount_hint_volume_event_name(hintPath));
             check(rootCmd->GetState(outside.Get(),FALSE,&fastState));
@@ -577,7 +592,7 @@ int wmain(int argc,wchar_t** argv){
             require(fastState==ECS_ENABLED,"CLI live-mount events did not expose the top-level menu on the slow path");
             expectSubState(subCmds[4],outside.Get(),ECS_HIDDEN,"mounted CLI path must hide Mount in the cascade");
             expectSubState(subCmds[5],outside.Get(),ECS_ENABLED,"mounted CLI path must expose Unmount in the cascade");
-            expectSubState(subCmds[14],outside.Get(),ECS_ENABLED,"mounted CLI path must expose Open CloudSync in the cascade");
+            expectSubState(subCmds[13],outside.Get(),ECS_ENABLED,"mounted CLI path must expose Open CloudSync in the cascade");
             volumeEvent->close();
             expectSubState(subCmds[5],outside.Get(),ECS_HIDDEN,"closing the CLI volume event must revoke Unmount");
             volumeEvent=std::make_unique<NamedEventLease>(mount_hint_volume_event_name(hintPath));
@@ -594,7 +609,7 @@ int wmain(int argc,wchar_t** argv){
             std::cout<<"CLI mount-hint fast-path benchmark: "<<hintIterations<<" queries in "<<hintElapsedUs<<" us ("<<static_cast<double>(hintElapsedUs)/hintIterations<<" us/query)\n";
             liveEvent->close();
             expectSubState(subCmds[5],outside.Get(),ECS_HIDDEN,"closing the CLI live-mount event did not revoke Unmount");
-            expectSubState(subCmds[14],outside.Get(),ECS_HIDDEN,"closing the CLI live-mount event did not revoke Open CloudSync");
+            expectSubState(subCmds[13],outside.Get(),ECS_HIDDEN,"closing the CLI live-mount event did not revoke Open CloudSync");
             volumeEvent->close();
             liveEvent.reset();volumeEvent.reset();
             cloudsync::shell_decisions::Scope baselineScope;
@@ -603,8 +618,8 @@ int wmain(int argc,wchar_t** argv){
             require(enumerator->Skip(5)==S_OK,"Skip(5) failed");
             ComPtr<IEnumExplorerCommand> cloned;
             check(enumerator->Clone(&cloned));
-            ComPtr<IExplorerCommand> tail[17];ULONG tailFetched=0;
-            require(cloned->Next(17,&tail[0],&tailFetched)==S_OK&&tailFetched==17,"cloned enumerator must yield remaining 17 items");
+            ComPtr<IExplorerCommand> tail[16];ULONG tailFetched=0;
+            require(cloned->Next(16,&tail[0],&tailFetched)==S_OK&&tailFetched==16,"cloned enumerator must yield remaining 16 items");
             for(ULONG k=0;k<tailFetched;++k)tail[k].Reset();
 
             auto countEnabled=[&](IShellItemArray* target){
@@ -832,7 +847,7 @@ int invoke_only(wchar_t const* source){
         ComPtr<IClassFactory> f;check(factory(menu,IID_PPV_ARGS(&f)));
         ComPtr<IExplorerCommand> parent;check(f->CreateInstance(nullptr,IID_PPV_ARGS(&parent)));
         ComPtr<IEnumExplorerCommand> enumerator;check(parent->EnumSubCommands(&enumerator));
-        ComPtr<IExplorerCommand> commands[22];
+        ComPtr<IExplorerCommand> commands[21];
         for(auto& cmd:commands){
             ULONG fetched{};check(enumerator->Next(1,&cmd,&fetched));require(fetched==1&&cmd,"missing submenu command");
             EXPCMDFLAGS fl=ECF_DEFAULT;check(cmd->GetFlags(&fl));
@@ -869,10 +884,10 @@ int invoke_only(wchar_t const* source){
         run(4,folder.Get(),L"--shell-mount",folderPath);
         run(6,folder.Get(),L"--shell-pin",folderPath);
         run(7,shortcut.Get(),L"--shell-processor-policy",linkPath);
-        run(14,file.Get(),L"--shell-open",{});
-        run(16,file.Get(),L"--shell-free-space",filePath);
-        run(17,file.Get(),L"--shell-download-device",filePath);
-        run(18,file.Get(),L"--shell-always-keep",filePath);
+        run(13,file.Get(),L"--shell-open",{});
+        run(15,file.Get(),L"--shell-free-space",filePath);
+        run(16,file.Get(),L"--shell-download-device",filePath);
+        run(17,file.Get(),L"--shell-always-keep",filePath);
         {
             write_mount_state(stateDir,root.wstring());
             NamedEventLease volume(mount_hint_volume_event_name(root.wstring())),live(mount_hint_live_event_name(root.wstring()));
@@ -880,9 +895,10 @@ int invoke_only(wchar_t const* source){
         }
         constexpr auto policy=L"--shell-processor-policy";
         run(8,file.Get(),policy,filePath); // No evidence: open the editor only.
-        for(unsigned i=0;i<5;++i){
+        constexpr unsigned toggleBits[4]={1u,2u,8u,16u};
+        for(unsigned i=0;i<4;++i){
             auto cmd=commands[8+i].Get();
-            unsigned bit=1u<<i;
+            unsigned bit=toggleBits[i];
             EXPCMDSTATE state=ECS_HIDDEN;
             check(cmd->GetState(file.Get(),FALSE,&state));require(state==ECS_ENABLED,"no-title toggle unavailable");
             run(8+i,file.Get(),policy,filePath,128u|bit);

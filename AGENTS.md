@@ -35,7 +35,7 @@
 | 你要做什么 | 必读文档 |
 |---|---|
 | **普通权限崩溃、转储、右键无响应、密钥备份、范围外快捷方式、系统下载进度和同步根检查** | [0.1.4 Windows 故障与验收](docs/WINDOWS-CLOUD-RECOVERY-V14-ZH.md) · [安装后普通权限启动](docs/WINDOWS-INSTALLER-USER-LAUNCH-ZH.md) · [外层安装清单验收（待验证）](docs/WINDOWS-INSTALLER-MANIFEST-VERIFICATION-ZH.md) |
-| **目录链接、硬链接、软链接与同步区外右键菜单** | [目录链接与 `.strm` / `.strma` 软链接](docs/LINKS-AND-STRM-ZH.md) |
+| **目录联结、硬链接、软链接与同步区外右键菜单** | [目录联结与 `.strm` / `.strma` 软链接](docs/LINKS-AND-STRM-ZH.md) |
 | **目录蓝箭头、版本历史、压缩等级、挂载菜单和媒体服务启动** | [0.1.3–0.1.4 桌面修复与复测](docs/DESKTOP-RECOVERY-V13-ZH.md) |
 | **代码维护、模块职责与渐进重构** | [代码维护优先级](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md) |
 | **应用品牌、任务栏与托盘状态云图标** | [状态云图标与 Windows 句柄契约](docs/WINDOWS-STATUS-CLOUD-ICONS-ZH.md) · [内部索引目录装饰](docs/WINDOWS-INDEX-FOLDER-PRESENTATION-ZH.md) |

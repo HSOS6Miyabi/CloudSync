@@ -18,12 +18,21 @@ fn metadata_if_present(path:&Path)->Result<Option<Metadata>> {
         Err(e)=>Err(e.into()),
     }
 }
-fn ordinary(m:&Metadata,directory:bool)->Result<()> {
+fn ordinary(path:&Path,m:&Metadata,directory:bool)->Result<()> {
     ensure!(!m.file_type().is_symlink()&&if directory{m.is_dir()}else{m.is_file()},"invalid Direct index path; original retained");
     #[cfg(windows)] {
         use std::os::windows::fs::MetadataExt;
-        ensure!(m.file_attributes()&0x400==0,"Direct index path is a reparse point; original retained");
+        let attrs = m.file_attributes();
+        ensure!(attrs&(0x1000|0x40000|0x400000)==0,"Direct index path must be resident; original retained");
+        ensure!(
+            attrs&0x400==0
+                || (crate::cloud::path_is_work_or_child(path)
+                    && crate::cloud::is_local_excluded_path(path)),
+            "Direct index path is a reparse point; original retained"
+        );
     }
+    #[cfg(not(windows))]
+    let _ = path;
     Ok(())
 }
 // This new, explicitly reserved draft naming family is never an ordinary
@@ -43,7 +52,8 @@ fn no_processor_draft_state(state:&Path)->Result<()>{
 fn sidecars(state:&Path)->Result<Vec<&'static str>> {
     let mut found=Vec::new();
     for name in SIDECARS {
-        if let Some(m)=metadata_if_present(&state.join(name))?{ordinary(&m,false)?;found.push(name);}
+        let p=state.join(name);
+        if let Some(m)=metadata_if_present(&p)?{ordinary(&p,&m,false)?;found.push(name);}
     }
     Ok(found)
 }
@@ -55,7 +65,7 @@ fn read_original(path:&Path)->Result<File> {
         opts.share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let f=opts.open(path).context("read existing Direct index without modification")?;
-    ordinary(&f.metadata()?,false)?;
+    ordinary(path,&f.metadata()?,false)?;
     Ok(f)
 }
 fn hash_open(file:&mut File)->Result<String> {
@@ -74,7 +84,7 @@ fn query_meta(db:&Connection,key:&str)->Result<Option<String>> {
 #[derive(PartialEq,Eq)]
 struct Fingerprint {id:String,len:u64,modified:SystemTime}
 fn fingerprint(path:&Path)->Result<Fingerprint>{
-    let m=fs::symlink_metadata(path)?;ordinary(&m,false)?;
+    let m=fs::symlink_metadata(path)?;ordinary(path,&m,false)?;
     let id=model::file_key(path,&m);ensure!(!id.is_empty(),"cannot determine Direct index file identity");
     Ok(Fingerprint{id,len:m.len(),modified:m.modified()?})
 }
@@ -111,7 +121,7 @@ fn verify_private_dir(path:&Path)->Result<String>{
     }
     #[cfg(unix)] {
         use std::os::unix::fs::MetadataExt;
-        let m=fs::symlink_metadata(path)?;ordinary(&m,true)?;
+        let m=fs::symlink_metadata(path)?;ordinary(path,&m,true)?;
         ensure!(m.mode()&0o077==0,"Direct snapshot directory is not private");
         let id=model::file_key(path,&m);ensure!(!id.is_empty(),"unverified Direct snapshot directory identity");return Ok(id);
     }
@@ -130,7 +140,7 @@ fn private_file(path:&Path)->Result<File>{
     #[cfg(unix)] {
         use std::os::unix::fs::{OpenOptionsExt,MetadataExt};
         let f=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
-        let m=f.metadata()?;ordinary(&m,false)?;ensure!(m.mode()&0o077==0&&m.nlink()==1,"Direct snapshot file is not private");return Ok(f);
+        let m=f.metadata()?;ordinary(path,&m,false)?;ensure!(m.mode()&0o077==0&&m.nlink()==1,"Direct snapshot file is not private");return Ok(f);
     }
     #[cfg(not(any(windows,unix)))] {anyhow::bail!("private Direct snapshot file is unavailable on this platform")}
 }
@@ -161,7 +171,7 @@ impl Drop for PrivateStage{
                 for entry in entries.flatten(){
                     let name=entry.file_name();
                     if ![DB,WAL,SHM,JOURNAL].iter().any(|n|name==std::ffi::OsStr::new(n)){continue;}
-                    let p=entry.path();if fs::symlink_metadata(&p).ok().is_some_and(|m|ordinary(&m,false).is_ok()){let _=fs::remove_file(p);}
+                    let p=entry.path();if fs::symlink_metadata(&p).ok().is_some_and(|m|ordinary(&p,&m,false).is_ok()){let _=fs::remove_file(p);}
                 }
             }
             let _=fs::remove_dir(path);
@@ -292,7 +302,7 @@ impl DirectIndexPreflight {
         let root=root.canonicalize().context(super::StartupIssue::RootUnavailable)?;let root_id=root_identity(&root)?;
         let state=std::path::absolute(state)?;
         let state_before=if let Some(m)=metadata_if_present(&state)? {
-            ordinary(&m,true)?;let canonical=state.canonicalize()?;let id=model::file_key(&canonical,&m);
+            ordinary(&state,&m,true)?;let canonical=state.canonicalize()?;let id=model::file_key(&canonical,&m);
             ensure!(!id.is_empty(),"cannot determine Direct state identity");Some((canonical,id))
         }else{None};
         no_processor_draft_state(&state)?;
@@ -306,7 +316,7 @@ impl DirectIndexPreflight {
                 Vec::new()
             },
             Some(m)=>{
-                ordinary(&m,false)?;
+                ordinary(&path,&m,false)?;
                 let mut main=Held::open(&state,DB)?;
                 let seen=sidecars(&state)?;
                 ensure!(!seen.contains(&JOURNAL)&&(!seen.contains(&SHM)||seen.contains(&WAL)),"unverified Direct index recovery sidecars; all retained");
@@ -391,7 +401,7 @@ impl DirectIndexPreflight {
         w.verify()?;
         ensure!(w.root==self.root&&root_identity(&w.root)?==self.root_id,"workspace root identity changed during preflight");
         ensure!(self.state.canonicalize()?==w.state,"Direct index location changed during preflight");
-        if let Some((path,id))=&self.state_before{let m=fs::symlink_metadata(&w.state)?;ordinary(&m,true)?;ensure!(path==&w.state&&model::file_key(&w.state,&m)==*id,"Direct index directory identity changed during preflight");}
+        if let Some((path,id))=&self.state_before{let m=fs::symlink_metadata(&w.state)?;ordinary(&w.state,&m,true)?;ensure!(path==&w.state&&model::file_key(&w.state,&m)==*id,"Direct index directory identity changed during preflight");}
         no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");
         if self.files.is_empty(){ensure!(metadata_if_present(&w.state.join(DB))?.is_none(),"Direct index appeared during preflight; retry or preserve");let actual=crate::model::verify_direct_fresh_state(&w.root,&w.state,false,true)?;ensure!(self.fresh_neighbors.as_ref()==Some(&actual),"Direct external neighbors changed during preflight; original retained");}

@@ -213,11 +213,18 @@ fn is_cloud_filter_reparse_tag(tag: u32) -> bool {
     (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReparsePolicy {
+    Reject,
+    CloudPlaceholder,
+    LocalExcludedPlaceholder,
+}
+
 #[cfg(windows)]
 fn inspect_ordinary_path_handle(
     path: &Path,
     expect_dir: bool,
-    allow_cloud_reparse: bool,
+    reparse_policy: ReparsePolicy,
 ) -> Result<String> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -247,10 +254,23 @@ fn inspect_ordinary_path_handle(
     let is_dir = (tag_info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     ensure!(is_dir == expect_dir, "unsafe local file type");
     if (tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        ensure!(
-            allow_cloud_reparse && is_cloud_filter_reparse_tag(tag_info.ReparseTag),
-            "reparse point target is not permitted"
-        );
+        match reparse_policy {
+            ReparsePolicy::Reject => anyhow::bail!("reparse point target is not permitted"),
+            ReparsePolicy::CloudPlaceholder => {
+                ensure!(
+                    is_cloud_filter_reparse_tag(tag_info.ReparseTag),
+                    "reparse point target is not permitted"
+                );
+            }
+            ReparsePolicy::LocalExcludedPlaceholder => {
+                ensure!(
+                    is_cloud_filter_reparse_tag(tag_info.ReparseTag)
+                        && (tag_info.FileAttributes & (0x1000 | 0x40000 | 0x400000)) == 0
+                        && crate::cloud::is_local_excluded_handle(&file),
+                    "reparse point target is not permitted"
+                );
+            }
+        }
     }
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -266,7 +286,7 @@ fn inspect_ordinary_path_handle(
 fn inspect_ordinary_path_handle(
     path: &Path,
     expect_dir: bool,
-    _allow_cloud_reparse: bool,
+    _reparse_policy: ReparsePolicy,
 ) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
@@ -289,7 +309,7 @@ fn validate_ordinary_workspace_root(workspace_root: &Path) -> Result<(PathBuf, S
         meta.is_dir() && !meta.file_type().is_symlink(),
         "workspace root must be an ordinary directory"
     );
-    let phys_id = inspect_ordinary_path_handle(workspace_root, true, true)?;
+    let phys_id = inspect_ordinary_path_handle(workspace_root, true, ReparsePolicy::CloudPlaceholder)?;
     let canon = workspace_root
         .canonicalize()
         .context("workspace root unavailable")?;
@@ -306,19 +326,30 @@ fn validate_ordinary_state_dir(
     state_dir: &Path,
     create_if_missing: bool,
 ) -> Result<(PathBuf, String, bool)> {
+    let is_reserved_internal_path = |state_path: &Path| -> bool {
+        let expected = root_canon.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        state_path
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    };
+    let owned_internal_allowed = |state_path: &Path| -> bool {
+        is_reserved_internal_path(state_path) && crate::cloud::owned_root(root_canon).unwrap_or(false)
+    };
     let check_internal_work_parent = |state_path: &Path| -> Result<()> {
         let work_dir = root_canon.join(crate::model::WORK);
-        if state_path
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&work_dir.join(crate::model::INTERNAL_INDEX).to_string_lossy())
-        {
+        if is_reserved_internal_path(state_path) {
             match fs::symlink_metadata(&work_dir) {
                 Ok(m) => {
                     ensure!(
                         m.is_dir() && !m.file_type().is_symlink(),
                         "invalid workspace internal metadata directory"
                     );
-                    inspect_ordinary_path_handle(&work_dir, true, false)?;
+                    let policy = if owned_internal_allowed(state_path) {
+                        ReparsePolicy::LocalExcludedPlaceholder
+                    } else {
+                        ReparsePolicy::Reject
+                    };
+                    inspect_ordinary_path_handle(&work_dir, true, policy)?;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -333,7 +364,6 @@ fn validate_ordinary_state_dir(
                 meta.is_dir() && !meta.file_type().is_symlink(),
                 "state directory must be an ordinary directory"
             );
-            let phys_id = inspect_ordinary_path_handle(state_dir, true, false)?;
             let state_canon = state_dir
                 .canonicalize()
                 .context("state directory unavailable")?;
@@ -341,6 +371,14 @@ fn validate_ordinary_state_dir(
                 is_allowed_ordinary_state_layout(root_canon, &state_canon),
                 "workspace and state must be disjoint or use the reserved internal index directory"
             );
+            let reparse_policy = if owned_internal_allowed(&state_canon) {
+                ReparsePolicy::LocalExcludedPlaceholder
+            } else {
+                ReparsePolicy::Reject
+            };
+            // Inspect `state_dir` itself (with FILE_FLAG_OPEN_REPARSE_POINT) so a
+            // junction disguised as the reserved internal path is still rejected.
+            let phys_id = inspect_ordinary_path_handle(state_dir, true, reparse_policy)?;
             check_internal_work_parent(&state_canon)?;
             let state_id = blake3::hash(phys_id.as_bytes()).to_hex().to_string();
             Ok((state_canon, state_id, true))
@@ -355,11 +393,16 @@ fn validate_ordinary_state_dir(
             check_internal_work_parent(&proposed)?;
             if create_if_missing {
                 fs::create_dir_all(&proposed)?;
-                check_internal_work_parent(&proposed)?;
-                let phys_id = inspect_ordinary_path_handle(&proposed, true, false)?;
                 let state_canon = proposed
                     .canonicalize()
                     .context("state directory unavailable after creation")?;
+                let reparse_policy = if owned_internal_allowed(&state_canon) {
+                    ReparsePolicy::LocalExcludedPlaceholder
+                } else {
+                    ReparsePolicy::Reject
+                };
+                check_internal_work_parent(&state_canon)?;
+                let phys_id = inspect_ordinary_path_handle(&proposed, true, reparse_policy)?;
                 let state_id = blake3::hash(phys_id.as_bytes()).to_hex().to_string();
                 Ok((state_canon, state_id, true))
             } else {
@@ -390,7 +433,7 @@ fn canonical_relative_rule_path_with_options(
             use std::os::windows::fs::MetadataExt;
             if meta.file_attributes() & 0x400 != 0 {
                 ensure!(allow_cloud_reparse, "reparse point target is not permitted");
-                inspect_ordinary_path_handle(candidate, meta.is_dir(), true)?;
+                inspect_ordinary_path_handle(candidate, meta.is_dir(), ReparsePolicy::CloudPlaceholder)?;
             }
         }
         let target_canon = candidate.canonicalize().context("cannot canonicalize selected target")?;
@@ -423,7 +466,7 @@ fn canonical_relative_rule_path_with_options(
                 use std::os::windows::fs::MetadataExt;
                 if meta.file_attributes() & 0x400 != 0 {
                     ensure!(allow_cloud_reparse, "reparse point target is not permitted");
-                    inspect_ordinary_path_handle(&full, meta.is_dir(), true)?;
+                    inspect_ordinary_path_handle(&full, meta.is_dir(), ReparsePolicy::CloudPlaceholder)?;
                 }
             }
             let root_canon = workspace_root.canonicalize().context("workspace root unavailable")?;

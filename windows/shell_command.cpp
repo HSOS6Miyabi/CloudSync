@@ -60,7 +60,7 @@ static_assert(firstToggleAction==std::size(ids)&&reconcileProcessorAction==first
 constexpr unsigned subMenuOrder[]={
     conflictDecisionAction,historyAction,excludeAction,includeAction,
     mountAction,unmountAction,pinAction,
-    processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,
+    processorPolicyAction,9,10,12,13,reconcileProcessorAction,
     openAction,
     hydrationSeparatorAction,freeSpaceAction,downloadDeviceAction,alwaysKeepAction,
     linkSeparatorAction,createEntityLinkAction,createSymlinkAction
@@ -872,6 +872,7 @@ class Command final:public IExplorerCommand,public IObjectWithSite{
                 return eligible_link_target(p)?ECS_ENABLED:ECS_HIDDEN;
             default:
                 if(is_toggle_action(act)){
+                    if(act==firstToggleAction+2)return ECS_HIDDEN;
                     const unsigned bit=1u<<(act-firstToggleAction);
                     auto st=decision_for(p,nullptr,r);
                     if(!(st.available&bit))return ECS_HIDDEN;
@@ -929,8 +930,8 @@ public:
                 if(SUCCEEDED(extract_selection(items,sel,kMaxStateItems,false))){
                     for(auto const& it:sel){if(it.isDir)hasDir=true;else hasFile=true;if(hasDir&&hasFile)break;}
                 }
-                if(hasDir&&hasFile)return duplicate(zh?L"创建目录链接 / 硬链接":L"Create junction / hard link",out);
-                if(hasDir)return duplicate(zh?L"创建目录链接":L"Create directory junction",out);
+                if(hasDir&&hasFile)return duplicate(zh?L"创建目录联结 / 硬链接":L"Create Directory Junction / Hard Link",out);
+                if(hasDir)return duplicate(zh?L"创建目录联结":L"Create Directory Junction",out);
                 return duplicate(zh?L"创建硬链接":L"Create hard link",out);
             }
             if(action==createSymlinkAction)return duplicate(zh?L"创建软链接":L"Create symbolic link",out);
@@ -1047,13 +1048,13 @@ public:
             SiteGuard sg{items?nullptr:acquire_site()};
             if(FAILED(extract_selection_or_site(items,sg.p,sel,kMaxStateItems,true))||sel.empty())return S_OK;
             if(action==hydrationSeparatorAction){
-                const bool hasMain=any_enabled(sel,{conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,openAction},reader.get());
+                const bool hasMain=any_enabled(sel,{conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,12,13,reconcileProcessorAction,openAction},reader.get());
                 const bool hasHydration=any_enabled(sel,{freeSpaceAction,downloadDeviceAction,alwaysKeepAction},reader.get());
                 if(hasMain&&hasHydration)*out=ECS_ENABLED;
                 return S_OK;
             }
             if(action==linkSeparatorAction){
-                const bool hasAbove=any_enabled(sel,{conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,11,12,13,reconcileProcessorAction,openAction,freeSpaceAction,downloadDeviceAction,alwaysKeepAction},reader.get());
+                const bool hasAbove=any_enabled(sel,{conflictDecisionAction,historyAction,excludeAction,includeAction,mountAction,unmountAction,pinAction,processorPolicyAction,9,10,12,13,reconcileProcessorAction,openAction,freeSpaceAction,downloadDeviceAction,alwaysKeepAction},reader.get());
                 const bool hasLinks=any_enabled(sel,{createEntityLinkAction,createSymlinkAction},reader.get());
                 if(hasAbove&&hasLinks)*out=ECS_ENABLED;
                 return S_OK;
