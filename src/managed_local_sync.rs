@@ -926,10 +926,8 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
        if let Some(id)=published.borrow().as_deref(){ensure!(local_id_for(self,path,false)?==id,"selected download published identity changed");}
        else{ensure!(fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"selected download target occupied");}Ok(())
      };
-     fence(&db)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
-     let decoded=object.read_current(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
-     ensure!(decoded.len()==admitted.size&&blake3::Hash::from_bytes(decoded.digest()).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");
-     let mut held=None;{let check=||fence(&db);materialize_inner(&self.authority,path,decoded,&stage,Some(&check),Some(&mut held))?;}
+     fence(&db)?;let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+     let mut held=None;{let check=||fence(&db);materialize_from(&self.authority,path,true,&check,Some(&mut held),|out|{let v=object.read_current_into(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),out)?;ensure!(v.len==admitted.size&&blake3::Hash::from_bytes(v.blake3).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");Ok(v)})?;}
      let held=held.context("selected download publication identity unknown; inspect, no replay")?;ensure!(local_id_for(self,path,false)?==held,"selected download published identity changed");
      *published.borrow_mut()=Some(held.clone());fence(&db)?;
      let expected=remote_identity(&admitted);ensure!(read_seen(&self.authority,path)==Seen::File(expected.clone())&&local_id_for(self,path,false)?==held,"selected download published identity/content changed; retain file, no replay");fence(&db)?;
@@ -1504,12 +1502,9 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
      fences.set(fences.get().checked_add(1).context("selected download fence count overflow")?);Ok(())
    };
    fence(&db)?;
-   let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let stage=stage_dir(&self.state)?;
-   let decoded=object.read_current(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),stage.path())?;
-   ensure!(decoded.len()==admitted.size&&blake3::Hash::from_bytes(decoded.digest()).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");
-   // Existing materializer, with a test-only exact pre-rename callback.
-   // No known/unknown publication retry, rollback, or baseline clear.
-   let mut held_id=None;{let check=||fence(&db);materialize_inner(&self.authority,path,decoded,&stage,Some(&check),Some(&mut held_id))?;}
+   let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;
+   // Same production final stage, exact pre-rename callback and held receipt.
+   let mut held_id=None;{let check=||fence(&db);materialize_from(&self.authority,path,true,&check,Some(&mut held_id),|out|{let v=object.read_current_into(&admitted.id,path,self.keys.read_content(),&self.keys.manifest,&self.keys.catalog,limits(),out)?;ensure!(v.len==admitted.size&&blake3::Hash::from_bytes(v.blake3).to_hex().as_str()==admitted.digest.as_str(),"selected download decoded version changed");Ok(v)})?;}
    let held_id=held_id.context("selected materialization held FileID missing")?;ensure!(local_id_for(self,path,false)?==held_id,"selected download published path identity changed");
    *published.borrow_mut()=Some(held_id.clone());fence(&db)?;
    // A different actual FileID must not be adopted even for matching bytes.
@@ -1723,7 +1718,7 @@ fn scoped_fixture_directory_failure(path:&str,remote:bool)->bool{
    let logical_id=cat.file_by_path(path).map(|f|f.id).map_or_else(random_id,Ok)?;let recipe=self.legacy_write_recipe(path,&logical_id)?;let r=Upload{path:path.to_owned(),logical_id,proposal:random_id()?,expected:cat.generation(),content:content.into(),local_id:Some(local_id_for(self,path,false)?),recipe:Some(recipe.clone())};db.save_upload(&r)?;
    let p=&self.profile;let object=LocalManagedRepository::open(&p.repository,p.public.binding.clone(),&p.public.repo_id,&self.authority)?;let source=workspace_target(&self.authority,path,false)?;let stage=stage_dir(&self.state)?;
    let expected=ExpectedLogical{len:r.content.size,blake3:*blake3::Hash::from_hex(&r.content.digest)?.as_bytes()};
-   let prepared=streaming_object::prepare_stream_at_level(p.public.binding.clone(),path,security::open_regular_read(&source)?,expected,recipe.requested,recipe.naming,recipe.content_crypt,self.keys.write_content(&p.public),recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
+   let prepared=streaming_object::prepare_stream_from_stable_source(p.public.binding.clone(),path,crate::upload_source::StableUploadSource::open(&source)?,expected,recipe.requested,recipe.naming,recipe.content_crypt,self.keys.write_content(&p.public),recipe.key_version,recipe.policy_revision,limits(),stage.path(),recipe.compression_level)?;
    object.fixture_candidate_only(&r.logical_id,path,&r.proposal,&prepared,self.keys.write_content(&p.public),&self.keys.manifest,limits(),stage.path())
   }
  }

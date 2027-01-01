@@ -4,7 +4,7 @@
 use super::local_chunk_admission_v2::LocalCandidateV2;
 use super::*;
 use crate::{
-    large_file_chunk_decode_v2::{read_verified_logical, read_verified_v3_raw_logical, v3_direct_raw_eligible, VerifiedV3LogicalRead},
+    large_file_chunk_decode_v2::{read_verified_v3_transformed_logical, read_verified_v3_raw_logical, v3_direct_raw_eligible, VerifiedV3LogicalRead},
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, SEALED_V2_MAX,
     },
@@ -424,9 +424,7 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
                 &object,codec,&wire,context,limits,private_stage,quota,&current,
             )?)
         } else {
-            VerifiedV3LogicalRead::Decoded(read_verified_logical(
-                &object,codec,&wire,context,content_key,limits,private_stage,quota,
-            )?)
+            read_verified_v3_transformed_logical(&object,codec,&wire,context,content_key,limits,private_stage,quota,&current)?
         };
         ensure!(
             reader.len() == *logical_size
@@ -434,7 +432,7 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
             "V3 logical readback differs"
         );
         self.catalog_guard(key)?;
-        let catalog_read_guard = || -> Result<()> { current() };
+        let catalog_read_guard = || -> Result<()> {object.check()?;current() };
         let mut fenced = CandidateV3Reader {
             inner: &mut reader,
             guard: catalog_read_guard,

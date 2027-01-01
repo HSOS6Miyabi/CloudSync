@@ -306,27 +306,52 @@ pub(crate) fn verify_wire_to_sink(
 
 /// Complete authenticated part/marker readback, then replay the same internal
 /// immutable handles. Neither the preflight nor consumer reconstructs a disk file.
-pub(crate) struct VerifiedDirectWireV2<'a>{
-    store:&'a dyn StreamingObjectStore,ctx:ManifestContextV2,root:RootLease,
-    parts:Vec<(File,String,u64)>,index:usize,failed:bool,
+/// Exact internal immutable bodies, detachable only after full manifest proof.
+/// The detached worker owns the same native handles and private root, while
+/// the consumer thread must continue checking live authority before/after
+/// every delivered byte. A decoder never needs to create a reassembled file.
+pub(crate) struct HeldDirectWireBodyV2{
+    root:RootLease,parts:Vec<(File,String,String,u64)>,index:usize,failed:bool,
+}
+impl HeldDirectWireBodyV2{
+ fn rewind(&mut self)->Result<()>{
+  ensure!(!self.failed,"direct wire retired");self.root.verify()?;
+  for(f,id,full,len)in &mut self.parts{security::private_file_locked(f)?;
+   ensure!(security::locked_id(f)?==*id&&security::full_file_identity_handle(f)?==*full&&f.metadata()?.len()==*len,"direct immutable replay part changed");
+   f.seek(SeekFrom::Start(0))?;
+  }self.index=0;self.root.verify()
+ }
+}
+impl Read for HeldDirectWireBodyV2{
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+  if self.failed{return Err(io::Error::other("direct wire retired"))}if out.is_empty(){return Ok(0)}
+  let result=(||->Result<usize>{loop{
+   self.root.verify()?;
+   let Some((f,id,full,len))=self.parts.get_mut(self.index)else{return Ok(0)};
+   let check=|f:&File|->Result<()>{security::private_file_locked(f)?;
+     ensure!(security::locked_id(f)?==*id&&security::full_file_identity_handle(f)?==*full&&f.metadata()?.len()==*len,"direct immutable part changed");Ok(())};
+   check(f)?;let mut private=[0u8;64*1024];let cap=out.len().min(private.len());let n=f.read(&mut private[..cap])?;
+   check(f)?;self.root.verify()?;if n==0{self.index+=1;continue}
+   out[..n].copy_from_slice(&private[..n]);return Ok(n)
+  }})();match result{Ok(n)=>Ok(n),Err(e)=>{self.failed=true;Err(io::Error::other(e))}}
+ }
+}
+pub(crate) struct VerifiedDirectWireV2<'a>{store:&'a dyn StreamingObjectStore,ctx:ManifestContextV2,body:HeldDirectWireBodyV2,failed:bool}
+impl VerifiedDirectWireV2<'_>{
+ /// Only after the caller's actual EOF preverification. The detached body
+ /// carries no publishing authority; consumer uses its original live gate.
+ pub(crate) fn into_rewound_body(mut self)->Result<HeldDirectWireBodyV2>{
+  ensure!(self.read(&mut [0u8;1])?==0,"direct logical preverification did not consume full wire");
+  permit(self.store,&self.ctx)?;self.body.rewind()?;permit(self.store,&self.ctx)?;Ok(self.body)
+ }
 }
 impl Read for VerifiedDirectWireV2<'_>{
-    fn read(&mut self,out:&mut[u8])->io::Result<usize>{
-        if self.failed{return Err(io::Error::other("direct wire retired"))}
-        if out.is_empty(){return Ok(0)}
-        let result=(||->Result<usize>{loop{
-            self.root.verify()?;permit(self.store,&self.ctx)?;
-            let Some((f,id,len))=self.parts.get_mut(self.index)else{return Ok(0)};
-            let check=|f:&File|->Result<()>{security::private_file_locked(f)?;
-                ensure!(security::locked_id(f)?==*id&&f.metadata()?.len()==*len,"direct immutable part changed");Ok(())};
-            check(f)?;let mut private=[0u8;64*1024];let cap=out.len().min(private.len());
-            let n=f.read(&mut private[..cap])?;
-            check(f)?;self.root.verify()?;permit(self.store,&self.ctx)?;
-            if n==0{self.index+=1;continue}
-            out[..n].copy_from_slice(&private[..n]);return Ok(n)
-        }})();
-        match result{Ok(n)=>Ok(n),Err(e)=>{self.failed=true;Err(io::Error::other(e.to_string()))}}
-    }
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+  if self.failed{return Err(io::Error::other("direct wire retired"))}if out.is_empty(){return Ok(0)}
+  let result=(||->Result<usize>{permit(self.store,&self.ctx)?;let mut private=[0u8;64*1024];let cap=out.len().min(private.len());
+   let n=self.body.read(&mut private[..cap])?;permit(self.store,&self.ctx)?;out[..n].copy_from_slice(&private[..n]);Ok(n)})();
+  match result{Ok(n)=>Ok(n),Err(e)=>{self.failed=true;Err(io::Error::other(e))}}
+ }
 }
 pub(crate) fn read_verified_direct_wire_v2<'a>(
     store:&'a impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
@@ -351,17 +376,17 @@ pub(crate) fn read_verified_direct_wire_v2<'a>(
         current()?;root.verify()?;permit(store,expected)?;
         ensure!(whole.count==part.offset,"direct part offset");
         let mut f=store.open_held_immutable_read(&opaque_ref(&part.id,part.bytes))?;
-        let id=security::locked_id(&f)?;
+        let id=security::locked_id(&f)?;let full=security::full_file_identity_handle(&f)?;
         let mut bounded=DigestBounded::new(&mut whole,part.bytes);
         ensure!(io::copy(&mut f,&mut bounded)?==part.bytes,"direct part extent");
         bounded.finish(part.bytes,&part.id)?;
-        ensure!(security::locked_id(&f)?==id&&f.metadata()?.len()==part.bytes,"direct part changed");
-        f.seek(SeekFrom::Start(0))?;parts.push((f,id,part.bytes));current()?;
+        ensure!(security::locked_id(&f)?==id&&security::full_file_identity_handle(&f)?==full&&f.metadata()?.len()==part.bytes,"direct part changed");
+        f.seek(SeekFrom::Start(0))?;parts.push((f,id,full,part.bytes));current()?;
     }
     whole.finish(group.original.size,&group.original.id)?;
     ensure!(plan.declared_blake3().is_none_or(|hash|blake3::Hash::from(hash).to_hex().as_str()==group.original.id),"direct marker digest differs");
     root.verify()?;permit(store,expected)?;current()?;
-    Ok(VerifiedDirectWireV2{store,ctx:expected.clone(),root,parts,index:0,failed:false})
+    Ok(VerifiedDirectWireV2{store,ctx:expected.clone(),body:HeldDirectWireBodyV2{root,parts,index:0,failed:false},failed:false})
 }
 
 /// Windows-only first adapter: create the private unclaimed file internally

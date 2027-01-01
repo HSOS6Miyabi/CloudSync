@@ -1,5 +1,5 @@
-//! Internal private logical decode over authenticated V2 wire groups. No
-//! production caller, catalog authority, namespace publication, or V1/SDK
+//! Internal direct logical decode over authenticated V2 wire groups. No
+//! new catalog authority, namespace publication, or V1/SDK
 //! public contract changes. The only successful result is a live-grant-bound
 //! private Read capability, not a path or a write/rename handle.
 use crate::{
@@ -35,6 +35,7 @@ fn allowed(store: &dyn StreamingObjectStore, ctx: &ManifestContextV2) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 struct ExactWireBridge<'a, S> {
     store: &'a S,
     codec: &'a ChunkManifestCodecV2,
@@ -47,6 +48,7 @@ struct ExactWireBridge<'a, S> {
     data_read: Cell<bool>,
     sidecar_read: Cell<bool>,
 }
+#[cfg(test)]
 impl<S: StreamingObjectStore> ExactWireBridge<'_, S> {
     fn check(&self) -> Result<()> {
         ensure!(!self.failed.get(), "private V2 decode bridge retired");
@@ -65,6 +67,7 @@ impl<S: StreamingObjectStore> ExactWireBridge<'_, S> {
         Ok(())
     }
 }
+#[cfg(test)]
 impl<S: StreamingObjectStore> StreamingObjectStore for ExactWireBridge<'_, S> {
     fn permits(&self, b: &crate::allow_roots::Binding, p: &str) -> bool {
         if *b != self.ctx.binding || p != self.ctx.logical_path {
@@ -127,6 +130,7 @@ impl<S: StreamingObjectStore> StreamingObjectStore for ExactWireBridge<'_, S> {
 
 /// Actual sealed logical identity, independently copied to an exclusive
 /// current-user stage. No path or write authority is exposed.
+#[cfg(test)]
 pub(crate) struct VerifiedLogicalV2<'a> {
     store: &'a dyn StreamingObjectStore,
     ctx: ManifestContextV2,
@@ -138,6 +142,7 @@ pub(crate) struct VerifiedLogicalV2<'a> {
     digest: [u8; 32],
     failed: bool,
 }
+#[cfg(test)]
 impl VerifiedLogicalV2<'_> {
     pub(crate) fn len(&self) -> u64 {
         self.len
@@ -156,6 +161,7 @@ impl VerifiedLogicalV2<'_> {
         security::locked_path_matches(&self.file, &self.path)
     }
 }
+#[cfg(test)]
 impl Read for VerifiedLogicalV2<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.failed {
@@ -180,9 +186,9 @@ impl Read for VerifiedLogicalV2<'_> {
     }
 }
 
-/// Only authenticated V3 split Raw CompatibleSingle can use the direct held
-/// wire capability. Legacy, crypt, compression/sidecar and unknown modes
-/// remain on their existing decoder contract without fallback on failure.
+/// Authenticated V3 split Raw CompatibleSingle can use the fastest direct held
+/// wire capability. Supported Legacy, crypt and compression/sidecar modes
+/// use the same authenticated bounded decoder; unknown layouts HOLD.
 pub(crate) fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
     let r=&manifest.base;
     let [data]=manifest.groups.as_slice() else {return false;};
@@ -195,36 +201,117 @@ pub(crate) fn v3_direct_raw_eligible(manifest: &ChunkManifestV2) -> bool {
         && data.role==WireRoleV2::Data && data.original==r.data
         && data.parts.len()>=2 && data.parts.iter().all(|p| p.bytes>0)
 }
-enum RawWireRead<'a>{Staged(VerifiedWireV2<'a>),Direct(crate::large_file_chunk_read_v2::VerifiedDirectWireV2<'a>)}
+enum RawWireRead<'a>{#[cfg(test)] Staged(VerifiedWireV2<'a>),Direct(crate::large_file_chunk_read_v2::VerifiedDirectWireV2<'a>)}
 pub(crate) struct VerifiedRawLogicalV2<'a> {
     wire: RawWireRead<'a>,
     len: u64,
     digest: [u8;32],
 }
 impl Read for VerifiedRawLogicalV2<'_> {
-    fn read(&mut self, out:&mut[u8])->io::Result<usize>{match &mut self.wire{RawWireRead::Staged(r)=>r.read(out),RawWireRead::Direct(r)=>r.read(out)}}
+    fn read(&mut self, out:&mut[u8])->io::Result<usize>{match &mut self.wire{#[cfg(test)] RawWireRead::Staged(r)=>r.read(out),RawWireRead::Direct(r)=>r.read(out)}}
 }
-/// Private V3 adapter only; old read_verified_logical returns the exact same
-/// existing type and still uses its decoder. No public SDK contract change.
-pub(crate) enum VerifiedV3LogicalRead<'a> {
+/// Private V3 live logical capability. The transformed stream is first
+/// verified to a digest sink over actual held immutable parts, then decoded
+/// again from those same held handles by a bounded producer.
+pub(crate) struct VerifiedStreamedLogicalV2{body:Box<dyn Read+Send>,len:u64,digest:[u8;32]}
+pub(crate) enum VerifiedV3LogicalRead<'a>{
     Raw(VerifiedRawLogicalV2<'a>),
-    Decoded(VerifiedLogicalV2<'a>),
+    Streamed(VerifiedStreamedLogicalV2),
 }
 impl VerifiedV3LogicalRead<'_>{
-    pub(crate) fn len(&self)->u64 {match self{Self::Raw(r)=>r.len,Self::Decoded(r)=>r.len()}}
-    pub(crate) fn digest(&self)->[u8;32] {match self{Self::Raw(r)=>r.digest,Self::Decoded(r)=>r.digest()}}
+    pub(crate) fn len(&self)->u64{match self{Self::Raw(r)=>r.len,Self::Streamed(r)=>r.len}}
+    pub(crate) fn digest(&self)->[u8;32]{match self{Self::Raw(r)=>r.digest,Self::Streamed(r)=>r.digest}}
 }
 impl Read for VerifiedV3LogicalRead<'_>{
-    fn read(&mut self,out:&mut[u8])->io::Result<usize>{
-        match self{Self::Raw(r)=>r.read(out),Self::Decoded(r)=>r.read(out)}
-    }
+    fn read(&mut self,out:&mut[u8])->io::Result<usize>{match self{Self::Raw(r)=>r.read(out),Self::Streamed(r)=>r.body.read(out)}}
 }
-
-/// Create exactly one verified wire stage, independently read its held bytes
-/// back and rewind before returning a Read-only logical capability. This is
+struct CurrentWireRead<'a,R>{input:R,current:&'a dyn Fn()->Result<()>}
+impl<R:Read> Read for CurrentWireRead<'_,R>{
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+  if out.is_empty(){return Ok(0)}
+  (||->Result<usize>{(self.current)()?;let mut private=[0u8;PRIVATE_BUFFER];let cap=out.len().min(private.len());
+   let n=self.input.read(&mut private[..cap])?;(self.current)()?;out[..n].copy_from_slice(&private[..n]);Ok(n)
+  })().map_err(io::Error::other)
+ }
+}
+fn versioned_key<'a>(record:&Record,key:Option<(u32,&'a RcloneCrypt)>)->Result<Option<&'a RcloneCrypt>>{
+ match(record.content_crypt,record.key_version,key){
+  (true,Some(want),Some((got,key))) if want!=0&&want==got=>Ok(Some(key)),
+  (false,None,None)=>Ok(None),_=>anyhow::bail!("V2 direct logical content key version mismatch"),
+ }
+}
+fn decode_direct_roles<R:Read,S:Read>(record:&Record,data:R,side:Option<S>,key:Option<&RcloneCrypt>,limits:ManifestLimitsV2,out:&mut dyn Write)->Result<()>{
+ let stream_limits=streaming_object::Limits{max_logical:limits.max_logical,max_stored:limits.max_wire_object,max_metadata:META_MAX};
+ match record.layout{
+  Layout::CompatibleSingle=>{ensure!(side.is_none(),"direct single has sidecar");streaming_object::verify_single_wire_reader_to(data,record,key,stream_limits,out)},
+  Layout::CompatiblePair{..}=>streaming_object::verify_pair_wire_readers_to(data,side.context("direct sidecar absent")?,record,key,stream_limits,out),
+  Layout::LegacySingle{..}=>{ensure!(side.is_none(),"direct legacy has sidecar");streaming_object::verify_legacy_wire_reader_to(data,record,key,stream_limits,out)},
+ }
+}
+fn direct_budget(private_stage_root:&Path,sealed_len:usize,quota:u64)->Result<()>{
+ let need=128*1024u64+u64::try_from(sealed_len)?;
+ ensure!(quota>0&&quota<=PRIVATE_OPERATION_MAX&&need<=quota,"V2 direct logical quota unavailable");
+ RootLease::open(private_stage_root)?.verify()
+}
+/// Actual attached/prospective local candidate logical verification; writes
+/// only into caller's explicit sink, never an internal operation body.
+pub(crate) fn verify_direct_v2_logical_to(
+ store:&impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
+ expected:&ManifestContextV2,content_key:Option<(u32,&RcloneCrypt)>,limits:ManifestLimitsV2,
+ private_stage_root:&Path,quota:u64,current:&dyn Fn()->Result<()>,out:&mut dyn Write,
+)->Result<(u64,[u8;32])>{
+ current()?;direct_budget(private_stage_root,sealed.len(),quota)?;
+ let m=codec.open(sealed,expected,limits)?;let r=&m.base;let key=versioned_key(r,content_key)?;
+ let data=crate::large_file_chunk_read_v2::read_verified_direct_wire_v2(store,codec,sealed,expected,WireRoleV2::Data,limits,private_stage_root,current)?;
+ let side=if r.sidecar.is_some(){Some(crate::large_file_chunk_read_v2::read_verified_direct_wire_v2(store,codec,sealed,expected,WireRoleV2::Sidecar,limits,private_stage_root,current)?)}else{None};
+ decode_direct_roles(r,CurrentWireRead{input:data,current},side.map(|input|CurrentWireRead{input,current}),key,limits,out)?;
+ current()?;allowed(store,expected)?;Ok((r.logical_size,*blake3::Hash::from_hex(&r.logical_digest)?.as_bytes()))
+}
+/// Full proof before granting a logical Read consumer. Same held part handles
+/// are rewound/detached only after actual EOF. The caller MUST gate every
+/// delivery with its original object and catalog authority; producer's
+/// private bounded queue has no scope publication authority.
+pub(crate) fn read_verified_v3_transformed_logical<'a>(
+ store:&'a impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
+ expected:&ManifestContextV2,content_key:Option<(u32,&RcloneCrypt)>,limits:ManifestLimitsV2,
+ private_stage_root:&Path,quota:u64,current:&dyn Fn()->Result<()>,
+)->Result<VerifiedV3LogicalRead<'a>>{
+ current()?;direct_budget(private_stage_root,sealed.len(),quota)?;
+ let m=codec.open(sealed,expected,limits)?;let r=m.base;let key=versioned_key(&r,content_key)?;
+ let mut data=crate::large_file_chunk_read_v2::read_verified_direct_wire_v2(store,codec,sealed,expected,WireRoleV2::Data,limits,private_stage_root,current)?;
+ let mut side=if r.sidecar.is_some(){Some(crate::large_file_chunk_read_v2::read_verified_direct_wire_v2(store,codec,sealed,expected,WireRoleV2::Sidecar,limits,private_stage_root,current)?)}else{None};
+ decode_direct_roles(&r,CurrentWireRead{input:&mut data,current},side.as_mut().map(|input|CurrentWireRead{input,current}),key,limits,&mut io::sink())?;
+ current()?;allowed(store,expected)?;
+ let data=data.into_rewound_body()?;let side=side.map(|s|s.into_rewound_body()).transpose()?;
+ current()?;allowed(store,expected)?;
+ let len=r.logical_size;let digest=*blake3::Hash::from_hex(&r.logical_digest)?.as_bytes();let key=key.cloned();
+ let body=wps365_sdk::bounded_producer::start(len,blake3::Hash::from_bytes(digest),move|out|{
+  decode_direct_roles(&r,data,side,key.as_ref(),limits,out)
+ })?;
+ Ok(VerifiedV3LogicalRead::Streamed(VerifiedStreamedLogicalV2{body:Box::new(body),len,digest}))
+}
+/// Authenticate exactly one held wire group and independently read its bytes
+/// before returning a Read-only logical capability. No reconstructed stage. This is
 /// safe only when authenticated logical and Raw wire identities are identical.
 /// The existing V2 manifest cap and 8GiB private-operation ceiling remain.
 pub(crate) fn read_verified_v3_raw_logical<'a>(
+    store:&'a impl StreamingObjectStore,codec:&ChunkManifestCodecV2,sealed:&[u8],
+    expected:&ManifestContextV2,limits:ManifestLimitsV2,private_stage_root:&Path,
+    max_private_operation_bytes:u64,current:&dyn Fn()->Result<()>,
+)->Result<VerifiedRawLogicalV2<'a>>{
+    current()?;allowed(store,expected)?;
+    let manifest=codec.open(sealed,expected,limits)?;
+    ensure!(v3_direct_raw_eligible(&manifest),"V3 direct Raw layout not admitted");
+    ensure!(store.supports_held_immutable_read(),"V3 direct Raw held read unavailable; no reconstruction stage");
+    let r=&manifest.base;direct_budget(private_stage_root,sealed.len(),max_private_operation_bytes)?;
+    let wire=crate::large_file_chunk_read_v2::read_verified_direct_wire_v2(store,codec,sealed,expected,WireRoleV2::Data,limits,private_stage_root,current)?;
+    Ok(VerifiedRawLogicalV2{wire:RawWireRead::Direct(wire),len:r.logical_size,digest:*blake3::Hash::from_hex(&r.logical_digest)?.as_bytes()})
+}
+
+// Old synthetic provider fixtures intentionally exercise staged reconstruction
+// as a historical compatibility decoder. No production fallback calls this.
+#[cfg(test)]
+fn fixture_read_v3_raw_legacy_stage<'a>(
     store:&'a impl StreamingObjectStore,
     codec:&ChunkManifestCodecV2,
     sealed:&[u8],
@@ -268,6 +355,7 @@ pub(crate) fn read_verified_v3_raw_logical<'a>(
     Ok(VerifiedRawLogicalV2{wire:RawWireRead::Staged(wire),len:r.logical_size,digest})
 }
 
+#[cfg(test)]
 fn nonce() -> Result<String> {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("decode stage randomness: {e}"))?;
@@ -278,6 +366,7 @@ fn nonce() -> Result<String> {
 // stage/operation-*/private shape permits the existing restricted native
 // decoder-input owner check, including the known Windows default-owner case.
 // No old stage is reused, no path is removed, no false claim of orphan cleanup.
+#[cfg(test)]
 fn fresh_operation(
     parent: &Path,
     parent_lease: &RootLease,
@@ -307,6 +396,7 @@ fn fresh_operation(
     }
     Ok((p, lease.context("missing private V2 operation lease")?))
 }
+#[cfg(test)]
 fn private_requirement(record: &Record, sealed_len: usize) -> Result<u64> {
     let wire = record
         .data
@@ -327,6 +417,7 @@ fn private_requirement(record: &Record, sealed_len: usize) -> Result<u64> {
 /// not itself content authorization. The operation root must be canonical,
 /// private NTFS. The independent quota is a conservative per-operation check,
 /// not an atomic disk reservation or a retained-stage cleanup policy.
+#[cfg(test)]
 pub(crate) fn read_verified_logical<'a>(
     store: &'a impl StreamingObjectStore,
     codec: &ChunkManifestCodecV2,
@@ -755,7 +846,9 @@ mod tests {
         assert!(private_requirement(&manifest.base,sealed.len())?>quota);
         let checks=Cell::new(0usize);
         let guard=||{checks.set(checks.get()+1);Ok(())};
-        let raw=read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota,&guard)?;
+        assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota,&guard).is_err());
+        assert!(fs::read_dir(&out)?.next().is_none());
+        let raw=fixture_read_v3_raw_legacy_stage(&store,&mk,&sealed,&c,limits(),&out,quota,&guard)?;
         let mut reader=VerifiedV3LogicalRead::Raw(raw);
         assert_eq!(reader.len(),data.len() as u64);
         assert_eq!(reader.digest(),*blake3::hash(&data).as_bytes());
@@ -785,7 +878,7 @@ mod tests {
             let (manifest,objects)=make_manifest(&c,base,&wires)?;
             assert!(!v3_direct_raw_eligible(&manifest));
             let sealed=mk.seal(&manifest,&c,limits())?;let store=TestStore::new(&c,&objects)?;
-            assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,OP_QUOTA,&||Ok(())).is_err());
+            assert!(fixture_read_v3_raw_legacy_stage(&store,&mk,&sealed,&c,limits(),&out,OP_QUOTA,&||Ok(())).is_err());
             assert_eq!(store.reads.get(),0);
         }
         assert!(fs::read_dir(&out)?.next().is_none());
@@ -793,17 +886,17 @@ mod tests {
         let (manifest,objects)=make_manifest(&c,base,&wires)?;
         let sealed=mk.seal(&manifest,&c,limits())?;let store=TestStore::new(&c,&objects)?;
         let quota=manifest.base.logical_size+128*1024+sealed.len() as u64;
-        assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota-1,&||Ok(())).is_err());
+        assert!(fixture_read_v3_raw_legacy_stage(&store,&mk,&sealed,&c,limits(),&out,quota-1,&||Ok(())).is_err());
         assert_eq!(store.reads.get(),0);assert!(fs::read_dir(&out)?.next().is_none());
         // Drift after actual immutable reconstruction but before the held raw
         // file's independent readback must never expose a logical capability.
         let calls=Cell::new(0usize);
         let current=||->Result<()>{let n=calls.get()+1;calls.set(n);ensure!(n<5,"synthetic current catalog drift");Ok(())};
-        assert!(read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&out,quota,&current).is_err());
+        assert!(fixture_read_v3_raw_legacy_stage(&store,&mk,&sealed,&c,limits(),&out,quota,&current).is_err());
         assert_eq!(store.reads.get(),manifest.groups[0].parts.len()+manifest.groups[0].markers.len());
         assert_eq!(retained_stage_files(&out)?.len(),1);
         let live=private_fixture(owned.path(),"raw-held-live")?;
-        let mut actual=read_verified_v3_raw_logical(&store,&mk,&sealed,&c,limits(),&live,quota,&||Ok(()))?;
+        let mut actual=fixture_read_v3_raw_legacy_stage(&store,&mk,&sealed,&c,limits(),&live,quota,&||Ok(()))?;
         let mut first=[0u8;1];actual.read_exact(&mut first)?;assert_eq!(first,[data[0]]);
         store.grant.set(false);let mut next=[0x7au8;64];
         assert!(actual.read(&mut next).is_err());assert_eq!(next,[0x7au8;64]);

@@ -434,18 +434,17 @@ impl Keys{
       Ok(match result{PutOutcome::Committed{catalog_generation,proposal_id}=>serde_json::json!({"status":"committed","id":id,"proposal":proposal_id,"generation":catalog_generation}),PutOutcome::ConflictRetained{proposal_id,current_generation}=>serde_json::json!({"status":"conflict_retained","id":id,"proposal":proposal_id,"generation":current_generation})})
      },
      Action::Get{path}=>{
-      ensure!(valid_path(&path)&&!reserved_index(&path),"invalid or reserved managed get path");let f=current.file_by_path(&path).context("file not found")?;let stage=stage_dir(&state)?;
-       let v=object.read_current(&f.id,&f.path,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;let size=v.len();materialize(&a,&f.path,v,&stage)?;
+      ensure!(valid_path(&path)&&!reserved_index(&path),"invalid or reserved managed get path");let f=current.file_by_path(&path).context("file not found")?;
+      let check=||{ensure!(object.catalog_latest(&k.catalog)?==g,"materialization catalog generation changed");Ok(())};
+      let v=materialize_from(a,&f.path,false,&check,None,|out|{let v=object.read_current_into(&f.id,&f.path,k.read_content(),&k.manifest,&k.catalog,limits(),out)?;ensure!(v.len==f.size&&blake3::Hash::from_bytes(v.blake3).to_hex().as_str()==f.digest.as_str(),"materialization catalog content changed");Ok(v)})?;let size=v.len;
        Ok(serde_json::json!({"status":"materialized","id":f.id,"path":f.path,"size":size,"generation":g}))
      },
      Action::History{generation,id,output}=>{
-      ensure!(opaque(&id)&&valid_path(&output)&&!reserved_index(&output)&&generation>0,"invalid or reserved history request");let stage=stage_dir(&state)?;
-       let v=object.read_history(generation,&id,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;let size=v.len();materialize(&a,&output,v,&stage)?;
+      ensure!(opaque(&id)&&valid_path(&output)&&!reserved_index(&output)&&generation>0,"invalid or reserved history request");let v=materialize_from(a,&output,false,&||a.work_ok(),None,|out|object.read_history_into(generation,&id,k.read_content(),&k.manifest,&k.catalog,limits(),out))?;let size=v.len;
        Ok(serde_json::json!({"status":"history_materialized","id":id,"path":output,"size":size,"generation":generation}))
      },
      Action::Proposal{id,output}=>{
-      ensure!(opaque(&id)&&valid_path(&output)&&!reserved_index(&output),"invalid or reserved proposal request");let stage=stage_dir(&state)?;
-       let v=object.read_proposal(&id,k.read_content(),&k.manifest,&k.catalog,limits(),stage.path())?;let size=v.len();materialize(&a,&output,v,&stage)?;
+      ensure!(opaque(&id)&&valid_path(&output)&&!reserved_index(&output),"invalid or reserved proposal request");let v=materialize_from(a,&output,false,&||a.work_ok(),None,|out|object.read_proposal_into(&id,k.read_content(),&k.manifest,&k.catalog,limits(),out))?;let size=v.len;
        Ok(serde_json::json!({"status":"proposal_materialized","proposal":id,"path":output,"size":size}))
      },
      Action::MakeDirectory{path,expected}=>{
@@ -513,6 +512,35 @@ impl Keys{
    ensure!(security::managed_decoded_input_owner(&input,source)?,"decoded source owner mismatch; no copy fallback");
    let mut result=ManagedDecodedSource{path:source.to_owned(),file:input,id,expected,exclusive:for_publication};result.check()?;Ok(result)
  }
+ /// Sole complete new generation: private same-parent candidate. Existing
+ /// matching destination is observation-only; unknown dispatch retains proof.
+ fn materialize_from(a:&ProfileAuthority,path:&str,selected:bool,fence:&dyn Fn()->Result<()>,published_id:Option<&mut Option<String>>,read:impl FnOnce(&mut dyn Write)->Result<ExpectedLogical>)->Result<ExpectedLogical>{
+  ensure!(selected==published_id.is_some(),"selected materialization receipt mismatch");fence()?;
+  ensure!(a.root(&a.binding,&a.repo_id,&a.repo),"managed repository authority changed");let target=workspace_target(a,path,!selected)?;
+  let parent=target.parent().context("fresh materialization parent")?;let parent_id=security::identity(parent,true)?;
+  let parents=security::ReplacementAckParentLease::open(&a.workspace,&a.workspace_id,&target,&parent_id)?;
+  let parent_handle=security::wps_replace_directory_lease(parent)?;let parent_acl=security::wps_replace_directory_acl(&parent_handle)?;
+  let stage_path=parent.join(format!(".cloudsync-managed-stage-{}.tmp",blake3::hash(path.to_lowercase().as_bytes()).to_hex()));
+  ensure!(fs::symlink_metadata(&stage_path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"unresolved fresh materialization stage; retain without replay");
+  match fs::symlink_metadata(&target){
+   Ok(_)=>{ensure!(!selected,"selected fresh materialization target already exists");let expected=read(&mut std::io::sink())?;fence()?;
+     ensure!(workspace_target(a,path,false)?==target,"local materialization target changed");let got=digest_file(&target,expected.len).context("local destination conflict; no overwrite")?;ensure!(got.len==expected.len&&got.blake3==expected.blake3,"local destination conflict; no overwrite");fence()?;return Ok(expected)},
+   Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())
+  }
+  struct FreshStage{file:fs::File,path:PathBuf,full:String,cleanup:bool}
+  impl Drop for FreshStage{fn drop(&mut self){if self.cleanup&&security::full_file_identity_handle(&self.file).is_ok_and(|x|x==self.full)&&security::private_file_locked(&self.file).is_ok()&&security::locked_path_matches(&self.file,&self.path).is_ok(){let _=security::delete_locked(&self.file);}}}
+  let file=security::create_managed_fresh_private_locked(&stage_path)?;let full=security::full_file_identity_handle(&file)?;
+  let mut stage=FreshStage{file,path:stage_path,full,cleanup:true};let legacy=security::locked_id(&stage.file)?;let acl=security::acl_fingerprint_handle(&stage.file)?;
+  parents.verify_leaf(&stage.path,&stage.file)?;fence()?;let expected=read(&mut stage.file)?;stage.file.sync_all()?;
+  use std::io::{Seek,SeekFrom};stage.file.seek(SeekFrom::Start(0))?;let actual=digest_decoded_handle(&mut stage.file,expected.len)?;ensure!(actual.len==expected.len&&actual.blake3==expected.blake3,"fresh materialization witness changed");
+  a.work_ok()?;ensure!(a.root(&a.binding,&a.repo_id,&a.repo)&&workspace_target(a,path,false)?==target,"fresh materialization authority changed");
+  fence()?;parents.verify_leaf(&stage.path,&stage.file)?;ensure!(security::full_file_identity_handle(&stage.file)?==stage.full&&fs::symlink_metadata(&target).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),"fresh materialization destination changed");
+  stage.cleanup=false;// No pathname cleanup after unknown publication dispatch.
+  security::rename_into_verified_directory(&stage.file,&parent_handle,target.file_name().context("fresh materialization leaf")?,&legacy,&acl,&parent_id,Some(&parent_acl))?;
+  parents.verify_leaf(&target,&stage.file)?;ensure!(security::full_file_identity_handle(&stage.file)?==stage.full&&security::acl_fingerprint_handle(&stage.file)?==acl,"fresh materialization final identity changed");
+  if let Some(receipt)=published_id{ensure!(receipt.is_none(),"fresh materialization duplicate receipt");*receipt=Some(legacy);}
+  Ok(expected)
+ }
   fn materialize(a:&ProfileAuthority,path:&str,v:VerifiedObject,stage:&ManagedStage)->Result<()>{
   materialize_inner(a,path,v,stage,None,None)
  }
@@ -560,6 +588,19 @@ pub use managed_preview_sync::ManagedNativePreviewActivation;
 pub use managed_sync::SyncReport;
 #[path="managed_processor_policy_control.rs"] pub mod processor_policy_control;
 #[cfg(test)] #[path="managed_local_sync_tests.rs"] mod managed_sync_tests;
+ #[cfg(test)]
+ #[test]
+ fn managed_direct_materialization_uses_one_private_final_stage_and_never_overwrites()->Result<()>{
+  let fixture=tempfile::tempdir()?;let base=fixture.path().canonicalize()?;let workspace=base.join("workspace");security::fixture_inherited_workspace(&workspace)?;let repo=base.join("repo");security::create_private(&repo)?;
+  let id="a".repeat(64);let a=ProfileAuthority{workspace:workspace.clone(),workspace_id:security::identity(&workspace,true)?,repo,repo_id:id.clone(),binding:Binding::new("managed-local",&id,&id).map_err(|_|anyhow::anyhow!("fixture binding"))?,state:None,allow_init:false};
+  let path="data.bin";let target=workspace.join(path);let stage=workspace.join(format!(".cloudsync-managed-stage-{}.tmp",blake3::hash(path.as_bytes()).to_hex()));let bytes=b"synthetic single final stage";let wanted=||ExpectedLogical{len:bytes.len() as u64,blake3:*blake3::hash(bytes).as_bytes()};
+  let mut receipt=None;let got=materialize_from(&a,path,true,&||Ok(()),Some(&mut receipt),|out|{ensure!(stage.exists()&&!target.exists(),"fresh stage not sole candidate");out.write_all(bytes)?;Ok(wanted())})?;assert_eq!(got.blake3,wanted().blake3);assert_eq!(security::identity(&target,false)?,receipt.context("held id missing")?);assert_eq!(fs::read(&target)?,bytes);assert!(!stage.exists());security::private_file(&target)?;
+  let before=security::identity(&target,false)?;materialize_from(&a,path,false,&||Ok(()),None,|out|{ensure!(!stage.exists(),"matching destination needlessly staged");out.write_all(bytes)?;Ok(wanted())})?;assert_eq!(security::identity(&target,false)?,before);
+  assert!(materialize_from(&a,path,false,&||Ok(()),None,|out|{out.write_all(b"foreign")?;Ok(ExpectedLogical{len:7,blake3:*blake3::hash(b"foreign").as_bytes()})}).is_err());assert_eq!(fs::read(&target)?,bytes);
+  // An unresolved/foreign same-name stage must prevent even reading again.
+  fs::write(&stage,b"unrelated candidate")?;let foreign=security::identity(&stage,false)?;
+  assert!(materialize_from(&a,path,false,&||Ok(()),None,|_|anyhow::bail!("unexpected body read")).err().is_some_and(|e|e.to_string().contains("unresolved fresh materialization stage")));assert_eq!(security::identity(&stage,false)?,foreign);assert_eq!(fs::read(&stage)?,b"unrelated candidate");assert_eq!(fs::read(&target)?,bytes);Ok(())
+ }
 #[cfg(test)]
 #[test]
 fn generated_managed_stage_history_copy_uses_current_user_and_retains_archive()->Result<()>{

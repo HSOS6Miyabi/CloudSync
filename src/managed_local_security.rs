@@ -403,6 +403,21 @@
    let share=if exclusive{0}else{FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE};
    create_current_user_private_child(p,FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,share,FILE_FLAG_OPEN_REPARSE_POINT)
   }
+  /// Fresh materialization owns one same-parent stage, private from CREATE_NEW.
+  /// Never re-own or restrict an existing user file; no bytes before checks.
+  pub(crate) fn create_managed_fresh_private_locked(p:&Path)->Result<File>{
+   use std::os::windows::io::FromRawHandle;
+   use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
+   ensure!(p.file_name().and_then(|x|x.to_str()).and_then(|x|x.strip_prefix(".cloudsync-managed-stage-")).and_then(|x|x.strip_suffix(".tmp")).is_some_and(|x|x.len()==64&&x.bytes().all(|b|b.is_ascii_hexdigit())),"fresh materialization private stage name refused");
+   let parent=p.parent().context("fresh stage parent")?;ordinary(parent,true)?;local_ntfs(parent)?;
+   let user=sid_string()?;let sddl:Vec<u16>=format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)").encode_utf16().chain(Some(0)).collect();
+   unsafe{let mut sd=null_mut();ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare fresh private stage ACL");let _descriptor=Local(sd);
+    let attrs=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,lpSecurityDescriptor:sd,bInheritHandle:0};
+    let h=CreateFileW(wide(p).as_ptr(),FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE,0,&attrs,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_ATTRIBUTE_NORMAL,null_mut());
+    if h==INVALID_HANDLE_VALUE{return Err(std::io::Error::last_os_error().into())}
+    let f=File::from_raw_handle(h as _);private_file_locked(&f)?;locked_path_matches(&f,p)?;Ok(f)
+   }
+  }
   pub(crate) fn managed_decoded_copy_binding(f:&File,p:&Path)->Result<()>{locked_path_matches(f,p)}
   // A verified decoder's newly created private candidate is the final
   // object. Acquire only that candidate for publication, never an existing

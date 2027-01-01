@@ -436,25 +436,38 @@ impl<A:Authority> StreamingObjectStore for LocalLogical<'_,'_,A>{
   self.check()?;Ok(file)
  }
  fn decode_record_direct_to(&self,r:&crate::logical_object::Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<bool>{
-  if matches!(r.layout,crate::logical_object::Layout::LegacySingle{..}){return Ok(false)}
   ensure!(self.permits(&r.binding,&r.logical_path),"direct wire verification scope revoked");
   let p=self.ref_path(&r.data)?;let original=id(&p)?;
-  #[cfg(windows)] let file=crate::managed_local_security::open_regular_read(&p)?;
+  #[cfg(windows)] let file={
+   use std::os::windows::fs::OpenOptionsExt;
+   use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+   ordinary(&p,false)?;let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&p)?;
+   crate::managed_local_security::locked_path_matches(&file,&p)?;ensure!(file.metadata()?.len()==r.data.size,"direct immutable extent mismatch");file
+  };
+  #[cfg(windows)] let full_id=crate::managed_local_security::full_file_identity_handle(&file)?;
   #[cfg(not(windows))] let file=File::open(&p)?;
   let mut bytes=r.data.size;
   match r.layout{
+   crate::logical_object::Layout::LegacySingle{..}=>crate::streaming_object::verify_legacy_wire_reader_to(&file,r,key,limits,out)?,
    crate::logical_object::Layout::CompatibleSingle=>crate::streaming_object::verify_single_wire_reader_to(&file,r,key,limits,out)?,
    crate::logical_object::Layout::CompatiblePair{..}=>{
     let reference=r.sidecar.as_ref().context("missing sidecar")?;let side=self.ref_path(reference)?;let side_id=id(&side)?;
-    #[cfg(windows)] let side_file=crate::managed_local_security::open_regular_read(&side)?;
+    #[cfg(windows)] let side_file={
+     use std::os::windows::fs::OpenOptionsExt;
+     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT};
+     ordinary(&side,false)?;let file=fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&side)?;
+     crate::managed_local_security::locked_path_matches(&file,&side)?;ensure!(file.metadata()?.len()==reference.size,"direct sidecar extent mismatch");file
+    };
+    #[cfg(windows)] let side_full_id=crate::managed_local_security::full_file_identity_handle(&side_file)?;
     #[cfg(not(windows))] let side_file=File::open(&side)?;
     crate::streaming_object::verify_pair_wire_readers_to(&file,&side_file,r,key,limits,out)?;
     ensure!(id(&side)?==side_id,"direct sidecar immutable readback replaced");
+    #[cfg(windows)] {crate::managed_local_security::locked_path_matches(&side_file,&side)?;ensure!(crate::managed_local_security::full_file_identity_handle(&side_file)?==side_full_id,"direct sidecar full identity changed");}
     bytes=bytes.checked_add(reference.size).context("pair telemetry overflow")?;
    },
-   _=>unreachable!(),
   }
-  ensure!(id(&p)?==original,"direct immutable readback replaced");self.check()?;
+  ensure!(id(&p)?==original,"direct immutable readback replaced");
+  #[cfg(windows)] {crate::managed_local_security::locked_path_matches(&file,&p)?;ensure!(crate::managed_local_security::full_file_identity_handle(&file)?==full_id,"direct data full identity changed");}self.check()?;
   TELEMETRY_ORIGINAL_BYTES.fetch_add(bytes,std::sync::atomic::Ordering::SeqCst);Ok(true)
  }
  fn read_generation(&self,n:u64,limit:usize)->Result<Vec<u8>>{self.check()?;ensure!(n>0,"invalid generation");read_bytes(&gen(&self.di[2],n),limit.min(MANIFEST_MAX))}
@@ -719,7 +732,7 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
      "restore scope denied or revoked");Ok(())
    };
    check()?;
-   let verified=self.read_live(live,true,content_key,mk,key,limits,stage)?;drop(verified);
+   let _=stage;self.read_live_into(live,true,content_key,mk,key,limits,&mut std::io::sink())?;
    ensure!(self.catalog_latest(key)?==expected,"restore generation changed during verification");
    self.commit_catalog(expected,&next,key,check)?;Ok(next)
   }
@@ -739,12 +752,23 @@ impl<A:Authority> PackStore for LocalManagedRepository<'_,A>{
    /// publishing it; this method preserves the exact catalog/manifest fences.
    pub(crate) fn read_current_into(&self,id:&str,path:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
     let g=self.catalog_latest(key)?;let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no current file")?;ensure!(live.path==path,"current path mismatch");
+    let verified=self.read_live_into(live,false,content_key,mk,key,limits,out)?;
+    ensure!(self.catalog_latest(key)?==g&&self.path_granted(id,path),"catalog changed during direct read");Ok(verified)
+   }
+   fn read_live_into(&self,live:&Live,historical:bool,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
+    ensure!(mk.authenticated(),"direct read requires authenticated manifest codec");
     self.catalog_guard(key)?;let a=&live.anchor;ensure!(live_valid(&a.logical_id,live),"invalid live anchor");
-    let object=self.logical_access(&a.logical_id,&a.storage_id,&a.origin_path,&live.path,false,limits.max_stored,false)?;
+    let object=self.logical_access(&a.logical_id,&a.storage_id,&a.origin_path,&live.path,false,limits.max_stored,historical)?;
     let m=mk.open(&object.read_generation(1,MANIFEST_MAX)?,1)?;ensure!(m.generation==1&&m.record.logical_path==a.origin_path&&m.record.binding==self.marker.binding&&m.record.logical_size==a.logical_size&&m.record.logical_digest==a.logical_digest&&digest_manifest(&m)?==a.manifest_digest,"catalog anchor integrity");
     let verified=crate::streaming_object::decode_record_to_owned_output(&object,&m.record,content_key,limits,out)?;
     ensure!(verified.len==a.logical_size&&blake3::Hash::from_bytes(verified.blake3).to_hex().as_str()==a.logical_digest,"catalog logical integrity");
-    object.check()?;self.catalog_guard(key)?;ensure!(self.catalog_latest(key)?==g&&self.path_granted(id,path),"catalog changed during direct read");Ok(verified)
+    object.check()?;self.catalog_guard(key)?;Ok(verified)
+   }
+   pub(crate) fn read_history_into(&self,g:u64,id:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
+    let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no historical file")?;self.read_live_into(live,true,content_key,mk,key,limits,out)
+   }
+   pub(crate) fn read_proposal_into(&self,p:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,out:&mut dyn Write)->Result<wps365_sdk::transform::ExpectedLogical>{
+    let r=self.receipt(p,key)?;self.read_live_into(&r.candidate,true,content_key,mk,key,limits,out)
    }
   pub fn read_history(&self,g:u64,id:&str,content_key:Option<&RcloneCrypt>,mk:&impl ManifestCodec,key:&CatalogKey,limits:Limits,stage:&Path)->Result<VerifiedObject>{
    let c=self.read_catalog(g,key)?;let live=c.files.get(id).context("no historical file")?;self.read_live(live,true,content_key,mk,key,limits,stage)

@@ -3,8 +3,8 @@
 //! Catalog attachment, remote backend, existing file overwrite or cleanup.
 use super::*;
 use crate::{
-    large_file_chunk_decode_v2::{read_verified_logical,v3_direct_raw_eligible},
-    large_file_chunk_read_v2::verify_wire_to_sink,
+    large_file_chunk_decode_v2::verify_direct_v2_logical_to,
+
     large_file_chunk_local::RootLease,
     large_file_chunk_manifest_v2::{
         ChunkManifestCodecV2, ManifestContextV2, ManifestLimitsV2, SEALED_V2_MAX,
@@ -266,19 +266,11 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
                 && !self.root.starts_with(private_decode_root),
             "V2 Local private decode root must be separate"
         );
-        let original_wire = manifest
-            .base
-            .data
-            .size
-            .checked_add(manifest.base.sidecar.as_ref().map_or(0, |r| r.size))
-            .context("V2 Local decode quota wire")?;
-        let direct_raw = v3_direct_raw_eligible(&manifest);
-        let decode_need = if direct_raw { 128 * 1024 + sealed.len() as u64 } else { original_wire
-            .checked_mul(3)
-            .and_then(|n| n.checked_add(manifest.base.logical_size.checked_mul(2)?))
-            .and_then(|n| n.checked_add(128 * 1024))
-            .and_then(|n| n.checked_add(sealed.len() as u64))
-            .context("V2 Local decode quota overflow")? };
+        // A fresh compatible candidate is verified from exact immutable
+        // held role readers. No full reconstructed wire/plain/decode stage.
+        ensure!(matches!(manifest.base.layout,crate::logical_object::Layout::CompatibleSingle|crate::logical_object::Layout::CompatiblePair{..}),
+            "V2 Local legacy layout has no direct candidate proof; retain");
+        let decode_need=(128*1024u64).checked_add(sealed.len() as u64).context("V2 Local direct readback quota")?;
         ensure!(
             max_decode_stage_bytes > 0
                 && max_decode_stage_bytes <= 8 * 1024 * 1024 * 1024
@@ -449,43 +441,11 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
             "V2 Local candidate sealed immutable readback"
         );
         decode_root.verify()?;
-        let (logical_size, logical_digest) = if direct_raw {
-            // Authenticated Raw wire identity equals logical identity. Use
-            // actual immutable readback and all declared marker/wire hashes.
-            verify_wire_to_sink(&object, codec, &read_seal, expected,
-                crate::large_file_chunk_manifest_v2::WireRoleV2::Data, limits, private_decode_root)?;
-            (manifest.base.logical_size, manifest.base.logical_digest.clone())
-        } else {
-        let mut logical = read_verified_logical(
-            &object,
-            codec,
-            &read_seal,
-            expected,
-            content_key,
-            limits,
-            private_decode_root,
-            max_decode_stage_bytes,
-        )?;
-        let logical_size = logical.len();
-        let logical_digest = blake3::Hash::from_bytes(logical.digest())
-            .to_hex()
-            .to_string();
-        let logical_ref = ObjectRef {
-            wire_name: logical_digest.clone(),
-            id: logical_digest.clone(),
-            size: logical_size,
-        };
-        digest_stream(&mut logical, &mut io::sink(), &logical_ref, &|| {
-            object.check()
-        })?;
-        ensure!(
-            logical_size == manifest.base.logical_size
-                && logical_digest == manifest.base.logical_digest,
-            "V2 Local candidate logical readback differs"
-        );
-            (logical_size, logical_digest)
-        };
-        catalog_guard()?;
+        // Same shared direct V2 logical verification as V3 consumer;
+        // no reassembled wire or decoded logical temporary file.
+        let(logical_size,digest)=verify_direct_v2_logical_to(&object,codec,&read_seal,expected,content_key,limits,
+            private_decode_root,max_decode_stage_bytes,&catalog_guard,&mut io::sink())?;
+        let logical_digest=blake3::Hash::from_bytes(digest).to_hex().to_string();        catalog_guard()?;
         // Reopen final opaque immutable files only after the actual Local
         // readback decoder; require the same original physical identities.
         let mut final_held = Vec::new();
@@ -940,6 +900,31 @@ mod tests {
         assert_eq!(repo.catalog_latest(&catalog)?, 0);
         assert!(repo.read_catalog(0, &catalog)?.files().is_empty());
         assert!(fs::read_dir(repo.root.join("proposals"))?.next().is_none());
+        Ok(())
+    }
+    #[test]
+    fn local_v2_transformed_admission_and_v3_consumer_keep_decode_root_empty()->Result<()>{
+        use super::super::split_catalog_v3::{CatalogV3,SplitCatalogOptInV3};
+        let temp=tempfile::tempdir()?;let(authority,params)=fixture(temp.path())?;
+        let repo=LocalManagedRepository::initialize(&authority.root,authority.binding.clone(),&authority.repo_id,&authority)?;
+        let key=CatalogKey::new("synthetic-v3-no-spool-catalog",&params,&authority.binding,&authority.repo_id)?;
+        let ctx=context(&authority);let codec=ChunkManifestCodecV2::new("synthetic-v3-no-spool-manifest",&params,&ctx.binding,&ctx.repo_id)?;
+        let(source,stage,decode)=owned_paths(temp.path())?;
+        let grant=Grant(&authority);let content=RcloneCrypt::new("synthetic-v3-no-spool-content",None)?;
+        let mut prepared=prepare_pair(&grant,&ctx,&codec,&source,&stage,&content)?;
+        let receipt=repo.admit_prepared_local_v2(&ctx,&mut prepared,&codec,&key,limits(),Some((1,&content)),&decode,CANDIDATE_QUOTA,DECODE_QUOTA)?;
+        assert_eq!(receipt.logical_digest,blake3::hash(&pair_bytes()).to_hex().to_string());
+        assert_eq!(fs::read_dir(&decode)?.count(),0,"candidate verification must not create a decode operation");
+        let old=CatalogV3::fresh(SplitCatalogOptInV3::FreshInternalRepository,&key)?;let old_wire=old.seal(&key)?;
+        let next=repo.propose_fresh_split_catalog_v3(SplitCatalogOptInV3::FreshInternalRepository,&old_wire,0,&receipt,&key,&codec,Some((1,&content)),limits(),&decode,DECODE_QUOTA)?;
+        assert_eq!(fs::read_dir(&decode)?.count(),0,"prospective digest proof must not create a spool");
+        let wire=next.seal(&key)?;
+        let got=repo.with_verified_split_catalog_candidate_v3(SplitCatalogOptInV3::FreshInternalRepository,&wire,1,&ctx.logical_id,&key,&codec,Some((1,&content)),limits(),&decode,DECODE_QUOTA,|reader|{
+            let mut bytes=Vec::new();reader.read_to_end(&mut bytes)?;Ok(bytes)
+        })?;
+        assert_eq!(got,pair_bytes());assert_eq!(fs::read_dir(&decode)?.count(),0,"logical consumer must not create a spool");
+        assert_eq!(repo.catalog_latest(&key)?,0);
+        println!("V2_V3_DIRECT_TRANSFORMED_READBACK_REAL logical={} decode_files=0",got.len());
         Ok(())
     }
     #[test]

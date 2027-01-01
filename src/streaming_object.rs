@@ -137,6 +137,33 @@
  impl<R:Read> Read for PinnedRead<R>{
   fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{if b.is_empty(){return Ok(0)}let limit=self.expected.len.saturating_sub(self.total).saturating_add(1);let cap=b.len().min(usize::try_from(limit).unwrap_or(usize::MAX));let n=self.source.read(&mut b[..cap])?;self.total=self.total.checked_add(n as u64).ok_or_else(||std::io::Error::other("source overflow"))?;if self.total>self.expected.len{return Err(std::io::Error::other("source exceeds expected size"))}self.hash.update(&b[..n]);Ok(n)}
  }
+ /// Historical LegacySingle is still an explicit authenticated format, not
+ /// extension sniffing. Decode the same old codec contract from one pinned
+ /// reader, stream crypt authentication and cap logical output independently.
+ pub(crate) fn verify_legacy_wire_reader_to<R:Read>(reader:R,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()> {
+  let expected=record_expected(r,limits.checked()?)?;
+  let Layout::LegacySingle{mode}=r.layout else{anyhow::bail!("not a legacy single-object readback")};
+  ensure!(r.naming==PlainNaming::LegacyOriginal&&r.sidecar.is_none()&&r.data.wire_name==r.logical_name,"legacy descriptor mismatch");
+  validate_ref(&r.data,limits.max_stored)?;
+  let wire_expected=ExpectedLogical{len:r.data.size,blake3:*blake3::Hash::from_hex(&r.data.id)?.as_bytes()};
+  let mut wire=PinnedRead{source:reader,hash:blake3::Hasher::new(),total:0,expected:wire_expected};
+  let mut logical=DigestWrite::new(out,expected.len);
+  fn decode_legacy_plain(mode:StreamMode,input:&mut dyn Read,output:&mut dyn Write)->Result<()> {
+   match mode{
+    StreamMode::Raw=>{std::io::copy(&mut *input,output)?;},
+    StreamMode::Zstd=>{let mut decoder=zstd::stream::read::Decoder::new(&mut *input)?;decoder.window_log_max(23)?;std::io::copy(&mut decoder,output)?;},
+    StreamMode::Gzip=>{let transform=Transform::new(TransformConfig{encrypt:false,compress:CompressMode::Gzip,crypt_password:String::new(),crypt_password2:None,gzip_level:6})?;transform.decode_reader(&mut *input,output)?;},
+   }
+   // Old legacy staging authenticated the entire underlying object even if
+   // a codec stopped at its valid end. Drain to authenticate remaining wire
+   // blocks, not to add them to the logical output or create a new file.
+   std::io::copy(input,&mut std::io::sink())?;Ok(())
+  }
+  if r.content_crypt{let mut plain=key.context("missing legacy content key")?.decrypt_stream(&mut wire)?;decode_legacy_plain(mode,&mut plain,&mut logical)?;ensure!(plain.read(&mut[0u8;1])?==0,"legacy decrypted EOF unavailable");}
+  else{decode_legacy_plain(mode,&mut wire,&mut logical)?;}
+  ensure!(wire.read(&mut[0u8;1])?==0&&wire.total==wire_expected.len&&wire.hash.finalize().as_bytes()==&wire_expected.blake3,"legacy immutable wire proof mismatch");
+  let(n,h)=logical.checked()?;ensure!(n==expected.len&&h.as_bytes()==&expected.blake3,"legacy logical size or digest mismatch");logical.flush()?;Ok(())
+ }
  pub(crate) fn verify_single_wire_reader_to<R:Read>(reader:R,r:&Record,key:Option<&RcloneCrypt>,limits:Limits,out:&mut dyn Write)->Result<()> {
   let expected=record_expected(r,limits.checked()?)?;ensure!(r.layout==Layout::CompatibleSingle&&r.sidecar.is_none()&&r.data.wire_name==wire(&r.logical_name,r.naming),"not a direct single-object readback");
   validate_ref(&r.data,limits.max_stored)?;
@@ -414,4 +441,27 @@ mod recorded_key_version_tests {
   r.key_version=Some(1);assert!(record_expected(&r,limits).is_ok());
   r.layout=Layout::CompatibleSingle;r.key_version=None;assert!(record_expected(&r,limits).is_err());
  }
+}
+
+#[cfg(test)]
+mod legacy_direct_proof_tests {
+ use super::*;use std::io::Cursor;
+fn old_reader(mode:StreamMode,body:&[u8],key:Option<&RcloneCrypt>,cap:u64)->Result<(u64,blake3::Hash)>{let mut plain=Vec::new();let src=if let Some(k)=key{k.decrypt(Cursor::new(body),&mut plain)?;&plain[..]}else{body};let mut out=DigestWrite::new(std::io::sink(),cap);match mode{StreamMode::Raw=>{std::io::copy(&mut Cursor::new(src),&mut out)?;},StreamMode::Zstd=>{let mut dec=zstd::stream::read::Decoder::new(Cursor::new(src))?;dec.window_log_max(23)?;std::io::copy(&mut dec,&mut out)?;},StreamMode::Gzip=>{Transform::new(TransformConfig{encrypt:false,compress:CompressMode::Gzip,crypt_password:String::new(),crypt_password2:None,gzip_level:6})?.decode_reader(Cursor::new(src),&mut out)?;}}out.checked()}
+#[test] fn legacy_single_streaming_actual_old_read_equivalence_and_negative_proofs()->Result<()> {
+ let source:Vec<u8>=(0..(1024*1024+17)).map(|i|((i*19)^(i>>7)^(i>>15)) as u8).collect();let len=source.len() as u64;let hash=blake3::hash(&source);let key=RcloneCrypt::new("synthetic legacy fixture",Some("fixture salt"))?;let wrong=RcloneCrypt::new("synthetic wrong key",Some("fixture salt"))?;let limits=Limits{max_logical:len,max_stored:len+1024*1024,max_metadata:256*1024};let mut positive=0;let mut negative=0;
+ for (mode,framed) in [(StreamMode::Raw,false),(StreamMode::Gzip,false),(StreamMode::Gzip,true),(StreamMode::Zstd,false)]{
+  let mut encoded=Vec::new();match mode{StreamMode::Raw=>encoded.extend_from_slice(&source),StreamMode::Gzip if framed=>{Transform::new(TransformConfig{encrypt:false,compress:CompressMode::Gzip,crypt_password:String::new(),crypt_password2:None,gzip_level:6})?.encode_reader(Cursor::new(&source),&mut encoded)?;},StreamMode::Gzip=>{transform::gzip_compress(Cursor::new(&source),&mut encoded,6)?;},StreamMode::Zstd=>{let mut enc=zstd::stream::write::Encoder::new(&mut encoded,3)?;enc.write_all(&source)?;enc.finish()?;}};
+  for crypt in [false,true]{let mut body=Vec::new();let k=crypt.then_some(&key);if let Some(k)=k{k.encrypt(Cursor::new(&encoded),&mut body)?;}else{body.extend_from_slice(&encoded)}
+   let rec=Record{version:1,binding:Binding::new("test","fixture-instance","fixture-root").unwrap(),policy_revision:1,logical_path:"fixture.bin".into(),logical_name:"fixture.bin".into(),logical_size:len,logical_digest:hash.to_hex().to_string(),layout:Layout::LegacySingle{mode},naming:PlainNaming::LegacyOriginal,content_crypt:crypt,key_version:None,data:ObjectRef{wire_name:"fixture.bin".into(),id:blake3::hash(&body).to_hex().to_string(),size:body.len() as u64},sidecar:None};
+   let old=old_reader(mode,&body,k,len)?;let mut out=DigestWrite::new(std::io::sink(),len);verify_legacy_wire_reader_to(Cursor::new(&body),&rec,k,limits,&mut out)?;ensure!(out.checked()?==old&&old==(len,hash),"legacy old/new mismatch");positive+=1;
+   let mut bad=rec.clone();bad.data.id="0".repeat(64);ensure!(verify_legacy_wire_reader_to(Cursor::new(&body),&bad,k,limits,&mut std::io::sink()).is_err(),"wire hash accepted");negative+=1;
+   let mut bad=rec.clone();bad.logical_digest="0".repeat(64);ensure!(verify_legacy_wire_reader_to(Cursor::new(&body),&bad,k,limits,&mut std::io::sink()).is_err(),"logical hash accepted");negative+=1;
+   ensure!(verify_legacy_wire_reader_to(Cursor::new(&body[..body.len()-1]),&rec,k,limits,&mut std::io::sink()).is_err(),"short wire accepted");negative+=1;
+   let extra=Cursor::new(&body).chain(Cursor::new([0x55]));ensure!(verify_legacy_wire_reader_to(extra,&rec,k,limits,&mut std::io::sink()).is_err(),"extra wire accepted");negative+=1;
+   if crypt{ensure!(verify_legacy_wire_reader_to(Cursor::new(&body),&rec,Some(&wrong),limits,&mut std::io::sink()).is_err(),"wrong key accepted");negative+=1;}
+   println!("LEGACY_EQ mode={:?} framed={} crypt={} logical={} wire={} b3={}",mode,framed,crypt,len,body.len(),hash);
+  }
+ }
+ println!("LEGACY_ORACLE_PASS positive={} negative={} disk_temporary=0",positive,negative);Ok(())
+}
 }
