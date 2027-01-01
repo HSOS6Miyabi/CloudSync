@@ -1308,9 +1308,11 @@ impl Direct{
                 self.s3_processor_route.as_mut().unwrap(),
                 &pass_inputs,
             )?;
-            let missing=crate::direct_s3_processor_route::missing_records(
-                self.s3_processor_route.as_ref().unwrap(),&pass_inputs,&report)?;
-            let dropped_files=self.settle_missing_packed(missing,changed,&report)?;
+            // The uploads are committed. A removal that fails must not hide them;
+            // it is reported after the summary and tried again by the next pass.
+            let dropped=crate::direct_s3_processor_route::missing_records(
+                self.s3_processor_route.as_ref().unwrap(),&pass_inputs,&report)
+                .and_then(|missing|self.settle_missing_packed(missing,changed,&report));
             writer.release().context("Direct S3 Pack/Split route pass committed; writer release not confirmed")?;
             self.review.summary(
                 (report.packed_files+report.split_files+report.already_committed_files) as u64,
@@ -1323,10 +1325,11 @@ impl Direct{
                     "held_singletons":report.held_singletons,
                     "held_other":report.held_other,
                     "raw_fallback_count":report.raw_fallback_count,
-                    "dropped_files":dropped_files,
+                    "dropped_files":dropped.as_ref().map_or(0,Vec::len),
                     "counts_basis":"direct_s3_processor_route"
                 })),
             );
+            dropped.context("uploads are complete; deleted files still have to leave the current generation")?;
             if clientdb::source_deferrals(&self.db)?{return Err(crate::upload_source::UploadSourceError::Changed.into())}
             return Ok(());
         }

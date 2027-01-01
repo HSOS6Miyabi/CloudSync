@@ -358,7 +358,7 @@ impl Device {
         self.adapter = Arc::new(reopen(&self.adapter)?);
         let (route, report, missing) = pass_and_find_missing(&self.adapter, &self.root, &self.files()?, rules)?;
         let dropped = drop_missing(&route, &report, &missing, &|| Ok(()))?;
-        Ok((report, dropped))
+        Ok((report, dropped.len()))
     }
     /// Names of these files that the current remote generation lists.
     fn listed(&self, names: &[&str]) -> Result<Vec<String>> {

@@ -832,15 +832,15 @@ pub trait DirectS3DurableCatalogAdapter: Send + Sync {
         owner: &RouteOwnerSnapshot,
         group: &PreparedPackGroup,
     ) -> Result<PackGroupCommitOutcome>;
-    /// Removes packed files from the current remote generation and returns how
-    /// many it no longer lists. Keeps every stored object.
+    /// Removes packed files from the current remote generation and returns the
+    /// logical IDs it no longer lists. Keeps every stored object.
     fn drop_pack_records(
         &self,
         _owner: &RouteOwnerSnapshot,
         _records: &[CommittedRouteRecord],
         _still_missing: &dyn Fn() -> Result<()>,
-    ) -> Result<usize> {
-        Ok(0)
+    ) -> Result<BTreeSet<String>> {
+        Ok(BTreeSet::new())
     }
     fn publish_split_file(
         &self,
@@ -1543,7 +1543,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         owner: &RouteOwnerSnapshot,
         records: &[CommittedRouteRecord],
         still_missing: &dyn Fn() -> Result<()>,
-    ) -> Result<usize> {
+    ) -> Result<BTreeSet<String>> {
         let wanted: BTreeMap<String, (u64, String)> = records
             .iter()
             .filter_map(|r| match &r.layout {
@@ -1554,7 +1554,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             })
             .collect();
         if wanted.is_empty() {
-            return Ok(0);
+            return Ok(BTreeSet::new());
         }
         self.verify_owner_snapshot(owner)?;
         let codec = self.build_pack_codec()?;
@@ -1565,9 +1565,9 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
             update.borrow().as_ref().context("catalog update already used")?.verify_current()?;
             still_missing()
         };
-        let mut dropped = 0;
+        let mut dropped = BTreeSet::new();
         let outcome = session.drop_records(&wanted, &codec, PackFaultBoundary::None, &fence, &mut |gone| {
-            dropped = gone.len();
+            dropped = gone.clone();
             let update = update.borrow_mut().take().context("catalog update already used")?;
             update.commit(|cat| {
                 cat.forget_packed(|id| gone.contains(id));
@@ -3041,16 +3041,17 @@ pub(crate) fn missing_records(
     Ok(missing)
 }
 
-/// Removes these files from the current remote generation. `still_missing` is
-/// asked again right before the head changes.
+/// Removes these files from the current remote generation and returns the names
+/// it no longer lists. `still_missing` is asked right before the head changes.
 pub(crate) fn drop_missing(
     attachment: &DirectS3RouteAttachment,
     report: &DirectS3RoutePassReport,
     records: &[CommittedRouteRecord],
     still_missing: &dyn Fn() -> Result<()>,
-) -> Result<usize> {
+) -> Result<Vec<String>> {
     let pass = report.complete.as_ref().context("files can only be dropped after a complete pass")?;
-    attachment.adapter.drop_pack_records(&pass.owner, records, still_missing)
+    let gone = attachment.adapter.drop_pack_records(&pass.owner, records, still_missing)?;
+    Ok(records.iter().filter(|r| gone.contains(&r.logical_id)).map(|r| r.relative_path.clone()).collect())
 }
 
 /// Read-only status query for a Direct workspace (works for both legacy un-enrolled

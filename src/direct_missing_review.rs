@@ -126,7 +126,7 @@ impl Direct {
         missing: Vec<CommittedRouteRecord>,
         rules_changed: bool,
         report: &DirectS3RoutePassReport,
-    ) -> Result<usize> {
+    ) -> Result<Vec<String>> {
         if rules_changed {
             // A rule edit must not turn an absent file into a deletion.
             let mut protect = self.db.db.prepare_cached("INSERT OR IGNORE INTO direct_protected_missing VALUES(?1)")?;
@@ -136,9 +136,10 @@ impl Direct {
         }
         self.db.db.execute("DELETE FROM direct_protected_missing WHERE NOT cloudsync_excluded(path) AND EXISTS(SELECT 1 FROM client_entries e WHERE e.scope=2 AND e.path=direct_protected_missing.path)", [])?;
         if missing.is_empty() || !self.delete_remote || clientdb::source_deferrals(&self.db)? {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.w.verify()?;
+        let unfinished = self.review.take_unfinished_removals();
         let mut dropped = Vec::new();
         for r in missing {
             let p = &r.relative_path;
@@ -149,7 +150,9 @@ impl Direct {
             }
             // A split file has its own head, and that format has no deletion.
             let split = matches!(r.layout, CommittedLayoutPointer::DataSplitV4 { .. });
-            let decision = if self.review.active() {
+            let decision = if !split && unfinished.contains(p) {
+                MissingChoice::Remove
+            } else if self.review.active() {
                 self.review.missing(p, &r, true, 0, if split { "protected" } else { "" }, self.delete_remote)?
             } else if split {
                 MissingChoice::Hold
@@ -163,7 +166,7 @@ impl Direct {
             }
         }
         if dropped.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let still_missing = || -> Result<()> {
             self.w.verify()?;
@@ -173,7 +176,18 @@ impl Direct {
             Ok(())
         };
         let route = self.s3_processor_route.as_ref().context("Direct S3 route detached")?;
-        crate::direct_s3_processor_route::drop_missing(route, report, &dropped, &still_missing)
+        let result = crate::direct_s3_processor_route::drop_missing(route, report, &dropped, &still_missing);
+        match &result {
+            Ok(names) if !names.is_empty() => eprintln!(
+                "Direct S3: {} deleted files left the current generation; older generations keep them: {}{}",
+                names.len(),
+                names.iter().take(10).map(String::as_str).collect::<Vec<_>>().join(", "),
+                if names.len() > 10 { ", ..." } else { "" }
+            ),
+            Ok(_) => {}
+            Err(_) => self.review.keep_unfinished_removals(dropped.into_iter().map(|r| r.relative_path).collect()),
+        }
+        result
     }
     fn restore_packed(&self, r: &CommittedRouteRecord) -> Result<()> {
         let p = &r.relative_path;
@@ -230,15 +244,15 @@ mod tests {
         d.s3_processor_route = Some(route);
 
         // Remote deletion is off.
-        assert_eq!(d.settle_missing_packed(missing.clone(), false, &report)?, 0);
+        assert!(d.settle_missing_packed(missing.clone(), false, &report)?.is_empty());
         d.delete_remote = true;
         // A rule was edited in this pass: absent, but not known to be deleted.
-        assert_eq!(d.settle_missing_packed(missing.clone(), true, &report)?, 0);
-        assert_eq!(d.settle_missing_packed(missing.clone(), false, &report)?, 0);
+        assert!(d.settle_missing_packed(missing.clone(), true, &report)?.is_empty());
+        assert!(d.settle_missing_packed(missing.clone(), false, &report)?.is_empty());
         d.db.db.execute("DELETE FROM direct_protected_missing", [])?;
         // The scan skipped a file that was busy.
         d.db.db.execute("INSERT INTO client_scan_deferred(path) VALUES('docs/busy')", [])?;
-        assert_eq!(d.settle_missing_packed(missing.clone(), false, &report)?, 0);
+        assert!(d.settle_missing_packed(missing.clone(), false, &report)?.is_empty());
         d.db.db.execute("DELETE FROM client_scan_deferred", [])?;
 
         // Restoring never replaces a file, and the restored file stays listed.
@@ -247,14 +261,26 @@ mod tests {
         fs::write(root.join("docs/c"), b"newer")?;
         assert!(d.restore_packed(&missing[0]).is_err());
         assert_eq!(fs::read(root.join("docs/c"))?, b"newer");
-        assert_eq!(d.settle_missing_packed(missing.clone(), false, &report)?, 0);
+        assert!(d.settle_missing_packed(missing.clone(), false, &report)?.is_empty());
         // A whole folder can be restored as well.
         fs::remove_dir_all(root.join("docs"))?;
         d.restore_packed(&missing[0])?;
         assert_eq!(fs::read(root.join("docs/c"))?, b"docs/c");
 
         fs::remove_file(root.join("docs/c"))?;
-        assert_eq!(d.settle_missing_packed(missing, false, &report)?, 1);
+        for name in &names[..2] {
+            fs::write(root.join(name), name)?;
+        }
+        // A failed removal is tried again and not asked about again.
+        let (_, _, stale) = pass_and_find_missing(&adapter, &root, &all[..2], &Rules::default())?;
+        let config = t.path().join("route/direct-s3-route-state/committed-catalog.json");
+        let good = fs::read(&config)?;
+        fs::write(&config, b"{}")?;
+        assert!(d.settle_missing_packed(stale.clone(), false, &report).is_err());
+        fs::write(&config, good)?;
+        assert_eq!(d.review.take_unfinished_removals(), std::collections::BTreeSet::from(["docs/c".to_owned()]));
+        assert_eq!(d.settle_missing_packed(stale, false, &report)?, ["docs/c"]);
+        assert!(d.review.take_unfinished_removals().is_empty());
         Ok(())
     }
 }

@@ -860,6 +860,9 @@ pub(crate) struct Review {
     local_retained_items: BTreeMap<String, LocalRetainedInfo>,
     restored: BTreeSet<String>,
     observed_removals: BTreeSet<String>,
+    /// Removals that were decided but could not be carried out. Kept over
+    /// failed passes, so that the user is not asked again.
+    unfinished_removals: BTreeSet<String>,
     resolved: usize,
 }
 
@@ -1102,6 +1105,13 @@ impl Review {
         );
         self.absent.targets.insert(path.to_owned(), item);
         Ok(MissingChoice::Hold)
+    }
+
+    pub(crate) fn take_unfinished_removals(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.unfinished_removals)
+    }
+    pub(crate) fn keep_unfinished_removals(&mut self, paths: BTreeSet<String>) {
+        self.unfinished_removals = paths;
     }
 
     pub(crate) fn summary(&mut self, files: u64, bytes: u64, extra: Option<&serde_json::Value>) {
