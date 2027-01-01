@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 #[path="state_journal.rs"]
 mod state_journal;
 #[path="client_transformed_range.rs"] mod transformed_range;
+pub use transformed_range::LogicalObjectObservation;
 
 /// Separate owner-provided limits for stored, final logical, and intermediate
 /// bytes. A volume snapshot is not a global disk reservation.
@@ -1562,13 +1563,13 @@ enum CompleteDownloadAttemptError{
     Terminal(anyhow::Error),
 }
 struct CompleteDownloadReader<'a,R>{
-    input:R,cap:Option<u64>,total:u64,sha1:protocol_digest::Sha1,
+    input:R,cap:Option<u64>,total:u64,sha1:protocol_digest::Sha1,blake:blake3::Hasher,
     progress:Option<&'a TransferProgress>,display:Option<u64>,last:Instant,eof:bool,failed:bool,
 }
 impl<'a,R> CompleteDownloadReader<'a,R>{
     fn new(input:R,cap:Option<u64>,progress:Option<&'a TransferProgress>,display:Option<u64>)->Self{
         if let (Some(cb),Some(total))=(progress,display){cb(0,total);}
-        Self{input,cap,total:0,sha1:protocol_digest::Sha1::new(),progress,display,last:Instant::now(),eof:false,failed:false}
+        Self{input,cap,total:0,sha1:protocol_digest::Sha1::new(),blake:blake3::Hasher::new(),progress,display,last:Instant::now(),eof:false,failed:false}
     }
     fn should_retry(&self)->bool{self.failed||self.eof&&self.cap.is_some_and(|n|n!=self.total)}
 }
@@ -1581,7 +1582,7 @@ impl<R:Read> Read for CompleteDownloadReader<'_,R>{
             Ok(n)=>{
                 let Some(next)=self.total.checked_add(n as u64) else{self.failed=true;return Err(std::io::Error::other("download extent overflow"))};
                 if self.cap.is_some_and(|max|next>max){self.failed=true;return Err(std::io::Error::other("download exceeds complete response extent"))}
-                self.sha1.update(&b[..n]);self.total=next;
+                self.sha1.update(&b[..n]);self.blake.update(&b[..n]);self.total=next;
                 if let (Some(cb),Some(total))=(self.progress,self.display){
                     if self.total>=total||self.last.elapsed()>=Duration::from_millis(250){cb(self.total.min(total),total);self.last=Instant::now();}
                 }

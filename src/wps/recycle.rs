@@ -639,9 +639,10 @@ pub fn restore_original_once(
 
     let (byte_readback, folder_children) = if is_file {
         if options.verify_bytes {
-            let stage = tempfile::tempdir().context("create post-flight readback staging dir")?;
-            let dl = client.download_to(target.group_id, target.file_id, stage.path())?;
-            // Reuse the received stream identity from the SDK without reopening the file by path.
+            let dl = client.observe_logical(target.group_id, target.file_id)?;
+            ensure!(dl.group_id==target.group_id&&dl.file_id==target.file_id&&dl.version==meta.version,
+                "WPS restore post-flight content revision changed; intent journal retained");
+            // Verify the exact logical stream without writing a readback file.
             let got_sha1 = dl.sha1;
             if i64::try_from(dl.size).ok() != Some(target.size)
                 || target

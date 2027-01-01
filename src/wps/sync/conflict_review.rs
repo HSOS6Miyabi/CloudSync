@@ -52,8 +52,10 @@ impl WpsSync {
             {
                 let download =
                     self.client
-                        .download_to_for_path(re.group_id, re.id, path, &self.w.work)?;
-                Self::verify_listed_download(path, re, &download)?;
+                        .observe_logical_for_path(re.group_id, re.id, path)?;
+                ensure!(download.group_id==re.group_id&&download.file_id==re.id&&download.version==re.fver,
+                    "WPS conflict review observation revision changed");
+                Self::verify_listed_payload(path,re,download.stored_size,&download.stored_sha1)?;
                 self.ensure_local_unchanged(path, Some(le))?;
                 if download.hash == le.hash && download.size == le.size {
                     let mut pending = false;

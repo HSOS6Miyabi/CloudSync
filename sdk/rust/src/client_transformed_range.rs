@@ -1,108 +1,105 @@
-//! WPS transformed random reads. A non-seekable compressed stream is decoded
-//! from its beginning, but no stored, intermediate, decoded or plaintext cache
-//! file is created. Retain only the requested <=4 MiB private window.
+//! WPS logical observation and transformed random reads. Reuses the same
+//! complete-response reader/codec as full materialization, but emits only a
+//! <=4MiB private logical window (or zero bytes for metadata/digest queries).
+//! No stored, intermediate, decoded, or plaintext cache file is created.
 use super::*;
-use crate::transform::{LogicalRangeSink, RcloneCrypt, SelfDescribingKind};
+use crate::transform::LogicalRangeSink;
 use std::io;
 
-struct WireRangeDigest<R>{
-    input:R,expected:u64,total:u64,hash:blake3::Hasher,sha:protocol_digest::Sha1,
-    prefix:[u8;32],prefix_len:usize,read_error:bool,short_eof:bool,overflow:bool,
+/// Observed, revision-bracketed logical/stored content; no File or path is
+/// retained. This is not mutation authority or proof of an immutable object.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct LogicalObjectObservation{
+    pub group_id:i64,pub file_id:i64,pub version:i64,
+    pub size:u64,pub hash:String,pub sha1:String,
+    pub stored_size:u64,pub stored_sha1:String,pub stored_hash:String,
+    pub codec:&'static str,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct WireRangeReceipt{hash:blake3::Hash,sha1:String,kind:SelfDescribingKind}
-impl<R:Read> WireRangeDigest<R>{
-    fn new(input:R,expected:u64)->Self{Self{input,expected,total:0,hash:blake3::Hasher::new(),sha:protocol_digest::Sha1::new(),
-        prefix:[0;32],prefix_len:0,read_error:false,short_eof:false,overflow:false}}
-    fn finish(mut self)->Result<WireRangeReceipt>{
-        ensure!(self.total==self.expected&&!self.overflow,"WPS transformed stored extent differs");
-        let mut extra=[0u8;1];ensure!(self.read(&mut extra)?==0,"WPS transformed stored extent has trailing bytes");
-        ensure!(!self.read_error&&!self.short_eof&&!self.overflow,"WPS transformed stored extent unavailable");
-        Ok(WireRangeReceipt{hash:self.hash.finalize(),sha1:hex(&self.sha.finalize()),
-            kind:crate::transform::probe_self_describing_header(&self.prefix[..self.prefix_len])})
+struct WireReceipt{size:u64,hash:blake3::Hash,sha1:String}
+fn wire_receipt<R:Read>(reader:CompleteDownloadReader<'_,R>,declared:Option<u64>)->std::result::Result<WireReceipt,CompleteDownloadAttemptError>{
+    if !reader.eof||reader.failed||declared.is_some_and(|n|n!=reader.total){
+        return Err(CompleteDownloadAttemptError::Retry(anyhow!("WPS transformed response EOF or extent differs")));
     }
-}
-impl<R:Read> Read for WireRangeDigest<R>{
-    fn read(&mut self,out:&mut[u8])->io::Result<usize>{
-        if out.is_empty(){return Ok(0);}
-        if self.read_error||self.overflow{return Err(io::Error::other("WPS transformed stored reader already failed"));}
-        let cap=(self.expected-self.total).saturating_add(1).min(out.len() as u64) as usize;
-        let n=match self.input.read(&mut out[..cap]){Ok(n)=>n,Err(e)=>{self.read_error=true;return Err(e)}};
-        if n==0{if self.total!=self.expected{self.short_eof=true;}return Ok(0);}
-        if n as u64>self.expected-self.total{self.overflow=true;return Err(io::Error::new(io::ErrorKind::InvalidData,"WPS transformed stored extent overflow"));}
-        let keep=(self.prefix.len()-self.prefix_len).min(n);
-        self.prefix[self.prefix_len..self.prefix_len+keep].copy_from_slice(&out[..keep]);self.prefix_len+=keep;
-        self.hash.update(&out[..n]);self.sha.update(&out[..n]);self.total+=n as u64;
-        Ok(n)
-    }
-}
-fn wire_budget(stored:u64,expected_logical:Option<u64>)->BoundedDecodeBudget{
-    BoundedDecodeBudget{max_cipher_bytes:stored,max_decoded_bytes:expected_logical.unwrap_or(u64::MAX-stored),
-        max_intermediate_bytes:stored,max_peak_bytes:u64::MAX,max_zstd_window_log:27}
+    Ok(WireReceipt{size:reader.total,hash:reader.blake.finalize(),sha1:hex(&reader.sha1.finalize())})
 }
 fn check_revision(file:&WpsFile,group:i64,id:i64)->Result<u64>{
     ensure!(file.groupid==group&&file.id==id&&!file.deleted&&file.ftype.eq_ignore_ascii_case("file")&&file.fver>0,
-        "WPS transformed range has no exact current file revision");
-    u64::try_from(file.fsize).context("WPS transformed range has invalid stored length")
+        "WPS logical observation has no exact current file revision");
+    u64::try_from(file.fsize).context("WPS logical observation has invalid stored length")
 }
 fn terminal(e:anyhow::Error)->CompleteDownloadAttemptError{CompleteDownloadAttemptError::Terminal(e)}
-fn decode_failure<R>(reader:&WireRangeDigest<R>,e:anyhow::Error)->CompleteDownloadAttemptError{
-    if reader.read_error||reader.short_eof{CompleteDownloadAttemptError::Retry(e)}else{terminal(e)}
+fn decode_failure<R:Read>(reader:&CompleteDownloadReader<'_,R>,e:anyhow::Error)->CompleteDownloadAttemptError{
+    if reader.should_retry(){CompleteDownloadAttemptError::Retry(e)}else{terminal(e)}
 }
 impl WpsClient{
+    /// Observe the actual logical bytes and stored protocol digest without
+    /// creating a file. Retains legacy pathless transform selection rules.
+    pub fn observe_logical(&self,group:i64,id:i64)->Result<LogicalObjectObservation>{
+        self.observe_logical_inner(group,id,None)
+    }
+    /// Per-path equivalent; preserves the existing auto/legacy codec rules.
+    pub fn observe_logical_for_path(&self,group:i64,id:i64,path:&str)->Result<LogicalObjectObservation>{
+        self.observe_logical_inner(group,id,Some(path))
+    }
+    fn observe_logical_inner(&self,group:i64,id:i64,path:Option<&str>)->Result<LogicalObjectObservation>{
+        let (legacy,policy)=self.snapshot_transforms();
+        let transform=select_path_transform(legacy.as_ref(),policy.as_ref(),path)?;
+        self.read_logical_observed(group,id,path,0,0,None,transform,policy.as_ref()).map(|(_,receipt)|receipt)
+    }
     pub(super) fn read_transformed_range_verified(&self,group:i64,id:i64,path:Option<&str>,offset:u64,len:usize,
         expected_size:Option<u64>,legacy:&TransformV2,policy:Option<&TransformPolicyV2>)->Result<Vec<u8>>{
-        ensure!(!self.seed_only_ephemeral,"saved-seed transformed range is not authorized");
-        let end=offset.checked_add(len as u64).context("WPS transformed logical range overflow")?;
+        self.read_logical_observed(group,id,path,offset,len,expected_size,Some(legacy),policy).map(|(window,_)|window)
+    }
+    fn read_logical_observed(&self,group:i64,id:i64,path:Option<&str>,offset:u64,len:usize,expected_size:Option<u64>,
+        legacy:Option<&TransformV2>,policy:Option<&TransformPolicyV2>)->Result<(Vec<u8>,LogicalObjectObservation)>{
+        ensure!(!self.seed_only_ephemeral,"saved-seed logical observation is not authorized");
+        let end=offset.checked_add(len as u64).context("WPS logical range overflow")?;
         ensure!(len<=4*1024*1024,"WPS transformed range exceeds bounded window");
         let version=self.metadata(id)?;
-        let stored=check_revision(&version,group,id)?;
-        // Historical API accepts either the stored or logical expected extent.
-        // When it denotes the logical size, make it a hard output bound.
-        let logical_limit=expected_size.filter(|n|*n!=stored);
-        let budget=wire_budget(stored,logical_limit);
-        let eff=TransformEffectiveV2{encrypt:legacy.config().encrypt,compress:legacy.config().compress};
-        let key=if policy.is_none()&&eff.encrypt{Some(RcloneCrypt::new(&legacy.config().crypt_password,legacy.config().crypt_password2.as_deref())?)}else{None};
-        let (private_window,receipt)=self.download_complete_with_consumer(group,id,None,None,|response,advertised,_|{
-            if advertised.is_some_and(|n|n!=stored){return Err(terminal(anyhow!("WPS transformed response extent differs from revision")));}
-            let mut wire=WireRangeDigest::new(response,stored);
+        let metadata_size=check_revision(&version,group,id)?;
+        // WPS .pof exports may have a wire size/checksum different from the
+        // original object metadata. Preserve this existing distinction, but
+        // require independently verified actual export bytes, not weak stat.
+        let converted=path.unwrap_or(&version.fname).to_ascii_lowercase().ends_with(".pof");
+        let regular_stored=(!converted).then_some(metadata_size);
+        let logical_limit=expected_size.filter(|n|regular_stored.is_some_and(|stored|*n!=stored));
+        let (window,logical,codec,receipt)=self.download_complete_with_consumer(group,id,None,None,|response,advertised,_|{
+            if regular_stored.zip(advertised).is_some_and(|(stored,n)|stored!=n){return Err(terminal(anyhow!("WPS transformed response extent differs from revision")));}
+            let declared=regular_stored.or(advertised);
+            let mut wire=CompleteDownloadReader::new(response,declared,None,None);
             let mut window=Vec::new();window.try_reserve_exact(len).map_err(|e|terminal(e.into()))?;
             let mut sink=LogicalRangeSink::new(&mut window,offset,len as u64).map_err(terminal)?
-                .with_max_total(logical_limit.unwrap_or(u64::MAX-stored));
-            let decoded=match policy{
-                Some(p)=>p.decode_auto_reader_bounded(path,None,&mut wire,stored,&mut sink,budget),
-                None=>crate::transform::decode_self_describing_reader_bounded(&mut wire,stored,&mut sink,key.as_ref(),Some(eff),budget),
-            };
-            let (logical,codec)=decoded.map_err(|e|decode_failure(&wire,e))?;
-            let logical_receipt=sink.finish(logical).map_err(terminal)?;drop(sink);
-            ensure_range_receipt(logical,logical_receipt.selected,window.len(),end,len,expected_size,stored).map_err(terminal)?;
-            let receipt=wire.finish().map_err(terminal)?;
-            // Without an auto-policy, legacy unframed operations historically
-            // require their selected transform; self-describing envelopes may
-            // override that hint, but plain malformed/wrong codec must not pass.
-            if policy.is_none()&&matches!(receipt.kind,SelfDescribingKind::Plain)&&codec!=eff.codec_tag(){
-                return Err(terminal(anyhow!("WPS transformed legacy codec differs")));
-            }
-            Ok((window,receipt))
+                .with_max_total(logical_limit.unwrap_or(u64::MAX)).with_sha1();
+            // Sole policy/legacy/header decoder used by normal full download,
+            // private range and digest-only observation, including chunked
+            // unknown-length converted exports. No per-range transform files.
+            let (total,codec)=decode_complete_download(&mut wire,declared,&mut sink,path,None,legacy,policy)
+                .map_err(|e|decode_failure(&wire,e))?;
+            let logical=sink.finish(total).map_err(terminal)?;drop(sink);
+            let receipt=wire_receipt(wire,declared)?;
+            ensure_range_receipt(total,logical.selected,window.len(),end,len,expected_size,receipt.size).map_err(terminal)?;
+            Ok((window,logical,codec,receipt))
         })?;
-        ensure!(self.metadata(id)?==version,"WPS transformed range revision changed");
-        let has_sha=version.fsha.len()==40&&version.fsha.bytes().all(|b|b.is_ascii_hexdigit());
+        ensure!(self.metadata(id)?==version,"WPS logical observation revision changed");
+        let has_sha=!converted&&version.fsha.len()==40&&version.fsha.bytes().all(|b|b.is_ascii_hexdigit());
         if has_sha{
-            ensure!(receipt.sha1.eq_ignore_ascii_case(&version.fsha),"WPS transformed range stored SHA-1 differs");
+            ensure!(receipt.sha1.eq_ignore_ascii_case(&version.fsha),"WPS logical observation stored SHA-1 differs");
         }else{
-            // A weak metadata tuple alone does not prove current wire bytes.
-            // Independently stream the whole object into a digest-only sink;
-            // no second decode, body buffer or file is needed.
+            // Missing provider digest or converted export: weak stat alone
+            // never proves bytes. Replay the actual extent into digest-only
+            // sink; no second decode, body buffer or file is needed.
             let replay=self.download_complete_with_consumer(group,id,None,None,|response,advertised,_|{
-                if advertised.is_some_and(|n|n!=stored){return Err(terminal(anyhow!("WPS transformed replay extent differs")));}
-                let mut wire=WireRangeDigest::new(response,stored);
+                if advertised.is_some_and(|n|n!=receipt.size){return Err(terminal(anyhow!("WPS logical observation replay extent differs")));}
+                let mut wire=CompleteDownloadReader::new(response,Some(receipt.size),None,None);
                 if let Err(e)=io::copy(&mut wire,&mut io::sink()){return Err(decode_failure(&wire,e.into()));}
-                if wire.short_eof{return Err(CompleteDownloadAttemptError::Retry(anyhow!("WPS transformed replay ended early")));}
-                wire.finish().map_err(terminal)
+                wire_receipt(wire,Some(receipt.size))
             })?;
-            ensure!(replay.hash==receipt.hash&&replay.sha1==receipt.sha1&&self.metadata(id)?==version,"WPS transformed range wire revision changed");
+            ensure!(replay==receipt&&self.metadata(id)?==version,"WPS logical observation wire revision changed");
         }
-        Ok(private_window)
+        Ok((window,LogicalObjectObservation{group_id:group,file_id:id,version:version.fver,
+            size:logical.total,hash:logical.digest.to_hex().to_string(),sha1:hex(&logical.sha1.context("logical SHA-1 unavailable")?),
+            stored_size:receipt.size,stored_sha1:receipt.sha1,stored_hash:receipt.hash.to_hex().to_string(),codec}))
     }
 }
 fn ensure_range_receipt(logical:u64,selected:u64,actual:usize,end:u64,len:usize,expected:Option<u64>,stored:u64)->Result<()>{
@@ -114,12 +111,12 @@ fn ensure_range_receipt(logical:u64,selected:u64,actual:usize,end:u64,len:usize,
 mod tests{
     use super::*;
     #[test]
-    fn transformed_wire_digest_rejects_short_and_trailing_and_keeps_only_header()->Result<()>{
-        let full=vec![0x27;4096];let mut reader=WireRangeDigest::new(io::Cursor::new(&full),4096);
-        io::copy(&mut reader,&mut io::sink())?;let r=reader.finish()?;assert_eq!(r.hash,blake3::hash(&full));
-        let mut short=WireRangeDigest::new(io::Cursor::new(&full[..4095]),4096);io::copy(&mut short,&mut io::sink())?;
-        assert!(short.short_eof&&short.finish().is_err());
-        let mut extra=WireRangeDigest::new(io::Cursor::new(&full),4095);assert!(io::copy(&mut extra,&mut io::sink()).is_err());
-        assert!(extra.finish().is_err());Ok(())
+    fn transformed_wire_digest_rejects_short_and_trailing_and_keeps_no_file()->Result<()>{
+        let full=vec![0x27;4096];let mut reader=CompleteDownloadReader::new(io::Cursor::new(&full),Some(4096),None,None);
+        io::copy(&mut reader,&mut io::sink())?;let r=wire_receipt(reader,Some(4096)).ok().unwrap();assert_eq!(r.hash,blake3::hash(&full));
+        let mut short=CompleteDownloadReader::new(io::Cursor::new(&full[..4095]),Some(4096),None,None);io::copy(&mut short,&mut io::sink())?;
+        assert!(wire_receipt(short,Some(4096)).is_err());
+        let mut extra=CompleteDownloadReader::new(io::Cursor::new(&full),Some(4095),None,None);assert!(io::copy(&mut extra,&mut io::sink()).is_err());
+        assert!(wire_receipt(extra,Some(4095)).is_err());Ok(())
     }
 }

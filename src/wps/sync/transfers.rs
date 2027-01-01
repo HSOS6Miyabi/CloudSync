@@ -571,8 +571,10 @@ impl WpsSync {
                 ensure!(!metadata_only_upload_revision(&self.db,&upload_revision.id)?,"WPS upload checksum missing; metadata-only revision remains pending for reconciliation");
                 let dl = self
                     .client
-                    .download_to_for_path(group_id, uploaded.id, &path, &self.w.work)
+                    .observe_logical_for_path(group_id, uploaded.id, &path)
                     .context("ordinary alternate upload readback failed; preserve pending revision")?;
+                ensure!(dl.group_id==group_id&&dl.file_id==uploaded.id&&dl.version==uploaded.fver,
+                    "ordinary alternate upload readback revision changed; preserve pending revision");
                 ensure!(
                     dl.size == actual_size && dl.hash == actual_hash,
                     "ordinary alternate upload readback differs; preserve pending revision"

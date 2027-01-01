@@ -222,8 +222,9 @@ impl WpsMountOps for SdkOps {
                 return Ok(*size);
             }
         }
-        let work = tempfile::tempdir().context("create WPS decode work directory")?;
-        let decoded = match self.client.download_to_for_path(group_id, file.id, rel_path, work.path()) {
+        // Size inspection needs a verified logical extent, not a plaintext
+        // file. Use the same no-spool decoder as transformed range requests.
+        let decoded = match self.client.observe_logical_for_path(group_id, file.id, rel_path) {
             Ok(d) => d,
             Err(err) => {
                 if let Some(kind) = crate::storage_transforms::classify_decrypt_failure(&err) {
@@ -232,6 +233,8 @@ impl WpsMountOps for SdkOps {
                 return Err(err).with_context(|| format!("decode WPS file {} for its logical size", file.fname));
             }
         };
+        ensure!(decoded.group_id==group_id&&decoded.file_id==file.id&&decoded.version==file.fver,
+            "WPS logical size observation revision changed");
         if let Ok(mut cache) = self.logical_sizes.lock() {
             cache.insert(key, decoded.size);
         }

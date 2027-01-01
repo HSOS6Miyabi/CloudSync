@@ -943,8 +943,10 @@ impl WpsSync {
             }
             let dl = self
                 .client
-                .download_to_for_path(node.group_id, node.id, path, &self.w.work)
+                .observe_logical_for_path(node.group_id, node.id, path)
                 .context("WPS flexible pending upload readback failed")?;
+            ensure!(dl.group_id==node.group_id&&dl.file_id==node.id&&dl.version==node.fver,
+                "WPS flexible pending upload readback revision changed");
             if let Ok(archive_path) = self.upload_archive_path(revision) {
                 if archive_path.is_file() {
                     let file = crate::managed_local_security::private_archive_io(&archive_path)?;

@@ -34,6 +34,7 @@ fn owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision(){
     let wire=transform.encode_bytes(&plain).unwrap();
     assert!(wire.len()>128*1024*1024&&wire.len()<plain.len(),"actual large transform wire {}/{}",wire.len(),plain.len());
     let name="range-512mib.bin";let path="Root/range-512mib.bin";
+    let stored_hash=blake3::hash(&wire).to_hex().to_string();let stored_sha=sha1_hex(&wire);
     let file=h.server.fixture_add_file(ROOT_ID,name,&wire);let stored_len=wire.len() as u64;drop(wire);
     let client=WpsClient::from_owned_large_transformed_fixture(&h.server.fixture_listener,&config).unwrap();
     let before:std::collections::BTreeSet<_>=fs::read_dir(&scratch).unwrap().map(|e|e.unwrap().file_name()).collect();
@@ -51,6 +52,26 @@ fn owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision(){
     let started=h.server.blob_downloads().len();let at2=341*1024*1024+17;let len2=8193;
     let actual=client.read_range_observed_for_path(GROUP_ID,file,path,at2 as u64,len2,Some(stored_len),|_|{}).unwrap();
     assert_eq!(actual,&plain[at2..at2+len2]);assert_eq!(h.server.blob_downloads().len(),started+2,"weak revision must independently replay raw wire");
+    let started=h.server.blob_downloads().len();
+    let obs=client.observe_logical_for_path(GROUP_ID,file,path).unwrap();
+    assert_eq!(obs.size,plain.len() as u64);assert_eq!(obs.hash,blake3::hash(&plain).to_hex().to_string());
+    assert_eq!(obs.sha1,sha1_hex(&plain));assert_eq!(obs.stored_size,stored_len);
+    assert_eq!(obs.stored_hash,stored_hash);assert_eq!(obs.stored_sha1,stored_sha);
+    assert_eq!(h.server.blob_downloads().len(),started+2,"digest-only weak observation must replay without data stage");
+    // A converted export deliberately relies on its actual response framing,
+    // not original listing size; chunked length is independently observed.
+    let converted_plain=b"converted typed export payload ".repeat(4096);
+    let converted_wire=transform.encode_bytes(&converted_plain).unwrap();
+    let converted=h.server.fixture_add_file(ROOT_ID,"converted.pof",&converted_wire);
+    state_lock(&h.server.state).chunked_blob_fixture=Some((converted,false));
+    let started=h.server.blob_downloads().len();
+    let exported=client.observe_logical_for_path(GROUP_ID,converted,"Root/converted.pof").unwrap();
+    assert_eq!(exported.hash,blake3::hash(&converted_plain).to_hex().to_string());
+    assert_eq!(exported.size,converted_plain.len() as u64);assert_eq!(exported.stored_size,converted_wire.len() as u64);
+    assert_eq!(h.server.blob_downloads().len(),started+2,"converted export requires independent actual wire replay");
+    state_lock(&h.server.state).chunked_blob_fixture=Some((converted,true));
+    assert!(client.observe_logical_for_path(GROUP_ID,converted,"Root/converted.pof").is_err(),"short converted stream accepted");
+    state_lock(&h.server.state).chunked_blob_fixture=None;
     let mut wrong=config.clone();wrong.options.insert("transform_crypt_password".into(),"synthetic-wrong-range-key".into());
     let wrong=WpsClient::from_owned_large_transformed_fixture(&h.server.fixture_listener,&wrong).unwrap();
     assert!(wrong.read_range_observed_for_path(GROUP_ID,file,path,17,100,Some(stored_len),|_|{}).is_err(),"wrong key returned logical bytes");
@@ -67,5 +88,5 @@ fn owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision(){
     let after:std::collections::BTreeSet<_>=fs::read_dir(&scratch).unwrap().map(|e|e.unwrap().file_name()).collect();
     assert_eq!(before,after,"transformed range left private temp objects");
     assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
-    eprintln!("actual transformed 512MiB two private slices exact, one strong/two weak wire GETs, wrong key held, temp creates=0; wire={stored_len}");
+    eprintln!("actual transformed 512MiB two private slices and digest-only observation exact, one strong/two weak wire GETs, chunked export verified/short held, wrong key held, temp creates=0; wire={stored_len}");
 }

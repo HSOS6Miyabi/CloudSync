@@ -5351,7 +5351,7 @@ impl WpsSync {
     }
 
     /// A missing provider checksum is not a successful receipt. Fetch through
-    /// the authorized ordinary SDK download into private staging, compare full
+    /// the authorized ordinary SDK logical observation without staging, compare full
     /// logical bytes, and reobserve the exact same remote file/version before
     /// the local journal can confirm. This is evidence of observed content,
     /// NOT proof of CAS/ownership; external writers remain uncoordinated.
@@ -5364,7 +5364,9 @@ impl WpsSync {
         }
         // Full verification is needed only without the normal provider
         // checksum; avoid doubling every ordinary upload's network transfer.
-        let downloaded=self.client.download_to_for_path(group,file.id,path,&self.w.work)?;
+        let downloaded=self.client.observe_logical_for_path(group,file.id,path)?;
+        ensure!(downloaded.group_id==group&&downloaded.file_id==file.id&&downloaded.version==file.fver,
+            "unconfirmed upload observation revision changed");
         ensure!(downloaded.hash==logical_hash&&downloaded.size==logical_size&&downloaded.stored_size==stored_size,"unconfirmed upload content differs");
         if sha_valid(stored_sha1){ensure!(downloaded.stored_sha1.eq_ignore_ascii_case(stored_sha1),"unconfirmed stored upload checksum differs");}
         let candidates=self.client.list_children(group,parent)?;
@@ -5846,15 +5848,18 @@ impl WpsSync {
     // Both ordinary restores and conflicts must verify the stored bytes before
     // moving a local edit or adopting the remote revision as already identical.
     fn verify_listed_download(path: &str, node: &RemoteNode, download: &wps365_sdk::Download) -> Result<()> {
+        Self::verify_listed_payload(path,node,download.stored_size,&download.stored_sha1)
+    }
+    fn verify_listed_payload(path:&str,node:&RemoteNode,stored_size:u64,stored_sha1:&str)->Result<()>{
         // WPS listing size/sha1 describe the real bytes for regular files.
         // Converted `.pof` exports may legitimately differ, so they keep only
         // the streamed download's own BLAKE3/size verification below.
         if Self::placeholder_eligible(path) {
             // Remote listing size/sha1 describe the stored object; download.size
             // and download.sha1 describe the decoded plaintext.
-            ensure!(download.stored_size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, download.stored_size);
+            ensure!(stored_size == node.size, "downloaded file size mismatch for {path}: expected {}, got {}", node.size, stored_size);
             if !node.fsha.is_empty() {
-                ensure!(download.stored_sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
+                ensure!(stored_sha1.eq_ignore_ascii_case(&node.fsha), "downloaded file sha1 mismatch for {path}");
             }
         }
         Ok(())
