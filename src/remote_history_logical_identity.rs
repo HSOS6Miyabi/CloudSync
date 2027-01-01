@@ -137,11 +137,17 @@ pub(crate) fn require_ordinary_version(tx:&Connection,scope:[u8;32],owner:[u8;32
  Ok(value)
 }
 pub(crate) fn require_settled_replace(conn:&Connection,scope:[u8;32],owner:[u8;32],logical_id:[u8;32],sequence:u64,terminal:[u8;32])->Result<(LogicalIdentity,LogicalIdentity)>{
+ require_settled_publication(conn,scope,owner,logical_id,sequence,terminal,IdentityAction::Replace,IdentityState::Live)
+}
+pub(crate) fn require_settled_reactivation(conn:&Connection,scope:[u8;32],owner:[u8;32],logical_id:[u8;32],sequence:u64,terminal:[u8;32])->Result<(LogicalIdentity,LogicalIdentity)>{
+ require_settled_publication(conn,scope,owner,logical_id,sequence,terminal,IdentityAction::Reactivate,IdentityState::Recycled)
+}
+fn require_settled_publication(conn:&Connection,scope:[u8;32],owner:[u8;32],logical_id:[u8;32],sequence:u64,terminal:[u8;32],action:IdentityAction,prior_state:IdentityState)->Result<(LogicalIdentity,LogicalIdentity)>{
  valid_scope(scope,owner)?;
  let(raw,b3):(Vec<u8>,String)=conn.query_row("SELECT raw,b3 FROM remote_history_logical_receipt WHERE scope=?1 AND owner=?2 AND logical_id=?3 AND sequence=?4",params![hex::encode(scope),hex::encode(owner),hex::encode(logical_id),i64::try_from(sequence)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
  let receipt:IdentityReceipt=decode(&raw,&b3)?;
  let prior=receipt.prior.context("replacement predecessor absent")?;let next=receipt.next;
- ensure!(receipt.action==IdentityAction::Replace&&receipt.terminal==terminal&&prior.scope==scope&&next.scope==scope&&prior.owner==owner&&next.owner==owner&&prior.logical_id==logical_id&&next.logical_id==logical_id&&prior.sequence.checked_add(1)==Some(sequence)&&next.sequence==sequence&&prior.state==IdentityState::Live&&next.state==IdentityState::Live,"replacement receipt binding differs");
+ ensure!(receipt.action==action&&receipt.terminal==terminal&&prior.scope==scope&&next.scope==scope&&prior.owner==owner&&next.owner==owner&&prior.logical_id==logical_id&&next.logical_id==logical_id&&prior.sequence.checked_add(1)==Some(sequence)&&next.sequence==sequence&&prior.state==prior_state&&next.state==IdentityState::Live,"replacement receipt binding differs");
  let row=conn.query_row("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND logical_id=?2",params![hex::encode(scope),hex::encode(logical_id)],read_row_sql)?;
  ensure!(read_row(row,scope,owner)?==next,"replacement no longer current");Ok((prior,next))
 }

@@ -52,6 +52,11 @@ pub(super) fn ensure_group_schema(conn:&mut Connection)->Result<()>{
  CREATE UNIQUE INDEX remote_history_reactivation_target ON remote_history_reactivation(scope,target_guard) WHERE phase<2;
  CREATE TABLE remote_history_reactivation_result(scope TEXT NOT NULL,op TEXT NOT NULL,raw BLOB NOT NULL,b3 TEXT NOT NULL,proof TEXT NOT NULL,PRIMARY KEY(scope,op)) WITHOUT ROWID;
  CREATE TABLE remote_history_reactivation_member(scope TEXT NOT NULL,op TEXT NOT NULL,ordinal INTEGER NOT NULL,state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 2),receipt BLOB,receipt_b3 TEXT,PRIMARY KEY(scope,op,ordinal),CHECK((receipt IS NULL)=(receipt_b3 IS NULL)),CHECK((state=2)=(receipt IS NOT NULL))) WITHOUT ROWID;")?;Ok(())
+ })?;
+ cloudsync_workspace_state::ensure_schema(conn,"remote_history_reactivation_projection",1,|tx|{
+ tx.execute_batch("CREATE TABLE remote_history_reactivation_projection(scope TEXT NOT NULL,owner TEXT NOT NULL,op TEXT NOT NULL,path_guard TEXT NOT NULL,logical_id TEXT NOT NULL,sequence INTEGER NOT NULL,terminal TEXT NOT NULL,projected TEXT,PRIMARY KEY(scope,op)) WITHOUT ROWID;
+ CREATE UNIQUE INDEX remote_history_reactivation_projection_pending ON remote_history_reactivation_projection(scope,path_guard) WHERE projected IS NULL;
+ CREATE INDEX remote_history_reactivation_terminal ON remote_history_reactivation(scope,phase);")?;Ok(())
  })
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -542,7 +547,8 @@ impl HistoryJournal{
   use crate::remote_history_logical_identity as ids;
   let prior=logical_group_version(&tx,self.scope,self.owner,group,ids::IdentityState::Recycled)?;
   ensure!(matches!(&prior.member.stored,ids::StoredMember::Ordinary{stored_relative,..} if stored_relative==&publication.stored_relative)&&prior.member.logical_relative==current.relative,"reactivation actual publication destination differs from durable ordinary locator");
-  ids::settle(&tx,&prior,ids::IdentityAction::Reactivate,Some(publication.membership()?),exact_publication_proof)?;
+  let next=ids::settle(&tx,&prior,ids::IdentityAction::Reactivate,Some(publication.membership()?),exact_publication_proof)?;
+  tx.execute("INSERT INTO remote_history_reactivation_projection(scope,owner,op,path_guard,logical_id,sequence,terminal) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![scope,hex(self.owner),plan.group_op,current.relative.to_lowercase(),hex(next.logical_id),next.sequence,hex(exact_publication_proof)])?;
   tx.execute("DELETE FROM remote_history_recent_lookup WHERE scope=?1 AND op=?2",params![scope,plan.group_op])?;tx.commit()?;Ok(())
  }
 }
@@ -668,5 +674,54 @@ impl HistoryJournal{
   let(raw,b3,binding):(Vec<u8>,String,String)=self.conn.query_row("SELECT source_raw,source_b3,source_proof FROM remote_history_reactivation WHERE scope=?1 AND owner=?2 AND op=?3",params![hex(self.scope),hex(self.owner),op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
   let source:flow::ReplacementSourcePlan=decode(&raw,&b3)?;
   ensure!(hex(reactivation_source_binding(&source)?)==binding,"reactivation source receipt drift");Ok(source)
+ }
+}
+
+/// Projection-only evidence. Neither this ticket nor its acknowledgement
+/// permits replay of a provider/native operation.
+pub(crate) struct ConfirmedReactivationProjection{scope:[u8;32],owner:[u8;32],op:String,prior:crate::remote_history_logical_identity::LogicalIdentity,current:crate::remote_history_logical_identity::LogicalIdentity,publication:flow::VerifiedReplacement,source:flow::ReplacementSourcePlan}
+impl ConfirmedReactivationProjection{
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn prior(&self)->&crate::remote_history_logical_identity::LogicalIdentity{&self.prior}
+ pub(crate) fn current(&self)->&crate::remote_history_logical_identity::LogicalIdentity{&self.current}
+ pub(crate) fn publication(&self)->&flow::VerifiedReplacement{&self.publication}
+ pub(crate) fn source(&self)->&flow::ReplacementSourcePlan{&self.source}
+}
+pub(super) fn require_no_pending_reactivation_projection(conn:&Connection,scope:[u8;32],owner:[u8;32],relative:&str)->Result<()>{
+ let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_reactivation_projection WHERE scope=?1 AND path_guard=?2 AND (owner<>?3 OR projected IS NULL)) OR EXISTS(SELECT 1 FROM remote_history_reactivation a JOIN remote_history_group_path g ON g.scope=a.scope AND g.op=a.op LEFT JOIN remote_history_reactivation_projection p ON p.scope=a.scope AND p.op=a.op WHERE a.scope=?1 AND g.path_guard=?2 AND a.phase=2 AND p.op IS NULL)",params![hex(scope),relative.to_lowercase(),hex(owner)],|r|r.get(0))?;
+ ensure!(!pending,"reactivation index projection unresolved; HOLD");Ok(())
+}
+impl HistoryJournal{
+ pub(crate) fn pending_reactivation_projection_paths(&self,limit:usize)->Result<Vec<String>>{
+  ensure!((1..=256).contains(&limit),"reactivation projection query limit");
+  let mut stmt=self.conn.prepare("SELECT p.path_guard,p.owner,p.op,p.terminal,a.raw,a.b3,a.phase,r.proof,g.phase FROM remote_history_reactivation_projection p LEFT JOIN remote_history_reactivation a ON a.scope=p.scope AND a.owner=p.owner AND a.op=p.op LEFT JOIN remote_history_reactivation_result r ON r.scope=p.scope AND r.op=p.op LEFT JOIN remote_history_recycle_group g ON g.scope=p.scope AND g.owner=p.owner AND g.op=p.op WHERE p.scope=?1 AND p.projected IS NULL ORDER BY p.path_guard LIMIT ?2")?;
+  let rows=stmt.query_map(params![hex(self.scope),limit],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<Vec<u8>>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<i64>>(6)?,r.get::<_,Option<String>>(7)?,r.get::<_,Option<i64>>(8)?)))?;
+  let mut out=Vec::new();for row in rows{let(guard,owner,op,terminal,raw,b3,phase,proof,group_phase)=row?;
+   ensure!(owner==hex(self.owner)&&op_id(&op)&&phase==Some(2)&&group_phase==Some(4)&&proof.as_ref()==Some(&terminal)&&blake3::Hash::from_hex(&terminal).is_ok(),"reactivation projection link differs");
+   let plan:ReactivateHistoryPlan=decode(&raw.context("reactivation projection plan absent")?,&b3.context("reactivation projection digest absent")?)?;
+   ensure!(plan.group_op==op&&plan.scope==self.scope&&plan.owner==self.owner&&plan.new_current_relative.to_lowercase()==guard,"reactivation projection path differs");out.push(plan.new_current_relative);
+  }Ok(out)
+ }
+ pub(crate) fn confirmed_reactivation_projection(&self,relative:&str)->Result<Option<ConfirmedReactivationProjection>>{
+  use crate::remote_history_logical_identity as ids;
+  let row:Option<(String,String,String,u64,String,Vec<u8>,String,Vec<u8>,String,Vec<u8>,String,String)>=self.conn.query_row("SELECT p.owner,p.op,p.logical_id,p.sequence,p.terminal,a.raw,a.b3,a.source_raw,a.source_b3,r.raw,r.b3,a.source_proof FROM remote_history_reactivation_projection p JOIN remote_history_reactivation a ON a.scope=p.scope AND a.owner=p.owner AND a.op=p.op JOIN remote_history_reactivation_result r ON r.scope=p.scope AND r.op=p.op JOIN remote_history_recycle_group g ON g.scope=p.scope AND g.owner=p.owner AND g.op=p.op WHERE p.scope=?1 AND p.path_guard=?2 AND p.projected IS NULL AND a.phase=2 AND g.phase=4 AND r.proof=p.terminal",params![hex(self.scope),relative.to_lowercase()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?,r.get(11)?))).optional()?;
+  let Some((owner,op,id,seq,terminal,plan_raw,plan_b3,source_raw,source_b3,result_raw,result_b3,source_proof))=row else{require_no_pending_reactivation_projection(&self.conn,self.scope,self.owner,relative)?;return Ok(None)};
+  let logical_id=*blake3::Hash::from_hex(id)?.as_bytes();let proof=*blake3::Hash::from_hex(terminal)?.as_bytes();
+  let plan:ReactivateHistoryPlan=decode(&plan_raw,&plan_b3)?;let source:flow::ReplacementSourcePlan=decode(&source_raw,&source_b3)?;let receipt:CurrentFileVersion=decode(&result_raw,&result_b3)?;
+  ensure!(owner==hex(self.owner)&&proof!=[0;32]&&plan.scope==self.scope&&plan.owner==self.owner&&plan.group_op==op&&plan.logical_id==logical_id&&plan.new_current_relative==relative&&source.logical_id==logical_id&&source.relative==relative&&hex(reactivation_source_binding(&source)?)==source_proof&&identity(&source.native_source_identity)&&source.source_proof!=[0;32]&&receipt.logical_id==logical_id&&receipt.relative==relative,"reactivation projection exact plan/source/receipt differs");
+  let(prior,current)=ids::require_settled_reactivation(&self.conn,self.scope,self.owner,logical_id,seq,proof)?;
+  let ids::StoredMember::Ordinary{stored_relative,object_id,object_version,stored_bytes}=&current.member.stored else{anyhow::bail!("reactivation ordinary membership absent")};
+  ensure!(current.member.logical_relative==relative&&prior.member.logical_relative==relative&&current.member.logical_len==source.logical_bytes&&current.member.logical_b3==source.logical_blake3&&current.member.committed_membership_proof==proof&&receipt.object_id==*object_id&&receipt.object_version==*object_version&&receipt.stored_bytes==Some(*stored_bytes)&&matches!(&prior.member.stored,ids::StoredMember::Ordinary{stored_relative:old,..} if old==stored_relative),"reactivation projected publication differs");
+  let publication=flow::VerifiedReplacement{logical_id,logical_bytes:source.logical_bytes,logical_blake3:source.logical_blake3,object:crate::remote_history_transport::HistoryObjectReceipt{relative:receipt.relative,object_id:receipt.object_id,object_version:receipt.object_version,stored_bytes:receipt.stored_bytes},stored_relative:stored_relative.clone(),exact_publication_proof:proof};
+  ensure!(publication.membership()?==current.member,"reactivation exact publication reconstruction differs");
+  Ok(Some(ConfirmedReactivationProjection{scope:self.scope,owner:self.owner,op,prior,current,publication,source}))
+ }
+ pub(crate) fn settle_reactivation_projected(&mut self,ticket:&ConfirmedReactivationProjection,index_projection_proof:[u8;32])->Result<()>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner&&index_projection_proof!=[0;32],"reactivation projection owner/proof differs");
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let(prior,current)=crate::remote_history_logical_identity::require_settled_reactivation(&tx,self.scope,self.owner,ticket.current.logical_id,ticket.current.sequence,ticket.publication.exact_publication_proof)?;
+  ensure!(prior==ticket.prior&&current==ticket.current,"reactivation projection CAS predecessor changed");
+  ensure!(tx.execute("UPDATE remote_history_reactivation_projection SET projected=?6 WHERE scope=?1 AND owner=?2 AND op=?3 AND sequence=?4 AND terminal=?5 AND projected IS NULL",params![hex(self.scope),hex(self.owner),ticket.op,ticket.current.sequence,hex(ticket.publication.exact_publication_proof),hex(index_projection_proof)])?==1,"reactivation projection CAS refused");
+  tx.commit()?;Ok(())
  }
 }

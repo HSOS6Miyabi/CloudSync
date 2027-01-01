@@ -149,6 +149,13 @@ pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[
   Some(1)=>{},
   Some(_)=>anyhow::bail!("recycle group origin schema unknown"),
  }
+ match module("remote_history_reactivation_projection")?{
+  None=>{ensure!(!table("remote_history_reactivation_projection")?,"reactivation projection schema orphan");
+   if module("remote_history_reactivation")?==Some(1){let old:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND phase=2)",[&scope],|r|r.get(0))?;ensure!(!old,"old reactivation projection lacks exact receipt");}
+  },
+  Some(1)=>{let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_reactivation_projection WHERE scope=?1 AND (owner<>?2 OR projected IS NULL)) OR EXISTS(SELECT 1 FROM remote_history_reactivation a LEFT JOIN remote_history_reactivation_projection p ON p.scope=a.scope AND p.op=a.op WHERE a.scope=?1 AND a.phase=2 AND p.op IS NULL)",params![scope,owner],|r|r.get(0))?;ensure!(!pending,"reactivation index projection unresolved");},
+  Some(_)=>anyhow::bail!("reactivation projection schema unknown"),
+ }
  match module("remote_history_reactivation")?{
   None=>ensure!(!table("remote_history_reactivation")?&&!table("remote_history_reactivation_member")?&&!table("remote_history_reactivation_result")?,"reactivation schema unknown"),
   Some(1)=>{let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_reactivation WHERE scope=?1 AND (owner<>?2 OR phase<2))",params![scope,owner],|r|r.get(0))?;ensure!(!pending,"history reactivation unresolved");}

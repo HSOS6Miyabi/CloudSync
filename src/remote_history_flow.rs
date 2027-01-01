@@ -18,7 +18,7 @@ pub(super) fn ensure_workflow_schema(conn:&mut Connection)->Result<()>{
 /// receipts, not another copy of the catalog or payload.
 pub(super) fn require_no_pending_projection(conn:&Connection,scope:[u8;32],owner:[u8;32],relative:&str)->Result<()>{
  let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_replace_projection WHERE scope=?1 AND path_guard=?2 AND (owner<>?3 OR projected IS NULL)) OR EXISTS(SELECT 1 FROM remote_history_intent i LEFT JOIN remote_history_replace_projection p ON p.scope=i.scope AND p.op=i.op WHERE i.scope=?1 AND i.path_guard=?2 AND i.phase=4 AND p.op IS NULL)",params![hex(scope),relative.to_lowercase(),hex(owner)],|r|r.get(0))?;
- ensure!(!pending,"history replacement index projection unresolved; HOLD");Ok(())
+ ensure!(!pending,"history replacement index projection unresolved; HOLD");super::group::require_no_pending_reactivation_projection(conn,scope,owner,relative)
 }
 pub(crate) struct ConfirmedHistoryProjection{scope:[u8;32],owner:[u8;32],op:String,prior:crate::remote_history_logical_identity::LogicalIdentity,current:crate::remote_history_logical_identity::LogicalIdentity,publication:VerifiedReplacement,source:ReplacementSourcePlan}
 impl ConfirmedHistoryProjection{
