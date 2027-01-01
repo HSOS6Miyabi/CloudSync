@@ -761,7 +761,7 @@ impl Sync {
             }
         })?;
         #[cfg(windows)]
-        {
+        if !native_holds.paths.is_empty(){
             let held=||cloudsync_base::upload_source::UploadSourceError::Unknown("native replacement pending; retain".into());
             for path in &native_holds.paths{scan_deferred.insert(path.clone(),held());}
             for (path,entry) in &local{
@@ -1441,8 +1441,20 @@ impl Sync {
                         };
                         let mut progress=cloudsync_base::transfer::FileProgress::start(
                             self.local.root_path(),path,false,item.size,Some(entry.local_id.as_str()));
-                        let (entry,pending)=super::native_replace::receive_existing(&self.state,&self.local,&self.drive,
-                            path,prior_baseline,item,prior,self.transforms.as_ref(),recorded_codec,&mut progress)?;
+                        let (entry,pending)=match super::native_replace::receive_existing(&self.state,&self.local,&self.drive,
+                            path,prior_baseline,item,prior,self.transforms.as_ref(),recorded_codec,&mut progress){
+                            Ok(value)=>value,
+                            Err(error) if super::native_replace::known_unpublished_admission(&error)=>{
+                                // No reservation, candidate, or publication
+                                // occurred. Keep exact paired prior while
+                                // healthy unrelated siblings can continue.
+                                if first_deferred.is_none(){first_deferred=Some(error);}
+                                next.insert(path.clone(),prior_baseline.clone());
+                                snapshot.review_base.insert(path.clone(),prior.clone());
+                                continue;
+                            }
+                            Err(error)=>return Err(error), // may own a pending phase; do not guess
+                        };
                         if let Some(pending)=pending{native_pending.push(pending);}
                         progress.complete();entry
                     }else{

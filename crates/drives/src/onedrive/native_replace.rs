@@ -118,6 +118,22 @@ impl PendingDownload{
         journal.projected(&self.op,&receipt,&digest)
     }
 }
+/// Positive evidence that the known deferred error occurred *before*
+/// reserve_name, CreateNew or any publication. Late Busy/unknown cannot be
+/// isolated through this marker.
+#[derive(Debug)]
+struct UnpublishedAdmissionDeferred(anyhow::Error);
+impl std::fmt::Display for UnpublishedAdmissionDeferred{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        write!(f,"OneDrive existing target admission deferred: {}",self.0)
+    }
+}
+impl std::error::Error for UnpublishedAdmissionDeferred{
+    fn source(&self)->Option<&(dyn std::error::Error+'static)>{Some(self.0.as_ref())}
+}
+pub(super) fn known_unpublished_admission(error:&anyhow::Error)->bool{
+    error.downcast_ref::<UnpublishedAdmissionDeferred>().is_some()
+}
 pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,old:&Entry,item:&Item,prior:&Item,
     transforms:Option<&WorkspaceTransforms>,recorded_codec:Option<&str>,progress:&mut FileProgress)
     ->Result<(Entry,Option<PendingDownload>)>{
@@ -130,11 +146,14 @@ pub(super) fn receive_existing(state:&State,disk:&Local,drive:&Drive,path:&str,o
     let old_key=legacy_key(&old.local_id)?;
     let old_model=model::Entry{kind:"file".into(),file_key:old_key.clone(),hash:old.hash.clone(),size:old.size,..Default::default()};
     let op=model::digest(&serde_json::to_vec(&(&scope,path,&basis,model::new_id()))?);
+    let owner=||w.require_exclusive_owner();
+    let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,path,&model::new_id(),&old_model,basis.clone(),&owner)
+        .map_err(|error|if cloudsync_base::upload_source::is_deferred(error.as_ref()){
+            anyhow::Error::from(UnpublishedAdmissionDeferred(error))
+        }else{error})?;
     let conn=open_owned_workspace_state(w,true)?.context("OneDrive native state missing")?;
     let mut journal=ReplacementJournal::open(conn,&scope)?;
     ensure!(!journal.operation_present(&op,path)?,"OneDrive native download already has durable evidence; reconcile first");
-    let owner=||w.require_exclusive_owner();
-    let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,path,&model::new_id(),&old_model,basis.clone(),&owner)?;
     reservation.reserve_name(&mut journal)?;
     let (file,bound,_stage)=reservation.create_candidate(&mut journal,&owner)?;
     let id=cloudsync_base::managed_local_security::full_file_identity_handle(&file)?;
