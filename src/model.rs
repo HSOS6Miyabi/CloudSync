@@ -185,6 +185,14 @@ fn direct_reserved_neighbor(name:&std::ffi::OsStr)->bool{
     n.ends_with("-journal")||n.ends_with(".lock")||n.ends_with(".request")
 }
 pub(crate) fn verify_direct_fresh_state(root:&Path,state:&Path,allow_empty_lock_retry:bool,locked:bool)->Result<DirectFreshNeighbors>{
+    verify_direct_fresh_state_inner(root,state,allow_empty_lock_retry,locked,false)
+}
+/// Only used after the actual fresh family seal is validated by the Direct
+/// locked preflight. This is not general permission to skip state evidence.
+pub(crate) fn verify_direct_fresh_state_with_family(root:&Path,state:&Path)->Result<DirectFreshNeighbors>{
+    verify_direct_fresh_state_inner(root,state,false,true,true)
+}
+fn verify_direct_fresh_state_inner(root:&Path,state:&Path,allow_empty_lock_retry:bool,locked:bool,fresh_family_authority:bool)->Result<DirectFreshNeighbors>{
     let mut neighbors=DirectFreshNeighbors::new();
     let m=match fs::symlink_metadata(state){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(neighbors),Err(e)=>return Err(e.into())};
     ensure!(m.is_dir(),"invalid Direct index directory");ordinary_directory(state)?;
@@ -193,6 +201,11 @@ pub(crate) fn verify_direct_fresh_state(root:&Path,state:&Path,allow_empty_lock_
     for entry in fs::read_dir(state)?{
         let entry=entry?;let name=entry.file_name();
         if internal&&name==std::ffi::OsStr::new(INTERNAL_MARKER){internal_marker(state,false)?;saw_marker=true;continue;}
+        if fresh_family_authority&&matches!(name.to_str(),Some("state.db"|".cloudsync-state-v1")){
+            // Caller independently binds these exact native authority artifacts
+            // before and after this namespace census; no sidecars exempted.
+            continue;
+        }
         if name==std::ffi::OsStr::new("instance.lock"){
             let m=fs::symlink_metadata(entry.path())?;
             ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()==0,"unexpected Direct instance lock; retained");

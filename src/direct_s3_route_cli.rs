@@ -3,9 +3,11 @@
 //! and explicit disablement (R2-3).
 
 use crate::remote_store::OpenDirectStore;
-use crate::direct::Direct;
+use crate::direct::{Direct,RegisteredDirectMode};
+use crate::processor_family::ProcessorFamily;
+use crate::processor_family_gate::RegisteredWorkspaceRoute;
 use crate::direct_s3_processor_route::{
-    disable_workspace_route, inspect_workspace_route_status, DirectS3RouteConfig,
+    inspect_workspace_route_status, DirectS3RouteConfig,
     DirectS3RouteEnableRequest, DirectS3RouteRuntimeStatus, RouteLimitsConfig,
 };
 use crate::immutable_pack::{Domain, PackBuilder, DEFAULT_DATA_TARGET};
@@ -64,13 +66,13 @@ pub enum CliSplitFormat {
 /// Top-level CLI arguments for `cloudsync direct-s3-route`.
 #[derive(Clone, Debug, Args)]
 pub struct DirectS3RouteArgs {
-    /// Local Direct workspace root directory (required for `enable` and `cold-read`).
+    /// Exact registered Direct workspace root (all workspace operations).
     #[arg(long, global = true)]
     pub root: Option<PathBuf>,
     /// Local Direct workspace state directory (required for `enable`, `status`, `cold-read`, `disable`).
     #[arg(long, global = true)]
     pub state: Option<PathBuf>,
-    /// Storage configuration JSON path (required for `enable`, `qualify`, `cold-read`; optional for `status`, `disable`).
+    /// Exact storage configuration JSON path. Also required for offline owner proof.
     #[arg(long, global = true)]
     pub storage: Option<PathBuf>,
     #[command(subcommand)]
@@ -140,6 +142,9 @@ pub enum DirectS3RouteSubcommand {
     },
     /// Inspect workspace enrollment, live backend qualification, unresolved holds, and committed records.
     Status {
+        /// Read local qualified status only; do not contact the storage destination.
+        #[arg(long)]
+        offline:bool,
         /// Optional environment variable name supplying the repository master key for live journal inspection.
         #[arg(long)]
         master_key_env: Option<String>,
@@ -499,7 +504,9 @@ fn build_default_split_setting(
 }
 
 /// Dispatch a `cloudsync direct-s3-route` CLI invocation.
-pub fn run(args: DirectS3RouteArgs) -> Result<()> {
+pub fn run_registered(args:DirectS3RouteArgs,profile:Option<&str>,explicit_enroll:bool,explicit_family:Option<&str>)->Result<()> {
+    ensure!(!explicit_enroll||explicit_family==Some("cloudsync"),"new Direct route workspace requires explicit CloudSync family");
+    let owner=||profile.context("registered Direct workspace profile required");
     let DirectS3RouteArgs {
         root,
         state,
@@ -647,9 +654,9 @@ pub fn run(args: DirectS3RouteArgs) -> Result<()> {
             };
 
             let config = Config::read(&storage)?;
-            let preflight = Direct::preflight_index(&root, &state, initialize)?;
-            let mut direct =
-                Direct::open_preflight(&root, &state, &config, initialize, false, false, preflight)?;
+            config.require_processor_family(ProcessorFamily::CloudSync)?;
+            let (route,preflight)=Direct::preflight_family_route(owner()?,&root,&state,&config,initialize,explicit_enroll)?;
+            let mut direct=Direct::open_registered(route,&config,initialize,false,false,preflight,RegisteredDirectMode::OneWay)?;
             let binding = direct.selection_binding().clone();
 
             let policy =
@@ -689,17 +696,20 @@ pub fn run(args: DirectS3RouteArgs) -> Result<()> {
             println!("{}", serde_json::to_string(&receipt)?);
             Ok(())
         }
-        DirectS3RouteSubcommand::Status { master_key_env } => {
-            let state = state.context("--state is required for direct-s3-route status")?;
-            let store = match storage.as_deref() {
-                Some(storage_path) => Some(Config::read(storage_path)?.open_direct()?),
-                None => None,
-            };
+        DirectS3RouteSubcommand::Status { master_key_env,offline } => {
+            ensure!(!explicit_enroll,"route status cannot enroll");
+            let root=root.context("--root is required for direct-s3-route status")?;
+            let state=state.context("--state is required for direct-s3-route status")?;
+            let storage=storage.context("--storage required for exact Direct owner proof")?;
+            let config=Config::read(&storage)?;config.require_processor_family(ProcessorFamily::CloudSync)?;
+            let route=RegisteredWorkspaceRoute::preflight_shared_existing(owner()?,&root,&state,"direct",ProcessorFamily::CloudSync,&config)?;
+            let w=route.open_shared_existing(&config)?;
+            let store=if offline{None}else{Some(config.open_direct()?)};
             let key_override = master_key_env
                 .as_deref()
                 .map(read_master_key_env)
                 .transpose()?;
-            let status = inspect_workspace_route_status(&state, store.as_ref(), key_override)?;
+            let status = inspect_workspace_route_status(&w.state, store.as_ref(), key_override)?;w.verify()?;
             println!("{}", serde_json::to_string(&status)?);
             Ok(())
         }
@@ -707,8 +717,10 @@ pub fn run(args: DirectS3RouteArgs) -> Result<()> {
             label,
             require_supported,
         } => {
+            ensure!(!explicit_enroll,"transport qualification cannot enroll");
             let storage = storage.context("--storage is required for direct-s3-route qualify")?;
-            let store = Config::read(&storage)?.open_direct()?;
+            let config=Config::read(&storage)?;config.require_processor_family(ProcessorFamily::CloudSync)?;
+            let store=config.open_direct()?;
             let row = qualify_direct_pack_split_store(&store, &label);
             println!("{}", serde_json::to_string(&row)?);
             if require_supported && !row.support.remote_pack_split_enabled() {
@@ -733,24 +745,26 @@ pub fn run(args: DirectS3RouteArgs) -> Result<()> {
                 .map(read_master_key_env)
                 .transpose()?;
             let config = Config::read(&storage)?;
-            let preflight = Direct::preflight_index(&root, &state, false)?;
-            let direct =
-                Direct::open_preflight(&root, &state, &config, false, false, false, preflight)?;
+            ensure!(!explicit_enroll,"cold read cannot enroll");
+            config.require_processor_family(ProcessorFamily::CloudSync)?;
+            let (route,preflight)=Direct::preflight_family_route(owner()?,&root,&state,&config,false,false)?;
+            let direct=Direct::open_registered(route,&config,false,false,false,preflight,RegisteredDirectMode::OneWay)?;
             let receipt = direct.cold_read_s3_routed_file(&path, &output, key_override.as_deref())?;
             println!("{}", serde_json::to_string(&receipt)?);
             Ok(())
         }
         DirectS3RouteSubcommand::Disable { master_key_env } => {
-            let state = state.context("--state is required for direct-s3-route disable")?;
-            let store = match storage.as_deref() {
-                Some(storage_path) => Some(Config::read(storage_path)?.open_direct()?),
-                None => None,
-            };
+            ensure!(!explicit_enroll,"route disable cannot enroll");
+            let root=root.context("--root required for Direct route disable")?;
+            let state=state.context("--state required for Direct route disable")?;
+            let storage=storage.context("--storage required for exact Direct owner proof")?;
+            let config=Config::read(&storage)?;config.require_processor_family(ProcessorFamily::CloudSync)?;
+            let (route,preflight)=Direct::preflight_family_route(owner()?,&root,&state,&config,false,false)?;
             let key_override = master_key_env
                 .as_deref()
                 .map(read_master_key_env)
                 .transpose()?;
-            let disabled = disable_workspace_route(&state, store.as_ref(), key_override)?;
+            let disabled=Direct::disable_registered_s3_route(route,&config,preflight,key_override)?;
             println!("{}", serde_json::json!({ "disabled": disabled }));
             Ok(())
         }

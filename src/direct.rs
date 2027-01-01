@@ -330,6 +330,8 @@ fn verified_ftp_published_stamp(store:&Store,dest:&str,new:&Entry,p:&str)->Resul
     ensure!(after==before,"Direct FTP published target changed during read: {p}");
     Ok(after)
 }
+/// Runtime choices for an already qualified registered workspace route.
+pub enum RegisteredDirectMode{OneWay,Additions,LocalUpdates,LocalRecovery,Bidirectional(BidirectionalOptions)}
 pub struct Direct{review:crate::sync_decision::Review,w:Workspace,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 impl Direct{
     pub fn preflight_index(root:&Path,state:&Path,initialize:bool)->Result<DirectIndexPreflight>{DirectIndexPreflight::inspect(root,state,initialize,false)}
@@ -371,9 +373,57 @@ impl Direct{
     fn open_mode(root:&Path,state:&Path,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode)->Result<Self>{
         // Preserve local workspace/index and remote state on unsupported Direct scope.
         config.require_ordinary_direct_admission()?;
-        let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
         let w=Workspace::open(root,state)?;
-        preflight.verify_locked(&w)?;
+        Self::open_mode_owned(w,config,initialize,check_remote,delete_remote,preflight,mode,None)
+    }
+    /// Direct performs its existing index census before any new registration
+    /// can create the family metadata. Existing registrations cannot fill a
+    /// missing Direct index; that is an incomplete/ambiguous prior workspace.
+    pub fn preflight_family_route(profile:&str,root:&Path,state:&Path,config:&Config,initialize:bool,enroll:bool)
+        ->Result<(crate::processor_family_gate::RegisteredWorkspaceRoute,DirectIndexPreflight)>{
+        config.require_ordinary_direct_admission()?;
+        let preflight=Self::preflight_index(root,state,initialize)?;
+        ensure!(preflight.is_fresh()==enroll,"Direct fresh index requires explicit new workspace enrollment; existing index requires existing owner");
+        let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight(
+            profile,root,state,"direct",false,crate::processor_family::ProcessorFamily::CloudSync,config,enroll)?;
+        Ok((route,preflight))
+    }
+    /// Existing typed Direct owner is retained while disabling its routing
+    /// policy; never remove a state-only configuration by an arbitrary path.
+    pub fn disable_registered_s3_route(route:crate::processor_family_gate::RegisteredWorkspaceRoute,config:&Config,
+        preflight:DirectIndexPreflight,key:Option<String>)->Result<bool>{
+        config.require_ordinary_direct_admission()?;
+        ensure!(!preflight.is_fresh(),"Direct route disable requires an existing exact index");
+        let (w,verified)=route.open(config)?;verified.cloudsync()?;
+        preflight.verify_locked_registered(&w,config,&verified)?;
+        // Do not instantiate the active route adapter to disable its own
+        // configuration. Preserve existing authority, avoid a nested catalog
+        // lock, and use only the independently read status/pending proof.
+        let store=config.open_direct()?;store.check_disjoint(&w.root,&w.state)?;
+        let disabled=crate::direct_s3_processor_route::disable_workspace_route(&w.state,Some(&store),key)?;
+        w.verify()?;Ok(disabled)
+    }
+    /// Explicitly registered CLI/runtime: consume the same exclusive owner
+    /// established by the family gate, never drop and open the pathname again.
+    pub fn open_registered(route:crate::processor_family_gate::RegisteredWorkspaceRoute,config:&Config,
+        initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,options:RegisteredDirectMode)->Result<Self>{
+        config.require_ordinary_direct_admission()?;
+        let (mode,bidir)=match options{
+            RegisteredDirectMode::OneWay=>(DirectMode::OneWay,None),
+            RegisteredDirectMode::Additions=>{ensure!(cfg!(windows)&&matches!(config.backend.as_str(),"local"|"s3"|"webdav"),"Direct additions requires Windows and Local, S3 or WebDAV");(DirectMode::Additions,None)},
+            RegisteredDirectMode::LocalUpdates=>{ensure!(cfg!(windows)&&config.backend=="local","Direct guarded updates require Windows Local storage");(DirectMode::LocalUpdates,None)},
+            RegisteredDirectMode::LocalRecovery=>{ensure!(cfg!(windows)&&config.backend=="local"&&!initialize&&!preflight.is_fresh(),"Direct Local recovery requires an existing Windows Local index");(DirectMode::LocalRecovery,None)},
+            RegisteredDirectMode::Bidirectional(o)=>{ensure!(matches!(config.backend.as_str(),"local"|"s3"|"webdav"|"sftp"),"Direct bidirectional requires a qualified transport");(DirectMode::Bidirectional,Some(o))},
+        };
+        let (w,verified)=route.open(config)?;
+        verified.cloudsync()?;
+        let actual_delete=if mode==DirectMode::OneWay{delete_remote}else{bidir.as_ref().is_some_and(|o|o.delete_remote)};
+        let mut d=Self::open_mode_owned(w,config,initialize,if mode==DirectMode::OneWay{check_remote}else{false},actual_delete,preflight,mode,Some(&verified))?;
+        d.bidir_opts=bidir;Ok(d)
+    }
+    fn open_mode_owned(w:Workspace,config:&Config,initialize:bool,check_remote:bool,delete_remote:bool,preflight:DirectIndexPreflight,mode:DirectMode,family:Option<&crate::processor_family_gate::VerifiedProcessorFamily>)->Result<Self>{
+        let mut at=(config.backend=="local"&&direct_gap_timing_requested()).then(std::time::Instant::now);
+        match family{Some(verified)=>preflight.verify_locked_registered(&w,config,verified)?,None=>preflight.verify_locked(&w)?};
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             // Reject malformed historical schema read-only before storage

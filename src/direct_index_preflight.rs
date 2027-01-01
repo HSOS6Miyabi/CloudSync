@@ -397,14 +397,28 @@ impl DirectIndexPreflight {
             "processor draft preflight was not dedicated fresh state");
         self.verify_locked(w)
     }
-    pub(super) fn verify_locked(mut self,w:&Workspace)->Result<()> {
+    pub(super) fn verify_locked(self,w:&Workspace)->Result<()> {
+        self.verify_locked_inner(w,None)
+    }
+    pub(super) fn verify_locked_registered(self,w:&Workspace,config:&crate::remote_store::Config,verified:&crate::processor_family_gate::VerifiedProcessorFamily)->Result<()> {
+        if self.is_fresh(){
+            // No missing index becomes fresh just because there is a valid
+            // established family seal. Only the fresh owner witness qualifies.
+            let before=verified.verify_fresh_authority_only(w,config)?;
+            self.verify_locked_inner(w,Some(()))?;
+            let after=verified.verify_fresh_authority_only(w,config)?;
+            ensure!(before==after,"fresh Direct family authority changed during index admission");
+            Ok(())
+        }else{self.verify_locked(w)}
+    }
+    fn verify_locked_inner(mut self,w:&Workspace,fresh_family:Option<()>)->Result<()> {
         w.verify()?;
         ensure!(w.root==self.root&&root_identity(&w.root)?==self.root_id,"workspace root identity changed during preflight");
         ensure!(self.state.canonicalize()?==w.state,"Direct index location changed during preflight");
         if let Some((path,id))=&self.state_before{let m=fs::symlink_metadata(&w.state)?;ordinary(&w.state,&m,true)?;ensure!(path==&w.state&&model::file_key(&w.state,&m)==*id,"Direct index directory identity changed during preflight");}
         no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");
-        if self.files.is_empty(){ensure!(metadata_if_present(&w.state.join(DB))?.is_none(),"Direct index appeared during preflight; retry or preserve");let actual=crate::model::verify_direct_fresh_state(&w.root,&w.state,false,true)?;ensure!(self.fresh_neighbors.as_ref()==Some(&actual),"Direct external neighbors changed during preflight; original retained");}
+        if self.files.is_empty(){ensure!(metadata_if_present(&w.state.join(DB))?.is_none(),"Direct index appeared during preflight; retry or preserve");let actual=if fresh_family.is_some(){crate::model::verify_direct_fresh_state_with_family(&w.root,&w.state)?}else{crate::model::verify_direct_fresh_state(&w.root,&w.state,false,true)?};ensure!(self.fresh_neighbors.as_ref()==Some(&actual),"Direct external neighbors changed during preflight; original retained");}
         else {for f in &mut self.files{f.verify(&w.state)?;}}
         no_processor_draft_state(&w.state)?;
         ensure!(sidecars(&w.state)?==self.sidecars,"Direct recovery files changed during preflight");Ok(())

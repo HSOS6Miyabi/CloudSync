@@ -1033,6 +1033,14 @@ fn preflight_native_workspace(a:&Args)->Result<Option<NativeWorkspaceRoute>>{
         _=>Ok(None),
     }
 }
+fn preflight_direct_workspace(a:&Args)->Result<Option<(cloudsync::processor_family_gate::RegisteredWorkspaceRoute,cloudsync::direct::DirectIndexPreflight)>>{
+    let Command::Direct{root,state,storage,initialize,recover_local_update,processor_scope:None,..}=&a.command else{return Ok(None)};
+    ensure!(!a.enroll_processor_family||(!*recover_local_update&&*initialize&&a.processor_family.as_deref()==Some("cloudsync")),
+        "new Direct workspace requires explicit CloudSync family and initialization; recovery cannot enroll");
+    let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered profile required for Direct workspace"))?;
+    let config=cloudsync::remote_store::Config::read(storage)?;
+    Ok(Some(cloudsync::direct::Direct::preflight_family_route(profile,root,state,&config,*initialize,a.enroll_processor_family)?))
+}
 fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
     use cloudsync::restic::RegisteredWorkspaceRoute;
     let Command::Restic{command,..}=&a.command else{return Ok(None)};
@@ -1089,7 +1097,10 @@ fn run()->Result<()>{
         (Some(config),Some(password),route)
     }else{
         let native=matches!(&a.command,Command::Client{..}|Command::Server{..}|Command::Detach{..});
-        if native{
+        let direct=matches!(&a.command,Command::Direct{processor_scope:None,..}|Command::DirectS3Route(_));
+        if direct{
+            ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Direct workspace requires CloudSync family");
+        }else if native{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
         }else{
@@ -1099,6 +1110,11 @@ fn run()->Result<()>{
         (None,None,None)
     };
     let native_workspace_route=preflight_native_workspace(&a)?;
+    let direct_workspace_route=preflight_direct_workspace(&a)?;
+    if matches!(&a.command,Command::DirectS3Route(_)){
+        let Command::DirectS3Route(args)=a.command else{unreachable!()};
+        return cloudsync::direct_s3_route_cli::run_registered(args,a.desktop_profile.as_deref(),a.enroll_processor_family,a.processor_family.as_deref());
+    }
     if let Some(raw) = &a.extension_map {
         ensure!(matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}
             |Command::GoogleDrive{..}|Command::OneDrive{..}),
@@ -1873,67 +1889,53 @@ fn run()->Result<()>{
         }
         Command::OrdinaryLocal{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}=>cloudsync::run_ordinary_local(cloudsync::OrdinaryLocalOptions{root,peer,state,initialize,delete_local,delete_remote,once,interval,policy_revision,include,max_file_bytes}),
         Command::Direct{root,state,storage,initialize,check_remote_mtime,sync_additions,sync_local_updates,recover_local_update,sync_bidirectional,delete_local,conflict_copy,delete_remote,once,interval,s3_route_master_key_env,..}=>{
-            ensure!(a.desktop_profile.is_none()||!(sync_additions||sync_local_updates||recover_local_update||sync_bidirectional),"Direct discovery is CLI only");
-            use cloudsync::direct::{BidirectionalOptions,Direct,StartupIssue};
+            use cloudsync::direct::{BidirectionalOptions,Direct,RegisteredDirectMode,StartupIssue};
             let cli_at=(once&&cloudsync::direct::direct_gap_timing_requested()).then(std::time::Instant::now);
-            let desktop=a.desktop_profile.is_some();
-            let preflight=StartupIssue::report(
-                if let Some(profile)=&a.desktop_profile{Direct::preflight_desktop_index(&root,&state,initialize,profile)}
-                else{Direct::preflight_index(&root,&state,initialize)},StartupIssue::IndexUnverified,desktop)?;
+            // The paired desktop process supplies its actual profile in the
+            // environment. A CLI profile flag is now required ownership, not
+            // a signal to disable explicit discovery/recovery actions.
+            let desktop=std::env::var_os("CLOUDSYNC_DESKTOP_PROFILE").is_some();
+            ensure!(!desktop||!(sync_additions||sync_local_updates||recover_local_update||sync_bidirectional),"Direct discovery is CLI only");
+            // The earlier read-only family and index proof is consumed once.
+            // An explicit fresh enrollment must never be automatically retried.
+            let (route,preflight)=direct_workspace_route.ok_or_else(||anyhow::anyhow!("Direct workspace route unavailable"))?;
             let preflight_us=cli_at.map(|start|start.elapsed().as_micros());
-            let mut config=StartupIssue::report(cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state)),StartupIssue::ConfigUnreadable,desktop)?;
-            if recover_local_update{return Direct::recover_local_update(&root,&state,&config,preflight)}
-            let mut preflight=Some(preflight);
-            let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
+            let config=StartupIssue::report(cloudsync::remote_store::Config::read(&storage),StartupIssue::ConfigUnreadable,desktop)?;
+            config.require_processor_family(ProcessorFamily::CloudSync)?;
             let config_us=cli_at.map(|start|start.elapsed().as_micros());
-            let pending=if let Some(profile)=&a.desktop_profile{
-                Some(StartupIssue::report(cloudsync::workspaces::Registry::user()
-                    .and_then(|registry|registry.begin_direct_registration(profile,&root,&state)),StartupIssue::RegistrationRejected,desktop)?)
-            }else{None};
-            let backend_name=config.backend.clone();
-            let config_cell=std::cell::RefCell::new(config);
+            let mode=||if recover_local_update{RegisteredDirectMode::LocalRecovery}
+                else if sync_bidirectional{RegisteredDirectMode::Bidirectional(BidirectionalOptions{delete_local,delete_remote,conflict_copy})}
+                else if sync_local_updates{RegisteredDirectMode::LocalUpdates}
+                else if sync_additions{RegisteredDirectMode::Additions}
+                else{RegisteredDirectMode::OneWay};
+            // Do not automatically repair the source config before the gate or
+            // alter its pinned immutable family/route evidence. Existing
+            // transient retries repeat the exact two read-only preflights.
+            let mut first=Some((route,preflight));
+            let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered Direct profile required"))?;
             let mut d=StartupIssue::report(
                 cloudsync::sync_autorepair::open_with_repair_retry(
-                    &backend_name,
-                    Some(&state),
-                    3,
-                    ||false,
+                    &config.backend,Some(&state),3,||false,
                     |_|{
-                        let cfg=config_cell.borrow();
-                        // `pending` holds the registry lock, so a retry must not take it again.
-                        let attempt_preflight=match preflight.take(){
-                            Some(first)=>first,
-                            None if desktop=>Direct::preflight_registered_index(&root,&state,initialize)?,
-                            None=>Direct::preflight_index(&root,&state,initialize)?,
-                        };
-                        if sync_bidirectional{Direct::open_bidirectional(&root,&state,&cfg,initialize,BidirectionalOptions{delete_local,delete_remote,conflict_copy},attempt_preflight)}
-                        else if sync_local_updates{Direct::open_local_updates(&root,&state,&cfg,initialize,attempt_preflight)}
-                        else if sync_additions{Direct::open_additions(&root,&state,&cfg,initialize,attempt_preflight)}
-                        else{Direct::open_preflight(&root,&state,&cfg,initialize,check_remote_mtime,delete_remote,attempt_preflight)}
-                    },
-                    |kind,_err,_attempt|match kind{
-                        cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
-                            if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
-                                if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
-                                    *config_cell.borrow_mut()=fresh;
-                                    return !repairs.is_empty();
-                                }
+                        let (route,preflight)=match first.take(){
+                            Some(v)=>v,
+                            None=>{
+                                ensure!(!a.enroll_processor_family,"fresh Direct enrollment interrupted; inspect retained authority");
+                                Direct::preflight_family_route(profile,&root,&state,&config,initialize,false)?
                             }
-                            false
-                        }
+                        };
+                        Direct::open_registered(route,&config,initialize,check_remote_mtime,delete_remote,preflight,mode())
+                    },
+                    |kind,_,_|!a.enroll_processor_family&&matches!(kind,
                         cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
                         |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
                         |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
                         |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
-                        |cloudsync::sync_autorepair::ErrorKind::MultipartOrUploadContention=>true,
-                        _=>false,
-                    },
-                ),
-                StartupIssue::DestinationUnverified,desktop)?;
-            let config=config_cell.into_inner();
+                        |cloudsync::sync_autorepair::ErrorKind::MultipartOrUploadContention),
+                ),StartupIssue::DestinationUnverified,desktop)?;
+            if recover_local_update{return Ok(())}
             cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             d.load_transforms_from_storage(&storage,&config)?;
-            if let Some(pending)=pending{StartupIssue::report(pending.commit(&d),StartupIssue::RegistrationRejected,desktop)?;}
             if let Some(env_name)=s3_route_master_key_env{
                 let key=std::env::var(&env_name).map_err(|e|anyhow::anyhow!("master key env '{env_name}' unavailable: {e}"))?;
                 ensure!(!key.is_empty(),"master key env '{env_name}' must not be empty");
@@ -1995,7 +1997,7 @@ fn run()->Result<()>{
                 }
             }
         }
-        Command::DirectS3Route(args)=>cloudsync::direct_s3_route_cli::run(args),
+        Command::DirectS3Route(_)=>unreachable!("handled before ordinary workspace initialization"),
         Command::GoogleDrive{root,state,storage,once,interval,delete_local,delete_remote}=>{
             cloudsync::workspaces::check_google_drive_storage(&root,&storage)?;
             let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state))?;
