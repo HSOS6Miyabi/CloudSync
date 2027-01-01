@@ -22,7 +22,7 @@
    Foundation::{CloseHandle,LocalFree,HANDLE},
    Security::{GetTokenInformation,TokenUser,TOKEN_USER,TOKEN_QUERY,PSID,IsValidSid,GetLengthSid,EqualSid,IsWellKnownSid,WinLocalSystemSid,WinBuiltinAdministratorsSid,GetAce,GetSecurityDescriptorControl,ACL,ACE_HEADER,ACCESS_ALLOWED_ACE,SECURITY_ATTRIBUTES,OWNER_SECURITY_INFORMATION,DACL_SECURITY_INFORMATION,SE_DACL_PROTECTED},
    Security::Authorization::{ConvertSidToStringSidW,ConvertStringSecurityDescriptorToSecurityDescriptorW,GetSecurityInfo,SDDL_REVISION_1,SE_FILE_OBJECT},
-   Storage::FileSystem::{GetVolumePathNameW,GetVolumeInformationW,GetDriveTypeW,GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,CreateDirectoryW,READ_CONTROL,FILE_READ_ATTRIBUTES},
+   Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_NO_RECALL,FILE_FLAG_OPEN_REPARSE_POINT,CreateDirectoryW,READ_CONTROL,FILE_READ_ATTRIBUTES},
    System::{Threading::{GetCurrentProcess,OpenProcessToken},SystemServices::{ACCESS_ALLOWED_ACE_TYPE,FILE_PERSISTENT_ACLS,FILE_SUPPORTS_HARD_LINKS}},
   };
   fn wide(p:&Path)->Vec<u16>{p.as_os_str().encode_wide().chain(Some(0)).collect()}
@@ -40,16 +40,58 @@
   pub fn ordinary(p:&Path,dir:bool)->Result<fs::Metadata>{let m=fs::symlink_metadata(p)?;let attrs=m.file_attributes();ensure!((if dir{m.is_dir()}else{m.is_file()})&&!m.file_type().is_symlink()&&attrs&(0x1000|0x40000|0x400000)==0&&(attrs&0x400==0||(crate::cloud::path_is_work_or_child(p)&&crate::cloud::is_local_excluded_path(p))),"unsafe local file type");Ok(m)}
   pub fn open_regular_read(p:&Path)->Result<File>{ordinary(p,false)?;let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;let m=f.metadata()?;ensure!(m.is_file()&&m.file_attributes()&0x400==0,"unsafe opened regular file");Ok(f)}
   fn handle(p:&Path)->Result<File>{Ok(fs::OpenOptions::new().read(true).access_mode(READ_CONTROL|FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?)}
-  pub fn identity(p:&Path,dir:bool)->Result<String>{ordinary(p,dir)?;let f=handle(p)?;unsafe{let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0&&i.dwFileAttributes&(0x1000|0x40000|0x400000)==0&&(i.dwFileAttributes&0x400==0||(crate::cloud::path_is_work_or_child(p)&&crate::cloud::is_local_excluded_handle(&f))),"cannot verify local file identity");Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))}}
+  /// Type, reparse state and identity of one opened object, under the same rules
+  /// as `ordinary`. The handle does not follow links, so nothing can be swapped
+  /// between the questions.
+  pub(crate) fn handle_identity(f:&File,p:&Path,dir:bool)->Result<String>{unsafe{
+   let mut i:BY_HANDLE_FILE_INFORMATION=std::mem::zeroed();ensure!(GetFileInformationByHandle(f.as_raw_handle() as _,&mut i)!=0,"cannot verify local file identity");
+   ensure!((i.dwFileAttributes&0x10!=0)==dir&&i.dwFileAttributes&(0x1000|0x40000|0x400000)==0&&(i.dwFileAttributes&0x400==0||(crate::cloud::path_is_work_or_child(p)&&crate::cloud::is_local_excluded_handle(f))),"unsafe local file type");
+   Ok(format!("{:08x}:{:08x}{:08x}",i.dwVolumeSerialNumber,i.nFileIndexHigh,i.nFileIndexLow))
+  }}
+  pub fn identity(p:&Path,dir:bool)->Result<String>{handle_identity(&handle(p)?,p,dir)}
   pub fn local_ntfs(p:&Path)->Result<()>{
-   let q=if p.exists(){p}else{p.parent().context("new local root parent")?};let w=wide(q);let mut mount=[0u16;32768];let(mut fs_name,mut flags) = ([0u16;64],0);
-   unsafe{ensure!(GetVolumePathNameW(w.as_ptr(),mount.as_mut_ptr(),mount.len() as u32)!=0,"cannot identify local volume");ensure!(GetDriveTypeW(mount.as_ptr())==3,"managed mode requires local fixed volume");
-    ensure!(GetVolumeInformationW(mount.as_ptr(),null_mut(),0,null_mut(),null_mut(),&mut flags,fs_name.as_mut_ptr(),fs_name.len() as u32)!=0,"cannot inspect local filesystem");}
+   let q=if p.exists(){p}else{p.parent().context("new local root parent")?};
+   // Follows links on purpose: the volume that holds the data is what counts.
+   handle_local_ntfs(&fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_NO_RECALL).open(q).context("cannot identify local volume")?)
+  }
+  /// Volume of an opened object. Resolving its path to a mount point first costs
+  /// about a millisecond per call. GetDriveTypeW reads the same device facts.
+  fn handle_local_ntfs(f:&File)->Result<()>{
+   use windows_sys::{Wdk::{Storage::FileSystem::{NtQueryVolumeInformationFile,FileFsDeviceInformation},System::SystemServices::FILE_FS_DEVICE_INFORMATION},Win32::{Storage::FileSystem::GetVolumeInformationByHandleW,System::IO::IO_STATUS_BLOCK}};
+   let h=f.as_raw_handle() as HANDLE;let(mut device,mut status):(FILE_FS_DEVICE_INFORMATION,IO_STATUS_BLOCK)=unsafe{std::mem::zeroed()};let(mut fs_name,mut flags)=([0u16;64],0);
+   ensure!(unsafe{NtQueryVolumeInformationFile(h,&mut status,(&mut device as *mut FILE_FS_DEVICE_INFORMATION).cast(),size_of::<FILE_FS_DEVICE_INFORMATION>() as u32,FileFsDeviceInformation)}==0,"cannot identify local volume");
+   ensure!(unsafe{GetVolumeInformationByHandleW(h,null_mut(),0,null_mut(),null_mut(),&mut flags,fs_name.as_mut_ptr(),fs_name.len() as u32)}!=0,"cannot inspect local filesystem");
    let n=fs_name.iter().position(|x|*x==0).context("invalid filesystem name")?;
-   ensure!(String::from_utf16(&fs_name[..n])?.eq_ignore_ascii_case("NTFS")&&flags&FILE_PERSISTENT_ACLS!=0&&flags&FILE_SUPPORTS_HARD_LINKS!=0,"managed mode requires local NTFS with ACL and immutable-link support");
+   local_volume(device.DeviceType,device.Characteristics,&String::from_utf16(&fs_name[..n])?,flags)
+  }
+  fn local_volume(device:u32,characteristics:u32,name:&str,flags:u32)->Result<()>{
+   use windows_sys::{Wdk::System::SystemServices::{FILE_FLOPPY_DISKETTE,FILE_REMOTE_DEVICE,FILE_REMOTE_DEVICE_VSMB,FILE_REMOVABLE_MEDIA},Win32::Storage::FileSystem::FILE_DEVICE_DISK};
+   ensure!(device==FILE_DEVICE_DISK&&characteristics&(FILE_REMOTE_DEVICE|FILE_REMOTE_DEVICE_VSMB|FILE_REMOVABLE_MEDIA|FILE_FLOPPY_DISKETTE)==0,"managed mode requires local fixed volume");
+   ensure!(name.eq_ignore_ascii_case("NTFS")&&flags&FILE_PERSISTENT_ACLS!=0&&flags&FILE_SUPPORTS_HARD_LINKS!=0,"managed mode requires local NTFS with ACL and immutable-link support");
    Ok(())
   }
-  fn private_acl(p:&Path,dir:bool,protected:bool)->Result<()>{ordinary(p,dir)?;local_ntfs(p)?;let file=handle(p)?;private_acl_handle(&file,protected)}
+  /// Identity, volume and private ACL of one opened object.
+  fn private_handle(p:&Path,dir:bool,protected:bool)->Result<String>{let f=handle(p)?;let id=handle_identity(&f,p,dir)?;handle_local_ntfs(&f)?;private_acl_handle(&f,protected)?;Ok(id)}
+  fn private_acl(p:&Path,dir:bool,protected:bool)->Result<()>{private_handle(p,dir,protected).map(drop)}
+  /// As `private_dir`, and returns the identity of the directory it checked.
+  pub(crate) fn private_dir_identity(p:&Path)->Result<String>{private_handle(p,true,true)}
+  #[cfg(test)]#[test]fn local_volume_rules_reject_every_other_kind(){
+   let all=FILE_PERSISTENT_ACLS|FILE_SUPPORTS_HARD_LINKS;assert!(local_volume(7,0,"ntfs",all).is_ok());
+   // device types 2, 0x14 and 0x24: CD-ROM, network file system, virtual disk
+   for (case,device,characteristics,name,flags) in [("removable",7,1,"NTFS",all),("floppy",7,4,"NTFS",all),("remote",7,0x10,"NTFS",all),("remote vsmb",7,0x80000,"NTFS",all),("cd",2,0,"NTFS",all),("network",0x14,0,"NTFS",all),("virtual",0x24,0,"NTFS",all),
+     ("fat",7,0,"FAT32",all),("refs",7,0,"ReFS",all),("unnamed",7,0,"",all),("no ACL",7,0,"NTFS",FILE_SUPPORTS_HARD_LINKS),("no hard links",7,0,"NTFS",FILE_PERSISTENT_ACLS)]{assert!(local_volume(device,characteristics,name,flags).is_err(),"{case}");}
+   // A query that fails is a refusal: NUL is a device without a volume.
+   assert!(handle_local_ntfs(&File::open("NUL").unwrap()).is_err());
+  }
+  // The former rule, by mount point path, for every drive of this machine.
+  #[cfg(test)]#[test]fn local_volume_by_handle_agrees_with_the_mount_point(){
+   use windows_sys::Win32::Storage::FileSystem::{GetVolumePathNameW,GetVolumeInformationW,GetDriveTypeW};
+   let by_path=|p:&Path|unsafe{let w=wide(p);let mut mount=[0u16;32768];let(mut name,mut flags)=([0u16;64],0);
+    GetVolumePathNameW(w.as_ptr(),mount.as_mut_ptr(),mount.len() as u32)!=0&&GetDriveTypeW(mount.as_ptr())==3&&GetVolumeInformationW(mount.as_ptr(),null_mut(),0,null_mut(),null_mut(),&mut flags,name.as_mut_ptr(),name.len() as u32)!=0
+     &&String::from_utf16_lossy(&name).trim_end_matches('\0').eq_ignore_ascii_case("NTFS")&&flags&FILE_PERSISTENT_ACLS!=0&&flags&FILE_SUPPORTS_HARD_LINKS!=0};
+   let t=tempfile::tempdir().unwrap();assert!(by_path(t.path())&&local_ntfs(t.path()).is_ok()&&local_ntfs(&t.path().join("new")).is_ok());
+   for d in b'A'..=b'Z'{let p=PathBuf::from(format!("{}:\\",d as char));if p.exists(){assert_eq!(local_ntfs(&p).is_ok(),by_path(&p),"{}",p.display());}}
+  }
   #[cfg(test)] mod hosted_owner_diagnostic{use super::*;include!("managed_local_security/hosted_owner_diagnostic.rs");}
   // Diagnostics only for the three explicit owned preview fixtures. This uses
   // the owner already returned on the held object, never a new pathname or SID log.

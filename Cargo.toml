@@ -102,7 +102,7 @@ time = { version = "0.3", features = ["parsing"] }
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_Globalization", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_Globalization", "Win32_UI_Shell"] }
 openssh-sftp-client = { version = "=0.15.12", default-features = false }
 
 [build-dependencies]

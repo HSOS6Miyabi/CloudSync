@@ -73,15 +73,23 @@ impl RootLease {
         lease.verify()?;
         Ok(lease)
     }
+    /// Runs for every buffer, so it looks up one path instead of every ancestor.
+    /// Windows refuses to rename or delete a directory whose handle is held
+    /// without delete sharing, so each ancestor path still names its handle. The
+    /// handle shows if the directory was turned into a link in place. The lookup
+    /// of the whole root path then has to end at the held root.
     pub(crate) fn verify(&self) -> Result<()> {
-        security::private_dir(&self.root)?;
         for (p, f, id) in &self.ancestors {
             ensure!(
-                model::ordinary_handle_identity(f, true)? == *id
-                    && security::identity(p, true)? == *id,
+                security::handle_identity(f, p, true)? == *id,
                 "projection ancestor changed"
             );
         }
+        let (_, _, root) = self.ancestors.last().context("projection root not held")?;
+        ensure!(
+            security::private_dir_identity(&self.root)? == *root,
+            "projection root changed"
+        );
         Ok(())
     }
 }
@@ -442,6 +450,135 @@ pub fn import_verified(
     })
 }
 
+#[cfg(test)]
+mod root_lease_tests {
+    use super::*;
+    use std::process::Command;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        parent: PathBuf,
+        root: PathBuf,
+    }
+    fn fixture() -> Fixture {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let root = parent.join("root");
+        security::create_private(&root).unwrap();
+        Fixture { _temp: temp, parent, root }
+    }
+    /// Turn an existing empty directory into a junction, which needs no delete access.
+    fn become_junction(dir: &Path, target: &Path) {
+        use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+        let plain = target.to_str().unwrap().trim_start_matches(r"\\?\");
+        let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let (sub, print) = (wide(&format!(r"\??\{plain}")), wide(plain));
+        let mut data = Vec::new();
+        for v in [0, sub.len(), sub.len() + 2, print.len()] {
+            data.extend((v as u16).to_le_bytes());
+        }
+        data.extend(sub);
+        data.extend([0; 2]);
+        data.extend(print);
+        data.extend([0; 2]);
+        let mut raw = 0xA000_0003u32.to_le_bytes().to_vec();
+        raw.extend((data.len() as u32).to_le_bytes());
+        raw.extend(data);
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .unwrap();
+        let mut n = 0;
+        let set_reparse_point = 0x0009_00A4;
+        let ok = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(f.as_raw_handle() as _, set_reparse_point,
+                raw.as_ptr().cast(), raw.len() as u32, std::ptr::null_mut(), 0, &mut n, std::ptr::null_mut())
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+    #[test]
+    fn held_ancestors_cannot_be_renamed_or_deleted() {
+        let f = fixture();
+        let moved = f.parent.with_file_name("moved");
+        let lease = RootLease::open(&f.root).unwrap();
+        assert!(fs::rename(&f.parent, &moved).is_err());
+        assert!(fs::rename(&f.root, f.parent.join("other")).is_err());
+        assert!(fs::remove_dir(&f.root).is_err());
+        lease.verify().unwrap();
+        drop(lease);
+        // It was the lease: the same operations succeed without it.
+        fs::rename(&f.parent, &moved).unwrap();
+        fs::remove_dir(moved.join("root")).unwrap();
+    }
+    #[test]
+    fn verify_refuses_a_root_turned_into_a_link_or_opened_to_others() {
+        for change in ["link", "acl"] {
+            let f = fixture();
+            let lease = RootLease::open(&f.root).unwrap();
+            lease.verify().unwrap();
+            if change == "link" {
+                become_junction(&f.root, f.parent.parent().unwrap());
+            } else {
+                let plain = f.root.to_str().unwrap().trim_start_matches(r"\\?\");
+                // S-1-1-0 is Everyone in every language.
+                let done = Command::new("icacls").args([plain, "/grant", "*S-1-1-0:(R)"]).output().unwrap();
+                assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+            }
+            assert!(lease.verify().is_err(), "{change}");
+        }
+    }
+    /// The path lookup has to find a swap by itself. So these handles share
+    /// deletion, which the real lease never does.
+    #[test]
+    fn verify_refuses_a_replaced_directory_even_without_the_delete_lock() {
+        for (case, level) in [("other root", 0), ("other parent", 1), ("linked parent", 1)] {
+            let f = fixture();
+            let mut dirs: Vec<_> = f.root.ancestors().collect();
+            dirs.reverse();
+            let ancestors = dirs.iter().map(|p| {
+                let file = fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES | if *p == f.root || *p == f.parent { 0 } else { FILE_LIST_DIRECTORY })
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(p).unwrap();
+                (p.to_path_buf(), file, security::identity(p, true).unwrap())
+            }).collect();
+            let lease = RootLease { root: f.root.clone(), ancestors };
+            lease.verify().unwrap();
+            let target = if level == 0 { &f.root } else { &f.parent };
+            let moved = f.parent.with_file_name("moved");
+            // Windows renames no directory with open handles below it, so release the root.
+            let lease = if level == 0 { lease } else {
+                let RootLease { root, mut ancestors } = lease;
+                let (path, file, id) = ancestors.pop().unwrap();
+                drop(file);
+                fs::rename(target, &moved).unwrap();
+                fs::create_dir(target).unwrap();
+                if case == "linked parent" {
+                    let elsewhere = moved.with_file_name("elsewhere");
+                    fs::create_dir(&elsewhere).unwrap();
+                    security::create_private(&elsewhere.join("root")).unwrap();
+                    become_junction(target, &elsewhere);
+                } else {
+                    security::create_private(&f.root).unwrap();
+                }
+                ancestors.push((path, model::ordinary_directory_lease(&moved.join("root")).unwrap(), id));
+                RootLease { root, ancestors }
+            };
+            if level == 0 {
+                fs::rename(target, &moved).unwrap();
+                security::create_private(target).unwrap();
+            }
+            let error = lease.verify().unwrap_err().to_string();
+            assert!(error.contains("root changed"), "{case}: {error}");
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
