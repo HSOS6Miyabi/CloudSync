@@ -58,3 +58,17 @@ R4 OD/GD 合成协议/真实本地文件 170/170，Direct/Restic/Server 34/35、
 共同契约：业务入口交付带身份和逻辑 BLAKE3 的共享源能力；流式编码按既有远端格式生成可重放的 plan（wire 长度、BLAKE3、必要协议摘要、有界内存 proof/sidecar），上传或发布实际消费同一受控源及 proof，分片按有界流或经过验证的范围重放。最终 EOF/长度、实际 wire BLAKE3 和源的实时有效性核验必须在提交前完成；未知远端提交仅保存有界元数据收据。不得为只接受 Path 的旧 API 生成整份文件；该 API 本身必须增加公共流式入口。硬盘不可用于存储额外完整明文、完整 wire 或全部临时分片。已有用户文件或最终不可变目标原件不属于第二份暂存；需要为删除/覆盖保存的旧历史应按同一物理文件移动而非复制。
 
 验收必须对实际生产入口单独证明无重复磁盘载荷（至少 512 MiB、监测所有数据暂存位置、可恢复故障/提交证据），不仅验证普通上传适配器。当前这些路径正在收敛，未完成共用 Publisher 与跨协议实测之前不声称已修复。
+
+
+## 2027-01-02 00:45 R9 真实验证与下一轮边界
+
+统一 x64 测试产物构建成功（6m46s；本地 HEAD `8904d293` 和 11 个同时存在的外部修改路径在构建前后实际 SHA256 相同，非纯提交构建）。lib test EXE SHA256 `0B59994A24C558664461F588D0CC3D0C6078626B8145C912ED1A75FE61A5E634`，实际 1608 项；wps_mock SHA256 `8AE46AA794AC966A755F61DF62E1056B96BFBF04217328471192B43E441BB97A`，实际 145 项。以下仅列实际运行范围，不表示全套通过：
+
+- WPS 512 MiB 变换上传：原始 536,870,912 B、wire 268,811,413 B，实际源和独立解码完整性通过，295.81 秒；27,979 次 5ms 采样，单个额外文件峰值 560,352 B WAL，全部额外文件峰值 836,406 B，属于 SQLite 会话初始化及其他小型元数据，无业务载荷或旧 `.revision` 全文副本。合成协议 loopback 非用户账号。真实同 wire 512 MiB 下载范围及逻辑元数据测试 301.07 秒，两个高位窗口、强 SHA 单次 GET、无 SHA 两次 wire 证明、chunked export、短流/错误密钥拒绝均通过，私有 TEMP 创建数 0。
+- 新 Direct S3 自动 Pack/Split：共享准备与逐角色流式发布已接入；实际 S3 条件 loopback 新 Split 测试通过（5 part、marker、head、cold readback；原源实际变化阻止 head，仅保留待确认证据，无本地完整 part）；另外 Pack 回归组中有一项真实挂起，未计 PASS，须继续定位。独立真实新旧 Pack/Split oracle 与实际 512 MiB bounded role replay 已过，但不能替代该生产回归。
+- Managed：R9 13/13 真实通过，其中三项先因测试私有 TEMP 路径超公开 240 限制失败，后在短名、仍有实际受保护 ACL 的目录重跑成功；未修改产品限制。已接入共享变换源和分片 cursor。历史真实 512 MiB+17 旧验收保留旧物理 FileID、仅新旧两份最终数据，短破坏写入保护 R7 及 R9 实际通过。新增 R9 大文件实跑仍在进行。
+- Restic R9 3/3 真实（161.61s）：512 MiB 同长度同 mtime 的 mmap 改写必须新快照，两版仓库流独立 BLAKE3，未变化时不新增快照；挂载的排除对象保留。Server 之前失败的受控双链接收据重启恢复 R9 3/3，普通硬链接仍拒绝；实际覆盖/历史移动事务仍待实现。状态库 R9：真实 CFAPI 旧收据导入原失败现 PASS 1/1（4.74s，非跳过），状态/数据库恢复另 30/30 真实通过；首初始化 witness 可见、主 DB 尚未发布的并发窗口仍须统一已有数据库短等待，真实业务重试不会重复提交。
+- Serve 新 LocalIngress R9 6/6、原生路由 1/1、VFS 变换/链接回归 1/1；注意 WinFsp 常态随机写进入旧 writeSession 再 backend.Create(overwrite=true)，并非已经使用这条 fresh create 路径。必须把唯一可随机写 stage 的所有权交给共享持久事务，不能保存另外完整 raw/wire。普通随机写需要 seekable 数据源，不能为其额外复制；覆盖原件和不可变历史须共享最终短 fence、同物理移动、持久收据。通用未知 multipart 几何仍待真实能力处理。
+- 预先存在的 Gzip level 1 nonfinal block flush 损坏已独立复现（旧半高熵 512 MiB 两次真实失败、标准解码器拒绝）；新旧编码入口已共用完整 Sync/Finish，保持用户等级 1–9，完整/分块标准解码、末尾/空值实际测试通过。实际高熵512 MiB历史下载新路径，wire269,987,237B，独立最终 BLAKE3 完全匹配，仅唯一实际最终文件（私有 stage 同一物理身份发布），4181个采样额外文件峰值0；R9 host实际六codec受保护stage数与失败清理1/1通过。
+
+以上不能宣称“任何文件操作”验收完成。仍应收敛 explicit Direct ZstdSplit、部分 V2/V3 admission 与特殊 Get/History/Proposal、受控 PathPolicy、独立 SDK Syncer、WinFsp 常态随机写/变换、任意分片和跨文件配置，均复用既有公共 reader/codec/metadata intent。有效历史 LegacySingle 格式不能因取消临时文件而无必要地 HOLD，应增加 bounded reader+完整 proof，不能改旧有效格式。既有真实合并远端提交与跳过 CI 的记录不等于新本地提交已发布。
