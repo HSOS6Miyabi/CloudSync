@@ -827,6 +827,28 @@ struct ProcessorPolicyRequest {
     expected_revision: Option<u64>,
     #[serde(default)]
     expected_split_revision: Option<u64>,
+    #[serde(default)] expected_control_generation:Option<u64>,
+}
+
+#[cfg(windows)]
+fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)->Result<crate::owner_control_ipc::PolicyClientOutcome>{
+    use crate::{owner_control_ipc::{self as ipc,PolicyEditCommand,PolicyEditWire,HistoryEditWire,RecycleEditWire},processor_family::ProcessorFamily};
+    let root=Path::new(req.root.trim());let state=Path::new(req.state.trim());
+    ensure!(req.target.as_deref().is_none_or(|v|v.trim().is_empty()||Path::new(v.trim())==root),"management operation must name whole workspace");
+    let storage=req.storage.as_deref().and_then(opt_path).context("verified workspace owner requires storage configuration")?;
+    let config=crate::remote_store::Config::read(storage)?;config.require_processor_family(ProcessorFamily::CloudSync)?;
+    let registry=crate::workspaces::Registry::user()?;
+    let (profile,mode)=registry.locate_ordinary_policy_profile(root,state)?;
+    ensure!(mode=="direct"||config.backend==mode,"policy transport differs from registered workspace owner");
+    let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_shared_existing(&profile,root,state,&mode,ProcessorFamily::CloudSync,&config)?;
+    let observation=route.open_control_observation(&config)?;
+    let edit=match action{
+        "history-observe"=>PolicyEditWire::History{request:HistoryEditWire::Observe},
+        "recycle-observe"=>PolicyEditWire::Recycle{request:RecycleEditWire::Observe},
+        "initialize-owner-policy"=>PolicyEditWire::InitializeOwnerPolicy,
+        _=>anyhow::bail!("owner operation not connected"),
+    };
+    ipc::call_policy(&observation,PolicyEditCommand{expected_control_generation:req.expected_control_generation.context("current generation required")?,expected_revision:req.expected_revision.context("current revision required")?,expected_split_revision:req.expected_split_revision.context("current split revision required")?,target:None,edit})
 }
 
 fn dispatch_processor_policy(payload: &[u8]) -> Response {
@@ -867,8 +889,22 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         let storage = req.storage.as_deref().and_then(opt_path);
         let target = req.target.as_deref().and_then(opt_non_empty);
         let action = req.action.trim().to_ascii_lowercase();
-        if storage.is_none() && matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
-            return error(STATUS_ERROR, "processor configuration-only backend");
+        // This process is a standalone desktop IPC server, not the actual
+        // provider Workspace writer. Root/state/path strings are not owner
+        // authority. Keep inspection available; mutations must be handed to
+        // the running verified owner or a qualified disconnected editor.
+        if matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
+            return error(STATUS_ERROR, "processor policy edit held: verified workspace writer required");
+        }
+        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"){
+            use crate::owner_control_ipc::{PolicyClientOutcome,PolicyResult};
+            return match forward_owner_management_observation(&req,&action){
+                Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if action=="history-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleObserved{snapshot})) if action=="recycle-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::Applied{snapshot})) if action=="initialize-owner-policy"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner seed receipt unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::UnknownAfterAttempt)|PolicyClientOutcome::UnknownAfterDispatch)=>error(STATUS_ERROR,"owner outcome unknown; reopen and inspect, do not retry automatically"),
+                _=>error(STATUS_ERROR,"verified live workspace owner unavailable or generation changed"),
+            };
         }
         let desktop = Some(ppc::DesktopEdit { wps_key_ready: req.wps_key_ready });
 
@@ -2240,43 +2276,27 @@ mod tests {
             assert_eq!(call_policy(invalid).0, STATUS_ERROR);
         }
         assert_eq!(std::fs::read(&storage).unwrap().as_slice(), original);
-        let (st, snap1) = call_policy(set_default);
-        assert_eq!(st, STATUS_OK, "set-default failed: {snap1}");
-        assert_eq!(snap1["policy_revision"], 1);
-        assert_eq!(snap1["default"]["compression"], "gzip");
-        assert_eq!(snap1["default"]["compression_level"], 7);
-        assert_eq!(snap1["format_bound"], false);
-        assert_eq!(snap1["format_editable"], true);
-        let mut rule = json!({
-            "action":"set-rule","root":root,"state":state,"storage":storage,
-            "expected_revision":1,"expected_split_revision":0,
-            "kind":"directory","path":"Docs","target":"Docs",
-            "compression":"zstd","compression_level":22,
-            "content_crypt":"inherit","self_preview":"inherit","split_mode":"inherit"
-        });
-        for size in [5, 16] {
-            let mut split = rule.clone();
-            split["split_mode"] = json!("rclone_simple_json");
-            split["part_mib"] = json!(size);
-            split["threshold_mib"] = json!(128);
-            assert_eq!(call_policy(split).0, STATUS_ERROR);
+        let (st, held) = call_policy(set_default);
+        assert_eq!(st, STATUS_ERROR, "ownerless set-default must HOLD");
+        assert!(held["error"].as_str().unwrap().contains("verified workspace writer"));
+        assert!(!state.exists(), "ownerless edit must not initialize workspace state");
+        for action in ["set-rule","remove-rule"] {
+            let (st, held)=call_policy(json!({
+                "action":action,"root":root,"state":state,"storage":storage,
+                "expected_revision":0,"expected_split_revision":0,
+                "kind":"directory","path":"Docs","target":"Docs",
+                "compression":"zstd","compression_level":22,
+                "content_crypt":"inherit","self_preview":"inherit","split_mode":"inherit"
+            }));
+            assert_eq!(st,STATUS_ERROR);
+            assert!(held["error"].as_str().unwrap().contains("verified workspace writer"));
         }
-        let (st, snap2) = call_policy(rule.clone());
-        assert_eq!(st, STATUS_OK, "set-rule failed: {snap2}");
-        assert_eq!(snap2["policy_revision"], 2);
-        assert_eq!(snap2["split_revision"], 0);
-        assert_eq!(snap2["target"]["effective"]["compression"], "zstd");
-        assert_eq!(snap2["target"]["effective"]["compression_level"], 22);
-        assert_eq!(snap2["rules"][0]["compression_level"], 22);
-        assert_eq!(snap2["target"]["effective"]["split_mode"], "off");
-        rule["action"] = json!("remove-rule");
-        assert_eq!(call_policy(rule.clone()).0, STATUS_ERROR, "stale revision");
-        rule["expected_revision"] = json!(2);
-        let (st,snap3) = call_policy(rule);
-        assert_eq!(st, STATUS_OK, "remove-rule failed: {snap3}");
-        assert_eq!(snap3["policy_revision"], 3);
-        assert_eq!(snap3["rules"].as_array().unwrap().len(),0);
-        assert_eq!(snap3["target"]["effective"]["compression"],"gzip");
+        assert_eq!(std::fs::read(&storage).unwrap().as_slice(),original);
+        assert!(!state.exists());
+        assert_eq!(std::fs::read(root.join("Docs").join("note.txt")).unwrap(),b"hello");
+        let (st, unchanged)=call_policy(json!({"action":"get","root":root,"state":state,"storage":storage,"target":"Docs"}));
+        assert_eq!(st,STATUS_OK,"read-only inspection remains available: {unchanged}");
+        assert_eq!(unchanged["policy_revision"],0);
     }
 
     #[cfg(windows)]

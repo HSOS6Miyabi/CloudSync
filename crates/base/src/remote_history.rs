@@ -16,6 +16,27 @@ impl HistoryStrategy{pub fn is_default(&self)->bool{*self==Self::MoveAndArchive}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum ProviderHistory{Native,Unsupported,Unknown}
+/// Protocol advertisement only, not proof of selected-account retention or permission.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeHistoryProtocol{Documented,Unknown}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PermanentDeleteAvailability{NativeDocumentedUnqualified,Unsupported,Unknown}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct HistoryTransportAdvertisement{
+ pub native_move:NativeMoveAvailability,
+ pub permanent_delete:PermanentDeleteAvailability,
+ pub native_history_protocol:NativeHistoryProtocol,
+ pub workspace_native_history:ProviderHistory,
+}
+impl HistoryTransportAdvertisement{
+ /// No extra network query or workspace-level qualification.
+ #[inline]
+ pub const fn documented_drive_api()->Self{
+  Self{native_move:NativeMoveAvailability::Advertised,permanent_delete:PermanentDeleteAvailability::NativeDocumentedUnqualified,
+    native_history_protocol:NativeHistoryProtocol::Documented,workspace_native_history:ProviderHistory::Unknown}
+ }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum HistoryFamily{CloudSync,Restic}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]

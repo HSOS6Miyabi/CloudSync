@@ -769,6 +769,18 @@ impl Registry{
     /// Bind an already acquired real workspace writer to an existing
     /// registration. Neither a missing profile nor a shared read companion
     /// can create a family authority or obtain this writer witness.
+    /// Read-only registration locator; only common typed route can produce an observation.
+    #[cfg(windows)]
+    pub(crate) fn locate_ordinary_policy_profile(&self,root:&Path,state:&Path)->Result<(String,String)>{
+        let root=root.canonicalize()?;let state=state.canonicalize()?;
+        let rows=self.read_registry_snapshot()?;
+        let mut matching=rows.iter().filter(|r|!r.retired&&r.root==root&&r.state==state);
+        let r=matching.next().context("registered policy workspace authority unavailable")?;
+        ensure!(matching.next().is_none(),"registered policy workspace ambiguous");
+        ensure!(matches!(r.mode.as_str(),"direct"|"wps")||(!r.cloud&&matches!(r.mode.as_str(),"onedrive"|"google-drive")),"ordinary live policy runtime unqualified");
+        ensure!(r.processor_family==crate::processor_family::ProcessorFamily::CloudSync&&identity(&root)?==r.root_id&&identity(&state)?==r.state_id,"ordinary live policy owner not qualified");
+        Ok((r.profile.clone(),r.mode.clone()))
+    }
     pub fn inspect_registered_family<'a>(&'a self,profile:&str,root:&Path,state:&Path,family:crate::processor_family::ProcessorFamily)->Result<RegisteredFamilyInspection<'a>>{
         ensure!(valid_profile(profile),"invalid desktop profile");
         let records=self.read_registry_snapshot()?;

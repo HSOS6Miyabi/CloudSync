@@ -1902,6 +1902,40 @@ fn validate_desktop_edit(
     Ok(())
 }
 
+/// Actual owner only, current provider advertisement is not qualification.
+#[cfg(windows)]
+pub(crate) fn observe_owned_remote_management_unqualified(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand,
+    native_recycle:cloudsync_base::remote_recycle::RecycleAdvertisement,native_history:cloudsync_base::remote_history::HistoryTransportAdvertisement,
+)->Result<crate::owner_control_ipc::PolicyResult>{
+    use crate::owner_control_ipc::{PolicyEditWire,HistoryEditWire,RecycleEditWire,PolicyResult};
+    use cloudsync_base::{remote_history as h,remote_recycle as r};
+    let history=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe});
+    ensure!(history||matches!(&command.edit,PolicyEditWire::Recycle{request:RecycleEditWire::Observe}),"only current observation connected");
+    command.validate_wire()?;verified.verify_workspace(w,config)?;
+    let scope=*blake3::Hash::from_hex(authenticated_scope)?.as_bytes();
+    let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"actual policy state differs");
+    let same_config=|current:&crate::remote_store::Config| current.processor_family==config.processor_family&&current.backend==config.backend&&current.restic_native_compression==config.restic_native_compression&&current.options==config.options&&current.credentials==config.credentials;
+    ensure!(same_config(&crate::remote_store::Config::read(storage)?),"storage configuration changed before observation");
+    let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
+    let generation=policy.as_ref().map_or(0,|p|p.control_generation);let revision=policy.as_ref().map_or(0,|p|p.policy.revision());let split_revision=split.as_ref().map_or(0,|p|p.revision());
+    ensure!((generation,revision,split_revision)==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"current owner revision changed");
+    let enabled=policy.as_ref().is_some_and(|p|p.policy.history_enabled());
+    let limit=policy.as_ref().and_then(|p|p.policy.history_max_versions());
+    let strategy=policy.as_ref().map_or_else(h::HistoryStrategy::default,|p|p.policy.history_strategy());
+    let recent_seconds=policy.as_ref().map_or(3600,|p|p.policy.history_recent_delete_seconds());
+    let recycle_enabled=policy.as_ref().and_then(|p|p.policy.recycle_enabled());
+    let recycle_strategy=policy.as_ref().map_or_else(r::RecycleStrategy::default,|p|p.policy.recycle_strategy());
+    let recycle_retention=policy.as_ref().map_or_else(r::RecycleRetention::default,|p|p.policy.recycle_retention());
+    let delay=policy.as_ref().map_or(4,|p|p.policy.recycle_delete_delay_seconds());
+    let hs=h::history_status(h::HistoryFamily::CloudSync,native_history.workspace_native_history,native_history.native_move,scope,None,enabled,limit,false);
+    let rs=r::recycle_status_for_strategy(false,scope,native_recycle,None,None,recycle_strategy,recycle_enabled,r::RecycleViewOrigin::Unavailable);
+    let recent=r::recent_reactivation_status(&hs,&rs);
+    verified.verify_workspace(w,config)?;ensure!(same_config(&crate::remote_store::Config::read(storage)?),"storage configuration changed during observation");
+    if history{Ok(PolicyResult::HistoryObserved{snapshot:serde_json::json!({"current":{"history_enabled":enabled,"history_max_versions":limit,"history_strategy":strategy,"history_recent_delete_seconds":recent_seconds},"status":hs,"recent_reactivation_status":recent,"native_history_protocol":native_history.native_history_protocol,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"history_inventory_qualified":false})})}
+    else{Ok(PolicyResult::RecycleObserved{snapshot:serde_json::json!({"current":{"recycle_enabled":recycle_enabled,"recycle_strategy":recycle_strategy,"recycle_retention":recycle_retention,"recycle_delete_delay_seconds":delay},"status":rs,"recent_reactivation_status":recent,"history_recent_delete_seconds":recent_seconds,"expected_control_generation":generation,"expected_revision":revision,"expected_split_revision":split_revision,"recycle_inventory_qualified":false})})}
+}
+
 fn save_workspace_explorer_state(
     desktop: Option<DesktopEdit>,
     root_canon: &Path,

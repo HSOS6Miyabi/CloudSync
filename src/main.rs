@@ -1548,6 +1548,10 @@ fn run()->Result<()>{
     }
     #[cfg(windows)]
     if let Command::ProcessorPolicy{root,state,storage,command}=&a.command{
+        // This legacy CLI has no retained verified Workspace writer. Do not
+        // treat command-line root/state/config strings as mutation authority.
+        ensure!(matches!(command,WorkspaceProcessorPolicyCommand::Get{..}),
+            "processor policy edit held: verified workspace writer required");
         use cloudsync::managed_local_profile::processor_policy_control as ppc;
         let out=match command{
             WorkspaceProcessorPolicyCommand::Get{target}=>ppc::workspace_explorer_policy_get_with_storage(root,state,storage.as_deref(),target.as_deref())?,

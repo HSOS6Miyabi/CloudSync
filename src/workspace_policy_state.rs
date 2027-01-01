@@ -340,6 +340,36 @@ fn policy_db(dir:&Path,owner:Option<&Binding>,create:bool,initialize_empty:bool)
     }
     Ok(Some(conn))
 }
+/// Owner observation never starts a writer connection, imports legacy bytes,
+/// initializes a module, or creates WAL/SHM siblings. The SDK handles both
+/// active WAL and checkpointed authority with its native physical proof.
+#[cfg(windows)]
+pub(crate) fn inspect_owned_pair_readonly(w:&crate::model::Workspace,binding:&Binding)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
+    with_owned_state_scope(w,|dir,scope|{
+        ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy retained; explicit owner migration required");
+        let (_,pair)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,scope,|tx,_|{
+            crate::external_config_edit::require_settled(tx)?;
+            let version:Option<i64>=tx.query_row("SELECT version FROM schema_versions WHERE module=?1",[MODULE],|r|r.get(0)).optional()?;
+            if version.is_none(){
+                ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('processor_policy_bundle','processor_legacy_import'))",[],|r|r.get::<_,bool>(0))?,"orphan processor policy evidence; HOLD");
+                // Without the actual initial-evidence fence a missing module is
+                // not an observed empty policy. Explicit seed uses that fence.
+                anyhow::bail!("processor policy module absent; no qualified empty observation yet")
+            }
+            ensure!(version==Some(2),"processor policy schema unavailable");
+            let pair=read_bundle(tx)?;verify_binding(pair.0.as_ref(),pair.1.as_ref(),Some(binding))?;
+            let mut q=tx.prepare("SELECT name,digest,physical_id,phase FROM processor_legacy_import")?;let mut rows=q.query([])?;
+            while let Some(row)=rows.next()?{
+                let name:String=row.get(0)?;let digest:String=row.get(1)?;let physical:String=row.get(2)?;let phase:i64=row.get(3)?;
+                ensure!(known_legacy_name(&name)&&crate::model::valid_hash(&digest)&&!physical.is_empty()&&phase==2&&!present(&dir.join(retired_name(&name,&digest)))?,"processor legacy evidence not settled");
+            }
+            ensure!(pair.0.is_some(),"processor policy generation absent; no qualified empty observation yet");
+            Ok(pair)
+        })?;
+        ensure!(!present(&dir.join(OLD_POLICY))?&&!present(&dir.join(OLD_SPLIT))?,"legacy processor policy appeared during observation");
+        Ok(pair)
+    })
+}
 pub fn load_pair(dir:&Path)->Result<(Option<ExplorerProcessorPolicyConfig>,Option<LargeFileSplitPolicyV2>)>{
     let Some(conn)=policy_db(dir,None,false,false)?else{return Ok((None,None))};
     read_bundle(&conn)
