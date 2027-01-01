@@ -1389,7 +1389,9 @@
     assert_ne!(full_file_identity_handle(&File::open(&source)?)?,first);
     Ok(())
   }
-  pub fn acl_is_protected(f:&File)->Result<bool>{unsafe{let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"DACL unavailable");let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0,"DACL control unavailable");Ok(control&SE_DACL_PROTECTED!=0)}}
+  fn dacl_control_handle(f:&File)->Result<u16>{unsafe{let(mut acl,mut sd):(*mut ACL,*mut c_void)=(null_mut(),null_mut());let err=GetSecurityInfo(f.as_raw_handle() as _,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION,null_mut(),null_mut(),&mut acl,null_mut(),&mut sd);let _descriptor=Local(sd);ensure!(err==0&&!sd.is_null()&&!acl.is_null(),"DACL unavailable");let(mut control,mut revision)=(0u16,0u32);ensure!(GetSecurityDescriptorControl(sd,&mut control,&mut revision)!=0,"DACL control unavailable");Ok(control)}}
+  #[inline]
+  pub fn acl_is_protected(f:&File)->Result<bool>{Ok(dacl_control_handle(f)?&SE_DACL_PROTECTED!=0)}
   pub fn acl_fingerprint_handle(f:&File)->Result<String>{
    use windows_sys::Win32::Security::{GROUP_SECURITY_INFORMATION};use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
    let user=user_sid()?;unsafe{let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
@@ -1504,22 +1506,32 @@
    ensure!(history_owner_group(candidate)?==owner_group,"replacement owner/group differs");
    let (_,private,_)=history_private_descriptor(&owner_group)?;
    let result=(||->Result<()>{
-    let original_protected=acl_is_protected(original)?;
     unsafe{
      let(mut owner,mut group,mut acl,mut sd):(PSID,PSID,*mut ACL,*mut c_void)=(null_mut(),null_mut(),null_mut(),null_mut());
      let flags=OWNER_SECURITY_INFORMATION|GROUP_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION;
      let err=GetSecurityInfo(original.as_raw_handle() as _,SE_FILE_OBJECT,flags,&mut owner,&mut group,&mut acl,null_mut(),&mut sd);
      let _original=Local(sd);
      ensure!(err==0&&!sd.is_null()&&!acl.is_null()&&!owner.is_null()&&!group.is_null(),"held original DACL unavailable");
-     // DACL only; inherited/unprotected semantics must reproduce exactly,
-     // otherwise no publication. Source and candidate remain held.
-     let restore=DACL_SECURITY_INFORMATION|if original_protected{0x80000000}else{0x20000000};
-     ensure!(SetKernelObjectSecurity(candidate.as_raw_handle() as _,restore,sd)!=0,"replacement exact DACL restore failed");
+     // Same native descriptor operation as DAV exact predecessor recovery.
+     // NTFS consumes AUTO_INHERIT_REQ on setting an already auto-inherited
+     // DACL; copying the ACEs without that request may lose AUTO_INHERITED.
+     // The source descriptor is a private readback, not a mutable policy.
+     // Apply only DACL_SECURITY_INFORMATION: the held original descriptor
+     // supplies its protection/inheritance bits, never recompute the parent.
+     enable_auto_inherit_req_if_inherited(sd)?;
+     ensure!(SetKernelObjectSecurity(candidate.as_raw_handle() as _,DACL_SECURITY_INFORMATION,sd)!=0,"replacement exact DACL restore failed");
     }
     locked_path_matches(original,target)?;locked_path_matches(candidate,stage)?;
-    ensure!(full_file_identity_handle(original)?==expected_old_id&&acl_fingerprint_handle(original)?==expected_old_acl
-        &&full_file_identity_handle(candidate)?==expected_new_id&&acl_fingerprint_handle(candidate)?==expected_old_acl
-        &&history_owner_group(candidate)?==owner_group,"replacement DACL readback is not the exact original");
+    ensure!(full_file_identity_handle(original)?==expected_old_id,"replacement original native identity changed at DACL readback");
+    ensure!(acl_fingerprint_handle(original)?==expected_old_acl,"replacement original ACL changed at DACL readback");
+    ensure!(full_file_identity_handle(candidate)?==expected_new_id,"replacement candidate native identity changed at DACL readback");
+    if acl_fingerprint_handle(candidate)?!=expected_old_acl{
+     // Diagnostic only, on failure; do not disclose ACL SIDs/ACE contents.
+     let old_flags=dacl_control_handle(original).ok();
+     let new_flags=dacl_control_handle(candidate).ok();
+     anyhow::bail!("replacement DACL readback is not the exact original (original control={old_flags:?}, candidate control={new_flags:?})");
+    }
+    ensure!(history_owner_group(candidate)?==owner_group,"replacement candidate owner/group changed at DACL readback");
     Ok(())
    })();
    if let Err(error)=result{
@@ -1559,6 +1571,41 @@
    assert_eq!(acl_fingerprint_handle(&candidate)?,old_acl);
    assert_eq!(full_file_identity_handle(&old)?,old_id);drop(candidate);drop(old);
    assert_eq!(fs::read(&target)?,b"new complete payload");assert_eq!(fs::read(&retired)?,b"old payload");
+   Ok(())
+  }
+
+  // A nested ordinary file reproduces the WPS local workspace shape.
+  // Require a real AUTO_INHERITED descriptor; a test that silently runs
+  // only a protected/explicit ACL cannot cover this regression.
+  #[cfg(test)]
+  #[test]
+  fn native_private_replacement_nested_auto_inherited_acl_restores_exact_descriptor()->Result<()>{
+   use std::io::{Read,Write};
+   use windows_sys::Win32::Security::SE_DACL_AUTO_INHERITED;
+   let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?.join("workspace").join("Root");
+   fs::create_dir_all(&root)?;
+   let target=root.join("original");let stage=root.join("candidate");let old_path=root.join("retained");
+   fixture_write_owned_file(&target,b"owned inherited predecessor")?;
+   let original=open_move_locked(&target,false)?;
+   let old_id=full_file_identity_handle(&original)?;let old_acl=acl_fingerprint_handle(&original)?;
+   let expected_sddl=security_descriptor_sddl_handle(&original)?;
+   ensure!(dacl_control_handle(&original)?&SE_DACL_AUTO_INHERITED!=0,"fixture must positively exercise an AUTO_INHERITED original DACL");
+   let candidate=create_private_final_replacement_stage_io(&original,&target,&stage,&old_id,&old_acl)?;
+   let new_id=full_file_identity_handle(&candidate)?;let private=acl_fingerprint_handle(&candidate)?;
+   ensure!(acl_is_protected(&candidate)?&&private!=old_acl,"candidate must be private during body transfer");
+   let body=b"actual synthetic replacement";candidate.writer().write_all(body)?;candidate.sync_all()?;
+   let mut observed=Vec::new();candidate.reader().read_to_end(&mut observed)?;
+   assert_eq!(blake3::hash(&observed),blake3::hash(body));
+   finalize_private_replacement_acl(&original,&target,&candidate,&stage,&old_id,&old_acl,&new_id,&private)?;
+   assert_eq!(acl_fingerprint_handle(&candidate)?,old_acl);
+   assert_eq!(security_descriptor_sddl_handle(&candidate)?,expected_sddl);
+   rename_locked(&original,&old_path)?;rename_locked(&candidate,&target)?;
+   assert_eq!(full_file_identity_handle(&candidate)?,new_id);
+   assert_eq!(full_file_identity_handle(&original)?,old_id);
+   assert_eq!(acl_fingerprint_handle(&candidate)?,old_acl);
+   assert_eq!(security_descriptor_sddl_handle(&candidate)?,expected_sddl);
+   drop(original);drop(candidate);
+   assert_eq!(fs::read(&old_path)?,b"owned inherited predecessor");assert_eq!(fs::read(&target)?,body);
    Ok(())
   }
 
