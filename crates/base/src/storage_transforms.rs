@@ -64,6 +64,10 @@ fn desktop_secret_label_matches(storage_path:Option<&Path>,backend:&str,
 }
 
 
+mod decode_writer;
+pub use decode_writer::DecodeWriter;
+
+#[derive(Clone)]
 pub struct WorkspaceTransforms {
     policy: TransformPolicyV2,
 }
@@ -230,6 +234,25 @@ pub fn decode_any_file(
         .filter(|t| !t.is_empty() && *t != "auto" && *t != "plain")
         .and_then(TransformEffectiveV2::from_codec_tag);
     wps365_sdk::transform::decode_self_describing_file(src, dst, None, expected_legacy)
+}
+
+/// `decode_any_file` for stored bytes that arrive as a stream. `output` stays
+/// private until the caller verified the stored bytes as well.
+fn decode_any_reader<R: std::io::Read, W: std::io::Write>(
+    transforms: Option<&WorkspaceTransforms>,
+    relative_path: &str,
+    recorded_codec: Option<&str>,
+    reader: R,
+    stored_len: u64,
+    output: W,
+) -> Result<(u64, &'static str)> {
+    if let Some(tx) = transforms {
+        return tx.policy.decode_auto_reader(Some(relative_path), recorded_codec, reader, stored_len, output);
+    }
+    let expected_legacy = recorded_codec
+        .filter(|t| !t.is_empty() && *t != "auto" && *t != "plain")
+        .and_then(TransformEffectiveV2::from_codec_tag);
+    wps365_sdk::transform::decode_self_describing_reader(reader, stored_len, output, None, expected_legacy)
 }
 
 // Shared Store streaming decode path. The caller's private range or pinned

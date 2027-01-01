@@ -250,16 +250,24 @@ impl Writer {
         })
     }
     pub async fn write_at(&self, at: u64, data: Vec<u8>) -> io::Result<usize> {
+        #[cfg(debug_assertions)]
+        let data = {
+            let mut data = data;
+            if let Some(take) = super::fault::write(self.port.file(), data.len())? {
+                if take == 0 && !data.is_empty() {
+                    return Err(no_progress());
+                }
+                data.truncate(take);
+            }
+            data
+        };
         let len = data.len();
         if len == 0 {
             return Ok(0);
         }
         let (_, n) = self.port.perform(at, data, true).await?;
         if n > len || n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "invalid file completion",
-            ));
+            return Err(no_progress());
         }
         Ok(n)
     }
@@ -267,6 +275,17 @@ impl Writer {
         self.at
     }
 }
+fn no_progress() -> io::Error {
+    io::Error::new(io::ErrorKind::WriteZero, "invalid file completion")
+}
+
+/// Make a finished file durable. Publish it only after this succeeded.
+pub fn sync(file: &File) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    super::fault::sync(file)?;
+    file.sync_all()
+}
+
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = super::coop::wait_file(

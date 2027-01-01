@@ -489,6 +489,118 @@ fn transformed_graph_upload_roundtrips_exact_wire_bytes_without_source_copy() ->
     Ok(())
 }
 
+fn noise(len: usize, seed: u8) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    blake3::Hasher::new_keyed(&[seed; 32]).finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+fn processed(f: &mut Fixture) -> Result<wps365_sdk::transform::TransformV2> {
+    use wps365_sdk::transform::{CompressModeV2, TransformConfigV2, TransformV2};
+    for (key, value) in [
+        ("transform_compress", "gzip"), ("transform_encrypt", "true"), ("transform_crypt_password", "synthetic-graph-password"),
+    ] {
+        f.config.options.insert(key.into(), value.into());
+    }
+    TransformV2::new(TransformConfigV2 { encrypt: true, compress: CompressModeV2::Gzip,
+        crypt_password: "synthetic-graph-password".into(), ..TransformConfigV2::default() })
+}
+
+/// The limit leaves room for the decoded file and nothing else: not for the
+/// stored bytes, not for a second decoded copy.
+#[test]
+fn a_processed_download_writes_the_file_only_once() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    let mut f = Fixture::new("personal")?;
+    let codec = processed(&mut f)?;
+    let payload = noise(700_000, 1);
+    f.remote().put("a", "report.bin", &codec.encode_bytes(&payload)?);
+    let disk = arm(f._tmp.path(), Fault::Full(payload.len() as u64));
+    f.open(true)?.sync_once()?;
+    assert_eq!(disk.hits(), 0);
+    assert!(fs::read(f.root.join("report.bin"))? == payload);
+    Ok(())
+}
+
+/// Without any setting the header of a compressed file still counts.
+#[test]
+fn a_compressed_download_without_settings_writes_the_file_only_once() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    use wps365_sdk::transform::{CompressModeV2, TransformConfigV2, TransformV2};
+    let f = Fixture::new("personal")?;
+    let codec = TransformV2::new(TransformConfigV2 { compress: CompressModeV2::Zstd, ..TransformConfigV2::default() })?;
+    let payload = noise(300_000, 2).repeat(2);
+    f.remote().put("a", "report.bin", &codec.encode_bytes(&payload)?);
+    let _disk = arm(f._tmp.path(), Fault::Full(payload.len() as u64));
+    f.open(true)?.sync_once()?;
+    assert!(fs::read(f.root.join("report.bin"))? == payload);
+    Ok(())
+}
+
+#[test]
+fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    for with_processor in [false, true] {
+        let mut f = Fixture::new("personal")?;
+        let codec = processed(&mut f)?;
+        if !with_processor {
+            f.config.options.retain(|key, _| !key.starts_with("transform_"));
+        }
+        let stored = |bytes: &[u8]| if with_processor { codec.encode_bytes(bytes) } else { Ok(bytes.to_vec()) };
+        let mut old = noise(600_000, 3);
+        f.remote().put("a", "report.bin", &stored(&old)?);
+        let mut sync = f.open(true)?;
+        sync.sync_once()?;
+        for (seed, fault) in [(4, Fault::Full(200_000)), (5, Fault::NoProgress), (6, Fault::Sync)] {
+            let new = noise(600_000, seed);
+            f.remote().put("a", "report.bin", &stored(&new)?);
+            f.remote().put(&format!("new{seed}"), &format!("new {seed}.bin"), &stored(&new)?);
+            let disk = arm(f._tmp.path(), fault);
+            let error = sync.sync_once().expect_err("a disk fault must be reported");
+            assert!(disk.hits() > 0, "{fault:?} {error:#}");
+            assert!(fs::read(f.root.join("report.bin"))? == old, "{fault:?} damaged the old file");
+            assert!(!f.root.join(format!("new {seed}.bin")).exists(), "{fault:?} left a partial file");
+            drop(disk);
+            sync.sync_once()?;
+            assert!(fs::read(f.root.join("report.bin"))? == new);
+            assert!(fs::read(f.root.join(format!("new {seed}.bin")))? == new);
+            old = new;
+        }
+        let new = noise(600_000, 7);
+        f.remote().put("a", "report.bin", &stored(&new)?);
+        let disk = arm(f._tmp.path(), Fault::Short);
+        sync.sync_once()?;
+        assert!(disk.hits() > 2);
+        assert!(fs::read(f.root.join("report.bin"))? == new, "short writes lost data");
+    }
+    Ok(())
+}
+
+/// A change of the same size that could not be stored locally is still missing.
+/// A later local edit must meet it as a conflict and never replace it.
+#[test]
+fn a_same_size_change_that_failed_locally_is_not_taken_as_received() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    let f = Fixture::new("personal")?;
+    let local = f.root.join("note.txt");
+    f.remote().put("a", "note.txt", b"old!");
+    let mut sync = f.open(true)?;
+    sync.sync_once()?;
+    f.remote().put("a", "note.txt", b"new!");
+    {
+        let disk = arm(f._tmp.path(), Fault::Sync);
+        assert!(sync.sync_once().is_err());
+        assert!(disk.hits() > 0);
+    }
+    fs::write(&local, b"mine, edited after the failure")?;
+    sync.sync_once()?;
+    let names: Vec<_> = fs::read_dir(&f.root)?.collect::<std::io::Result<_>>()?;
+    let kept = |bytes: &[u8]| names.iter().any(|e| e.path().is_file() && fs::read(e.path()).is_ok_and(|b| b == bytes));
+    assert!(kept(b"new!"), "the remote change was lost");
+    assert!(kept(b"mine, edited after the failure"), "the local edit was lost");
+    Ok(())
+}
+
 #[test]
 fn personal_delta_survives_reopen_rename_update_and_tombstone() -> Result<()> {
     let f = Fixture::new("personal")?;

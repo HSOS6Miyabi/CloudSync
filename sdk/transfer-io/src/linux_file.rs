@@ -134,6 +134,11 @@ impl Port {
         Ok(Arc::new(Self(file.try_clone()?, tx.clone())))
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn file(&self) -> &File {
+        &self.0
+    }
+
     pub(super) async fn perform(&self, at: u64, data: Vec<u8>, write: bool) -> Reply {
         validate_range(at, data.len())?;
         if data.is_empty() {

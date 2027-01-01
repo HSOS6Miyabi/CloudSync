@@ -8,6 +8,7 @@ use cloudsync_base::{
     ordinary_file::copy_checked,
 };
 use anyhow::{ensure, Context, Result};
+use cloudsync_transfer_io::file::Writer;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -584,7 +585,7 @@ impl Local {
         path: &str,
         expected: Option<&Entry>,
         modified: Option<i64>,
-        download: impl FnOnce(&mut File) -> Result<()>,
+        download: impl FnOnce(&mut Writer) -> Result<()>,
     ) -> Result<Entry> {
         ensure!(
             !expected.is_some_and(|e| e.folder),
@@ -592,8 +593,8 @@ impl Local {
         );
         self.target(path)?;
         let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
-        download(stage.as_file_mut())?;
-        stage.as_file().sync_all()?;
+        download(&mut Writer::new(stage.as_file(), 0)?)?;
+        cloudsync_transfer_io::file::sync(stage.as_file())?;
         if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
             stage
                 .as_file()
@@ -633,14 +634,14 @@ impl Local {
         expected: &Entry,
         conflict_path: &str,
         modified: Option<i64>,
-        download: impl FnOnce(&mut File) -> Result<()>,
+        download: impl FnOnce(&mut Writer) -> Result<()>,
     ) -> Result<Entry> {
         ensure!(!expected.folder, "cannot replace directory with file");
         self.target(path)?;
         self.target(conflict_path)?;
         let mut stage = tempfile::NamedTempFile::new_in(&self.work.path)?;
-        download(stage.as_file_mut())?;
-        stage.as_file().sync_all()?;
+        download(&mut Writer::new(stage.as_file(), 0)?)?;
+        cloudsync_transfer_io::file::sync(stage.as_file())?;
         if let Some(mtime) = modified.and_then(super::unix_to_system_time) {
             stage
                 .as_file()

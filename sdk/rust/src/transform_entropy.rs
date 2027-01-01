@@ -659,7 +659,36 @@ pub fn decode_self_describing_file(
     let (source,mut input)=open_explicit_path_source(src,dst)?;
     let output=File::create(dst).with_context(||format!("create explicit decoded output {}",dst.display()))?;
     let writer=payload::Writer::new(&output,0)?;
-    // Historical explicit-file API treats malformed reserved CSCOMP bytes as
+    let result=decode_self_describing_from(&mut input,source.len(),writer,crypt,expected_legacy)?;
+    input.finish(&source)?;output.sync_all()?;
+    Ok(result)
+}
+
+/// The same decoding for stored bytes that arrive as a stream, for example from
+/// the network. `output` is private: publish it only after this function and the
+/// caller's own check of the stored bytes succeeded. Input beyond or short of
+/// `stored_len` is an error.
+pub fn decode_self_describing_reader<R: Read, W: Write>(
+    input: R,
+    stored_len: u64,
+    output: W,
+    crypt: Option<&RcloneCrypt>,
+    expected_legacy: Option<TransformEffectiveV2>,
+) -> Result<(u64, &'static str)> {
+    let mut stored = ExactStoredReader { input, remaining: stored_len, ended: false };
+    let result = decode_self_describing_from(&mut stored, stored_len, output, crypt, expected_legacy)?;
+    stored.finish()?;
+    Ok(result)
+}
+
+fn decode_self_describing_from<R: Read, W: Write>(
+    mut input: &mut R,
+    stored_len: u64,
+    writer: W,
+    crypt: Option<&RcloneCrypt>,
+    expected_legacy: Option<TransformEffectiveV2>,
+) -> Result<(u64, &'static str)> {
+    // The historical explicit-file API treats malformed reserved CSCOMP bytes as
     // raw unless a valid header or matching legacy compression signature is
     // present. Preserve that detection contract; actual compression/crypt
     // streams must still authenticate and finish exactly.
@@ -676,7 +705,7 @@ pub fn decode_self_describing_file(
     let replay=std::io::Cursor::new(&head[..n]).chain(&mut input);
     let (written,mode)=if is_crypt{
         let key=crypt.context("encrypted object detected but no crypt key is configured")?;
-        let mut decrypted=CryptDecodeReader::new(replay,key,source.len())?;
+        let mut decrypted=CryptDecodeReader::new(replay,key,stored_len)?;
         let mut inner=[0u8;CS_COMP_HEADER_SIZE];let n=peek_header(&mut decrypted,&mut inner)?;
         let mode=detect(&inner[..n]);
         let written=decode_compression_bounded(mode,std::io::Cursor::new(&inner[..n]).chain(&mut decrypted),writer,u64::MAX,27)?;
@@ -686,7 +715,6 @@ pub fn decode_self_describing_file(
         let mode=detect(&head[..n]);
         (decode_compression_bounded(mode,replay,writer,u64::MAX,27)?,mode)
     };
-    input.finish(&source)?;output.sync_all()?;
     Ok((written,match (is_crypt,mode){
         (false,CompressModeV2::Off)=>"plain",(false,CompressModeV2::Gzip)=>"gzip",(false,CompressModeV2::Zstd)=>"zstd",
         (true,CompressModeV2::Off)=>"crypt",(true,CompressModeV2::Gzip)=>"gzip+crypt",(true,CompressModeV2::Zstd)=>"zstd+crypt",
