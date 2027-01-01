@@ -37,3 +37,6 @@ pub(crate) trait HistoryTransport{
  fn purge_version(&self,journal:&HistoryJournal,ticket:ArmedPermanentPurge,qualification:&QualifiedPermanentDelete)->Result<[u8;32]>;
 }
 
+
+#[cfg(windows)]
+pub(crate) mod local;
