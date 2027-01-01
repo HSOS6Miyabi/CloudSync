@@ -13,11 +13,26 @@ pub struct Watch {
     reader: Option<JoinHandle<()>>,
 }
 
+/// Start as a registered desktop profile whose registry lives in `home`.
+/// The first start enrolls the profile and needs an empty state folder.
+#[allow(dead_code)]
+pub fn registered(command: &mut Command, home: &Path, enroll: bool) {
+    fs::create_dir_all(home).unwrap();
+    let home = home.canonicalize().unwrap();
+    for name in ["HOME", "XDG_STATE_HOME", "LOCALAPPDATA"] {
+        command.env(name, &home);
+    }
+    command.args(["--desktop-profile", "watch-fixture", "--processor-family", "restic"]);
+    if enroll {
+        command.arg("--enroll-processor-family");
+    }
+}
+
 impl Watch {
     pub fn launch(command: &mut Command, state: &Path) -> Self {
         let mut child = command
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("start isolated watch agent");
         let stdout = child.stdout.take().expect("capture CLI status lines");

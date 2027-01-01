@@ -23,8 +23,24 @@ fn restic_watch_retains_paused_refresh_until_snapshot_after_reconnect() {
     fs::write(&storage, serde_json::to_vec(&cfg).unwrap()).unwrap();
     let password = "synthetic-local-watch-fixture";
     restic::init(&cfg, password).unwrap();
+    let home = t.path().join("home");
+    let mut enroll = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+    watch::registered(&mut enroll, &home, true);
+    let enrolled = enroll
+        .env("RESTIC_PASSWORD", password)
+        .args(["restic", "--storage"])
+        .arg(&storage)
+        .args(["backup", "--label", "pause-fixture", "--root"])
+        .arg(&root)
+        .arg("--state")
+        .arg(&state)
+        .status()
+        .unwrap();
+    assert!(enrolled.success());
+    assert_eq!(restic::snapshots(&cfg, password).unwrap().len(), 1);
     let launch = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        watch::registered(&mut cmd, &home, false);
         cmd.env("RESTIC_PASSWORD", password)
             .args(["restic", "--storage"])
             .arg(&storage)
@@ -55,7 +71,8 @@ fn restic_watch_retains_paused_refresh_until_snapshot_after_reconnect() {
     assert_eq!(fs::read(&refresh).unwrap(), b"request-1");
     assert!(child.stop());
     drop(child);
-    assert!(restic::snapshots(&cfg, password).unwrap().is_empty());
+    let before = restic::snapshots(&cfg, password).unwrap();
+    assert_eq!(before.len(), 1, "a paused agent must not publish");
     fs::write(root.join("pending.txt"), b"offline").unwrap();
     let mut child = launch();
     child.wait_for("SYNC PAUSED", Duration::from_secs(45));
@@ -68,11 +85,12 @@ fn restic_watch_retains_paused_refresh_until_snapshot_after_reconnect() {
     assert!(child.stop());
     drop(child);
     let snapshots = restic::snapshots(&cfg, password).unwrap();
-    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots.len(), 2);
+    let latest = snapshots.iter().find(|s| s.id != before[0].id).unwrap();
     let dest = t.path().join("restored.txt");
     restic::Session::open(&cfg, password, None)
         .unwrap()
-        .export(&snapshots[0].id, "workspace/pending.txt", &dest)
+        .export(&latest.id, "workspace/pending.txt", &dest)
         .unwrap();
     assert_eq!(fs::read(dest).unwrap(), b"offline");
 }
@@ -114,8 +132,10 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     let first = restic::backup(&source, &base.join("seed-state"), &cfg, password, label)
         .unwrap()
         .unwrap();
-    let launch = || {
+    let home = base.join("home");
+    let launch = |enroll: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
+        watch::registered(&mut cmd, &home, enroll);
         cmd.env("RESTIC_PASSWORD", password)
             .args(["restic", "--storage"])
             .arg(&storage)
@@ -155,8 +175,13 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
         );
     };
     let timeout = Duration::from_secs(120);
+    // Enrolling needs an empty state folder, so the first start is not paused.
+    let mut child = launch(true);
+    child.wait_for("SYNC OK", timeout);
+    assert!(child.stop());
+    drop(child);
     fs::write(&pause, b"0\n").unwrap();
-    let mut child = launch();
+    let mut child = launch(false);
     child.wait_for("SYNC PAUSED", timeout);
     eprintln!("Initial paused mount acknowledged");
     check_cold();
@@ -174,7 +199,7 @@ fn mounted_pause_reconnect_then_detach_preserves_original_and_offline_edit() {
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].id, first.id);
     fs::write(&edited, b"edited while disconnected").unwrap();
-    let mut child = launch();
+    let mut child = launch(false);
     child.wait_for("SYNC PAUSED", timeout);
     let detach = state.join("detach.request");
     fs::write(&detach, b"1\n").unwrap();

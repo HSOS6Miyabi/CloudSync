@@ -628,7 +628,7 @@ fn restic_backend_list_with_size_and_batched_wal_speedup() {
     }
 
     let cfg = Config {
-        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        processor_family:cloudsync::processor_family::ProcessorFamily::Restic,
         restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), repo_dir.to_string_lossy().into_owned())]),

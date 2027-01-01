@@ -1623,8 +1623,16 @@ fn restic_watch_never_offers_delete_or_overwrite_decisions() -> Result<()> {
 
     fs::write(root.join("history.txt"), b"snapshot-original-bytes")?;
 
+    // Restic workspaces belong to a registered profile; keep its registry here.
+    let home = tmp.path().join("home");
+    fs::create_dir(&home)?;
+    let home = home.canonicalize()?;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cloudsync"));
     cmd.env("RESTIC_PASSWORD", password)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", &home)
+        .env("LOCALAPPDATA", &home)
+        .args(["--desktop-profile", "restricted-check", "--processor-family", "restic", "--enroll-processor-family"])
         .args(["restic", "--storage"])
         .arg(&storage)
         .args(["watch", "--root"])

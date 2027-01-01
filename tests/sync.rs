@@ -958,6 +958,8 @@ fn cloud_filter_shell_registration_lifecycle(){
     assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root was not registered");
     drop(c);
     assert!(cloudsync::cloud::explorer_registered(&root).unwrap(),"Explorer sync root must persist while disconnected");
+    // The work folder carries an exclusion badge, which makes it a cloud item.
+    cloudsync::cloud::revert_tree(&root,false).unwrap();
     cloudsync::cloud::ensure_plain_tree(&root).unwrap();
     cloudsync::cloud::unregister(&root).unwrap();
     assert_native_fixture_detached(&root);
@@ -1651,10 +1653,12 @@ fn ordinary_native_f1_watch_409_error_then_recovery_clears_interrupted_and_conve
 
     // Pass 1: commit returns HTTP 409 Conflict -> expect SYNC ERROR and zero false SYNC OK.
     let mut saw_pass1_anchor=false;
+    let mut seen=Vec::new();
     let err_deadline=Instant::now()+Duration::from_secs(20);
     loop{
         let rem=err_deadline.saturating_duration_since(Instant::now());
-        let line=line_rx.recv_timeout(rem).expect("timed out waiting for Pass 1 SYNC ERROR on 409");
+        let line=line_rx.recv_timeout(rem).unwrap_or_else(|e|panic!("no Pass 1 SYNC ERROR on 409: {e}; client output: {seen:#?}"));
+        seen.push(line.clone());
         if line==format!("ADVISORY V2 PASS {gen_hex} 1"){saw_pass1_anchor=true;continue;}
         assert_ne!(line,"SYNC OK","409 commit conflict must never report SYNC OK");
         if line.starts_with("SYNC ERROR"){

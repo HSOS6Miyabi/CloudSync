@@ -948,12 +948,13 @@ fn managed_sync_held_ack_same_bytes_different_file_id_race(){
   write_owned(&a,&old).unwrap();assert_eq!(worker(&r,"sync-a")["uploaded"],1);
   worker(&r,"attach-b");assert_eq!(worker(&r,"sync-b")["downloaded"],1);assert_eq!(fs::read(&b).unwrap(),old);
   let old_id=managed_local_security::identity(&b,false).unwrap();let acl=managed_local_security::acl_fingerprint(&b).unwrap();
-  // Verify the actual empty sibling and candidate creation contexts before
-  // arming either fault. Delete only through the still-held fresh handles.
+  // A downloaded file stays private whatever its folder passes on. Files with
+  // exactly its permissions must be possible in both folders before arming
+  // either fault. Delete only through the still-held fresh handles.
   for parent in [b.parent().unwrap(),r.as_path()]{
    let probe=parent.join("ack-inheritance-probe.tmp");
-   let f=managed_local_security::open_move_locked(&probe,true).unwrap();
-   assert_eq!(managed_local_security::acl_fingerprint_handle(&f).unwrap(),acl,"fixture inheritance differs from downloaded file");
+   let f=managed_local_security::create_private_replacement_locked(&fs::File::open(&b).unwrap(),&probe).unwrap();
+   assert_eq!(managed_local_security::acl_fingerprint_handle(&f).unwrap(),acl,"replacement permissions differ from downloaded file");
    managed_local_security::delete_locked(&f).unwrap();drop(f);
    assert_eq!(fs::symlink_metadata(&probe).unwrap_err().kind(),std::io::ErrorKind::NotFound);
   }
