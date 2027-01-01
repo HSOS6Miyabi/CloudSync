@@ -571,6 +571,18 @@ impl TransformPolicyV2 {
         Ok((written,detected))
     }
 
+    /// `decode_auto_file` for stored bytes that arrive as a stream.
+    pub fn decode_auto_reader<R: Read, W: Write>(
+        &self, relative_path: Option<&str>, recorded_codec: Option<&str>,
+        reader: R, stored_len: u64, output: W,
+    ) -> Result<(u64, &'static str)> {
+        let expected_legacy = self.auto_legacy_hint(relative_path, recorded_codec)?;
+        let crypt = self.auto_decode_key()?;
+        let (written, detected) = decode_self_describing_reader(reader, stored_len, output, crypt.as_ref(), expected_legacy)?;
+        Self::auto_recorded_check(recorded_codec, detected)?;
+        Ok((written, detected))
+    }
+
     /// Shared private-output stream decoder, same policy selection and key as
     /// decode_auto_file; caller must gate any publication on full verification.
     pub fn decode_auto_reader_bounded<R:Read,W:Write>(

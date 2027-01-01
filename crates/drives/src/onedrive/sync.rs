@@ -8,6 +8,7 @@ use super::{
 };
 use cloudsync_base::{
     storage_config::Config,
+    storage_transforms::DecodeWriter,
     sync_protocol::{self, ItemKind},
     sync_decision::{Choice, Item as ReviewItem, MissingChoice, Review},
     sync_runtime::{
@@ -43,21 +44,6 @@ pub struct Sync {
     active_reconcile_jobs: Vec<cloudsync_base::storage_transforms::ReconcileJob>,
     delete_local: bool,
     delete_remote: bool,
-}
-
-fn copy_via_iocp(src: &std::fs::File, dst: &mut dyn std::io::Write) -> Result<()> {
-    use std::io::Read;
-    let mut reader = cloudsync_transfer_io::file::Reader::new(src, 0)?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all(&buf[..n])?;
-    }
-    dst.flush()?;
-    Ok(())
 }
 
 fn upload_file(
@@ -116,125 +102,94 @@ fn non_plain_codec(recorded_codec: Option<&str>) -> bool {
     recorded_codec.is_some_and(|c| !c.is_empty() && c != "plain")
 }
 
+/// Passes an ordinary download through and notices a stored format that says so
+/// itself, for a workspace without any processor setting.
+enum PlainOrDecoded<'a, W> {
+    /// The first bytes, until they can hold a complete header.
+    Probing(&'a mut W, Vec<u8>),
+    Plain(&'a mut W),
+    Decoding(DecodeWriter<&'a mut W>),
+}
+
 struct SelfDescribingGuardWriter<'a, W> {
-    inner: &'a mut W,
-    work: &'a Path,
-    prefix: Vec<u8>,
-    spill: Option<tempfile::NamedTempFile>,
-    spill_writer: Option<cloudsync_transfer_io::file::Writer>,
-    checked: bool,
+    state: Option<PlainOrDecoded<'a, W>>,
+    stored_len: u64,
     local_path: Option<&'a Path>,
     rel_path: &'a str,
 }
 
 impl<'a, W: std::io::Write> SelfDescribingGuardWriter<'a, W> {
-    fn new(inner: &'a mut W, work: &'a Path, local_path: Option<&'a Path>, rel_path: &'a str) -> Self {
-        Self {
-            inner,
-            work,
-            prefix: Vec::with_capacity(wps365_sdk::transform::CRYPT_HEADER_SIZE),
-            spill: None,
-            spill_writer: None,
-            checked: false,
-            local_path,
-            rel_path,
-        }
+    fn new(out: &'a mut W, stored_len: u64, local_path: Option<&'a Path>, rel_path: &'a str) -> Self {
+        let prefix = Vec::with_capacity(wps365_sdk::transform::CRYPT_HEADER_SIZE);
+        Self { state: Some(PlainOrDecoded::Probing(out, prefix)), stored_len, local_path, rel_path }
     }
 
-    fn finish(mut self) -> Result<(Option<String>, Option<u64>)> {
-        use std::io::Write;
-        if let Some(mut sw) = self.spill_writer.take() {
-            sw.flush()?;
-            drop(sw);
-            let wire_tmp = self.spill.take().expect("spill file present");
-            let wire_size = wire_tmp.as_file().metadata()?.len();
-            let dec_tmp = tempfile::NamedTempFile::new_in(self.work)?;
-            let (_, detected) = cloudsync_base::storage_transforms::decode_any_file(
-                None,
-                self.rel_path,
-                None,
-                wire_tmp.path(),
-                dec_tmp.path(),
-            )?;
-            copy_via_iocp(dec_tmp.as_file(), self.inner)?;
-            return if detected != "plain" {
-                Ok((Some(detected.to_string()), Some(wire_size)))
-            } else {
-                Ok((None, None))
-            };
+    fn finish(self) -> Result<Option<&'static str>> {
+        match self.state.context("OneDrive download already failed")? {
+            PlainOrDecoded::Probing(out, prefix) => out.write_all(&prefix)?,
+            PlainOrDecoded::Plain(_) => {}
+            PlainOrDecoded::Decoding(decoder) => return Ok(Some(decoder.finish()?.1)),
         }
-        if !self.checked && !self.prefix.is_empty() {
-            self.inner.write_all(&self.prefix)?;
-            self.prefix.clear();
-            self.checked = true;
-        }
-        Ok((None, None))
+        Ok(None)
     }
 }
 
 impl<W: std::io::Write> std::io::Write for SelfDescribingGuardWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if let Some(sw) = self.spill_writer.as_mut() {
-            return sw.write(buf);
-        }
-        if self.checked {
-            return self.inner.write(buf);
-        }
-        let header_len = wps365_sdk::transform::CRYPT_HEADER_SIZE;
-        let need = header_len.saturating_sub(self.prefix.len());
-        let take = buf.len().min(need);
-        self.prefix.extend_from_slice(&buf[..take]);
-        if self.prefix.len() < header_len {
-            return Ok(buf.len());
-        }
-        self.checked = true;
-        match wps365_sdk::transform::probe_self_describing_header(&self.prefix) {
-            wps365_sdk::transform::SelfDescribingKind::RcloneCrypt => {
-                cloudsync_base::storage_transforms::report_decrypt_error(
-                    self.local_path,
-                    self.rel_path,
-                    cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
-                    false,
-                );
-                return Err(std::io::Error::other(format!(
-                    "encrypted OneDrive file {} requires decryption key",
-                    self.rel_path
-                )));
+        use wps365_sdk::transform::{probe_self_describing_header, SelfDescribingKind, CRYPT_HEADER_SIZE};
+        let (out, mut prefix) = match self.state.take() {
+            Some(PlainOrDecoded::Probing(out, prefix)) => (out, prefix),
+            mut other => {
+                let written = match &mut other {
+                    Some(PlainOrDecoded::Plain(out)) => out.write(buf),
+                    Some(PlainOrDecoded::Decoding(decoder)) => decoder.write(buf),
+                    _ => Err(std::io::Error::other("OneDrive download already failed")),
+                };
+                self.state = other;
+                return written;
             }
-            wps365_sdk::transform::SelfDescribingKind::CsComp(_) => {
-                let tmp = tempfile::NamedTempFile::new_in(self.work)?;
-                let mut sw = cloudsync_transfer_io::file::Writer::new(tmp.as_file(), 0)?;
-                sw.write_all(&self.prefix)?;
-                self.prefix.clear();
-                if take < buf.len() {
-                    sw.write_all(&buf[take..])?;
+        };
+        let taken = buf.len().min(CRYPT_HEADER_SIZE - prefix.len());
+        prefix.extend_from_slice(&buf[..taken]);
+        self.state = Some(if prefix.len() < CRYPT_HEADER_SIZE {
+            PlainOrDecoded::Probing(out, prefix)
+        } else {
+            match probe_self_describing_header(&prefix) {
+                SelfDescribingKind::RcloneCrypt => {
+                    cloudsync_base::storage_transforms::report_decrypt_error(
+                        self.local_path,
+                        self.rel_path,
+                        cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
+                        false,
+                    );
+                    return Err(std::io::Error::other(format!(
+                        "encrypted OneDrive file {} requires decryption key",
+                        self.rel_path
+                    )));
                 }
-                self.spill = Some(tmp);
-                self.spill_writer = Some(sw);
-                return Ok(buf.len());
-            }
-            wps365_sdk::transform::SelfDescribingKind::Plain => {
-                self.inner.write_all(&self.prefix)?;
-                self.prefix.clear();
-                if take < buf.len() {
-                    self.inner.write_all(&buf[take..])?;
+                SelfDescribingKind::CsComp(_) => {
+                    let mut decoder = DecodeWriter::new(None, self.rel_path, None, self.stored_len, out);
+                    decoder.write_all(&prefix)?;
+                    PlainOrDecoded::Decoding(decoder)
                 }
-                Ok(buf.len())
+                SelfDescribingKind::Plain => {
+                    out.write_all(&prefix)?;
+                    PlainOrDecoded::Plain(out)
+                }
             }
-        }
+        });
+        Ok(taken)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Some(sw) = self.spill_writer.as_mut() {
-            return sw.flush();
-        }
-        self.inner.flush()
+        Ok(())
     }
 }
 
+/// Writes the decoded file to `out`, an unpublished stage or a digest, while it
+/// downloads. No other copy of it exists. An error means `out` must be dropped.
 fn download_decoded_to_writer(
     drive: &Drive,
-    work: &Path,
     transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     recorded_codec: Option<&str>,
     local_path: Option<&Path>,
@@ -242,52 +197,43 @@ fn download_decoded_to_writer(
     item: &Item,
     out: &mut impl std::io::Write,
 ) -> Result<(Option<String>, Option<u64>)> {
-    if transforms.is_none() && !non_plain_codec(recorded_codec) {
-        let mut guard = SelfDescribingGuardWriter::new(out, work, local_path, path);
+    let detected = if transforms.is_none() && !non_plain_codec(recorded_codec) {
+        let mut guard = SelfDescribingGuardWriter::new(out, item.size, local_path, path);
         drive.download(item, 0, item.size, &mut guard)?;
-        return guard.finish();
-    }
-    let Some(tx) = transforms else {
-        cloudsync_base::storage_transforms::report_decrypt_error(
-            local_path,
-            path,
-            cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
-            false,
-        );
-        anyhow::bail!(
-            "cannot download transformed OneDrive file {path} ({}) without configured preprocessor key",
-            recorded_codec.unwrap_or("unknown")
-        );
-    };
-    let wire_tmp = tempfile::NamedTempFile::new_in(work)?;
-    {
-        let mut wire_writer = cloudsync_transfer_io::file::Writer::new(wire_tmp.as_file(), 0)?;
-        drive.download(item, 0, item.size, &mut wire_writer)?;
-        use std::io::Write;
-        wire_writer.flush()?;
-    }
-    let dec_tmp = tempfile::NamedTempFile::new_in(work)?;
-    let (_, detected) = match tx.decode_to_file(path, recorded_codec, wire_tmp.path(), dec_tmp.path()) {
-        Ok(v) => v,
-        Err(err) => {
-            if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
-                cloudsync_base::storage_transforms::report_decrypt_error(local_path, path, kind, false);
+        guard.finish()?.unwrap_or("plain")
+    } else {
+        let Some(tx) = transforms else {
+            cloudsync_base::storage_transforms::report_decrypt_error(
+                local_path,
+                path,
+                cloudsync_base::storage_transforms::DecryptFailureKind::MissingKey,
+                false,
+            );
+            anyhow::bail!(
+                "cannot download transformed OneDrive file {path} ({}) without configured preprocessor key",
+                recorded_codec.unwrap_or("unknown")
+            );
+        };
+        let mut decoder = DecodeWriter::new(Some(tx), path, recorded_codec, item.size, out);
+        // Checks the stored bytes against the hashes of the service first. Only
+        // then is a failed decoding a question of the key.
+        drive.download(item, 0, item.size, &mut decoder)?;
+        match decoder.finish() {
+            Ok((_, detected)) => detected,
+            Err(err) => {
+                if let Some(kind) = cloudsync_base::storage_transforms::classify_decrypt_failure(&err) {
+                    cloudsync_base::storage_transforms::report_decrypt_error(local_path, path, kind, false);
+                }
+                return Err(err);
             }
-            return Err(err);
         }
     };
-    copy_via_iocp(dec_tmp.as_file(), out)?;
-    if detected != "plain" {
-        Ok((Some(detected.to_string()), Some(item.size)))
-    } else {
-        Ok((None, None))
-    }
+    Ok(if detected == "plain" { (None, None) } else { (Some(detected.to_owned()), Some(item.size)) })
 }
 
 fn receive_file(
     disk: &Local,
     drive: &Drive,
-    work: &Path,
     transforms: Option<&cloudsync_base::storage_transforms::WorkspaceTransforms>,
     recorded_codec: Option<&str>,
     path: &str,
@@ -302,7 +248,7 @@ fn receive_file(
     let mut received = disk.receive(path, old, (item.modified != 0).then_some(item.modified),
         |out| {
             let mut writer = progress.writer(out);
-            meta = download_decoded_to_writer(drive, work, transforms, recorded_codec, Some(&local_path), path, item, &mut writer)?;
+            meta = download_decoded_to_writer(drive, transforms, recorded_codec, Some(&local_path), path, item, &mut writer)?;
             Ok(())
         },
     ).with_context(|| format!("download {path}"))?;
@@ -1330,7 +1276,7 @@ impl Sync {
                     }else{
                         let item=&remote[p];
                         let recorded_codec=baseline.get(p).and_then(|b|b.stored_codec.as_deref());
-                        receive_file(disk,drive,work,transforms,recorded_codec,p,local.get(p),item)
+                        receive_file(disk,drive,transforms,recorded_codec,p,local.get(p),item)
                             .map(|entry| (entry, None))
                     };
                     Ok((p, outcome))
@@ -1540,7 +1486,6 @@ impl Sync {
                     let received = receive_file(
                         &self.local,
                         &self.drive,
-                        &self.state.workspace.work,
                         self.transforms.as_ref(),
                         recorded_codec,
                         path,
@@ -1735,7 +1680,6 @@ impl Sync {
                 if non_plain_codec(recorded_codec) || self.transforms.is_some() {
                     download_decoded_to_writer(
                         &self.drive,
-                        &self.state.workspace.work,
                         self.transforms.as_ref(),
                         recorded_codec,
                         None,
@@ -1795,7 +1739,6 @@ impl Sync {
             |out| {
                 meta = download_decoded_to_writer(
                     &self.drive,
-                    &self.state.workspace.work,
                     self.transforms.as_ref(),
                     recorded_codec,
                     Some(&local_path),

@@ -506,6 +506,37 @@ fn processed(f: &mut Fixture) -> Result<wps365_sdk::transform::TransformV2> {
         crypt_password: "synthetic-graph-password".into(), ..TransformConfigV2::default() })
 }
 
+/// The limit leaves room for the decoded file and nothing else: not for the
+/// stored bytes, not for a second decoded copy.
+#[test]
+fn a_processed_download_writes_the_file_only_once() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    let mut f = Fixture::new("personal")?;
+    let codec = processed(&mut f)?;
+    let payload = noise(700_000, 1);
+    f.remote().put("a", "report.bin", &codec.encode_bytes(&payload)?);
+    let disk = arm(f._tmp.path(), Fault::Full(payload.len() as u64));
+    f.open(true)?.sync_once()?;
+    assert_eq!(disk.hits(), 0);
+    assert!(fs::read(f.root.join("report.bin"))? == payload);
+    Ok(())
+}
+
+/// Without any setting the header of a compressed file still counts.
+#[test]
+fn a_compressed_download_without_settings_writes_the_file_only_once() -> Result<()> {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    use wps365_sdk::transform::{CompressModeV2, TransformConfigV2, TransformV2};
+    let f = Fixture::new("personal")?;
+    let codec = TransformV2::new(TransformConfigV2 { compress: CompressModeV2::Zstd, ..TransformConfigV2::default() })?;
+    let payload = noise(300_000, 2).repeat(2);
+    f.remote().put("a", "report.bin", &codec.encode_bytes(&payload)?);
+    let _disk = arm(f._tmp.path(), Fault::Full(payload.len() as u64));
+    f.open(true)?.sync_once()?;
+    assert!(fs::read(f.root.join("report.bin"))? == payload);
+    Ok(())
+}
+
 #[test]
 fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
