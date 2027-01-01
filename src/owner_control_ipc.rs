@@ -1,0 +1,235 @@
+//! Shared binary owner-control endpoint. The transport never mutates workspace
+//! state; the actual exclusive owner consumes a bounded mailbox at safe
+//! boundaries and supplies its current authenticated ledger/CAS stamp.
+//! Endpoint digest is correlation only, not a secret or authority grant.
+use crate::{desktop_ipc as frame,processor_family_gate::{OwnerControlEndpoint,OwnerControlHost,OwnerControlObservation}};
+use anyhow::{ensure,Context,Result};
+use std::time::{Duration,Instant};
+use tokio::{io::{AsyncReadExt,AsyncWriteExt},net::windows::named_pipe::{ClientOptions,NamedPipeServer,ServerOptions},sync::{mpsc,oneshot}};
+const SLOTS:usize=4;
+const QUEUE:usize=8;
+const REQUEST_LEN:usize=32+16+1+1+8+8+32+32+1;
+const REPLY_LEN:usize=32+16+1+1+8+8+32+32+1;
+const FRAME_TIMEOUT:Duration=Duration::from_secs(5);
+const CONTROL_TIMEOUT:Duration=Duration::from_secs(30);
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Action{Status,Pause,Wake,Stop,Resume}
+impl Action{
+ fn byte(self)->u8{match self{Self::Status=>0,Self::Pause=>1,Self::Wake=>2,Self::Stop=>3,Self::Resume=>4}}
+ fn parse(v:u8)->Result<Self>{match v{0=>Ok(Self::Status),1=>Ok(Self::Pause),2=>Ok(Self::Wake),3=>Ok(Self::Stop),4=>Ok(Self::Resume),_=>anyhow::bail!("invalid owner control action")}}
+ pub fn from_text(s:&str)->Result<Self>{match s{"status"=>Ok(Self::Status),"pause"=>Ok(Self::Pause),"wake"=>Ok(Self::Wake),"resume"=>Ok(Self::Resume),"stop"=>Ok(Self::Stop),_=>anyhow::bail!("owner control action must be status/pause/wake/stop")}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Phase{Ready,Running,PauseRequested,Paused,StopRequested,Stopped,Finished,Hold}
+impl Phase{
+ fn byte(self)->u8{match self{Self::Ready=>0,Self::Running=>1,Self::PauseRequested=>2,Self::Paused=>3,Self::StopRequested=>4,Self::Stopped=>5,Self::Finished=>6,Self::Hold=>7}}
+ fn parse(v:u8)->Result<Self>{match v{0=>Ok(Self::Ready),1=>Ok(Self::Running),2=>Ok(Self::PauseRequested),3=>Ok(Self::Paused),4=>Ok(Self::StopRequested),5=>Ok(Self::Stopped),6=>Ok(Self::Finished),7=>Ok(Self::Hold),_=>anyhow::bail!("invalid owner control phase")}}
+}
+/// Exact observed authenticated ledger proof. claim=zero means there is no
+/// current active claim; proof is the owner-supplied durable evidence digest.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Stamp{pub epoch:u64,pub sequence:u64,pub claim:[u8;32],pub proof:[u8;32],pub phase:Phase}
+impl Stamp{
+ fn validate(&self)->Result<()>{
+  ensure!(self.epoch>0&&self.proof!=[0;32],"owner control stamp unavailable");
+  Ok(())
+ }
+ fn encode(self,out:&mut Vec<u8>){out.extend_from_slice(&self.epoch.to_le_bytes());out.extend_from_slice(&self.sequence.to_le_bytes());out.extend_from_slice(&self.claim);out.extend_from_slice(&self.proof);out.push(self.phase.byte())}
+ fn decode(data:&[u8])->Result<Self>{
+  ensure!(data.len()==81,"invalid owner control stamp extent");
+  let s=Self{epoch:u64::from_le_bytes(data[..8].try_into()?),sequence:u64::from_le_bytes(data[8..16].try_into()?),
+    claim:data[16..48].try_into()?,proof:data[48..80].try_into()?,phase:Phase::parse(data[80])?};
+  s.validate()?;Ok(s)
+ }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Disposition{Observed,Applied,HeldBeforeAttempt,UncertainAfterAttempt}
+impl Disposition{
+ fn byte(self)->u8{match self{Self::Observed=>0,Self::Applied=>1,Self::HeldBeforeAttempt=>2,Self::UncertainAfterAttempt=>3}}
+ fn parse(v:u8)->Result<Self>{match v{0=>Ok(Self::Observed),1=>Ok(Self::Applied),2=>Ok(Self::HeldBeforeAttempt),3=>Ok(Self::UncertainAfterAttempt),_=>anyhow::bail!("invalid owner control disposition")}}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Reply{pub disposition:Disposition,pub observed:Option<Stamp>}
+impl Reply{
+ pub fn observed(stamp:Stamp)->Self{Self{disposition:Disposition::Observed,observed:Some(stamp)}}
+ pub fn held(stamp:Option<Stamp>)->Self{Self{disposition:Disposition::HeldBeforeAttempt,observed:stamp}}
+ pub fn uncertain()->Self{Self{disposition:Disposition::UncertainAfterAttempt,observed:None}}
+ pub fn applied(stamp:Stamp)->Self{Self{disposition:Disposition::Applied,observed:Some(stamp)}}
+ fn validate(&self)->Result<()>{
+  ensure!(!matches!(self.disposition,Disposition::Observed|Disposition::Applied)||self.observed.is_some(),"owner IPC success lacks proof");
+  if let Some(stamp)=self.observed{stamp.validate()?;}Ok(())
+ }
+}
+#[derive(Clone,Copy)]
+struct Request{endpoint:[u8;32],id:[u8;16],action:Action,expected:Option<Stamp>}
+impl Request{
+ fn new(endpoint:OwnerControlEndpoint,action:Action,expected:Option<Stamp>)->Result<Self>{
+  let mut id=[0;16];getrandom::fill(&mut id).map_err(|_|anyhow::anyhow!("owner control correlation unavailable"))?;
+  let request=Self{endpoint:endpoint.bytes(),id,action,expected};request.validate()?;Ok(request)
+ }
+ fn validate(&self)->Result<()>{
+  ensure!(self.endpoint!=[0;32]&&self.id!=[0;16],"invalid owner control correlation");
+  ensure!(matches!(self.action,Action::Status)==self.expected.is_none(),"mutation requires exact observed owner stamp");
+  if let Some(stamp)=self.expected{stamp.validate()?;ensure!(stamp.claim!=[0;32],"active mutation requires actual current claim");}Ok(())
+ }
+ fn encode(&self)->Vec<u8>{
+  let mut out=Vec::with_capacity(REQUEST_LEN);out.extend_from_slice(&self.endpoint);out.extend_from_slice(&self.id);
+  out.push(self.action.byte());out.push(u8::from(self.expected.is_some()));
+  if let Some(stamp)=self.expected{stamp.encode(&mut out)}else{out.extend_from_slice(&[0;81])}out
+ }
+ fn decode(data:&[u8],endpoint:OwnerControlEndpoint)->Result<Self>{
+  ensure!(data.len()==REQUEST_LEN,"invalid owner control request extent");
+  ensure!(data[..32]==endpoint.bytes(),"owner control endpoint mismatch");
+  let expected=match data[49]{0=>{ensure!(data[50..].iter().all(|v|*v==0),"unknown owner control stamp");None},1=>Some(Stamp::decode(&data[50..])?),_=>anyhow::bail!("invalid stamp presence")};
+  let request=Self{endpoint:data[..32].try_into()?,id:data[32..48].try_into()?,action:Action::parse(data[48])?,expected};request.validate()?;Ok(request)
+ }
+ fn validate_reply(&self,reply:&Reply)->Result<()>{
+  reply.validate()?;
+  ensure!(!matches!(self.action,Action::Status)||reply.disposition!=Disposition::Applied,"status cannot apply");
+  ensure!(matches!(self.action,Action::Status)||reply.disposition!=Disposition::Observed,"control mutation must return a disposition");
+  if reply.disposition==Disposition::Applied{
+   let old=self.expected.context("status cannot apply a mutation")?;
+   let new=reply.observed.context("applied control has no durable stamp")?;
+   ensure!(new.epoch==old.epoch && new.sequence==old.sequence.checked_add(1).context("control sequence overflow")?
+      && new.claim==old.claim && new.proof!=old.proof,"owner control CAS receipt differs");
+  }
+  Ok(())
+ }
+ fn encode_reply(&self,reply:Reply)->Result<Vec<u8>>{
+  self.validate_reply(&reply)?;
+  let mut out=Vec::with_capacity(REPLY_LEN);out.extend_from_slice(&self.endpoint);out.extend_from_slice(&self.id);
+  out.push(reply.disposition.byte());out.push(u8::from(reply.observed.is_some()));
+  if let Some(stamp)=reply.observed{stamp.encode(&mut out)}else{out.extend_from_slice(&[0;81])}Ok(out)
+ }
+ fn decode_reply(&self,data:&[u8])->Result<Reply>{
+  ensure!(data.len()==REPLY_LEN&&data[..32]==self.endpoint&&data[32..48]==self.id,"owner control reply correlation differs");
+  let observed=match data[49]{0=>{ensure!(data[50..].iter().all(|v|*v==0),"unknown owner control reply stamp");None},1=>Some(Stamp::decode(&data[50..])?),_=>anyhow::bail!("invalid reply stamp presence")};
+  let reply=Reply{disposition:Disposition::parse(data[48])?,observed};self.validate_reply(&reply)?;Ok(reply)
+ }
+}
+fn pipe_name(endpoint:OwnerControlEndpoint)->String{
+ // Reserved role name, not a desktop general query endpoint.
+ format!(r"\\.\pipe\CloudSync!OwnerControlV1!{}",blake3::Hash::from_bytes(endpoint.bytes()).to_hex())
+}
+struct Pending{request:Request,until:Instant,reply:oneshot::Sender<Reply>}
+/// Listener cannot execute actual work. Only the worker with the exclusive
+/// host capability owns this receiver. Pending requests expire before dispatch.
+pub(crate) struct OwnerControlQueue{_host:OwnerControlHost,receiver:mpsc::Receiver<Pending>,tasks:Vec<tokio::task::JoinHandle<()>>}
+impl Drop for OwnerControlQueue{fn drop(&mut self){for task in &self.tasks{task.abort();}}}
+impl OwnerControlQueue{
+ pub(crate) fn start(host:OwnerControlHost)->Result<Self>{
+  let endpoint=host.endpoint();let name=pipe_name(endpoint);let runtime=cloudsync_transfer_io::runtime()?;
+  let mut pipes=Vec::new();
+  {let _enter=runtime.enter();
+   for slot in 0..SLOTS{
+    pipes.push(ServerOptions::new().first_pipe_instance(slot==0).reject_remote_clients(true).create(&name)?);
+   }
+  }
+  let (sender,receiver)=mpsc::channel(QUEUE);
+  let tasks=pipes.into_iter().map(|pipe|{
+   let sender=sender.clone();runtime.spawn(listener(pipe,endpoint,sender))
+  }).collect();
+  Ok(Self{_host:host,receiver,tasks})
+ }
+ /// At most QUEUE current requests in one safe boundary. The supplied
+ /// closure must use the actual held owner and same locked current ledger
+ /// for observe+CAS+append/readback; it never runs on a network task.
+ pub(crate) fn service(&mut self,mut handle:impl FnMut(Action,Option<Stamp>)->Result<Reply>){
+  for _ in 0..QUEUE{
+   let Ok(pending)=self.receiver.try_recv() else{break};
+   if pending.reply.is_closed()||Instant::now()>=pending.until{continue;}
+   // Error after entering the owner callback is conservatively unknown;
+   // caller must explicitly return HeldBeforeAttempt if positively proved.
+   let reply=handle(pending.request.action,pending.request.expected)
+      .and_then(|reply|{pending.request.validate_reply(&reply)?;Ok(reply)})
+      .unwrap_or_else(|_|Reply::uncertain());
+   let _=pending.reply.send(reply);
+  }
+ }
+}
+async fn listener(mut pipe:NamedPipeServer,endpoint:OwnerControlEndpoint,sender:mpsc::Sender<Pending>){
+ loop{
+  if pipe.connect().await.is_err(){break}
+  let _=serve_one(&mut pipe,endpoint,&sender).await;
+  if pipe.disconnect().is_err(){break}
+ }
+}
+async fn serve_one(pipe:&mut NamedPipeServer,endpoint:OwnerControlEndpoint,sender:&mpsc::Sender<Pending>)->Result<()>{
+ let mut header=[0u8;frame::HEADER_LEN];
+ tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut header)).await??;
+ let head=frame::decode_request_header(&header)?;
+ ensure!(head.op==frame::OP_OWNER_CONTROL&&head.payload_len==REQUEST_LEN,"invalid owner control frame");
+ let mut payload=[0u8;REQUEST_LEN];tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut payload)).await??;
+ let request=Request::decode(&payload,endpoint)?;
+ let (reply,receive)=oneshot::channel();
+ let pending=Pending{request,until:Instant::now()+CONTROL_TIMEOUT,reply};
+ let result=match sender.try_send(pending){
+  Ok(())=>match tokio::time::timeout(CONTROL_TIMEOUT,receive).await{Ok(Ok(reply))=>reply,_=>Reply::uncertain()},
+  Err(_)=>Reply::held(None), // positively not queued
+ };
+ let wire=frame::encode_response_frame(frame::OP_OWNER_CONTROL,&frame::Response{status:frame::STATUS_OK,payload:request.encode_reply(result)?})?;
+ tokio::time::timeout(FRAME_TIMEOUT,pipe.write_all(&wire)).await??;Ok(())
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ClientOutcome{Reply(Reply),UnavailableBeforeDispatch,UnknownAfterDispatch}
+/// Verify the existing *read-only* registration before contacting this exact
+/// local owner. Never open a writer route or replay after sending bytes.
+pub fn call(observation:&OwnerControlObservation,action:Action,expected:Option<Stamp>)->Result<ClientOutcome>{
+ observation.verify_current()?;
+ let endpoint=observation.endpoint();let request=Request::new(endpoint,action,expected)?;
+ let wire=frame::encode_request(frame::OP_OWNER_CONTROL,&request.encode())?;
+ let runtime=cloudsync_transfer_io::runtime()?;
+ let result=cloudsync_transfer_io::wait_on(runtime,async{
+   let mut pipe=match ClientOptions::new().open(pipe_name(endpoint)){
+    Ok(pipe)=>pipe,Err(_)=>return ClientOutcome::UnavailableBeforeDispatch
+   };
+   // A failed partial write may still have reached the owner. Never retry it.
+   if !matches!(tokio::time::timeout(FRAME_TIMEOUT,pipe.write_all(&wire)).await,Ok(Ok(()))){return ClientOutcome::UnknownAfterDispatch}
+   let mut header=[0u8;frame::HEADER_LEN];
+   if !matches!(tokio::time::timeout(CONTROL_TIMEOUT+FRAME_TIMEOUT,pipe.read_exact(&mut header)).await,Ok(Ok(_))){return ClientOutcome::UnknownAfterDispatch}
+   let header=match frame::decode_response_header(&header){Ok(v)=>v,Err(_)=>return ClientOutcome::UnknownAfterDispatch};
+   if header.status!=frame::STATUS_OK||header.op!=frame::OP_OWNER_CONTROL||header.payload_len!=REPLY_LEN{return ClientOutcome::UnknownAfterDispatch}
+   let mut payload=[0u8;REPLY_LEN];
+   if !matches!(tokio::time::timeout(FRAME_TIMEOUT,pipe.read_exact(&mut payload)).await,Ok(Ok(_))){return ClientOutcome::UnknownAfterDispatch}
+   match request.decode_reply(&payload){Ok(reply)=>ClientOutcome::Reply(reply),Err(_)=>ClientOutcome::UnknownAfterDispatch}
+ });
+ if observation.verify_current().is_err(){return Ok(match result{ClientOutcome::UnavailableBeforeDispatch=>result,_=>ClientOutcome::UnknownAfterDispatch})}
+ Ok(result)
+}
+/// Explicit status-then-control CAS, never retry after mutation dispatch.
+pub fn call_latest(observation:&OwnerControlObservation,action:Action)->Result<ClientOutcome>{
+ let observed=call(observation,Action::Status,None)?;
+ if action==Action::Status{return Ok(observed)}
+ let stamp=match observed{
+  ClientOutcome::Reply(Reply{disposition:Disposition::Observed,observed:Some(stamp)})=>stamp,
+  other=>return Ok(other),
+ };
+ if stamp.claim==[0;32]{return Ok(ClientOutcome::Reply(Reply::held(Some(stamp))))}
+ call(observation,action,Some(stamp))
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn bounded_owner_control_wire_rejects_stale_or_unproven_reply(){
+  let previous=Stamp{epoch:1,sequence:4,claim:[3;32],proof:[4;32],phase:Phase::Running};
+  let request=Request{endpoint:[1;32],id:[2;16],action:Action::Pause,expected:Some(previous)};
+  request.validate().unwrap();
+  assert_eq!(request.encode().len(),REQUEST_LEN);
+  let current=Stamp{sequence:5,proof:[5;32],phase:Phase::PauseRequested,..previous};
+  let wire=request.encode_reply(Reply::applied(current)).unwrap();
+  assert_eq!(request.decode_reply(&wire).unwrap(),Reply::applied(current));
+  assert!(request.encode_reply(Reply::applied(previous)).is_err());
+  assert!(request.encode_reply(Reply::applied(Stamp{claim:[9;32],..current})).is_err());
+  assert!(request.encode_reply(Reply::applied(Stamp{epoch:2,..current})).is_err());
+  assert!(request.encode_reply(Reply::applied(Stamp{proof:previous.proof,..current})).is_err());
+  let mut other=wire.clone();other[32]^=1;
+  assert!(request.decode_reply(&other).is_err());
+  assert!(request.decode_reply(&wire[..wire.len()-1]).is_err());
+  let invalid=Request{expected:None,..request};assert!(invalid.validate().is_err());
+  let status=Request{action:Action::Status,expected:None,..request};
+  assert!(status.encode_reply(Reply::applied(current)).is_err());
+  assert_eq!(status.decode_reply(&status.encode_reply(Reply::observed(current)).unwrap()).unwrap(),Reply::observed(current));
+ }
+}

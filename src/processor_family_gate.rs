@@ -71,6 +71,40 @@ fn full_directory_identity(path:&std::path::Path)->Result<String>{
  #[cfg(not(any(windows,unix)))]{let _=path;anyhow::bail!("full native directory identity is not qualified")}
 }
 
+/// Correlation only. The pipe name is not a credential or writer grant.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) struct OwnerControlEndpoint([u8;32]);
+impl OwnerControlEndpoint{
+ pub(crate) fn bytes(self)->[u8;32]{self.0}
+}
+fn owner_control_endpoint(binding:&FamilyOwnerBinding,family:ProcessorFamily,mode:&str,cloud:bool)->Result<OwnerControlEndpoint>{
+ let digest=blake3::hash(&serde_json::to_vec(&("CloudSync/owner-control/v1",binding,family_text(family),mode,cloud))?);
+ Ok(OwnerControlEndpoint(*digest.as_bytes()))
+}
+/// Only an existing *exclusive* registered Workspace can produce a listener
+/// host. Shared control observers cannot synthesize this type or transfer the
+/// writer lock. The listener retains the actual owner for its own lifetime.
+pub(crate) struct OwnerControlHost{ endpoint:OwnerControlEndpoint, _workspace:crate::model::Workspace }
+impl OwnerControlHost{pub(crate) fn endpoint(&self)->OwnerControlEndpoint{self.endpoint}}
+/// Existing registered read-only observation. It deliberately contains no
+/// VerifiedProcessorFamily and no way to obtain a writer owner.
+pub struct OwnerControlObservation{
+ endpoint:OwnerControlEndpoint,workspace:crate::model::Workspace,registry:crate::workspaces::Registry,
+ profile:String,root:std::path::PathBuf,state:std::path::PathBuf,mode:String,cloud:bool,family:ProcessorFamily,
+ scope:String,binding:FamilyOwnerBinding,
+}
+impl OwnerControlObservation{
+ pub(crate) fn endpoint(&self)->OwnerControlEndpoint{self.endpoint}
+ pub(crate) fn verify_current(&self)->Result<()>{
+  let spec=ProcessorRouteSpec{family:self.family,scope:self.scope.clone()};
+  let owner=self.registry.inspect_registered_family(&self.profile,&self.root,&self.state,self.family)?;
+  owner.verify_runtime_mode(&self.mode,self.cloud)?;
+  let actual=inspect_registered_spec(&owner,&spec)?;
+  ensure!(actual.binding==self.binding&&actual.family==self.family&&owner_control_endpoint(&actual.binding,self.family,&self.mode,self.cloud)?==self.endpoint,
+    "owner control observation binding changed");
+  self.binding.verify_registered_physical(&self.workspace)?;owner.verify_current()?;Ok(())
+ }
+}
 fn family_text(f:ProcessorFamily)->&'static str{match f{ProcessorFamily::CloudSync=>"cloudsync",ProcessorFamily::Restic=>"restic"}}
 fn parse_family(s:&str)->Result<ProcessorFamily>{match s{"cloudsync"=>Ok(ProcessorFamily::CloudSync),"restic"=>Ok(ProcessorFamily::Restic),_=>anyhow::bail!("unknown durable processor family")}}
 fn agree(config:ProcessorFamily,registration:Option<ProcessorFamily>)->Result<()>{
@@ -106,6 +140,14 @@ pub struct ResticFamilyRoute<'a>(&'a VerifiedProcessorFamily);
 impl VerifiedProcessorFamily{
  pub fn cloudsync(&self)->Result<CloudSyncFamilyRoute<'_>>{ensure!(self.family==ProcessorFamily::CloudSync,"CloudSync processor route forbidden by immutable family");Ok(CloudSyncFamilyRoute(self))}
  pub fn restic(&self)->Result<ResticFamilyRoute<'_>>{ensure!(self.family==ProcessorFamily::Restic,"Restic repository route forbidden by immutable family");Ok(ResticFamilyRoute(self))}
+ pub(crate) fn owner_control_host(&self,w:&crate::model::Workspace,config:&crate::remote_store::Config,mode:&str,cloud:bool)->Result<OwnerControlHost>{
+  w.require_exclusive_owner()?;self.verify_workspace(w,config)?;
+  let registry=self.registry.as_ref().context("actual registry owner binding absent")?;
+  let owner=registry.registered_family_owner(&self.binding.owner_id,w,self.family)?;
+  owner.verify_runtime_mode(mode,cloud)?;owner.verify_current()?;
+  self.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+  Ok(OwnerControlHost{endpoint:owner_control_endpoint(&self.binding,self.family,mode,cloud)?,_workspace:w.clone()})
+ }
  pub fn family(&self)->ProcessorFamily{self.family}
  pub fn was_fresh_enrollment(&self)->bool{self.created}
  /// Revalidate hot config/reload against the same immutable processor and
@@ -412,6 +454,24 @@ impl RegisteredWorkspaceRoute{
  }
  /// Shared existing owner for read-only auxiliaries; cannot enroll or issue
  /// a writer-family token. Native view uses same immutable role spec.
+ /// Read-only endpoint observation for an already registered active owner.
+ /// This method consumes explicit Auxiliary intent and cannot initialize state.
+ pub fn open_control_observation(self,config:&crate::remote_store::Config)->Result<OwnerControlObservation>{
+  self.require_existing()?;ensure!(self.intent==WorkspaceRouteIntent::Auxiliary,"owner control observer requires explicit auxiliary intent");
+  let spec=ProcessorRouteSpec::config(config)?;spec.require_family(self.family)?;
+  ensure!(spec.scope==self.destination_scope,"owner control destination changed");
+  let WorkspaceRoutePlan::Existing(preflight)=self.plan else{anyhow::bail!("owner control requires existing authority")};
+  let inspection=self.registry.inspect_registered_family(&self.profile,&self.root,&self.state,self.family)?;
+  inspection.verify_runtime_mode(&self.mode,self.cloud)?;
+  let current=inspect_registered_spec(&inspection,&spec)?;
+  ensure!(current.binding==preflight.binding&&current.family==preflight.family,"owner control preflight changed");
+  let workspace=crate::model::Workspace::open_shared(&self.root,&self.state)?;
+  workspace.verify()?;inspection.verify_current()?;drop(inspection);
+  let value=OwnerControlObservation{endpoint:owner_control_endpoint(&current.binding,self.family,&self.mode,self.cloud)?,
+      workspace,registry:self.registry,profile:self.profile,root:self.root,state:self.state,mode:self.mode,cloud:self.cloud,
+      family:self.family,scope:spec.scope,binding:current.binding};
+  value.verify_current()?;Ok(value)
+ }
  pub fn open_shared_existing(self,config:&crate::remote_store::Config)->Result<crate::model::Workspace>{self.open_shared_spec(&ProcessorRouteSpec::config(config)?)}
  pub fn open_shared_native_client_existing(self,endpoint:&str)->Result<crate::model::Workspace>{self.open_shared_spec(&ProcessorRouteSpec::native_client(endpoint)?)}
  fn open_shared_spec(self,spec:&ProcessorRouteSpec)->Result<crate::model::Workspace>{

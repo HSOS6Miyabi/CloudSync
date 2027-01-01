@@ -79,6 +79,8 @@ pub const OP_PROCESSOR_POLICY: u8 = 6;
 pub const OP_WPS_INSPECT: u8 = 7;
 pub const OP_CLI_JSON_RPC: u8 = 8;
 pub const OP_KEY_BACKUP: u8 = 9;
+/// Only on verified owner endpoints, never the general desktop dispatcher.
+pub const OP_OWNER_CONTROL: u8 = 10;
 
 pub const STORAGE_USAGE_KIND_AUTO: u8 = 0;
 pub const STORAGE_USAGE_KIND_LOCAL_ROOT: u8 = 1;
@@ -114,9 +116,9 @@ pub struct Response {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct RequestHeader {
-    op: u8,
-    payload_len: usize,
+pub(crate) struct RequestHeader {
+    pub(crate) op: u8,
+    pub(crate) payload_len: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +316,7 @@ pub fn encode_request(op: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_request_header(header: &[u8]) -> Result<RequestHeader> {
+pub(crate) fn decode_request_header(header: &[u8]) -> Result<RequestHeader> {
     ensure!(header.len() == HEADER_LEN, "IPC request header is truncated");
     ensure!(&header[0..4] == &REQUEST_MAGIC, "IPC request magic is invalid");
     ensure!(header[4] == PROTOCOL_VERSION, "unsupported IPC protocol version");
@@ -332,7 +334,7 @@ pub fn decode_request(frame: &[u8]) -> Result<(u8, Vec<u8>)> {
     Ok((header.op, frame[HEADER_LEN..].to_vec()))
 }
 
-fn encode_response_frame(op: u8, response: &Response) -> Result<Vec<u8>> {
+pub(crate) fn encode_response_frame(op: u8, response: &Response) -> Result<Vec<u8>> {
     encode_response_bytes(op, response.status, &response.payload)
 }
 

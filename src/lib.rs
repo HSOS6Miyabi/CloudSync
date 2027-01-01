@@ -102,6 +102,8 @@ pub mod repository_key_codec;
 pub use cloudsync_base::sync_coordinator;
 pub mod workspaces;
 pub mod desktop_ipc;
+#[cfg(windows)]
+pub mod owner_control_ipc;
 #[cfg(any(windows, test))]
 mod key_backup;
 
