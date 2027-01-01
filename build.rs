@@ -256,12 +256,22 @@ fn main() {
             }
         }
 
+        compile_cached(
+            &out_dir,
+            "cloudsync_os_recycle_lookup",
+            &["native/os_recycle_lookup.cpp"],
+            &["native/shell_recycle_identity.h","native/cloudsync_blake3.h","native/blake3/blake3.h"],
+        );
+        for library in ["Shell32", "Ole32", "Uuid", "Propsys"] {
+            println!("cargo:rustc-link-lib={library}");
+        }
+
         if std::env::var_os("CARGO_FEATURE_OWNED_WPS_RECYCLE_FIXTURE").is_some() {
             compile_cached(
                 &out_dir,
                 "cloudsync_cf_recycle_fixture",
                 &["native/wps_shell_recycle_leaf_candidate.cpp"],
-                &["native/wps_shell_restore_owned_fixture.h"],
+                &["native/wps_shell_restore_owned_fixture.h","native/shell_recycle_identity.h"],
             );
             for library in ["Shell32", "Ole32", "Uuid"] {
                 println!("cargo:rustc-link-lib={library}");
