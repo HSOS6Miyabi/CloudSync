@@ -16,14 +16,14 @@ pub struct LogicalObjectObservation{
     pub codec:&'static str,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-struct WireReceipt{size:u64,hash:blake3::Hash,sha1:String}
-fn wire_receipt<R:Read>(reader:CompleteDownloadReader<'_,R>,declared:Option<u64>)->std::result::Result<WireReceipt,CompleteDownloadAttemptError>{
+pub(super) struct WireReceipt{pub(super) size:u64,pub(super) hash:blake3::Hash,pub(super) sha1:String}
+pub(super) fn wire_receipt<R:Read>(reader:CompleteDownloadReader<'_,R>,declared:Option<u64>)->std::result::Result<WireReceipt,CompleteDownloadAttemptError>{
     if !reader.eof||reader.failed||declared.is_some_and(|n|n!=reader.total){
         return Err(CompleteDownloadAttemptError::Retry(anyhow!("WPS transformed response EOF or extent differs")));
     }
     Ok(WireReceipt{size:reader.total,hash:reader.blake.finalize(),sha1:hex(&reader.sha1.finalize())})
 }
-fn check_revision(file:&WpsFile,group:i64,id:i64)->Result<u64>{
+pub(super) fn check_revision(file:&WpsFile,group:i64,id:i64)->Result<u64>{
     ensure!(file.groupid==group&&file.id==id&&!file.deleted&&file.ftype.eq_ignore_ascii_case("file")&&file.fver>0,
         "WPS logical observation has no exact current file revision");
     u64::try_from(file.fsize).context("WPS logical observation has invalid stored length")

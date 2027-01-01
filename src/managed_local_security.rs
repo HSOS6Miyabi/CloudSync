@@ -283,7 +283,21 @@
    // SAFETY: this is the original exclusive overlapped handle and has no prior I/O association.
    Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
   }
+  /// Create a fresh protected current-user-private payload on the final
+  /// volume for an explicitly authorized no-replace publication. Unlike an
+  /// ordinary inherited-ACL stage, a crash cannot expose decrypted partial
+  /// bytes to principals that merely have access to the destination folder.
+  /// No existing file or its ACL can be changed by this constructor.
+  pub(crate) fn create_private_final_stage_io(p:&Path)->Result<cloudsync_transfer_io::file::Exclusive>{
+   let file=open_move_handle_with_acl(p,true,windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED,true)?;
+   private_acl_handle(&file,true)?;
+   // SAFETY: exclusive CREATE_NEW overlapped handle, not associated elsewhere.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
   fn open_move_handle(p:&Path,create:bool,flags:u32)->Result<File>{
+   open_move_handle_with_acl(p,create,flags,false)
+  }
+  fn open_move_handle_with_acl(p:&Path,create:bool,flags:u32,protected_private:bool)->Result<File>{
    use std::os::windows::io::FromRawHandle;
    use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE,Storage::FileSystem::{CreateFileW,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE}};
    let f=if !create{
@@ -292,7 +306,10 @@
    }else{
     ordinary(p.parent().context("stage parent")?,true)?;
     let owner=sid_string()?;
-    let descriptor:Vec<u16>=format!("O:{owner}").encode_utf16().chain(Some(0)).collect();
+    let descriptor=if protected_private{
+        format!("O:{owner}D:P(A;;FA;;;{owner})(A;;FA;;;SY)(A;;FA;;;BA)")
+    }else{format!("O:{owner}")};
+    let descriptor:Vec<u16>=descriptor.encode_utf16().chain(Some(0)).collect();
     unsafe{
      let mut sd=null_mut();
      ensure!(ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.as_ptr(),SDDL_REVISION_1,&mut sd,null_mut())!=0&&!sd.is_null(),"cannot prepare current-user stage owner");

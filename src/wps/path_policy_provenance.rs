@@ -296,6 +296,34 @@ impl PathPolicyReceipt {
         self.verify_logical(scope, policy, path, current, plain)
     }
 
+    /// Decode a verified-revision replay into a caller-owned unpublished
+    /// sink. The caller must first observe the complete wire identity and
+    /// recheck the SDK visitor's actual raw B3/SHA1/extent on this replay;
+    /// this method verifies the exact retained logical identity, not provider
+    /// currentness by itself. No intermediate file, codec guess or raw fallback.
+    pub(crate) fn verify_decode_stream_private<R:Read,W:Write>(
+        &self,scope:&FreshScopeProjection,policy:&TransformPolicyV2,path:&str,current:&RemoteStamp,
+        mut wire:R,plain:W,mut budget:BoundedDecodeBudget,
+    )->Result<()> {
+        self.validate_current(scope,policy,path,current)?;
+        ensure!(self.wire.size<=budget.max_cipher_bytes&&self.clear.size<=budget.max_decoded_bytes
+            &&self.wire.size.checked_add(self.clear.size).is_some_and(|n|n<=budget.max_peak_bytes),
+            "WPS verified stream exceeds caller bound");
+        budget.max_decoded_bytes=self.clear.size;
+        let mut sink=wps365_sdk::transform::LogicalRangeSink::new(plain,0,self.clear.size)?
+            .with_max_total(self.clear.size).with_sha1();
+        let count=if let Some(transform)=policy.transform_for_path(path)?{
+            transform.decode_reader_bounded(&mut wire,self.wire.size,&mut sink,None,budget)?
+        }else{
+            let count=std::io::copy(&mut (&mut wire).take(self.wire.size),&mut sink)?;
+            let mut extra=[0u8;1];ensure!(wire.read(&mut extra)?==0,"WPS raw wire extent changed");count
+        };
+        ensure!(count==self.clear.size,"WPS verified logical extent differs");
+        let logical=sink.verify_exact(self.clear.size,blake3::Hash::from_hex(self.clear.blake3.as_bytes())?)?;
+        ensure!(::hex::encode(logical.sha1.context("WPS logical SHA1 absent")?)==self.clear.sha1,
+            "WPS verified logical protocol checksum differs");
+        Ok(())
+    }
     /// Namespace-only rename model. Requires exact old current proof and an
     /// equal effective recipe for the proposed target. Does not perform or
     /// authorize a namespace mutation; caller must independently hold the
@@ -912,6 +940,21 @@ mod tests {
         (policy, scope, receipt, remote, wire, clear)
     }
 
+    #[test]
+    fn verified_stream_private_output_and_digest_only_reopen_match_exact_receipt()->Result<()>{
+        let (policy,scope,receipt,remote,wire,clear)=fixture();
+        let budget=BoundedDecodeBudget{max_cipher_bytes:wire.len() as u64,max_decoded_bytes:clear.len() as u64,
+            max_intermediate_bytes:wire.len() as u64,max_peak_bytes:(wire.len()+clear.len()) as u64,max_zstd_window_log:27};
+        let path=receipt.path();let mut final_private=Vec::new();
+        receipt.verify_decode_stream_private(&scope,&policy,path,&remote,Cursor::new(&wire),&mut final_private,budget)?;
+        assert_eq!(final_private,clear);
+        // Reopen needs no clear output stage; the same exact decoder and
+        // retained receipt verify logical bytes into a digest-only sink.
+        receipt.verify_decode_stream_private(&scope,&policy,path,&remote,Cursor::new(&wire),std::io::sink(),budget)?;
+        assert!(receipt.verify_decode_stream_private(&scope,&policy,path,&remote,Cursor::new(&wire[..wire.len()-1]),std::io::sink(),budget).is_err());
+        let mut wrong=remote.clone();wrong.version+=1;
+        assert!(receipt.verify_decode_stream_private(&scope,&policy,path,&wrong,Cursor::new(&wire),std::io::sink(),budget).is_err());Ok(())
+    }
     #[test]
     fn path_codec_receipt_atomic_first_attach_rollback_and_no_replay() -> Result<()> {
         let (policy, scope, receipt, current, _, _) = fixture();

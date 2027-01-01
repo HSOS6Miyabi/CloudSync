@@ -72,6 +72,25 @@ fn owned_transformed_512mib_range_has_no_file_spool_and_verifies_revision(){
     state_lock(&h.server.state).chunked_blob_fixture=Some((converted,true));
     assert!(client.observe_logical_for_path(GROUP_ID,converted,"Root/converted.pof").is_err(),"short converted stream accepted");
     state_lock(&h.server.state).chunked_blob_fixture=None;
+    // Controlled receipt operations need raw bytes, never automatic codec
+    // recognition. The SDK raw visitor must prove the expected revision and
+    // raw protocol SHA/B3 before returning, without any private disk stage.
+    let raw_id=h.server.fixture_add_file(ROOT_ID,"raw-proof.bin",&converted_wire);
+    let raw_sha=sha1_hex(&converted_wire);let raw_b3=blake3::hash(&converted_wire).to_hex().to_string();
+    let started=h.server.blob_downloads().len();
+    let (n,raw)=client.visit_verified_stored_revision(GROUP_ID,raw_id,1,converted_wire.len() as u64,&raw_sha,Some(&raw_b3),
+        |reader|Ok(std::io::copy(reader,&mut std::io::sink())?)).unwrap();
+    assert_eq!(n,converted_wire.len() as u64);assert!(raw.has_rclone_magic);assert_eq!(raw.blake3,raw_b3);
+    assert_eq!(h.server.blob_downloads().len(),started+1);
+    assert!(client.visit_verified_stored_revision(GROUP_ID,raw_id,2,converted_wire.len() as u64,&raw_sha,Some(&raw_b3),
+        |_|Ok(())).is_err(),"wrong version must never open visitor");
+    assert_eq!(h.server.blob_downloads().len(),started+1);
+    assert!(client.visit_verified_stored_revision(GROUP_ID,raw_id,1,converted_wire.len() as u64,&raw_sha,Some(&"0".repeat(64)),
+        |reader|Ok(std::io::copy(reader,&mut std::io::sink())?)).is_err(),"wrong retained B3 accepted");
+    let count=h.server.blob_downloads().len();
+    assert!(client.visit_verified_stored_revision(GROUP_ID,raw_id,1,converted_wire.len() as u64,&raw_sha,Some(&raw_b3),
+        |_|Err::<(),_>(anyhow::anyhow!("private sink deliberately refused"))).is_err());
+    assert_eq!(h.server.blob_downloads().len(),count+1,"a started private visitor must not be replayed");
     let mut wrong=config.clone();wrong.options.insert("transform_crypt_password".into(),"synthetic-wrong-range-key".into());
     let wrong=WpsClient::from_owned_large_transformed_fixture(&h.server.fixture_listener,&wrong).unwrap();
     assert!(wrong.read_range_observed_for_path(GROUP_ID,file,path,17,100,Some(stored_len),|_|{}).is_err(),"wrong key returned logical bytes");

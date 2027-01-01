@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 mod state_journal;
 #[path="client_transformed_range.rs"] mod transformed_range;
 pub use transformed_range::LogicalObjectObservation;
+#[path="client_stored_revision.rs"] mod stored_revision;
+pub use stored_revision::VerifiedStoredStreamObservation;
 
 /// Separate owner-provided limits for stored, final logical, and intermediate
 /// bytes. A volume snapshot is not a global disk reservation.

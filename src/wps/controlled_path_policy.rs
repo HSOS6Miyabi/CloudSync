@@ -1015,6 +1015,78 @@ pub fn upload_controlled_file(
 /// Independently cold-read, verify wire (`BLAKE3` + `SHA-1`), bounded-decode,
 /// and verify logical clear (`BLAKE3` + `SHA-1`) against `PathPolicyReceipt`.
 /// Never falls back to raw bytes on codec mismatch or remote drift.
+fn controlled_stream_budget()->BoundedDecodeBudget{
+    BoundedDecodeBudget{max_cipher_bytes:MAX_CONTROLLED_FILE_BYTES+16*1024*1024,
+        max_decoded_bytes:MAX_CONTROLLED_FILE_BYTES,
+        max_intermediate_bytes:MAX_CONTROLLED_FILE_BYTES+16*1024*1024,
+        max_peak_bytes:3*MAX_CONTROLLED_FILE_BYTES+32*1024*1024,max_zstd_window_log:24}
+}
+fn observe_controlled_wire(client:&WpsClient,stamp:&RemoteStamp,expected:Option<&StreamIdentity>)->Result<(StreamIdentity,bool)>{
+    let budget=controlled_stream_budget();ensure!(stamp.stored_size<=budget.max_cipher_bytes,"WPS controlled wire exceeds bound");
+    let (count,actual)=client.visit_verified_stored_revision(stamp.group_id,stamp.file_id,stamp.version,stamp.stored_size,
+        &stamp.stored_sha1,expected.map(StreamIdentity::blake3),|wire|Ok(std::io::copy(wire,&mut std::io::sink())?))?;
+    ensure!(count==actual.size,"WPS controlled wire observation extent differs");
+    let observed=StreamIdentity::new_checked(actual.size,actual.blake3,actual.sha1)?;
+    ensure!(expected.is_none_or(|want|want==&observed),"WPS controlled wire differs from retained receipt");
+    Ok((observed,actual.has_rclone_magic))
+}
+fn decode_controlled_wire<W:Write>(client:&WpsClient,scope:&FreshScopeProjection,policy:&TransformPolicyV2,
+    path:&str,stamp:&RemoteStamp,receipt:&PathPolicyReceipt,output:W)->Result<bool>{
+    receipt.validate_current(scope,policy,path,stamp)?;
+    let (_,actual)=client.visit_verified_stored_revision(stamp.group_id,stamp.file_id,stamp.version,stamp.stored_size,
+        &stamp.stored_sha1,Some(receipt.wire().blake3()),
+        |wire|receipt.verify_decode_stream_private(scope,policy,path,stamp,wire,output,controlled_stream_budget()))?;
+    let observed=StreamIdentity::new_checked(actual.size,actual.blake3,actual.sha1)?;
+    ensure!(&observed==receipt.wire(),"WPS controlled replay wire differs from retained receipt");
+    Ok(actual.has_rclone_magic)
+}
+fn requalify_controlled_path(ctrl:&ControlledConfig,owner:&FreshCodecReadOnlyOwnerV2,scope:&FreshScopeProjection,
+    path:&str,expected:&RemoteStamp)->Result<()> {
+    ensure!(ctrl.observe_current_scope(owner)?==*scope,"WPS controlled scope changed before publication");
+    let (segments,leaf)=split_projected_path(scope,path)?;
+    let (parent,ancestors,children)=observe_or_create_parent_chain(owner,None,scope,&segments)?;
+    let file=find_unique_live_leaf(&children,leaf)?.context("WPS controlled source absent before publication")?;
+    let observed=remote_stamp_from_wps_file(ctrl.group,parent,file,ancestors)?;
+    ensure!(&observed==expected,"WPS controlled exact remote revision/parent changed before publication");Ok(())
+}
+
+#[cfg(windows)]
+fn publish_controlled_output(output_file:&Path,write:impl FnOnce(&mut cloudsync_transfer_io::file::Exclusive)->Result<()>)->Result<()> {
+    use crate::managed_local_security as security;
+    let output_file=std::path::absolute(output_file)?;
+    let leaf=output_file.file_name().context("WPS controlled output filename absent")?.to_owned();
+    let requested_parent=output_file.parent().context("WPS controlled output parent absent")?;
+    fs::create_dir_all(requested_parent)?;
+    let parent=requested_parent.canonicalize()?;
+    let dest=parent.join(&leaf);
+    let parent_lease=security::wps_replace_directory_lease(&parent)?;
+    let parent_id=crate::model::ordinary_handle_identity(&parent_lease,true)?;
+    let parent_acl=security::wps_replace_directory_acl(&parent_lease)?;
+    ensure!(security::identity(&parent,true)?==parent_id,"WPS controlled output parent changed");
+    ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "WPS controlled output already exists or is inaccessible; retained");
+    // Only one final payload inode, on the destination's actual volume. The
+    // held no-sharing handle prevents read/replace while bytes are private;
+    // no full source, clear spool, spill, or final copy is created.
+    let stage_path=parent.join(format!(".cloudsync-controlled-read-{}.tmp",uuid::Uuid::new_v4().simple()));
+    let mut stage=security::create_private_final_stage_io(&stage_path)?;
+    let id=security::locked_id(&stage)?;let acl=security::acl_fingerprint_handle(&stage)?;
+    let mut published=false;
+    let result=(||->Result<()>{
+        write(&mut stage)?;stage.sync_all()?;
+        security::locked_path_matches(&stage,&stage_path)?;
+        ensure!(security::identity(&parent,true)?==parent_id,"WPS controlled output parent replaced");
+        security::rename_into_verified_directory(&stage,&parent_lease,&leaf,&id,&acl,&parent_id,Some(&parent_acl))?;
+        published=true;
+        security::locked_path_matches(&stage,&dest)?;
+        ensure!(security::locked_id(&stage)?==id,"WPS controlled publication file identity changed");Ok(())
+    })();
+    // If rename happened but the postcondition was uncertain, never delete
+    // the destination. Only delete the still-held original private stage.
+    if result.is_err()&&!published&&security::locked_id(&stage).is_ok_and(|i|i==id)
+        &&security::locked_path_matches(&stage,&stage_path).is_ok(){let _=security::delete_locked(&stage);}
+    result
+}
 pub fn read_controlled_file(
     storage: &Path,
     state: &Path,
@@ -1085,42 +1157,26 @@ pub fn read_controlled_file(
         r
     };
 
-    let stage_root = stage_dir(state);
-    fs::create_dir_all(&stage_root)?;
-    let raw_client = ctrl.open_raw_wire_client(state)?;
-    let cold_wire = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
-    let wire_magic = has_rclone_magic(cold_wire.file.as_file())?;
-    let plain_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
-    let mut spill_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
-    let budget = BoundedDecodeBudget {
-        max_cipher_bytes: MAX_CONTROLLED_FILE_BYTES + 16 * 1024 * 1024,
-        max_decoded_bytes: MAX_CONTROLLED_FILE_BYTES,
-        max_intermediate_bytes: MAX_CONTROLLED_FILE_BYTES + 16 * 1024 * 1024,
-        max_peak_bytes: 3 * MAX_CONTROLLED_FILE_BYTES + 32 * 1024 * 1024,
-        max_zstd_window_log: 24,
-    };
-    receipt.verify_decode_private(
-        &scope,
-        &ctrl.policy,
-        projected_path,
-        &current_stamp,
-        &mut ProofStream::new(cold_wire.file.as_file())?,
-        &mut ProofStream::new(plain_stage.as_file())?,
-        Some(spill_stage.as_file_mut()),
-        budget,
-    )?;
-    if let Some(parent) = output_file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut input = payload::input(plain_stage.as_file())?;
-    let dest = File::create(output_file)?;
-    let mut output = payload::Writer::new(&dest, 0)?;
-    let written = std::io::copy(&mut input, &mut output)?;
-    output.flush()?;
-    drop(output);
-    dest.sync_all()?;
-    ensure!(written == receipt.clear().size(), "published output byte count mismatch");
-
+    let raw_client=ctrl.open_raw_wire_client(state)?;
+    let (_,wire_magic)=observe_controlled_wire(&raw_client,&current_stamp,Some(receipt.wire()))?;
+    #[cfg(windows)]
+    publish_controlled_output(output_file,|stage|{
+        ensure!(decode_controlled_wire(&raw_client,&scope,&ctrl.policy,projected_path,&current_stamp,&receipt,&mut *stage)?==wire_magic,
+            "WPS controlled wire header changed during replay");
+        // Independent physical readback of the same final inode; no copy.
+        stage.sync_all()?;
+        receipt.verify_logical(&scope,&ctrl.policy,projected_path,&current_stamp,stage)?;
+        requalify_controlled_path(&ctrl,&owner,&scope,projected_path,&current_stamp)?;
+        ensure!(query_pending_revision(&conn,projected_path,ctrl.group,None,None,None)?.is_none(),
+            "WPS controlled read now has an unconfirmed upload; final publication held");
+        let tx=conn.transaction()?;
+        ensure!(provenance::read_active_receipt(&tx,&scope,&ctrl.policy,projected_path,&current_stamp)?==receipt,
+            "WPS controlled local provenance changed before publication");
+        tx.commit()?;Ok(())
+    })?;
+    #[cfg(not(windows))]
+    bail!("WPS controlled local publication requires verified Windows ownership");
+    let written=receipt.clear().size();
     Ok(ControlledOutcome::Committed {
         result: ControlledReadbackReport {
             path: projected_path.to_owned(),
@@ -1262,14 +1318,8 @@ pub fn move_controlled_file(
             let settled_stamp =
                 remote_stamp_from_wps_file(ctrl.group, to_parent_id, settled_live, settled_parents)?;
 
-            let stage_root = stage_dir(state);
-            let cold_wire =
-                raw_client.download_to(ctrl.group, settled_stamp.file_id, &stage_root)?;
-            let observed_wire = StreamIdentity::observe(
-                &mut ProofStream::new(cold_wire.file.as_file())?,
-                settled_stamp.stored_size,
-            )?;
-            let wire_magic = has_rclone_magic(cold_wire.file.as_file())?;
+            let (observed_wire,wire_magic)=observe_controlled_wire(&raw_client,&settled_stamp,Some(old_receipt.wire()))?;
+            requalify_controlled_path(&ctrl,&owner,&scope,to_path,&settled_stamp)?;
             let revision_id = format!("rev-rename-{}", uuid::Uuid::new_v4().simple());
 
             // Build candidate baseline for atomic rename commit.
@@ -1487,42 +1537,14 @@ pub fn inspect_or_reconcile_reopen(
     };
 
     let current_stamp = remote_stamp_from_wps_file(ctrl.group, parent_id, live_file, parent_stamps)?;
-    let stage_root = stage_dir(state);
-    fs::create_dir_all(&stage_root)?;
-    let raw_client = ctrl.open_raw_wire_client(state)?;
-    let cold_wire = raw_client.download_to(ctrl.group, current_stamp.file_id, &stage_root)?;
-    let wire_id = StreamIdentity::observe(&mut ProofStream::new(cold_wire.file.as_file())?, current_stamp.stored_size)?;
-    let wire_magic = has_rclone_magic(cold_wire.file.as_file())?;
-
-    let candidate_receipt = PathPolicyReceipt::candidate(
-        binding,
-        &scope,
-        &ctrl.policy,
-        &path,
-        current_stamp.clone(),
-        wire_id,
-        archive_clear.clone(),
-    )?;
-    let plain_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
-    let mut spill_stage = tempfile::NamedTempFile::new_in(&stage_root)?;
-    let budget = BoundedDecodeBudget {
-        max_cipher_bytes: MAX_CONTROLLED_FILE_BYTES + 16 * 1024 * 1024,
-        max_decoded_bytes: MAX_CONTROLLED_FILE_BYTES,
-        max_intermediate_bytes: MAX_CONTROLLED_FILE_BYTES + 16 * 1024 * 1024,
-        max_peak_bytes: 3 * MAX_CONTROLLED_FILE_BYTES + 32 * 1024 * 1024,
-        max_zstd_window_log: 24,
-    };
-    candidate_receipt.verify_decode_private(
-        &scope,
-        &ctrl.policy,
-        &path,
-        &current_stamp,
-        &mut ProofStream::new(cold_wire.file.as_file())?,
-        &mut ProofStream::new(plain_stage.as_file())?,
-        Some(spill_stage.as_file_mut()),
-        budget,
-    )?;
-
+    let raw_client=ctrl.open_raw_wire_client(state)?;
+    let (wire_id,wire_magic)=observe_controlled_wire(&raw_client,&current_stamp,None)?;
+    let candidate_receipt=PathPolicyReceipt::candidate(binding,&scope,&ctrl.policy,&path,current_stamp.clone(),wire_id,archive_clear.clone())?;
+    // Reopen verifies both durable original clear digest and actual wire;
+    // no logical or stored file is needed for observation/settlement.
+    ensure!(decode_controlled_wire(&raw_client,&scope,&ctrl.policy,&path,&current_stamp,&candidate_receipt,std::io::sink())?==wire_magic,
+        "WPS controlled reopen wire header changed");
+    requalify_controlled_path(&ctrl,&owner,&scope,&path,&current_stamp)?;
     if !settle_verified {
         return Ok(ControlledReconcileReport {
             pending_count: pending.len(),
@@ -1858,4 +1880,25 @@ mod tests {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test,windows))]
+#[test]
+fn controlled_output_uses_one_final_inode_and_never_overwrites()->Result<()>{
+    let temp=tempfile::tempdir()?;let parent=temp.path().canonicalize()?;
+    let output=parent.join("controlled-read-final.bin");let mut original_id=String::new();
+    publish_controlled_output(&output,|stage|{
+        crate::managed_local_security::private_file_locked(stage)?;
+        original_id=crate::managed_local_security::locked_id(stage)?;
+        stage.write_all(b"synthetic exact final bytes")?;Ok(())
+    })?;
+    assert_eq!(crate::managed_local_security::identity(&output,false)?,original_id);
+    crate::managed_local_security::private_file(&output)?;
+    assert_eq!(fs::read(&output)?,b"synthetic exact final bytes");
+    assert_eq!(fs::read_dir(&parent)?.count(),1,"no second stage retained");
+    assert!(publish_controlled_output(&output,|_|panic!("occupied final must not invoke visitor")).is_err());
+    assert_eq!(fs::read(&output)?,b"synthetic exact final bytes");
+    let failed=parent.join("failed-read.bin");
+    assert!(publish_controlled_output(&failed,|stage|{stage.write_all(b"unverified fixture")?;bail!("synthetic verification hold")}).is_err());
+    assert!(!failed.exists());assert_eq!(fs::read_dir(&parent)?.count(),1,"failed private owned stage removed");Ok(())
 }
