@@ -94,3 +94,52 @@
    let mut red=proof;red.verified_complete_pair=false;assert_eq!(Capabilities::measured(&scope,None,None,Some(red)).plan(&scope,24*M,24*M,5*M,2,32*M),WritePlan::Refused(Refusal::NoVerifiedConditionalMethod));
   }
  }
+
+/// Adapter advertises a native namespace primitive only, not conditional
+/// replacement or commit receipt. An unavailable/unknown primitive cannot
+/// be silently promoted into a copy-delete workflow by the planner.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum NativeMoveAvailability{Advertised,Unsupported,Unknown}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum NamespaceMutationHold{NativeMoveUnavailable,GroupedTransactionUnqualified}
+impl std::fmt::Display for NamespaceMutationHold{
+ fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+  f.write_str(match self{Self::NativeMoveUnavailable=>"native move unsupported or unqualified; source and destination preserved",Self::GroupedTransactionUnqualified=>"grouped namespace transaction unqualified; source and destination preserved"})
+ }
+}
+impl std::error::Error for NamespaceMutationHold{}
+pub(crate) fn preflight_native_move(capability:NativeMoveAvailability)->Result<(),NamespaceMutationHold>{
+ match capability{NativeMoveAvailability::Advertised=>Ok(()),_=>Err(NamespaceMutationHold::NativeMoveUnavailable)}
+}
+pub(crate) fn preflight_namespace_group(objects:usize,prior_exact_single_or_absent:bool)->Result<(),NamespaceMutationHold>{
+ if objects==1&&prior_exact_single_or_absent{Ok(())}else{Err(NamespaceMutationHold::GroupedTransactionUnqualified)}
+}
+
+/// Compatibility adapters may project a positive absence into Option, but
+/// must not turn other provider listing errors into an empty directory.
+pub(crate) fn observed_directory_listing<T,E>(result:Result<T,E>,is_not_found:impl FnOnce(&E)->bool)->Result<Option<T>,E>{
+ match result{Ok(entries)=>Ok(Some(entries)),Err(e)if is_not_found(&e)=>Ok(None),Err(e)=>Err(e)}
+}
+#[cfg(test)]mod shared_namespace_tests{
+ use super::*;
+ #[test]fn actual_source_predecessor_and_no_parent_mutation_on_hold()->anyhow::Result<()>{
+  let root=tempfile::tempdir()?;let src=root.path().join("source");let old=root.path().join("old");let parent=root.path().join("new-parent");
+  std::fs::write(&src,b"source exact")?;std::fs::write(&old,b"old exact")?;
+  for cap in [NativeMoveAvailability::Unsupported,NativeMoveAvailability::Unknown]{
+   let guarded=(||->anyhow::Result<()>{preflight_native_move(cap)?;std::fs::create_dir(&parent)?;std::fs::rename(&src,&old)?;Ok(())})();
+   assert!(matches!(guarded.unwrap_err().downcast_ref::<NamespaceMutationHold>(),Some(NamespaceMutationHold::NativeMoveUnavailable)));
+   assert!(!parent.exists());assert_eq!(std::fs::read(&src)?,b"source exact");assert_eq!(std::fs::read(&old)?,b"old exact");
+  }
+  for (objects,prior) in [(2,true),(1,false),(3,false)]{
+   let guarded=(||->anyhow::Result<()>{preflight_namespace_group(objects,prior)?;std::fs::remove_file(&old)?;Ok(())})();
+   assert!(matches!(guarded.unwrap_err().downcast_ref::<NamespaceMutationHold>(),Some(NamespaceMutationHold::GroupedTransactionUnqualified)));
+   assert_eq!(std::fs::read(&src)?,b"source exact");assert_eq!(std::fs::read(&old)?,b"old exact");
+  }
+  // An injected provider IO failure is propagated before any write/remove.
+  let guarded=(||->anyhow::Result<()>{let listed=observed_directory_listing::<Vec<String>,_>(Err(std::io::Error::other("list temporarily unavailable")),|e|e.kind()==std::io::ErrorKind::NotFound)?;if listed.is_none(){std::fs::remove_file(&old)?}Ok(())})();
+  assert!(guarded.is_err());assert_eq!(std::fs::read(&old)?,b"old exact");
+  assert!(observed_directory_listing::<Vec<String>,_>(Err(std::io::Error::from(std::io::ErrorKind::NotFound)),|e|e.kind()==std::io::ErrorKind::NotFound)?.is_none());
+  let final_path=root.path().join("native-moved");preflight_native_move(NativeMoveAvailability::Advertised)?;preflight_namespace_group(1,true)?;std::fs::rename(&src,&final_path)?;
+  assert!(!src.exists());assert_eq!(std::fs::read(final_path)?,b"source exact");assert_eq!(std::fs::read(&old)?,b"old exact");Ok(())
+ }
+}

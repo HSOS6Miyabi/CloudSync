@@ -2304,6 +2304,9 @@ impl Preprocessor {
         if !self.0.active {
             return raw_transfer(store, from_full, to_full, moving);
         }
+        if moving {
+            crate::storage_capability::preflight_native_move(store.native_move_availability())?;
+        }
         let from_rel = self.rel_path(from_full).to_lowercase();
         let to_rel = self.rel_path(to_full).to_lowercase();
         if self.0.catalog_entries.contains_key(&from_rel)
@@ -2320,12 +2323,7 @@ impl Preprocessor {
         let source_is_file = !matches!(&matched, PhysicalMatch::Single { stat, .. } if !stat.file);
         let previous = self.stored_destination(store, to_full, source_is_file)?;
         let (to_parent, to_leaf, _) = self.resolve_phys_parent_and_leaf(store, to_full)?;
-        if !to_parent.is_empty() {
-            store.mkdir(&to_parent)?;
-        }
-
         let whole = matches!(matched, PhysicalMatch::Single { .. });
-        let mut sources = Vec::new();
         let mut objects = Vec::new();
         match matched {
             PhysicalMatch::CatalogReadOnly(_) => {
@@ -2373,7 +2371,6 @@ impl Preprocessor {
                 if moving {
                     objects.push((folder_path, new_folder));
                 } else {
-                    sources.push(folder_path.clone());
                     for (child, st) in raw_children(store, &folder_path)? {
                         ensure!(st.file, "unexpected directory among the parts of a file");
                         let target = join_child(&new_folder, child.rsplit('/').next().unwrap_or(&child));
@@ -2401,23 +2398,21 @@ impl Preprocessor {
                 objects.push((phys_path, join_child(&to_parent, &dest_leaf)));
             }
         }
-        sources.extend(objects.iter().map(|(from, _)| from.clone()));
-        let mut keep = sources.clone();
-        if whole {
-            // One object replaces another in a single step.
-            keep.extend(objects.iter().map(|(_, to)| to.clone()));
-        }
-        // The source still holds the content, so the destination is cleared
-        // first: a failure then never leaves old and new objects together. A
-        // copy of one object can keep the old content until it has succeeded.
-        let publish_first = whole && !moving;
-        if !publish_first {
-            self.remove_stored(store, &previous, &keep)?;
-        }
-        transfer_objects(store, &objects, moving)?;
-        if publish_first {
-            self.remove_stored(store, &previous, &keep)?;
-        }
+        // Without a durable catalog transaction, do not partially mutate
+        // a logical group or destroy an old incompatible representation.
+        // A single native directory move is one object, not multiple.
+        let prior_exact_single_or_absent=if previous.is_empty(){true}else if whole&&objects.len()==1{
+            match &previous[..]{
+                [PhysicalMatch::Single{phys_path,..}] => phys_path==&objects[0].1||same_object(store,phys_path,&objects[0].1)?,
+                _=>false,
+            }
+        }else{false};
+        crate::storage_capability::preflight_namespace_group(objects.len(),prior_exact_single_or_absent)?;
+        if !to_parent.is_empty(){store.mkdir(&to_parent)?;}
+        // Preflight allows only one native physical object and no separate
+        // predecessor representation to clear. Never delete old layout or
+        // attempt weak rollback before/after an uncertain native operation.
+        raw_transfer(store,&objects[0].0,&objects[0].1,moving)?;
         Ok(())
     }
 
@@ -2439,23 +2434,6 @@ impl Preprocessor {
     }
 
 
-}
-
-/// Transfer every object of one logical file. A source that lost only some of
-/// its objects can no longer be read, so a failed move puts them back.
-fn transfer_objects(store: &Store, objects: &[(String, String)], moving: bool) -> Result<()> {
-    for (done, (from, to)) in objects.iter().enumerate() {
-        if let Err(e) = raw_transfer(store, from, to, moving) {
-            if moving {
-                for (from, to) in objects[..done].iter().rev() {
-                    raw_transfer(store, to, from, true)
-                        .with_context(|| format!("{e:#}; restoring {from} after a failed move also failed"))?;
-                }
-            }
-            return Err(e);
-        }
-    }
-    Ok(())
 }
 
 fn join_child(parent: &str, leaf: &str) -> String {
@@ -3764,6 +3742,11 @@ mod tests {
                         Ok(data) => format!("wrong: {:?} bytes", data.map(|d| d.len())),
                         Err(e) => format!("error: {e:#}"),
                     };
+                    if done.as_ref().err().and_then(|e|e.downcast_ref::<crate::storage_capability::NamespaceMutationHold>()).is_some(){
+                        let held=operation!="put"&&check("source.dat",&new)=="right"&&check("a.txt",&old)=="right";
+                        if !held{wrong.push(format!("{new_layout} over {old_layout}, {operation}: typed hold lost existing bytes"));}
+                        continue;
+                    }
                     let reads = [check("A.TXT", &new), check("a.txt", if one_file { &new } else { &old })];
                     if done.is_err() || reads != ["right", "right"] {
                         wrong.push(format!("{new_layout} over {old_layout}, {operation}: {done:?}, {reads:?}"));
@@ -3785,12 +3768,18 @@ mod tests {
             let f = Fixture::new();
             let pp = f.pp(&[("transform_compress", "zstd")]);
             f.put(&pp, "a.txt", &old).unwrap();
-            replace(&f, &pp, operation, "a.txt", &new).unwrap();
-            assert!(f.get(&pp, "a.txt").ok().flatten().as_ref() == Some(&new), "{operation}");
+            let result=replace(&f,&pp,operation,"a.txt",&new);
+            if result.as_ref().err().and_then(|e|e.downcast_ref::<crate::storage_capability::NamespaceMutationHold>()).is_some(){
+                assert_eq!(f.get(&pp,"a.txt").unwrap().as_ref(),Some(&old));assert_eq!(f.get(&pp,"source.dat").unwrap().as_ref(),Some(&new));
+            }else{result.unwrap();assert!(f.get(&pp, "a.txt").ok().flatten().as_ref() == Some(&new), "{operation}");}
             for ignores_case in [true, false] {
                 let f = Fixture::webdav(ignores_case);
                 f.put(&pp, "a.txt", &old).unwrap();
-                replace(&f, &pp, operation, "a.txt", &new).unwrap();
+                let result=replace(&f,&pp,operation,"a.txt",&new);
+                if result.as_ref().err().and_then(|e|e.downcast_ref::<crate::storage_capability::NamespaceMutationHold>()).is_some(){
+                    assert_eq!(f.get(&pp,"a.txt").unwrap().as_ref(),Some(&old));assert_eq!(f.get(&pp,"source.dat").unwrap().as_ref(),Some(&new));continue;
+                }
+                result.unwrap();
                 let read = f.get(&pp, "a.txt").with_context(|| format!("{operation} ignores_case={ignores_case}"));
                 assert!(read.unwrap().as_ref() == Some(&new), "{operation} ignores_case={ignores_case}");
             }

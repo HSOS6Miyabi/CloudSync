@@ -1747,10 +1747,11 @@ impl Store{
         if let Self::Remote{op,runtime,..}=self{
             let (parent,_)=p.rsplit_once('/').unwrap_or(("",p));
             let prefix=if parent.is_empty(){String::new()}else{format!("{parent}/")};
-            if let Ok(entries)=cloudsync_transfer_io::wait_on(&runtime, op.list(&prefix)){
-                if entries.into_iter().any(|e|e.path().trim_end_matches('/')==p&&e.metadata().is_dir()){
-                    return Ok(Some(Stat{file:false,size:0,modified:None}));
-                }
+            let entries=crate::storage_capability::observed_directory_listing(
+                cloudsync_transfer_io::wait_on(&runtime,op.list(&prefix)),
+                |e|e.kind()==ErrorKind::NotFound)?;
+            if entries.is_some_and(|entries|entries.into_iter().any(|e|e.path().trim_end_matches('/')==p&&e.metadata().is_dir())){
+                return Ok(Some(Stat{file:false,size:0,modified:None}));
             }
         }
         Ok(None)
@@ -2155,6 +2156,18 @@ impl Store{
     pub(crate) fn check_serve_path(&self,p:&str)->Result<()>{
         if let Self::Sftp(s)=self { s.direct_path(p,true)?; }
         Ok(())
+    }
+    /// Native namespace move is an independent capability, not an
+    /// instruction to emulate move with copying/deleting. This only reports
+    /// whether this adapter can issue its native operation. It does not
+    /// claim a conditional overwrite or remote success.
+    pub(crate) fn native_move_availability(&self)->crate::storage_capability::NativeMoveAvailability{
+        use crate::storage_capability::NativeMoveAvailability::*;
+        match self{
+            Self::Local(_)|Self::Ftp(_)|Self::Sftp(_)=>Advertised,
+            Self::Remote{op,..} if op.info().capability().rename=>Advertised,
+            _=>Unsupported,
+        }
     }
     pub(crate) fn serve_native_move(&self,from:&str,to:&str)->Result<bool>{
         checked_relative(from)?;
@@ -4638,4 +4651,34 @@ mod od_gd_destination_tests {
         let err = cfg.open_direct().err().unwrap().to_string();
         assert!(err.contains("native onedrive"), "unexpected error: {err}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn s3_parent_listing_error_is_not_absence()->Result<()>{
+ use axum::response::IntoResponse;
+ use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+ let runtime=cloudsync_transfer_io::runtime()?;
+ let listener=cloudsync_transfer_io::wait_on(runtime,tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+ let endpoint=format!("http://{}",listener.local_addr()?);let parent_failures=Arc::new(AtomicUsize::new(0));let observed=parent_failures.clone();
+ let server=runtime.spawn(async move{
+  let app=axum::Router::new().fallback(move|req:axum::http::Request<axum::body::Body>|{let observed=observed.clone();async move{
+   if req.method()==axum::http::Method::GET{
+    let prefix=reqwest::Url::parse(&format!("http://localhost{}",req.uri())).ok().and_then(|url|url.query_pairs().find(|(k,_)|k=="prefix").map(|(_,v)|v.into_owned()));
+    if prefix.as_deref()==Some("parent/"){
+     observed.fetch_add(1,Ordering::SeqCst);
+     return (axum::http::StatusCode::SERVICE_UNAVAILABLE,"<Error><Code>ServiceUnavailable</Code></Error>").into_response();
+    }
+    return (axum::http::StatusCode::OK,[("Content-Type","application/xml")],"<ListBucketResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'><Name>owned-fixture</Name><Prefix>parent/absent/</Prefix><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>").into_response();
+   }
+   (axum::http::StatusCode::NOT_FOUND,"<Error><Code>NoSuchKey</Code></Error>").into_response()
+  }});
+  let _=axum::serve(listener,app).await;
+ });
+ let cfg=Config{backend:"s3".into(),options:std::collections::BTreeMap::from([("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"fixture".into()),("secret_access_key".into(),"fixture-secret".into())])};
+ let store=cfg.open()?;
+ let result=store.stat_dir_or_file("parent/absent");
+ assert!(result.is_err(),"unknown parent directory listing became false absence: {result:?}");
+ assert!(parent_failures.load(Ordering::SeqCst)>0,"actual parent listing failure was not exercised");
+ server.abort();Ok(())
 }

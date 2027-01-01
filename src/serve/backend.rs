@@ -256,6 +256,9 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
             && !format!("{}/", b.to_lowercase()).starts_with(&format!("{}/", a.to_lowercase())),
         "invalid destination"
     );
+    if moving{
+        crate::storage_capability::preflight_native_move(s.native_move_availability())?;
+    }
     let src = stat(s, a)?.context("missing source")?;
     if let Some(dest) = stat(s, b)? {
         ensure!(dest.file && src.file, "directory exists")
@@ -263,17 +266,15 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
     if let Some((parent, _)) = b.rsplit_once('/') {
         s.mkdir(parent)?
     }
-    if moving && s.serve_native_move(a, b)? {
+    if moving {
+        ensure!(s.serve_native_move(a,b)?, "native move unavailable; refusing copy-delete");
         return Ok(());
     }
     if !src.file {
         s.mkdir(b)?;
         for (child, _) in children(s, a)? {
             let name = child.rsplit('/').next().unwrap();
-            transfer(s, &child, &format!("{b}/{name}"), moving)?;
-        }
-        if moving {
-            s.direct_remove_empty_dir(a)?
+            transfer(s, &child, &format!("{b}/{name}"), false)?;
         }
         return Ok(());
     }
@@ -303,14 +304,6 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
         drop(output);
         ensure!(s.stat(a)?.as_ref() == Some(&src), "source changed");
         s.publish(b, tmp.path())?;
-    }
-    if moving {
-        ensure!(
-            s.stat(b)?.is_some_and(|st| st.file && st.size == src.size)
-                && s.stat(a)?.as_ref() == Some(&src),
-            "source or target changed"
-        );
-        s.delete_file(a)?;
     }
     Ok(())
 }
@@ -516,4 +509,40 @@ mod tests {
         assert!(transfer_logical(&store, &pp, "a.txt", "b.txt", true).is_err());
         assert_eq!(tree(dir.path()), before);
     }
+}
+
+#[cfg(test)]mod capability_hold_real_tests{
+ use super::*;
+ #[test]fn unsupported_s3_native_move_never_addresses_existing_objects()->Result<()>{
+  use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
+  let runtime=cloudsync_transfer_io::runtime()?;
+  let listener=cloudsync_transfer_io::wait_on(runtime,tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+  let endpoint=format!("http://{}",listener.local_addr()?);
+  let bytes=Arc::new(Mutex::new(std::collections::BTreeMap::from([("source",b"source exact".to_vec()),("old",b"old exact".to_vec())])));
+  let seen=Arc::new(AtomicUsize::new(0));let n=seen.clone();let captured=bytes.clone();
+  let server=runtime.spawn(async move{
+   let app=axum::Router::new().fallback(move||{let n=n.clone();let captured=captured.clone();async move{
+    n.fetch_add(1,Ordering::SeqCst);captured.lock().unwrap().clear();axum::http::StatusCode::INTERNAL_SERVER_ERROR
+   }});
+   let _=axum::serve(listener,app).await;
+  });
+  let config=crate::remote_store::Config{backend:"s3".into(),options:std::collections::BTreeMap::from([
+   ("endpoint".into(),endpoint),("bucket".into(),"owned-fixture".into()),("region".into(),"us-east-1".into()),
+   ("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into())]),credentials:std::collections::BTreeMap::from([("access_key_id".into(),"fixture".into()),("secret_access_key".into(),"fixture-secret".into())])};
+  let store=config.open()?;seen.store(0,Ordering::SeqCst);
+  let err=transfer(&store,"source","old",true).unwrap_err();
+  assert!(matches!(err.downcast_ref::<crate::storage_capability::NamespaceMutationHold>(),Some(crate::storage_capability::NamespaceMutationHold::NativeMoveUnavailable)));
+  assert_eq!(seen.load(Ordering::SeqCst),0);let all=bytes.lock().unwrap();assert_eq!(all["source"],b"source exact");assert_eq!(all["old"],b"old exact");server.abort();Ok(())
+ }
+ #[test]fn grouped_logical_move_refuses_before_old_destination_removal()->Result<()>{
+  let dir=tempfile::tempdir()?;let cfg=crate::remote_store::Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),dir.path().to_string_lossy().into_owned()),("transform_compress".into(),"zstd".into())]),credentials:Default::default()};
+  let store=cfg.open()?;let pp=super::super::preprocess::Preprocessor::load(&cfg,&Default::default(),&store,"")?;
+  let file=tempfile::NamedTempFile::new()?;let old=b"old predecessor distinct ".repeat(5000);let new=b"new source distinct ".repeat(6000);
+  std::fs::write(file.path(),&old)?;pp.write_logical_file(&store,"old.txt",file.path())?;
+  std::fs::write(file.path(),&new)?;pp.write_logical_file(&store,"source.txt",file.path())?;
+  let err=transfer_logical(&store,&pp,"source.txt","old.txt",true).unwrap_err();
+  assert!(matches!(err.downcast_ref::<crate::storage_capability::NamespaceMutationHold>(),Some(crate::storage_capability::NamespaceMutationHold::GroupedTransactionUnqualified)));
+  assert_eq!(pp.read_logical_range(&store,"old.txt",0,old.len()as u64)?.as_ref(),old.as_slice());
+  assert_eq!(pp.read_logical_range(&store,"source.txt",0,new.len()as u64)?.as_ref(),new.as_slice());Ok(())
+ }
 }
