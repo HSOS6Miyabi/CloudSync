@@ -439,7 +439,7 @@ impl StageWriter {
     /// and remote identity/integrity checks still belong to the caller.
     pub fn finish(self) -> io::Result<()> {
         drop(self.output);
-        self.file.sync_all()
+        sync(&self.file)
     }
 }
 

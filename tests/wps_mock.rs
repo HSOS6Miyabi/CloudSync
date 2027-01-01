@@ -3648,6 +3648,38 @@ fn an_edit_during_a_hold_or_an_exclusion_is_found_afterwards() {
     }
 }
 
+/// A download that the disk stops halfway: the error is reported, a new file does
+/// not appear, a changed one keeps its old content, and the next attempt works.
+#[test]
+fn a_disk_fault_during_a_download_leaves_no_partial_file() {
+    use cloudsync_transfer_io::fault::{arm, Fault};
+    let noise = |seed: u8| {
+        let mut bytes = vec![0u8; 300_000];
+        blake3::Hasher::new().update(&[seed]).finalize_xof().fill(&mut bytes);
+        bytes
+    };
+    let (old, new) = (noise(1), noise(2));
+    for existing in [false, true] {
+        for fault in [Fault::Full(0), Fault::Full(100_000), Fault::NoProgress] {
+            let what = format!("existing={existing} {fault:?}");
+            let h = Harness::new();
+            let mut sync = h.open_upload();
+            if existing { h.server.fixture_update(201, &old); }
+            sync_ok(&h, &mut sync);
+            if existing { h.server.fixture_update(201, &new); } else { h.server.fixture_add_file(ROOT_ID, "new.bin", &new); }
+            let name = if existing { "Root/hello.txt" } else { "Root/new.bin" };
+            let before = local_files(&h.root);
+            let disk = arm(h.temp.path(), fault);
+            let error = sync.sync(false).expect_err(&what);
+            assert!(disk.hits() > 0, "{what} did not happen: {error:#}");
+            drop(disk);
+            assert!(local_files(&h.root) == before, "{what} changed the local files");
+            let results = [sync.sync(false), sync.sync(false)];
+            assert!(h.read_local(name) == new, "{what}: {results:?}");
+        }
+    }
+}
+
 #[test]
 fn local_and_remote_deletes_are_propagated() {
     let h = Harness::new();

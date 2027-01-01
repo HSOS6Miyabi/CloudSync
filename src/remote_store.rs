@@ -778,7 +778,7 @@ fn direct_local_publish_new(root:&Path,p:&str,source:&Path,expected:&crate::ordi
             bail!("Direct source differs from staged identity")
         }
         if let Some(s)=held_source{s.verify_unchanged()?;}
-        stage.sync_all()?;
+        cloudsync_transfer_io::file::sync(&stage)?;
         let readback=crate::ordinary_file::copy_checked(&mut stage.reader(),&mut std::io::sink(),expected.size)?;
         ensure!(&readback==expected&&direct_local_file_id(&stage)?==id,"Direct publication stage changed");
         if let Some(s)=held_source{s.verify_unchanged()?;}
@@ -1139,6 +1139,8 @@ fn checked_relative(p:&str)->Result<()>{
     Ok(())
 }
 const MAX_DELETE_DEPTH:usize=128;
+/// Prefix of a file that is still being uploaded; an ID of 32 hex digits follows.
+pub(crate) const DIRECT_STAGE:&str=".cloudsync-upload-";
 pub(crate) fn local_path(root:&Path,p:&str)->Result<PathBuf>{
     if p.is_empty(){return Ok(root.to_owned())}
     checked_relative(p)?;
@@ -2353,7 +2355,9 @@ impl Store{
             Self::Local(root)=>{
                 let dest=local_path(root,p)?;
                 let parent=dest.parent().context("storage path has no parent")?;
-                let tmp=tempfile::NamedTempFile::new_in(parent)?;
+                // A recognizable name: the next start removes what a kill leaves.
+                let stage=format!("{DIRECT_STAGE}{}",crate::model::new_id());
+                let tmp=tempfile::Builder::new().prefix(&stage).rand_bytes(0).tempfile_in(parent)?;
                 let input=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
                 let mut reader=cloudsync_transfer_io::file::input(&input)?;
                 let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
@@ -2371,7 +2375,7 @@ impl Store{
                     std::io::copy(&mut reader,&mut output)?;
                 }
                 drop((reader,output));
-                tmp.as_file().sync_all()?;
+                cloudsync_transfer_io::file::sync(tmp.as_file())?;
                 if let Some((held,_))=checked{held.verify_unchanged()?;}
                 dispatch.begin();
                 tmp.persist(&dest).map_err(|e|e.error)?;
