@@ -29,6 +29,7 @@ extern "C" int32_t cs_shell_registered(const wchar_t*);
 extern "C" int32_t cs_shell_unregister(const wchar_t*);
 extern "C" void cs_shell_progress_reset_root(const wchar_t*) noexcept;
 extern "C" int32_t cs_shell_transfer_progress(const wchar_t*,uint64_t,uint64_t,int);
+extern "C" int32_t cs_shell_read_transfer_progress(const wchar_t*,uint64_t*,uint64_t*,int32_t*);
 extern "C" void* cs_begin_directory_transfer(const wchar_t*,int64_t*,uint64_t,uint64_t,uint64_t);
 extern "C" void cs_end_directory_read(void*,int64_t);
 extern "C" int32_t cs_shell_verify_and_repair_sync_root(const wchar_t*,int32_t,int32_t,int32_t*);
@@ -480,17 +481,35 @@ bool folder_meter_under(std::wstring const& path,std::wstring const& root){
     return CompareStringOrdinal(path.data(),static_cast<int>(root.size()),root.data(),static_cast<int>(root.size()),TRUE)==CSTR_EQUAL&&
         (root.back()==L'\\'||path[root.size()]==L'\\');
 }
-bool folder_meter_physical(std::wstring const& path,uint64_t& volume,uint64_t& id,bool directory){
+bool folder_meter_physical(std::wstring const& path,uint64_t& volume,uint64_t& id,bool directory,std::wstring* canonical=nullptr){
     Handle h(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,sharing,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
     BY_HANDLE_FILE_INFORMATION f{};if(!h||!GetFileInformationByHandle(h,&f)||directory!=bool(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))return false;
-    volume=f.dwVolumeSerialNumber;id=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;return volume&&id;
+    volume=f.dwVolumeSerialNumber;id=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
+    if(canonical){std::wstring name(32768,L'\0');auto n=GetFinalPathNameByHandleW(h,name.data(),static_cast<DWORD>(name.size()),FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);if(!n||n>=name.size())return false;name.resize(n);*canonical=folder_meter_path(std::move(name));}
+    return volume&&id;
 }
-void publish_folder_meter(std::vector<cs_hydration_folder::Update> const& updates){
-    for(auto const& u:updates){uint64_t volume=0,id=0;if(!folder_meter_physical(u.parent.path,volume,id,true)||volume!=u.parent.volume||id!=u.parent.id)continue;
+// Correlate only the native hydration caller; retain the public Rust ABI.
+thread_local uint64_t folder_guard_trace_id=0;
+struct FolderGuardTrace {
+    uint64_t previous;
+    explicit FolderGuardTrace(uint64_t id) noexcept:previous(folder_guard_trace_id){folder_guard_trace_id=id;}
+    ~FolderGuardTrace(){folder_guard_trace_id=previous;}
+};
+void folder_guard_trace(unsigned stage,HRESULT hr) noexcept {
+    if(folder_guard_trace_id)std::fprintf(stderr,"cf-fetch id=%llu event=folder-guard stage=%u hr=%08lx\n",
+        folder_guard_trace_id,stage,static_cast<unsigned long>(hr));
+}
+void publish_folder_meter(std::vector<cs_hydration_folder::Update> const& updates,uint64_t trace_id){
+    for(auto const& u:updates){uint64_t volume=0,id=0;if(!folder_meter_physical(u.parent.path,volume,id,true)||volume!=u.parent.volume||id!=u.parent.id){if(trace_id)std::fprintf(stderr,"cf-fetch id=%llu event=folder-current-rejected\n",trace_id);continue;}
         // Never paint 100% while a native request is still active. Final
         // clearing is advisory only and does not claim successful delivery.
         if(u.active&&(!u.total||u.done>=u.total))continue;
-        (void)cs_shell_transfer_progress(u.parent.path.c_str(),u.done,u.total,u.active?1:0);
+        const auto started=trace_id?GetTickCount64():0;
+        const auto hr=cs_shell_transfer_progress(u.parent.path.c_str(),u.done,u.total,u.active?1:0);
+        if(trace_id)std::fprintf(stderr,"cf-fetch id=%llu event=folder-write-ms elapsed=%llu\n",trace_id,GetTickCount64()-started);
+        if(trace_id){uint64_t done=0,total=0;int32_t active=0;auto read=cs_shell_read_transfer_progress(u.parent.path.c_str(),&done,&total,&active);
+            std::fprintf(stderr,"cf-fetch id=%llu event=folder-progress a=%llu b=%llu hr=%08lx read=%08lx got=%llu/%llu active=%d\n",trace_id,u.done,u.total,static_cast<unsigned long>(hr),static_cast<unsigned long>(read),done,total,active);}
+
     }
 }
 struct FolderReadLease{
@@ -538,7 +557,9 @@ struct DeferredFetch {
         if(ci.NormalizedPath&&ci.VolumeDosName){
             const auto n=wcsnlen_s(ci.NormalizedPath,32767),v=wcsnlen_s(ci.VolumeDosName,32767);
             if(n&&v&&n+v<32767){folder_path.assign(ci.NormalizedPath,n);
-                if(folder_path.size()<2||folder_path[1]!=L':')folder_path=std::wstring(ci.VolumeDosName,v)+folder_path;
+                if(folder_path.size()<2||(folder_path[1]!=L':'&&folder_path.rfind(L"\\\\",0)!=0)){
+                    std::wstring volume(ci.VolumeDosName,v);if(!volume.empty()&&volume.back()==L'\\'&&!folder_path.empty()&&folder_path.front()==L'\\')volume.pop_back();folder_path=volume+folder_path;}
+
                 folder_path=folder_meter_path(std::move(folder_path));}
         }
         info.CallbackContext=&ctx;
@@ -579,35 +600,40 @@ struct DeferredFetch {
     void begin_folder_meter() noexcept{
         try{
             auto& ctx=lease.context;auto root=folder_meter_path(ctx.root_path);
-            if(!folder_file_id||!folder_root_id||!folder_meter_under(folder_path,root)||info.FileSize.QuadPart<=0)return;
+            if(!folder_file_id||!folder_root_id||folder_path.empty()||info.FileSize.QuadPart<=0){trace("folder-admission",1,0,E_INVALIDARG);return;}
             uint64_t volume=0,file=0,rootVolume=0,rootId=0;
-            if(!folder_meter_physical(folder_path,volume,file,false)||file!=folder_file_id||
-               !folder_meter_physical(root,rootVolume,rootId,true)||rootVolume!=volume||rootId!=folder_root_id)return;
+            std::wstring actualPath,actualRoot;
+            if(!folder_meter_physical(folder_path,volume,file,false,&actualPath)||file!=folder_file_id){trace("folder-admission",2,0,E_ACCESSDENIED);return;}
+            if(!folder_meter_physical(root,rootVolume,rootId,true,&actualRoot)||rootVolume!=volume||rootId!=folder_root_id){trace("folder-admission",3,0,E_ACCESSDENIED);return;}
+            if(!folder_meter_under(actualPath,actualRoot)){trace("folder-admission",4,0,E_ACCESSDENIED);return;}
+            folder_path=std::move(actualPath);root=std::move(actualRoot);
             std::vector<cs_hydration_folder::Parent> parents;
             auto parent=folder_path;
             while(true){auto split=parent.find_last_of(L'\\');if(split==std::wstring::npos)break;parent.resize(split);
                 if(!folder_meter_under(parent,root))break;
-                uint64_t pv=0,pid=0;if(!folder_meter_physical(parent,pv,pid,true)||pv!=volume)break;
-                int64_t stamp=0;auto token=cs_begin_directory_transfer(parent.c_str(),&stamp,pv,pid,folder_root_id);
-                if(token){FolderReadLease guard(token,stamp);folder_leases.push_back(std::move(guard));parents.push_back({parent,pv,pid});}
+                uint64_t pv=0,pid=0;if(!folder_meter_physical(parent,pv,pid,true)||pv!=volume){trace("folder-parent",1,0,E_ACCESSDENIED);break;}
+                int64_t stamp=0;void* token=nullptr;
+                {FolderGuardTrace traceScope(trace_id);token=cs_begin_directory_transfer(parent.c_str(),&stamp,pv,pid,folder_root_id);}
+                if(token){FolderReadLease guard(token,stamp);folder_leases.push_back(std::move(guard));parents.push_back({parent,pv,pid});trace("folder-parent",2,1,S_OK);}else trace("folder-parent",2,0,E_ACCESSDENIED);
             }
-            if(parents.empty())return;
+            if(parents.empty()){trace("folder-admission",5,0,S_FALSE);return;}
+            trace("folder-admission",0,static_cast<int64_t>(parents.size()),S_OK);
             std::lock_guard lock(ctx.folder_meter_mutex);
             folder_meter_started=true; // even partial allocation must be retired by destructor
             auto updates=ctx.folder_meter.begin(reinterpret_cast<uintptr_t>(this),{folder_file_id,uint64_t(info.FileSize.QuadPart),identity},{uint64_t(range.first),uint64_t(range.last)},std::move(parents));
-            publish_folder_meter(updates);
+            publish_folder_meter(updates,trace_id);
         }catch(...){/* No advisory failure may interrupt hydration. */}
     }
     void accept_folder_meter(int64_t accepted_start,int64_t accepted_end) noexcept{
         if(!folder_meter_started)return;
         try{auto& ctx=lease.context;std::lock_guard lock(ctx.folder_meter_mutex);
             auto updates=ctx.folder_meter.accepted(reinterpret_cast<uintptr_t>(this),{uint64_t(accepted_start),uint64_t(accepted_end)});
-            const auto now=GetTickCount64();if(!last_folder_tick||now-last_folder_tick>=250){last_folder_tick=now;publish_folder_meter(updates);}
+            const auto now=GetTickCount64();if(!last_folder_tick||now-last_folder_tick>=250){last_folder_tick=now;publish_folder_meter(updates,trace_id);}
         }catch(...){}
     }
     void finish_folder_meter() noexcept{
         if(!folder_meter_started)return;
-        try{auto& ctx=lease.context;std::lock_guard lock(ctx.folder_meter_mutex);publish_folder_meter(ctx.folder_meter.finish(reinterpret_cast<uintptr_t>(this)));}catch(...){}
+        try{auto& ctx=lease.context;std::lock_guard lock(ctx.folder_meter_mutex);publish_folder_meter(ctx.folder_meter.finish(reinterpret_cast<uintptr_t>(this)),trace_id);}catch(...){}
         folder_meter_started=false;
     }
     ~DeferredFetch(){
@@ -1803,36 +1829,42 @@ static DirectoryReadRef directory_read_state(uint64_t volume,uint64_t id) noexce
 static void* begin_directory_read(const wchar_t* path,int64_t* stamp,uint64_t volume,
                                   uint64_t file_id,uint64_t root_id) noexcept {
     try{
-        if(!path||!stamp)return nullptr;
+        if(!path||!stamp){folder_guard_trace(1,E_INVALIDARG);return nullptr;}
         auto h=open(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES|WRITE_DAC,sharing);
         BY_HANDLE_FILE_INFORMATION f{};
-        if(!h||!GetFileInformationByHandle(h,&f)||!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
-           !(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||!placeholder(h))return nullptr;
+        if(!h){folder_guard_trace(2,HRESULT_FROM_WIN32(GetLastError()));return nullptr;}
+        if(!GetFileInformationByHandle(h,&f)){folder_guard_trace(3,HRESULT_FROM_WIN32(GetLastError()));return nullptr;}
+        if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||
+           !(f.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||!placeholder(h)){folder_guard_trace(4,S_FALSE);return nullptr;}
         const uint64_t id=(uint64_t(f.nFileIndexHigh)<<32)|f.nFileIndexLow;
-        if(root_id&&(f.dwVolumeSerialNumber!=volume||id!=file_id||id==root_id))return nullptr;
+        if(root_id&&(f.dwVolumeSerialNumber!=volume||id!=file_id||id==root_id)){folder_guard_trace(5,E_ACCESSDENIED);return nullptr;}
         auto entry=directory_read_state(f.dwVolumeSerialNumber,id);
-        if(!entry)return nullptr;
+        if(!entry){folder_guard_trace(6,E_OUTOFMEMORY);return nullptr;}
         auto token=std::make_unique<DirectoryReadRef>(entry);
         std::lock_guard guard(entry->mutex);
         FILE_BASIC_INFO basic{};
         std::vector<uint8_t> buf;CF_PLACEHOLDER_BASIC_INFO* state=nullptr;
-        if(!GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))||
-           FAILED(info(h,buf,state))||!sync_directory_id(state)||state->PinState==CF_PIN_STATE_EXCLUDED||
-           (root_id&&uint64_t(state->SyncRootFileId.QuadPart)!=root_id))return nullptr;
+        if(!GetFileInformationByHandleEx(h,FileBasicInfo,&basic,sizeof(basic))){folder_guard_trace(7,HRESULT_FROM_WIN32(GetLastError()));return nullptr;}
+        const auto read=info(h,buf,state);
+        if(FAILED(read)){folder_guard_trace(8,read);return nullptr;}
+        if(!sync_directory_id(state)){folder_guard_trace(9,S_FALSE);return nullptr;}
+        if(state->PinState==CF_PIN_STATE_EXCLUDED){folder_guard_trace(10,S_FALSE);return nullptr;}
+        if(root_id&&uint64_t(state->SyncRootFileId.QuadPart)!=root_id){folder_guard_trace(11,E_ACCESSDENIED);return nullptr;}
         if(entry->users){
             if(entry->root!=uint64_t(state->SyncRootFileId.QuadPart)||
-               state->InSyncState!=CF_IN_SYNC_STATE_NOT_IN_SYNC)return nullptr;
+               state->InSyncState!=CF_IN_SYNC_STATE_NOT_IN_SYNC){folder_guard_trace(12,S_FALSE);return nullptr;}
         }else{
-            if(state->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC||
-               FAILED(CfSetInSyncState(h,CF_IN_SYNC_STATE_NOT_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr)))return nullptr;
+            if(state->InSyncState!=CF_IN_SYNC_STATE_IN_SYNC){folder_guard_trace(13,S_FALSE);return nullptr;}
+            const auto changed=CfSetInSyncState(h,CF_IN_SYNC_STATE_NOT_IN_SYNC,CF_SET_IN_SYNC_FLAG_NONE,nullptr);
+            if(FAILED(changed)){folder_guard_trace(14,changed);return nullptr;}
             entry->stamp=basic.LastWriteTime.QuadPart;
             entry->root=uint64_t(state->SyncRootFileId.QuadPart);
             entry->held=std::move(h);
         }
         ++entry->users;
         *stamp=entry->stamp;
-        return token.release();
-    }catch(...){return nullptr;}
+        folder_guard_trace(0,S_OK);return token.release();
+    }catch(...){folder_guard_trace(15,E_FAIL);return nullptr;}
 }
 } // C++ helpers
 void* cs_begin_directory_read(const wchar_t* path,int64_t* stamp){
