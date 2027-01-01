@@ -458,6 +458,30 @@ pub(crate) fn synthetic_two_page_pdf_for_cold_test()->Vec<u8>{real_local_preview
 
  // Bounded caller-scheduled batches. No automatic scheduler or untrusted
  // handler selection; source/authorization is verified for every ticket.
+ /// What the head manifest already holds for the ticket's current content.
+ #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+ pub(crate) enum StoredPreview{Current,OtherDirectory,Absent}
+ pub(crate) fn stored_preview(index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,m:&Manifest)->Result<StoredPreview>{
+  let c=&ticket.current;let Some(e)=m.entries.get(&format!("preview:{}",c.logical_id)) else{return Ok(StoredPreview::Absent)};
+  let i=&e.identity;
+  if i.source_version!=source_identity_with_worker_reference(ticket,worker_reference(index,ticket)?)?||i.policy_revision!=c.policy_revision||i.key_version!=Some(c.key_version){return Ok(StoredPreview::Absent)}
+  Ok(if i.directory_id==c.directory_id&&e.placement.parent_id==c.parent_id{StoredPreview::Current}else{StoredPreview::OtherDirectory})
+ }
+ /// A moved file keeps its content, so its stored preview is encrypted again for
+ /// the new directory instead of being rendered from the source.
+ pub(crate) fn reuse_stored_preview(store:&impl PackStore,index:&impl AuthorizedPreviewIndex,ticket:&PreviewTicket,m:&Manifest,codec:&impl RecordCodec)->Result<RenderedPreview>{
+  ensure!(stored_preview(index,ticket,m)?!=StoredPreview::Absent,"stored preview belongs to other content");
+  let c=&ticket.current;
+  let reference=worker_reference(index,ticket)?.map(|shared|index.current_native_worker_local_reference(&c.profile,&c.relative_path)
+   .map(|local|NativeWorkerPublicationReference{local,shared}).context("native preview local worker approval unavailable")).transpose()?;
+  let bytes=immutable_pack::read_loaded_preview(store,m,&c.logical_id,codec)?;
+  let mime=match image::guess_format(&bytes)?{image::ImageFormat::Png=>"image/png",image::ImageFormat::Jpeg=>"image/jpeg",_=>anyhow::bail!("unsupported stored preview format")};
+  let(width,height)=image_size(&bytes,mime,c.max_edge)?;
+  recheck_worker_publication(index,ticket,reference)?;
+  Ok(RenderedPreview{identity:source_identity_with_worker_reference(ticket,reference.map(|r|r.shared))?,worker_reference:reference,
+   preview:Preview{bytes,mime:mime.into(),width,height,source:Source::Local,version:c.source.clone()}})
+ }
+ pub(crate) fn still_publishable(index:&impl AuthorizedPreviewIndex,item:&BatchItem<'_>)->bool{recheck_worker_publication(index,item.ticket,item.rendered.worker_reference).is_ok()}
  pub struct BatchItem<'a>{pub ticket:&'a PreviewTicket,pub rendered:&'a RenderedPreview}
  pub struct PublishedBatch{pub manifest:Manifest,pub current:BTreeMap<String,bool>}
  struct BatchGuard<'a,S,I>{store:&'a S,index:&'a I,items:&'a [BatchItem<'a>]}

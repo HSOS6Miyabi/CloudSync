@@ -1,0 +1,833 @@
+//! One explicit preview publication pass: the catalog and the pack manifest are
+//! read once, previews are committed in batches, and a closing generation drops
+//! entries of deleted files and merges small packs. It deletes no pack.
+use super::*;
+use crate::immutable_pack::{self, Domain, GroupMode, Manifest, PackBuilder};
+use crate::pack_maintenance::{plan_reclaim, Limits as ReclaimLimits, PackUse};
+use crate::preview_pack::{
+    self, AuthorizedPreviewIndex, BatchItem, PreviewTicket, PreviewWorkerAuthority, RenderedPreview,
+    StoredPreview,
+};
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+/// Limits of `publish_preview_batch`.
+const BATCH_ITEMS: usize = 128;
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+/// Slow renders are committed at least this often, so stopping loses little.
+const BATCH_AGE: Duration = Duration::from_secs(30);
+/// Unused pack descriptors tolerated before a generation is written only to drop them.
+const UNUSED_PACKS: usize = 16;
+
+struct PassEntry<'a> {
+    current: CurrentPreview,
+    policy: String,
+    lease: Option<resident_owner::ItemLease<'a>>,
+}
+/// Grants exactly the admitted items, for this session and catalog generation.
+/// ManagedPreviewIndex validates every witness against the catalog it read.
+pub(super) struct PassAuthority<'a> {
+    session: &'a ManagedSession,
+    pub(super) scope: ManagedPreviewScope,
+    repo_id: String,
+    binding_id: String,
+    catalog_generation: u64,
+    items: RefCell<BTreeMap<String, PassEntry<'a>>>,
+}
+pub(super) struct Admission<'a> {
+    pub(super) policy: String,
+    lease: Option<resident_owner::ItemLease<'a>>,
+    pub(super) context: String,
+}
+impl<'a> PassAuthority<'a> {
+    pub(super) fn new(session: &'a ManagedSession, facts: &ManagedPreviewSessionFacts) -> Result<Self> {
+        Ok(Self {
+            session,
+            scope: ManagedPreviewScope {
+                profile: ProfileBinding {
+                    profile: facts.repo_id.clone(),
+                    root_identity: facts.workspace_id.clone(),
+                },
+                owner_session: facts.session_id.clone(),
+                owner_epoch: random_id()?,
+                owner_generation: facts.catalog_generation,
+                active_policy_generation: 1,
+                active_policy_revision: 1,
+                key_version: facts.key_version,
+            },
+            repo_id: facts.repo_id.clone(),
+            binding_id: crate::repository_key_codec::pack_binding(&facts.binding)?,
+            catalog_generation: facts.catalog_generation,
+            items: RefCell::default(),
+        })
+    }
+    /// Checks the media type's owner approval and derives the stamp context.
+    pub(super) fn request(
+        &self,
+        item: &AuthenticatedCatalogPreviewMetadata,
+        publish: bool,
+    ) -> Result<Admission<'a>> {
+        let path = item.path();
+        let native = media(path).context("unsupported preview type")?;
+        let policy = policy_digest_for(native, self.scope.key_version)?;
+        let lease = native
+            .then(|| {
+                let host = self
+                    .session
+                    .preview_worker
+                    .as_deref()
+                    .context("resident worker owner unavailable")?;
+                resident_owner::ItemLease::acquire(
+                    host,
+                    resident_owner::ItemRequest {
+                        session: self.scope.owner_session.clone(),
+                        epoch: self.scope.owner_epoch.clone(),
+                        repository: self.repo_id.clone(),
+                        workspace_identity: self.scope.profile.root_identity.clone(),
+                        catalog_generation: self.catalog_generation,
+                        key_version: self.scope.key_version,
+                        policy_digest: policy.clone(),
+                        path: path.into(),
+                        logical_id: item.logical_id().into(),
+                        content_version: item.content_version().into(),
+                        directory_id: item.directory_id().into(),
+                        parent_id: item.parent_id().into(),
+                        digest: item.digest().into(),
+                        size: item.size(),
+                        publish,
+                    },
+                )
+            })
+            .transpose()?;
+        let context = stamp_context_for(
+            &policy,
+            item.logical_id(),
+            item.content_version(),
+            item.digest(),
+            item.size(),
+            path,
+            lease.as_ref().map(|l| l.shared_reference()),
+        )?;
+        Ok(Admission { policy, lease, context })
+    }
+    pub(super) fn admit(
+        &self,
+        item: &AuthenticatedCatalogPreviewMetadata,
+        modified: u64,
+        admission: Admission<'a>,
+    ) {
+        let current = CurrentPreview {
+            profile: self.scope.profile.clone(),
+            relative_path: item.path().into(),
+            binding_id: self.binding_id.clone(),
+            logical_id: item.logical_id().into(),
+            content_version: item.content_version().into(),
+            directory_id: item.directory_id().into(),
+            parent_id: item.parent_id().into(),
+            source: Version {
+                modified: modified.to_string(),
+                size: item.size(),
+                hash: item.digest().into(),
+            },
+            policy_revision: 1,
+            key_version: self.scope.key_version,
+            renderer_version: 1,
+            max_edge: EDGE,
+            self_hosted: true,
+        };
+        let Admission { policy, lease, .. } = admission;
+        self.items
+            .borrow_mut()
+            .insert(item.path().into(), PassEntry { current, policy, lease });
+    }
+    fn retire(&self, path: &str) {
+        self.items.borrow_mut().remove(path);
+    }
+}
+impl AuthenticatedManagedPreviewWitness for PassAuthority<'_> {
+    fn current_witness(&self, scope: &ManagedPreviewScope, path: &str) -> Option<ManagedPreviewWitness> {
+        if scope != &self.scope
+            || !self.session.preview_gate_active()
+            || self.session.authority.work_ok().is_err()
+        {
+            return None;
+        }
+        Some(ManagedPreviewWitness {
+            scope: self.scope.clone(),
+            repo_id: self.repo_id.clone(),
+            catalog_generation: self.catalog_generation,
+            current: self.items.borrow().get(path)?.current.clone(),
+        })
+    }
+    fn current_native_worker_grant(
+        &self,
+        w: &ManagedPreviewWitness,
+    ) -> Option<ManagedNativePreviewWorkerGrant> {
+        let items = self.items.borrow();
+        let entry = items.get(&w.current.relative_path)?;
+        if w.scope != self.scope || w.current != entry.current {
+            return None;
+        }
+        entry.lease.as_ref()?.witness(w, &entry.policy)
+    }
+}
+
+type CatalogIndex<'a, 's> = ManagedPreviewIndex<'a, 's, ProfileAuthority, PassAuthority<'s>>;
+/// The catalog index plus this device's own worker approval, which publication
+/// needs in addition to the shared one.
+struct PassIndex<'a, 's> {
+    catalog: &'a CatalogIndex<'a, 's>,
+    #[cfg_attr(not(all(windows, feature = "resident-preview-worker")), allow(dead_code))]
+    authority: &'a PassAuthority<'s>,
+}
+impl AuthorizedPreviewIndex for PassIndex<'_, '_> {
+    fn current(&self, profile: &ProfileBinding, path: &str) -> Option<CurrentPreview> {
+        self.catalog.current(profile, path)
+    }
+    fn current_preview_worker_authority(&self, profile: &ProfileBinding, path: &str) -> PreviewWorkerAuthority {
+        self.catalog.current_preview_worker_authority(profile, path)
+    }
+    #[cfg(all(windows, feature = "resident-preview-worker"))]
+    fn current_native_worker_local_reference(&self, _: &ProfileBinding, path: &str) -> Option<[u8; 32]> {
+        use crate::preview_pack::TrustedNativeWorkerProvision;
+        let items = self.authority.items.borrow();
+        let reference = items.get(path)?.lease.as_ref()?.current_native_worker_reference()?;
+        reference.local_publication_reference().ok()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Counts {
+    pub(super) published: usize,
+    pub(super) hits: usize,
+    pub(super) deferred: usize,
+}
+enum Step {
+    Hit,
+    Ready(Ready),
+}
+struct Ready {
+    path: String,
+    size: u64,
+    ticket: PreviewTicket,
+    rendered: RenderedPreview,
+    /// Stamp to publish after the commit: its context and the observed source time.
+    stamp: Option<(String, u64)>,
+}
+struct Pass<'a, 's> {
+    session: &'s ManagedSession,
+    boundary: &'a ManagedPreviewSessionBoundary<'s>,
+    repo: &'a LocalManagedRepository<'s, ProfileAuthority>,
+    authority: &'a PassAuthority<'s>,
+    catalog: &'a CatalogIndex<'a, 's>,
+    head: Manifest,
+    /// Packs already read and compared with their ID in this pass.
+    intact: BTreeMap<String, bool>,
+    batch: Vec<Ready>,
+    batch_bytes: usize,
+    batch_since: Instant,
+    stage: Option<ManagedStage>,
+}
+impl<'a, 's> Pass<'a, 's> {
+    fn index(&self) -> PassIndex<'a, 's> {
+        PassIndex { catalog: self.catalog, authority: self.authority }
+    }
+    fn load_head(&mut self) -> Result<()> {
+        self.boundary.checked_facts()?;
+        let binding = &self.authority.binding_id;
+        self.head = match self.repo.latest_pack()? {
+            0 => Manifest {
+                generation: 0,
+                binding_id: binding.clone(),
+                entries: BTreeMap::new(),
+                packs: BTreeMap::new(),
+                tombstones: BTreeMap::new(),
+            },
+            n => immutable_pack::load_manifest(self.repo, binding, n, &self.session.keys.manifest)?,
+        };
+        Ok(())
+    }
+    fn stage(&mut self) -> Result<PathBuf> {
+        if self.stage.is_none() {
+            #[cfg(test)]
+            fixture_scope_preview_phase("private_stage");
+            self.stage = Some(stage_dir(&self.session.state)?);
+        }
+        Ok(self.stage.as_ref().context("preview stage unavailable")?.path().to_owned())
+    }
+    fn item(&mut self, item: &AuthenticatedCatalogPreviewMetadata) -> Result<Step> {
+        let path = item.path();
+        #[cfg(not(all(windows, feature = "resident-preview-worker")))]
+        ensure!(media(path) == Some(false), "resident worker unavailable");
+        let admission = self.authority.request(item, true)?;
+        #[cfg(test)]
+        fixture_scope_preview_phase("stamp_read");
+        let stamp = self.repo.preview_stamp(&self.session.keys.catalog, &admission.context)?;
+        let (modified, new_stamp) = match stamp {
+            Some((modified, policy)) => {
+                ensure!(policy == admission.policy, "preview policy mismatch");
+                (modified, None)
+            }
+            None => {
+                #[cfg(all(windows, feature = "resident-preview-worker"))]
+                if let Some(lease) = &admission.lease {
+                    use crate::preview_pack::TrustedNativeWorkerProvision;
+                    let reference = lease
+                        .current_native_worker_reference()
+                        .context("worker approval unavailable")?;
+                    ensure!(
+                        item.size() > 0 && item.size() <= reference.max_source_bytes.min(DATA_LIMIT),
+                        "resident source exceeds approved limit"
+                    );
+                }
+                #[cfg(test)]
+                fixture_scope_preview_phase("source_metadata");
+                let modified = self.session.preview_source_modified(path, item.size())?;
+                (modified, Some((admission.context.clone(), modified)))
+            }
+        };
+        self.authority.admit(item, modified, admission);
+        let step = self.prepare(item, new_stamp);
+        if !matches!(step, Ok(Step::Ready(_))) {
+            self.authority.retire(path);
+        }
+        step
+    }
+    fn prepare(
+        &mut self,
+        item: &AuthenticatedCatalogPreviewMetadata,
+        stamp: Option<(String, u64)>,
+    ) -> Result<Step> {
+        let index = self.index();
+        let ticket = preview_pack::capture(&index, &self.authority.scope.profile, item.path())?;
+        // Without a stamp nothing proves which source time the stored preview
+        // belongs to, so only a render can supply it.
+        let stored = if stamp.is_some() {
+            StoredPreview::Absent
+        } else {
+            preview_pack::stored_preview(&index, &ticket, &self.head)?
+        };
+        let reused = match stored {
+            StoredPreview::Current if self.pack_intact(item.logical_id()) => return Ok(Step::Hit),
+            StoredPreview::OtherDirectory => preview_pack::reuse_stored_preview(
+                self.repo,
+                &index,
+                &ticket,
+                &self.head,
+                &self.session.keys.manifest,
+            )
+            .ok(),
+            _ => None,
+        };
+        let rendered = match reused {
+            Some(rendered) => rendered,
+            None => self.render(item.path(), &ticket)?,
+        };
+        Ok(Step::Ready(Ready { path: item.path().into(), size: item.size(), ticket, rendered, stamp }))
+    }
+    fn pack_intact(&mut self, logical_id: &str) -> bool {
+        let Some(pack) = self
+            .head
+            .entries
+            .get(&format!("preview:{logical_id}"))
+            .and_then(|e| self.head.packs.get(&e.pack_id))
+        else {
+            return false;
+        };
+        if let Some(known) = self.intact.get(&pack.id) {
+            return *known;
+        }
+        let intact = self.repo.pack_intact(pack);
+        self.intact.insert(pack.id.clone(), intact);
+        intact
+    }
+    fn render(&mut self, path: &str, ticket: &PreviewTicket) -> Result<RenderedPreview> {
+        let stage = self.stage()?;
+        let index = self.index();
+        let source = WorkspacePreviewSource { authority: &self.session.authority, relative: path };
+        #[cfg(test)]
+        fixture_scope_preview_phase("render_verified");
+        #[cfg(all(windows, feature = "resident-preview-worker"))]
+        if media(path) == Some(true) {
+            let items = self.authority.items.borrow();
+            let lease = items.get(path).and_then(|e| e.lease.as_ref()).context("worker unavailable")?;
+            let renderer = preview_pack::NativeRenderer::from_owner(lease)?;
+            let limit = DATA_LIMIT.min(renderer.source_limit());
+            return preview_pack::render_verified(&index, ticket, &source, &renderer, limit, &stage);
+        }
+        preview_pack::render_verified(
+            &index,
+            ticket,
+            &source,
+            &ManagedImageRenderer,
+            PREVIEW_METADATA_LOCAL_READ_LIMIT,
+            &stage,
+        )
+    }
+    fn push(&mut self, ready: Ready, counts: &mut Counts) -> Result<()> {
+        let bytes = ready.rendered.preview().bytes.len();
+        if self.batch.len() == BATCH_ITEMS
+            || self.batch_bytes + bytes > BATCH_BYTES
+            || !self.batch.is_empty() && self.batch_since.elapsed() >= BATCH_AGE
+        {
+            self.flush(counts)?;
+        }
+        if self.batch.is_empty() {
+            self.batch_since = Instant::now();
+        }
+        self.batch_bytes += bytes;
+        self.batch.push(ready);
+        Ok(())
+    }
+    fn flush(&mut self, counts: &mut Counts) -> Result<()> {
+        self.batch_bytes = 0;
+        let all = std::mem::take(&mut self.batch);
+        if all.is_empty() {
+            return Ok(());
+        }
+        let index = self.index();
+        // One file that lost its authorization must not fail the whole batch.
+        let batch: Vec<&Ready> = all
+            .iter()
+            .filter(|r| {
+                preview_pack::still_publishable(&index, &BatchItem { ticket: &r.ticket, rendered: &r.rendered })
+            })
+            .collect();
+        let result = if batch.is_empty() { Ok(0) } else { self.publish(&batch) };
+        for ready in &all {
+            self.authority.retire(&ready.path);
+        }
+        match result {
+            Ok(published) => {
+                counts.published += published;
+                counts.deferred += all.len() - published;
+                Ok(())
+            }
+            Err(_err) => {
+                #[cfg(test)]
+                fixture_scope_preview_failure(&_err);
+                counts.deferred += all.len();
+                // Another device may have published first. Later batches
+                // continue on its generation, this one waits for the next pass.
+                self.load_head()
+            }
+        }
+    }
+    fn publish(&mut self, batch: &[&Ready]) -> Result<usize> {
+        self.boundary.checked_facts()?;
+        let stage = self.stage()?;
+        let index = self.index();
+        let items: Vec<_> = batch
+            .iter()
+            .map(|r| BatchItem { ticket: &r.ticket, rendered: &r.rendered })
+            .collect();
+        #[cfg(test)]
+        fixture_scope_preview_phase("pack_publish");
+        let keys = &self.session.keys;
+        let done = preview_pack::publish_preview_batch(
+            self.repo,
+            &index,
+            &items,
+            self.head.generation,
+            &keys.manifest,
+            &stage,
+        )?;
+        self.head = done.manifest;
+        self.boundary.checked_facts()?;
+        #[cfg(test)]
+        fixture_scope_preview_phase("stamp_publish");
+        let mut published = 0;
+        for ready in batch {
+            let current = ready.ticket.current_context();
+            if done.current.get(&current.logical_id) != Some(&true) {
+                continue;
+            }
+            if let Some((context, modified)) = &ready.stamp {
+                let stamped = self.session.preview_source_modified(&ready.path, ready.size).and_then(|now| {
+                    ensure!(now == *modified, "preview source timestamp changed");
+                    let policy = policy_digest_for(media(&ready.path) == Some(true), current.key_version)?;
+                    self.repo.publish_preview_stamp(&keys.catalog, context, &(*modified, policy))
+                });
+                if let Err(_err) = stamped {
+                    #[cfg(test)]
+                    fixture_scope_preview_failure(&_err);
+                    continue;
+                }
+            }
+            published += 1;
+        }
+        Ok(published)
+    }
+    /// Closing generation. It removes references only; the packs stay stored.
+    fn tidy(&mut self) -> Result<()> {
+        let dropped: BTreeSet<String> = self
+            .head
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.identity.domain == Domain::Preview && !self.catalog.lists_file(&e.identity.logical_id)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut packs: BTreeMap<String, PackUse<immutable_pack::PackClass>> = self
+            .head
+            .packs
+            .iter()
+            .filter(|(_, p)| p.domain == Domain::Preview)
+            .map(|(id, p)| (id.clone(), PackUse { group: p.class.clone(), payload: p.payload_len, live: 0 }))
+            .collect();
+        let mut kept: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (key, entry) in &self.head.entries {
+            if let Some(pack) = packs.get_mut(&entry.pack_id).filter(|_| !dropped.contains(key)) {
+                pack.live += entry.stored_len;
+                kept.entry(&entry.pack_id).or_default().push(&entry.identity.logical_id);
+            }
+        }
+        let plan = plan_reclaim(
+            &packs,
+            ReclaimLimits {
+                target: immutable_pack::DEFAULT_PREVIEW_SOFT as u64,
+                max_bytes: BATCH_BYTES as u64,
+                max_groups: 64,
+            },
+        );
+        let unused = packs.values().filter(|p| p.live == 0).count();
+        if dropped.is_empty() && plan.is_empty() && unused <= UNUSED_PACKS.max(packs.len() / 4) {
+            return Ok(());
+        }
+        let moves: Vec<Vec<String>> = plan
+            .values()
+            .map(|ids| {
+                ids.iter()
+                    .flat_map(|id| kept.get(id.as_str()).into_iter().flatten())
+                    .map(|id| (*id).to_owned())
+                    .collect()
+            })
+            .collect();
+        let codec = &self.session.keys.manifest;
+        let (mut stages, mut entries) = (Vec::new(), Vec::new());
+        if !moves.is_empty() {
+            let builder = PackBuilder::new(self.stage()?, immutable_pack::DEFAULT_PREVIEW_SOFT)?;
+            for ids in &moves {
+                let records = ids
+                    .iter()
+                    .map(|id| immutable_pack::copy_live_record(self.repo, &self.head, id, Domain::Preview))
+                    .collect::<Result<Vec<_>>>()?;
+                let (packs, moved) = builder.build(Domain::Preview, &records, GroupMode::Directory, codec)?;
+                stages.extend(packs);
+                entries.extend(moved);
+            }
+        }
+        self.boundary.checked_facts()?;
+        self.head = immutable_pack::tidy_previews(self.repo, &self.head, &dropped, &stages, entries, codec)?;
+        Ok(())
+    }
+}
+
+impl ManagedSession {
+    /// Modification time of an ordinary, fully local source of the catalog's
+    /// size. Its content is hashed when it is rendered.
+    fn preview_source_modified(&self, path: &str, size: u64) -> Result<u64> {
+        let root = &self.profile.workspace;
+        let mut file = root.clone();
+        file.extend(path.split('/'));
+        let mut lease = security::open_preview_metadata_read(root, &file)?;
+        let meta = lease.file().metadata()?;
+        ensure!(meta.len() == size, "preview size mismatch");
+        let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        lease.verify()?;
+        Ok(u64::try_from(modified)?)
+    }
+    /// An error means the scan stopped early; committed batches stay valid.
+    /// The result tells whether the closing cleanup also succeeded.
+    pub(super) fn publish_previews(
+        &self,
+        report: &crate::managed_local_profile::managed_sync::SyncReport,
+        counts: &mut Counts,
+        #[cfg(test)] verify_admission: Option<&dyn Fn(&str) -> Result<bool>>,
+    ) -> Result<bool> {
+        self.ensure_preview_gate_active()?;
+        #[cfg(test)]
+        fixture_scope_preview_phase("session_boundary");
+        let boundary = self.preview_session_boundary()?;
+        let facts = boundary.checked_facts()?;
+        let p = &self.profile;
+        let repo = LocalManagedRepository::open(
+            &p.repository,
+            p.public.binding.clone(),
+            &p.public.repo_id,
+            &self.authority,
+        )?;
+        #[cfg(test)]
+        fixture_scope_preview_phase("catalog_metadata");
+        // Sorted by path, so files of one directory share batches and packs.
+        // A path without metadata has no directory a preview could belong to.
+        let found = RefCell::new(BTreeMap::<String, Option<AuthenticatedCatalogPreviewMetadata>>::new());
+        repo.for_each_current_preview_catalog_metadata(
+            &self.keys.catalog,
+            facts.catalog_generation,
+            |path| {
+                if media(path).is_none() {
+                    return false;
+                }
+                found.borrow_mut().insert(path.to_owned(), None);
+                crate::desktop_preview::valid_path(path) && !reserved_index(path)
+            },
+            |item| {
+                found.borrow_mut().insert(item.path().to_owned(), Some(item.clone()));
+                Ok(())
+            },
+        )?;
+        let authority = PassAuthority::new(self, facts)?;
+        let catalog = ManagedPreviewIndex::new(&repo, &self.keys.catalog, authority.scope.clone(), &authority)?;
+        let mut pass = Pass {
+            session: self,
+            boundary: &boundary,
+            repo: &repo,
+            authority: &authority,
+            catalog: &catalog,
+            head: Manifest {
+                generation: 0,
+                binding_id: String::new(),
+                entries: BTreeMap::new(),
+                packs: BTreeMap::new(),
+                tombstones: BTreeMap::new(),
+            },
+            intact: BTreeMap::new(),
+            batch: Vec::new(),
+            batch_bytes: 0,
+            batch_since: Instant::now(),
+            stage: None,
+        };
+        pass.load_head()?;
+        for (path, item) in found.into_inner() {
+            // Revoking the gate stops the pass between two files.
+            self.ensure_preview_gate_active()?;
+            // Controlled scope fixture only.
+            #[cfg(test)]
+            if let Some(verify) = verify_admission {
+                if !verify(&path)? {
+                    continue;
+                }
+            }
+            if report.conflicts.contains(&path) || report.deferred.contains(&path) {
+                counts.deferred += 1;
+                continue;
+            }
+            #[cfg(test)]
+            fixture_scope_preview_call(&path);
+            let step = item
+                .context("explicit preview directory metadata unavailable")
+                .and_then(|item| pass.item(&item));
+            match step {
+                Ok(Step::Hit) => counts.hits += 1,
+                Ok(Step::Ready(ready)) => pass.push(ready, counts)?,
+                Err(_err) => {
+                    #[cfg(test)]
+                    fixture_scope_preview_failure(&_err);
+                    counts.deferred += 1;
+                }
+            }
+            #[cfg(test)]
+            if let Some(verify) = verify_admission {
+                ensure!(verify(&path)?, "scoped preview item admission changed");
+            }
+        }
+        pass.flush(counts)?;
+        Ok(pass.tidy().is_ok())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::local_managed_repository as repository;
+    use crate::managed_local_profile::managed_sync::SyncReport;
+
+    const MASTER: &str = "synthetic preview pass master";
+    struct Fixture {
+        _root: tempfile::TempDir,
+        base: PathBuf,
+        workspace: PathBuf,
+        repo: PathBuf,
+        public: PublicProfile,
+        session: ManagedSession,
+    }
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let root = tempfile::Builder::new()
+                .prefix("preview-pass-")
+                .tempdir_in(security::existing_dir(&std::env::temp_dir())?)?;
+            let base = root.path().canonicalize()?.join("private");
+            security::create_private(&base)?;
+            let workspace = security::new_path(&base.join("workspace"))?;
+            security::create_private(&workspace)?;
+            let repo = security::new_path(&base.join("repository"))?;
+            let id = random_id()?;
+            let public = PublicProfile {
+                schema: 1,
+                mode: "managed_local_v1".into(),
+                binding: Binding::new("managed-local", &id, &id).map_err(|_| anyhow::anyhow!("fixture binding"))?,
+                repo_id: id,
+                parameters: PublicParameters::generate(1)?,
+                compression: Compression::Zstd,
+                content_crypt: true,
+            };
+            let k = keys(&public, MASTER)?;
+            let authority = profile_authority(workspace.clone(), repo.clone(), &public, None, true)?;
+            LocalManagedRepository::initialize(&repo, public.binding.clone(), &public.repo_id, &authority)?
+                .initialize_catalog(&k.catalog)?;
+            write_new(&public_path(&repo), &public)?;
+            let session = Self::session(&base.join("state"), &workspace, &repo, &public)?;
+            for folder in ["Projects", "Projects/A", "Projects/B"] {
+                session.execute(Action::MakeDirectory { path: folder.into(), expected: Self::generation(&session)? })?;
+                security::create_private(&workspace.join(folder.replace('/', "\\")))?;
+            }
+            Ok(Self { _root: root, base, workspace, repo, public, session })
+        }
+        fn session(state: &Path, workspace: &Path, repo: &Path, public: &PublicProfile) -> Result<ManagedSession> {
+            let state = security::new_path(state)?;
+            new_profile_state(&state, workspace.to_owned(), repo.to_owned(), public.clone())?;
+            ManagedSession::open_owned_master(&state, Zeroizing::new(MASTER.into()))
+        }
+        fn generation(session: &ManagedSession) -> Result<u64> {
+            session.execute(Action::List)?["profile"]["generation"].as_u64().context("fixture generation")
+        }
+        fn file(&self, path: &str) -> PathBuf {
+            self.workspace.join(path.replace('/', "\\"))
+        }
+        fn put(&self, path: &str, shade: u8) -> Result<()> {
+            let file = self.file(path);
+            if file.exists() {
+                fs::remove_file(&file)?;
+            }
+            security::fixture_write_owned_file(&file, &png(shade)?)?;
+            let done = self
+                .session
+                .execute(Action::Put { path: path.into(), expected: Self::generation(&self.session)? })?;
+            ensure!(done["status"] == "committed", "fixture put: {done}");
+            Ok(())
+        }
+        fn pass(&self) -> Result<(usize, usize, usize)> {
+            let mut counts = Counts::default();
+            ensure!(self.session.publish_previews(&SyncReport::default(), &mut counts, None)?, "cleanup failed");
+            Ok((counts.published, counts.hits, counts.deferred))
+        }
+        fn head(&self) -> Result<Manifest> {
+            let repo = LocalManagedRepository::open(
+                &self.repo,
+                self.public.binding.clone(),
+                &self.public.repo_id,
+                &self.session.authority,
+            )?;
+            let binding = crate::repository_key_codec::pack_binding(&self.public.binding)?;
+            immutable_pack::load_manifest(&repo, &binding, repo.latest_pack()?, &self.session.keys.manifest)
+        }
+        fn shade(session: &ManagedSession, path: &str) -> Result<u8> {
+            let preview = session.read_packed_preview(path)?;
+            Ok(image::load_from_memory(&preview.bytes)?.to_rgb8().get_pixel(0, 0).0[0])
+        }
+    }
+    fn png(shade: u8) -> Result<Vec<u8>> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(64, 32, image::Rgb([shade, 83, 29])).write_to(&mut out, image::ImageFormat::Png)?;
+        Ok(out.into_inner())
+    }
+
+    #[test]
+    fn one_pass_batches_previews_reuses_moved_ones_and_drops_deleted_ones() -> Result<()> {
+        let f = Fixture::new()?;
+        for i in 0..12u8 {
+            f.put(&format!("Projects/{}/{i:02}.png", if i < 9 { "A" } else { "B" }), i * 10)?;
+        }
+        repository::fixture_reset_preview_access_counts();
+        assert_eq!(f.pass()?, (12, 0, 0));
+        // Authorization checks no longer read the whole catalog for every file.
+        assert!(repository::fixture_catalog_reads() < 24, "{}", repository::fixture_catalog_reads());
+        let head = f.head()?;
+        assert_eq!((head.generation, head.entries.len(), head.packs.len()), (1, 12, 2));
+        assert_eq!(f.pass()?, (0, 12, 0));
+        assert_eq!(f.head()?.generation, 1);
+
+        // Another device reads previews without opening any original file.
+        let other = security::new_path(&f.base.join("other"))?;
+        security::create_private(&other)?;
+        let reader = Fixture::session(&f.base.join("other-state"), &other, &f.repo, &f.public)?;
+        repository::fixture_reset_preview_access_counts();
+        assert_eq!(Fixture::shade(&reader, "Projects/A/03.png")?, 30);
+        assert_eq!(repository::fixture_preview_access_counts().0, 0);
+
+        fs::rename(f.file("Projects/A/00.png"), f.file("Projects/B/00.png"))?;
+        f.session.execute(Action::Rename {
+            from: "Projects/A/00.png".into(),
+            to: "Projects/B/00.png".into(),
+            expected: Fixture::generation(&f.session)?,
+        })?;
+        // The moved file cannot be rendered now, so its preview must be reused.
+        fs::write(f.file("Projects/B/00.png"), b"not an image")?;
+        fs::remove_file(f.file("Projects/A/01.png"))?;
+        f.session.execute(Action::Delete {
+            path: "Projects/A/01.png".into(),
+            expected: Fixture::generation(&f.session)?,
+        })?;
+        f.put("Projects/A/02.png", 222)?;
+        assert_eq!(f.pass()?, (2, 9, 0));
+        let head = f.head()?;
+        assert_eq!((head.entries.len(), head.tombstones.len()), (11, 0));
+        assert_eq!(Fixture::shade(&f.session, "Projects/B/00.png")?, 0);
+        assert_eq!(Fixture::shade(&f.session, "Projects/A/02.png")?, 222);
+        assert!(reader.read_packed_preview("Projects/A/01.png").is_err());
+        assert_eq!(f.pass()?, (0, 11, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_edits_keep_the_pack_count_bounded() -> Result<()> {
+        let f = Fixture::new()?;
+        for i in 0..10u8 {
+            f.put(&format!("Projects/A/{i:02}.png"), i)?;
+        }
+        f.pass()?;
+        for round in 0..24u8 {
+            f.put(&format!("Projects/A/{:02}.png", round % 10), 100 + round)?;
+            assert_eq!(f.pass()?, (1, 9, 0));
+            let packs = f.head()?.packs.len();
+            assert!(packs <= 8 + UNUSED_PACKS, "{packs} packs listed after round {round}");
+        }
+        let head = f.head()?;
+        let used: BTreeSet<_> = head.entries.values().map(|e| &e.pack_id).collect();
+        assert!(used.len() < 8, "{} packs in use", used.len());
+        for i in 0..10u8 {
+            let last = if i < 4 { 120 + i } else { 110 + i };
+            assert_eq!(Fixture::shade(&f.session, &format!("Projects/A/{i:02}.png"))?, last);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_sources_are_refused_and_damaged_packs_are_rendered_again() -> Result<()> {
+        let f = Fixture::new()?;
+        let path = "Projects/A/photo.png";
+        f.put(path, 40)?;
+        let good = fs::read(f.file(path))?;
+        let mut changed = good.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        fs::write(f.file(path), &changed)?;
+        assert_eq!(f.pass()?, (0, 0, 1));
+        fs::write(f.file(path), &good)?;
+        assert_eq!(f.pass()?, (1, 0, 0));
+
+        let pack = f.repo.join("packs").join(f.head()?.packs.keys().next().context("fixture pack")?);
+        let mut bytes = fs::read(&pack)?;
+        bytes[0] ^= 1;
+        fs::write(&pack, &bytes)?;
+        assert!(f.session.read_packed_preview(path).is_err());
+        assert_eq!(f.pass()?, (1, 0, 0));
+        assert_eq!(Fixture::shade(&f.session, path)?, 40);
+        Ok(())
+    }
+}

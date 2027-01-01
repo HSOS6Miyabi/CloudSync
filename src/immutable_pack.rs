@@ -500,6 +500,10 @@ fn load_manifest_with_sealed(store:&impl PackStore,binding_id:&str,generation:u6
 pub fn load_manifest(store:&impl PackStore,binding_id:&str,generation:u64,codec:&impl RecordCodec)->Result<Manifest>{
  Ok(load_manifest_with_sealed(store,binding_id,generation,codec)?.0)
 }
+/// One preview record through a manifest the caller loaded and authenticated.
+pub(crate) fn read_loaded_preview(store:&impl PackStore,m:&Manifest,id:&str,codec:&impl RecordCodec)->Result<Vec<u8>>{
+ read_entry(store,m,id,Domain::Preview,codec)
+}
 /// Read only via authenticated committed manifest and current directory authorization.
 pub fn read_committed_record(store:&impl PackStore,binding_id:&str,generation:u64,id:&str,domain:Domain,codec:&impl RecordCodec)->Result<Vec<u8>>{
  let m=load_manifest(store,binding_id,generation,codec)?;read_entry(store,&m,id,domain,codec)
@@ -553,17 +557,31 @@ pub(crate) fn replace_with_relocated_sibling(store:&impl PackStore,old:&Manifest
 // A plan only. Caller must include all pinned generations/live reader pins and
 // must never delete from this function. Unknown pins/capability mean no GC.
 // Read/copy the authenticated-manifest stored bytes unchanged. No decrypt/re-encode.
-fn copy_live_record(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain)->Result<Encoded>{
+pub(crate) fn copy_live_record(store:&impl PackStore,m:&Manifest,id:&str,domain:Domain)->Result<Encoded>{
  let(e,p)=select_manifest_member(m,id,domain)?;ensure!(store.permits_selected_record_v1(e,p),"unauthorized record");
  let bytes=store.read_range(p,e.offset,e.stored_len)?;ensure!(bytes.len() as u64==e.stored_len&&hash(&bytes)==e.stored_digest,"corrupt live stored record");
  Ok(Encoded{identity:e.identity.clone(),placement:e.placement.clone(),bytes})
 }
 pub fn relocate_generation(store:&impl PackStore,old:&Manifest,packs:&[Stage],entries:Vec<Entry>,codec:&impl RecordCodec)->Result<Manifest>{
+ rearrange(store,old,None,packs,entries,codec)
+}
+/// One generation that drops preview entries, moves others unchanged into new
+/// packs and lists only preview packs still in use. A dropped entry leaves no
+/// tombstone: a restored file keeps its logical ID and gets a preview again.
+pub(crate) fn tidy_previews(store:&impl PackStore,old:&Manifest,dropped:&BTreeSet<String>,packs:&[Stage],entries:Vec<Entry>,codec:&impl RecordCodec)->Result<Manifest>{
+ rearrange(store,old,Some(dropped),packs,entries,codec)
+}
+fn rearrange(store:&impl PackStore,old:&Manifest,dropped_previews:Option<&BTreeSet<String>>,packs:&[Stage],entries:Vec<Entry>,codec:&impl RecordCodec)->Result<Manifest>{
  verify_prior(store,old,codec)?;
  let mut moved=BTreeSet::new();for e in &entries{ensure!(old.binding_id==e.identity.binding_id&&store.permits(&e.identity.binding_id,&e.identity.directory_id),"unauthorized record");moved.insert(record_key(&e.identity.logical_id,e.identity.domain));}
- let next=plan_manifest_transition(old,packs.iter().map(|stage|stage.info()),entries.iter().map(PackManifestEdit::Relocate))?;
+ let mut next=plan_manifest_transition(old,packs.iter().map(|stage|stage.info()),entries.iter().map(PackManifestEdit::Relocate))?;
  for p in packs{store.create_immutable_stage(p)?;let recovered=rebuild_index(store,&p.info,codec)?;
   for e in recovered{let k=record_key(&e.identity.logical_id,e.identity.domain);ensure!(moved.contains(&k)&&next.entries.get(&k)==Some(&e),"footer mismatch");let b=store.read_range(&p.info,e.offset,e.stored_len)?;ensure!(b.len() as u64==e.stored_len&&hash(&b)==e.stored_digest,"relocated bytes mismatch");}
+ }
+ if let Some(dropped)=dropped_previews{
+  for k in dropped{ensure!(!moved.contains(k)&&next.entries.remove(k).is_some_and(|e|e.identity.domain==Domain::Preview),"only an unmoved preview entry can be dropped");}
+  let used:BTreeSet<&str>=next.entries.values().map(|e|e.pack_id.as_str()).collect();
+  next.packs.retain(|id,p|p.domain!=Domain::Preview||used.contains(id.as_str()));
  }
  commit(store,old.generation,&next,codec)?;Ok(next)
 }
