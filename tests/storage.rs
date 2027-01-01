@@ -403,9 +403,11 @@ async fn history_restore_stage_quota_failure_preserves_live_history_and_retry_id
         (rollback[0].clone(),prior.to_vec()),
         (format!("retired-{}",original.id),prior.to_vec()),
         (format!("upload-{}",reserve.id),allocation.to_vec()),
-        (format!("upload-{}.json",reserve.id),upload_body.clone()),
     ]);
-    assert_eq!(observed,expected_artifacts,"only exact original rollback/history and this reserve data/manifest");
+    assert_eq!(observed,expected_artifacts,"only exact original rollback/history and this reserve data");
+    let description:Vec<u8>=rusqlite::Connection::open(s.w.state.join("state.db")).unwrap()
+        .query_row("SELECT descriptor FROM server_upload_intents WHERE id=?1",[&reserve.id],|r|r.get(0)).unwrap();
+    assert_eq!(description,upload_body);
     let assert_initial_ids=||{
         assert_eq!(owned_file_id(&rollback_disk),original_owner_id);
         assert_eq!(owned_file_id(&history_disk),history_owner_id);
