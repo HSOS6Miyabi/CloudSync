@@ -124,6 +124,8 @@ pub mod vfs_mount;
 pub(crate) use cloudsync_base::windows_pipe;
 mod indexer_pipe;
 mod indexer_shared_memory;
+#[cfg(unix)]
+mod owned_removal;
 pub mod ordinary_file;
 pub mod ordinary_reconcile;
 #[cfg(test)] mod managed_packed_sync_admission;

@@ -1050,8 +1050,32 @@ fn requalify_controlled_path(ctrl:&ControlledConfig,owner:&FreshCodecReadOnlyOwn
     ensure!(&observed==expected,"WPS controlled exact remote revision/parent changed before publication");Ok(())
 }
 
+/// POSIX: the same single private inode, renamed without replacing anything.
+#[cfg(unix)]
+fn publish_controlled_output(output_file:&Path,write:impl FnOnce(&File,payload::Writer,payload::Reader)->Result<()>)->Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let id=|m:&fs::Metadata|(m.dev(),m.ino());
+    let output_file=std::path::absolute(output_file)?;
+    let leaf=output_file.file_name().context("WPS controlled output filename absent")?;
+    let requested_parent=output_file.parent().context("WPS controlled output parent absent")?;
+    fs::create_dir_all(requested_parent)?;
+    let parent=requested_parent.canonicalize()?;
+    let dest=parent.join(leaf);
+    let held_parent=File::open(&parent)?;let parent_id=id(&held_parent.metadata()?);
+    ensure!(fs::symlink_metadata(&dest).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound),
+        "WPS controlled output already exists or is inaccessible; retained");
+    // Created with mode 0600; dropped unpublished, it removes its own name.
+    let stage=tempfile::Builder::new().prefix(".cloudsync-controlled-read-").suffix(".tmp").tempfile_in(&parent)?;
+    let file=stage.as_file();let stage_id=id(&file.metadata()?);
+    write(file,payload::Writer::new(file,0)?,payload::Reader::new(file,0)?)?;file.sync_all()?;
+    ensure!(id(&fs::symlink_metadata(stage.path())?)==stage_id,"WPS controlled private stage replaced");
+    ensure!(id(&fs::symlink_metadata(&parent)?)==parent_id,"WPS controlled output parent replaced");
+    let _published=stage.persist_noclobber(&dest).map_err(|e|e.error)?;
+    ensure!(id(&fs::symlink_metadata(&dest)?)==stage_id,"WPS controlled publication file identity changed");
+    held_parent.sync_all()?;Ok(())
+}
 #[cfg(windows)]
-fn publish_controlled_output(output_file:&Path,write:impl FnOnce(&mut cloudsync_transfer_io::file::Exclusive)->Result<()>)->Result<()> {
+fn publish_controlled_output(output_file:&Path,write:impl FnOnce(&File,payload::Writer,payload::Reader)->Result<()>)->Result<()> {
     use crate::managed_local_security as security;
     let output_file=std::path::absolute(output_file)?;
     let leaf=output_file.file_name().context("WPS controlled output filename absent")?.to_owned();
@@ -1069,11 +1093,11 @@ fn publish_controlled_output(output_file:&Path,write:impl FnOnce(&mut cloudsync_
     // held no-sharing handle prevents read/replace while bytes are private;
     // no full source, clear spool, spill, or final copy is created.
     let stage_path=parent.join(format!(".cloudsync-controlled-read-{}.tmp",uuid::Uuid::new_v4().simple()));
-    let mut stage=security::create_private_final_stage_io(&stage_path)?;
+    let stage=security::create_private_final_stage_io(&stage_path)?;
     let id=security::locked_id(&stage)?;let acl=security::acl_fingerprint_handle(&stage)?;
     let mut published=false;
     let result=(||->Result<()>{
-        write(&mut stage)?;stage.sync_all()?;
+        write(&stage,stage.writer(),stage.reader())?;stage.sync_all()?;
         security::locked_path_matches(&stage,&stage_path)?;
         ensure!(security::identity(&parent,true)?==parent_id,"WPS controlled output parent replaced");
         security::rename_into_verified_directory(&stage,&parent_lease,&leaf,&id,&acl,&parent_id,Some(&parent_acl))?;
@@ -1159,16 +1183,14 @@ pub fn read_controlled_file(
 
     let raw_client=ctrl.open_raw_wire_client(state)?;
     let (_,wire_magic)=observe_controlled_wire(&raw_client,&current_stamp,Some(receipt.wire()))?;
-    #[cfg(windows)]
-    publish_controlled_output(output_file,|stage|{
-        ensure!(decode_controlled_wire(&raw_client,&scope,&ctrl.policy,projected_path,&current_stamp,&receipt,stage.writer())?==wire_magic,
+    publish_controlled_output(output_file,|stage,writer,mut reader|{
+        ensure!(decode_controlled_wire(&raw_client,&scope,&ctrl.policy,projected_path,&current_stamp,&receipt,writer)?==wire_magic,
             "WPS controlled wire header changed during replay");
         // Independent physical readback of the same final inode; no copy.
         stage.sync_all()?;
-        // The stage is overlapped and not shared: its own port produces a
-        // fresh reader at offset zero, so no handle reopen or seek is needed.
-        let mut readback=stage.reader();
-        receipt.verify_logical_from_start(&scope,&ctrl.policy,projected_path,&current_stamp,&mut readback)?;
+        // The reader is a fresh one at offset zero on the same stage: no handle
+        // reopen or seek is needed.
+        receipt.verify_logical_from_start(&scope,&ctrl.policy,projected_path,&current_stamp,&mut reader)?;
         requalify_controlled_path(&ctrl,&owner,&scope,projected_path,&current_stamp)?;
         ensure!(query_pending_revision(&conn,projected_path,ctrl.group,None,None,None)?.is_none(),
             "WPS controlled read now has an unconfirmed upload; final publication held");
@@ -1177,8 +1199,6 @@ pub fn read_controlled_file(
             "WPS controlled local provenance changed before publication");
         tx.commit()?;Ok(())
     })?;
-    #[cfg(not(windows))]
-    bail!("WPS controlled local publication requires verified Windows ownership");
     let written=receipt.clear().size();
     Ok(ControlledOutcome::Committed {
         result: ControlledReadbackReport {
@@ -1887,23 +1907,36 @@ mod tests {
     }
 }
 
-#[cfg(all(test,windows))]
+#[cfg(test)]
 #[test]
 fn controlled_output_uses_one_final_inode_and_never_overwrites()->Result<()>{
     let temp=tempfile::tempdir()?;let parent=temp.path().canonicalize()?;
     let output=parent.join("controlled-read-final.bin");let mut original_id=String::new();
-    publish_controlled_output(&output,|stage|{
-        crate::managed_local_security::private_file_locked(stage)?;
-        original_id=crate::managed_local_security::locked_id(stage)?;
-        stage.writer().write_all(b"synthetic exact final bytes")?;Ok(())
+    #[cfg(windows)] use crate::managed_local_security::locked_id;
+    #[cfg(unix)] fn locked_id(file:&File)->Result<String>{
+        use std::os::unix::fs::MetadataExt;
+        let m=file.metadata()?;ensure!(m.mode()&0o077==0,"not private");Ok(format!("{}:{}",m.dev(),m.ino()))
+    }
+    publish_controlled_output(&output,|stage,mut writer,_|{
+        #[cfg(windows)] crate::managed_local_security::private_file_locked(stage)?;
+        original_id=locked_id(stage)?;
+        assert!(!output.exists());
+        writer.write_all(b"synthetic exact final bytes")?;Ok(())
     })?;
-    assert_eq!(crate::managed_local_security::identity(&output,false)?,original_id);
-    crate::managed_local_security::private_file(&output)?;
+    #[cfg(windows)] {
+        assert_eq!(crate::managed_local_security::identity(&output,false)?,original_id);
+        crate::managed_local_security::private_file(&output)?;
+    }
+    #[cfg(unix)] assert_eq!(locked_id(&File::open(&output)?)?,original_id);
     assert_eq!(fs::read(&output)?,b"synthetic exact final bytes");
     assert_eq!(fs::read_dir(&parent)?.count(),1,"no second stage retained");
-    assert!(publish_controlled_output(&output,|_|panic!("occupied final must not invoke visitor")).is_err());
+    assert!(publish_controlled_output(&output,|_,_,_|panic!("occupied final must not invoke visitor")).is_err());
     assert_eq!(fs::read(&output)?,b"synthetic exact final bytes");
     let failed=parent.join("failed-read.bin");
-    assert!(publish_controlled_output(&failed,|stage|{stage.writer().write_all(b"unverified fixture")?;bail!("synthetic verification hold")}).is_err());
-    assert!(!failed.exists());assert_eq!(fs::read_dir(&parent)?.count(),1,"failed private owned stage removed");Ok(())
+    assert!(publish_controlled_output(&failed,|_,mut writer,_|{writer.write_all(b"unverified fixture")?;bail!("synthetic verification hold")}).is_err());
+    assert!(!failed.exists());assert_eq!(fs::read_dir(&parent)?.count(),1,"failed private owned stage removed");
+    // A file that takes the name during the download is kept.
+    let raced=parent.join("raced.bin");
+    assert!(publish_controlled_output(&raced,|_,mut writer,_|{writer.write_all(b"downloaded")?;fs::write(&raced,b"somebody else")?;Ok(())}).is_err());
+    assert_eq!(fs::read(&raced)?,b"somebody else");assert_eq!(fs::read_dir(&parent)?.count(),2,"private stage removed after a lost race");Ok(())
 }

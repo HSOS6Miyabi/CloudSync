@@ -130,23 +130,17 @@ pub(super) fn remove_owned_stage(w:&Workspace,path:&Path,owner:&StageOwner)->Res
     owner.verify(&file)?;crate::managed_local_security::locked_path_matches(&file,path)?;w.verify()?;
     crate::managed_local_security::delete_locked(&file)?;drop(file);Ok(())
 }
-/// POSIX removes names, not handles. Resolve the name in the held work folder
-/// only, and remove it only while it still names the exact owned file.
 #[cfg(unix)]
 pub(super) fn remove_owned_stage(w:&Workspace,path:&Path,owner:&StageOwner)->Result<()>{
-    use std::{ffi::CString,io::Error,os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::OpenOptionsExt}}};
     w.verify()?;ensure!(path.parent()==Some(w.work.as_path()),"upload stage outside workspace");
-    let name=CString::new(path.file_name().context("upload stage name")?.as_bytes())?;
-    let dir=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW).open(&w.work)?;
-    let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC)};
-    if fd<0{return Err(Error::last_os_error().into())}
-    let file=unsafe{File::from_raw_fd(fd)};
-    owner.verify(&file)?;w.verify()?;
-    let mut now:libc::stat=unsafe{std::mem::zeroed()};
-    if unsafe{libc::fstatat(dir.as_raw_fd(),name.as_ptr(),&mut now,libc::AT_SYMLINK_NOFOLLOW)}!=0{return Err(Error::last_os_error().into())}
-    ensure!(format!("{}:{}",now.st_dev as u64,now.st_ino as u64)==owner.physical,"upload stage name changed; retain");
-    if unsafe{libc::unlinkat(dir.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(Error::last_os_error().into())}
-    dir.sync_all()?;Ok(())
+    crate::owned_removal::remove_verified(path,|file|{owner.verify(file)?;w.verify()})
+}
+/// True when no part of an earlier, interrupted removal is left.
+pub(super) fn removal_finished(w:&Workspace,path:&Path,owner:Option<&StageOwner>)->bool{
+    #[cfg(unix)] if crate::owned_removal::interrupted(path){
+        return owner.is_some_and(|owner|remove_owned_stage(w,path,owner).is_ok())
+    }
+    let _=(w,path,owner);true
 }
 #[cfg(not(any(unix,windows)))]
 pub(super) fn remove_owned_stage(_w:&Workspace,_path:&Path,_owner:&StageOwner)->Result<()>{
@@ -160,6 +154,11 @@ fn owned_stage_removal_refuses_every_other_object()->Result<()>{
     let w=Workspace::open(&root,&t.path().join("state"))?;
     let stage=w.work.join("upload-owned");fs::write(&stage,b"body")?;
     let owner=StageOwner::from_handle(&File::open(&stage)?)?;
+    // A crash left the file under its parking name: only its owner finishes it.
+    let parked=w.work.join("upload-owned.removing");fs::rename(&stage,&parked)?;
+    assert!(!removal_finished(&w,&stage,None)&&parked.exists());
+    assert!(removal_finished(&w,&stage,Some(&owner))&&!parked.exists());
+    fs::write(&stage,b"body")?;let owner=StageOwner::from_handle(&File::open(&stage)?)?;
     // Same bytes in another file, a symbolic link to the owned file, a second name of it.
     let kept=w.work.join("kept");fs::rename(&stage,&kept)?;
     fs::write(&stage,b"body")?;

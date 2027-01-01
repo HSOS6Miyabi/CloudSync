@@ -5,7 +5,7 @@
 
 当前 r3 源码已将普通 Server upload descriptor 从 upload-<id>.json 迁至 server_upload_intents 表。事务顺序 reserve（精确描述及 BLAKE3）→ CREATE_NEW 实际 stage → 绑定 native FileIdInfo 128-bit + volume 和 ACL 指纹 → 原位 set_len/prepare chunks → READY。预留前先检查配额，已存在 stage 若无 owner binding 不得采用；同 id 描述变化 HOLD；绑定后的同名其他 inode 即使字节完全相同也 HOLD。旧 JSON 仅为未验证历史证据，不再是正常读写来源，不因迁移删除任何旧 stage/JSON。
 
-共享只读 companion 不打开状态写者；独占工作区所有者才可创建/访问 Server state schema。正常上传在实际读写中验证 owner；缓存不能绕过 durable metadata 缺失或 descriptor digest 变动。过期清理需要真实有效的旧描述、没有 Index pending/publish candidate，且 owner 物理身份和 ACL 精确匹配。Windows 由实际 DELETE handle 处置，最后确认 stage 名消失后才删除元数据；未知/外国同名或不合格系统维持 HOLD。已完成 native single-stage 原子 move 的收据不允许删除后来重新出现的 stage 路径。非 Windows 当前没有确认已获原子安全 unlink primitive，保留证据，不作无条件路径删除。
+共享只读 companion 不打开状态写者；独占工作区所有者才可创建/访问 Server state schema。正常上传在实际读写中验证 owner；缓存不能绕过 durable metadata 缺失或 descriptor digest 变动。过期清理需要真实有效的旧描述、没有 Index pending/publish candidate，且 owner 物理身份和 ACL 精确匹配。Windows 由实际 DELETE handle 处置，最后确认 stage 名消失后才删除元数据；未知/外国同名或不合格系统维持 HOLD。已完成 native single-stage 原子 move 的收据不允许删除后来重新出现的 stage 路径。Linux 和 macOS 没有按句柄删除的系统调用，因此先打开并核对文件，再在持有的工作目录内以不替换方式把名称移到 `<原名>.removing`，确认移走的仍是同一设备、inode、所有者且只有一个链接的文件后才删除。移走的若是其他文件，则以不替换方式移回；原名已被占用时两份都保留，并维持 HOLD。移动后中断时，`.removing` 仍计入 staging 用量，下次清理核对后完成删除。工作目录必须属于当前用户且其他用户不可写，否则不删除。
 
 ## 尚未完成，不能将当前 r3 宣称为完整新权威发布协议
 1. 现有 Index Pending 和 receipt（含已经验证的 Windows absent create）仍在 index.db；当前阶段不是全量迁移。下一阶段在唯一 state.db 中置 server_publication_intents、server_publication_receipts，并以状态库产生权威 mutation epoch/revision/sequence，Index 只做可重复投影。

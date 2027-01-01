@@ -8689,6 +8689,53 @@ fn wps_sdk_public_hardlink_path_and_memory_upload_remain_compatible() {
     assert!(h.server.protocol_errors().is_empty());
 }
 
+#[test]
+fn a_confirmed_upload_leaves_no_evidence_of_an_unfinished_one() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    h.write_local("Root/finished.txt",b"finished upload");
+    sync_ok(&h,&mut sync);
+    assert_eq!(h.server.remote_tree(ROOT_ID,"Root").get("Root/finished.txt").map(Vec::as_slice),Some(&b"finished upload"[..]));
+    // One file left here stops a damaged index from being rebuilt.
+    let evidence=h.state.join("wps-upload-source-v2");
+    let left=||{let mut names:Vec<_>=fs::read_dir(&evidence).unwrap().map(|e|e.unwrap().file_name().into_string().unwrap()).collect();names.sort();names};
+    assert!(left().is_empty(),"{:?}",left());
+    drop(sync);
+
+    // A stop before the cleanup, or halfway through it: the next start finishes
+    // it. Evidence of an open upload, and a file with other content, stay.
+    let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+    let (key,raw):(String,String)=db.query_row("SELECT key,value FROM wps_meta WHERE key LIKE 'upload_source_v2_%'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let id=key.strip_prefix("upload_source_v2_").unwrap();
+    let witness=evidence.join(format!("{id}.json"));
+    #[cfg(windows)] let interrupted=[witness.clone()];
+    #[cfg(not(windows))] let interrupted=[witness.clone(),evidence.join(format!("{id}.json.removing"))];
+    for path in interrupted{
+        write_private(&path,raw.as_bytes());
+        drop(h.open_upload());
+        assert!(left().is_empty(),"{:?}",left());
+    }
+    write_private(&witness,b"changed");
+    drop(h.open_upload());assert_eq!(left(),[format!("{id}.json")]);
+    write_private(&witness,raw.as_bytes());
+    db.execute("UPDATE wps_upload_revision SET confirmed_id=NULL,confirmed_ver=NULL WHERE id=?1",[id]).unwrap();
+    drop(h.open_upload());assert_eq!(left(),[format!("{id}.json")]);
+}
+/// Evidence files keep the protected permissions of their folder's own files.
+fn write_private(path:&Path,bytes:&[u8]){
+    let _=fs::remove_file(path);
+    #[cfg(windows)] {
+        // A file moved in from elsewhere would keep that folder's permissions.
+        fs::write(path,bytes).unwrap();
+        let user=format!("{}:F",std::env::var("USERNAME").unwrap());
+        assert!(std::process::Command::new("icacls").arg(path).args(["/inheritance:r","/grant:r"]).arg(user).output().unwrap().status.success());
+    }
+    #[cfg(not(windows))] {
+        use std::{io::Write,os::unix::fs::OpenOptionsExt};
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).unwrap().write_all(bytes).unwrap();
+    }
+}
+
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
 #[test]
 fn wps_live_upload_no_plain_or_wire_snapshot_512mib() {

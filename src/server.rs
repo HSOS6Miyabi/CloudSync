@@ -1540,7 +1540,7 @@ impl Server{
         }
         if self.require_no_upload_publish_candidate(id).is_err(){return Ok(())}
         let clear=match committed_stage_presence(&self.w,&data){
-            Ok(false)=>true,
+            Ok(false)=>server_upload_state::removal_finished(&self.w,&data,meta.owner.as_ref()),
             Ok(true) if crate::storage::old_enough(&data,seconds)=>{
                 match &meta.owner{
                     Some(owner)=>server_upload_state::remove_owned_stage(&self.w,&data,owner).is_ok()
@@ -1760,7 +1760,7 @@ impl Server{
             if candidate_cleared{
                 if let Ok(Some(meta))=self.upload_state()?.get(&m.id){
                     let cleared=match committed_stage_presence(&self.w,&data){
-                        Ok(false)=>true,
+                        Ok(false)=>server_upload_state::removal_finished(&self.w,&data,meta.owner.as_ref()),
                         Ok(true)=>meta.owner.as_ref().is_some_and(|owner|
                             server_upload_state::remove_owned_stage(&self.w,&data,owner).is_ok())
                             &&committed_stage_presence(&self.w,&data).is_ok_and(|exists|!exists),
