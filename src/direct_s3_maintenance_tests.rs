@@ -299,10 +299,32 @@ fn capacity_is_relieved_by_merging_and_uploads_never_stop() -> Result<()> {
     Ok(())
 }
 
+/// The same device with the processor policy that encrypts every record.
+fn encrypted(d: Device) -> Result<Device> {
+    let mut config = d.adapter.config.clone();
+    let effective = Effective { pack: true, content_crypt: true, ..Default::default() };
+    config.policy = ProcessorPolicy::new(config.binding.clone(), effective, vec![]).unwrap();
+    let adapter = P6SessionCatalogAdapter::new_with_qualified(d.adapter.store.clone(), config,
+        d.adapter.state_root.parent().unwrap(), d.adapter.master_key.clone(), true)?;
+    Ok(Device { adapter: Arc::new(adapter), root: d.root })
+}
+
 #[test]
 fn more_directories_than_the_head_can_list_share_packs() -> Result<()> {
+    share_packs(false)
+}
+
+#[test]
+fn encrypted_directories_share_packs() -> Result<()> {
+    share_packs(true)
+}
+
+fn share_packs(encrypt: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut d, oracle) = device(dir.path())?;
+    if encrypt {
+        d = encrypted(d)?;
+    }
     oracle.lock().unwrap().long_tags = true;
     // The head lists about 110 packs here, and every directory needs its own.
     fill(&mut d, 0..150)?;
@@ -313,6 +335,7 @@ fn more_directories_than_the_head_can_list_share_packs() -> Result<()> {
         let (head, wire) = session.observe_remote_head_readonly()?.unwrap();
         let manifest = session.observe_manifest_readonly(&head.manifest, d.adapter.pack_codec()?)?;
         assert_eq!(manifest.entries.len(), 302);
+        assert!(manifest.entries.values().all(|e| e.identity.encrypted == encrypt));
         Ok((wire.pack_etags.len(), manifest.packs.values().filter(|p| p.class.directory_id.is_none()).count()))
     };
     let (listed, siblings) = shared(&d)?;
@@ -793,7 +816,7 @@ fn a_removal_needs_a_time_that_the_storage_confirms() -> Result<()> {
     let lock = d.adapter.store.lock(".cloudsync-direct/write.lock")?;
     let error = confirmed_time(storage, lock.stored_at()).err().context("accepted without a storage time")?;
     assert!(error.to_string().contains("nothing was removed"));
-    oracle.lock().unwrap().last_modified = Some("Thu, 01 Jan 2026 00:00:00 GMT");
+    oracle.lock().unwrap().last_modified = Some("Thu, 01 Jan 2026 00:00:00 GMT".into());
     assert_eq!(lock.stored_at()?, storage);
     lock.release()
 }

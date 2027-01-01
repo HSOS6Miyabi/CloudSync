@@ -213,7 +213,7 @@ impl Direct {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::direct_s3_processor_route::runtime::tests::{fixture, pass_and_find_missing};
+    use crate::direct_s3_processor_route::runtime::tests::{fixture, pass_and_find_missing, store_of};
 
     #[test]
     fn packed_files_are_dropped_only_with_consent_and_can_be_restored() -> Result<()> {
@@ -281,6 +281,49 @@ mod tests {
         assert_eq!(d.review.take_unfinished_removals(), std::collections::BTreeSet::from(["docs/c".to_owned()]));
         assert_eq!(d.settle_missing_packed(stale, false, &report)?, ["docs/c"]);
         assert!(d.review.take_unfinished_removals().is_empty());
+        Ok(())
+    }
+    #[test]
+    fn a_prune_is_reported_even_if_the_destination_lock_stays() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let (root, state, remote) = (t.path().join("root"), t.path().join("state"), t.path().join("remote"));
+        for dir in [&root, &state, &remote, &root.join("docs")] {
+            fs::create_dir(dir)?;
+        }
+        let config = Config {
+            processor_family: crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression: None,
+            backend: "local".into(),
+            options: std::collections::BTreeMap::from([("root".into(), remote.to_string_lossy().into_owned())]),
+            credentials: Default::default(),
+        };
+        let (adapter, oracle) = fixture(&t.path().join("route"))?;
+        let adapter = std::sync::Arc::new(adapter);
+        let all = ["docs/a", "docs/b"].map(String::from);
+        let publish = |text: &str| -> Result<_> {
+            for name in &all {
+                fs::write(root.join(name), format!("{name} {text}"))?;
+            }
+            Ok(pass_and_find_missing(&adapter, &root, &all, &Rules::default())?.0)
+        };
+        publish("1")?;
+        let mut d = Direct::open(&root, &state, &config, true, true, false)?;
+        d.s3_processor_route = Some(publish("2")?);
+        d.store = store_of(&adapter);
+        d.store.put_bytes(OWNER, &d.owner)?;
+
+        oracle.lock().unwrap().set_lock_behavior(true);
+        let report = d.prune_s3_packs(Duration::ZERO, true, None)?;
+        assert_eq!((report.removed_packs, report.stopped), (1, None));
+        assert!(report.lock_not_released.is_some());
+
+        // The lock is still there, so the next run must not start.
+        assert!(d.prune_s3_packs(Duration::ZERO, true, None).is_err());
+        oracle.lock().unwrap().set_lock_behavior(false);
+        d.store.delete_file(".cloudsync-direct/write.lock")?;
+        publish("3")?;
+        let report = d.prune_s3_packs(Duration::ZERO, true, None)?;
+        assert_eq!((report.removed_packs, report.stopped, report.lock_not_released), (1, None, None));
         Ok(())
     }
 }

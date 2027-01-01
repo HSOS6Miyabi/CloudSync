@@ -19,13 +19,22 @@ pub(crate) struct Oracle {
     /// Another writer replaces a pack right after it was looked at.
     replace_pack_after_head: bool,
     ignores_if_match: bool,
-    last_modified: Option<&'static str>,
+    last_modified: Option<String>,
+    keeps_destination_lock: bool,
     /// Key, version ID and If-Match of every delete request.
     deletes: Vec<(String, Option<String>, Option<String>)>,
 }
 
 fn longest_tag() -> String {
     format!("\"{}\"", "\\".repeat(254))
+}
+
+impl Oracle {
+    /// Reports the current time, and optionally refuses to delete the destination lock.
+    pub(crate) fn set_lock_behavior(&mut self, keeps_destination_lock: bool) {
+        self.last_modified = Some(opendal::raw::Timestamp::now().format_http_date());
+        self.keeps_destination_lock = keeps_destination_lock;
+    }
 }
 
 async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
@@ -69,6 +78,9 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         s.objects.insert(key.into(), (bytes.to_vec(), tag.clone()));
         return res.header("etag", tag).body(Body::empty()).unwrap();
     }
+    if parts.method == Method::DELETE && s.keeps_destination_lock && key.ends_with("/write.lock") {
+        return res.status(403).body(Body::empty()).unwrap();
+    }
     if parts.method == Method::DELETE {
         let version = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("versionId=")).map(str::to_owned);
         let if_match = header("if-match").map(str::to_owned);
@@ -99,7 +111,7 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
         if let Some(id) = s.versions.get(key).and_then(|v| v.last()) {
             res = res.header("x-amz-version-id", id);
         }
-        if let Some(time) = s.last_modified {
+        if let Some(time) = &s.last_modified {
             res = res.header("last-modified", time);
         }
         let reply = res.header("content-length", data.len()).body(Body::empty()).unwrap();
@@ -282,6 +294,10 @@ fn pack_output_failure_preserves_previous_destination() -> Result<()> {
 fn pass(adapter: &Arc<P6SessionCatalogAdapter>, root: &Path, files: &[String]) -> Result<DirectS3RoutePassReport> {
     Ok(pass_and_find_missing(adapter, root, files, &Rules::default())?.1)
 }
+pub(crate) fn store_of(adapter: &P6SessionCatalogAdapter) -> Store {
+    adapter.store.clone()
+}
+
 pub(crate) fn pass_and_find_missing(
     adapter: &Arc<P6SessionCatalogAdapter>,
     root: &Path,
