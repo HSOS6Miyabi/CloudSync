@@ -24,8 +24,10 @@ on:
       CLOUDSYNC_SIGNING_PASSWORD:
         required: false
 concurrency:
-  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || 'test' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push replaces the run of the same ref. Manual runs have their own
+  # group, and a signed release run is never cancelled.
+  group: native-${{ github.ref }}-${{ inputs.sign_release && 'signed' || github.event_name == 'workflow_dispatch' && 'manual' || 'test' }}
+  cancel-in-progress: ${{ !inputs.sign_release && github.event_name != 'workflow_dispatch' }}
 permissions:
   contents: read
 env:
@@ -33,16 +35,18 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
-  # An uncommitted build input fails every build below in its own way. Name the
-  # file once, in seconds, and skip the rest.
+  # The first three jobs gate the rest: an untracked build input, a policy
+  # violation or a compile error stops the run before the expensive platforms start.
   tracked-sources:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Require every referenced build input to be tracked
         run: python3 scripts/check_tracked_sources.py
   source-policy:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Check transfer I/O and tray icon lookup policy
@@ -56,13 +60,25 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: ./tests/no-classic-messageboxes.ps1
-  core:
+  compile-check:
     needs: tracked-sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --locked --all-targets
+  core:
+    needs: [source-policy, compile-check]
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -148,8 +164,9 @@ jobs:
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
   linux-release:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -171,8 +188,9 @@ jobs:
           bash tests/nginx-unix.sh
           bash tests/restic-compat.sh target/release/cloudsync
   macos-release:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -189,8 +207,9 @@ jobs:
           path: target/release/cloudsync
           if-no-files-found: error
   arm64-core:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: windows-11-arm
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -249,9 +268,9 @@ jobs:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: '1'
   desktop:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: windows-latest
@@ -263,6 +282,7 @@ jobs:
             cmake: ARM64
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -455,7 +475,7 @@ jobs:
             dist/installer/CloudSync-Setup-*.exe.blake3
           if-no-files-found: error
   ntfs-usn-arm64:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
@@ -471,7 +491,7 @@ jobs:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
           CLOUDSYNC_USN_ACCESS: limited
   explorer:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
@@ -501,7 +521,7 @@ jobs:
           path: dist/explorer-review/
           if-no-files-found: warn
   restic-cloud:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: windows-11-arm
     timeout-minutes: 40
     steps:
@@ -525,7 +545,7 @@ jobs:
   installer:
     needs: desktop
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: windows-latest
@@ -583,7 +603,7 @@ jobs:
   installer-smoke:
     needs: desktop
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: windows-latest
@@ -650,7 +670,7 @@ jobs:
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ${{ matrix.backend }}'
   scale:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -665,7 +685,7 @@ jobs:
           CLOUDSYNC_BENCH_FILES: '1000000'
         run: /usr/bin/time -v cargo test --release --test scale physical_file_tree -- --ignored --nocapture
   client-scale:
-    needs: tracked-sources
+    needs: [source-policy, compile-check]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -680,6 +700,7 @@ jobs:
   signed-update:
     needs: desktop
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Machine signed distinct-generation acceptance status
         shell: bash
@@ -692,6 +713,7 @@ jobs:
   release-package:
     needs: [source-policy, core, arm64-core, linux-release, macos-release, desktop]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

@@ -5,6 +5,10 @@ on:
     branches:
       - 'review/hosted-b3-recovery-*'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 permissions:
   contents: read
 
