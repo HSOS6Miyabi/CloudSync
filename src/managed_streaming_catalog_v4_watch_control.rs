@@ -1072,6 +1072,32 @@ mod tests{
         assert_eq!(fs::read(&output)?,expected);root.verify()?;Ok(())
     }
 
+    #[test]
+    fn source_saved_or_held_by_another_program_waits_for_the_next_poll()->Result<()>{
+        use std::os::windows::fs::OpenOptionsExt;
+        let commit=||Ok(event(1,PollStatus::CommittedSecond,Some(2)));
+        // Saved again right after the commit: the commit stands.
+        assert_eq!(settle(1,1,commit(),false,true)?.status,PollStatus::CommittedSecond);
+        assert_eq!(settle(1,1,Ok(event(1,PollStatus::NoChange,Some(1))),false,true)?.status,PollStatus::SourceWaiting);
+        assert_eq!(settle(1,1,Err(anyhow::anyhow!("source changed")),false,true)?.status,PollStatus::SourceWaiting);
+        // Any other uncertain attempt or failed check still stops.
+        assert_eq!(settle(1,1,Ok(event(1,PollStatus::UnknownRetainedHold,None)),true,false)?.status,PollStatus::UnknownRetainedHold);
+        assert_eq!(settle(1,1,commit(),false,false)?.status,PollStatus::UnknownRetainedHold);
+        assert!(settle(1,1,Err(anyhow::anyhow!("other")),false,false).is_err());
+
+        let temp=tempfile::tempdir()?;let base=temp.path().canonicalize()?.join("p");security::create_private(&base)?;
+        let(w,s,r)=(base.join("w"),base.join("s"),base.join("r"));
+        for d in [&w,&s]{security::create_private(d)?;}
+        let source=w.join("a.bin");let mut file=security::open_move_locked(&source,true)?;file.write_all(&[7;9000])?;file.sync_all()?;drop(file);
+        let secret="synthetic-v4-busy-source";init_owned(&s,&w,&r,"a.bin","off",false,4194304,true,secret,None)?;
+        let(owner,key,codec)=open_owner(&s,secret)?;let path=fixed_path(&owner)?;initialize(&owner,&key,&path)?;
+        let control=Control::open(&owner,&key,&path)?;let(_,token)=control.claim()?;let token=token.context("busy fixture claim")?;drop(control);
+        let holder=fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&source)?;
+        assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,1,3,Some(&token))?.status,PollStatus::SourceWaiting);
+        drop(holder);
+        assert_eq!(poll_owned(&owner,&key,&codec,"a.bin",None,2,3,Some(&token))?.status,PollStatus::CommittedFirst);
+        Ok(())
+    }
     fn rearm_later_fixture(generation:u64)->Result<()>{
         fn snapshot(root:&Path)->Result<std::collections::BTreeMap<PathBuf,String>>{
             fn walk(p:&Path,out:&mut std::collections::BTreeMap<PathBuf,String>)->Result<()>{
