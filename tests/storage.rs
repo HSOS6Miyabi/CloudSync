@@ -1626,34 +1626,35 @@ async fn expired_classified_upload_releases_only_its_reservation(){
     assert_eq!(fresh_missing.missing.len(),fresh_mf.chunks.len());
     fill(&app,&fresh,fresh_bytes,&fresh_missing).await;
     let old_stage=s.w.work.join(format!("upload-{}",old.mutation.id));
-    let old_info=s.w.work.join(format!("upload-{}.json",old.mutation.id));
+    let state_db=s.w.state.join("state.db");
+    let description=|u:&Upload|->Option<(Vec<u8>,i64)>{
+        use rusqlite::OptionalExtension;
+        rusqlite::Connection::open(&state_db).unwrap().query_row(
+            "SELECT descriptor,touched FROM server_upload_intents WHERE id=?1",[&u.mutation.id],|r|Ok((r.get(0)?,r.get(1)?))).optional().unwrap()
+    };
     let fresh_stage=s.w.work.join(format!("upload-{}",fresh.mutation.id));
-    let fresh_info=s.w.work.join(format!("upload-{}.json",fresh.mutation.id));
     assert_eq!(fs::read(&old_stage).unwrap(),old_bytes);
     assert_eq!(fs::read(&fresh_stage).unwrap(),fresh_bytes);
-    assert_eq!(serde_json::from_slice::<Upload>(&fs::read(&old_info).unwrap()).unwrap().manifest,old_mf);
-    let fresh_description=fs::read(&fresh_info).unwrap();
+    assert_eq!(serde_json::from_slice::<Upload>(&description(&old).unwrap().0).unwrap().manifest,old_mf);
+    let fresh_description=description(&fresh).unwrap();
     let fresh_stage_mtime=fs::metadata(&fresh_stage).unwrap().modified().unwrap();
-    let fresh_info_mtime=fs::metadata(&fresh_info).unwrap().modified().unwrap();
     assert_eq!(counters(&usage(&app).await),
         (baseline.live_bytes,baseline.history_bytes,old_mf.size+fresh_mf.size,baseline.unmanaged_bytes));
 
     // Age only this owned, normally prepared ordinary upload. Perform no
     // explicit file removal here; exercise the ordinary server expiry policy.
     let aged=std::time::UNIX_EPOCH+std::time::Duration::from_secs(86400);
-    for p in [&old_stage,&old_info]{
-        fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(aged).unwrap();
-        assert!(cloudsync::storage::old_enough(p,86400));
-    }
+    fs::OpenOptions::new().write(true).open(&old_stage).unwrap().set_modified(aged).unwrap();
+    assert!(cloudsync::storage::old_enough(&old_stage,86400));
+    assert_eq!(rusqlite::Connection::open(&state_db).unwrap()
+        .execute("UPDATE server_upload_intents SET touched=86400 WHERE id=?1",[&old.mutation.id]).unwrap(),1);
     assert!(!cloudsync::storage::old_enough(&fresh_stage,86400));
-    assert!(!cloudsync::storage::old_enough(&fresh_info,86400));
     assert!(s.db.lock().unwrap().pending().unwrap().is_none());
     s.refresh(true).unwrap();
-    absent(&old_stage);absent(&old_info);
+    absent(&old_stage);assert!(description(&old).is_none());
     assert_eq!(fs::read(&fresh_stage).unwrap(),fresh_bytes);
-    assert_eq!(fs::read(&fresh_info).unwrap(),fresh_description);
+    assert_eq!(description(&fresh).unwrap(),fresh_description);
     assert_eq!(fs::metadata(&fresh_stage).unwrap().modified().unwrap(),fresh_stage_mtime);
-    assert_eq!(fs::metadata(&fresh_info).unwrap().modified().unwrap(),fresh_info_mtime);
     assert_eq!(counters(&usage(&app).await),
         (baseline.live_bytes,baseline.history_bytes,fresh_mf.size,baseline.unmanaged_bytes));
     absent(&root.join(&old.mutation.path));absent(&root.join(&fresh.mutation.path));
@@ -1672,9 +1673,9 @@ async fn expired_classified_upload_releases_only_its_reservation(){
 
     let s=Server::open_with_policy(&root,&state,TOKEN.into(),policy).unwrap();let app=s.router();
     s.refresh(true).unwrap();
-    absent(&old_stage);absent(&old_info);
+    absent(&old_stage);assert!(description(&old).is_none());
     assert_eq!(fs::read(&fresh_stage).unwrap(),fresh_bytes);
-    assert_eq!(fs::read(&fresh_info).unwrap(),fresh_description);
+    assert_eq!(description(&fresh).unwrap(),fresh_description);
     assert_eq!(counters(&usage(&app).await),
         (baseline.live_bytes,baseline.history_bytes,fresh_mf.size,baseline.unmanaged_bytes));
     assert_eq!(s.db.lock().unwrap().seq().unwrap(),seq);
@@ -1687,7 +1688,7 @@ async fn expired_classified_upload_releases_only_its_reservation(){
     assert_eq!(fresh_ack.hash,fresh_mf.hash);
     assert_eq!(counters(&usage(&app).await),
         (baseline.live_bytes+fresh_mf.size,baseline.history_bytes,0,baseline.unmanaged_bytes));
-    absent(&fresh_stage);absent(&fresh_info);
+    absent(&fresh_stage);assert!(description(&fresh).is_none());
 
     // A formerly expired upload is retryable as a normal new staging cycle
     // with the same original operation, not a committed or fully staged upload.
@@ -1701,7 +1702,7 @@ async fn expired_classified_upload_releases_only_its_reservation(){
     assert_eq!(status,StatusCode::OK,"{}",String::from_utf8_lossy(&raw));
     let old_ack:Entry=serde_json::from_slice(&raw).unwrap();
     assert_eq!(old_ack.hash,old_mf.hash);
-    absent(&old_stage);absent(&old_info);
+    absent(&old_stage);assert!(description(&old).is_none());
     assert_eq!(fs::read(root.join(&old.mutation.path)).unwrap(),old_bytes);
     assert_eq!(fs::read(root.join(&fresh.mutation.path)).unwrap(),fresh_bytes);
     assert_eq!(fs::read(&neighbor_path).unwrap(),b"ordinary unchanged neighbor");

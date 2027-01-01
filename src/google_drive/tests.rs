@@ -898,7 +898,7 @@ fn download_cleans_stage_when_destination_inspection_fails_after_transfer() -> R
     f.drive().insert("file1", ROOT, "blob", Some(b"data"));
     f.drive().symlink_on_media = Some(f.root.join("blob"));
     let err = f.pass(false, false).unwrap_err();
-    assert!(format!("{err:#}").contains("symbolic link in workspace path"));
+    assert!(format!("{err:#}").contains("inspect symbolic link by its projected name"));
     assert_eq!(f.drive().media_calls, 1);
     f.assert_no_pending_download()
 }

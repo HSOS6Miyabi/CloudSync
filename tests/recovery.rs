@@ -138,7 +138,7 @@ fn pending_replacement_is_recovered_after_index_reopen(){
     db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
     let old=db.entry("file").unwrap();let new=manifest(&b"new"[..]).unwrap().entry();
     let mutation=Mutation{id:digest(b"pending"),path:"file".into(),epoch:db.epoch().unwrap(),basis:old.revision,entry:new.clone()};
-    let p=Pending{apply:Apply{path:"file".into(),old,new,stage:"upload-pending".into(),backup:"retired-pending".into()},mutation:Some(mutation.clone())};
+    let p=Pending{apply:Apply{path:"file".into(),old,new,stage:format!("upload-{}",mutation.id),backup:"retired-pending".into()},mutation:Some(mutation.clone())};
     fs::write(w.work.join(&p.apply.stage),b"new").unwrap();db.prepare(&p).unwrap();
     // Simulate termination after moving the old file aside, before the
     // replacement or its receipt has been committed.
@@ -148,6 +148,36 @@ fn pending_replacement_is_recovered_after_index_reopen(){
     assert_eq!(fs::read(root.join("file")).unwrap(),b"new");
     assert_eq!(fs::read(s.w.work.join(&p.apply.backup)).unwrap(),b"old");
     let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());assert!(db.receipt(&mutation).unwrap().unwrap().same(&p.apply.new));
+}
+
+#[test]
+fn crash_around_a_replacement_still_opens_and_keeps_both_versions(){
+    // The published file shares its private stage until CloudSync removes it, so a
+    // crash leaves two names: with the journal before the commit, without it after.
+    for committed in [false,true]{
+        let t=tempfile::tempdir().unwrap();let root=t.path().join("files");let state=t.path().join("index");fs::create_dir(&root).unwrap();
+        let w=Workspace::open(&root,&state).unwrap();fs::write(root.join("file"),b"old").unwrap();
+        let mut db=Index::open(&state.join("index.db"),&w.root).unwrap();
+        db.observe_scan(w.scan(&Entries::new(),true).unwrap()).unwrap();
+        let old=db.entry("file").unwrap();let new=manifest(&b"new"[..]).unwrap().entry();
+        let mutation=Mutation{id:digest(b"replace"),path:"file".into(),epoch:db.epoch().unwrap(),basis:old.revision,entry:new.clone()};
+        let p=Pending{apply:Apply{path:"file".into(),old,new:new.clone(),stage:format!("publish-{}",mutation.id),backup:format!("retired-{}",new_id())},mutation:Some(mutation.clone())};
+        let stage=w.work.join(&p.apply.stage);
+        fs::write(&stage,b"new").unwrap();db.prepare(&p).unwrap();w.apply(&p.apply).unwrap();
+        if committed{db.finish(&p,w.inspect("file",None,true).unwrap(),&w).unwrap();}
+        drop(db);drop(w);
+
+        let s=Server::open(&root,&state,TOKEN.into()).unwrap();
+        assert_eq!(fs::read(root.join("file")).unwrap(),b"new");
+        assert_eq!(fs::read(s.w.work.join(&p.apply.backup)).unwrap(),b"old");
+        {
+            let db=s.db.lock().unwrap();assert!(db.pending().unwrap().is_none());
+            assert!(db.receipt(&mutation).unwrap().unwrap().same(&new)&&db.entry("file").unwrap().same(&new));
+        }
+        // A later user edit is still noticed.
+        fs::write(root.join("file"),b"edited").unwrap();s.refresh(true).unwrap();
+        assert!(s.db.lock().unwrap().entry("file").unwrap().same(&manifest(&b"edited"[..]).unwrap().entry()));
+    }
 }
 
 #[cfg(any(unix,windows))]
