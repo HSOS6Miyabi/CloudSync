@@ -274,6 +274,8 @@ impl Workspace {
         Self::open_mode(root, state, true)
     }
     fn open_mode(root: &Path, state: &Path, shared: bool) -> Result<Self> {
+        #[cfg(windows)]
+        crate::managed_local_security::own_created_objects()?;
         let root=root.canonicalize().context("open workspace")?;
         ensure!(root.is_dir(),"workspace must be a directory");
         let (state,internal)=prepare_state_directory(&root,state,!shared)?;
@@ -1127,14 +1129,17 @@ impl Workspace{
         let modified=from.metadata()?.modified()?;
         ensure!(e.file_key.is_empty()||e.file_key==original_id,"history rollback identity changed");
         history_verify_handle(&mut from,source,e,&original_id,modified)?;
-        #[cfg(windows)] let original_acl=crate::managed_local_security::acl_fingerprint_handle(&from)?;
+        // Only an ordinary copy keeps the source's ACL. A private copy gets its
+        // own, so its source may belong to another account (an elevated process
+        // creates files owned by Administrators).
+        #[cfg(windows)] let original_acl=if private{None}else{Some(crate::managed_local_security::acl_fingerprint_handle(&from)?)};
         // A replay is accepted only after checking independent identity and complete bytes.
         let validate_target=|dest:&Path,expected:Option<&str>|->Result<()>{
             let mut f=open_history_read(dest)?;let (id,links)=history_handle_key(&f)?;
             ensure!(id!=original_id&&links==1&&expected.is_none_or(|x|x==id),"history copy is not independent");
             #[cfg(windows)] {
                 if private{crate::managed_local_security::private_file_locked(&f)?;}
-                else{ensure!(crate::managed_local_security::acl_fingerprint_handle(&f)?==original_acl,"ordinary restore ACL changed");}
+                else{ensure!(crate::managed_local_security::acl_fingerprint_handle(&f).map(Some)?==original_acl,"ordinary restore ACL changed");}
             }
             let stamp=f.metadata()?.modified()?;history_verify_handle(&mut f,dest,e,&id,stamp)
         };
@@ -1179,7 +1184,7 @@ impl Workspace{
         // ordinary ACL. On uncertain ordinary ACLs, retain the rollback and stop.
         #[cfg(windows)] {
             if private{crate::managed_local_security::private_file_locked(stage.as_file())?;}
-            else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file())?==original_acl,"ordinary restore ACL cannot be preserved");}
+            else{ensure!(crate::managed_local_security::acl_fingerprint_handle(stage.as_file()).map(Some)?==original_acl,"ordinary restore ACL cannot be preserved");}
         }
         #[cfg(unix)] if !private{use std::os::unix::fs::{MetadataExt,PermissionsExt};let mode=from.metadata()?.mode()&0o777;stage.as_file().set_permissions(fs::Permissions::from_mode(mode))?;let sm=stage.as_file().metadata()?;let fm=from.metadata()?;ensure!(sm.uid()==fm.uid()&&sm.gid()==fm.gid()&&(sm.mode()&0o777)==mode,"ordinary restore owner or mode cannot be preserved");}
         let mut reader=cloudsync_transfer_io::file::input(&from)?;
@@ -1275,6 +1280,9 @@ impl Workspace {
         let dest_key=file_key(&dest,&dest_meta);
         if stage_key.is_empty()||stage_key!=dest_key{return self.inspect(&a.path,None,true)}
         ensure!(stage.parent()==Some(self.work.as_path())&&stage!=dest,"Apply stage name mismatch");
+        // An edit through the published name also changes its stage. Report what
+        // is there, so callers see a competing edit instead of a lasting error.
+        if dest_meta.len()!=a.new.size{return self.inspect(&a.path,None,true)}
         // The caller checked a durable, exact Apply intent before invoking
         // this function. Bind the source reader to the exact same stage inode
         // at open, every fresh read handle and the final verification.
@@ -1303,7 +1311,7 @@ impl Workspace {
         source.verify_unchanged()?;
         self.verify()?;
         if count!=expected_size||hash.finalize().to_hex().as_str()!=a.new.hash{
-            return Err(crate::upload_source::UploadSourceError::Changed.into())
+            return self.inspect(&a.path,None,true)
         }
         Ok(Entry{kind:"file".into(),size:count,hash:a.new.hash.clone(),modified:source.modified_ns(),
             file_key:source.legacy_file_key().to_owned(),..Entry::default()})
@@ -1435,12 +1443,58 @@ impl Workspace {
     }
 }
 fn known_apply_stage(a:&Apply)->bool{
-    let stage=&a.stage;
+    owned_stage_name(&a.stage)&&(!a.stage.starts_with("download-")
+        ||a.stage==format!("download-{}",digest(format!("{}\0{}",a.path,a.new.hash).as_bytes())))
+}
+// The private stage names the Apply journal writers generate.
+fn owned_stage_name(stage:&str)->bool{
     stage.strip_prefix("google-drive-download-").is_some_and(|v|v.len()==32&&v.bytes().all(|b|b.is_ascii_alphanumeric()))
-        ||stage==&format!("download-{}",digest(format!("{}\0{}",a.path,a.new.hash).as_bytes()))
+        ||stage.strip_prefix("download-").is_some_and(valid_hash)
         ||stage.strip_prefix("publish-").is_some_and(valid_hash)
         ||stage.strip_prefix("upload-").is_some_and(valid_hash)
         ||stage.strip_prefix("restore-").is_some_and(|v|v.len()==32&&v.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase()))
+}
+/// Whether the only other name of `path` is the private stage it was published
+/// from. Publishing links the stage into place, and the stage outlives its
+/// journal when CloudSync stops before removing it or when recovery keeps it.
+///
+/// The link count must be exactly two, so the two names checked here are all
+/// there are: no outside name is ever accepted. Google Drive removes its stage
+/// before it clears its journal, so a Drive stage is left to that journal.
+pub(crate) fn is_own_published_file(path:&Path,root:&Path)->bool{
+    let work=root.join(WORK);
+    let Ok(file)=open_apply_alias_name(path)else{return false};
+    let Ok(id)=apply_alias_id(&file)else{return false};
+    if !fs::symlink_metadata(&work).is_ok_and(|m|m.is_dir()&&!m.file_type().is_symlink()){return false}
+    // Inside the work folder both checks could find the same name.
+    let(Ok(work),Some(Ok(parent)))=(work.canonicalize(),path.parent().map(Path::canonicalize))else{return false};
+    if parent.starts_with(&work){return false}
+    let Ok(entries)=fs::read_dir(&work)else{return false};
+    entries.flatten().any(|e|e.file_name().to_str().is_some_and(|n|owned_stage_name(n)&&!n.starts_with("google-drive-"))
+        &&open_apply_alias_name(&e.path()).and_then(|f|apply_alias_id(&f)).is_ok_and(|v|v==id))
+        &&apply_alias_id(&file).is_ok_and(|v|v==id)
+}
+#[cfg(test)]
+#[test]
+fn only_the_private_stage_of_a_published_file_is_an_accepted_second_name()->Result<()>{
+    let t=tempfile::tempdir()?;let root=t.path().join("root");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&t.path().join("state"))?;
+    let live=root.join("file");let stage=w.work.join(format!("publish-{}",digest(b"id")));
+    let refused=|case:&str|{
+        assert!(!is_own_published_file(&live,&root),"{case}");
+        assert!(w.inspect("file",None,true).is_err_and(|e|e.to_string().contains("upload source changed")),"{case}");
+    };
+    fs::write(&stage,b"new")?;fs::hard_link(&stage,&live)?;
+    assert!(w.inspect("file",None,true)?.same(&manifest(&b"new"[..])?.entry()));
+    assert!(!is_own_published_file(&stage,&root),"the stage itself");
+    fs::hard_link(&live,root.join("third"))?;refused("a third name");
+    fs::remove_file(&stage)?;refused("a user's own hard link");
+    fs::write(&stage,b"new")?;refused("same bytes in another file");
+    fs::remove_file(&stage)?;fs::hard_link(&live,w.work.join("notes"))?;fs::remove_file(root.join("third"))?;
+    refused("a name CloudSync does not generate");
+    fs::create_dir(w.work.join("nested"))?;
+    fs::rename(w.work.join("notes"),w.work.join("nested").join(stage.file_name().unwrap()))?;refused("a nested name");
+    Ok(())
 }
 // Internal Apply stage witness; shared access does not block other writers/
 // deleters. The actual reader has the StableSource identity fence. Verify
@@ -1525,6 +1579,24 @@ pub fn summaries(entries:&Entries)->BTreeMap<u8,String>{
 #[cfg(test)]
 mod independent_history_tests{
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn private_copy_accepts_a_source_owned_by_another_account()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("files");fs::create_dir(&root)?;
+        let w=Workspace::open(&root,&t.path().join("state"))?;
+        let source=PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot")?).join("win.ini");
+        assert!(crate::managed_local_security::acl_fingerprint(&source).is_err(),"fixture must not belong to this user");
+        let bytes=fs::read(&source)?;let entry=manifest(&bytes[..])?.entry().wire();
+        let private=w.work.join(format!("retired-{}",new_id()));
+        w.independent_history_copy(&source,&private,&entry,true,false)?;
+        assert_eq!(fs::read(&private)?,bytes);
+        crate::managed_local_security::private_file(&private)?;
+        // An ordinary copy cannot keep that owner, so it still refuses.
+        let ordinary=w.work.join(format!("retired-{}",new_id()));
+        assert!(w.independent_history_copy(&source,&ordinary,&entry,false,false).is_err());
+        assert!(!ordinary.exists());
+        Ok(())
+    }
     #[cfg(windows)]
     #[test]
     fn generic_history_copy_qualifies_fresh_user_owner_for_both_stages()->Result<()>{

@@ -4,6 +4,9 @@ use anyhow::{bail,ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::{collections::{BTreeMap,HashMap},fs::{self,File},io::{Read,Seek,SeekFrom,Write},path::{Path,PathBuf},sync::{Arc,Mutex},time::Duration};
 use opendal::{Operator,ErrorKind};
+pub use crate::storage_config::{Config,Stat,initialize_tls};
+pub(crate) use crate::storage_config::SftpHostIdentityError;
+use crate::storage_config::DIRECT_SFTP_CONFINEMENT_HOLD;
 #[path="webdav_transport.rs"]
 mod webdav_transport;
 #[path="sftp_path_mapping.rs"]
@@ -14,237 +17,101 @@ mod remote_full_read;
 #[cfg(all(test,windows))]
 #[path="direct_local_recycle_held.rs"]
 mod direct_local_recycle_held;
-pub fn initialize_tls(){
-    static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
+/// Opens the store that a `Config` names. A trait, because `Config` belongs to a
+/// lower layer than `Store`.
+pub trait OpenStore{
+    fn open(&self)->Result<Store>;
 }
-#[derive(Clone,Deserialize,Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config{
-    pub backend:String,
-    #[serde(default)]
-    pub options:BTreeMap<String,String>,
-    #[serde(default)]
-    pub credentials:BTreeMap<String,String>,
+impl OpenStore for Config{
+    fn open(&self)->Result<Store>{open_store(self,false,true,None)}
 }
-// No installed SFTP provider issues a trusted server-enforced confinement
-// witness for ordinary Direct sync. Protocol metadata alone is insufficient.
-const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
-impl Config{
-    pub(crate) fn require_ordinary_direct_admission(&self)->Result<()>{
-        ensure!(self.backend!="sftp","{DIRECT_SFTP_CONFINEMENT_HOLD}");
-        Ok(())
-    }
-    pub fn read(p:&Path)->Result<Self>{
-        ensure!(fs::metadata(p)?.len()<=1024*1024,"storage configuration is too large");
-        let mut raw=Vec::new();
-        File::open(p)?.take(1024*1024+1).read_to_end(&mut raw)?;
-        ensure!(raw.len()<=1024*1024,"storage configuration is too large");
-        let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-        Ok(serde_json::from_slice(bytes)?)
-    }
-    /// Read a storage config with fail-closed recovery:
-    /// 1) Try normal BOM-tolerant `Config::read`.
-    /// 2) Missing, unreadable, or oversized (> 1 MiB) files NEVER fall back to
-    ///    LKG/backup copies — return the original error immediately.
-    /// 3) On JSON syntax / unknown-field / type error of a readable <= 1 MiB
-    ///    file, quarantine raw bytes, attempt scalar salvage (enforcing <= 1 MiB
-    ///    serialized output and fail-closed on non-object `credentials`), or
-    ///    restore newest valid `last-known-good-config.json` /
-    ///    `repaired-config-backup-*.json` from `state_dir`.
-    pub fn read_or_recover(p:&Path,state_dir:Option<&Path>)->Result<Self>{
-        match Self::read(p){
-            Ok(cfg)=>return Ok(cfg),
-            Err(orig_err)=>{
-                // Missing, unreadable, or oversized files are NOT evidence that
-                // falling back to a stale LKG config is safe.
-                let file=match File::open(p){
-                    Ok(f)=>f,
-                    Err(_)=>return Err(orig_err),
-                };
-                let mut raw=Vec::new();
-                if file.take(1024*1024+1).read_to_end(&mut raw).is_err() || raw.len()>1024*1024{
-                    return Err(orig_err);
-                }
-                if let Some(dir)=state_dir{
-                    let _=crate::db_recovery::quarantine_file(dir,p,false);
-                }
-                let trimmed=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-                if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(trimmed){
-                    if let Some(backend)=map.get("backend").and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()){
-                        let mut options=BTreeMap::new();
-                        if let Some(opts)=map.get("options").and_then(|v|v.as_object()){
-                            for (k,v) in opts{
-                                match v{
-                                    serde_json::Value::String(s)=>{options.insert(k.clone(),s.clone());}
-                                    serde_json::Value::Bool(b)=>{options.insert(k.clone(),b.to_string());}
-                                    serde_json::Value::Number(n)=>{options.insert(k.clone(),n.to_string());}
-                                    _=>{}
-                                }
-                            }
-                        }
-                        let mut credentials=BTreeMap::new();
-                        let creds_ok=match map.get("credentials"){
-                            None|Some(serde_json::Value::Null)=>true,
-                            Some(serde_json::Value::Object(cs))=>{
-                                let mut all_str=true;
-                                for (k,v) in cs{
-                                    if let Some(s)=v.as_str(){credentials.insert(k.clone(),s.to_owned());}
-                                    else{all_str=false;break;}
-                                }
-                                all_str
-                            }
-                            Some(_)=>false,
-                        };
-                        if creds_ok{
-                            let mut cfg=Config{backend:backend.to_owned(),options,credentials};
-                            let within_limit=serde_json::to_vec(&cfg).is_ok_and(|b|b.len()<=1024*1024);
-                            if within_limit{
-                                let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
-                                crate::sync_protocol::emit_auto_repair("config-recovery","salvaged-config-json",true,&cfg.backend);
-                                return Ok(cfg);
-                            }
-                        }
-                    }
-                }
-                if let Some(dir)=state_dir{
-                    let mut candidates=vec![dir.join("last-known-good-config.json")];
-                    candidates.extend(crate::sync_autorepair::config_backups(dir).into_iter().rev());
-                    for cand in candidates{
-                        if let Ok(cfg)=Self::read(&cand){
-                            crate::sync_protocol::emit_auto_repair("config-recovery","restored-lkg-config",true,&cfg.backend);
-                            return Ok(cfg);
-                        }
-                    }
-                }
-                Err(orig_err)
-            }
-        }
-    }
-    pub fn fingerprint(&self)->Result<String>{
-        let mut identity=self.clone();
-        identity.options.retain(|k,_|!k.starts_with("transform_"));
-        identity.credentials.retain(|k,_|!k.starts_with("transform_"));
-        for key in ["multipart_part_mib","multipart_concurrency"]{
-            if identity.backend=="s3"{identity.options.remove(key);}
-        }
-        if identity.backend=="webdav"{
-            for key in webdav_transport::OPTION_KEYS{
-                identity.options.remove(key);
-                identity.credentials.remove(key);
-            }
-        }
-        Ok(crate::model::digest(&serde_json::to_vec(&identity)?))
-    }
-    /// Identify the destination independently of credentials and transfer tuning.
-    pub fn destination_fingerprint(&self)->Result<String>{
-        let mut options=BTreeMap::new();
-        let mut credentials=BTreeMap::new();
-        if self.backend=="google-drive"{
-            // The "root" alias is account-relative. Only the native sync
-            // command resolves and binds that alias to a Google account.
-            let id=self.options.get("root_id").filter(|v|!v.is_empty()&&*v!="root")
-                .context("Google Drive shared storage requires an explicit folder ID")?;
-            options.insert("root_id",id);
-            if let Some(drive)=self.options.get("drive_id"){options.insert("drive_id",drive);}
-        }
-        if self.backend=="onedrive"{
-            // /me can silently change accounts when a token rotates. Generic
-            // stores need a stable target before opening a cache or a journal.
-            let id=self.options.get("drive_id").filter(|v|!v.trim().is_empty())
-                .context("OneDrive shared storage requires an explicit drive_id; use storage-test to discover it")?;
-            options.insert("drive_id",id);
-        }
-        for key in ["endpoint","root","bucket"]{
-            if let Some(value)=self.options.get(key){options.insert(key,value);}
-            if let Some(value)=self.credentials.get(key){credentials.insert(key,value);}
-        }
-        Ok(crate::model::digest(&serde_json::to_vec(&(&self.backend,options,credentials))?))
-    }
-    pub fn open(&self)->Result<Store>{self.open_for(false)}
-    pub(crate) fn open_direct(&self)->Result<Store>{self.open_for(true)}
-    fn open_for(&self,direct:bool)->Result<Store>{self.open_for_report(direct,true,None)}
-    pub(crate) fn reopen_sftp_direct(&self,previous:&Store)->Result<Store>{
+pub(crate) trait OpenDirectStore{
+    fn open_direct(&self)->Result<Store>;
+    fn reopen_sftp_direct(&self,previous:&Store)->Result<Store>;
+}
+impl OpenDirectStore for Config{
+    fn open_direct(&self)->Result<Store>{open_store(self,true,true,None)}
+    fn reopen_sftp_direct(&self,previous:&Store)->Result<Store>{
         ensure!(self.backend=="sftp","only SFTP supports this reconnect path");
         let Store::Sftp(previous)=previous else{bail!("SFTP reconnect requires an established SFTP binding")};
-        self.open_for_report(true,false,Some(previous.as_ref()))
+        open_store(self,true,false,Some(previous.as_ref()))
     }
-    fn open_for_report(&self,direct:bool,report:bool,previous:Option<&Sftp>)->Result<Store>{
-        if direct{self.require_ordinary_direct_admission()?;}
-        if self.backend=="onedrive"{
-            ensure!(!direct,"use the native onedrive command for OneDrive synchronization");
-            self.destination_fingerprint()?;
-            return Ok(Store::OneDrive(Arc::new(crate::onedrive::Drive::open(self)?)));
-        }
-        if self.backend=="google-drive"{
-            ensure!(!direct,"use the native google-drive command for Google Drive synchronization");
-            self.destination_fingerprint()?;
-            return Ok(Store::GoogleDrive(Arc::new(crate::google_drive::Drive::open(self)?)));
-        }
-        // Strict lexical mapping validation precedes credential resolution and
-        // connection. The mapping is saved only; ordinary SFTP stays in use.
-        let mapping=sftp_path_mapping::LexicalMapping::from_options(&self.backend,&self.options,&self.credentials)?;
-        initialize_tls();
-        let mut options:HashMap<String,String>=self.options.iter()
-            .filter(|(k,_)|!k.starts_with("transform_"))
-            .map(|(k,v)|(k.clone(),v.clone()))
-            .collect();
-        for (k,v) in &self.credentials{
-            if k.starts_with("transform_"){continue;}
-            options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);
-        }
-        let multipart=if self.backend=="s3"{
-            if options.get("region").is_some_and(|v|v.trim().is_empty()){options.remove("region");}
-            // Compatible endpoints may not advertise a bucket region. SigV4
-            // still needs a signing region; an explicit region takes priority.
-            if let Some(endpoint)=options.get("endpoint").filter(|v|!v.is_empty()){
-                let url=reqwest::Url::parse(&if endpoint.contains("://"){endpoint.clone()}else{format!("https://{endpoint}")})?;
-                ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid S3 endpoint");
-                let host=url.host_str().unwrap();
-                let aws=host=="s3.amazonaws.com"||host.ends_with(".amazonaws.com")||host.ends_with(".amazonaws.com.cn");
-                if !options.contains_key("region")&&!aws{
-                    options.insert("region".into(),"us-east-1".into());
-                }
+}
+fn open_store(config:&Config,direct:bool,report:bool,previous:Option<&Sftp>)->Result<Store>{
+    if direct{config.require_ordinary_direct_admission()?;}
+    if config.backend=="onedrive"{
+        ensure!(!direct,"use the native onedrive command for OneDrive synchronization");
+        config.destination_fingerprint()?;
+        return Ok(Store::OneDrive(Arc::new(crate::onedrive::Drive::open(config)?)));
+    }
+    if config.backend=="google-drive"{
+        ensure!(!direct,"use the native google-drive command for Google Drive synchronization");
+        config.destination_fingerprint()?;
+        return Ok(Store::GoogleDrive(Arc::new(crate::google_drive::Drive::open(config)?)));
+    }
+    // Strict lexical mapping validation precedes credential resolution and
+    // connection. The mapping is saved only; ordinary SFTP stays in use.
+    let mapping=sftp_path_mapping::LexicalMapping::from_options(&config.backend,&config.options,&config.credentials)?;
+    initialize_tls();
+    let mut options:HashMap<String,String>=config.options.iter()
+        .filter(|(k,_)|!k.starts_with("transform_"))
+        .map(|(k,v)|(k.clone(),v.clone()))
+        .collect();
+    for (k,v) in &config.credentials{
+        if k.starts_with("transform_"){continue;}
+        options.insert(k.clone(),std::env::var(v).with_context(||format!("missing credential environment variable {v}"))?);
+    }
+    let multipart=if config.backend=="s3"{
+        if options.get("region").is_some_and(|v|v.trim().is_empty()){options.remove("region");}
+        // Compatible endpoints may not advertise a bucket region. SigV4
+        // still needs a signing region; an explicit region takes priority.
+        if let Some(endpoint)=options.get("endpoint").filter(|v|!v.is_empty()){
+            let url=reqwest::Url::parse(&if endpoint.contains("://"){endpoint.clone()}else{format!("https://{endpoint}")})?;
+            ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid S3 endpoint");
+            let host=url.host_str().unwrap();
+            let aws=host=="s3.amazonaws.com"||host.ends_with(".amazonaws.com")||host.ends_with(".amazonaws.com.cn");
+            if !options.contains_key("region")&&!aws{
+                options.insert("region".into(),"us-east-1".into());
             }
-            Some(Multipart::from_options(&mut options)?)
-        }else{None};
-        if self.backend=="local"{
-            let root=PathBuf::from(options.remove("root").context("local storage requires root")?);
-            fs::create_dir_all(&root)?;
-            return Ok(Store::Local(root.canonicalize()?))
         }
-        if self.backend=="sftp"{
-            return Ok(Store::Sftp(Arc::new(Sftp::connect(&options,direct,report,previous,mapping)?)));
-        }
-        if matches!(self.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&self.backend)?)));}
-        // OpenDAL shares its HTTP transport across operators. Keep its executor
-        // alive when one of several simultaneous storage sessions is closed.
-        let runtime=cloudsync_transfer_io::runtime()?.clone();
-        let guard=runtime.enter();
-        if self.backend!="webdav"{ensure!(!options.contains_key("tls_ca_file"),"tls_ca_file is a WebDAV or FTPS certificate option");}
-        let webdav_plan=if self.backend=="webdav"{
-            let url=reqwest::Url::parse(options.get("endpoint").context("WebDAV endpoint required")?)?;
-            ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid WebDAV endpoint");
-                        let ca_file=options.remove("tls_ca_file");
-            Some(webdav_transport::ProtocolPlan::new_with_ca(webdav_transport::Prefs::take(&mut options)?,url.as_str(),ca_file.as_deref())?)
-        }else{None};
-        let webdav_trust=webdav_plan.as_ref().and_then(|p|p.https_trust_binding());
-        let webdav_empty=webdav_plan.clone().map(|p|webdav_empty::EmptyCollection::new_with_plan(&options,p)).transpose()?.flatten().map(Arc::new);
-        let op=match self.backend.as_str(){
-            "s3"=>Operator::from_iter::<opendal::services::S3>(options)?,
-            "webdav"=>Operator::from_iter::<opendal::services::Webdav>(options)?,
-
-            _=>bail!("unsupported storage backend"),
-        };
-        let op=webdav_transport::attach(op,webdav_plan)?
-            .layer(
-                opendal::layers::TimeoutLayer::default()
-                    .with_timeout(Duration::from_secs(60))
-                    .with_io_timeout(Duration::from_secs(120)),
-            );
-        drop(guard);
-        Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust,s3_condition_qualification:Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()))})
+        Some(Multipart::from_options(&mut options)?)
+    }else{None};
+    if config.backend=="local"{
+        let root=PathBuf::from(options.remove("root").context("local storage requires root")?);
+        fs::create_dir_all(&root)?;
+        return Ok(Store::Local(root.canonicalize()?))
     }
+    if config.backend=="sftp"{
+        return Ok(Store::Sftp(Arc::new(Sftp::connect(&options,direct,report,previous,mapping)?)));
+    }
+    if matches!(config.backend.as_str(),"ftp"|"ftps"){return Ok(Store::Ftp(Arc::new(Ftp::new(&options,&config.backend)?)));}
+    // OpenDAL shares its HTTP transport across operators. Keep its executor
+    // alive when one of several simultaneous storage sessions is closed.
+    let runtime=cloudsync_transfer_io::runtime()?.clone();
+    let guard=runtime.enter();
+    if config.backend!="webdav"{ensure!(!options.contains_key("tls_ca_file"),"tls_ca_file is a WebDAV or FTPS certificate option");}
+    let webdav_plan=if config.backend=="webdav"{
+        let url=reqwest::Url::parse(options.get("endpoint").context("WebDAV endpoint required")?)?;
+        ensure!(matches!(url.scheme(),"http"|"https")&&url.host_str().is_some()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(),"invalid WebDAV endpoint");
+                    let ca_file=options.remove("tls_ca_file");
+        Some(webdav_transport::ProtocolPlan::new_with_ca(webdav_transport::Prefs::take(&mut options)?,url.as_str(),ca_file.as_deref())?)
+    }else{None};
+    let webdav_trust=webdav_plan.as_ref().and_then(|p|p.https_trust_binding());
+    let webdav_empty=webdav_plan.clone().map(|p|webdav_empty::EmptyCollection::new_with_plan(&options,p)).transpose()?.flatten().map(Arc::new);
+    let op=match config.backend.as_str(){
+        "s3"=>Operator::from_iter::<opendal::services::S3>(options)?,
+        "webdav"=>Operator::from_iter::<opendal::services::Webdav>(options)?,
+
+        _=>bail!("unsupported storage backend"),
+    };
+    let op=webdav_transport::attach(op,webdav_plan)?
+        .layer(
+            opendal::layers::TimeoutLayer::default()
+                .with_timeout(Duration::from_secs(60))
+                .with_io_timeout(Duration::from_secs(120)),
+        );
+    drop(guard);
+    Ok(Store::Remote{op,runtime,multipart,webdav_empty,webdav_trust,s3_condition_qualification:Arc::new(tokio::sync::Mutex::new(S3ConditionQualification::default()))})
 }
 
 /// Read-only RFC 4331 probe. Do not print transport diagnostics in storage-usage JSON.
@@ -342,13 +209,6 @@ pub(crate) fn s3_used_bytes_bounded(config:&Config,max_objects:u64,total_timeout
     })
 }
 
-impl wps365_sdk::WpsConfig for Config {
-    fn backend(&self)->&str{&self.backend}
-    fn option(&self,key:&str)->Option<&str>{self.options.get(key).map(String::as_str)}
-    fn credential(&self,key:&str)->Option<&str>{self.credentials.get(key).map(String::as_str)}
-}
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-pub struct Stat{pub file:bool,pub size:u64,pub modified:Option<String>}
 pub(crate) struct DirectWebdavMoveWitness{
     pub stage:String,pub target:String,pub size:u64,pub digest:String,
     pub stage_strong_etag:Option<String>,pub prior_observation:String,
@@ -1217,17 +1077,6 @@ impl std::fmt::Display for SftpLockParentDisconnected{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("SFTP transport disconnected before lock parent mutation")}
 }
 impl std::error::Error for SftpLockParentDisconnected{}
-#[derive(Debug,Clone,Copy)]
-pub(crate) enum SftpHostIdentityError{Unverified,Changed}
-impl std::fmt::Display for SftpHostIdentityError{
-    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
-        f.write_str(match self{
-            Self::Unverified=>"SSH host key verification failed",
-            Self::Changed=>"SFTP reconnect host identity changed; explicit revalidation is required",
-        })
-    }
-}
-impl std::error::Error for SftpHostIdentityError{}
 /// Read the selected SFTP filesystem, never an account quota. Reject other
 /// backends before dispatch: opening a local store may create directories.
 pub(crate) fn sftp_capacity(config:&Config)->anyhow::Result<Option<(u64,u64)>>{
@@ -1238,7 +1087,7 @@ pub(crate) fn sftp_capacity(config:&Config)->anyhow::Result<Option<(u64,u64)>>{
     {
         // Reuse the verified host pair and canonical directory agreement.
         // Suppress capability events so storage-usage emits only its JSON reply.
-        let Store::Sftp(s)=config.open_for_report(true,false,None)? else{
+        let Store::Sftp(s)=open_store(config,true,false,None)? else{
             bail!("SFTP capacity requires a verified SFTP session")
         };
         let native=s.native.as_ref().context("native SFTP session unavailable")?;
@@ -3976,6 +3825,7 @@ mod multipart_boundary_contract {
 
 #[cfg(test)]
 mod direct_inventory_observation_tests {
+    use crate::remote_store::OpenStore;
     use super::Store;
     use std::fs;
 

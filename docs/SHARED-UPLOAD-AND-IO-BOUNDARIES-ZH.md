@@ -9,7 +9,7 @@
 | 流式上传/预处理 | SDK `TransformV2::plan_streaming_upload` / exact 策略 / PreparedStreamingUpload、PreparedBlake3StreamingUpload；核心 `src/storage_transforms.rs` | 明文 staging 复制、压缩加密临时全文、重复计算已验证摘要、相同 nonce 加密不同内容 |
 | 有界请求与重试 | 核心 `storage_transforms` 共享 UploadWire / 分块 reader / Store 共享能力 | 自己实现所有文件缓存、对未知提交重放、为了旧路径接口创建全文临时文件 |
 | 身份、发布与恢复 | 共同 typed 源错误、实际 BLAKE3、受控私有 stage no-clobber/receipt 机制 | 无身份路径删除、缺失视作成功、真实数据变化忽略、把未知提交当未提交 |
-| 用户状态 | `src/sync_protocol.rs` 的 `sync_deferred`；`src/cloud.rs` 和 Explorer 资源 239 | EX 特有等待图标、译文、伪造整个同步完成、擦除其它冲突/错误状态 |
+| 用户状态 | `crates/base/src/sync_protocol.rs` 的 `sync_deferred`；`src/cloud.rs` 和 Explorer 资源 239 | EX 特有等待图标、译文、伪造整个同步完成、擦除其它冲突/错误状态 |
 
 驱动应只保留其已有的原生协议适配：认证、能力、分块大小/范围请求、原生必需哈希、上传会话、提交与版本条件、实际响应验证、错误翻译。例如 WPS 需要预先声明 wire SHA-1，因此复用共用的 replay proof 方案；不要求预声明其它哈希的驱动使用 BLAKE3-only 版本，不重复计算 SHA-1。不同系统的原生上传/事务保证确实不同，无法用同一套 HTTP 请求替代，故仍分别执行真实适配测试。
 

@@ -305,10 +305,20 @@ fn sidecars(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<()> {
     }
     Ok(())
 }
+/// SQLITE_OPEN_NOFOLLOW refuses a link anywhere in the path, not only as its
+/// last part. Resolve the parents: a state directory may be reached through a
+/// linked folder (on macOS even /var is a link). The database itself may not be one.
+fn sqlite_path(path:&Path)->Result<PathBuf>{
+    #[cfg(unix)]{
+        let parent=path.parent().context("state parent")?;let leaf=path.file_name().context("state name")?;
+        return Ok(parent.canonicalize()?.join(leaf))
+    }
+    #[cfg(not(unix))]Ok(path.to_owned())
+}
 fn connect(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<Connection> {
     checked_open_scoped(path,false,scope)?;
     sidecars(path,scope)?;
-    let conn=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    let conn=Connection::open_with_flags(sqlite_path(path)?,OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     conn.busy_timeout(Duration::from_secs(15))?;
     conn.pragma_update(None,"foreign_keys",true)?;
     conn.pragma_update(None,"trusted_schema",false)?;
@@ -544,7 +554,7 @@ pub fn inspect_qualified_authority_scoped<T>(dir:&Path,scope:Option<&LocalExclud
     ensure!(present(&path)?,"state authority missing");
     let before=checkpointed_main(&path,scope)?;
     let main_id=before.identity.clone();
-    let uri=immutable_uri(&path)?;
+    let uri=immutable_uri(&sqlite_path(&path)?)?;
     let mut db=Connection::open_with_flags(Path::new(&uri),OpenFlags::SQLITE_OPEN_READ_ONLY
         |OpenFlags::SQLITE_OPEN_NO_MUTEX|OpenFlags::SQLITE_OPEN_NOFOLLOW|OpenFlags::SQLITE_OPEN_URI)?;
     db.busy_timeout(Duration::from_millis(500))?;
@@ -594,6 +604,17 @@ pub fn ensure_schema(conn:&mut Connection,module:&str,version:i64,init:impl FnOn
 }
 #[cfg(test)] mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test] fn state_is_reachable_through_a_linked_parent_but_not_as_a_link()->Result<()>{
+        let tmp=tempfile::tempdir()?;let real=tmp.path().join("real");fs::create_dir_all(real.join("state"))?;
+        let link=tmp.path().join("link");std::os::unix::fs::symlink(&real,&link)?;
+        drop(open(&link.join("state"))?);
+        drop(open_existing(&link.join("state"))?);
+        assert!(present(&real.join("state").join(DATABASE_FILE))?);
+        let moved=real.join("moved.db");fs::rename(real.join("state").join(DATABASE_FILE),&moved)?;
+        std::os::unix::fs::symlink(&moved,real.join("state").join(DATABASE_FILE))?;
+        assert!(open_existing(&link.join("state")).is_err());Ok(())
+    }
     #[test] fn two_components_one_authority() -> Result<()> {
         let d=tempfile::tempdir()?;let mut a=open(d.path())?;
         ensure_schema(&mut a,"wps_block",1,|tx|{tx.execute_batch("CREATE TABLE wps_block_attempts(id INTEGER PRIMARY KEY,phase TEXT); INSERT INTO wps_block_attempts VALUES(1,'commit-armed');")?;Ok(())})?;

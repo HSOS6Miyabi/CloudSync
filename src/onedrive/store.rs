@@ -231,6 +231,8 @@ impl<W: Write> Write for DigestWriter<'_, W> {
 
 #[cfg(test)]
 mod tests {
+    use crate::remote_store::OpenDirectStore;
+    use crate::remote_store::OpenStore;
     use super::*;
     use crate::remote_store::Config;
 

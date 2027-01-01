@@ -99,25 +99,25 @@
 /// replacement or commit receipt. An unavailable/unknown primitive cannot
 /// be silently promoted into a copy-delete workflow by the planner.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum NativeMoveAvailability{Advertised,Unsupported,Unknown}
+pub enum NativeMoveAvailability{Advertised,Unsupported,Unknown}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum NamespaceMutationHold{NativeMoveUnavailable,GroupedTransactionUnqualified}
+pub enum NamespaceMutationHold{NativeMoveUnavailable,GroupedTransactionUnqualified}
 impl std::fmt::Display for NamespaceMutationHold{
  fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
   f.write_str(match self{Self::NativeMoveUnavailable=>"native move unsupported or unqualified; source and destination preserved",Self::GroupedTransactionUnqualified=>"grouped namespace transaction unqualified; source and destination preserved"})
  }
 }
 impl std::error::Error for NamespaceMutationHold{}
-pub(crate) fn preflight_native_move(capability:NativeMoveAvailability)->Result<(),NamespaceMutationHold>{
+pub fn preflight_native_move(capability:NativeMoveAvailability)->Result<(),NamespaceMutationHold>{
  match capability{NativeMoveAvailability::Advertised=>Ok(()),_=>Err(NamespaceMutationHold::NativeMoveUnavailable)}
 }
-pub(crate) fn preflight_namespace_group(objects:usize,prior_exact_single_or_absent:bool)->Result<(),NamespaceMutationHold>{
+pub fn preflight_namespace_group(objects:usize,prior_exact_single_or_absent:bool)->Result<(),NamespaceMutationHold>{
  if objects==1&&prior_exact_single_or_absent{Ok(())}else{Err(NamespaceMutationHold::GroupedTransactionUnqualified)}
 }
 
 /// Compatibility adapters may project a positive absence into Option, but
 /// must not turn other provider listing errors into an empty directory.
-pub(crate) fn observed_directory_listing<T,E>(result:Result<T,E>,is_not_found:impl FnOnce(&E)->bool)->Result<Option<T>,E>{
+pub fn observed_directory_listing<T,E>(result:Result<T,E>,is_not_found:impl FnOnce(&E)->bool)->Result<Option<T>,E>{
  match result{Ok(entries)=>Ok(Some(entries)),Err(e)if is_not_found(&e)=>Ok(None),Err(e)=>Err(e)}
 }
 #[cfg(test)]mod shared_namespace_tests{

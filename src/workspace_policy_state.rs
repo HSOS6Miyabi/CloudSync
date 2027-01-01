@@ -168,6 +168,31 @@ fn verify_imported_bytes(conn:&Connection,name:&str,digest:&str)->Result<()>{
         "committed legacy policy readback differs; retain original");
     Ok(())
 }
+/// Move and delete exactly the file behind the verified handle.
+#[cfg(windows)]
+fn retire_legacy(file:&fs::File,old:&Path,retired:&Path,physical:&str)->Result<()>{
+    crate::managed_local_security::locked_path_matches(file,old)?;
+    crate::managed_local_security::rename_locked(file,retired)?;
+    ensure!(crate::model::ordinary_handle_identity(file,false)?==physical,"retired physical identity changed");Ok(())
+}
+#[cfg(windows)]
+fn delete_legacy(file:&fs::File,retired:&Path,_physical:&str)->Result<()>{
+    crate::managed_local_security::locked_path_matches(file,retired)?;
+    crate::managed_local_security::delete_locked(file)
+}
+/// POSIX renames and unlinks by name. The owner lease covers this directory;
+/// the name must still be the verified file, and a rename never replaces one.
+#[cfg(not(windows))]
+fn retire_legacy(_file:&fs::File,old:&Path,retired:&Path,physical:&str)->Result<()>{
+    ensure!(legacy_handle(old,None,false)?.1==physical,"legacy policy name identity changed");
+    crate::moves::rename_no_replace(old,retired)?;
+    ensure!(legacy_handle(retired,None,false)?.1==physical,"retired physical identity changed");Ok(())
+}
+#[cfg(not(windows))]
+fn delete_legacy(_file:&fs::File,retired:&Path,physical:&str)->Result<()>{
+    ensure!(legacy_handle(retired,None,false)?.1==physical,"retired physical identity changed");
+    fs::remove_file(retired)?;Ok(())
+}
 fn settle_legacy(conn:&mut Connection,dir:&Path,proof:Option<&StateProof>)->Result<()>{
     // Never read old files repeatedly. The finite migration receipt tracks
     // the exact captured identity/B3 until safe cleanup; normal reads stat
@@ -186,42 +211,36 @@ fn settle_legacy(conn:&mut Connection,dir:&Path,proof:Option<&StateProof>)->Resu
         let old=dir.join(&name);let retired=dir.join(retired_name(&name,&digest));
         if phase==2{ensure!(!present(&old)?&&!present(&retired)?,"legacy name reappeared after cleanup");continue}
         verify_imported_bytes(conn,&name,&digest)?;
-        #[cfg(windows)]{
-            if phase==0 {
-                match (present(&old)?,present(&retired)?){
-                    (true,false)=>{
-                        let (mut file,id)=legacy_handle(&old,proof,true)?;
-                        let (_,actual)=read_legacy_exact(&mut file,&old,&id,proof)?;
-                        ensure!(id==physical&&actual==digest,"legacy input changed after import");
-                        crate::managed_local_security::locked_path_matches(&file,&old)?;
-                        crate::managed_local_security::rename_locked(&file,&retired)?;
-                        ensure!(crate::model::ordinary_handle_identity(&file,false)?==physical,"retired physical identity changed");
-                        drop(file);crate::model::sync_dir(dir)?;
-                    }
-                    (false,true)=>{
-                        let (mut file,id)=legacy_handle(&retired,proof,false)?;
-                        let (_,actual)=read_legacy_exact(&mut file,&retired,&id,proof)?;
-                        ensure!(id==physical&&actual==digest,"retired provenance unknown");
-                    }
-                    _=>anyhow::bail!("legacy source/archive ambiguous; HOLD"),
+        if phase==0 {
+            match (present(&old)?,present(&retired)?){
+                (true,false)=>{
+                    let (mut file,id)=legacy_handle(&old,proof,true)?;
+                    let (_,actual)=read_legacy_exact(&mut file,&old,&id,proof)?;
+                    ensure!(id==physical&&actual==digest,"legacy input changed after import");
+                    retire_legacy(&file,&old,&retired,&physical)?;
+                    drop(file);crate::model::sync_dir(dir)?;
                 }
-                ensure!(conn.execute("UPDATE processor_legacy_import SET phase=1 WHERE name=?1 AND phase=0",[&name])?==1,"legacy receipt changed");
-                phase=1;
+                (false,true)=>{
+                    let (mut file,id)=legacy_handle(&retired,proof,false)?;
+                    let (_,actual)=read_legacy_exact(&mut file,&retired,&id,proof)?;
+                    ensure!(id==physical&&actual==digest,"retired provenance unknown");
+                }
+                _=>anyhow::bail!("legacy source/archive ambiguous; HOLD"),
             }
-            ensure!(phase==1&&!present(&old)?,"legacy active name reappeared");
-            if present(&retired)?{
-                let (mut file,id)=legacy_handle(&retired,proof,true)?;
-                let (_,actual)=read_legacy_exact(&mut file,&retired,&id,proof)?;
-                ensure!(id==physical&&actual==digest&&!present(&old)?,"retired receipt differs");
-                crate::managed_local_security::locked_path_matches(&file,&retired)?;
-                crate::managed_local_security::delete_locked(&file)?;drop(file);
-                ensure!(!present(&retired)?,"legacy exact cleanup unconfirmed");
-                crate::model::sync_dir(dir)?;
-            }
-            ensure!(!present(&old)?&&!present(&retired)?,"legacy cleanup names changed");
-            ensure!(conn.execute("UPDATE processor_legacy_import SET phase=2 WHERE name=?1 AND phase=1",[&name])?==1,"legacy receipt changed");
+            ensure!(conn.execute("UPDATE processor_legacy_import SET phase=1 WHERE name=?1 AND phase=0",[&name])?==1,"legacy receipt changed");
+            phase=1;
         }
-        #[cfg(not(windows))]{let _=(&proof,&mut phase);anyhow::bail!("legacy retirement identity-safe publication unqualified on this platform; retain evidence");}
+        ensure!(phase==1&&!present(&old)?,"legacy active name reappeared");
+        if present(&retired)?{
+            let (mut file,id)=legacy_handle(&retired,proof,true)?;
+            let (_,actual)=read_legacy_exact(&mut file,&retired,&id,proof)?;
+            ensure!(id==physical&&actual==digest&&!present(&old)?,"retired receipt differs");
+            delete_legacy(&file,&retired,&physical)?;drop(file);
+            ensure!(!present(&retired)?,"legacy exact cleanup unconfirmed");
+            crate::model::sync_dir(dir)?;
+        }
+        ensure!(!present(&old)?&&!present(&retired)?,"legacy cleanup names changed");
+        ensure!(conn.execute("UPDATE processor_legacy_import SET phase=2 WHERE name=?1 AND phase=1",[&name])?==1,"legacy receipt changed");
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! live backend qualification, runtime status inspection, verified cold readback,
 //! and explicit disablement (R2-3).
 
+use crate::remote_store::OpenDirectStore;
 use crate::direct::Direct;
 use crate::direct_s3_processor_route::{
     disable_workspace_route, inspect_workspace_route_status, DirectS3RouteConfig,

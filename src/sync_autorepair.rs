@@ -1198,6 +1198,12 @@ pub fn classify_error(error: &anyhow::Error) -> ErrorKind {
                 },
             };
         }
+        if let Some(store) = cause.downcast_ref::<opendal::Error>() {
+            if store.kind() == opendal::ErrorKind::RateLimited {
+                return ErrorKind::RateLimitOrService;
+            }
+            has_timeout_or_net |= store.is_temporary();
+        }
         if let Some(req) = cause.downcast_ref::<reqwest::Error>() {
             if req.is_timeout() || req.is_connect() || req.is_request() || req.is_body() {
                 has_timeout_or_net = true;
@@ -1962,6 +1968,12 @@ mod tests {
         assert_eq!(classify_error(&anyhow::anyhow!("HTTP 401 unauthorized")), ErrorKind::AuthExpired);
         assert_eq!(classify_error(&anyhow::anyhow!("resyncRequired: delta token expired")), ErrorKind::StaleRemoteCursor);
         assert_eq!(classify_error(&anyhow::anyhow!("HTTP 429 too many requests")), ErrorKind::RateLimitOrService);
+        let store = |kind| opendal::Error::new(kind, "synthetic reply");
+        assert_eq!(classify_error(&anyhow::Error::new(store(opendal::ErrorKind::RateLimited).set_temporary()).context("stat")), ErrorKind::RateLimitOrService);
+        // The library's own retries mark the last error persistent.
+        assert_eq!(classify_error(&store(opendal::ErrorKind::RateLimited).set_persistent().into()), ErrorKind::RateLimitOrService);
+        assert_eq!(classify_error(&store(opendal::ErrorKind::Unexpected).set_temporary().into()), ErrorKind::NetworkOrTransport);
+        assert_eq!(classify_error(&store(opendal::ErrorKind::Unexpected).into()), ErrorKind::HoldUserAction);
         assert_eq!(classify_error(&anyhow::anyhow!("connection reset by peer")), ErrorKind::NetworkOrTransport);
         assert_eq!(classify_error(&anyhow::anyhow!("database is locked")), ErrorKind::IndexBusyOrDiskStaging);
         assert_eq!(classify_error(&anyhow::anyhow!("part-send failed HTTP 409")), ErrorKind::MultipartOrUploadContention);

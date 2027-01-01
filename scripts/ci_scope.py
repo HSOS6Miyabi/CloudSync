@@ -15,28 +15,33 @@ DOCS = re.compile(r"docs/|[^/]+\.md$|(?!sdk/vendor/).*/[^/]+\.md$|LICENSE$")
 # Rust patterns name files, not crates, so that code can move between crates.
 # Inputs of windows/CMakeLists.txt and of the native tests.
 DESKTOP = re.compile(
-    r"(windows|native|tests/fixtures)/|tests/[^/]+\.(cpp|h)$|tests/windows-|Cargo\.toml$"
+    r"(windows|native|tests/fixtures)/|tests/[^/]+\.(cpp|h)$|tests/windows-"
     r"|\.github/actions/configure-desktop/")
 # Build flags, assembly and the code that differs by CPU in every build.
 ARM64 = re.compile(
     r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|sdk/vendor/"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
-LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.)[^/]*rs$")
+LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
 MACOS = re.compile(r"(.*/)?build\.rs$|\.cargo/|sdk/vendor/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
+VERSION = re.compile(r"^[-+]version *= ", re.M)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")
 SOURCES = (".rs", ".c", ".h", ".cpp")
 
 
-def select(files, hunks, full):
-    """Return the job outputs. `files` is None when the change is unknown."""
+def select(files, hunks, full, moved=()):
+    """Return the job outputs. `files` is None when the change is unknown.
+
+    `moved` names files without a change of their own. The platforms that always
+    run and compile-check cover them, so they add no other platform.
+    """
     everything = full or files is None
     files = files or []
 
     def touched(paths, code=None):
         return everything or any(
             paths.match(name) or (code and name.endswith(SOURCES) and code.search(hunks(name)))
-            for name in files)
+            for name in files if name not in moved)
 
     code = everything or any(not DOCS.match(name) for name in files)
     systems = ["ubuntu-latest", "windows-latest"] if code else []
@@ -53,7 +58,9 @@ def select(files, hunks, full):
         "full": full,
         "code": code,
         "core": core,
-        "desktop": not full and touched(DESKTOP),
+        # CMake names its inputs, so a move counts. It also reads the version.
+        "desktop": not full and (everything or any(DESKTOP.match(name) for name in files)
+                                 or "Cargo.toml" in files and bool(VERSION.search(hunks("Cargo.toml")))),
         "large_file": touched(LARGE_FILE),
     }
 
@@ -63,15 +70,31 @@ def git(*args):
         ["git", *args], check=True, capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
 
 
+def changes(base):
+    """Return the changed names, those that only moved, and the origin of each rename."""
+    files, moved, origin = [], set(), {}
+    fields = iter(git("diff", "--name-status", "-M", "-l5000", "-z", base, "HEAD").split("\0")[:-1])
+    for status in fields:
+        name = next(fields)
+        files.append(name)
+        if status[0] in "RC":
+            moved.add(name)
+            origin[next_name := next(fields)] = name
+            files.append(next_name)
+            if status[1:] == "100":
+                moved.add(next_name)
+    return files, moved, origin
+
+
 def tested_base(repo, branch):
-    """Newest pushed commit whose run was not cancelled before the platform jobs.
+    """Newest commit whose run was not cancelled before the platform jobs.
 
     Comparing with the previous push would lose the changes of a cancelled run.
     """
     def api(path):
         return json.loads(subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True).stdout)
 
-    runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch={branch}&event=push&status=completed&per_page=30")
+    runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch={branch}&status=completed&per_page=30")
     for run in runs["workflow_runs"]:
         if str(run["id"]) == os.environ.get("GITHUB_RUN_ID") or run["conclusion"] not in ("success", "failure"):
             continue
@@ -86,16 +109,22 @@ def tested_base(repo, branch):
 def main():
     event = os.environ["GITHUB_EVENT_NAME"]
     # A signed release calls this workflow from a push, so the event is not enough.
-    full = os.environ.get("SIGN_RELEASE") == "true" or event not in ("push", "pull_request")
-    files, base = None, None
+    pushed = event in ("push", "pull_request") or os.environ.get("TIER") == "push"
+    full = os.environ.get("SIGN_RELEASE") == "true" or not pushed
+    files, base, moved, origin = None, None, set(), {}
     if not full:
         if event == "pull_request":
             base = git("merge-base", os.environ["PR_BASE"], "HEAD").strip()
         else:
             base = tested_base(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF_NAME"])
         if base:
-            files = git("diff", "--name-only", "--no-renames", base, "HEAD").splitlines()
-    result = select(files, lambda name: git("diff", "-U12", base, "HEAD", "--", name), full)
+            files, moved, origin = changes(base)
+
+    def hunks(name):
+        paths = [name] + ([origin[name]] if name in origin else [])
+        return git("diff", "-U12", "-M", base, "HEAD", "--", *paths)
+
+    result = select(files, hunks, full, moved)
     print(f"compared with {base or 'nothing'}: {len(files or [])} files, {json.dumps(result)}", file=sys.stderr)
     for name, value in result.items():
         print(f"{name}={json.dumps(value)}")

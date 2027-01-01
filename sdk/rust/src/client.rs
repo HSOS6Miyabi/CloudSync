@@ -2157,21 +2157,37 @@ impl HeldInput for crate::transform::PrivateStage {
 }
 
 enum UploadSource<'a>{GuardedHeldStage(&'a dyn HeldInput),PreparedStream(crate::transform::PreparedStreamingUpload,&'a dyn HeldInput),QualifiedHeldStage(&'a dyn HeldInput,&'a str,&'a str),Memory(Vec<u8>),GeneratedMemory(Vec<u8>,&'a dyn Fn()->Result<()>),SeedOnly(Vec<u8>)}
-// Prepared encrypted/compressed wire stream: one consuming replay, bounded
-// backpressure, and prove EOF before yielding its final declared wire chunk.
-fn prepared_wire_body_stream(reader:Box<dyn std::io::Read+Send>,length:u64,observe:impl FnMut(&[u8],u64)->std::io::Result<()>+Send+'static)->impl futures_util::Stream<Item=std::io::Result<bytes::Bytes>>+Send+'static{
-    futures_util::stream::try_unfold((reader,0u64,observe),move |(mut reader,pos,mut observe)|async move{
+// Prepared encrypted/compressed wire: one consuming replay. The calling job
+// reads and encodes one chunk at a time while it drives the request, so the
+// I/O reactor never runs the codec. EOF is proven before the last declared
+// chunk is offered.
+type PreparedWireProducer=futures_util::future::LocalBoxFuture<'static,()>;
+fn prepared_wire_body(mut reader:Box<dyn std::io::Read+Send>,length:u64,observe:impl FnMut(&[u8],u64)->std::io::Result<()>+Send+'static)
+    ->(impl futures_util::Stream<Item=std::io::Result<bytes::Bytes>>+Send+'static,PreparedWireProducer){
+    let (send,receive)=tokio::sync::mpsc::channel::<std::io::Result<bytes::Bytes>>(1);
+    let produce=cloudsync_transfer_io::task(move||{
+        let mut pos=0u64;
+        while pos<length{
+            let want=(length-pos).min(1024*1024) as usize;
+            let chunk=(||{
+                let mut buf=vec![0u8;want];reader.read_exact(&mut buf)?;
+                if pos+want as u64==length&&reader.read(&mut [0u8;1])?!=0{return Err(std::io::Error::other("WPS prepared wire exceeds declared length"));}
+                Ok(bytes::Bytes::from(buf))
+            })();
+            let failed=chunk.is_err();
+            // A closed channel means the request already ended.
+            if cloudsync_transfer_io::wait(send.send(chunk)).is_err()||failed{return}
+            pos+=want as u64;
+        }
+    });
+    let body=futures_util::stream::try_unfold((receive,0u64,observe),move|(mut receive,pos,mut observe)|async move{
         if pos==length{return Ok(None)}
-        let want=(length-pos).min(1024*1024) as usize;
-        let (reader,buf)=tokio::task::spawn_blocking(move||{
-            let mut buf=vec![0u8;want];reader.read_exact(&mut buf)?;
-            if pos+want as u64==length{let mut extra=[0u8;1];if reader.read(&mut extra)?!=0{return Err(std::io::Error::other("WPS prepared wire exceeds declared length"));}}
-            Ok::<_,std::io::Error>((reader,buf))
-        }).await.map_err(std::io::Error::other)??;
-        let end=pos+buf.len() as u64;
-        observe(&buf,end)?;
-        Ok(Some((bytes::Bytes::from(buf),(reader,end,observe))))
-    })
+        let chunk=receive.recv().await.ok_or_else(||std::io::Error::other("WPS prepared wire ended early"))??;
+        let end=pos+chunk.len() as u64;
+        observe(&chunk,end)?;
+        Ok(Some((chunk,(receive,end,observe))))
+    });
+    (body,produce)
 }
 #[cfg(test)]
 #[test]
@@ -2180,21 +2196,23 @@ fn prepared_wire_body_checks_eof_before_last_chunk_is_offered() -> Result<()> {
     let run=|input:Vec<u8>,declared:u64|->Result<(usize,bool)>{
         let observed=std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let evidence=observed.clone();
-        let stream=prepared_wire_body_stream(Box::new(std::io::Cursor::new(input)),declared,move|bytes,_|{
+        let (stream,produce)=prepared_wire_body(Box::new(std::io::Cursor::new(input)),declared,move|bytes,_|{
             evidence.fetch_add(bytes.len(),std::sync::atomic::Ordering::SeqCst);Ok(())
         });
-        let failed=cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,async move{
+        let consume=async move{
             futures_util::pin_mut!(stream);
             while let Some(chunk)=stream.next().await{if chunk.is_err(){return true;}}
             false
-        });
+        };
+        let (failed,())=cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,futures_util::future::join(consume,produce));
         Ok((observed.load(std::sync::atomic::Ordering::SeqCst),failed))
     };
     assert_eq!(run(vec![1,2,3],3)?,(3,false));
     assert_eq!(run(vec![1,2,3,4],3)?,(0,true));
     assert_eq!(run(vec![1,2],3)?,(0,true));
     Ok(())
-}// Compare the independent transmitted stream with the held preflight identity.
+}
+// Compare the independent transmitted stream with the held preflight identity.
 // SHA-1 / SHA-256 belong to the WPS ticket, never to this local proof.
 struct UploadBodyProof{bytes:u64,hash:blake3::Hasher,failed:bool}
 impl UploadBodyProof{
@@ -6219,8 +6237,12 @@ impl WpsClient {
             let mut record=proof.lock().map_err(|_|std::io::Error::other("WPS body proof unavailable"))?;
             record.bytes=end;record.hash.update(bytes);events.advance(0,end);Ok(())
         };
+        let mut produce=None;
         let body=match source {
-            UploadSource::PreparedStream(prepared,_)=>reqwest::Body::wrap_stream(prepared_wire_body_stream(prepared.start()?,expected_size,observe)),
+            UploadSource::PreparedStream(prepared,_)=>{
+                let (body,producer)=prepared_wire_body(prepared.start()?,expected_size,observe);
+                produce=Some(producer);reqwest::Body::wrap_stream(body)
+            }
             UploadSource::Memory(bytes)|UploadSource::GeneratedMemory(bytes,_)|UploadSource::SeedOnly(bytes)=>reqwest::Body::wrap_stream(cloudsync_transfer_io::file::Source::bytes(bytes).stream(expected_size,observe)),
             UploadSource::QualifiedHeldStage(..)|UploadSource::GuardedHeldStage(..)=>reqwest::Body::wrap_stream(payload::Source::Held(qualified_reader.context("WPS held reader unavailable")?,direct_file.take().context("WPS direct held file unavailable")?).stream(expected_size,observe)),
         };
@@ -6235,7 +6257,14 @@ impl WpsClient {
             request=request.header(CONTENT_TYPE,ordinary_content_type.as_deref().unwrap_or("application/octet-stream"))
                 .header(reqwest::header::CONTENT_LENGTH,expected_size).body(body);
         }
-        let result=cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,meter.observe(async move { request.send().await },|done|{
+        let result=cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,meter.observe(async move {
+            use futures_util::future::{select,Either};
+            let send=std::pin::pin!(request.send());
+            let Some(produce)=produce else{return send.await};
+            // A refusal may arrive before the whole body was produced. A codec
+            // or source error reaches the request through its body.
+            match select(send,produce).await{Either::Left((reply,_))=>reply,Either::Right(((),send))=>send.await}
+        },|done|{
             if let Some(cb)=progress { cb(done,expected_size); }
         })).map(cloudsync_transfer_io::http::Response::from);
         let response = if self.seed_only_provider_signed_storage{result.map_err(seed_only_dynamic_transport_error)?}

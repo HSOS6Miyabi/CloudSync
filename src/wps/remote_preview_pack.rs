@@ -36,8 +36,7 @@ use wps365_sdk::transform::RcloneCrypt;
 use wps365_sdk::{WpsClient, WpsFile};
 
 use super::append_only_heads::{
-    self, HeadBody, HeadReadObservation, HeadScope, HeadSnapshot, HeldObject, Namespace, ObjectRef,
-    ObservedHead, ReadBudget, ReadLimits,
+    self, HeadBody, HeadScope, Namespace, ObjectRef,
 };
 use super::controlled_path_policy::{
     self, MoveMode, UploadFaultMode,
@@ -839,7 +838,9 @@ struct ColdObservedTip {
     generation: u64,
     head_digest: String,
     head_file_id: i64,
-    pack_ref: ObjectRef,
+    /// Every pack named by an authenticated head, by pack ID. A manifest keeps
+    /// entries of earlier generations, whose packs only earlier heads name.
+    packs: BTreeMap<String, ObjectRef>,
     manifest_ref: ObjectRef,
     head_receipts: Vec<StrictRawRangeReceiptV2>,
 }
@@ -935,7 +936,14 @@ fn observe_heads_metadata_only_two_rounds(
     }
 
     ensure!(rounds[0] == rounds[1], "WPS preview head census drifted between round 1 and round 2; HOLD");
-    let heads = &rounds[0];
+    select_tip(&rounds[0], all_head_receipts)
+}
+
+/// Resolve one complete, authenticated head census to its single tip.
+fn select_tip(
+    heads: &BTreeMap<String, (i64, HeadBody)>,
+    all_head_receipts: Vec<StrictRawRangeReceiptV2>,
+) -> Result<ColdHeadCensus> {
     if heads.is_empty() {
         return Ok(ColdHeadCensus::Empty);
     }
@@ -971,12 +979,7 @@ fn observe_heads_metadata_only_two_rounds(
 
     let tip_digest = tips[0].clone();
     let (head_file_id, tip_body) = &heads[&tip_digest];
-    let pack_ref = tip_body
-        .objects()
-        .iter()
-        .find(|o| o.name.starts_with("pack-") && o.name.ends_with(".pack"))
-        .cloned()
-        .context("committed preview head missing immutable pack reference")?;
+    let packs = preview_packs_by_id(heads.values().map(|(_, body)| body));
     let manifest_ref = tip_body
         .objects()
         .iter()
@@ -988,101 +991,19 @@ fn observe_heads_metadata_only_two_rounds(
         generation: tip_body.generation(),
         head_digest: tip_digest,
         head_file_id: *head_file_id,
-        pack_ref,
+        packs,
         manifest_ref,
         head_receipts: all_head_receipts,
     }))
 }
 
-/// Full payload-verifying two-round `append_only_heads::inspect_heads` executed
-/// on Instance A right after publishing to prove exact wire integrity with the
-/// existing `append_only_heads` proof engine.
-fn verify_published_heads_full_two_rounds(
-    owner: &FreshCodecReadOnlyOwnerV2,
-    login: &LoginInfo,
-    scope: &HeadScope,
-    head_mac_key: &[u8; 32],
-) -> Result<HeadReadObservation> {
-    let mut budget = ReadBudget::new(ReadLimits {
-        max_object_bytes: 32 * 1024 * 1024,
-        max_total_bytes: 128 * 1024 * 1024,
-        max_reads: 256,
-        max_duration: Duration::from_secs(120),
-    })?;
-    let build_round = |budget: &mut ReadBudget| -> Result<HeadSnapshot> {
-        let round = budget.begin_snapshot()?;
-        let (_, _, head_files) = owner.observe_directory_children_v2(scope.group, scope.head_folder)?;
-        let (_, _, obj_files) = owner.observe_directory_children_v2(scope.group, scope.object_folder)?;
-        let obj_by_id: BTreeMap<i64, &WpsFile> = obj_files
-            .iter()
-            .filter(|f| !f.deleted && f.ftype == "file")
-            .map(|f| (f.id, f))
-            .collect();
-        let mut observed_heads = Vec::new();
-        let mut unknown = false;
-        for hf in head_files.iter().filter(|f| !f.deleted) {
-            if hf.ftype != "file" || !hf.fname.starts_with("head-") || !hf.fname.ends_with(".json") {
-                unknown = true;
-                break;
-            }
-            let (head_bytes, _) =
-                fetch_head_json_strict_206(owner, scope.group, scope.head_folder, hf, Duration::from_secs(60))?;
-            let (head_b3, parsed_body) =
-                verify_sealed_head_mac(head_mac_key, scope, &hf.fname, &head_bytes)?;
-            let head_ref = ObjectRef {
-                group: scope.group,
-                parent: scope.head_folder,
-                id: hf.id,
-                version: hf.fver,
-                name: hf.fname.clone(),
-                bytes: hf.fsize as u64,
-                blake3: head_b3,
-                sha1: hf.fsha.to_ascii_lowercase(),
-            };
-            let mut held_payloads = Vec::new();
-            for oref in parsed_body.objects() {
-                let wfile = obj_by_id
-                    .get(&oref.id)
-                    .context("published payload missing in object_folder")?;
-                let (obj_bytes, _, _) = read_full_small_object_strict_206(
-                    owner,
-                    login,
-                    scope.group,
-                    scope.object_folder,
-                    wfile,
-                    Some(&oref.blake3),
-                    Duration::from_secs(60),
-                )?;
-                let held = HeldObject::qualify(
-                    scope,
-                    budget,
-                    &round,
-                    oref.clone(),
-                    Cursor::new(obj_bytes),
-                )?;
-                held_payloads.push(held);
-            }
-            let obs = ObservedHead::qualify(
-                scope,
-                head_mac_key,
-                budget,
-                &round,
-                head_ref,
-                Cursor::new(head_bytes),
-                held_payloads,
-            )?;
-            observed_heads.push(obs);
-        }
-        Ok(HeadSnapshot {
-            complete: true,
-            unknown_entries: unknown,
-            heads: observed_heads,
-            round,
-        })
-    };
-    let s1 = build_round(&mut budget)?;
-    let s2 = build_round(&mut budget)?;
-    append_only_heads::inspect_heads(scope, head_mac_key, &mut budget, None, s1, s2)
+/// Pack names carry the content ID, so an entry resolves to its own pack.
+fn preview_packs_by_id<'a>(heads: impl Iterator<Item = &'a HeadBody>) -> BTreeMap<String, ObjectRef> {
+    heads
+        .flat_map(|body| body.objects())
+        .filter(|o| o.name == format!("pack-{}.pack", o.blake3))
+        .map(|o| (o.blake3.clone(), o.clone()))
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1415,26 +1336,37 @@ pub fn publish_preview_pack_to_wps(
         .find(|f| !f.deleted && f.fname == head_name)
         .context("uploaded preview head missing in head_folder")?;
 
-    let post_obs = verify_published_heads_full_two_rounds(
+    // Read back exactly what this publication wrote. Earlier objects were read
+    // back when they were published; the census below still checks that each is
+    // listed with its authenticated ID, version, length and SHA-1.
+    for (file, blake3) in [(remote_pack, &pack_ref.blake3), (remote_manifest, &manifest_ref.blake3)] {
+        read_full_small_object_strict_206(
+            &owner,
+            &login,
+            group_id,
+            object_folder_id,
+            file,
+            Some(blake3),
+            Duration::from_secs(60),
+        )?;
+    }
+    match observe_heads_metadata_only_two_rounds(
         &owner,
-        &login,
         &head_scope,
         codec.head_mac_key(),
-    )?;
-    match post_obs {
-        HeadReadObservation::ConcurrentTipsHold { digests } => {
+        Duration::from_secs(60),
+    )? {
+        ColdHeadCensus::MultiHeadHold { tips, .. } => {
             return Ok(PreviewPublishReport::HoldMultiHeadConflict {
-                tips: digests,
+                tips,
                 atomic_provider_cas: false,
             });
         }
-        HeadReadObservation::SingleTipReadCandidate { digest, generation } => {
-            ensure!(
-                digest == head_digest && generation == new_gen,
-                "post-publish two-round head verification did not match published tip"
-            );
-        }
-        HeadReadObservation::EmptyObserved => bail!("published head observed empty after upload"),
+        ColdHeadCensus::SingleTip(tip) => ensure!(
+            tip.head_digest == head_digest && tip.generation == new_gen,
+            "post-publish two-round head verification did not match published tip"
+        ),
+        ColdHeadCensus::Empty => bail!("published head observed empty after upload"),
     }
 
     if let Some(parent) = catalog_out.parent() {
@@ -1514,10 +1446,11 @@ pub fn inject_competing_preview_head(
         codec.head_mac_key(),
         Duration::from_secs(60),
     )?;
-    let ColdHeadCensus::SingleTip(tip) = census else {
+    let ColdHeadCensus::SingleTip(mut tip) = census else {
         bail!("competing head injection expects an initial SingleTip state");
     };
     ensure!(tip.generation == 1, "competing genesis fork expects generation 1 tip");
+    let (_, pack_ref) = tip.packs.pop_first().context("generation 1 head names no pack")?;
 
     let mut op_nonce = [0u8; 16];
     getrandom::fill(&mut op_nonce).map_err(|_| anyhow!("OS CSPRNG unavailable"))?;
@@ -1527,7 +1460,7 @@ pub fn inject_competing_preview_head(
         &op_hex,
         1,
         None,
-        vec![tip.pack_ref, tip.manifest_ref],
+        vec![pack_ref, tip.manifest_ref],
     )?;
     let head_name = competing_body.proposed_name();
     let sealed = append_only_heads::seal_proposal(codec.head_mac_key(), competing_body)?;
@@ -1926,6 +1859,10 @@ pub fn read_preview_on_instance_b(
         .get(&entry.pack_id)
         .cloned()
         .context("pack info missing in opened manifest")?;
+    let pack_ref = tip
+        .packs
+        .get(&entry.pack_id)
+        .context("no authenticated preview head names the entry's pack")?;
 
     let grant_ttl = if fault == PreviewReadFaultCheck::ExpiredGrant {
         Duration::from_millis(1)
@@ -1937,7 +1874,7 @@ pub fn read_preview_on_instance_b(
     } else {
         manifest_discovery_storage
     };
-    let pack_storage = owner.resolve_approved_storage_v2(group_id, tip.pack_ref.id, grant_ttl)?;
+    let pack_storage = owner.resolve_approved_storage_v2(group_id, pack_ref.id, grant_ttl)?;
     if fault == PreviewReadFaultCheck::ExpiredGrant {
         cloudsync_transfer_io::sleep(Duration::from_millis(10));
     }
@@ -1948,11 +1885,11 @@ pub fn read_preview_on_instance_b(
         is_company_account: login.is_company_account,
         group: group_id,
         parent: catalog.object_folder_id,
-        file: tip.pack_ref.id,
-        version: tip.pack_ref.version,
-        name: tip.pack_ref.name.clone(),
-        stored_bytes: tip.pack_ref.bytes,
-        stored_sha1: tip.pack_ref.sha1.clone(),
+        file: pack_ref.id,
+        version: pack_ref.version,
+        name: pack_ref.name.clone(),
+        stored_bytes: pack_ref.bytes,
+        stored_sha1: pack_ref.sha1.clone(),
     };
     if fault == PreviewReadFaultCheck::WrongFileId {
         pack_expected_obj.file = pack_expected_obj.file.saturating_add(999_999);
@@ -1984,7 +1921,7 @@ pub fn read_preview_on_instance_b(
         manifest: manifest_expected_obj,
         pack: pack_expected_obj,
         manifest_full_blake3: tip.manifest_ref.blake3.clone(),
-        pack_full_blake3: tip.pack_ref.blake3.clone(),
+        pack_full_blake3: pack_ref.blake3.clone(),
     };
 
     let profile = ProfileBinding {
@@ -2070,7 +2007,32 @@ struct CachedTipContext {
     sealed_manifest: Vec<u8>,
     manifest: Manifest,
     manifest_storage: Arc<ApprovedRawStorageV2>,
-    pack_storage: Arc<ApprovedRawStorageV2>,
+    /// Filled on demand: a pack is approved when an entry in it is first read.
+    pack_storages: BTreeMap<String, Arc<ApprovedRawStorageV2>>,
+}
+
+impl CachedTipContext {
+    fn pack_storage(
+        cache: &Mutex<Option<Self>>,
+        owner: &FreshCodecReadOnlyOwnerV2,
+        tip: &ColdObservedTip,
+        pack: &ObjectRef,
+    ) -> Result<Arc<ApprovedRawStorageV2>> {
+        if let Some(known) = cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|c| c.pack_storages.get(&pack.blake3))
+            .filter(|s| s.is_live())
+        {
+            return Ok(Arc::clone(known));
+        }
+        let fresh = Arc::new(owner.resolve_approved_storage_v2(pack.group, pack.id, Duration::from_secs(60))?);
+        if let Some(c) = cache.lock().unwrap().as_mut().filter(|c| c.tip.head_digest == tip.head_digest) {
+            c.pack_storages.insert(pack.blake3.clone(), Arc::clone(&fresh));
+        }
+        Ok(fresh)
+    }
 }
 
 /// Serve Instance B's profile-bound loopback `/v1/snapshot` and `/v1/thumbnail`
@@ -2124,7 +2086,6 @@ pub fn serve_instance_b_explorer_loopback(
             Vec<u8>,
             Manifest,
             Arc<ApprovedRawStorageV2>,
-            Arc<ApprovedRawStorageV2>,
         ),
     >> {
         {
@@ -2132,7 +2093,6 @@ pub fn serve_instance_b_explorer_loopback(
             if let Some(c) = guard.as_ref() {
                 if Instant::now() < c.expires_at
                     && c.manifest_storage.is_live()
-                    && c.pack_storage.is_live()
                 {
                     return Ok(Some((
                         c.login.clone(),
@@ -2140,7 +2100,6 @@ pub fn serve_instance_b_explorer_loopback(
                         c.sealed_manifest.clone(),
                         c.manifest.clone(),
                         Arc::clone(&c.manifest_storage),
-                        Arc::clone(&c.pack_storage),
                     )));
                 }
             }
@@ -2158,11 +2117,6 @@ pub fn serve_instance_b_explorer_loopback(
         let m_store = Arc::new(owner.resolve_approved_storage_v2(
             group_id,
             tip.manifest_ref.id,
-            Duration::from_secs(60),
-        )?);
-        let p_store = Arc::new(owner.resolve_approved_storage_v2(
-            group_id,
-            tip.pack_ref.id,
             Duration::from_secs(60),
         )?);
         let m_obj = ExpectedRawObjectV2 {
@@ -2204,7 +2158,7 @@ pub fn serve_instance_b_explorer_loopback(
             sealed_manifest: sealed_bytes.clone(),
             manifest: opened.clone(),
             manifest_storage: Arc::clone(&m_store),
-            pack_storage: Arc::clone(&p_store),
+            pack_storages: BTreeMap::new(),
         });
         Ok(Some((
             login,
@@ -2212,7 +2166,6 @@ pub fn serve_instance_b_explorer_loopback(
             sealed_bytes,
             opened,
             m_store,
-            p_store,
         )))
     };
 
@@ -2318,7 +2271,6 @@ fn handle_loopback_client(
             ColdObservedTip,
             Vec<u8>,
             Manifest,
-            Arc<ApprovedRawStorageV2>,
             Arc<ApprovedRawStorageV2>,
         )>,
     >,
@@ -2475,7 +2427,7 @@ fn handle_loopback_client(
             return Ok(());
         }
 
-        let Ok(Some((login, tip, sealed_manifest, opened_manifest, m_store, p_store))) =
+        let Ok(Some((login, tip, sealed_manifest, opened_manifest, m_store))) =
             refresh_tip(tip_cache)
         else {
             append_audit_line(
@@ -2499,7 +2451,13 @@ fn handle_loopback_client(
             write_http_reply(&mut stream, 503, "text/plain", None, b"HOLD")?;
             return Ok(());
         };
-        let Some(pack_info) = opened_manifest.packs.get(&entry.pack_id).cloned() else {
+        let (Some(pack_info), Some(pack_ref)) =
+            (opened_manifest.packs.get(&entry.pack_id).cloned(), tip.packs.get(&entry.pack_id))
+        else {
+            write_http_reply(&mut stream, 503, "text/plain", None, b"HOLD")?;
+            return Ok(());
+        };
+        let Ok(p_store) = CachedTipContext::pack_storage(tip_cache, owner, &tip, pack_ref) else {
             write_http_reply(&mut stream, 503, "text/plain", None, b"HOLD")?;
             return Ok(());
         };
@@ -2544,14 +2502,14 @@ fn handle_loopback_client(
                 is_company_account: login.is_company_account,
                 group: catalog.group_id,
                 parent: catalog.object_folder_id,
-                file: tip.pack_ref.id,
-                version: tip.pack_ref.version,
-                name: tip.pack_ref.name.clone(),
-                stored_bytes: tip.pack_ref.bytes,
-                stored_sha1: tip.pack_ref.sha1.clone(),
+                file: pack_ref.id,
+                version: pack_ref.version,
+                name: pack_ref.name.clone(),
+                stored_bytes: pack_ref.bytes,
+                stored_sha1: pack_ref.sha1.clone(),
             },
             manifest_full_blake3: tip.manifest_ref.blake3.clone(),
-            pack_full_blake3: tip.pack_ref.blake3.clone(),
+            pack_full_blake3: pack_ref.blake3.clone(),
         };
         let profile = ProfileBinding {
             profile: profile_name.to_owned(),
@@ -3304,6 +3262,70 @@ mod tests {
             verify_sealed_head_mac(codec.head_mac_key(), &scope_other_folder, &name, &sealed)
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// A manifest keeps entries of every earlier generation, so the census must
+    /// resolve packs named only by earlier heads, however long the history is.
+    #[test]
+    fn the_tip_resolves_packs_of_every_earlier_generation() -> Result<()> {
+        let scope = HeadScope {
+            namespace: Namespace::Preview,
+            binding: "22".repeat(32),
+            group: 100,
+            root: 150,
+            head_folder: 200,
+            object_folder: 300,
+        };
+        let object = |id: i64, name: String, blake3: String| ObjectRef {
+            group: 100,
+            parent: 300,
+            id,
+            version: 1,
+            name,
+            bytes: 10,
+            blake3,
+            sha1: "0".repeat(40),
+        };
+        let pack_id = |generation: u64| blake3_hex(format!("pack {generation}").as_bytes());
+        let head = |generation: u64, operation: u64, parent: Option<String>| -> Result<(String, (i64, HeadBody))> {
+            let id = 1000 + operation as i64 * 2;
+            let pack = pack_id(generation);
+            let manifest = blake3_hex(format!("manifest {generation}").as_bytes());
+            let body = HeadBody::proposal(
+                scope.clone(),
+                &format!("{operation:032x}"),
+                generation,
+                parent,
+                vec![
+                    object(id, format!("pack-{pack}.pack"), pack),
+                    object(id + 1, format!("manifest-g{generation}-{}.manifest", &manifest[..24]), manifest),
+                ],
+            )?;
+            Ok((blake3_hex(body.proposed_name().as_bytes()), (operation as i64, body)))
+        };
+        let mut heads = BTreeMap::new();
+        let mut parent = None;
+        for generation in 1..=300 {
+            let (digest, value) = head(generation, generation, parent.take())?;
+            parent = Some(digest.clone());
+            heads.insert(digest, value);
+        }
+        let ColdHeadCensus::SingleTip(tip) = select_tip(&heads, Vec::new())? else {
+            bail!("one chain has one tip");
+        };
+        assert_eq!((tip.generation, tip.packs.len()), (300, 300));
+        assert_eq!(tip.packs[&pack_id(1)].id, 1002);
+        assert_eq!(tip.packs[&pack_id(300)].id, 1600);
+
+        // A second head on the same parent is held, and a gap is an error.
+        let (digest, value) = head(300, 301, heads[&tip.head_digest].1.parent_head().map(str::to_owned))?;
+        heads.insert(digest.clone(), value);
+        assert!(matches!(select_tip(&heads, Vec::new())?, ColdHeadCensus::MultiHeadHold { tips, .. } if tips.len() == 2));
+        heads.remove(&digest);
+        let genesis = heads.iter().find(|(_, (_, body))| body.generation() == 1).unwrap().0.clone();
+        heads.remove(&genesis);
+        assert!(select_tip(&heads, Vec::new()).is_err());
         Ok(())
     }
 }

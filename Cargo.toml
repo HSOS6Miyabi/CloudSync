@@ -5,10 +5,31 @@ edition = "2021"
 license-file = "LICENSE"
 
 [workspace]
-members = ["sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
+members = ["crates/base", "sdk/rust", "sdk/transfer-io", "sdk/protocol-digest", "sdk/workspace-state"]
 exclude = ["sdk/vendor/md-5"]
-default-members = ["."]
+# The engine crates. A plain cargo build or test at the root covers all of them.
+default-members = [".", "crates/base"]
 resolver = "2"
+
+# One version and feature set per dependency that several engine crates use, so
+# that testing one crate reuses the dependencies built for the others.
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = { version = "1.8", features = ["rayon"] }
+cloudsync-base = { path = "crates/base" }
+cloudsync-transfer-io = { path = "sdk/transfer-io" }
+hex = "0.4"
+libc = "0.2"
+protocol-digest = { path = "sdk/protocol-digest" }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+wps365-sdk = { path = "sdk/rust" }
 
 [patch.crates-io]
 # The same cached BMI1 dispatch for protocol adapters pulled in transitively.
@@ -24,15 +45,15 @@ owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
 [dependencies]
 xml-rs = "=0.8.29"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
-anyhow = "1"
+anyhow.workspace = true
 aes256ctr_poly1305aes = "=0.2.1"
 getrandom = "0.4"
 zeroize = "1"
 ring = "0.17"
 scrypt = "0.12"
 axum = { version = "0.8", features = ["ws", "http2"] }
-base64 = "0.22"
-blake3 = { version = "1.8", features = ["rayon"] }
+base64.workspace = true
+blake3.workspace = true
 crc32fast = "1.5"
 memchr = "2.8"
 rayon = "1.10"
@@ -48,26 +69,27 @@ bytes = "1"
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 suppaftp = { version = "=10.0.2", features = ["native-tls", "tokio-async-native-tls"] }
 rustic_core = "=0.13.0"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls.workspace = true
 notify = "8"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2", "stream", "multipart"] }
-rusqlite = { version = "0.32", features = ["bundled", "functions"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-protocol-digest = { path = "sdk/protocol-digest" }
-hex = "0.4"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+protocol-digest.workspace = true
+hex.workspace = true
 subtle = "2"
-tempfile = "3"
-tokio = { version = "1", features = ["full"] }
+tempfile.workspace = true
+tokio.workspace = true
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io", "io-util", "rt"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
-uuid = { version = "1", features = ["v4"] }
+uuid.workspace = true
 walkdir = "2"
 zstd = "0.13"
-wps365-sdk = { path = "sdk/rust" }
-cloudsync-transfer-io = { path = "sdk/transfer-io" }
+wps365-sdk.workspace = true
+cloudsync-base.workspace = true
+cloudsync-transfer-io.workspace = true
 cloudsync-workspace-state = { path = "sdk/workspace-state" }
 s3s = "0.17"
 reqsign-core = "3.3.4"
@@ -77,10 +99,10 @@ async-trait = "0.1.92"
 time = { version = "0.3", features = ["parsing"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_Globalization", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_System_SystemServices", "Win32_Globalization", "Win32_UI_Shell"] }
 openssh-sftp-client = { version = "=0.15.12", default-features = false }
 
 [build-dependencies]

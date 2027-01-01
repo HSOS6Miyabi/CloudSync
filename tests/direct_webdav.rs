@@ -1,3 +1,4 @@
+use cloudsync::remote_store::OpenStore;
 use cloudsync::{direct::Direct, remote_store::Config, server::Server};
 use std::{collections::BTreeMap, fs, sync::mpsc};
 

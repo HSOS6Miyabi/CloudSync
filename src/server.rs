@@ -3560,7 +3560,7 @@ fn recovered_native_publish_receipt_retains_unqualified_candidate_and_original()
         let original=server.upload_path(&m.id)?;let candidate=server.upload_publish_path(&m.id)?;
         let description=server.upload_info(&m.id)?;let info=description.read()?;
         let original_id=file_key(&original,&fs::symlink_metadata(&original)?);
-        let retained_alias=server.w.work.join("owned-retained-candidate-fixture");
+        let retained_alias=server.w.work.join(format!("publish-{}",digest(b"owned retained candidate fixture")));
         {
             let _upload=server.upload_lock(&m.id)?.write().unwrap();let db=server.db.lock().unwrap();
             let stage=server.prepare_independent_upload_publish(&u)?;

@@ -1,3 +1,4 @@
+use crate::remote_store::OpenStore;
 use super::*;
 use super::backup_binding::{Binding as BackupBinding, Decision as BackupDecision, Ledger as BackupLedger, VerifiedRepository as BackupVerified};
 fn freeze_backup_scope(config:&Config)->Result<Option<(Config,String)>>{

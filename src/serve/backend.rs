@@ -310,6 +310,7 @@ pub(super) fn transfer(s: &Store, a: &str, b: &str, moving: bool) -> Result<()> 
 
 #[cfg(test)]
 mod tests {
+    use crate::remote_store::OpenStore;
     use super::*;
     use super::super::preprocess::Preprocessor;
     use std::{collections::BTreeMap, fs, path::Path};

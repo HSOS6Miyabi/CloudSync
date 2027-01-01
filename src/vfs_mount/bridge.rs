@@ -8,6 +8,7 @@
 //! and provider waits yield to other operations. A single-session provider
 //! must also yield while awaiting its turn.
 
+use crate::remote_store::OpenStore;
 use crate::remote_store::{Config, Stat, Store};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use axum::body::Body;

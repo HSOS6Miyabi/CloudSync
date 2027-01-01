@@ -1,3 +1,4 @@
+use cloudsync::remote_store::OpenStore;
 use axum::{
     extract::Request,
     http::StatusCode,

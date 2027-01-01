@@ -11,6 +11,7 @@
 //!   strict `206 Partial Content` + `Content-Range`, concurrency race barrier, and
 //!   true zero-byte TCP socket drop before/after commit.
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::{bail, ensure, Context, Result};
 use cloudsync::direct_s3_namespace_cas::{
     blake3_hex, canonicalize_logical_path, is_strong_etag, LogicalHeadDomain,

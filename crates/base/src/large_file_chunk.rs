@@ -49,7 +49,7 @@ impl Limits {
     }
     // Windows-portable wire leaves. Unsupported POSIX-only names remain
     // explicit HOLD rather than being lossy-normalized or mapped to devices.
-    pub(crate) fn leaf(self, name: &str) -> Result<()> {
+    pub fn leaf(self, name: &str) -> Result<()> {
         ensure!(
             (1..=4096).contains(&self.max_name_bytes)
                 && !name.is_empty()
@@ -115,7 +115,7 @@ impl WireHashes {
     fn any(&self) -> bool {
         self.md5.is_some() || self.sha1.is_some() || self.sha256.is_some()
     }
-    pub(crate) fn matches(&self, actual: &Self) -> bool {
+    pub fn matches(&self, actual: &Self) -> bool {
         [
             (&self.md5, &actual.md5),
             (&self.sha1, &actual.sha1),
@@ -133,18 +133,18 @@ impl WireHashes {
 /// (BLAKE3) is always verified separately. Select before the first byte, since
 /// late requests would otherwise require reopening a possibly changed source.
 #[derive(Default)]
-pub(crate) struct WireHashers {
+pub struct WireHashers {
     md5: Option<Md5>,
     sha1: Option<Sha1>,
     sha256: Option<Sha256>,
 }
 
 impl WireHashers {
-    pub(crate) fn declared(hashes: &WireHashes) -> Self {
+    pub fn declared(hashes: &WireHashes) -> Self {
         Self::select(hashes.md5.is_some(), hashes.sha1.is_some(), hashes.sha256.is_some())
     }
 
-    pub(crate) fn select(md5: bool, sha1: bool, sha256: bool) -> Self {
+    pub fn select(md5: bool, sha1: bool, sha256: bool) -> Self {
         Self {
             md5: md5.then(Md5::new),
             sha1: sha1.then(Sha1::new),
@@ -152,13 +152,13 @@ impl WireHashers {
         }
     }
 
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
+    pub fn update(&mut self, bytes: &[u8]) {
         if let Some(h) = &mut self.md5 { h.update(bytes); }
         if let Some(h) = &mut self.sha1 { h.update(bytes); }
         if let Some(h) = &mut self.sha256 { h.update(bytes); }
     }
 
-    pub(crate) fn finish(self) -> WireHashes {
+    pub fn finish(self) -> WireHashes {
         WireHashes {
             md5: self.md5.map(|h| ::hex::encode(h.finalize())),
             sha1: self.sha1.map(|h| ::hex::encode(h.finalize())),
@@ -432,7 +432,7 @@ impl Plan {
     /// Requalify an already prepared plan under the current caller's limits.
     /// A plain object is not a chunk, so its single part need not fit the
     /// chunk-part cap; the logical object cap still applies.
-    pub(crate) fn validate_under(&self, l: Limits) -> Result<()> {
+    pub fn validate_under(&self, l: Limits) -> Result<()> {
         ensure!(
             l.max_part_bytes > 0
                 && l.max_part_bytes <= i64::MAX as u64
@@ -507,7 +507,7 @@ impl Plan {
         &self.hashes
     }
     /// A marker declaration is not an independent trusted digest.
-    pub(crate) fn declared_blake3(&self) -> Option<[u8; 32]> {
+    pub fn declared_blake3(&self) -> Option<[u8; 32]> {
         self.declared_blake3
     }
     /// Map a previously qualified logical wire range to exact component ranges.
@@ -579,7 +579,7 @@ impl Plan {
     /// Private verification only. Always require the pinned BLAKE3 in addition
     /// to every advertised digest.
     #[cfg(any(windows, test))]
-    pub(crate) fn verify_into<R: Read, W: Write, F: FnMut(&str) -> Result<R>>(
+    pub fn verify_into<R: Read, W: Write, F: FnMut(&str) -> Result<R>>(
         &self,
         open: F,
         sink: &mut W,

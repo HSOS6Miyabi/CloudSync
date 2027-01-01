@@ -1165,7 +1165,10 @@ pub fn read_controlled_file(
             "WPS controlled wire header changed during replay");
         // Independent physical readback of the same final inode; no copy.
         stage.sync_all()?;
-        receipt.verify_logical_from_start(&scope,&ctrl.policy,projected_path,&current_stamp,&mut stage.reader())?;
+        // The stage is overlapped and not shared: its own port produces a
+        // fresh reader at offset zero, so no handle reopen or seek is needed.
+        let mut readback=stage.reader();
+        receipt.verify_logical_from_start(&scope,&ctrl.policy,projected_path,&current_stamp,&mut readback)?;
         requalify_controlled_path(&ctrl,&owner,&scope,projected_path,&current_stamp)?;
         ensure!(query_pending_revision(&conn,projected_path,ctrl.group,None,None,None)?.is_none(),
             "WPS controlled read now has an unconfirmed upload; final publication held");

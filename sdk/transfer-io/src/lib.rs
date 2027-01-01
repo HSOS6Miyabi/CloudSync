@@ -10,7 +10,7 @@ pub mod owned_final_stage;
 pub mod http;
 pub mod source;
 use bytes::Bytes;
-pub use coop::{batch, in_task, sleep, task, wait, wait_on, with_heartbeat};
+pub use coop::{batch, in_task, sleep, task, wait, wait_on, with_heartbeat, Pull, Push};
 #[cfg(not(all(windows, any(target_arch = "aarch64", feature = "windows-fibers"))))]
 use corosensei as coroutine;
 use futures_util::{stream, Stream};

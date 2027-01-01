@@ -451,7 +451,8 @@ mod tests{
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let observer=Observer::start(&w.root,move||{let _=tx.try_send(());}).unwrap();
         let _=observer.take(false);
-        while rx.try_recv().is_ok(){}
+        // macOS may still report the setup above after the watch has started.
+        while rx.recv_timeout(Duration::from_millis(500)).is_ok(){}
 
         // Writes inside .cloudsync-work must not wake the watcher even under
         // Windows canonical \\?\ paths.
@@ -519,7 +520,8 @@ mod tests{
             assert_ne!(next[listed].hash,crate::model::digest(b"outside content"));
             fs::remove_file(root.join(link)).unwrap();
             assert_eq!(observe(&next),w.scan(&before,true).unwrap(),"{link} removed");
-            let inside=root.join("inside");
+            // Links are judged by their text, so spell the root as the workspace does.
+            let inside=w.root.join("inside");
             // The target may be missing: projection never dereferences it.
             make_link(&inside,&root.join(link));
             let retargeted=observe(&next);

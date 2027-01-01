@@ -8,6 +8,7 @@
 //! are weakened, no real Google API requests are made, and every subprocess
 //! runs with isolated temp `LOCALAPPDATA` / `APPDATA` directories.
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::Result;
 use cloudsync::{
     google_drive::{test_connection, Drive},

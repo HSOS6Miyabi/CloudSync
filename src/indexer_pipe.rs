@@ -278,7 +278,9 @@ mod legacy {
     }
 
     fn qualify(handle: HANDLE, write: bool) -> Result<u32> {
-        ensure!(!crate::windows_pipe::is_overlapped(handle, write)?,
+        // SAFETY: both callers hold the handle open during this call.
+        let endpoint = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+        ensure!(!crate::windows_pipe::is_overlapped(endpoint, write)?,
             "PIPE=1 expects synchronous child stdio");
         let mut pid = 0;
         // SAFETY: both handles are owned for this handshake.

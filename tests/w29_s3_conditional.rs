@@ -9,6 +9,7 @@
 //!    and chunk #2 412, between remote discovery and pull download, and before post-read stat),
 //!    proving zero overwrite and complete preservation of BOTH local and remote originals.
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::{ensure, Context, Result};
 use axum::{
     body::Body,

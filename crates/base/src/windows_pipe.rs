@@ -2,13 +2,13 @@
 //! Inherited stdio can be synchronous. Duplicating a handle cannot change its
 //! mode, and a synchronous handle must never be registered for overlapped I/O.
 use anyhow::{ensure, Result};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows_sys::{
     Wdk::Storage::FileSystem::{
         FileAccessInformation, FileModeInformation, NtQueryInformationFile,
         FILE_SYNCHRONOUS_IO_ALERT, FILE_SYNCHRONOUS_IO_NONALERT,
     },
     Win32::{
-        Foundation::HANDLE,
         Storage::FileSystem::{GetFileType, FILE_READ_DATA, FILE_TYPE_PIPE, FILE_WRITE_DATA},
         System::{
             Pipes::{GetNamedPipeInfo, PIPE_SERVER_END, PIPE_TYPE_MESSAGE},
@@ -17,10 +17,11 @@ use windows_sys::{
     },
 };
 
-/// The caller owns this handle, with no issued reads or writes. Both file
+/// The caller holds this handle open, with no issued reads or writes. Both file
 /// object metadata queries return a single ULONG. Never infer the mode from
 /// a command-line option or from the endpoint's name.
-pub(crate) fn is_overlapped(handle: HANDLE, write: bool) -> Result<bool> {
+pub fn is_overlapped(handle: BorrowedHandle<'_>, write: bool) -> Result<bool> {
+    let handle = handle.as_raw_handle();
     let mut flags = 0;
     // SAFETY: both APIs inspect the supplied handle without taking ownership.
     let valid = unsafe {

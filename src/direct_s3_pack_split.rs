@@ -28,6 +28,7 @@ use crate::immutable_pack::{
     self, Domain, Entry, Format, GroupMode, Manifest, PackBuilder, PackInfo, Placement, RecordCodec,
 };
 use crate::model::valid_path;
+use crate::pack_maintenance::{self, PackUse};
 use crate::repository_key_codec::pack_binding;
 use anyhow::{bail, ensure, Context, Result};
 use axum::http::{self, header};
@@ -92,9 +93,12 @@ fn write_json_atomic_once<T: Serialize>(path: &Path, value: &T) -> Result<String
     }
     let bytes = serde_json::to_vec_pretty(value)?;
     let digest = hash_bytes(&bytes);
-    let mut f = OpenOptions::new().write(true).create_new(true).open(path)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
+    // A kill must never leave a partial journal file under its final name:
+    // nothing could then prove what the interrupted publication had done.
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().context("journal parent")?)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(digest)
 }
 
@@ -1581,6 +1585,22 @@ pub enum PackReopenStatus {
     },
 }
 
+/// Authenticated manifest of the current remote head.
+pub(crate) struct CurrentPacks {
+    pub head: Head,
+    pub manifest: Manifest,
+    pub pack_etags: BTreeMap<String, String>,
+}
+
+pub(crate) enum InterruptedPack {
+    None,
+    /// The head request was never sent.
+    NeverCommitted,
+    /// Committed, or lost to another head. Either way this is now current.
+    Superseded(Box<CurrentPacks>),
+    Unproven(PackReopenStatus),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColdRecordReadReceipt {
     /// Verified by the record decoder before exposing plaintext.
@@ -1696,6 +1716,20 @@ impl<'a,'w,'s> P6Mutation<'a,'w,'s>{
     }
     #[cfg(windows)]
     fn finish_v2(self)->Result<(DispatchArmedV2<'a,'w,'s>,P6V2RetainedReceipts)>{self.v2.context("v2 P6 mutation mode absent")?.finish()}
+}
+
+/// The head holds 64 KiB. Merging starts early enough that one batch of new
+/// packs, reserved at the longest ETag, still fits its local baseline.
+const RELIEF_START_BYTES: u64 = 44 * 1024;
+const RELIEF_STOP_BYTES: u64 = 34 * 1024;
+const RELIEF_ROUNDS: usize = 8;
+
+struct GenerationChange {
+    stages: Vec<immutable_pack::MemoryPack>,
+    entries: Vec<Entry>,
+    /// Unchanged records that only move into one of `stages`.
+    moved: Vec<Entry>,
+    held_singleton_paths: Vec<String>,
 }
 
 pub struct DirectS3DataPackSession {
@@ -2131,8 +2165,66 @@ impl DirectS3DataPackSession {
         &self,
         codec: &impl RecordCodec,
     ) -> Result<PackBaselineRecord> {
-        ensure!(!self.v2_only,"v2 Pack legacy settlement refused");
+        self.settle_confirmed(self.reopen_inspect_and_confirm(codec)?)
+    }
+
+    /// Ends an interrupted publication once the remote head proves its outcome.
+    /// Nothing is uploaded again. `before_clear` must make the adopted state
+    /// durable; it runs while the journal still guards against a second crash.
+    /// An error of the remote read or an unproven outcome keeps the journal.
+    pub(crate) fn resolve_interrupted(
+        &self,
+        codec: &impl RecordCodec,
+        before_clear: impl FnOnce(&CurrentPacks) -> Result<()>,
+    ) -> Result<InterruptedPack> {
+        ensure!(!self.v2_only, "v2 Pack legacy settlement refused");
         let status = self.reopen_inspect_and_confirm(codec)?;
+        let (intent, _) = match &status {
+            PackReopenStatus::CleanIdle { .. } => return Ok(InterruptedPack::None),
+            _ => read_json_bounded::<PackJournalIntent>(&self.active_intent_path(), S3_PREVIEW_MANIFEST_MAX)?,
+        };
+        match &status {
+            PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending {
+                confirmed_head, pack_etags, ..
+            } => {
+                let current = CurrentPacks {
+                    manifest: self.observe_manifest_readonly(&confirmed_head.manifest, codec)?,
+                    head: confirmed_head.clone(),
+                    pack_etags: pack_etags.clone(),
+                };
+                before_clear(&current)?;
+                self.settle_confirmed(status)?;
+                Ok(InterruptedPack::Superseded(Box::new(current)))
+            }
+            // The head left the predecessor this publication was bound to, so
+            // its conditional PUT can no longer be applied, late or repeated.
+            PackReopenStatus::HeldMultiHeadConflict { remote_head_generation, .. }
+                if *remote_head_generation >= intent.next_generation =>
+            {
+                let (head, wire) = self
+                    .observe_remote_head_readonly()?
+                    .context("remote Data pack head disappeared during recovery")?;
+                let current = CurrentPacks {
+                    manifest: self.observe_manifest_readonly(&head.manifest, codec)?,
+                    head,
+                    pack_etags: wire.pack_etags,
+                };
+                before_clear(&current)?;
+                self.clear_active_journal_after_verified_baseline()?;
+                Ok(InterruptedPack::Superseded(Box::new(current)))
+            }
+            // The marker is durable before the head request. Without it the
+            // request never existed; uploaded packs are only unused objects.
+            _ if !self.active_head_dispatched_path().exists() => {
+                self.clear_active_journal_after_verified_baseline()?;
+                Ok(InterruptedPack::NeverCommitted)
+            }
+            _ => Ok(InterruptedPack::Unproven(status)),
+        }
+    }
+
+    fn settle_confirmed(&self, status: PackReopenStatus) -> Result<PackBaselineRecord> {
+        ensure!(!self.v2_only,"v2 Pack legacy settlement refused");
         let PackReopenStatus::ConfirmedRemoteHeadCommittedBaselinePending {
             proposal_id,
             confirmed_head,
@@ -2337,10 +2429,129 @@ impl DirectS3DataPackSession {
             });
         }
 
-        let (op, runtime) = self.s3_parts()?;
-        let observed_prior = self.observe_remote_head_readonly()?;
+        let mut observed_prior = self.observe_remote_head_readonly()?;
         #[cfg(windows)]
         if self.active.is_some()||mutation.is_v2(){ensure!(observed_prior.is_none(),"active fresh Pack publication observed an existing head; HOLD without successor");}
+        for _ in 0..RELIEF_ROUNDS {
+            let Some(prior) = observed_prior.take_if(|(h, _)| h.pointer_bytes >= RELIEF_START_BYTES) else { break };
+            match self.relieve_capacity(&prior, pack_target_bytes, codec, fault, source_fence) {
+                Ok(Some(PackPublishOutcome::Committed(_))) => {
+                    observed_prior = self.observe_remote_head_readonly()?;
+                }
+                Ok(Some(held)) => return Ok(held),
+                // Nothing can shrink: go on, the exact limit is checked below.
+                Ok(None) => {
+                    observed_prior = Some(prior);
+                    break;
+                }
+                // Files must still upload while there is room, unless the
+                // relief itself is the publication that was interrupted.
+                Err(e) => {
+                    if self.active_intent_path().exists() {
+                        return Err(e);
+                    }
+                    if let Some(check)=source_fence{check()?;}
+                    eprintln!("Direct S3 pack merge postponed: {e:#}");
+                    observed_prior = Some(prior);
+                    break;
+                }
+            }
+        }
+        self.commit_generation(observed_prior, GenerationChange {
+            stages: qualified_stages, entries: qualified_entries, moved: Vec::new(), held_singleton_paths,
+        }, codec, fault, mutation, committed_entries, source_fence)
+    }
+
+    /// Merges small packs of one directory, so that fewer packs stay listed in
+    /// the size-limited head. Copies stored bytes and deletes nothing.
+    fn relieve_capacity(
+        &self,
+        prior: &(Head, RemoteDataPackHeadWire),
+        pack_target_bytes: usize,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+        source_fence: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<Option<PackPublishOutcome>> {
+        let (head, wire) = prior;
+        if let Some(check)=source_fence{check()?;}
+        let manifest = self.observe_manifest_readonly(&head.manifest, codec)?;
+        let mut packs: BTreeMap<String, PackUse<immutable_pack::PackClass>> = manifest.packs.iter()
+            .map(|(id, p)| (id.clone(), PackUse { group: p.class.clone(), payload: p.payload_len, live: 0 }))
+            .collect();
+        for e in manifest.entries.values() {
+            packs.get_mut(&e.pack_id).context("missing record pack")?.live += e.stored_len;
+        }
+        if wire.pack_etags.is_empty(){return Ok(None);}
+        let per_pack = head.pointer_bytes / wire.pack_etags.len() as u64 + 1;
+        let plan = pack_maintenance::plan_relief(&packs,
+            (head.pointer_bytes - RELIEF_STOP_BYTES).div_ceil(per_pack) as usize,
+            pack_maintenance::Limits { target: pack_target_bytes as u64, max_bytes: 32 * 1024 * 1024, max_groups: 8 });
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        let (mut stages, mut moved) = (Vec::new(), Vec::new());
+        for ids in plan.into_values() {
+            let mut records = Vec::new();
+            for id in &ids {
+                let mut live: Vec<&Entry> = manifest.entries.values().filter(|e| &e.pack_id == id).collect();
+                live.sort_by_key(|e| e.offset);
+                records.append(&mut self.read_stored_records(&manifest.packs[id],
+                    wire.pack_etags.get(id).context("listed pack has no ETag")?, &live)?);
+            }
+            let (mut s, mut e) = PackBuilder::build_owned_data_parts(pack_target_bytes, records, codec)?;
+            stages.append(&mut s);
+            moved.append(&mut e);
+        }
+        Ok(Some(self.commit_generation(Some(prior.clone()), GenerationChange {
+            stages, entries: Vec::new(), moved, held_singleton_paths: Vec::new(),
+        }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence)?))
+    }
+
+    /// Stored records of one pack, in offset order, with one range per run.
+    fn read_stored_records(
+        &self,
+        pack: &PackInfo,
+        etag: &str,
+        live: &[&Entry],
+    ) -> Result<Vec<immutable_pack::Encoded>> {
+        let (op, runtime) = self.s3_parts()?;
+        let key = self.build_scope(None)?.pack_key(&pack.id)?;
+        let mut out = Vec::with_capacity(live.len());
+        let mut rest = live;
+        while let Some(first) = rest.first() {
+            let (mut n, mut end) = (0, first.offset);
+            while let Some(e) = rest.get(n).filter(|e| {
+                e.offset == end && (n == 0 || e.offset + e.stored_len - first.offset <= 8 * 1024 * 1024)
+            }) {
+                (n, end) = (n + 1, end + e.stored_len);
+            }
+            let (bytes, _) = s3_conditional_get_range_206_once(op, runtime, &key, etag, first.offset,
+                end - first.offset, pack.len, None, None)
+                .map_err(|e| anyhow::anyhow!("read pack for merge failed: {e}"))?;
+            for e in &rest[..n] {
+                let at = (e.offset - first.offset) as usize;
+                out.push(immutable_pack::Encoded::from_stored(e, bytes[at..at + e.stored_len as usize].to_vec())?);
+            }
+            rest = &rest[n..];
+        }
+        Ok(out)
+    }
+
+    /// Publishes one generation: immutable packs, sealed manifest, head CAS.
+    fn commit_generation(
+        &self,
+        observed_prior: Option<(Head, RemoteDataPackHeadWire)>,
+        change: GenerationChange,
+        codec: &impl RecordCodec,
+        fault: PackFaultBoundary,
+        mutation: &mut P6Mutation<'_, '_, '_>,
+        committed_entries: &mut BTreeMap<String, Entry>,
+        source_fence: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<PackPublishOutcome> {
+        let GenerationChange {
+            stages: qualified_stages, entries: qualified_entries, moved, held_singleton_paths,
+        } = change;
+        let (op, runtime) = self.s3_parts()?;
         let (prior_head, prior_manifest, mut all_pack_etags) = match &observed_prior {
             None => (
                 None,
@@ -2371,8 +2582,27 @@ impl DirectS3DataPackSession {
             }
         };
 
-        ensure!(qualified_entries.iter().all(|e|e.identity.domain==Domain::Data),"Direct S3 data-only membership");
-        let manifest=immutable_pack::plan_manifest_transition(&prior_manifest,qualified_stages.iter().map(|p|p.info()),qualified_entries.iter().map(immutable_pack::PackManifestEdit::Put))?;
+        ensure!(qualified_entries.iter().chain(moved.iter()).all(|e|e.identity.domain==Domain::Data),
+            "Direct S3 data-only membership");
+        // Relocation may change only pack ID/offset, never the logical revision,
+        // encoded placement or authenticated stored bytes. Keep the upstream
+        // capacity-relief invariant on top of the shared transition planner.
+        for e in &moved {
+            let (old,_) = immutable_pack::select_manifest_member(&prior_manifest,&e.identity.logical_id,Domain::Data)?;
+            ensure!(old.identity==e.identity&&old.placement==e.placement
+                &&old.stored_len==e.stored_len&&old.stored_digest==e.stored_digest,
+                "a pack merge must keep the exact stored record");
+        }
+        let mut manifest=immutable_pack::plan_manifest_transition(&prior_manifest,
+            qualified_stages.iter().map(|p|p.info()),
+            qualified_entries.iter().map(immutable_pack::PackManifestEdit::Put)
+                .chain(moved.iter().map(immutable_pack::PackManifestEdit::Relocate)))?;
+        // Compact only this generation's manifest/head metadata. Prior sealed
+        // manifests keep their immutable objects; no physical object is deleted.
+        let listed:BTreeSet<String>=manifest.entries.values().map(|e|e.pack_id.clone()).collect();
+        manifest.packs.retain(|id,_|listed.contains(id));
+        all_pack_etags.retain(|id,_|listed.contains(id));
+        immutable_pack::validate_manifest(&manifest)?;
         let sealed_manifest = codec.seal_manifest(&manifest)?;
         ensure!(
             !sealed_manifest.is_empty() && sealed_manifest.len() as u64 <= S3_PREVIEW_MANIFEST_MAX,
@@ -2612,7 +2842,12 @@ impl DirectS3DataPackSession {
         // plan. Revalidate its independent original B3 immediately before the
         // authenticated head CAS. A changed source retains the durable intent
         // and already-created immutable objects, never publishes the head.
-        if let Some(check)=source_fence{check()?;}
+        if let Some(Err(e))=source_fence.map(|check|check()){
+            // This process knows that it sent no head request. A marker left
+            // here would read as an unknown commit and stop all later uploads.
+            if !mutation.is_v2(){fs::remove_file(self.active_head_dispatched_path())?;}
+            return Err(e);
+        }
         let head_etag = match s3_conditional_put_owned_once(
             op,
             runtime,
@@ -3211,6 +3446,33 @@ impl DirectS3SplitV4Session {
         })
     }
 
+    /// Ends an interrupted publication once its outcome is proven, without any
+    /// upload. Returns the state when it is not proven and the journal stays.
+    pub(crate) fn resolve_interrupted(&self) -> Result<Option<SplitReopenStatus>> {
+        ensure!(!self.v2_only,"v2 Split legacy settlement refused");
+        let status = self.reopen_split_inspect()?;
+        let proven = match &status {
+            SplitReopenStatus::CleanIdle { .. } => return Ok(None),
+            SplitReopenStatus::ConfirmedRemoteCommittedBaselinePending { .. } => {
+                self.settle_confirmed_split_baseline_readonly()?;
+                return Ok(None);
+            }
+            // The head moved on, so the conditional PUT can no longer apply.
+            SplitReopenStatus::HeldMultiHeadOrUncommitted { .. } => true,
+            // The parts receipt is durable before the envelope and the head.
+            _ => !self.active_parts_receipt_path().exists(),
+        };
+        if !proven {
+            return Ok(Some(status));
+        }
+        for p in [self.active_head_receipt_path(), self.active_parts_receipt_path(), self.active_intent_path()] {
+            if p.exists() {
+                fs::remove_file(&p)?;
+            }
+        }
+        Ok(None)
+    }
+
     pub fn settle_confirmed_split_baseline_readonly(&self) -> Result<()> {
         ensure!(!self.v2_only,"v2 Split legacy settlement refused");
         let st = self.reopen_split_inspect()?;
@@ -3615,7 +3877,12 @@ impl DirectS3SplitV4Session {
         mutation.verify_for_put()?;
         // Revalidate the actual original content/owner immediately before
         // the only visibility boundary. No blind replay on a failure.
-        if let Some(check)=source_fence{check()?;}
+        if let Some(Err(e))=source_fence.map(|check|check()){
+            // No head request was sent. Without the parts receipt a reopen can
+            // prove that, instead of holding all later uploads.
+            if !mutation.is_v2(){fs::remove_file(self.active_parts_receipt_path())?;}
+            return Err(e);
+        }
         let head_etag = match s3_conditional_put_owned_once(
             op,
             runtime,

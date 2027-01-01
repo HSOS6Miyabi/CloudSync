@@ -144,9 +144,48 @@ pub(super) fn remove_owned_stage(w:&Workspace,path:&Path,owner:&StageOwner)->Res
     owner.verify(&file)?;crate::managed_local_security::locked_path_matches(&file,path)?;w.verify()?;
     crate::managed_local_security::delete_locked(&file)?;drop(file);Ok(())
 }
-#[cfg(not(windows))]
+/// POSIX removes names, not handles. Resolve the name in the held work folder
+/// only, and remove it only while it still names the exact owned file.
+#[cfg(unix)]
+pub(super) fn remove_owned_stage(w:&Workspace,path:&Path,owner:&StageOwner)->Result<()>{
+    use std::{ffi::CString,io::Error,os::{fd::{AsRawFd,FromRawFd},unix::{ffi::OsStrExt,fs::OpenOptionsExt}}};
+    w.verify()?;ensure!(path.parent()==Some(w.work.as_path()),"upload stage outside workspace");
+    let name=CString::new(path.file_name().context("upload stage name")?.as_bytes())?;
+    let dir=std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW).open(&w.work)?;
+    let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_NONBLOCK|libc::O_CLOEXEC)};
+    if fd<0{return Err(Error::last_os_error().into())}
+    let file=unsafe{File::from_raw_fd(fd)};
+    owner.verify(&file)?;w.verify()?;
+    let mut now:libc::stat=unsafe{std::mem::zeroed()};
+    if unsafe{libc::fstatat(dir.as_raw_fd(),name.as_ptr(),&mut now,libc::AT_SYMLINK_NOFOLLOW)}!=0{return Err(Error::last_os_error().into())}
+    ensure!(format!("{}:{}",now.st_dev as u64,now.st_ino as u64)==owner.physical,"upload stage name changed; retain");
+    if unsafe{libc::unlinkat(dir.as_raw_fd(),name.as_ptr(),0)}!=0{return Err(Error::last_os_error().into())}
+    dir.sync_all()?;Ok(())
+}
+#[cfg(not(any(unix,windows)))]
 pub(super) fn remove_owned_stage(_w:&Workspace,_path:&Path,_owner:&StageOwner)->Result<()>{
-    // An ordinary pathname unlink after a generation check is not atomic.
-    // Preserve evidence pending platform-qualified handle cleanup.
     anyhow::bail!("safe stage cleanup unavailable on this platform")
+}
+#[cfg(all(test,unix))]
+#[test]
+fn owned_stage_removal_refuses_every_other_object()->Result<()>{
+    use std::fs;
+    let t=tempfile::tempdir()?;let root=t.path().join("root");fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&t.path().join("state"))?;
+    let stage=w.work.join("upload-owned");fs::write(&stage,b"body")?;
+    let owner=StageOwner::from_handle(&File::open(&stage)?)?;
+    // Same bytes in another file, a symbolic link to the owned file, a second name of it.
+    let kept=w.work.join("kept");fs::rename(&stage,&kept)?;
+    fs::write(&stage,b"body")?;
+    assert!(remove_owned_stage(&w,&stage,&owner).is_err());assert_eq!(fs::read(&stage)?,b"body");
+    fs::remove_file(&stage)?;std::os::unix::fs::symlink(&kept,&stage)?;
+    assert!(remove_owned_stage(&w,&stage,&owner).is_err());assert!(fs::symlink_metadata(&stage)?.is_symlink());
+    fs::remove_file(&stage)?;fs::hard_link(&kept,&stage)?;
+    assert!(remove_owned_stage(&w,&stage,&owner).is_err());assert!(stage.exists()&&kept.exists());
+    fs::remove_file(&kept)?;
+    let outside=root.join("outside");fs::hard_link(&stage,&outside)?;fs::remove_file(&stage)?;
+    assert!(remove_owned_stage(&w,&outside,&owner).is_err());assert_eq!(fs::read(&outside)?,b"body");
+    fs::rename(&outside,&stage)?;
+    remove_owned_stage(&w,&stage,&owner)?;assert!(!stage.exists());
+    Ok(())
 }

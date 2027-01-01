@@ -2,7 +2,7 @@
 //! Parsing an identity says nothing about its current baseline. This does not
 //! mutate the filesystem; native callers additionally recheck its exact file
 //! identity and CF clean/current status immediately before presentation.
-use crate::{model::Entry,restic::Reference};
+use crate::{model::Entry,repository_reference::Reference};
 pub(crate) fn native_current(rel:&str,id_path:&str,id:&Entry,base:&Entry,size:u64)->bool{
     rel==id_path&&base.kind=="file"&&id.valid()&&base.valid()&&id.same(base)&&id.size==size
         &&id.revision>0&&id.revision==base.revision&&!id.object_id.is_empty()&&id.object_id==base.object_id

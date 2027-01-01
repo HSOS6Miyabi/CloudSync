@@ -1,8 +1,12 @@
+import os
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "scripts"))
+import ci_scope
 from ci_scope import select
 
 BOTH = ["ubuntu-latest", "windows-latest"]
@@ -38,9 +42,11 @@ class Scope(unittest.TestCase):
         self.assertEqual(pick("docs/a.md", "src/links.rs")["core"], BOTH)
 
     def test_desktop_inputs(self):
-        for name in ("windows/main.cpp", "native/shell.cpp", "tests/shell_activation.cpp", "Cargo.toml"):
+        for name in ("windows/main.cpp", "native/shell.cpp", "tests/shell_activation.cpp"):
             self.assertTrue(pick(name)["desktop"], name)
         self.assertFalse(pick("src/links.rs")["desktop"])
+        self.assertTrue(pick("Cargo.toml", diff='-version = "0.1.4"\n+version = "0.1.5"')["desktop"])
+        self.assertFalse(pick("Cargo.toml", diff='+members = ["crates/base"]')["desktop"])
 
     def test_core_parts_by_system(self):
         legs = select(["src/links.rs"], lambda name: "", False)["core"]
@@ -50,6 +56,7 @@ class Scope(unittest.TestCase):
 
     def test_large_file_code(self):
         self.assertTrue(pick("src/large_file_chunk_local.rs")["large_file"])
+        self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):
@@ -66,6 +73,37 @@ class Scope(unittest.TestCase):
     def test_macos_by_changed_lines(self):
         self.assertIn("macos-latest", pick("src/moves.rs", diff=' #[cfg(target_os = "macos")]')["core"])
         self.assertNotIn("macos-latest", pick("src/moves.rs")["core"])
+
+
+class Moves(unittest.TestCase):
+    """changes() and select() on a real repository."""
+
+    def scope(self, edit):
+        with tempfile.TemporaryDirectory() as root:
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=root, check=True, capture_output=True)
+            old, new = pathlib.Path(root, "src/fiber.rs"), pathlib.Path(root, "crates/io/src/fiber.rs")
+            old.parent.mkdir(parents=True)
+            old.write_text("".join(f"fn f{i}() {{}}\n" for i in range(80)) + '#[cfg(target_arch = "aarch64")]\nfn g() {}\n')
+            git("init", "-q"); git("add", "-A"); git("commit", "-qm", "a")
+            new.parent.mkdir(parents=True)
+            old.rename(new)
+            new.write_text(edit(new.read_text()))
+            git("add", "-A"); git("commit", "-qm", "b")
+            before = os.getcwd()
+            os.chdir(root)
+            try:
+                files, moved, origin = ci_scope.changes("HEAD~1")
+                self.assertEqual(origin, {"crates/io/src/fiber.rs": "src/fiber.rs"})
+                return [leg["os"] for leg in select(files, lambda name: "", False, moved)["core"]]
+            finally:
+                os.chdir(before)
+
+    def test_exact_move_adds_no_platform(self):
+        self.assertEqual(set(self.scope(lambda text: text)), set(BOTH))
+
+    def test_move_with_an_edit_is_a_change(self):
+        self.assertIn("windows-11-arm", self.scope(lambda text: text.replace("fn f3()", "fn h3()")))
 
 
 if __name__ == "__main__":

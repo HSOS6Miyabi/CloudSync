@@ -5,6 +5,7 @@
 
 #![cfg(windows)]
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,

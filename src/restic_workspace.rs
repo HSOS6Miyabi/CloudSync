@@ -1,4 +1,5 @@
 //! A Restic repository projected into a Windows Cloud Files workspace.
+use crate::remote_store::OpenStore;
 use crate::{cloud::{self,ResticCloud},exclusions::Rules,index::Index,model::{self,Workspace},observer::{Observer,Scan},remote_store::{Config,Store},restic::{self,FileVersion,Reference,Session,SharedSession},snapshot_policy::{Pending,Policy}};
 use anyhow::{ensure,Context,Result};
 use rusqlite::{params,OptionalExtension};

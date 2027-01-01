@@ -1,5 +1,6 @@
 //! Exercise the real HTTP, delta, local publication, and durable sync paths together.
 //! The fixture only speaks Graph over loopback and uses no environment credentials.
+use crate::remote_store::OpenStore;
 use super::{storage_usage, Drive, QuotaUsage, Sync as OneDriveSync};
 use crate::remote_store::Config;
 use anyhow::Result;

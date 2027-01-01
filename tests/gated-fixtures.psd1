@@ -29,6 +29,25 @@
                 'p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge'
             )
         }
+        # A third of the test time of the Windows unit tests. Linux runs all but the
+        # last one, which needs a Windows file mapping, with its other unit tests.
+        @{
+            Name = 'large-file-library'
+            Platform = 'windows'
+            Select = @('--lib')
+            Batch = $true
+            Threads = 4
+            Tests = @(
+                'client::complete_download_no_spool_tests::actual_512mib_wire_to_single_final_logical_file'
+                'client::transformed_history_single_stage_tests::actual_512mib_transformed_history_one_final_stage'
+                'direct::direct_bidirectional::tests::direct_transformed_pull_512mib_uses_only_final_private_inode'
+                'remote_store::remote_store_parts::tests::local_direct_held_source_512mib_no_input_spool'
+                'server::server_single_stage::tests::v2_move_real_512mib_same_inode_no_second_stage'
+                'server::server_v2_fresh_create_512mib_exact_quota_same_inode'
+                'transform::pair_replay_no_spool_tests::actual_512mib_compatible_crypt_gzip_replay'
+                'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
+            )
+        }
         @{
             Name = 'usn-off'
             Platform = 'any'
@@ -76,6 +95,7 @@
                 'server::ordinary_server_tagged_restore_restart_before_private_history'
                 'server::ordinary_upload_recovery_preapply_failure_retains_unchanged_old_pending_and_expiry'
                 'server::recovered_native_publish_receipt_retains_unqualified_candidate_and_original'
+                'server::server_upload_state_db_reservation_and_foreign_generation_hold'
                 'server::ordinary_server_fresh_private_history_preserves_owned_old_and_collision'
                 'server::ordinary_server_fresh_tombstone_preserves_owned_history_and_collision'
                 'server::ordinary_pending_history_metadata_collision_prevents_acknowledgement'

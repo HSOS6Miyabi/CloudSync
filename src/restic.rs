@@ -1,5 +1,8 @@
 //! Native encrypted, deduplicated Restic repository operations.
+use crate::remote_store::OpenStore;
 use crate::{exclusions::Rules,model::{self,Workspace},remote_store::{Config,Store},snapshot_policy::{Pending,Policy}};
+use crate::repository_reference::valid_repository_path;
+pub use crate::repository_reference::{FileVersion,Reference};
 use anyhow::{ensure,Context,Result};
 use rustic_core::{self as rc,BackupOptions,BytesList,CheckOptions,ConfigOptions,Credentials,FileType,Id,IndexedFullStatus,KeyOptions,LocalSource,LocalSourceFilterOptions,LocalSourceSaveOptions,OpenStatus,ReadBackend,ReadSource,ReadSourceEntry,ReadSourceOpen,Repository,RepositoryBackends,RepositoryOptions,SnapshotOptions,WriteBackend};
 use rc::repofile::{Node,SnapshotFile};
@@ -220,8 +223,6 @@ pub fn snapshots(config:&Config,password:&str)->Result<Vec<Snapshot>>{
     Ok(snaps.iter().map(snapshot).collect())
 }
 
-#[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct FileVersion{pub path:String,pub snapshot:String,pub time:String,pub hostname:String,pub kind:String,pub size:u64,pub content_id:String,#[serde(default)]pub modified:u64}
 fn content_id(node:&Node)->Result<String>{
     Ok(model::digest(&serde_json::to_vec(&(node.node_type.clone(),&node.content,&node.subtree))?))
 }
@@ -230,29 +231,7 @@ fn version(s:&SnapshotFile,p:&str,node:&Node)->Result<FileVersion>{
         kind:node.node_type.to_string(),size:node.meta.size,content_id:content_id(node)?,
         modified:node.meta.mtime.and_then(|t|u64::try_from(t.as_nanosecond()).ok()).unwrap_or(0)})
 }
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-pub struct Reference{
-    pub repository:String,pub snapshot:String,pub path:String,pub content_id:String,pub size:u64,
-}
-impl Reference{
-    pub fn validate(&self)->Result<()>{
-        ensure!(model::valid_hash(&self.repository)&&model::valid_hash(&self.snapshot)&&model::valid_hash(&self.content_id)&&valid_repository_path(&self.path),"invalid repository reference");
-        Ok(())
-    }
-    pub fn from_version(repository:&str,v:&FileVersion)->Result<Self>{
-        ensure!(v.kind=="file","not a file version");
-        let r=Self{repository:repository.into(),snapshot:v.snapshot.clone(),path:v.path.clone(),content_id:v.content_id.clone(),size:v.size};
-        r.validate()?;Ok(r)
-    }
-}
 pub type SharedSession=Arc<Mutex<Session>>;
-// Repository paths describe names in an immutable snapshot, not local
-// workspace destinations. They can contain names reserved by Windows or
-// CloudSync. Workspace projection validates the relative destination separately.
-fn valid_repository_path(p:&str)->bool{
-    !p.is_empty()&&p.len()<=8192&&!p.contains('\0')&&
-        p.split('/').all(|part|!part.is_empty()&&part!="."&&part!="..")
-}
 fn snapshot_path(p:&str)->Result<&str>{
     let p=p.strip_prefix('/').unwrap_or(p);
     ensure!(p.is_empty()||valid_repository_path(p),"invalid repository path");
@@ -1106,6 +1085,7 @@ pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,poli
 
 #[cfg(test)]
 mod tests{
+    use crate::remote_store::OpenStore;
     use super::*;
     #[cfg(windows)]
     #[test]

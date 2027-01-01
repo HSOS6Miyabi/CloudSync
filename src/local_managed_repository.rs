@@ -221,13 +221,20 @@ struct Marker{format:u32,binding:Binding,repo_id:String}
 fn opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
 fn ordinary(p:&Path,dir:bool)->Result<fs::Metadata>{let m=fs::symlink_metadata(p)?;ensure!((if dir{m.is_dir()}else{m.is_file()})&&!m.file_type().is_symlink(),"unexpected file type");#[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"reparse point");}Ok(m)}
 #[cfg(windows)]
-fn id(p:&Path)->Result<String>{
+fn id(p:&Path)->Result<String>{Ok(identity(p)?.0)}
+/// Identity of an ordinary directory, from one open instead of one per question.
+#[cfg(windows)]
+fn dir_id(p:&Path)->Result<String>{let(id,dir)=identity(p)?;ensure!(dir,"unexpected file type");Ok(id)}
+#[cfg(not(windows))]
+fn dir_id(p:&Path)->Result<String>{ordinary(p,true)?;id(p)}
+#[cfg(windows)]
+fn identity(p:&Path)->Result<(String,bool)>{
  use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION,FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT};
  let f=fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(p)?;
  let mut info:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
  if unsafe{GetFileInformationByHandle(f.as_raw_handle() as _,&mut info)}==0{return Err(std::io::Error::last_os_error().into())}
  ensure!(info.dwFileAttributes&0x400==0,"reparse point");
- Ok(format!("{:x}:{:x}:{:x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))
+ Ok((format!("{:x}:{:x}:{:x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow),info.dwFileAttributes&0x10!=0))
 }
 #[cfg(unix)]fn id(p:&Path)->Result<String>{use std::os::unix::fs::MetadataExt;let m=fs::symlink_metadata(p)?;ensure!(!m.file_type().is_symlink(),"symlink");Ok(format!("{}:{}",m.dev(),m.ino()))}
 #[cfg(not(any(unix,windows)))]fn id(_:&Path)->Result<String>{anyhow::bail!("file identity unavailable")}
@@ -304,9 +311,9 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
  }
  fn check(&self)->Result<()>{
   ensure!(self.authority.root(&self.marker.binding,&self.marker.repo_id,&self.root)&&self.authority.local_atomic(&self.root),"repository authorization or capability revoked");
-  ordinary(&self.root,true)?;ensure!(self.root.canonicalize()?==self.root&&id(&self.root)?==self.identity,"repository path or identity changed");
+  ensure!(self.root.canonicalize()?==self.root&&dir_id(&self.root)?==self.identity,"repository path or identity changed");
   let marker:Marker=serde_json::from_slice(&read_bytes(&self.root.join("repository.json"),8192)?)?;ensure!(marker==self.marker,"repository marker changed");
-  for (i,c) in CHILDREN.iter().enumerate(){let p=self.root.join(c);ordinary(&p,true)?;ensure!(id(&p)?==self.dirs[i],"repository child changed");}Ok(())
+  for (i,c) in CHILDREN.iter().enumerate(){ensure!(dir_id(&self.root.join(c))?==self.dirs[i],"repository child changed");}Ok(())
  }
  pub fn logical<'r>(&'r self,logical_id:&str,path:&str,create:bool,max_object:u64)->Result<LocalLogical<'r,'a,A>>{
   self.logical_access(logical_id,logical_id,path,path,create,max_object,false)
@@ -327,7 +334,7 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
 }
 pub struct LocalLogical<'r,'a,A:Authority>{repo:&'r LocalManagedRepository<'a,A>,logical_id:String,path:String,auth_path:String,historical:bool,max_object:u64,di:[PathBuf;3],ids:[String;3]}
 impl<A:Authority> LocalLogical<'_,'_,A>{
- fn check(&self)->Result<()>{self.repo.check()?;ensure!((if self.historical{self.repo.authority.history(&self.repo.marker.binding,&self.logical_id,&self.auth_path)}else{self.repo.authority.object(&self.repo.marker.binding,&self.logical_id,&self.auth_path)}),"logical authorization revoked");for (i,p) in self.di.iter().enumerate(){ordinary(p,true)?;ensure!(id(p)?==self.ids[i],"logical directory changed");}Ok(())}
+ fn check(&self)->Result<()>{self.repo.check()?;ensure!((if self.historical{self.repo.authority.history(&self.repo.marker.binding,&self.logical_id,&self.auth_path)}else{self.repo.authority.object(&self.repo.marker.binding,&self.logical_id,&self.auth_path)}),"logical authorization revoked");for (i,p) in self.di.iter().enumerate(){ensure!(dir_id(p)?==self.ids[i],"logical directory changed");}Ok(())}
  fn ref_path(&self,r:&ObjectRef)->Result<PathBuf>{self.check()?;ensure!(opaque(&r.id)&&r.size<=self.max_object,"invalid object reference");Ok(self.di[1].join(&r.id))}
  pub fn latest_generation(&self)->Result<u64>{self.check()?;latest(&self.di[2])}
 }

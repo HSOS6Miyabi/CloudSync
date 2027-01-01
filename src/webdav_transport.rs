@@ -7,7 +7,6 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 use std::{collections::HashMap,sync::{Arc,OnceLock,atomic::{AtomicU8,Ordering}},time::Duration};
 use tokio::sync::OnceCell;
 
-pub(super) const OPTION_KEYS:[&str;3]=["http2_enabled","http3_enabled","http_strict"];
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct Prefs{http2:bool,http3:bool,strict:bool}
 impl Default for Prefs{fn default()->Self{Self{http2:true,http3:false,strict:false}}}

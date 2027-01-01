@@ -2941,6 +2941,7 @@ impl Direct {
 
 #[cfg(test)]
 mod tests {
+    use crate::remote_store::OpenStore;
     use super::*;
     #[test]
     fn bidirectional_persisted_shape_rejects_negative_and_partial_without_repair()->Result<()>{

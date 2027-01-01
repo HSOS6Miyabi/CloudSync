@@ -12,6 +12,7 @@
 //!   every offline `cloudsync.exe` CLI contract, fail-closed security guard,
 //!   storage-usage JSON honesty, secret non-leakage, and public library validation.
 
+use cloudsync::remote_store::OpenStore;
 use anyhow::Result;
 use cloudsync::{
     onedrive::Drive,

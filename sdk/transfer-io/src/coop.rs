@@ -5,6 +5,7 @@ use futures_util::future::{join_all, LocalBoxFuture};
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 type Switch = Yielder<Waker, ()>;
@@ -175,6 +176,83 @@ pub fn task<T: 'static>(run: impl FnOnce() -> T + 'static) -> LocalBoxFuture<'st
     Box::pin(poll_fn(move |cx| step(cx, |w| c.inner().resume(w))))
 }
 
+/// Lets a job that pushes its output be read as a stream, without a thread:
+/// the reader runs the job up to its next item. The job may wait for files
+/// only (see `wait_file`) and starts with the first `next`.
+pub struct Pull<T>(Job<T>);
+type Work<T> = Box<dyn FnOnce(&Push<T>) + Send>;
+enum Job<T> {
+    Ready(Work<T>),
+    Running(Running<T>),
+    Done,
+}
+struct Running<T> {
+    owner: std::thread::ThreadId,
+    task: LocalBoxFuture<'static, ()>,
+    item: Rc<Cell<Option<T>>>,
+}
+// SAFETY: a running job has a stack that must stay on its first thread. `next`
+// refuses any other thread and `drop` leaks it there, so no other thread ever
+// touches `task` or `item`. Before that, the work itself is Send.
+unsafe impl<T: Send> Send for Running<T> {}
+
+pub struct Push<T>(Rc<Cell<Option<T>>>);
+impl<T> Push<T> {
+    /// Hand over one item and continue once the reader wants the next.
+    pub fn send(&self, item: T) {
+        self.0.set(Some(item));
+        wait(poll_fn(|_| {
+            let item = self.0.take();
+            let taken = item.is_none();
+            self.0.set(item);
+            if taken { Poll::Ready(()) } else { Poll::Pending }
+        }));
+    }
+}
+
+impl<T: Send + 'static> Pull<T> {
+    pub fn new(work: impl FnOnce(&Push<T>) + Send + 'static) -> Self {
+        Self(Job::Ready(Box::new(work)))
+    }
+
+    /// The next item, or `None` after the job returned.
+    pub fn next(&mut self) -> std::io::Result<Option<T>> {
+        let here = std::thread::current().id();
+        let mut running = match std::mem::replace(&mut self.0, Job::Done) {
+            Job::Done => return Ok(None),
+            Job::Ready(work) => {
+                let item = Rc::new(Cell::new(None));
+                let push = Push(item.clone());
+                Running { owner: here, task: task(move || work(&push)), item }
+            }
+            Job::Running(running) => running,
+        };
+        if running.owner != here {
+            self.0 = Job::Running(running);
+            return Err(std::io::Error::other("a started job must be read on one thread"));
+        }
+        let (item, done) = wait_file(poll_fn(|cx| {
+            let done = running.task.as_mut().poll(cx).is_ready();
+            let item = running.item.take();
+            if done || item.is_some() { Poll::Ready((item, done)) } else { Poll::Pending }
+        }));
+        if !done {
+            self.0 = Job::Running(running);
+        }
+        Ok(item)
+    }
+}
+
+impl<T> Drop for Pull<T> {
+    fn drop(&mut self) {
+        if let Job::Running(running) = std::mem::replace(&mut self.0, Job::Done) {
+            if running.owner != std::thread::current().id() {
+                std::mem::forget(running);
+            }
+        }
+    }
+}
+
 /// The lexical scopes guarantee that no borrowed request or callback can
 /// survive its owner's stack, including during unwind. A window is bounded.
 pub fn batch<T, R>(jobs: Vec<T>, run: impl Fn(T) -> R) -> Vec<R> {
@@ -207,7 +285,6 @@ fn group<'a, T, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::rc::Rc;
 
     #[test]
     fn borrowed_heartbeat_yields_without_reentering_or_outliving_the_owner() {
@@ -289,7 +366,7 @@ mod tests {
 
     // Synchronous public APIs (Server::open, workspace scans) read files and
     // may be called by an embedder from its own async code.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn synchronous_file_io_completes_on_threads_that_already_drive_a_runtime() {
         use std::io::{Read, Write};
@@ -363,6 +440,57 @@ mod tests {
         });
         assert_eq!(out, [1, 2]);
         assert!(!in_task());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pulled_job_runs_on_demand_waits_for_files_and_stays_on_its_thread() {
+        use std::io::{Read, Write};
+        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+        struct Count(Arc<AtomicUsize>);
+        impl Drop for Count {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("transfer-io-pull-{}", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(&[7; 64]).unwrap();
+        let (steps, dropped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let job = || {
+            let (steps, guard, path) = (steps.clone(), Count(dropped.clone()), path.clone());
+            Pull::new(move |push: &Push<u8>| {
+                let _guard = guard;
+                let mut file = crate::file::Reader::new(&std::fs::File::open(path).unwrap(), 0).unwrap();
+                for _ in 0..3 {
+                    let mut byte = [0];
+                    file.read_exact(&mut byte).unwrap();
+                    steps.fetch_add(1, Ordering::SeqCst);
+                    push.send(byte[0]);
+                }
+            })
+        };
+        let mut all = job();
+        assert_eq!(steps.load(Ordering::SeqCst), 0);
+        assert_eq!(all.next().unwrap(), Some(7));
+        assert_eq!(steps.load(Ordering::SeqCst), 1);
+        // Also from inside another job, and on a runtime's own thread.
+        wait(async { assert_eq!(all.next().unwrap(), Some(7)) });
+        assert_eq!(all.next().unwrap(), Some(7));
+        assert_eq!((all.next().unwrap(), all.next().unwrap()), (None, None));
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+
+        let mut cancelled = job();
+        cancelled.next().unwrap();
+        let mut cancelled = std::thread::spawn(move || {
+            assert!(cancelled.next().is_err());
+            cancelled
+        })
+        .join()
+        .unwrap();
+        assert_eq!(cancelled.next().unwrap(), Some(7));
+        drop(cancelled);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

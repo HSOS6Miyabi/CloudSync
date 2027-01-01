@@ -10,7 +10,7 @@
 
 ## I/O 硬性要求
 
-**I/O 硬性要求**　所有后端的文件并发、单文件分块并发均指有界异步任务，网络使用共享 Tokio，Windows 文件数据使用重叠 I/O 与 IOCP。禁止用阻塞 I/O 配合每文件/每块线程、Rayon、`spawn_blocking` 或包装它们的线程池模拟并发。审查第三方库和 `tokio::fs` 的实际实现。计算密集型线程池仅用于内存计算。新增路径必须检查实际 I/O 调用链、错误回退、在途任务收尾和线程数。改动后运行 [传输静态检查](../tests/transfer-io-policy.ps1)。不允许只在外层加 `async`，也不允许为了通过检查取消文件独占或落盘确认。
+**I/O 硬性要求**　所有后端的文件并发、单文件分块并发均指有界异步任务，网络使用共享 Tokio，Windows 文件数据使用重叠 I/O 与 IOCP，Linux 用 io_uring，macOS 用系统的 `dispatch_io`。禁止用阻塞 I/O 配合每文件/每块线程、Rayon、`spawn_blocking` 或包装它们的线程池模拟并发。审查第三方库和 `tokio::fs` 的实际实现。计算密集型线程池仅用于内存计算。新增路径必须检查实际 I/O 调用链、错误回退、在途任务收尾和线程数。改动后运行 [传输静态检查](../tests/transfer-io-policy.ps1)。不允许只在外层加 `async`，也不允许为了通过检查取消文件独占或落盘确认。
 
 ## 共享实现与后端能力
 
@@ -64,7 +64,8 @@
 
 ## 目录速览
 
-- `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`src/sync_runtime.rs`、`src/sync_protocol.rs`、`src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
+- `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`src/sync_runtime.rs`、`src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
+- `crates/` — 从引擎拆出的 workspace crate。`crates/base/`（`cloudsync-base`）是最底层，含事件协议 `sync_protocol.rs`、协调记录与分块格式。依赖方向由 `scripts/check_crate_layers.py` 检查，新增 crate 须在其中登记。
 - `sdk/rust/` — `wps365-sdk` 与 `nwafu-captcha`（另含 `sdk/java/`、`sdk/captcha/`）。
 - `native/` — CFAPI 占位符桥接（`cloud.cpp`）、Explorer 状态列与更新通知（`shell.cpp`）、签名校验、Explorer 云端缩略图 COM 提供程序（`shell_thumbnail.cpp`）。
 - `windows/` — **WinUI 3 桌面端源码直接在此目录下**（`main.cpp`、`shell_command.cpp`、`desktop_ipc.h`、`binary_event_pipe.h`、`process_runner.h`、`provider_registry.h`、`ui_guards.h`、`ui_language.h`、`assets/make-assets.ps1`）。

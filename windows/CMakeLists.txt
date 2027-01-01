@@ -588,8 +588,9 @@ if(MSVC_CXX_ARCHITECTURE_ID STREQUAL "x64")
     cloudsync_test(pure CloudSyncThumbnailSimdTest)
 endif()
 foreach(name
-    CloudDriveConfig DesktopCloudMediaHttp ManagedMasterBinding ManagedPackedMasterGrant
-    NotificationRouting SharedInfra ShellActivation WorkspaceNameReuse)
+    CloudDriveConfig DesktopCloudMediaHttp JumpListContract ManagedMasterBinding
+    ManagedPackedMasterGrant NotificationRouting SharedInfra ShellActivation
+    WorkspaceDesktopShortcut WorkspaceEntryRoute WorkspaceJumpListLifecycle WorkspaceNameReuse)
     cloudsync_test(system CloudSync${name}Test)
 endforeach()
 set(THUMBNAIL_FIXTURE "${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures/cloud_thumbnail_test.png")

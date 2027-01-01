@@ -1,6 +1,7 @@
 // Read-only V2 owner anchor component, deliberately not a data-bearing grant.
 // The later local SQL/session/receipt chain and current P6 remote proof must
 // qualify before any externally visible cold-read success. No mutation API.
+use crate::remote_store::OpenDirectStore;
 use super::*;
 
 struct HeldV2CatalogMarker{dir:DirectoryFence,file:std::sync::Mutex<File>,id:String,raw:Vec<u8>,owner:String,epoch:String}

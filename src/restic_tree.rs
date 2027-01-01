@@ -66,6 +66,7 @@ impl<'a> TreeWriter<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::remote_store::OpenStore;
     use super::*;
     use crate::{remote_store::Config,restic};
     use std::{collections::BTreeMap,fs};

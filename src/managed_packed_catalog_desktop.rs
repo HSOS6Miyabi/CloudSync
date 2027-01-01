@@ -3759,6 +3759,13 @@ pub fn desktop_read_with_master(
     }))
 }
 
+fn sharing_violation(error: &anyhow::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+    })
+}
+
 pub fn desktop_daemon_with_master(
     state: &Path,
     interval_ms: Option<u64>,
@@ -3770,18 +3777,9 @@ pub fn desktop_daemon_with_master(
     let (_, key, profile, _, prof_id, prof_digest) =
         DesktopAuthority::read_public_shared(state, master)?;
 
-    // Acquire exclusive single-daemon lock for the lifetime of this background owner process!
-    let daemon_lock_path = profile.control_root.join("daemon-owner.lock");
-    let mut daemon_lock = security::existing_exclusive_lock(&daemon_lock_path)
-        .context("marker2 background owner is already running for this profile")?;
-    security::private_file_locked(&daemon_lock)?;
-    let mut dmark = Vec::new();
-    (&mut daemon_lock)
-        .take(DAEMON_LOCK_BYTES.len() as u64 + 1)
-        .read_to_end(&mut dmark)?;
-    ensure!(dmark == DAEMON_LOCK_BYTES, "daemon owner lock marker invalid");
-
     let claim = fresh_id()?;
+    // Held for the lifetime of this background owner process.
+    let mut daemon_lock;
     // Check control state before claiming: NEVER implicitly restart a Stopped task!
     {
         let ctrl = ControlBoundary::open(
@@ -3794,6 +3792,17 @@ pub fn desktop_daemon_with_master(
             &prof_id,
             &prof_digest,
         )?;
+        // Status checks probe this lock while holding the control lock. Taking it
+        // under the same lock keeps a probe from looking like a second owner.
+        let daemon_lock_path = profile.control_root.join("daemon-owner.lock");
+        daemon_lock = security::existing_exclusive_lock(&daemon_lock_path)
+            .context("marker2 background owner is already running for this profile")?;
+        security::private_file_locked(&daemon_lock)?;
+        let mut dmark = Vec::new();
+        (&mut daemon_lock)
+            .take(DAEMON_LOCK_BYTES.len() as u64 + 1)
+            .read_to_end(&mut dmark)?;
+        ensure!(dmark == DAEMON_LOCK_BYTES, "daemon owner lock marker invalid");
         let (mut obs, prev) = ctrl.verify_ledger_and_observation()?;
         if let Some(ms) = interval_ms {
             obs.interval_ms = ms.clamp(1000, 3_600_000);
@@ -3822,11 +3831,15 @@ pub fn desktop_daemon_with_master(
     }
 
     let mut cycles = 0u32;
+    // After failed passes, wait 1 s, then twice as long each time up to the
+    // interval. Only a newer wake ends the wait early.
+    let mut retry: Option<(u64, u64)> = None;
+    let mut backoff_ms = 1_000u64;
     loop {
         let should_run;
-        let sleep_slice_ms;
+        let (interval_ms, wake_counter);
         {
-            let ctrl = ControlBoundary::open(
+            let ctrl = match ControlBoundary::open(
                 &key,
                 &profile.control_root,
                 &profile.state_id,
@@ -3835,7 +3848,15 @@ pub fn desktop_daemon_with_master(
                 &profile.public_file_id,
                 &prof_id,
                 &prof_digest,
-            )?;
+            ) {
+                Ok(ctrl) => ctrl,
+                // A long status read holds the control lock; keep running.
+                Err(e) if sharing_violation(&e) => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let (mut obs, prev) = ctrl.verify_ledger_and_observation()?;
             if obs.phase == ControlPhase::StopRequested {
                 let (obs, _) = ctrl.append_event(obs, &prev, ControlKind::ObserveStop, None)?;
@@ -3849,22 +3870,30 @@ pub fn desktop_daemon_with_master(
             if obs.phase == ControlPhase::PauseRequested {
                 obs = ctrl.append_event(obs, &prev, ControlKind::ObservePause, None)?.0;
             }
+            let saved = obs.clone();
             obs.active_claim = Some(claim.clone());
             obs.active_pid = Some(std::process::id());
             let now = now_ms();
             should_run = obs.phase == ControlPhase::Running
                 && (obs.wake_counter > obs.observed_wake_counter
-                    || obs.next_wake_at_ms.is_none_or(|due| now >= due));
+                    || obs.next_wake_at_ms.is_none_or(|due| now >= due))
+                && retry.is_none_or(|(due, wakes)| now >= due || obs.wake_counter > wakes);
             if obs.phase == ControlPhase::Running && obs.next_wake_at_ms.is_none() {
                 obs.next_wake_at_ms = Some(now.saturating_add(obs.interval_ms));
             }
-            sleep_slice_ms = 200u64;
-            ctrl.save_observation(&obs)?;
+            // This loop polls for control requests five times a second. An
+            // unchanged observation must not cost a durable write each time.
+            if obs != saved {
+                ctrl.save_observation(&obs)?;
+            }
+            (interval_ms, wake_counter) = (obs.interval_ms, obs.wake_counter);
         }
 
         if should_run {
             match desktop_run_pass_with_master(state, true, true, master) {
                 Ok(_) => {
+                    retry = None;
+                    backoff_ms = 1_000;
                     cycles = cycles.saturating_add(1);
                     if max_cycles.is_some_and(|max| cycles >= max) {
                         break;
@@ -3874,13 +3903,14 @@ pub fn desktop_daemon_with_master(
                     if max_cycles.is_some() {
                         return Err(e);
                     }
-                    std::thread::sleep(Duration::from_millis(250));
+                    retry = Some((now_ms().saturating_add(backoff_ms.min(interval_ms)), wake_counter));
+                    backoff_ms = backoff_ms.saturating_mul(2).min(interval_ms);
                 }
             }
         } else if max_cycles.is_some_and(|max| cycles >= max) {
             break;
         } else {
-            std::thread::sleep(Duration::from_millis(sleep_slice_ms));
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 
@@ -4302,5 +4332,51 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn idle_daemon_polls_without_writing_its_observation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().canonicalize()?;
+        let (ws, parent, repo_parent) = (base.join("workspace"), base.join("state-parent"), base.join("repo-parent"));
+        let (docs, state) = (ws.join("Docs"), parent.join("state-1"));
+        for p in [&ws, &docs, &parent, &state, &repo_parent] {
+            security::create_private(p)?;
+        }
+        let master = "synthetic-idle-daemon-master-key";
+        desktop_init_with_master(&state, &ws, &repo_parent.join("repo"), 8 * 1024 * 1024, Format::Zstd, true, None,
+            3_600_000, true, master)?;
+        write_once(&docs.join("a.txt"), b"first")?;
+        write_once(&docs.join("b.txt"), b"second")?;
+        desktop_control_with_master(&state, "enable", true, master)?;
+        let worker = {
+            let state = state.clone();
+            std::thread::spawn(move || desktop_daemon_with_master(&state, None, None, true, master))
+        };
+        let result = (|| -> Result<()> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            // The pass really runs in the daemon.
+            // A status read can lose the lock race with the daemon, so poll.
+            while desktop_status_with_master(&state, master).map_or(true, |s| s["catalog_generation"] != 1) {
+                ensure!(!worker.is_finished(), "daemon exited");
+                ensure!(std::time::Instant::now() < deadline, "daemon never committed");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let (_, _, profile, _, _, _) = DesktopAuthority::read_public_shared(&state, master)?;
+            let file = profile.control_root.join("observation.sealed");
+            std::thread::sleep(Duration::from_millis(600));
+            // Every save replaces the file, so its identity counts the writes.
+            let before = security::identity(&file, false)?;
+            std::thread::sleep(Duration::from_secs(2));
+            ensure!(security::identity(&file, false)? == before, "idle daemon rewrote its observation");
+            Ok(())
+        })();
+        // Control requests are still noticed while nothing is written.
+        while let Err(e) = desktop_control_with_master(&state, "stop", true, master) {
+            ensure!(sharing_violation(&e), "stop failed: {e:#}");
+        }
+        let end = worker.join().map_err(|_| anyhow::anyhow!("daemon panicked"))??;
+        assert_eq!(end["control_phase"], "stopped");
+        result
     }
 }

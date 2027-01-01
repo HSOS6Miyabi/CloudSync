@@ -937,8 +937,9 @@ pub fn is_approved_junction(path: &Path, workspace_root: &Path) -> bool {
     }
 }
 
-/// Returns true ONLY for CloudSync-approved hard-linked ordinary files
-/// carrying a valid `CS.LINK` tag bound to `workspace_root`.
+/// Returns true ONLY for hard-linked ordinary files carrying a valid `CS.LINK`
+/// tag bound to `workspace_root`, and for a file whose single other name is the
+/// private stage CloudSync itself published it from.
 pub fn is_approved_hardlink(path: &Path, workspace_root: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -968,10 +969,9 @@ pub fn is_approved_hardlink(path: &Path, workspace_root: &Path) -> bool {
             return false;
         }
     }
-    let Ok(ws_id) = workspace_id_for_root(workspace_root) else {
-        return false;
-    };
-    matches!(read_link_tag(path), Ok(Some(tag)) if tag.workspace_id == ws_id)
+    let tagged = workspace_id_for_root(workspace_root)
+        .is_ok_and(|ws_id| matches!(read_link_tag(path), Ok(Some(tag)) if tag.workspace_id == ws_id));
+    tagged || crate::model::is_own_published_file(path, workspace_root)
 }
 
 pub fn create_directory_junction(

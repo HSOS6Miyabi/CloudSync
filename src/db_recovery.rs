@@ -329,11 +329,14 @@ pub enum RebuildSafety {
 /// Rebuild gate shared by the workspace indexes. A corrupt index cannot say
 /// which files in `work` (`<root>/.cloudsync-work`) it still owned, so anything
 /// besides the instance lock and the internal index itself is a hold, and so is
-/// a directory that cannot be listed.
+/// a directory that cannot be listed. On Windows the folder's own `desktop.ini`
+/// is allowed too, but only if it is exactly the file CloudSync generates.
 pub(crate) fn staged_work_safety(work: &Path, state_dir: &Path) -> RebuildSafety {
     let staged = match fs::read_dir(work) {
         Ok(mut entries) => entries.any(|entry| {
-            !entry.is_ok_and(|e| e.file_name() == "instance.lock" || e.path() == state_dir)
+            !entry.is_ok_and(|e| {
+                e.file_name() == "instance.lock" || e.path() == state_dir || is_generated_folder_icon(work, &e.file_name())
+            })
         }),
         Err(e) => e.kind() != ErrorKind::NotFound,
     };
@@ -342,6 +345,15 @@ pub(crate) fn staged_work_safety(work: &Path, state_dir: &Path) -> RebuildSafety
     } else {
         RebuildSafety::SafeNonDeletingRebuild
     }
+}
+
+#[cfg(windows)]
+fn is_generated_folder_icon(work: &Path, name: &std::ffi::OsStr) -> bool {
+    name == "desktop.ini" && crate::model::verify_owned_work_ini(work).unwrap_or(false)
+}
+#[cfg(not(windows))]
+fn is_generated_folder_icon(_: &Path, _: &std::ffi::OsStr) -> bool {
+    false
 }
 
 // Invalid UTF-8 TEXT cannot be represented as an owned Value without loss.
@@ -1054,4 +1066,24 @@ mod tests {
         assert_eq!(old.map(|d| d.exists()), [false, false, true, true, true, true]);
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_the_generated_folder_icon_is_ignored_by_the_staged_work_gate() -> Result<()> {
+    let t = tempfile::tempdir()?;
+    let root = t.path().join("root");
+    fs::create_dir(&root)?;
+    let w = crate::model::Workspace::open(&root, &t.path().join("state"))?;
+    let safe = || staged_work_safety(&w.work, &w.state) == RebuildSafety::SafeNonDeletingRebuild;
+    let icon = w.work.join("desktop.ini");
+    ensure!(icon.exists() && safe());
+    // The same name with other content, or as a folder, may be staged work.
+    fs::remove_file(&icon)?;
+    fs::write(&icon, b"staged upload")?;
+    ensure!(!safe());
+    fs::remove_file(&icon)?;
+    fs::create_dir(&icon)?;
+    ensure!(!safe());
+    Ok(())
 }

@@ -59,8 +59,31 @@ if ($Core) {
         # PowerShell on Unix expands a separate * to file names.
         'integration' { '--bins', '--examples', '--test=*' }
     })
-    & cargo @options @targets --no-fail-fast -- @filters
-    exit $LASTEXITCODE
+    $target = (rustc -vV | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
+    $runner = "CARGO_TARGET_$($target.ToUpperInvariant().Replace('-', '_'))_RUNNER"
+    [Environment]::SetEnvironmentVariable($runner, "node $(Join-Path $PSScriptRoot '../scripts/with-test-times.mjs')")
+    $times = [Collections.Generic.List[object]]::new()
+    $binary = ''; $test = ''
+    & cargo @options @targets --no-fail-fast -- @filters -Zunstable-options --report-time 2>&1 | ForEach-Object {
+        # Cargo colours its own lines on hosted runners.
+        $line = $_.ToString() -replace '\e\[[0-9;]*m'
+        if ($line -cmatch '^\s*Running (?:unittests )?(\S+) \(') { $binary = $Matches[1] }
+        # Output of the test itself can separate its name from its result.
+        if ($line -cmatch '^test (\S+)') { $test = $Matches[1] }
+        if ($line -cmatch '(?:ok|FAILED)\S* <(\d+\.\d+)s>$') {
+            $times.Add([pscustomobject]@{ Seconds = [double]$Matches[1]; Test = $test; Binary = $binary })
+        }
+        $line
+    }
+    $code = $LASTEXITCODE
+    $slowest = @($times | Sort-Object Seconds -Descending | Select-Object -First 20)
+    Write-Output "`n20 slowest of $($times.Count) timed tests:"
+    $slowest | ForEach-Object { '{0,8:n1} s  {1}  {2}' -f $_.Seconds, $_.Binary, $_.Test }
+    if ($env:GITHUB_STEP_SUMMARY) {
+        @("### 20 slowest tests: $Core", '', '| Seconds | Binary | Test |', '|---:|---|---|') +
+            @($slowest | ForEach-Object { '| {0:n1} | {1} | `{2}` |' -f $_.Seconds, $_.Binary, $_.Test }) >> $env:GITHUB_STEP_SUMMARY
+    }
+    exit $code
 }
 
 $entries = @($active | Where-Object { $_.Name -ceq $Suite })
@@ -135,7 +158,7 @@ function Invoke-FilteredTests([hashtable]$Entry) {
 function Invoke-TestBatch([hashtable]$Entry) {
     $names = @($Entry.Tests)
     $total = $names.Count
-    $output = @(& cargo @options @($Entry.Select) -- --exact --test-threads=1 --color never @names 2>&1 | ForEach-Object { $_.ToString() })
+    $output = @(& cargo @options @($Entry.Select) -- --exact "--test-threads=$($Entry.Threads ?? 1)" --color never @names 2>&1 | ForEach-Object { $_.ToString() })
     $code = $LASTEXITCODE
     $output | Out-Host
     $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })
