@@ -256,9 +256,64 @@ pub(crate) enum PolicyEditWire{
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
 pub(crate) enum HistoryEditWire{Observe}
+/// The common recycle policy preserves automatic provider-native selection.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecyclePolicyInput{
+ pub recycle_enabled:Option<bool>,
+ pub recycle_strategy:cloudsync_base::remote_recycle::RecycleStrategy,
+ pub recycle_retention:cloudsync_base::remote_recycle::RecycleRetention,
+ pub recycle_delete_delay_seconds:u32,
+}
+impl RecyclePolicyInput{
+ fn validate(&self)->Result<()>{
+  self.recycle_retention.validate()?;
+  cloudsync_base::remote_recycle::recycle_delete_delay_ms(self.recycle_delete_delay_seconds)?;Ok(())
+ }
+}
+/// Whole workspace commands; only exact owned inventory/group tokens may
+/// select an object. A requested restore path is a destination proposal,
+/// never a filesystem authorization. The actual owner independently checks
+/// containment, target absence and the shared group journal.
 #[derive(Clone,Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum RecycleEditWire{Observe}
+pub(crate) enum RecycleEditWire{
+ Observe,
+ List{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,cursor:Option<String>,limit:u16},
+ PreviewGroup{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String},
+ PreviewRestore{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String,alternate_relative:Option<String>},
+ Restore{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String,alternate_relative:Option<String>,preview_token:String,restore_preflight:String},
+ PreviewPermanentDelete{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String},
+ PermanentDelete{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:String,preview_token:String,confirm_irreversible:bool},
+ PreviewEmpty{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin},
+ Empty{origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,preview_token:String,confirm_irreversible:bool},
+}
+/// A bounded stateless page cursor carries an offset plus an exact current
+/// inventory/revision commitment. The offset is never an authorization.
+fn recycle_cursor_parts(s:&str)->Result<(u64,&str)>{
+ let (offset,digest)=s.split_once(':').context("invalid recycle page cursor")?;
+ let lower=|v:&str,n|v.len()==n&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b));
+ ensure!(lower(offset,16)&&lower(digest,64),"invalid recycle page cursor");
+ Ok((u64::from_str_radix(offset,16)?,digest))
+}
+impl RecycleEditWire{
+ fn validate(&self)->Result<()>{
+  fn token(s:&str)->Result<()>{ensure!(s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"invalid recycle observation token");Ok(())}
+  fn alternate(s:Option<&str>)->Result<()>{ensure!(s.is_none_or(|path|!path.is_empty()&&path.len()<=8192&&crate::model::valid_path(path)&&!crate::model::has_reserved_dot_segment(path)),"invalid alternate restore destination");Ok(())}
+  match self{
+   Self::Observe|Self::PreviewEmpty{..}=>Ok(()),
+   Self::List{cursor,limit,..}=>{ensure!((1..=128).contains(limit),"recycle page limit out of bounds");if let Some(c)=cursor{recycle_cursor_parts(c)?;}Ok(())},
+   Self::PreviewGroup{group_token,..}|Self::PreviewPermanentDelete{group_token,..}=>token(group_token),
+   Self::PreviewRestore{group_token,alternate_relative,..}=>{token(group_token)?;alternate(alternate_relative.as_deref())},
+   Self::Restore{group_token,alternate_relative,preview_token,restore_preflight,..}=>{token(group_token)?;token(preview_token)?;token(restore_preflight)?;alternate(alternate_relative.as_deref())},
+   Self::PermanentDelete{group_token,preview_token,confirm_irreversible,..}=>{
+    ensure!(*confirm_irreversible,"irreversible recycle deletion confirmation required");token(group_token)?;token(preview_token)
+   },
+   Self::Empty{preview_token,confirm_irreversible,..}=>{ensure!(*confirm_irreversible,"irreversible recycle clear confirmation required");token(preview_token)},
+  }
+ }
+}
+
 /// Explicit qualification is separate from observation and policy activation.
 /// A successful synthetic probe cannot enable a processor or delete history.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -341,12 +396,248 @@ pub(crate) struct PolicyEditCommand{
 impl PolicyEditCommand{
  pub(crate) fn validate_wire(&self)->Result<()>{
   ensure!(self.target.is_none(),"ordinary management is a workspace-wide request");
+  if let PolicyEditWire::Recycle{request}=&self.edit{
+   if !matches!(request,RecycleEditWire::Observe){ensure!(self.expected_control_generation>0&&self.expected_revision>0,"actual recycle inventory requires current positive owner policy");}
+   request.validate()?;
+  }
   if matches!(self.edit,PolicyEditWire::InitializeOwnerPolicy){ensure!((self.expected_control_generation,self.expected_revision,self.expected_split_revision)==(0,0,0),"initial seed requires exact absent generation")}
   if let PolicyEditWire::Qualification{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"qualification requires current positive policy generation");request.validate()?;}
   if let PolicyEditWire::ManagementPolicy{request}=&self.edit{ensure!(self.expected_control_generation>0&&self.expected_revision>0,"policy edit requires current positive owner generation");request.validate()?;}
   Ok(())
  }
 }
+/// A complete, independently verified selected-origin inventory is required.
+ /// The shared planner owns group membership/count/size/retention semantics.
+ /// This layer exposes bounded UI rows and correlates commands with fresh
+ /// actual owner observations, not raw provider locators.
+ pub(crate) struct RecycleOwnerInventory<'a>{
+  scope:[u8;32],owner:[u8;32],revisions:(u64,u64,u64),
+  origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,
+  status:cloudsync_base::remote_recycle::RecycleStatus,
+  inventory:&'a cloudsync_base::remote_recycle::RecycleGroupInventory,
+  all:cloudsync_base::remote_recycle::RecyclePurgePreview,
+ }
+ #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+ #[serde(tag="selection",rename_all="snake_case",deny_unknown_fields)]
+ pub(crate) enum RecycleOwnerSelection{All,Group{group_token:String}}
+ #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub(crate) struct RecycleOwnerPurgePreview{
+  pub origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,
+  pub selection:RecycleOwnerSelection,
+  pub deletion_preview:cloudsync_base::remote_recycle::RecyclePurgePreview,
+  pub expected_control_generation:u64,pub expected_revision:u64,pub expected_split_revision:u64,
+  pub irreversible_confirmation_required:bool,pub preview_token:String,
+ }
+ #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub(crate) struct RecycleOwnerRestorePreview{
+  pub origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,pub group_token:String,
+  pub alternate_restore_relative:Option<String>,pub members:usize,pub stored_bytes:Option<u64>,
+  pub current_target_relative:String,pub expected_control_generation:u64,pub expected_revision:u64,pub expected_split_revision:u64,
+  pub restore_preflight:String,pub preview_token:String,
+ }
+ impl<'a> RecycleOwnerInventory<'a>{
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) fn from_actual_owner(scope:[u8;32],owner:[u8;32],revisions:(u64,u64,u64),
+   origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,current:RecyclePolicyInput,
+   native:cloudsync_base::remote_recycle::RecycleAdvertisement,
+   actual:Option<cloudsync_base::remote_recycle::ScopedRecycleCapabilities>,
+   owned:Option<cloudsync_base::remote_recycle::ScopedOwnedRecycleCapabilities>,
+   view:cloudsync_base::remote_recycle::RecycleViewOrigin,
+   inventory:&'a cloudsync_base::remote_recycle::RecycleGroupInventory)->Result<Self>{
+   use cloudsync_base::remote_recycle as r;
+   ensure!(scope!=[0;32]&&owner!=[0;32]&&revisions.0>0,"recycle inventory owner unavailable");
+   inventory.require_binding(scope,owner,origin)?;
+   let status=r::recycle_status_for_strategy(false,scope,native,actual,owned,current.recycle_strategy,current.recycle_enabled,view);
+   ensure!(match origin{
+    r::RecycledGroupOrigin::Native=>matches!(status.view,r::RecycleViewOrigin::NativeScopedInventory|r::RecycleViewOrigin::OwnedNativeReceiptIndex),
+    r::RecycledGroupOrigin::Managed=>status.view==r::RecycleViewOrigin::ManagedScopedInventory,
+   },"recycle origin inventory unavailable");
+   let all=inventory.purge_preview(&r::RecyclePurgeSelection::All)?;
+   Ok(Self{scope,owner,revisions,origin,status,inventory,all})
+  }
+  pub(crate) fn inventory_digest(&self)->&str{&self.all.digest}
+  fn correlate(&self,domain:&str,value:impl serde::Serialize)->Result<String>{
+   Ok(blake3::hash(&serde_json::to_vec(&(domain,self.scope,self.owner,self.revisions,self.origin,self.all.digest.as_str(),value))?).to_hex().to_string())
+  }
+  fn group_token(&self,record:&cloudsync_base::remote_recycle::RecycledGroupRecord)->Result<String>{
+   self.correlate("CS/recycle-owner-group/v1",&record.group_op)
+  }
+  fn group_for_token(&self,token:&str)->Result<&cloudsync_base::remote_recycle::RecycledGroupRecord>{
+   for record in self.inventory.records(){
+    if self.group_token(record)?==token{return Ok(record)}
+   }
+   anyhow::bail!("recycle group observation changed")
+  }
+  fn require_revision(&self,command:&PolicyEditCommand)->Result<()>{
+   ensure!(command.target.is_none()&&(command.expected_control_generation,command.expected_revision,command.expected_split_revision)==self.revisions,
+    "recycle inventory policy revision changed");Ok(())
+  }
+  pub(crate) fn list(&self,command:&PolicyEditCommand)->Result<serde_json::Value>{
+   use cloudsync_base::remote_history::HistoryGroupMember;
+   self.require_revision(command)?;
+   let PolicyEditWire::Recycle{request:RecycleEditWire::List{origin,cursor,limit}}=&command.edit else{anyhow::bail!("recycle list command expected")};
+   ensure!(*origin==self.origin&&(1..=128).contains(limit),"recycle page origin or limit changed");
+   let len=self.inventory.records().len();
+   let start=if let Some(cursor)=cursor{
+    let (index,digest)=recycle_cursor_parts(cursor)?;
+    ensure!(self.correlate("CS/recycle-owner-page/v1",index)?==digest,"recycle page inventory changed");
+    usize::try_from(index)?
+   }else{0};
+   ensure!(start<=len,"recycle page offset invalid");
+   let end=start.saturating_add(*limit as usize).min(len);
+   let mut rows=Vec::with_capacity(end-start);
+   for record in &self.inventory.records()[start..end]{
+    let current=record.plan.members.iter().find_map(|member|match member{HistoryGroupMember::Current(v)=>Some(v),_=>None})
+      .context("recycle group current member missing")?;
+    let (members,stored_bytes)=record.stored_summary()?;
+    rows.push(serde_json::json!({"group_token":self.group_token(record)?,"origin":self.origin,
+      "relative":current.relative,"members":members,"stored_bytes":stored_bytes,"recycled_unix_ms":record.confirmed_unix_ms}));
+   }
+   let next=if end<len{let i=u64::try_from(end)?;Some(format!("{i:016x}:{}",self.correlate("CS/recycle-owner-page/v1",i)?))}else{None};
+   Ok(serde_json::json!({"origin":self.origin,"view":self.status.view,"recycle_inventory_qualified":true,
+    "rows":rows,"next_cursor":next,"groups":self.all.groups,"members":self.all.members,"stored_bytes":self.all.stored_bytes,
+    "expected_control_generation":self.revisions.0,"expected_revision":self.revisions.1,"expected_split_revision":self.revisions.2}))
+  }
+  pub(crate) fn group_metadata(&self,command:&PolicyEditCommand)->Result<serde_json::Value>{
+   use cloudsync_base::{remote_recycle as r,remote_history::HistoryGroupMember};
+   self.require_revision(command)?;
+   let PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{origin,group_token}}=&command.edit else{
+    anyhow::bail!("recycle group metadata command expected")};
+   ensure!(*origin==self.origin,"recycle group metadata origin changed");
+   let record=self.group_for_token(group_token)?;
+   let current=record.plan.members.iter().find_map(|member|match member{HistoryGroupMember::Current(v)=>Some(v),_=>None})
+      .context("recycle group current member missing")?;
+   let (members,stored_bytes)=record.stored_summary()?;
+   let ops=match self.origin{r::RecycledGroupOrigin::Native=>self.status.native_operations,r::RecycledGroupOrigin::Managed=>self.status.managed_operations};
+   // Metadata alone is not a content preview or logical decoder. Actual
+   // range preview must use a qualified decoder and selected receipt.
+   Ok(serde_json::json!({"origin":self.origin,"view":self.status.view,"group_token":group_token,
+      "relative":current.relative,"members":members,"stored_bytes":stored_bytes,"recycled_unix_ms":record.confirmed_unix_ms,"content_preview_qualified":false,
+      "restore_qualified":ops.restore==r::RecycleOpEvidence::Qualified,
+      "permanent_delete_qualified":ops.permanent_delete==r::RecycleOpEvidence::Qualified,
+      "expected_control_generation":self.revisions.0,"expected_revision":self.revisions.1,"expected_split_revision":self.revisions.2}))
+  }
+  /// One thin common owner read/preview dispatcher. Adapter-specific code
+  /// only supplies freshly qualified census and deterministic native restore
+  /// preflight; no duplicate per-provider UI planning. No mutation possible.
+  pub(crate) fn observe_command(&self,command:&PolicyEditCommand,
+   actual_restore_preflight:impl FnOnce(&cloudsync_base::remote_recycle::RecycledGroupRecord,
+    &cloudsync_base::remote_history::HistoryGroupRestorePlan)->Result<[u8;32]>)->Result<PolicyResult>{
+   let snapshot=match &command.edit{
+    PolicyEditWire::Recycle{request:RecycleEditWire::List{..}}=>self.list(command)?,
+    PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{..}}=>self.group_metadata(command)?,
+    PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{..}|RecycleEditWire::PreviewPermanentDelete{..}}=>
+     serde_json::to_value(self.preview_purge(command)?)?,
+    PolicyEditWire::Recycle{request:RecycleEditWire::PreviewRestore{..}}=>
+     serde_json::to_value(self.preview_restore(command,actual_restore_preflight)?)?,
+    _=>anyhow::bail!("recycle command is not a qualified observation"),
+   };
+   Ok(PolicyResult::RecycleObserved{snapshot})
+  }
+  fn selection(&self,selection:&RecycleOwnerSelection)->Result<cloudsync_base::remote_recycle::RecyclePurgeSelection>{
+   use cloudsync_base::remote_recycle as r;
+   Ok(match selection{
+    RecycleOwnerSelection::All=>r::RecyclePurgeSelection::All,
+    RecycleOwnerSelection::Group{group_token}=>r::RecyclePurgeSelection::Group{group_op:self.group_for_token(group_token)?.group_op.clone()},
+   })
+  }
+  fn restore_plan_material<'b>(&'b self,origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,group_token:&str,
+    alternate:Option<&str>)->Result<(&'b cloudsync_base::remote_recycle::RecycledGroupRecord,cloudsync_base::remote_history::HistoryGroupRestorePlan)>{
+   use cloudsync_base::{remote_recycle as r,remote_history as h};
+   ensure!(origin==self.origin,"recycle restore origin changed");
+   let ops=match origin{r::RecycledGroupOrigin::Native=>self.status.native_operations,r::RecycledGroupOrigin::Managed=>self.status.managed_operations};
+   ensure!(ops.restore==r::RecycleOpEvidence::Qualified,"exact origin restore unqualified");
+   let record=self.group_for_token(group_token)?;
+   let choice=match alternate{None=>h::GroupRestoreChoice::Original,Some(relative)=>h::GroupRestoreChoice::Alternate{relative:relative.into(),explicit_user_choice:true}};
+   let plan=record.plan.restore_plan(choice)?;
+   Ok((record,plan))
+  }
+  fn seal_restore_preview(&self,record:&cloudsync_base::remote_recycle::RecycledGroupRecord,
+    plan:&cloudsync_base::remote_history::HistoryGroupRestorePlan,group_token:&str,alternate:Option<&str>,preflight:[u8;32])
+    ->Result<RecycleOwnerRestorePreview>{
+   ensure!(preflight!=[0;32],"actual restore destination proof unavailable");
+   let (members,stored_bytes)=record.stored_summary()?;
+   let current_target_relative=plan.target_relatives.last().context("recycle group current restore target absent")?.clone();
+   let mut preview=RecycleOwnerRestorePreview{origin:self.origin,group_token:group_token.into(),alternate_restore_relative:alternate.map(str::to_owned),
+     members,stored_bytes,current_target_relative,expected_control_generation:self.revisions.0,
+     expected_revision:self.revisions.1,expected_split_revision:self.revisions.2,
+     restore_preflight:blake3::Hash::from_bytes(preflight).to_hex().to_string(),preview_token:String::new()};
+   preview.preview_token=self.correlate("CS/recycle-owner-restore/v2",(&self.status,&preview,&plan,preflight))?;
+   Ok(preview)
+  }
+  pub(crate) fn preview_restore(&self,command:&PolicyEditCommand,
+   actual_preflight:impl FnOnce(&cloudsync_base::remote_recycle::RecycledGroupRecord,
+    &cloudsync_base::remote_history::HistoryGroupRestorePlan)->Result<[u8;32]>)->Result<RecycleOwnerRestorePreview>{
+   self.require_revision(command)?;
+   let PolicyEditWire::Recycle{request:RecycleEditWire::PreviewRestore{origin,group_token,alternate_relative}}=&command.edit else{
+    anyhow::bail!("recycle restore preview command expected")};
+   let (record,plan)=self.restore_plan_material(*origin,group_token,alternate_relative.as_deref())?;
+   // Actual read-only deterministic no-clobber/provider predecessor proof.
+   let proof=actual_preflight(record,&plan)?;
+   self.seal_restore_preview(record,&plan,group_token,alternate_relative.as_deref(),proof)
+  }
+  /// Correlate confirmed intent with fresh complete inventory only. The
+  /// echoed proof is expectation, NOT native evidence. To avoid duplicating
+  /// a per-member metadata traversal, common restore_group_from_observed
+  /// performs the one fresh actual target/predecessor preflight, compares
+  /// this expected digest, and only then may begin/arm the durable group.
+  pub(crate) fn confirmed_restore_intent(&self,command:&PolicyEditCommand)
+    ->Result<(cloudsync_base::remote_recycle::RecycledGroupRecord,cloudsync_base::remote_history::HistoryGroupRestorePlan,[u8;32])>{
+   self.require_revision(command)?;
+   command.validate_wire()?;
+   let PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin,group_token,alternate_relative,preview_token,restore_preflight}}=&command.edit else{
+    anyhow::bail!("recycle restore command expected")};
+   let (record,plan)=self.restore_plan_material(*origin,group_token,alternate_relative.as_deref())?;
+   let expected=*blake3::Hash::from_hex(restore_preflight)?.as_bytes();
+   let preview=self.seal_restore_preview(record,&plan,group_token,alternate_relative.as_deref(),expected)?;
+   ensure!(&preview.preview_token==preview_token,"recycle restore preview changed");
+   Ok((record.clone(),plan,expected))
+  }
+  fn purge_preview_for(&self,selection:RecycleOwnerSelection)->Result<RecycleOwnerPurgePreview>{
+   use cloudsync_base::remote_recycle as r;
+   let ops=match self.origin{r::RecycledGroupOrigin::Native=>self.status.native_operations,r::RecycledGroupOrigin::Managed=>self.status.managed_operations};
+   ensure!(ops.permanent_delete==r::RecycleOpEvidence::Qualified&&(!matches!(&selection,RecycleOwnerSelection::All)||ops.purge==r::RecycleOpEvidence::Qualified),
+     "exact origin permanent deletion unqualified");
+   let chosen=self.selection(&selection)?;
+   let deletion_preview=if matches!(&selection,RecycleOwnerSelection::All){self.all.clone()}else{self.inventory.purge_preview(&chosen)?};
+   let mut result=RecycleOwnerPurgePreview{origin:self.origin,selection,deletion_preview,
+      expected_control_generation:self.revisions.0,expected_revision:self.revisions.1,expected_split_revision:self.revisions.2,
+      irreversible_confirmation_required:true,preview_token:String::new()};
+   result.preview_token=self.correlate("CS/recycle-owner-permanent/v1",(&self.status,&result))?;
+   Ok(result)
+  }
+  pub(crate) fn preview_purge(&self,command:&PolicyEditCommand)->Result<RecycleOwnerPurgePreview>{
+   self.require_revision(command)?;
+   let (origin,selection)=match &command.edit{
+    PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{origin}}=>(*origin,RecycleOwnerSelection::All),
+    PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{origin,group_token}}=>(*origin,RecycleOwnerSelection::Group{group_token:group_token.clone()}),
+    _=>anyhow::bail!("recycle purge preview command expected"),
+   };
+   ensure!(origin==self.origin,"recycle inventory origin changed");self.purge_preview_for(selection)
+  }
+  /// The actual owner must rebuild Self from fresh independent inventory
+  /// and reverify the native/owned qualification immediately before calling.
+  /// The returned records feed the common durable group lifecycle only.
+  pub(crate) fn confirmed_purge_plan(&self,command:&PolicyEditCommand)->Result<(cloudsync_base::remote_recycle::RecyclePurgeSelection,cloudsync_base::remote_recycle::RecyclePurgePreview)>{
+   self.require_revision(command)?;
+   let (origin,selection,token,confirmed)=match &command.edit{
+    PolicyEditWire::Recycle{request:RecycleEditWire::Empty{origin,preview_token,confirm_irreversible}}=>(*origin,RecycleOwnerSelection::All,preview_token,*confirm_irreversible),
+    PolicyEditWire::Recycle{request:RecycleEditWire::PermanentDelete{origin,group_token,preview_token,confirm_irreversible}}=>(*origin,RecycleOwnerSelection::Group{group_token:group_token.clone()},preview_token,*confirm_irreversible),
+    _=>anyhow::bail!("recycle permanent deletion command expected"),
+   };
+   ensure!(origin==self.origin&&confirmed,"recycle origin/irreversible confirmation changed");
+   let actual=self.purge_preview_for(selection)?;
+   ensure!(&actual.preview_token==token,"recycle purge preview changed");
+   Ok((self.selection(&actual.selection)?,actual.deletion_preview))
+  }
+  pub(crate) fn confirmed_purge(&self,command:&PolicyEditCommand)->Result<Vec<cloudsync_base::remote_recycle::RecycledGroupRecord>>{
+   let (selection,preview)=self.confirmed_purge_plan(command)?;
+   self.inventory.confirmed_purge(&selection,&preview,true)
+  }
+ }
+
 /// One in-process preview per actual live owner. This is correlation only:
 /// the Gate must re-observe readiness and arm its durable synthetic probe
 /// intent before any native I/O. Dropped/restarted owners lose the preview.
@@ -465,9 +756,58 @@ impl QualificationPreviewSlot{
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyRequest{endpoint:[u8;32],id:[u8;16],command:PolicyEditCommand}
+/// Compact actual terminal proof: no provider locators or raw receipt
+/// member paths leave the owner. Counts must equal the freshly confirmed
+/// plan. Partial completion never becomes an Applied aggregate.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum RecycleMutationOperation{Restore,PermanentDelete,Empty}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecycleMutationReceipt{
+ pub origin:cloudsync_base::remote_recycle::RecycledGroupOrigin,pub operation:RecycleMutationOperation,
+ pub groups:usize,pub members:usize,pub confirmed_unix_ms:Option<u64>,pub preview_token:String,pub proof_digest:String,
+}
+impl RecycleMutationReceipt{
+ /// Actual common group flow returns each durable terminal receipt after
+ /// qualified native/owned readback and journal settlement. Reuse those
+ /// already-computed digests; no payload read or repeated full receipt hash.
+ pub(crate) fn from_settled(command:&PolicyEditCommand,scope:[u8;32],owner:[u8;32],
+    expected_groups:usize,expected_members:usize,mut receipts:Vec<cloudsync_base::remote_recycle::SettledGroupActionReceipt>)->Result<Self>{
+  use cloudsync_base::{remote_history::HistoryGroupAction as A,remote_recycle::RecycledGroupOrigin as O};
+  command.validate_wire()?;
+  ensure!(scope!=[0;32]&&owner!=[0;32],"actual recycle terminal owner missing");
+  let (origin,operation,token,action,code)=match &command.edit{
+   PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin,preview_token,..}}=>(*origin,RecycleMutationOperation::Restore,preview_token,A::Restore,1u8),
+   PolicyEditWire::Recycle{request:RecycleEditWire::PermanentDelete{origin,preview_token,confirm_irreversible:true,..}}=>(*origin,RecycleMutationOperation::PermanentDelete,preview_token,A::PurgeRecycle,2),
+   PolicyEditWire::Recycle{request:RecycleEditWire::Empty{origin,preview_token,confirm_irreversible:true}}=>(*origin,RecycleMutationOperation::Empty,preview_token,A::PurgeRecycle,3),
+   _=>anyhow::bail!("actual recycle terminal receipt command differs"),
+  };
+  ensure!(receipts.len()==expected_groups&&(operation==RecycleMutationOperation::Empty||expected_groups==1),
+     "recycle operation not completely settled");
+  receipts.sort_unstable_by(|a,b|a.group_op.cmp(&b.group_op));
+  let mut digest=blake3::Hasher::new();digest.update(b"CS/recycle-owner-terminal/v1");
+  digest.update(&scope);digest.update(&owner);digest.update(&[if origin==O::Native{1}else{2},code]);
+  digest.update(token.as_bytes());
+  let mut members=0usize;let mut time=None;let mut previous:Option<&str>=None;
+  for record in &receipts{
+    ensure!(record.scope==scope&&record.owner==owner&&record.origin==Some(origin)&&record.action==action
+      &&record.member_count>0&&record.proof!=[0;32]&&record.confirmed_unix_ms>0
+      &&record.group_op.len()==32&&record.group_op.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+      &&previous!=Some(record.group_op.as_str()),"recycle terminal member/owner receipt differs");
+    previous=Some(&record.group_op);members=members.checked_add(record.member_count).context("recycle terminal count overflow")?;
+    time=Some(time.map_or(record.confirmed_unix_ms,|v:u64|v.max(record.confirmed_unix_ms)));
+    digest.update(record.group_op.as_bytes());digest.update(&record.proof);
+    digest.update(&u64::try_from(record.member_count)?.to_le_bytes());digest.update(&record.confirmed_unix_ms.to_le_bytes());
+  }
+  ensure!(members==expected_members,"recycle operation membership not fully settled");
+  digest.update(&u64::try_from(expected_groups)?.to_le_bytes());digest.update(&u64::try_from(members)?.to_le_bytes());
+  Ok(Self{origin,operation,groups:expected_groups,members,confirmed_unix_ms:time,preview_token:token.clone(),proof_digest:digest.finalize().to_hex().to_string()})
+ }
+}
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 #[serde(tag="disposition",rename_all="snake_case",deny_unknown_fields)]
-pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
+pub(crate) enum PolicyResult{Applied{snapshot:serde_json::Value},HistoryObserved{snapshot:serde_json::Value},RecycleObserved{snapshot:serde_json::Value},RecycleApplied{receipt:RecycleMutationReceipt},QualificationPreviewed{snapshot:serde_json::Value},QualificationCompleted{snapshot:serde_json::Value},ManagementPolicyPreviewed{snapshot:serde_json::Value},ManagementPolicyApplied{snapshot:serde_json::Value},HeldBeforeAttempt,UnknownAfterAttempt}
 #[derive(serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyReply{endpoint:[u8;32],id:[u8;16],result:PolicyResult}

@@ -836,6 +836,14 @@ struct ProcessorPolicyRequest {
     #[cfg(windows)] #[serde(default)] management_preview_token:Option<String>,
     #[cfg(windows)] #[serde(default)] confirm_management_policy_change:bool,
     #[cfg(windows)] #[serde(default)] confirm_management_native_warning:bool,
+    #[cfg(windows)] #[serde(default)] recycle_origin:Option<cloudsync_base::remote_recycle::RecycledGroupOrigin>,
+    #[cfg(windows)] #[serde(default)] recycle_group_token:Option<String>,
+    #[cfg(windows)] #[serde(default)] recycle_cursor:Option<String>,
+    #[cfg(windows)] #[serde(default)] recycle_page_limit:Option<u16>,
+    #[cfg(windows)] #[serde(default)] alternate_restore_relative:Option<String>,
+    #[cfg(windows)] #[serde(default)] recycle_preview_token:Option<String>,
+    #[cfg(windows)] #[serde(default)] recycle_restore_preflight:Option<String>,
+    #[cfg(windows)] #[serde(default)] confirm_irreversible:bool,
 }
 
 #[cfg(windows)]
@@ -850,9 +858,20 @@ fn forward_owner_management_observation(req:&ProcessorPolicyRequest,action:&str)
     ensure!(mode=="direct"||config.backend==mode,"policy transport differs from registered workspace owner");
     let route=crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_shared_existing(&profile,root,state,&mode,ProcessorFamily::CloudSync,&config)?;
     let observation=route.open_control_observation(&config)?;
+    let origin=||req.recycle_origin.context("explicit recycle origin required");
+    let group=||req.recycle_group_token.clone().context("exact recycle group token required");
+    let token=||req.recycle_preview_token.clone().context("exact recycle preview token required");
     let edit=match action{
         "history-observe"=>PolicyEditWire::History{request:HistoryEditWire::Observe},
         "recycle-observe"=>PolicyEditWire::Recycle{request:RecycleEditWire::Observe},
+        "recycle-list"=>PolicyEditWire::Recycle{request:RecycleEditWire::List{origin:origin()?,cursor:req.recycle_cursor.clone(),limit:req.recycle_page_limit.context("recycle page limit required")?}},
+        "recycle-preview-group"=>PolicyEditWire::Recycle{request:RecycleEditWire::PreviewGroup{origin:origin()?,group_token:group()?}},
+        "recycle-preview-restore"=>PolicyEditWire::Recycle{request:RecycleEditWire::PreviewRestore{origin:origin()?,group_token:group()?,alternate_relative:req.alternate_restore_relative.clone()}},
+        "recycle-restore"=>PolicyEditWire::Recycle{request:RecycleEditWire::Restore{origin:origin()?,group_token:group()?,alternate_relative:req.alternate_restore_relative.clone(),preview_token:token()?,restore_preflight:req.recycle_restore_preflight.clone().context("exact restore preflight required")?}},
+        "recycle-preview-permanent-delete"=>PolicyEditWire::Recycle{request:RecycleEditWire::PreviewPermanentDelete{origin:origin()?,group_token:group()?}},
+        "recycle-permanent-delete"=>PolicyEditWire::Recycle{request:RecycleEditWire::PermanentDelete{origin:origin()?,group_token:group()?,preview_token:token()?,confirm_irreversible:req.confirm_irreversible}},
+        "recycle-preview-empty"=>PolicyEditWire::Recycle{request:RecycleEditWire::PreviewEmpty{origin:origin()?}},
+        "recycle-empty"=>PolicyEditWire::Recycle{request:RecycleEditWire::Empty{origin:origin()?,preview_token:token()?,confirm_irreversible:req.confirm_irreversible}},
         "initialize-owner-policy"=>PolicyEditWire::InitializeOwnerPolicy,
         "qualification-preview"=>{
             ensure!(req.qualification_preview_token.is_none()&&!req.confirm_synthetic_probe,"preview cannot confirm a probe");
@@ -914,11 +933,16 @@ fn dispatch_processor_policy(payload: &[u8]) -> Response {
         if matches!(action.as_str(), "set-default" | "set-rule" | "remove-rule") {
             return error(STATUS_ERROR, "processor policy edit held: verified workspace writer required");
         }
-        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"){
+        if matches!(action.as_str(),"history-observe"|"recycle-observe"|"initialize-owner-policy"|"qualification-preview"|"qualification-confirm"|"management-policy-preview"|"management-policy-confirm"|"recycle-list"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-restore"|"recycle-preview-permanent-delete"|"recycle-permanent-delete"|"recycle-preview-empty"|"recycle-empty"){
             use crate::owner_control_ipc::{PolicyClientOutcome,PolicyResult};
             return match forward_owner_management_observation(&req,&action){
                 Ok(PolicyClientOutcome::Reply(PolicyResult::HistoryObserved{snapshot})) if action=="history-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
-                Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleObserved{snapshot})) if action=="recycle-observe"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleObserved{snapshot})) if matches!(action.as_str(),"recycle-observe"|"recycle-list"|"recycle-preview-group"|"recycle-preview-restore"|"recycle-preview-permanent-delete"|"recycle-preview-empty")=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"owner observation unavailable")),
+                Ok(PolicyClientOutcome::Reply(PolicyResult::RecycleApplied{receipt})) if req.recycle_origin==Some(receipt.origin)&&req.recycle_preview_token.as_deref()==Some(receipt.preview_token.as_str())&&match action.as_str(){
+                    "recycle-restore"=>receipt.operation==crate::owner_control_ipc::RecycleMutationOperation::Restore,
+                    "recycle-permanent-delete"=>receipt.operation==crate::owner_control_ipc::RecycleMutationOperation::PermanentDelete,
+                    "recycle-empty"=>receipt.operation==crate::owner_control_ipc::RecycleMutationOperation::Empty,_=>false
+                }=>serde_json::to_vec(&receipt).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"recycle terminal receipt unavailable; inspect; do not retry")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::QualificationPreviewed{snapshot})) if action=="qualification-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"qualification preview unavailable")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::QualificationCompleted{snapshot})) if action=="qualification-confirm"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"qualification outcome unknown; inspect actual owner")),
                 Ok(PolicyClientOutcome::Reply(PolicyResult::ManagementPolicyPreviewed{snapshot})) if action=="management-policy-preview"=>serde_json::to_vec(&snapshot).map(ok).unwrap_or_else(|_|error(STATUS_ERROR,"management policy preview unavailable")),
