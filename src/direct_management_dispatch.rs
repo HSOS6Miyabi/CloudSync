@@ -105,10 +105,10 @@
   pub(super) fn dispatch_recycle_missing_ordinary(&self,writer:&crate::remote_store::StorageLock,
    journal:&mut HistoryJournal,delay:&mut RemoteDeleteDelay,adapter:LocalOwnedRecycleAdapter,
    current:BoundOrdinaryCurrent,authority:&GroupHistoryAuthority,inventory:&HistoryInventory,
-   hstatus:&HistoryStatus,rstatus:&RecycleStatus,route:&OwnedTrashRoute,cap:&QualifiedHistoryGroup,
+   hstatus:&HistoryStatus,rstatus:&RecycleStatus,route:&OwnedTrashRoute,cap:&QualifiedHistoryGroup,recent:Option<&crate::remote_history_journal::RecentHistoryAuthority>,
    p:&str,old:&Entry,delay_seconds:u32,recent_window_seconds:u32,gap:Option<&mut ApplyGap>)->Result<ManagedSingleOutcome>{
    self.check_ordinary_management_writer(writer,p,old)?;
-   ensure!(self.delete_remote&&!hstatus.enabled,"combined reactivation or deletion propagation not qualified");
+   ensure!(self.delete_remote&&hstatus.enabled==recent.is_some(),"combined reactivation or deletion propagation not qualified");
    let v=current.current();ensure!(v.relative==p,"recycle bound logical path differs");
    let identity=journal.require_current_ordinary_member(&v)?;
    let intent=PendingDeleteIntent{logical_id:v.logical_id,relative:p.into(),expected_remote_id:v.object_id.clone(),expected_remote_version:v.object_version.clone(),baseline_proof:identity.member.committed_membership_proof};
@@ -128,7 +128,7 @@
    let remote=proof(("CS/direct-single-live-predecessor/v1",&v,identity.member.committed_membership_proof))?;
    let ticket=delay.arm_due(&intent,now_ms()?,delay_seconds,absent,remote)?;
    self.mutated_in_pass.store(true,Ordering::Relaxed);
-   let(_,receipt)=recycle_current_group(journal,&adapter,authority,inventory,hstatus,rstatus,Some(route),None,cap,ticket,&op,v,now_ms,recent_window_seconds)?;
+   let(_,receipt)=recycle_current_group(journal,&adapter,authority,inventory,hstatus,rstatus,Some(route),recent,cap,ticket,&op,v,now_ms,recent_window_seconds)?;
    self.commit_publication(p,&Entry::default(),old,Stat{file:false,size:0,modified:None},None,None,None,None,None,gap)?;
    let projected:bool=self.db.db.query_row("SELECT NOT EXISTS(SELECT 1 FROM direct_files WHERE path=?1) AND NOT EXISTS(SELECT 1 FROM direct_delete_identity WHERE path=?1) AND NOT EXISTS(SELECT 1 FROM client_pending WHERE path=?1)",[p],|r|r.get(0))?;
    ensure!(projected,"actual Direct delete baseline projection differs");
@@ -146,11 +146,41 @@ impl Direct{
  }
 }
 
- /// Active pass state is constructed only from the actual owner/current policy
+ /// Actual route pair. Scope/owner are already exact from the same active
+/// stamp loader. Optional capabilities reflect selected owned roots, not
+/// provider advertisements or local policy booleans.
+struct ActiveDirectManagementRoutes{
+ scope:[u8;32],owner:[u8;32],
+ history:Option<crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute>,
+ trash:Option<crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute>,
+}
+impl ActiveDirectManagementRoutes{
+ fn scope(&self)->[u8;32]{self.scope}
+ fn owner(&self)->[u8;32]{self.owner}
+ fn history(&self)->Result<(&QualifiedHistoryMove,&cloudsync_base::remote_history::QualifiedPermanentDelete)>{self.history.as_ref().context("active history root absent")?.history()}
+ fn managed_recycle(&self)->Result<(cloudsync_base::remote_recycle::ScopedOwnedRecycleCapabilities,&QualifiedHistoryGroup)>{self.trash.as_ref().context("active trash root absent")?.managed_recycle()}
+ fn native_warning_confirmed(&self)->bool{self.history.as_ref().is_some_and(|h|h.native_warning_confirmed())}
+ fn history_root(&self)->Option<&crate::remote_history_journal::ScopeProof>{
+  use crate::remote_history_journal::EnrolledManagementRoot;
+  self.history.as_ref().and_then(|v|match v.root(){EnrolledManagementRoot::History(p)=>Some(p),_=>None})
+ }
+ fn trash_root(&self)->Option<&crate::remote_history_journal::TrashRootProof>{
+  use crate::remote_history_journal::EnrolledManagementRoot;
+  self.trash.as_ref().and_then(|v|match v.root(){EnrolledManagementRoot::Trash(p)=>Some(p),_=>None})
+ }
+ fn qualify_recent(&self,journal:&HistoryJournal,h:&HistoryStatus,r:&RecycleStatus)->Result<Option<(crate::remote_history_journal::RecentHistoryAuthority,cloudsync_base::remote_history::QualifiedHistoryReactivation)>>{
+  if !h.enabled||r.effective_enabled!=Some(true){return Ok(None)}
+  let cap=*crate::remote_history_transport::local::probe::qualify_active_reactivation(self.history.as_ref().context("combined active history absent")?,self.trash.as_ref().context("combined active trash absent")?)?;
+  let(owned,_)=self.managed_recycle()?;
+  let authority=journal.bind_recent_history_authority(self.history_root().context("actual active history root absent")?,self.trash_root().context("actual active trash root absent")?,h,r,&owned,&cap)?;
+  Ok(Some((authority,cap)))
+ }
+}
+/// Active pass state is constructed only from the actual owner/current policy
  /// and durable resulting activation receipt, never a policy request alone.
  pub(super) struct DirectManagementPass{
   ready:crate::remote_history_transport::local::DirectLocalProbeReadiness,
-  active:crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute,
+  active:ActiveDirectManagementRoutes,
   journal:HistoryJournal,delay:RemoteDeleteDelay,policy:crate::processor_policy::Policy,pub(super) recovered:bool,
  }
  impl Direct{
@@ -178,7 +208,8 @@ impl Direct{
    let snapshot=crate::managed_local_profile::processor_policy_control::observe_owned_management_policy_snapshot(
     observed.workspace(),observed.verified(),observed.storage(),observed.config(),observed.config_scope())?;
    let cfg=snapshot.policy();let policy=cfg.policy.clone();
-   ensure!(policy.history_enabled()^(policy.recycle_enabled()==Some(true)),"combined/disabled with existing management evidence needs explicit qualified lifecycle");
+   ensure!(policy.history_enabled()||policy.recycle_enabled()==Some(true),"disabled with existing management evidence needs explicit qualified lifecycle");
+   ensure!(policy.recycle_enabled()!=Some(true)||policy.recycle_strategy()==cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash,"only selected actual CS owned recycle is qualified here");
    let ready=crate::remote_history_transport::local::inspect_direct_local_runtime_readiness(&observed)?;
    let stamp=crate::remote_history_journal::ActiveManagementPolicyStamp{
     control_generation:cfg.control_generation,policy_revision:cfg.policy.revision(),
@@ -186,10 +217,21 @@ impl Direct{
     actual_config_owner_seal:snapshot.seal(),readiness:ready.binding_proof(),
    };
    let conn=crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active management state absent")?;
-   let active=crate::remote_history_transport::local::probe::load_active_management_route(&conn,&ready,&stamp)?;
+   let routes=crate::remote_history_transport::local::probe::load_active_management_routes(&conn,&ready,&stamp)?;
+   let mut active=ActiveDirectManagementRoutes{scope:ready.scope(),owner:ready.owner(),history:None,trash:None};
+   for route in routes{
+    use crate::remote_history_journal::EnrolledManagementRoot;
+    let target=match route.root(){EnrolledManagementRoot::History(_)=>&mut active.history,EnrolledManagementRoot::Trash(_)=>&mut active.trash};
+    ensure!(target.is_none(),"duplicate active management root");*target=Some(route);
+   }
+   ensure!(active.history.is_some()==policy.history_enabled()&&active.trash.is_some()==(policy.recycle_enabled()==Some(true)),"actual active roots differ from requested policy");
    let journal=HistoryJournal::open(conn,active.scope(),active.owner())?;
    let delay=RemoteDeleteDelay::open(crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?.context("active delete delay authority absent")?,active.scope(),active.owner())?;
    let mut pass=DirectManagementPass{ready,active,journal,delay,policy,recovered:false};
+   let hstatus=pass.history_status(&self.store);let rstatus=pass.recycle_status(&self.store);
+   ensure!(!pass.policy.history_enabled()||hstatus.enabled,"requested actual history status not qualified");
+   ensure!(pass.policy.recycle_enabled()!=Some(true)||rstatus.effective_enabled==Some(true),"requested actual recycle status not qualified");
+   let _=pass.active.qualify_recent(&pass.journal,&hstatus,&rstatus)?;
    pass.recover_confirmed_projections(self,writer)?;
    pass.recover_recent_projections(self,writer)?;
    pass.delay.require_runtime_management_settled()?;
@@ -246,8 +288,15 @@ impl Direct{
    }
    BoundOrdinaryCurrent::qualify(&direct.store,&self.journal,&actual)
   }
-  pub(super) fn dispatch(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock,p:&str,e:&Entry,old:&Entry,gap:Option<&mut ApplyGap>)->Result<ManagedSingleOutcome>{
-   use crate::remote_history_journal::EnrolledManagementRoot;
+  pub(super) fn dispatch(&mut self,direct:&Direct,writer:&crate::remote_store::StorageLock,p:&str,e:&Entry,old:&Entry,mut gap:Option<&mut ApplyGap>)->Result<ManagedSingleOutcome>{
+   let hstatus=self.history_status(&direct.store);let rstatus=self.recycle_status(&direct.store);
+   let recent=self.active.qualify_recent(&self.journal,&hstatus,&rstatus)?;
+   if !old.exists()&&e.kind=="file"{
+    if let Some((authority,cap))=&recent{
+     if let Some(result)=self.dispatch_recent_ordinary(direct,writer,authority,cap,p,e,now_ms()?,gap.as_deref_mut())?{return Ok(result)}
+    }
+    anyhow::bail!("ordinary creation requires actual first/new identity authority");
+   }
    // No unqualified create/reappearance, directory/type change, native or
    // packed fallthrough. Initial narrowly qualified ordinary existing-file
    // action only; the product must not advertise full management enabled
@@ -266,26 +315,25 @@ impl Direct{
     direct.db.db.execute("DELETE FROM client_pending WHERE path=?1",[p])?;
     return Ok(ManagedSingleOutcome::Projected)
    }
-   let hstatus=self.history_status(&direct.store);let rstatus=self.recycle_status(&direct.store);
-   match self.active.root(){
-    EnrolledManagementRoot::History(root) if e.kind=="file"=>{
-     ensure!(hstatus.enabled,"actual history status unqualified");
-     let transport=LocalHistoryTransport::open(&direct.store,&self.journal,root,self.active.scope(),self.active.owner())?;
-     let(cap,_)=self.active.history()?;
-     direct.dispatch_history_existing_ordinary(writer,&mut self.journal,&mut self.delay,transport,current,cap,&hstatus,p,e,old,now_ms()?,gap)
-    },
-    EnrolledManagementRoot::Trash(root) if !e.exists()=>{
-     ensure!(!hstatus.enabled&&rstatus.effective_enabled==Some(true),"actual owned recycle status unqualified");
-     let(owned_cap,cap)=self.active.managed_recycle()?;
-     let owned=self.journal.require_owned_trash_root(root)?;
-     let route=self.journal.bind_owned_trash_route(root,&owned_cap,&rstatus)?;
-     let(authority,inventory,_)=self.actual_history_inventory(&direct.store)?;
-     let adapter=LocalOwnedRecycleAdapter::open(&direct.store,&self.journal,&owned,self.ready.roots().history())?;
-     direct.dispatch_recycle_missing_ordinary(writer,&mut self.journal,&mut self.delay,adapter,current,&authority,&inventory,&hstatus,&rstatus,&route,cap,
-      p,old,self.policy.recycle_delete_delay_seconds(),self.policy.history_recent_delete_seconds(),gap)
-    },
-    _=>anyhow::bail!("actual active route action not yet qualified; no legacy mutation"),
+   if e.kind=="file"{
+    let root=self.active.history_root().context("active history root absent for replacement")?;
+    ensure!(hstatus.enabled,"actual history status unqualified");
+    let transport=LocalHistoryTransport::open(&direct.store,&self.journal,root,self.active.scope(),self.active.owner())?;
+    let(cap,_)=self.active.history()?;
+    return direct.dispatch_history_existing_ordinary(writer,&mut self.journal,&mut self.delay,transport,current,cap,&hstatus,p,e,old,now_ms()?,gap);
    }
+   if !e.exists(){
+    let root=self.active.trash_root().context("active owned trash root absent for deletion")?;
+    ensure!(rstatus.effective_enabled==Some(true),"actual owned recycle status unqualified");
+    let(owned_cap,cap)=self.active.managed_recycle()?;
+    let owned=self.journal.require_owned_trash_root(root)?;
+    let route=self.journal.bind_owned_trash_route(root,&owned_cap,&rstatus)?;
+    let(authority,inventory,_)=self.actual_history_inventory(&direct.store)?;
+    let adapter=LocalOwnedRecycleAdapter::open(&direct.store,&self.journal,&owned,self.ready.roots().history())?;
+    return direct.dispatch_recycle_missing_ordinary(writer,&mut self.journal,&mut self.delay,adapter,current,&authority,&inventory,&hstatus,&rstatus,&route,cap,recent.as_ref().map(|(a,_)|a),
+     p,old,self.policy.recycle_delete_delay_seconds(),self.policy.history_recent_delete_seconds(),gap);
+   }
+   anyhow::bail!("actual active route action not yet qualified; no legacy mutation")
   }
  }
 
@@ -349,7 +397,7 @@ impl DirectManagementPass{
    writer.verify()?;direct.w.verify()?;
    let ticket=self.delay.confirmed_group_projection(&p)?.context("confirmed group projection absent")?;
    let prior=self.journal.validate_confirmed_delete_projection(&ticket)?;
-   let crate::remote_history_journal::EnrolledManagementRoot::Trash(root)=self.active.root() else{anyhow::bail!("confirmed recycle projection actual trash root absent")};
+   let root=self.active.trash_root().context("confirmed recycle projection actual trash root absent")?;
    let owned=self.journal.require_owned_trash_root(root)?;
    let adapter=LocalOwnedRecycleAdapter::open(&direct.store,&self.journal,&owned,self.ready.roots().history())?;
    let census=crate::remote_recycle_transport::RecycleTransport::census(&adapter,&self.journal)?;
