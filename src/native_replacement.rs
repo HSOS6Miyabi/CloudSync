@@ -190,6 +190,25 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         journal.bind_candidate(&self.op,&self.target,self,&candidate)?;
         Ok((file,candidate,paths.stage))
     }
+    /// The actual old native object was captured with full B3, and the
+    /// already-durable bound operation must archive that SAME inode. This
+    /// can avoid a redundant payload copy of an independently confirmed
+    /// prior revision. No namespace mutation occurs here; seal still
+    /// rechecks the old actual content before the short final rename fence.
+    pub(crate) fn prove_bound_old_retention(&self,journal:&ReplacementJournal,bound:&NativeBoundCandidate,
+        bytes:u64,b3:&str,legacy_key:&str,owner:&dyn Fn()->Result<()>)->Result<()>
+        where R:DeserializeOwned+PartialEq{
+        ensure!(self.old.bytes==bytes&&self.old.b3==b3&&self.old.legacy_key==legacy_key,"retained prior revision differs from captured old native content");
+        let(saved,actual,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
+        ensure!(&saved==self&&actual.as_ref()==Some(bound)&&phase==-1,"retained old object lacks exact durable bound operation");
+        let paths=self.qualified_paths(owner)?;
+        ensure!(!present(&paths.quarantine)?&&!present(&paths.archive)?,"reserved old retention destination changed");
+        let stable=StableSource::open(&paths.target)?;let file=stable.open_reader()?;
+        ensure!(stable.legacy_file_key()==legacy_key&&stable.len()==bytes,"retained old object generation changed");
+        self.old.verify_handle(&file,&self.old.acl)?;
+        security::locked_path_matches(&file,&paths.target)?;stable.verify_unchanged()?;
+        Ok(())
+    }
     pub(crate) fn verify_private_candidate(&self,candidate:&NativeBoundCandidate,path:&Path,file:&File,owner:&dyn Fn()->Result<()>)->Result<()>{
         let paths=self.qualified_paths(owner)?;
         ensure!(paths.stage==path&&candidate.reservation_b3==self.digest()?
@@ -197,6 +216,20 @@ impl<R:Serialize> NativeReplacementReservation<R>{
             &&security::full_file_identity_handle(file)?==candidate.physical&&security::acl_fingerprint_handle(file)?==candidate.private_acl,
             "bound replacement candidate changed");
         security::locked_path_matches(file,path)
+    }
+    /// Only an opaque live exact native discard receipt can release a
+    /// Bound candidate before sealing. Verify parent and absence again.
+    pub(crate) fn abandon_bound_unpublished(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+        discard:&crate::owned_native_final_stage::NativeDiscardWitness,owner:&dyn Fn()->Result<()>)->Result<()>
+        where R:DeserializeOwned+PartialEq{
+        let(saved,actual,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
+        ensure!(&saved==self&&actual.as_ref()==Some(bound)&&phase==-1,"unpublished candidate phase/identity differs");
+        let paths=self.qualified_paths(owner)?;
+        ensure!(bound.reservation_b3==self.digest()?&&bound.parent==DirectoryWitness::capture(paths.stage.parent().context("candidate parent missing")?)?,
+            "unpublished candidate parent differs");
+        discard.prove(&paths.stage,&bound.physical)?;
+        let proof=serde_json::json!({"native":bound.physical,"reservation":bound.reservation_b3,"absent":true,"native_discard":true});
+        journal.abandon_bound_unpublished(&self.op,&self.target,self,bound,&proof)
     }
     /// SDK consumed stream and independently verified physical readback.
     /// Verify actual held full B3 again, then exact old generation in a short

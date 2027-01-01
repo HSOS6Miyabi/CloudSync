@@ -1907,7 +1907,15 @@ impl WpsCloud{
                 let entry=entry?;
                 let path=entry.path();
                 let name=path.strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\u{005c}',"/");
-                if !valid_path(&name)||entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK)||wps_exclusion_transaction_name(&name){
+                if wps_exclusion_transaction_name(&name){
+                    // Only durable same-native identity proof recognizes an
+                    // active replacement object. Unknown names are retained
+                    // with no CF pin/attribute/badge mutation.
+                    crate::wps::sync::audit_native_replacement_scan_leaf(w,&name,None)?;
+                    if entry.file_type().is_dir(){entries.skip_current_dir();}
+                    continue;
+                }
+                if !valid_path(&name)||entry.file_name().to_string_lossy().eq_ignore_ascii_case(crate::model::WORK){
                     if entry.file_type().is_dir(){entries.skip_current_dir();}
                     continue;
                 }

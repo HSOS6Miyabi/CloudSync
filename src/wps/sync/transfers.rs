@@ -712,6 +712,7 @@ pub(super) enum Finished {
     AlreadyCurrent(ActionEffects),
     Uploaded(Box<Upload>, Result<(wps365_sdk::ObservedUploadOutcome, &'static str)>),
     Downloaded(wps365_sdk::Download, &'static str),
+    #[cfg(windows)] ExistingOwnedDownload(Option<TransferProgress>),
 }
 
 pub(super) type Window = crate::transfer::FileWindow<Action, Finished>;
@@ -748,6 +749,7 @@ impl WpsSync {
     ) -> Result<()> {
         self.client.check_bound_sync_session()?;
         let path = action.path().to_owned();
+        self.require_native_replacement_path_clear(&path)?;
         let client = self.client.clone();
         if matches!(action, Action::DownloadFile { .. }) {
             let node = self.resolve_remote_node(remote, &path, "file")?;
@@ -763,6 +765,13 @@ impl WpsSync {
             self.ensure_local_unchanged(&path, local.get(&path))?;
             if let Some(expected) = local.get(&path) {
                 require_ordinary_download_destination(&self.w.path(&path)?, expected)?;
+            }
+            #[cfg(windows)]
+            if local.get(&path).is_some(){
+                // Keep the actual owner/replacement journal on coordinator.
+                // Other independent absent downloads and uploads remain parallel.
+                let progress=start();
+                return window.submit(action,move||Ok(Finished::ExistingOwnedDownload(progress)))
             }
             let work = self.w.work.clone();
             let progress = start();
@@ -816,6 +825,11 @@ impl WpsSync {
                     Err(e) => (Err(e), None),
                 };
                 self.finish_upload(*stage, res, codec, &mut effects.representation_pending)
+            }
+            #[cfg(windows)]
+            Finished::ExistingOwnedDownload(progress)=>{
+                self.apply_download_with_progress(action.path(),remote,local.get(action.path()),
+                    progress.as_ref(),&mut effects.created_feedback_id,false,None)
             }
             Finished::Downloaded(file, codec) => {
                 self.client.check_bound_sync_session()?;

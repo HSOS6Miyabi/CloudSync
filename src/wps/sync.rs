@@ -1063,6 +1063,35 @@ fn ordinary_conflict_publication_preserves_both_late_arrivals()->Result<()>{
 
 // Seed-only ordinary source identity. The held read handle denies write/delete
 // sharing and is retained with its selected-directory lease through RESULT.
+/// Only generated exact transaction-shaped leaves touch the shared journal.
+/// Existing WPS reserved names are not proof of ownership; foreign/unbound
+/// remain untouched and are never recognized as native owned candidates.
+#[cfg(windows)]
+pub(crate) fn audit_native_replacement_scan_leaf(w:&Workspace,name:&str,scope:Option<&str>)->Result<()>{
+    use crate::native_replacement::{self,NativeCandidateProvenance};
+    let path=w.root.join(name.replace('/',std::path::MAIN_SEPARATOR_STR));
+    if !native_replacement::is_target_parent_candidate_name(&path){return Ok(())}
+    w.verify()?;
+    let stored_scope;
+    let scope=if let Some(scope)=scope{scope}else{
+        let db_path=w.state.join("wps-sync.db");
+        verify_index_path(&db_path,&w.state)?;
+        let db=Connection::open_with_flags(&db_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        stored_scope=db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get::<_,String>(0))?;
+        &stored_scope
+    };
+    match native_replacement::inspect_existing_target_parent_candidate(w,scope,&path)?{
+        NativeCandidateProvenance::OwnedActive=>Ok(()),
+        NativeCandidateProvenance::NotTransactionName=>Ok(()),
+        NativeCandidateProvenance::UnqualifiedRetain=>{
+            // No own/hidden attribution or CF mutation. Existing reserved
+            // namespace policy still retains this object untouched.
+            // A journal provenance HOLD is not a detected foreign hard link.
+            crate::sync_protocol::emit_sync_deferred(&[]);Ok(())
+        }
+    }
+}
+
 #[cfg(windows)]
 fn seed_only_source_identity(file:&fs::File)->Result<(String,String)>{
     let _=crate::managed_local_security::locked_id(file)?;
@@ -4177,6 +4206,10 @@ impl WpsSync {
             .map(|(path, base)| (path.clone(), base.local_entry())).collect();
         let mut out = BTreeMap::new();
         let old_lookup = std::mem::take(&mut old);
+        #[cfg(windows)]
+        let scan_provenance_error=std::cell::RefCell::new(None);
+        #[cfg(windows)]
+        let scope:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
         let deferred=self.w.scan_each_filtered_deferred(
             false,
             |name| Ok(old_lookup.get(name).cloned()),
@@ -4188,8 +4221,18 @@ impl WpsSync {
                 out.insert(name, entry);
                 Ok(())
             },
-            |name,_| self.is_synced_path(rules,name),
+            |name,_| {
+                #[cfg(windows)]
+                if let Err(e)=audit_native_replacement_scan_leaf(&self.w,name,Some(&scope)){
+                    let mut error=scan_provenance_error.borrow_mut();
+                    if error.is_none(){*error=Some(e)}
+                    return false
+                }
+                self.is_synced_path(rules,name)
+            },
         )?;
+        #[cfg(windows)]
+        if let Some(error)=scan_provenance_error.into_inner(){return Err(error)}
         #[cfg(windows)]
         if let Some(provider)=self.provider.as_ref(){
             if deferred.is_empty(){provider.finish_scope_moves(&self.w,&out);}
@@ -4299,6 +4342,7 @@ impl WpsSync {
                 recycle.target(&new_path,node.group_id,node.parent_id,&node.remote_name,node.id){
                 recycle.add_path(old)?;recycle.add_path(&new_path)?;continue;
             }
+            if !self.native_replacement_rename_clear(&old,&new_path)?{continue;}
             ensure_pending_file_rename_clear(&self.db,old,base.group_id,base.parent_id,&base.remote_name,base.remote_id,
                 &new_path,node.group_id,node.parent_id,&node.remote_name,node.id,false)?;
             // Do not move a file over a different existing baseline witness.
@@ -4447,6 +4491,7 @@ impl WpsSync {
                     (renamed&&moved&&recycle.target(&old,old_remote.group_id,old_remote.parent_id,new_segment,old_remote.id)){
                     recycle.add_path(&old)?;recycle.add_path(&new_path)?;continue;
                 }
+                if !self.native_replacement_rename_clear(&old,&new_path)?{continue;}
                 ensure_pending_file_rename_clear(&self.db,&old,old_remote.group_id,old_remote.parent_id,&old_remote.remote_name,old_remote.id,
                     &new_path,target_group,target_parent,new_segment,target_id,renamed&&moved)?;
             }
@@ -5633,6 +5678,170 @@ impl WpsSync {
         self.apply_download_with_progress(path,remote,expected_local,None,&mut ignored_feedback,false,None)
     }
 
+    #[cfg(windows)]
+    fn require_native_replacement_path_clear(&self,path:&str)->Result<()>{
+        if let Some(conn)=crate::workspace_policy_state::open_owned_workspace_state(&self.w,false)?{
+            let scope:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+            crate::native_replacement_journal::ReplacementJournal::require_path_clear_existing(&conn,&scope,path)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    fn require_native_replacement_path_clear(&self,_path:&str)->Result<()>{Ok(())}
+
+    fn native_replacement_rename_clear(&self,old:&str,new:&str)->Result<bool>{
+        #[cfg(windows)]
+        for path in [old,new]{
+            match self.require_native_replacement_path_clear(path){
+                Ok(())=>{},
+                Err(e) if e.is::<crate::native_replacement_journal::PendingReplacementOverlap>()=>{
+                    // An overlapping durable replacement is not a foreign hard-link report.
+                    crate::sync_protocol::emit_sync_deferred(&[]);return Ok(false)
+                }
+                Err(e)=>return Err(e),
+            }
+        }
+        #[cfg(not(windows))]
+        let _=(old,new);
+        Ok(true)
+    }
+
+    /// Existing ordinary Windows destination: acquire the common journal
+    /// reservation before creating a private candidate, bind native identity
+    /// before GET, and decode once into the very same final file. No WPS
+    /// private intermediate or provider-specific replacement transaction.
+    #[cfg(windows)]
+    fn apply_owned_existing_download(&mut self,path:&str,node:&RemoteNode,expected:&Entry,
+        remote:&BTreeMap<String,RemoteNode>,progress:Option<&TransferProgress>)->Result<()>{
+        use crate::native_replacement::{NativeReplacementReservation};
+        use crate::native_replacement_journal::ReplacementJournal;
+        self.require_native_replacement_path_clear(path)?;
+        super::local_replace_guard::require_clear(&self.db)?;
+        self.ensure_local_unchanged(path,Some(expected))?;
+        let dest=self.w.path(path)?;
+        require_ordinary_download_destination(&dest,expected)?;
+        let scope:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
+        let transform:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'",[],|r|r.get(0))?;
+        let prior:Option<String>=self.db.query_row("SELECT data FROM wps_base WHERE path=?1 COLLATE BINARY",[path],|r|r.get(0)).optional()?;
+        let prior_parsed=prior.as_ref().map(|raw|serde_json::from_str::<Baseline>(raw)).transpose()?;
+        ensure!(prior_parsed.as_ref()==self.baseline.get(path),"replacement baseline authority differs");
+        let prefix=format!("{path}/");let upper=format!("{path}0");
+        ensure!(!self.db.query_row("SELECT EXISTS(SELECT 1 FROM wps_base WHERE path>=?1 AND path<?2 AND substr(path,1,length(?1)) COLLATE BINARY=?1)",params![prefix,upper],|r|r.get::<_,bool>(0))?,
+            "replacement file baseline contains child rows");
+        let observed=self.client.observe_commit_metadata_exact(node.group_id,node.id)?;
+        ensure!(observed.group_id==node.group_id&&observed.file_id==node.id&&observed.version==node.fver
+            &&observed.parent_id==Some(node.parent_id)&&observed.name.as_deref()==Some(node.remote_name.as_str())
+            &&observed.size==Some(node.size)&&observed.kind.as_deref()==Some("file")&&observed.deleted==Some(false)
+            &&observed.mtime==Some(node.mtime)
+            &&observed.sha1.as_deref().unwrap_or("").eq_ignore_ascii_case(&node.fsha),
+            "replacement exact remote revision differs from selected listing");
+        let basis=serde_json::json!({"backend":"wps","group":node.group_id,"parent":node.parent_id,"id":node.id,
+            "version":node.fver,"stored_size":node.size,"stored_sha1":node.fsha,"name":node.remote_name,
+            "mtime":node.mtime,"prior":prior,"transform":transform});
+        let op=format!("{}{}",model::new_id(),model::new_id());let history=model::new_id();
+        let conn=crate::workspace_policy_state::open_owned_workspace_state(&self.w,true)?.context("replacement shared state authority unavailable")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        let client=self.client.clone();let w=&self.w;
+        let authority=||{w.verify()?;client.check_bound_sync_session()};
+        let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,path,&history,expected,basis,&authority)?;
+        // Check ordinary capacity before durable reservation/CreateNew; a
+        // positively known preflight failure must not orphan a stage.
+        let cap=fs2::available_space(dest.parent().context("replacement parent missing")?)?
+            .checked_sub(64*1024*1024).context("replacement final disk reserve unavailable")?;
+        reservation.reserve_name(&mut journal)?;
+        let(file,bound,stage)=reservation.create_candidate(&mut journal,&authority)?;
+        let recorded_codec=self.baseline.get(path).and_then(|b|b.stored_codec.as_deref());
+        let verify=|p:&Path,f:&fs::File|reservation.verify_private_candidate(&bound,p,f,&authority);
+        let mut stage_owner=Some(crate::owned_native_final_stage::NativeOwnedFinalStage::bind_created(file,stage.clone(),cap,&verify)?);
+        let discard=stage_owner.as_ref().context("replacement stage owner missing")?.discard_witness();
+        let owned=match client.download_owned_exact_for_path(&observed,path,recorded_codec,Duration::from_secs(86400),
+            |_|stage_owner.take().context("replacement stage owner already consumed"),progress){
+            Ok(value)=>value,
+            Err(error)=>{
+                if let Some(owner)=stage_owner.take(){
+                    // GET failed before the SDK consumed the actual candidate.
+                    cloudsync_transfer_io::owned_final_stage::OwnedFinalStage::discard(owner)?;
+                }
+                // SDK explicit owner abort sets witness only on actual exact
+                // native disposition; unknown failure retains candidate and
+                // scoped pending evidence. Never infer from an HTTP error.
+                if let Err(unknown)=reservation.abandon_bound_unpublished(&mut journal,&bound,&discard,&authority){
+                    return Err(error.context(format!("replacement candidate retained: {unknown:#}")))
+                }
+                return Err(error)
+            }
+        };
+        let receipt=owned.receipt.clone();
+        let checked=(||->Result<()>{
+        Self::verify_listed_payload(path,node,receipt.stored_size,&receipt.stored_sha1)?;
+        if receipt.codec=="plain"{
+            use std::io::Read;
+            let mut reader=cloudsync_transfer_io::owned_final_stage::OwnedFinalStage::readback(owned.stage()?)?;
+            let mut magic=[0u8;8];let mut got=0usize;
+            while got<magic.len(){let n=reader.read(&mut magic[got..])?;if n==0{break}got+=n;}
+            ensure!(got!=magic.len()||&magic!=wps365_sdk::transform::CRYPT_MAGIC,"encrypted replacement needs a decryption key");
+        }
+        if let Some(base)=self.baseline.get(path){
+            let mut native_retains_prior=false;
+            if let Some(prior)=base.upload_revision.as_ref(){
+                if expected.hash==prior.hash&&expected.size==prior.size&&receipt.hash!=prior.hash{
+                    // Current old source is the exact previously confirmed
+                    // uploaded bytes. The native replacement journal already
+                    // owns their actual inode; do not make a second local
+                    // whole-file backup of it.
+                    let confirmed:Option<(i64,i64,String,i64,i64,String,u64)>=self.db.query_row(
+                        "SELECT group_id,parent_id,remote_name,confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1 AND path=?2 AND confirmed_id IS NOT NULL AND confirmed_ver IS NOT NULL",
+                        params![prior.id,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+                    if confirmed.as_ref().is_some_and(|(group,parent,name,id,ver,hash,size)|*group==base.group_id&&*parent==base.parent_id&&name==&base.remote_name&&*id==base.remote_id&&*ver>0&&*ver==base.fver&&hash==&prior.hash&&*size==prior.size){
+                        reservation.prove_bound_old_retention(&journal,&bound,prior.size,&prior.hash,&expected.file_key,&authority)?;
+                        native_retains_prior=true;
+                    }
+                }
+            }
+            if !native_retains_prior{self.preserve_upload_revision(path,base,remote,Some(&receipt.hash))?;}
+        }
+        self.ensure_local_unchanged(path,Some(expected))?;
+        ensure!(client.observe_commit_metadata_exact(node.group_id,node.id)?==observed,"replacement remote revision changed before publication");
+        Ok(())
+        })();
+        if let Err(error)=checked{
+            owned.abort().context("replacement known-unpublished discard failed; retained")?;
+            reservation.abandon_bound_unpublished(&mut journal,&bound,&discard,&authority)?;
+            return Err(error)
+        }
+        let(file,_,_)=owned.into_stage()?.into_held()?;
+        let intent=reservation.seal_candidate(&mut journal,&bound,&file,&receipt.hash,receipt.size,&authority)?;
+        drop(file);
+        let native=intent.recover(&mut journal,&authority,&mut |_|Ok(()))?;
+        let local=intent.verify_visible_entry(&native,w,&authority)?;
+        let mut base=Baseline::from_parts(&local,&node.as_file(),node.parent_id);
+        base.stored_codec=Some(receipt.codec.to_owned());
+        if let Some(old)=self.baseline.get(path){
+            if old.remote_id==node.id&&old.group_id==node.group_id&&old.upload_revision.as_ref().is_some_and(|r|r.hash==local.hash&&r.size==local.size){
+                base.upload_revision=old.upload_revision.clone();
+            }
+        }
+        if base.upload_revision.is_none(){base.upload_revision=self.adopt_observed_upload_revision(path,&local,node)?;}
+        let raw=serde_json::to_string(&base)?;
+        let tx=self.db.transaction()?;
+        let n=if let Some(previous)=&prior{
+            tx.execute("UPDATE wps_base SET data=?1 WHERE path=?2 COLLATE BINARY AND data=?3 COLLATE BINARY",params![raw,path,previous])?
+        }else{tx.execute("INSERT INTO wps_base(path,data) VALUES(?1,?2)",params![path,raw])?};
+        ensure!(n==1,"replacement exact derived baseline CAS failed");tx.commit()?;
+        let readback:String=self.db.query_row("SELECT data FROM wps_base WHERE path=?1 COLLATE BINARY",[path],|r|r.get(0))?;
+        ensure!(readback==raw&&intent.verify_visible_entry(&native,w,&authority)?==local,"replacement baseline/final readback differs");
+        journal.projected(reservation.op(),&native,&blake3::hash(raw.as_bytes()).to_hex().to_string())?;
+        self.baseline.insert(path.to_owned(),base);
+        let _=crate::storage_transforms::DiscoveredCodecs::remove(&self.w.state,path);
+        self.discovered_codecs.remove(&path.replace('\\',"/").to_lowercase());
+        if self.provider.is_some()&&Self::placeholder_eligible(path){
+            if receipt.codec=="plain"&&self.placeholder_identity(path,node).is_some_and(|id|id.size==local.size){
+                let mut mark=false;let _=self.mark_observed_file(path,&local,node,&mut mark);
+            }else{let _=cloud::mark_resident_synced(&dest,&local);}
+        }
+        Self::activity(path,"downloaded",crate::sync_protocol::ItemKind::File,receipt.size);Ok(())
+    }
+
     fn apply_download_with_progress(&mut self,path:&str,remote:&BTreeMap<String,RemoteNode>,expected_local:Option<&Entry>,progress:Option<&TransferProgress>,created_feedback_id:&mut Option<String>,reviewed:bool,prefetched:Option<(wps365_sdk::Download,&'static str)>)->Result<()>{
         *created_feedback_id=None;
         let node = self.resolve_remote_node(remote, path, "file")?;
@@ -5665,6 +5874,13 @@ impl WpsSync {
             let parent=dest.parent().context("saved-seed download parent unavailable")?;
             Some(self.seed_only_owner.as_ref().context("saved-seed owner unavailable")?.hold_seed_only_child_directory(parent)?)
         }else{None};
+        #[cfg(windows)]
+        if !seed_only&&!(reviewed&&self.provider.is_some()){
+            if let Some(expected)=expected_local{
+                ensure!(prefetched.is_none(),"existing replacement cannot consume an intermediate download");
+                return self.apply_owned_existing_download(path,&node,expected,remote,progress)
+            }
+        }
         let (download, decoded_codec)=if let Some((committed, codec))=prefetched{
             ensure!(!seed_only && !reviewed,"invalid prefetched WPS transfer");
             (committed, codec)
@@ -6310,6 +6526,7 @@ impl WpsSync {
             retained_local_directory,
         } = effects;
         let action_path = action.path().to_owned();
+        self.require_native_replacement_path_clear(&action_path)?;
         let is_update = matches!(&action, Action::UpdateFile { .. });
         let remote_directory_delete=matches!(&action,Action::DeleteRemoteDir{..});
         let local_directory_delete=matches!(&action,Action::DeleteLocalDir{..});
