@@ -26,14 +26,14 @@ def pick(*files, diff="", full=False):
 
 class Scope(unittest.TestCase):
     def test_full_tier_runs_every_platform_whatever_changed(self):
-        self.assertEqual(pick("docs/a.md", full=True), {"full": True, "code": True, "core": ALL, "desktop": False, "large_file": True})
+        self.assertEqual(pick("docs/a.md", full=True), {"full": True, "code": True, "core": ALL, "desktop": False, "large_file": True, "components": True})
 
     def test_unknown_change_selects_everything_of_the_push_tier(self):
-        self.assertEqual(choose(None, None, False), {"full": False, "code": True, "core": ALL, "desktop": True, "large_file": True})
+        self.assertEqual(choose(None, None, False), {"full": False, "code": True, "core": ALL, "desktop": True, "large_file": True, "components": True})
 
     def test_documentation_alone_builds_nothing(self):
         for name in ("docs/images/a.png", "README.md", "sdk/rust/README.md", "LICENSE"):
-            self.assertEqual(pick(name), {"full": False, "code": False, "core": [], "desktop": False, "large_file": False}, name)
+            self.assertEqual(pick(name), {"full": False, "code": False, "core": [], "desktop": False, "large_file": False, "components": False}, name)
 
     def test_documentation_that_is_compiled_counts_as_code(self):
         self.assertTrue(pick("sdk/vendor/md-5/README.md")["code"])
@@ -53,6 +53,11 @@ class Scope(unittest.TestCase):
         parts = {system: [leg["part"] for leg in legs if leg["os"] == system] for system in BOTH}
         self.assertEqual(parts["ubuntu-latest"], ["lib", "integration", "wps"])
         self.assertEqual(parts["windows-latest"], ["lib", "managed", "integration", "wps", "wps-extra"])
+
+    def test_components(self):
+        for name in ("mount-helper/vfs.go", "sdk/java/build.sh", "sdk/captcha-yolo/requirements.txt"):
+            self.assertTrue(pick(name)["components"], name)
+        self.assertFalse(pick("sdk/rust/src/client.rs")["components"])
 
     def test_large_file_code(self):
         self.assertTrue(pick("src/large_file_chunk_local.rs")["large_file"])
