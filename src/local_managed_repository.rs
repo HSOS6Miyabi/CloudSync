@@ -329,6 +329,10 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
   let s=LocalLogical{repo:self,logical_id:logical_id.to_owned(),path:path.to_owned(),auth_path:auth_path.to_owned(),historical,max_object,di,ids};s.check()?;Ok(s)
  }
  pub fn latest_pack(&self)->Result<u64>{self.pack_guard()?;latest(&self.root.join("pack-generations"))}
+ /// Whether the stored pack still has exactly the bytes its ID names.
+ pub(crate) fn pack_intact(&self,p:&PackInfo)->bool{
+  opaque(&p.id)&&digest_copy(&self.root.join("packs").join(&p.id),p.len,&mut std::io::sink()).is_ok_and(|(id,len)|id==p.id&&len==p.len)
+ }
  fn pack_guard(&self)->Result<()>{self.check()?;ensure!(self.authority.all_packs(&self.marker.binding),"root-wide packs unauthorized");Ok(())}
  fn pack_binding(&self)->Result<String>{crate::repository_key_codec::pack_binding(&self.marker.binding)}
 }
@@ -1450,6 +1454,9 @@ pub(crate) trait AuthenticatedManagedPreviewWitness{
 pub(crate) struct ManagedPreviewIndex<'r,'a,A:Authority,W:AuthenticatedManagedPreviewWitness>{
  repo:&'r LocalManagedRepository<'a,A>,key:&'r CatalogKey,
  expected:ManagedPreviewScope,witness:&'r W,catalog_generation:u64,
+ // Generation files never change and every check compares the latest number,
+ // so one authenticated read serves the whole lifetime of this index.
+ catalog:Catalog,
 }
 impl<'r,'a,A:Authority,W:AuthenticatedManagedPreviewWitness> ManagedPreviewIndex<'r,'a,A,W>{
  pub(crate) fn new(repo:&'r LocalManagedRepository<'a,A>,key:&'r CatalogKey,
@@ -1457,8 +1464,10 @@ impl<'r,'a,A:Authority,W:AuthenticatedManagedPreviewWitness> ManagedPreviewIndex
   ensure!(expected.valid(),"managed preview owner scope unavailable");
   repo.catalog_guard(key)?;repo.pack_guard()?;
   let catalog_generation=repo.catalog_latest(key)?;ensure!(catalog_generation>0,"managed preview catalog unavailable");
-  Ok(Self{repo,key,expected,witness,catalog_generation})
+  let catalog=repo.read_catalog(catalog_generation,key)?;
+  Ok(Self{repo,key,expected,witness,catalog_generation,catalog})
  }
+ pub(crate) fn lists_file(&self,logical_id:&str)->bool{self.catalog.files.contains_key(logical_id)}
  fn verified_current(&self,profile:&crate::desktop_preview::ProfileBinding,path:&str)->Result<crate::preview_pack::CurrentPreview>{
   ensure!(profile==&self.expected.profile&&crate::desktop_preview::valid_path(path),"preview scope mismatch");
   let w=self.witness.current_witness(&self.expected,path).context("authenticated current item witness unavailable")?;
@@ -1473,17 +1482,17 @@ impl<'r,'a,A:Authority,W:AuthenticatedManagedPreviewWitness> ManagedPreviewIndex
    "managed preview edge invalid");
   let n=self.repo.catalog_latest(self.key)?;
   ensure!(n==w.catalog_generation,"managed preview catalog observation stale");
-  let catalog=self.repo.read_catalog(n,self.key)?;
+  let catalog=&self.catalog;
   let file=catalog.files.get(&c.logical_id).context("current preview item unavailable")?;
   ensure!(file.path==path&&file.anchor.proposal_id==c.content_version&&
    file.anchor.logical_size==c.source.size&&file.anchor.logical_digest.eq_ignore_ascii_case(&c.source.hash),
    "managed preview content or current path mismatch");
-  ensure!(self.repo.preview_placement_allowed(&catalog,&c.logical_id,path,&c.directory_id,&c.parent_id)?,"managed preview item or directory authority unavailable");
+  ensure!(self.repo.preview_placement_allowed(catalog,&c.logical_id,path,&c.directory_id,&c.parent_id)?,"managed preview item or directory authority unavailable");
   self.repo.catalog_guard(self.key)?;self.repo.pack_guard()?;
   ensure!(self.repo.catalog_latest(self.key)?==n&&
    self.witness.current_witness(&self.expected,path).as_ref()==Some(&w),
    "managed preview owner observation changed");
-  ensure!(self.repo.preview_placement_allowed(&catalog,&c.logical_id,path,&c.directory_id,&c.parent_id)?,"managed preview item or directory authority changed");
+  ensure!(self.repo.preview_placement_allowed(catalog,&c.logical_id,path,&c.directory_id,&c.parent_id)?,"managed preview item or directory authority changed");
   Ok(w.current)
  }
  pub(crate) fn read_current_preview(&self,profile:&crate::desktop_preview::ProfileBinding,path:&str,
@@ -2548,7 +2557,10 @@ fn native_managed_preview_owner_record_domain_scope_and_replay_refusal(){
 pub(crate) fn fixture_reset_preview_access_counts(){
  FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.set(0));
  FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.set(0));
+ FIXTURE_CATALOG_READ_ATTEMPTS.with(|v|v.set(0));
 }
+#[cfg(all(test,windows))]
+pub(crate) fn fixture_catalog_reads()->usize{FIXTURE_CATALOG_READ_ATTEMPTS.with(|v|v.get())}
 #[cfg(all(test,windows))]
 pub(crate) fn fixture_preview_access_counts()->(usize,usize){
  (FIXTURE_ORIGINAL_ACCESS_ATTEMPTS.with(|v|v.get()),FIXTURE_PREVIEW_RANGE_ATTEMPTS.with(|v|v.get()))

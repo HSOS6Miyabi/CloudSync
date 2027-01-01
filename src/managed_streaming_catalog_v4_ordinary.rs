@@ -476,6 +476,10 @@ pub(super) fn ordinary_status_owned(state:&Path,secret:&str)->Result<serde_json:
             "content_crypt":p.transform.encrypt,"control_status":control_status,"epoch":epoch,"phase":phase,"sequence":sequence,
             "live_process_observed":alive,"abandoned_claim_requires_reconcile":abandoned,
             "data_status":"clean_committed","data_hold":false,"committed_generation":d.generation,
+            // At the last supported version every later change is held. The
+            // background worker ends without output, so say it here.
+            "generation_maximum":MAX_CHAIN_GENERATIONS,
+            "changes_hold_reason":(d.generation>=MAX_CHAIN_GENERATIONS).then_some("generation_limit_hold"),
             "retained_members":d.retained_members,"logical_bytes":d.logical_bytes,"logical_digest":d.logical_digest,
             "catalog_digest":d.catalog_digest,"baseline_digest":d.baseline_digest,
             "actual_split":d.actual_split,"data_parts":d.data_parts,"explorer_badge_published":false
@@ -1037,6 +1041,9 @@ mod tests{
             let(owner,key,codec)=open_owner(&s8,secret)?;
             assert!(ordinary_rearm_review_owned(&owner,&key,&codec,None).is_err());
         }
+        let limited=ordinary_status_owned(&s8,secret)?;
+        assert_eq!(limited["committed_generation"],8);
+        assert_eq!(limited["changes_hold_reason"],"generation_limit_hold");
         let snap_r8=snapshot_tree(&r8)?;
         fs::remove_file(&src8)?;
         {

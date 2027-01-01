@@ -75,7 +75,6 @@
                 'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_actual_loopback_source_has_zero_original_access'
                 'local_managed_repository::managed_preview_auth_adapter_tests::managed_thumbnail_owner_lifetime_revocation_closes_actual_route'
                 'managed_local_profile::managed_preview_publisher_tests::authenticated_catalog_preview_metadata_is_additive_no_grant_and_optional_local_observation'
-                'managed_local_profile::managed_preview_publisher_tests::managed_session_publication_requires_live_write_grant_and_cold_reader_has_zero_original_reads'
                 'preview_pack::preview_http_viewport_fixture::first_folder_encrypted_viewport_real_http_contiguous_ranges_bounded_body'
                 'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_move_version_delete_refuse_before_range'
                 'preview_pack::preview_http_viewport_fixture::native_reference_pdf_mp4_parent_relocation_preserves_ciphertext_and_old_pin'

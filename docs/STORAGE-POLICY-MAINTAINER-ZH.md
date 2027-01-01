@@ -41,3 +41,11 @@
 - **高熵黑名单与三层自适应压缩门禁**：内置 253 个常见高熵/已压缩扩展名黑名单（`windows/incompressible_extensions.h` 与 `sdk/rust/src/transform_entropy.rs` 同步；Shell 右键菜单通过零 I/O `constexpr` 二分查找直接置灰）。写入时依次执行：1) 扩展名黑名单或 `< 128 B` 直接跳过压缩；2) `<= 64 KiB` IOCP 采样香农熵 `> 7.5 bits/byte` 直接跳过压缩；3) 实际压缩暂存结果须满足 `comp_len < plain_len && comp_len <= plain_len * 0.95`（节省至少 5%），否则回退存储明文。
 - **无条件 `.clsy` 与 `_csdot_` 还原**：无论当前工作区是否开启扩展名映射或 dotfile 兼容开关，读取/下载侧均无条件识别并剥离 `.clsy` 与 `_csdot_` 前缀，确保另一端启用前处理写入的文件在本端可靠还原。
 - **解密失败视觉与通知契约（方案 A）**：缺少密钥或密钥错误时设置 `PKEY_LastSyncError = 0x80071771`、`SyncTransferStatus = 0x00000010` 及自定义红色划掉锁徽标 `9016`（`CloudSyncDesktop.exe,-246`），并在访问时弹出 `decrypt-key-required-v1` 交互式通知引导前往「前处理器」输入密钥；密钥恢复后仅清除错误与 `9016`，保留其余前处理器徽标（如 `9011`）。同步冲突仍沿用 `PKEY_LastSyncWarning = 0x80070179` 与黄色警告三角。
+
+## 受管预览 Pack 的发布与整理
+
+- 预览发布只由手动操作触发（`sync-once --publish-previews`）。一次发布只读取一次 Catalog；预览按批提交，每批最多 128 项或 8 MiB，并至少每 30 秒提交一次。中途停止时，已提交的批次仍然有效。
+- 授权检查仍在每次存储操作前进行，并比对最新 Catalog 代次。代次文件不可变，所以代次相同时不再重新读取 Catalog。
+- 仅移动过的文件不重新渲染：读取已有预览，并按新目录重新加密。每次发布会核对被引用 Pack 的内容摘要；损坏的 Pack 中的预览会重新渲染。
+- 收尾时最多再写一代：移除已删除文件的条目，合并小 Pack，清理不再使用的 Pack 描述。移除条目不写 tombstone，因此恢复的文件可以再次获得预览。收尾不删除任何 Pack。报告中的 `cleanup_complete` 表示收尾是否成功。
+- V4 普通通道最多保存 8 个版本。达到上限后，`ordinary-status` 的 `changes_hold_reason` 为 `generation_limit_hold`，此后的修改不再上传。
