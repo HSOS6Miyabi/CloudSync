@@ -65,7 +65,8 @@ if ($Core) {
     $times = [Collections.Generic.List[object]]::new()
     $binary = ''; $test = ''
     & cargo @options @targets --no-fail-fast -- @filters -Zunstable-options --report-time 2>&1 | ForEach-Object {
-        $line = $_.ToString()
+        # Cargo colours its own lines on hosted runners.
+        $line = $_.ToString() -replace '\e\[[0-9;]*m'
         if ($line -cmatch '^\s*Running (?:unittests )?(\S+) \(') { $binary = $Matches[1] }
         # Output of the test itself can separate its name from its result.
         if ($line -cmatch '^test (\S+)') { $test = $Matches[1] }

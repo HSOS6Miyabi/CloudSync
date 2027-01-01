@@ -24,13 +24,14 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 | 完整 | 每晚、手动、签名发布 | 全部平台的 `core`、`macos-release`、`desktop`（x64 与 ARM64）、安装器、Explorer、Restic 实机用例、规模测试和打包 |
 
 - 改动涉及 ARM64 或 macOS 专有代码（汇编、`build.rs`、`.cargo`、`fiber.rs`，或改动行附近有对应的 `cfg`）时，推送档也运行该平台的 `core`。只改文档时不编译。规则的测试是 `tests/test_ci_scope.py`。
-- 改动范围从上一个真正跑过平台任务的提交算起。被取消的运行不算，所以它包含的改动不会漏测。
+- 改动范围从上一个真正跑过平台任务的提交算起。被取消或被跳过的运行不算，所以其中的改动不会漏测。只移动、未修改的文件不会触发其他平台。
+- 平台任务只等待 `tracked-sources`。策略检查和编译检查失败不会隐藏平台结果，但仍会阻止打包。
 - 新推送会取消同一分支上尚未结束的推送运行。每晚、手动和签名运行各自分组，不会被取消。
-- `core` 每个平台拆成三个并行任务：`lib`（单元测试）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例）。三者编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
+- `core` 每个平台拆成三个并行任务：`lib`（单元测试）、`integration`（其余目标）和 `wps`（带夹具特性的 WPS 用例）。Windows 上很慢的 `local_managed_repository` 单独作为 `managed` 运行。三者编译的目标不同，拆分不会重复编译。测试一律不加 `--target`，否则同一批代码会在第二个目标目录里重新编译。
 - 各测试二进制按顺序运行。同时运行四个可以省一分钟左右，但部分用例对负载敏感，每轮都有不同的用例失败。
 - `tracked-sources` 运行 `python3 scripts/check_tracked_sources.py`，核对 CMake、C++、`build.rs`、`include!`、`#[path]`、安装器、脚本和工作流引用的文件是否已加入 git。新增文件后在本机先运行一次，未 `git add` 的文件会直接列出引用位置。
 - 各测试任务先编译（`compile` 步骤），编译失败时跳过后续用例，只留下编译错误。
-- 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core <lib|integration|all>` 据此跳过。`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。标有 `Batch` 的条目整组只启动一次进程，要求每个名称都已启动，且通过数等于名单长度。加 `-List` 只输出名单，不运行测试。
+- 需要单独运行的用例只登记在 `tests/gated-fixtures.psd1`。`tests/gated-fixtures.ps1 -Core <lib|managed|integration|all>` 据此跳过。`-Suite <名称>` 逐个运行，并要求恰好运行 1 项、通过 1 项、忽略 0 项。标有 `Batch` 的条目整组只启动一次进程，要求每个名称都已启动，且通过数等于名单长度。`Filter` 条目按名称片段选择，至少要有一项实际运行。加 `-List` 只输出名单，不运行测试。
 
 ### CI 缓存
 
@@ -43,7 +44,7 @@ x64 构建必须启用 AVX2。代理、桌面端、Explorer 扩展和安装器�
 | `release-h3` | release 加 HTTP/3 依赖，四个平台各一份 |
 | `windows-app-sdk-*` | WinApp CLI 与 Windows App SDK |
 
-- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、`sdk/vendor`、锁文件和清单的摘要。本仓库的 crate 和测试结果从不缓存。
+- 每个键对应的编译参数只写在 action 里，调用方只传 `key`。实际的键还包含系统、CPU、工具链、编译变量、`sdk/vendor` 和第三方依赖图的摘要（`node scripts/prewarm-deps.mjs --graph`）。把代码和依赖移到新的工作区成员不会改变键。本仓库的 crate 和测试结果从不缓存。
 - 只有 main 写入，拉取请求只恢复。新增任务优先复用已有的键。
 - 签名发布的 `linux-release`、`macos-release` 和 `desktop` 不恢复任何缓存，发布文件也不使用 `rust-lld`。
 - 预热和编译步骤在 Windows 上必须用 `pwsh`。`bash` 会优先找到 Git 自带的 Perl，它缺少模块，无法编译 OpenSSL。
