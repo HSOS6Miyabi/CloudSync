@@ -308,7 +308,8 @@ impl PolicyEditCommand{
 /// the Gate must re-observe readiness and arm its durable synthetic probe
 /// intent before any native I/O. Dropped/restarted owners lose the preview.
 #[derive(Default)]
-pub(crate) struct QualificationPreviewSlot{pending:Option<QualificationPreview>}
+pub(crate) struct QualificationPreviewSlot{pending:Option<QualificationPreview>,recent_qualification:Option<RecentQualification>}
+struct RecentQualification{subject:[u8;32],proof:[u8;32],expires:Instant}
 struct QualificationPreview{
  nonce:[u8;32],binding:[u8;32],purpose:QualificationPurpose,revisions:(u64,u64,u64),expires:Instant,
 }
@@ -322,6 +323,19 @@ impl ConfirmedQualification{
 }
 impl QualificationPreviewSlot{
  pub(crate) fn invalidate(&mut self){self.pending=None;}
+ /// Positive execution receipt from the actual live owner after writer
+ /// release. This is freshness correlation only, not a policy grant.
+ pub(crate) fn remember_qualification(&mut self,subject:[u8;32],proof:[u8;32])->Result<()>{
+  ensure!(subject!=[0;32]&&proof!=[0;32],"actual qualification receipt absent");
+  self.recent_qualification=Some(RecentQualification{subject,proof,expires:Instant::now()+Duration::from_secs(600)});Ok(())
+ }
+ pub(crate) fn require_recent_qualification(&self,subject:[u8;32],proof:&str)->Result<()>{
+  let actual=self.recent_qualification.as_ref().context("fresh qualification receipt required")?;
+  ensure!(Instant::now()<actual.expires&&subject==actual.subject&&hex::encode(actual.proof)==proof,"qualification receipt stale or policy/owner changed");Ok(())
+ }
+ pub(crate) fn consume_recent_qualification(&mut self,subject:[u8;32],proof:&str)->Result<()>{
+  let result=self.require_recent_qualification(subject,proof);self.recent_qualification=None;result
+ }
  /// Match the live preview token/shape before acquiring a remote writer.
  /// This is only an early rejection fence; consume still requires actual
  /// newly observed native scope and config/readiness seal under that writer.
@@ -338,6 +352,7 @@ impl QualificationPreviewSlot{
  pub(crate) fn issue(&mut self,command:&PolicyEditCommand,binding:[u8;32])->Result<serde_json::Value>{
   command.validate_wire()?;
   let PolicyEditWire::Qualification{request:QualificationEditWire::Preview{purpose}}=&command.edit else{anyhow::bail!("qualification preview required")};
+  self.recent_qualification=None;
   ensure!(binding!=[0;32],"qualified owner readiness unavailable");
   let mut nonce=[0u8;32];getrandom::fill(&mut nonce).map_err(|_|anyhow::anyhow!("qualification confirmation token unavailable"))?;
   ensure!(nonce!=[0;32],"qualification token unavailable");

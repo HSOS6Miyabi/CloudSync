@@ -1738,22 +1738,114 @@ impl Direct{
     /// invoking the common policy owner. A backend advertisement never
     /// qualifies history/recycle group mutation.
     #[cfg(windows)]
-    fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue)->bool{
+    fn management_probe_subject(binding:[u8;32],purpose:crate::owner_control_ipc::QualificationPurpose)->Result<[u8;32]>{
+        ensure!(binding!=[0;32],"current actual owner probe binding absent");
+        let mut h=blake3::Hasher::new_derive_key("CloudSync owner management probe subject v1");
+        h.update(&binding);h.update(&serde_json::to_vec(&purpose)?);Ok(*h.finalize().as_bytes())
+    }
+    #[cfg(windows)]
+    fn service_explicit_management_qualification(&self,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot,command:&crate::owner_control_ipc::PolicyEditCommand)->crate::owner_control_ipc::PolicyResult{
+        use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,QualificationEditWire,QualificationPurpose};
+        use crate::remote_history_transport::{inspect_direct_local_probe_readiness,local::probe::{measure_explicit_owned_scope,ProbePurpose}};
+        let PolicyEditWire::Qualification{request}=&command.edit else{return PolicyResult::HeldBeforeAttempt};
+        let preview=matches!(request,QualificationEditWire::Preview{..});
+        if preview{slot.invalidate();}
+        if self.mode!=DirectMode::OneWay||!matches!(&self.store,Store::Local(_))||command.validate_wire().is_err(){slot.invalidate();return PolicyResult::HeldBeforeAttempt}
+        // Matching nonce before any lock; then the real existing Direct writer
+        // must be held through readiness recheck, durable arm, native probe
+        // and post-proof readback. Preview performs no mutation or lock.
+        let writer=if preview{None}else{
+            if slot.precheck_confirmation(command).is_err(){return PolicyResult::HeldBeforeAttempt}
+            match self.store.lock(".cloudsync-direct/write.lock"){Ok(w)=>Some(w),Err(_)=>{slot.invalidate();return PolicyResult::HeldBeforeAttempt}}
+        };
+        let mut settled_probe=None;
+        let response=(||->PolicyResult{
+        // Initially only actual ordinary OneWay Local Direct has the measured
+        // native transport. Other modes/providers/packed routes never fall
+        // back to copy/delete or provider-native recycle.
+        let pre=(||->Result<_>{
+            ensure!(self.mode==DirectMode::OneWay&&matches!(&self.store,Store::Local(_)),"actual qualified Local ordinary route required");
+            let actual=self.observe_remote_management_owner()?;
+            let readiness=inspect_direct_local_probe_readiness(&actual)?;
+            let config=crate::managed_local_profile::processor_policy_control::qualification_current_owner_seal(actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),command)?;
+            let mut seal=blake3::Hasher::new_derive_key("CloudSync explicit owned capability preview v1");seal.update(&readiness.binding_proof());seal.update(&config);
+            Ok((actual,readiness,*seal.finalize().as_bytes()))
+        })();
+        let Ok((actual,readiness,binding))=pre else{slot.invalidate();return PolicyResult::HeldBeforeAttempt};
+        if preview{return match slot.issue(command,binding){Ok(snapshot)=>PolicyResult::QualificationPreviewed{snapshot},Err(_)=>PolicyResult::HeldBeforeAttempt}}
+        let Ok(approval)=slot.consume(command,binding)else{return PolicyResult::HeldBeforeAttempt};
+        // Gate owns durable arm-before-native-I/O. After entering that call,
+        // any error/timeout/drift is unknown; retain evidence, never retry.
+        let result=(||->Result<_>{
+            ensure!(writer.is_some(),"actual Direct remote writer absent");
+            let purpose=match approval.purpose(){QualificationPurpose::HistoryMoveAndArchive{..}=>ProbePurpose::HistoryMoveAndArchive,QualificationPurpose::ManagedRecycle{..}=>ProbePurpose::ManagedRecycle};
+            let mut conn=crate::workspace_policy_state::open_owned_workspace_state(actual.workspace(),false)?.context("actual capability state authority unavailable")?;
+            let subject=Self::management_probe_subject(approval.binding(),approval.purpose())?;
+            let measured=measure_explicit_owned_scope(&mut conn,actual.store(),readiness.scope(),readiness.owner(),readiness.root_id(),readiness.control_parent(),readiness.control_parent_id(),purpose,approval.nonce(),readiness.binding_proof(),subject)?;
+            match purpose{ProbePurpose::HistoryMoveAndArchive=>{measured.history()?;},ProbePurpose::ManagedRecycle=>{measured.managed_recycle()?;}}
+            drop(conn);drop(readiness);
+            let after=self.observe_remote_management_owner()?;
+            let readiness=inspect_direct_local_probe_readiness(&after)?;
+            let config=crate::managed_local_profile::processor_policy_control::qualification_current_owner_seal(after.workspace(),after.verified(),after.storage(),after.config(),after.config_scope(),command)?;
+            let mut seal=blake3::Hasher::new_derive_key("CloudSync explicit owned capability preview v1");seal.update(&readiness.binding_proof());seal.update(&config);
+            ensure!(*seal.finalize().as_bytes()==approval.binding(),"owner readiness changed after capability probe");
+            settled_probe=Some((subject,measured.proof()));
+            Ok(serde_json::json!({"purpose":approval.purpose(),"probe_proof":hex::encode(measured.proof()),"synthetic_probe_qualified":true,"changes_policy":false,"native_provider_qualified":false,"expected_control_generation":command.expected_control_generation,"expected_revision":command.expected_revision,"expected_split_revision":command.expected_split_revision}))
+        })();
+        match result{Ok(snapshot)=>PolicyResult::QualificationCompleted{snapshot},Err(_)=>PolicyResult::UnknownAfterAttempt}
+        })();
+        if let Some(writer)=writer{if writer.release().is_err(){return PolicyResult::UnknownAfterAttempt}}
+        if let Some((subject,proof))=settled_probe{
+            if slot.remember_qualification(subject,proof).is_err(){return PolicyResult::UnknownAfterAttempt}
+        }
+        response
+    }
+    #[cfg(windows)]
+    fn service_remote_management_owner(&self,queue:&mut crate::owner_control_ipc::OwnerControlQueue,slot:&mut crate::owner_control_ipc::QualificationPreviewSlot)->bool{
         use crate::owner_control_ipc::{PolicyResult,PolicyEditWire,HistoryEditWire,RecycleEditWire};
         queue.service_policy(|command|{
+            if matches!(&command.edit,PolicyEditWire::Qualification{..}){return self.service_explicit_management_qualification(slot,&command)}
             let observe=matches!(&command.edit,PolicyEditWire::History{request:HistoryEditWire::Observe}
                 |PolicyEditWire::Recycle{request:RecycleEditWire::Observe});
             if !observe{return PolicyResult::HeldBeforeAttempt}
             let Ok(actual)=self.observe_remote_management_owner() else{return PolicyResult::HeldBeforeAttempt};
-            match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
+            // Exact existing persisted root proof or positive native absence.
+            // Missing adapter remains unknown; never a qualified inventory.
+            let mut observed=match crate::managed_local_profile::processor_policy_control::observe_owned_remote_management_unqualified(
                 actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),&command,actual.store().recycle_advertisement(),actual.store().history_transport_advertisement()){
-                Ok(observed)=>observed,Err(_)=>PolicyResult::HeldBeforeAttempt
+                Ok(observed)=>observed,Err(_)=>return PolicyResult::HeldBeforeAttempt
+            };
+            match &mut observed{
+                PolicyResult::HistoryObserved{snapshot}|PolicyResult::RecycleObserved{snapshot}=>{
+                    // Qualification readiness includes exact persisted root proof.
+                    // Use that one readback for the ordinary root facts as well.
+                    let ready=if self.mode==DirectMode::OneWay&&matches!(&self.store,Store::Local(_))
+                        &&crate::managed_local_profile::processor_policy_control::qualification_owner_revision_seal(
+                            actual.workspace(),actual.verified(),actual.storage(),actual.config(),actual.config_scope(),
+                            (command.expected_control_generation,command.expected_revision,command.expected_split_revision)).is_ok(){
+                        crate::remote_history_transport::inspect_direct_local_probe_readiness(&actual).ok()
+                    }else{None};
+                    let supported=ready.is_some();
+                    let roots=if let Some(ref ready)=ready{(Some(ready.roots().history().is_some()),Some(ready.roots().trash().is_some()))}else{
+                        let roots=match crate::remote_history_transport::inspect_direct_management_roots(&actual){Ok(roots)=>roots,Err(_)=>return PolicyResult::HeldBeforeAttempt};
+                        (roots.as_ref().map(|r|r.history().is_some()),roots.as_ref().map(|r|r.trash().is_some()))
+                    };
+                    snapshot["owned_history_root_verified"]=serde_json::json!(roots.0);
+                    snapshot["owned_recycle_root_verified"]=serde_json::json!(roots.1);
+                    snapshot["qualification_preview_supported"]=serde_json::json!(supported);
+                    snapshot["qualification_purposes"]=if supported{serde_json::json!(["history_move_and_archive","managed_recycle"])}else{serde_json::json!([])};
+
+                }
+                _=>return PolicyResult::HeldBeforeAttempt
             }
+            observed
         })
     }
     fn run_internal(&mut self,interval:Duration,sftp_config:Option<&Config>)->Result<()>{
         ensure!(!interval.is_zero(),"invalid interval");
         let (local_tx, mut local_rx) = crate::observer::wake_channel();
+        #[cfg(windows)]
+        let mut qualification_slot=crate::owner_control_ipc::QualificationPreviewSlot::default();
         #[cfg(windows)]
         let mut policy_queue=if self.s3_processor_route.is_none()&&matches!(self.mode,DirectMode::OneWay|DirectMode::Bidirectional){
             match (&self.registered_family,&self.admitted_config){
@@ -1793,7 +1885,7 @@ impl Direct{
             // The ordinary stop marker above still lets the user disconnect.
             if sftp_identity_hold||webdav_move_hold||s3_publication_hold{cloudsync_transfer_io::sleep(Duration::from_millis(250));continue;}
             #[cfg(windows)]
-            if let Some(queue)=policy_queue.as_mut(){self.service_remote_management_owner(queue);}
+            if let Some(queue)=policy_queue.as_mut(){self.service_remote_management_owner(queue,&mut qualification_slot);}
             if controls.observe_pause(&mut paused)?{
                 if !paused{verify_boundary=true;}
                 sync_protocol::emit_sync_paused(paused);
@@ -2002,7 +2094,7 @@ impl Direct{
                 }
                 let signaled=local_rx.wait(Duration::from_millis(250));
                 #[cfg(windows)]
-                if signaled{if let Some(queue)=policy_queue.as_mut(){self.service_remote_management_owner(queue);}}
+                if signaled{if let Some(queue)=policy_queue.as_mut(){self.service_remote_management_owner(queue,&mut qualification_slot);}}
                 if signaled&&!paused&&(!last_error||wait_started.elapsed()>=Duration::from_secs(2)){
                     local_rx.clear();
                     local_rx.debounce(

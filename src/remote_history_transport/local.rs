@@ -571,6 +571,108 @@ impl GroupMutationTransport for LocalPermanentGroupAdapter{
  }
 }
 
+/// Read-only scope classification from the actual Direct worker's opaque
+/// retained-owner observation. No writable journal activation, no inferred
+/// native recycling capability, no stored-leaf layout permission.
+pub(crate) struct DirectLocalManagementRoots{
+ scope:[u8;32],owner:[u8;32],root_id:String,history:Option<ScopeProof>,trash:Option<TrashRootProof>,
+}
+impl DirectLocalManagementRoots{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ pub(crate) fn root_id(&self)->&str{&self.root_id}
+ pub(crate) fn history(&self)->Option<&ScopeProof>{self.history.as_ref()}
+ pub(crate) fn trash(&self)->Option<&TrashRootProof>{self.trash.as_ref()}
+}
+pub(crate) fn inspect_direct_local_management_roots(
+ observed:&crate::direct::DirectRemoteManagementOwner<'_>,
+)->Result<DirectLocalManagementRoots>{
+ let store=observed.store();
+ ensure!(observed.config().backend=="local","actual Direct storage is not Local");
+ let configured=PathBuf::from(observed.config().options.get("root").context("Direct Local configured root absent")?);
+ ensure!(configured.is_absolute(),"Direct Local root is not absolute");
+ // Reject an unexpected directory link before canonicalization. The existing
+ // Store is canonical, but changing the configured lexical path must not
+ // silently retain authorization for another physical root.
+ use std::os::windows::fs::MetadataExt;
+ for p in configured.ancestors(){
+  let m=fs::symlink_metadata(p)?;
+  ensure!(m.is_dir()&&m.file_attributes()&0x400==0,"Direct Local configured ancestry is not ordinary");
+ }
+ let root=root_for(store)?;
+ ensure!(configured.canonicalize()?==root,"Direct Local Store root differs from configured destination");
+ let root_handle=crate::model::ordinary_directory_lease(&root)?;
+ let root_id=crate::model::ordinary_directory_full_identity_handle(&root_handle)?;
+ let(scope,owner)=observed.verified().remote_management_binding_keys(observed.destination(),&root_id,observed.config_scope())?;
+ // Existing opaque Direct observation already verified its actual epoch and
+ // owner marker. No second owner-marker read here. Read existing state.db
+ // through the common noncreating authorized live-or-checkpointed inspector.
+ let persisted=crate::workspace_policy_state::with_owned_state_scope(observed.workspace(),|dir,state_scope|{
+  let(_,roots)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,state_scope,|tx,_|{
+   crate::remote_history_journal::inspect_persisted_management_roots(tx,scope,owner)
+  })?;
+  Ok(roots)
+ })?;
+ let history=if let Some(proof)=persisted.history{
+  let(native,_lease)=inspect_namespace_marker(LocalOwnedNamespace::History,&root,scope,owner,None)?;
+  let actual=native.into_history();
+  ensure!(actual==proof&&actual.root_id==root_id,"actual Direct history owned marker/root differs");Some(actual)
+ }else{
+  let(path,_parents)=direct_local_path_lease(&root,HISTORY_ROOT)?.context("Direct history absence ancestor missing")?;
+  ensure!(absent(&path)?,"unregistered existing Direct history namespace");None
+ };
+ let trash=if let Some(proof)=persisted.trash{
+  let(native,_lease)=inspect_namespace_marker(LocalOwnedNamespace::Trash,&root,scope,owner,None)?;
+  let actual=trash_receipt(native);
+  ensure!(actual==proof&&actual.root_id==root_id,"actual Direct trash owned marker/root differs");Some(actual)
+ }else{
+  let(path,_parents)=direct_local_path_lease(&root,LocalOwnedNamespace::Trash.directory())?.context("Direct trash absence ancestor missing")?;
+  ensure!(absent(&path)?,"unregistered existing Direct trash namespace");None
+ };
+ ensure!(crate::model::ordinary_directory_full_identity_handle(&root_handle)?==root_id,"Direct Local remote root changed");
+ Ok(DirectLocalManagementRoots{scope,owner,root_id,history,trash})
+}
+
+/// Read-only local probe target binding. Retain the qualified ordinary
+/// parent chain and actual internal marker read handle for a queued explicit
+/// confirmation/measurement. No user-data source lock or remote mutation.
+pub(crate) struct DirectLocalProbeReadiness{
+ roots:DirectLocalManagementRoots,control_parent_id:String,proof:[u8;32],
+ _parents:Vec<File>,_marker:File,
+}
+impl DirectLocalProbeReadiness{
+ pub(crate) fn roots(&self)->&DirectLocalManagementRoots{&self.roots}
+ pub(crate) fn scope(&self)->[u8;32]{self.roots.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.roots.owner}
+ pub(crate) fn root_id(&self)->&str{&self.roots.root_id}
+ pub(crate) fn control_parent(&self)->&str{".cloudsync-direct"}
+ pub(crate) fn control_parent_id(&self)->&str{&self.control_parent_id}
+ pub(crate) fn binding_proof(&self)->[u8;32]{self.proof}
+}
+pub(crate) fn inspect_direct_local_probe_readiness(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<DirectLocalProbeReadiness>{
+ let roots=inspect_direct_local_management_roots(observed)?;
+ let root=root_for(observed.store())?;
+ const MARKER_PATH:&str=".cloudsync-direct/owner.json";
+ let(path,parents)=direct_local_path_lease(&root,MARKER_PATH)?.context("Direct control parent absent")?;
+ let control_parent_id=crate::model::ordinary_directory_full_identity_handle(parents.last().context("Direct control parent handle")?)?;
+ // The marker is internal control metadata, not user payload. A short
+ // read-only handle denies marker writes/deletion while exact owner readback
+ // and the queued confirmed probe use the same parent lease.
+ let mut marker=OpenOptions::new().access_mode(FILE_GENERIC_READ).share_mode(FILE_SHARE_READ)
+  .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(&path)?;
+ security::locked_path_matches(&marker,&path)?;
+ let before=receipt(&marker,MARKER_PATH)?;
+ let expected=observed.owner_marker();
+ ensure!(!expected.is_empty()&&expected.len()<=4096&&before.stored_bytes==Some(expected.len() as u64),"Direct marker extent differs");
+ let mut actual=Vec::with_capacity(expected.len());
+ (&mut marker).take(expected.len() as u64+1).read_to_end(&mut actual)?;
+ ensure!(actual==expected&&observed.store().direct_owner_marker_matches(MARKER_PATH,expected)?,"actual Direct marker differs under held parent");
+ ensure!(receipt(&marker,MARKER_PATH)?==before,"Direct marker generation changed");security::locked_path_matches(&marker,&path)?;
+ ensure!(crate::model::ordinary_directory_full_identity(&root)?==roots.root_id,"Direct actual probe root changed");
+ let proof=observation_digest(("CS/direct-owned-capability-target/v1",roots.scope,roots.owner,&roots.root_id,&control_parent_id,&before,
+  *blake3::hash(expected).as_bytes(),&roots.history,&roots.trash))?;
+ Ok(DirectLocalProbeReadiness{roots,control_parent_id,proof,_parents:parents,_marker:marker})
+}
 pub(crate) struct LocalHistoryTransport{root:PathBuf,proof:ScopeProof,scope:[u8;32],owner:[u8;32]}
 impl LocalHistoryTransport{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,proof:&ScopeProof,scope:[u8;32],owner:[u8;32])->Result<Self>{
@@ -996,3 +1098,6 @@ fn ordinary_permanent_only_shared_flow_creates_no_trash_or_history_root()->Resul
  assert!(delay.due_paths(5002,4,16)?.is_empty());
  Ok(())
 }
+
+#[path="local_probe.rs"]
+pub(crate) mod probe;

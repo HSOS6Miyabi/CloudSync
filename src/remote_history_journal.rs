@@ -99,6 +99,7 @@ pub(crate) struct HistoryJournal{conn:Connection,scope:[u8;32],owner:[u8;32]}
 /// evidence may not be erased by switching off history capture.
 pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<()>{
  ensure!(scope!=[0;32]&&owner!=[0;32],"history transition scope missing");
+ require_probe_ledger_settled(conn,scope,owner)?;
  let scope=hex(scope);let owner=hex(owner);
  let module=|name:&str|->Result<Option<i64>>{Ok(conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[name],|r|r.get(0)).optional()?)};
  let table=|name:&str|->Result<bool>{Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[name],|r|r.get(0))?)};
@@ -150,6 +151,71 @@ pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[
  }
  Ok(())
 }
+
+/// Canonical noncreating gate for readiness, policy transition and probe arm.
+pub(crate) const PROBE_SCHEMA_SQL:&str="CREATE TABLE remote_owned_capability_probe(scope TEXT NOT NULL,owner TEXT NOT NULL,confirmation TEXT NOT NULL,op TEXT NOT NULL,plan BLOB NOT NULL,phase INTEGER NOT NULL,dir_id TEXT,result BLOB,result_b3 TEXT,PRIMARY KEY(scope,confirmation),UNIQUE(scope,op),CHECK(phase IN (1,2))) WITHOUT ROWID";
+pub(crate) fn require_probe_ledger_settled(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<()>{
+ ensure!(scope!=[0;32]&&owner!=[0;32],"capability probe scope absent");
+ require_root_activation_settled(conn,scope,owner)?;
+ let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module='remote_owned_capability_probe'",[],|r|r.get(0)).optional()?;
+ let ddl:Option<String>=conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name='remote_owned_capability_probe'",[],|r|r.get(0)).optional()?;
+ if version.is_none(){
+  ensure!(ddl.is_none()&&!conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_owned_capability_probe*')",[],|r|r.get::<_,bool>(0))?,"owned capability probe orphan evidence");return Ok(())
+ }
+ ensure!(version==Some(1)&&ddl.as_deref()==Some(PROBE_SCHEMA_SQL),"owned capability probe schema unknown");
+ let scope_text=hex(scope);let owner_text=hex(owner);
+ let mut stmt=conn.prepare("SELECT scope,owner,confirmation,op,CASE WHEN length(plan)<=131072 THEN plan END,phase,dir_id,CASE WHEN length(result)<=131072 THEN result END,result_b3 FROM remote_owned_capability_probe")?;
+ let mut rows=stmt.query([])?;
+ while let Some(r)=rows.next()?{
+  let observed_scope:String=r.get(0)?;let observed_owner:String=r.get(1)?;
+  ensure!(observed_scope==scope_text&&observed_owner==owner_text&&r.get::<_,i64>(5)?==2,"owned capability probe unresolved or foreign");
+  let confirmation:String=r.get(2)?;let op:String=r.get(3)?;
+  ensure!(confirmation.len()==64&&confirmation.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))&&op_id(&op),"owned capability probe key encoding");
+  let confirmation:[u8;32]=::hex::decode(confirmation)?.try_into().map_err(|_|anyhow::anyhow!("owned capability probe confirmation extent"))?;
+  let plan:Vec<u8>=r.get::<_,Option<Vec<u8>>>(4)?.context("owned capability probe plan missing or oversized")?;
+  let dir_id:String=r.get::<_,Option<String>>(6)?.context("owned capability probe directory identity missing")?;
+  ensure!(identity(&dir_id),"owned capability probe directory identity");
+  let result:Vec<u8>=r.get::<_,Option<Vec<u8>>>(7)?.context("owned capability probe result missing or oversized")?;
+  let proof:String=r.get::<_,Option<String>>(8)?.context("owned capability probe proof missing")?;
+  let expected=blake3::hash(&serde_json::to_vec(&("CS/owned-capability-probe/v1",scope,owner,confirmation,&op,&plan,&result))?);
+  ensure!(expected.to_hex().as_str()==proof,"owned capability probe terminal digest mismatch");
+ }
+ Ok(())
+}
+
+/// Read-only persisted root observations. Absence of a row is NEVER proof
+/// of physical namespace absence or a capability. Incomplete/foreign roots
+/// remain HOLD; this does not initialize schema, adopt by path, or open a
+/// writable HistoryJournal. Caller must check actual provider root/markers.
+pub(crate) struct PersistedManagementRoots {
+ pub(crate) history:Option<ScopeProof>,
+ pub(crate) trash:Option<TrashRootProof>,
+}
+pub(crate) fn inspect_persisted_management_roots(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<PersistedManagementRoots>{
+ ensure!(scope!=[0;32]&&owner!=[0;32],"management inspection scope absent");
+ require_history_policy_transition_settled(conn,scope,owner)?;
+ fn row<T:DeserializeOwned+Serialize>(conn:&Connection,module:&str,table:&str,sql:&str,scope:[u8;32],owner:[u8;32])->Result<Option<T>>{
+  let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[module],|r|r.get(0)).optional()?;
+  let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[table],|r|r.get(0))?;
+  if version.is_none(){ensure!(!exists,"management root schema orphan");return Ok(None)}
+  ensure!(version==Some(1)&&exists,"management root schema unqualified");
+  let mut stmt=conn.prepare(sql)?;
+  let mut rows=stmt.query([])?;
+  let Some(r)=rows.next()? else{return Ok(None)};
+  let row_scope:String=r.get(0)?;let row_owner:String=r.get(1)?;let phase:i64=r.get(2)?;
+  ensure!(row_scope==hex(scope)&&row_owner==hex(owner)&&phase==2,"persisted management root scope/owner/phase differs");
+  let raw:Vec<u8>=r.get::<_,Option<Vec<u8>>>(3)?.context("management root proof absent or oversized")?;
+  let b3:String=r.get::<_,Option<String>>(4)?.context("management root digest absent")?;
+  ensure!(rows.next()?.is_none(),"multiple persisted management roots");
+  Ok(Some(decode(&raw,&b3)?))
+ }
+ let history=row(conn,MODULE,"remote_history_root",
+  "SELECT scope,owner,phase,CASE WHEN length(proof)<=131072 THEN proof END,CASE WHEN length(proof_b3)=64 THEN proof_b3 END FROM remote_history_root LIMIT 2",scope,owner)?;
+ let trash=row(conn,"remote_recycle_root","remote_recycle_root",
+  "SELECT scope,owner,phase,CASE WHEN length(proof)<=131072 THEN proof END,CASE WHEN length(proof_b3)=64 THEN proof_b3 END FROM remote_recycle_root LIMIT 2",scope,owner)?;
+ Ok(PersistedManagementRoots{history,trash})
+}
+
 impl HistoryJournal{
  /// Use a real application-scoped state.db connection only. Opening does
  /// not create/adopt the remote .cloudsync-history folder.
@@ -409,9 +475,124 @@ impl HistoryJournal{
 pub(crate) fn require_no_remote_management_evidence_for_policy_seed(conn:&Connection)->Result<()>{
  let has_schema:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_versions')",[],|r|r.get(0))?;
  if has_schema{
-  let module:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module GLOB 'remote_history*' OR module GLOB 'remote_recycle*' OR module GLOB 'remote_delete_delay*')",[],|r|r.get(0))?;
+  let module:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_versions WHERE module GLOB 'remote_history*' OR module GLOB 'remote_recycle*' OR module GLOB 'remote_delete_delay*' OR module GLOB 'remote_owned_capability_probe*')",[],|r|r.get(0))?;
   ensure!(!module,"existing history/recycle policy evidence; fresh seed refused");
  }
- let orphan:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_history*' OR name GLOB 'remote_recycle*' OR name GLOB 'remote_delete_delay*')",[],|r|r.get(0))?;
+ let orphan:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'remote_history*' OR name GLOB 'remote_recycle*' OR name GLOB 'remote_delete_delay*' OR name GLOB 'remote_owned_capability_probe*')",[],|r|r.get(0))?;
  ensure!(!orphan,"existing or orphan management metadata; fresh policy seed refused");Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn persisted_management_roots_inspection_never_creates_and_holds_foreign_or_armed()->Result<()>{
+ let d=tempfile::tempdir()?;let scope=[91;32];let owner=[92;32];
+ let conn=cloudsync_workspace_state::open(d.path())?;
+ let before:i64=conn.query_row("SELECT count(*) FROM schema_versions",[],|r|r.get(0))?;
+ let empty=inspect_persisted_management_roots(&conn,scope,owner)?;
+ assert!(empty.history.is_none()&&empty.trash.is_none());
+ assert_eq!(conn.query_row("SELECT count(*) FROM schema_versions",[],|r|r.get::<_,i64>(0))?,before);
+ let mut journal=HistoryJournal::open(conn,scope,owner)?;
+ let nonce="abcdef0123456789abcdef0123456789";
+ journal.reserve_root("synthetic-remote-root",nonce)?;
+ assert!(inspect_persisted_management_roots(&journal.conn,scope,owner).is_err());
+ let ticket=journal.arm_root_create("synthetic-remote-root",nonce)?;
+ assert!(inspect_persisted_management_roots(&journal.conn,scope,owner).is_err());
+ // Metadata fixture only; a transport must independently observe the real
+ // root/marker before accepting this persisted proof.
+ let proof=ScopeProof{root_id:"synthetic-remote-root".into(),history_folder_id:"synthetic-history".into(),
+  marker_id:"synthetic-marker".into(),marker_version:"synthetic-version".into(),marker_b3:[93;32]};
+ journal.verify_created_root(ticket,&proof)?;
+ let recovered=inspect_persisted_management_roots(&journal.conn,scope,owner)?;
+ assert_eq!(recovered.history.as_ref(),Some(&proof));assert!(recovered.trash.is_none());
+ assert!(inspect_persisted_management_roots(&journal.conn,[94;32],owner).is_err());
+ assert!(inspect_persisted_management_roots(&journal.conn,scope,[95;32]).is_err());
+ Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn probe_evidence_cannot_seed_or_pass_pending_management_policy()->Result<()>{
+ let d=tempfile::tempdir()?;let mut conn=cloudsync_workspace_state::open(d.path())?;
+ assert!(require_no_remote_management_evidence_for_policy_seed(&conn).is_ok());
+ conn.execute_batch("CREATE TABLE remote_owned_capability_probe (orphan INTEGER)")?;
+ assert!(require_no_remote_management_evidence_for_policy_seed(&conn).is_err());
+ assert!(inspect_persisted_management_roots(&conn,[1;32],[2;32]).is_err());
+ Ok(())
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub(crate) enum EnrolledManagementRoot{History(ScopeProof),Trash(TrashRootProof)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+pub(crate) enum OwnedRootKind{History,Trash}
+/// Durable activation fence, separate from probe observation and policy state.
+/// At most one root enrollment may consume an exact positive probe receipt.
+/// Unknown arm never reissues; marker verification remains the existing
+/// single-use root-create protocol.
+const ACTIVATION_MODULE:&str="remote_owned_capability_probe_activation";
+const ACTIVATION_SQL:&str="CREATE TABLE remote_owned_capability_probe_activation(scope TEXT NOT NULL,owner TEXT NOT NULL,probe TEXT NOT NULL,confirmation TEXT NOT NULL,plan BLOB NOT NULL,plan_b3 TEXT NOT NULL,phase INTEGER NOT NULL,receipt BLOB,receipt_b3 TEXT,PRIMARY KEY(scope,probe),UNIQUE(scope,confirmation),CHECK(phase IN(1,2)),CHECK((phase=2)=(receipt IS NOT NULL)),CHECK((receipt IS NULL)=(receipt_b3 IS NULL))) WITHOUT ROWID";
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootEnrollmentPlan{
+ kind:OwnedRootKind,root_id:String,readiness:[u8;32],probe:[u8;32],confirmation:[u8;32],marker_nonce:String,
+}
+pub(crate) struct ArmedRootEnrollment{scope:[u8;32],owner:[u8;32],plan:RootEnrollmentPlan}
+impl ArmedRootEnrollment{
+ pub(crate) fn marker_nonce(&self)->&str{&self.plan.marker_nonce}
+}
+pub(crate) struct RootEnrollmentOutcome{root:EnrolledManagementRoot,proof:[u8;32],probe:[u8;32]}
+impl RootEnrollmentOutcome{
+ pub(crate) fn root(&self)->&EnrolledManagementRoot{&self.root}
+ pub(crate) fn proof(&self)->[u8;32]{self.proof}
+ pub(crate) fn probe_proof(&self)->[u8;32]{self.probe}
+}
+fn require_root_activation_settled(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<()>{
+ let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[ACTIVATION_MODULE],|r|r.get(0)).optional()?;
+ let ddl:Option<String>=conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",[ACTIVATION_MODULE],|r|r.get(0)).optional()?;
+ if version.is_none(){ensure!(ddl.is_none(),"root enrollment orphan");return Ok(())}
+ ensure!(version==Some(1)&&ddl.as_deref()==Some(ACTIVATION_SQL),"root enrollment schema unknown");
+ let mut stmt=conn.prepare("SELECT scope,owner,probe,confirmation,plan,plan_b3,phase,receipt,receipt_b3 FROM remote_owned_capability_probe_activation")?;
+ let mut rows=stmt.query([])?;
+ while let Some(r)=rows.next()?{
+  let s:String=r.get(0)?;let o:String=r.get(1)?;let p:String=r.get(2)?;let c:String=r.get(3)?;
+  ensure!(s==hex(scope)&&o==hex(owner)&&r.get::<_,i64>(6)?==2,"root enrollment unresolved/foreign");
+  let plan:RootEnrollmentPlan=decode(&r.get::<_,Vec<u8>>(4)?,&r.get::<_,String>(5)?)?;
+  ensure!(p==hex(plan.probe)&&c==hex(plan.confirmation),"root enrollment plan binding changed");
+  let root:EnrolledManagementRoot=decode(&r.get::<_,Vec<u8>>(7)?,&r.get::<_,String>(8)?)?;
+  match root{EnrolledManagementRoot::History(proof)=>{ensure!(plan.kind==OwnedRootKind::History&&plan.root_id==proof.root_id,"history enrollment root differs");proof.validate()?;},
+   EnrolledManagementRoot::Trash(proof)=>{ensure!(plan.kind==OwnedRootKind::Trash&&plan.root_id==proof.root_id,"trash enrollment root differs");}}
+ }
+ Ok(())
+}
+impl HistoryJournal{
+ /// Must be called only after actual provider-specific probe result has been
+ /// decoded/qualified and separate current owner confirmation consumed.
+ pub(crate) fn arm_owned_root_enrollment(&mut self,kind:OwnedRootKind,root_id:&str,readiness:[u8;32],probe:[u8;32],confirmation:[u8;32])->Result<ArmedRootEnrollment>{
+  ensure!(identity(root_id)&&readiness!=[0;32]&&probe!=[0;32]&&confirmation!=[0;32],"root enrollment confirmation absent");
+  require_probe_ledger_settled(&self.conn,self.scope,self.owner)?;
+  cloudsync_workspace_state::ensure_schema(&mut self.conn,ACTIVATION_MODULE,1,|tx|{tx.execute_batch(ACTIVATION_SQL)?;Ok(())})?;
+  let nonce=uuid::Uuid::new_v4().simple().to_string();
+  let plan=RootEnrollmentPlan{kind,root_id:root_id.into(),readiness,probe,confirmation,marker_nonce:nonce};
+  let(raw,b3)=canonical(&plan)?;
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  require_probe_ledger_settled(&tx,self.scope,self.owner)?;
+  let count:i64=tx.query_row("SELECT count(*) FROM remote_owned_capability_probe WHERE scope=?1 AND owner=?2 AND phase=2 AND result_b3=?3",params![hex(self.scope),hex(self.owner),hex(probe)],|r|r.get(0))?;
+  ensure!(count==1,"exact terminal probe unavailable");
+  tx.execute("INSERT INTO remote_owned_capability_probe_activation(scope,owner,probe,confirmation,plan,plan_b3,phase) VALUES(?1,?2,?3,?4,?5,?6,1)",params![hex(self.scope),hex(self.owner),hex(probe),hex(confirmation),raw,b3])?;
+  tx.commit()?;Ok(ArmedRootEnrollment{scope:self.scope,owner:self.owner,plan})
+ }
+ pub(crate) fn settle_owned_root_enrollment(&mut self,ticket:ArmedRootEnrollment,root:EnrolledManagementRoot)->Result<RootEnrollmentOutcome>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner,"root enrollment scope changed");
+  match &root{EnrolledManagementRoot::History(proof)=>{ensure!(ticket.plan.kind==OwnedRootKind::History&&ticket.plan.root_id==proof.root_id,"history enrollment root differs");self.require_owned_root(proof)?;},
+   EnrolledManagementRoot::Trash(proof)=>{ensure!(ticket.plan.kind==OwnedRootKind::Trash&&ticket.plan.root_id==proof.root_id,"trash enrollment root differs");self.require_owned_trash_root(proof)?;}}
+  let(raw,b3)=canonical(&ticket.plan)?;let(result,result_b3)=canonical(&root)?;
+  ensure!(self.conn.execute("UPDATE remote_owned_capability_probe_activation SET phase=2,receipt=?6,receipt_b3=?7 WHERE scope=?1 AND owner=?2 AND probe=?3 AND plan=?4 AND plan_b3=?5 AND phase=1",params![hex(self.scope),hex(self.owner),hex(ticket.plan.probe),raw,b3,result,result_b3])?==1,"root enrollment completion CAS refused");
+  let proof=*blake3::hash(&serde_json::to_vec(&("CS/owned-root-enrollment/v1",self.scope,self.owner,&ticket.plan,&root))?).as_bytes();
+  Ok(RootEnrollmentOutcome{root,proof,probe:ticket.plan.probe})
+ }
+}
+
+pub(crate) fn probe_consumed_for_root(conn:&Connection,scope:[u8;32],owner:[u8;32],probe:[u8;32])->Result<bool>{
+ let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[ACTIVATION_MODULE],|r|r.get(0))?;
+ if !exists{return Ok(false)}
+ Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND probe=?3)",params![hex(scope),hex(owner),hex(probe)],|r|r.get(0))?)
 }

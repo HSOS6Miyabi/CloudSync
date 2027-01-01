@@ -160,6 +160,28 @@ impl VerifiedProcessorFamily{
  pub fn was_fresh_enrollment(&self)->bool{self.created}
  /// Revalidate hot config/reload against the same immutable processor and
  /// destination binding; no new storage credential or owner permission.
+ /// Canonical remote-management correlation keys from an already verified
+ /// owner and actual storage root/owner observation. These are NOT a
+ /// capability, enrollment permit, or substitute for persisted root proofs.
+ /// Stable nonsecret components only; no credentials, pathname fallback
+ /// or provider-name switching. Caller supplies actual driver attestation.
+ pub(crate) fn remote_management_binding_keys(&self,destination:&str,actual_remote_root:&str,
+ authenticated_storage_owner:&str)->Result<([u8;32],[u8;32])>{
+  self.cloudsync()?;
+  ensure!(self.registry.is_some()&&destination==self.binding.destination_scope&&
+    !actual_remote_root.is_empty()&&actual_remote_root.len()<=2048&&!actual_remote_root.chars().any(char::is_control)&&
+    authenticated_storage_owner.len()==64&&authenticated_storage_owner.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
+    "actual remote-management storage/owner binding unavailable");
+  fn append(h:&mut blake3::Hasher,v:&[u8]){h.update(&(v.len() as u64).to_le_bytes());h.update(v);}
+  let mut scope=blake3::Hasher::new();scope.update(b"CS/remote-management-scope/v1");
+  append(&mut scope,destination.as_bytes());append(&mut scope,actual_remote_root.as_bytes());
+  let scope=*scope.finalize().as_bytes();
+  let mut owner=blake3::Hasher::new();owner.update(b"CS/remote-management-owner/v1");
+  append(&mut owner,&scope);append(&mut owner,self.binding.owner_id.as_bytes());
+  append(&mut owner,self.binding.root_full_native.as_bytes());append(&mut owner,self.binding.state_full_native.as_bytes());
+  append(&mut owner,authenticated_storage_owner.as_bytes());
+  Ok((scope,*owner.finalize().as_bytes()))
+ }
  pub fn require_config(&self,config:&crate::remote_store::Config)->Result<()>{
   self.require_spec(&ProcessorRouteSpec::config(config)?)
  }

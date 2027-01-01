@@ -40,3 +40,12 @@ pub(crate) trait HistoryTransport{
 
 #[cfg(windows)]
 pub(crate) mod local;
+
+#[cfg(windows)]
+pub(crate) fn inspect_direct_management_roots(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<Option<local::DirectLocalManagementRoots>>{
+ match observed.store(){crate::remote_store::Store::Local(_)=>local::inspect_direct_local_management_roots(observed).map(Some),_=>Ok(None)}
+}
+#[cfg(windows)]
+pub(crate) fn inspect_direct_local_probe_readiness(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<local::DirectLocalProbeReadiness>{
+ match observed.store(){crate::remote_store::Store::Local(_)=>local::inspect_direct_local_probe_readiness(observed),_=>anyhow::bail!("actual Store scoped owned capability probe unavailable")}
+}

@@ -1911,14 +1911,22 @@ pub(crate) fn qualification_current_owner_seal(w:&crate::model::Workspace,verifi
     storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,command:&crate::owner_control_ipc::PolicyEditCommand)->Result<[u8;32]>{
     command.validate_wire()?;
     ensure!(matches!(&command.edit,crate::owner_control_ipc::PolicyEditWire::Qualification{..}),"explicit qualification command required");
+    qualification_owner_revision_seal(w,verified,storage,config,authenticated_scope,(command.expected_control_generation,command.expected_revision,command.expected_split_revision))
+}
+/// Read-only owner readiness correlation, also usable for a queued UI Observe.
+/// A good seal is not a token, qualification or permission to perform a probe.
+#[cfg(windows)]
+pub(crate) fn qualification_owner_revision_seal(w:&crate::model::Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+    storage:&Path,config:&crate::remote_store::Config,authenticated_scope:&str,revisions:(u64,u64,u64))->Result<[u8;32]>{
+    ensure!(revisions.0>0&&revisions.1>0,"qualification requires a current positive owner policy");
     verified.verify_workspace(w,config)?;
     ensure!(crate::model::valid_hash(authenticated_scope),"actual authenticated scope unavailable");
     let (state,binding)=qualified_workspace_policy_binding(&w.root,&w.state)?;ensure!(state==w.state,"qualification state differs");
     let (policy,split)=crate::workspace_policy_state::inspect_owned_pair_readonly(w,&binding)?;
     let policy=policy.context("qualification requires existing positive owner policy")?;
-    ensure!((policy.control_generation,policy.policy.revision(),split.as_ref().map_or(0,|p|p.revision()))==(command.expected_control_generation,command.expected_revision,command.expected_split_revision),"current owner generation changed; preview held");
+    ensure!((policy.control_generation,policy.policy.revision(),split.as_ref().map_or(0,|p|p.revision()))==revisions,"current owner generation changed; preview held");
     let config_seal=crate::external_config_edit_native::observe_qualification_config_seal(storage,w,verified,config)?;
-    let raw=serde_json::to_vec(&(authenticated_scope,policy.policy_digest,policy.control_generation,policy.policy.revision(),command.expected_split_revision,config_seal))?;
+    let raw=serde_json::to_vec(&(authenticated_scope,policy.policy_digest,policy.control_generation,policy.policy.revision(),revisions.2,config_seal))?;
     let mut h=blake3::Hasher::new_derive_key("CloudSync qualification current owner seal v1");h.update(&raw);Ok(*h.finalize().as_bytes())
 }
 
