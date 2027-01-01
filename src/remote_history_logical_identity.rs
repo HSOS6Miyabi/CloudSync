@@ -158,6 +158,19 @@ fn require_current(tx:&Transaction<'_>,v:&LogicalIdentity)->Result<()>{
 /// Before an initial native dispatch, reject all prior logical identities,
 /// including terminal tombstones. A known prior needs explicit reactivation
 /// or independently confirmed deletion/no-reactivation admission.
+/// Unique old live/tombstone resolution for explicit non-reactivating reuse.
+/// Multiple path identities or a live member are not first-known.
+pub(crate) fn unique_recycled_prior(conn:&Connection,scope:[u8;32],owner:[u8;32],relative:&str)->Result<Option<(LogicalIdentity,[u8;32])>>{
+ valid_scope(scope,owner)?;ensure!(path(relative),"recycled prior path invalid");
+ let mut stmt=conn.prepare("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND path_guard=?2 LIMIT 2")?;
+ let mut rows=stmt.query(params![hex::encode(scope),relative.to_lowercase()])?;
+ let Some(row)=rows.next()? else{return Ok(None)};
+ let prior=read_row(read_row_sql(row)?,scope,owner)?;
+ ensure!(rows.next()?.is_none()&&prior.member.logical_relative==relative&&prior.state==IdentityState::Recycled,"prior identity ambiguous or not confirmed recycled");
+ let(raw,b3):(Vec<u8>,String)=conn.query_row("SELECT raw,b3 FROM remote_history_logical_receipt WHERE scope=?1 AND owner=?2 AND logical_id=?3 AND sequence=?4",params![hex::encode(scope),hex::encode(owner),hex::encode(prior.logical_id),i64::try_from(prior.sequence)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+ let receipt:IdentityReceipt=decode(&raw,&b3)?;
+ ensure!(receipt.action==IdentityAction::Recycle&&receipt.next==prior&&receipt.terminal!=[0;32],"prior exact recycle receipt differs");Ok(Some((prior,receipt.terminal)))
+}
 pub(crate) fn require_first_known_path(conn:&Connection,scope:[u8;32],owner:[u8;32],relative:&str)->Result<()>{
  valid_scope(scope,owner)?;ensure!(path(relative),"new logical path invalid");
  let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_logical_identity WHERE scope=?1 AND path_guard=?2)",params![hex::encode(scope),relative.to_lowercase()],|r|r.get(0))?;

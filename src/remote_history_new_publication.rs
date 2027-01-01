@@ -28,10 +28,44 @@ impl NewPublicationPlan{
    &&identity(&self.native_source_identity)&&self.logical_blake3!=[0;32]&&self.source_proof!=[0;32]&&self.absence_proof!=[0;32],"new publication source/absence evidence invalid");Ok(())
  }
 }
-pub(crate) struct ArmedNewPublication{scope:[u8;32],owner:[u8;32],op:String,plan:NewPublicationPlan}
+/// Opaque current recycle-only decision; produced from actual complete
+/// managed group census plus exact durable terminal identity receipt.
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NewPublicationReceipt{plan:NewPublicationPlan,current:LogicalIdentity,terminal:[u8;32]}
+pub(crate) struct RecycleOnlyNewAdmission{prior:LogicalIdentity,settled_delete:[u8;32],no_reactivation:[u8;32]}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="admission",rename_all="snake_case",deny_unknown_fields)]
+enum NewAdmission{FirstKnown,RecycledNoReactivation{prior:RecycleOnlyNewAdmission}}
+impl NewAdmission{
+ fn validate_prior(&self,conn:&Connection,scope:[u8;32],owner:[u8;32],plan:&NewPublicationPlan)->Result<()>{
+  match self{
+   Self::FirstKnown=>logical::require_first_known_path(conn,scope,owner,&plan.relative),
+   Self::RecycledNoReactivation{prior}=>{
+    let actual=logical::unique_recycled_prior(conn,scope,owner,&plan.relative)?;
+    ensure!(actual.as_ref().is_some_and(|(p,t)|p==&prior.prior&&t==&prior.settled_delete)&&prior.no_reactivation!=[0;32],"prior recycle identity/receipt changed");Ok(())
+   }
+  }
+ }
+ fn identity_admission(&self,plan:&NewPublicationPlan)->NewIdentityAdmission{
+  match self{
+   Self::FirstKnown=>NewIdentityAdmission::FirstKnownCommitted{absence_proof:plan.absence_proof},
+   Self::RecycledNoReactivation{prior}=>NewIdentityAdmission::AfterConfirmedDeletion{prior:prior.prior.clone(),settled_delete:prior.settled_delete,no_reactivation:prior.no_reactivation},
+  }
+ }
+ fn enrollment_terminal(&self,plan:&NewPublicationPlan)->Result<[u8;32]>{
+  Ok(match self{
+   Self::FirstKnown=>plan.absence_proof,
+   Self::RecycledNoReactivation{prior}=>*blake3::hash(&serde_json::to_vec(&(prior.settled_delete,prior.no_reactivation))?).as_bytes(),
+  })
+ }
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArmedNewPlan{plan:NewPublicationPlan,admission:NewAdmission}
+pub(crate) struct ArmedNewPublication{scope:[u8;32],owner:[u8;32],op:String,plan:NewPublicationPlan,admission:NewAdmission}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPublicationReceipt{plan:NewPublicationPlan,admission:NewAdmission,current:LogicalIdentity,terminal:[u8;32]}
 pub(crate) struct ConfirmedNewProjection{scope:[u8;32],owner:[u8;32],op:String,receipt:NewPublicationReceipt}
 impl ConfirmedNewProjection{
  pub(crate) fn op(&self)->&str{&self.op}
@@ -42,7 +76,34 @@ impl ConfirmedNewProjection{
 impl HistoryJournal{
  /// Call only after actual committed namespace absence and source proof. The
  /// first implementation supports first-known paths; past tombstones HOLD.
+ pub(crate) fn qualify_recycle_only_new_admission(&self,relative:&str,history:&cloudsync_base::remote_history::HistoryStatus,
+  recycle:&cloudsync_base::remote_recycle::RecycleStatus,inventory:&cloudsync_base::remote_recycle::RecycleGroupInventory)->Result<Option<RecycleOnlyNewAdmission>>{
+  use cloudsync_base::remote_recycle::{recent_reactivation_status,RecentReactivationStatus,RecycleRoute,RecycleStrategy,RecycledGroupOrigin,RecyclePurgeSelection};
+  use cloudsync_base::remote_history::{HistoryGroupMember,HistoryGroupAction};
+  ensure!(!history.requested&&!history.enabled&&recycle.route==RecycleRoute::ManagedEnabled&&recycle.selected_strategy==Some(RecycleStrategy::MoveToOwnedTrash)
+   &&recycle.effective_enabled==Some(true)&&recent_reactivation_status(history,recycle)==RecentReactivationStatus::NotApplicableDisabled,"actual recycle-only non-reactivating policy required");
+  inventory.require_binding(self.scope,self.owner,RecycledGroupOrigin::Managed)?;
+  let Some((prior,terminal))=logical::unique_recycled_prior(&self.conn,self.scope,self.owner,relative)? else{return Ok(None)};
+  let mut groups=inventory.records().iter().filter(|g|g.plan.logical_id==prior.logical_id);
+  let group=groups.next().context("actual complete managed census lacks prior recycled group")?;
+  ensure!(groups.next().is_none()&&group.origin==RecycledGroupOrigin::Managed,"prior managed group ambiguous");
+  let mut currents=group.plan.members.iter().filter_map(|m|match m{HistoryGroupMember::Current(v)=>Some(v),_=>None});
+  let current=currents.next().context("prior group current member absent")?;
+  let StoredMember::Ordinary{object_id,object_version,stored_bytes,..}=&prior.member.stored else{anyhow::bail!("prior packed membership requires catalog route")};
+  ensure!(currents.next().is_none()&&current.logical_id==prior.logical_id&&current.relative==relative&&current.object_id==*object_id&&current.object_version==*object_version&&current.stored_bytes==Some(*stored_bytes),"actual prior group member differs");
+  let receipt=self.settled_group_action_receipt(&group.group_op,HistoryGroupAction::Recycle)?;
+  ensure!(receipt.scope==self.scope&&receipt.owner==self.owner&&receipt.origin==Some(RecycledGroupOrigin::Managed)&&receipt.proof==terminal&&receipt.member_count==group.plan.members.len()&&receipt.confirmed_unix_ms==group.confirmed_unix_ms,"prior actual terminal group receipt differs");
+  let inventory_digest=inventory.purge_preview(&RecyclePurgeSelection::All)?.digest;
+  let no_reactivation=*blake3::hash(&serde_json::to_vec(&("CS/recycle-only-new-identity/v1",self.scope,self.owner,relative,prior.logical_id,terminal,inventory_digest,history,recycle,RecentReactivationStatus::NotApplicableDisabled))?).as_bytes();
+  Ok(Some(RecycleOnlyNewAdmission{prior,settled_delete:terminal,no_reactivation}))
+ }
  pub(crate) fn arm_first_new_publication(&mut self,op:&str,plan:NewPublicationPlan)->Result<ArmedNewPublication>{
+  self.arm_new_publication(op,plan,NewAdmission::FirstKnown)
+ }
+ pub(crate) fn arm_recycle_only_new_publication(&mut self,op:&str,plan:NewPublicationPlan,prior:RecycleOnlyNewAdmission)->Result<ArmedNewPublication>{
+  self.arm_new_publication(op,plan,NewAdmission::RecycledNoReactivation{prior})
+ }
+ fn arm_new_publication(&mut self,op:&str,plan:NewPublicationPlan,admission:NewAdmission)->Result<ArmedNewPublication>{
   plan.validate()?;ensure!(op_id(op),"new publication operation invalid");
   require_new_publication_settled(&self.conn,self.scope,self.owner)?;
   if !schema_present(&self.conn)?{
@@ -50,26 +111,27 @@ impl HistoryJournal{
   }
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   require_new_publication_settled(&tx,self.scope,self.owner)?;
-  logical::require_first_known_path(&tx,self.scope,self.owner,&plan.relative)?;
+  admission.validate_prior(&tx,self.scope,self.owner,&plan)?;
   flow::require_no_pending_projection(&tx,self.scope,self.owner,&plan.relative)?;
-  let(raw,b3)=canonical(&plan)?;
+  let(raw,b3)=canonical(&ArmedNewPlan{plan:plan.clone(),admission:admission.clone()})?;
   tx.execute("INSERT INTO remote_history_new_publication(scope,owner,op,path_guard,raw,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,1)",params![hex(self.scope),hex(self.owner),op,plan.relative.to_lowercase(),raw,b3])?;
-  tx.commit()?;Ok(ArmedNewPublication{scope:self.scope,owner:self.owner,op:op.into(),plan})
+  tx.commit()?;Ok(ArmedNewPublication{scope:self.scope,owner:self.owner,op:op.into(),plan,admission})
  }
  /// Exact positive post-close native publication receipt, atomically enrolled
  /// with its logical identity. No reconstruction from a later path alone.
  pub(crate) fn confirm_first_new_publication(&mut self,ticket:ArmedNewPublication,object:HistoryObjectReceipt,publication_proof:[u8;32])->Result<ConfirmedNewProjection>{
   ensure!(ticket.scope==self.scope&&ticket.owner==self.owner,"new publication owner differs");
-  object.validate()?;let plan=ticket.plan;plan.validate()?;
+  object.validate()?;let plan=ticket.plan;let admission=ticket.admission;plan.validate()?;
   ensure!(object.relative==plan.relative&&object.stored_bytes==Some(plan.logical_bytes)&&publication_proof!=[0;32],"new ordinary publication readback differs");
   let member=PublishedMember{logical_relative:plan.relative.clone(),logical_len:plan.logical_bytes,logical_b3:plan.logical_blake3,
    committed_membership_proof:publication_proof,stored:StoredMember::Ordinary{stored_relative:plan.stored_relative.clone(),object_id:object.object_id,object_version:object.object_version,stored_bytes:plan.logical_bytes}};
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-  let(raw,b3)=canonical(&plan)?;
+  admission.validate_prior(&tx,self.scope,self.owner,&plan)?;
+  let(raw,b3)=canonical(&ArmedNewPlan{plan:plan.clone(),admission:admission.clone()})?;
   let armed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_new_publication WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=1 AND raw=?4 AND b3=?5)",params![hex(self.scope),hex(self.owner),ticket.op,raw,b3],|r|r.get(0))?;
   ensure!(armed,"new publication dispatch receipt not armed");
-  let current=logical::enroll(&tx,self.scope,self.owner,member,NewIdentityAdmission::FirstKnownCommitted{absence_proof:plan.absence_proof})?;
-  let receipt=NewPublicationReceipt{plan,current,terminal:publication_proof};let(result,result_b3)=canonical(&receipt)?;
+  let current=logical::enroll(&tx,self.scope,self.owner,member,admission.identity_admission(&plan))?;
+  let receipt=NewPublicationReceipt{plan,admission,current,terminal:publication_proof};let(result,result_b3)=canonical(&receipt)?;
   ensure!(tx.execute("UPDATE remote_history_new_publication SET phase=2,receipt=?6,receipt_b3=?7 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=1 AND raw=?4 AND b3=?5",params![hex(self.scope),hex(self.owner),ticket.op,raw,b3,result,result_b3])?==1,"new publication terminal CAS refused");
   tx.commit()?;Ok(ConfirmedNewProjection{scope:self.scope,owner:self.owner,op:ticket.op,receipt})
  }
@@ -83,10 +145,10 @@ impl HistoryJournal{
   let mut stmt=self.conn.prepare("SELECT op,path_guard,raw,b3,receipt,receipt_b3 FROM remote_history_new_publication WHERE scope=?1 AND owner=?2 AND phase=2 ORDER BY path_guard LIMIT ?3")?;
   let mut rows=stmt.query(params![hex(self.scope),hex(self.owner),limit])?;let mut result=Vec::new();
   while let Some(row)=rows.next()?{
-   let op:String=row.get(0)?;let guard:String=row.get(1)?;let plan:NewPublicationPlan=decode(&row.get::<_,Vec<u8>>(2)?,&row.get::<_,String>(3)?)?;
+   let op:String=row.get(0)?;let guard:String=row.get(1)?;let armed:ArmedNewPlan=decode(&row.get::<_,Vec<u8>>(2)?,&row.get::<_,String>(3)?)?;let plan=armed.plan;
    let receipt:NewPublicationReceipt=decode(&row.get::<_,Vec<u8>>(4)?,&row.get::<_,String>(5)?)?;
-   ensure!(op_id(&op)&&plan==receipt.plan&&guard==plan.relative.to_lowercase()&&receipt.current.member.logical_relative==plan.relative&&receipt.current.member.committed_membership_proof==receipt.terminal,"new publication projection metadata differs");
-   logical::require_settled_first_enroll(&self.conn,&receipt.current,plan.absence_proof)?;
+   ensure!(op_id(&op)&&plan==receipt.plan&&armed.admission==receipt.admission&&guard==plan.relative.to_lowercase()&&receipt.current.member.logical_relative==plan.relative&&receipt.current.member.committed_membership_proof==receipt.terminal,"new publication projection metadata differs");
+   logical::require_settled_first_enroll(&self.conn,&receipt.current,receipt.admission.enrollment_terminal(&plan)?)?;
    result.push(ConfirmedNewProjection{scope:self.scope,owner:self.owner,op,receipt});
   }
   Ok(result)
@@ -94,7 +156,7 @@ impl HistoryJournal{
  pub(crate) fn settle_new_publication_projected(&mut self,ticket:&ConfirmedNewProjection,index_proof:[u8;32])->Result<()>{
   ensure!(ticket.scope==self.scope&&ticket.owner==self.owner&&index_proof!=[0;32],"new projection owner/proof differs");
   let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-  logical::require_settled_first_enroll(&tx,&ticket.receipt.current,ticket.receipt.plan.absence_proof)?;
+  logical::require_settled_first_enroll(&tx,&ticket.receipt.current,ticket.receipt.admission.enrollment_terminal(&ticket.receipt.plan)?)?;
   let(raw,b3)=canonical(&ticket.receipt)?;
   ensure!(tx.execute("UPDATE remote_history_new_publication SET phase=3,projected=?6 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=2 AND receipt=?4 AND receipt_b3=?5",params![hex(self.scope),hex(self.owner),ticket.op,raw,b3,hex(index_proof)])?==1,"new publication index projection CAS refused");
   tx.commit()?;Ok(())
