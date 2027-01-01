@@ -155,7 +155,8 @@ pub(crate) fn ordered_ranges<B: AsRef<[u8]> + Send>(
     request: impl Fn(u64, u64) -> Result<cloudsync_transfer_io::http::Response> + Sync,
     mut write: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
-    use reqwest::{header, StatusCode};
+    use reqwest::StatusCode;
+    use super::raw_headers::{raw_content_range_matches,raw_identity_encoding,raw_optional_content_length};
     use std::io::Read;
     #[derive(Debug)]
     struct Ignored;
@@ -188,27 +189,10 @@ pub(crate) fn ordered_ranges<B: AsRef<[u8]> + Send>(
                 "range download rejected"
             );
             let h = response.headers();
-            let mut ranges = h.get_all(header::CONTENT_RANGE).iter();
             let expected = format!("bytes {offset}-{end}/{size}");
-            ensure!(
-                ranges.next().and_then(|s| s.to_str().ok()) == Some(expected.as_str())
-                    && ranges.next().is_none(),
-                "unexpected download range"
-            );
-            let mut lengths = h.get_all(header::CONTENT_LENGTH).iter();
-            if let Some(length) = lengths.next() {
-                ensure!(
-                    length.to_str().ok().and_then(|s| s.parse::<usize>().ok()) == Some(len)
-                        && lengths.next().is_none(),
-                    "unexpected range length"
-                );
-            }
-            ensure!(
-                h.get_all(header::CONTENT_ENCODING)
-                    .iter()
-                    .all(|s| s == "identity"),
-                "unexpected range encoding"
-            );
+            ensure!(raw_content_range_matches(h,Some(expected.as_str())),"unexpected download range");
+            ensure!(raw_optional_content_length(h,len as u64),"unexpected range length");
+            ensure!(raw_identity_encoding(h),"unexpected range encoding");
             let mut body = Vec::with_capacity(len);
             response
                 .take(len as u64 + 1)

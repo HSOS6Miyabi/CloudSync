@@ -12,14 +12,8 @@ use reqwest::{
 use std::io::{Read, Write};
 use zeroize::Zeroizing;
 
-fn single(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>> {
-    let mut values = headers.get_all(name).iter();
-    let value = values.next().map(|v| v.to_str()).transpose()?;
-    ensure!(
-        values.next().is_none(),
-        "duplicate OneDrive download header"
-    );
-    Ok(value)
+fn single(headers:&HeaderMap,name:HeaderName)->Result<Option<&str>>{
+    cloudsync_base::transfer::single_header_text(headers,name,"duplicate OneDrive download header")
 }
 
 fn copy_exact(body:impl Read,out:&mut impl Write,len:u64)->Result<()>{

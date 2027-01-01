@@ -7,6 +7,8 @@ mod file_progress;
 mod file_window;
 mod exact_body;
 #[doc(hidden)] pub use exact_body::{exact_body_chunks,ExactBodyMessages};
+mod raw_headers;
+#[doc(hidden)] pub use raw_headers::{raw_content_range_matches,raw_identity_encoding,single_header_text};
 mod ranges;
 #[doc(hidden)] pub use ranges::{ordered_async_ranges,try_http_ranges};
 #[cfg(windows)]

@@ -7,7 +7,7 @@ use super::{
     media::transfer,
     Item, Scope,
 };
-use cloudsync_base::{model::valid_path, ordinary_file::Identity, storage_config::Stat};
+use cloudsync_base::{model::valid_path, ordinary_file::Identity, storage_config::Stat,transfer::{raw_content_range_matches,raw_identity_encoding}};
 use anyhow::{ensure, Context, Result};
 use reqwest::{header, Method, StatusCode};
 use std::{collections::HashSet, io::Write, path::Path};
@@ -224,25 +224,19 @@ impl Drive {
         })?;
         ensure!(
             response.content_length().is_none_or(|n| n == len)
-                && response
-                    .headers()
-                    .get_all(header::CONTENT_ENCODING)
-                    .iter()
-                    .all(|v| v == "identity"),
+                && raw_identity_encoding(response.headers()),
             "unexpected Google Drive media length or encoding"
         );
-        let mut ranges = response.headers().get_all(header::CONTENT_RANGE).iter();
         if partial {
             let expected = format!("bytes {offset}-{}/{size}", offset + len - 1);
             ensure!(
                 response.status() == StatusCode::PARTIAL_CONTENT
-                    && ranges.next().is_some_and(|r| r == expected.as_str())
-                    && ranges.next().is_none(),
+                    && raw_content_range_matches(response.headers(),Some(expected.as_str())),
                 "Google Drive returned an incorrect media range"
             );
         } else {
             ensure!(
-                response.status() == StatusCode::OK && ranges.next().is_none(),
+                response.status() == StatusCode::OK && raw_content_range_matches(response.headers(),None),
                 "unexpected Google Drive full media response"
             );
         }

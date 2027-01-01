@@ -3,7 +3,7 @@ use super::{
     http::{Client, RetryPolicy},
     parse_rfc3339, valid_id, Item,
 };
-use cloudsync_base::model::{Entry, Workspace};
+use cloudsync_base::{model::{Entry,Workspace},transfer::{raw_content_range_matches,raw_identity_encoding}};
 use anyhow::{ensure, Context, Result};
 use protocol_digest::Md5;
 use reqwest::{header, Method, StatusCode};
@@ -375,17 +375,8 @@ pub(super) fn download_into<W:Write>(
         ensure!(
             response.status() == StatusCode::OK
                 && response.content_length().is_none_or(|n| n == size)
-                && response
-                    .headers()
-                    .get_all(header::CONTENT_ENCODING)
-                    .iter()
-                    .all(|v| v == "identity")
-                && response
-                    .headers()
-                    .get_all(header::CONTENT_RANGE)
-                    .iter()
-                    .next()
-                    .is_none(),
+                && raw_identity_encoding(response.headers())
+                && raw_content_range_matches(response.headers(),None),
             "unexpected Google Drive media response"
         );
         transfer_chunks(response,size,&mut consume)?;
