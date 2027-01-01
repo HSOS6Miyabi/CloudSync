@@ -165,16 +165,24 @@ fn collision(e:&anyhow::Error)->bool{
 fn create_witness(dir:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<bool>{
     // private candidate is completely written and flushed before atomic
     // create-new by-name publication. Winner alone owns DB initialization.
-    let mut f=tempfile::Builder::new().prefix(".cloudsync-state-witness-stage-").suffix(".tmp").tempfile_in(dir)?;
-    f.write_all(&witness_value(dir,scope)?)?;f.as_file_mut().sync_all()?;
-    let candidate_path=f.path().to_owned();
+    let created=tempfile::Builder::new().prefix(".cloudsync-state-witness-stage-").suffix(".tmp").tempfile_in(dir)?;
+    let (mut f,mut candidate)=created.into_parts();
+    // Never rearm by-name TempPath cleanup for a Windows creator path.
+    // An uncertain early failure is retained as evidence, not blindly removed.
+    #[cfg(windows)]
+    candidate.disable_cleanup(true);
+    let candidate_path=candidate.to_path_buf();
     let initial_scope=scope.map(|s|s.initializer_scope(&candidate_path,None,false));
     #[cfg(windows)]
-    let initial_id=win_id(f.as_file(),&candidate_path,false,initial_scope.as_ref())?;
+    let initial_id=win_id(&f,&candidate_path,false,initial_scope.as_ref())?;
     #[cfg(not(windows))]
     let initial_id=checked_open_scoped(&candidate_path,false,initial_scope.as_ref())?.1;
+    let private_scope=scope.map(|s|s.initializer_scope(&candidate_path,Some(&initial_id),false));
+    f.write_all(&witness_value(dir,scope)?)?;f.sync_all()?;
+    ensure!(checked_open_scoped(&candidate,false,private_scope.as_ref())?.1==initial_id,"witness candidate changed");
+    drop(f);
     let target=dir.join(AUTHORITY_WITNESS);
-    match publish_new(f.into_temp_path(),&target){
+    match publish_new(candidate,&target,&initial_id,private_scope.as_ref()){
         Ok(())=>{
             #[cfg(unix)]fs::File::open(dir)?.sync_all()?;
             ensure!(authority_witness_present_scoped(dir,scope)?,"witness readback");
@@ -212,6 +220,37 @@ fn wait_for_first_creator(dir:&Path,path:&Path,scope:Option<&LocalExcludedScope<
         &&checked_open_scoped(&witness_path,false,scope)?.1==witness_id,"workspace authority changed during initializer wait; HOLD");
     Ok(())
 }
+fn pending_private_candidates(dir:&Path)->Result<bool>{
+    for entry in fs::read_dir(dir)?{
+        let entry=entry?;
+        let name=entry.file_name();
+        // Lossy conversion is safe for ASCII prefix *detection only*. Never
+        // turn it into a path or use it to grant delete/read authority.
+        let n=name.to_string_lossy();
+        if n.starts_with(".cloudsync-state-init-")||n.starts_with(".cloudsync-state-witness-stage-"){
+            // Recognizable orphan or unknown occupant, not cleanup permission.
+            // Even malformed prefix names are evidence; never mutate them.
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+fn wait_for_candidate_owner(dir:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<bool>{
+    let main=dir.join(DATABASE_FILE);
+    if !pending_private_candidates(dir)?{return Ok(false)}
+    let start=std::time::Instant::now();
+    loop{
+        if authority_witness_present_scoped(dir,scope)?{
+            if !present(&main)?{wait_for_first_creator(dir,&main,scope)?;}
+            return Ok(true)
+        }
+        if present(&main)?{return Ok(true)}
+        let remaining=FIRST_INITIALIZER_WINDOW.checked_sub(start.elapsed()).unwrap_or_default();
+        if remaining.is_zero(){break}
+        std::thread::sleep(Duration::from_millis(25).min(remaining));
+    }
+    anyhow::bail!("unpublished workspace state candidate without authority; HOLD; evidence retained")
+}
 /// Probe existing authority without creating a DB or a witness. A verified
 /// fresh witness with an in-flight first creator gets the common short wait;
 /// old/missing-main or orphan journal evidence is never treated as absence.
@@ -228,7 +267,7 @@ pub fn existing_authority_present_scoped(dir:&Path,scope:Option<&LocalExcludedSc
     if present(&path)?{return Ok(true)}
     if authority_witness_present_scoped(dir,scope)?{wait_for_first_creator(dir,&path,scope)?;return Ok(true)}
     ensure!(!orphan,"workspace state main DB missing with surviving journal; HOLD");
-    Ok(false)
+    wait_for_candidate_owner(dir,scope)
 }
 fn checked_main_header(path:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
     // Read header before READ_WRITE SQLite can recover a foreign hot journal.
@@ -294,13 +333,16 @@ fn create_first_scoped(dir: &Path,path:&Path,scope:Option<&LocalExcludedScope<'_
     // is durably published. Create a fully formed SQLite file in this directory;
     // do not initialize an existing zero-byte/foreign/corrupt state.db in place.
     let created=tempfile::Builder::new().prefix(".cloudsync-state-init-").suffix(".tmp").tempfile_in(dir)?;
-    let candidate_path=created.path().to_owned();
+    let (created_file,mut candidate)=created.into_parts();
+    #[cfg(windows)]
+    candidate.disable_cleanup(true);
+    let candidate_path=candidate.to_path_buf();
     let initial_scope=scope.map(|s|s.initializer_scope(&candidate_path,None,true));
     #[cfg(windows)]
-    let initial_id=win_id(created.as_file(),&candidate_path,false,initial_scope.as_ref())?;
+    let initial_id=win_id(&created_file,&candidate_path,false,initial_scope.as_ref())?;
     #[cfg(not(windows))]
     let initial_id=checked_open_scoped(&candidate_path,false,initial_scope.as_ref())?.1;
-    let candidate=created.into_temp_path();
+    drop(created_file);
     let private_scope=scope.map(|s|s.initializer_scope(&candidate_path,Some(&initial_id),true));
     let mut conn=connect(&candidate,private_scope.as_ref())?;
     let mode:String=conn.query_row("PRAGMA journal_mode=WAL",[],|r|r.get(0))?;
@@ -322,7 +364,7 @@ fn create_first_scoped(dir: &Path,path:&Path,scope:Option<&LocalExcludedScope<'_
     }
     fs::OpenOptions::new().read(true).write(true).open(&candidate)?.sync_all()?;
     ensure!(checked_open_scoped(&candidate,false,private_scope.as_ref())?.1==initial_id,"first state DB publication identity changed");
-    match publish_new(candidate,path){
+    match publish_new(candidate,path,&initial_id,private_scope.as_ref()){
         Ok(())=>ensure!(checked_main_header(path,scope)?==initial_id,
             "published state DB physical identity changed; HOLD"),
         Err(error)=>{
@@ -336,9 +378,32 @@ fn create_first_scoped(dir: &Path,path:&Path,scope:Option<&LocalExcludedScope<'_
     Ok(())
 }
 #[cfg(windows)]
-fn publish_new(mut candidate:tempfile::TempPath,path:&Path)->Result<()> {
+fn discard_confirmed_unpublished(path:&Path,expected_id:&str,scope:Option<&LocalExcludedScope<'_>>)->Result<()>{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{DELETE,FILE_READ_ATTRIBUTES,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OPEN_NO_RECALL,
+        FILE_SHARE_READ,FILE_SHARE_WRITE,SetFileInformationByHandle,FileDispositionInfo,FILE_DISPOSITION_INFO};
+    ordinary(path,false,scope)?;
+    // This is our private metadata candidate, never a user payload. Denying
+    // delete sharing for this short cleanup prevents a competing rename.
+    let f=fs::OpenOptions::new().access_mode(DELETE|FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ|FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OPEN_NO_RECALL).open(path)?;
+    ensure!(win_id(&f,path,false,scope)?==expected_id&&checked_open_scoped(path,false,scope)?.1==expected_id,
+        "unpublished candidate identity changed; preserve evidence");
+    let info=FILE_DISPOSITION_INFO{DeleteFile:1};
+    ensure!(unsafe{SetFileInformationByHandle(f.as_raw_handle() as _,FileDispositionInfo,
+        (&info as *const FILE_DISPOSITION_INFO).cast(),std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32)}!=0,
+        "exact unpublished candidate cleanup refused");
+    drop(f);
+    ensure!(!present(path)?,"unpublished candidate cleanup unconfirmed; preserve evidence");
+    Ok(())
+}
+#[cfg(windows)]
+fn publish_new(mut candidate:tempfile::TempPath,path:&Path,expected_id:&str,scope:Option<&LocalExcludedScope<'_>>)->Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW,SetFileAttributesW,MoveFileExW,FILE_ATTRIBUTE_TEMPORARY,FILE_ATTRIBUTE_NORMAL,MOVEFILE_WRITE_THROUGH};
+    candidate.disable_cleanup(true);
+    ensure!(checked_open_scoped(&candidate,false,scope)?.1==expected_id,"state publication candidate changed");
     let src:Vec<u16>=candidate.as_os_str().encode_wide().chain(Some(0)).collect();
     let dest:Vec<u16>=path.as_os_str().encode_wide().chain(Some(0)).collect();
     // Preserve other attributes, clear only our generated temporary attribute.
@@ -353,15 +418,18 @@ fn publish_new(mut candidate:tempfile::TempPath,path:&Path)->Result<()> {
     candidate.disable_cleanup(true);
     if unsafe {MoveFileExW(src.as_ptr(),dest.as_ptr(),MOVEFILE_WRITE_THROUGH)}==0 {
         let error=std::io::Error::last_os_error();
-        // On collision, this same private randomly-created source was not moved.
-        // Its original TempPath may clean it; all ambiguous errors retain evidence.
-        if matches!(error.raw_os_error(),Some(80|183)) {candidate.disable_cleanup(false);}
+        // Only a documented no-clobber collision proves this operation did
+        // not publish. Delete by exact held native identity or retain evidence;
+        // never rearm by-name TempPath deletion for a potentially reused name.
+        if matches!(error.raw_os_error(),Some(80|183)){
+            discard_confirmed_unpublished(&candidate,expected_id,scope)?;
+        }
         return Err(error.into());
     }
     Ok(())
 }
 #[cfg(not(windows))]
-fn publish_new(mut candidate:tempfile::TempPath,path:&Path)->Result<()> {
+fn publish_new(mut candidate:tempfile::TempPath,path:&Path,_expected_id:&str,_scope:Option<&LocalExcludedScope<'_>>)->Result<()> {
     candidate.persist_noclobber(path)?;Ok(())
 }
 /// Open the one durable workspace state database. The caller supplies an
@@ -387,17 +455,22 @@ fn open_mode(state_dir:&Path, allow_create:bool,scope:Option<&LocalExcludedScope
         // but only the explicit first-creation path can publish any new DB.
         if witness { wait_for_first_creator(state_dir,&path,scope)?; }
         else{
-            ensure!(allow_create,"workspace state authority missing (never recreate on normal reopen)");
             for suffix in ["-wal","-shm","-journal"]{
                 ensure!(!present(&state_dir.join(format!("{DATABASE_FILE}{suffix}")))?,
                     "workspace state main DB missing with surviving journal");
             }
-            let won=create_witness(state_dir,scope)?;
-            if won {
-                // No other successful marker publisher may call create_first.
-                ensure!(!present(&path)?,"unexpected main before first creator");
-                create_first_scoped(state_dir,&path,scope)?;
-            }else{wait_for_first_creator(state_dir,&path,scope)?;}
+            // Prior unpublished candidate is not a new initialization permit.
+            // A real competing creator may publish shortly; otherwise HOLD,
+            // preserving unknown evidence and avoiding repeated fresh stages.
+            if !wait_for_candidate_owner(state_dir,scope)?{
+                ensure!(allow_create,"workspace state authority missing (never recreate on normal reopen)");
+                let won=create_witness(state_dir,scope)?;
+                if won {
+                    // No other successful marker publisher may call create_first.
+                    ensure!(!present(&path)?,"unexpected main before first creator");
+                    create_first_scoped(state_dir,&path,scope)?;
+                }else{wait_for_first_creator(state_dir,&path,scope)?;}
+            }
         }
     }
     ensure!(authority_witness_present_scoped(state_dir,scope)?,"existing state main lacks authority witness; qualified adoption required");
@@ -681,5 +754,83 @@ mod existing_initializer_wait_tests{
         let orphan=tempfile::tempdir()?;fs::write(orphan.path().join("state.db-wal"),b"synthetic orphan")?;
         assert!(existing_authority_present_scoped(orphan.path(),None).is_err());
         assert!(!orphan.path().join(DATABASE_FILE).exists());assert_eq!(fs::read(orphan.path().join("state.db-wal"))?,b"synthetic orphan");Ok(())
+    }
+}
+
+#[cfg(test)]
+mod candidate_cleanup_tests{
+    use super::*;
+    fn entries(dir:&Path)->Result<std::collections::BTreeSet<String>>{
+        Ok(fs::read_dir(dir)?.map(|v|Ok(v?.file_name().to_string_lossy().to_string())).collect::<std::io::Result<_>>()?)
+    }
+    #[test]fn existing_reopen_never_allocates_candidate_again()->Result<()>{
+        let d=tempfile::tempdir()?;
+        drop(open(d.path())?);
+        let before=entries(d.path())?;
+        let marker=checked_open_scoped(&d.path().join(AUTHORITY_WITNESS),false,None)?.1;
+        let main=checked_open_scoped(&d.path().join(DATABASE_FILE),false,None)?.1;
+        for _ in 0..6{drop(open(d.path())?);assert!(existing_authority_present_scoped(d.path(),None)?);}
+        assert_eq!(entries(d.path())?,before);
+        assert_eq!(checked_open_scoped(&d.path().join(AUTHORITY_WITNESS),false,None)?.1,marker);
+        assert_eq!(checked_open_scoped(&d.path().join(DATABASE_FILE),false,None)?.1,main);
+        assert!(before.iter().all(|v|!v.starts_with(".cloudsync-state-init-")&&!v.starts_with(".cloudsync-state-witness-stage-")));
+        Ok(())
+    }
+    #[test]fn abandoned_candidate_is_evidence_not_a_new_initializer_permit()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let witness=d.path().join(".cloudsync-state-witness-stage-AbCd12.tmp");
+        let sidecar=d.path().join(".cloudsync-state-init-other1.tmp-wal");
+        fs::write(&witness,b"unknown witness")?;fs::write(&sidecar,b"unknown journal")?;
+        let before=entries(d.path())?;
+        assert!(existing_authority_present_scoped(d.path(),None).is_err());
+        for _ in 0..2{assert!(open(d.path()).is_err());assert_eq!(entries(d.path())?,before);}
+        assert_eq!(fs::read(&witness)?,b"unknown witness");assert_eq!(fs::read(&sidecar)?,b"unknown journal");
+        assert!(!d.path().join(DATABASE_FILE).exists()&&!d.path().join(AUTHORITY_WITNESS).exists());Ok(())
+    }
+    #[test]fn actual_pre_witness_candidate_observers_wait_without_allocating()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let f=tempfile::Builder::new().prefix(".cloudsync-state-witness-stage-").suffix(".tmp").tempfile_in(d.path())?;
+        let (mut f,mut candidate)=f.into_parts();
+        #[cfg(windows)]
+        candidate.disable_cleanup(true);
+        f.write_all(&witness_value(d.path(),None)?)?;f.sync_all()?;
+        let id=checked_open_scoped(&candidate,false,None)?.1;drop(f);
+        let dir=d.path().to_owned();let target=dir.join(AUTHORITY_WITNESS);
+        let barrier=std::sync::Arc::new(std::sync::Barrier::new(5));let creator_barrier=barrier.clone();
+        let creator=std::thread::spawn(move||->Result<()>{
+            creator_barrier.wait();std::thread::sleep(Duration::from_millis(150));
+            publish_new(candidate,&target,&id,None)?;
+            create_first_scoped(&dir,&dir.join(DATABASE_FILE),None)
+        });
+        let mut readers=Vec::new();
+        for i in 0..4{
+            let dir=d.path().to_owned();let b=barrier.clone();
+            readers.push(std::thread::spawn(move||->Result<()>{
+                b.wait();
+                if i%2==0{assert!(existing_authority_present_scoped(&dir,None)?);}
+                let c=open_existing(&dir)?;check_identity(&c)?;Ok(())
+            }));
+        }
+        creator.join().unwrap()?;for c in readers{c.join().unwrap()?;}
+        assert!(entries(d.path())?.iter().all(|n|!n.starts_with(".cloudsync-state-init-")&&!n.starts_with(".cloudsync-state-witness-stage-")));
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]fn collision_cleanup_only_exact_native_candidate_never_reused_name()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let occupied=d.path().join("occupied");fs::write(&occupied,b"untouched foreign destination")?;
+        let f=tempfile::Builder::new().prefix(".cloudsync-state-witness-stage-").suffix(".tmp").tempfile_in(d.path())?;
+        let (mut f,mut candidate)=f.into_parts();candidate.disable_cleanup(true);
+        f.write_all(b"owned candidate")?;f.sync_all()?;let id=win_id(&f,&candidate,false,None)?;let path=candidate.to_path_buf();drop(f);
+        let e=publish_new(candidate,&occupied,&id,None).unwrap_err();
+        assert!(collision(&e));assert!(!path.exists());assert_eq!(fs::read(&occupied)?,b"untouched foreign destination");
+        let f=tempfile::Builder::new().prefix(".cloudsync-state-witness-stage-").suffix(".tmp").tempfile_in(d.path())?;
+        let (mut f,mut original)=f.into_parts();original.disable_cleanup(true);
+        f.write_all(b"same content")?;f.sync_all()?;let id=win_id(&f,&original,false,None)?;let path=original.to_path_buf();drop(f);
+        let moved=d.path().join("original-owned-evidence");fs::rename(&path,&moved)?;fs::write(&path,b"same content")?;
+        assert!(discard_confirmed_unpublished(&path,&id,None).is_err());
+        assert!(publish_new(original,&occupied,&id,None).is_err());
+        assert_eq!(fs::read(&path)?,b"same content");assert_eq!(fs::read(&moved)?,b"same content");
+        assert_eq!(fs::read(&occupied)?,b"untouched foreign destination");Ok(())
     }
 }
