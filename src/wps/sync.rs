@@ -2278,44 +2278,6 @@ fn ordinary_commit_hold_directory(path:&Path,private:bool)->Result<fs::File>{
   .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
  seed_only_verify_parent(&f,path,private)?;Ok(f)
 }
-// The ordinary workspace work directory follows the historical inherited ACL
-// contract. Never rewrite its ACL or relax the private readback requirement.
-// A fresh child is protected at creation and its held identity is retained.
-#[cfg(windows)]
-struct OrdinaryCommitPrivateWork {
- path:PathBuf,
- dir:fs::File,
-}
-#[cfg(windows)]
-impl OrdinaryCommitPrivateWork {
- fn new(work:&Path,work_parent:&fs::File)->Result<Self>{
-  seed_only_verify_parent(work_parent,work,false)?;
-  let path=work.join(format!("wps-commit-readback-{}",uuid::Uuid::new_v4().simple()));
-  crate::managed_local_security::create_private(&path)?;
-  // Win32 CreateDirectory does not return the creation handle. This is
-  // an independently qualified held private child, not proven atomic
-  // creation ownership. Request no DELETE access and require empty.
-  let dir=ordinary_commit_hold_directory(&path,true)?;
-  ensure!(fs::read_dir(&path)?.next().is_none(),"ordinary readback private child not empty; retain");
-  seed_only_verify_parent(work_parent,work,false)?;
-  Ok(Self{path,dir})
- }
- fn verify(&self,work:&Path,work_parent:&fs::File)->Result<()>{
-  seed_only_verify_parent(work_parent,work,false)?;
-  ensure!(self.path.parent()==Some(work),"ordinary readback private child changed parent");
-  seed_only_verify_parent(&self.dir,&self.path,true)
- }
- fn close(self,work:&Path,work_parent:&fs::File)->Result<()>{
-  self.verify(work,work_parent)?;
-  ensure!(fs::read_dir(&self.path)?.next().is_none(),"ordinary readback private child not empty; retain");
-  // The create/open gap does not prove the directory is the original
-  // created object. Retain the verified empty private child instead of
-  // deleting it by handle or path. A future qualified cleanup needs an
-  // independent creation-identity witness; no recursive fallback.
-  seed_only_verify_parent(work_parent,work,false)
- }
-}
-
 #[cfg(windows)]
 impl OrdinaryCommitReadLease{
  fn verify(&mut self)->Result<()>{
@@ -5235,9 +5197,9 @@ impl WpsSync {
         }
         let held=if needs_readback&&!metadata_readback {
             #[cfg(windows)]{
-                // This fallback proves current bytes only. No fixed file-size cap:
-                // its maximum is this exact known file and the measured work-volume
-                // space minus the existing history-copy reserve. No hydration.
+                // This fallback proves current bytes only. Read exactly the
+                // preserved immutable legacy extent to a digest sink; no hydration
+                // or additional local payload is needed.
                 ensure!(!self.client.transform_active()&&stored_size==revision.size,
                     "ordinary held readback scope unavailable; preserve pending");
                 self.w.verify()?;
@@ -5273,24 +5235,14 @@ impl WpsSync {
                     // staging archive without opening or hydrating the placeholder.
                     None
                 };
-                // In Files On-Demand mode the parent of .cloudsync-work is
-                // the registered reparse root, not an ordinary directory.
-                // Use the already-qualified private archive volume for the
-                // disposable readback child. Never relax ordinary path checks.
-                let work=if self.provider.is_some(){archive_dir}else{self.w.work.canonicalize()?};
-                let work_parent=ordinary_commit_hold_directory(&work,self.provider.is_some())?;
-                let private_work=OrdinaryCommitPrivateWork::new(&work,&work_parent)?;
-                let total=fs2::total_space(&work)?;let available=fs2::available_space(&work)?;
-                let reserve=HistoryCopyReserve::default().bytes(total)?;
-                ensure!(total>0&&available<=total&&available.checked_sub(reserve).is_some_and(|n|n>=stored_size),"ordinary readback volume reserve unavailable");
-                let timeout=Duration::from_secs(90u64.saturating_add(stored_size.div_ceil(256*1024)).min(86400));
-                let budget=wps365_sdk::client::CommitReadbackBudget{owner_max_bytes:stored_size.max(1),owner_available_bytes:available,owner_reserve_bytes:reserve,timeout};
-                private_work.verify(&work,&work_parent)?; let readback=self.client.readback_commit_exact(&current,&private_work.path,stored_sha1,&archive.blake3,budget)?;
-                ensure!(readback.metadata==current&&readback.download.size==stored_size&&readback.download.stored_size==stored_size&&
-                    readback.download.hash==archive.blake3&&readback.download.stored_sha1.eq_ignore_ascii_case(stored_sha1),"ordinary commit readback bytes differ");
-                current=readback.metadata.clone();
-                private_work.verify(&work,&work_parent)?; drop(readback); private_work.close(&work,&work_parent)?;
-                ensure!(fs2::available_space(&work)? >= reserve,"ordinary readback volume reserve changed");
+                // The legacy archive already contains the immutable bytes.
+                // This is only a remote-version proof, not a materialization
+                // request. Keep every existing archive/owner/lease check but
+                // consume the actual signed response into an exact digest sink.
+                // The SDK brackets the full read with the same metadata and
+                // checks byte extent, transport EOF, SHA1 and BLAKE3.
+                ensure!(self.client.current_version_matches_bytes(&current,stored_size,&archive.blake3,stored_sha1)?,
+                    "ordinary commit readback bytes differ");
                 self.w.verify()?;
                 if let Some(lease)=lease_opt.as_mut(){lease.verify()?;}
                 lease_opt
