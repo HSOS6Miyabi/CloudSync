@@ -351,6 +351,13 @@ impl HistoryJournal{
  pub(crate) fn observe_committed_identity(&self,member:&crate::remote_history_logical_identity::PublishedMember)->Result<Option<crate::remote_history_logical_identity::LogicalIdentity>>{
   crate::remote_history_logical_identity::lookup_live(&self.conn,self.scope,self.owner,member)
  }
+ /// Read-only actual native held membership observation. Durable publication
+ /// proof remains immutable; the distinct actual observation proof is checked
+ /// only for exact semantic equivalence under the same owner and scope.
+ pub(crate) fn reobserve_committed_ordinary_identity(&self,actual:&crate::remote_history_transport::OrdinaryStoredMember)->Result<Option<crate::remote_history_logical_identity::LogicalIdentity>>{
+  ensure!(actual.scope()==self.scope&&actual.owner()==self.owner,"ordinary reobservation owner/scope mismatch");
+  crate::remote_history_logical_identity::reobserve_live(&self.conn,self.scope,self.owner,&actual.published_member()?)
+ }
  pub(crate) fn reserve_archive(&mut self,proof:&ScopeProof,cap:&QualifiedHistoryMove,op:&str,intent:&ArchiveIntent)->Result<()>{
   self.require_owned_root(proof)?;cap.require_scope(self.scope)?;intent.validate()?;ensure!(op_id(op),"history op invalid");
   if let Some((parent,_))=intent.original_relative.rsplit_once('/'){
@@ -609,4 +616,12 @@ pub(crate) fn probe_consumed_for_root(conn:&Connection,scope:[u8;32],owner:[u8;3
  let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[ACTIVATION_MODULE],|r|r.get(0))?;
  if !exists{return Ok(false)}
  Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND probe=?3)",params![hex(scope),hex(owner),hex(probe)],|r|r.get(0))?)
+}
+
+
+impl HistoryJournal{
+ pub(crate) fn require_current_ordinary_member(&self,current:&cloudsync_base::remote_history::CurrentFileVersion)->Result<crate::remote_history_logical_identity::LogicalIdentity>{
+  use crate::remote_history_logical_identity::{require_ordinary_version,IdentityState};
+  require_ordinary_version(&self.conn,self.scope,self.owner,current.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,IdentityState::Live)
+ }
 }

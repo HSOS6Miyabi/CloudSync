@@ -47,6 +47,12 @@ impl RestoreDestination{
 /// Orthogonal common group mutation. A permanent-only driver never needs
 /// a recycle root or a fabricated native/managed recycle origin.
 pub(crate) trait GroupMutationTransport{
+ /// Resolve the durable ordinary representation before any irreversible arm.
+ /// Root-relative adapters must refuse encoded or packed current objects.
+ fn validate_current_layout(&self,current:&crate::remote_history_logical_identity::LogicalIdentity)->Result<()>{
+  crate::remote_history_transport::require_root_relative_current(current)
+ }
+
  fn scope(&self)->[u8;32];
  fn owner(&self)->[u8;32];
  fn root_id(&self)->&str;

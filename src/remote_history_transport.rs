@@ -23,6 +23,15 @@ impl HistoryObjectReceipt{
 /// errors; callers preserve armed durable intent, never copy/delete/replay.
 pub(crate) struct VerifiedNativeArchive{pub object:HistoryObjectReceipt,pub native_move_proof:[u8;32]}
 pub(crate) trait HistoryTransport{
+ /// Resolve the durable ordinary representation before any irreversible arm.
+ /// Root-relative adapters must refuse encoded or packed current objects.
+ fn validate_current_layout(&self,current:&crate::remote_history_logical_identity::LogicalIdentity)->Result<()>{
+  crate::remote_history_transport::require_root_relative_current(current)
+ }
+
+ fn validate_publication_layout(&self,logical:&str,stored:&str)->Result<()>{
+  ensure!(logical==stored,"published current layout differs");Ok(())
+ }
  fn root(&self)->&ScopeProof;
  fn scope(&self)->[u8;32];
  fn owner(&self)->[u8;32];
@@ -119,4 +128,10 @@ impl OrdinaryStoredMember{
    stored:StoredMember::Ordinary{stored_relative:self.stored_relative.clone(),object_id:self.object_id.clone(),object_version:self.object_version.clone(),stored_bytes:self.stored_bytes},
    committed_membership_proof:proof})
  }
+}
+
+pub(crate) fn require_root_relative_current(current:&crate::remote_history_logical_identity::LogicalIdentity)->Result<()>{
+ use crate::remote_history_logical_identity::StoredMember;
+ ensure!(matches!(&current.member.stored,StoredMember::Ordinary{stored_relative,..} if stored_relative==&current.member.logical_relative),"ordinary current layout is not root-relative");
+ Ok(())
 }

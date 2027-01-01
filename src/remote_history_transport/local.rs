@@ -363,7 +363,7 @@ impl LocalOwnedTrashTransport{
   Ok(expected)
  }
  fn perform_owned_leaf(&self,journal:&HistoryJournal,history:Option<&LocalHistoryTransport>,
- plan:OwnedRecycleLeafPlan,member:&HistoryGroupMember,source_id:&str,source_version:&str,op:&str,ordinal:usize)->Result<HistoryGroupReceipt>{
+ plan:OwnedRecycleLeafPlan,member:&HistoryGroupMember,source_id:&str,source_version:&str,op:&str,ordinal:usize,expected_source_parent:Option<&str>)->Result<HistoryGroupReceipt>{
   let _trash=self.lease()?;
   let _history=history.map(|h|h.lease()).transpose()?;
   let cap=journal.require_owned_trash_root(&self.proof)?;
@@ -372,6 +372,7 @@ impl LocalOwnedTrashTransport{
   let(action,location,old,new,content)=match plan{
    OwnedRecycleLeafPlan::Move{source,target,action}=>{
     let sp=self.parent_for(journal,history,&source)?;
+    ensure!(expected_source_parent.is_none_or(|id|id==sp),"bound ordinary source parent changed");
     let tp=self.parent_for(journal,history,&target)?;
     let(old,new,content)=move_exact_leaf_verified(&self.root,&source,&target,Some(&sp),&tp,source_id,source_version,expected_bytes)?;
     let loc=if action==HistoryGroupAction::Recycle{
@@ -393,7 +394,7 @@ impl LocalOwnedTrashTransport{
   Ok(HistoryGroupReceipt{action,source_id:source_id.into(),source_version:source_version.into(),location,proof})
  }
  pub(crate) fn dispatch_owned_member(&self,journal:&HistoryJournal,actual_history:Option<&LocalHistoryTransport>,
- ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup)->Result<HistoryGroupReceipt>{
+ ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup,current:Option<&BoundOrdinaryCurrent>)->Result<HistoryGroupReceipt>{
   qualification.require(self.scope,GroupDeleteKind::Recycle)?;
   ensure!(ticket.scope()==self.scope&&ticket.owner()==self.owner&&ticket.owned_trash()==Some(&self.proof),"owned member origin differs");
   if let Some(h)=actual_history{
@@ -402,8 +403,20 @@ impl LocalOwnedTrashTransport{
   }
   let binding=journal.resume_group_history_authority(ticket.op(),&self.proof.root_id,actual_history.map(|h|&h.proof))?;
   ensure!(binding.history_proof().is_none_or(|p|actual_history.is_some_and(|h|&h.proof==p)),"group history binding changed");
-  let plan=owned_group_leaf_plan(&ticket)?;
-  self.perform_owned_leaf(journal,actual_history,plan,ticket.member(),ticket.source_id(),ticket.source_version(),ticket.op(),ticket.ordinal())
+  let mut plan=owned_group_leaf_plan(&ticket)?;
+  let mut expected_parent=None;
+  if let HistoryGroupMember::Current(v)=ticket.member(){
+   if ticket.action()==HistoryGroupAction::Recycle{
+    let identity=journal.require_current_ordinary_member(v)?;
+    if let Some(bound)=current{
+     bound.validate(&identity)?;bound.require_ticket_current(v)?;
+     let OwnedRecycleLeafPlan::Move{source,action,..}=&mut plan else{bail!("bound current recycle plan differs")};
+     ensure!(*action==HistoryGroupAction::Recycle,"bound current recycle action differs");
+     *source=bound.path(source)?.into();expected_parent=Some(bound.parent_id.as_str());
+    }else{require_root_relative_current(&identity)?;}
+   }else{ensure!(current.is_none(),"single ordinary current binding cannot restore or reactivate");}
+  }
+  self.perform_owned_leaf(journal,actual_history,plan,ticket.member(),ticket.source_id(),ticket.source_version(),ticket.op(),ticket.ordinal(),expected_parent)
  }
  pub(crate) fn dispatch_owned_reactivation(&self,journal:&HistoryJournal,history:&LocalHistoryTransport,
  authority:&RecentHistoryAuthority,ticket:ArmedHistoryReactivationMember,qualification:&QualifiedHistoryReactivation)->Result<HistoryGroupReceipt>{
@@ -413,7 +426,7 @@ impl LocalOwnedTrashTransport{
    ticket.scope()==self.scope&&ticket.owner()==self.owner&&ticket.trash()==&self.proof,
    "owned reactivation scope or processor authority changed");
   let plan=owned_reactivation_leaf_plan(&ticket)?;
-  self.perform_owned_leaf(journal,Some(history),plan,ticket.member(),ticket.source_id(),ticket.source_version(),ticket.op(),ticket.ordinal())
+  self.perform_owned_leaf(journal,Some(history),plan,ticket.member(),ticket.source_id(),ticket.source_version(),ticket.op(),ticket.ordinal(),None)
  }
 }
 
@@ -461,14 +474,18 @@ impl LocalOwnedTrashTransport {
 /// qualification. A configured logical transform needs its shared decoder;
 /// no generic raw-byte preview is exposed as logical plaintext.
 pub(crate) struct LocalOwnedRecycleAdapter{
- trash:LocalOwnedTrashTransport,history:Option<LocalHistoryTransport>,advertisement:RecycleAdvertisement,
+ trash:LocalOwnedTrashTransport,history:Option<LocalHistoryTransport>,advertisement:RecycleAdvertisement,current:Option<BoundOrdinaryCurrent>,
 }
 impl LocalOwnedRecycleAdapter{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,authority:&OwnedTrashAuthority,history_proof:Option<&ScopeProof>)->Result<Self>{
   let trash=LocalOwnedTrashTransport::open(store,journal,authority)?;
   let history=history_proof.map(|p|LocalHistoryTransport::open(store,journal,p,authority.scope(),authority.owner())).transpose()?;
   if let Some(h)=&history{ensure!(h.proof.root_id==trash.proof.root_id,"local history/trash scope differs");}
-  Ok(Self{trash,history,advertisement:store.recycle_advertisement()})
+  Ok(Self{trash,history,advertisement:store.recycle_advertisement(),current:None})
+ }
+ pub(crate) fn with_current(mut self,current:BoundOrdinaryCurrent)->Result<Self>{
+  ensure!(current.root_id==self.trash.proof.root_id&&current.identity.scope==self.trash.scope&&current.identity.owner==self.trash.owner,"bound recycle current owner differs");
+  self.current=Some(current);Ok(self)
  }
  fn current_records(&self,journal:&HistoryJournal)->Result<(u64,Vec<RecycledGroupRecord>)>{
   let _trash=self.trash.lease()?;let _history=self.history.as_ref().map(|h|h.lease()).transpose()?;
@@ -504,8 +521,11 @@ impl GroupMutationTransport for LocalOwnedRecycleAdapter{
  fn scope(&self)->[u8;32]{self.trash.scope}
  fn owner(&self)->[u8;32]{self.trash.owner}
  fn root_id(&self)->&str{&self.trash.proof.root_id}
+ fn validate_current_layout(&self,identity:&crate::remote_history_logical_identity::LogicalIdentity)->Result<()>{
+  match &self.current{Some(current)=>current.validate(identity),None=>require_root_relative_current(identity)}
+ }
  fn mutate_group_member(&self,journal:&HistoryJournal,ticket:ArmedHistoryGroupMember,qualification:&QualifiedHistoryGroup)->Result<HistoryGroupReceipt>{
-  self.trash.dispatch_owned_member(journal,self.history.as_ref(),ticket,qualification)
+  self.trash.dispatch_owned_member(journal,self.history.as_ref(),ticket,qualification,self.current.as_ref())
  }
 }
 impl RecycleTransport for LocalOwnedRecycleAdapter{
@@ -520,6 +540,7 @@ impl RecycleTransport for LocalOwnedRecycleAdapter{
   owned_recycle_inventory(self.scope(),self.owner(),after.0,after.1,actual)
  }
  fn restore_preflight(&self,journal:&HistoryJournal,record:&RecycledGroupRecord,plan:&HistoryGroupRestorePlan)->Result<[u8;32]>{
+  ensure!(self.current.is_none(),"single bound current restore not qualified");
   ensure!(record.origin==RecycledGroupOrigin::Managed&&record.plan.restore_plan(plan.choice.clone())?==*plan,"restore plan differs");
   ensure!(record.plan.scope==self.scope()&&record.plan.owner==self.owner(),"restore group owner changed");
   let observed=self.observe_target_pairs(journal,record,&plan.target_relatives)?;
@@ -528,6 +549,7 @@ impl RecycleTransport for LocalOwnedRecycleAdapter{
   observation_digest(("owned-restore-targets-v1",self.scope(),self.owner(),&self.trash.proof,&record.group_op,plan,observed))
  }
  fn reactivate_preflight(&self,journal:&HistoryJournal,authority:&RecentHistoryAuthority,record:&RecycledGroupRecord,plan:&ReactivateHistoryPlan)->Result<[u8;32]>{
+  ensure!(self.current.is_none(),"single bound current reactivation not qualified");
   journal.require_recent_history_authority(authority)?;
   let history=self.history.as_ref().context("reactivation history actual owner absent")?;
   ensure!(authority.scope()==self.scope()&&authority.owner()==self.owner()&&authority.trash()==&self.trash.proof&&authority.history()==&history.proof&&
@@ -746,23 +768,63 @@ pub(crate) fn inspect_direct_local_ordinary_member(observed:&crate::direct::Dire
  let baseline=observed.ordinary_plain_baseline(logical)?;
  qualify_local_plain_member(&root,&root_id,scope,owner,&baseline)
 }
-pub(crate) struct LocalHistoryTransport{root:PathBuf,proof:ScopeProof,scope:[u8;32],owner:[u8;32]}
+/// Single current ordinary member. Construct only from actual held B3 and
+/// persisted exact committed identity; this is not a group policy or grant.
+#[derive(Clone)]
+pub(crate) struct BoundOrdinaryCurrent{
+ identity:crate::remote_history_logical_identity::LogicalIdentity,
+ root_id:String,parent_id:String,stored:String,
+}
+impl BoundOrdinaryCurrent{
+ pub(crate) fn qualify(store:&Store,journal:&HistoryJournal,actual:&OrdinaryStoredMember)->Result<Self>{
+  let identity=journal.reobserve_committed_ordinary_identity(actual)?.context("ordinary member lacks durable logical identity")?;
+  // Keep original durable publication proof and sequence. validate compares
+  // the complete row again at dispatch; no new proof can replace it.
+  let root=root_for(store)?;ensure!(crate::model::ordinary_directory_full_identity(&root)?==actual.root_id(),"current ordinary root differs");
+  let(path,parents)=direct_local_path_lease(&root,actual.stored_relative())?.context("ordinary current parent absent")?;
+  let parent_id=crate::model::ordinary_directory_full_identity_handle(parents.last().context("ordinary current held parent")?)?;
+  let file=open_observe(&path)?;let r=receipt(&file,actual.stored_relative())?;
+  ensure!(r.object_id==actual.object_id()&&r.object_version==actual.object_version()&&r.stored_bytes==Some(actual.stored_bytes()),"ordinary current physical receipt changed");
+  Ok(Self{identity,root_id:actual.root_id().into(),parent_id,stored:actual.stored_relative().into()})
+ }
+ pub(crate) fn current(&self)->cloudsync_base::remote_history::CurrentFileVersion{
+  let crate::remote_history_logical_identity::StoredMember::Ordinary{object_id,object_version,stored_bytes,..}=&self.identity.member.stored else{unreachable!("bound ordinary member")};
+  cloudsync_base::remote_history::CurrentFileVersion{logical_id:self.identity.logical_id,relative:self.identity.member.logical_relative.clone(),object_id:object_id.clone(),object_version:object_version.clone(),stored_bytes:Some(*stored_bytes)}
+ }
+ fn validate(&self,identity:&crate::remote_history_logical_identity::LogicalIdentity)->Result<()>{
+  ensure!(&self.identity==identity,"bound current identity changed");Ok(())
+ }
+ fn path<'a>(&'a self,logical:&str)->Result<&'a str>{
+  ensure!(logical==self.identity.member.logical_relative,"bound current logical path differs");Ok(&self.stored)
+ }
+ fn require_ticket_current(&self,v:&cloudsync_base::remote_history::CurrentFileVersion)->Result<()>{
+  ensure!(self.current()==*v,"armed ordinary current differs");Ok(())
+ }
+}
+pub(crate) struct LocalHistoryTransport{root:PathBuf,proof:ScopeProof,scope:[u8;32],owner:[u8;32],current:Option<BoundOrdinaryCurrent>}
 impl LocalHistoryTransport{
  pub(crate) fn open(store:&Store,journal:&HistoryJournal,proof:&ScopeProof,scope:[u8;32],owner:[u8;32])->Result<Self>{
   journal.require_owned_root(proof)?;
   let root=root_for(store)?;
   let(current,_lease)=inspect_marker(&root,scope,owner,None)?;
   ensure!(&current==proof,"owned history root generation changed");
-  Ok(Self{root,proof:proof.clone(),scope,owner})
+  Ok(Self{root,proof:proof.clone(),scope,owner,current:None})
  }
  fn lease(&self)->Result<RootLease>{
   let(actual,lease)=inspect_marker(&self.root,self.scope,self.owner,None)?;
   ensure!(actual==self.proof,"owned history marker/root changed");Ok(lease)
  }
+ pub(crate) fn with_current(mut self,current:BoundOrdinaryCurrent)->Result<Self>{
+  ensure!(current.root_id==self.proof.root_id&&current.identity.scope==self.scope&&current.identity.owner==self.owner,"bound history current owner differs");
+  self.current=Some(current);Ok(self)
+ }
+ fn live_locator<'a>(&'a self,relative:&'a str)->Result<&'a str>{
+  match &self.current{Some(current)=>current.path(relative),None=>Ok(relative)}
+ }
  fn source_path(&self,relative:&str)->Result<PathBuf>{
   // Validate logical user path independent of generated history notation.
   let _=archive_path(relative,0)?;
-  local_path(&self.root,relative)
+  local_path(&self.root,self.live_locator(relative)?)
  }
  fn archive_path(&self,relative:&str)->Result<PathBuf>{
   let tail=relative.strip_prefix(&format!("{HISTORY_ROOT}/")).context("archive outside owned root")?;
@@ -826,7 +888,17 @@ impl HistoryTransport for LocalHistoryTransport{
  fn root(&self)->&ScopeProof{&self.proof}
  fn scope(&self)->[u8;32]{self.scope}
  fn owner(&self)->[u8;32]{self.owner}
- fn observe_original(&self,relative:&str)->Result<Option<HistoryObjectReceipt>>{self.observe(relative,&self.source_path(relative)?,None)}
+ fn validate_current_layout(&self,identity:&crate::remote_history_logical_identity::LogicalIdentity)->Result<()>{
+  match &self.current{Some(current)=>current.validate(identity),None=>require_root_relative_current(identity)}
+ }
+ fn validate_publication_layout(&self,logical:&str,stored:&str)->Result<()>{
+  ensure!(self.live_locator(logical)?==stored,"published actual stored locator differs");Ok(())
+ }
+ fn observe_original(&self,relative:&str)->Result<Option<HistoryObjectReceipt>>{
+  let mut result=self.observe(self.live_locator(relative)?,&self.source_path(relative)?,None)?;
+  if let Some(item)=result.as_mut(){item.relative=relative.into();}
+  Ok(result)
+ }
  fn observe_archive(&self,journal:&HistoryJournal,relative:&str)->Result<Option<HistoryObjectReceipt>>{self.observe(relative,&self.archive_path(relative)?,Some(journal))}
  fn list_complete(&self,journal:&HistoryJournal)->Result<Vec<HistoryObjectReceipt>>{
   let _owner=self.lease()?;journal.require_owned_root(&self.proof)?;
@@ -866,7 +938,10 @@ impl HistoryTransport for LocalHistoryTransport{
   let _=self.source_path(&intent.original_relative)?;
   let _=self.archive_path(&intent.archive_relative)?;
   let expected_parent=self.verify_archive_parent(journal,&intent.archive_relative)?;
-  let (old,object,content)=move_exact_leaf_verified(&self.root,&intent.original_relative,&intent.archive_relative,None,
+  let logical=cloudsync_base::remote_history::CurrentFileVersion{logical_id:intent.logical_id,relative:intent.original_relative.clone(),object_id:intent.old_id.clone(),object_version:intent.old_version.clone(),stored_bytes:intent.stored_bytes};
+  self.validate_current_layout(&journal.require_current_ordinary_member(&logical)?)?;
+  if let Some(c)=&self.current{c.require_ticket_current(&logical)?;}
+  let (old,object,content)=move_exact_leaf_verified(&self.root,self.live_locator(&intent.original_relative)?,&intent.archive_relative,self.current.as_ref().map(|c|c.parent_id.as_str()),
    &expected_parent,&intent.old_id,&intent.old_version,intent.stored_bytes)?;
   let _=self.lease()?;
   let native_move_proof=*blake3::hash(&serde_json::to_vec(&("native-history-move-v1",self.scope,self.owner,ticket.op(),old,&object,(content.size,content.digest.as_str())))?).as_bytes();
@@ -1210,6 +1285,23 @@ fn qualified_ordinary_member_uses_encoded_live_path_and_exact_content()->Result<
  let baseline=OrdinaryStoredBaseline::from_direct_plain_index(logical.into(),id.clone(),18,blake3::hash(b"actual owned bytes").to_hex().to_string(),stamp.clone())?;
  let member=qualify_local_plain_member(&root,&root_id,[61;32],[62;32],&baseline)?;
  assert_eq!(member.logical(),logical);assert_eq!(member.stored_relative(),physical);assert_eq!(member.object_id(),id);
+ let state=tempfile::tempdir()?;let mut journal=HistoryJournal::open(cloudsync_workspace_state::open(state.path())?,[61;32],[62;32])?;
+ let published=member.published_member()?;
+ let enrolled=journal.admit_committed_identity(published,crate::remote_history_logical_identity::NewIdentityAdmission::FirstKnownCommitted{
+  absence_proof:observation_digest(("isolated-fixture-empty-logical-ledger",&root_id))?})?;
+ let bound=BoundOrdinaryCurrent::qualify(&store,&journal,&member)?;
+ assert_eq!(bound.current().logical_id,enrolled.logical_id);
+ assert!(require_root_relative_current(&enrolled).is_err());
+ let fresh=observe_fresh_root(&store)?.context("fixture fresh history")?;
+ let nonce="abcdef0123456789abcdef0123456789";
+ journal.reserve_root(&fresh,nonce)?;let ticket=journal.arm_root_create(&fresh,nonce)?;
+ let proof=create_fresh_root(&store,&ticket)?;journal.verify_created_root(ticket,&proof)?;
+ let transport=LocalHistoryTransport::open(&store,&journal,&proof,[61;32],[62;32])?.with_current(bound)?;
+ let actual=transport.observe_original(logical)?.context("bound encoded live leaf")?;
+ assert_eq!(actual.object_id,id);assert_eq!(actual.relative,logical);
+ assert!(transport.validate_publication_layout(logical,&physical).is_ok());
+ assert!(transport.validate_publication_layout(logical,logical).is_err());
+
  let wrong=OrdinaryStoredBaseline::from_direct_plain_index(logical.into(),id,18,blake3::hash(b"wrong content data").to_hex().to_string(),stamp)?;
  assert!(qualify_local_plain_member(&root,&root_id,[61;32],[62;32],&wrong).is_err());
  assert_eq!(fs::read(root.join(logical))?,b"unrelated same logical name");

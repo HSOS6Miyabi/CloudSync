@@ -55,6 +55,7 @@ pub(crate) fn recycle_current_group<T:RecycleTransport>(
   }
   _=>anyhow::bail!("recycle route unknown")
  };
+ transport.validate_current_layout(&journal.require_current_ordinary_member(&current)?)?;
  let plan=history_inventory.plan_current_delete_group(current,GroupDeleteKind::Recycle)?;
  journal.reserve_delayed_delete_group(authority,cap,op,&plan,owned_route,&delay_ticket)?;
  execute_members(journal,transport,authority,cap,op,&plan)?;
@@ -75,6 +76,7 @@ pub(crate) fn permanently_delete_current_group<T:GroupMutationTransport>(
  ensure!(delay_ticket.scope()==journal.scope&&delay_ticket.owner()==journal.owner&&d.logical_id==current.logical_id&&d.relative==current.relative&&d.expected_remote_id==current.object_id&&d.expected_remote_version==current.object_version,"current permanent delete delayed predecessor changed");
  ensure!(recycle_status.effective_enabled==Some(false)&&matches!(recycle_status.route,RecycleRoute::NativeDisabled|RecycleRoute::ManagedOff)&&recycle_status.limitation==cloudsync_base::remote_recycle::RecycleLimitation::None,"permanent current route not explicitly available");
  cap.require(journal.scope,GroupDeleteKind::Permanent)?;
+ transport.validate_current_layout(&journal.require_current_ordinary_member(&current)?)?;
  let plan=history_inventory.plan_current_delete_group(current,GroupDeleteKind::Permanent)?;
  journal.reserve_delayed_delete_group(authority,cap,op,&plan,None,&delay_ticket)?;
  execute_members(journal,transport,authority,cap,op,&plan)?;

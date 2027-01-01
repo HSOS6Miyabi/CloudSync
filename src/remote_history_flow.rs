@@ -154,7 +154,7 @@ pub(crate) fn archive_then_replace<T:HistoryTransport>(
  ensure!(status.enabled&&status.requested&&status.max_versions.is_some_and(|n|n>0)&&status.native_move==cloudsync_base::remote_history::MoveEvidence::Qualified,"history replacement not enabled/qualified");
  let proof=transport.root();
  let intent=ArchiveIntent{logical_id:old.logical_id,original_relative:old.relative.clone(),archive_relative:archive_path(&old.relative,unix_ms)?,unix_ms,old_id:old.object_id.clone(),old_version:old.object_version.clone(),stored_bytes:old.stored_bytes,after:AfterArchive::Replace};
- source.validate(&intent)?;source_fence(source)?;
+ source.validate(&intent)?;transport.validate_current_layout(&journal.require_current_ordinary_member(old)?)?;source_fence(source)?;
  let actual=transport.observe_original(&old.relative)?.context("history predecessor absent")?;exact(&actual,&old.relative,&old.object_id,&old.object_version,old.stored_bytes)?;
  ensure!(transport.observe_archive(journal,&intent.archive_relative)?.is_none(),"history target occupied; choose different timestamp only before dispatch");
  journal.reserve_archive(proof,qualification,op,&intent)?;journal.bind_replacement_source(proof,op,&intent,source)?;
@@ -168,6 +168,7 @@ pub(crate) fn archive_then_replace<T:HistoryTransport>(
  source_fence(source)?;ensure!(transport.observe_original(&old.relative)?.is_none(),"new publication target occupied");
  let publish=journal.arm_replacement_publication(proof,op,&intent,source)?;
  let current=publish_once(publish)?;current.validate(source,&intent,&archived)?;
+ transport.validate_publication_layout(&current.object.relative,&current.stored_relative)?;
  let readback=transport.observe_original(&old.relative)?.context("published current absent")?;
  exact(&readback,&current.object.relative,&current.object.object_id,&current.object.object_version,current.object.stored_bytes)?;
  journal.settle_replacement_publication(proof,op,&intent,source,&archived,&current)?;
