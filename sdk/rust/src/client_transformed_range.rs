@@ -42,16 +42,24 @@ impl WpsClient{
     pub fn observe_logical_for_path(&self,group:i64,id:i64,path:&str)->Result<LogicalObjectObservation>{
         self.observe_logical_inner(group,id,Some(path))
     }
+    /// Exact-size logical digest observation for a known uploaded version.
+    /// Unlike the legacy range size hint, this is a strict decoded-byte cap
+    /// even when stored and logical lengths happen to be equal.
+    pub fn observe_logical_exact_size_for_path(&self,group:i64,id:i64,path:&str,logical_size:u64)->Result<LogicalObjectObservation>{
+        let (legacy,policy)=self.snapshot_transforms();
+        let transform=select_path_transform(legacy.as_ref(),policy.as_ref(),Some(path))?;
+        self.read_logical_observed(group,id,Some(path),0,0,None,Some(logical_size),transform,policy.as_ref()).map(|(_,receipt)|receipt)
+    }
     fn observe_logical_inner(&self,group:i64,id:i64,path:Option<&str>)->Result<LogicalObjectObservation>{
         let (legacy,policy)=self.snapshot_transforms();
         let transform=select_path_transform(legacy.as_ref(),policy.as_ref(),path)?;
-        self.read_logical_observed(group,id,path,0,0,None,transform,policy.as_ref()).map(|(_,receipt)|receipt)
+        self.read_logical_observed(group,id,path,0,0,None,None,transform,policy.as_ref()).map(|(_,receipt)|receipt)
     }
     pub(super) fn read_transformed_range_verified(&self,group:i64,id:i64,path:Option<&str>,offset:u64,len:usize,
         expected_size:Option<u64>,legacy:&TransformV2,policy:Option<&TransformPolicyV2>)->Result<Vec<u8>>{
-        self.read_logical_observed(group,id,path,offset,len,expected_size,Some(legacy),policy).map(|(window,_)|window)
+        self.read_logical_observed(group,id,path,offset,len,expected_size,None,Some(legacy),policy).map(|(window,_)|window)
     }
-    fn read_logical_observed(&self,group:i64,id:i64,path:Option<&str>,offset:u64,len:usize,expected_size:Option<u64>,
+    fn read_logical_observed(&self,group:i64,id:i64,path:Option<&str>,offset:u64,len:usize,expected_size:Option<u64>,exact_logical:Option<u64>,
         legacy:Option<&TransformV2>,policy:Option<&TransformPolicyV2>)->Result<(Vec<u8>,LogicalObjectObservation)>{
         ensure!(!self.seed_only_ephemeral,"saved-seed logical observation is not authorized");
         let end=offset.checked_add(len as u64).context("WPS logical range overflow")?;
@@ -63,7 +71,7 @@ impl WpsClient{
         // require independently verified actual export bytes, not weak stat.
         let converted=path.unwrap_or(&version.fname).to_ascii_lowercase().ends_with(".pof");
         let regular_stored=(!converted).then_some(metadata_size);
-        let logical_limit=expected_size.filter(|n|regular_stored.is_some_and(|stored|*n!=stored));
+        let logical_limit=exact_logical.or_else(||expected_size.filter(|n|regular_stored.is_some_and(|stored|*n!=stored)));
         let (window,logical,codec,receipt)=self.download_complete_with_consumer(group,id,None,None,|response,advertised,_|{
             if regular_stored.zip(advertised).is_some_and(|(stored,n)|stored!=n){return Err(terminal(anyhow!("WPS transformed response extent differs from revision")));}
             let declared=regular_stored.or(advertised);
@@ -77,6 +85,7 @@ impl WpsClient{
             let (total,codec)=decode_complete_download(&mut wire,declared,&mut sink,path,None,legacy,policy)
                 .map_err(|e|decode_failure(&wire,e))?;
             let logical=sink.finish(total).map_err(terminal)?;drop(sink);
+            if exact_logical.is_some_and(|n|n!=logical.total){return Err(terminal(anyhow!("WPS exact logical observation extent differs")));}
             let receipt=wire_receipt(wire,declared)?;
             ensure_range_receipt(total,logical.selected,window.len(),end,len,expected_size,receipt.size).map_err(terminal)?;
             Ok((window,logical,codec,receipt))
