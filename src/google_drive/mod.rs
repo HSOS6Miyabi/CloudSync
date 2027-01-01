@@ -565,7 +565,7 @@ impl Drive {
                         last_error = false;
                         backoff.record_ok();
                         auto_repair.record_ok();
-                        sync_protocol::emit_sync_deferred();
+                        crate::upload_source::emit_sync_deferred();
                     }
                     Err(e) if once => return Err(e),
                     Err(e) => {

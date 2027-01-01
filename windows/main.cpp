@@ -2340,6 +2340,7 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
     TextBlock panelSftpCapabilities{nullptr},settingsSftpCapabilities{nullptr};std::optional<sftp_status::Actual> sftpActual;
     bool retainedDirectoryNotice=false,retainedDirectoryNoticeReported=false,pendingConflictCopyNotice=false;std::optional<uint64_t> retainedRemoteDirectories;
     HANDLE protectedMissingPassChild=nullptr;bool protectedMissingSummarySeen=false;std::optional<uint64_t> protectedMissingSelectedEntries;
+    std::wstring heldHardLink;
 #ifdef CLOUDSYNC_FIRST_USE_TESTS
     uint64_t testRetainedSummaryUpdates=0;
 #endif
@@ -6430,7 +6431,16 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
                     auto ev=std::wstring(obj.GetNamedString(L"event",L""));
                     if(ev==L"sync_start")handle_line("SYNC START",advisoryAuthority);
                     else if(ev==L"sync_ok")handle_line("SYNC OK",advisoryAuthority);
-                    else if(ev==L"sync_deferred")handle_line("SYNC DEFERRED",advisoryAuthority);
+                    else if(ev==L"sync_deferred"){
+                        heldHardLink.clear();
+                        using Windows::Data::Json::JsonValueType;
+                        if(obj.HasKey(L"held_links")&&obj.GetNamedValue(L"held_links").ValueType()==JsonValueType::Array){
+                            auto held=obj.GetNamedArray(L"held_links");
+                            if(held.Size()&&held.GetAt(0).ValueType()==JsonValueType::String)
+                                heldHardLink=fs::path(std::wstring(held.GetStringAt(0))).filename().wstring();
+                        }
+                        handle_line("SYNC DEFERRED",advisoryAuthority);
+                    }
                     else if(ev==L"sync_paused")handle_line("SYNC PAUSED",advisoryAuthority);
                     else if(ev==L"sync_resumed")handle_line("SYNC RESUMED",advisoryAuthority);
                     else if(ev==L"auto_repair")handle_line("AUTO REPAIR "+frame.payload_utf8,advisoryAuthority);
@@ -6777,7 +6787,10 @@ struct App:ApplicationT<App,Markup::IXamlMetadataProvider>{
             clear_current_transfers();
             if(quitting||restart||paused||pauseTransition!=PauseTransition::Idle||detaching||
                panelStatusTitle==L"Disconnecting"){flush_transfer_render();emit_f1_metrics_trace("sync-deferred-suppressed");return;}
-            update_status(L"Waiting for files",L"Some files are in use or changing. Sync will retry automatically.",false,state_waiting);
+            if(heldHardLink.empty())
+                update_status(L"Waiting for files",L"Some files are in use or changing. Sync will retry automatically.",false,state_waiting);
+            else update_status(L"Waiting for files",heldHardLink+L": "+
+                ui::tr(L"This file has another hard link that CloudSync did not create. Remove that link to sync the file again. Nothing is deleted."),false,state_waiting);
             wasError=false;
             flush_transfer_render();
             emit_f1_metrics_trace("sync-deferred");

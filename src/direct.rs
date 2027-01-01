@@ -1763,7 +1763,7 @@ impl Direct{
                         // File-local wait: don't launch repair, exponential
                         // provider outage or a misleading permanent error.
                         last_error=false;backoff.record_ok();verify_boundary=true;
-                        sync_protocol::emit_sync_deferred();
+                        crate::upload_source::emit_sync_deferred();
                     }
                     Err(e)=>{
                         last_error=true;

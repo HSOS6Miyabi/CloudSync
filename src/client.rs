@@ -1850,7 +1850,7 @@ impl Client{
                     // not interpret source contention as an error or run
                     // automatic repair, nor emit a false complete status.
                     first=true;self.idle=None;backoff.record_ok();
-                    crate::sync_protocol::emit_sync_deferred();
+                    crate::upload_source::emit_sync_deferred();
                 },
                 Err(e)=>{
                     backoff.record_err();

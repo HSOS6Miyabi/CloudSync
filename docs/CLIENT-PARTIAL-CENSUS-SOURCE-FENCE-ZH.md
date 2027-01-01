@@ -15,7 +15,7 @@
 
 锁释放未必生成 watcher 事件。上一轮 hold 强制重新观察全树结构；若 watcher 否认变化，仅强制实际重读上次 hold 精确路径或其后代，正常健康 sibling 复用可信旧摘要。若本轮真实 watcher paths/Full(true)，执行完整强制校验。持久 hold 仅在完整的新观察事务成功后替换。重启后旧 EX 钟清除需要先前 exact hold + 真实属性 readback + 相同物理 identity/size + 共用可读证据；普通健康文件禁止每叶额外 COM。
 
-服务端本地索引发布仍是原有 strict transaction：探测到源异常拒绝整次发布而非生成错误 tombstone，其 revision/tombstone 的独立部分提交不等同于客户端上传规划。
+服务端本地索引发布仍是原有 strict transaction：探测到源异常拒绝整次发布而非生成错误 tombstone，其 revision/tombstone 的独立部分提交不等同于客户端上传规划。唯一例外是未打标的硬链接（`UploadSourceError::Linked`）：文件确实存在且物理身份已知，因此只保留该文件及其移动前名称的旧条目，其余路径正常发布。暂停名单存于 `meta.server_held_files`，与扫描结果同一事务提交，每轮都会重新检查。
 
 ## 验收与维护
 

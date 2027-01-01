@@ -1215,6 +1215,13 @@ impl Server{
     /// Returns whether a complete filesystem verification was performed.
     fn observe_mode(w:&Workspace,db:&mut Index,mode:crate::observer::Scan,state:&server_upload_state::UploadState)->Result<bool>{
         use crate::observer::Scan;
+        // Removing a link outside the workspace causes no notification here.
+        let held=match &mode{Scan::Full(_)=>Default::default(),_=>db.held_files()?};
+        let mode=match mode{
+            Scan::Unchanged if !held.is_empty()=>Scan::Paths(held.into_iter().map(|p|(p,false)).collect()),
+            Scan::Paths(mut paths)=>{for p in held{paths.entry(p).or_insert(false);}Scan::Paths(paths)}
+            mode=>mode,
+        };
         match mode{
             Scan::Full(force)=>{
                 db.observe_filesystem_receipt_aliases(w,force,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old))?;

@@ -208,6 +208,7 @@ impl UploadSource {
             let typed_copy = match &deferred {
                 UploadSourceError::Busy => Some(UploadSourceError::Busy),
                 UploadSourceError::Changed => Some(UploadSourceError::Changed),
+                UploadSourceError::Linked => Some(UploadSourceError::Linked),
                 UploadSourceError::Unknown(reason) => Some(UploadSourceError::Unknown(reason.clone())),
                 UploadSourceError::Io(_) => None,
             };

@@ -548,7 +548,7 @@ impl Workspace {
             StableUploadSource::open_qualified_resident_placeholder(&p,&self.root).map_err(changed_if_missing)?
         }else{
             match StableUploadSource::open(&p){
-                Err(UploadSourceError::Changed) if crate::links::is_approved_hardlink(&p,&self.root)=>
+                Err(UploadSourceError::Linked) if crate::links::is_approved_hardlink(&p,&self.root)=>
                     StableUploadSource::open_approved_hardlink(&p,&self.root).map_err(changed_if_missing)?,
                 Err(UploadSourceError::Io(e)) if e.kind()==std::io::ErrorKind::NotFound=>
                     return Err(UploadSourceError::Changed.into()),
@@ -969,7 +969,7 @@ fn ordinary_history_metadata(m:&fs::Metadata)->Result<()>{
     #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"history reparse point refused");}
     Ok(())
 }
-fn history_handle_key(f:&File)->Result<(String,u64)>{
+pub(crate) fn history_handle_key(f:&File)->Result<(String,u64)>{
     #[cfg(windows)] {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,BY_HANDLE_FILE_INFORMATION};
@@ -1531,7 +1531,7 @@ fn only_the_private_stage_of_a_published_file_is_an_accepted_second_name()->Resu
     let live=root.join("file");let stage=w.work.join(format!("publish-{}",digest(b"id")));
     let refused=|case:&str|{
         assert!(!is_own_published_file(&live,&root),"{case}");
-        assert!(w.inspect("file",None,true).is_err_and(|e|e.to_string().contains("upload source changed")),"{case}");
+        assert!(w.inspect("file",None,true).is_err_and(|e|crate::upload_source::is_foreign_link(e.as_ref())),"{case}");
     };
     fs::write(&stage,b"new")?;fs::hard_link(&stage,&live)?;
     assert!(w.inspect("file",None,true)?.same(&manifest(&b"new"[..])?.entry()));

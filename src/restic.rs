@@ -1150,7 +1150,7 @@ fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Po
             })();
             match result{
                 Ok(())=>{crate::sync_protocol::emit_sync_ok();gate.completed();fallback_dirty=false;},
-                Err(error) if crate::upload_source::is_deferred(error.as_ref())=>crate::sync_protocol::emit_sync_deferred(),
+                Err(error) if crate::upload_source::is_deferred(error.as_ref())=>crate::upload_source::emit_sync_deferred(),
                 Err(error)=>crate::sync_protocol::emit_sync_error(&format!("{error:#}"))
             }
         }

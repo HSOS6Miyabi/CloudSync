@@ -24,6 +24,9 @@ pub enum UploadSourceError {
     Unknown(String),
     /// The admitted file version, path, or approved link scope has changed.
     Changed,
+    /// The file has a second name that no approval covers. A lasting state,
+    /// unlike the others: it ends when that other name is removed.
+    Linked,
     /// Ordinary I/O failure; not evidence of another application's file use.
     Io(io::Error),
 }
@@ -33,6 +36,7 @@ impl fmt::Display for UploadSourceError {
             Self::Busy => f.write_str("upload source is in use; wait for it to become available"),
             Self::Unknown(s) => write!(f, "upload source availability or identity cannot be verified: {s}"),
             Self::Changed => f.write_str("upload source changed; rescan before publication"),
+            Self::Linked => f.write_str("file has another hard link that CloudSync did not create; it stays on hold until that link is removed, and nothing is deleted"),
             Self::Io(e) => write!(f, "upload source I/O: {e}"),
         }
     }
@@ -47,7 +51,7 @@ impl From<UploadSourceError> for io::Error {
         match error {
             UploadSourceError::Io(e) => e,
             UploadSourceError::Busy => io::Error::new(io::ErrorKind::WouldBlock, error),
-            UploadSourceError::Changed => io::Error::new(io::ErrorKind::InvalidData, error),
+            UploadSourceError::Changed | UploadSourceError::Linked => io::Error::new(io::ErrorKind::InvalidData, error),
             UploadSourceError::Unknown(_) => io::Error::other(error),
         }
     }
@@ -64,7 +68,7 @@ pub type Result<T> = std::result::Result<T, UploadSourceError>;
 pub fn is_deferred(mut error:&(dyn std::error::Error+'static))->bool{
     loop{
         if let Some(source)=error.downcast_ref::<UploadSourceError>(){
-            return matches!(source,UploadSourceError::Busy|UploadSourceError::Unknown(_)|UploadSourceError::Changed);
+            return matches!(source,UploadSourceError::Busy|UploadSourceError::Unknown(_)|UploadSourceError::Changed|UploadSourceError::Linked);
         }
         let next=error.downcast_ref::<io::Error>().and_then(io::Error::get_ref)
             .map(|e|e as &(dyn std::error::Error+'static)).or_else(||error.source());
@@ -80,6 +84,7 @@ pub fn deferred_error(mut error:&(dyn std::error::Error+'static))->Option<Upload
             match source{
                 UploadSourceError::Busy=>return Some(UploadSourceError::Busy),
                 UploadSourceError::Changed=>return Some(UploadSourceError::Changed),
+                UploadSourceError::Linked=>return Some(UploadSourceError::Linked),
                 UploadSourceError::Unknown(s)=>return Some(UploadSourceError::Unknown(s.clone())),
                 UploadSourceError::Io(_)=>{},
             }
@@ -211,6 +216,7 @@ impl StableSource{
             Some(s) if (s.kind==SpecialKind::ApprovedHardlink&&self.identity.links>1&&self.identity.cloud_tag==0)
                 ||(s.kind==SpecialKind::ResidentCloud&&self.identity.links==1&&self.identity.cloud_tag!=0)=>
                 (s.check)(file,&self.path,self.identity.size),
+            None if self.identity.cloud_tag==0&&self.identity.links>1=>Err(UploadSourceError::Linked),
             _=>Err(UploadSourceError::Changed),
         }
     }
@@ -743,7 +749,7 @@ mod tests {
         let path=dir.path().join("source.bin");
         std::fs::write(&path,b"real").unwrap();
         std::fs::hard_link(&path,dir.path().join("other.bin")).unwrap();
-        assert!(matches!(StableSource::open(&path),Err(UploadSourceError::Changed)));
+        assert!(matches!(StableSource::open(&path),Err(UploadSourceError::Linked)));
     }
 
     #[test]
@@ -768,7 +774,7 @@ mod tests {
     fn caller_supplied_ordinary_hardlink_preserves_legacy_path_read_but_not_workspace_policy(){
         let d=tempfile::tempdir().unwrap();let p=d.path().join("source.bin");let alias=d.path().join("alias.bin");
         std::fs::write(&p,b"original").unwrap();std::fs::hard_link(&p,&alias).unwrap();
-        assert!(matches!(StableSource::open(&alias),Err(UploadSourceError::Changed)));
+        assert!(matches!(StableSource::open(&alias),Err(UploadSourceError::Linked)));
         let source=StableSource::open_caller_path(&alias).unwrap();
         let mut data=Vec::new();source.open_reader().unwrap().read_to_end(&mut data).unwrap();assert_eq!(data,b"original");
         // Replacing the named alias is not accepted merely because its bytes

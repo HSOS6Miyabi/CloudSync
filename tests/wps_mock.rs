@@ -8697,6 +8697,27 @@ fn wps_sdk_public_hardlink_path_and_memory_upload_remain_compatible() {
 }
 
 #[test]
+fn a_foreign_hard_link_never_deletes_the_cloud_copy() {
+    let h=Harness::empty();
+    let mut sync=h.open_upload();
+    h.write_local("Root/linked.txt",b"first");h.write_local("Root/beside.txt",b"first");
+    sync_ok(&h,&mut sync);
+    let link=h.root.parent().unwrap().join("foreign-link");
+    fs::hard_link(h.root.join("Root/linked.txt"),&link).unwrap();
+    h.write_local("Root/linked.txt",b"second linked");h.write_local("Root/beside.txt",b"second beside");
+    for _ in 0..2{
+        let error=sync.sync(false).unwrap_err();
+        assert!(format!("{error:#}").contains("another hard link"),"{error:#}");
+    }
+    let cloud=||h.server.remote_tree(ROOT_ID,"Root");
+    assert_eq!(cloud()["Root/linked.txt"],b"first");assert_eq!(cloud()["Root/beside.txt"],b"second beside");
+    assert!(h.server.delete_requests().is_empty());
+    fs::remove_file(&link).unwrap();
+    sync_ok(&h,&mut sync);
+    assert_eq!(cloud()["Root/linked.txt"],b"second linked");assert!(h.server.delete_requests().is_empty());
+}
+
+#[test]
 fn a_confirmed_upload_leaves_no_evidence_of_an_unfinished_one() {
     let h=Harness::empty();
     let mut sync=h.open_upload();
