@@ -43,17 +43,18 @@ impl ReplacementJournal{
             tx.execute_batch("CREATE TABLE native_replacement_intent(
                 scope TEXT NOT NULL,op TEXT NOT NULL,target TEXT NOT NULL,target_guard TEXT NOT NULL,
                 raw BLOB NOT NULL CHECK(length(raw)<=1048576),b3 TEXT NOT NULL CHECK(length(b3)=64),
-                phase INTEGER NOT NULL CHECK(phase BETWEEN -2 AND 8),
+                phase INTEGER NOT NULL CHECK(phase BETWEEN -3 AND 8),
                 receipt BLOB,receipt_b3 TEXT,projection TEXT,
-                reserved BLOB,reserved_b3 TEXT,bound BLOB,bound_b3 TEXT,
+                reserved BLOB,reserved_b3 TEXT,bound BLOB,bound_b3 TEXT,aborted BLOB,aborted_b3 TEXT,
                 PRIMARY KEY(scope,op),
-                CHECK((reserved IS NULL)=(reserved_b3 IS NULL)),CHECK((bound IS NULL)=(bound_b3 IS NULL)),
+                CHECK((aborted IS NULL)=(aborted_b3 IS NULL)),CHECK((phase=-3)=(aborted IS NOT NULL)),
+                CHECK(aborted IS NULL OR length(aborted)<=1048576),CHECK((reserved IS NULL)=(reserved_b3 IS NULL)),CHECK((bound IS NULL)=(bound_b3 IS NULL)),
                 CHECK(reserved IS NULL OR length(reserved)<=1048576),CHECK(bound IS NULL OR length(bound)<=1048576),
                 CHECK(phase>=0 OR reserved IS NOT NULL),CHECK(phase!=-2 OR bound IS NULL),CHECK(phase!=-1 OR bound IS NOT NULL),
                 CHECK((receipt IS NULL)=(receipt_b3 IS NULL)),
                 CHECK((phase>=7)=(receipt IS NOT NULL)),CHECK((phase=8)=(projection IS NOT NULL))
             ) WITHOUT ROWID;
-            CREATE UNIQUE INDEX native_replacement_active_target ON native_replacement_intent(scope,target_guard) WHERE phase<8;")?;Ok(())
+            CREATE UNIQUE INDEX native_replacement_active_target ON native_replacement_intent(scope,target_guard) WHERE phase>=-2 AND phase<8;")?;Ok(())
         })?;
         Ok(Self{conn,scope:scope.to_owned()})
     }
@@ -86,7 +87,7 @@ impl ReplacementJournal{
         ensure!(version==Some(2),"native replacement schema version unavailable");
         let t=path.to_lowercase();
         let active:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM native_replacement_intent
-            WHERE scope=?1 AND phase<8 AND (target_guard=?2 COLLATE BINARY
+            WHERE scope=?1 AND phase>=-2 AND phase<8 AND (target_guard=?2 COLLATE BINARY
               OR substr(target_guard,1,length(?2)+1)=?2||'/' COLLATE BINARY
               OR substr(?2,1,length(target_guard)+1)=target_guard||'/' COLLATE BINARY))",
             params![scope,t],|r|r.get(0))?;
@@ -130,6 +131,21 @@ impl ReplacementJournal{
             params![self.scope,op,target,i,ih,n,nh,c,ch])?==1,"candidate seal CAS refused");
         tx.commit()?;Ok(())
     }
+    /// Release only an exact bound candidate after the live native owner
+    /// positively disposed that same object before any publication dispatch.
+    /// Caller supplies actual discard witness + readback of absent stage at
+    /// bound parent. Unknown/missing witness cannot reach this API.
+    pub(crate) fn abandon_bound_unpublished<N:Serialize,C:Serialize,A:Serialize>(&mut self,op:&str,target:&str,name:&N,candidate:&C,discard:&A)->Result<()>{
+        let n=canonical(name)?;let nh=blake3::hash(&n).to_hex().to_string();
+        let c=canonical(candidate)?;let ch=blake3::hash(&c).to_hex().to_string();
+        let proof=canonical(discard)?;let ph=blake3::hash(&proof).to_hex().to_string();
+        let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(tx.execute("UPDATE native_replacement_intent SET phase=-3,aborted=?4,aborted_b3=?5
+            WHERE scope=?1 AND op=?2 AND target=?3 COLLATE BINARY AND phase=-1 AND raw=?6 AND b3=?7
+            AND reserved=?6 AND reserved_b3=?7 AND bound=?8 AND bound_b3=?9 AND receipt IS NULL AND aborted IS NULL",
+            params![self.scope,op,target,proof,ph,n,nh,c,ch])?==1,"unpublished candidate release CAS refused");
+        tx.commit()?;Ok(())
+    }
     /// Read only, for actual native recovery decisions. Neither a name-only
     /// reservation nor a bound unsealed candidate authorizes publication,
     /// path cleanup, recreation, or release of the target reservation.
@@ -138,7 +154,7 @@ impl ReplacementJournal{
         let (path,n,nh,c,ch,phase):(String,Vec<u8>,String,Option<Vec<u8>>,Option<String>,i64)=self.conn.query_row(
             "SELECT target,reserved,reserved_b3,bound,bound_b3,phase FROM native_replacement_intent WHERE scope=?1 AND op=?2",
             params![self.scope,op],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-        ensure!(path==target&&c.is_some()==ch.is_some()&&(-2..=8).contains(&phase)&&
+        ensure!(path==target&&c.is_some()==ch.is_some()&&(-3..=8).contains(&phase)&&
             (phase==-2)==c.is_none(),"native candidate receipt inconsistent");
         Ok((decode(&n,&nh)?,c.zip(ch).map(|(b,h)|decode(&b,&h)).transpose()?,phase))
     }
@@ -225,5 +241,27 @@ mod reserve_bind_seal_tests{
             assert!(j.reserve(&competitor,"folder/file",&intent).is_err());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod known_unpublished_tests{
+    use super::*;
+    #[test]
+    fn only_exact_bound_unpublished_discard_releases_target_not_unknown()->Result<()>{
+        let dir=tempfile::tempdir()?;let scope="a".repeat(64);let op="b".repeat(64);let next="c".repeat(64);
+        let n=serde_json::json!({"name":"reserved"});let c=serde_json::json!({"id":"native"});
+        let a=serde_json::json!({"native":"native","discard":true});
+        let mut j=ReplacementJournal::open(cloudsync_workspace_state::open(dir.path())?,&scope)?;
+        j.reserve_name(&op,"A/File",&n)?;
+        assert!(j.abandon_bound_unpublished(&op,"A/File",&n,&c,&a).is_err());
+        j.bind_candidate(&op,"A/File",&n,&c)?;
+        assert!(j.abandon_bound_unpublished(&op,"A/File",&n,&serde_json::json!({"id":"wrong"}),&a).is_err());
+        assert!(j.reserve_name(&next,"a/file",&n).is_err());
+        j.abandon_bound_unpublished(&op,"A/File",&n,&c,&a)?;
+        assert!(j.abandon_bound_unpublished(&op,"A/File",&n,&c,&a).is_err());
+        assert!(j.seal_candidate(&op,"A/File",&n,&c,&serde_json::json!({})).is_err());
+        assert_eq!(j.inspect_candidate::<serde_json::Value,serde_json::Value>(&op,"A/File")?.2,-3);
+        j.reserve_name(&next,"a/file",&n)?;Ok(())
     }
 }
