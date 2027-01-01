@@ -155,6 +155,22 @@ fn require_current(tx:&Transaction<'_>,v:&LogicalIdentity)->Result<()>{
  let row=tx.query_row("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND logical_id=?2",params![hex::encode(v.scope),hex::encode(v.logical_id)],read_row_sql)?;
  ensure!(read_row(row,v.scope,v.owner)?==*v,"stale logical identity CAS");Ok(())
 }
+/// Before an initial native dispatch, reject all prior logical identities,
+/// including terminal tombstones. A known prior needs explicit reactivation
+/// or independently confirmed deletion/no-reactivation admission.
+pub(crate) fn require_first_known_path(conn:&Connection,scope:[u8;32],owner:[u8;32],relative:&str)->Result<()>{
+ valid_scope(scope,owner)?;ensure!(path(relative),"new logical path invalid");
+ let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_logical_identity WHERE scope=?1 AND path_guard=?2)",params![hex::encode(scope),relative.to_lowercase()],|r|r.get(0))?;
+ ensure!(!exists,"prior logical identity exists; explicit terminal-deletion route required");Ok(())
+}
+pub(crate) fn require_settled_first_enroll(conn:&Connection,value:&LogicalIdentity,terminal:[u8;32])->Result<()>{
+ valid_scope(value.scope,value.owner)?;ensure!(value.sequence==1&&value.state==IdentityState::Live&&terminal!=[0;32],"fresh publication logical receipt invalid");
+ let(raw,b3):(Vec<u8>,String)=conn.query_row("SELECT raw,b3 FROM remote_history_logical_receipt WHERE scope=?1 AND owner=?2 AND logical_id=?3 AND sequence=1",params![hex::encode(value.scope),hex::encode(value.owner),hex::encode(value.logical_id)],|r|Ok((r.get(0)?,r.get(1)?)))?;
+ let receipt:IdentityReceipt=decode(&raw,&b3)?;
+ ensure!(receipt.action==IdentityAction::Enroll&&receipt.prior.is_none()&&receipt.next==*value&&receipt.terminal==terminal,"fresh publication logical enrollment receipt differs");
+ let row=conn.query_row("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND logical_id=?2",params![hex::encode(value.scope),hex::encode(value.logical_id)],read_row_sql)?;
+ ensure!(read_row(row,value.scope,value.owner)?==*value,"fresh publication logical identity changed before projection");Ok(())
+}
 pub(crate) fn enroll(tx:&Transaction<'_>,scope:[u8;32],owner:[u8;32],member:PublishedMember,admission:NewIdentityAdmission)->Result<LogicalIdentity>{
  valid_scope(scope,owner)?;
  let (path_key,physical)=member.keys()?;

@@ -1,0 +1,102 @@
+//! Shared new ordinary publication intent. The transport publishes exactly
+//! once after durable arm; metadata-only SQLite link precedes index projection.
+use super::*;
+use crate::remote_history_logical_identity::{self as logical,LogicalIdentity,NewIdentityAdmission,PublishedMember,StoredMember};
+use crate::remote_history_transport::HistoryObjectReceipt;
+const NEW_MODULE:&str="remote_history_new_publication";
+const DDL:&str="CREATE TABLE remote_history_new_publication(scope TEXT NOT NULL,owner TEXT NOT NULL,op TEXT NOT NULL,path_guard TEXT NOT NULL,raw BLOB NOT NULL,b3 TEXT NOT NULL,phase INTEGER NOT NULL,receipt BLOB,receipt_b3 TEXT,projected TEXT,PRIMARY KEY(scope,op),CHECK(phase IN(1,2,3)),CHECK((phase>=2)=(receipt IS NOT NULL)),CHECK((receipt IS NULL)=(receipt_b3 IS NULL)),CHECK((phase=3)=(projected IS NOT NULL))) WITHOUT ROWID";
+fn schema_present(conn:&Connection)->Result<bool>{
+ let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[NEW_MODULE],|r|r.get(0)).optional()?;
+ let sql:Option<String>=conn.query_row("SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",[NEW_MODULE],|r|r.get(0)).optional()?;
+ if version.is_none(){ensure!(sql.is_none(),"orphan new publication metadata");return Ok(false)}
+ ensure!(version==Some(1)&&sql.as_deref()==Some(DDL),"new publication schema differs");Ok(true)
+}
+pub(crate) fn require_new_publication_settled(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<()>{
+ if !schema_present(conn)?{return Ok(())}
+ let pending:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_new_publication WHERE scope=?1 AND (owner<>?2 OR phase<>3))",params![hex(scope),hex(owner)],|r|r.get(0))?;
+ ensure!(!pending,"new ordinary publication or its index projection unresolved");Ok(())
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NewPublicationPlan{
+ pub relative:String,pub stored_relative:String,pub native_source_identity:String,pub logical_bytes:u64,pub logical_blake3:[u8;32],pub source_proof:[u8;32],pub absence_proof:[u8;32],
+}
+impl NewPublicationPlan{
+ fn validate(&self)->Result<()>{
+  ensure!(wps365_sdk::model::valid_path(&self.relative)&&!wps365_sdk::model::has_reserved_dot_segment(&self.relative)
+   &&wps365_sdk::model::valid_path(&self.stored_relative)&&!wps365_sdk::model::has_reserved_dot_segment(&self.stored_relative)
+   &&identity(&self.native_source_identity)&&self.logical_blake3!=[0;32]&&self.source_proof!=[0;32]&&self.absence_proof!=[0;32],"new publication source/absence evidence invalid");Ok(())
+ }
+}
+pub(crate) struct ArmedNewPublication{scope:[u8;32],owner:[u8;32],op:String,plan:NewPublicationPlan}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPublicationReceipt{plan:NewPublicationPlan,current:LogicalIdentity,terminal:[u8;32]}
+pub(crate) struct ConfirmedNewProjection{scope:[u8;32],owner:[u8;32],op:String,receipt:NewPublicationReceipt}
+impl ConfirmedNewProjection{
+ pub(crate) fn op(&self)->&str{&self.op}
+ pub(crate) fn current(&self)->&LogicalIdentity{&self.receipt.current}
+ pub(crate) fn plan(&self)->&NewPublicationPlan{&self.receipt.plan}
+ pub(crate) fn terminal(&self)->[u8;32]{self.receipt.terminal}
+}
+impl HistoryJournal{
+ /// Call only after actual committed namespace absence and source proof. The
+ /// first implementation supports first-known paths; past tombstones HOLD.
+ pub(crate) fn arm_first_new_publication(&mut self,op:&str,plan:NewPublicationPlan)->Result<ArmedNewPublication>{
+  plan.validate()?;ensure!(op_id(op),"new publication operation invalid");
+  require_new_publication_settled(&self.conn,self.scope,self.owner)?;
+  if !schema_present(&self.conn)?{
+   cloudsync_workspace_state::ensure_schema(&mut self.conn,NEW_MODULE,1,|tx|{tx.execute_batch(DDL)?;Ok(())})?;
+  }
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  require_new_publication_settled(&tx,self.scope,self.owner)?;
+  logical::require_first_known_path(&tx,self.scope,self.owner,&plan.relative)?;
+  flow::require_no_pending_projection(&tx,self.scope,self.owner,&plan.relative)?;
+  let(raw,b3)=canonical(&plan)?;
+  tx.execute("INSERT INTO remote_history_new_publication(scope,owner,op,path_guard,raw,b3,phase) VALUES(?1,?2,?3,?4,?5,?6,1)",params![hex(self.scope),hex(self.owner),op,plan.relative.to_lowercase(),raw,b3])?;
+  tx.commit()?;Ok(ArmedNewPublication{scope:self.scope,owner:self.owner,op:op.into(),plan})
+ }
+ /// Exact positive post-close native publication receipt, atomically enrolled
+ /// with its logical identity. No reconstruction from a later path alone.
+ pub(crate) fn confirm_first_new_publication(&mut self,ticket:ArmedNewPublication,object:HistoryObjectReceipt,publication_proof:[u8;32])->Result<ConfirmedNewProjection>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner,"new publication owner differs");
+  object.validate()?;let plan=ticket.plan;plan.validate()?;
+  ensure!(object.relative==plan.relative&&object.stored_bytes==Some(plan.logical_bytes)&&publication_proof!=[0;32],"new ordinary publication readback differs");
+  let member=PublishedMember{logical_relative:plan.relative.clone(),logical_len:plan.logical_bytes,logical_b3:plan.logical_blake3,
+   committed_membership_proof:publication_proof,stored:StoredMember::Ordinary{stored_relative:plan.stored_relative.clone(),object_id:object.object_id,object_version:object.object_version,stored_bytes:plan.logical_bytes}};
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  let(raw,b3)=canonical(&plan)?;
+  let armed:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_new_publication WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=1 AND raw=?4 AND b3=?5)",params![hex(self.scope),hex(self.owner),ticket.op,raw,b3],|r|r.get(0))?;
+  ensure!(armed,"new publication dispatch receipt not armed");
+  let current=logical::enroll(&tx,self.scope,self.owner,member,NewIdentityAdmission::FirstKnownCommitted{absence_proof:plan.absence_proof})?;
+  let receipt=NewPublicationReceipt{plan,current,terminal:publication_proof};let(result,result_b3)=canonical(&receipt)?;
+  ensure!(tx.execute("UPDATE remote_history_new_publication SET phase=2,receipt=?6,receipt_b3=?7 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=1 AND raw=?4 AND b3=?5",params![hex(self.scope),hex(self.owner),ticket.op,raw,b3,result,result_b3])?==1,"new publication terminal CAS refused");
+  tx.commit()?;Ok(ConfirmedNewProjection{scope:self.scope,owner:self.owner,op:ticket.op,receipt})
+ }
+ /// Restart may project only a positive terminal receipt, never replay an
+ /// armed unknown publication. Bound query; no live namespace census here.
+ pub(crate) fn pending_new_publication_projections(&self,limit:usize)->Result<Vec<ConfirmedNewProjection>>{
+  ensure!((1..=256).contains(&limit),"new projection query limit");
+  if !schema_present(&self.conn)?{return Ok(Vec::new())}
+  let unknown:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_new_publication WHERE scope=?1 AND (owner<>?2 OR phase=1))",params![hex(self.scope),hex(self.owner)],|r|r.get(0))?;
+  ensure!(!unknown,"armed unknown new publication; HOLD");
+  let mut stmt=self.conn.prepare("SELECT op,path_guard,raw,b3,receipt,receipt_b3 FROM remote_history_new_publication WHERE scope=?1 AND owner=?2 AND phase=2 ORDER BY path_guard LIMIT ?3")?;
+  let mut rows=stmt.query(params![hex(self.scope),hex(self.owner),limit])?;let mut result=Vec::new();
+  while let Some(row)=rows.next()?{
+   let op:String=row.get(0)?;let guard:String=row.get(1)?;let plan:NewPublicationPlan=decode(&row.get::<_,Vec<u8>>(2)?,&row.get::<_,String>(3)?)?;
+   let receipt:NewPublicationReceipt=decode(&row.get::<_,Vec<u8>>(4)?,&row.get::<_,String>(5)?)?;
+   ensure!(op_id(&op)&&plan==receipt.plan&&guard==plan.relative.to_lowercase()&&receipt.current.member.logical_relative==plan.relative&&receipt.current.member.committed_membership_proof==receipt.terminal,"new publication projection metadata differs");
+   logical::require_settled_first_enroll(&self.conn,&receipt.current,plan.absence_proof)?;
+   result.push(ConfirmedNewProjection{scope:self.scope,owner:self.owner,op,receipt});
+  }
+  Ok(result)
+ }
+ pub(crate) fn settle_new_publication_projected(&mut self,ticket:&ConfirmedNewProjection,index_proof:[u8;32])->Result<()>{
+  ensure!(ticket.scope==self.scope&&ticket.owner==self.owner&&index_proof!=[0;32],"new projection owner/proof differs");
+  let tx=self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  logical::require_settled_first_enroll(&tx,&ticket.receipt.current,ticket.receipt.plan.absence_proof)?;
+  let(raw,b3)=canonical(&ticket.receipt)?;
+  ensure!(tx.execute("UPDATE remote_history_new_publication SET phase=3,projected=?6 WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=2 AND receipt=?4 AND receipt_b3=?5",params![hex(self.scope),hex(self.owner),ticket.op,raw,b3,hex(index_proof)])?==1,"new publication index projection CAS refused");
+  tx.commit()?;Ok(())
+ }
+}

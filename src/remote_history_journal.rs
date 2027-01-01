@@ -11,6 +11,7 @@ const MODULE:&str="remote_history";
 pub(crate) use group::{ArmedHistoryGroupMember,ArmedHistoryReactivationMember,ArmedHistoryReactivationPublish,GroupHistoryAuthority};
 #[path="remote_trash_authority.rs"] mod trash;
 #[path="remote_history_flow.rs"] pub(crate) mod flow;
+#[path="remote_history_new_publication.rs"] pub(crate) mod new_publication;
 #[path="remote_recycle_flow.rs"] pub(crate) mod recycle_flow;
 #[path="remote_management_namespace.rs"] pub(crate) mod namespace;
 pub(crate) use trash::{TrashRootProof,FreshTrashRootReservation,TrashDirectoryReservation,OwnedTrashAuthority,OwnedTrashRoute,RecentHistoryAuthority};
@@ -100,6 +101,7 @@ pub(crate) struct HistoryJournal{conn:Connection,scope:[u8;32],owner:[u8;32]}
 pub(crate) fn require_history_policy_transition_settled(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<()>{
  ensure!(scope!=[0;32]&&owner!=[0;32],"history transition scope missing");
  require_probe_ledger_settled(conn,scope,owner)?;
+ new_publication::require_new_publication_settled(conn,scope,owner)?;
  let scope=hex(scope);let owner=hex(owner);
  let module=|name:&str|->Result<Option<i64>>{Ok(conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[name],|r|r.get(0)).optional()?)};
  let table=|name:&str|->Result<bool>{Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[name],|r|r.get(0))?)};
