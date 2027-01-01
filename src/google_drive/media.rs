@@ -226,11 +226,10 @@ pub(super) fn snapshot(
     }
     let target = w.path(path)?;
     verify_ordinary_ancestors(w, &target)?;
-    let held = if crate::links::is_approved_hardlink(&target, &w.root) {
-        crate::upload_source::StableUploadSource::open_approved_hardlink(&target, &w.root)?
-    } else {
-        crate::upload_source::StableUploadSource::open(&target)?
-    };
+    let held = crate::upload_source::StableUploadSource::open_workspace(
+        &target, &w.root, crate::upload_source::WorkspaceSourcePolicy {
+            resident_cloud: false, approved_hardlinks: true,
+        })?;
     ensure!(held.len() == expected.size && held.modified_ns() == expected.modified
         && !expected.file_key.is_empty() && held.legacy_file_key() == expected.file_key,
         "Google Drive source identity changed");

@@ -552,11 +552,10 @@ impl Local {
             return Ok(super::upload::UploadSource::from_projection(bytes::Bytes::from(bytes)));
         }
         let source = self.target(path)?;
-        let held = if crate::links::is_approved_hardlink(&source.path, &self.root.path) {
-            crate::upload_source::StableUploadSource::open_approved_hardlink(&source.path, &self.root.path)?
-        } else {
-            crate::upload_source::StableUploadSource::open(&source.path)?
-        };
+        let held = crate::upload_source::StableUploadSource::open_workspace(
+            &source.path, &self.root.path, crate::upload_source::WorkspaceSourcePolicy {
+                resident_cloud: false, approved_hardlinks: true,
+            })?;
         // The old OneDrive index used zero-padded hex volume/file ID whereas
         // the shared legacy key is unpadded. Compare the same numeric identity.
         #[cfg(windows)]
