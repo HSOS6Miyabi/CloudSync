@@ -50,9 +50,98 @@ struct ScanClock{
     started:std::sync::Mutex<Option<(std::time::Instant,u64)>>,
     /// Files the last scan does not vouch for.
     unproven:std::sync::Mutex<std::collections::BTreeSet<String>>,
+    // A false observation skips the mutex only when no path is unproven.
+    // Publish transitions while holding the same set mutex.
+    has_unproven:std::sync::atomic::AtomicBool,
     store:std::sync::atomic::AtomicBool,
     #[cfg(any(test,feature="test-fixtures"))] fixed:std::sync::atomic::AtomicU64,
     #[cfg(any(test,feature="test-fixtures"))] read:std::sync::atomic::AtomicU64,
+}
+
+impl ScanClock{
+    fn set_unproven(&self,names:std::collections::BTreeSet<String>){
+        use std::sync::atomic::Ordering::Release;
+        let mut current=self.unproven.lock().unwrap_or_else(|e|e.into_inner());
+        // Nonempty: publish true before replacing, so any reader taking the
+        // slow path waits for the actual new set. Empty: publish false only
+        // after the set is clear. Concurrent setters serialize on this mutex.
+        if !names.is_empty(){self.has_unproven.store(true,Release);}
+        *current=names;
+        if current.is_empty(){self.has_unproven.store(false,Release);}
+    }
+    #[inline]
+    fn is_unproven(&self,name:&str)->bool{
+        use std::sync::atomic::Ordering::Acquire;
+        self.has_unproven.load(Acquire)&&self.unproven.lock().unwrap_or_else(|e|e.into_inner()).contains(name)
+    }
+}
+
+#[cfg(test)]
+mod scan_clock_fast_path_tests{
+    use super::ScanClock;
+    use std::{collections::BTreeSet,sync::{Arc,mpsc,Barrier,atomic::Ordering::{Acquire,Release}},thread,time::{Duration,Instant}};
+    fn marked()->BTreeSet<String>{BTreeSet::from(["held".into()])}
+
+    #[test]
+    fn empty_unproven_skips_held_mutex_and_nonempty_uses_actual_set(){
+        let clock=Arc::new(ScanClock::default());
+        let guard=clock.unproven.lock().unwrap();
+        let(tx,rx)=mpsc::channel();let c=clock.clone();
+        let task=thread::spawn(move||tx.send(c.is_unproven("held")).unwrap());
+        // A positive result before releasing the existing set mutex is a
+        // behavioral assertion of the empty fast path, not a timing benchmark.
+        let empty=rx.recv_timeout(Duration::from_secs(3));drop(guard);task.join().unwrap();
+        assert_eq!(empty.unwrap(),false);
+        clock.set_unproven(marked());assert!(clock.has_unproven.load(Acquire));
+        assert!(clock.is_unproven("held"));assert!(!clock.is_unproven("other"));
+        let guard=clock.unproven.lock().unwrap();
+        let(start,entered)=mpsc::channel();let(tx,rx)=mpsc::channel();let c=clock.clone();
+        let task=thread::spawn(move||{start.send(()).unwrap();tx.send(c.is_unproven("held")).unwrap();});
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        let early=rx.recv_timeout(Duration::from_millis(50));drop(guard);
+        let blocked=matches!(early,Err(mpsc::RecvTimeoutError::Timeout));
+        let actual=if early.is_err(){rx.recv_timeout(Duration::from_secs(3)).unwrap()}else{early.unwrap()};
+        task.join().unwrap();assert!(blocked&&actual); // the actual nonempty set cannot be lost
+        clock.set_unproven(BTreeSet::new());assert!(!clock.has_unproven.load(Acquire));assert!(!clock.is_unproven("held"));
+    }
+
+    #[test]
+    fn newer_scan_clock_never_precedes_its_unproven_publication(){
+        let clock=Arc::new(ScanClock::default());let c=clock.clone();let(tx,rx)=mpsc::channel();
+        let writer=thread::spawn(move||{
+            for epoch in 1..=128u64{
+                c.set_unproven(if epoch%2==1{marked()}else{BTreeSet::new()});
+                c.last_scan.store(epoch,Release);
+                // Keep this actual publication current until the reader has
+                // observed it. There is no reader barrier before the Acquire.
+                rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+        });
+        for expected in 1..=128u64{
+            let deadline=Instant::now()+Duration::from_secs(3);
+            while clock.last_scan.load(Acquire)<expected{
+                assert!(Instant::now()<deadline,"scan clock publication unavailable");thread::yield_now();
+            }
+            assert_eq!(clock.last_scan.load(Acquire),expected);
+            assert_eq!(clock.is_unproven("held"),expected%2==1,"new clock observed with old set");
+            assert!(!clock.is_unproven("other"));tx.send(()).unwrap();
+        }
+        writer.join().unwrap();assert!(!clock.is_unproven("held"));
+    }
+
+    #[test]
+    fn concurrent_setters_leave_flag_equal_to_the_serialized_actual_set(){
+        let clock=Arc::new(ScanClock::default());
+        for _ in 0..32{
+            let ready=Arc::new(Barrier::new(3));let c=clock.clone();let b=ready.clone();
+            let a=thread::spawn(move||{b.wait();c.set_unproven(marked());});
+            let c=clock.clone();let b=ready.clone();
+            let z=thread::spawn(move||{b.wait();c.set_unproven(BTreeSet::new());});
+            ready.wait();a.join().unwrap();z.join().unwrap();
+            let actual=clock.unproven.lock().unwrap().contains("held");
+            assert_eq!(clock.has_unproven.load(Acquire),actual);assert_eq!(clock.is_unproven("held"),actual);
+        }
+    }
 }
 
 fn ordinary_directory(p:&Path)->Result<fs::Metadata>{
@@ -548,7 +637,7 @@ impl Workspace {
         let now=self.disk_time();
         *self.clock.started.lock().unwrap_or_else(|e|e.into_inner())=Some((std::time::Instant::now(),now));
         // A clock that was set back must not prove what is written from now on.
-        self.clock.last_scan.store(last_scan.unwrap_or(u64::MAX).min(now),Relaxed);
+        self.clock.last_scan.store(last_scan.unwrap_or(u64::MAX).min(now),std::sync::atomic::Ordering::Release);
         self.clock.store.store(last_scan.is_none(),Relaxed);
     }
     /// What to store in the same transaction as the result of the scan. `None` if
@@ -557,13 +646,17 @@ impl Workspace {
         if !self.clock.store.load(std::sync::atomic::Ordering::Relaxed){return None;}
         self.clock.started.lock().unwrap_or_else(|e|e.into_inner()).map(|(_,now)|now)
     }
-    pub fn scan_stored(&self,started:u64){self.clock.last_scan.store(started,std::sync::atomic::Ordering::Relaxed);}
+    pub fn scan_stored(&self,started:u64){self.clock.last_scan.store(started,std::sync::atomic::Ordering::Release);}
     /// Files the last complete scan did not see. Their digests are older than it.
-    pub fn set_unproven(&self,names:std::collections::BTreeSet<String>){*self.clock.unproven.lock().unwrap_or_else(|e|e.into_inner())=names;}
+    pub fn set_unproven(&self,names:std::collections::BTreeSet<String>){self.clock.set_unproven(names);}
     fn proven(&self,name:&str,modified:u64)->bool{
         use std::sync::atomic::Ordering::Relaxed;
-        let listed=self.clock.unproven.lock().unwrap_or_else(|e|e.into_inner()).contains(name);
-        if !listed&&modified.saturating_add(TIME_STEP)<=self.clock.last_scan.load(Relaxed){return true;}
+        // Snapshot the proven clock before consulting the current unproven
+        // set. The owner publishes that set before advancing the scan clock;
+        // an Acquire of the newer clock cannot miss its published unknowns.
+        let last_scan=self.clock.last_scan.load(std::sync::atomic::Ordering::Acquire);
+        let listed=self.clock.is_unproven(name);
+        if !listed&&modified.saturating_add(TIME_STEP)<=last_scan{return true;}
         // An edit leaves the current time. A wrong date in the far future is no
         // edit, and must not have a large file read in every scan.
         let started=*self.clock.started.lock().unwrap_or_else(|e|e.into_inner());

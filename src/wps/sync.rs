@@ -4294,8 +4294,10 @@ impl WpsSync {
             if let Some(started)=proven{put.execute(params!["last_scan",started.to_string()])?;}
             if still!=unproven{put.execute(params!["scan_unproven",serde_json::to_string(&still)?])?;}
             drop(put);t.commit()?;
-            if let Some(started)=proven{self.w.scan_stored(started);}
+            // Publish the committed unproven set before exposing its newer
+            // clock, including to concurrent readers of a Workspace clone.
             self.w.set_unproven(still);
+            if let Some(started)=proven{self.w.scan_stored(started);}
         }
         Ok((out,deferred))
     }
