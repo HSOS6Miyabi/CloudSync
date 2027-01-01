@@ -109,14 +109,7 @@ impl Config{
                 }
                 if let Some(dir)=state_dir{
                     let mut candidates=vec![dir.join("last-known-good-config.json")];
-                    if let Ok(rd)=fs::read_dir(dir){
-                        let mut baks:Vec<PathBuf>=rd.flatten().map(|e|e.path()).filter(|q|{
-                            q.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("repaired-config-backup-")&&n.ends_with(".json"))
-                        }).collect();
-                        baks.sort();
-                        baks.reverse();
-                        candidates.extend(baks);
-                    }
+                    candidates.extend(crate::sync_autorepair::config_backups(dir).into_iter().rev());
                     for cand in candidates{
                         if let Ok(cfg)=Self::read(&cand){
                             crate::sync_protocol::emit_auto_repair("config-recovery","restored-lkg-config",true,&cfg.backend);
@@ -3316,6 +3309,65 @@ impl Store{
     }
 }
 
+/// What Direct may do on each backend. A wrong `true` lets it delete or move
+/// without proof; a wrong `false` leaves work pending forever. SFTP has no row:
+/// it needs a live session and Direct refuses the backend before connecting.
+#[cfg(test)]
+#[test]
+fn direct_capability_table(){
+    use crate::transfer::Method::{self,*};
+    let config=|backend:&str,options:&[(&str,&str)]|Config{backend:backend.into(),
+        options:options.iter().map(|(k,v)|((*k).into(),(*v).into())).collect(),credentials:BTreeMap::new()};
+    let s3=|concurrency|config("s3",&[("endpoint","http://127.0.0.1:1"),("bucket","b"),("region","us-east-1"),
+        ("access_key_id","a"),("secret_access_key","s"),("disable_config_load","true"),("disable_ec2_metadata","true"),
+        ("multipart_part_mib","16"),("multipart_concurrency",concurrency)]).open().unwrap();
+    // Only an exact answer to OPTIONS proves that a server removes empty
+    // directories without racing a writer.
+    let webdav=|header:Option<&'static str>|{
+        let runtime=cloudsync_transfer_io::runtime().unwrap();
+        let listener=cloudsync_transfer_io::wait_on(runtime,tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let endpoint=format!("http://{}/dav/",listener.local_addr().unwrap());
+        let server=runtime.spawn(async move{
+            let router=axum::Router::new().fallback(move||async move{
+                let mut headers=axum::http::HeaderMap::new();
+                if let Some(v)=header{headers.insert("x-cloudsync-empty-collection",v.parse().unwrap());}
+                headers
+            });
+            axum::serve(listener,router).await.unwrap();
+        });
+        (config("webdav",&[("endpoint",&endpoint)]).open().unwrap(),server)
+    };
+    let dir=tempfile::tempdir().unwrap();
+    let (plain_dav,plain_server)=webdav(None);
+    let (empty_dav,empty_server)=webdav(Some("1"));
+    type Row=(&'static str,Store,bool,bool,(bool,Method,Method));
+    let table:Vec<Row>=vec![
+        ("local",Store::Local(dir.path().into()),true,true,(true,ObjectCopy,ObjectCopy)),
+        ("s3",s3("4"),false,true,(true,Multipart,ConditionalRanges)),
+        ("s3 serial",s3("1"),false,true,(true,WholeObject,ConditionalRanges)),
+        ("webdav",plain_dav,false,false,(true,WholeObject,ConditionalRanges)),
+        ("webdav with empty-only delete",empty_dav,false,true,(true,WholeObject,ConditionalRanges)),
+        ("ftp",config("ftp",&[("endpoint","ftp://127.0.0.1:1"),("user","u"),("password","p")]).open().unwrap(),false,true,(true,WholeObject,WholeObject)),
+        ("onedrive",Store::OneDrive(Arc::new(crate::onedrive::Drive::offline())),false,false,(false,WholeObject,WholeObject)),
+        ("google-drive",Store::GoogleDrive(Arc::new(crate::google_drive::Drive::offline())),false,false,(false,WholeObject,WholeObject)),
+    ];
+    let mut wrong=Vec::new();
+    let expected=crate::ordinary_file::Identity{size:1,digest:crate::model::digest(b"x")};
+    for (name,store,delete,remove_dir,transfer) in table{
+        if store.direct_identity_delete_supported()!=delete{wrong.push(format!("{name}: identity delete"));}
+        // Only Windows can hold the exact file until it is gone. Elsewhere a
+        // local target must refuse, so that Direct holds the deletion instead
+        // of treating it as settled.
+        let refusal=store.direct_prepare_delete("files/x",&expected,Some("id")).err().map(|e|e.to_string()).unwrap_or_default();
+        if refusal.contains("unavailable for this backend")!=(!delete||cfg!(not(windows))){wrong.push(format!("{name}: prepared delete: {refusal}"));}
+        if store.direct_nonrecursive_remove_supported()!=remove_dir{wrong.push(format!("{name}: empty directory removal"));}
+        let c=store.direct_capabilities();
+        if (c.files,c.upload,c.download)!=transfer{wrong.push(format!("{name}: {c:?}"));}
+    }
+    plain_server.abort();empty_server.abort();
+    assert!(wrong.is_empty(),"{wrong:#?}");
+    assert!(config("sftp",&[]).open_direct().is_err_and(|e|e.to_string()==DIRECT_SFTP_CONFINEMENT_HOLD));
+}
 #[cfg(test)]
 #[test]
 fn generic_webdav_direct_delete_refuses_before_any_request(){

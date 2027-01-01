@@ -240,6 +240,32 @@ fn checksum(data: &impl Serialize) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// Replace a damaged index by the last good copy, once the damaged one is safe.
+fn restore_last_good<T>(
+    state: &Path,
+    primary: &Path,
+    damaged: anyhow::Error,
+    load: impl Fn(&Path) -> Result<T>,
+) -> Result<T> {
+    crate::db_recovery::quarantine_file(state, primary, false)
+        .with_context(|| format!("{damaged:#}; original kept, it could not be backed up"))?;
+    let backup = state.join("onedrive-v1.last-good.json");
+    if !backup.is_file() {
+        return Err(damaged);
+    }
+    let Ok(recovered) = load(&backup) else {
+        return Err(damaged);
+    };
+    fs::copy(&backup, primary).context("restore the last good OneDrive index")?;
+    crate::sync_protocol::emit_auto_repair(
+        "onedrive-index",
+        "restored-last-good-backup",
+        true,
+        "restored onedrive-v1.last-good.json",
+    );
+    Ok(recovered)
+}
+
 impl State {
     pub(super) fn open(root: &Path, state: &Path, drive: &Drive, initialize: bool) -> Result<Self> {
         Self::bind(root, state, &drive.drive_id, &drive.root_id, initialize)
@@ -307,29 +333,9 @@ impl State {
                 Ok((saved, snapshot, baseline))
             };
             let primary = state.join(INDEX);
-            let backup = state.join("onedrive-v1.last-good.json");
             let (_saved, snapshot, baseline) = match load_and_verify(&primary) {
                 Ok(ok) => ok,
-                Err(primary_err) => {
-                    let _ = crate::db_recovery::quarantine_file(&state, &primary, false);
-                    if backup.is_file() {
-                        match load_and_verify(&backup) {
-                            Ok(recovered) => {
-                                crate::sync_protocol::emit_auto_repair(
-                                    "onedrive-index",
-                                    "restored-last-good-backup",
-                                    true,
-                                    "restored onedrive-v1.last-good.json",
-                                );
-                                let _ = fs::copy(&backup, &primary);
-                                recovered
-                            }
-                            Err(_) => return Err(primary_err),
-                        }
-                    } else {
-                        return Err(primary_err);
-                    }
-                }
+                Err(damaged) => restore_last_good(&state, &primary, damaged, load_and_verify)?,
             };
             owner.snapshot = snapshot;
             owner.baseline = baseline;
@@ -390,6 +396,25 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_index_is_replaced_only_after_it_was_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("onedrive-v1.last-good.json"), b"good").unwrap();
+        let load = |p: &Path| Ok(fs::read(p)?);
+        let damaged = || anyhow::anyhow!("damaged");
+
+        let index = dir.path().join(INDEX);
+        fs::write(&index, b"bad").unwrap();
+        assert_eq!(restore_last_good(dir.path(), &index, damaged(), load).unwrap(), b"good");
+        assert_eq!(fs::read(&index).unwrap(), b"good");
+
+        // A directory can neither be quarantined nor be replaced.
+        let blocked = dir.path().join("blocked.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(restore_last_good(dir.path(), &blocked, damaged(), load).is_err());
+        assert!(blocked.is_dir());
+    }
 
     #[test]
     fn dynamic_transform_entry_equality_validate_and_layout() -> Result<()> {

@@ -105,6 +105,32 @@ fn index_rebuild_safety(w:&Workspace)->crate::db_recovery::RebuildSafety{
         crate::db_recovery::RebuildSafety::HoldFailClosed("pending WPS upload/block journal files exist")
     }
 }
+/// Value of `has_encrypted_files_v1` after undecodable rows were dropped. Every
+/// reader takes any value other than `0` as encrypted. It stays for good: the
+/// files behind those rows may still be stored under the current key.
+const ENCRYPTION_UNKNOWN:&str="unknown";
+fn dropped_undecodable_rows(db:&Connection)->Result<bool>{
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key='has_encrypted_files_v1' AND value=?1)",[ENCRYPTION_UNKNOWN],|r|r.get(0))?)
+}
+fn encrypted_rows_may_exist(db:&Connection)->Result<bool>{
+    if dropped_undecodable_rows(db)?{return Ok(true);}
+    let mut query=db.prepare("SELECT data FROM wps_base")?;
+    let mut rows=query.query([])?;
+    while let Some(row)=rows.next()?{
+        if serde_json::from_str::<Baseline>(&row.get::<_,String>(0)?).map_or(true,|b|b.stored_codec.as_deref().is_some_and(|c|c.contains("crypt"))){return Ok(true);}
+    }
+    Ok(false)
+}
+/// Shown to the user. Keep the "WPS encryption key" start and at most 240
+/// characters, see `startup::safe_error_detail`.
+const KEY_CHANGE_REFUSED:&str="WPS encryption key changed, but this workspace has or may have files stored with the original key. They would become unreadable, so sync is stopped. Restore the original key, or use a new workspace for the new key.";
+/// Two keys in one workspace would leave files that neither key can read alone.
+fn key_change_refused(db:&Connection,previous:Option<&str>,next:Option<&str>)->Result<bool>{
+    match (previous,next){
+        (Some(previous),Some(next)) if previous!=next=>encrypted_rows_may_exist(db),
+        _=>Ok(false),
+    }
+}
 /// Load the readable baseline and record whether encrypted files may exist.
 /// A row that no longer decodes is dropped and its path compared as new. What it
 /// described is then unknown, and every later start sees only the survivors, so
@@ -133,11 +159,12 @@ fn load_baseline_rows(db:&mut Connection,state:&Path,binding:&str,key_fp:Option<
         }
     }
     encrypted |= !corrupt_rows.is_empty();
+    let unknown = !corrupt_rows.is_empty() || dropped_undecodable_rows(db)?;
     // One transaction: a crash must not drop the rows and leave the old flag.
     let tx = db.transaction()?;
     tx.execute(
         "INSERT INTO wps_meta VALUES('has_encrypted_files_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [if encrypted { "1" } else { "0" }],
+        [if unknown { ENCRYPTION_UNKNOWN } else if encrypted { "1" } else { "0" }],
     )?;
     for path in &corrupt_rows {
         tx.execute("DELETE FROM wps_base WHERE path=?1", [path])?;
@@ -3174,8 +3201,11 @@ impl WpsSync {
         let crypt_key_fp = client.crypt_key_fingerprint();
         let previous_transform: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='transform_fingerprint'", [], |r| r.get(0)).optional()?;
         let previous_key_fp: Option<String> = tx.query_row("SELECT value FROM wps_meta WHERE key='crypt_key_fingerprint_v1'", [], |r| r.get(0)).optional()?;
-        let stamp_existing_codecs = |tx: &rusqlite::Transaction<'_>, default_tag: &str| -> Result<bool> {
-            let mut has_encrypted = false;
+        if key_change_refused(&tx, previous_key_fp.as_deref(), crypt_key_fp.as_deref())? {
+            if reporting { return Err(startup::explicit(Stage::Transforms, Code::TransformMismatch).context(KEY_CHANGE_REFUSED)); }
+            bail!(KEY_CHANGE_REFUSED);
+        }
+        let stamp_existing_codecs = |tx: &rusqlite::Transaction<'_>, default_tag: &str| -> Result<()> {
             let mut updates: Vec<(String, String)> = Vec::new();
             {
                 let mut q = tx.prepare("SELECT path, data FROM wps_base")?;
@@ -3183,17 +3213,9 @@ impl WpsSync {
                 for row in rows {
                     let (p, data) = row?;
                     if let Ok(mut b) = serde_json::from_str::<Baseline>(&data) {
-                        if b.kind == "file" {
-                            if b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
-                                has_encrypted = true;
-                            }
-                            if b.stored_codec.is_none() {
-                                b.stored_codec = Some(default_tag.to_owned());
-                                if default_tag.contains("crypt") {
-                                    has_encrypted = true;
-                                }
-                                updates.push((p, serde_json::to_string(&b)?));
-                            }
+                        if b.kind == "file" && b.stored_codec.is_none() {
+                            b.stored_codec = Some(default_tag.to_owned());
+                            updates.push((p, serde_json::to_string(&b)?));
                         }
                     }
                 }
@@ -3204,20 +3226,12 @@ impl WpsSync {
                     upd.execute(rusqlite::params![p, data])?;
                 }
             }
-            Ok(has_encrypted)
+            Ok(())
         };
         if let Some(previous) = previous_transform {
             if previous != transform_fingerprint {
                 let default_tag = if previous == "off" { "plain" } else { "auto" };
-                let has_encrypted = stamp_existing_codecs(&tx, default_tag)?;
-                if has_encrypted {
-                    if let (Some(prev_k), Some(new_k)) = (previous_key_fp.as_deref(), crypt_key_fp.as_deref()) {
-                        if prev_k != new_k {
-                            if reporting { return Err(startup::explicit(Stage::Transforms, Code::TransformMismatch)); }
-                            bail!("WPS encryption key changed while encrypted files exist; restore the original key");
-                        }
-                    }
-                }
+                stamp_existing_codecs(&tx, default_tag)?;
                 tx.execute(
                     "INSERT INTO wps_meta VALUES('transform_fingerprint',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [&transform_fingerprint],
@@ -3227,29 +3241,11 @@ impl WpsSync {
             ensure!(!original_restore_only,"original restore requires existing transform binding");
             let history_present=missing_transform_fingerprint_has_history(&tx)?||startup_recycle_active;
             if reporting&&history_present&&transform_fingerprint!="off"{return Err(startup::explicit(Stage::Transforms,Code::TransformMismatch))}
-            let _ = stamp_existing_codecs(&tx, "plain")?;
+            stamp_existing_codecs(&tx, "plain")?;
             tx.execute("INSERT INTO wps_meta VALUES('transform_fingerprint',?1)", [&transform_fingerprint])?;
         }
         if let Some(ref key_fp) = crypt_key_fp {
             if previous_key_fp.as_deref() != Some(key_fp.as_str()) {
-                let has_encrypted: bool = {
-                    let mut q = tx.prepare("SELECT data FROM wps_base")?;
-                    let rows = q.query_map([], |r| r.get::<_, String>(0))?;
-                    let mut found = false;
-                    for row in rows {
-                        if let Ok(b) = serde_json::from_str::<Baseline>(&row?) {
-                            if b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                    found
-                };
-                if has_encrypted && previous_key_fp.is_some() {
-                    if reporting { return Err(startup::explicit(Stage::Transforms, Code::TransformMismatch)); }
-                    bail!("WPS encryption key changed while encrypted files exist; restore the original key");
-                }
                 tx.execute(
                     "INSERT INTO wps_meta VALUES('crypt_key_fingerprint_v1',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     [key_fp],
@@ -3652,11 +3648,14 @@ impl WpsSync {
                     .flatten()
             });
         if let Some(old_fp) = saved_key_fp.as_deref().filter(|s| !s.is_empty()) {
-            let has_encrypted = self.baseline.values().any(|b| {
-                b.kind == "file" && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
-            });
-            if has_encrypted && new_key_fp.as_deref() != Some(old_fp) {
-                bail!("cannot change encryption key while encrypted files exist in this workspace");
+            // Dropped rows are not in the loaded baseline.
+            let has_encrypted = || -> Result<bool> {
+                Ok(self.baseline.values().any(|b| {
+                    b.kind == "file" && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
+                }) || dropped_undecodable_rows(&self.db)?)
+            };
+            if new_key_fp.as_deref() != Some(old_fp) && has_encrypted()? {
+                bail!(KEY_CHANGE_REFUSED);
             }
         }
         let changed = self.client.reload_transform_policy_with_resolver(cfg, |cred_key, env_name| {
@@ -9608,6 +9607,48 @@ mod tests {
             assert_eq!(rows.keys().collect::<Vec<_>>(),["root/dir"]);
             assert!(evidence(),"start {start} dropped the evidence");
         }
+    }
+
+    #[test]
+    fn encryption_key_is_not_replaced_while_a_row_may_be_encrypted(){
+        let mut file=Baseline::dir(1,2,0,"a",0,1);file.kind="file".into();
+        let mut row=|codec:&str|{file.stored_codec=Some(codec.into());serde_json::to_string(&file).unwrap()};
+        let (plain,crypt)=(row("plain"),row("zstd+crypt"));
+        let open=|data:&str|{
+            let state=tempfile::tempdir().unwrap();
+            let db=Connection::open(state.path().join("wps-sync.db")).unwrap();
+            db.execute_batch("CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+                CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID;").unwrap();
+            db.execute("INSERT INTO wps_base VALUES('root/a',?1)",[data]).unwrap();
+            (state,db)
+        };
+        let refused=|db:&Connection|key_change_refused(db,Some("old"),Some("new")).unwrap();
+        let mut wrong=Vec::new();
+        for (name,data,expected) in [("plain",plain.as_str(),false),("encrypted",&crypt,true),("undecodable","{truncated",true)]{
+            let (state,mut db)=open(data);
+            if refused(&db)!=expected{wrong.push(format!("{name} row"));}
+            // Loading drops the undecodable row, but not the file it described.
+            for start in 1..=2{
+                load_baseline_rows(&mut db,state.path(),"binding",Some("old".into())).unwrap();
+                if refused(&db)!=expected{wrong.push(format!("{name} after start {start}"));}
+            }
+            assert!(!key_change_refused(&db,Some("old"),Some("old")).unwrap());
+            assert!(!key_change_refused(&db,Some("old"),None).unwrap());
+        }
+        assert!(wrong.is_empty(),"{wrong:?}");
+        // The reason and the way out reach the user unshortened, also through
+        // the desktop's coded startup error.
+        use super::super::startup;
+        for error in [anyhow::anyhow!(KEY_CHANGE_REFUSED),startup::explicit(startup::Stage::Transforms,startup::Code::TransformMismatch).context(KEY_CHANGE_REFUSED)]{
+            assert_eq!(startup::safe_error_detail(&error).as_deref(),Some(KEY_CHANGE_REFUSED));
+        }
+
+        // Everything was decrypted since: a new key is allowed again.
+        let (state,mut db)=open(&crypt);
+        load_baseline_rows(&mut db,state.path(),"binding",None).unwrap();
+        db.execute("UPDATE wps_base SET data=?1",[&plain]).unwrap();
+        load_baseline_rows(&mut db,state.path(),"binding",None).unwrap();
+        assert!(!refused(&db));
     }
 
     #[test]

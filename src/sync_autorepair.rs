@@ -280,15 +280,13 @@ fn backup_storage_config(
     Ok(backup_path)
 }
 
-/// Keep `newest` and the most recent others. Tags are `secs-pid-sequence`
+/// Config backups in `state_dir`, oldest first. Tags are `secs-pid-sequence`
 /// numbers: as text, sequence 10 would sort before 9.
-fn prune_old_backups(state_dir: &Path, newest: &Path) {
-    let Ok(rd) = fs::read_dir(state_dir) else {
-        return;
-    };
-    let mut backups: Vec<(Vec<u64>, PathBuf)> = rd
+pub(crate) fn config_backups(state_dir: &Path) -> Vec<PathBuf> {
+    let mut backups: Vec<(Vec<u64>, PathBuf)> = fs::read_dir(state_dir)
+        .into_iter()
         .flatten()
-        .filter(|e| e.path() != newest)
+        .flatten()
         .filter_map(|e| {
             let name = e.file_name();
             let tag = name.to_str()?.strip_prefix("repaired-config-backup-")?.strip_suffix(".json")?;
@@ -296,8 +294,15 @@ fn prune_old_backups(state_dir: &Path, newest: &Path) {
         })
         .collect();
     backups.sort();
+    backups.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Keep `newest` and the most recent others.
+fn prune_old_backups(state_dir: &Path, newest: &Path) {
+    let mut backups = config_backups(state_dir);
+    backups.retain(|path| path != newest);
     let keep = MAX_STAGING_BACKUP_FILES - 1;
-    for (_, old) in &backups[..backups.len().saturating_sub(keep)] {
+    for old in &backups[..backups.len().saturating_sub(keep)] {
         let _ = fs::remove_file(old);
     }
 }
@@ -2254,6 +2259,20 @@ mod tests {
         }
         prune_old_backups(dir.path(), &backups[4]);
         assert!(backups[4].exists(), "the backup just written was deleted");
+    }
+
+    #[test]
+    fn corrupt_config_is_restored_from_the_newest_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in [9, 10] {
+            let name = format!("repaired-config-backup-1700000000-42-{n}.json");
+            let config = cfg("s3", &[("bucket", &n.to_string())]);
+            fs::write(dir.path().join(name), serde_json::to_vec(&config).unwrap()).unwrap();
+        }
+        let storage = dir.path().join("storage.json");
+        fs::write(&storage, b"{").unwrap();
+        let restored = Config::read_or_recover(&storage, Some(dir.path())).unwrap();
+        assert_eq!(restored.options["bucket"], "10");
     }
 
     fn unchanged_after_failed_repair(storage: &Path, state: &Path, mut config: Config) {

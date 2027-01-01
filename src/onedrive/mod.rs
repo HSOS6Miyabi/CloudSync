@@ -537,6 +537,16 @@ pub fn storage_usage(config: &Config) -> Result<QuotaUsage> {
 }
 
 impl Drive {
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        let token = std::collections::HashMap::from([("access_token".into(), "fixture".into())]);
+        Self {
+            http: http::Http::new(&token).unwrap(),
+            drive_id: "d".into(),
+            drive_root_id: "r".into(),
+            root_id: "r".into(),
+        }
+    }
     pub fn open(config: &Config) -> Result<Self> {
         Self::connect(options(config)?)
     }

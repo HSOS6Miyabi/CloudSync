@@ -32,6 +32,15 @@ fn file_size(item: &Item) -> Result<u64> {
 }
 
 impl Drive {
+    #[cfg(test)]
+    pub(crate) fn offline() -> Self {
+        Self {
+            client: Client::for_test("http://127.0.0.1:1"),
+            scope: Scope { root_id: "r".into(), drive_id: None },
+            account: "a".into(),
+            transforms: None,
+        }
+    }
     pub fn open(config: &crate::remote_store::Config) -> Result<Self> {
         Self::open_with_storage(config, None)
     }

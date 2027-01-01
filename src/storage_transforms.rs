@@ -864,8 +864,11 @@ impl PreprocessorReconcileQueue {
     }
 
     fn load_all(state_dir: &Path) -> Result<Vec<ReconcileJob>> {
-        let path = Self::queue_path(state_dir);
-        let bytes = match fs::File::open(&path) {
+        Self::load_queue(&Self::queue_path(state_dir), state_dir)
+    }
+
+    fn load_queue(path: &Path, quarantine_dir: &Path) -> Result<Vec<ReconcileJob>> {
+        let bytes = match fs::File::open(path) {
             Ok(f) => {
                 use std::io::Read;
                 let mut buf = Vec::new();
@@ -882,8 +885,9 @@ impl PreprocessorReconcileQueue {
         match serde_json::from_slice::<Vec<ReconcileJob>>(trimmed) {
             Ok(jobs) => Ok(jobs),
             Err(_) => {
-                let _ = crate::db_recovery::quarantine_file(state_dir, &path, false);
-                let _ = fs::remove_file(&path);
+                crate::db_recovery::quarantine_file(quarantine_dir, path, false)
+                    .context("back up the corrupt reconcile queue; original kept")?;
+                let _ = fs::remove_file(path);
                 crate::sync_protocol::emit_auto_repair(
                     "reconcile-queue",
                     "quarantined-corrupt-queue",
@@ -924,7 +928,7 @@ impl PreprocessorReconcileQueue {
             return Ok(());
         }
         Self::with_lock(state_dir, || {
-            let mut jobs = Self::load_all(state_dir).unwrap_or_default();
+            let mut jobs = Self::load_all(state_dir)?;
             jobs.retain(|j| !(j.kind == ReconcileKind::File && j.path.eq_ignore_ascii_case(&norm)));
             let now = Self::now_secs();
             jobs.push(ReconcileJob {
@@ -947,7 +951,7 @@ impl PreprocessorReconcileQueue {
             return Ok(());
         }
         Self::with_lock(state_dir, || {
-            let mut jobs = Self::load_all(state_dir).unwrap_or_default();
+            let mut jobs = Self::load_all(state_dir)?;
             jobs.retain(|j| !(j.kind == ReconcileKind::File && j.path.eq_ignore_ascii_case(&norm)));
             jobs.push(ReconcileJob {
                 path: norm,
@@ -969,7 +973,7 @@ impl PreprocessorReconcileQueue {
     pub(crate) fn enqueue_directory_now(state_dir: &Path, rel_dir: &str) -> Result<()> {
         let norm = rel_dir.replace('\\', "/").trim_matches('/').to_owned();
         Self::with_lock(state_dir, || {
-            let mut jobs = Self::load_all(state_dir).unwrap_or_default();
+            let mut jobs = Self::load_all(state_dir)?;
             jobs.retain(|j| !(j.kind == ReconcileKind::Directory && j.path.eq_ignore_ascii_case(&norm)));
             jobs.push(ReconcileJob {
                 path: norm,
@@ -1172,6 +1176,36 @@ mod tests {
             "partial eviction should not wipe cache: len={}",
             cache.len()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_reconcile_queue_is_removed_only_after_it_was_quarantined() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = dir.path().join(RECONCILE_QUEUE_FILE);
+        fs::write(&queue, b"[{")?;
+        let blocked = dir.path().join("not-a-directory");
+        fs::write(&blocked, b"")?;
+        assert!(PreprocessorReconcileQueue::load_queue(&queue, &blocked).is_err());
+        assert_eq!(fs::read(&queue)?, b"[{");
+
+        assert!(PreprocessorReconcileQueue::load_queue(&queue, dir.path())?.is_empty());
+        assert!(!queue.exists());
+        Ok(())
+    }
+
+    // An unreadable queue is not an empty one: writing only the new job would
+    // drop the requests that are already in it.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_reconcile_queue_is_not_replaced_by_a_new_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = dir.path().join(RECONCILE_QUEUE_FILE);
+        std::os::unix::fs::symlink(dir.path(), &queue)?;
+        assert!(PreprocessorReconcileQueue::enqueue_file_debounced(dir.path(), "a.txt", 0).is_err());
+        assert!(PreprocessorReconcileQueue::enqueue_file_now(dir.path(), "a.txt").is_err());
+        assert!(PreprocessorReconcileQueue::enqueue_directory_now(dir.path(), "a").is_err());
+        assert!(fs::symlink_metadata(&queue)?.file_type().is_symlink());
         Ok(())
     }
 

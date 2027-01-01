@@ -275,7 +275,7 @@ impl ShareStore {
         std::fs::create_dir_all(state_dir)?;
         let file = state_dir.join("shares.json");
         let bak = state_dir.join("shares.json.bak");
-        let loaded = if file.exists() {
+        let loaded = if file.try_exists()? {
             let parsed = std::fs::File::open(&file).ok().and_then(|f| {
                 use std::io::Read;
                 let mut bytes = Vec::new();
@@ -286,7 +286,8 @@ impl ShareStore {
             if let Some(sf) = parsed {
                 sf
             } else {
-                let _ = crate::db_recovery::quarantine_file(state_dir, &file, false);
+                crate::db_recovery::quarantine_file(state_dir, &file, false)
+                    .context("back up the unreadable share list; original kept")?;
                 let restored = std::fs::File::open(&bak).ok().and_then(|f| {
                     use std::io::Read;
                     let mut bytes = Vec::new();
@@ -294,7 +295,7 @@ impl ShareStore {
                     serde_json::from_slice::<ShareFile>(&bytes).ok()
                 });
                 if let Some(sf) = restored {
-                    let _ = std::fs::copy(&bak, &file);
+                    std::fs::copy(&bak, &file).context("restore the share list")?;
                     crate::sync_protocol::emit_auto_repair("serve-shares", "restored-backup", true, "shares.json");
                     sf
                 } else {
@@ -322,7 +323,8 @@ impl ShareStore {
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
         if self.file.is_file() {
-            let _ = std::fs::copy(&self.file, self.file.with_extension("json.bak"));
+            std::fs::copy(&self.file, self.file.with_extension("json.bak"))
+                .context("back up the share list; original kept")?;
         }
         tmp.persist(&self.file).map_err(|e| e.error)?;
         Ok(())
@@ -635,6 +637,39 @@ fn format_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn share_list_is_replaced_only_after_it_was_backed_up() -> Result<()> {
+        let request = || CreateRequest {
+            path: "docs/report.pdf".into(),
+            is_dir: false,
+            ttl_secs: None,
+            password: None,
+            max_downloads: None,
+            allow_zip: false,
+        };
+        // Neither readable nor possible to quarantine: not an empty list.
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("shares.json"))?;
+        assert!(ShareStore::open(dir.path()).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let store = ShareStore::open(dir.path())?;
+        store.create(request()).await?;
+        let saved = std::fs::read(&store.file)?;
+        let backup = dir.path().join("shares.json.bak");
+        std::fs::create_dir(&backup)?;
+        assert!(store.create(request()).await.is_err());
+        assert_eq!(std::fs::read(&store.file)?, saved);
+        assert_eq!(store.list().len(), 1);
+
+        // A corrupt list is quarantined and restored from the backup.
+        std::fs::remove_dir(&backup)?;
+        store.create(request()).await?;
+        std::fs::write(&store.file, b"{")?;
+        assert_eq!(ShareStore::open(dir.path())?.list().len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn share_lifecycle_password_limit_expiry_revoke() -> Result<()> {
