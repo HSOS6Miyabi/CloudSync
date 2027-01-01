@@ -330,6 +330,7 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
  }
  pub fn latest_pack(&self)->Result<u64>{self.pack_guard()?;latest(&self.root.join("pack-generations"))}
  /// Identity of a stored pack file, or None if it does not exist.
+ #[cfg(windows)]
  pub(crate) fn preview_pack_file_id(&self,pack:&str)->Result<Option<String>>{
   ensure!(opaque(pack),"invalid pack ID");let path=self.root.join("packs").join(pack);
   match fs::symlink_metadata(&path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into()),Ok(_)=>crate::managed_local_security::identity(&path,false).map(Some)}
