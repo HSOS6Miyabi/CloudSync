@@ -125,7 +125,7 @@ fn encrypted_rows_may_exist(db:&Connection)->Result<bool>{
     let mut query=db.prepare("SELECT data FROM wps_base")?;
     let mut rows=query.query([])?;
     while let Some(row)=rows.next()?{
-        if serde_json::from_str::<Baseline>(&row.get::<_,String>(0)?).map_or(true,|b|b.stored_codec.as_deref().is_some_and(|c|c.contains("crypt"))){return Ok(true);}
+        if serde_json::from_str::<Baseline>(&row.get::<_,String>(0)?).map_or(true,|b|b.may_be_encrypted()){return Ok(true);}
     }
     Ok(false)
 }
@@ -155,9 +155,12 @@ fn load_baseline_rows(db:&mut Connection,state:&Path,binding:&str,key_fp:Option<
             let (path, data) = row?;
             match serde_json::from_str::<Baseline>(&data) {
                 Ok(item) => {
-                    if item.kind == "file" && item.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")) {
-                        encrypted = true;
-                    }
+                    // A workspace that never had a key has nothing encrypted.
+                    encrypted |= if key_fp.is_some() {
+                        item.may_be_encrypted()
+                    } else {
+                        item.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
+                    };
                     baseline.insert(path, item);
                 }
                 Err(_) => {
@@ -397,6 +400,14 @@ struct Baseline {
 }
 
 impl Baseline {
+    /// With a key in use, a file row without a codec, or with `auto`, was written
+    /// before codecs were recorded: nobody knows how that file is stored.
+    fn may_be_encrypted(&self) -> bool {
+        match self.stored_codec.as_deref() {
+            None | Some("auto") => self.kind == "file",
+            Some(codec) => codec.contains("crypt"),
+        }
+    }
     fn local_entry(&self) -> Entry {
         Entry {
             kind: self.kind.clone(),
@@ -3924,9 +3935,7 @@ impl WpsSync {
         if let Some(old_fp) = saved_key_fp.as_deref().filter(|s| !s.is_empty()) {
             // Dropped rows are not in the loaded baseline.
             let has_encrypted = || -> Result<bool> {
-                Ok(self.baseline.values().any(|b| {
-                    b.kind == "file" && b.stored_codec.as_deref().is_some_and(|c| c.contains("crypt"))
-                }) || dropped_undecodable_rows(&self.db)?)
+                Ok(self.baseline.values().any(Baseline::may_be_encrypted) || dropped_undecodable_rows(&self.db)?)
             };
             if new_key_fp.as_deref() != Some(old_fp) && has_encrypted()? {
                 bail!(KEY_CHANGE_REFUSED);
@@ -10424,8 +10433,8 @@ mod tests {
     #[test]
     fn encryption_key_is_not_replaced_while_a_row_may_be_encrypted(){
         let mut file=Baseline::dir(1,2,0,"a",0,1);file.kind="file".into();
-        let mut row=|codec:&str|{file.stored_codec=Some(codec.into());serde_json::to_string(&file).unwrap()};
-        let (plain,crypt)=(row("plain"),row("zstd+crypt"));
+        let mut row=|codec:Option<&str>|{file.stored_codec=codec.map(Into::into);serde_json::to_string(&file).unwrap()};
+        let (plain,crypt,none,auto)=(row(Some("plain")),row(Some("zstd+crypt")),row(None),row(Some("auto")));
         let open=|data:&str|{
             let state=tempfile::tempdir().unwrap();
             let db=Connection::open(state.path().join("wps-sync.db")).unwrap();
@@ -10436,13 +10445,14 @@ mod tests {
         };
         let refused=|db:&Connection|key_change_refused(db,Some("old"),Some("new")).unwrap();
         let mut wrong=Vec::new();
-        for (name,data,expected) in [("plain",plain.as_str(),false),("encrypted",&crypt,true),("undecodable","{truncated",true)]{
+        for (name,data,expected) in [("plain",plain.as_str(),false),("encrypted",&crypt,true),("no codec",&none,true),("auto",&auto,true),("undecodable","{truncated",true)]{
             let (state,mut db)=open(data);
             if refused(&db)!=expected{wrong.push(format!("{name} row"));}
             // Loading drops the undecodable row, but not the file it described.
             for start in 1..=2{
                 load_baseline_rows(&mut db,state.path(),"binding",Some("old".into())).unwrap();
                 if refused(&db)!=expected{wrong.push(format!("{name} after start {start}"));}
+                if crate::sync_autorepair::workspace_has_encrypted_files(Some(state.path()))!=expected{wrong.push(format!("{name} evidence after start {start}"));}
             }
             assert!(!key_change_refused(&db,Some("old"),Some("old")).unwrap());
             assert!(!key_change_refused(&db,Some("old"),None).unwrap());
@@ -10454,6 +10464,11 @@ mod tests {
         for error in [anyhow::anyhow!(KEY_CHANGE_REFUSED),startup::explicit(startup::Stage::Transforms,startup::Code::TransformMismatch).context(KEY_CHANGE_REFUSED)]{
             assert_eq!(startup::safe_error_detail(&error).as_deref(),Some(KEY_CHANGE_REFUSED));
         }
+
+        // Without a key, rows without a codec are no evidence of encryption.
+        let (state,mut db)=open(&none);
+        load_baseline_rows(&mut db,state.path(),"binding",None).unwrap();
+        assert!(!crate::sync_autorepair::workspace_has_encrypted_files(Some(state.path())));
 
         // Everything was decrypted since: a new key is allowed again.
         let (state,mut db)=open(&crypt);
