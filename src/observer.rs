@@ -269,12 +269,28 @@ fn scan_paths(w:&Workspace,old:&Entries,paths:BTreeMap<String,bool>,catalog:bool
     let mut covered=BTreeSet::new();
     for (name,structural) in order{
         if name.match_indices('/').any(|(i,_)|covered.contains(&name[..i])){continue;}
-        if let Some((listed,entry))=w.link_entry(&name)?{
+        // The event names the physical link, not either projected suffix.
+        // Clean stale entries before handling a retarget: .strm -> .strma
+        // and the reverse must not leave a false remote entry. A real
+        // similarly named file is never removed just because the link changed.
+        let link=w.link_entry(&name)?;
+        for ext in [crate::links::STRM_EXT,crate::links::STRMA_EXT]{
+            let listed=format!("{name}{ext}");
+            if let Some(prior)=out.get(&listed){
+                if link.as_ref().is_some_and(|(current,_)|current==&listed){continue;}
+                let actual=w.inspect(&listed,None,true)?;
+                if !actual.exists(){out.remove(&listed);}
+                else if !actual.same(prior)||actual.file_key!=prior.file_key{
+                    // A separate real object appeared at the projected name.
+                    // The normal caller retries a complete census, preserving
+                    // its children/catalog instead of guessing from this event.
+                    anyhow::bail!("projected link name now denotes a different object");
+                }
+            }
+        }
+        if let Some((listed,entry))=link{
             remove_tree(&mut out,&name);covered.insert(name);out.insert(listed,entry);continue;
         }
-        // The event names the link, not the `.strm` entry it was listed under.
-        let listed=crate::links::symlink_strm_rel_path(&name);
-        if listed!=name&&out.contains_key(&listed)&&!w.inspect(&listed,None,true)?.exists(){out.remove(&listed);}
         let (e,m)=w.inspect_content(&name,old.get(&name),true,catalog,false)?;
         if let Some(m)=m{record(m)?;}
         if !e.exists(){
@@ -487,7 +503,7 @@ mod tests{
         let outside=t.path().join("outside.txt");fs::write(&outside,b"outside content").unwrap();
         let w=Workspace::open(&root,&t.path().join("state")).unwrap();
         let before=w.scan(&Entries::new(),true).unwrap();
-        for (link,event,listed) in [("link","link","link.strm"),("named.strm","named.strm","named.strm"),("dir/link","dir","dir/link.strm")]{
+        for (link,event,listed) in [("link","link","link.strma"),("named.strm","named.strm","named.strm.strma"),("dir/link","dir","dir/link.strma")]{
             let observe=|old:&Entries|scan_paths(&w,old,BTreeMap::from([(event.into(),true)]),false,&mut |_|Ok(())).unwrap();
             std::os::unix::fs::symlink(&outside,root.join(link)).unwrap();
             let next=observe(&before);
@@ -498,6 +514,20 @@ mod tests{
             assert_ne!(next[listed].hash,crate::model::digest(b"outside content"));
             fs::remove_file(root.join(link)).unwrap();
             assert_eq!(observe(&next),w.scan(&before,true).unwrap(),"{link} removed");
+            let inside=root.join("inside");
+            // The target may be missing: projection never dereferences it.
+            std::os::unix::fs::symlink(&inside,root.join(link)).unwrap();
+            let retargeted=observe(&next);
+            assert_eq!(retargeted,w.scan(&before,true).unwrap(),"{link} retargeted in-root");
+            assert!(!retargeted.contains_key(listed));
+            assert!(retargeted.contains_key(&format!("{link}.strm")));
+            fs::remove_file(root.join(link)).unwrap();
+            std::os::unix::fs::symlink(&outside,root.join(link)).unwrap();
+            let external=observe(&retargeted);
+            assert_eq!(external,w.scan(&before,true).unwrap(),"{link} retargeted outside");
+            assert!(external.contains_key(listed));
+            assert!(!external.contains_key(&format!("{link}.strm")));
+            fs::remove_file(root.join(link)).unwrap();
         }
     }
 }
