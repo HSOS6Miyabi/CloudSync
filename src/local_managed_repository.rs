@@ -329,6 +329,20 @@ impl<'a,A:Authority> LocalManagedRepository<'a,A>{
   let s=LocalLogical{repo:self,logical_id:logical_id.to_owned(),path:path.to_owned(),auth_path:auth_path.to_owned(),historical,max_object,di,ids};s.check()?;Ok(s)
  }
  pub fn latest_pack(&self)->Result<u64>{self.pack_guard()?;latest(&self.root.join("pack-generations"))}
+ /// Reads previews at the head. Another device may publish a newer generation
+ /// during the read and later remove a pack only the older one names, so a
+ /// failed read is repeated once if the head moved. A pack that is gone even
+ /// then means the preview is absent, not that the repository is damaged.
+ pub(crate) fn at_latest_pack<T>(&self,read:impl Fn(u64)->Result<T>)->Result<T>{
+  let first=self.latest_pack()?;ensure!(first>0,"no current packed preview generation");
+  let result=match read(first){
+   Err(e)=>{let latest=self.latest_pack()?;if latest==first{Err(e)}else{read(latest)}}
+   done=>done,
+  };
+  result.map_err(|e|if e.chain().any(|c|c.downcast_ref::<std::io::Error>().is_some_and(|io|io.kind()==std::io::ErrorKind::NotFound)){
+   e.context("preview absent")
+  }else{e})
+ }
  /// Whether the stored pack still has exactly the bytes its ID names.
  pub(crate) fn pack_intact(&self,p:&PackInfo)->bool{
   opaque(&p.id)&&digest_copy(&self.root.join("packs").join(&p.id),p.len,&mut std::io::sink()).is_ok_and(|(id,len)|id==p.id&&len==p.len)
@@ -1499,11 +1513,11 @@ impl<'r,'a,A:Authority,W:AuthenticatedManagedPreviewWitness> ManagedPreviewIndex
           codec:&impl crate::immutable_pack::RecordCodec)->Result<crate::desktop_preview::Preview>{
   let ticket=crate::preview_pack::capture(self,profile,path)?;
   let reference=crate::preview_pack::worker_reference(self,&ticket)?;
-  let generation=self.repo.latest_pack()?;
-  ensure!(generation>0,"no current packed preview generation");
   // No logical object or original source opener is invoked in this path.
-  let preview=crate::preview_pack::read_preview_with_worker_reference(self.repo,self,&ticket,generation,codec,reference)?;
-  self.finish_current_preview(&ticket,generation,reference,preview)
+  self.repo.at_latest_pack(|generation|{
+   let preview=crate::preview_pack::read_preview_with_worker_reference(self.repo,self,&ticket,generation,codec,reference)?;
+   self.finish_current_preview(&ticket,generation,reference,preview)
+  })
  }
  fn finish_current_preview(&self,ticket:&crate::preview_pack::PreviewTicket,generation:u64,
    reference:Option<[u8;32]>,preview:crate::desktop_preview::Preview)->Result<crate::desktop_preview::Preview>{
@@ -1649,8 +1663,8 @@ impl<A:Authority+Send,W:AuthenticatedManagedPreviewWitness+Send> ManagedThumbnai
   let ticket=crate::preview_pack::capture(&index,&self.scope.profile,&q.path)?;
   ensure!(ticket.request()==*q,"Managed thumbnail version/edge mismatch");
   let reference=crate::preview_pack::worker_reference(&index,&ticket)?;
-  let generation=repo.latest_pack()?;ensure!(generation>0,"Managed thumbnail pack unavailable");
-  let (preview,manifest_digest)=crate::preview_pack::read_preview_with_manifest_receipt(&repo,&index,&ticket,generation,&p.codec,reference)?;
+  let (generation,(preview,manifest_digest))=repo.at_latest_pack(|generation|Ok((generation,
+   crate::preview_pack::read_preview_with_manifest_receipt(&repo,&index,&ticket,generation,&p.codec,reference)?)))?;
   self.check_workspace(w)?;
   Ok(ManagedThumbnailHttpRead{ticket,generation,manifest_digest,reference,scope:self.scope.clone(),catalog_generation:index.catalog_generation,request:q.clone(),preview})
  }

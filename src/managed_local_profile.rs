@@ -1102,8 +1102,9 @@ mod managed_preview_session_boundary_tests{
  }
 }
 
-// Pin the ordinary local file and its workspace ancestors through the
-// digest copy. render_verified reads through EOF before accepting bytes.
+// Only a native worker needs a private copy of its source. Pin the ordinary
+// file and its workspace ancestors through that copy; render_verified reads
+// through EOF before accepting bytes.
 struct WorkspacePreviewReader(security::PreviewMetadataReadLease);
 impl Read for WorkspacePreviewReader {
  fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
@@ -1113,8 +1114,8 @@ impl Read for WorkspacePreviewReader {
  }
 }
 struct WorkspacePreviewSource<'a>{authority:&'a ProfileAuthority,relative:&'a str}
-impl crate::preview_pack::HydratedSource for WorkspacePreviewSource<'_>{
- fn open_complete_local(&self,ticket:&crate::preview_pack::PreviewTicket)->Result<Box<dyn Read>>{
+impl WorkspacePreviewSource<'_>{
+ fn lease(&self,ticket:&crate::preview_pack::PreviewTicket)->Result<(PathBuf,security::PreviewMetadataReadLease)>{
   let request=ticket.request();
   ensure!(request.path==self.relative&&valid_path(self.relative)&&!reserved_index(self.relative),
     "managed preview source path mismatch");
@@ -1127,17 +1128,32 @@ impl crate::preview_pack::HydratedSource for WorkspacePreviewSource<'_>{
   ensure!(lease.file().metadata()?.len()==request.version.size,"managed preview source size changed");
   lease.verify()?;
   a.work_ok()?;
-  Ok(Box::new(WorkspacePreviewReader(lease)))
+  Ok((path,lease))
+ }
+}
+impl crate::preview_pack::HydratedSource for WorkspacePreviewSource<'_>{
+ fn open_complete_local(&self,ticket:&crate::preview_pack::PreviewTicket)->Result<Box<dyn Read>>{
+  Ok(Box::new(WorkspacePreviewReader(self.lease(ticket)?.1)))
+ }
+ fn open_complete_stable_builtin(&self,ticket:&crate::preview_pack::PreviewTicket)->Result<crate::upload_source::StableUploadSource>{
+  // The lease only admits the path: it denies writers, the stable source does not.
+  let (path,lease)=self.lease(ticket)?;drop(lease);
+  Ok(crate::upload_source::StableUploadSource::open(&path)?)
  }
 }
 struct ManagedImageRenderer;
 impl crate::preview_pack::TrustedRenderer for ManagedImageRenderer{
+ fn supports_stable_builtin(&self)->bool{true}
  fn render_private(&self,input:&Path,max_edge:u32)->Result<crate::preview_pack::RenderedBytes>{
-  let format=image::ImageFormat::from_path(input)?;
+  self.render_stable_builtin(&fs::File::open(input)?,input.extension().and_then(|e|e.to_str()).context("managed image extension")?,max_edge)
+ }
+ fn render_stable_builtin(&self,input:&fs::File,extension:&str,max_edge:u32)->Result<crate::preview_pack::RenderedBytes>{
+  let format=image::ImageFormat::from_extension(extension).context("unsupported managed image")?;
   ensure!(matches!(format,image::ImageFormat::Png|image::ImageFormat::Jpeg),"unsupported managed image");
   let mut limits=image::Limits::default();
   limits.max_image_width=Some(8192);limits.max_image_height=Some(8192);limits.max_alloc=Some(64*1024*1024);
-  let mut reader=image::ImageReader::with_format(std::io::BufReader::new(fs::File::open(input)?),format);
+  let mut reader=image::ImageReader::with_format(std::io::BufReader::with_capacity(128*1024,
+   crate::wps::controlled_path_policy::ProofStream::new(input)?),format);
   reader.limits(limits);
   let image=reader.decode()?;
   let scaled=if image.width().max(image.height())>max_edge{image.thumbnail(max_edge,max_edge)}else{image};

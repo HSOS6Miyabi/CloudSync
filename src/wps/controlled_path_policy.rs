@@ -377,13 +377,13 @@ use cloudsync_transfer_io::file as payload;
 
 // Rewind the same held object for codec proof passes. The positional
 // cursor is independent of the metadata handle and other proof readers.
-pub(super) struct ProofStream<'a> {
+pub(crate) struct ProofStream<'a> {
     file: &'a File,
     reader: payload::Reader,
     writer: Option<payload::Writer>,
 }
 impl<'a> ProofStream<'a> {
-    pub(super) fn new(file: &'a File) -> std::io::Result<Self> {
+    pub(crate) fn new(file: &'a File) -> std::io::Result<Self> {
         Ok(Self { file, reader: payload::Reader::new(file, 0)?, writer: None })
     }
 }
