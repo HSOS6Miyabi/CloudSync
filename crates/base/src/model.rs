@@ -595,22 +595,31 @@ impl Workspace {
         self.scan_each_filtered_typed(force,lookup,visit,|path,_|include(path))
     }
     pub fn scan_each_filtered_typed(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)->Result<()>{
-        self.scan_each_filtered_guarded(force,lookup,visit,include,|_,_,error|Err(error))
+        self.scan_each_filtered_guarded(force,lookup,visit,include,|_,_|Ok(false),|_,_,error|Err(error))
     }
     /// Observe independent paths while returning an explicit hold for a
     /// known, transient file-local fault. No path absent from the callback
     /// can be considered missing without consulting the returned hold map.
     pub fn scan_each_filtered_deferred(&self,force:bool,lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool)
         ->Result<BTreeMap<String,crate::upload_source::UploadSourceError>>{
+        self.scan_each_filtered_deferred_with_owned(force,lookup,visit,include,|_,_|Ok(false))
+    }
+    /// A caller-supplied exact transaction-ownership proof is evaluated
+    /// at each actually encountered leaf. Path spelling alone grants no
+    /// exclusion. Unknown provenance remains an error, never absence.
+    #[doc(hidden)] pub fn scan_each_filtered_deferred_with_owned(&self,force:bool,
+        lookup:impl FnMut(&str)->Result<Option<Entry>>,visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,
+        include:impl Fn(&str,bool)->bool,owned:impl FnMut(&str,&Path)->Result<bool>)
+        ->Result<BTreeMap<String,crate::upload_source::UploadSourceError>>{
         let mut deferred=BTreeMap::new();
-        self.scan_each_filtered_guarded(force,lookup,visit,include,|name,path,error|{
+        self.scan_each_filtered_guarded(force,lookup,visit,include,owned,|name,path,error|{
             let Some(reason)=crate::upload_source::scan_deferred(path,error.as_ref())else{return Err(error)};
             deferred.insert(name,reason);Ok(())
         })?;
         Ok(deferred)
     }
     fn scan_each_filtered_guarded(&self,force:bool,mut lookup:impl FnMut(&str)->Result<Option<Entry>>,mut visit:impl FnMut(String,Entry,Option<Manifest>)->Result<()>,include:impl Fn(&str,bool)->bool,
-        mut defer:impl FnMut(String,&Path,anyhow::Error)->Result<()>)->Result<()>{
+        mut owned:impl FnMut(&str,&Path)->Result<bool>,mut defer:impl FnMut(String,&Path,anyhow::Error)->Result<()>)->Result<()>{
         self.verify()?;
         let mut stack = vec![self.root.clone()];
         let mut seen_dirs = std::collections::HashSet::new();
@@ -641,6 +650,10 @@ impl Workspace {
                 }
                 let name = full.strip_prefix(&self.root)?.to_str().context("non-UTF8 path")?.replace('\\', "/");
                 ensure!(valid_path(&name), "unsupported path: {name}");
+                if owned(&name,&full)?{
+                    ensure!(lookup(&name)?.is_none_or(|entry|!entry.exists()),"owned transaction leaf was previously indexed; retain");
+                    continue;
+                }
                 let md=match fs::symlink_metadata(&full){
                     Ok(md)=>md,
                     Err(error)=>{

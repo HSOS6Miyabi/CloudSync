@@ -44,6 +44,22 @@ fn journal(w:&Workspace,create:bool)->Result<ReplacementJournal>{
     }
     let j=ReplacementJournal::open(conn,&scope)?;owner(w)?;Ok(j)
 }
+/// Candidate provenance must be confirmed from the actual durable owner and
+/// native held ID/ACL. A foreign transaction-looking name is not hidden.
+pub(super) fn observe_owned(w:&Workspace,path:&std::path::Path)->Result<bool>{
+    use crate::native_replacement::{self,NativeCandidateProvenance::*};
+    if !native_replacement::is_target_parent_candidate_name(path){return Ok(false)}
+    match std::fs::symlink_metadata(path){
+        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok(false),
+        Err(error)=>return Err(error.into()),
+        Ok(_)=>{}
+    }
+    match native_replacement::inspect_existing_target_parent_candidate(w,&scope(w)?,path)?{
+        OwnedActive=>Ok(true),
+        NotTransactionName=>Ok(false),
+        UnqualifiedRetain=>anyhow::bail!("unqualified native Server replacement leaf; retain and rescan"),
+    }
+}
 pub(super) struct BoundStage{
     journal:ReplacementJournal,
     reservation:NativeReplacementReservation<serde_json::Value>,
@@ -159,7 +175,13 @@ fn server_replacement_adapter_resumes_actual_same_stage_and_retires_old_inode()-
     let stage=BoundStage::open(&w,&upload,&descriptor,&old,true)?;
     stage.resize(&w,bytes.len() as u64)?;
     stage.write_chunk(&w,&upload.manifest.chunks[0],&bytes[..5])?;
-    let first=stage.owner()?;let history=stage.history_leaf().to_owned();stage.sync(&w)?;drop(stage);
+    let first=stage.owner()?;let history=stage.history_leaf().to_owned();let path=stage.path.clone();stage.sync(&w)?;drop(stage);
+    assert!(observe_owned(&w,&path)?);
+    let foreign=w.root.join(format!(".cloudsync-localapply-stage-{}.tmp","f".repeat(64)));
+    std::fs::write(&foreign,b"not owned")?;
+    assert!(observe_owned(&w,&foreign).is_err());
+    assert_eq!(std::fs::read(&foreign)?,b"not owned");
+    std::fs::remove_file(&foreign)?;
     let stage=BoundStage::open(&w,&upload,&descriptor,&old,false)?;
     assert_eq!(stage.owner()?,first);
     assert_eq!(stage.chunk(&upload.manifest.chunks[0])?,&bytes[..5]);

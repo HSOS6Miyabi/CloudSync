@@ -1245,17 +1245,21 @@ impl Server{
             Scan::Paths(mut paths)=>{for p in held{paths.entry(p).or_insert(false);}Scan::Paths(paths)}
             mode=>mode,
         };
+        let mut owned=|_relative:&str,path:&std::path::Path|->Result<bool>{
+            #[cfg(windows)]{server_replacement_stage::observe_owned(w,path)}
+            #[cfg(not(windows))]{let _=path;Ok(false)}
+        };
         match mode{
             Scan::Full(force)=>{
-                db.observe_filesystem_receipt_aliases(w,force,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old))?;
+                db.observe_filesystem_owned_receipt_aliases(w,force,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old),&mut owned)?;
                 Ok(force)
             }
             Scan::Unchanged=>{w.verify()?;Ok(false)}
-            Scan::Paths(paths)=>match db.observe_paths(w,paths){
+            Scan::Paths(paths)=>match db.observe_paths_with_owned(w,paths,&mut owned){
                 Ok(_)=>Ok(false),
                 Err(e)=>{
                     eprintln!("Incremental observation requires directory verification: {e:#}");
-                    db.observe_filesystem_receipt_aliases(w,true,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old))?;
+                    db.observe_filesystem_owned_receipt_aliases(w,true,|conn,path,old|Self::qualified_committed_publish_alias(w,state,conn,path,old),&mut owned)?;
                     Ok(true)
                 }
             }

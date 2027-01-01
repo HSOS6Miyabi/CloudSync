@@ -587,11 +587,16 @@ impl Index{
     /// the server's durable exact-receipt qualifier; any unknown/path-race
     /// remains a failed census, never a missing row or a successful receipt.
     pub(crate) fn observe_filesystem_receipt_aliases(&mut self,w:&Workspace,force:bool,
-        mut qualify:impl FnMut(&Connection,&str,&Entry)->Result<Option<(Entry,Manifest)>>)->Result<bool>{
+        qualify:impl FnMut(&Connection,&str,&Entry)->Result<Option<(Entry,Manifest)>>)->Result<bool>{
+        self.observe_filesystem_owned_receipt_aliases(w,force,qualify,|_,_|Ok(false))
+    }
+    pub(crate) fn observe_filesystem_owned_receipt_aliases(&mut self,w:&Workspace,force:bool,
+        mut qualify:impl FnMut(&Connection,&str,&Entry)->Result<Option<(Entry,Manifest)>>,
+        mut owned:impl FnMut(&str,&Path)->Result<bool>)->Result<bool>{
         self.observe_stream(|db,visit|{
-            let deferred=w.scan_each_filtered_deferred(force,|p|{
+            let deferred=w.scan_each_filtered_deferred_with_owned(force,|p|{
                 let e=get_entry(db,p)?;Ok(e.exists().then_some(e))
-            },|p,e,m|visit(p,e,m),|_,_|true)?;
+            },|p,e,m|visit(p,e,m),|_,_|true,|p,path|owned(p,path))?;
             let mut held=BTreeSet::new();
             for (p,error) in deferred{
                 // Every other reason passes by itself and leaves the scan incomplete.
@@ -606,6 +611,10 @@ impl Index{
     /// Reconcile only affected paths, staging complete affected subtrees before
     /// committing. Unrelated rows are neither enumerated nor deserialized.
     pub fn observe_paths(&mut self,w:&Workspace,paths:BTreeMap<String,bool>)->Result<bool>{
+        self.observe_paths_with_owned(w,paths,|_,_|Ok(false))
+    }
+    pub(crate) fn observe_paths_with_owned(&mut self,w:&Workspace,paths:BTreeMap<String,bool>,
+        mut owned:impl FnMut(&str,&Path)->Result<bool>)->Result<bool>{
         if paths.is_empty(){w.verify()?;return Ok(false);}
         self.observe_staged(true,|db,visit|{
             w.verify()?;
@@ -619,6 +628,10 @@ impl Index{
                 if p.match_indices('/').any(|(i,_)|covered.contains(&p[..i])){continue;}
                 let old=get_entry(db,&p)?;
                 seen.insert(p.clone());
+                if owned(&p,&w.path(&p)?)?{
+                    ensure!(!old.exists(),"owned transaction leaf was previously indexed; retain");
+                    continue;
+                }
                 let (e,m)=match w.inspect_content(&p,Some(&old),true,true,false){
                     Err(error) if crate::upload_source::is_foreign_link(error.as_ref())=>{if old.kind=="dir"{covered.insert(p.clone());}held.insert(p);continue;}
                     observed=>observed?,
@@ -638,6 +651,10 @@ impl Index{
                         .filter_entry(|d|!d.file_name().to_string_lossy().eq_ignore_ascii_case(WORK)){
                         let d=d?;let name=d.path().strip_prefix(&w.root)?.to_str().context("non-UTF8 path")?.replace('\\',"/");
                         let old=get_entry(db,&name)?;
+                        if owned(&name,d.path())?{
+                            ensure!(!old.exists(),"owned transaction descendant was previously indexed; retain");
+                            continue;
+                        }
                         let (e,m)=match w.inspect_content(&name,Some(&old),true,true,false){
                             Err(error) if crate::upload_source::is_foreign_link(error.as_ref())=>{held.insert(name);continue;}
                             observed=>observed?,
