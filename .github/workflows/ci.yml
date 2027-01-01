@@ -118,8 +118,8 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: check
-      - run: cargo check --locked --all-targets
-      # A root test run leaves this crate out. Windows x64 runs it in core.
+      - run: cargo check --locked --workspace --all-targets
+      # macOS and ARM64 have no core job on most pushes.
       - name: Test the file backend of this platform
         if: ${{ !cancelled() }}
         run: cargo test --locked -p cloudsync-transfer-io --lib
@@ -128,12 +128,12 @@ jobs:
     if: needs.tracked-sources.outputs.code == 'true'
     # The parts compile different targets of the same crate, so splitting them
     # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
+    # Windows runs one slow module of the unit tests (managed) on its own.
     # Every leg finishes, because the next push is compared with what was tested.
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.tracked-sources.outputs.core) }}
-        part: [lib, integration, wps]
+        include: ${{ fromJSON(needs.tracked-sources.outputs.core) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -142,6 +142,8 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
+      - if: matrix.part == 'integration'
+        uses: ./.github/actions/install-rclone
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
       - name: Compile the test targets of this part
@@ -149,9 +151,15 @@ jobs:
         shell: pwsh
         run: |
           switch ('${{ matrix.part }}') {
-            lib { cargo test --locked --lib --no-run }
-            integration { cargo test --locked --bins --examples '--test=*' --no-run }
-            wps { cargo test --locked --features owned-wps-loopback-fixture --test wps_mock --no-run }
+            lib { cargo test --locked --workspace --lib --no-run }
+            managed {
+              cargo test --locked --workspace --lib --no-run
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              # These tests start target/debug/cloudsync.exe.
+              cargo build --locked --workspace --bin cloudsync
+            }
+            integration { cargo test --locked --workspace --bins --examples '--test=*' --no-run }
+            wps { cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock --no-run }
           }
       - name: Qualify Cloud Filter absence on hosted core retirement volumes
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
@@ -170,7 +178,7 @@ jobs:
         run: ./tests/gated-fixtures.ps1 -Suite unstarted-retirement
       - name: Run the scale tests at a small size
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Linux' }}
-        run: cargo test --locked --test scale --test client_scale -- --ignored --nocapture
+        run: cargo test --locked --workspace --test scale --test client_scale -- --ignored --nocapture
         env:
           CLOUDSYNC_BENCH_RECORDS: '20000'
           CLOUDSYNC_BENCH_FILES: '5000'
@@ -193,23 +201,8 @@ jobs:
         run: ./tests/hosted-owner-diagnostic.ps1
       # These stream more than 1 GiB and compare the result with rclone, which takes
       # minutes. The push tier runs them only when the large-file code changed.
-      - name: Install the pinned rclone release
-        id: rclone
-        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' && needs.tracked-sources.outputs.large_file == 'true' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $name = 'rclone-v1.76.1-windows-amd64'
-          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
-          Invoke-WebRequest "https://downloads.rclone.org/v1.76.1/$name.zip" -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 5
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8') { throw 'Unexpected rclone archive' }
-          Expand-Archive $zip $env:RUNNER_TEMP
-          $exe = Join-Path $env:RUNNER_TEMP "$name/rclone.exe"
-          & $exe version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "RCLONE_BIN=$exe" >> $env:GITHUB_ENV
       - name: Verify large-file streaming against rclone
-        if: ${{ !cancelled() && steps.rclone.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' && needs.tracked-sources.outputs.large_file == 'true' }}
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite large-file
       - name: Verify exact owned storage quota restore fixture
@@ -233,20 +226,20 @@ jobs:
         run: |
           cargo test --locked -p wps365-sdk --lib --features owned-wps-loopback-fixture sync:: -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --features owned-wps-loopback-fixture --test wps_mock -- sdk_syncer_ wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete --test-threads=1
-      - name: Test the Windows file backend with both coroutine implementations
+          cargo test --locked --workspace --features owned-wps-loopback-fixture --test wps_mock -- sdk_syncer_ wps_desktop_cli_rejects_replaced_registered_root_without_remote_delete --test-threads=1
+      - name: Test the Windows file backend with the ARM64 coroutines
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
         run: |
-          cargo test --locked -p cloudsync-transfer-io --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p cloudsync-transfer-io --lib --features windows-fibers
       - name: Verify local recycle journal guards without invoking the Windows Shell
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'wps' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        run: cargo test --locked --features owned-wps-recycle-fixture --lib recycle
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-recycle
       # Only the Windows 11 desktop image on ARM64 can prove Explorer registration.
       - name: Verify native Cloud Filter synchronization
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' }}
-        run: cargo test --locked --test sync cloud_filter -- --nocapture --test-threads=1
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite cloud-filter
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_EXPLORER_TEST: ${{ runner.arch == 'ARM64' && '1' || '0' }}
@@ -256,7 +249,8 @@ jobs:
         run: ./tests/hosted-restic-cloud.ps1 -Case Hydration
       - name: Verify WPS detach ownership, offline retries and request handling
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        run: cargo test --locked --test wps_cloud_files detach -- --nocapture --test-threads=1
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite wps-detach
         env:
           CLOUDSYNC_CFAPI_TEST: '1'
           CLOUDSYNC_USN_ACCESS: 'off'
@@ -266,17 +260,20 @@ jobs:
         run: ./tests/hosted-restic-cloud.ps1 -Case Reconnect
       - name: Verify NTFS journal replay of the library with volume access
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        run: cargo test --locked --lib journal::tests::ntfs_replay_when_volume_access_is_available -- --nocapture
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-journal-library
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - name: Verify NTFS journal replay with volume access
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' }}
-        run: cargo test --locked --test sync ntfs_usn_ -- --nocapture
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-journal
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
       - name: Verify NTFS journal replay with limited access
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'ARM64' }}
-        run: cargo test --locked --test sync ntfs_usn_ -- --nocapture
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite usn-journal
         env:
           CLOUDSYNC_REQUIRE_USN_TEST: '1'
           CLOUDSYNC_USN_ACCESS: limited
@@ -667,7 +664,7 @@ jobs:
       - name: Build the lock exclusion test once for every protocol
         run: |
           set -o pipefail
-          exe=$(cargo test --locked --test storage_mutex --no-run --message-format=json-render-diagnostics |
+          exe=$(cargo test --locked --workspace --test storage_mutex --no-run --message-format=json-render-diagnostics |
             jq -er 'select(.reason == "compiler-artifact" and .target.name == "storage_mutex") | .executable')
           cp "$exe" storage_mutex
       - uses: actions/upload-artifact@v4

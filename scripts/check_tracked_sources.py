@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOP = r"(?:src|native|windows|tests|scripts|sdk|tools|mount-helper)"
+# Top-level directories that git tracks. main() fills this in.
+TOP = ""
 SOURCE = r"\.(?:cpp|c|h|inc|def|in|manifest|ps1|png|ico|rc)"
 # Not vendored or generated, so every reference below is ours to keep valid.
 FOREIGN = re.compile(r"(?:^|/)(?:vendor|node_modules)/")
@@ -58,7 +59,7 @@ def rust(path, text):
                          r'#\s*\[\s*path\s*=\s*"([^"\n]+)"\s*\]', text):
         yield m.start(), m[1] or m[2], [posixpath.join(base, m[1] or m[2])]
     if posixpath.basename(path) == "build.rs":
-        for m in re.finditer(r'"((?:native|windows|src|sdk)/[\w./-]+\.\w+)"', text):
+        for m in re.finditer(r'"((?:\.\./)*%s/[\w./-]+\.\w+)"' % TOP, text):
             yield m.start(), m[1], [posixpath.join(base, m[1])]
 
 
@@ -94,7 +95,7 @@ def workflow(_path, text):
     for m in re.finditer(r"cmake -S ([\w./-]+)", text):
         yield m.start(), m[1], [m[1] + "/CMakeLists.txt"]
     for m in re.finditer(r"--test ([a-z]\w*)", text):
-        yield m.start(), m[1], ["tests/%s.rs" % m[1], "tests/%s/main.rs" % m[1]]
+        yield m.start(), m[1], ["%stests/%s%s" % (member, m[1], file) for member in ("", "*/") for file in (".rs", "/main.rs")]
 
 
 def rules(path):
@@ -112,8 +113,10 @@ def rules(path):
 
 
 def main():
+    global TOP
     listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True).stdout
     tracked = set(listed.decode("utf-8").split("\0")) - {""}
+    TOP = "(?:%s)" % "|".join(sorted({re.escape(name.split("/")[0]) for name in tracked if "/" in name}))
     checked, missing = 0, []
     for path in sorted(tracked):
         scan = None if FOREIGN.search(path) else rules(path)

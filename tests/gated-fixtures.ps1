@@ -2,14 +2,16 @@
 # Runs the tests listed in gated-fixtures.psd1. Used by every CI job that needs
 # them, so the skip list and the exact runs cannot drift apart.
 #   -Core   lib (the unit tests), integration (every other target) or all, minus
-#           the tests that have their own exact run
+#           the tests that have their own exact run. On Windows lib leaves out
+#           local_managed_repository, whose slow tests keep every other one
+#           waiting: managed runs that module
 #   -Suite  the listed tests only, one process each or one for a Batch entry.
 #           Required coverage: a renamed, ignored or filtered-out test fails here
 #           instead of passing with zero tests run
 #   -List   prints the names that -Core skips, or that -Suite runs, and stops
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','integration')][string]$Core,
+    [Parameter(Mandatory, ParameterSetName = 'Core')][ValidateSet('all','lib','managed','integration')][string]$Core,
     [Parameter(Mandatory, ParameterSetName = 'Suite')][string]$Suite,
     # The optimized profile and features of the shipping agent, in the directory
     # of its explicit target. Everything else uses the host build, so that one
@@ -28,26 +30,31 @@ if ($hosted -and $IsWindows) { $platforms += 'hosted-windows' }
 
 $table = @((Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'gated-fixtures.psd1')).Suites)
 foreach ($entry in $table) {
-    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or !$entry.Tests -or
+    if ($entry.Platform -cnotin 'any','windows','hosted','hosted-windows' -or !$entry.Name -or !$entry.Select -or !$entry.Tests -eq !$entry.Filter -or
         ($entry.Batch -and ($entry.Runner -or $entry.Ignored -or $entry.NoCapture -or $entry.Evidence))) {
         throw "Malformed fixture suite $($entry.Name)"
     }
 }
-$names = @($table.Tests)
+$names = @($table | ForEach-Object { $_.Tests } | Where-Object { $_ })
 if (@($names | Sort-Object -Unique -CaseSensitive).Count -ne $names.Count) { throw 'A fixture is listed twice' }
 $active = @($table | Where-Object { $_.Platform -cin $platforms })
 
-$options = @('test', '--locked')
+# --workspace finds a test in whichever member its module or file lives.
+$options = @('test', '--locked', '--workspace')
 if ($Target) { $options += @('--target', $Target) }
 if ($Core) {
-    $skips = @($active | Where-Object { $_.Skip -ne $false } | ForEach-Object { $_.Tests })
+    $skips = @($active | Where-Object { $_.Skip -ne $false -and $_.Tests } | ForEach-Object { $_.Tests })
     if ($List) { return $skips }
     if ($IsWindows) { & "$PSScriptRoot/hosted-core-temp.ps1" }
     $filters = @($skips | ForEach-Object { '--skip'; $_ })
     # One failing binary must not hide the results of the others.
+    $managed = 'local_managed_repository::'
+    if ($Core -ceq 'lib' -and $IsWindows) { $filters += '--skip', $managed }
+    if ($Core -ceq 'managed') { $filters += $managed }
     $targets = @(switch ($Core) {
         'all' { '--all-targets' }
         'lib' { '--lib' }
+        'managed' { '--lib' }
         # --benches would select the library again. --test=* is one word because
         # PowerShell on Unix expands a separate * to file names.
         'integration' { '--bins', '--examples', '--test=*' }
@@ -63,7 +70,7 @@ if (!$entries) {
     throw "Fixture suite $Suite requires platform $($known.Platform -join ' or ')"
 }
 if ($hosted -and $env:RUNNER_ARCH -cnotin 'X64','ARM64') { throw 'Unexpected hosted fixture architecture' }
-if ($List) { return @($entries.Tests) }
+if ($List) { return @($entries | ForEach-Object { $_.Tests ?? $_.Filter }) }
 if ($Shipping) { $options += @('--release', '--features', 'cloudsync/webdav-http3') }
 
 # The restored owner must come from one of the two reviewed ACL outcomes.
@@ -101,6 +108,26 @@ function Invoke-ExactTest([hashtable]$Entry, [string]$Test) {
     }
 }
 
+# Every member with matching targets reports its own count, zero for most of them.
+function Get-TestCount([string[]]$Output) {
+    $running = 0; $passed = 0
+    foreach ($line in $Output) {
+        if ($line -cmatch '^running (\d+) tests?$') { $running += [int]$Matches[1] }
+        elseif ($line -cmatch '^test result: ok\. (\d+) passed; 0 failed;') { $passed += [int]$Matches[1] }
+    }
+    return @{ Running = $running; Passed = $passed }
+}
+
+# cargo succeeds when a filter matches nothing, for example after a rename.
+function Invoke-FilteredTests([hashtable]$Entry) {
+    $output = @(& cargo @options @($Entry.Select) $Entry.Filter -- --nocapture --test-threads=1 --color never 2>&1 | ForEach-Object { $_.ToString() })
+    $code = $LASTEXITCODE
+    $output | Out-Host
+    $count = Get-TestCount $output
+    if ($code -ne 0) { return "cargo exited with $code" }
+    if (!$count.Passed) { return 'no test that runs matches the filter' }
+}
+
 # One process for every name of the entry. Returns the reason for each name that
 # is not proven to have run and passed. Output of a test can separate its name
 # from its result, so the proof is: every name was started, and libtest counted
@@ -112,9 +139,8 @@ function Invoke-TestBatch([hashtable]$Entry) {
     $code = $LASTEXITCODE
     $output | Out-Host
     $started = @($output | ForEach-Object { if ($_ -cmatch '^test (\S+) \.\.\. ') { $Matches[1] } })
-    $passed = $code -eq 0 -and
-        @($output -cmatch "^running $total tests?$").Count -eq 1 -and
-        @($output -cmatch "^test result: ok\. $total passed; 0 failed; 0 ignored;").Count -eq 1
+    $count = Get-TestCount $output
+    $passed = $code -eq 0 -and $count.Running -eq $total -and $count.Passed -eq $total
     # libtest ends a failed run with the failed names, indented by four spaces.
     $listed = @($output | ForEach-Object { if ($_ -cmatch '^    (\S+)$') { $Matches[1] } })
     $reasons = [ordered]@{}
@@ -140,9 +166,11 @@ foreach ($entry in $entries) {
             [Environment]::SetEnvironmentVariable($key, $settings[$key])
         }
         $batch = if ($entry.Batch) { Invoke-TestBatch $entry }
-        foreach ($test in $entry.Tests) {
+        foreach ($test in @($entry.Tests ?? $entry.Filter)) {
             $count++
-            $reason = if ($entry.Batch) { $batch[$test] } else { Invoke-ExactTest $entry $test }
+            $reason = if ($entry.Filter) { Invoke-FilteredTests $entry }
+                elseif ($entry.Batch) { $batch[$test] }
+                else { Invoke-ExactTest $entry $test }
             if ($reason) {
                 # Run the rest as well: one failure must not hide another.
                 $failed.Add("$test ($reason)")

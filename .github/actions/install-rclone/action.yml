@@ -1,0 +1,27 @@
+name: Install rclone
+description: >-
+  Install the pinned rclone release and set RCLONE_BIN. Tests compare our formats
+  with it, and releases before 1.76.1 cannot read all of them.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $version = 'v1.76.1'
+        $name, $sum = switch ("$env:RUNNER_OS-$env:RUNNER_ARCH") {
+          'Linux-X64' { 'linux-amd64', '76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31' }
+          'macOS-ARM64' { 'osx-arm64', 'f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292' }
+          'Windows-X64' { 'windows-amd64', 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8' }
+          'Windows-ARM64' { 'windows-arm64', '66b5f01604aa913284689a6b0c1111523c4d8317d47650232cf995a9fe50f805' }
+          default { throw "No pinned rclone for $_" }
+        }
+        $zip = Join-Path $env:RUNNER_TEMP 'rclone.zip'
+        Invoke-WebRequest "https://downloads.rclone.org/$version/rclone-$version-$name.zip" -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 5
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine $sum) { throw 'Unexpected rclone archive' }
+        Expand-Archive $zip $env:RUNNER_TEMP
+        $exe = Join-Path $env:RUNNER_TEMP "rclone-$version-$name" ($IsWindows ? 'rclone.exe' : 'rclone')
+        if (!$IsWindows) { chmod +x $exe }
+        & $exe version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        "RCLONE_BIN=$exe" >> $env:GITHUB_ENV

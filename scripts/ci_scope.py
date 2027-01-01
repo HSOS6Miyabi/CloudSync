@@ -12,16 +12,17 @@ import subprocess
 import sys
 
 DOCS = re.compile(r"docs/|[^/]+\.md$|(?!sdk/vendor/).*/[^/]+\.md$|LICENSE$")
+# Rust patterns name files, not crates, so that code can move between crates.
 # Inputs of windows/CMakeLists.txt and of the native tests.
 DESKTOP = re.compile(
     r"(windows|native|tests/fixtures)/|tests/[^/]+\.(cpp|h)$|tests/windows-|Cargo\.toml$"
     r"|\.github/actions/configure-desktop/")
 # Build flags, assembly and the code that differs by CPU in every build.
 ARM64 = re.compile(
-    r"build\.rs$|\.cargo/|sdk/(vendor|protocol-digest)/|sdk/transfer-io/src/(fiber|coop)\.rs$"
+    r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|sdk/vendor/"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
-LARGE_FILE = re.compile(r"src/(large_file|direct_processor)_|tests/p5_|sdk/rust/tests/support/rclone\.rs$")
-MACOS = re.compile(r"build\.rs$|\.cargo/|sdk/vendor/")
+LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.)[^/]*rs$")
+MACOS = re.compile(r"(.*/)?build\.rs$|\.cargo/|sdk/vendor/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")
 SOURCES = (".rs", ".c", ".h", ".cpp")
@@ -44,10 +45,14 @@ def select(files, hunks, full):
         systems.append("windows-11-arm")
     if touched(MACOS, MACOS_CODE):
         systems.append("macos-latest")
+    # The three parts compile different targets. managed is a slice of lib.
+    core = [{"os": system, "part": part} for system in systems
+            for part in ("lib", "managed", "integration", "wps")
+            if part != "managed" or system.startswith("windows")]
     return {
         "full": full,
         "code": code,
-        "core": systems,
+        "core": core,
         "desktop": not full and touched(DESKTOP),
         "large_file": touched(LARGE_FILE),
     }

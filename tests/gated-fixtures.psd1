@@ -9,6 +9,9 @@
 # Env       set for this suite only
 # Batch     $true runs all names of the entry in one process, for fixtures that
 #           only share the suite environment. Each name still has to pass
+# Filter    instead of Tests: runs every test whose name contains this text and
+#           requires at least one. These also run in the core run without the
+#           suite environment, where they check less
 # Evidence  a line the test must print, or the name of a check in the runner
 # Runner    script that prepares a private volume for the test
 @{
@@ -189,6 +192,36 @@
             Tests = @(
                 'workspaces::unstarted_retirement_tests::unstarted_native_and_wps_pairs_retire_with_empty_or_marker_only_index'
             )
+        }
+        @{
+            Name = 'cloud-filter'
+            Platform = 'windows'
+            Select = @('--test', 'sync')
+            Filter = 'cloud_filter'
+        }
+        @{
+            Name = 'usn-journal'
+            Platform = 'windows'
+            Select = @('--test', 'sync')
+            Filter = 'ntfs_usn_'
+        }
+        @{
+            Name = 'usn-journal-library'
+            Platform = 'windows'
+            Select = @('--lib')
+            Filter = 'journal::tests::ntfs_replay_when_volume_access_is_available'
+        }
+        @{
+            Name = 'wps-detach'
+            Platform = 'windows'
+            Select = @('--test', 'wps_cloud_files')
+            Filter = 'detach'
+        }
+        @{
+            Name = 'wps-recycle'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-recycle-fixture', '--lib')
+            Filter = 'recycle'
         }
     )
 }

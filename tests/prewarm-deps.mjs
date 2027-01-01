@@ -70,6 +70,23 @@ sample={path="sdk/vendor/sample"}
   assert(tests.some(x => x.target.name === 'itoa' && x.fresh));
   const dev = run('cargo', 'cached-build', '--offline', '--target-dir', 'dev-out', '--message-format=json');
   assert(dev.some(x => x.target.name === 'itoa' && x.fresh));
+  // The cache key follows the third-party graph, not the crates that use it.
+  const graph = () => {
+    const result = spawnSync(process.execPath, ['scripts/prewarm-deps.mjs', '--graph'], { cwd, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const before = graph();
+  const workspace = readFileSync(join(cwd, 'Cargo.toml'), 'utf8');
+  put('Cargo.toml', workspace.replace('members=[', 'members=["crates/moved",'));
+  put('crates/moved/Cargo.toml', manifest('moved') + '[dependencies]\nitoa="1"\nwps365-sdk={path="../../sdk/rust"}\n');
+  put('crates/moved/src/lib.rs', 'compile_error!("must not compile a new member during prewarm");');
+  run('cargo', 'generate-lockfile', '--offline');
+  assert.equal(graph(), before);
+  const moved = run(process.execPath, 'scripts/prewarm-deps.mjs', '--offline', '--json', '--tests', '--features=');
+  assert(moved.filter(x => x.package_id.startsWith('registry+')).every(x => x.fresh));
+  put('crates/moved/Cargo.toml', manifest('moved') + '[dependencies]\nitoa={version="1",features=["no-panic"]}\n');
+  assert.notEqual(graph(), before);
   console.log('Passed cold prewarm, SDK exclusion and reuse across two output directories.');
 } finally {
   rmSync(cwd, { recursive: true, force: true });
