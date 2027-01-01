@@ -28,6 +28,10 @@ impl StageLocation{
         Self::Work=>format!("upload-{op}"),
         Self::TargetParent=>format!(".cloudsync-localapply-stage-{op}.tmp"),
     }}
+    fn quarantine_leaf(self,op:&str)->String{match self{
+        Self::Work=>format!("replace-quarantine-{op}"),
+        Self::TargetParent=>format!(".cloudsync-localapply-quarantine-{op}.tmp"),
+    }}
     fn path(self,target:&Path,work:&Path,stage_leaf:&str)->Result<PathBuf>{
         Ok(match self{Self::Work=>work.join(stage_leaf),
             Self::TargetParent=>target.parent().context("replacement stage parent missing")?.join(stage_leaf)})
@@ -141,7 +145,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         for part in &parts[..parts.len()-1]{cursor.push(part);parents.push(DirectoryWitness::capture(&cursor)?);}
         let reservation=Self{scope:scope.into(),op:op.into(),target:target.into(),
             root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,
-            stage_leaf:StageLocation::TargetParent.leaf(op),quarantine_leaf:format!("replace-quarantine-{op}"),
+            stage_leaf:StageLocation::TargetParent.leaf(op),quarantine_leaf:StageLocation::TargetParent.quarantine_leaf(op),
             history_leaf:format!("retired-{history_id}"),old:FileWitness::observe(&active,old.size,&old.hash,Some(&old.file_key))?,remote};
         let paths=reservation.qualified_paths(owner)?;
         ensure!(!present(&paths.stage)?&&!present(&paths.quarantine)?&&!present(&paths.archive)?,"reserved replacement name already occupied");
@@ -156,7 +160,7 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         ensure!(hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)&&work.parent()==Some(root)
             &&work.file_name().and_then(|v|v.to_str())==Some(model::WORK)
             &&self.stage_leaf==StageLocation::TargetParent.leaf(&self.op)
-            &&self.quarantine_leaf==format!("replace-quarantine-{}",self.op)
+            &&self.quarantine_leaf==StageLocation::TargetParent.quarantine_leaf(&self.op)
             &&hex(self.history_leaf.strip_prefix("retired-").unwrap_or_default(),32),"replacement reservation scope changed");
         let target=root.join(self.target.replace('/',std::path::MAIN_SEPARATOR_STR));
         let mut chain=vec![DirectoryWitness::capture(root)?];let mut cursor=root.to_owned();
@@ -164,7 +168,8 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         for part in &parts[..parts.len()-1]{cursor.push(part);chain.push(DirectoryWitness::capture(&cursor)?);}
         ensure!(chain==self.parents&&target.parent()==Some(&cursor)&&!target.starts_with(work),"replacement reserved parent generation changed");
         let stage=StageLocation::TargetParent.path(&target,work,&self.stage_leaf)?;
-        Ok(ReplacementPaths{target,stage,quarantine:work.join(&self.quarantine_leaf),archive:work.join(&self.history_leaf)})
+        let quarantine=StageLocation::TargetParent.path(&target,work,&self.quarantine_leaf)?;
+        Ok(ReplacementPaths{target,stage,quarantine,archive:work.join(&self.history_leaf)})
     }
     /// Only after metadata-only reserve_name committed. Old source is held
     /// shared for this short create; no lock is retained across the GET.
@@ -235,7 +240,7 @@ impl NativeReplacementIntent{
         ensure!(self.version==3&&hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)
             &&leaf(&self.stage_leaf)&&leaf(&self.quarantine_leaf)&&leaf(&self.history_leaf)
             &&self.stage_leaf==self.stage_location.leaf(&self.op)
-            &&self.quarantine_leaf==format!("replace-quarantine-{}",self.op)
+            &&self.quarantine_leaf==self.stage_location.quarantine_leaf(&self.op)
             &&self.history_leaf.starts_with("retired-")
             &&hex(self.history_leaf.strip_prefix("retired-").unwrap_or_default(),32)
             &&self.old.full_id!=self.new.full_id&&self.old.acl==self.new.acl
@@ -253,7 +258,8 @@ impl NativeReplacementIntent{
         ensure!(chain==self.parents&&target.parent()==Some(cursor.as_path()),"replacement target ancestry changed");
         ensure!(!target.starts_with(w),"replacement target is internal work path");
         let stage=self.stage_location.path(&target,w,&self.stage_leaf)?;
-        let paths=ReplacementPaths{target,stage,quarantine:w.join(&self.quarantine_leaf),archive:w.join(&self.history_leaf)};
+        let quarantine=self.stage_location.path(&target,w,&self.quarantine_leaf)?;
+        let paths=ReplacementPaths{target,stage,quarantine,archive:w.join(&self.history_leaf)};
         ensure!(paths.stage!=paths.quarantine&&paths.stage!=paths.archive&&paths.quarantine!=paths.archive,"replacement names alias");
         Ok(paths)
     }
@@ -335,7 +341,16 @@ impl NativeReplacementIntent{
                     ensure!(stage&&!archive,"replacement stage/archive positions unknown");
                     self.new.acquire(&p.stage,&self.new.acl,false)?;
                     if target&&!quarantine{
-                        self.move_one(&p.target,&p.quarantine,&self.old,&self.old.acl,&self.work,owner,false)?;
+                        let dir=match self.stage_location{
+                            StageLocation::Work=>&self.work,
+                            StageLocation::TargetParent=>self.parents.last().context("replacement quarantine parent missing")?,
+                        };
+                        // TargetParent quarantines the inherited original in
+                        // its same actual parent. Its ACL cannot be changed by
+                        // different-directory inheritance before new publication.
+                        // ArchiveArmed later applies the verified private
+                        // history descriptor before moving into work.
+                        self.move_one(&p.target,&p.quarantine,&self.old,&self.old.acl,dir,owner,false)?;
                     }else{ensure!(!target&&quarantine,"replacement old rename completion ambiguous; preserve all");}
                     self.old.acquire(&p.quarantine,&self.old.acl,false)?;
                     ensure!(!present(&p.target)?,"replacement user occupied gap; preserve stage and old");
@@ -428,5 +443,47 @@ impl NativeReplacementIntent{
         self.paths(owner)?;
         let (g,_)=witness.acquire(to,desired,false)?;g.verify_unchanged()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod same_parent_replacement_tests{
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn native_target_parent_reserve_bind_seal_512mib_same_stage_and_old_inode()->Result<()>{
+        let t=tempfile::tempdir()?;let root=t.path().join("workspace");let state=t.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=model::Workspace::open(&root,&state)?;
+        let target=w.root.join("file.bin");fs::write(&target,b"old owned actual bytes")?;
+        let old=w.inspect("file.bin",None,true)?;let old_handle=File::open(&target)?;
+        let old_id=security::full_file_identity_handle(&old_handle)?;
+        let old_acl=security::acl_fingerprint_handle(&old_handle)?;drop(old_handle);
+        let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);
+        let conn=crate::workspace_policy_state::open_owned_workspace_state(&w,true)?.context("fixture shared state missing")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        let owner=||w.verify();
+        let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"file.bin",&history,
+            &old,serde_json::json!({"synthetic_remote_revision":7}),&owner)?;
+        reservation.reserve_name(&mut journal)?;
+        let (file,bound,stage_path)=reservation.create_candidate(&mut journal,&owner)?;
+        assert_eq!(stage_path.parent(),target.parent());
+        let actual_id=security::full_file_identity_handle(&file)?;
+        let mut h=blake3::Hasher::new();let block=vec![0x7bu8;1024*1024];
+        for _ in 0..512{file.writer_at(file.metadata()?.len()).write_all(&block)?;h.update(&block);}
+        file.sync_all()?;let b3=h.finalize().to_hex().to_string();
+        let intent=reservation.seal_candidate(&mut journal,&bound,&file,&b3,512*1024*1024,&owner)?;
+        assert_eq!(security::full_file_identity_handle(&file)?,actual_id);
+        assert_eq!(security::acl_fingerprint_handle(&file)?,old_acl);drop(file);
+        let receipt=intent.recover(&mut journal,&owner,&mut |_|Ok(()))?;
+        let entry=intent.verify_visible_entry(&receipt,&w,&owner)?;
+        assert_eq!(entry.size,512*1024*1024);assert_eq!(entry.hash,b3);
+        let current=File::open(&target)?;
+        assert_eq!(security::full_file_identity_handle(&current)?,actual_id);
+        assert_eq!(security::acl_fingerprint_handle(&current)?,old_acl);drop(current);
+        let archived=File::open(w.work.join(format!("retired-{history}")))?;
+        assert_eq!(security::full_file_identity_handle(&archived)?,old_id);
+        assert!(!stage_path.exists());assert!(!w.root.join(format!(".cloudsync-localapply-quarantine-{op}.tmp")).exists());
+        journal.projected(&op,&receipt,&"d".repeat(64))?;Ok(())
     }
 }
