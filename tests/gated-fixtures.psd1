@@ -57,6 +57,15 @@
                 'restic::tests::full_backup_same_metadata_mmap_requires_new_snapshot_and_identical_noop'
             )
         }
+        # Needs the restic program.
+        @{
+            Name = 'restic-library'
+            Platform = 'any'
+            Select = @('--lib')
+            Skip = $false
+            Ignored = $true
+            Tests = @('restic::delta::tests::incremental_archive_preserves_version_one_repository_format')
+        }
         @{
             Name = 'usn-off'
             Platform = 'any'

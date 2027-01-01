@@ -20,6 +20,7 @@ MANUAL = {
         windows-generation-root-crt-diagnostic.ps1 windows-generation-stream-hash.ps1
         windows-machine-stream-hash.ps1 windows-localapply-ordinary-acl-fixture.ps1""",
     "qualifies one exact program against a server on this machine, started by hand": """
+        direct_s3_processor_reference_v2_fresh_moto_acceptance.py
         direct_s3_processor_scope_moto_acceptance.py direct_s3_processor_v2_cold_moto_acceptance.py
         direct_s3_processor_v2_cold_observation.py direct_s3_processor_v2_crypt_split_moto_acceptance.py
         direct_s3_processor_v2_explorer_moto_acceptance.py direct_s3_processor_v2_fresh_moto_acceptance.py
