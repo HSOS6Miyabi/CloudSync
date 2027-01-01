@@ -14,7 +14,7 @@
 
 ## 安装器和升级
 
-传统 `CloudSync.iss` 新快捷方式使用 [Icons] AppUserModelID。机器安装器原有顺序不变（可信机器根、生成件校验、Shell 注册、创建缺失的公共快捷方式后才调用可选 stamp）。`register-shell-machine.ps1 -StampOwnedShortcutIdentity` 仅对两个固定公共 CloudSync.lnk 路径、可信 ACL、非重解析点、确证当前安装 exe 及空 argv 的已拥有链接写 property store AUMID，再重开回读。已有不同显式身份不覆盖；stamp 失败日志提示，不阻断原本合法安装。不枚举、迁移、删除或重新固定用户已有任务栏快捷方式；旧未带显式 AUMID 的 pin 可能需要用户重新固定当前安装的 CloudSync，实际老用户升级视觉须另测。禁止将机器安装器 shortcut 写入移到安全预检之前。
+传统 `CloudSync.iss` 新快捷方式使用 [Icons] AppUserModelID。机器安装器的顺序为：可信机器根、生成件校验、Shell 注册、创建缺失的公共快捷方式、`Initialize-MachineRegistration.ps1 -Mode Complete` 收紧快捷方式 ACL，最后才调用可选 stamp。stamp 不得提前：新建的公共快捷方式会继承 Windows 授予登录用户的删除权限，脚本会拒绝这样的文件，首次安装就得不到 AUMID。`register-shell-machine.ps1 -StampOwnedShortcutIdentity` 仅对两个固定公共 CloudSync.lnk 路径、可信 ACL、非重解析点、确证当前安装 exe 及空 argv 的已拥有链接写 property store AUMID，再重开回读。已有不同显式身份不覆盖；stamp 失败日志提示，不阻断原本合法安装。不枚举、迁移、删除或重新固定用户已有任务栏快捷方式；旧未带显式 AUMID 的 pin 可能需要用户重新固定当前安装的 CloudSync，实际老用户升级视觉须另测。禁止将机器安装器 shortcut 写入移到安全预检之前。
 
 ## 本轮真实验证范围
 
