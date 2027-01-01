@@ -428,3 +428,83 @@ fn pack_commit_needs_no_manifest_get_after_range_verification() -> Result<()> {
     assert_eq!(fs::read(dest)?, files[0].as_bytes());
     Ok(())
 }
+
+
+#[cfg(windows)]
+#[test]
+fn direct_s3_prepared_remote_split_no_spool_and_source_fence() -> Result<()> {
+    use crate::large_file_streaming_chunk::{
+        self, CombinedTransformSpec, ExternalChunkFormat, LargeChunkManifestCodecV4,
+        LargeScaleLimits, LargeSplitConfig, LargeSplitMode,
+    };
+    use crate::remote_store::direct_s3_pack_split::{SplitFaultBoundary, SplitPublishOutcome, SplitReopenStatus};
+    use crate::upload_source::{ContentDigest, StableUploadSource};
+
+    // Both cases use the real loopback S3 request/response gate, not an
+    // in-process head callback. Each fixture has a separately owned repo.
+    for change_before_head in [false, true] {
+        let dir=tempfile::tempdir()?;
+        let (adapter,oracle)=fixture(&dir.path().join("state"))?;
+        let root=dir.path().join("root");fs::create_dir_all(&root)?;
+        let source=root.join("source.bin");
+        let plain=(0..4*1024*1024+13).map(|i|(i%251) as u8).collect::<Vec<_>>();
+        fs::write(&source,&plain)?;
+        let expected=blake3::hash(&plain);
+        let held=Arc::new(StableUploadSource::open(&source)?);
+        let open=held.clone();let guard=held.clone();
+        let (master,params)=adapter.require_key_material()?;
+        let codec=LargeChunkManifestCodecV4::new(master,params,&adapter.config.binding,&adapter.config.repo_id)?;
+        let limits=LargeScaleLimits::custom_bounded(16*1024*1024,16*1024*1024,1024,4*1024*1024,128,0)?;
+        let mode=LargeSplitMode::Explicit(LargeSplitConfig{
+            format:ExternalChunkFormat::rclone_default(None),
+            threshold_bytes:1024*1024,part_bytes:1024*1024,
+        });
+        let prepared=large_file_streaming_chunk::prepare_remote_split_v4(
+            "source.bin",transform::ExpectedLogical{len:plain.len() as u64,blake3:*expected.as_bytes()},
+            CombinedTransformSpec::raw(),None,&mode,limits,&adapter.config.binding,&adapter.config.repo_id,&codec,
+            move||Ok(open.open_reader()?),move||Ok(guard.verify_unchanged()?))?;
+        let session=adapter.open_split_session()?;
+        let head=session.head_key();
+        let fence=||->Result<()> {
+            if change_before_head {
+                let mut file=OpenOptions::new().write(true).open(&source)?;
+                file.write_all(b"changed source before head")?;file.sync_all()?;
+            }
+            held.verify_no_body_content(ContentDigest{bytes:plain.len() as u64,blake3:*expected.as_bytes()})?;
+            Ok(())
+        };
+        let result=session.publish_remote_split_v4(&prepared,limits,&codec,SplitFaultBoundary::None,&fence);
+        // The remote member payloads are verified and reside on our loopback
+        // provider; no private local body/part collection is generated.
+        for node in walkdir::WalkDir::new(&adapter.state_root) {
+            let node=node?;
+            let name=node.file_name().to_string_lossy();
+            assert!(!name.starts_with("cs-p6-split-stage-")&&!name.ends_with(".part"),
+                "unexpected local Split body: {}",node.path().display());
+        }
+        assert_eq!(fs::read_dir(&root)?.count(),1);
+        {
+            let state=oracle.lock().unwrap();
+            let has_head=state.objects.keys().any(|key|key.ends_with(&head));
+            assert_eq!(has_head,!change_before_head);
+            assert!(state.objects.keys().any(|key|key.contains("/data-split/")));
+        }
+        if change_before_head {
+            assert!(result.is_err(),"changed source must withhold remote head CAS");
+            assert!(matches!(session.reopen_split_inspect()?,
+                SplitReopenStatus::HeldAtManifest{..}|SplitReopenStatus::HeldMultiHeadOrUncommitted{..}),
+                "verified immutable member/envelope intent must be retained");
+            println!("DIRECT-S3-REMOTE-SPLIT source changed, actual loopback head withheld; no local body files");
+        } else {
+            let SplitPublishOutcome::Committed(receipt)=result? else{bail!("remote Split not committed")};
+            assert_eq!(receipt.logical_blake3,expected.to_hex().to_string());
+            assert_eq!(receipt.data_parts_count,5);
+            let output=dir.path().join("cold.bin");
+            let (restored,_)=session.cold_read_split_v4_to_path(Some(&receipt.envelope_seal),None,&codec,&output,limits)?;
+            assert_eq!(restored.logical_bytes,plain.len() as u64);
+            assert_eq!(fs::read(output)?,plain);
+            println!("DIRECT-S3-REMOTE-SPLIT real conditional head+five parts+cold readback; no local body files");
+        }
+    }
+    Ok(())
+}
