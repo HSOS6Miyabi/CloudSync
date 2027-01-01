@@ -336,12 +336,14 @@ pub(in crate::direct) fn publish_pack_v2_after_armed<'a,'w,'g,'s>(armed:ArmedV2<
             logical_id:logical_id.to_owned(),logical_revision:1,policy_revision:revision,bytes:s.read_exact(true)?.context("v2 held source bytes")?});
     }
     armed.verify_held_sources(sources)?;
+    let expected_reference=armed.pack_reference_schema();
     let(session,receipt,gate,retained)=DirectS3DataPackSession::publish_directory_batch_v2(armed,&inputs,codec)?;
+    ensure!(receipt.reference_schema==expected_reference,"v2 Pack publication manifest schema differs from durable plan");
     ensure!(receipt.generation==1&&receipt.pack_count==1&&receipt.pack_etags.len()==1&&receipt.entry_count==inputs.len()&&receipt.held_singleton_paths.is_empty(),
         "v2 Pack partial or unexpected actual commit; HOLD");
     gate.verify_for_dispatch()?;retained.verify_session_census(false)?;
     for input in &inputs{
-        let cold=session.cold_read_current_record(&input.logical_id,codec)?;
+        let cold=if expected_reference==Some(2){session.cold_read_reference_current_record(&input.logical_id,codec)?}else{session.cold_read_current_record(&input.logical_id,codec)?};
         ensure!(cold.generation==1&&cold.logical_id==input.logical_id&&receipt.pack_etags.contains_key(&cold.pack_id)&&cold.format==Format::Raw
             &&!cold.encrypted&&cold.plaintext==input.bytes,"v2 Pack exact cold plaintext mismatch; HOLD");
         gate.verify_for_dispatch()?;

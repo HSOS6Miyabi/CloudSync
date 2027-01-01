@@ -138,7 +138,21 @@ pub(crate) fn verify_v2_current_group_on_store(
                 S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
                 .map_err(|e|anyhow::anyhow!("v2 cold Pack manifest conditional read: {e}"))?;
             let codec=DataPackKeySuite::new(master,chain.key_parameters(),chain.binding(),false)?;
-            let manifest=s3_data_pack_scope::verify_manifest(&scope,&head.manifest,&raw,&codec)?;
+            let combined=match receipt.reference_schema{
+                None=>None,
+                Some(2)=>Some(s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&raw,&codec)?),
+                _=>bail!("unknown v2 cold Pack reference schema"),
+            };
+            let legacy=if combined.is_none(){Some(s3_data_pack_scope::verify_manifest(&scope,&head.manifest,&raw,&codec)?)}else{None};
+            let manifest=combined.as_ref().map(|m|m.manifest()).or(legacy.as_ref()).context("verified Pack manifest absent")?;
+            wire.require_manifest_pack_closure(manifest)?;
+            if let Some(m)=&combined{
+                ensure!(m.catalog().references().len()==held.len()&&m.catalog().claimed_logical_ids().len()==held.len(),"initial cold reference inventory differs");
+                for source in held{
+                    let(r,_)=m.catalog().select(source.logical_id(),1,&manifest.packs)?;
+                    ensure!(r.class==immutable_pack::reference_lifecycle::ReferenceClass::Live&&r.relative==source.relative(),"initial cold reference path differs");
+                }
+            }
             ensure!(manifest.generation==1 && manifest.entries.len()==held.len()
                 && manifest.packs.len()==1 && manifest.tombstones.is_empty(),
                 "v2 cold Pack manifest membership drift");
@@ -171,8 +185,7 @@ pub(crate) fn verify_v2_current_group_on_store(
                     && i.plain_len==source.size() && i.plain_digest==source.hash()
                     && entry.placement.parent_id==parent && entry.placement.temperature==1,
                     "v2 cold Pack entry identity mismatch");
-                let cold=p.cold_read_with_observed_head(&head,&head.manifest,&receipt.pack_etags,
-                    source.logical_id(),&codec)?;
+                let cold=p.cold_read_with_verified_manifest_kind(&scope,&head,&head.manifest,&raw,manifest,&receipt.pack_etags,source.logical_id(),&codec,combined.is_some())?;
                 ensure!(cold.generation==1 && cold.format==Format::Raw && !cold.encrypted
                     && cold.logical_id==source.logical_id() && cold.pack_id==entry.pack_id
                     && cold.plaintext==source.pack_plaintext()?,

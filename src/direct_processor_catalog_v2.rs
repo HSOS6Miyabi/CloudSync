@@ -60,6 +60,10 @@ struct PlanV2{
     crypt_split:Option<SplitWireRecipeV2>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     zstd_split:Option<ZstdSplitWireRecipeV2>,
+    /// Explicitly new authenticated combined Pack envelope. Never infer
+    /// this from a legacy path-derived candidate or an existing remote head.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pack_reference_schema:Option<u32>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,7 +120,7 @@ fn rowset_digest(db:&Connection)->Result<(usize,String)> {
 fn verify_receipt_shape(plan:&PlanV2,raw:&[u8])->Result<()> {
     match plan.layout {
         Layout::Pack=>{let r:CommittedPackGenerationReceipt=serde_json::from_slice(raw)?;
-            ensure!(plan.crypt_split.is_none()&&plan.zstd_split.is_none()&&bytes(&r)?==raw&&r.generation==1&&r.head.valid()&&r.pack_count==1&&r.pack_etags.len()==1&&r.entry_count==plan.sources.len()&&(2..=8).contains(&r.entry_count)&&r.held_singleton_paths.is_empty(),"v2 Pack exact receipt shape");},
+            ensure!(plan.pack_reference_schema.is_none_or(|v|v==2)&&r.reference_schema==plan.pack_reference_schema&&plan.crypt_split.is_none()&&plan.zstd_split.is_none()&&bytes(&r)?==raw&&r.generation==1&&r.head.valid()&&r.pack_count==1&&r.pack_etags.len()==1&&r.entry_count==plan.sources.len()&&(2..=8).contains(&r.entry_count)&&r.held_singleton_paths.is_empty(),"v2 Pack exact receipt shape");},
         Layout::Split=>{let r:CommittedSplitV4Receipt=serde_json::from_slice(raw)?;
             let c=plan.sources.first().context("v2 Split candidate")?;
             let setting=plan.split_setting.context("v2 Split setting absent")?;
@@ -126,7 +130,7 @@ fn verify_receipt_shape(plan:&PlanV2,raw:&[u8])->Result<()> {
             let wire_bytes=if let Some(recipe)=&plan.crypt_split{recipe.validate_for(setting,c.size,leaf)?;recipe.wire_bytes()}
                 else if let Some(recipe)=&plan.zstd_split{recipe.validate_for(setting,c.size,leaf)?;recipe.wire_bytes()}else{c.size};
             let expected=1+(wire_bytes.checked_sub(1).context("v2 Split wire size zero")?)/part_bytes;
-            ensure!(bytes(&r)?==raw&&plan.sources.len()==1&&r.generation==1&&r.logical_bytes==c.size&&r.logical_blake3==c.hash&&r.wire_bytes==wire_bytes&&r.sidecar_present==plan.zstd_split.is_some()&&r.logical_name==c.relative.rsplit('/').next().context("v2 Split leaf")?&&r.envelope_seal.valid()&&matches!(r.outcome,WireSplitOutcome::Split{data_parts} if u64::from(data_parts)==expected&&data_parts as usize==r.data_parts_count&&data_parts>=2),"v2 Split exact primary receipt shape");},
+            ensure!(plan.pack_reference_schema.is_none()&&bytes(&r)?==raw&&plan.sources.len()==1&&r.generation==1&&r.logical_bytes==c.size&&r.logical_blake3==c.hash&&r.wire_bytes==wire_bytes&&r.sidecar_present==plan.zstd_split.is_some()&&r.logical_name==c.relative.rsplit('/').next().context("v2 Split leaf")?&&r.envelope_seal.valid()&&matches!(r.outcome,WireSplitOutcome::Split{data_parts} if u64::from(data_parts)==expected&&data_parts as usize==r.data_parts_count&&data_parts>=2),"v2 Split exact primary receipt shape");},
     }
     Ok(())
 }
@@ -151,6 +155,17 @@ fn verify_physical_receipt_files(plan:&PlanV2,dispatch:&DispatchBindingV2,public
             "v2 physical Split cold output candidate mismatch");
     }
     Ok(())
+}
+fn require_pack_plan_policy(policy:&Policy,schema:Option<u32>)->Result<()>{
+ match schema{
+  None=>crate::immutable_pack::require_legacy_pack_mutation(policy),
+  Some(2)=>{
+   // Actual selected reference enrollment is explicit, not inferred from
+   // provider defaults. New source plans retain the random IDs in PREPARED.
+   ensure!(policy.recycle_strategy()==cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash,"new Pack reference format requires explicit owned policy selection");Ok(())
+  },
+  _=>anyhow::bail!("unknown Pack reference manifest schema"),
+ }
 }
 fn prior_source_census(db:&Connection)->Result<(BTreeSet<String>,BTreeSet<String>,u64)> {
     // Same locked connection and already verified rowset; bound SQL before
@@ -232,17 +247,23 @@ impl<'w> CatalogV2<'w>{
     /// The PREPARED row is flushed before the physical session-planned record
     /// or session CREATE_NEW. Any interruption leaves a durable HOLD.
     pub(crate) fn prepare<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource])->Result<PreparedV2<'a,'w>>{
-        self.prepare_scoped(layout,sources,false,None)
+        self.prepare_scoped(layout,sources,false,None,false)
     }
     pub(in crate::direct) fn prepare_crypt_split<'a>(&'a mut self,source:&HeldProcessorSource)->Result<PreparedV2<'a,'w>>{
-        self.prepare_scoped(Layout::Split,&[source],true,None)
+        self.prepare_scoped(Layout::Split,&[source],true,None,false)
     }
     pub(in crate::direct) fn prepare_zstd_split<'a>(&'a mut self,source:&HeldProcessorSource,stage:&HeldZstdSplitStageV2<'_>)->Result<PreparedV2<'a,'w>>{
-        stage.verify_held_source(source)?;self.prepare_scoped(Layout::Split,&[source],false,Some(stage))
+        stage.verify_held_source(source)?;self.prepare_scoped(Layout::Split,&[source],false,Some(stage),false)
     }
-    fn prepare_scoped<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource],crypt:bool,zstd:Option<&HeldZstdSplitStageV2<'_>>)->Result<PreparedV2<'a,'w>>{
+    /// Caller expressly chooses a new reference-format repository. Existing
+    /// catalog rows or remote heads are never migrated by this method.
+    pub(in crate::direct) fn prepare_initial_reference_pack<'a>(&'a mut self,sources:&[&HeldProcessorSource])->Result<PreparedV2<'a,'w>>{
+        self.prepare_scoped(Layout::Pack,sources,false,None,true)
+    }
+    fn prepare_scoped<'a>(&'a mut self,layout:Layout,sources:&[&HeldProcessorSource],crypt:bool,zstd:Option<&HeldZstdSplitStageV2<'_>>,reference:bool)->Result<PreparedV2<'a,'w>>{
         // Before PREPARED, source hashing/recheck or physical session creation.
-        if layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.admission.policy)?;}
+        ensure!(!reference||layout==Layout::Pack,"reference format applies only to new Pack");
+        if layout==Layout::Pack{require_pack_plan_policy(&self.admission.policy,reference.then_some(2))?;}
         ensure!(!(crypt&&zstd.is_some())&&(!crypt&&zstd.is_none()||layout==Layout::Split),"v2 explicit transform is Split only");
         let(g,seal,count)=self.verify()?;let prior_complete=self.require_complete(g,&seal)?;
         ensure!(g<16&&count+sources.len()<=MAX_ROWS&&match layout{Layout::Pack=>(2..=8).contains(&sources.len()),Layout::Split=>sources.len()==1},"v2 first-pass operation bound");
@@ -259,11 +280,11 @@ impl<'w> CatalogV2<'w>{
                 else if let Some(stage)=zstd{stage.verify_held_source(s)?;stage.recipe().validate_for(setting,s.size(),leaf)?;zstd_split=Some(stage.recipe().clone());}
                 else{ensure!(supported_raw_split_config(setting,s.size(),leaf)?.is_some(),"v2 unsupported raw primary split");}
                 split_setting=Some(setting);}}
-            let logical_id=self.admission.owner_id("logical",s.relative())?;ensure!(logical_ids.insert(logical_id.clone()),"v2 duplicate logical source");candidates.push(Candidate{relative:s.relative().to_owned(),source_id:s.physical_id().to_owned(),size:s.size(),hash:s.hash().to_owned(),logical_id});
+            let logical_id=if reference{let mut allocated=[0u8;32];getrandom::fill(&mut allocated).map_err(|e|anyhow::anyhow!("allocate stable Pack ID: {e}"))?;ensure!(allocated!=[0;32],"empty stable Pack ID");hex::encode(allocated)}else{self.admission.owner_id("logical",s.relative())?};ensure!(logical_ids.insert(logical_id.clone()),"v2 duplicate logical source");candidates.push(Candidate{relative:s.relative().to_owned(),source_id:s.physical_id().to_owned(),size:s.size(),hash:s.hash().to_owned(),logical_id});
         }
         let(kind,logical,directory_id,parent_id)=match layout{Layout::Pack=>("pack",parent,Some(self.admission.owner_id("directory",parent)?),Some(self.admission.owner_id("parent",parent)?)),Layout::Split=>("split",sources[0].relative(),None,None)};
         let repo=self.admission.owner_id(kind,logical)?;let mut random=[0u8;32];getrandom::fill(&mut random).map_err(|e|anyhow::anyhow!("v2 random: {e}"))?;
-        let plan=PlanV2{operation:hash(&random),layout,logical_scope:logical.to_owned(),expected_session_name:format!("session-{kind}-{repo}"),repository_id:repo,admission_digest:self.admission_digest.clone(),catalog_created:self.admission.catalog_created.clone(),prior_complete,prior_generation:g,prior_catalog_digest:seal,policy_revision:1,split_revision:1,directory_id,parent_id,split_setting,sources:candidates,crypt_split,zstd_split};
+        let plan=PlanV2{operation:hash(&random),layout,logical_scope:logical.to_owned(),expected_session_name:format!("session-{kind}-{repo}"),repository_id:repo,admission_digest:self.admission_digest.clone(),catalog_created:self.admission.catalog_created.clone(),prior_complete,prior_generation:g,prior_catalog_digest:seal,policy_revision:1,split_revision:1,directory_id,parent_id,split_setting,sources:candidates,crypt_split,zstd_split,pack_reference_schema:reference.then_some(2)};
         let raw=bytes(&plan)?;ensure!(raw.len()<=64*1024,"v2 plan extent");let digest=hash(&raw);
         let physical=&self.physical;let created=self.created;let admission=&self.admission;let admission_raw=&self.admission_raw;let admission_digest=&self.admission_digest;
         if let Some(stage)=zstd{stage.verify()?;}
@@ -285,7 +306,7 @@ impl<'a,'w> PreparedV2<'a,'w>{
     pub(crate) fn catalog_created_witness(&self)->&CatalogCreatedWitness{self.catalog.created}
     pub(crate) fn prior_complete_reference(&self)->(&str,u64,&str){let r=&self.plan.prior_complete;(&r.journal_id,r.sequence,&r.digest)}
     pub(crate) fn verify_prepared(&self)->Result<()> {
-        if self.plan.layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.catalog.admission.policy)?;}
+        if self.plan.layout==Layout::Pack{require_pack_plan_policy(&self.catalog.admission.policy,self.plan.pack_reference_schema)?;}
         let(g,seal,_)=self.catalog.verify()?;ensure!(g==self.plan.prior_generation&&seal==self.plan.prior_catalog_digest&&hash(&self.raw)==self.digest,"v2 prepared prior drift");
         let n:i64=self.catalog.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v2 WHERE slot=1 AND operation=?1 AND phase=1 AND plan_raw=?2 AND plan_digest=?3 AND prior_generation=?4 AND prior_catalog_digest=?5 AND armed_raw IS NULL AND armed_digest IS NULL AND dispatch_raw IS NULL AND dispatch_digest IS NULL",params![&self.plan.operation,&self.raw,&self.digest,self.plan.prior_generation,&self.plan.prior_catalog_digest],|r|r.get(0))?;
         ensure!(n==1,"v2 PREPARED record drift");Ok(())
@@ -328,6 +349,7 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
     pub(crate) fn zstd_split_recipe(&self)->Option<&ZstdSplitWireRecipeV2>{self.plan.zstd_split.as_ref()}
     pub(crate) fn content_key_parameters(&self)->&PublicParameters{&self.catalog.admission.key_parameters}
     pub(crate) fn content_binding(&self)->&Binding{&self.catalog.admission.binding}
+    pub(crate) fn pack_reference_schema(&self)->Option<u32>{self.plan.pack_reference_schema}
     pub(crate) fn verify_pack_inputs(&self,inputs:&[crate::remote_store::direct_s3_pack_split::LogicalPackInput])->Result<()>{
         self.verify()?;ensure!(self.plan.layout==Layout::Pack&&inputs.len()==self.plan.sources.len(),"v2 exact Pack inputs count");
         let mut seen=BTreeSet::new();
@@ -360,7 +382,7 @@ impl<'a,'w,'s> ArmedV2<'a,'w,'s>{
         let c=&self.plan.sources[0];ensure!(c.relative.rsplit('/').next()==Some(leaf)&&c.size==extent&&c.hash==digest,"v2 Split staged source differs from durable candidate");Ok(())
     }
     pub(crate) fn verify(&self)->Result<()> {
-        if self.plan.layout==Layout::Pack{crate::immutable_pack::require_legacy_pack_mutation(&self.catalog.admission.policy)?;}
+        if self.plan.layout==Layout::Pack{require_pack_plan_policy(&self.catalog.admission.policy,self.plan.pack_reference_schema)?;}
         let(g,seal,_)=self.catalog.verify()?;self.planned.verify_current()?;self.created.verify_current()?;
         ensure!(g==self.plan.prior_generation&&seal==self.plan.prior_catalog_digest&&WitnessRef::from_issued(self.planned.reference())?==self.binding.planned&&WitnessRef::from_issued(self.created.reference())?==self.binding.created&&self.created.session_fid()==self.binding.session_fid,"v2 armed owner/session drift");
         let n:i64=self.catalog.db.query_row("SELECT count(*) FROM main.cs_processor_pending_v2 WHERE slot=1 AND operation=?1 AND phase=2 AND plan_raw=?2 AND plan_digest=?3 AND prior_generation=?4 AND prior_catalog_digest=?5 AND armed_raw=?6 AND armed_digest=?7 AND dispatch_raw IS NULL AND dispatch_digest IS NULL",params![&self.plan.operation,&self.plan_raw,&self.plan_digest,self.plan.prior_generation,&self.plan.prior_catalog_digest,&self.armed_raw,&self.armed_digest],|r|r.get(0))?;

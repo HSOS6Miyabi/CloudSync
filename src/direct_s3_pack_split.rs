@@ -1524,6 +1524,8 @@ struct PackJournalIntent {
     sealed_manifest_digest: String,
     sealed_manifest_bytes: u64,
     held_singleton_paths: Vec<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    reference_schema:Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1572,6 +1574,8 @@ pub struct CommittedPackGenerationReceipt {
     pub pack_etags: BTreeMap<String, String>,
     pub held_singleton_paths: Vec<String>,
     pub baseline_digest: String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub reference_schema:Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1762,14 +1766,15 @@ use crate::direct::direct_processor_catalog::catalog_v2::{ArmedV2,DispatchArmedV
 use crate::direct_s3_catalog_enrollment::SessionCreatedWitness;
 
 struct P6Mutation<'a,'w,'s>{
+    reference_schema:Option<u32>,
     marker:std::marker::PhantomData<(&'a (),&'w (),&'s ())>,
     #[cfg(windows)]
     v2:Option<p6_intent_v2::P6V2Mutation<'a,'w,'s>>,
 }
 impl<'a,'w,'s> P6Mutation<'a,'w,'s>{
-    fn legacy()->Self{Self{marker:std::marker::PhantomData,#[cfg(windows)]v2:None}}
+    fn legacy()->Self{Self{reference_schema:None,marker:std::marker::PhantomData,#[cfg(windows)]v2:None}}
     #[cfg(windows)]
-    fn v2(armed:ArmedV2<'a,'w,'s>)->Self{Self{marker:std::marker::PhantomData,v2:Some(p6_intent_v2::P6V2Mutation::new(armed))}}
+    fn v2(armed:ArmedV2<'a,'w,'s>)->Self{Self{reference_schema:armed.pack_reference_schema(),marker:std::marker::PhantomData,v2:Some(p6_intent_v2::P6V2Mutation::new(armed))}}
     fn is_v2(&self)->bool{#[cfg(windows)]{self.v2.is_some()}#[cfg(not(windows))]{false}}
     fn start_pack(&mut self,path:&Path,intent:&PackJournalIntent)->Result<()>{
         #[cfg(windows)]if let Some(v)=self.v2.as_mut(){return v.start_pack(intent);}
@@ -1801,6 +1806,7 @@ const RELIEF_ROUNDS: usize = 8;
 const SIBLING_BYTES: u64 = 1024 * 1024;
 
 struct GenerationChange {
+    reference_paths:Option<BTreeMap<String,String>>,
     stages: Vec<immutable_pack::MemoryPack>,
     entries: Vec<Entry>,
     /// Unchanged records that only move into one of `stages`.
@@ -2559,6 +2565,7 @@ impl DirectS3DataPackSession {
             }
         }
         self.commit_generation(observed_prior, GenerationChange {
+            reference_paths:mutation.reference_schema.map(|_|id_to_path),
             stages: qualified_stages, entries: qualified_entries, moved: Vec::new(),
             dropped: BTreeSet::new(), held_singleton_paths,
         }, codec, fault, mutation, committed_entries, source_fence, &mut || Ok(()))
@@ -2605,7 +2612,7 @@ impl DirectS3DataPackSession {
             return Ok(None);
         }
         Ok(Some(self.commit_generation(Some(prior), GenerationChange {
-            stages: Vec::new(), entries: Vec::new(), moved: Vec::new(), dropped, held_singleton_paths: Vec::new(),
+            reference_paths:None, stages: Vec::new(), entries: Vec::new(), moved: Vec::new(), dropped, held_singleton_paths: Vec::new(),
         }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone))?))
     }
 
@@ -2675,7 +2682,7 @@ impl DirectS3DataPackSession {
             moved.append(&mut e);
         }
         Ok(Some(self.commit_generation(Some(prior.clone()), GenerationChange {
-            stages, entries: Vec::new(), moved, dropped: BTreeSet::new(), held_singleton_paths: Vec::new(),
+            reference_paths:None, stages, entries: Vec::new(), moved, dropped: BTreeSet::new(), held_singleton_paths: Vec::new(),
         }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), source_fence, &mut || Ok(()))?))
     }
 
@@ -2724,7 +2731,7 @@ impl DirectS3DataPackSession {
         settle: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PackPublishOutcome> {
         let GenerationChange {
-            stages: qualified_stages, entries: qualified_entries, moved, dropped, held_singleton_paths,
+            reference_paths, stages: qualified_stages, entries: qualified_entries, moved, dropped, held_singleton_paths,
         } = change;
         let (op, runtime) = self.s3_parts()?;
         let (prior_head, prior_manifest, mut all_pack_etags) = match &observed_prior {
@@ -2782,7 +2789,22 @@ impl DirectS3DataPackSession {
         manifest.packs.retain(|id,_|listed.contains(id));
         all_pack_etags.retain(|id,_|listed.contains(id));
         immutable_pack::validate_manifest(&manifest)?;
-        let sealed_manifest = codec.seal_manifest(&manifest)?;
+        let reference=match (mutation.reference_schema,reference_paths){
+            (None,None)=>None,
+            (Some(2),Some(paths))=>{
+                use immutable_pack::reference_lifecycle::{MemberReference,PackReferenceCatalog,ReferenceClass,ReferenceManifest};
+                ensure!(mutation.is_v2()&&prior_head.is_none()&&manifest.generation==1&&moved.is_empty()&&dropped.is_empty()&&held_singleton_paths.is_empty()&&paths.len()==qualified_entries.len(),"reference Pack requires actual complete first publication; existing/partial head HOLD");
+                let mut refs=Vec::new();let mut claimed=BTreeSet::new();
+                for e in &qualified_entries{
+                    ensure!(e.identity.logical_revision==1&&claimed.insert(e.identity.logical_id.clone()),"reference Pack repeated initial identity");
+                    refs.push(MemberReference{relative:paths.get(&e.identity.logical_id).context("durable reference Pack path absent")?.clone(),member:e.clone(),class:ReferenceClass::Live});
+                }
+                let catalog=PackReferenceCatalog::from_complete_observation(manifest.binding_id.clone(),1,1,refs,claimed,&manifest.packs,true)?;
+                Some(ReferenceManifest::new(manifest.clone(),catalog)?)
+            }
+            _=>bail!("reference Pack format not bound to actual P6 plan"),
+        };
+        let sealed_manifest=if let Some(combined)=&reference{codec.seal_reference_manifest(combined)?}else{codec.seal_manifest(&manifest)?};
         ensure!(
             !sealed_manifest.is_empty() && sealed_manifest.len() as u64 <= S3_PREVIEW_MANIFEST_MAX,
             "sealed Data pack manifest out of bounds"
@@ -2844,6 +2866,7 @@ impl DirectS3DataPackSession {
             sealed_manifest_digest: sealed_manifest_digest.clone(),
             sealed_manifest_bytes: sealed_manifest.len() as u64,
             held_singleton_paths: held_singleton_paths.clone(),
+            reference_schema:mutation.reference_schema,
         };
         #[cfg(windows)]
         let allow_probe=self.active.is_none()&&!self.v2_only&&!mutation.is_v2();
@@ -2969,13 +2992,8 @@ impl DirectS3DataPackSession {
             authorized_next_digest: Mutex::new(Some(verified_seal.digest.clone())),
             authorized_selected: Mutex::new(None),
         };
-        let head_plan = s3_data_pack_scope::authorize_head(
-            op,
-            &session_owner,
-            &verified_seal,
-            &sealed_manifest,
-            codec,
-        )?;
+        let head_plan=if reference.is_some(){s3_data_pack_scope::authorize_reference_head(op,&session_owner,&verified_seal,&sealed_manifest,codec)?}
+            else{s3_data_pack_scope::authorize_head(op,&session_owner,&verified_seal,&sealed_manifest,codec)?};
         head_wire.manifest = verified_seal.clone();
         head_wire.pack_etags = all_pack_etags.clone();
         head_wire.validate(&self.binding_id, &self.repo_id)?;
@@ -3097,7 +3115,7 @@ impl DirectS3DataPackSession {
         // and manifest GET/decrypt round-trips while keeping exact 206 range proof).
         let verified_scope = self.build_scope(Some(confirmed_head.clone()))?;
         for e in &qualified_entries {
-            let cold = self.cold_read_with_verified_manifest(
+            let cold = self.cold_read_with_verified_manifest_kind(
                 &verified_scope,
                 &confirmed_head,
                 &confirmed_head.manifest,
@@ -3105,7 +3123,7 @@ impl DirectS3DataPackSession {
                 &manifest,
                 &all_pack_etags,
                 &e.identity.logical_id,
-                codec,
+                codec,reference.is_some(),
             )?;
             ensure!(
                 cold.plaintext.len() as u64 == e.identity.plain_len
@@ -3138,6 +3156,7 @@ impl DirectS3DataPackSession {
                 pack_etags: all_pack_etags,
                 held_singleton_paths,
                 baseline_digest,
+                reference_schema:mutation.reference_schema,
             },
         ))
     }

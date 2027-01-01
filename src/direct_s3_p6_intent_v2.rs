@@ -26,7 +26,7 @@ pub(crate) struct P6V2PreparedIntent{
 impl P6V2PreparedIntent{
     pub(super) fn create_pack(armed:&ArmedV2<'_, '_, '_>,intent:&PackJournalIntent)->Result<Self>{
         let created=armed.created_witness();
-        ensure!(created.kind()=="pack"&&intent.schema==1&&intent.repo_id==created.repository_id()
+        ensure!(created.kind()=="pack"&&intent.schema==1&&intent.reference_schema==armed.pack_reference_schema()&&intent.repo_id==created.repository_id()
             &&intent.expected_predecessor.is_none()&&intent.next_generation==1&&intent.packs.len()==1
             &&(2..=8).contains(&intent.entries.len())&&intent.held_singleton_paths.is_empty()
             &&valid_hex64(&intent.sealed_manifest_digest)&&intent.sealed_manifest_bytes>0,
