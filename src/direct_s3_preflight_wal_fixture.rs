@@ -12,13 +12,13 @@ fn owned_s3_publication_wal_and_marker_only_startup_hold()->Result<()> {
         let state=PathBuf::from(path).canonicalize()?;let parent=state.parent().context("fixture parent")?;
         ensure!(state.file_name().and_then(|s|s.to_str())==Some("state")&&parent.parent()==Some(std::env::temp_dir().canonicalize()?.as_path())&&
             parent.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.starts_with("cloudsync-direct-wal-fixture-")),"unqualified fixture path");
-        ordinary(&fs::symlink_metadata(parent)?,true)?;
+        ordinary(parent,&fs::symlink_metadata(parent)?,true)?;
         let nonce=std::env::var("CLOUDSYNC_DIRECT_S3_WAL_NONCE")?;
         ensure!(nonce.len()==32&&nonce.bytes().all(|b|b.is_ascii_hexdigit()),"invalid fixture scope nonce");
-        let witness=parent.join("owned-s3-wal-child.scope");ordinary(&fs::symlink_metadata(&witness)?,false)?;
+        let witness=parent.join("owned-s3-wal-child.scope");ordinary(&witness,&fs::symlink_metadata(&witness)?,false)?;
         ensure!(fs::read(&witness)?==nonce.as_bytes(),"fixture child scope witness mismatch");
-        ordinary(&fs::symlink_metadata(&state)?,true)?;
-        ordinary(&fs::symlink_metadata(state.join(DB))?,false)?;
+        ordinary(&state,&fs::symlink_metadata(&state)?,true)?;
+        let db_path=state.join(DB);ordinary(&db_path,&fs::symlink_metadata(&db_path)?,false)?;
         ensure!(sidecars(&state)?.is_empty(),"fixture DB not initially clean");
         let db=Connection::open_with_flags(state.join(DB),OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         crate::clientdb::register(&db)?;crate::range_tree::register(&db)?;
