@@ -555,7 +555,7 @@ fn probe_evidence_cannot_seed_or_pass_pending_management_policy()->Result<()>{
  assert!(inspect_persisted_management_roots(&conn,[1;32],[2;32]).is_err());
  Ok(())
 }
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub(crate) enum EnrolledManagementRoot{History(ScopeProof),Trash(TrashRootProof)}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
@@ -678,6 +678,11 @@ impl RootEnrollmentOutcome{
  /// dispatcher admitted that exact scope/root/route; never an independent
  /// authority, never invokes policy writes or remote operations.
  pub(crate) fn bind_resulting_policy_in_tx(&self,tx:&rusqlite::Transaction<'_>,stamp:ActiveManagementPolicyStamp,native_warning_confirmed:bool)->Result<()>{
+  let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND active IS NOT NULL)",params![hex(self.scope),hex(self.owner)],|r|r.get(0))?;
+  ensure!(!active,"initial active binding requires no previous root");
+  self.bind_policy_raw(tx,stamp,native_warning_confirmed)
+ }
+ fn bind_policy_raw(&self,tx:&rusqlite::Transaction<'_>,stamp:ActiveManagementPolicyStamp,native_warning_confirmed:bool)->Result<()>{
   stamp.validate()?;self.require_current(tx)?;
   let binding=ActiveRootBinding{scope:self.scope,owner:self.owner,root_enrollment_proof:self.proof,probe:self.probe,native_warning_confirmed,stamp};
   let(raw,b3)=canonical(&binding)?;
@@ -693,21 +698,58 @@ fn require_root_readback_in_state(conn:&Connection,scope:[u8;32],owner:[u8;32],r
  }
  Ok(())
 }
-/// Noncreating active route binding. Reject disabled/old revision, an
-/// enrollment without successful policy CAS, or multiple matching rows.
-pub(crate) fn require_active_management_binding(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<([u8;32],EnrolledManagementRoot,bool)>{
- stamp.validate()?;require_probe_ledger_settled(conn,scope,owner)?;
+/// Exact active bindings for a single owner. There may be one history and
+/// one owned-trash root, never duplicates, and all must carry one current
+/// policy stamp. A root enrollment without a successful CAS is not active.
+fn active_root_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<(ActiveRootBinding,EnrolledManagementRoot)>>{
+ stamp.validate()?;require_probe_ledger_settled(conn,scope,owner)?;require_root_activation_settled(conn,scope,owner)?;
  let mut stmt=conn.prepare("SELECT active,active_b3,plan,plan_b3,receipt,receipt_b3 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND phase=2 AND active IS NOT NULL")?;
- let mut rows=stmt.query(params![hex(scope),hex(owner)])?;
- let row=rows.next()?.context("no actual policy-bound owned management activation")?;
- let active:ActiveRootBinding=decode(&row.get::<_,Vec<u8>>(0)?,&row.get::<_,String>(1)?)?;
- let plan:RootEnrollmentPlan=decode(&row.get::<_,Vec<u8>>(2)?,&row.get::<_,String>(3)?)?;
- let root:EnrolledManagementRoot=decode(&row.get::<_,Vec<u8>>(4)?,&row.get::<_,String>(5)?)?;
- ensure!(rows.next()?.is_none()&&active.scope==scope&&active.owner==owner&&active.probe==plan.probe&&&active.stamp==stamp,"active root policy/owner changed or ambiguous");
- let proof=*blake3::hash(&serde_json::to_vec(&("CS/owned-root-enrollment/v1",scope,owner,&plan,&root))?).as_bytes();
- ensure!(proof==active.root_enrollment_proof,"active root enrollment proof differs");
- require_root_readback_in_state(conn,scope,owner,&root)?;
- Ok((active.probe,root,active.native_warning_confirmed))
+ let mut rows=stmt.query(params![hex(scope),hex(owner)])?;let mut result=Vec::new();let mut kinds=std::collections::BTreeSet::new();
+ while let Some(row)=rows.next()?{
+  let active:ActiveRootBinding=decode(&row.get::<_,Vec<u8>>(0)?,&row.get::<_,String>(1)?)?;
+  let plan:RootEnrollmentPlan=decode(&row.get::<_,Vec<u8>>(2)?,&row.get::<_,String>(3)?)?;
+  let root:EnrolledManagementRoot=decode(&row.get::<_,Vec<u8>>(4)?,&row.get::<_,String>(5)?)?;
+  let(kind,root_id)=match &root{EnrolledManagementRoot::History(r)=>(OwnedRootKind::History,&r.root_id),EnrolledManagementRoot::Trash(r)=>(OwnedRootKind::Trash,&r.root_id)};
+  ensure!(kinds.insert(match kind{OwnedRootKind::History=>1,OwnedRootKind::Trash=>2})&&plan.kind==kind&&plan.root_id==*root_id&&active.scope==scope&&active.owner==owner&&active.probe==plan.probe&&&active.stamp==stamp,"active root policy/owner/kind changed or ambiguous");
+  let proof=*blake3::hash(&serde_json::to_vec(&("CS/owned-root-enrollment/v1",scope,owner,&plan,&root))?).as_bytes();
+  ensure!(proof==active.root_enrollment_proof,"active root enrollment proof differs");
+  require_root_readback_in_state(conn,scope,owner,&root)?;
+  result.push((active,root));
+ }
+ ensure!(!result.is_empty(),"no actual policy-bound owned management activation");
+ Ok(result)
+}
+pub(crate) fn require_active_management_bindings(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<Vec<([u8;32],EnrolledManagementRoot,bool)>>{
+ Ok(active_root_bindings(conn,scope,owner,stamp)?.into_iter().map(|(b,r)|(b.probe,r,b.native_warning_confirmed)).collect())
+}
+pub(crate) fn require_active_management_binding(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<([u8;32],EnrolledManagementRoot,bool)>{
+ let mut roots=require_active_management_bindings(conn,scope,owner,stamp)?;
+ ensure!(roots.len()==1,"single active management route requested for combined policy");
+ Ok(roots.pop().unwrap())
+}
+impl RootEnrollmentOutcome{
+ /// Explicit second-root activation only. Actual owner must have loaded the
+ /// old native active route BEFORE enrolling the new root, then re-observed
+ /// both roots in the resulting policy stamp. Both stamps change atomically
+ /// with the policy CAS, never a separate update to existing active state.
+ #[cfg(windows)]
+ pub(crate) fn bind_additional_policy_in_tx(&self,tx:&rusqlite::Transaction<'_>,prior:&crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute,
+  old:&ActiveManagementPolicyStamp,new:ActiveManagementPolicyStamp,native_warning_confirmed:bool)->Result<()>{
+  new.validate()?;self.require_current(tx)?;
+  ensure!(old.control_generation.checked_add(1)==Some(new.control_generation)&&old.policy_revision==new.policy_revision&&old.split_revision==new.split_revision
+   &&prior.scope()==self.scope&&prior.owner()==self.owner&&prior.stamp()==old,"additional management resulting policy or prior owner mismatch");
+  let mut roots=active_root_bindings(tx,self.scope,self.owner,old)?;
+  ensure!(roots.len()==1,"additional management activation expects one prior root");
+  let(mut binding,root)=roots.pop().unwrap();
+  ensure!(&root==prior.root()&&binding.probe==prior.probe_proof()&&match (&root,&self.root){
+   (EnrolledManagementRoot::History(h),EnrolledManagementRoot::Trash(t))|(EnrolledManagementRoot::Trash(t),EnrolledManagementRoot::History(h))=>h.root_id==t.root_id&&h.history_folder_id!=t.trash_folder_id,
+   _=>false},"additional management root differs or duplicate");
+  let(old_raw,old_b3)=canonical(&binding)?;binding.stamp=new.clone();let(raw,b3)=canonical(&binding)?;
+  ensure!(tx.execute("UPDATE remote_owned_capability_probe_activation SET active=?6,active_b3=?7 WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND active=?4 AND active_b3=?5",
+   params![hex(self.scope),hex(self.owner),hex(binding.probe),old_raw,old_b3,raw,b3])?==1,"previous active management CAS refused");
+  self.bind_policy_raw(tx,new,native_warning_confirmed)?;
+  Ok(())
+ }
 }
 /// Inactive ordinary owner: a qualification-only synthetic probe is not a
 /// request to alter normal files. Owned-root enrollment/group/delay/history

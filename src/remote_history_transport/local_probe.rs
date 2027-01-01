@@ -19,7 +19,7 @@
  }
  pub(crate) struct DurableProbeOutcome{
   scope:[u8;32],purpose:ProbePurpose,proof:[u8;32],
-  history:QualifiedHistoryMove,permanent:QualifiedPermanentDelete,group:QualifiedHistoryGroup,
+  history:QualifiedHistoryMove,permanent:QualifiedPermanentDelete,group:QualifiedHistoryGroup,reactivation:cloudsync_base::remote_history::QualifiedHistoryReactivation,
  }
  impl DurableProbeOutcome{
   pub(crate) fn proof(&self)->[u8;32]{self.proof}
@@ -234,7 +234,10 @@ impl ProbeReceipt {
   let group=QualifiedHistoryGroup::measured(HistoryGroupObservation{scope,exact_member_id_version:exact_restore&&exact_archive,no_payload_copy:exact_archive&&exact_restore,
    native_recycle_no_clobber:occupied_move_refused&&exact_archive,native_restore_no_clobber:restore_collision_refused&&exact_restore,
    permanent_delete_exact:exact_purge&&stale_purge_refused,exact_readbacks_and_negative_guards:collision_preserved&&exact_listing&&stale_move_refused&&exact_cleanup})?;
-  Ok(DurableProbeOutcome{scope,purpose,proof,history,permanent,group})
+  let reactivation=cloudsync_base::remote_history::QualifiedHistoryReactivation::measured(cloudsync_base::remote_history::HistoryReactivationObservation{
+    scope,exact_recycled_member_version:exact_restore,native_no_copy:exact_archive&&exact_restore,target_no_clobber:occupied_move_refused&&restore_collision_refused,
+    exact_readback:exact_archive&&exact_restore&&exact_listing,negative_guard_verified:collision_preserved&&stale_move_refused&&exact_cleanup})?;
+   Ok(DurableProbeOutcome{scope,purpose,proof,history,permanent,group,reactivation})
  }
 }
  #[cfg(test)]
@@ -301,9 +304,11 @@ pub(crate) fn inspect_confirmable_root_enrollment(conn:&Connection,ready:&Direct
  /// select a strategy, guess native history or allow another root.
  pub(crate) struct VerifiedActiveManagementRoute{
   scope:[u8;32],owner:[u8;32],root:crate::remote_history_journal::EnrolledManagementRoot,
-  qualification:DurableProbeOutcome,native_warning_confirmed:bool,
+  qualification:DurableProbeOutcome,native_warning_confirmed:bool,stamp:crate::remote_history_journal::ActiveManagementPolicyStamp,
  }
  impl VerifiedActiveManagementRoute{
+  pub(crate) fn stamp(&self)->&crate::remote_history_journal::ActiveManagementPolicyStamp{&self.stamp}
+  pub(crate) fn probe_proof(&self)->[u8;32]{self.qualification.proof()}
   pub(crate) fn scope(&self)->[u8;32]{self.scope}
   pub(crate) fn owner(&self)->[u8;32]{self.owner}
   pub(crate) fn native_warning_confirmed(&self)->bool{self.native_warning_confirmed}
@@ -314,10 +319,19 @@ pub(crate) fn inspect_confirmable_root_enrollment(conn:&Connection,ready:&Direct
  pub(crate) fn load_active_management_route(
   conn:&Connection,ready:&DirectLocalProbeReadiness,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp,
  )->Result<VerifiedActiveManagementRoute>{
-  use crate::remote_history_journal::EnrolledManagementRoot;
+  let mut routes=load_active_management_routes(conn,ready,stamp)?;
+  ensure!(routes.len()==1,"single active route is not combined");
+  Ok(routes.pop().unwrap())
+ }
+ pub(crate) fn load_active_management_routes(conn:&Connection,ready:&DirectLocalProbeReadiness,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp)->Result<Vec<VerifiedActiveManagementRoute>>{
   ensure!(stamp.readiness==ready.binding_proof(),"active policy actual native readiness differs");
   let scope=ready.scope();let owner=ready.owner();
-  let(probe,root,native_warning_confirmed)=crate::remote_history_journal::require_active_management_binding(conn,scope,owner,stamp)?;
+  crate::remote_history_journal::require_active_management_bindings(conn,scope,owner,stamp)?.into_iter().map(|(probe,root,warn)|load_one_active_management_route(conn,ready,stamp,probe,root,warn)).collect()
+ }
+ fn load_one_active_management_route(conn:&Connection,ready:&DirectLocalProbeReadiness,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp,
+  probe:[u8;32],root:crate::remote_history_journal::EnrolledManagementRoot,native_warning_confirmed:bool)->Result<VerifiedActiveManagementRoute>{
+  use crate::remote_history_journal::EnrolledManagementRoot;
+  let scope=ready.scope();let owner=ready.owner();
   let purpose=match &root{
    EnrolledManagementRoot::History(actual)=>{ensure!(ready.roots.history.as_ref()==Some(actual),"active history marker/root differs");ProbePurpose::HistoryMoveAndArchive},
    EnrolledManagementRoot::Trash(actual)=>{ensure!(ready.roots.trash.as_ref()==Some(actual),"active trash marker/root differs");ProbePurpose::ManagedRecycle},
@@ -334,5 +348,17 @@ pub(crate) fn inspect_confirmable_root_enrollment(conn:&Connection,ready:&Direct
   let result:ProbeReceipt=serde_json::from_slice(&result)?;
   ensure!(result.root_id==root_id&&result.parent_id==parent_id&&result.directory_id==dir_id,"active original probe identities differ");
   let qualification=result.qualify(scope,purpose,probe)?;
-  Ok(VerifiedActiveManagementRoute{scope,owner,root,qualification,native_warning_confirmed})
+  Ok(VerifiedActiveManagementRoute{scope,owner,root,qualification,native_warning_confirmed,stamp:stamp.clone()})
  }
+
+// Both independent purpose-bound actual scope receipts are mandatory; do
+// not synthesize combined capability from advertised support or policy.
+pub(crate) fn qualify_active_reactivation<'a>(history:&'a VerifiedActiveManagementRoute,trash:&VerifiedActiveManagementRoute)->Result<&'a cloudsync_base::remote_history::QualifiedHistoryReactivation>{
+ use crate::remote_history_journal::EnrolledManagementRoot;
+ ensure!(history.scope==trash.scope&&history.owner==trash.owner&&history.stamp==trash.stamp&&matches!((&history.root,&trash.root),
+  (EnrolledManagementRoot::History(h),EnrolledManagementRoot::Trash(t)) if h.root_id==t.root_id&&h.history_folder_id!=t.trash_folder_id),"combined active management scope differs");
+ history.qualification.history()?;trash.qualification.managed_recycle()?;
+ history.qualification.reactivation.require_scope(history.scope)?;
+ trash.qualification.reactivation.require_scope(history.scope)?;
+ Ok(&history.qualification.reactivation)
+}
