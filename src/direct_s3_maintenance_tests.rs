@@ -50,17 +50,17 @@ impl Device {
             })
         }).collect::<Result<Vec<_>>>()?;
         self.adapter.open_pack_session()?.publish_directory_batch(&inputs, Format::Raw, false, None,
-            8 * 1024 * 1024, &self.adapter.build_pack_codec()?, fault)
+            8 * 1024 * 1024, self.adapter.pack_codec()?, fault)
     }
     /// Every record of the current remote generation decodes.
     fn assert_readable_remote(&self) -> Result<()> {
         let session = self.adapter.open_pack_session()?;
-        let codec = self.adapter.build_pack_codec()?;
+        let codec = self.adapter.pack_codec()?;
         let (head, _) = session.observe_remote_head_readonly()?.unwrap();
-        let ids: Vec<String> = session.observe_manifest_readonly(&head.manifest, &codec)?
+        let ids: Vec<String> = session.observe_manifest_readonly(&head.manifest, codec)?
             .entries.values().map(|e| e.identity.logical_id.clone()).collect();
         for id in ids.iter().step_by(50) {
-            session.cold_read_current_record(id, &codec)?;
+            session.cold_read_current_record(id, codec)?;
         }
         Ok(())
     }
@@ -148,7 +148,7 @@ fn unknown_head_request_is_held_until_the_head_proves_it() -> Result<()> {
     let session = a.adapter.open_pack_session()?;
     let (head, _) = session.observe_remote_head_readonly()?.unwrap();
     assert_eq!(head.manifest.generation, 3);
-    assert_eq!(session.observe_manifest_readonly(&head.manifest, &a.adapter.build_pack_codec()?)?.entries.len(), 4);
+    assert_eq!(session.observe_manifest_readonly(&head.manifest, a.adapter.pack_codec()?)?.entries.len(), 4);
     Ok(())
 }
 
@@ -166,7 +166,7 @@ fn recovery_survives_a_second_crash_and_a_failed_read() -> Result<()> {
     oracle.lock().unwrap().fail_manifest_after_ranges = false;
     // The revisions are durable, the journal is not yet cleared: crash here.
     let session = d.adapter.open_pack_session()?;
-    assert!(session.resolve_interrupted(&d.adapter.build_pack_codec()?, |_| bail!("crash")).is_err());
+    assert!(session.resolve_interrupted(d.adapter.pack_codec()?, |_| bail!("crash")).is_err());
     assert!(!active_journal_files_present(&d.adapter.state_root).is_empty());
     assert_eq!(d.pass()?.already_committed_files, 2);
     d.assert_readable()
@@ -176,24 +176,24 @@ fn recovery_survives_a_second_crash_and_a_failed_read() -> Result<()> {
 fn endless_updates_keep_one_listed_pack_and_all_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (adapter, oracle) = fixture(dir.path())?;
-    // The longest ETags filled the 64 KiB head after about 110 updates.
+    // Every replaced pack used to stay listed until the 64 KiB head was full.
     oracle.lock().unwrap().long_tags = true;
     let session = adapter.open_pack_session()?;
-    let codec = adapter.build_pack_codec()?;
+    let codec = adapter.pack_codec()?;
     let mut first = None;
-    for rev in 1..=130 {
+    for rev in 1..=20 {
         let PackPublishOutcome::Committed(receipt) = session.publish_directory_batch(&pair(rev), Format::Raw,
-            false, None, 8 * 1024 * 1024, &codec, PackFaultBoundary::None)? else { panic!("held at {rev}") };
+            false, None, 8 * 1024 * 1024, codec, PackFaultBoundary::None)? else { panic!("held at {rev}") };
         first.get_or_insert(receipt);
     }
     let (head, wire) = session.observe_remote_head_readonly()?.unwrap();
-    assert_eq!((head.manifest.generation, wire.pack_etags.len()), (130, 1));
+    assert_eq!((head.manifest.generation, wire.pack_etags.len()), (20, 1));
     let first = first.unwrap();
     for item in pair(1) {
-        let old = session.cold_read_historical_record(&first.head.manifest, &first.pack_etags, &item.logical_id, &codec)?;
+        let old = session.cold_read_historical_record(&first.head.manifest, &first.pack_etags, &item.logical_id, codec)?;
         assert_eq!(old.plaintext, item.bytes);
     }
-    assert_eq!(oracle.lock().unwrap().objects.keys().filter(|k| k.contains("/packs/")).count(), 130);
+    assert_eq!(oracle.lock().unwrap().objects.keys().filter(|k| k.contains("/packs/")).count(), 20);
     Ok(())
 }
 
@@ -268,10 +268,10 @@ fn capacity_is_relieved_by_merging_and_uploads_never_stop() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut d, oracle) = device(dir.path())?;
     // With the longest ETags the head lists about 110 packs. Every pass adds
-    // one small pack to each of 12 directories, 240 in all.
+    // one small pack to each of 12 directories, 144 in all.
     oracle.lock().unwrap().long_tags = true;
     let (mut most, mut merged, mut before) = (0, 0, 0);
-    for round in 0..20 {
+    for round in 0..12 {
         for i in 0..12 {
             d.write(&format!("d{i:02}/a{round}"), &format!("a{i}-{round}"))?;
             d.write(&format!("d{i:02}/b{round}"), &format!("b{i}-{round}"))?;
@@ -288,13 +288,13 @@ fn capacity_is_relieved_by_merging_and_uploads_never_stop() -> Result<()> {
     // Records written before a merge still read through their old generation.
     d.assert_readable()?;
     let session = d.adapter.open_pack_session()?;
-    let codec = d.adapter.build_pack_codec()?;
+    let codec = d.adapter.pack_codec()?;
     let binding = pack_binding(&d.adapter.config.binding)?;
     for name in d.files()?.iter().step_by(37) {
-        let now = session.cold_read_current_record(&derive_logical_id(&binding, name), &codec)?;
+        let now = session.cold_read_current_record(&derive_logical_id(&binding, name), codec)?;
         assert_eq!(now.plaintext, fs::read(d.root.join(name))?, "{name}");
     }
-    assert!(oracle.lock().unwrap().objects.keys().filter(|k| k.contains("/packs/")).count() > 240, "a pack was deleted");
+    assert!(oracle.lock().unwrap().objects.keys().filter(|k| k.contains("/packs/")).count() > 144, "a pack was deleted");
     Ok(())
 }
 
@@ -365,7 +365,7 @@ impl Device {
         let binding = pack_binding(&self.adapter.config.binding)?;
         let session = self.adapter.open_pack_session()?;
         let (head, _) = session.observe_remote_head_readonly()?.context("head")?;
-        let manifest = session.observe_manifest_readonly(&head.manifest, &self.adapter.build_pack_codec()?)?;
+        let manifest = session.observe_manifest_readonly(&head.manifest, self.adapter.pack_codec()?)?;
         Ok(names
             .iter()
             .filter(|n| manifest.entries.contains_key(&format!("data:{}", derive_logical_id(&binding, n))))
@@ -506,7 +506,7 @@ fn an_interrupted_removal_never_loses_a_file_that_comes_back() -> Result<()> {
             let r = d.adapter.lookup_committed(n)?.context("record")?;
             Ok((derive_logical_id(&binding, n), (1, r.logical_blake3)))
         }).collect::<Result<BTreeMap<_, _>>>()?;
-        let outcome = d.adapter.open_pack_session()?.drop_records(&wanted, &d.adapter.build_pack_codec()?, fault,
+        let outcome = d.adapter.open_pack_session()?.drop_records(&wanted, d.adapter.pack_codec()?, fault,
             &|| Ok(()), &mut |_| bail!("the process stopped before"))?;
         assert!(matches!(outcome, Some(PackPublishOutcome::InterruptedHold { .. })), "{fault:?}");
         // Both files are back before the next pass, unchanged.

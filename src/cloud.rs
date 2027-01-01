@@ -22,6 +22,9 @@ pub struct ResticInfo{
 pub fn restic_placeholder(_:&Path)->Result<Option<ResticInfo>>{Ok(None)}
 #[cfg(not(windows))]
 pub fn excluded_placeholder(_:&Path)->Result<bool>{Ok(false)}
+/// Only Windows keeps Files On-Demand state that has to be finished.
+#[cfg(not(windows))]
+pub(crate) fn finish_machine_terminal_if_plain(_:&Path)->Result<()>{Ok(())}
 #[cfg(windows)]
 #[path="cloud_windows.rs"]
 mod windows;
