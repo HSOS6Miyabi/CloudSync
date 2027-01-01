@@ -167,7 +167,9 @@ fn get_entry(c:&Connection,p:&str)->Result<Entry>{
 const HELD_FILES:&str="server_held_files";
 /// See `Workspace::begin_scan`.
 const LAST_SCAN:&str="last_scan";
-pub(crate) fn last_scan(c:&Connection)->Result<Option<u64>>{Ok(meta(c,LAST_SCAN)?.and_then(|v|v.parse().ok()))}
+pub(crate) fn last_scan(c:&Connection)->Result<Option<u64>>{
+    meta(c,LAST_SCAN)?.map(|v|v.parse::<u64>().context("invalid stored scan-time evidence")).transpose()
+}
 const SCAN_UNPROVEN:&str="scan_unproven";
 pub(crate) fn scan_unproven(c:&Connection)->Result<BTreeSet<String>>{
     Ok(meta(c,SCAN_UNPROVEN)?.map(|v|serde_json::from_str(&v)).transpose()?.unwrap_or_default())

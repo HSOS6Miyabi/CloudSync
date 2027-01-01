@@ -319,7 +319,8 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
     w.verify()?;
     // Only a scan of everything proves the entries it kept.
     let complete=paths.is_none();
-    let unproven=crate::index::scan_unproven(&db.db)?;
+    // Partial path scans are forced and do not consult or update global scan evidence.
+    let unproven=if complete{crate::index::scan_unproven(&db.db)?}else{BTreeSet::new()};
     if complete{w.set_unproven(unproven.clone());w.begin_scan(crate::index::last_scan(&db.db)?);}
     let t=db.db.unchecked_transaction()?;
     t.execute_batch("
@@ -725,6 +726,36 @@ pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entr
     if r.exists(){s.remote.insert(p.into(),r);}
     if l.exists(){s.observed.insert(p.into(),l.clone());}
     Ok((s,l))
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_complete_scan_evidence_is_held_but_forced_partial_is_bounded()->Result<()>{
+    use crate::{exclusions::Rules,index::scan_clock_tests::{write_to,SECOND}};
+    let initial=1_700_000_000*SECOND;let t=tempfile::tempdir()?;let root=t.path().join("root");std::fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&t.path().join("state"))?;
+    let mut db=Index::open(&w.state.join("index.db"),&w.root)?;
+    let rules=Rules::parse("")?;w.set_disk_time(initial);
+    write_to(&w,"selected.txt",b"one",initial);write_to(&w,"other.txt",b"old",initial);
+    observe_filtered_deferred(&w,&db,Scan::Full(false),&rules)?;
+    let corrupt="{bad json";
+    db.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('scan_unproven',?1)",[corrupt])?;
+    write_to(&w,"selected.txt",b"two",initial);write_to(&w,"other.txt",b"new",initial);
+    // Forced targeted path observation does not consume complete scan rows.
+    let paths=BTreeMap::from([("selected.txt".to_owned(),false)]);
+    assert!(observe_filtered_deferred(&w,&db,Scan::Paths(paths),&rules)?.is_empty());
+    assert_eq!(entry(&db.db,2,"selected.txt")?.hash,digest(b"two"));
+    assert_eq!(entry(&db.db,2,"other.txt")?.hash,digest(b"old"));
+    let before:String=db.db.query_row("SELECT value FROM meta WHERE key='scan_unproven'",[],|r|r.get(0))?;
+    assert_eq!(before,corrupt);
+    assert!(observe_filtered_deferred(&w,&db,Scan::Full(false),&rules).is_err());
+    assert_eq!(entry(&db.db,2,"other.txt")?.hash,digest(b"old"));
+    db.db.execute("UPDATE meta SET value='[]' WHERE key='scan_unproven'",[])?;
+    db.db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('last_scan','bad-clock')",[])?;
+    assert!(observe_filtered_deferred(&w,&db,Scan::Full(false),&rules).is_err());
+    assert!(db.observe_filesystem(&w,false).is_err());
+    assert_eq!(entry(&db.db,2,"other.txt")?.hash,digest(b"old"));
+    assert_eq!(std::fs::read(root.join("other.txt"))?,b"new");Ok(())
 }
 
 #[cfg(test)]

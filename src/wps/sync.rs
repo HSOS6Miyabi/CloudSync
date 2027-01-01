@@ -4250,9 +4250,10 @@ impl WpsSync {
         #[cfg(windows)]
         let scope:String=self.db.query_row("SELECT value FROM wps_meta WHERE key='binding'",[],|r|r.get(0))?;
         let stored=|key:&str|self.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[key],|r|r.get::<_,String>(0)).optional();
-        let unproven:BTreeSet<String>=stored("scan_unproven")?.and_then(|v|serde_json::from_str(&v).ok()).unwrap_or_default();
+        let unproven:BTreeSet<String>=stored("scan_unproven")?.map(|v|serde_json::from_str(&v).context("invalid stored WPS unproven scan evidence")).transpose()?.unwrap_or_default();
+        let last_scan=stored("last_scan")?.map(|v|v.parse::<u64>().context("invalid stored WPS scan-time evidence")).transpose()?;
         self.w.set_unproven(unproven.clone());
-        self.w.begin_scan(stored("last_scan")?.and_then(|v|v.parse().ok()));
+        self.w.begin_scan(last_scan);
         let deferred=self.w.scan_each_filtered_deferred(
             false,
             |name| Ok(old_lookup.get(name).cloned()),
