@@ -105,6 +105,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -115,6 +118,11 @@ jobs:
       - run: python tests/test_package_release.py -v
       - run: python tests/test_release_transport.py -v
       - run: python tests/test_release_plan.py -v
+      # [skip ci] also suppresses the push preflight of release.yml. This is its check of
+      # version and source. It cannot sign or publish anything.
+      - name: Check that main could be released
+        if: github.ref == 'refs/heads/main'
+        run: python scripts/release_plan.py --ref "$GITHUB_REF" --sha "$GITHUB_SHA"
   # The first verdict, and the only build of macOS and ARM64 on most pushes.
   compile-check:
     needs: tracked-sources

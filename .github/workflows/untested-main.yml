@@ -1,6 +1,8 @@
 name: Test skipped commits
-# A push marked [skip ci] starts no run. This starts one for the HEAD of main when
-# no run has tested it. ci_scope.py then covers every commit since the last tested one.
+# Commits on main carry [skip ci] and start nothing. This starts what they need:
+# a push-tier run, in which ci_scope.py covers every commit since the last tested one,
+# and the cache run when dependencies changed. Start it by hand after a group of
+# pushes; the schedule catches what was forgotten.
 on:
   schedule:
     - cron: '7,37 * * * *'
@@ -20,11 +22,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          runs() { gh api "repos/$GH_REPO/actions/workflows/$1/runs?branch=main&per_page=50" --jq "$2"; }
           head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
-          tested=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?head_sha=$head&per_page=100" \
-            --jq '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success" or .conclusion == "failure")] | length')
-          echo "$head: $tested runs"
-          if [ "$tested" = 0 ]; then
+          count=$(runs ci.yml "[.workflow_runs[] | select(.head_sha == \"$head\") | select(.status != \"completed\" or .conclusion == \"success\" or .conclusion == \"failure\")] | length")
+          if [ "$count" != 0 ]; then echo "$head is tested or being tested"; exit 0; fi
+
+          # The same files as the push trigger of warm-cache.yml.
+          inputs='^(Cargo\.lock|(.*/)?Cargo\.toml|\.cargo/.*|sdk/vendor/.*|scripts/prewarm-deps\.mjs|\.github/actions/.*|\.github/workflows/warm-cache\.yml|windows/winapp\.yaml)$'
+          warmed=$(runs warm-cache.yml '[.workflow_runs[] | select(.status != "completed" or .conclusion == "success")][0].head_sha // ""')
+          files=$([ -z "$warmed" ] || gh api "repos/$GH_REPO/compare/$warmed...$head" --jq '.files[].filename')
+          # GitHub lists at most 300 files, so a longer list proves nothing.
+          if [ -z "$warmed" ] || [ "$(wc -l <<< "$files")" -ge 300 ] || grep -qE "$inputs" <<< "$files"; then
             gh workflow run warm-cache.yml --ref main
-            gh workflow run ci.yml --ref main -f tier=push
           fi
+
+          # Only a person replaces a run that is still going.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            active=$(runs ci.yml '[.workflow_runs[] | select(.status != "completed" and .event != "schedule")] | length')
+            if [ "$active" != 0 ]; then echo 'another run is active; the next check looks again'; exit 0; fi
+          fi
+          gh workflow run ci.yml --ref main -f tier=push

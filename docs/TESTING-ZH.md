@@ -72,6 +72,18 @@ ctest --test-dir windows/build -C Release -L pure --no-tests=error --output-on-f
 推送和拉取请求运行推送档，每晚、手动和签名发布运行完整档。`scripts/ci_scope.py` 按改动路径增减任务，只改文档时不编译。两档的内容、缓存和实现约束见[构建与验证](build-verification.md#ci-结构与单独运行的用例)。
 
 - 先看 `compile-check`，它最早给出结论。每个 `core` 任务的摘要列出最慢的 20 个用例。
-- 提交说明中任何位置出现跳过 CI 的标记都会让 GitHub 不启动运行。`untested-main.yml` 每 30 分钟检查一次 main，为没有测过的提交补跑推送档。
-- 同一分支的新推送会取消旧运行，连续推送时只有最后一次有完整结果。
 - 改动了平台专有代码但推送档没有选中该平台时，手动运行 `ci.yml` 可得到完整档。
+
+### 为带 `[skip ci]` 的提交启动运行
+
+按[多人协作与增量提交](MAINTAINER-DETAILED-RULES-ZH.md#多人协作与增量提交)，提交消息一律包含 `[skip ci]`，GitHub 因此不启动任何运行。推送一组提交后手动启动一次；数据安全修复推送后立即启动：
+
+```bash
+gh workflow run untested-main.yml --ref main
+```
+
+- 它启动推送档，范围从上一个测过的提交算起，所以跳过的提交不会漏测。main 已测过或正在测时立即结束。
+- 依赖文件有改动时，它同时启动 `warm-cache.yml`。
+- 手动启动会取代仍在运行的推送档，所以先确认没有人在等那次结果。
+- 每 30 分钟的定时检查只补漏，不取代正在进行的运行。
+- `release.yml` 在推送时的预检也会被跳过，CI 改为只读检查版本和来源。提升版本号不会自动发布，签名发布须由维护者手动启动或推送版本标签。
