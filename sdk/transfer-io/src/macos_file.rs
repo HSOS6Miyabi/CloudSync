@@ -142,23 +142,33 @@ impl Port {
         if data.is_empty() {
             return Ok((data, 0));
         }
-        let (reply, received) = oneshot::channel();
-        Request {
-            channel: self.channel.clone(),
-            offset: at as i64 - self.cursor,
-            write,
-            data,
-            filled: 0,
-            reply,
+        let mut data = data;
+        let mut ended = false;
+        loop {
+            let (reply, received) = oneshot::channel();
+            Request {
+                channel: self.channel.clone(),
+                offset: at as i64 - self.cursor,
+                write,
+                data,
+                filled: 0,
+                reply,
+            }
+            .submit(self.disk);
+            let (back, done) = received
+                .await
+                .map_err(|_| io::Error::other("file completion lost"))??;
+            if write || done != 0 || at >= self.file.metadata()?.len() {
+                return Ok((back, done));
+            }
+            // The file may have grown after the read. It has data here now, so
+            // only a second empty read is a failure.
+            if ended {
+                return Err(io::Error::other("the system ended a read before the end of the file"));
+            }
+            ended = true;
+            data = back;
         }
-        .submit(self.disk);
-        let (data, done) = received
-            .await
-            .map_err(|_| io::Error::other("file completion lost"))??;
-        if !write && done == 0 && at < self.file.metadata()?.len() {
-            return Err(io::Error::other("the system ended a read before the end of the file"));
-        }
-        Ok((data, done))
     }
 }
 

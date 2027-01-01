@@ -521,6 +521,27 @@ mod contract_tests {
         std::fs::remove_file(path)
     }
 
+    /// A read at the end that finds nothing is no error, even if the file grows
+    /// right after it. Later reads return what was appended.
+    #[test]
+    fn reading_at_the_end_of_a_growing_file_never_fails() -> io::Result<()> {
+        const SIZE: usize = 3_000;
+        let (path, file) = scratch("growing")?;
+        let mut append = std::fs::OpenOptions::new().append(true).open(&path)?;
+        let writer = std::thread::spawn(move || {
+            (0..SIZE).try_for_each(|i| append.write_all(&[i as u8]))
+        });
+        let reader = Reader::new(&file, 0)?;
+        let mut found = Vec::new();
+        while found.len() < SIZE {
+            found.extend(super::super::wait(reader.read_at(found.len() as u64, 64))?);
+        }
+        writer.join().unwrap()?;
+        assert!(found.iter().enumerate().all(|(i, byte)| *byte == i as u8));
+        drop((reader, file));
+        std::fs::remove_file(path)
+    }
+
     #[test]
     fn many_overlapping_requests_keep_their_own_bytes() -> io::Result<()> {
         const PART: usize = 64 * 1024 + 7;
