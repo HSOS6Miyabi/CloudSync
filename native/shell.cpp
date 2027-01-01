@@ -2798,7 +2798,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
         }catch(...){by_id_hr=shell_exception_code();}
 
         bool by_folder_found=false;int32_t by_folder_hr=S_OK;
-        std::wstring by_folder_id,by_folder_path;
+        std::wstring by_folder_id,by_folder_path,by_folder_icon;
         std::vector<int32_t> by_folder_props;
         try{
             auto folder=StorageFolder::GetFolderFromPathAsync(shell_path(root)).get();
@@ -2807,6 +2807,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
                 by_folder_found=true;
                 by_folder_id=info.Id().c_str();
                 if(info.Path())by_folder_path=info.Path().Path().c_str();
+                by_folder_icon=info.IconResource().c_str();
                 for(auto const& d:info.StorageProviderItemPropertyDefinitions())by_folder_props.push_back(d.Id());
             }else{by_folder_hr=HRESULT_FROM_WIN32(ERROR_NOT_FOUND);}
         }catch(...){by_folder_hr=shell_exception_code();}
@@ -2878,6 +2879,7 @@ extern "C" int32_t cs_shell_query_sync_root(const wchar_t* root,uint8_t* out,uin
         json+="\"by_folder_hr\":"+std::to_string(static_cast<uint32_t>(by_folder_hr))+",";
         json+="\"by_folder_id\":"+json_string(by_folder_id)+",";
         json+="\"by_folder_path\":"+json_string(by_folder_path)+",";
+        json+="\"by_folder_icon_resource\":"+json_string(by_folder_icon)+",";
         json+="\"by_folder_property_ids\":"+format_int_list(by_folder_props)+",";
         json+="\"shell_fqid\":"+json_string(root_fqid)+",";
         json+="\"shell_provider_state\":"+(root_has_st?std::to_string(root_st):std::string("null"))+",";

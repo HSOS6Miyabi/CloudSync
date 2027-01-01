@@ -1147,3 +1147,117 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
     let _ = stop_tx.send(());
     temp.disable_cleanup(false);
 }
+
+// Actual WinRT ById and ByFolder registration through the product-native hook.
+// Both child processes are this exact fixture executable, copied only into a
+// private synthetic test directory with real old/new Desktop sibling assets.
+// Changing the companion module must affect a new root, not migrate a valid
+// existing root or write ordinary sync-root desktop.ini/hidden attributes.
+#[test]
+fn explorer_sync_root_blue_resource_is_owned_registration_only() {
+    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1")
+        ||std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1")
+        ||std::env::var("CLOUDSYNC_SYNC_ROOT_ICON_TEST").as_deref()!=Ok("1") {return;}
+    use std::{path::Path,os::windows::{ffi::OsStrExt,fs::MetadataExt},process::Command};
+    // Raw additive diagnostic member keeps the public exhaustively constructed
+    // Rust SyncRootQueryReport type unchanged.
+    unsafe extern "C" {
+        fn cs_shell_query_sync_root(root:*const u16,out:*mut u8,cap:u32,written:*mut u32)->i32;
+    }
+    fn query(root:&Path)->serde_json::Value{
+        let wide:Vec<u16>=root.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf=vec![0u8;65536];let mut written=0;
+        let hr=unsafe{cs_shell_query_sync_root(wide.as_ptr(),buf.as_mut_ptr(),buf.len() as u32,&mut written)};
+        assert_eq!(hr,0,"native dual registration query HRESULT={hr:#x}");
+        assert!(written as usize<=buf.len());buf.truncate(written as usize);
+        serde_json::from_slice(&buf).unwrap()
+    }
+    fn ordinary(root:&Path){
+        let attrs=fs::symlink_metadata(root).unwrap().file_attributes();
+        assert_eq!(attrs&6,0,"ordinary sync root must not be hidden/system");
+        assert_eq!(fs::symlink_metadata(root.join("desktop.ini")).unwrap_err().kind(),std::io::ErrorKind::NotFound);
+    }
+    fn verify_extracted_icon(module:&Path,id:&str){
+        #[link(name="shell32")]
+        unsafe extern "system" {fn ExtractIconExW(file:*const u16,index:i32,large:*mut isize,small:*mut isize,count:u32)->u32;}
+        #[link(name="user32")]
+        unsafe extern "system" {fn DestroyIcon(icon:isize)->i32;}
+        let wide:Vec<u16>=module.as_os_str().encode_wide().chain(Some(0)).collect();
+        let (mut large,mut small)=(0,0);
+        let count=unsafe{ExtractIconExW(wide.as_ptr(),id.parse().unwrap(),&mut large,&mut small,1)};
+        let valid=count!=0&&count!=u32::MAX&&large!=0&&small!=0;
+        unsafe{if large!=0{DestroyIcon(large);}if small!=0{DestroyIcon(small);}}
+        assert!(valid,"the registered icon must really decode in both Shell sizes");
+    }
+    fn expect(root:&Path,module:&Path,id:&str)->serde_json::Value{
+        let q=query(root);
+        for field in ["registry_present","cf_owned","by_id_found","by_folder_found","icon_resource_valid"]{assert_eq!(q[field],true,"missing owned registration {field}");}
+        assert_eq!(q["by_id_id"],q["expected_id"]);assert_eq!(q["by_folder_id"],q["expected_id"]);
+        assert_eq!(q["by_id_property_ids"],q["by_folder_property_ids"]);
+        assert_eq!(PathBuf::from(q["by_id_path"].as_str().unwrap()).canonicalize().unwrap(),root.canonicalize().unwrap());
+        assert_eq!(PathBuf::from(q["by_folder_path"].as_str().unwrap()).canonicalize().unwrap(),root.canonicalize().unwrap());
+        for field in ["by_id_icon_resource","by_folder_icon_resource"]{
+            let (actual,resource)=q[field].as_str().unwrap().rsplit_once(',').unwrap();
+            assert_eq!(PathBuf::from(actual).canonicalize().unwrap(),module.canonicalize().unwrap(),"{field}");
+            assert_eq!(resource,id,"{field}");
+        }
+        verify_extracted_icon(module,id);ordinary(root);q
+    }
+    let executable=std::env::current_exe().unwrap().canonicalize().unwrap();
+    if let Ok(mode)=std::env::var("CLOUDSYNC_ROOT_ICON_CHILD"){
+        let bin=executable.parent().unwrap();let base=bin.parent().unwrap();
+        let token=std::env::var("CLOUDSYNC_ROOT_ICON_CHILD_TOKEN").expect("parent fixture token");
+        assert!(base.file_name().unwrap().to_string_lossy().starts_with("shell-root-icon-"));
+        assert_eq!(fs::read_to_string(base.join("parent-fixture-token")).unwrap(),token);
+        let old=base.join("legacy-root");let new=base.join("fresh-root");
+        let legacy_module=base.join("old-bin").join("CloudSyncDesktop.exe");
+        let fresh_module=base.join("new-bin").join("CloudSyncDesktop.exe");
+        let start=|root:&Path|cloud::Provider::start(root,"http://127.0.0.1:9".into(),"shell-root-icon-test-token".into()).unwrap();
+        if mode=="legacy"{
+            assert_eq!(bin.file_name().unwrap(),"old-bin");ordinary(&old);
+            let mut provider=start(&old);expect(&old,&legacy_module,"0");
+            provider.disconnect().unwrap();drop(provider);expect(&old,&legacy_module,"0");
+            eprintln!("actual legacy ById/ByFolder icon remains old module,0");
+        }else if mode=="fresh"{
+            assert_eq!(bin.file_name().unwrap(),"new-bin");ordinary(&new);
+            let before=expect(&old,&legacy_module,"0");
+            let mut old_provider=start(&old);
+            let after=expect(&old,&legacy_module,"0");
+            for f in ["expected_id","by_id_version","by_id_property_ids","by_folder_property_ids"]{assert_eq!(before[f],after[f],"legacy registration changed {f}");}
+            old_provider.disconnect().unwrap();drop(old_provider);expect(&old,&legacy_module,"0");
+            let mut new_provider=start(&new);expect(&new,&fresh_module,"-248");
+            new_provider.disconnect().unwrap();drop(new_provider);expect(&new,&fresh_module,"-248");
+            eprintln!("actual new ById/ByFolder resource -248; legacy not migrated; ordinary roots H/S clear and desktop.ini absent");
+        }else{panic!("unexpected fixture phase");}
+        return;
+    }
+    let old_module=PathBuf::from(std::env::var_os("CLOUDSYNC_ROOT_ICON_LEGACY_EXE").expect("actual older Desktop PE required")).canonicalize().unwrap();
+    let fresh_module=PathBuf::from(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").expect("actual new Desktop PE required")).canonicalize().unwrap();
+    assert!(old_module.is_file()&&fresh_module.is_file()&&old_module!=fresh_module);
+    let mut temp=cloud::sync_root_tempdir("shell-root-icon-").unwrap();temp.disable_cleanup(true);
+    let base=temp.path().canonicalize().unwrap();
+    let old=base.join("legacy-root");let new=base.join("fresh-root");
+    fs::create_dir(&old).unwrap();fs::create_dir(&new).unwrap();
+    // Even on a child assertion failure, only these two fixture roots may be
+    // unregistered; retain the test directory if cleanup is not proven.
+    struct Cleanup {roots:[PathBuf;2]}
+    impl Drop for Cleanup {fn drop(&mut self){for root in &self.roots{if cloud::owned_root(root).unwrap_or(false){let _=cloud::unregister(root);}}}}
+    let _cleanup=Cleanup{roots:[old.clone(),new.clone()]};
+    let token=uuid::Uuid::new_v4().to_string();fs::write(base.join("parent-fixture-token"),&token).unwrap();
+    for (bin,phase,module) in [("old-bin","legacy",old_module),("new-bin","fresh",fresh_module)]{
+        let bin=base.join(bin);fs::create_dir(&bin).unwrap();
+        let child=bin.join("shell-icon-probe.exe");
+        // Test executables/modules only, never any synchronized data.
+        fs::copy(&executable,&child).unwrap();fs::copy(&module,bin.join("CloudSyncDesktop.exe")).unwrap();
+        let status=Command::new(&child).args(["explorer_sync_root_blue_resource_is_owned_registration_only","--exact","--nocapture","--test-threads=1"])
+            .env("CLOUDSYNC_ROOT_ICON_CHILD",phase).env("CLOUDSYNC_ROOT_ICON_CHILD_TOKEN",&token).status().unwrap();
+        assert!(status.success(),"actual {phase} child exited {status}");
+    }
+    for root in [&old,&new]{
+        cloud::unregister(root).unwrap();
+        let q=query(root);assert_eq!(q["registry_present"],false);assert_eq!(q["cf_definitely_absent"],true);
+        assert_eq!(q["by_id_found"],false);assert_eq!(q["by_folder_found"],false);
+        cloud::ensure_plain_tree(root).unwrap();ordinary(root);
+    }
+    temp.disable_cleanup(false);
+}
