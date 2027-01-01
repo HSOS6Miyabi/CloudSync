@@ -2,6 +2,7 @@
 #include "incompressible_extensions.h"
 #include "processor_history_ui.h"
 #include "owner_qualification_ui.h"
+#include "owner_management_policy_ui.h"
 // Bilingual WinUI 3 Fluent Transparent Preprocessor Policy Page & Editor
 // shared by:
 //   1. Top-level Settings tab ("Preprocessors" / "前处理器") via build_embedded_page(...)

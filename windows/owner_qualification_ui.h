@@ -70,9 +70,19 @@ inline J request(Binding const& scope,Purpose const& p,std::wstring const& token
     if(!token.empty()){put(L"qualification_preview_token",token);j.Insert(L"confirm_synthetic_probe",V::CreateBooleanValue(true));}
     return j;
 }
+struct Receipt{
+    Binding scope;Purpose purpose;std::wstring proof;uint64_t receivedMs=0;
+    bool matches(Binding const& current,Purpose const& proposed,uint64_t now)const{
+        return valid_scope(current)&&scope==current&&valid(proposed)&&purpose.kind==proposed.kind&&
+            purpose.maxVersions==proposed.maxVersions&&purpose.retentionDays==proposed.retentionDays&&
+            purpose.retentionBytes==proposed.retentionBytes&&recycle_settings_ui::token_valid(proof)&&
+            receivedMs>0&&now>=receivedMs&&now-receivedMs<600000;
+    }
+};
 enum Result:int32_t{Held=0,Cancelled=1,Qualified=2,Unknown=3,Stale=4};
 inline winrt::Windows::Foundation::IAsyncOperation<int32_t> verify(
-    Binding scope,Purpose purpose,FrameworkElement owner,std::function<bool()> stillCurrent){
+    Binding scope,Purpose purpose,FrameworkElement owner,std::function<bool()> stillCurrent,std::shared_ptr<Receipt> receipt={}){
+    if(receipt)*receipt={};
     if(!valid_scope(scope)||!valid(purpose)||!owner||!stillCurrent||!stillCurrent())co_return Held;
     winrt::apartment_context uiThread;
     auto invoke=[](J const& j){
@@ -108,17 +118,19 @@ inline winrt::Windows::Foundation::IAsyncOperation<int32_t> verify(
     if(!stillCurrent())co_return Stale;
     if(!confirmed)co_return Cancelled;
     if(GetTickCount64()-started>=120000)co_return Held;
-    bool qualified=false;
+    bool qualified=false;std::wstring measuredProof;
     co_await winrt::resume_background();
     try{
         // The actual owner matches and consumes the nonce with its own fresh
         // readiness seal. IPC reply is correlated to this exact confirm call.
         auto reply=invoke(request(scope,purpose,token));
-        qualified=same_purpose(reply,purpose)&&same_revision(reply,scope)&&recycle_settings_ui::token_valid(std::wstring(reply.GetNamedString(L"probe_proof")))&&
+        measuredProof=std::wstring(reply.GetNamedString(L"probe_proof"));
+        qualified=same_purpose(reply,purpose)&&same_revision(reply,scope)&&recycle_settings_ui::token_valid(measuredProof)&&
             reply.GetNamedBoolean(L"synthetic_probe_qualified")&&!reply.GetNamedBoolean(L"changes_policy")&&!reply.GetNamedBoolean(L"native_provider_qualified");
     }catch(...){}
     co_await uiThread;
     if(!stillCurrent())co_return Stale;
+    if(qualified&&receipt)*receipt={scope,purpose,std::move(measuredProof),GetTickCount64()};
     co_return qualified?Qualified:Unknown;
 }
 }

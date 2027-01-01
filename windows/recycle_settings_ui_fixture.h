@@ -45,6 +45,25 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                     auto purpose=preview.GetNamedObject(L"qualification_purpose");
                     require(purpose.GetNamedString(L"purpose")==L"history_move_and_archive"&&purpose.GetNamedNumber(L"max_versions")==10);
                     proposed.maxVersions=0;require(!owner_qualification_ui::valid(proposed));
+                    {
+                        // No live owner call: management-policy is a separate
+                        // synthetic wire contract, never inferred from probe.
+                        namespace M=owner_management_policy_ui;
+                        M::Change change{Q::History,true,10,recycle_settings_ui::Strategy::ProviderDefault,{},{}};
+                        owner_qualification_ui::Receipt receipt{binding,{Q::History,10,{},{}},std::wstring(64,L'a'),100};
+                        require(M::proof_matches(change,binding,receipt,200));
+                        require(!M::proof_matches(change,binding,receipt,600100));
+                        auto changed=binding;changed.revision.control++;require(!M::proof_matches(change,changed,receipt,200));
+                        auto request=M::request(binding,change,receipt,200);
+                        require(request.GetNamedString(L"action")==L"management-policy-preview"&&!request.HasKey(L"confirm_management_policy_change"));
+                        auto reply=J::Parse(LR"({"change":{"kind":"history","enabled":true,"max_versions":10},"probe_proof":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","preview_token":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","confirmation_required":true,"native_warning_required":true,"changes_policy":true,"deletes_payload":false,"expected_control_generation":1,"expected_revision":2,"expected_split_revision":3,"expires_seconds":120})");
+                        auto preview=M::parse_preview(reply,binding,change,receipt,200);require(preview&&preview->nativeWarning);
+                        bool rejected=false;try{(void)M::request(binding,change,receipt,200,preview,true,false);}catch(...){rejected=true;}require(rejected);
+                        auto confirm=M::request(binding,change,receipt,200,preview,true,true);
+                        require(confirm.GetNamedBoolean(L"confirm_management_policy_change")&&confirm.GetNamedBoolean(L"confirm_management_native_warning"));
+                        reply.Insert(L"deletes_payload",owner_qualification_ui::V::CreateBooleanValue(true));require(!M::parse_preview(reply,binding,change,receipt,200));
+                        change.enabled=false;require(!M::proof_matches(change,binding,receipt,200)&&M::proof_matches(change,binding,{},200));
+                    }
                 }
                 // Synthetic scoped state mocked only at the presentation
                 // boundary, not a real provider or actual owner capability.
