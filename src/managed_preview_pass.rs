@@ -954,6 +954,52 @@ mod tests {
         Ok(())
     }
 
+    /// Removal relies on this: a publisher can never store a pack under the name
+    /// of one that is waiting for removal.
+    #[test]
+    fn a_pack_name_never_returns() -> Result<()> {
+        let f = Fixture::new()?;
+        for i in 0..3u8 {
+            f.put(&format!("Projects/A/{i}.png"), i)?;
+        }
+        f.pass()?;
+        let head = f.head()?;
+        let first = f.stored()?;
+
+        // Merging copies the sealed records, so only the footer can differ.
+        let repo = LocalManagedRepository::open(
+            &f.repo,
+            f.public.binding.clone(),
+            &f.public.repo_id,
+            &f.session.authority,
+        )?;
+        let stage = stage_dir(&f.session.state)?;
+        let builder = PackBuilder::new(stage.path().to_owned(), immutable_pack::DEFAULT_PREVIEW_SOFT)?;
+        let build = || -> Result<(String, Vec<String>)> {
+            let records = head
+                .entries
+                .values()
+                .map(|e| immutable_pack::copy_live_record(&repo, &head, &e.identity.logical_id, Domain::Preview))
+                .collect::<Result<Vec<_>>>()?;
+            let (packs, entries) =
+                builder.build(Domain::Preview, &records, GroupMode::Directory, &f.session.keys.manifest)?;
+            ensure!(packs.len() == 1, "fixture pack count");
+            Ok((packs[0].info().id.clone(), entries.into_iter().map(|e| e.stored_digest).collect()))
+        };
+        let (one, two) = (build()?, build()?);
+        assert_eq!(one.1, two.1);
+        assert_ne!(one.0, two.0);
+        assert!(!first.contains(&one.0) && !first.contains(&two.0));
+
+        // Interrupted after storing the pack and before publishing the head.
+        fs::remove_file(f.repo.join("pack-generations").join(format!("generation-{:020}", 1)))?;
+        assert_eq!(f.pass()?, (3, 0, 0));
+        let retried = f.head()?;
+        assert!(!retried.packs.is_empty() && retried.packs.keys().all(|id| !first.contains(id)));
+        assert!(first.is_subset(&f.stored()?));
+        Ok(())
+    }
+
     #[test]
     fn moving_the_clock_never_shortens_the_wait_to_one_jump() -> Result<()> {
         let (f, old) = Fixture::replaced()?;

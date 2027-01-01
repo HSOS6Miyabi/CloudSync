@@ -1,6 +1,8 @@
 //! Removes preview packs that no device can still need. Everything unknown
 //! keeps the pack: an unreadable generation, a clock that moved, a changed file.
 //! Only Preview packs of the local managed repository are ever considered.
+//! A publisher cannot adopt a pack that is being removed: the name is the digest
+//! of the pack, whose footer is sealed with a new random nonce in every build.
 use super::*;
 use crate::immutable_pack::PackInfo;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
