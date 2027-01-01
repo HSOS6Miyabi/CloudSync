@@ -6940,6 +6940,17 @@ fn owned_loopback_block_part_ticket_failure_allows_retry_and_small_sibling() {
 }
 
 #[cfg(feature="owned-wps-loopback-fixture")]
+fn assert_unknown_metadata_only(state:&Path,logical:&[u8]) {
+    let db=rusqlite::Connection::open_with_flags(state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (id,hash):(String,String)=db.query_row(
+        "SELECT id,hash FROM wps_upload_revision WHERE confirmed_id IS NULL AND confirmed_ver IS NULL",
+        [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(blake3::hash(logical).to_hex().as_str(),hash);
+    assert!(!state.join("wps-upload-history-v1").join(format!("{id}.revision")).exists(),
+        "unknown commit preserves metadata, not a new user payload copy");
+}
+
+#[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
 fn owned_loopback_block_commit_response_loss_verifies_without_replay() {
     let h = Harness::empty();
@@ -6956,16 +6967,20 @@ fn owned_loopback_block_commit_response_loss_verifies_without_replay() {
     assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 1);
 
     drop(sync);
-    let mut restarted = owned_block_sync(&h);
-    if cfg!(windows) {
-        sync_ok(&h, &mut restarted);
-        assert!(baseline_rows(&h.state).contains_key("Root/lost-response-large.exe"));
-    } else {
-        // Without a held byte readback the unknown commit stays pending.
+    let before = owned_fixture_block_receipt(&h.state,"lost-response-large.exe");
+    assert_eq!(before.0,"active");
+    assert_eq!(before.2,wps365_sdk::client::BlockPublication::CommitAttempted);
+    // Matching bytes in the current namespace do not identify the original
+    // operation/version whose positive response was lost. Never infer it.
+    for _ in 0..2 {
+        let mut restarted = owned_block_sync(&h);
         let error = restarted.sync(false).expect_err("unconfirmed upload must remain pending");
         assert!(format!("{error:#}").contains("reconciliation-required"), "{error:#}");
+        drop(restarted);
         assert!(!baseline_rows(&h.state).contains_key("Root/lost-response-large.exe"));
         assert_eq!(h.read_local("Root/lost-response-large.exe"), large);
+        assert_eq!(owned_fixture_block_receipt(&h.state,"lost-response-large.exe"),before);
+        assert_unknown_metadata_only(&h.state,&large);
     }
     assert_eq!(h.server.commits().len(), 1, "recovery must settle or hold the receipt without replaying commit");
     assert_eq!(h.server.requests().iter().filter(|r| r.method == "POST" && r.path == "/api/v5/files/file").count(), 1);
@@ -7010,7 +7025,7 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
         let first_path = first.iter().filter(|event| event["path"].as_str().is_some_and(|value| value.replace('\\', "/") == PATH)).collect::<Vec<_>>();
         assert!(first_path.iter().any(|event| event["phase"] == "start"), "missing initial upload progress: {first_path:?}");
         assert!(first_path.iter().any(|event| event["phase"] == "error"),
-            "lost commit response must end as an error until Verify settles it: {first_path:?}");
+            "lost commit response must end as an error; Verify cannot invent the original receipt: {first_path:?}");
         assert!(!first_path.iter().any(|event| event["phase"] == "complete"),
             "the unconfirmed first attempt must not publish complete: {first_path:?}");
         assert!(verify.is_empty(), "upload confirmation Verify must not report a new transfer: {verify:?}\n{stdout}");
@@ -7030,11 +7045,15 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
     println!("BEGIN_APPLIED_COMMIT_FIRST");
     let mut interrupted = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open owned reported WPS fixture");
-    assert!(interrupted.sync(false).is_err(), "applied commit with lost response must remain pending until verified");
+    assert!(interrupted.sync(false).is_err(), "applied commit with lost response must remain pending without an original receipt");
     println!("END_APPLIED_COMMIT_FIRST");
     drop(interrupted);
     assert_eq!(h.server.child(ROOT_ID, "verify-committed-large.exe").unwrap().content, large);
     assert_eq!(h.server.commits().iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1);
+    let before=owned_fixture_block_receipt(&h.state,"verify-committed-large.exe");
+    assert_eq!(before.0,"active");
+    assert_eq!(before.2,wps365_sdk::client::BlockPublication::CommitAttempted);
+    assert_unknown_metadata_only(&h.state,&large);
     let mut watcher = WpsSync::open_owned_sync_fixture(&h.temp, &h.server.fixture_listener, OwnedSyncFixture::Reported)
         .expect("open reported watcher for applied-commit Verify");
     let state = h.server.state.clone();
@@ -7042,8 +7061,8 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
     let mut verify_id = None;
     let mut saw_offer = false;
     let mut clicked = false;
-    let auto_verified = Arc::new(AtomicBool::new(false));
-    let auto_verified_event = auto_verified.clone();
+    let remained_held = Arc::new(AtomicBool::new(false));
+    let remained_held_event = remained_held.clone();
     let verify_clicked = Arc::new(AtomicBool::new(false));
     let verify_clicked_event = verify_clicked.clone();
     println!("BEGIN_APPLIED_COMMIT_VERIFY");
@@ -7075,6 +7094,10 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
                 verify_clicked_event.store(true, Ordering::SeqCst);
             }
             EventKind::SyncLifecycle if value["event"] == "sync_ok" => {
+                panic!("unknown original commit must not be reported settled: {value}");
+            }
+            EventKind::SyncError if clicked => {
+                assert!(matches!(value["category"].as_str(), Some("upload-commit-pending" | "upload-metadata-mismatch" | "reconciliation-required")), "{value}");
                 let state = state_lock(&state);
                 assert_eq!(state.commits.iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1,
                     "Verify must not replay the already applied business commit");
@@ -7084,7 +7107,7 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
                 assert_eq!(state.create_update_bodies.len(), 0, "Verify must not send a direct upload ticket");
                 assert_eq!(state.nodes.values().find(|node| node.name == "verify-committed-large.exe").unwrap().content, expected);
                 assert!(state.delete_requests.is_empty(), "Verify must not choose a missing-item deletion");
-                auto_verified_event.store(!clicked, Ordering::SeqCst);
+                remained_held_event.store(true, Ordering::SeqCst);
                 return true;
             }
             _ => {}
@@ -7093,11 +7116,14 @@ fn owned_loopback_verify_of_applied_commit_response_loss_does_not_reupload_or_em
     });
     println!("END_APPLIED_COMMIT_VERIFY");
 
-    assert!(verify_clicked.load(Ordering::SeqCst) || auto_verified.load(Ordering::SeqCst),
-        "pending upload must settle through an explicit Verify signal or automatic receipt reconciliation");
+    assert!(verify_clicked.load(Ordering::SeqCst) && remained_held.load(Ordering::SeqCst),
+        "explicit Verify must retain the unknown commit rather than replay or settle it");
     assert_eq!(h.server.child(ROOT_ID, "verify-committed-large.exe").unwrap().content, large);
     assert_eq!(h.server.commits().iter().filter(|commit| commit.name == "verify-committed-large.exe").count(), 1);
-    assert!(baseline_rows(&h.state).contains_key(PATH), "Verify must settle the existing remote bytes into baseline");
+    assert!(!baseline_rows(&h.state).contains_key(PATH), "Verify cannot establish the missing original receipt");
+    assert_eq!(h.read_local(PATH),large);
+    assert_eq!(owned_fixture_block_receipt(&h.state,"verify-committed-large.exe"),before);
+    assert_unknown_metadata_only(&h.state,&large);
     assert!(h.server.protocol_errors().is_empty());
 }
 

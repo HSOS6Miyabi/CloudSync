@@ -2208,6 +2208,12 @@ pub fn check_legacy_block_sessions(state:&Path,group:i64,parent:i64,name:&str,_s
 pub fn has_durable_block_evidence_for_rebuild(state:&Path)->Result<bool>{
     state_journal::has_evidence_for_rebuild(state,None)
 }
+/// Host-only scoped target observation/migration. No network or replay grant.
+#[doc(hidden)]
+pub fn require_clear_block_target_scoped(state:&Path,scope:&cloudsync_workspace_state::LocalExcludedScope<'_>,group:i64,parent:i64,name:&str)->Result<()>{
+    state_journal::require_clear_target(state,Some(scope),group,parent,name)
+}
+
 pub use state_journal::ImportedBlockReceipt;
 #[doc(hidden)]
 pub fn imported_block_receipt_for_recovery(state:&Path,group:i64,parent:i64,name:&str,size:u64,sha1:&str,b3:&str,sha256:&str,revision:&str)->Result<Option<ImportedBlockReceipt>>{
@@ -6267,7 +6273,7 @@ impl WpsClient {
         let mut save=|receipt:&mut state_journal::Receipt,phase:&str,key:&str,store:&str,upload_id:&str,parts:&[Value],part_len:Option<u64>|->Result<()>{
             let session=block_journal_session_for_phase(phase,key,store,upload_id);
             let line=block_journal_record(sequence,phase,&scope_record,&session,parts,part_len)?;
-            receipt.append_synced(&line)?;
+            receipt.append_synced_scoped(owner.as_ref(),&line)?;
             sequence=sequence.checked_add(1).context("WPS block journal sequence exhausted")?;Ok(())
         };
         save(&mut receipt,"create-armed",&key,&store,&upload_id,&part_infos,None)?;
@@ -6385,7 +6391,7 @@ impl WpsClient {
         drop(save); // release the captured sequence before writing the typed record
         let (mut remote,hint)=ordinary_rapid_block_commit_result(&committed)?.context("WPS block commit response identity unavailable")?;
         let identity_record=block_journal_identity_record(sequence,part_infos.len(),hint.file_id,hint.version)?;
-        receipt.append_synced(&identity_record)?;
+        receipt.append_synced_scoped(owner.as_ref(),&identity_record)?;
         *commit_hint=Some(hint);
         if remote.groupid==0{remote.groupid=group_id;}if remote.parentid==0{remote.parentid=parent_id;}
         if remote.fname.is_empty(){remote.fname=name.to_owned();}if remote.ftype.is_empty(){remote.ftype="file".into();}

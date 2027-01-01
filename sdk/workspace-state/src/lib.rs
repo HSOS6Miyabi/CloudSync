@@ -1,6 +1,8 @@
 //! Durable, shared workspace state. Unlike a derived synchronization index,
 //! this database is never automatically rebuilt on corruption or ambiguity.
 pub mod allocation_retry;
+mod wps_legacy_artifact;
+pub use wps_legacy_artifact::{WpsLegacyArtifact,WpsLegacyArtifactAnchor,read_wps_legacy_artifact,observe_wps_legacy_artifact,wps_legacy_artifact_name};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use std::{fs, io::{Read,Write}, path::{Path, PathBuf}, time::Duration};
@@ -51,8 +53,12 @@ fn present(path: &Path) -> Result<bool> {
 // Prototype: durable independent authority witness bound to actual state
 // directory physical identity. It carries no policy or business state.
 #[cfg(windows)]
-fn win_id(file:&fs::File,path:&Path,directory:bool,
-    scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
+fn win_id(file:&fs::File,path:&Path,directory:bool,scope:Option<&LocalExcludedScope<'_>>)->Result<String>{
+    win_id_mode(file,path,directory,scope,None)
+}
+#[cfg(windows)]
+fn win_id_mode(file:&fs::File,path:&Path,directory:bool,
+    scope:Option<&LocalExcludedScope<'_>>,artifact_leaf:Option<&str>)->Result<String>{
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,GetFileInformationByHandleEx,BY_HANDLE_FILE_INFORMATION,FILE_ID_INFO,FileIdInfo};
     let mut link:BY_HANDLE_FILE_INFORMATION=unsafe{std::mem::zeroed()};
@@ -77,8 +83,12 @@ fn win_id(file:&fs::File,path:&Path,directory:bool,
         // Reject arbitrary reparse point by default. Even a syntactically
         // valid Cloud Filter tag is NOT sufficient. App must prove the exact
         // held local-excluded object, including ownership and current residency.
-        scope.ok_or_else(||anyhow::anyhow!("state reparse point not admitted"))?
-            .prove_path(path,file,directory)?;
+        let scope=scope.ok_or_else(||anyhow::anyhow!("state reparse point not admitted"))?;
+        if let Some(leaf)=artifact_leaf{
+            ensure!(!directory&&wps_legacy_artifact_name(leaf)&&path.parent()==Some(scope.state_dir)
+                &&path.file_name().and_then(|v|v.to_str())==Some(leaf),"unqualified WPS legacy artifact path");
+            (scope.prove)(path,file,false)?;
+        }else{scope.prove_path(path,file,directory)?;}
     }else{
         anyhow::ensure!(attrs&0x100000==0,"ordinary source nonresident state");
     }

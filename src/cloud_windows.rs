@@ -3384,4 +3384,90 @@ mod pin_reconcile_tests{
         w2.verify()?;
         Ok(())
     }
+
+// Proposed app-internal actual CFAPI test next to existing pin_reconcile_tests.
+// No external WPS transport/account. Provider owns one ephemeral user root;
+// raw receipt has synthetic identifiers and no real credentials.
+#[test]
+fn wps_legacy_receipt_actual_local_exclusion_import_and_stale_writer_hold()->Result<()>{
+    use std::os::windows::fs::MetadataExt;
+    use serde_json::json;
+    expose_placeholders()?;
+    let dir=sync_root_tempdir("cs-wps-legacy-excluded-")?;
+    let raw_root=dir.path().join("root");std::fs::create_dir(&raw_root)?;
+    let root=raw_root.canonicalize()?;
+    let state=root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+    let w=crate::model::Workspace::open(&root,&state)?;
+    let name="synthetic-legacy.bin";
+    let (group,parent,size)=(1i64,0i64,20u64);
+    let sha1="a".repeat(40);let old_sha256="b".repeat(64);
+    let old_scope=json!({"group_id":group,"parent_id":parent,"name":name,"size":size,"sha1":sha1,"sha256":old_sha256});
+    let key=blake3::hash(&serde_json::to_vec(&json!([group,parent,name,size,sha1,old_sha256]))?).to_hex().to_string();
+    let leaf=format!("wps-block-session-{key}.unpublished-{}.json","c".repeat(32));
+    let old_file=state.join(&leaf);
+    let initial=json!({"schema":2,"sequence":0,"phase":"create-armed","observed_parts":0,"scope":old_scope});
+    let created=json!({"schema":2,"sequence":1,"phase":"created","observed_parts":0,"session":{"key":"synthetic-key","store":"synthetic-store","upload_id":"synthetic-id"}});
+    let raw=[format!("{initial}\n"),format!("{created}\n")].concat().into_bytes();
+    std::fs::write(&old_file,&raw)?;
+    let modern_name="synthetic-b3.bin";let modern_b3="d".repeat(64);
+    let modern_leaf=wps365_sdk::client::block_journal_name(group,parent,modern_name,size,&sha1,&modern_b3)?;
+    let modern_file=state.join(&modern_leaf);
+    let modern_scope=json!({"group_id":group,"parent_id":parent,"name":modern_name,"size":size,"sha1":sha1,"blake3":modern_b3});
+    let modern_initial=json!({"schema":2,"sequence":0,"phase":"create-armed","observed_parts":0,"scope":modern_scope});
+    let modern_raw=[format!("{modern_initial}\n"),format!("{created}\n")].concat().into_bytes();
+    std::fs::write(&modern_file,&modern_raw)?;
+    let mut provider=Provider::start(&root,"http://127.0.0.1:9".into(),String::new())?;
+    let exercise=(||->Result<()>{
+        // A skipped or merely ordinary file is not a pass.
+        exclude_internal_work_dir(&root);
+        ensure!(is_local_excluded_path(&old_file)&&std::fs::symlink_metadata(&old_file)?.file_attributes()&0x400!=0,"legacy fixture did not acquire real local-excluded Cloud tag");
+        let proof=crate::workspace_policy_state::owned_state_scope_supplier(&state)?.context("fixture actual scoped owner unavailable")?;
+        let scope=cloudsync_workspace_state::LocalExcludedScope::new(&state,proof.as_ref())?;
+        assert!(cloudsync_workspace_state::read_wps_legacy_artifact(&state,None,&leaf,16*1024*1024).is_err());
+        let observed=cloudsync_workspace_state::read_wps_legacy_artifact(&state,Some(&scope),&leaf,16*1024*1024)?;
+        assert_eq!(observed.raw,raw);
+        ensure!(is_local_excluded_path(&modern_file)&&std::fs::symlink_metadata(&modern_file)?.file_attributes()&0x400!=0,"B3 legacy fixture did not acquire real local-excluded Cloud tag");
+        let modern_observed=cloudsync_workspace_state::read_wps_legacy_artifact(&state,Some(&scope),&modern_leaf,16*1024*1024)?;
+        assert_eq!(modern_observed.raw,modern_raw);
+        let pinned=observed.anchor.clone();
+        // SDK hidden scoped diagnostic executes ordinary migration gate, not network.
+        wps365_sdk::client::require_clear_block_target_scoped(&state,&scope,group,parent,name)?;
+        let c=cloudsync_workspace_state::open_existing_scoped(&state,&scope)?;
+        let (namespace,publication,raw_read):(String,String,Vec<u8>)=c.query_row(
+            "SELECT namespace,publication,raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!((namespace.as_str(),publication.as_str(),raw_read.as_slice()),("sha256","before_commit",raw.as_slice()));
+        let modern_row:(String,String,Vec<u8>)=c.query_row("SELECT namespace,publication,raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&modern_leaf],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!((modern_row.0.as_str(),modern_row.1.as_str(),modern_row.2.as_slice()),("b3","before_commit",modern_raw.as_slice()));
+        let native_id:String=c.query_row("SELECT file_id FROM wps_block_legacy_anchor WHERE leaf=?1",[&leaf],|r|r.get(0))?;
+        assert_eq!(native_id,pinned.file_id);
+        assert_eq!(cloudsync_workspace_state::observe_wps_legacy_artifact(&state,Some(&scope),&leaf)?,pinned);
+        assert!(cloudsync_workspace_state::read_wps_legacy_artifact(&state,Some(&scope),"state.db",16*1024*1024).is_err());
+        // Actual synthetic old writer modifies only owned fixture receipt;
+        // the imported authoritative bytes must never be rewritten or replayed.
+        let mut changed=raw.clone();changed.extend_from_slice(b"synthetic stale append\n");
+        std::fs::write(&old_file,&changed)?;
+        exclude_internal_work_dir(&root);
+        ensure!(is_local_excluded_path(&old_file),"stale fixture lost actual local exclusion");
+        assert!(wps365_sdk::client::require_clear_block_target_scoped(&state,&scope,group,parent,name).is_err());
+        assert_eq!(std::fs::read(&old_file)?,changed);
+        std::fs::write(&old_file,&raw)?;
+        assert!(wps365_sdk::client::require_clear_block_target_scoped(&state,&scope,group,parent,name).is_err());
+        let raw2:Vec<u8>=c.query_row("SELECT raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|r.get(0))?;
+        assert_eq!(raw2,raw);
+        let latched:i64=c.query_row("SELECT COUNT(*) FROM wps_block_legacy_hold",[],|r|r.get(0))?;
+        assert!(latched>0);
+        Ok(())
+    })();
+    // Always attempt to restore root registration state before reporting test.
+    let hydrate=hydrate_tree(&root);
+    let disconnect=provider.disconnect();drop(provider);
+    let revert=revert_tree(&root,false);
+    let plain=ensure_plain_tree(&root);
+    let remove=unregister(&root);
+    drop(w);
+    exercise?;
+    hydrate?;disconnect?;revert?;plain?;remove?;
+    Ok(())
+}
+
 }

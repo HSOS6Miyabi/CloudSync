@@ -121,39 +121,90 @@ fn legacy_names(state:&Path)->Result<Vec<(String,PathBuf)>>{
     out.sort_by(|a,b|a.0.cmp(&b.0));
     Ok(out)
 }
-fn legacy_created_ns(file:&fs::File)->Option<i64>{
-    file.metadata().ok()?.created().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().try_into().ok()
+const ANCHOR_MODULE:&str="wps_block_legacy_anchor";
+fn init_legacy_anchor(c:&mut Connection)->Result<()>{
+    cloudsync_workspace_state::ensure_schema(c,ANCHOR_MODULE,1,|tx|{
+        tx.execute_batch(r#"
+CREATE TABLE wps_block_legacy_anchor(
+ leaf TEXT PRIMARY KEY REFERENCES wps_block_legacy_receipt(leaf),
+ directory_id TEXT NOT NULL,file_id TEXT NOT NULL,size INTEGER NOT NULL,
+ created_ns INTEGER,modified_ns INTEGER NOT NULL,native_change INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE wps_block_legacy_hold(reason TEXT PRIMARY KEY,observed_at INTEGER NOT NULL,raw_changed INTEGER) WITHOUT ROWID;
+"#)?;
+        Ok(())
+    })
 }
-// Import once, never use JSON as a new write authority. Original legacy
-// files are not deleted here; unknown and host-referenced evidence stay
-// physically available. Full bounded raw receipts remain in state.db.
-fn import_legacy_once(c:&mut Connection,state:&Path)->Result<()>{
+fn store_anchor(c:&Connection,leaf:&str,a:&cloudsync_workspace_state::WpsLegacyArtifactAnchor)->Result<()>{
+    c.execute("INSERT INTO wps_block_legacy_anchor VALUES(?1,?2,?3,?4,?5,?6,?7)",params![leaf,a.directory_id,a.file_id,a.size,a.created_ns,a.modified_ns,a.native_change])?;
+    Ok(())
+}
+fn read_anchor(c:&Connection,leaf:&str)->Result<Option<cloudsync_workspace_state::WpsLegacyArtifactAnchor>>{
+    Ok(c.query_row("SELECT directory_id,file_id,size,created_ns,modified_ns,native_change FROM wps_block_legacy_anchor WHERE leaf=?1",[leaf],|r|Ok(cloudsync_workspace_state::WpsLegacyArtifactAnchor{directory_id:r.get(0)?,file_id:r.get(1)?,size:r.get(2)?,created_ns:r.get(3)?,modified_ns:r.get(4)?,native_change:r.get(5)?})).optional()?)
+}
+fn latch_hold<T>(tx:rusqlite::Transaction<'_>,reason:&str,raw_changed:Option<bool>)->Result<T>{
+    tx.execute("INSERT OR IGNORE INTO wps_block_legacy_hold VALUES(?1,unixepoch(),?2)",params![reason,raw_changed])?;
+    tx.commit()?;
+    bail!("WPS legacy receipt authority changed; permanent reconciliation HOLD")
+}
+// Import and bind exact source bytes once; after marker only validated anchor
+// checks occur. Added/replaced/modified legacy evidence is never a replay grant.
+fn check_existing_legacy_anchors<'a>(tx:rusqlite::Transaction<'a>,state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<rusqlite::Transaction<'a>>{
+    let marker:Option<String>=tx.query_row("SELECT value FROM wps_block_meta WHERE key='legacy_import_v1'",[],|r|r.get(0)).optional()?;
+    ensure!(marker.as_deref()==Some("done"),"WPS legacy authority marker unavailable");
+    let latched:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_hold)",[],|r|r.get(0))?;
+    ensure!(!latched,"WPS legacy receipt authority changed; permanent reconciliation HOLD");
+        for (leaf,_) in legacy_names(state)?{
+            let imported:Option<(u64,Option<String>,Option<i64>)>=tx.query_row("SELECT source_size,source_b3,source_creation_ns FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let Some((original_size,original_b3,original_created))=imported else{return latch_hold(tx,"new_legacy_leaf",None)};
+            if !cloudsync_workspace_state::wps_legacy_artifact_name(&leaf){return latch_hold(tx,"unqualified_legacy_leaf",None)}
+            let actual=cloudsync_workspace_state::observe_wps_legacy_artifact(state,scope,&leaf)?;
+            if let Some(bound)=read_anchor(&tx,&leaf)?{
+                if actual!=bound{
+                    // Independent full read on a verified metadata discrepancy.
+                    // Equal bytes do not authorize another physical generation.
+                    let changed=cloudsync_workspace_state::read_wps_legacy_artifact(state,scope,&leaf,MAX_RECEIPT as u64).ok()
+                        .and_then(|x|original_b3.as_deref().map(|old|blake3::hash(&x.raw).to_hex().as_str()!=old));
+                    return latch_hold(tx,"legacy_anchor_changed",changed)
+                }
+            }else{
+                // An older state.db had exact imported raw but no native anchor.
+                // One-time upgrade may bind only the identical existing bytes;
+                // it never replaces the original DB evidence.
+                let original_raw:Option<Vec<u8>>=tx.query_row("SELECT raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|r.get(0))?;
+                let observed=cloudsync_workspace_state::read_wps_legacy_artifact(state,scope,&leaf,MAX_RECEIPT as u64)?;
+                let matches=observed.anchor==actual&&observed.anchor.size==original_size&&observed.anchor.created_ns==original_created
+                    &&original_b3.as_deref()==Some(blake3::hash(&observed.raw).to_hex().as_str())
+                    &&original_raw.as_deref()==Some(observed.raw.as_slice());
+                if !matches{return latch_hold(tx,"legacy_anchor_upgrade_unproved",None)}
+                store_anchor(&tx,&leaf,&observed.anchor)?;
+            }
+        }
+    Ok(tx)
+}
+fn import_legacy_once(c:&mut Connection,state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<()>{
     let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let latched:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_hold)",[],|r|r.get(0))?;
+    ensure!(!latched,"WPS legacy receipt authority changed; permanent reconciliation HOLD");
     let done:Option<String>=tx.query_row("SELECT value FROM wps_block_meta WHERE key='legacy_import_v1'",[],|r|r.get(0)).optional()?;
     if let Some(v)=done{
         ensure!(v=="done","WPS legacy migration marker unknown");
-        // A new legacy writer after completed migration is not supported.
-        // Do not read/replay its session or silently ignore new evidence.
-        for (leaf,_) in legacy_names(state)?{
-            let found:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_receipt WHERE leaf=?1)",[leaf],|r|r.get(0))?;
-            ensure!(found,"WPS new legacy receipt after state.db migration; stop old writer");
-        }
+        let tx=check_existing_legacy_anchors(tx,state,scope)?;
         tx.commit()?;return Ok(())
     }
     let mut total=0u64;
-    for (leaf,path) in legacy_names(state)?{
-        let meta=fs::symlink_metadata(&path)?;
-        ensure!(meta.is_file()&&!meta.file_type().is_symlink(),"WPS legacy receipt unsafe path");
-        let len=meta.len();total=total.checked_add(len).context("WPS legacy migration overflow")?;
-        ensure!(len<=MAX_RECEIPT as u64&&total<=MAX_MIGRATION_BYTES,"WPS legacy migration byte budget exceeded; old receipts retained");
-        let held=ordinary_direct_source(&path,len)?;
-        let created_ns=legacy_created_ns(&held);
-        let mut raw=Vec::new();cloudsync_transfer_io::file::input(&held)?.take(MAX_RECEIPT as u64+1).read_to_end(&mut raw)?;
-        ensure!(raw.len() as u64==len,"WPS legacy receipt changed during migration");
-    let hash=blake3::hash(&raw).to_hex().to_string();
+    let names=legacy_names(state)?;
+    if names.iter().any(|(leaf,_)|!cloudsync_workspace_state::wps_legacy_artifact_name(leaf)){return latch_hold(tx,"unqualified_legacy_leaf",None)}
+    for (leaf,_) in names{
+        let observed=cloudsync_workspace_state::read_wps_legacy_artifact(state,scope,&leaf,MAX_RECEIPT as u64)?;
+        let len=observed.anchor.size;total=total.checked_add(len).context("WPS legacy migration overflow")?;
+        ensure!(total<=MAX_MIGRATION_BYTES,"WPS legacy migration byte budget exceeded; old receipts retained");
+        let created_ns=observed.anchor.created_ns;
+        let raw=observed.raw;
+        let hash=blake3::hash(&raw).to_hex().to_string();
         let qualified=parse_legacy_scope(&leaf,&raw).ok();
         let (target,namespace,publication,response_id,response_version)=if let Some(scope)=qualified{
-        let target=get_target(&tx,scope.group,scope.parent,&scope.name)?;
+            let target=get_target(&tx,scope.group,scope.parent,&scope.name)?;
             match inspect_block_journal_scope(&raw,&scope.scope){
                 Ok(BlockPublication::BeforeCommit)=>(Some(target),scope.namespace,"before_commit",None,None),
                 Ok(BlockPublication::CommitAttempted)=>(Some(target),scope.namespace,"commit_attempted",None,None),
@@ -163,17 +214,17 @@ fn import_legacy_once(c:&mut Connection,state:&Path)->Result<()>{
         }else{(None,"unknown","unknown",None,None)};
         tx.execute("INSERT INTO wps_block_legacy_receipt(leaf,source_size,source_b3,source_creation_ns,target_id,namespace,publication,raw_record,response_id,response_version) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![leaf,len,hash,created_ns,target,namespace,publication,raw,response_id,response_version])?;
+        store_anchor(&tx,&leaf,&observed.anchor)?;
     }
     tx.execute("INSERT INTO wps_block_meta VALUES('legacy_import_v1','done')",[])?;
-    tx.commit()?;
-    Ok(())
+    tx.commit()?;Ok(())
 }
 fn open(state:&Path,scope:Option<&LocalExcludedScope<'_>>)->Result<Connection>{
     let mut c=match scope{Some(scope)=>cloudsync_workspace_state::open_scoped(state,scope)?,None=>cloudsync_workspace_state::open(state)?};
     cloudsync_workspace_state::ensure_schema(&mut c,MODULE,VERSION,|tx|{
         tx.execute_batch(SCHEMA)?;Ok(())
     })?;
-    retry::init(&mut c)?; import_legacy_once(&mut c,state)?;
+    retry::init(&mut c)?; init_legacy_anchor(&mut c)?; import_legacy_once(&mut c,state,scope)?;
     Ok(c)
 }
 fn target_is_blocked(c:&Connection,group:i64,parent:i64,name:&str)->Result<bool>{
@@ -196,7 +247,7 @@ pub(super) fn require_clear_target(state:&Path,scope:Option<&LocalExcludedScope<
 }
 fn retry_target(group:i64,parent:i64,name:&str)->String{format!("{group}:{parent}:{}",name.to_lowercase())}
 fn utc_now()->Result<i64>{Ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs().try_into()?)}
-pub(super) struct Receipt{c:Connection,id:String,scope:Scope,logical_len:Option<u64>,test_now:Option<i64>}
+pub(super) struct Receipt{c:Connection,state:PathBuf,id:String,scope:Scope,logical_len:Option<u64>,test_now:Option<i64>}
 impl Receipt{
     pub(super) fn reserve(state:&Path,owner:Option<&LocalExcludedScope<'_>>,scope:Scope,logical:Option<(&str,u64)>)->Result<Self>{Self::reserve_at(state,owner,scope,logical,None)}
     fn reserve_at(state:&Path,owner:Option<&LocalExcludedScope<'_>>,scope:Scope,logical:Option<(&str,u64)>,test_now:Option<i64>)->Result<Self>{
@@ -212,15 +263,19 @@ impl Receipt{
         tx.execute("INSERT INTO wps_block_attempt(id,target_id,name,wire_size,wire_sha1,wire_b3,logical_b3,disposition) VALUES(?1,?2,?3,?4,?5,?6,?7,'active')",
             params![id,target,scope.name,scope.size,scope.sha1,scope.wire_b3,logical.map(|(b3,_)|b3)])?;
         tx.commit()?;
-        Ok(Self{c,id,scope,logical_len:logical.map(|(_,len)|len),test_now})
+        Ok(Self{c,state:state.to_owned(),id,scope,logical_len:logical.map(|(_,len)|len),test_now})
     }
     pub(super) fn id(&self)->&str{&self.id}
-    pub(super) fn append_synced(&mut self,record:&[u8])->Result<()>{
+    pub(super) fn append_synced(&mut self,record:&[u8])->Result<()>{self.append_synced_scoped(None,record)}
+    pub(super) fn append_synced_scoped(&mut self,owner:Option<&LocalExcludedScope<'_>>,record:&[u8])->Result<()>{
         ensure!(!record.is_empty()&&record.len()<=65536&&record.last()==Some(&b'\n'),"WPS block record invalid");
         let row:Value=serde_json::from_slice(record)?;
         let seq=row["sequence"].as_u64().context("WPS block record sequence absent")?;
         let phase=row["phase"].as_str().context("WPS block record phase absent")?;
         let tx=self.c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Detect any stale legacy writer while holding the same transaction that
+        // authorizes this new remote allocation or final namespace commit.
+        let tx=if matches!(phase,"create-armed"|"commit-armed"){check_existing_legacy_anchors(tx,&self.state,owner)?}else{tx};
         let (expected,last):(u64,String)=tx.query_row("SELECT next_seq,phase FROM wps_block_attempt WHERE id=?1 AND disposition='active'",[&self.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(expected==seq,"WPS block sequence differs");
         let used:i64=tx.query_row("SELECT COALESCE((SELECT SUM(event_bytes) FROM wps_block_attempt),0)+COALESCE((SELECT SUM(length(raw_record)) FROM wps_block_legacy_receipt),0)",[],|r|r.get(0))?;
@@ -325,6 +380,8 @@ pub(super) fn has_evidence_for_rebuild(state:&Path,scope:Option<&LocalExcludedSc
         return Ok(cloudsync_workspace_state::authority_witness_present_scoped(state,scope)?||state.join("state.db-wal").try_exists()?||state.join("state.db-shm").try_exists()?||state.join("state.db-journal").try_exists()?)
     }
     let (_,has)=cloudsync_workspace_state::inspect_qualified_authority_scoped(state,scope,|c,_|{
+        let anchor_version:Option<i64>=c.query_row("SELECT version FROM schema_versions WHERE module=?1",[ANCHOR_MODULE],|r|r.get(0)).optional()?;
+        if let Some(version)=anchor_version{ensure!(version==1,"WPS legacy anchor schema unknown");let latched:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_hold)",[],|r|r.get(0))?;if latched{return Ok(true)}}
         let retry_version:Option<i64>=c.query_row("SELECT version FROM schema_versions WHERE module='upload_allocation_retry'",[],|r|r.get(0)).optional()?;
         if let Some(version)=retry_version{
             ensure!(version==1,"WPS remote allocation retry schema unknown");
@@ -452,6 +509,92 @@ mod tests{
         let next=scope("SYNTHETIC.bin",'c');write(&mut r,&next,0,"create-armed",&[],None)?;
         assert!(Receipt::reserve_at(tmp.path(),None,scope("synthetic.bin",'d'),None,Some(999999)).is_err());
         Ok(())
+    }
+    fn old_fixture(dir:&Path,name:&str)->Result<(String,Vec<u8>)>{
+        let sha1="a".repeat(40);let sha256="c".repeat(64);
+        let sc=json!({"group_id":1,"parent_id":0,"name":name,"size":20,"sha1":sha1,"sha256":sha256});
+        let leaf=format!("wps-block-session-{}.unpublished-{}.json",blake3::hash(&serde_json::to_vec(&json!([1,0,name,20,sha1,sha256]))?).to_hex(),"a".repeat(32));
+        let mut bytes=block_journal_record(0,"create-armed",&sc,&Value::Null,&[],None)?;
+        bytes.extend_from_slice(&block_journal_record(1,"created",&sc,&block_journal_session_for_phase("created","key","store","upload-id"),&[],None)?);
+        fs::write(dir.join(&leaf),&bytes)?;Ok((leaf,bytes))
+    }
+    #[test]fn legacy_change_after_reserve_cannot_authorize_new_remote_create()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();let (leaf,mut raw)=old_fixture(dir,"old.bin")?;
+        let s=scope("fresh.bin",'b');let mut r=Receipt::reserve(dir,None,s.clone(),None)?;
+        raw.extend_from_slice(b"late writer");fs::write(dir.join(leaf),raw)?;
+        assert!(write(&mut r,&s,0,"create-armed",&[],None).is_err());
+        let c=cloudsync_workspace_state::open_existing(dir)?;
+        let events:i64=c.query_row("SELECT count(*) FROM wps_block_event",[],|r|r.get(0))?;
+        let budget:i64=c.query_row("SELECT count(*) FROM allocation_retry_attempt",[],|r|r.get(0))?;
+        assert_eq!((events,budget),(0,0));Ok(())
+    }
+    #[test]fn legacy_change_after_parts_cannot_authorize_namespace_commit()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();let (leaf,mut raw)=old_fixture(dir,"old.bin")?;
+        let s=scope("fresh.bin",'b');let mut r=Receipt::reserve(dir,None,s.clone(),None)?;
+        let parts=vec![json!({"part_number":1,"md5":"a".repeat(32),"etag":"synthetic"})];
+        for (seq,phase) in ["create-armed","created","part-ticket-armed","part-send-armed","part-observed","merge-ticket-armed","merge-send-armed"].iter().enumerate(){
+            let observed=seq>=4;
+            write(&mut r,&s,seq as u64,phase,if observed{&parts}else{&[]},if *phase=="part-observed"{Some(20)}else{None})?;
+        }
+        raw.extend_from_slice(b"late writer");fs::write(dir.join(leaf),raw)?;
+        assert!(write(&mut r,&s,7,"commit-armed",&parts,None).is_err());
+        let c=cloudsync_workspace_state::open_existing(dir)?;
+        let arm:i64=c.query_row("SELECT count(*) FROM wps_block_event WHERE phase='commit-armed'",[],|r|r.get(0))?;
+        assert_eq!(arm,0);
+        let active:i64=c.query_row("SELECT count(*) FROM wps_block_attempt WHERE disposition='active'",[],|r|r.get(0))?;
+        assert_eq!(active,1);Ok(())
+    }
+    #[test]fn legacy_same_leaf_append_detected_permanent_latch_and_original_raw_kept()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();let (leaf,raw)=old_fixture(dir,"legacy-a.bin")?;
+        let c=open(dir,None)?;let old=read_anchor(&c,&leaf)?.unwrap();
+        assert_eq!(old.size,raw.len() as u64);drop(c);
+        require_clear_target(dir,None,1,0,"legacy-a.bin")?;
+        let mut changed=raw.clone();changed.extend_from_slice(b"synthetic stale writer appended content\n");
+        fs::write(dir.join(&leaf),changed)?;
+        assert!(require_clear_target(dir,None,1,0,"legacy-a.bin").is_err());
+        // Restoring same bytes does not undo the durable stop.
+        fs::write(dir.join(&leaf),&raw)?;
+        assert!(require_clear_target(dir,None,1,0,"other.bin").is_err());
+        let c=cloudsync_workspace_state::open_existing(dir)?;
+        let row:Vec<u8>=c.query_row("SELECT raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|r.get(0))?;
+        assert_eq!(row,raw);assert_eq!(read_anchor(&c,&leaf)?.unwrap(),old);
+        let changed:Option<bool>=c.query_row("SELECT raw_changed FROM wps_block_legacy_hold WHERE reason='legacy_anchor_changed'",[],|r|r.get(0))?;
+        assert_eq!(changed,Some(true));Ok(())
+    }
+    #[test]fn legacy_same_name_same_bytes_new_file_still_latches()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();let (leaf,raw)=old_fixture(dir,"legacy-b.bin")?;
+        drop(open(dir,None)?);
+        fs::rename(dir.join(&leaf),dir.join("parked-original"))?;
+        fs::write(dir.join(&leaf),&raw)?;
+        assert!(require_clear_target(dir,None,1,0,"other.bin").is_err());
+        let c=cloudsync_workspace_state::open_existing(dir)?;
+        let changed:Option<bool>=c.query_row("SELECT raw_changed FROM wps_block_legacy_hold WHERE reason='legacy_anchor_changed'",[],|r|r.get(0))?;
+        assert_eq!(changed,Some(false));Ok(())
+    }
+    #[test]fn new_leaf_after_marker_holds_even_if_removed()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();old_fixture(dir,"first.bin")?;drop(open(dir,None)?);
+        let (leaf,_)=old_fixture(dir,"late.bin")?;
+        assert!(require_clear_target(dir,None,1,0,"other.bin").is_err());
+        fs::remove_file(dir.join(leaf))?;
+        assert!(require_clear_target(dir,None,1,0,"other.bin").is_err());
+        Ok(())
+    }
+    #[test]fn unknown_cache_never_partial_imports_existing_valid_record()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();old_fixture(dir,"first.bin")?;
+        fs::write(dir.join("wps-block-cache.json"),b"synthetic unknown legacy cache")?;
+        assert!(open(dir,None).is_err());
+        let c=cloudsync_workspace_state::open_existing(dir)?;
+        let count:i64=c.query_row("SELECT count(*) FROM wps_block_legacy_receipt",[],|r|r.get(0))?;
+        assert_eq!(count,0);assert!(dir.join("wps-block-cache.json").exists());
+        Ok(())
+    }
+    #[test]fn prior_import_exact_raw_only_can_upgrade_missing_anchor()->Result<()>{
+        let tmp=tempfile::tempdir()?;let dir=tmp.path();let (leaf,raw)=old_fixture(dir,"legacy-c.bin")?;
+        let c=open(dir,None)?;let old=read_anchor(&c,&leaf)?.unwrap();
+        c.execute("DELETE FROM wps_block_legacy_anchor WHERE leaf=?1",[&leaf])?;drop(c);
+        let c=open(dir,None)?;assert_eq!(read_anchor(&c,&leaf)?.unwrap(),old);
+        let actual:Vec<u8>=c.query_row("SELECT raw_record FROM wps_block_legacy_receipt WHERE leaf=?1",[&leaf],|r|r.get(0))?;
+        assert_eq!(actual,raw);Ok(())
     }
     #[test]fn product_legacy_sha256_migration_preserves_raw_and_no_new_json()->Result<()>{
         let tmp=tempfile::tempdir()?;let sha1="a".repeat(40);let sha256="c".repeat(64);
