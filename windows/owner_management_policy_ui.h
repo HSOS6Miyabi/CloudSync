@@ -111,4 +111,47 @@ inline J request(Binding const& scope,Change const& change,std::optional<Receipt
     if(preview){put(L"management_preview_token",preview->token);j.Insert(L"confirm_management_policy_change",V::CreateBooleanValue(true));j.Insert(L"confirm_management_native_warning",V::CreateBooleanValue(nativeConfirmed));}
     return j;
 }
+inline bool seed_scope(Binding const& b){
+    return b.observed&&!b.root.empty()&&!b.state.empty()&&!b.storage.empty()&&b.revision==recycle_settings_ui::Revision{};
+}
+inline bool seed_supported(J const& snapshot,Binding const& scope){
+    try{return seed_scope(scope)&&same_revision(snapshot,scope)&&snapshot.GetNamedBoolean(L"initial_policy_seed_supported",false);}
+    catch(...){return false;}
+}
+inline J seed_request(Binding const& scope){
+    if(!seed_scope(scope))throw std::runtime_error("initial owner policy requires exact absent revision");
+    J j;j.Insert(L"action",V::CreateStringValue(L"initialize-owner-policy"));
+    j.Insert(L"root",V::CreateStringValue(hstring(scope.root)));j.Insert(L"state",V::CreateStringValue(hstring(scope.state)));j.Insert(L"storage",V::CreateStringValue(hstring(scope.storage)));
+    j.Insert(L"expected_control_generation",V::CreateNumberValue(0));j.Insert(L"expected_revision",V::CreateNumberValue(0));j.Insert(L"expected_split_revision",V::CreateNumberValue(0));return j;
+}
+inline bool seed_applied(J const& reply){
+    return integer(reply,L"expected_control_generation")==1&&integer(reply,L"expected_revision")==1&&integer(reply,L"expected_split_revision")==0;
+}
+inline winrt::Windows::Foundation::IAsyncOperation<int32_t> seed(
+    Binding scope,FrameworkElement owner,std::function<bool()> current){
+    if(!seed_scope(scope)||!owner||!current||!current())co_return Result::Held;
+    winrt::apartment_context uiThread;bool confirmed=false;
+    try{
+        ContentDialog dialog;dialog.XamlRoot(owner.XamlRoot());dialog.RequestedTheme(owner.ActualTheme());
+        dialog.Title(box_value(hstring(ui::chinese()?L"初始化工作区管理策略":L"Initialize workspace management policy")));
+        auto message=std::wstring(ui::chinese()?L"创建缺失的初始策略记录，保留现有处理设置，不开启历史或自主回收站、不操作文件。工作区：\n":L"Create the missing initial policy record, preserving existing processing settings. No history or managed recycle activation and no file changes. Workspace:\n")+scope.root;
+        auto text=raw_text(hstring(message),14);text.TextWrapping(TextWrapping::Wrap);dialog.Content(text);
+        dialog.PrimaryButtonText(hstring(ui::chinese()?L"初始化策略":L"Initialize policy"));dialog.CloseButtonText(hstring(ui::chinese()?L"取消":L"Cancel"));dialog.DefaultButton(ContentDialogButton::Close);
+        confirmed=co_await dialog.ShowAsync()==ContentDialogResult::Primary;
+    }catch(...){}
+    if(!current())co_return Result::Stale;
+    if(!confirmed)co_return Result::Cancelled;
+    bool applied=false;
+    co_await winrt::resume_background();
+    try{
+        std::string response;std::wstring error;auto q=seed_request(scope);
+        if(desktop_ipc::processor_policy_json(to_string(q.Stringify()),response,error,60000)&&!response.empty())
+            applied=seed_applied(J::Parse(to_hstring(response)));
+    }catch(...){}
+    co_await uiThread;
+    if(!current())co_return Result::Stale;
+    // Qualified here means exact initialization receipt only. Not feature or
+    // probe qualification. Caller must expose the distinction.
+    co_return applied?Result::Qualified:Result::Unknown;
+}
 }

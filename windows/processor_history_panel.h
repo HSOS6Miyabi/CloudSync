@@ -5,10 +5,10 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     using State=processor_history_ui::State;
     using Capability=processor_history_ui::Capability;
     StackPanel root{nullptr};ToggleSwitch enable{nullptr};ComboBox strategy{nullptr};
-    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr};
+    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr};
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
-    std::function<void()> requestPurgePreview,requestObserve,requestQualification;
-    bool observationAvailable=false,qualificationAvailable=false;
+    std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed;
+    bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false;
     static std::shared_ptr<HistoryProcessorPanel> create(){
         auto self=std::make_shared<HistoryProcessorPanel>();
         self->root=make_toggle_tile(self->enable,tr_text(L"Version history",L"历史版本"),
@@ -41,11 +41,13 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         self->recentHint.TextWrapping(TextWrapping::Wrap);self->root.Children().Append(self->recentHint);
         self->observe=button(hstring(tr_text(L"Refresh history capability",L"刷新历史能力")));Automation::AutomationProperties::SetAutomationId(self->observe,L"HistoryObserveOwner");
         self->root.Children().Append(self->observe);
+        self->seedPolicy=button(hstring(tr_text(L"Initialize management policy",L"初始化管理策略")));Automation::AutomationProperties::SetAutomationId(self->seedPolicy,L"HistoryInitializeManagementPolicy");self->root.Children().Append(self->seedPolicy);
         self->qualificationMaximum=TextBox();self->qualificationMaximum.Header(box_value(hstring(tr_text(L"Proposed test version limit (not saved)",L"拟测试版本上限（不保存）"))));
         self->qualificationMaximum.Text(L"10");Automation::AutomationProperties::SetAutomationId(self->qualificationMaximum,L"HistoryQualificationMaximum");self->root.Children().Append(self->qualificationMaximum);
         self->qualify=button(hstring(tr_text(L"Verify this workspace capability",L"验证此工作区能力")));Automation::AutomationProperties::SetAutomationId(self->qualify,L"HistoryVerifyCapability");
         self->root.Children().Append(self->qualify);
         auto weak=self->weak_from_this();
+        self->seedPolicy.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->seedAvailable&&live->requestSeed)live->requestSeed();});
         self->observe.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->observationAvailable&&live->requestObserve)live->requestObserve();});
         self->qualify.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->qualificationAvailable&&live->requestQualification)live->requestQualification();});
         self->enable.Toggled([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->loading&&live->enable.IsOn()&&live->maximum.Text().empty())
@@ -73,6 +75,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         const auto a=processor_history_ui::access(facts,committed,ownerQualified&&!busy);
         enable.IsEnabled(a.enable||a.disable);strategy.IsEnabled(a.enable||a.disable);
         maximum.IsEnabled(a.retention);manage.IsEnabled(a.purge&&bool(requestPurgePreview));
+        seedPolicy.IsEnabled(!busy&&seedAvailable&&bool(requestSeed));
         observe.IsEnabled(!busy&&observationAvailable&&bool(requestObserve));
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));
         qualificationMaximum.IsEnabled(qualify.IsEnabled());

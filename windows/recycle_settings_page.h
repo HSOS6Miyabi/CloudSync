@@ -4,10 +4,11 @@ struct RecyclePageControls{
     ToggleSwitch enabled{nullptr};ComboBox strategy{nullptr},originPicker{nullptr};
     TextBox days{nullptr},maxBytes{nullptr},deleteDelay{nullptr},historyWindow{nullptr},alternateName{nullptr};
     TextBlock status{nullptr},operationEvidence{nullptr},originEvidence{nullptr},inventory{nullptr},restoreHint{nullptr},historyWindowHint{nullptr};
-    ListView rows{nullptr};Button qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
+    ListView rows{nullptr};Button seedPolicy{nullptr},qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
     recycle_settings_ui::Snapshot snapshot;
     bool busy=false,loading=false,qualificationSupported=false,qualificationUnknown=false;
-    recycle_settings_ui::Binding qualificationBinding;
+    recycle_settings_ui::Binding qualificationBinding,seedBinding;
+    std::optional<owner_qualification_ui::Receipt> qualificationReceipt;
     std::function<void()> observe,savePolicy,previewSelected,restoreSelected,previewErase,previewPurge;
 } recyclePage;
 uint64_t recyclePageEpoch=0;
@@ -35,6 +36,7 @@ void recycle_page_update_access(){
     p.historyWindow.IsEnabled(a.historyWindow&&bool(p.savePolicy));
     p.save.IsEnabled((a.policy||a.toggleOn||a.toggleOff)&&bool(p.savePolicy));
     p.refresh.IsEnabled(!p.busy&&bool(p.observe));
+    if(p.seedPolicy)p.seedPolicy.IsEnabled(!p.busy&&owner_management_policy_ui::seed_scope(p.seedBinding));
     if(p.qualify)p.qualify.IsEnabled(!p.busy&&!p.qualificationUnknown&&p.qualificationSupported&&p.qualificationBinding.observed&&
         p.snapshot.observed&&p.snapshot.ownerQualified&&!p.snapshot.canSelectManaged);
     // No current qualified origin inventory bridge exists. Origin selection
@@ -206,7 +208,7 @@ winrt::fire_and_forget recycle_page_observe(){
     const auto generation=++recyclePageEpoch;
     const auto boundRoot=activeRoot.wstring(),boundState=activeState.wstring(),boundStorage=activeProcessorConfig;
     recyclePage.busy=true;recycle_page_update_access();
-    Snapshot decoded;Binding qualifiedBinding;bool qualifiedSupported=false;
+    Snapshot decoded;Binding qualifiedBinding,seedBinding;bool qualifiedSupported=false;
     co_await winrt::resume_background();
     try{
         auto request=[&](wchar_t const* action){
@@ -296,6 +298,8 @@ winrt::fire_and_forget recycle_page_observe(){
         decoded.observed=true;decoded.ownerQualified=true;
         qualifiedSupported=*cg>0&&owner_qualification_ui::supports(result,owner_qualification_ui::Kind::Recycle);
         if(qualifiedSupported)qualifiedBinding={boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
+        Binding observed{boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
+        if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
     }catch(...){decoded={};}
     co_await uiThread;
     if(quitting||rebuilding||generation!=recyclePageEpoch||!recyclePage.enabled)co_return;
@@ -303,11 +307,14 @@ winrt::fire_and_forget recycle_page_observe(){
     if(!child||activeRoot.wstring()!=boundRoot||activeState.wstring()!=boundState||activeProcessorConfig!=boundStorage){
         recycle_page_load({});co_return;
     }
-    recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;
+    recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;recyclePage.seedBinding=seedBinding;
+    if(recyclePage.qualificationReceipt&&!recyclePage.qualificationReceipt->matches(qualifiedBinding,recyclePage.qualificationReceipt->purpose,GetTickCount64()))recyclePage.qualificationReceipt.reset();
     // A fresh successful owner observation is required after an unknown
     // outcome. It grants neither automatic retry nor policy mutation.
     if(decoded.observed)recyclePage.qualificationUnknown=false;
     recycle_page_load(decoded);
+    if(recyclePage.qualificationReceipt&&(decoded.effectiveEnabled!=true||decoded.selectedStrategy!=Strategy::MoveToOwnedTrash))
+        recyclePage.status.Text(hstring(ui::chinese()?L"合成能力验证通过；CloudSync 自有回收站尚未启用。实际启用仍需独立合资格策略预览。":L"Synthetic capability verified; CloudSync-owned recycle not enabled. Activation still requires a separate qualified policy preview."));
 }
 // One reusable owner-qualified transaction. The supplied capability comes
 // only from a fresh actual owner observation; no provider-name shortcut.
@@ -323,18 +330,35 @@ winrt::fire_and_forget recycle_page_qualify(){
     Purpose purpose{Kind::Recycle,0,p.snapshot.policy.retentionDays,p.snapshot.policy.retentionMaxBytes};
     if(!valid(purpose))co_return;
     p.busy=true;recycle_page_update_access();
-    int32_t result=Held;
-    try{result=co_await verify(scope,purpose,settings.Content().try_as<FrameworkElement>(),current);}catch(...){result=owner_qualification_ui::Result::Unknown;}
+    int32_t result=Held;auto receipt=std::make_shared<Receipt>();
+    try{result=co_await verify(scope,purpose,settings.Content().try_as<FrameworkElement>(),current,receipt);}catch(...){result=owner_qualification_ui::Result::Unknown;}
     if(!current()){
         if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.qualificationSupported=false;recyclePage.qualificationBinding={};recycle_page_load({});}
         co_return;
     }
     if(result==Qualified||result==owner_qualification_ui::Result::Unknown||result==Stale){
         recyclePage.qualificationUnknown=result!=Qualified;recyclePage.qualificationSupported=false;
+        recyclePage.qualificationReceipt=result==Qualified?std::optional<Receipt>{*receipt}:std::nullopt;
         recyclePage.status.Text(hstring(result==Qualified?(ui::chinese()?L"合成能力验证通过；策略未变更。请重新核验工作区状态后再单独开启。":L"Synthetic capability verified. Policy unchanged. Re-observe before separately enabling."):
             (ui::chinese()?L"验证结果未确认。请重新观察；不会自动重试或开启回收站。":L"Verification outcome unconfirmed. Re-observe; no automatic retry or enable.")));
     }else if(result==Held)recyclePage.status.Text(hstring(ui::chinese()?L"能力预览不可用；未执行测试。":L"Capability preview unavailable; no test performed."));
     recyclePage.busy=false;recycle_page_update_access();
+}
+winrt::fire_and_forget recycle_seed_owner_policy(){
+    using namespace owner_management_policy_ui;
+    auto lifetime=get_strong();const auto scope=recyclePage.seedBinding;const auto epoch=recyclePageEpoch;
+    auto current=[this,scope,epoch]{return !quitting&&!rebuilding&&epoch==recyclePageEpoch&&child&&activeRoot.wstring()==scope.root&&
+        activeState.wstring()==scope.state&&activeProcessorConfig==scope.storage&&recyclePage.seedBinding==scope;};
+    if(recyclePage.busy||!seed_scope(scope)||!current())co_return;
+    recyclePage.busy=true;recycle_page_update_access();
+    int32_t result=Result::Held;
+    try{result=co_await seed(scope,settings.Content().try_as<FrameworkElement>(),current);}catch(...){result=Result::Unknown;}
+    if(!current()){if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.seedBinding={};recycle_page_load({});}co_return;}
+    recyclePage.busy=false;
+    if(result!=Result::Cancelled){recyclePage.seedBinding={};recyclePage.status.Text(hstring(result==Result::Qualified?
+        (ui::chinese()?L"初始策略已建立（1/1/0）；功能未开启。请重新观察后验证能力。":L"Initial policy created (1/1/0). No feature enabled. Re-observe before qualification."):
+        (ui::chinese()?L"初始化结果未确认；请重新观察，不自动重试。":L"Initialization unconfirmed; re-observe, no automatic retry.")));}
+    recycle_page_update_access();
 }
 StackPanel build_recycle_settings_page(){
     ++recyclePageEpoch;recyclePage=RecyclePageControls{};
@@ -365,6 +389,7 @@ StackPanel build_recycle_settings_page(){
     recyclePage.historyWindowHint=raw_text(L"",12);recyclePage.historyWindowHint.TextWrapping(TextWrapping::Wrap);
     Automation::AutomationProperties::SetAutomationId(recyclePage.historyWindowHint,L"HistoryRecentWindowApplicability");
     options.Children().Append(recyclePage.historyWindowHint);
+    recyclePage.seedPolicy=button(label(L"Initialize management policy",L"初始化管理策略"));Automation::AutomationProperties::SetAutomationId(recyclePage.seedPolicy,L"RecycleInitializeManagementPolicy");options.Children().Append(recyclePage.seedPolicy);
     recyclePage.qualify=button(label(L"Verify this workspace capability",L"验证此工作区能力"));
     Automation::AutomationProperties::SetAutomationId(recyclePage.qualify,L"RecycleVerifyCapability");
     options.Children().Append(recyclePage.qualify);
@@ -403,6 +428,7 @@ StackPanel build_recycle_settings_page(){
     // initial layout is intentionally HOLD, not a fake empty/provider result.
     auto weak=get_weak();
     recyclePage.rows.SelectionChanged([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_update_access();});
+    recyclePage.seedPolicy.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_seed_owner_policy();});
     recyclePage.qualify.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_qualify();});
     recyclePage.save.Click([weak](auto&&,auto&&){
         if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.savePolicy){

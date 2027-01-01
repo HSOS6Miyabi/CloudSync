@@ -1458,7 +1458,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     TextBlock extraScopeHint{nullptr};
     Button saveDefaultBtn{nullptr};
     std::shared_ptr<HistoryProcessorPanel> historyPanel;
-    owner_qualification_ui::Binding historyQualificationBinding;
+    owner_qualification_ui::Binding historyQualificationBinding,historySeedBinding;
+    std::optional<owner_qualification_ui::Receipt> historyQualificationReceipt;
 
     // Card 2: Per-folder & per-file rules
     ComboBox ruleKind{nullptr};
@@ -1503,7 +1504,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     }
 
     void clear_controls() noexcept {
-        historyPanel.reset();historyQualificationBinding={};
+        historyPanel.reset();historyQualificationBinding={};historySeedBinding={};historyQualificationReceipt.reset();
         themeRoot = nullptr;
         dialog = nullptr;
         emptyStateCard = nullptr;
@@ -2005,10 +2006,10 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if(!panel||panel->busy||closed||surface!=Surface::OrdinaryWorkspace||!isConnected||
            workspace.empty()||stateDir.empty()||storageConfig.empty())co_return;
         auto root=workspace.wstring(),state=stateDir.wstring(),storage=storageConfig;
-        auto epoch=requestEpoch;panel->busy=true;panel->qualificationAvailable=false;historyQualificationBinding={};panel->refresh();
+        auto epoch=requestEpoch;panel->busy=true;panel->qualificationAvailable=false;panel->seedAvailable=false;historyQualificationBinding={};historySeedBinding={};panel->refresh();
         processor_history_ui::State current;processor_history_ui::Capability facts;
         bool accepted=false,nativeDocumented=false,effective=false,inventory=false,probeSupported=false;
-        owner_qualification_ui::Binding qualifiedBinding;
+        owner_qualification_ui::Binding qualifiedBinding,seedBinding;
         std::optional<uint64_t> seconds;std::wstring recent;
         auto exactInt=[](JsonObj const& j,wchar_t const* key)->std::optional<uint64_t>{
             if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=JsonType::Number)return {};
@@ -2055,6 +2056,8 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             recent=std::wstring(result.GetNamedString(L"recent_reactivation_status"));
             probeSupported=*cg>0&&owner_qualification_ui::supports(result,owner_qualification_ui::Kind::History);
             if(probeSupported)qualifiedBinding={root,state,storage,{*cg,*rev,*split},true};
+            owner_qualification_ui::Binding observed{root,state,storage,{*cg,*rev,*split},true};
+            if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
             accepted=true;
         }catch(...){}
         co_await uiThread;
@@ -2065,11 +2068,14 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         // Actual Observe is not an owner mutation/retention authorization.
         // Keep all controls disabled until explicit live preview/apply routes.
         panel->load(accepted?current:processor_history_ui::State{},accepted?facts:processor_history_ui::Capability{},false);
-        historyQualificationBinding=qualifiedBinding;
+        historyQualificationBinding=qualifiedBinding;historySeedBinding=seedBinding;
+        panel->seedAvailable=owner_management_policy_ui::seed_scope(seedBinding);
+        if(historyQualificationReceipt&&!historyQualificationReceipt->matches(qualifiedBinding,historyQualificationReceipt->purpose,GetTickCount64()))historyQualificationReceipt.reset();
         panel->qualificationAvailable=accepted&&probeSupported&&!facts.reliableMove&&!facts.restic;
         if(accepted){
             panel->load_recent(seconds,recent);
             std::wstring note=tr_text(L"Saved history policy: ",L"已保存历史策略：")+(current.enabled?tr_text(L"On",L"开启"):tr_text(L"Off",L"关闭"));
+            if(historyQualificationReceipt&&!effective)note+=tr_text(L". Synthetic capability verified; actual policy activation still requires separate owner preview.",L"；合成能力验证通过，实际开启仍须独立 Owner 预览。");
             note+=effective?tr_text(L". Active according to owner.",L"；Owner 报告已生效。"):tr_text(L". Not active according to owner.",L"；Owner 报告未生效。");
             if(facts.native==processor_history_ui::NativeHistory::Native)note+=tr_text(L" Native history exists; additional CloudSync history has duplicate storage costs and requires a separate confirmation.",L" 已有供应商原生历史；启用 CloudSync 历史会产生额外存储成本，须单独确认。");
             else if(nativeDocumented)note+=tr_text(L" Provider history API documented; actual account support unknown.",L" 供应商历史 API 已有文档；当前账户实际支持未知。");
@@ -2078,6 +2084,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             panel->capabilities.Text(hstring(note));
 
         }
+        panel->seedPolicy.IsEnabled(panel->seedAvailable&&bool(panel->requestSeed));
         panel->observe.IsEnabled(panel->observationAvailable&&bool(panel->requestObserve));
         panel->qualify.IsEnabled(panel->qualificationAvailable&&bool(panel->requestQualification));
         panel->qualificationMaximum.IsEnabled(panel->qualify.IsEnabled());
@@ -2093,12 +2100,12 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         auto current=[self,panel,scope,epoch]{return !self->closed&&self->historyPanel==panel&&self->requestEpoch==epoch&&self->isConnected&&
             self->workspace.wstring()==scope.root&&self->stateDir.wstring()==scope.state&&self->storageConfig==scope.storage&&self->historyQualificationBinding==scope;};
         if(!current())co_return;
-        panel->busy=true;panel->refresh();int32_t result=Held;
-        try{result=co_await verify(scope,Purpose{Kind::History,static_cast<uint32_t>(*max),{},{}},themeRoot,current);}catch(...){result=owner_qualification_ui::Result::Unknown;}
+        panel->busy=true;panel->refresh();int32_t result=Held;auto receipt=std::make_shared<Receipt>();
+        try{result=co_await verify(scope,Purpose{Kind::History,static_cast<uint32_t>(*max),{},{}},themeRoot,current,receipt);}catch(...){result=owner_qualification_ui::Result::Unknown;}
         if(!current()){panel->busy=false;panel->qualificationAvailable=false;panel->refresh();co_return;}
         panel->busy=false;
         if(result==Qualified||result==owner_qualification_ui::Result::Unknown||result==Stale){
-            panel->qualificationAvailable=false;historyQualificationBinding={};
+            panel->qualificationAvailable=false;historyQualificationBinding={};historyQualificationReceipt=result==Qualified?std::optional<Receipt>{*receipt}:std::nullopt;
             panel->capabilities.Text(hstring(result==Qualified?tr_text(L"Synthetic capability verified; saved policy unchanged. Re-observe before separately enabling.",L"合成能力验证通过；已保存策略未改变。请重新观察后再单独开启。"):
                 tr_text(L"Outcome unconfirmed. Re-observe; no automatic retry or enable.",L"结果未确认。请重新观察；不会自动重试或开启。")));
         }else if(result==Held)panel->capabilities.Text(hstring(tr_text(L"Capability preview unavailable; no test performed.",L"能力预览不可用；未执行测试。")));
@@ -2107,6 +2114,24 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         panel->qualificationMaximum.IsEnabled(panel->qualify.IsEnabled());
     }
 
+    winrt::fire_and_forget seed_history_owner_policy(){
+        using namespace owner_management_policy_ui;
+        auto self=shared_from_this();auto panel=historyPanel;
+        if(!panel||panel->busy||closed||!panel->seedAvailable||!seed_scope(historySeedBinding))co_return;
+        const auto scope=historySeedBinding;const auto epoch=requestEpoch;
+        auto current=[self,panel,scope,epoch]{return !self->closed&&self->historyPanel==panel&&self->requestEpoch==epoch&&self->isConnected&&
+            self->workspace.wstring()==scope.root&&self->stateDir.wstring()==scope.state&&self->storageConfig==scope.storage&&self->historySeedBinding==scope;};
+        if(!current())co_return;
+        panel->busy=true;panel->refresh();int32_t result=Result::Held;
+        try{result=co_await seed(scope,themeRoot,current);}catch(...){result=Result::Unknown;}
+        if(!current()){panel->busy=false;panel->seedAvailable=false;panel->refresh();co_return;}
+        panel->busy=false;
+        if(result!=Result::Cancelled){panel->seedAvailable=false;historySeedBinding={};}
+        panel->refresh();
+        if(result!=Result::Cancelled)panel->capabilities.Text(hstring(result==Result::Qualified?
+            tr_text(L"Initial policy created (1/1/0). No feature enabled. Re-observe before qualification.",L"初始策略已建立（1/1/0）；功能未开启。请重新观察后验证能力。"):
+            tr_text(L"Initialization unconfirmed; re-observe, no automatic retry.",L"初始化结果未确认；请重新观察，不自动重试。")));
+    }
     void apply_snapshot(PolicySnapshot const& snap, bool syncFormToTarget) {
         lastSnapshot = snap;
         policyRevision = snap.policyRevision;
@@ -2776,6 +2801,7 @@ inline void populate_editor_cards(
         defaultsGrid.Children().Append(previewTile);
         state->historyPanel=HistoryProcessorPanel::create();
         state->historyPanel->observationAvailable=state->surface==Surface::OrdinaryWorkspace&&state->isConnected&&!state->storageConfig.empty();
+        state->historyPanel->requestSeed=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->seed_history_owner_policy();};
         state->historyPanel->requestQualification=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->qualify_history_owner();};
         state->historyPanel->requestObserve=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->observe_history_owner();};
         state->historyPanel->refresh();
@@ -3347,7 +3373,7 @@ struct EmbeddedPageHost {
         state->isConnected = isConnected;
         if(state->historyPanel){
             state->historyPanel->observationAvailable=isConnected&&!state->storageConfig.empty();
-            if(bindingChanged||!isConnected){state->historyQualificationBinding={};state->historyPanel->qualificationAvailable=false;state->historyPanel->load({}, {},false);}
+            if(bindingChanged||!isConnected){state->historySeedBinding={};state->historyQualificationReceipt.reset();state->historyPanel->seedAvailable=false;state->historyQualificationBinding={};state->historyPanel->qualificationAvailable=false;state->historyPanel->load({}, {},false);}
             state->historyPanel->refresh();
         }
         if (bindingChanged && state->keyPanel) {

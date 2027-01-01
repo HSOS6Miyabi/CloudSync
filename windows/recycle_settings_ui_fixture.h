@@ -63,6 +63,12 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                         require(confirm.GetNamedBoolean(L"confirm_management_policy_change")&&confirm.GetNamedBoolean(L"confirm_management_native_warning"));
                         reply.Insert(L"deletes_payload",owner_qualification_ui::V::CreateBooleanValue(true));require(!M::parse_preview(reply,binding,change,receipt,200));
                         change.enabled=false;require(!M::proof_matches(change,binding,receipt,200)&&M::proof_matches(change,binding,{},200));
+                        auto absent=binding;absent.revision={};
+                        auto seed=J::Parse(LR"({"initial_policy_seed_supported":true,"expected_control_generation":0,"expected_revision":0,"expected_split_revision":0})");
+                        require(M::seed_supported(seed,absent)&&!M::seed_supported(seed,binding));
+                        auto ask=M::seed_request(absent);require(ask.GetNamedString(L"action")==L"initialize-owner-policy"&&!ask.HasKey(L"management_policy_change"));
+                        require(!M::seed_applied(seed)&&M::seed_applied(J::Parse(LR"({"expected_control_generation":1,"expected_revision":1,"expected_split_revision":0})")));
+                        seed.Insert(L"initial_policy_seed_supported",owner_qualification_ui::V::CreateBooleanValue(false));require(!M::seed_supported(seed,absent));
                     }
                 }
                 // Synthetic scoped state mocked only at the presentation
