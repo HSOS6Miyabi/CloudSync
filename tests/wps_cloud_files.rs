@@ -1211,15 +1211,15 @@ fn remote_excluded_and_hidden_items_are_untouched_and_not_baselined() {
     let dot_config = mock.add_file(0, ".config", &data(75, 64));
     let dot_jpg = mock.add_file(0, ".jpg", &data(76, 80));
     let temp = mock.add_file(0, "notes.tmp", &data(72, 120));
-    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
     let docs = mock.add_folder(0, "docs");
     let guide = mock.add_file(docs, "guide.txt", &data(73, 400));
     let hidden = mock.add_file(0, ".cloudsync-tmp", &data(74, 90));
     let dir = tempfile::tempdir().unwrap();
+    let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&dir).unwrap();
     let root = dir.path().join("root");
     std::fs::create_dir(&root).unwrap();
     let state = dir.path().join("state");
-    let mut sync = WpsSync::open_test_registered(&temp,&fixture_family,&root,&state, &config(&mock, false)).unwrap();
+    let mut sync = WpsSync::open_test_registered(&dir,&fixture_family,&root,&state, &config(&mock, false)).unwrap();
     sync.sync(true).unwrap();
     let team = root.join("Team");
     assert_eq!(std::fs::read(team.join("keep.txt")).unwrap(), data(71, 300));
