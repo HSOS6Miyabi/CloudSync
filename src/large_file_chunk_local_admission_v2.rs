@@ -385,6 +385,7 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
                 count = count.checked_add(1).context("V2 Local member count")?;
             }
         }
+        prepared.verify_consumed()?;
         let (again, again_sealed) = prepared.manifest_snapshot()?;
         ensure!(
             again == manifest && again_sealed == sealed,
@@ -531,6 +532,7 @@ impl<A: Authority> LocalManagedRepository<'_, A> {
         decode_root.verify()?;
         // The independent Local decoder may outlive the original source grant.
         // Never issue a candidate receipt after source retirement.
+        prepared.verify_consumed()?;
         let (final_manifest, final_sealed) = prepared.manifest_snapshot()?;
         ensure!(
             final_manifest == manifest && final_sealed == sealed,

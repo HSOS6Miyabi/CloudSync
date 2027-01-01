@@ -343,6 +343,68 @@ impl<A:Authority> StreamingObjectStore for LocalLogical<'_,'_,A>{
    drop(reader);source.verify_unchanged()?;Ok((identity.digest,identity.size))
   })
  }
+ fn create_immutable_reader(&self,r:&ObjectRef,reader:&mut dyn Read)->Result<()>{
+  ensure!(!self.historical,"historical access is read only");
+  let dst=self.ref_path(r)?;
+  let pull=|reader:&mut dyn Read,out:&mut dyn Write|->Result<()>{
+   let mut source=reader;let mut output=out;
+   let got=crate::ordinary_file::copy_checked(&mut source,&mut output,r.size)?;
+   ensure!(got.digest==r.id&&got.size==r.size,"actual replay wire integrity");Ok(())
+  };
+  // Existing exact immutable candidate never warrants another full file.
+  // Still consume the entire actual replay and authenticate its bytes.
+  match fs::symlink_metadata(&dst){
+   Ok(_)=>{pull(reader,&mut std::io::sink())?;self.check()?;ensure!(digest_copy(&dst,r.size,&mut std::io::sink())?==(r.id.clone(),r.size),"immutable replay collision");return Ok(())},
+   Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into()),
+  }
+  #[cfg(windows)] {
+   use crate::managed_local_security as sec;
+   use std::io::{Seek,SeekFrom};
+   // Existing native same-parent owned-stage and relative no-clobber
+   // primitive: input is already a proof-bound replay, never a spool file.
+   struct OwnedReplayStage{file:File,path:PathBuf,id:String,cleanup:bool}
+   impl Drop for OwnedReplayStage{fn drop(&mut self){if self.cleanup&&sec::full_file_identity_handle(&self.file).is_ok_and(|id|id==self.id)&&sec::private_file_locked(&self.file).is_ok()&&sec::locked_path_matches(&self.file,&self.path).is_ok(){let _=sec::delete_locked(&self.file);}}}
+   let parent=dst.parent().context("immutable replay parent")?;
+   // Unknown earlier dispatch in this immutable proposal must not generate another complete candidate.
+   let mut entries=0usize;for entry in fs::read_dir(parent)?{let entry=entry?;entries+=1;ensure!(entries<=4096&&!entry.file_name().to_string_lossy().starts_with(".staging-"),"unresolved immutable replay stage; retain without replay");}
+   let parent_id=sec::identity(parent,true)?;
+   let parent_handle=sec::wps_replace_directory_lease(parent)?;
+   let parent_acl=sec::wps_replace_directory_acl(&parent_handle)?;
+   let path=parent.join(format!(".staging-{}",uuid::Uuid::new_v4().simple()));
+   let file=sec::open_move_locked(&path,true)?;
+   let id=sec::full_file_identity_handle(&file)?;
+   let mut stage=OwnedReplayStage{file,path,id,cleanup:true};
+   sec::private_file_locked(&stage.file)?;sec::locked_path_matches(&stage.file,&stage.path)?;
+   pull(reader,&mut stage.file)?;stage.file.sync_all()?;
+   stage.file.seek(SeekFrom::Start(0))?;pull(&mut stage.file,&mut std::io::sink())?;
+   self.check()?;sec::locked_path_matches(&stage.file,&stage.path)?;
+   ensure!(sec::identity(parent,true)?==parent_id&&sec::full_file_identity_handle(&stage.file)?==stage.id,"immutable generation changed before publication");
+   let acl=sec::acl_fingerprint_handle(&stage.file)?;let legacy=sec::locked_id(&stage.file)?;
+   // At dispatch, stop automatic cleanup on uncertain namespace outcomes.
+   stage.cleanup=false;
+   if let Err(error)=sec::rename_into_verified_directory(&stage.file,&parent_handle,dst.file_name().context("immutable leaf")?,&legacy,&acl,&parent_id,Some(&parent_acl)){
+    // A genuine name collision can discard this exact own stage only after
+    // proving both locations and existing immutable bytes. Other/ambiguous
+    // outcomes remain quarantined; a future invocation refuses another stage.
+    if error.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::AlreadyExists)
+      && sec::locked_path_matches(&stage.file,&stage.path).is_ok()
+      && sec::full_file_identity_handle(&stage.file).is_ok_and(|actual|actual==stage.id)
+      && digest_copy(&dst,r.size,&mut std::io::sink()).is_ok_and(|actual|actual==(r.id.clone(),r.size)){
+     self.check()?;stage.cleanup=true;drop(stage);return sync_parent(parent);
+    }
+    return Err(error.context("immutable replay dispatch unresolved; retain stage"));
+   }
+   sec::locked_path_matches(&stage.file,&dst)?;
+   ensure!(sec::full_file_identity_handle(&stage.file)?==stage.id&&sec::identity(parent,true)?==parent_id,"immutable published generation changed");
+   stage.file.seek(SeekFrom::Start(0))?;pull(&mut stage.file,&mut std::io::sink())?;
+   self.check()?;return sync_parent(parent)
+  }
+  #[cfg(not(windows))]{
+   create_verified_with(&dst,&r.id,r.size,self.max_object,||self.check(),|stage|{
+    pull(reader,stage)?;Ok((r.id.clone(),r.size))
+   })
+  }
+ }
  fn create_immutable_prepared(&self,r:&ObjectRef,source:&Path,file:&File)->Result<()>{
   ensure!(!self.historical,"historical access is read only");let dst=self.ref_path(r)?;
   #[cfg(windows)] if source.parent()==Some(self.di[1].as_path()){
@@ -894,8 +956,8 @@ impl<'p> PreviewDirectoryRelationship<'p>{
    let m=mk.open(&object.read_generation(1,MANIFEST_MAX)?,1)?;let r=&m.record;let digest=blake3::Hash::from_bytes(content.blake3).to_hex().to_string();
    ensure!(m.generation==1&&r.binding==self.marker.binding&&r.logical_path==path&&r.logical_size==content.len&&r.logical_digest==digest,"candidate recovery identity mismatch");
    ensure!(recipe.matches_record(r),"candidate frozen write recipe mismatch; retain immutable candidate and outbox");
-   let verified=read_committed_stream(&object,&self.marker.binding,path,1,content_key,mk,limits,stage)?;
-   ensure!(verified.len()==content.len&&verified.digest()==content.blake3,"candidate recovery integrity");drop(verified);
+   // Exact current-compatible candidate readback goes to digest sink, never a discarded logical tempfile.
+   ensure!(object.verify_published_record_direct(r,content_key,limits)?,"candidate direct verification unavailable; retain");let _=stage;
    let live=Live{path:path.to_owned(),anchor:Anchor{logical_id:id.to_owned(),proposal_id:proposal.to_owned(),storage_id:storage,origin_path:path.to_owned(),logical_size:r.logical_size,logical_digest:r.logical_digest.clone(),manifest_digest:digest_manifest(&m)?}};
    let receipt=Receipt{version:1,binding:self.marker.binding.clone(),repo_id:self.marker.repo_id.clone(),proposal_id:proposal.to_owned(),expected,candidate:live.clone()};self.publish_receipt(&receipt,key)?;
    next.files.insert(id.to_owned(),live);next.generation=expected.checked_add(1).context("catalog overflow")?;

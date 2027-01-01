@@ -128,7 +128,7 @@ pub(in super::super::super) struct SelectedSourceV3<F> {
     state_lease: RootLease,
     lock: File,
     source: File,
-    source_guard: crate::upload_source::StableUploadSource,
+    source_guard: std::sync::Arc<crate::upload_source::StableUploadSource>,
     source_path: PathBuf,
     pending: PendingV3,
     pending_file: HeldBlob,
@@ -176,7 +176,7 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         absent(&pending_path)?;
         let source_path = workspace.join(&ctx.logical_path);
         security::ordinary(&source_path, false)?;
-        let source_guard=crate::upload_source::StableUploadSource::open(&source_path)?;
+        let source_guard=std::sync::Arc::new(crate::upload_source::StableUploadSource::open(&source_path)?);
         let mut source=source_guard.open_reader()?;
         security::private_file_locked(&source)?;
         security::locked_path_matches(&source, &source_path)?;
@@ -295,9 +295,9 @@ impl<F: Fn() -> Result<SelectionObservationV3>> SelectedSourceV3<F> {
         quota: u64,
     ) -> Result<PreparedChunkV2<'s>> {
         self.verify()?;
-        let source=crate::upload_source::StableUploadSource::open(&self.source_path)?;
+        self.source_guard.verify_unchanged()?;let source=self.source_guard.clone();
         let ctx = &self.pending.context;
-        let p = streaming_object::prepare_stream_from_stable_source(
+        let p = streaming_object::prepare_stream_from_shared_stable_source(
             ctx.binding.clone(),
             &ctx.logical_path,
             source,

@@ -125,75 +125,33 @@ impl DetachedExternalLeaf {
         Ok(())
     }
 }
-struct HeldSource {
-    path: PathBuf,
-    file: fs::File,
-    id: String,
-    bytes: u64,
+struct HeldSource{
+ path:PathBuf,
+ stable:std::sync::Arc<crate::upload_source::StableUploadSource>,
+ file:fs::File,id:String,full_id:String,bytes:u64,
 }
-impl HeldSource {
-    fn open(path: PathBuf, cap: u64) -> Result<Self> {
-        security::ordinary(&path, false)?;
-        security::local_ntfs(&path)?;
-        ensure!(
-            path.canonicalize()? == path,
-            "fresh export requires exact canonical source"
-        );
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&path)?;
-        let id = security::locked_id(&file)?;
-        let bytes = file.metadata()?.len();
-        ensure!(
-            bytes <= cap,
-            "fresh export source exceeds fixed part profile"
-        );
-        let value = Self {
-            path,
-            file,
-            id,
-            bytes,
-        };
-        value.live()?;
-        Ok(value)
-    }
-    fn live(&self) -> Result<()> {
-        security::locked_path_matches(&self.file, &self.path)?;
-        ensure!(
-            security::locked_id(&self.file)? == self.id
-                && security::identity(&self.path, false)? == self.id
-                && self.file.metadata()?.len() == self.bytes,
-            "fresh export held source changed"
-        );
-        Ok(())
-    }
-    fn digest(&self) -> Result<ExpectedLogical> {
-        self.live()?;
-        let mut file = self.file.try_clone()?;
-        file.seek(SeekFrom::Start(0))?;
-        let mut strong = blake3::Hasher::new();
-        let mut bytes = 0u64;
-        let mut b = [0u8; 65536];
-        loop {
-            let n = file.read(&mut b)?;
-            if n == 0 {
-                break;
-            }
-            bytes = bytes
-                .checked_add(n as u64)
-                .context("fresh source length overflow")?;
-            ensure!(bytes <= self.bytes, "fresh source extent");
-            strong.update(&b[..n]);
-        }
-        ensure!(bytes == self.bytes, "fresh source incomplete");
-        self.live()?;
-        Ok(ExpectedLogical {
-            len: bytes,
-            blake3: *strong.finalize().as_bytes(),
-        })
-    }
+impl HeldSource{
+ fn open(path:PathBuf,cap:u64)->Result<Self>{
+  security::ordinary(&path,false)?;security::local_ntfs(&path)?;
+  ensure!(path.canonicalize()?==path,"fresh export requires exact canonical source");
+  let stable=std::sync::Arc::new(crate::upload_source::StableUploadSource::open(&path)?);
+  let file=stable.open_reader()?;let id=security::locked_id(&file)?;let full_id=security::full_file_identity_handle(&file)?;
+  let bytes=stable.len();ensure!(bytes<=cap,"fresh export source exceeds part profile");
+  let value=Self{path,stable,file,id,full_id,bytes};value.live()?;Ok(value)
+ }
+ fn live(&self)->Result<()>{
+  self.stable.verify_identity_only()?;
+  security::locked_path_matches(&self.file,&self.path)?;
+  ensure!(security::locked_id(&self.file)?==self.id&&security::full_file_identity_handle(&self.file)?==self.full_id&&security::identity(&self.path,false)?==self.id&&self.file.metadata()?.len()==self.bytes,"fresh export held source changed");Ok(())
+ }
+ fn digest(&self)->Result<ExpectedLogical>{
+  self.live()?;self.stable.verify_unchanged()?;let mut file=self.stable.open_reader()?;
+  ensure!(security::full_file_identity_handle(&file)?==self.full_id,"fresh source reader changed");
+  let(mut strong,mut bytes,mut b)=(blake3::Hasher::new(),0u64,[0u8;65536]);
+  loop{let n=file.read(&mut b)?;if n==0{break}bytes=bytes.checked_add(n as u64).context("fresh source length overflow")?;ensure!(bytes<=self.bytes,"fresh source extent");strong.update(&b[..n]);self.stable.verify_identity_only()?;}
+  ensure!(bytes==self.bytes,"fresh source incomplete");self.stable.verify_unchanged()?;self.live()?;
+  Ok(ExpectedLogical{len:bytes,blake3:*strong.finalize().as_bytes()})
+ }
 }
 
 struct FreshAuthority<'a> {
@@ -656,21 +614,10 @@ fn export_after_open(
     security::create_private(&chunk_stage)?;
     let source_stage_lease = RootLease::open(&source_stage)?;
     let chunk_stage_lease = RootLease::open(&chunk_stage)?;
-    let mut reader = authority.source.file.try_clone()?;
-    reader.seek(SeekFrom::Start(0))?;
-    let prepared = streaming_object::prepare_stream(
-        authority.ctx.binding.clone(),
-        path,
-        reader,
-        logical,
-        StreamMode::Raw,
-        PlainNaming::RcloneNoSuffix,
-        false,
-        None,
-        None,
-        1,
-        limits(),
-        &source_stage,
+    authority.source.stable.verify_unchanged()?;
+    let prepared = streaming_object::prepare_stream_from_shared_stable_source(
+        authority.ctx.binding.clone(),path,authority.source.stable.clone(),logical,
+        StreamMode::Raw,PlainNaming::RcloneNoSuffix,false,None,None,1,limits(),&source_stage,0,
     )?;
     let lim = ManifestLimitsV2::current();
     let recipe = WireRecipeV2::RcloneSimpleJson {

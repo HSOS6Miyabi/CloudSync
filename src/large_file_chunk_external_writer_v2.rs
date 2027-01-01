@@ -428,6 +428,7 @@ pub(crate) fn publish_fresh_raw_v2(
         &marker_ref.id,
     )?;
     drop(reader);
+    prepared.verify_consumed()?;
     reassemble(&mut marker, &j, &mut parts, &shape, &manifest, limits)?;
     snapshot(prepared, &manifest, &sealed)?;
     shape.recheck(

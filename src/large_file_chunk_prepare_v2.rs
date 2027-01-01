@@ -77,47 +77,27 @@ pub(crate) struct PreparedMemberKeyV2 {
     pub(crate) kind: PreparedMemberKindV2,
     pub(crate) index: usize,
 }
-struct Member {
-    key: PreparedMemberKeyV2,
-    reference: ObjectRef,
-    path: PathBuf,
-    id: String,
-    file: File,
-    // Raw source-backed slices are immutable-by-proof, not by denying writes.
-    // Generated metadata/encoded components have a distinct owned stage.
-    source: Option<(std::sync::Arc<crate::upload_source::StableUploadSource>,u64)>,
+struct GeneratedMarker{path:PathBuf,id:String,file:File}
+impl GeneratedMarker{
+ fn check(&self,reference:&ObjectRef,root:&RootLease)->Result<()>{root.verify()?;security::private_file_locked(&self.file)?;
+  ensure!(security::locked_id(&self.file)?==self.id&&self.file.metadata()?.len()==reference.size,"V2 generated marker changed");
+  security::locked_path_matches(&self.file,&self.path)
+ }
 }
-impl Member {
-    fn check(&self, root: &RootLease) -> Result<()> {
-        root.verify()?;
-        security::private_file_locked(&self.file)?;
-        let len=if let Some((source,offset))=&self.source{
-            source.verify_identity_only()?;
-            ensure!(offset.checked_add(self.reference.size).is_some_and(|end|end<=source.len()),"V2 source slice bound changed");source.len()
-        }else{self.reference.size};
-        ensure!(
-            security::locked_id(&self.file)? == self.id
-                && self.file.metadata()?.len() == len,
-            "V2 prepared member identity changed"
-        );
-        security::locked_path_matches(&self.file, &self.path)
-    }
-    fn rewind(&mut self)->Result<()>{self.file.seek(SeekFrom::Start(self.source.as_ref().map_or(0,|x|x.1)))?;Ok(())}
-    fn read_bounded(&mut self,out:&mut[u8])->Result<usize>{
-        let start=self.source.as_ref().map_or(0,|x|x.1);
-        let used=self.file.stream_position()?.checked_sub(start).context("V2 member cursor before range")?;
-        let remaining=self.reference.size.checked_sub(used).context("V2 member cursor beyond range")?;
-        let cap=out.len().min(usize::try_from(remaining).unwrap_or(usize::MAX));
-        if cap==0{return Ok(0)}
-        Ok(self.file.read(&mut out[..cap])?)
-    }
-}
-impl Drop for Member {
-    fn drop(&mut self){
-        // Source slices never own the user's original. Delete only a generated
-        // operation member through the exact existing DELETE-capable handle.
-        if self.source.is_none()&&security::locked_id(&self.file).is_ok_and(|id|id==self.id)&&security::locked_path_matches(&self.file,&self.path).is_ok(){let _=security::delete_locked(&self.file);}
-    }
+impl Drop for GeneratedMarker{fn drop(&mut self){
+ if security::locked_id(&self.file).is_ok_and(|id|id==self.id)&&security::locked_path_matches(&self.file,&self.path).is_ok(){let _=security::delete_locked(&self.file);}
+}}
+enum MemberBacking{Range{role_index:usize,offset:u64},Marker(GeneratedMarker)}
+struct Member{key:PreparedMemberKeyV2,reference:ObjectRef,backing:MemberBacking}
+impl Member{
+ fn check(&self,root:&RootLease,originals:&[HeldOriginal<'_>])->Result<()> {
+  root.verify()?;
+  match &self.backing{
+   MemberBacking::Range{role_index,offset}=>{let original=originals.get(*role_index).context("V2 original role unavailable")?;
+    original.input.check()?;ensure!(offset.checked_add(self.reference.size).is_some_and(|end|end<=original.input.reference().size),"V2 original member extent changed");Ok(())},
+   MemberBacking::Marker(marker)=>marker.check(&self.reference,root),
+  }
+ }
 }
 fn member_file(root: &Path) -> Result<(PathBuf, File, String)> {
     let path = root.join(format!(".cloudsync-v2-member-{}", nonce()?));
@@ -131,77 +111,17 @@ impl Drop for StageDirCleanup{fn drop(&mut self){if security::identity(&self.pat
 struct HeldOriginal<'a> {
     input: PreparedWireSourceV2<'a>,
 }
-impl HeldOriginal<'_> {
-    fn verify(
-        &mut self,
-        source: &RootLease,
-        store: &dyn StreamingObjectStore,
-        ctx: &ManifestContextV2,
-    ) -> Result<()> {
-        let check = |input: &PreparedWireSourceV2<'_>| -> Result<()> {
-            permit(store, ctx)?;
-            source.verify()?;
-            input.check()
-        };
-        check(&self.input)?;
-        self.input.verify_available()?;
-        let reference = self.input.reference().clone();
-        self.input.rewind()?;
-        let mut hash = blake3::Hasher::new();
-        let mut total = 0u64;
-        let mut buf = [0u8; BUFFER];
-        loop {
-            check(&self.input)?;
-            let n = self.input.read(&mut buf)?;
-            check(&self.input)?;
-            if n == 0 {
-                break;
-            }
-            total = total
-                .checked_add(n as u64)
-                .context("V2 original recheck overflow")?;
-            ensure!(total <= reference.size, "V2 original recheck extent");
-            hash.update(&buf[..n]);
-        }
-        ensure!(
-            total == reference.size && hash.finalize().to_hex().as_str() == reference.id,
-            "V2 original changed during preparation"
-        );
-        self.input.verify_available()?;check(&self.input)
-    }
-}
-fn verify_member_bytes(
-    member: &mut Member,
-    root: &RootLease,
-    store: &dyn StreamingObjectStore,
-    ctx: &ManifestContextV2,
-) -> Result<()> {
-    member.check(root)?;
-    permit(store, ctx)?;
-    member.rewind()?;
-    let mut h = blake3::Hasher::new();
-    let mut n = 0u64;
-    let mut buf = [0u8; BUFFER];
-    loop {
-        permit(store, ctx)?;
-        let count = member.read_bounded(&mut buf)?;
-        permit(store, ctx)?;
-        if count == 0 {
-            break;
-        }
-        n = n
-            .checked_add(count as u64)
-            .context("V2 member readback overflow")?;
-        ensure!(n <= member.reference.size, "V2 member readback extent");
-        h.update(&buf[..count]);
-    }
-    ensure!(
-        n == member.reference.size && h.finalize().to_hex().as_str() == member.reference.id,
-        "V2 prepared member actual readback differs"
-    );
-    member.rewind()?;
-    member.check(root)?;
-    permit(store, ctx)
+fn verify_marker_bytes(
+ marker:&mut GeneratedMarker,reference:&ObjectRef,root:&RootLease,
+ store:&dyn StreamingObjectStore,ctx:&ManifestContextV2,
+)->Result<()> {
+ marker.check(reference,root)?;permit(store,ctx)?;
+ marker.file.seek(SeekFrom::Start(0))?;
+ let mut h=blake3::Hasher::new();let mut n=0u64;let mut buf=[0u8;BUFFER];
+ loop{permit(store,ctx)?;let count=marker.file.read(&mut buf)?;permit(store,ctx)?;if count==0{break}
+  n=n.checked_add(count as u64).context("V2 marker readback overflow")?;ensure!(n<=reference.size,"V2 marker readback extent");h.update(&buf[..count]);}
+ ensure!(n==reference.size&&h.finalize().to_hex().as_str()==reference.id,"V2 generated marker actual readback differs");
+ marker.file.seek(SeekFrom::Start(0))?;marker.check(reference,root)?;permit(store,ctx)
 }
 fn opaque(id: String, size: u64) -> ObjectRef {
     ObjectRef {
@@ -249,6 +169,7 @@ fn prospective_group(
 fn prepare_group<'a>(
     prepared: &PreparedStream,
     group: &mut WireGroupV2,
+    role_index:usize,
     plan: &Plan,
     source_path: &Path,
     source: &RootLease,
@@ -276,43 +197,22 @@ fn prepare_group<'a>(
     let mut whole = WholeHash::new(plan.hashes());
     let mut buf = [0u8; BUFFER];
     let single_part = group.parts.len() == 1;
-    let raw_source=if role==WireRoleV2::Data{if let Some(source)=prepared.direct_raw_source(){source.verify_unchanged()?;Some(std::sync::Arc::new(crate::upload_source::StableUploadSource::open(source.path())?))}else{None}}else{None};
-    for (index, part) in group.parts.iter_mut().enumerate() {
-        check(&input)?;
-        stage.verify()?;
-        ensure!(part.offset == total, "V2 physical member order");
-        let (path,file,id,source)=if let Some(source)=&raw_source{let file=source.open_reader()?;let id=security::locked_id(&file)?;(source.path().to_owned(),file,id,Some((source.clone(),part.offset)))}else{let (path,file,id)=member_file(stage_path)?;(path,file,id,None)};
-        let mut member=Member{key:PreparedMemberKeyV2{role,kind:PreparedMemberKindV2::DataPart,index},reference:opaque(String::new(),part.bytes),path,id,file,source};
-        let mut h = (!single_part).then(blake3::Hasher::new);
-        let mut remaining = part.bytes;
-        while remaining > 0 {
-            check(&input)?;
-            let take = usize::try_from(remaining.min(BUFFER as u64))?;
-            input.read_exact(&mut buf[..take])?;
-            check(&input)?;
-            if member.source.is_none(){member.file.write_all(&buf[..take])?;}
-            whole.update(&buf[..take]);
-            if let Some(part_hash) = &mut h { part_hash.update(&buf[..take]); }
-            remaining -= take as u64;
-            total = total
-                .checked_add(take as u64)
-                .context("V2 prepared wire overflow")?;
-            permit(store, ctx)?;
+    // Complete actual wire observation calculates per-part refs. Data parts
+    // retain only range descriptors, never destination preparation files.
+    for (index,part) in group.parts.iter_mut().enumerate(){
+        check(&input)?;stage.verify()?;
+        ensure!(part.offset==total,"V2 physical member order");
+        let mut h=(!single_part).then(blake3::Hasher::new);let mut remaining=part.bytes;
+        while remaining>0{
+            check(&input)?;let take=usize::try_from(remaining.min(BUFFER as u64))?;
+            input.read_exact(&mut buf[..take])?;check(&input)?;
+            whole.update(&buf[..take]);if let Some(part_hash)=&mut h{part_hash.update(&buf[..take]);}
+            remaining-=take as u64;total=total.checked_add(take as u64).context("V2 prepared wire overflow")?;permit(store,ctx)?;
         }
-        if member.source.is_none(){member.file.sync_all()?;}
-        // One part spans the original. Both the independent staging readback
-        // below and whole.finish must match that same pinned identity.
-        let part_id = match h {
-            Some(hash) => hash.finalize().to_hex().to_string(),
-            None => {
-                ensure!(part.bytes == reference.size, "V2 single member extent differs");
-                reference.id.clone()
-            }
-        };
-        member.reference=opaque(part_id.clone(),part.bytes);
-        if member.source.is_some(){member.check(stage)?;}else{verify_member_bytes(&mut member, stage, store, ctx)?;}
-        part.id = part_id;
-        members.push(member);
+        let id=match h{Some(h)=>h.finalize().to_hex().to_string(),None=>{ensure!(part.bytes==reference.size,"V2 single member extent differs");reference.id.clone()}};
+        part.id=id.clone();
+        members.push(Member{key:PreparedMemberKeyV2{role,kind:PreparedMemberKindV2::DataPart,index},
+            reference:opaque(id,part.bytes),backing:MemberBacking::Range{role_index,offset:part.offset}});
     }
     check(&input)?;
     let mut eof = [0u8; 1];
@@ -334,23 +234,11 @@ fn prepare_group<'a>(
         ensure!(marker.path == exact.path && marker.bytes == exact.bytes.len() as u64,
                 "V2 marker name or extent differs");
         let (path, file, id) = member_file(stage_path)?;
-        let mut member = Member {
-            key: PreparedMemberKeyV2 {
-                role,
-                kind: PreparedMemberKindV2::Marker,
-                index,
-            },
-            reference: opaque(marker.id.clone(), marker.bytes),
-            path,
-            id,
-            file,
-            source:None,
-        };
-        permit(store, ctx)?;
-        member.file.write_all(&exact.bytes)?;
-        member.file.sync_all()?;
-        verify_member_bytes(&mut member, stage, store, ctx)?;
-        members.push(member);
+        let mut generated=GeneratedMarker{path,id,file};
+        let reference=opaque(marker.id.clone(),marker.bytes);
+        permit(store,ctx)?;generated.file.write_all(&exact.bytes)?;generated.file.sync_all()?;
+        verify_marker_bytes(&mut generated,&reference,stage,store,ctx)?;
+        members.push(Member{key:PreparedMemberKeyV2{role,kind:PreparedMemberKindV2::Marker,index},reference,backing:MemberBacking::Marker(generated)});
     }
     input.verify_available()?;check(&input)?;
     Ok(HeldOriginal { input })
@@ -366,11 +254,15 @@ pub(crate) struct PreparedChunkV2<'a> {
     // Destruction order matters: owned members first, held directory root
     // second, exact empty directory cleanup last, never recursive cleanup.
     members: Vec<Member>,
+    originals: Vec<HeldOriginal<'a>>,
+    member_consumed:Vec<bool>,
+    role_eof_verified:Vec<bool>,
     root: RootLease,
     _cleanup:StageDirCleanup,
     failed: bool,
 }
 impl PreparedChunkV2<'_> {
+    fn retire(&mut self){self.failed=true;for original in &mut self.originals{original.input.retire();}}
     fn check(&self) -> Result<()> {
         ensure!(!self.failed, "V2 preparation capability retired");
         self.root.verify()?;
@@ -381,21 +273,27 @@ impl PreparedChunkV2<'_> {
         self.members
             .get(index)
             .context("V2 member not prepared")?
-            .check(&self.root)
+            .check(&self.root,&self.originals)
+    }
+    /// Publication only: every immutable member must have been consumed by
+    /// the actual sink, including exact producer EOF for each wire role.
+    pub(crate) fn verify_consumed(&mut self)->Result<()>{
+        self.check()?;ensure!(self.member_consumed.iter().all(|x|*x)&&self.role_eof_verified.iter().all(|x|*x),"prepared bytes not fully consumed/settled");
+        for original in &self.originals{original.input.verify_available()?;}self.check()
     }
     pub(crate) fn manifest_snapshot(&mut self) -> Result<(ChunkManifestV2, Vec<u8>)> {
         let result = (|| -> Result<_> {
             self.check()?;
-            if let Some((source,_))=self.members.iter().find_map(|m|m.source.as_ref()){source.verify_unchanged()?;}
+            for original in &self.originals{original.input.verify_available()?;}
             for m in &self.members {
-                m.check(&self.root)?;
+                m.check(&self.root,&self.originals)?;
             }
             let out = (self.manifest.clone(), self.sealed.clone());
             self.check()?;
             Ok(out)
         })();
         if result.is_err() {
-            self.failed = true;
+            self.retire();
         }
         result
     }
@@ -403,6 +301,9 @@ impl PreparedChunkV2<'_> {
 pub(crate) struct PreparedMemberReadV2<'p, 'a> {
     owner: &'p mut PreparedChunkV2<'a>,
     index: usize,
+    consumed:u64,
+    hash:blake3::Hasher,
+    complete:bool,
 }
 impl<'a> PreparedChunkV2<'a> {
     pub(crate) fn open_member(
@@ -417,15 +318,19 @@ impl<'a> PreparedChunkV2<'a> {
                 .position(|m| m.key == key)
                 .context("V2 unknown prepared member")?;
             self.check_member(index)?;
-            if let Some((source,_))=&self.members[index].source{source.verify_unchanged()?;}
-            self.members[index].rewind()?;
+            match &mut self.members[index].backing{
+                MemberBacking::Range{role_index,offset}=>{let original=&mut self.originals[*role_index].input;original.verify_available()?;original.move_to(*offset)?;},
+                MemberBacking::Marker(marker)=>{marker.file.seek(SeekFrom::Start(0))?;},
+            }
+
+            self.member_consumed[index]=false;
             self.check_member(index)?;
             Ok(index)
         })();
         match result {
-            Ok(index) => Ok(PreparedMemberReadV2 { owner: self, index }),
+            Ok(index) => Ok(PreparedMemberReadV2 { owner: self, index,consumed:0,hash:blake3::Hasher::new(),complete:false }),
             Err(e) => {
-                self.failed = true;
+                self.retire();
                 Err(e)
             }
         }
@@ -434,41 +339,53 @@ impl<'a> PreparedChunkV2<'a> {
 impl PreparedMemberReadV2<'_, '_> {
     pub(crate) fn reference(&mut self) -> Result<ObjectRef> {
         if let Err(e) = self.owner.check_member(self.index) {
-            self.owner.failed = true;
+            self.owner.retire();
             return Err(e);
         }
         let reference = self.owner.members[self.index].reference.clone();
         if let Err(e) = self.owner.check_member(self.index) {
-            self.owner.failed = true;
+            self.owner.retire();
             return Err(e);
         }
         Ok(reference)
     }
 }
-impl Read for PreparedMemberReadV2<'_, '_> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let result = (|| -> Result<usize> {
-            self.owner.check_member(self.index)?;
-            let mut private = [0u8; BUFFER];
-            let take = out.len().min(private.len());
-            let n = self.owner.members[self.index].read_bounded(&mut private[..take])?;
-            if n==0&&!out.is_empty(){if let Some((source,_))=&self.owner.members[self.index].source{source.verify_unchanged()?;}}
-            self.owner.check_member(self.index)?;
-            out[..n].copy_from_slice(&private[..n]);
-            Ok(n)
-        })();
-        match result {
-            Ok(n) => Ok(n),
-            Err(_) => {
-                self.owner.failed = true;
-                Err(io::Error::other(
-                    "V2 prepared member unavailable or revoked",
-                ))
-            }
-        }
+impl Read for PreparedMemberReadV2<'_, '_>{
+ fn read(&mut self,out:&mut[u8])->io::Result<usize>{
+  if out.is_empty(){return Ok(0)}
+  let result=(||->Result<usize>{
+   self.owner.check_member(self.index)?;
+   if self.complete{return Ok(0)}
+   let member=&mut self.owner.members[self.index];let size=member.reference.size;
+   let mut private=[0u8;BUFFER];let remaining=size.checked_sub(self.consumed).context("V2 member extent")?;
+   let take=out.len().min(private.len()).min(usize::try_from(remaining).unwrap_or(usize::MAX));
+   let n=if take==0{0}else{match &mut member.backing{
+    MemberBacking::Range{role_index,offset}=>{let input=&mut self.owner.originals[*role_index].input;
+     ensure!(input.position()==offset.checked_add(self.consumed).context("V2 range position overflow")?,"V2 range position changed");
+     input.read(&mut private[..take])?},
+    MemberBacking::Marker(marker)=>marker.file.read(&mut private[..take])?,
+   }};
+   ensure!(n>0||remaining==0,"V2 short member");
+   self.consumed=self.consumed.checked_add(n as u64).context("member cursor overflow")?;
+   self.hash.update(&private[..n]);
+   if self.consumed==size{
+    ensure!(self.hash.finalize().to_hex().as_str()==member.reference.id,"V2 final member actual BLAKE3 differs");
+    if let MemberBacking::Range{role_index,..}=&member.backing{
+     let input=&mut self.owner.originals[*role_index].input;
+     // Last part must obtain the producer's real successful EOF, which
+     // settles its full wire/logical proof before any visibility ACK.
+     if input.position()==input.reference().size{let mut end=[0u8;1];ensure!(input.read(&mut end)?==0,"V2 final role did not settle exact EOF");self.owner.role_eof_verified[*role_index]=true;}
+     input.verify_available()?;
     }
+    self.complete=true;self.owner.member_consumed[self.index]=true;
+   }
+   self.owner.check_member(self.index)?;out[..n].copy_from_slice(&private[..n]);Ok(n)
+  })();match result{Ok(n)=>Ok(n),Err(e)=>{self.owner.retire();Err(io::Error::other(e))}}
+ }
 }
-
+impl Drop for PreparedMemberReadV2<'_, '_>{
+ fn drop(&mut self){if !self.complete{self.owner.retire();}}
+}
 /// Preflight both plans and complete structural/byte bounds before creating
 /// any destination stage. Original PreparedStream, exact generated private
 /// source root and separate canonical private destination remain independent.
@@ -513,7 +430,7 @@ pub(crate) fn prepare_verified_chunks<'a>(
         group
             .parts
             .iter()
-            .map(|p| if group.role==WireRoleV2::Data&&prepared.direct_raw_source().is_some(){0}else{p.bytes})
+            .map(|_p| 0u64)
             .chain(group.markers.iter().map(|m| m.bytes))
             .try_fold(sum, |n, b| {
                 n.checked_add(b)
@@ -547,10 +464,11 @@ pub(crate) fn prepare_verified_chunks<'a>(
     let stage = RootLease::open(&stage_path)?;
     let mut members = Vec::new();
     let mut originals = Vec::new();
-    for (group, plan) in manifest.groups.iter_mut().zip(&plans) {
+    for (role_index,(group, plan)) in manifest.groups.iter_mut().zip(&plans).enumerate() {
         originals.push(prepare_group(
             prepared,
             group,
+            role_index,
             plan,
             source_root,
             &source,
@@ -561,17 +479,17 @@ pub(crate) fn prepare_verified_chunks<'a>(
             &mut members,
         )?);
     }
-    // Full actual refs only. All planned source components have been
-    // independently read back in their exclusive private stage handles.
+    // Full actual refs only. Every wire role was read to proven EOF and
+    // marker bytes independently read back; final publication replays exact ranges.
     source.verify()?;
     destination.verify()?;
     stage.verify()?;
     permit(store, ctx)?;
     for m in &members {
-        m.check(&stage)?;
+        m.check(&stage,&originals)?;
     }
     for original in &mut originals {
-        original.verify(&source, store, ctx)?;
+        original.input.verify_available()?;
     }
     let sealed = codec.seal(&manifest, ctx, limits)?;
     ensure!(
@@ -582,9 +500,10 @@ pub(crate) fn prepare_verified_chunks<'a>(
     destination.verify()?;
     stage.verify()?;
     for m in &members {
-        m.check(&stage)?;
+        m.check(&stage,&originals)?;
     }
     permit(store, ctx)?;
+    let member_consumed=vec![false;members.len()];let role_eof_verified=vec![false;originals.len()];
     Ok(PreparedChunkV2 {
         store,
         ctx: ctx.clone(),
@@ -592,6 +511,8 @@ pub(crate) fn prepare_verified_chunks<'a>(
         manifest,
         sealed,
         members,
+        originals,
+        member_consumed,role_eof_verified,
         _cleanup:cleanup,
         failed: false,
     })
@@ -916,6 +837,48 @@ mod tests {
         let retained=root.join("retained-old-group");fs::rename(&old,&retained)?;
         security::create_private(&old)?;let new_id=security::identity(&old,true)?;assert_ne!(new_id,id);
         drop(cleanup);assert_eq!(security::identity(&old,true)?,new_id);assert_eq!(security::identity(&retained,true)?,id);
+        Ok(())
+    }
+    #[test]
+    fn v2_managed_transformed_replay_owns_only_metadata_and_exact_sequential_ranges()->Result<()> {
+        let owned=tempfile::tempdir()?;let(source_stage,target)=roots(owned.path())?;
+        let original=owned.path().join("origin.bin");let input=bytes();fs::write(&original,&input)?;
+        let c=context();let mk=codec(&c)?;let grant=Grant::new(&c);
+        let key=RcloneCrypt::new("synthetic-replay-manifest",Some("owned-fixture"))?;
+        let stable=crate::upload_source::StableUploadSource::open(&original)?;
+        let p=streaming_object::prepare_stream_from_stable_source(c.binding.clone(),&c.logical_path,stable,
+            ExpectedLogical{len:input.len() as u64,blake3:*blake3::hash(&input).as_bytes()},
+            StreamMode::Gzip,PlainNaming::RcloneBinSuffix,true,Some(&key),Some(1),1,
+            streaming_object::Limits{max_logical:limits().max_logical,max_stored:limits().max_wire_object,max_metadata:256*1024},
+            &source_stage,0)?;
+        assert_eq!(fs::read_dir(&source_stage)?.count(),0,"stable transformed source must not spool any wire file");
+        assert!(matches!(p.record().layout,Layout::CompatiblePair{actual_mode} if actual_mode==RCLONE_COMPRESS_MODE_GZIP));
+        let mut chunks=prepare_verified_chunks(&grant,&p,&mk,&c,1,rclone(WireHashes::default()),Some(WireRecipeV2::Plain),limits(),&source_stage,&target,QUOTA)?;
+        let(m,sealed)=chunks.manifest_snapshot()?;assert_eq!(mk.open(&sealed,&c,limits())?,m);
+        assert!(m.groups[0].parts.len()>1);
+        let marker_bytes:u64=m.groups.iter().flat_map(|g|g.markers.iter()).map(|m|m.bytes).sum();
+        let marker_count:usize=m.groups.iter().map(|g|g.markers.len()).sum();
+        let mut actual_bytes=0u64;let mut actual_count=0usize;
+        for d in fs::read_dir(&target)?{for f in fs::read_dir(d?.path())?{actual_bytes+=f?.metadata()?.len();actual_count+=1;}}
+        assert_eq!((actual_count,actual_bytes),(marker_count,marker_bytes),"chunk prep owns only bounded generated marker bytes");
+        drop(p); // Live PreparedChunk retains the exact source/replay owner.
+        for group in &m.groups{
+            let mut whole=blake3::Hasher::new();let mut total=0u64;
+            for(index,part)in group.parts.iter().enumerate(){
+                let mut reader=chunks.open_member(PreparedMemberKeyV2{role:group.role,kind:PreparedMemberKindV2::DataPart,index})?;
+                assert_eq!(reader.reference()?.id,part.id);
+                let mut h=blake3::Hasher::new();let mut n=0u64;let mut buf=[0u8;1024];
+                loop{let k=reader.read(&mut buf)?;if k==0{break}h.update(&buf[..k]);whole.update(&buf[..k]);n+=k as u64;total+=k as u64;}
+                assert_eq!((n,h.finalize().to_hex().to_string()),(part.bytes,part.id.clone()));
+            }
+            assert_eq!((total,whole.finalize().to_hex().to_string()),(group.original.size,group.original.id.clone()));
+            for(index,marker)in group.markers.iter().enumerate(){let mut reader=chunks.open_member(PreparedMemberKeyV2{role:group.role,kind:PreparedMemberKindV2::Marker,index})?;let mut out=Vec::new();reader.read_to_end(&mut out)?;assert_eq!(blake3::hash(&out).to_hex().as_str(),marker.id);}
+        }
+        chunks.verify_consumed()?;assert!(chunks.manifest_snapshot().is_ok());
+        assert_eq!(fs::read_dir(&source_stage)?.count(),0);
+        drop(chunks);assert_eq!(fs::read_dir(&target)?.count(),0);
+        assert_eq!(fs::read(&original)?,input);
+        println!("V2_MANAGED_REPLAY_REAL roles={} data_parts={} marker_files={} marker_bytes={} full_wire_stage=0",m.groups.len(),m.groups[0].parts.len(),marker_count,marker_bytes);
         Ok(())
     }
     #[test]

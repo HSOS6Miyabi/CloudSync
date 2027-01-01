@@ -3,7 +3,7 @@
  use anyhow::{ensure,Context,Result};
  use std::{fs::{self,File},io::{Read,Seek,Write},path::Path};
  use crate::{allow_roots::Binding,logical_object::{Layout,Manifest,ManifestCodec,ObjectRef,PlainNaming,Record,StreamMode},model::valid_path};
- use wps365_sdk::transform::{self,CompressMode,CompressModeV2,DecodeStageLimits,ExpectedLogical,RcloneCrypt,StagedRclonePair,Transform,TransformConfig,VerifiedDecoded};
+ use wps365_sdk::transform::{self,CompressMode,CompressModeV2,DecodeStageLimits,ExpectedLogical,RcloneCrypt,PreparedRclonePairReplay,RclonePairReplayDialect,Transform,TransformConfig,VerifiedDecoded};
  const MAX_METADATA:usize=256*1024;
  const MAX_MANIFEST:usize=48*1024+1024;
  const MAX_SEALED_META:u64=MAX_METADATA as u64+1024;
@@ -21,6 +21,9 @@
  /// repository. Existing external adapters keep their verified upload route.
  fn create_immutable_prepared(&self,r:&ObjectRef,source:&Path,_file:&File)->Result<()>{self.create_immutable_file(r,source)}
  fn create_immutable_stable(&self,r:&ObjectRef,source:&crate::upload_source::StableUploadSource)->Result<()>{source.verify_unchanged()?;self.create_immutable_file(r,source.path())?;source.verify_unchanged()?;Ok(())}
+ /// Consume exact planned reader directly into the one final immutable candidate.
+ /// Unsupported adapters must HOLD, never materialize a compatibility spool.
+ fn create_immutable_reader(&self,_r:&ObjectRef,_reader:&mut dyn Read)->Result<()>{anyhow::bail!("direct immutable reader publication unavailable")}
  /// Optional direct immutable readback for adapters that own an exact local
  /// reader. Returning false keeps the established staged verifier unchanged.
  fn verify_published_record_direct(&self,r:&Record,key:Option<&RcloneCrypt>,limits:Limits)->Result<bool>{self.decode_record_direct_to(r,key,limits,&mut std::io::sink())}
@@ -60,58 +63,73 @@
   if encrypted{key.context("missing content key")?.encrypt(source,&mut w)?;}else{std::io::copy(&mut source,&mut w)?;}
   w.checked()?;w.flush()?;drop(w);stage.as_file().sync_all()?;Ok(stage)
  }
- pub struct PreparedStream{record:Record,pair:Option<StagedRclonePair>,encrypted_data:Option<tempfile::NamedTempFile>,sidecar:Option<tempfile::NamedTempFile>,stable_source:Option<crate::upload_source::StableUploadSource>}
- #[cfg(windows)]
- impl Drop for PreparedStream{
-  fn drop(&mut self){
-   use crate::managed_local_security::close_owned_generated_temp;
-   if let Some(pair)=self.pair.take(){close_owned_generated_temp(pair.into_owned_data_temp());}
-   if let Some(file)=self.encrypted_data.take(){close_owned_generated_temp(file);}
-   if let Some(file)=self.sidecar.take(){close_owned_generated_temp(file);}
+ /// Old explicit generic Read+Seek callers may already own one generated
+ /// wire stage; range readers retain that exact owner instead of making
+ /// a second complete set of files. Stable production uploads use replay.
+ struct OwnedWireStage{file:Option<tempfile::NamedTempFile>}
+ impl OwnedWireStage{
+  fn new(mut file:tempfile::NamedTempFile)->std::sync::Arc<Self>{
+   #[cfg(windows)] file.disable_cleanup(true);
+   std::sync::Arc::new(Self{file:Some(file)})
+  }
+  fn file(&self)->&tempfile::NamedTempFile{self.file.as_ref().expect("owned wire stage")}
+ }
+ #[cfg(windows)] impl Drop for OwnedWireStage{fn drop(&mut self){if let Some(file)=self.file.take(){crate::managed_local_security::close_owned_generated_temp(file);}}}
+ #[derive(Clone)]
+ enum WireBacking{
+  Stage(std::sync::Arc<OwnedWireStage>),
+  Stable(std::sync::Arc<crate::upload_source::StableUploadSource>),
+  Replay{plan:std::sync::Arc<PreparedRclonePairReplay>,source:std::sync::Arc<crate::upload_source::StableUploadSource>},
+  Metadata(std::sync::Arc<[u8]>),
+ }
+ impl WireBacking{
+  fn verify_available(&self)->Result<()>{
+   match self{Self::Stable(s)|Self::Replay{source:s,..}=>s.verify_unchanged()?,_=>{}}Ok(())
+  }
+  fn open_reader(&self)->Result<Box<dyn Read+Send>>{
+   self.verify_available()?;
+   match self{
+    Self::Stage(s)=>{let f=File::open(s.file().path())?;#[cfg(windows)]{use crate::managed_local_security as sec;ensure!(sec::full_file_identity_handle(&f)?==sec::full_file_identity_handle(s.file().as_file())?,"prepared stage reopened different generation");sec::locked_path_matches(&f,s.file().path())?;}Ok(Box::new(f))},
+    Self::Stable(s)=>Ok(Box::new(s.open_reader()?)),
+    Self::Replay{plan,..}=>plan.start(),
+    Self::Metadata(b)=>Ok(Box::new(std::io::Cursor::new(b.clone()))),
+   }
   }
  }
+ pub struct PreparedStream{record:Record,data:WireBacking,sidecar:Option<WireBacking>,stable_source:Option<std::sync::Arc<crate::upload_source::StableUploadSource>>}
  impl PreparedStream{
   pub fn record(&self)->&Record{&self.record}
   #[cfg(windows)]
-  fn wire_source_v2(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2)->Result<(&ObjectRef,&Path)>{
+  fn wire_backing(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2)->Result<(&ObjectRef,&WireBacking)>{
    use crate::large_file_chunk_manifest_v2::WireRoleV2;
-   match role{
-    WireRoleV2::Data=>Ok((&self.record.data,self.data_path()?)),
-    WireRoleV2::Sidecar=>Ok((self.record.sidecar.as_ref().context("missing prepared sidecar reference")?,self.sidecar.as_ref().context("missing prepared sidecar stage")?.path())),
-   }
+   match role{WireRoleV2::Data=>Ok((&self.record.data,&self.data)),WireRoleV2::Sidecar=>Ok((self.record.sidecar.as_ref().context("missing sidecar ref")?,self.sidecar.as_ref().context("missing sidecar source")?))}
   }
   #[cfg(windows)]
   pub(crate) fn open_wire_source_v2<'a>(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,source_root:&Path,store:&'a dyn StreamingObjectStore,ctx:&crate::large_file_chunk_manifest_v2::ManifestContextV2)->Result<PreparedWireSourceV2<'a>>{
    use crate::managed_local_security as security;
    ensure!(self.record.binding==ctx.binding&&self.record.logical_path==ctx.logical_path&&store.permits(&ctx.binding,&ctx.logical_path),"V2 original prepared scope denied");
-   let (reference,path)=self.wire_source_v2(role)?;
-   if matches!(role,crate::large_file_chunk_manifest_v2::WireRoleV2::Data){
-    if let Some(original)=self.direct_raw_source(){
-     original.verify_unchanged()?;let stable=crate::upload_source::StableUploadSource::open(path)?;let file=stable.open_reader()?;let id=security::locked_id(&file)?;
-     let held=PreparedWireSourceV2{reference:reference.clone(),path:path.to_owned(),root:None,stable:Some(stable),id,file,store,ctx:ctx.clone(),failed:std::cell::Cell::new(false)};
-     held.check()?;return Ok(held)
-    }
-   }
-   ensure!(path.parent()==Some(source_root),"V2 original prepared wire outside exact private source");
-   let root=crate::large_file_chunk_local::RootLease::open(source_root)?;
-   let file=security::open_regular_read(path)?;
-   let id=security::locked_id(&file)?;
-   let held=PreparedWireSourceV2{reference:reference.clone(),path:path.to_owned(),root:Some(root),stable:None,id,file,store,ctx:ctx.clone(),failed:std::cell::Cell::new(false)};
-   held.check()?;Ok(held)
+   let(reference,backing)=self.wire_backing(role)?;
+   let(root,id)=if let WireBacking::Stage(s)=backing{
+    let f=s.file();ensure!(f.path().parent()==Some(source_root),"V2 original stage outside exact private source");
+    let root=crate::large_file_chunk_local::RootLease::open(source_root)?;
+    security::managed_decoded_input_owner(f.as_file(),f.path())?;
+    (Some(root),Some(security::full_file_identity_handle(f.as_file())?))
+   }else{(None,None)};
+   let mut held=PreparedWireSourceV2{reference:reference.clone(),backing:backing.clone(),root,id,reader:None,position:0,store,ctx:ctx.clone(),failed:std::cell::Cell::new(false)};
+   held.rewind()?;Ok(held)
   }
   #[cfg(all(test,windows))]
   pub(crate) fn fixture_corrupt_first_wire_byte_v2(&self,role:crate::large_file_chunk_manifest_v2::WireRoleV2,source_root:&Path,store:&dyn StreamingObjectStore,ctx:&crate::large_file_chunk_manifest_v2::ManifestContextV2)->Result<()>{
    ensure!(self.record.binding==Binding::new("managed-local","synthetic-prepare","synthetic-root").map_err(|_|anyhow::anyhow!("synthetic binding"))?,"not the exact V2 synthetic source");
    let held=self.open_wire_source_v2(role,source_root,store,ctx)?;
    ensure!(held.reference.size>0,"synthetic source empty");
-   let mut f=fs::OpenOptions::new().write(true).open(&held.path)?;
-   ensure!(crate::managed_local_security::locked_id(&f)?==held.id,"synthetic source changed");
+   let WireBacking::Stage(stage)=&held.backing else{anyhow::bail!("fixture requires owned explicit wire stage")};
+   let mut f=fs::OpenOptions::new().write(true).open(stage.file().path())?;
+   ensure!(crate::managed_local_security::full_file_identity_handle(&f)?==*held.id.as_ref().context("fixture identity")?,"synthetic source changed");
    f.write_all(&[0xff])?;f.sync_all()?;held.check()
   }
-  fn data_path(&self)->Result<&Path>{if let Some(f)=&self.encrypted_data{Ok(f.path())}else if let Some(p)=&self.pair{Ok(p.data_path())}else{Ok(self.stable_source.as_ref().context("missing prepared data source")?.path())}}
-  pub(crate) fn direct_raw_source(&self)->Option<&crate::upload_source::StableUploadSource>{if self.pair.is_none()&&self.encrypted_data.is_none(){self.stable_source.as_ref()}else{None}}
+  pub(crate) fn direct_raw_source(&self)->Option<&crate::upload_source::StableUploadSource>{match &self.data{WireBacking::Stable(s)=>Some(s.as_ref()),_=>None}}
   pub(crate) fn verify_source(&self)->Result<()>{if let Some(s)=&self.stable_source{s.verify_unchanged()?;}Ok(())}
-  fn data_file(&self)->Result<&File>{if let Some(f)=&self.encrypted_data{Ok(f.as_file())}else{Ok(self.pair.as_ref().context("missing prepared data stage")?.data_file())}}
  }
  // Verify actual input bytes while encrypting directly into the one final
  // wire stage. No complete plaintext staging file is created for Raw+Crypt.
@@ -161,53 +179,86 @@
   Ok(())
  }
  pub(crate) fn prepare_stream_from_stable_source(binding:Binding,logical_path:&str,source:crate::upload_source::StableUploadSource,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path,compression_level:u8)->Result<PreparedStream>{
+  prepare_stream_from_shared_stable_source(binding,logical_path,std::sync::Arc::new(source),expected,requested,naming,encrypted,key,key_version,policy_revision,limits,dir,compression_level)
+ }
+ pub(crate) fn prepare_stream_from_shared_stable_source(binding:Binding,logical_path:&str,source:std::sync::Arc<crate::upload_source::StableUploadSource>,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,_dir:&Path,compression_level:u8)->Result<PreparedStream>{
   let limits=limits.checked()?;source.verify_unchanged()?;ensure!(source.len()==expected.len&&expected.len<=limits.max_logical,"stable source size differs");
+  ensure!(valid_path(logical_path)&&naming!=PlainNaming::LegacyOriginal,"invalid logical write path");
+  let name=logical_path.rsplit('/').next().context("logical name")?;leaf(name)?;
+  ensure!(if encrypted{key.is_some()&&key_version.is_some_and(|v|v>0)}else{key_version.is_none()&&naming==PlainNaming::RcloneNoSuffix},"invalid key or naming mode");
+  let mode=match requested{StreamMode::Raw=>CompressModeV2::Off,StreamMode::Gzip=>CompressModeV2::Gzip,StreamMode::Zstd=>CompressModeV2::Zstd};
+  ensure!(compression_level==0||transform::valid_compression_level(mode,compression_level.into()),"invalid compression level");
+  let logical_digest=blake3::Hash::from_bytes(expected.blake3).to_hex().to_string();
   if requested==StreamMode::Raw&&!encrypted{
-   ensure!(valid_path(logical_path)&&naming==PlainNaming::RcloneNoSuffix&&key_version.is_none()&&(compression_level==0||transform::valid_compression_level(CompressModeV2::Off,compression_level.into())),"invalid raw write recipe");
-   let name=logical_path.rsplit('/').next().context("logical file name")?;leaf(name)?;ensure!(expected.len<=limits.max_stored,"stored size exceeds limit");
-   let digest=blake3::Hash::from_bytes(expected.blake3).to_hex().to_string();
-   let data=ObjectRef{wire_name:name.to_owned(),id:digest.clone(),size:expected.len};
-   let record=Record{version:1,binding,logical_path:logical_path.to_owned(),logical_name:name.to_owned(),policy_revision,logical_size:expected.len,logical_digest:digest,layout:Layout::CompatibleSingle,naming,content_crypt:false,key_version:None,data,sidecar:None};
-   return Ok(PreparedStream{record,pair:None,encrypted_data:None,sidecar:None,stable_source:Some(source)})
+   ensure!(expected.len<=limits.max_stored,"stored size exceeds limit");
+   let data=ObjectRef{wire_name:name.to_owned(),id:logical_digest.clone(),size:expected.len};
+   let record=Record{version:1,binding,logical_path:logical_path.to_owned(),logical_name:name.to_owned(),policy_revision,logical_size:expected.len,logical_digest,layout:Layout::CompatibleSingle,naming,content_crypt:false,key_version:None,data,sidecar:None};
+   return Ok(PreparedStream{record,data:WireBacking::Stable(source.clone()),sidecar:None,stable_source:Some(source)})
   }
-  let mut result=prepare_stream_at_level(binding,logical_path,source.open_reader()?,expected,requested,naming,encrypted,key,key_version,policy_revision,limits,dir,compression_level)?;
-  source.verify_unchanged()?;result.stable_source=Some(source);Ok(result)
+  let open=source.clone();let fence=source.clone();
+  let plan=transform::prepare_rclone_pair_replay_with_dialect(name,expected,mode,transform::WriteLevels::encoder(compression_level,mode),limits.sdk(),key.cloned().filter(|_|encrypted),RclonePairReplayDialect::ManagedCompatibility,
+   move||Ok(open.open_reader()?),move||{fence.verify_unchanged()?;Ok(())})?;
+  ensure!(plan.logical_len()==expected.len&&plan.logical_blake3().as_bytes()==&expected.blake3,"replay logical proof mismatch");
+  let data=ObjectRef{wire_name:wire(if requested==StreamMode::Raw{name}else{plan.data_name()},naming),id:plan.data_blake3().to_hex().to_string(),size:plan.data_len()};
+  validate_ref(&data,limits.max_stored)?;
+  let(layout,sidecar,sidecar_ref)=if requested==StreamMode::Raw{(Layout::CompatibleSingle,None,None)}else{
+   let bytes:std::sync::Arc<[u8]>=std::sync::Arc::from(plan.metadata());
+   ensure!(bytes.len() as u64<=MAX_SEALED_META&&(!encrypted||bytes.len() as u64>=RcloneCrypt::encrypted_size(0)),"replay metadata bound");
+   let r=ObjectRef{wire_name:wire(plan.metadata_name(),naming),id:plan.metadata_blake3().to_hex().to_string(),size:bytes.len() as u64};
+   ensure!(blake3::hash(&bytes).to_hex().as_str()==r.id,"replay metadata proof mismatch");validate_ref(&r,MAX_SEALED_META)?;
+   (Layout::CompatiblePair{actual_mode:plan.metadata_struct().mode},Some(WireBacking::Metadata(bytes)),Some(r))
+  };
+  source.verify_unchanged()?;
+  let record=Record{version:1,binding,logical_path:logical_path.to_owned(),logical_name:name.to_owned(),policy_revision,logical_size:expected.len,logical_digest,layout,naming,content_crypt:encrypted,key_version,data,sidecar:sidecar_ref};
+  Ok(PreparedStream{record,data:WireBacking::Replay{plan:std::sync::Arc::new(plan),source:source.clone()},sidecar,stable_source:Some(source)})
  }
  #[cfg(test)]
  pub(crate) fn fixture_prepared_wire_v2(p:&PreparedStream)->Result<Vec<(ObjectRef,Vec<u8>)>>{
-  fn read(r:&ObjectRef,path:&Path)->Result<(ObjectRef,Vec<u8>)>{
-   ensure!(r.size<=512*1024,"V2 small encoding fixture bound");
-   let mut b=Vec::new();File::open(path)?.take(r.size+1).read_to_end(&mut b)?;
-   ensure!(b.len() as u64==r.size&&blake3::hash(&b).to_hex().as_str()==r.id,"V2 encoding fixture mismatch");
-   Ok((r.clone(),b))
+  fn read(r:&ObjectRef,b:&WireBacking)->Result<(ObjectRef,Vec<u8>)>{
+   ensure!(r.size<=512*1024,"V2 small encoding fixture bound");let mut bytes=Vec::new();
+   b.open_reader()?.take(r.size+1).read_to_end(&mut bytes)?;
+   ensure!(bytes.len() as u64==r.size&&blake3::hash(&bytes).to_hex().as_str()==r.id,"V2 encoding fixture mismatch");
+   b.verify_available()?;Ok((r.clone(),bytes))
   }
-  let mut out=vec![read(&p.record.data,p.data_path()?)?];
-  if let Some(r)=&p.record.sidecar{out.push(read(r,p.sidecar.as_ref().context("V2 fixture missing sidecar")?.path())?);}
-  Ok(out)
+  let mut out=vec![read(&p.record.data,&p.data)?];if let Some(r)=&p.record.sidecar{out.push(read(r,p.sidecar.as_ref().context("V2 fixture sidecar")?)?);}Ok(out)
  }
  #[cfg(windows)]
- pub(crate) struct PreparedWireSourceV2<'a>{reference:ObjectRef,path:std::path::PathBuf,root:Option<crate::large_file_chunk_local::RootLease>,stable:Option<crate::upload_source::StableUploadSource>,id:String,file:File,store:&'a dyn StreamingObjectStore,ctx:crate::large_file_chunk_manifest_v2::ManifestContextV2,failed:std::cell::Cell<bool>}
- #[cfg(windows)]
- impl PreparedWireSourceV2<'_>{
+ pub(crate) struct PreparedWireSourceV2<'a>{reference:ObjectRef,backing:WireBacking,root:Option<crate::large_file_chunk_local::RootLease>,id:Option<String>,reader:Option<Box<dyn Read+Send>>,position:u64,store:&'a dyn StreamingObjectStore,ctx:crate::large_file_chunk_manifest_v2::ManifestContextV2,failed:std::cell::Cell<bool>}
+ #[cfg(windows)] impl PreparedWireSourceV2<'_>{
   pub(crate) fn reference(&self)->&ObjectRef{&self.reference}
+  pub(crate) fn position(&self)->u64{self.position}
+  pub(crate) fn retire(&mut self){self.failed.set(true);drop(self.reader.take());}
   pub(crate) fn check(&self)->Result<()>{
    use crate::managed_local_security as security;
    let checked=(||->Result<()>{ensure!(!self.failed.get()&&self.store.permits(&self.ctx.binding,&self.ctx.logical_path),"V2 original source unavailable or revoked");
-    if let Some(stable)=&self.stable{stable.verify_identity_only()?;}else{self.root.as_ref().context("prepared source root missing")?.verify()?;security::managed_decoded_input_owner(&self.file,&self.path)?;}
-    ensure!(security::locked_id(&self.file)?==self.id&&self.file.metadata()?.len()==self.reference.size,"V2 original prepared wire identity changed");
-    security::locked_path_matches(&self.file,&self.path)
+    match &self.backing{
+     WireBacking::Stable(s)|WireBacking::Replay{source:s,..}=>s.verify_identity_only()?,
+     WireBacking::Stage(s)=>{let f=s.file();self.root.as_ref().context("prepared source root missing")?.verify()?;security::managed_decoded_input_owner(f.as_file(),f.path())?;
+      ensure!(security::full_file_identity_handle(f.as_file())?==*self.id.as_ref().context("stage generation missing")?&&f.as_file().metadata()?.len()==self.reference.size,"V2 original prepared wire identity changed");
+      security::locked_path_matches(f.as_file(),f.path())?;},
+     WireBacking::Metadata(b)=>ensure!(b.len() as u64==self.reference.size,"metadata size changed"),
+    }Ok(())
    })();if checked.is_err(){self.failed.set(true);}checked
   }
-  pub(crate) fn verify_available(&self)->Result<()>{if let Some(s)=&self.stable{s.verify_unchanged()?;}self.check()}
-  pub(crate) fn rewind(&mut self)->Result<()>{self.check()?;if let Err(e)=self.file.seek(std::io::SeekFrom::Start(0)){self.failed.set(true);return Err(e.into())}self.check()}
+  pub(crate) fn verify_available(&self)->Result<()>{self.backing.verify_available()?;self.check()}
+  pub(crate) fn rewind(&mut self)->Result<()>{self.verify_available()?;drop(self.reader.take());self.reader=Some(self.backing.open_reader()?);self.position=0;self.check()}
+  pub(crate) fn move_to(&mut self,offset:u64)->Result<()>{
+   ensure!(offset<=self.reference.size,"V2 member offset exceeds wire");
+   if self.position>offset{self.rewind()?;}
+   let mut buf=[0u8;65536];while self.position<offset{let n=usize::try_from((offset-self.position).min(buf.len() as u64))?;self.read_exact(&mut buf[..n])?;}self.check()
+  }
  }
- #[cfg(windows)]
- impl Read for PreparedWireSourceV2<'_>{
+ // Release independent data reader before Arc owner cleanup tries exact owned-stage deletion.
+ #[cfg(windows)] impl Drop for PreparedWireSourceV2<'_>{fn drop(&mut self){drop(self.reader.take());}}
+ #[cfg(windows)] impl Read for PreparedWireSourceV2<'_>{
   fn read(&mut self,out:&mut[u8])->std::io::Result<usize>{
-   self.check().map_err(|_|std::io::Error::other("V2 original source unavailable"))?;
-   let mut private=[0u8;65536];let take=out.len().min(private.len());let n=match self.file.read(&mut private[..take]){Ok(n)=>n,Err(e)=>{self.failed.set(true);return Err(e)}};
-   self.check().map_err(|_|std::io::Error::other("V2 original source changed"))?;
-   out[..n].copy_from_slice(&private[..n]);Ok(n)
+   if out.is_empty(){return Ok(0)}
+   let result=(||->Result<usize>{self.check()?;let mut private=[0u8;65536];let take=out.len().min(private.len()).min(usize::try_from(self.reference.size.saturating_sub(self.position).saturating_add(1)).unwrap_or(usize::MAX));
+    let n=self.reader.as_mut().context("prepared wire reader missing")?.read(&mut private[..take])?;
+    self.position=self.position.checked_add(n as u64).context("V2 wire cursor overflow")?;
+    ensure!(self.position<=self.reference.size&&(n!=0||self.position==self.reference.size),"V2 original wire extent changed");
+    self.check()?;out[..n].copy_from_slice(&private[..n]);Ok(n)
+   })();match result{Ok(n)=>Ok(n),Err(e)=>{self.retire();Err(std::io::Error::other(e))}}
   }
  }
  pub fn prepare_stream<R:Read+Seek>(binding:Binding,logical_path:&str,source:R,expected:ExpectedLogical,requested:StreamMode,naming:PlainNaming,encrypted:bool,key:Option<&RcloneCrypt>,key_version:Option<u32>,policy_revision:u64,limits:Limits,dir:&Path)->Result<PreparedStream>{
@@ -228,7 +279,7 @@
    let(size,hash)=out.checked()?;out.flush()?;drop(out);stage.as_file().sync_all()?;
    let data=ObjectRef{wire_name:wire(name,naming),id:hash.to_hex().to_string(),size};
    let record=Record{version:1,binding,logical_path:logical_path.to_owned(),logical_name:name.to_owned(),policy_revision,logical_size:expected.len,logical_digest:blake3::Hash::from_bytes(expected.blake3).to_hex().to_string(),layout:Layout::CompatibleSingle,naming,content_crypt:true,key_version,data,sidecar:None};
-   #[cfg(windows)] stage.disable_cleanup(true); return Ok(PreparedStream{record,pair:None,encrypted_data:Some(stage),sidecar:None,stable_source:None})
+   #[cfg(windows)] stage.disable_cleanup(true); return Ok(PreparedStream{record,data:WireBacking::Stage(OwnedWireStage::new(stage)),sidecar:None,stable_source:None})
   }
   let level=transform::WriteLevels::encoder(compression_level,compression);
   let pair=if encrypted{
@@ -237,7 +288,7 @@
   }else{transform::encode_rclone_pair_to_private_stage_v2_with_factory(name,source,expected,compression,level,limits.sdk(),dir,private_tmp)?};
   let data_name=if requested==StreamMode::Raw{wire(name,naming)}else{wire(&pair.data_name,naming)};
   let data=ObjectRef{wire_name:data_name,id:blake3::Hash::from_bytes(pair.data_blake3).to_hex().to_string(),size:pair.data_len};
-  validate_ref(&data,limits.max_stored)?;let encrypted_data=None;
+  validate_ref(&data,limits.max_stored)?;
   let (layout,sidecar,sidecar_ref)=if requested==StreamMode::Raw{(Layout::CompatibleSingle,None,None)}else{
    ensure!(pair.metadata.len()<=limits.max_metadata,"sidecar exceeds metadata limit");
    let stage=stage_crypt(&pair.metadata[..],key,encrypted,MAX_SEALED_META,dir)?;
@@ -247,7 +298,7 @@
   let record=Record{version:1,binding,logical_path:logical_path.to_owned(),logical_name:name.to_owned(),policy_revision,logical_size:expected.len,logical_digest:blake3::Hash::from_bytes(expected.blake3).to_hex().to_string(),layout,naming,content_crypt:encrypted,key_version,data,sidecar:sidecar_ref};
   let mut pair=pair;let mut sidecar=sidecar;
   #[cfg(windows)]{pair.disarm_data_cleanup();if let Some(side)=sidecar.as_mut(){side.disable_cleanup(true);}}
-  Ok(PreparedStream{record,pair:Some(pair),encrypted_data,sidecar,stable_source:None})
+  Ok(PreparedStream{record,data:WireBacking::Stage(OwnedWireStage::new(pair.into_owned_data_temp())),sidecar:sidecar.map(|s|WireBacking::Stage(OwnedWireStage::new(s))),stable_source:None})
  }
  fn fetch(store:&impl StreamingObjectStore,r:&ObjectRef,cap:u64,dir:&Path)->Result<tempfile::NamedTempFile>{
   validate_ref(r,cap)?;let mut stage=private_tmp(dir)?;let mut w=DigestWrite::new(stage.as_file_mut(),r.size);
@@ -325,13 +376,19 @@
   ensure!(store.permits(&r.binding,&r.logical_path),"logical scope not authorized");ensure!(!r.content_crypt||key.is_some(),"missing content key");record_expected(r,limits)?;
   if expected_generation>0{let old=load_manifest(store,expected_generation,mk)?;ensure!(old.record.binding==r.binding&&old.record.logical_path==r.logical_path,"prior generation belongs to another file");}
   prepared.verify_source()?;
-  if prepared.direct_raw_source().is_none(){verify_file_ref(&r.data,prepared.data_path()?,limits.max_stored)?;}
-  if let Some(s)=&r.sidecar{let path=prepared.sidecar.as_ref().context("missing prepared sidecar")?.path();verify_file_ref(s,path,MAX_SEALED_META)?;}
-  if let Some(source)=prepared.direct_raw_source(){store.create_immutable_stable(&r.data,source)?;}else{store.create_immutable_prepared(&r.data,prepared.data_path()?,prepared.data_file()?)?;}
-  if let Some(s)=&r.sidecar{let side=prepared.sidecar.as_ref().context("missing prepared sidecar")?;store.create_immutable_prepared(s,side.path(),side.as_file())?;}
+  fn publish_backing(store:&impl StreamingObjectStore,r:&ObjectRef,b:&WireBacking,cap:u64)->Result<()>{
+   validate_ref(r,cap)?;
+   match b{
+    WireBacking::Stable(source)=>store.create_immutable_stable(r,source)?,
+    WireBacking::Stage(stage)=>{let f=stage.file();verify_file_ref(r,f.path(),cap)?;store.create_immutable_prepared(r,f.path(),f.as_file())?;},
+    WireBacking::Replay{..}|WireBacking::Metadata(_)=>{let mut reader=b.open_reader()?;store.create_immutable_reader(r,&mut *reader)?;let mut end=[0u8;1];ensure!(reader.read(&mut end)?==0,"final immutable writer did not consume exact wire");b.verify_available()?;},
+   }Ok(())
+  }
+  publish_backing(store,&r.data,&prepared.data,limits.max_stored)?;
+  if let Some(s)=&r.sidecar{publish_backing(store,s,prepared.sidecar.as_ref().context("missing prepared sidecar")?,MAX_SEALED_META)?;}
   // Complete actual immutable readback and logical strong integrity before the
   // only namespace commit. The verified stage remains private, then is dropped.
-  if !store.verify_published_record_direct(r,key,limits)?{let verified=decode_record(store,r,key,limits,dir)?;drop(verified);}
+  if !store.verify_published_record_direct(r,key,limits)?{ensure!(!matches!(&prepared.data,WireBacking::Replay{..}|WireBacking::Stable(_)),"active streaming publication lacks direct readback");let verified=decode_record(store,r,key,limits,dir)?;drop(verified);}
   prepared.verify_source()?;
   let m=Manifest{generation:expected_generation.checked_add(1).context("generation overflow")?,record:r.clone()};let sealed=mk.seal(&m)?;ensure!(sealed.len()<=MAX_MANIFEST,"manifest exceeds bound");match store.publish_generation(expected_generation,&sealed){Ok(())=>Ok(m),Err(error)=>match load_manifest(store,m.generation,mk){Ok(committed)if committed==m=>Ok(m),_=>Err(error.context("conditional publication failed or conflicting committed generation"))}}
  }
