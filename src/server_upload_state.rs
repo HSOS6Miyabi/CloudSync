@@ -153,6 +153,7 @@ pub(super) fn remove_owned_stage(_w:&Workspace,_path:&Path,_owner:&StageOwner)->
 fn owned_stage_removal_refuses_every_other_object()->Result<()>{
     use std::fs;
     let t=tempfile::tempdir()?;let root=t.path().join("root");fs::create_dir(&root)?;
+    #[cfg(unix)] crate::owned_removal::require_capable(t.path());
     let w=Workspace::open(&root,&t.path().join("state"))?;
     let stage=w.work.join("upload-owned");fs::write(&stage,b"body")?;
     let owner=StageOwner::from_handle(&File::open(&stage)?)?;

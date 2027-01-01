@@ -52,7 +52,9 @@ enum Step{Checked,Parked}
 fn remove_steps(path:&Path,mut verify:impl FnMut(&mut File)->Result<()>,mut at:impl FnMut(Step)->Result<()>)->Result<()>{
     let dir=fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY|libc::O_NOFOLLOW).open(path.parent().context("owned file folder")?)?;
     let md=dir.metadata()?;
-    ensure!(md.uid()==unsafe{libc::geteuid()}&&md.mode()&0o022==0,"folder of an owned file is writable by others; file retained");
+    ensure!(md.uid()==unsafe{libc::geteuid()}&&md.mode()&0o022==0,"{} is writable by others, so {} is not removed; \
+        a file system without Unix permissions, such as a Windows drive under WSL, always looks like this",
+        path.parent().unwrap_or(path).display(),path.display());
     let fd=dir.as_raw_fd();let (from,aside)=(name(path)?,name(&parked(path)?)?);
     let mut check=|mut file:File|->Result<Metadata>{
         let held=file.metadata()?;
@@ -66,7 +68,9 @@ fn remove_steps(path:&Path,mut verify:impl FnMut(&mut File)->Result<()>,mut at:i
     }
     let Some(file)=open_at(fd,&from)? else{return Ok(())};
     let held=check(file)?;at(Step::Checked)?;
-    move_no_replace(fd,&from,&aside)?;dir.sync_all()?;
+    move_no_replace(fd,&from,&aside).with_context(||format!("{} is not removed; \
+        its file system may not be able to rename without replacing another file",path.display()))?;
+    dir.sync_all()?;
     if !names(fd,&aside,&held){
         // Another file took the name. Keep both when the old name is taken again.
         let back=move_no_replace(fd,&aside,&from);dir.sync_all()?;
@@ -77,6 +81,16 @@ fn remove_steps(path:&Path,mut verify:impl FnMut(&mut File)->Result<()>,mut at:i
     unlink(&dir,&aside)
 }
 
+/// What the removal needs from the file system, for tests in the temporary folder.
+#[cfg(test)]
+pub(crate) fn require_capable(dir:&Path){
+    let (from,to)=(dir.join("probe"),dir.join("probe.moved"));fs::write(&from,b"").unwrap();
+    let held=File::open(dir).unwrap();let renamed=move_no_replace(held.as_raw_fd(),&name(&from).unwrap(),&name(&to).unwrap());
+    let _=fs::remove_file(&from);let _=fs::remove_file(&to);
+    fs::set_permissions(dir,std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    assert!(renamed.is_ok()&&fs::metadata(dir).unwrap().mode()&0o022==0,
+        "this test needs TMPDIR on a file system with Unix permissions and a rename that replaces nothing, not on a Windows drive under WSL: {}",dir.display());
+}
 #[cfg(test)]
 mod tests{
     use super::*;

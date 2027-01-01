@@ -357,7 +357,11 @@ impl Workspace {
             use std::os::unix::fs::{MetadataExt,PermissionsExt};
             let m=fs::symlink_metadata(dir)?;
             if m.is_dir()&&m.uid()==unsafe{libc::geteuid()}&&m.mode()&0o022!=0{
-                fs::set_permissions(dir,fs::Permissions::from_mode(m.mode()&0o7755))?;
+                // Without it the workspace still works, but keeps such files.
+                match fs::set_permissions(dir,fs::Permissions::from_mode(m.mode()&0o7755)){
+                    Ok(())=>eprintln!("{}: removed write permission for group and others",dir.display()),
+                    Err(e)=>eprintln!("{}: cannot remove write permission for group and others: {e}",dir.display()),
+                }
             }
         }}
         let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};

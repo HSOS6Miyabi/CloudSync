@@ -525,7 +525,9 @@ mod tests {
         assert!(!dir.path().join(cloudsync_workspace_state::DATABASE_FILE).exists());Ok(())
     }
     #[test] fn migrate_legacy_exact_pair_once() -> Result<()> {
-        let dir=tempfile::tempdir()?;let b=Binding::new("test","state","root").unwrap();let policy=fixture_policy(b.clone(),1);let split=LargeFileSplitPolicyV2::off(b.clone());
+        let dir=tempfile::tempdir()?;
+        #[cfg(unix)] crate::owned_removal::require_capable(dir.path());
+        let b=Binding::new("test","state","root").unwrap();let policy=fixture_policy(b.clone(),1);let split=LargeFileSplitPolicyV2::off(b.clone());
         let config=ExplorerProcessorPolicyConfig{policy_digest:ManagedWriteRecipe::policy_digest(&policy).unwrap(),policy,control_generation:1,key_ready:false};
         fs::write(dir.path().join(OLD_POLICY),serde_json::to_vec(&config)?)?;fs::write(dir.path().join(OLD_SPLIT),serde_json::to_vec(&split)?)?;
         let (p,s)=load_pair_for_owner(dir.path(),&b)?;assert_eq!(p.unwrap().control_generation,1);assert_eq!(s.unwrap(),split);
