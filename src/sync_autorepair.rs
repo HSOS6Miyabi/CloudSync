@@ -335,7 +335,8 @@ fn prune_old_backups(state_dir: &Path, newest: &Path) {
     }
 }
 
-fn write_config_atomic(storage_path: &Path, config: &Config) -> Result<()> {
+fn write_config_atomic(storage_path: &Path, config: &Config, observed: &[u8]) -> Result<()> {
+    config.validate_processor_family()?;
     let parent = storage_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -353,10 +354,19 @@ fn write_config_atomic(storage_path: &Path, config: &Config) -> Result<()> {
     let reread = Config::read(tmp.path()).context("verify repaired storage config")?;
     anyhow::ensure!(
         reread.backend == config.backend
+            && reread.processor_family == config.processor_family
+            && reread.restic_native_compression == config.restic_native_compression
             && reread.options == config.options
             && reread.credentials == config.credentials,
         "repaired storage config readback differs from candidate"
     );
+    // A known later configuration change must not be overwritten. This is
+    // a pre-publication fence, not an atomic cross-process compare-and-swap.
+    // Durable intent and a shared writer lease remain the full solution.
+    let mut latest=Vec::new();
+    use std::io::Read as _;
+    fs::File::open(storage_path)?.take(1024*1024+1).read_to_end(&mut latest)?;
+    anyhow::ensure!(latest==observed,"storage config changed before repair publication");
     tmp.persist(storage_path)
         .map_err(|e| e.error)
         .context("atomically replace repaired storage config")?;
@@ -390,6 +400,7 @@ pub fn auto_repair_storage_config_inner(
     caller_config: &mut Config,
     persist: bool,
 ) -> Result<Vec<ConfigRepair>> {
+    caller_config.validate_processor_family()?;
     // Work on an isolated candidate clone so a failed backup, write, or
     // strict readback never leaves the caller with mutated in-memory state.
     let mut candidate = caller_config.clone();
@@ -1057,6 +1068,7 @@ pub fn auto_repair_storage_config_inner(
         }
     }
 
+    candidate.validate_processor_family()?;
     if !repairs.is_empty() {
         if persist && storage_path.exists() {
             use std::io::Read;
@@ -1070,8 +1082,22 @@ pub fn auto_repair_storage_config_inner(
                 raw_bytes.len() <= 1024 * 1024,
                 "original storage config exceeds 1 MiB backup limit"
             );
+            // The observed source must explicitly belong to the same family,
+            // including during narrowly permitted malformed option salvage.
+            let raw=raw_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw_bytes);
+            let original:serde_json::Value=serde_json::from_slice(raw)?;
+            let observed_family:crate::processor_family::ProcessorFamily=serde_json::from_value(
+                original.get("processor_family").context("repair source has no explicit processor family")?.clone())?;
+            anyhow::ensure!(observed_family==caller_config.processor_family,
+                "repair source processor family differs from caller");
+            if let Ok(before)=serde_json::from_value::<Config>(original){
+                anyhow::ensure!(before.backend==caller_config.backend
+                    &&before.options==caller_config.options&&before.credentials==caller_config.credentials
+                    &&before.restic_native_compression==caller_config.restic_native_compression,
+                    "storage config changed after caller read");
+            }
             let backup = backup_storage_config(storage_path, state_dir, &raw_bytes)?;
-            write_config_atomic(storage_path, &candidate)?;
+            write_config_atomic(storage_path, &candidate, &raw_bytes)?;
             if let Some(dir) = state_dir.filter(|d| d.is_dir()) {
                 prune_old_backups(dir, &backup);
             }
@@ -2203,6 +2229,20 @@ mod tests {
         assert_eq!(Config::read(&storage).unwrap().options["check_seconds"], "10");
     }
 
+    #[test]
+    fn repair_refuses_existing_config_from_another_family() -> Result<()> {
+        let dir=tempfile::tempdir()?;let state=dir.path().join("state");fs::create_dir(&state)?;
+        let path=dir.path().join("storage.json");
+        let mut caller:Config=serde_json::from_str(r#"{"backend":"s3","processor_family":"cloudsync","options":{"check_seconds":"1"}}"#)?;
+        let foreign=br#"{"backend":"s3","processor_family":"restic","options":{"check_seconds":"1"}}"#;
+        fs::write(&path,foreign)?;
+        assert!(auto_repair_storage_config(&path,Some(&state),&mut caller).is_err());
+        assert_eq!(caller.options["check_seconds"],"1");
+        assert_eq!(fs::read(&path)?,foreign);
+        assert_eq!(fs::read_dir(&state)?.count(),0);
+        Ok(())
+    }
+
     fn wps_index(dir: &Path, meta: &[(&str, &str)], row: &str) -> PathBuf {
         let path = dir.join("wps-sync.db");
         let db = Connection::open(&path).unwrap();
@@ -2356,7 +2396,7 @@ mod tests {
         let storage = dir.path().join("storage.json");
         fs::create_dir(&storage).unwrap();
         fs::write(storage.join("kept"), b"x").unwrap();
-        assert!(write_config_atomic(&storage, &cfg("s3", &[])).is_err());
+        assert!(write_config_atomic(&storage, &cfg("s3", &[]),b"").is_err());
         assert!(storage.join("kept").exists());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
