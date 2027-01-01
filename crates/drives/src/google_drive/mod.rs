@@ -22,6 +22,8 @@ mod http;
 mod index;
 mod listing;
 mod media;
+#[cfg(windows)]
+mod native_replace;
 mod store;
 mod sync;
 #[cfg(test)]

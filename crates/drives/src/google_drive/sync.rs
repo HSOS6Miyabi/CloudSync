@@ -285,6 +285,8 @@ pub(super) fn sync_with_review_and_transforms_mode(
     delete_local:bool,delete_remote:bool,review:&mut Review,registered:bool,
 )->Result<()>{
     let index = Index::open_for_sync(w, scope, account,registered)?;
+    #[cfg(windows)]
+    let native_scope=index.native_replacement_scope(w)?;
     let rules = Rules::read(&w.state)?;
     use cloudsync_base::transfer::{Capabilities,Method};
     Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
@@ -292,13 +294,60 @@ pub(super) fn sync_with_review_and_transforms_mode(
     index.recover_apply(w)?;
     let (remote, next_token, next_inc_passes) = load_remote_tree(client, scope, &index)?;
     let remote=project_tree(remote,&index.load()?)?;
+    #[allow(unused_mut)]
+    let mut native_held_paths=BTreeSet::new();
+    #[cfg(windows)]
+    let mut native_old_keys=BTreeSet::new();
+    #[cfg(windows)]
+    {
+        // Recover only exact selected remote revision; no body re-fetch.
+        // An unresolved unsealed or superseded revision protects its own
+        // target and identity aliases, not unrelated healthy files.
+        let view=RemoteView{client,scope,remote:&remote,transforms};
+        let mut remote_held_ids=BTreeSet::new();
+        for active in super::native_replace::active_downloads(w,scope,&native_scope)?{
+            if active.phase>=0&&remote.get(&active.target).is_some_and(|item|item.same(&active.item)){
+                let recovered=super::native_replace::recover_one(w,&index,scope,&active.op,&active.target,
+                    &|path,item|view.check_child(path,Some(item)).map(|_|()))?;
+                ensure!(recovered.is_some(),"Drive sealed native replacement recovery did not settle");
+                continue
+            }
+            native_held_paths.insert(active.target);
+            native_old_keys.insert(active.old_key);
+            if let Some(key)=active.candidate_key{native_old_keys.insert(key);}
+            remote_held_ids.insert(active.item.id);
+        }
+        if !remote_held_ids.is_empty(){
+            // One pass only when there are real unresolved operations, not
+            // a full inventory walk per pending object.
+            for(path,item)in &remote{
+                if remote_held_ids.contains(&item.id){native_held_paths.insert(path.clone());}
+            }
+        }
+    }
     let due_reconcile_jobs =
         cloudsync_base::storage_transforms::PreprocessorReconcileQueue::due_jobs(&w.state)
             .unwrap_or_default();
-    let (local, scan_deferred) = scan(w)?;
+    let (local, scan_deferred) = scan_with_native(w,
+        #[cfg(windows)] Some(native_scope.as_str()),
+        #[cfg(not(windows))] None)?;
+    #[cfg(windows)]
+    if !native_old_keys.is_empty(){
+        for(path,entry)in &local{
+            if native_old_keys.contains(&entry.file_key){native_held_paths.insert(path.clone());}
+        }
+    }
+    let native_holds=cloudsync_base::deferred_scan_paths::DeferredScanPaths::from_paths(native_held_paths.iter());
     let scan_incomplete = !scan_deferred.is_empty();
     let mut scan_holds = cloudsync_base::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
     let mut first_scan_deferred = scan_deferred.into_values().next().map(anyhow::Error::from);
+    if !native_held_paths.is_empty(){
+        for path in &native_held_paths{scan_holds.insert(path);}
+        #[cfg(windows)]
+        if first_scan_deferred.is_none(){
+            first_scan_deferred=Some(cloudsync_base::native_replacement_journal::PendingReplacementOverlap.into());
+        }
+    }
     let mut pass = Pass {
         review,
         w,
@@ -306,6 +355,8 @@ pub(super) fn sync_with_review_and_transforms_mode(
         scope,
         transforms,
         index,
+        #[cfg(windows)]
+        native_scope,
         rules,
         delete_local,
         delete_remote,
@@ -319,7 +370,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
     loop {
         let base = pass.index.load()?;
         pass.pending = pass.index.pending()?;
-        if !scan_incomplete { pass.prune_uncreated_reservations()?; }
+        if !scan_incomplete { pass.prune_uncreated_reservations(&native_holds)?; }
         if scan_incomplete {
             let prior_ids: HashMap<_,_> = base.iter().map(|(p,row)|(row.remote.id.as_str(),p.as_str())).collect();
             if pass.remote.iter().any(|(p,item)| prior_ids.get(item.id.as_str()).is_some_and(|old| *old != p.as_str())) {
@@ -346,7 +397,7 @@ pub(super) fn sync_with_review_and_transforms_mode(
         }
         let held_by_scan = |path: &str| scan_holds.related(path);
         let paths = pass.names(&base)?;
-        if !scan_incomplete && pass.relocate_one(&base)? {
+        if !scan_incomplete && pass.relocate_one(&base,&native_holds)? {
             continue;
         }
         let policy = ThreeWayDeletePolicy {
@@ -583,7 +634,13 @@ fn occupied_scan_leaf_is_explicitly_deferred_not_absent() -> Result<()> {
     Ok(())
 }
 
-fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, cloudsync_base::upload_source::UploadSourceError>)> {
+#[cfg(test)]
+fn scan(w:&Workspace)->Result<(Entries,BTreeMap<String,cloudsync_base::upload_source::UploadSourceError>)>{
+    scan_with_native(w,None)
+}
+fn scan_with_native(w: &Workspace,native_scope:Option<&str>) -> Result<(Entries, BTreeMap<String, cloudsync_base::upload_source::UploadSourceError>)> {
+    #[cfg(not(windows))]
+    let _=native_scope;
     w.verify()?;
     let mut entries = Entries::new();
     let mut deferred = BTreeMap::new();
@@ -601,6 +658,25 @@ fn scan(w: &Workspace) -> Result<(Entries, BTreeMap<String, cloudsync_base::uplo
                 .to_str()
                 .context("non-UTF8 Google Drive path")?
                 .replace(std::path::MAIN_SEPARATOR, "/");
+            #[cfg(windows)]
+            if cloudsync_base::native_replacement::is_target_parent_candidate_name(&full){
+                use cloudsync_base::native_replacement::NativeCandidateProvenance;
+                if let Some(scope)=native_scope{
+                    match cloudsync_base::native_replacement::inspect_existing_target_parent_candidate(w,scope,&full)?{
+                        NativeCandidateProvenance::OwnedActive=>continue,
+                        NativeCandidateProvenance::UnqualifiedRetain=>{
+                            deferred.insert(path,cloudsync_base::upload_source::UploadSourceError::Unknown(
+                                "Drive native transaction name lacks exact owner proof; retain".into()));
+                            continue
+                        }
+                        NativeCandidateProvenance::NotTransactionName=>{}
+                    }
+                }else{
+                    deferred.insert(path,cloudsync_base::upload_source::UploadSourceError::Unknown(
+                        "Drive native transaction scope unavailable; retain".into()));
+                    continue
+                }
+            }
             ensure!(
                 model::valid_path(&path),
                 "unsupported local Google Drive path"
@@ -727,7 +803,15 @@ struct RemoteView<'a>{
     remote:&'a Tree,
     transforms:Option<&'a cloudsync_base::storage_transforms::WorkspaceTransforms>,
 }
-type Transferred=(Entry,Item,Option<String>,Option<media::DownloadStage>,cloudsync_base::transfer::FileProgress);
+enum Delivery{
+    Upload,
+    Legacy(media::DownloadStage),
+    #[cfg(windows)]
+    NativeUnchanged,
+    #[cfg(windows)]
+    Native(super::native_replace::PendingDownload),
+}
+type Transferred=(Entry,Item,Option<String>,Delivery,cloudsync_base::transfer::FileProgress);
 
 impl RemoteView<'_>{
     // Resolve every ancestor again by ID before a write. A still-accessible
@@ -787,7 +871,8 @@ impl RemoteView<'_>{
         Ok(parent)
     }
 
-    fn transfer(&self,w:&Workspace,path:&str,local:Entry,upload_id:Option<String>,recorded_codec:Option<String>)
+    fn transfer(&self,w:&Workspace,path:&str,local:Entry,upload_id:Option<String>,recorded_codec:Option<String>,
+        #[cfg(windows)] native:Option<(&str,Option<String>)>)
         -> Result<Transferred> {
         let existing=self.remote.get(path);
         if let Some(id)=upload_id{
@@ -813,15 +898,27 @@ impl RemoteView<'_>{
                 &mut |done|progress.position(done))?;
             ensure!(hashes.as_ref().is_none_or(|h| h.matches(&result)),"Google Drive upload checksum mismatch");
             self.check_child(path,Some(&result))?;
-            Ok((local,result,stored_codec,None,progress))
+            Ok((local,result,stored_codec,Delivery::Upload,progress))
         }else{
             let item=existing.context("Drive download object missing")?;
             ensure!(w.inspect(path,Some(&local),false)?==local,"Drive destination changed before download");
+            #[cfg(windows)]
+            if local.kind=="file"{
+                let(scope_binding,prior)=native.context("Drive existing native download selection missing")?;
+                let(received,new,stored_codec,progress)=super::native_replace::receive_existing(
+                    self.client,w,self.scope,scope_binding,path,&local,item,prior.as_deref(),
+                    self.transforms,recorded_codec.as_deref(),&||self.check_child(path,Some(item)).map(|_|()))?;
+                let delivery=match received{
+                    super::native_replace::Received::Unchanged(_)=>Delivery::NativeUnchanged,
+                    super::native_replace::Received::Pending(pending)=>Delivery::Native(pending),
+                };
+                return Ok((new,item.clone(),stored_codec,delivery,progress))
+            }
             let (stage,new,detected,progress)=media::download_decoded(
                 self.client,w,item,path,path,&local,self.transforms,recorded_codec.as_deref())?;
             let stored_codec=(detected!="plain").then(||detected.to_owned());
             self.check_child(path,Some(item))?;
-            Ok((new,item.clone(),stored_codec,Some(stage),progress))
+            Ok((new,item.clone(),stored_codec,Delivery::Legacy(stage),progress))
         }
     }
 }
@@ -833,6 +930,8 @@ struct Pass<'a> {
     scope: &'a Scope,
     transforms: Option<&'a cloudsync_base::storage_transforms::WorkspaceTransforms>,
     index: Index,
+    #[cfg(windows)]
+    native_scope:String,
     rules: Rules,
     delete_local: bool,
     delete_remote: bool,
@@ -843,11 +942,11 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    fn prune_uncreated_reservations(&mut self) -> Result<()> {
+    fn prune_uncreated_reservations(&mut self,held:&cloudsync_base::deferred_scan_paths::DeferredScanPaths) -> Result<()> {
         let candidates: Vec<(String, String)> = self
             .pending
             .iter()
-            .filter(|(path, id)| {
+            .filter(|(path, id)|!held.related(path) && {
                 self.remote.get(*path).is_some_and(|r| r.id != **id)
                     || (!self.local.contains_key(*path) && !self.remote.contains_key(*path))
             })
@@ -947,17 +1046,27 @@ impl Pass<'_> {
     fn transfer_batch(&mut self,batch:Vec<(String,bool)>,pool:&mut cloudsync_base::transfer::FileBatches)->Result<Option<anyhow::Error>>{
         let at=|path:&str|format!("Google Drive sync at {path}");
         let mut jobs=Vec::with_capacity(batch.len());
+        #[cfg(windows)]
+        let native_scope=self.native_scope.as_str();
         for (path,upload) in batch{
             let id=if upload{Some(self.reserve_id(&path,self.remote.get(&path)).with_context(||at(&path))?)}else{None};
             let local=self.local.get(&path).cloned().unwrap_or_default();
             // O(1) point lookup per batch item instead of loading all 10M rows!
             let codec=self.index.get(&path)?.and_then(|r|r.stored_codec);
-            jobs.push((path,local,id,codec));
+            #[cfg(windows)]
+            let prior=if !upload&&local.kind=="file"{Some(self.index.native_prior_raw(&path)?)}else{None};
+            jobs.push((path,local,id,codec,
+                #[cfg(windows)] prior));
         }
         let view=self.view();
         let w=self.w;
-        let results=pool.run(jobs,|(path,e,id,codec)|{
-            let done=view.transfer(w,&path,e,id,codec).with_context(||at(&path))?;
+        let results=pool.run(jobs,|job|{
+            #[cfg(windows)]
+            let (path,e,id,codec,prior)=job;
+            #[cfg(not(windows))]
+            let (path,e,id,codec)=job;
+            let done=view.transfer(w,&path,e,id,codec,
+                #[cfg(windows)] prior.map(|raw|(native_scope,raw))).with_context(||at(&path))?;
             Ok((path,done))
         })?;
         let mut first_deferred = None;
@@ -977,15 +1086,33 @@ impl Pass<'_> {
         Ok(first_deferred)
     }
 
-    fn settle_transfer(&self,path:&str,(entry,item,stored_codec,stage,progress):Transferred)->Result<(Entry,Item)>{
-        let (local,kind)=if let Some(stage)=stage{
-            let old=self.local.get(path).cloned().unwrap_or_default();
-            self.check_child(path,Some(&item))?;
-            let local=self.apply(path,&old,entry.clone(),Some(stage))?;
-            ensure!(local.same(&entry),"local destination changed after download");
-            (local,"download")
-        }else{(entry,"upload")};
-        self.index.put(path,&Record{local:local.clone(),remote:item.clone(),stored_codec})?;
+    fn settle_transfer(&self,path:&str,(entry,item,stored_codec,delivery,progress):Transferred)->Result<(Entry,Item)>{
+        let (local,kind,projected)=match delivery{
+            Delivery::Upload=>(entry,"upload",false),
+            Delivery::Legacy(stage)=>{
+                let old=self.local.get(path).cloned().unwrap_or_default();
+                self.check_child(path,Some(&item))?;
+                let local=self.apply(path,&old,entry.clone(),Some(stage))?;
+                ensure!(local.same(&entry),"local destination changed after download");
+                (local,"download",false)
+            }
+            #[cfg(windows)]
+            Delivery::NativeUnchanged=>{
+                self.check_child(path,Some(&item))?;
+                ensure!(self.w.inspect(path,None,true)?==entry,"Drive same-content destination changed");
+                (entry,"download",false)
+            }
+            #[cfg(windows)]
+            Delivery::Native(pending)=>{
+                let local=pending.project(self.w,&self.index,self.scope,&item,&||self.check_child(path,Some(&item)).map(|_|()))?;
+                ensure!(local.hash==entry.hash&&local.size==entry.size&&local.file_key==entry.file_key,
+                    "Drive native projected entry differs");
+                (local,"download",true)
+            }
+        };
+        if !projected{
+            self.index.put(path,&Record{local:local.clone(),remote:item.clone(),stored_codec})?;
+        }
         progress.complete();
         sync_protocol::emit_activity(path,kind,ItemKind::File,local.size,now_unix_secs());
         Ok((local,item))
@@ -1149,7 +1276,28 @@ impl Pass<'_> {
         Ok((result, stored_codec))
     }
 
-    fn pull(&self, path: &str, old: &Entry, item: &Item, recorded_codec: Option<&str>) -> Result<(Entry, Option<String>)> {
+    fn pull(&self, path: &str, old: &Entry, item: &Item, recorded_codec: Option<&str>) -> Result<(Entry, Option<String>,bool)> {
+        #[cfg(windows)]
+        if old.kind=="file"&&!item.folder(){
+            let prior=self.index.native_prior_raw(path)?;
+            let(received,_entry,codec,progress)=super::native_replace::receive_existing(
+                self.client,self.w,self.scope,&self.native_scope,path,old,item,prior.as_deref(),
+                self.transforms,recorded_codec,&||self.check_child(path,Some(item)).map(|_|()))?;
+            let(local,projected)=match received{
+                super::native_replace::Received::Unchanged(local)=>{
+                    self.check_child(path,Some(item))?;
+                    ensure!(self.w.inspect(path,None,true)?==local,"Drive same-content destination changed");
+                    (local,false)
+                }
+                super::native_replace::Received::Pending(pending)=>{
+                    let local=pending.project(self.w,&self.index,self.scope,item,&||self.check_child(path,Some(item)).map(|_|()))?;
+                    (local,true)
+                }
+            };
+            progress.complete();
+            sync_protocol::emit_activity(path,"download",ItemKind::File,local.size,now_unix_secs());
+            return Ok((local,codec,projected))
+        }
         let mut stored_codec = None;
         let (stage, new, transfer) = if item.folder() {
             ensure!(
@@ -1182,7 +1330,7 @@ impl Pass<'_> {
                 now_unix_secs(),
             );
         }
-        Ok((local, stored_codec))
+        Ok((local, stored_codec,false))
     }
 
     // Publish the verified remote bytes at a fresh sibling before replacing
@@ -1226,6 +1374,7 @@ impl Pass<'_> {
             );
         }
         let mut stored_codec = base.and_then(|b| b.stored_codec.clone());
+        let mut projected=false;
         match (local.exists(), remote.as_ref(), base) {
             (false, None, None) => {
                 if let Some(id) = self.pending.get(path).cloned() {
@@ -1243,7 +1392,8 @@ impl Pass<'_> {
                 stored_codec = codec;
             }
             (false, Some(item), None) => {
-                let (entry, codec) = self.pull(path, &local, item, stored_codec.as_deref())?;
+                let (entry, codec,settled) = self.pull(path, &local, item, stored_codec.as_deref())?;
+                projected=settled;
                 local = entry;
                 stored_codec = codec;
             }
@@ -1345,7 +1495,8 @@ impl Pass<'_> {
                             remote = Some(uploaded);
                             stored_codec = codec;
                         } else if unchanged {
-                            let (entry, codec) = self.pull(path, &local, item, stored_codec.as_deref())?;
+                            let (entry, codec,settled) = self.pull(path, &local, item, stored_codec.as_deref())?;
+                projected=settled;
                             local = entry;
                             stored_codec = codec;
                         } else if same_remote && old.is_some_and(|b| b.remote.same(item)) {
@@ -1373,7 +1524,8 @@ impl Pass<'_> {
                                 let Some(choice) = self.review.file(path,metadata)? else { return Ok(()) };
                                 match choice {
                                     Choice::Remote => {
-                                        let (entry, codec) = self.pull(path, &local, item, stored_codec.as_deref())?;
+                                        let (entry, codec,settled) = self.pull(path, &local, item, stored_codec.as_deref())?;
+                projected=settled;
                                         local = entry;
                                         stored_codec = codec;
                                     }
@@ -1397,7 +1549,7 @@ impl Pass<'_> {
             }
         }
         let remote = remote.context("missing Google Drive result")?;
-        if base.is_none_or(|b| b.local != local || !b.remote.same(&remote) || b.stored_codec != stored_codec) {
+        if !projected&&base.is_none_or(|b| b.local != local || !b.remote.same(&remote) || b.stored_codec != stored_codec) {
             self.index.put(
                 path,
                 &Record {
@@ -1412,7 +1564,7 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn relocate_one(&mut self, base: &Baseline) -> Result<bool> {
+    fn relocate_one(&mut self, base: &Baseline,held:&cloudsync_base::deferred_scan_paths::DeferredScanPaths) -> Result<bool> {
         let by_id: HashMap<_, _> = self
             .remote
             .iter()
@@ -1424,6 +1576,9 @@ impl Pass<'_> {
         }
         for (old, row) in base {
             let remote = by_id.get(&row.remote.id);
+            let local_paths=by_key.get(row.local.file_key.as_str());
+            if held.related(old)||remote.is_some_and(|path|held.related(path))
+                ||local_paths.is_some_and(|paths|paths.iter().any(|path|held.related(path))){continue;}
             // A rename over another tracked file, swap, or rename followed
             // by reusing the old path must never degrade to upload + trash.
             let local = match by_key.get(row.local.file_key.as_str()).map(Vec::as_slice) {

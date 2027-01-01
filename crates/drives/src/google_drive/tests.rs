@@ -915,6 +915,171 @@ fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Resu
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn native_existing_transformed_download_512mib_retains_old_inode_and_projects()->Result<()>{
+    use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+    use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
+    use cloudsync_base::{managed_local_security as sec,owned_workspace_state::open_owned_workspace_state};
+    let f=Fixture::new();let path="replacement-large.bin";
+    let password="gd-native-owned-512-fixture";
+    let options=BTreeMap::from([
+        ("transform_compress".into(),"zstd".into()),
+        ("transform_encrypt".into(),"true".into()),
+        ("transform_crypt_password".into(),password.into())]);
+    let tx=cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&options,&Default::default())?.unwrap();
+    let transform=TransformV2::new(TransformConfigV2{encrypt:true,compress:CompressModeV2::Zstd,
+        crypt_password:password.into(),..Default::default()})?;
+    let old=vec![0x11u8;512*1024*1024];let old_b3=blake3::hash(&old).to_hex().to_string();
+    let old_wire=transform.encode_bytes(&old)?;drop(old);
+    f.drive().insert("large-replacement",ROOT,path,Some(&old_wire));drop(old_wire);
+    let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+    let scope=Scope{root_id:ROOT.into(),drive_id:None};
+    let pass=||super::sync::sync_with_review_and_transforms(&f.client,&w,&scope,ACCOUNT,Some(&tx),false,false,
+        &mut cloudsync_base::sync_decision::Review::default());
+    pass()?;
+    let old_entry=w.inspect(path,None,true)?;
+    assert_eq!(old_entry.size,512*1024*1024);assert_eq!(old_entry.hash,old_b3);
+    let old_file=cloudsync_base::model::open_history_read(&w.path(path)?)?;
+    let old_id=sec::full_file_identity_handle(&old_file)?;let old_acl=sec::acl_fingerprint_handle(&old_file)?;
+    drop(old_file);
+    let mut plain=vec![0u8;512*1024*1024];
+    let mut random=0xd1b54a32d192ed03u64;
+    for(i,chunk)in plain.chunks_mut(1024*1024).enumerate(){if i%2!=0{
+        for cell in chunk.chunks_exact_mut(8){random^=random<<13;random^=random>>7;random^=random<<17;cell.copy_from_slice(&random.to_le_bytes());}
+    }}
+    let digest=blake3::hash(&plain).to_hex().to_string();
+    let wire=transform.encode_bytes(&plain)?;assert!(wire.len()>64*1024*1024&&wire.len()<plain.len());drop(plain);
+    let wire_len=wire.len() as u64;
+    f.drive().edit("large-replacement",&wire);drop(wire);
+    let stop=Arc::new(AtomicBool::new(false));let peak=Arc::new(AtomicUsize::new(0));
+    let(s,p)=(stop.clone(),peak.clone());let root=w.root.clone();let work=w.work.clone();
+    let watch=std::thread::spawn(move||{
+        while !s.load(Ordering::Acquire){
+            let candidates=fs::read_dir(&root).into_iter().flatten().flatten()
+                .filter(|e|e.file_name().to_string_lossy().starts_with(".cloudsync-localapply-stage-")).count();
+            let extra=fs::read_dir(&work).into_iter().flatten().flatten()
+                .filter(|e|e.file_name().to_string_lossy().starts_with("google-drive-download-")).count();
+            p.fetch_max(candidates+extra,Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let result=pass();stop.store(true,Ordering::Release);watch.join().unwrap();result?;
+    assert_eq!(peak.load(Ordering::Acquire),1,"observe sole new candidate; no additional wire/final stage");
+    let dest=w.path(path)?;let final_entry=w.inspect(path,None,true)?;
+    assert_eq!(final_entry.size,512*1024*1024);assert_eq!(final_entry.hash,digest);
+    let final_file=cloudsync_base::model::open_history_read(&dest)?;
+    let final_id=sec::full_file_identity_handle(&final_file)?;
+    assert_ne!(old_id,final_id);assert_eq!(sec::acl_fingerprint_handle(&final_file)?,old_acl);
+    drop(final_file);
+    let conn=open_owned_workspace_state(&w,false)?.context("actual shared state unavailable")?;
+    let(scope_id,phase,bound_raw,receipt_raw,receipt_digest,projection):(String,i64,Vec<u8>,Vec<u8>,String,String)=conn.query_row(
+        "SELECT scope,phase,bound,receipt,receipt_b3,projection FROM native_replacement_intent WHERE target=?1",[path],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+    assert_eq!(phase,8);assert_eq!(blake3::hash(&receipt_raw).to_hex().as_str(),receipt_digest);
+    let bound:Value=serde_json::from_slice(&bound_raw)?;let receipt:Value=serde_json::from_slice(&receipt_raw)?;
+    assert_eq!(bound["physical"],final_id);assert_eq!(receipt["new_visible"]["full_id"],final_id);
+    assert_eq!(receipt["old_archived"]["full_id"],old_id);
+    let archive=w.work.join(receipt["old_history_leaf"].as_str().context("archive receipt leaf")?);
+    let old_file=cloudsync_base::model::open_history_read(&archive)?;
+    assert_eq!(sec::full_file_identity_handle(&old_file)?,old_id);
+    let bytes=cloudsync_base::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&old_file)?,&mut std::io::sink(),old_entry.size)?;
+    assert_eq!(bytes.digest,old_b3);assert_eq!(bytes.size,old_entry.size);drop(old_file);
+    let index=super::index::Index::open(&w,&scope,ACCOUNT)?;
+    assert_eq!(index.native_replacement_scope(&w)?,scope_id);
+    let raw=index.native_prior_raw(path)?.context("actual projected baseline missing")?;
+    let row:Record=serde_json::from_str(&raw)?;
+    assert_eq!(row.local,final_entry);assert_eq!(row.remote.size.as_deref().unwrap().parse::<u64>()?,wire_len);
+    assert_eq!(row.stored_codec.as_deref(),Some("zstd+crypt"));
+    assert_eq!(projection,blake3::hash(raw.as_bytes()).to_hex().to_string());
+    assert!(fs::read_dir(&w.root)?.all(|e|!e.unwrap().file_name().to_string_lossy().starts_with(".cloudsync-localapply-")));
+    f.assert_no_pending_download()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn native_existing_download_phase7_restart_projects_without_media_replay()->Result<()>{
+    use cloudsync_base::owned_workspace_state::open_owned_workspace_state;
+    let f=Fixture::new();let path="phase7.bin";
+    f.drive().insert("phase7",ROOT,path,Some(b"original"));
+    f.pass(false,false)?;
+    f.drive().edit("phase7",b"changed remote body");
+    let scope=Scope{root_id:ROOT.into(),drive_id:None};
+    {
+        let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+        let index=super::index::Index::open(&w,&scope,ACCOUNT)?;
+        let binding=index.native_replacement_scope(&w)?;
+        let old=w.inspect(path,None,true)?;let prior=index.native_prior_raw(path)?.unwrap();
+        let item=f.client.get("phase7")?;
+        // Real worker-side common native commit, deliberately interrupt
+        // before the owning coordinator's actual baseline transaction.
+        let(received,_,_,_)=super::native_replace::receive_existing(&f.client,&w,&scope,&binding,
+            path,&old,&item,Some(&prior),None,None,&||{
+                let current=f.client.get("phase7")?;
+                ensure!(current.same(&item),"fixture selected version changed");
+                let rows=f.client.children(&scope,ROOT)?;
+                ensure!(rows.iter().filter(|r|r.name==path&&r.same(&item)).count()==1,"fixture selected listing changed");
+                Ok(())
+            })?;
+        assert!(matches!(received,super::native_replace::Received::Pending(_)));
+        let conn=open_owned_workspace_state(&w,false)?.unwrap();
+        assert_eq!(conn.query_row("SELECT phase FROM native_replacement_intent WHERE target=?1",[path],|r|r.get::<_,i64>(0))?,7);
+        assert_eq!(index.native_prior_raw(path)?.as_deref(),Some(prior.as_str()));
+    }
+    let calls=f.drive().media_calls;
+    f.pass(false,false)?;
+    assert_eq!(f.drive().media_calls,calls,"positive native receipt must not replay payload");
+    assert_eq!(fs::read(f.root.join(path))?,b"changed remote body");
+    let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+    let conn=open_owned_workspace_state(&w,false)?.unwrap();
+    assert_eq!(conn.query_row("SELECT phase FROM native_replacement_intent WHERE target=?1",[path],|r|r.get::<_,i64>(0))?,8);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn native_existing_download_newer_remote_holds_receipt_but_healthy_sibling_uploads()->Result<()>{
+    use cloudsync_base::owned_workspace_state::open_owned_workspace_state;
+    let f=Fixture::new();let path="pending.bin";
+    f.drive().insert("pending",ROOT,path,Some(b"original"));
+    f.pass(false,false)?;
+    f.drive().edit("pending",b"confirmed downloaded version");
+    let scope=Scope{root_id:ROOT.into(),drive_id:None};
+    {
+        let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+        let index=super::index::Index::open(&w,&scope,ACCOUNT)?;
+        let binding=index.native_replacement_scope(&w)?;
+        let old=w.inspect(path,None,true)?;let prior=index.native_prior_raw(path)?.unwrap();
+        let item=f.client.get("pending")?;
+        let(received,_,_,_)=super::native_replace::receive_existing(&f.client,&w,&scope,&binding,
+            path,&old,&item,Some(&prior),None,None,&||{
+                ensure!(f.client.get("pending")?.same(&item),"fixture selected version changed");
+                ensure!(f.client.children(&scope,ROOT)?.iter().filter(|r|r.name==path&&r.same(&item)).count()==1,
+                    "fixture actual selected listing changed");
+                Ok(())
+            })?;
+        assert!(matches!(received,super::native_replace::Received::Pending(_)));
+    }
+    f.drive().edit("pending",b"newer remote must remain untouched");
+    fs::write(f.root.join("healthy.bin"),b"independent sibling")?;
+    let(calls,writes)={let d=f.drive();(d.media_calls,d.writes)};
+    let error=f.pass(false,false).expect_err("superseded native receipt must remain held");
+    assert!(error.is::<cloudsync_base::native_replacement_journal::PendingReplacementOverlap>());
+    {
+        let d=f.drive();
+        assert_eq!(d.media_calls,calls,"unknown positive receipt must not replay download");
+        assert_eq!(d.writes,writes+1,"independent healthy sibling must still commit");
+        assert_eq!(d.content[&d.id("healthy.bin")],b"independent sibling");
+        assert_eq!(d.content["pending"],b"newer remote must remain untouched");
+    }
+    assert_eq!(fs::read(f.root.join(path))?,b"confirmed downloaded version");
+    let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+    let conn=open_owned_workspace_state(&w,false)?.unwrap();
+    assert_eq!(conn.query_row("SELECT phase FROM native_replacement_intent WHERE target=?1",[path],|r|r.get::<_,i64>(0))?,7);
+    Ok(())
+}
+
 #[test]
 fn multipart_local_digest_failure_preserves_typed_deferred_across_redaction() -> Result<()> {
     let f = Fixture::new();
