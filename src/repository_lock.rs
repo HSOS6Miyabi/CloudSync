@@ -31,6 +31,7 @@ impl RemoteAccess {
 }
 
 pub fn unlock(config:&Config,all_clients_stopped:bool)->Result<()> {
+    require_restic_family(config)?;
     ensure!(all_clients_stopped,"--all-clients-stopped is required before removing repository locks");
     let store=config.open()?;
     if matches!(store,Store::Local(_)) {

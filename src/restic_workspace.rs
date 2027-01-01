@@ -7,6 +7,8 @@ use std::{fs,path::Path,sync::{Arc,Mutex},time::{Duration,Instant}};
 
 pub struct Mounted{
     w:Workspace,db:Index,config:Config,password:String,label:String,store:Store,
+    registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
+    pending_cloud_transition:Option<crate::processor_family_gate::RuntimeModeTransition>,
     session:SharedSession,provider:Option<ResticCloud>,repository:String,pause_hydration:crate::pause_hydration::Policy,startup_attach_deferred:std::sync::atomic::AtomicBool,
 }
 #[derive(serde::Serialize,serde::Deserialize)]
@@ -131,8 +133,35 @@ impl Mounted{
         Self::open_with_pause_hydration(root,state,config,password,label,crate::pause_hydration::Policy::Allow)
     }
     pub fn open_with_pause_hydration(root:&Path,state:&Path,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+    crate::restic::require_restic_password(config,password)?;
         ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
         let w=Workspace::open(root,state)?;
+        Self::open_workspace(w,config,password,label,pause_hydration,None,None)
+    }
+    pub fn open_registered(route:crate::restic::RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        crate::restic::require_restic_password(config,password)?;
+        ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
+        let (w,verified)=route.open_verified(config,password)?;
+        Self::open_workspace(w,config,password,label,pause_hydration,Some(verified),None)
+    }
+    pub fn open_registered_mount_transition(route:crate::restic::RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy)->Result<Self>{
+        crate::restic::require_restic_password(config,password)?;
+        ensure!(!label.is_empty()&&label.len()<=256,"invalid workspace label");
+        let (w,verified,pending)=route.open_mount_transition(config,password)?;
+        Self::open_workspace(w,config,password,label,pause_hydration,Some(verified),Some(pending))
+    }
+    pub fn complete_cloud_mode_transition(&mut self)->Result<()>{
+        if let Some(pending)=self.pending_cloud_transition.take(){
+            ensure!(self.provider.is_some()&&!self.startup_attach_deferred.load(std::sync::atomic::Ordering::Relaxed),
+                "Restic provider transition not fully attached; retain prior registration");
+            let verified=self.registered_family.as_ref().context("Restic family transition owner unavailable")?;
+            pending.commit(&self.w,verified,&self.config)?;
+        }
+        Ok(())
+    }
+    fn open_workspace(w:Workspace,config:&Config,password:&str,label:&str,pause_hydration:crate::pause_hydration::Policy,
+        registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,
+        pending_cloud_transition:Option<crate::processor_family_gate::RuntimeModeTransition>)->Result<Self>{
         let store=config.open()?;store.check_disjoint(&w.root,&w.state)?;
         let db=Index::open(&w.state.join("restic-workspace.db"),&w.root)?;
         let previous_binding:Option<String>=db.db.query_row("SELECT value FROM meta WHERE key='restic_binding'",[],|r|r.get(0)).optional()?;
@@ -168,7 +197,7 @@ impl Mounted{
         recorded.commit()?;
         let initial=crate::pause_hydration::Controller::initial(pause_hydration,&w.state)?;
         let provider=ResticCloud::start_with_pause_hydration(&w.root,session.clone(),initial)?;
-        Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository,pause_hydration,startup_attach_deferred:std::sync::atomic::AtomicBool::new(false)})
+        Ok(Self{w,db,config:config.clone(),password:password.into(),label:label.into(),store,session,provider:Some(provider),repository,pause_hydration,registered_family,pending_cloud_transition,startup_attach_deferred:std::sync::atomic::AtomicBool::new(false)})
     }
     #[cfg(windows)]
     fn audit_pending_restic_root(&self,rules:&Rules,scheduler:&mut cloud::PendingAuditScheduler,force:bool)->cloud::PendingAuditOutcome{
@@ -746,6 +775,11 @@ impl Mounted{
         self.w.verify()?;
         ensure!(!refresh_pending(&self.db.db)?,
             "Repository refresh is incomplete; resume syncing before detaching");
+        ensure!(self.pending_cloud_transition.is_none(),"Restic attach transition has not completed");
+        let transition=match self.registered_family.as_ref(){
+            Some(v)=>v.begin_configured_detach(&self.w,&self.config)?,
+            None=>None, // genuine isolated repository fixture
+        };
         crate::sync_protocol::emit_detach_start();
         self.provider().set_pause_hydration_reject(reject)?;
         self.resume_published()?;
@@ -762,6 +796,10 @@ impl Mounted{
         self.w.verify()?;
         #[cfg(test)] eprintln!("Unregister repository root");
         cloud::unregister(&self.w.root)?;
+        if let Some(pending)=transition{
+            let verified=self.registered_family.as_ref().context("Restic detach owner unavailable")?;
+            pending.commit(&self.w,verified,&self.config)?;
+        }
         self.store.delete_file(&format!("cloudsync/refs/{}.json",self.db.epoch()?))?;
         let t=self.db.db.unchecked_transaction()?;
         t.execute_batch("DELETE FROM restic_pins;DELETE FROM restic_files;DELETE FROM restic_stage;DELETE FROM restic_excluded;DELETE FROM restic_remove;DELETE FROM backup_ids;DELETE FROM backup_dirty;UPDATE meta SET value='1' WHERE key='backup_full';" )?;

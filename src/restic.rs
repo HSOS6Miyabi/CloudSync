@@ -143,7 +143,46 @@ fn repository_lock(store:&Store,name:&str,exclusive:bool)->Result<Option<Operati
     else{fs2::FileExt::try_lock_shared(&file).context("repository maintenance is in progress")?;}
     Ok(Some(OperationLock::Local(Some(file))))
 }
+pub(crate) fn require_restic_family(config:&Config)->Result<()>{
+    config.require_processor_family(crate::processor_family::ProcessorFamily::Restic)
+}
+pub(crate) fn require_restic_password(config:&Config,password:&str)->Result<()>{
+    require_restic_family(config)?;
+    ensure!(!password.is_empty(),"native Restic repository password must not be empty");
+    Ok(())
+}
+/// CLI workspace admission is distinct from authenticated standalone
+/// repository administration. The existing proof is read-only; a writer must
+/// re-prove the same registered owner and family with the exclusive Workspace.
+pub struct RegisteredWorkspaceRoute(crate::processor_family_gate::RegisteredWorkspaceRoute);
+impl RegisteredWorkspaceRoute{
+    pub fn preflight(profile:&str,root:&Path,state:&Path,config:&Config,password:&str,cloud:bool,enroll:bool)->Result<Self>{
+        require_restic_password(config,password)?;
+        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight(
+            profile,root,state,"restic",cloud,crate::processor_family::ProcessorFamily::Restic,config,enroll)?))
+    }
+    pub(super) fn open(self,config:&Config,password:&str)->Result<Workspace>{
+        Ok(self.open_verified(config,password)?.0)
+    }
+    pub(super) fn open_verified(self,config:&Config,password:&str)->Result<(Workspace,crate::processor_family_gate::VerifiedProcessorFamily)>{
+        require_restic_password(config,password)?;
+        let (w,verified)=self.0.open(config)?;
+        verified.restic()?.require_native_password(password)?;
+        Ok((w,verified))
+    }
+    pub fn preflight_mount_transition(profile:&str,root:&Path,state:&Path,config:&Config,password:&str)->Result<Self>{
+        require_restic_password(config,password)?;
+        Ok(Self(crate::processor_family_gate::RegisteredWorkspaceRoute::preflight_runtime_transition(
+            profile,root,state,"restic",crate::processor_family::ProcessorFamily::Restic,config,true)?))
+    }
+    pub(super) fn open_mount_transition(self,config:&Config,password:&str)->Result<(Workspace,crate::processor_family_gate::VerifiedProcessorFamily,crate::processor_family_gate::RuntimeModeTransition)>{
+        require_restic_password(config,password)?;
+        let (w,verified,transition)=self.0.open_for_runtime_transition(config,true)?;
+        verified.restic()?.require_native_password(password)?;Ok((w,verified,transition))
+    }
+}
 fn backend(config:&Config,store:Store)->Result<Backend>{
+    require_restic_family(config)?;
     Ok(Backend{store,location:format!("cloudsync:{}",config.fingerprint()?),pending:None,remove_allowed:false,health:restic_lock::Health::new()})
 }
 fn repository(be:Backend,cache:Option<&Path>)->Result<Repository<()>>{
@@ -164,6 +203,7 @@ fn credentials(password:&str)->Result<Credentials>{
     Ok(Credentials::password(password))
 }
 pub fn init(config:&Config,password:&str)->Result<()>{
+    require_restic_password(config,password)?;
     restic_lock::check_context()?;
     let store=config.open()?;
     let _lock=operation_lock(&store,true)?;
@@ -178,6 +218,9 @@ pub fn init(config:&Config,password:&str)->Result<()>{
     ensure!(empty,"repository initialization requires an empty destination");
     let repo=repository(backend(config,store)?,None)?;
     let mut opts=ConfigOptions::default();opts.set_version=Some(2);
+    // Native compression is a repository creation setting, not a Store
+    // transport codec or a request to rewrite existing repository metadata.
+    opts.set_compression=config.restic_native_compression;
     repo.init(&credentials(password)?,&KeyOptions::default(),&opts)?;
     Ok(())
 }
@@ -196,15 +239,29 @@ fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<(Repository<Op
     open_credentials(config,&credentials(password)?,cache)
 }
 fn open_credentials(config:&Config,credentials:&Credentials,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
+    require_restic_family(config)?;
     restic_lock::check_context()?;
     open_credentials_on_store(config,config.open()?,credentials,cache)
 }
 fn open_credentials_on_store(config:&Config,store:Store,credentials:&Credentials,cache:Option<&Path>)->Result<(Repository<OpenStatus>,RepositoryLocks)>{
+    require_restic_family(config)?;
     let lock=operation_lock(&store,false)?;
     let be=backend(config,store.clone())?;let health=be.health.clone();
     let repo=repository(be,cache)?.open(credentials)?;
     let native=restic_lock::Lock::acquire_with(store,repo.key(),false,health,lock,None)?;
     Ok((repo,native))
+}
+/// Authenticated native repository settings; never inferred from requested
+/// initialization settings. None is native default, zero is disabled.
+#[derive(Clone,Debug,Serialize)]
+pub struct NativeRepositoryInfo{
+    pub repository:String,
+    pub version:u32,
+    pub compression:Option<i32>,
+}
+fn native_repository_info(config:&rc::repofile::ConfigFile)->NativeRepositoryInfo{
+    NativeRepositoryInfo{repository:config.id.to_hex().as_str().to_owned(),
+        version:config.version,compression:config.compression}
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Snapshot{
@@ -247,13 +304,16 @@ impl Session{
         _operation_lock.close()
     }
     pub fn open(config:&Config,password:&str,cache:Option<&Path>)->Result<Self>{
+    require_restic_password(config,password)?;
         restic_lock::check_context()?;
         Self::open_on_store(config,config.open()?,password,cache)
     }
     pub(crate) fn open_on_store(config:&Config,store:Store,password:&str,cache:Option<&Path>)->Result<Self>{
+    require_restic_password(config,password)?;
         Self::with_store(config,store,&credentials(password)?,cache)
     }
     pub fn reopen(session:&SharedSession,config:&Config,cache:Option<&Path>)->Result<Self>{
+    require_restic_family(config)?;
         let (credentials,expected,destination,trust)={
             let session=session.lock().map_err(|_|anyhow::anyhow!("repository session unavailable"))?;
             (CachedCredentials::new(session.repo.key()),session.repository_id(),session.destination.clone(),session.store.tls_trust_binding().map(|(marker,explicit)|(marker.to_owned(),explicit)))
@@ -267,6 +327,7 @@ impl Session{
         Ok(next)
     }
     fn with_store(config:&Config,store:Store,credentials:&Credentials,cache:Option<&Path>)->Result<Self>{
+    require_restic_family(config)?;
         let destination=config.destination_fingerprint()?;
         // Same Store clone shares the exact immutable certificate snapshot for
         // repository backend, locks, reads and later Session verification.
@@ -297,6 +358,7 @@ impl Session{
         Ok(None)
     }
     pub fn repository_id(&self)->String{self.repo.config().id.to_hex().as_str().to_owned()}
+    pub fn native_repository_info(&self)->NativeRepositoryInfo{native_repository_info(self.repo.config())}
     pub fn latest(&self,label:&str)->Result<Option<String>>{
         let snaps=self.repo.get_matching_snapshots(|s|s.label==label)?;
         Ok(snaps.into_iter().max_by(|a,b|a.time.cmp(&b.time).then_with(||a.id.cmp(&b.id))).map(|s|s.id.to_hex().as_str().to_owned()))
@@ -479,6 +541,7 @@ fn protected_snapshots(store:&Store,repo_id:&str)->Result<std::collections::BTre
 /// Destructive maintenance requires exclusive repository use. Local CloudSync
 /// readers hold shared locks; official Restic users must also be stopped.
 pub fn maintain(config:&Config,password:&str,policy:Retention,apply:bool,exclusive:bool)->Result<MaintenanceReport>{
+    require_restic_password(config,password)?;
     use std::collections::{BTreeMap,BTreeSet};
     ensure!([policy.hourly,policy.daily,policy.weekly,policy.monthly].into_iter().all(|n|n>=0)&&policy.last>=1,"invalid retention policy");
     restic_lock::check_context()?;
@@ -871,11 +934,12 @@ mod backup_binding;
 #[path="restic_backup_profile.rs"]
 mod backup_profile;
 use backup_profile::{ready_backup_store,backup_identity_read,checked_session_store};
-pub use backup_profile::{backup_profile_inspect,bind_backup_profile,BackupProfileIdentity};
+pub use backup_profile::{backup_profile_inspect,bind_backup_profile,bind_registered_backup_profile,BackupProfileIdentity};
 pub fn backup_workspace(w:&Workspace,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
     backup_with_session(w,config,password,label,None,None)
 }
 pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,session:Option<SharedSession>,base:Option<(&str,&str)>)->Result<Option<Snapshot>>{
+    require_restic_family(config)?;if session.is_none(){require_restic_password(config,password)?;}
     restic_lock::check_context()?;
     w.verify()?;
     ensure!(!label.is_empty()&&label.len()<=256,"invalid snapshot workspace label");
@@ -973,7 +1037,12 @@ pub fn backup_with_session(w:&Workspace,config:&Config,password:&str,label:&str,
         Ok(Some(snapshot))
     }else{Ok(recovered)}
 }
+pub fn backup_registered(route:RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    let w=route.open(config,password)?;
+    backup_workspace(&w,config,password,label)
+}
 pub fn backup(root:&Path,state:&Path,config:&Config,password:&str,label:&str)->Result<Option<Snapshot>>{
+    require_restic_password(config,password)?;
     let w=Workspace::open(root,state)?;
     backup_workspace(&w,config,password,label)
 }
@@ -988,10 +1057,16 @@ pub(crate) fn observe_pause_state(request:&Path,previous:&mut bool)->Result<bool
     }
     Ok(active)
 }
+pub fn watch_registered(route:RegisteredWorkspaceRoute,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
+    watch_workspace(route.open(config,password)?,config,password,label,policy)
+}
 pub fn watch(root:&Path,state:&Path,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
+    require_restic_password(config,password)?;
+    watch_workspace(Workspace::open(root,state)?,config,password,label,policy)
+}
+fn watch_workspace(w:Workspace,config:&Config,password:&str,label:&str,policy:Policy)->Result<()>{
     use crate::{backup_changes as changes,index::Index,observer::{Observer,Scan}};
     use rusqlite::OptionalExtension;
-    let w=Workspace::open(root,state)?;
     let (scoped,store,binding)=ready_backup_store(&w,config)?;let config=&scoped;
     store.check_disjoint(&w.root,&w.state)?;
     if let Some(bound)=binding.as_ref(){bound.verify_repository(&backup_identity_read(config,&store,password)?)?;}
@@ -1308,3 +1383,38 @@ pub use publication::{recover as recover_publication,acknowledge as acknowledge_
 
 #[path="restic_changes.rs"]
 mod repository_changes;
+
+
+#[cfg(test)]
+#[test]
+fn native_restic_family_and_password_reject_before_source_state_or_repo_creation()->Result<()>{
+    let d=tempfile::tempdir()?;let source=d.path().join("source");let state=d.path().join("state");let repo=d.path().join("repo");
+    let config:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"cloudsync",
+      "options":{"root":repo.to_str().unwrap()}}))?;
+    assert!(init(&config,"native-password").is_err());assert!(backup(&source,&state,&config,"native-password","label").is_err());
+    let config:Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic",
+      "options":{"root":repo.to_str().unwrap()}}))?;
+    assert!(init(&config,"").is_err());assert!(backup(&source,&state,&config,"","label").is_err());
+    assert!(!source.exists()&&!state.exists()&&!repo.exists());
+    Ok(())
+}
+
+
+#[cfg(test)]
+#[test]
+fn native_restic_init_compression_does_not_rewrite_attached_repository()->Result<()>{
+    let d=tempfile::tempdir()?;let path=d.path().join("repo");
+    let mut config:Config=serde_json::from_value(serde_json::json!({"backend":"local",
+        "processor_family":"restic","restic_native_compression":0,
+        "options":{"root":path.to_str().unwrap()}}))?;
+    let pw="isolated-native-compression-fixture";
+    init(&config,pw)?;
+    let info=Session::open(&config,pw,None)?.native_repository_info();
+    assert_eq!(info.version,2);assert_eq!(info.compression,Some(0));
+    let original=fs::read(path.join("config"))?;
+    config.restic_native_compression=Some(7);
+    let attached=Session::open(&config,pw,None)?.native_repository_info();
+    assert_eq!(attached.repository,info.repository);assert_eq!(attached.compression,Some(0));
+    assert!(init(&config,pw).is_err());assert_eq!(fs::read(path.join("config"))?,original);
+    Ok(())
+}

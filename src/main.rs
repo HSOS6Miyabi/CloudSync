@@ -4,7 +4,7 @@ compile_error!("CloudSync x64 requires AVX2. Build from the workspace without ov
 
 use anyhow::{ensure,Result};
 use clap::{Parser,Subcommand};
-use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode}};
+use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode},processor_family::ProcessorFamily};
 use std::{path::PathBuf,time::Duration};
 #[derive(Parser)]
 #[command(version,about="CloudSync native file synchronization")]
@@ -13,6 +13,18 @@ struct Args{
     command:Command,
     #[arg(long,env="CLOUDSYNC_DESKTOP_PROFILE",global=true,hide=true)]
     desktop_profile:Option<String>,
+    /// Optional assertion of the immutable configured processor family. Not a
+    /// switch for an existing storage/workspace or an implicit migration.
+    #[arg(long,global=true,value_parser=["cloudsync","restic"])]
+    processor_family:Option<String>,
+    /// Explicit enrollment of a new workspace selected in the creation flow.
+    /// Never supplied on normal start/reconnect.
+    #[arg(long,global=true)]
+    enroll_processor_family:bool,
+    /// Explicit existing workspace online-only mode transition. Never used on
+    /// normal reconnect; processor family is not changed.
+    #[arg(long,global=true,conflicts_with="enroll_processor_family")]
+    transition_cloud_mode:bool,
     /// Append a suffix on remote files, e.g. exe,msi or exe=clsy,msi=clsy (default suffix: clsy). Local names stay unchanged.
     #[arg(long,global=true)]
     extension_map:Option<String>,
@@ -966,10 +978,65 @@ fn retirement_ignores_dormant_key_references_but_rejects_active_transforms()->Re
     }
     Ok(())
 }
+fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
+    use cloudsync::restic::RegisteredWorkspaceRoute;
+    let Command::Restic{command,..}=&a.command else{return Ok(None)};
+    let selected=match command{
+        ResticCommand::Backup{root,state,..}|ResticCommand::Watch{root,state,..}=>Some((root,state,false,true)),
+        ResticCommand::BindBackupProfile{root,state,revalidate,..}=>Some((root,state,false,!*revalidate)),
+        #[cfg(windows)]
+        ResticCommand::Mount{root,state,..}=>Some((root,state,true,true)),
+        #[cfg(windows)]
+        ResticCommand::DetachWorkspace{root,state,..}=>Some((root,state,true,false)),
+        _=>None,
+    };
+    if let Some((root,state,cloud,may_enroll))=selected{
+        ensure!(!a.enroll_processor_family||may_enroll,"enrollment not allowed on an existing-only Restic action");
+        ensure!(!a.enroll_processor_family||a.processor_family.as_deref()==Some("restic"),"explicit Restic family selection required for enrollment");
+        let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered profile required for Restic workspace"))?;
+        let route=if a.transition_cloud_mode{
+            ensure!(cloud&&!a.enroll_processor_family,"Restic cloud transition requires explicit existing mount");
+            RegisteredWorkspaceRoute::preflight_mount_transition(profile,root,state,config,password)?
+        }else{RegisteredWorkspaceRoute::preflight(profile,root,state,config,password,cloud,a.enroll_processor_family)?};
+        Ok(Some(route))
+    }else{
+        ensure!(!a.enroll_processor_family,"standalone repository administration cannot enroll a workspace");
+        if matches!(command,ResticCommand::Init){
+            ensure!(a.processor_family.as_deref()==Some("restic"),"explicit --processor-family restic required for repository initialization");
+        }
+        Ok(None)
+    }
+}
+fn restic_native_password()->Result<zeroize::Zeroizing<String>>{
+    let password=zeroize::Zeroizing::new(std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?);
+    ensure!(!password.is_empty(),"native Restic repository password must not be empty");
+    Ok(password)
+}
+
 fn run()->Result<()>{
     #[cfg(windows)] cloudsync::own_created_objects()?;
     cloudsync::remote_store::initialize_tls();
     let a=Args::parse();
+    // The first registered-family runtime layer is Restic. Other adapters
+    // gain the same explicit flags only with their actual owned entrypoints.
+    let (restic_config,native_restic_secret,restic_workspace_route)=if let Command::Restic{storage,command}=&a.command{
+        #[cfg(windows)]
+        let transition_allowed=matches!(command,ResticCommand::Mount{..});
+        #[cfg(not(windows))]
+        let transition_allowed=false;
+        ensure!(!a.transition_cloud_mode||transition_allowed,"Restic mode transition requires exact existing mount");
+        if let Some(f)=a.processor_family.as_deref(){ensure!(f=="restic","Restic processor family cannot change");}
+        if matches!(command,ResticCommand::Init){ensure!(a.processor_family.as_deref()==Some("restic"),"explicit --processor-family restic required for repository initialization");}
+        let config=cloudsync::remote_store::Config::read(storage)?;
+        config.require_processor_family(ProcessorFamily::Restic)?;
+        let password=restic_native_password()?;
+        let route=preflight_restic_workspace(&a,&config,&password)?;
+        (Some(config),Some(password),route)
+    }else{
+        ensure!(a.processor_family.is_none()&&!a.enroll_processor_family&&!a.transition_cloud_mode,
+            "this runtime has not yet adopted explicit registered processor-family arguments");
+        (None,None,None)
+    };
     if let Some(raw) = &a.extension_map {
         ensure!(matches!(&a.command,Command::Wps{seed_only_ephemeral:false,..}
             |Command::GoogleDrive{..}|Command::OneDrive{..}),
@@ -1476,7 +1543,7 @@ fn run()->Result<()>{
     let _desktop_lease=if let Some(profile)=&a.desktop_profile{
         let primary=matches!(&a.command,Command::Client{..}|Command::Direct{..}|Command::OneDrive{..}|Command::GoogleDrive{..}|Command::Wps{seed_only_ephemeral:false,..}
             |Command::Detach{..}|Command::WpsDetach{..}
-            |Command::Restic{command:ResticCommand::Mount{..}|ResticCommand::DetachWorkspace{..},..});
+            |Command::Restic{command:ResticCommand::Mount{..}|ResticCommand::DetachWorkspace{..}|ResticCommand::Backup{..}|ResticCommand::Watch{..}|ResticCommand::BindBackupProfile{..},..});
         let auxiliary=matches!(&a.command,Command::Mount(_)|Command::Server{shared_workspace:true,..});
         if primary{Some(cloudsync::workspaces::Registry::user()?.admit_desktop_profile(profile)?)}
         else if auxiliary{Some(cloudsync::workspaces::Registry::user()?.admit_desktop_auxiliary(profile)?)}
@@ -1695,10 +1762,11 @@ fn run()->Result<()>{
             println!("RECOVERY HISTORY {epoch}");Ok(())
         },
         Command::Server{root,state,listen,unix_socket,pipe,socket_mode,interval,shared_workspace,history_days,history_bytes,staging_days,staging_bytes,workspace_bytes}=>{ensure!(interval>0,"invalid interval");let tcp=if listen.is_none()&&unix_socket.is_none()&&pipe.is_none(){Some("127.0.0.1:8080".into())}else{listen};let options=ListenOptions{tcp,unix:unix_socket,unix_mode:socket_mode,pipe};options.validate()?;let policy=cloudsync::storage::Policy{history_days,history_bytes,staging_days,staging_bytes,workspace_bytes};let s=Server::open_with_policy_mode(&root,&state,a.token.ok_or_else(||anyhow::anyhow!("CLOUDSYNC_TOKEN is required"))?,policy,shared_workspace)?.with_document_indexer_from_env()?.with_wps_cloud_media_from_env()?;cloudsync_transfer_io::wait_on(cloudsync_transfer_io::runtime()?,s.run(options,Duration::from_secs(interval)))},
-        Command::Restic{storage,command}=>{
+        Command::Restic{command,..}=>{
             use cloudsync::restic as r;
-            let config=cloudsync::remote_store::Config::read(&storage)?;
-            let password=std::env::var("RESTIC_PASSWORD").map_err(|_|anyhow::anyhow!("RESTIC_PASSWORD is required"))?;
+            let config=restic_config.ok_or_else(||anyhow::anyhow!("native Restic configuration admission absent"))?;
+            config.require_processor_family(ProcessorFamily::Restic)?;
+            let password=native_restic_secret.as_ref().ok_or_else(||anyhow::anyhow!("native Restic password admission absent"))?.as_str();
             match command{
                 ResticCommand::Init=>r::init(&config,&password),
                 ResticCommand::Unlock{all_clients_stopped}=>r::unlock(&config,all_clients_stopped),
@@ -1709,22 +1777,26 @@ fn run()->Result<()>{
                 ResticCommand::Check{read_data}=>r::check(&config,&password,read_data),
                 ResticCommand::Maintain{hourly,daily,weekly,monthly,last,apply,exclusive}=>{println!("{}",serde_json::to_string(&r::maintain(&config,&password,r::Retention{hourly,daily,weekly,monthly,last},apply,exclusive)?)?);Ok(())},
                 ResticCommand::BackupProfileInspect=>{println!("{}",serde_json::to_string(&r::backup_profile_inspect(&config,&password)?)?);Ok(())},
-                ResticCommand::BindBackupProfile{root,state,expected_repository,revalidate}=>{println!("{}",serde_json::to_string(&r::bind_backup_profile(&root,&state,&config,&password,&expected_repository,revalidate)?)?);Ok(())},
-                ResticCommand::Backup{root,state,label}=>{println!("{}",serde_json::to_string(&r::backup(&root,&state,&config,&password,&label)?)?);Ok(())}
+                ResticCommand::BindBackupProfile{expected_repository,revalidate,..}=>{println!("{}",serde_json::to_string(&r::bind_registered_backup_profile(restic_workspace_route.ok_or_else(||anyhow::anyhow!("Restic workspace route unavailable"))?,&config,&password,&expected_repository,revalidate)?)?);Ok(())},
+                ResticCommand::Backup{label,..}=>{println!("{}",serde_json::to_string(&r::backup_registered(restic_workspace_route.ok_or_else(||anyhow::anyhow!("Restic workspace route unavailable"))?,&config,&password,&label)?)?);Ok(())}
                 #[cfg(windows)]
                 ResticCommand::Mount{root,state,label,snapshot,snapshot_path,remote_check_seconds,quiet_seconds,max_delay_seconds,min_interval_seconds,pause_hydration}=>{
-                    register(&root,&state,"restic",true)?;
-                    let mut workspace=cloudsync::restic_workspace::Mounted::open_with_pause_hydration(&root,&state,&config,&password,&label,pause_hydration)?;
+
+                    let route=restic_workspace_route.ok_or_else(||anyhow::anyhow!("Restic workspace route unavailable"))?;
+                    let mut workspace=if a.transition_cloud_mode{
+                        cloudsync::restic_workspace::Mounted::open_registered_mount_transition(route,&config,&password,&label,pause_hydration)?
+                    }else{cloudsync::restic_workspace::Mounted::open_registered(route,&config,&password,&label,pause_hydration)?};
                     workspace.attach(snapshot.as_deref(),&snapshot_path)?;
+                    workspace.complete_cloud_mode_transition()?;
                     workspace.run(cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)},Duration::from_secs(remote_check_seconds))?;
-                    if !cloudsync::cloud::owned_root(&root)?{detached()?;}Ok(())
+                    Ok(())
                 }
                 #[cfg(windows)]
-                ResticCommand::DetachWorkspace{root,state,label}=>{
-                    let mut workspace=cloudsync::restic_workspace::Mounted::open(&root,&state,&config,&password,&label)?;
-                    workspace.detach()?;detached()
+                ResticCommand::DetachWorkspace{label,..}=>{
+                    let mut workspace=cloudsync::restic_workspace::Mounted::open_registered(restic_workspace_route.ok_or_else(||anyhow::anyhow!("Restic workspace route unavailable"))?,&config,&password,&label,cloudsync::pause_hydration::Policy::Allow)?;
+                    workspace.detach()
                 }
-                ResticCommand::Watch{root,state,label,quiet_seconds,max_delay_seconds,min_interval_seconds}=>r::watch(&root,&state,&config,&password,&label,
+                ResticCommand::Watch{label,quiet_seconds,max_delay_seconds,min_interval_seconds,..}=>r::watch_registered(restic_workspace_route.ok_or_else(||anyhow::anyhow!("Restic workspace route unavailable"))?,&config,&password,&label,
                     cloudsync::snapshot_policy::Policy{quiet:Duration::from_secs(quiet_seconds),max_delay:Duration::from_secs(max_delay_seconds),min_interval:Duration::from_secs(min_interval_seconds)}),
             }
         }
@@ -2613,4 +2685,16 @@ fn direct_s3_catalog_enrollment_cli_requires_explicit_execute_or_inspect(){
         let mut a=base.to_vec();a.extend(["--execute","--inspect"]);
         assert!(Args::try_parse_from(a).is_err());
     }).expect("start Direct S3 enrollment CLI parser fixture").join().expect("Direct S3 enrollment CLI parser fixture panicked");
+}
+
+
+#[cfg(test)]
+#[test]
+fn restic_family_init_requires_explicit_selection_and_rejects_workspace_enroll()->Result<()>{
+    let args=Args::try_parse_from(["cloudsync","restic","--storage","missing.json","init"])?;
+    let cfg:cloudsync::remote_store::Config=serde_json::from_value(serde_json::json!({"backend":"local","processor_family":"restic","options":{"root":"synthetic-repo"}}))?;
+    assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());
+    let args=Args::try_parse_from(["cloudsync","--processor-family","restic","--enroll-processor-family","restic","--storage","missing.json","init"])?;
+    assert!(preflight_restic_workspace(&args,&cfg,"synthetic-native-password").is_err());
+    Ok(())
 }
