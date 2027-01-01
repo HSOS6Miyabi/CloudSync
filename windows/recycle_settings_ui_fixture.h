@@ -69,6 +69,23 @@ winrt::fire_and_forget smoke_recycle_settings_only(){
                         auto ask=M::seed_request(absent);require(ask.GetNamedString(L"action")==L"initialize-owner-policy"&&!ask.HasKey(L"management_policy_change"));
                         require(!M::seed_applied(seed)&&M::seed_applied(J::Parse(LR"({"expected_control_generation":1,"expected_revision":1,"expected_split_revision":0})")));
                         seed.Insert(L"initial_policy_seed_supported",owner_qualification_ui::V::CreateBooleanValue(false));require(!M::seed_supported(seed,absent));
+                        auto inactive=J::Parse(LR"({"management_policy_inactive_retention_supported":true,"expected_control_generation":1,"expected_revision":2,"expected_split_revision":3})");
+                        require(M::inactive_retention_supported(inactive,binding)&&!M::inactive_retention_supported(inactive,absent));
+                        M::Change preference;preference.kind=Q::History;preference.inactivePreference=true;preference.maxVersions=7;
+                        auto pref=M::request(binding,preference,{},200);auto preferenceJson=pref.GetNamedObject(L"management_policy_change");
+                        require(preferenceJson.GetNamedString(L"kind")==L"configure_inactive_history_retention"&&!preferenceJson.HasKey(L"enabled")&&!pref.HasKey(L"management_probe_proof"));
+                        auto terminal=J::Parse(LR"({"changes_policy":true,"deletes_payload":false,"processor_enabled":false,"native_provider_retention_changed":false,"history_max_versions":7,"recycle_retention":{},"expected_control_generation":2,"expected_revision":2,"expected_split_revision":3})");
+                        require(M::inactive_retention_applied(terminal,binding,preference));
+                        terminal.Insert(L"processor_enabled",owner_qualification_ui::V::CreateBooleanValue(true));require(!M::inactive_retention_applied(terminal,binding,preference));
+                        preference.kind=Q::Recycle;preference.maxVersions.reset();preference.retentionDays=9;
+                        pref=M::request(binding,preference,{},200);preferenceJson=pref.GetNamedObject(L"management_policy_change");
+                        require(preferenceJson.GetNamedString(L"kind")==L"configure_inactive_recycle_retention"&&!preferenceJson.HasKey(L"enabled")&&!preferenceJson.HasKey(L"strategy"));
+                        // Actual UI controls: only preference inputs become editable
+                        // with synthetic positive readiness; no activation/route/GC.
+                        v.retentionBinding=binding;recycle_page_update_access();
+                        require(v.saveRetention.IsEnabled()&&v.days.IsEnabled()&&v.maxBytes.IsEnabled());
+                        require(!v.enabled.IsEnabled()&&!v.strategy.IsEnabled()&&!v.deleteDelay.IsEnabled()&&!v.purge.IsEnabled()&&!v.save.IsEnabled());
+                        v.retentionBinding={};recycle_page_update_access();require(!v.saveRetention.IsEnabled()&&!v.days.IsEnabled());
                     }
                 }
                 // Synthetic scoped state mocked only at the presentation

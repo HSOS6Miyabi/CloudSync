@@ -4,11 +4,12 @@ struct RecyclePageControls{
     ToggleSwitch enabled{nullptr};ComboBox strategy{nullptr},originPicker{nullptr};
     TextBox days{nullptr},maxBytes{nullptr},deleteDelay{nullptr},historyWindow{nullptr},alternateName{nullptr};
     TextBlock status{nullptr},operationEvidence{nullptr},originEvidence{nullptr},inventory{nullptr},restoreHint{nullptr},historyWindowHint{nullptr};
-    ListView rows{nullptr};Button seedPolicy{nullptr},qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
+    ListView rows{nullptr};Button saveRetention{nullptr},seedPolicy{nullptr},qualify{nullptr},save{nullptr},refresh{nullptr},preview{nullptr},restore{nullptr},erase{nullptr},purge{nullptr};
     recycle_settings_ui::Snapshot snapshot;
     bool busy=false,loading=false,qualificationSupported=false,qualificationUnknown=false;
-    recycle_settings_ui::Binding qualificationBinding,seedBinding;
+    recycle_settings_ui::Binding qualificationBinding,seedBinding,retentionBinding;
     std::optional<owner_qualification_ui::Receipt> qualificationReceipt;
+    std::function<void()> saveRetentionPreference;
     std::function<void()> observe,savePolicy,previewSelected,restoreSelected,previewErase,previewPurge;
 } recyclePage;
 uint64_t recyclePageEpoch=0;
@@ -32,7 +33,10 @@ void recycle_page_update_access(){
             item.IsEnabled(displayOnly||strategy_selectable(p.snapshot,static_cast<Strategy>(i)));
         }
     }
-    for(auto b:{p.days,p.maxBytes,p.deleteDelay})b.IsEnabled(a.policy&&bool(p.savePolicy));
+    const bool preference=!p.busy&&owner_qualification_ui::valid_scope(p.retentionBinding)&&bool(p.saveRetentionPreference);
+    for(auto b:{p.days,p.maxBytes})b.IsEnabled((a.policy&&bool(p.savePolicy))||preference);
+    p.deleteDelay.IsEnabled(a.policy&&bool(p.savePolicy));
+    if(p.saveRetention)p.saveRetention.IsEnabled(preference);
     p.historyWindow.IsEnabled(a.historyWindow&&bool(p.savePolicy));
     p.save.IsEnabled((a.policy||a.toggleOn||a.toggleOff)&&bool(p.savePolicy));
     p.refresh.IsEnabled(!p.busy&&bool(p.observe));
@@ -208,7 +212,7 @@ winrt::fire_and_forget recycle_page_observe(){
     const auto generation=++recyclePageEpoch;
     const auto boundRoot=activeRoot.wstring(),boundState=activeState.wstring(),boundStorage=activeProcessorConfig;
     recyclePage.busy=true;recycle_page_update_access();
-    Snapshot decoded;Binding qualifiedBinding,seedBinding;bool qualifiedSupported=false;
+    Snapshot decoded;Binding qualifiedBinding,seedBinding,retentionBinding;bool qualifiedSupported=false;
     co_await winrt::resume_background();
     try{
         auto request=[&](wchar_t const* action){
@@ -300,14 +304,16 @@ winrt::fire_and_forget recycle_page_observe(){
         if(qualifiedSupported)qualifiedBinding={boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
         Binding observed{boundRoot,boundState,boundStorage,{*cg,*rev,*split},true};
         if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
+        if(owner_management_policy_ui::inactive_retention_supported(result,observed))retentionBinding=observed;
     }catch(...){decoded={};}
     co_await uiThread;
     if(quitting||rebuilding||generation!=recyclePageEpoch||!recyclePage.enabled)co_return;
     recyclePage.busy=false;
     if(!child||activeRoot.wstring()!=boundRoot||activeState.wstring()!=boundState||activeProcessorConfig!=boundStorage){
+        recyclePage.retentionBinding={};recyclePage.seedBinding={};recyclePage.qualificationBinding={};recyclePage.qualificationSupported=false;recyclePage.qualificationReceipt.reset();
         recycle_page_load({});co_return;
     }
-    recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;recyclePage.seedBinding=seedBinding;
+    recyclePage.qualificationSupported=qualifiedSupported;recyclePage.qualificationBinding=qualifiedBinding;recyclePage.seedBinding=seedBinding;recyclePage.retentionBinding=retentionBinding;
     if(recyclePage.qualificationReceipt&&!recyclePage.qualificationReceipt->matches(qualifiedBinding,recyclePage.qualificationReceipt->purpose,GetTickCount64()))recyclePage.qualificationReceipt.reset();
     // A fresh successful owner observation is required after an unknown
     // outcome. It grants neither automatic retry nor policy mutation.
@@ -329,7 +335,7 @@ winrt::fire_and_forget recycle_page_qualify(){
     if(!current()||!valid_scope(scope))co_return;
     Purpose purpose{Kind::Recycle,0,p.snapshot.policy.retentionDays,p.snapshot.policy.retentionMaxBytes};
     if(!valid(purpose))co_return;
-    p.busy=true;recycle_page_update_access();
+    p.retentionBinding={};p.busy=true;recycle_page_update_access();
     int32_t result=Held;auto receipt=std::make_shared<Receipt>();
     try{result=co_await verify(scope,purpose,settings.Content().try_as<FrameworkElement>(),current,receipt);}catch(...){result=owner_qualification_ui::Result::Unknown;}
     if(!current()){
@@ -360,6 +366,28 @@ winrt::fire_and_forget recycle_seed_owner_policy(){
         (ui::chinese()?L"初始化结果未确认；请重新观察，不自动重试。":L"Initialization unconfirmed; re-observe, no automatic retry.")));}
     recycle_page_update_access();
 }
+winrt::fire_and_forget recycle_save_inactive_retention(){
+    using namespace owner_management_policy_ui;
+    auto lifetime=get_strong();auto& p=recyclePage;const auto scope=p.retentionBinding;const auto epoch=recyclePageEpoch;
+    auto current=[this,scope,epoch]{return !quitting&&!rebuilding&&epoch==recyclePageEpoch&&child&&activeRoot.wstring()==scope.root&&
+        activeState.wstring()==scope.state&&activeProcessorConfig==scope.storage&&recyclePage.retentionBinding==scope;};
+    if(p.busy||!valid_scope(scope)||!current())co_return;
+    Change change;change.kind=Kind::Recycle;change.inactivePreference=true;
+    auto days=std::wstring(p.days.Text()),bytes=std::wstring(p.maxBytes.Text());
+    if(!days.empty()){auto value=recycle_settings_ui::positive_decimal(days,UINT32_MAX);if(!value){p.status.Text(hstring(ui::chinese()?L"保留天数须为正整数或留空。":L"Retention days must be positive or blank."));co_return;}change.retentionDays=static_cast<uint32_t>(*value);}
+    if(!bytes.empty()){auto value=recycle_settings_ui::positive_decimal(bytes,maxExact);if(!value){p.status.Text(hstring(ui::chinese()?L"最大字节须为可精确表示的正整数或留空。":L"Maximum bytes must be an exactly representable positive integer or blank."));co_return;}change.retentionBytes=*value;}
+    if(change.retentionDays==p.snapshot.policy.retentionDays&&change.retentionBytes==p.snapshot.policy.retentionMaxBytes)co_return;
+    p.busy=true;recycle_page_update_access();int32_t result=Result::Held;
+    try{result=co_await save_inactive_retention(scope,change,settings.Content().try_as<FrameworkElement>(),current);}catch(...){result=Result::Unknown;}
+    if(!current()){if(epoch==recyclePageEpoch){recyclePage.busy=false;recyclePage.retentionBinding={};recycle_page_load({});}co_return;}
+    p.busy=false;
+    if(result==Result::Qualified){p.snapshot.policy.retentionDays=change.retentionDays;p.snapshot.policy.retentionMaxBytes=change.retentionBytes;p.qualificationReceipt.reset();}
+    if(result==Result::Qualified||result==Result::Unknown||result==Result::Stale){p.retentionBinding={};p.qualificationSupported=false;p.qualificationBinding={};p.qualificationReceipt.reset();}
+    recycle_page_update_access();
+    if(result==Result::Qualified)p.status.Text(hstring(ui::chinese()?L"已保存 CloudSync 自有回收站保留偏好；启用状态及供应商原生策略未更改。进一步修改前请重新观察。":L"CloudSync-owned recycle retention preference saved. Activation and native provider policy unchanged. Re-observe before further edits."));
+    else if(result==Result::Unknown||result==Result::Stale)p.status.Text(hstring(ui::chinese()?L"保存结果未确认；请重新观察，不自动重试。":L"Save result unconfirmed; re-observe, no automatic retry."));
+    else if(result==Result::Held)p.status.Text(hstring(ui::chinese()?L"Owner 暂不允许保留偏好预览；策略未修改。":L"Owner held retention preview; policy not modified."));
+}
 StackPanel build_recycle_settings_page(){
     ++recyclePageEpoch;recyclePage=RecyclePageControls{};
     auto label=[](wchar_t const* en,wchar_t const* zh){return hstring(ui::chinese()?zh:en);};
@@ -384,6 +412,8 @@ StackPanel build_recycle_settings_page(){
     Automation::AutomationProperties::SetAutomationId(recyclePage.strategy,L"RecycleStrategy");options.Children().Append(recyclePage.strategy);
     field(recyclePage.days,L"RecycleRetentionDays",L"Retention days (optional)",L"保留天数（可选）",ui::chinese()?L"留空：不自动清理":L"Blank: no automatic cleanup");
     field(recyclePage.maxBytes,L"RecycleRetentionMaxBytes",L"Maximum stored bytes (optional)",L"最大存储字节数（可选）",ui::chinese()?L"留空：不自动清理":L"Blank: no automatic cleanup");
+    recyclePage.saveRetention=button(label(L"Save inactive CloudSync-owned retention preference",L"保存未启用自有回收站的保留偏好"));
+    Automation::AutomationProperties::SetAutomationId(recyclePage.saveRetention,L"RecycleSaveInactiveRetention");options.Children().Append(recyclePage.saveRetention);
     field(recyclePage.deleteDelay,L"RecycleDeleteDelaySeconds",L"Remote deletion delay (seconds)",L"远端删除滞后（秒）",L"4");
     field(recyclePage.historyWindow,L"HistoryRecentDeleteSeconds",L"Recent same-path history window (seconds)",L"近期同路径历史窗口（秒）",L"3600");
     recyclePage.historyWindowHint=raw_text(L"",12);recyclePage.historyWindowHint.TextWrapping(TextWrapping::Wrap);
@@ -428,6 +458,8 @@ StackPanel build_recycle_settings_page(){
     // initial layout is intentionally HOLD, not a fake empty/provider result.
     auto weak=get_weak();
     recyclePage.rows.SelectionChanged([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_update_access();});
+    recyclePage.saveRetentionPreference=[weak]{if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_save_inactive_retention();};
+    recyclePage.saveRetention.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding&&!self->recyclePage.busy&&self->recyclePage.saveRetentionPreference)self->recyclePage.saveRetentionPreference();});
     recyclePage.seedPolicy.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_seed_owner_policy();});
     recyclePage.qualify.Click([weak](auto&&,auto&&){if(auto self=weak.get();self&&!self->quitting&&!self->rebuilding)self->recycle_page_qualify();});
     recyclePage.save.Click([weak](auto&&,auto&&){

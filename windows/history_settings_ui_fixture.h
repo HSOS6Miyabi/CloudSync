@@ -70,6 +70,15 @@ winrt::fire_and_forget smoke_history_settings_only(){
                 panel->load_recent(7200,L"unqualified");require(panel->recentWindow.Text()==L"7200"&&!panel->recentWindow.IsEnabled());++cases;
                 stage=5;predicate=0;
                 using namespace owner_qualification_ui;
+                unsigned retentionRequests=0;
+                panel->requestRetention=[&]{++retentionRequests;};panel->retentionAvailable=true;panel->refresh();
+                require(panel->maximum.IsEnabled()&&panel->saveRetention.IsEnabled()&&!panel->enable.IsEnabled()&&!panel->manage.IsEnabled());
+                panel->maximum.Text(L"7");
+                panel->saveRetention.StartBringIntoView();host.UpdateLayout();invoke(panel->saveRetention);
+                for(int i=0;i<50&&retentionRequests==0;++i){co_await winrt::resume_after(std::chrono::milliseconds(20));co_await uiThread;}
+                require(retentionRequests==1&&!panel->committed.maxVersions&&!panel->committed.enabled);
+                panel->retentionAvailable=false;panel->requestRetention={};panel->load(off,native,false);
+                require(!panel->saveRetention.IsEnabled()&&!panel->maximum.IsEnabled());
                 panel->requestQualification=[&]{++probeRequests;};
                 auto absent=J::Parse(LR"({})"),positive=J::Parse(LR"({"qualification_preview_supported":true,"qualification_purposes":["history_move_and_archive"]})");
                 panel->qualificationAvailable=supports(absent,Kind::History);panel->refresh();

@@ -9,8 +9,14 @@ struct Change{
     Kind kind=Kind::History;bool enabled=false;std::optional<uint32_t> maxVersions;
     recycle_settings_ui::Strategy strategy=recycle_settings_ui::Strategy::ProviderDefault;
     std::optional<uint32_t> retentionDays;std::optional<uint64_t> retentionBytes;
+    bool inactivePreference=false;
 };
+inline wchar_t const* change_wire(Change const& c){
+    if(c.inactivePreference)return c.kind==Kind::History?L"configure_inactive_history_retention":L"configure_inactive_recycle_retention";
+    return c.kind==Kind::History?L"history":L"recycle";
+}
 inline bool valid_change(Change const& c){
+    if(c.inactivePreference&&(c.enabled||c.strategy!=recycle_settings_ui::Strategy::ProviderDefault))return false;
     if(c.kind==Kind::History)return (!c.maxVersions||*c.maxVersions>0)&&(!c.enabled||c.maxVersions.has_value())&&
         c.strategy==recycle_settings_ui::Strategy::ProviderDefault&&!c.retentionDays&&!c.retentionBytes;
     return !c.maxVersions&&(!c.retentionDays||*c.retentionDays>0)&&(!c.retentionBytes||(*c.retentionBytes>0&&*c.retentionBytes<=maxExact));
@@ -32,9 +38,11 @@ inline bool same_nullable(J const& object,wchar_t const* key,std::optional<uint6
 }
 inline bool same_change(J const& envelope,Change const& c){
     auto j=envelope.GetNamedObject(L"change");
-    if(j.GetNamedString(L"kind")!=(c.kind==Kind::History?L"history":L"recycle")||j.GetNamedBoolean(L"enabled")!=c.enabled)return false;
+    if(j.GetNamedString(L"kind")!=change_wire(c))return false;
+    if(c.inactivePreference){if(j.HasKey(L"enabled")||j.HasKey(L"strategy"))return false;}
+    else if(j.GetNamedBoolean(L"enabled")!=c.enabled)return false;
     if(c.kind==Kind::History)return same_nullable(j,L"max_versions",c.maxVersions?std::optional<uint64_t>(*c.maxVersions):std::nullopt);
-    if(j.GetNamedString(L"strategy")!=recycle_settings_ui::strategy_wire(c.strategy))return false;
+    if(!c.inactivePreference&&j.GetNamedString(L"strategy")!=recycle_settings_ui::strategy_wire(c.strategy))return false;
     auto retention=j.GetNamedObject(L"retention");
     return same_nullable(retention,L"days",c.retentionDays?std::optional<uint64_t>(*c.retentionDays):std::nullopt)&&same_nullable(retention,L"max_bytes",c.retentionBytes);
 }
@@ -47,7 +55,7 @@ inline std::optional<Preview> parse_preview(J const& reply,Binding const& scope,
         if(proof){if(reply.GetNamedString(L"probe_proof")!=proof->proof)return {};}
         else if(!reply.HasKey(L"probe_proof")||reply.GetNamedValue(L"probe_proof").ValueType()!=T::Null)return {};
         Preview p{std::wstring(reply.GetNamedString(L"preview_token")),reply.GetNamedBoolean(L"native_warning_required")};
-        if(!recycle_settings_ui::token_valid(p.token))return {};
+        if(!recycle_settings_ui::token_valid(p.token)||(change.inactivePreference&&p.nativeWarning))return {};
         return p;
     }catch(...){return {};}
 }
@@ -71,15 +79,17 @@ inline winrt::Windows::Foundation::IAsyncOperation<int32_t> confirm_preview(
             description+=ui::chinese()?L" 每文件最大旧版本数：":L" Maximum old versions per file: ";
             description+=change.maxVersions?std::to_wstring(*change.maxVersions):(ui::chinese()?L"未指定":L"not specified");
         }else{
+            if(!change.inactivePreference){
             description+=ui::chinese()?L" 回收策略：":L" Recycle strategy: ";
             description+=change.strategy==recycle_settings_ui::Strategy::MoveToOwnedTrash?(ui::chinese()?L"CloudSync 自有":L"CloudSync-owned"):
-                change.strategy==recycle_settings_ui::Strategy::NativeProvider?(ui::chinese()?L"供应商原生":L"Provider native"):(ui::chinese()?L"供应商默认":L"Provider default");
+                change.strategy==recycle_settings_ui::Strategy::NativeProvider?(ui::chinese()?L"供应商原生":L"Provider native"):(ui::chinese()?L"供应商默认":L"Provider default");}
             description+=ui::chinese()?L"；保留天数：":L"; retention days: ";
             description+=change.retentionDays?std::to_wstring(*change.retentionDays):(ui::chinese()?L"无自动限制":L"no automatic limit");
             description+=ui::chinese()?L"；最大字节：":L"; maximum bytes: ";
             description+=change.retentionBytes?std::to_wstring(*change.retentionBytes):(ui::chinese()?L"无自动限制":L"no automatic limit");
         }
-        description+=change.enabled?(ui::chinese()?L" 请求开启。":L" Request enable."):(ui::chinese()?L" 请求关闭。":L" Request disable.");
+        if(change.inactivePreference)description+=ui::chinese()?L" 仅保存未启用功能的保留偏好，不改变启用状态或原生供应商保留策略。":L" Save inactive retention preference only; no activation or provider-native retention changes.";
+        else description+=change.enabled?(ui::chinese()?L" 请求开启。":L" Request enable."):(ui::chinese()?L" 请求关闭。":L" Request disable.");
         description+=ui::chinese()?L" 此预览不删除任何数据，已有归档保留。工作区：\n":L" This preview does not delete payloads. Existing archives are retained. Workspace:\n";
         description+=scope.root;
         if(co_await ask(ui::chinese()?L"确认策略变更":L"Confirm policy change",description)!=ContentDialogResult::Primary||!live())co_return 0;
@@ -99,10 +109,10 @@ inline J request(Binding const& scope,Change const& change,std::optional<Receipt
     j.Insert(L"expected_control_generation",V::CreateNumberValue(static_cast<double>(scope.revision.control)));
     j.Insert(L"expected_revision",V::CreateNumberValue(static_cast<double>(scope.revision.policy)));
     j.Insert(L"expected_split_revision",V::CreateNumberValue(static_cast<double>(scope.revision.split)));
-    c.Insert(L"kind",V::CreateStringValue(change.kind==Kind::History?L"history":L"recycle"));c.Insert(L"enabled",V::CreateBooleanValue(change.enabled));
+    c.Insert(L"kind",V::CreateStringValue(change_wire(change)));if(!change.inactivePreference)c.Insert(L"enabled",V::CreateBooleanValue(change.enabled));
     if(change.kind==Kind::History)c.Insert(L"max_versions",change.maxVersions?V::CreateNumberValue(*change.maxVersions):V::CreateNullValue());
     else{
-        c.Insert(L"strategy",V::CreateStringValue(hstring(recycle_settings_ui::strategy_wire(change.strategy))));
+        if(!change.inactivePreference)c.Insert(L"strategy",V::CreateStringValue(hstring(recycle_settings_ui::strategy_wire(change.strategy))));
         if(change.retentionDays)retention.Insert(L"days",V::CreateNumberValue(*change.retentionDays));
         if(change.retentionBytes)retention.Insert(L"max_bytes",V::CreateNumberValue(static_cast<double>(*change.retentionBytes)));
         c.Insert(L"retention",retention);
@@ -110,6 +120,49 @@ inline J request(Binding const& scope,Change const& change,std::optional<Receipt
     j.Insert(L"management_policy_change",c);if(proof)put(L"management_probe_proof",proof->proof);
     if(preview){put(L"management_preview_token",preview->token);j.Insert(L"confirm_management_policy_change",V::CreateBooleanValue(true));j.Insert(L"confirm_management_native_warning",V::CreateBooleanValue(nativeConfirmed));}
     return j;
+}
+// Explicit per-operation admission from the live owner only. This never
+// implies a capability to start history/recycle, delete or alter native trash.
+inline bool inactive_retention_supported(J const& observation,Binding const& scope){
+    try{return valid_scope(scope)&&same_revision(observation,scope)&&observation.GetNamedBoolean(L"management_policy_inactive_retention_supported",false);}
+    catch(...){return false;}
+}
+inline bool inactive_retention_applied(J const& reply,Binding const& scope,Change const& change){
+    try{
+        if(!change.inactivePreference||!valid_scope(scope)||scope.revision.control>=maxExact||
+           !reply.GetNamedBoolean(L"changes_policy")||reply.GetNamedBoolean(L"deletes_payload")||
+           reply.GetNamedBoolean(L"processor_enabled")||reply.GetNamedBoolean(L"native_provider_retention_changed")||
+           integer(reply,L"expected_control_generation")!=scope.revision.control+1||
+           integer(reply,L"expected_revision")!=scope.revision.policy||integer(reply,L"expected_split_revision")!=scope.revision.split)return false;
+        if(change.kind==Kind::History)return same_nullable(reply,L"history_max_versions",change.maxVersions?std::optional<uint64_t>(*change.maxVersions):std::nullopt);
+        auto retention=reply.GetNamedObject(L"recycle_retention");
+        return same_nullable(retention,L"days",change.retentionDays?std::optional<uint64_t>(*change.retentionDays):std::nullopt)&&same_nullable(retention,L"max_bytes",change.retentionBytes);
+    }catch(...){return false;}
+}
+inline winrt::Windows::Foundation::IAsyncOperation<int32_t> save_inactive_retention(
+    Binding scope,Change change,FrameworkElement owner,std::function<bool()> current){
+    if(!valid_scope(scope)||!valid_change(change)||!change.inactivePreference||!owner||!current||!current())co_return Result::Held;
+    winrt::apartment_context uiThread;
+    auto invoke=[](J const& q){std::string response;std::wstring error;
+        if(!desktop_ipc::processor_policy_json(to_string(q.Stringify()),response,error,60000)||response.empty())throw std::runtime_error("inactive preference unavailable");
+        return J::Parse(to_hstring(response));};
+    auto started=GetTickCount64();std::optional<Preview> preview;
+    co_await winrt::resume_background();
+    try{auto reply=invoke(request(scope,change,{},started));preview=parse_preview(reply,scope,change,{},GetTickCount64());}catch(...){}
+    co_await uiThread;
+    if(!current())co_return Result::Stale;
+    if(!preview||GetTickCount64()-started>=120000)co_return Result::Held;
+    int32_t consent=0;
+    try{consent=co_await confirm_preview(scope,change,*preview,owner,current,started);}catch(...){}
+    if(!current())co_return Result::Stale;
+    if(consent!=1)co_return Result::Cancelled;
+    if(GetTickCount64()-started>=120000)co_return Result::Held;
+    bool applied=false;
+    co_await winrt::resume_background();
+    try{auto reply=invoke(request(scope,change,{},GetTickCount64(),preview,true,false));applied=inactive_retention_applied(reply,scope,change);}catch(...){}
+    co_await uiThread;
+    if(!current())co_return Result::Stale;
+    co_return applied?Result::Qualified:Result::Unknown;
 }
 inline bool seed_scope(Binding const& b){
     return b.observed&&!b.root.empty()&&!b.state.empty()&&!b.storage.empty()&&b.revision==recycle_settings_ui::Revision{};

@@ -5,10 +5,10 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     using State=processor_history_ui::State;
     using Capability=processor_history_ui::Capability;
     StackPanel root{nullptr};ToggleSwitch enable{nullptr};ComboBox strategy{nullptr};
-    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr};
+    TextBox maximum{nullptr};TextBlock capabilities{nullptr};Button manage{nullptr},observe{nullptr},qualify{nullptr},seedPolicy{nullptr},saveRetention{nullptr};TextBox recentWindow{nullptr},qualificationMaximum{nullptr};TextBlock recentHint{nullptr},inventoryStatus{nullptr};
     State committed{};Capability facts{};bool ownerQualified=false,busy=false,loading=false;
-    std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed;
-    bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false;
+    std::function<void()> requestPurgePreview,requestObserve,requestQualification,requestSeed,requestRetention;
+    bool observationAvailable=false,qualificationAvailable=false,seedAvailable=false,retentionAvailable=false;
     static std::shared_ptr<HistoryProcessorPanel> create(){
         auto self=std::make_shared<HistoryProcessorPanel>();
         self->root=make_toggle_tile(self->enable,tr_text(L"Version history",L"历史版本"),
@@ -28,6 +28,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         self->maximum=TextBox();self->maximum.Header(box_value(hstring(tr_text(L"Maximum old versions per file",L"每个文件最多保留旧版本数"))));
         self->maximum.PlaceholderText(hstring(tr_text(L"10 when first enabled",L"首次开启时默认 10")));
         Automation::AutomationProperties::SetAutomationId(self->maximum,L"HistoryMaximumVersions");self->root.Children().Append(self->maximum);
+        self->saveRetention=button(hstring(tr_text(L"Save inactive retention preference",L"保存未启用历史的保留偏好")));Automation::AutomationProperties::SetAutomationId(self->saveRetention,L"HistorySaveInactiveRetention");self->root.Children().Append(self->saveRetention);
         self->capabilities=raw_text(L"",12);self->capabilities.TextWrapping(TextWrapping::Wrap);
         Automation::AutomationProperties::SetAutomationId(self->capabilities,L"HistoryCapabilityStatus");self->root.Children().Append(self->capabilities);
         self->inventoryStatus=raw_text(hstring(tr_text(L"No verified history inventory; this does not mean there are zero archives.",L"尚无已核验历史清单；这不表示归档为零。")),12);
@@ -47,6 +48,7 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
         self->qualify=button(hstring(tr_text(L"Verify this workspace capability",L"验证此工作区能力")));Automation::AutomationProperties::SetAutomationId(self->qualify,L"HistoryVerifyCapability");
         self->root.Children().Append(self->qualify);
         auto weak=self->weak_from_this();
+        self->saveRetention.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&!live->committed.enabled&&live->retentionAvailable&&live->requestRetention)live->requestRetention();});
         self->seedPolicy.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->seedAvailable&&live->requestSeed)live->requestSeed();});
         self->observe.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->observationAvailable&&live->requestObserve)live->requestObserve();});
         self->qualify.Click([weak](auto&&,auto&&){if(auto live=weak.lock();live&&!live->busy&&live->qualificationAvailable&&live->requestQualification)live->requestQualification();});
@@ -74,7 +76,8 @@ struct HistoryProcessorPanel:std::enable_shared_from_this<HistoryProcessorPanel>
     void refresh(){
         const auto a=processor_history_ui::access(facts,committed,ownerQualified&&!busy);
         enable.IsEnabled(a.enable||a.disable);strategy.IsEnabled(a.enable||a.disable);
-        maximum.IsEnabled(a.retention);manage.IsEnabled(a.purge&&bool(requestPurgePreview));
+        const bool preference=!busy&&!committed.enabled&&retentionAvailable&&bool(requestRetention);
+        maximum.IsEnabled(a.retention||preference);saveRetention.IsEnabled(preference);manage.IsEnabled(a.purge&&bool(requestPurgePreview));
         seedPolicy.IsEnabled(!busy&&seedAvailable&&bool(requestSeed));
         observe.IsEnabled(!busy&&observationAvailable&&bool(requestObserve));
         qualify.IsEnabled(!busy&&qualificationAvailable&&bool(requestQualification));

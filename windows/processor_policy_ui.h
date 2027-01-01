@@ -1458,7 +1458,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     TextBlock extraScopeHint{nullptr};
     Button saveDefaultBtn{nullptr};
     std::shared_ptr<HistoryProcessorPanel> historyPanel;
-    owner_qualification_ui::Binding historyQualificationBinding,historySeedBinding;
+    owner_qualification_ui::Binding historyQualificationBinding,historySeedBinding,historyRetentionBinding;
     std::optional<owner_qualification_ui::Receipt> historyQualificationReceipt;
 
     // Card 2: Per-folder & per-file rules
@@ -1504,7 +1504,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
     }
 
     void clear_controls() noexcept {
-        historyPanel.reset();historyQualificationBinding={};historySeedBinding={};historyQualificationReceipt.reset();
+        historyPanel.reset();historyQualificationBinding={};historySeedBinding={};historyRetentionBinding={};historyQualificationReceipt.reset();
         themeRoot = nullptr;
         dialog = nullptr;
         emptyStateCard = nullptr;
@@ -2006,10 +2006,10 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if(!panel||panel->busy||closed||surface!=Surface::OrdinaryWorkspace||!isConnected||
            workspace.empty()||stateDir.empty()||storageConfig.empty())co_return;
         auto root=workspace.wstring(),state=stateDir.wstring(),storage=storageConfig;
-        auto epoch=requestEpoch;panel->busy=true;panel->qualificationAvailable=false;panel->seedAvailable=false;historyQualificationBinding={};historySeedBinding={};panel->refresh();
+        auto epoch=requestEpoch;panel->busy=true;panel->qualificationAvailable=false;panel->seedAvailable=false;panel->retentionAvailable=false;historyQualificationBinding={};historySeedBinding={};historyRetentionBinding={};panel->refresh();
         processor_history_ui::State current;processor_history_ui::Capability facts;
         bool accepted=false,nativeDocumented=false,effective=false,inventory=false,probeSupported=false;
-        owner_qualification_ui::Binding qualifiedBinding,seedBinding;
+        owner_qualification_ui::Binding qualifiedBinding,seedBinding,retentionBinding;
         std::optional<uint64_t> seconds;std::wstring recent;
         auto exactInt=[](JsonObj const& j,wchar_t const* key)->std::optional<uint64_t>{
             if(!j.HasKey(key)||j.GetNamedValue(key).ValueType()!=JsonType::Number)return {};
@@ -2058,6 +2058,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             if(probeSupported)qualifiedBinding={root,state,storage,{*cg,*rev,*split},true};
             owner_qualification_ui::Binding observed{root,state,storage,{*cg,*rev,*split},true};
             if(owner_management_policy_ui::seed_supported(result,observed))seedBinding=observed;
+            if(!current.enabled&&owner_management_policy_ui::inactive_retention_supported(result,observed))retentionBinding=observed;
             accepted=true;
         }catch(...){}
         co_await uiThread;
@@ -2068,8 +2069,9 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         // Actual Observe is not an owner mutation/retention authorization.
         // Keep all controls disabled until explicit live preview/apply routes.
         panel->load(accepted?current:processor_history_ui::State{},accepted?facts:processor_history_ui::Capability{},false);
-        historyQualificationBinding=qualifiedBinding;historySeedBinding=seedBinding;
+        historyQualificationBinding=qualifiedBinding;historySeedBinding=seedBinding;historyRetentionBinding=retentionBinding;
         panel->seedAvailable=owner_management_policy_ui::seed_scope(seedBinding);
+        panel->retentionAvailable=owner_qualification_ui::valid_scope(retentionBinding);
         if(historyQualificationReceipt&&!historyQualificationReceipt->matches(qualifiedBinding,historyQualificationReceipt->purpose,GetTickCount64()))historyQualificationReceipt.reset();
         panel->qualificationAvailable=accepted&&probeSupported&&!facts.reliableMove&&!facts.restic;
         if(accepted){
@@ -2080,10 +2082,13 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
             if(facts.native==processor_history_ui::NativeHistory::Native)note+=tr_text(L" Native history exists; additional CloudSync history has duplicate storage costs and requires a separate confirmation.",L" 已有供应商原生历史；启用 CloudSync 历史会产生额外存储成本，须单独确认。");
             else if(nativeDocumented)note+=tr_text(L" Provider history API documented; actual account support unknown.",L" 供应商历史 API 已有文档；当前账户实际支持未知。");
             if(!inventory)note+=tr_text(L" No verified history inventory; not proof of zero archives.",L" 尚无已核验历史清单，不表示归档为零。");
+            if(panel->retentionAvailable)note+=tr_text(L" Inactive retention preference may be saved separately; it neither enables history nor deletes archives.",L" 可单独保存未启用历史的保留偏好；不启用历史或删除归档。");
             note+=tr_text(L" Changes and permanent cleanup are held until actual owner preview/confirmation is available.",L" 修改与永久清理等待真实 Owner 预览及确认能力。");
             panel->capabilities.Text(hstring(note));
 
         }
+        panel->maximum.IsEnabled(panel->retentionAvailable&&!panel->committed.enabled&&bool(panel->requestRetention));
+        panel->saveRetention.IsEnabled(panel->maximum.IsEnabled());
         panel->seedPolicy.IsEnabled(panel->seedAvailable&&bool(panel->requestSeed));
         panel->observe.IsEnabled(panel->observationAvailable&&bool(panel->requestObserve));
         panel->qualify.IsEnabled(panel->qualificationAvailable&&bool(panel->requestQualification));
@@ -2100,7 +2105,7 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         auto current=[self,panel,scope,epoch]{return !self->closed&&self->historyPanel==panel&&self->requestEpoch==epoch&&self->isConnected&&
             self->workspace.wstring()==scope.root&&self->stateDir.wstring()==scope.state&&self->storageConfig==scope.storage&&self->historyQualificationBinding==scope;};
         if(!current())co_return;
-        panel->busy=true;panel->refresh();int32_t result=Held;auto receipt=std::make_shared<Receipt>();
+        panel->retentionAvailable=false;historyRetentionBinding={};panel->busy=true;panel->refresh();int32_t result=Held;auto receipt=std::make_shared<Receipt>();
         try{result=co_await verify(scope,Purpose{Kind::History,static_cast<uint32_t>(*max),{},{}},themeRoot,current,receipt);}catch(...){result=owner_qualification_ui::Result::Unknown;}
         if(!current()){panel->busy=false;panel->qualificationAvailable=false;panel->refresh();co_return;}
         panel->busy=false;
@@ -2131,6 +2136,28 @@ struct EditorState : std::enable_shared_from_this<EditorState> {
         if(result!=Result::Cancelled)panel->capabilities.Text(hstring(result==Result::Qualified?
             tr_text(L"Initial policy created (1/1/0). No feature enabled. Re-observe before qualification.",L"初始策略已建立（1/1/0）；功能未开启。请重新观察后验证能力。"):
             tr_text(L"Initialization unconfirmed; re-observe, no automatic retry.",L"初始化结果未确认；请重新观察，不自动重试。")));
+    }
+    winrt::fire_and_forget save_history_inactive_retention(){
+        using namespace owner_management_policy_ui;
+        auto self=shared_from_this();auto panel=historyPanel;
+        if(!panel||panel->busy||closed||panel->committed.enabled||!panel->retentionAvailable||!valid_scope(historyRetentionBinding))co_return;
+        auto draft=panel->draft();if(!draft||draft->enabled){panel->capabilities.Text(hstring(tr_text(L"Enter a positive version limit or leave it blank.",L"请输入正整数版本上限或留空。")));co_return;}
+        if(draft->maxVersions==panel->committed.maxVersions)co_return;
+        Change change;change.kind=Kind::History;change.inactivePreference=true;change.maxVersions=draft->maxVersions;
+        const auto scope=historyRetentionBinding;const auto epoch=requestEpoch;
+        auto current=[self,panel,scope,epoch]{return !self->closed&&self->historyPanel==panel&&self->requestEpoch==epoch&&self->isConnected&&
+            self->workspace.wstring()==scope.root&&self->stateDir.wstring()==scope.state&&self->storageConfig==scope.storage&&self->historyRetentionBinding==scope&&!panel->committed.enabled;};
+        if(!current())co_return;
+        panel->busy=true;panel->refresh();int32_t result=Result::Held;
+        try{result=co_await save_inactive_retention(scope,change,themeRoot,current);}catch(...){result=Result::Unknown;}
+        if(!current()){panel->busy=false;panel->retentionAvailable=false;panel->refresh();co_return;}
+        panel->busy=false;
+        if(result==Result::Qualified){panel->committed.maxVersions=change.maxVersions;historyQualificationReceipt.reset();}
+        if(result==Result::Qualified||result==Result::Unknown||result==Result::Stale){panel->retentionAvailable=false;historyRetentionBinding={};panel->qualificationAvailable=false;historyQualificationBinding={};historyQualificationReceipt.reset();}
+        panel->refresh();
+        if(result==Result::Qualified)panel->capabilities.Text(hstring(tr_text(L"Inactive history retention saved; history remains off. Re-observe before further edits.",L"已保存未启用历史的保留偏好；历史仍关闭。进一步修改前请重新观察。")));
+        else if(result==Result::Unknown||result==Result::Stale)panel->capabilities.Text(hstring(tr_text(L"Save result unconfirmed; re-observe, no automatic retry.",L"保存结果未确认；请重新观察，不自动重试。")));
+        else if(result==Result::Held)panel->capabilities.Text(hstring(tr_text(L"Owner held retention preview; policy not modified.",L"Owner 暂不允许保留偏好预览；策略未修改。")));
     }
     void apply_snapshot(PolicySnapshot const& snap, bool syncFormToTarget) {
         lastSnapshot = snap;
@@ -2801,6 +2828,7 @@ inline void populate_editor_cards(
         defaultsGrid.Children().Append(previewTile);
         state->historyPanel=HistoryProcessorPanel::create();
         state->historyPanel->observationAvailable=state->surface==Surface::OrdinaryWorkspace&&state->isConnected&&!state->storageConfig.empty();
+        state->historyPanel->requestRetention=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->save_history_inactive_retention();};
         state->historyPanel->requestSeed=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->seed_history_owner_policy();};
         state->historyPanel->requestQualification=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->qualify_history_owner();};
         state->historyPanel->requestObserve=[weak=weakState]{if(auto live=weak.lock();live&&!live->closed)live->observe_history_owner();};
@@ -3373,7 +3401,7 @@ struct EmbeddedPageHost {
         state->isConnected = isConnected;
         if(state->historyPanel){
             state->historyPanel->observationAvailable=isConnected&&!state->storageConfig.empty();
-            if(bindingChanged||!isConnected){state->historySeedBinding={};state->historyQualificationReceipt.reset();state->historyPanel->seedAvailable=false;state->historyQualificationBinding={};state->historyPanel->qualificationAvailable=false;state->historyPanel->load({}, {},false);}
+            if(bindingChanged||!isConnected){state->historySeedBinding={};state->historyRetentionBinding={};state->historyPanel->retentionAvailable=false;state->historyQualificationReceipt.reset();state->historyPanel->seedAvailable=false;state->historyQualificationBinding={};state->historyPanel->qualificationAvailable=false;state->historyPanel->load({}, {},false);}
             state->historyPanel->refresh();
         }
         if (bindingChanged && state->keyPanel) {
