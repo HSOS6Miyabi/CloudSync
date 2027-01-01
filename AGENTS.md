@@ -45,6 +45,7 @@
 | **工作区桌面快捷方式、启动路由与任务栏入口** | [桌面快捷方式生命周期](docs/WINDOWS-WORKSPACE-DESKTOP-SHORTCUTS-ZH.md) |
 | **Rust/Java SDK 公共接口、会话缓存兼容与回归** | [Rust SDK 契约](sdk/rust/README.md) · [Java SDK 契约](sdk/java/README.md) · [本轮 SDK 回归范围](docs/CODE-MAINTENANCE-PRIORITIES-ZH.md#sdk-单元回归与启动代码后续变化) |
 | **公共远端历史前处理器、保留/恢复** | [原生历史优先、无复制远端历史契约](docs/REMOTE-HISTORY-PROCESSOR-ZH.md) |
+| **公共回收站前处理器、组恢复和永久删除** | [公共回收站和历史关联组契约](docs/REMOTE-RECYCLE-PROCESSOR-ZH.md) |
 | **预处理策略、编码布局与受管同步事务** | [存储策略维护指南](docs/STORAGE-POLICY-MAINTAINER-ZH.md) · [受管工作区流式 staging](docs/MANAGED-LOCAL-STREAMING-STAGES-ZH.md) |
 | **传输 I/O、协程调度、降并发、扩展名映射、旧文件启动恢复** | [共享传输与启动修复](docs/TRANSFER-RECOVERY-AND-NAMES-V12-ZH.md) |
 | **调查上传重复整文件落盘、内部工作目录和归档回收** | [P0 公共 I/O 与驱动适配边界](docs/SHARED-UPLOAD-AND-IO-BOUNDARIES-ZH.md) · [跨驱动上传与状态架构](docs/CROSS-DRIVER-UPLOAD-STATE-ARCHITECTURE-ZH.md) · [公共扫描与源完整性](docs/CLIENT-PARTIAL-CENSUS-SOURCE-FENCE-ZH.md) · [上传 staging 与工作区内部缓存](docs/UPLOAD-STAGING-AND-WORKSPACE-CACHE-ZH.md) · [WPS 无复制](docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md) · [OD/GD 流式上传](docs/OD-GD-STREAMING-UPLOAD-ZH.md) · [Direct/Restic 共享流式源](docs/DIRECT-RESTIC-SOURCE-STREAMING-ZH.md) · [Server 单阶段待实现设计](docs/CS-SERVER-SINGLE-STAGE-UPLOAD-DESIGN-ZH.md) · [Server 共享状态库](docs/SERVER-UPLOAD-STATE-DB-V2-ZH.md) |
