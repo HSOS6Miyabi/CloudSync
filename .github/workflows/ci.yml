@@ -165,6 +165,14 @@ jobs:
           key: dev
       - if: matrix.part == 'integration'
         uses: ./.github/actions/install-rclone
+      # An SFTP test starts its own sshd. The x64 image has the server, this one only the client.
+      - name: Install the OpenSSH server of Windows
+        if: matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: powershell
+        run: |
+          if (!(Test-Path C:\Windows\System32\OpenSSH\sshd.exe)) {
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Host
+          }
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
       - name: Compile the test targets of this part
