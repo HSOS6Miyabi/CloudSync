@@ -22,6 +22,7 @@ pub mod journal;
 pub mod moves;
 pub(crate) use cloudsync_base::history_id;
 mod remote_history_journal;
+mod remote_history_logical_identity;
 mod remote_delete_delay;
 pub(crate) mod remote_history_transport;
 pub(crate) mod remote_recycle_transport;
