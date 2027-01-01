@@ -8897,6 +8897,60 @@ fn write_private(path:&Path,bytes:&[u8]){
 
 #[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
 #[test]
+fn wps_existing_remote_replacement_one_native_final_512mib_preserves_prior_inode(){
+    use std::sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}};
+    let h=Harness::empty();let path="Root/replace-native-512mib.bin";
+    let old=b"actual prior confirmed local bytes";
+    h.write_local(path,old);let mut sync=h.open_upload();sync_ok(&h,&mut sync);
+    let target=h.root.join(path);let parent=target.parent().unwrap().to_owned();
+    let old_id=cloudsync_transfer_io::source::full_file_identity_handle(&fs::File::open(&target).unwrap()).unwrap();
+    let remote=h.server.child(ROOT_ID,"replace-native-512mib.bin").unwrap();
+    let mut incoming=vec![0u8;512*1024*1024];
+    for (i,chunk) in incoming.chunks_mut(1024*1024).enumerate(){chunk.fill((i%251) as u8);}
+    let digest=blake3::hash(&incoming);
+    h.server.fixture_update(remote.id,&incoming);
+    let work_witness=UploadScratchWitness::start(&h);
+    // The only allowed >8MiB leaf in the destination parent is either the
+    // reserved final candidate or its published target. A second full
+    // intermediate, even in the same parent, is a test failure.
+    let stop=Arc::new(AtomicBool::new(false));let peak=Arc::new(AtomicU64::new(0));let foreign=Arc::new(AtomicBool::new(false));
+    let (s,p,f)=(stop.clone(),peak.clone(),foreign.clone());let target_name=target.file_name().unwrap().to_owned();
+    let worker=std::thread::spawn(move||{while !s.load(Ordering::Acquire){
+        let mut large=0u64;
+        if let Ok(entries)=fs::read_dir(&parent){for entry in entries.flatten(){
+            let name=entry.file_name();let Ok(meta)=entry.metadata() else{continue};
+            if meta.is_file()&&meta.len()>8*1024*1024{
+                large+=1;let expected=name==target_name||name.to_str().is_some_and(|v|v.starts_with(".cloudsync-localapply-stage-")&&v.ends_with(".tmp"));
+                if !expected{f.store(true,Ordering::Release);}
+            }
+        }}
+        p.fetch_max(large,Ordering::Relaxed);std::thread::sleep(Duration::from_millis(5));
+    }});
+    let result=sync.sync(false);stop.store(true,Ordering::Release);worker.join().unwrap();
+    let work_peak=work_witness.finish();result.expect("existing target WPS direct final publication");
+    assert!(!foreign.load(Ordering::Acquire));assert!(peak.load(Ordering::Acquire)<=1);
+    assert!(work_peak<8*1024*1024,"work/index contained a full replacement payload");
+    assert_eq!(blake3::hash(&h.read_local(path)),digest);
+    let new_id=cloudsync_transfer_io::source::full_file_identity_handle(&fs::File::open(&target).unwrap()).unwrap();
+    assert_ne!(old_id,new_id);
+    let state=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (phase,reserved,bound,projection):(i64,Vec<u8>,Vec<u8>,String)=state.query_row(
+        "SELECT phase,reserved,bound,projection FROM native_replacement_intent WHERE target=?1",[path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(phase,8);assert_eq!(projection.len(),64);
+    let reserved:Value=serde_json::from_slice(&reserved).unwrap();let bound:Value=serde_json::from_slice(&bound).unwrap();
+    assert_eq!(bound["physical"],new_id);assert_eq!(reserved["old"]["full_id"],old_id);
+    let archive=h.root.join(cloudsync::model::WORK).join(reserved["history_leaf"].as_str().unwrap());
+    assert_eq!(fs::read(&archive).unwrap(),old);
+    assert_eq!(cloudsync_transfer_io::source::full_file_identity_handle(&fs::File::open(&archive).unwrap()).unwrap(),old_id);
+    assert!(!target.parent().unwrap().join(reserved["stage_leaf"].as_str().unwrap()).exists());
+    assert!(!target.parent().unwrap().join(reserved["quarantine_leaf"].as_str().unwrap()).exists());
+    assert!(!h.root.join(".cloudsync-retained").exists(),"native same-old-inode retention must not create another payload copy");
+    assert_eq!(h.server.commits().len(),1,"download replacement must not replay local upload");
+    assert!(h.server.protocol_errors().is_empty());
+}
+
+#[cfg(all(windows,feature="owned-wps-loopback-fixture"))]
+#[test]
 fn wps_live_upload_no_plain_or_wire_snapshot_512mib() {
     // Actual ordinary host-to-loopback WPS multipart upload, no real account.
     let h=Harness::new();
@@ -8972,6 +9026,13 @@ fn wps_live_upload_no_plain_or_wire_snapshot_transformed_512mib() {
     assert_eq!(recovered.len(),plain.len());assert_eq!(blake3::hash(&recovered),expected);
     let base=&baseline_rows(&h.state)[path];
     assert_eq!(base["size"],plain.len() as u64);assert_eq!(base["fsha"],sha1_hex(&node.content));
+    let id=base["upload_revision"]["id"].as_str().expect("transformed metadata-only upload identity");
+    assert!(!h.state.join("wps-upload-source-v2").exists(),"transformed upload emitted obsolete JSON witness");
+    let authority=rusqlite::Connection::open_with_flags(h.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let (phase,source,projection):(i64,Vec<u8>,String)=authority.query_row(
+        "SELECT phase,source,projection FROM transfer_intent WHERE op=?1",[id],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(phase,5);assert!(source.len()<64*1024);assert_eq!(projection.len(),64);
     let history=h.state.join("wps-upload-history-v1");
     assert!(!history.exists()||fs::read_dir(&history).unwrap().all(|entry|entry.unwrap().path().extension().and_then(|x|x.to_str())!=Some("revision")));
     assert!(h.server.protocol_errors().is_empty(),"{:?}",h.server.protocol_errors());
