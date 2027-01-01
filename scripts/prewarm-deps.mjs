@@ -17,12 +17,35 @@ const { values } = parseArgs({ options: {
   tests: { type: 'boolean' },
   check: { type: 'boolean' },
   json: { type: 'boolean' },
+  graph: { type: 'boolean' },
 } });
 
 const { packages } = JSON.parse(execFileSync('cargo',
   ['metadata', '--locked', '--no-deps', '--format-version', '1'],
   { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
 const names = new Set(packages.map(pkg => pkg.name));
+
+// --graph prints what decides the third-party layer and stops. CI hashes it for
+// the cache key. Workspace members are left out: moving code and its dependencies
+// into another member prints the same text.
+if (values.graph) {
+  const text = path => readFileSync(join(root, path), 'utf8').replaceAll('\r', '');
+  const requests = new Set();
+  for (const pkg of packages) {
+    for (const dep of pkg.dependencies) {
+      if (names.has(dep.name)) continue;
+      requests.add(JSON.stringify([dep.name, dep.req, dep.kind, dep.target, dep.optional,
+        dep.uses_default_features, [...dep.features].sort()]));
+    }
+    for (const item of Object.values(pkg.features).flat()) {
+      if (item.startsWith('dep:') || (item.includes('/') && !names.has(item.split('/')[0].replace('?', '')))) requests.add(item);
+    }
+  }
+  const locked = text('Cargo.lock').split('\n\n').filter(entry => entry.includes('\nsource = '));
+  const settings = text('Cargo.toml').split(/^(?=\[)/m).filter(table => /^\[(profile|patch)\b/.test(table));
+  console.log([...[...requests].sort(), ...locked, ...settings, text('scripts/prewarm-deps.mjs')].map(part => part.trim()).join('\n'));
+  process.exit();
+}
 mkdirSync(cache, { recursive: true });
 const temp = mkdtempSync(join(cache, 'prewarm-'));
 function writeStub(path, contents) {
@@ -43,10 +66,11 @@ try {
   for (const pkg of packages) {
     writeStub(join(relative(root, dirname(pkg.manifest_path)), 'src/lib.rs'), '');
     for (const target of pkg.targets) {
-      if (target.kind.includes('bin')) writeStub(relative(root, target.src_path), 'fn main() {}');
+      const path = relative(root, target.src_path);
+      if (target.kind.some(kind => kind === 'bin' || kind === 'custom-build')) writeStub(path, 'fn main() {}');
+      else if (target.kind.some(kind => kind === 'lib' || kind === 'proc-macro')) writeStub(path, '');
     }
   }
-  writeStub('build.rs', 'extern crate cc; fn main() {}');
   // Cargo fingerprints path dependencies relative to the workspace root.
   // Keep that relative path and the source mtimes without copying the vendor tree.
   const vendor = join(root, 'sdk', 'vendor');
@@ -54,7 +78,8 @@ try {
   const args = [values.check ? 'check' : 'build', '--locked', '--manifest-path', join(temp, 'Cargo.toml'),
     '--target-dir', join(temp, 'artifacts'), '--config', 'build.build-dir=' + JSON.stringify(cache),
     '--profile', values.profile ?? (values.tests ? 'test' : 'release-fast'),
-    values.tests ? '--tests' : '--lib'];
+    // Tests run for every member, and their development dependencies differ.
+    ...(values.tests ? ['--workspace', '--tests'] : ['--lib'])];
   for (const key of ['features', 'target', 'jobs']) {
     if (values[key]) args.push('--' + key, values[key]);
   }

@@ -52,7 +52,7 @@ Assert-OrdinaryAncestors $parent
 if(@(Get-ChildItem -LiteralPath $parent -Force).Count) { throw 'Fixture parent not empty' }
 $test=$Fixture
 $binary=if($nativeTransport){'native_transport_receipt_candidate'}else{'storage'}
-$cargoArgs=@('test','--locked','--test',$binary,$test,'--','--exact','--nocapture','--test-threads=1')
+$cargoArgs=@('test','--locked','--workspace','--test',$binary,$test,'--','--exact','--nocapture','--test-threads=1')
 $old=$env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT
 try {
     $env:CLOUDSYNC_DEFENSIVE_LOCAL_TEST_PARENT=$parent

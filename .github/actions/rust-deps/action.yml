@@ -15,7 +15,7 @@ runs:
   using: composite
   steps:
     # One entry per key, OS, CPU, toolchain, profile variables and vendored source,
-    # then per manifests and lockfile. Blob ids do not depend on line endings.
+    # then per third-party graph. Adding a workspace member does not change it.
     - id: key
       shell: bash
       run: |
@@ -38,7 +38,7 @@ runs:
         digest() { tr -d '\r' | git hash-object --stdin | cut -c1-12; }
         build=$({ rustc -vV; echo "$args"; env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL|CARGO_TARGET_|RUSTFLAGS)' | sort
           git ls-files -s -- sdk/vendor .cargo; } | digest)
-        graph=$(git ls-files -s -- Cargo.lock ':(glob)**/Cargo.toml' scripts/prewarm-deps.mjs | digest)
+        graph=$(node scripts/prewarm-deps.mjs --graph | digest)
         prefix='deps-${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}'-$build-
         { echo "args=$args"; echo "prefix=$prefix"; echo "key=$prefix$graph"; } >> "$GITHUB_OUTPUT"
         # Cargo compares the vendored sources by time, and a checkout makes them

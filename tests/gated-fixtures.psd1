@@ -9,10 +9,26 @@
 # Env       set for this suite only
 # Batch     $true runs all names of the entry in one process, for fixtures that
 #           only share the suite environment. Each name still has to pass
+# Filter    instead of Tests: runs every test whose name contains this text and
+#           requires at least one. These also run in the core run without the
+#           suite environment, where they check less
 # Evidence  a line the test must print, or the name of a check in the runner
 # Runner    script that prepares a private volume for the test
 @{
     Suites = @(
+        @{
+            Name = 'large-file'
+            Platform = 'windows'
+            Select = @('--test', 'p5_large_file_streaming_acceptance')
+            Batch = $true
+            Tests = @(
+                'p5_01_legacy_v1_v2_default_off_compatibility_and_post_transform_order'
+                'p5_02_beyond_1gib_threshold_pm1_and_257_parts_rclone_interop'
+                'p5_03_bidirectional_official_rclone_combined_compress_crypt_chunk_beyond_1gib'
+                'p5_04_beyond_1gib_interruption_resume_missing_tail_wrong_key_and_race'
+                'p5_05_openlist_combined_compress_crypt_chunk_beyond_1gib_and_bridge'
+            )
+        }
         @{
             Name = 'usn-off'
             Platform = 'any'
@@ -176,6 +192,36 @@
             Tests = @(
                 'workspaces::unstarted_retirement_tests::unstarted_native_and_wps_pairs_retire_with_empty_or_marker_only_index'
             )
+        }
+        @{
+            Name = 'cloud-filter'
+            Platform = 'windows'
+            Select = @('--test', 'sync')
+            Filter = 'cloud_filter'
+        }
+        @{
+            Name = 'usn-journal'
+            Platform = 'windows'
+            Select = @('--test', 'sync')
+            Filter = 'ntfs_usn_'
+        }
+        @{
+            Name = 'usn-journal-library'
+            Platform = 'windows'
+            Select = @('--lib')
+            Filter = 'journal::tests::ntfs_replay_when_volume_access_is_available'
+        }
+        @{
+            Name = 'wps-detach'
+            Platform = 'windows'
+            Select = @('--test', 'wps_cloud_files')
+            Filter = 'detach'
+        }
+        @{
+            Name = 'wps-recycle'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-recycle-fixture', '--lib')
+            Filter = 'recycle'
         }
     )
 }
