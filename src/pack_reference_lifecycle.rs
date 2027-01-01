@@ -196,6 +196,50 @@ impl PackReferenceCatalog{
         next.validate(all)?;Ok(next)
     }
 }
+/// V2 metadata envelope. The existing immutable payload/footer and exact
+/// manifest Head seal remain unchanged; this schema authenticates all logical
+/// retained references in the SAME sealed manifest bytes. Old codecs must
+/// reject this context/schema, not silently project only live entries.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceManifest{
+    schema:u32,
+    manifest:Manifest,
+    reference_catalog:PackReferenceCatalog,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceCatalogWire{
+    binding:String,generation:u64,head_generation:u64,
+    refs:Vec<MemberReference>,claimed_ids:BTreeSet<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceManifestWire{schema:u32,manifest:Manifest,reference_catalog:ReferenceCatalogWire}
+impl ReferenceManifest{
+    pub fn new(manifest:Manifest,reference_catalog:PackReferenceCatalog)->Result<Self>{
+        let value=Self{schema:2,manifest,reference_catalog};value.validate()?;Ok(value)
+    }
+    pub fn manifest(&self)->&Manifest{&self.manifest}
+    pub fn catalog(&self)->&PackReferenceCatalog{&self.reference_catalog}
+    pub(crate) fn validate(&self)->Result<()>{
+        ensure!(self.schema==2&&self.manifest.generation>0&&self.manifest.entries.values().all(|e|e.identity.domain==Domain::Data)&&self.manifest.packs.values().all(|p|p.domain==Domain::Data)&&self.manifest.tombstones.keys().all(|k|k.starts_with("data:")),"reference manifest schema/domain differs");
+        self.reference_catalog.validate(&self.manifest.packs)?;
+        self.reference_catalog.verify_current_head(&self.manifest)?;
+        // Exactly all referenced physical descriptors, including old logical
+        // versions; physical inventory and unknown intent pins stay separate
+        // actual observation requirements, not fake remote manifest entries.
+        let names:BTreeSet<_>=self.reference_catalog.refs.iter().map(|r|r.member.pack_id.as_str()).collect();
+        ensure!(names.len()==self.manifest.packs.len()&&self.manifest.packs.keys().all(|k|names.contains(k.as_str())),"reference manifest pack closure differs");
+        Ok(())
+    }
+    pub(crate) fn from_authenticated_bytes(bytes:&[u8],binding:&str,generation:u64)->Result<Self>{
+        let w:ReferenceManifestWire=serde_json::from_slice(bytes)?;
+        ensure!(w.schema==2&&w.manifest.binding_id==binding&&w.manifest.generation==generation&&w.reference_catalog.binding==binding&&w.reference_catalog.head_generation==generation,"reference manifest authenticated scope differs");
+        let c=PackReferenceCatalog::from_complete_observation(w.reference_catalog.binding,w.reference_catalog.generation,w.reference_catalog.head_generation,w.reference_catalog.refs,w.reference_catalog.claimed_ids,&w.manifest.packs,true)?;
+        Self::new(w.manifest,c)
+    }
+}
 pub enum ReferenceEdit<'a>{
     PutNew{new_live:&'a MemberReference},
     /// Policy chooses capture only when history is actually supported in the

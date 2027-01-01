@@ -95,6 +95,10 @@ pub trait RecordCodec{
  fn authenticated_manifest(&self)->bool{false}
  fn seal_manifest(&self,m:&Manifest)->Result<Vec<u8>>;
  fn open_manifest(&self,bytes:&[u8],generation:u64)->Result<Manifest>;
+ /// Explicit V2 authenticated reference codec; legacy and Preview adapters
+ /// remain unavailable. Ordinary codec contracts and hot paths unchanged.
+ fn seal_reference_manifest(&self,_:&reference_lifecycle::ReferenceManifest)->Result<Vec<u8>>{anyhow::bail!("authenticated reference manifest codec unavailable")}
+ fn open_reference_manifest(&self,_:&[u8],_:u64)->Result<reference_lifecycle::ReferenceManifest>{anyhow::bail!("authenticated reference manifest codec unavailable")}
 }
 #[cfg(test)]
 struct TestCodec{data:Option<RcloneCrypt>,preview:Option<RcloneCrypt>,data_footer:RcloneCrypt,preview_footer:RcloneCrypt,manifest:RcloneCrypt}

@@ -57,6 +57,10 @@
   let mut c=b"CSKEYV1\0".to_vec();c.extend((context.len() as u32).to_le_bytes());c.extend(context);c.extend(plain);
   let mut out=Vec::new();key.encrypt(&c[..],&mut out)?;Ok(out)
  }
+ fn reference_manifest_context(binding:&str,generation:u64)->Result<Vec<u8>>{
+  ensure!(generation>0,"invalid reference generation");
+  Ok(serde_json::to_vec(&("data-pack-reference-v2",binding,generation))?)
+ }
  fn open(key:&RcloneCrypt,context:&[u8],wire:&[u8],max:usize)->Result<Vec<u8>>{
   ensure!(context.len()<=MAX_CONTEXT&&wire.len()<=max+MAX_CONTEXT+65536,"context or stored object exceeds bound");
   let mut clear=Bounded{out:vec![],max:max+MAX_CONTEXT+12};key.decrypt(wire,&mut clear)?;
@@ -76,6 +80,15 @@
   fn authenticated_manifest(&self)->bool{true}
   fn seal_manifest(&self,m:&immutable_pack::Manifest)->Result<Vec<u8>>{ensure!(m.binding_id==self.pack_binding&&m.generation>0,"wrong manifest binding");seal(&self.pack_manifest,&serde_json::to_vec(&(&self.pack_binding,m.generation))?,&serde_json::to_vec(m)?,MAX_PACK_MANIFEST)}
   fn open_manifest(&self,b:&[u8],g:u64)->Result<immutable_pack::Manifest>{ensure!(g>0,"invalid generation");let decoded=open(&self.pack_manifest,&serde_json::to_vec(&(&self.pack_binding,g))?,b,MAX_PACK_MANIFEST)?;let m:immutable_pack::Manifest=serde_json::from_slice(&decoded)?;ensure!(m.generation==g&&m.binding_id==self.pack_binding,"wrong manifest binding");Ok(m)}
+  fn seal_reference_manifest(&self,m:&immutable_pack::reference_lifecycle::ReferenceManifest)->Result<Vec<u8>>{
+   m.validate()?;ensure!(m.manifest().binding_id==self.pack_binding&&m.catalog().references().iter().all(|r|self.valid_identity(&r.member.identity))&&m.manifest().packs.values().all(|p|self.valid_class(&p.class)),"wrong reference manifest scope");
+   seal(&self.pack_manifest,&reference_manifest_context(&self.pack_binding,m.manifest().generation)?,&serde_json::to_vec(m)?,MAX_PACK_MANIFEST)
+  }
+  fn open_reference_manifest(&self,b:&[u8],g:u64)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
+   let raw=open(&self.pack_manifest,&reference_manifest_context(&self.pack_binding,g)?,b,MAX_PACK_MANIFEST)?;
+   let m=immutable_pack::reference_lifecycle::ReferenceManifest::from_authenticated_bytes(&raw,&self.pack_binding,g)?;
+   ensure!(m.catalog().references().iter().all(|r|self.valid_identity(&r.member.identity))&&m.manifest().packs.values().all(|p|self.valid_class(&p.class)),"wrong reference manifest key/domain");Ok(m)
+  }
  }
  impl logical_object::ManifestCodec for KeySuite{
   fn authenticated(&self)->bool{true}
@@ -113,6 +126,15 @@
   fn authenticated_manifest(&self)->bool{true}
   fn seal_manifest(&self,m:&immutable_pack::Manifest)->Result<Vec<u8>>{ensure!(self.valid_manifest(m),"wrong Data manifest scope");seal(&self.manifest,&serde_json::to_vec(&(&self.pack_binding,m.generation))?,&serde_json::to_vec(m)?,MAX_PACK_MANIFEST)}
   fn open_manifest(&self,b:&[u8],g:u64)->Result<immutable_pack::Manifest>{ensure!(g>0,"invalid Data generation");let decoded=open(&self.manifest,&serde_json::to_vec(&(&self.pack_binding,g))?,b,MAX_PACK_MANIFEST)?;let m:immutable_pack::Manifest=serde_json::from_slice(&decoded)?;ensure!(m.generation==g&&self.valid_manifest(&m),"wrong Data manifest scope");Ok(m)}
+  fn seal_reference_manifest(&self,m:&immutable_pack::reference_lifecycle::ReferenceManifest)->Result<Vec<u8>>{
+   m.validate()?;ensure!(self.valid_manifest(m.manifest())&&m.catalog().references().iter().all(|r|self.valid_identity(&r.member.identity)),"wrong Data reference manifest scope");
+   seal(&self.manifest,&reference_manifest_context(&self.pack_binding,m.manifest().generation)?,&serde_json::to_vec(m)?,MAX_PACK_MANIFEST)
+  }
+  fn open_reference_manifest(&self,b:&[u8],g:u64)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
+   let raw=open(&self.manifest,&reference_manifest_context(&self.pack_binding,g)?,b,MAX_PACK_MANIFEST)?;
+   let m=immutable_pack::reference_lifecycle::ReferenceManifest::from_authenticated_bytes(&raw,&self.pack_binding,g)?;
+   ensure!(self.valid_manifest(m.manifest())&&m.catalog().references().iter().all(|r|self.valid_identity(&r.member.identity)),"wrong Data reference manifest key/domain");Ok(m)
+  }
  }
  #[cfg(test)]
  #[test]
@@ -126,6 +148,24 @@
   let pack=PackInfo{domain:Domain::Data,class:c.clone(),id:h("pack"),len:32,payload_len:16};let entry=Entry{identity:i.clone(),placement:Placement{parent_id:h("parent"),temperature:1},pack_id:pack.id.clone(),offset:0,stored_len:4,stored_digest:h("wire")};
   let m=Manifest{generation:1,binding_id:b.clone(),entries:BTreeMap::from([(format!("data:{}",i.logical_id),entry)]),packs:BTreeMap::from([(pack.id.clone(),pack)]),tombstones:BTreeMap::new()};
   assert_eq!(data.open_manifest(&old.seal_manifest(&m)?,1)?,m);assert_eq!(old.open_manifest(&data.seal_manifest(&m)?,1)?,m);
+  // V2 root+generation authentication is intentionally distinct. Contains
+  // one live member and a separately retained historical record in the same
+  // existing physical pack (disjoint stored ranges); no payload copy.
+  use crate::immutable_pack::reference_lifecycle::{MemberReference,ReferenceClass,PackReferenceCatalog,ReferenceManifest};
+  let live=m.entries.values().next().unwrap().clone();let mut history=live.clone();
+  history.identity.logical_revision=1;history.identity.source_version=h("old-version");history.offset=4;
+  let mut next=m.clone();next.generation=2;next.entries.values_mut().next().unwrap().identity.logical_revision=2;
+  let catalog=PackReferenceCatalog::from_complete_observation(b.clone(),2,2,vec![
+    MemberReference{relative:"file".into(),member:next.entries.values().next().unwrap().clone(),class:ReferenceClass::Live},
+    MemberReference{relative:"file".into(),member:history,class:ReferenceClass::History}],std::collections::BTreeSet::from([i.logical_id.clone()]),&next.packs,true)?;
+  let envelope=ReferenceManifest::new(next,catalog)?;
+  let sealed=data.seal_reference_manifest(&envelope)?;
+  assert_eq!(old.open_reference_manifest(&sealed,2)?,envelope);
+  assert!(old.open_manifest(&sealed,2).is_err());
+  assert!(old.open_reference_manifest(&sealed,1).is_err());
+  assert!(old.open_reference_manifest(&data.seal_manifest(&m)?,1).is_err());
+  let mut damaged=sealed.clone();let last=damaged.len()-1;damaged[last]^=1;
+  assert!(data.open_reference_manifest(&damaged,2).is_err());
   let mut preview=i.clone();preview.domain=Domain::Preview;assert!(!data.authenticated(Domain::Preview,1));assert!(RecordCodec::seal(&data,&preview,b"data").is_err());assert!(RecordCodec::open(&data,&preview,&RecordCodec::seal(&old,&preview,b"data")?).is_err());
   let mut pc=c.clone();pc.domain=Domain::Preview;assert!(data.open_footer(&pc,&old.seal_footer(&pc,b"footer")?).is_err());
   let mut bad=m.clone();bad.tombstones.insert(format!("preview:{}",h("other")),immutable_pack::Tombstone{logical_revision:1,source_version:h("other version")});assert!(data.open_manifest(&old.seal_manifest(&bad)?,1).is_err());

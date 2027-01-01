@@ -3056,6 +3056,21 @@ impl DirectS3DataPackSession {
         ))
     }
 
+    /// Explicit authenticated reference head observation. Never falls back to
+    /// legacy manifests or activates writes/GC. The fetched bytes and head
+    /// seal are the existing provider authority, including all member packs.
+    pub(crate) fn observe_reference_head_readonly(&self,codec:&impl RecordCodec)->Result<(Head,immutable_pack::reference_lifecycle::ReferenceManifest)>{
+        let (head,wire)=self.observe_remote_head_readonly()?.context("Data reference head absent")?;
+        let (op,runtime)=self.s3_parts()?;
+        let scope=self.build_scope(Some(head.clone()))?;
+        let key=scope.historical_key(&head.manifest)?;
+        let bytes=s3_conditional_get_full_once(op,runtime,&key,&head.manifest.etag,S3_PREVIEW_MANIFEST_MAX,Some(head.manifest.bytes),Some(&head.manifest.digest))
+            .map_err(|e|anyhow::anyhow!("read Data reference manifest failed: {e}"))?;
+        let combined=s3_data_pack_scope::verify_reference_manifest(&scope,&head.manifest,&bytes,codec)?;
+        ensure!(wire.pack_etags.len()==combined.manifest().packs.len()&&combined.manifest().packs.keys().all(|id|wire.pack_etags.get(id).is_some_and(|etag|s3_preview_strong_etag(etag))),"Data reference head pack ETag closure differs");
+        ensure!(self.observe_remote_head_readonly()?.is_some_and(|(actual,actual_wire)|actual==head&&actual_wire==wire),"Data reference head changed during observation");
+        Ok((head,combined))
+    }
     pub fn observe_manifest_readonly(
         &self,
         seal: &HistoricalSeal,

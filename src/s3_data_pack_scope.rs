@@ -194,6 +194,14 @@ pub(crate) fn verify_manifest(
     Ok(m)
 }
 
+/// The same historical seal and authenticated repository context cover the
+/// combined reference metadata, not a local sidecar or inferred catalog.
+pub(crate) fn verify_reference_manifest(scope:&Scope,seal:&HistoricalSeal,wire:&[u8],codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
+ ensure!(scope.valid()&&seal.valid()&&codec.authenticated_manifest()&&wire.len() as u64==seal.bytes&&hash(wire)==seal.digest,"historical Data reference manifest seal mismatch");
+ let m=codec.open_reference_manifest(wire,seal.generation)?;
+ m.validate()?;
+ ensure!(m.manifest().binding_id==scope.binding_id&&m.manifest().generation==seal.generation,"Data reference manifest scope differs");Ok(m)
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Condition {
     IfNoneMatchStar,
