@@ -15,6 +15,9 @@ enum PollStatus{
     CommittedFirst,CommittedSecond,CommittedThird,
     CommittedFourth,CommittedFifth,CommittedSixth,CommittedSeventh,CommittedEighth,
     NoChange,
+    /// Another program holds the source, or saved it during this poll. The next
+    /// poll qualifies journal and source anew.
+    SourceWaiting,
     SourceMissingHold,SourceIdentityConflict,SourceUnqualifiedHold,GenerationLimitHold,MemberLimitHold,
     UnknownRetainedHold,ProfileChangedHold,
 }
@@ -23,8 +26,9 @@ impl PollStatus{
         !matches!(self,
             Self::CommittedFirst|Self::CommittedSecond|Self::CommittedThird|
             Self::CommittedFourth|Self::CommittedFifth|Self::CommittedSixth|
-            Self::CommittedSeventh|Self::CommittedEighth|Self::NoChange)
+            Self::CommittedSeventh|Self::CommittedEighth|Self::NoChange|Self::SourceWaiting)
     }
+    fn committed(self)->bool{!self.terminal()&&!matches!(self,Self::NoChange|Self::SourceWaiting)}
 }
 fn committed_poll_status(generation:u64)->Result<PollStatus>{
     Ok(match generation{
@@ -47,6 +51,22 @@ impl ProfilePin{
     }
 }
 fn event(poll:u32,status:PollStatus,generation:Option<u64>)->WatchEvent{WatchEvent{poll,status,generation}}
+/// The source stays open to other programs while it is read, so it can be saved
+/// at any time, also during the last checks of a commit. A finished commit then
+/// stands; anything else is left to the next poll. That poll first requires a
+/// complete committed journal and holds there if an attempt is really unfinished.
+fn settle(poll:u32,generation:u64,result:Result<WatchEvent>,unchanged:bool,source_moved:bool)->Result<WatchEvent>{
+    match result{
+        Ok(done) if unchanged||source_moved&&done.status.committed()=>Ok(done),
+        _ if source_moved=>Ok(event(poll,PollStatus::SourceWaiting,Some(generation))),
+        Ok(_)=>Ok(event(poll,PollStatus::UnknownRetainedHold,None)),
+        Err(e)=>Err(e),
+    }
+}
+fn source_waiting(error:&crate::upload_source::UploadSourceError)->bool{
+    use crate::upload_source::UploadSourceError::{Busy,Changed};
+    matches!(error,Busy|Changed)
+}
 fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,selected:&str,material:Option<&ContentKeyMaterial<'_>>,poll:u32,limit:u64,admission:Option<&control::Claim>)->Result<WatchEvent>{
     let(p,blob)=owner.profile.as_ref().context("V4 watch authenticated profile")?;
     ensure!(path_allowed(selected)&&selected==p.selected,"V4 watch selected path differs");material_matches(p,material)?;
@@ -77,7 +97,9 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
         security::private_file_locked(&file)?;security::locked_path_matches(&file,&source)?;
         v4_resident_metadata(&file.metadata()?)?;Ok((source_guard,file))
     })();
-    let (source_guard,mut file)=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
+    let (source_guard,mut file)=match opened{Ok(f)=>f,
+        Err(e) if e.downcast_ref().is_some_and(source_waiting)=>return Ok(event(poll,PollStatus::SourceWaiting,Some(head.generation))),
+        Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
     let id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
     if head.source_id.as_deref().is_some_and(|old|old!=id){
         return Ok(event(poll,PollStatus::SourceIdentityConflict,Some(head.generation)))
@@ -86,6 +108,7 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
     let check=|f:&File|->Result<()>{source_guard.verify_unchanged()?;owner.current()?;store.guard()?;security::private_file_locked(f)?;security::locked_path_matches(f,&source)?;
         v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
         ensure!(security::locked_id(f)?==id&&meta.len()==bytes,"V4 watch held selected source changed");Ok(())};
+    let result=(||->Result<WatchEvent>{
     check(&file)?;
     // First/second put routes independently full-hash the same held source;
     // do not repeat that whole read merely for scheduling. At the current
@@ -154,8 +177,11 @@ fn poll_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,sele
         },
         _=>event(poll,PollStatus::UnknownRetainedHold,None),
     };
-    if check(&file).is_err(){return Ok(event(poll,PollStatus::UnknownRetainedHold,None))}
     Ok(result)
+    })();
+    let source_moved=source_guard.verify_unchanged().is_err_and(|e|source_waiting(&e))&&
+        owner.current().is_ok()&&store.guard().is_ok();
+    settle(poll,head.generation,result,check(&file).is_ok(),source_moved)
 }
 fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCodecV4,selected:&str,
     material:Option<&ContentKeyMaterial<'_>>,poll:u32,limit:u64,admission:&control::Claim)->Result<WatchEvent>{
@@ -186,7 +212,9 @@ fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCod
         security::private_file_locked(&file)?;security::locked_path_matches(&file,&source)?;
         v4_resident_metadata(&file.metadata()?)?;Ok((source_guard,file))
     })();
-    let (source_guard,mut file)=match opened{Ok(f)=>f,Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
+    let (source_guard,mut file)=match opened{Ok(f)=>f,
+        Err(e) if e.downcast_ref().is_some_and(source_waiting)=>return Ok(event(poll,PollStatus::SourceWaiting,Some(head.generation))),
+        Err(_)=>return Ok(event(poll,PollStatus::SourceUnqualifiedHold,Some(head.generation)))};
     let id=security::locked_id(&file)?;let bytes=file.metadata()?.len();
     if head.source_id.as_deref().is_some_and(|old|old!=id){
         return Ok(event(poll,PollStatus::SourceIdentityConflict,Some(head.generation)));
@@ -199,6 +227,7 @@ fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCod
         v4_resident_metadata(&security::ordinary(&source,false)?)?;let meta=f.metadata()?;v4_resident_metadata(&meta)?;
         ensure!(security::locked_id(f)?==id&&meta.len()==bytes,"V4 ordinary held selected source changed");Ok(())
     };
+    let result=(||->Result<WatchEvent>{
     check(&file)?;
     if head.generation>=limit{
         if head.logical_bytes!=bytes{
@@ -246,8 +275,11 @@ fn poll_ordinary_owned(owner:&Owner,key:&CatalogKey,codec:&LargeChunkManifestCod
         }
         _=>event(poll,PollStatus::UnknownRetainedHold,None),
     };
-    if check(&file).is_err(){return Ok(event(poll,PollStatus::UnknownRetainedHold,None))}
     Ok(result)
+    })();
+    let source_moved=source_guard.verify_unchanged().is_err_and(|e|source_waiting(&e))&&
+        owner.current().is_ok()&&store.guard().is_ok();
+    settle(poll,head.generation,result,check(&file).is_ok(),source_moved)
 }
 fn watch_owned(state:&Path,selected:&str,secret:&str,content:Option<&ContentSecret>,interval_seconds:u64,max_polls:u32,
     initial_pin:Option<ProfilePin>,between_polls:impl FnMut(u32)->Result<()>)->Result<serde_json::Value>{

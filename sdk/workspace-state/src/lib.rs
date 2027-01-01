@@ -301,7 +301,12 @@ fn sidecars(path: &Path,scope:Option<&LocalExcludedScope<'_>>) -> Result<()> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut name=path.as_os_str().to_os_string();name.push(suffix);
         let leaf=PathBuf::from(name);
-        if present(&leaf)? { checked_open_scoped(&leaf,false,scope)?; }
+        if present(&leaf)? {
+            if let Err(e)=checked_open_scoped(&leaf,false,scope) {
+                // The last connection removes its sidecars when it closes.
+                if present(&leaf)?{return Err(e)}
+            }
+        }
     }
     Ok(())
 }
