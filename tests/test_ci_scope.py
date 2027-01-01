@@ -74,6 +74,10 @@ class Scope(unittest.TestCase):
         self.assertIn("macos-latest", pick("src/moves.rs", diff=' #[cfg(target_os = "macos")]')["core"])
         self.assertNotIn("macos-latest", pick("src/moves.rs")["core"])
 
+    def test_macos_file_backend_without_a_platform_line(self):
+        for name in ("sdk/transfer-io/src/macos_file.rs", "crates/io/src/macos_file.rs", "sdk/transfer-io/src/file.rs"):
+            self.assertIn("macos-latest", pick(name)["core"], name)
+
 
 class Moves(unittest.TestCase):
     """changes() and select() on a real repository."""
