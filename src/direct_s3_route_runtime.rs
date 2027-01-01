@@ -29,7 +29,7 @@ use crate::processor_policy::{Compression, Effective, NameMode, Policy as Proces
 use crate::remote_store::direct_s3_pack_split::{
     max_json_etag, qualify_direct_pack_split_store, CurrentPacks, DirectBackendMatrixRow,
     DirectPackSplitSupport, DirectS3DataPackSession, InterruptedPack, LogicalPackInput, PackCapacityHold, PackFaultBoundary, PackPublishOutcome,
-    PackReopenStatus,
+    PackPruneReport, PackReopenStatus, PruneScope,
 };
 #[cfg(windows)]
 use crate::remote_store::direct_s3_pack_split::{
@@ -932,20 +932,24 @@ fn pack_record(
         selection_revision: owner.selection_revision,
         policy_revision: owner.policy_revision,
         split_revision: owner.split_revision,
-        layout: CommittedLayoutPointer::DataPack {
-            logical_id: m.logical_id.clone(),
-            logical_revision: entry.identity.logical_revision,
-            generation: head.manifest.generation,
-            pack_id: entry.pack_id.clone(),
-            offset: entry.offset,
-            stored_len: entry.stored_len,
-            head_etag: head.etag.clone(),
-            manifest_seal: head.manifest.clone(),
-            pack_etags: BTreeMap::from([(entry.pack_id.clone(), tag.to_owned())]),
-            format: entry.identity.format,
-            encrypted: entry.identity.encrypted,
-            key_version: entry.identity.key_version,
-        },
+        layout: pack_pointer(entry, head, tag),
+    }
+}
+
+fn pack_pointer(entry: &Entry, head: &Head, tag: &str) -> CommittedLayoutPointer {
+    CommittedLayoutPointer::DataPack {
+        logical_id: entry.identity.logical_id.clone(),
+        logical_revision: entry.identity.logical_revision,
+        generation: head.manifest.generation,
+        pack_id: entry.pack_id.clone(),
+        offset: entry.offset,
+        stored_len: entry.stored_len,
+        head_etag: head.etag.clone(),
+        manifest_seal: head.manifest.clone(),
+        pack_etags: BTreeMap::from([(entry.pack_id.clone(), tag.to_owned())]),
+        format: entry.identity.format,
+        encrypted: entry.identity.encrypted,
+        key_version: entry.identity.key_version,
     }
 }
 
@@ -1254,6 +1258,51 @@ impl P6SessionCatalogAdapter {
             &self.config.repo_id,
             &self.split_state_dir(),
         )
+    }
+
+    /// Removes packs that only long superseded generations name, or reports them.
+    /// `check` has to confirm the exclusive use of the destination.
+    pub(crate) fn prune_packs(
+        &self,
+        keep: std::time::Duration,
+        now: std::time::SystemTime,
+        apply: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<PackPruneReport> {
+        ensure!(self.store.is_s3(), "packs can only be pruned on S3");
+        ensure!(
+            active_journal_files_present(&self.state_root).is_empty(),
+            "an upload is unresolved; synchronize first, then prune"
+        );
+        let codec = self.pack_codec()?;
+        let session = self.open_pack_session()?;
+        let current = session.current_packs(codec)?;
+        let mut update = self.reserve_catalog_update(0)?;
+        // A record may still point to the generation that uploaded it. If the
+        // head holds the same version, read it there and free the old one.
+        let mut cited = BTreeSet::new();
+        let mut moved = false;
+        for record in update.catalog.records.values_mut() {
+            let CommittedLayoutPointer::DataPack { logical_id, logical_revision, manifest_seal, .. } = &record.layout else {
+                continue;
+            };
+            let same = current.manifest.entries.get(&format!("data:{logical_id}")).filter(|e| {
+                e.identity.logical_revision == *logical_revision && e.identity.plain_digest == record.logical_blake3
+            });
+            let Some(entry) = same else {
+                cited.insert(manifest_seal.digest.clone());
+                continue;
+            };
+            if manifest_seal != &current.head.manifest {
+                let tag = current.pack_etags.get(&entry.pack_id).context("listed pack has no ETag")?;
+                record.layout = pack_pointer(entry, &current.head, tag);
+                moved = true;
+            }
+        }
+        if apply && moved {
+            update.commit(|_| Ok(()))?;
+        }
+        session.prune(&PruneScope { current: &current, cited: &cited, keep, now }, codec, apply, check)
     }
 }
 

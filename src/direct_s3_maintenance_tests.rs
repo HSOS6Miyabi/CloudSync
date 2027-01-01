@@ -1,5 +1,6 @@
 //! Interrupted publications and long histories of the Direct S3 pack store.
 use super::*;
+use crate::remote_store::direct_s3_pack_split::confirmed_time;
 
 struct Device {
     adapter: Arc<P6SessionCatalogAdapter>,
@@ -299,6 +300,39 @@ fn capacity_is_relieved_by_merging_and_uploads_never_stop() -> Result<()> {
 }
 
 #[test]
+fn more_directories_than_the_head_can_list_share_packs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut d, oracle) = device(dir.path())?;
+    oracle.lock().unwrap().long_tags = true;
+    // The head lists about 110 packs here, and every directory needs its own.
+    fill(&mut d, 0..150)?;
+    let report = d.pass()?;
+    assert_eq!((report.packed_files, report.held_other, report.held_singletons), (302, 0, 0));
+    let shared = |d: &Device| -> Result<(usize, usize)> {
+        let session = d.adapter.open_pack_session()?;
+        let (head, wire) = session.observe_remote_head_readonly()?.unwrap();
+        let manifest = session.observe_manifest_readonly(&head.manifest, d.adapter.pack_codec()?)?;
+        assert_eq!(manifest.entries.len(), 302);
+        Ok((wire.pack_etags.len(), manifest.packs.values().filter(|p| p.class.directory_id.is_none()).count()))
+    };
+    let (listed, siblings) = shared(&d)?;
+    assert!(listed < 110 && siblings > 0, "{listed} listed, {siblings} shared");
+    d.assert_readable()?;
+    d.assert_readable_remote()?;
+    // Records in a shared pack can change, and shared packs merge again.
+    for round in 0..3 {
+        for i in 0..60 {
+            d.write(&format!("d{i:03}/a"), &format!("a{i}-{round}"))?;
+            d.write(&format!("d{i:03}/b"), &format!("b{i}-{round}"))?;
+        }
+        assert_eq!(d.pass()?.packed_files, 120, "round {round}");
+    }
+    assert!(shared(&d)?.0 < 110);
+    d.assert_readable()?;
+    d.assert_readable_remote()
+}
+
+#[test]
 fn a_merge_interrupted_at_any_step_keeps_every_record() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut d, oracle) = device(dir.path())?;
@@ -534,4 +568,232 @@ fn a_file_that_reappears_during_its_removal_stays() -> Result<()> {
     assert_eq!((report.already_committed_files, dropped), (3, 0));
     assert_eq!(d.listed(&["docs/c"])?, ["docs/c"]);
     d.assert_readable()
+}
+
+const DAY: u64 = 24 * 3600;
+/// Every object of the fixture carries the same upload time.
+fn days_later(days: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_225_600 + days * DAY)
+}
+impl Device {
+    fn prune(&self, days: u64, apply: bool) -> Result<PackPruneReport> {
+        self.adapter.prune_packs(std::time::Duration::from_secs(30 * DAY), days_later(days), apply, &|| Ok(()))
+    }
+}
+fn stored(oracle: &Mutex<Oracle>, part: &str) -> BTreeSet<String> {
+    oracle.lock().unwrap().objects.keys().filter(|k| k.contains(part)).cloned().collect()
+}
+/// Generation 1 has four files, 2 replaces docs/a and docs/b, 3 drops gone/x and gone/y.
+fn with_history(dir: &Path) -> Result<(Device, Arc<Mutex<Oracle>>)> {
+    let (mut d, oracle) = device(dir)?;
+    d.write("gone/x", "x")?;
+    d.write("gone/y", "y")?;
+    d.pass()?;
+    d.write("docs/a", "a2")?;
+    d.write("docs/b", "b2")?;
+    d.pass()?;
+    d.remove("gone/x")?;
+    d.remove("gone/y")?;
+    assert_eq!(d.pass_and_drop(&Rules::default())?.1, 2);
+    Ok((d, oracle))
+}
+
+#[test]
+fn prune_reports_first_and_removes_only_long_superseded_packs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut d, oracle) = with_history(dir.path())?;
+    let packs = stored(&oracle, "/packs/");
+    assert_eq!(packs.len(), 3);
+
+    let recent = d.prune(29, true)?;
+    assert_eq!((recent.kept_generations, recent.removable_packs, recent.removed_packs), (3, 0, 0));
+    let plan = d.prune(31, false)?;
+    assert_eq!((plan.stored_packs, plan.removable_packs, plan.superseded_generations), (3, 2, 2));
+    assert_eq!((plan.lost_files, plan.lost_versions, plan.unreadable_superseded_generations), (2, 2, 0));
+    assert!(plan.removable_bytes > 0 && plan.removed_packs == 0 && plan.stopped.is_none());
+    assert_eq!(stored(&oracle, "/packs/"), packs);
+
+    let manifests = stored(&oracle, "/generations/");
+    let done = d.prune(31, true)?;
+    assert_eq!((done.removed_packs, done.removed_bytes), (2, plan.removable_bytes));
+    assert_eq!(stored(&oracle, "/packs/").len(), 1);
+    assert_eq!(stored(&oracle, "/generations/"), manifests);
+    d.assert_readable()?;
+    d.assert_readable_remote()?;
+    // Again, also when more generations are kept than before.
+    assert_eq!(d.prune(31, true)?.removable_packs, 0);
+    assert_eq!(d.prune(1, true)?.removable_packs, 0);
+    for name in ["docs/a", "docs/b", "gone/x", "gone/y"] {
+        d.write(name, "again")?;
+    }
+    assert_eq!(d.pass()?.packed_files, 4);
+    d.assert_readable()
+}
+
+#[test]
+fn prune_keeps_what_the_local_catalog_still_reads() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut a, oracle) = device(&dir.path().join("a"))?;
+    a.pass()?;
+    a.write("more/x", "x")?;
+    a.write("more/y", "y")?;
+    a.pass()?;
+    // Another device replaced docs; this one still reads generation 1.
+    let mut b = a.peer(&dir.path().join("b"))?;
+    b.write("docs/a", "b-a")?;
+    b.write("docs/b", "b-b")?;
+    let revisions = a.adapter.with_catalog_locked(|c| c.pack_revisions.clone())?;
+    b.adapter.reserve_catalog_update(0)?.commit(|c| {
+        c.pack_revisions = revisions;
+        Ok(())
+    })?;
+    b.pass()?;
+    assert_eq!(a.prune(31, true)?.removed_packs, 0);
+    a.assert_readable()?;
+    // more/x now reads through the head, which no longer needs generation 2.
+    let record = a.adapter.lookup_committed("more/x")?.context("record")?;
+    assert!(matches!(record.layout, CommittedLayoutPointer::DataPack { generation: 3, .. }));
+    // For the other device nothing cites the first version any more.
+    assert_eq!(b.prune(31, true)?.removed_packs, 1);
+    assert_eq!(stored(&oracle, "/packs/").len(), 2);
+    b.assert_readable()
+}
+
+#[test]
+fn prune_refuses_whatever_it_cannot_prove() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (d, oracle) = with_history(dir.path())?;
+    let packs = stored(&oracle, "/packs/");
+    let manifest = |generation: u64| {
+        stored(&oracle, &format!("/generations/{generation:020}/")).into_iter().next().unwrap()
+    };
+    let refuse = |why: &str| -> Result<()> {
+        for apply in [false, true] {
+            let error = format!("{:#}", d.prune(31, apply).err().with_context(|| format!("accepted: {why}"))?);
+            assert!(error.contains(why), "{why}: {error}");
+        }
+        assert!(stored(&oracle, "/packs/").len() >= packs.len() - 1);
+        Ok(())
+    };
+    let without = |key: &str, why: &str| -> Result<()> {
+        let saved = oracle.lock().unwrap().objects.remove(key).unwrap();
+        refuse(why)?;
+        oracle.lock().unwrap().objects.insert(key.to_owned(), saved);
+        Ok(())
+    };
+    without(&manifest(2), "listing is incomplete")?;
+    let (_, wire) = d.adapter.open_pack_session()?.observe_remote_head_readonly()?.unwrap();
+    let listed = wire.pack_etags.keys().next().unwrap();
+    without(packs.iter().find(|k| k.ends_with(listed)).unwrap(), "listing is incomplete")?;
+
+    // A manifest that is kept for its age does not authenticate.
+    let key = manifest(2);
+    let good = oracle.lock().unwrap().objects[&key].clone();
+    oracle.lock().unwrap().objects.get_mut(&key).unwrap().0[40] ^= 1;
+    let error = format!("{:#}", d.prune(10, true).err().context("accepted a damaged manifest")?);
+    assert!(error.contains("cannot be verified"), "{error}");
+    // Superseded for long, it only makes the counts incomplete.
+    assert_eq!(d.prune(31, false)?.unreadable_superseded_generations, 1);
+    let error = format!("{:#}", d.prune(31, true).err().context("removed without knowing what is lost")?);
+    assert!(error.contains("would be lost are unknown"), "{error}");
+    oracle.lock().unwrap().objects.insert(key, good);
+
+    // The destination is no longer exclusive, or an object changed after the listing.
+    let keep = std::time::Duration::from_secs(30 * DAY);
+    let report = d.adapter.prune_packs(keep, days_later(31), true, &|| bail!("lock lost"))?;
+    assert_eq!((report.removed_packs, report.stopped.as_deref()), (0, Some("lock lost")));
+    let report = d.adapter.prune_packs(keep, days_later(31), true, &|| {
+        for (key, (_, tag)) in oracle.lock().unwrap().objects.iter_mut().filter(|(k, _)| k.contains("/packs/")) {
+            *tag = format!("\"{}\"", hash_b3(key.as_bytes()));
+        }
+        Ok(())
+    })?;
+    assert_eq!(report.removed_packs, 0);
+    assert!(report.stopped.is_some_and(|s| s.contains("changed")));
+    assert_eq!(stored(&oracle, "/packs/"), packs);
+
+    d.write("docs/a", "a3")?;
+    d.write("docs/b", "b3")?;
+    d.interrupt(&["docs/a", "docs/b"], PackFaultBoundary::DisconnectAfterManifest)?;
+    refuse("unresolved")
+}
+
+#[test]
+fn prune_deletes_exactly_the_version_it_compared() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (d, oracle) = with_history(dir.path())?;
+    let packs = stored(&oracle, "/packs/");
+    let set = |ids: &[&str]| {
+        let mut s = oracle.lock().unwrap();
+        for key in &packs {
+            s.versions.insert(key.clone(), ids.iter().map(|v| v.to_string()).collect());
+        }
+        s.deletes.clear();
+    };
+    // Another writer stores a new version between the comparison and the delete.
+    set(&["older", "seen"]);
+    oracle.lock().unwrap().replace_pack_after_head = true;
+    assert_eq!(d.prune(31, true)?.removed_packs, 2);
+    {
+        let mut s = oracle.lock().unwrap();
+        s.replace_pack_after_head = false;
+        let deletes = std::mem::take(&mut s.deletes);
+        assert_eq!(deletes.len(), 2);
+        for (key, version, _) in &deletes {
+            assert_eq!(version.as_deref(), Some("seen"));
+            assert_eq!(s.versions[key], ["older", "replaced"]);
+            assert!(s.objects.contains_key(key), "the new version was deleted");
+        }
+    }
+    // Objects from before versioning was switched on have the version "null".
+    set(&["older", "null"]);
+    assert_eq!(d.prune(31, true)?.removed_packs, 2);
+    let s = oracle.lock().unwrap();
+    assert!(s.deletes.len() == 2 && s.deletes.iter().all(|(key, v, _)| {
+        v.as_deref() == Some("null") && s.versions[key] == ["older"] && !s.objects.contains_key(key)
+    }));
+    drop(s);
+    d.assert_readable()
+}
+
+#[test]
+fn prune_does_not_rely_on_conditional_deletes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (d, oracle) = with_history(dir.path())?;
+    oracle.lock().unwrap().ignores_if_match = true;
+    oracle.lock().unwrap().deletes.clear();
+    let saved = oracle.lock().unwrap().objects.clone();
+    let keep = std::time::Duration::from_secs(30 * DAY);
+    let report = d.adapter.prune_packs(keep, days_later(31), true, &|| {
+        for (key, (_, tag)) in oracle.lock().unwrap().objects.iter_mut().filter(|(k, _)| k.contains("/packs/")) {
+            *tag = format!("\"{}\"", hash_b3(key.as_bytes()));
+        }
+        Ok(())
+    })?;
+    assert!(report.removed_packs == 0 && report.stopped.is_some());
+    assert!(oracle.lock().unwrap().deletes.is_empty(), "a changed object must not even be asked to go");
+    oracle.lock().unwrap().objects = saved;
+    assert_eq!(d.prune(31, true)?.removed_packs, 2);
+    assert!(oracle.lock().unwrap().deletes.iter().all(|(_, version, tag)| version.is_none() && tag.is_some()));
+    d.assert_readable()
+}
+
+#[test]
+fn a_removal_needs_a_time_that_the_storage_confirms() -> Result<()> {
+    use std::time::Duration;
+    let storage = days_later(0);
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    assert_eq!(confirmed_time(storage + minutes(59), Ok(storage))?, storage);
+    assert_eq!(confirmed_time(storage - minutes(59), Ok(storage))?, storage - minutes(59));
+    assert!(confirmed_time(storage + minutes(61), Ok(storage)).is_err());
+    assert!(confirmed_time(storage - minutes(61), Ok(storage)).is_err());
+
+    let dir = tempfile::tempdir()?;
+    let (d, oracle) = device(dir.path())?;
+    let lock = d.adapter.store.lock(".cloudsync-direct/write.lock")?;
+    let error = confirmed_time(storage, lock.stored_at()).err().context("accepted without a storage time")?;
+    assert!(error.to_string().contains("nothing was removed"));
+    oracle.lock().unwrap().last_modified = Some("Thu, 01 Jan 2026 00:00:00 GMT");
+    assert_eq!(lock.stored_at()?, storage);
+    lock.release()
 }

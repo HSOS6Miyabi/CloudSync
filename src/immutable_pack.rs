@@ -51,6 +51,7 @@ pub struct Tombstone{pub logical_revision:u64,pub source_version:String}
 pub struct Manifest{pub generation:u64,pub binding_id:String,pub entries:BTreeMap<String,Entry>,pub packs:BTreeMap<String,PackInfo>,pub tombstones:BTreeMap<String,Tombstone>}
 pub struct Encoded{identity:Identity,placement:Placement,bytes:Vec<u8>}
 impl Encoded {
+ pub(crate) fn directory_id(&self)->&str{&self.identity.directory_id}
  /// The exact stored bytes of a committed entry, for a move into a new pack.
  pub(crate) fn from_stored(e:&Entry,bytes:Vec<u8>)->Result<Self>{ensure!(bytes.len() as u64==e.stored_len&&hash(&bytes)==e.stored_digest,"corrupt live stored record");Ok(Self{identity:e.identity.clone(),placement:e.placement.clone(),bytes})}
 }
@@ -322,10 +323,10 @@ impl PackBuilder{
  /// Data Pack final wire is bounded by the same 8/16/32MiB protocol
  /// target. Move each already-encoded record into a reference-counted
  /// segment with no disk spool or second contiguous pack allocation.
- pub(crate) fn build_owned_data_parts(target:usize,mut records:Vec<Encoded>,codec:&impl RecordCodec)->Result<(Vec<MemoryPack>,Vec<Entry>)>{
+ pub(crate) fn build_owned_data_parts(target:usize,mut records:Vec<Encoded>,mode:GroupMode,codec:&impl RecordCodec)->Result<(Vec<MemoryPack>,Vec<Entry>)>{
   ensure!(Self::supports_target(Domain::Data,target),"invalid memory Data Pack target");
   let builder=Self{target,hard:target,dir:PathBuf::new(),directory_data_small_test:false};
-  let plans=builder.plan_assemblies(Domain::Data,&records,GroupMode::Directory,codec)?;
+  let plans=builder.plan_assemblies(Domain::Data,&records,mode,codec)?;
   let(mut packs,mut entries)=(vec![],vec![]);
   for plan in plans{
    let mut parts=Vec::with_capacity(plan.end-plan.start+2);

@@ -170,6 +170,26 @@ pub enum DirectS3RouteSubcommand {
         #[arg(long)]
         master_key_env: Option<String>,
     },
+    /// Show which Data Packs only superseded generations still use, and remove them with --apply --exclusive.
+    ///
+    /// Without --apply nothing changes. `lost_files` counts files, mostly deleted ones, that can no longer be
+    /// restored afterwards; `lost_versions` counts older versions of files that are still stored.
+    /// Only this computer's catalog is consulted: older versions that just another device still refers to
+    /// are lost for that device as well.
+    Prune {
+        /// Keep every generation that was replaced less than this many days ago.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=36500))]
+        keep_days: u64,
+        /// Permanently remove the packs. They cannot be recovered.
+        #[arg(long, requires = "exclusive")]
+        apply: bool,
+        /// Confirm that no other computer or program uses this destination now.
+        #[arg(long)]
+        exclusive: bool,
+        /// Optional environment variable name overriding the master key.
+        #[arg(long)]
+        master_key_env: Option<String>,
+    },
     /// Disable Direct S3 Pack/Split opt-in on a workspace (refuses if an unresolved hold exists).
     Disable {
         /// Optional environment variable name supplying the repository master key for live journal hold checks.
@@ -753,6 +773,29 @@ pub fn run_registered(args:DirectS3RouteArgs,profile:Option<&str>,explicit_enrol
             println!("{}", serde_json::to_string(&receipt)?);
             Ok(())
         }
+        DirectS3RouteSubcommand::Prune { keep_days, apply, exclusive: _, master_key_env } => {
+            let root = root.context("--root is required for direct-s3-route prune")?;
+            let state = state.context("--state is required for direct-s3-route prune")?;
+            let storage = storage.context("--storage is required for direct-s3-route prune")?;
+            let key_override = master_key_env
+                .as_deref()
+                .map(read_master_key_env)
+                .transpose()?;
+            let config = Config::read(&storage)?;
+            let preflight = Direct::preflight_index(&root, &state, false)?;
+            let direct =
+                Direct::open_preflight(&root, &state, &config, false, false, false, preflight)?;
+            let keep = std::time::Duration::from_secs(keep_days * 24 * 3600);
+            let report = direct.prune_s3_packs(keep, apply, key_override)?;
+            println!("{}", serde_json::to_string(&report)?);
+            if let Some(reason) = &report.stopped {
+                bail!("removal stopped after {} packs: {reason}", report.removed_packs);
+            }
+            if let Some(reason) = &report.lock_not_released {
+                bail!("{} packs removed, but the destination lock could not be released: {reason}", report.removed_packs);
+            }
+            Ok(())
+        }
         DirectS3RouteSubcommand::Disable { master_key_env } => {
             ensure!(!explicit_enroll,"route disable cannot enroll");
             let root=root.context("--root required for Direct route disable")?;
@@ -855,6 +898,21 @@ mod tests {
 
         assert!(resolve_limits(None, SplitSettingV2::Off, &[rule], Some(65536), None, None).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn prune_is_a_dry_run_unless_both_flags_are_given() {
+        let parse = |flags: &[&str]| TestCli::try_parse_from([&["cloudsync", "direct-s3-route", "prune"], flags].concat());
+        let prune = |flags: &[&str]| match parse(flags).unwrap().cmd {
+            TestCmd::DirectS3Route(DirectS3RouteArgs {
+                command: DirectS3RouteSubcommand::Prune { keep_days, apply, .. }, ..
+            }) => (keep_days, apply),
+            _ => panic!("another command"),
+        };
+        assert_eq!(prune(&[]), (30, false));
+        assert_eq!(prune(&["--exclusive"]), (30, false));
+        assert_eq!(prune(&["--apply", "--exclusive", "--keep-days", "90"]), (90, true));
+        assert!(parse(&["--apply"]).is_err() && parse(&["--keep-days", "0"]).is_err());
     }
 
     #[test]

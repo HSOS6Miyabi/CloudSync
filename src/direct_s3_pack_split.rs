@@ -56,6 +56,10 @@ use crate::large_file_streaming_chunk::{
 
 #[path="direct_s3_member_upload.rs"]
 mod member_upload;
+#[path="direct_s3_prune.rs"]
+mod prune;
+pub use prune::PackPruneReport;
+pub(crate) use prune::{confirmed_time, PruneScope};
 
 const HEAD_POINTER_MAX_BYTES: u64 = 65_536;
 const SPLIT_ENVELOPE_MAX_BYTES: u64 = 16 * 1024 * 1024 + 65_536;
@@ -1723,6 +1727,8 @@ impl<'a,'w,'s> P6Mutation<'a,'w,'s>{
 const RELIEF_START_BYTES: u64 = 44 * 1024;
 const RELIEF_STOP_BYTES: u64 = 34 * 1024;
 const RELIEF_ROUNDS: usize = 8;
+/// Largest directory that may share a pack with its siblings.
+const SIBLING_BYTES: u64 = 1024 * 1024;
 
 struct GenerationChange {
     stages: Vec<immutable_pack::MemoryPack>,
@@ -2406,7 +2412,7 @@ impl DirectS3DataPackSession {
                 encoded_group.push(enc);
             }
             let (stages, entries) =
-                PackBuilder::build_owned_data_parts(pack_target_bytes,encoded_group,codec)?;
+                PackBuilder::build_owned_data_parts(pack_target_bytes,encoded_group,GroupMode::Directory,codec)?;
             for st in stages {
                 let stage_entries: Vec<Entry> = entries
                     .iter()
@@ -2511,8 +2517,9 @@ impl DirectS3DataPackSession {
         }, codec, fault, &mut P6Mutation::legacy(), &mut BTreeMap::new(), Some(source_fence), &mut || settle(&gone))?))
     }
 
-    /// Merges small packs of one directory, so that fewer packs stay listed in
-    /// the size-limited head. Copies stored bytes and deletes nothing.
+    /// Merges small packs of one directory, or of small sibling directories if
+    /// that is not enough, so that fewer packs stay listed in the size-limited
+    /// head. Copies stored bytes and deletes nothing.
     fn relieve_capacity(
         &self,
         prior: &(Head, RemoteDataPackHeadWire),
@@ -2532,14 +2539,31 @@ impl DirectS3DataPackSession {
         }
         if wire.pack_etags.is_empty(){return Ok(None);}
         let per_pack = head.pointer_bytes / wire.pack_etags.len() as u64 + 1;
-        let plan = pack_maintenance::plan_relief(&packs,
-            (head.pointer_bytes - RELIEF_STOP_BYTES).div_ceil(per_pack) as usize,
-            pack_maintenance::Limits { target: pack_target_bytes as u64, max_bytes: 32 * 1024 * 1024, max_groups: 8 });
+        let surplus = (head.pointer_bytes - RELIEF_STOP_BYTES).div_ceil(per_pack) as usize;
+        let limits = pack_maintenance::Limits { target: pack_target_bytes as u64, max_bytes: 32 * 1024 * 1024, max_groups: 8 };
+        let (mut plan, freed) = pack_maintenance::plan_relief(&packs, surplus, limits);
+        if freed < surplus {
+            // Too many directories: small ones with the same parent share packs.
+            let mut directories: BTreeMap<&str, u64> = BTreeMap::new();
+            for e in manifest.entries.values() {
+                *directories.entry(&e.identity.directory_id).or_default() += e.stored_len;
+            }
+            for e in manifest.entries.values() {
+                if directories[e.identity.directory_id.as_str()] > SIBLING_BYTES {
+                    packs.remove(&e.pack_id);
+                }
+            }
+            packs.values_mut().for_each(|p| p.group.directory_id = None);
+            let (shared, more) = pack_maintenance::plan_relief(&packs, surplus, limits);
+            if more > freed {
+                plan = shared;
+            }
+        }
         if plan.is_empty() {
             return Ok(None);
         }
         let (mut stages, mut moved) = (Vec::new(), Vec::new());
-        for ids in plan.into_values() {
+        for (class, ids) in plan {
             let mut records = Vec::new();
             for id in &ids {
                 let mut live: Vec<&Entry> = manifest.entries.values().filter(|e| &e.pack_id == id).collect();
@@ -2547,7 +2571,14 @@ impl DirectS3DataPackSession {
                 records.append(&mut self.read_stored_records(&manifest.packs[id],
                     wire.pack_etags.get(id).context("listed pack has no ETag")?, &live)?);
             }
-            let (mut s, mut e) = PackBuilder::build_owned_data_parts(pack_target_bytes, records, codec)?;
+            let mode = if class.directory_id.is_some() {
+                GroupMode::Directory
+            } else {
+                // The records of one directory stay next to each other.
+                records.sort_by(|a, b| a.directory_id().cmp(b.directory_id()));
+                GroupMode::SmallSiblings { max_dir_bytes: SIBLING_BYTES as usize }
+            };
+            let (mut s, mut e) = PackBuilder::build_owned_data_parts(pack_target_bytes, records, mode, codec)?;
             stages.append(&mut s);
             moved.append(&mut e);
         }

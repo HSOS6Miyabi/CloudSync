@@ -816,6 +816,28 @@ impl Direct{
     pub fn last_s3_processor_route_report(&self)->Option<&crate::direct_s3_processor_route::DirectS3RoutePassReport>{
         self.s3_processor_route.as_ref().and_then(|a|a.last_report.as_ref())
     }
+    /// Finds the packs that only long superseded generations name. With `apply`
+    /// they are removed under the destination lock; older versions of files, and
+    /// files deleted before `keep`, can then no longer be restored.
+    pub fn prune_s3_packs(&self,keep:Duration,apply:bool,master_key_override:Option<String>)->Result<crate::remote_store::direct_s3_pack_split::PackPruneReport>{
+        let att=self.s3_processor_route.as_ref().context("Direct S3 Pack/Split route is not enabled on this workspace")?;
+        let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
+            self.store.clone(),att.config.clone(),&self.w.state,master_key_override.or_else(||att.master_key.clone()))?;
+        let local=std::time::SystemTime::now();
+        if !apply{return adapter.prune_packs(keep,local,false,&||Ok(()))}
+        let writer=self.store.lock(".cloudsync-direct/write.lock")?;
+        let check=||->Result<()>{
+            self.w.verify()?;writer.verify()?;
+            ensure!(self.store.direct_owner_marker_matches(OWNER,&self.owner)?,"remote destination changed");Ok(())
+        };
+        let report=crate::remote_store::direct_s3_pack_split::confirmed_time(local,writer.stored_at())
+            .and_then(|now|adapter.prune_packs(keep,now,true,&check));
+        // What was removed has to be reported even if the release fails.
+        let released=writer.release();
+        let mut report=report?;
+        report.lock_not_released=released.err().map(|e|format!("{e:#}"));
+        Ok(report)
+    }
     pub fn cold_read_s3_routed_file(&self,relative_path:&str,output_path:&Path,master_key_override:Option<&str>)->Result<crate::direct_s3_processor_route::ColdReadVerificationReceipt>{
         let canonical=relative_path.to_lowercase();
         let att=self.s3_processor_route.as_ref().context("Direct S3 Pack/Split route is not enabled on this workspace")?;

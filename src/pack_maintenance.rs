@@ -97,13 +97,14 @@ pub(crate) fn plan_reclaim<G: Ord + Clone>(
     plan.groups
 }
 
-/// Packs to merge, by group, so that about `surplus` fewer packs stay listed.
-/// For stores that keep every pack: it costs space and only buys capacity.
+/// Packs to merge, by group, so that about `surplus` fewer packs stay listed,
+/// and how many fewer that is at least. For stores that keep every pack: it
+/// costs space and only buys capacity.
 pub(crate) fn plan_relief<G: Ord + Clone>(
     packs: &BTreeMap<String, PackUse<G>>,
     surplus: usize,
     limits: Limits,
-) -> BTreeMap<G, Vec<String>> {
+) -> (BTreeMap<G, Vec<String>>, usize) {
     let mut plan = Plan { groups: BTreeMap::new(), bytes: 0, limits };
     let mut groups: BTreeMap<&G, Vec<(&String, u64)>> = BTreeMap::new();
     for (id, p) in packs {
@@ -113,7 +114,14 @@ pub(crate) fn plan_relief<G: Ord + Clone>(
     }
     let mut gains: Vec<_> = groups
         .into_iter()
-        .filter_map(|(group, ids)| {
+        .filter_map(|(group, mut ids)| {
+            // A group above the copy limit gives its smallest packs first.
+            ids.sort_by_key(|(id, live)| (*live, *id));
+            let mut bytes = 0;
+            ids.retain(|(_, live)| {
+                bytes += live;
+                bytes <= limits.max_bytes
+            });
             let bytes = ids.iter().map(|(_, live)| live).sum::<u64>();
             // Sequential filling leaves every two neighbours above one target.
             let output = (2 * bytes / limits.target) as usize + 1;
@@ -130,7 +138,7 @@ pub(crate) fn plan_relief<G: Ord + Clone>(
             freed += gain;
         }
     }
-    plan.groups
+    (plan.groups, freed)
 }
 
 #[cfg(test)]
@@ -298,15 +306,15 @@ mod tests {
             let mut rounds = 0;
             while m.packs.len() > 350 {
                 let before = m.packs.len();
-                let plan = plan_relief(&m.packs, before - 350, LIMITS);
+                let (plan, freed) = plan_relief(&m.packs, before - 350, LIMITS);
                 assert!(!plan.is_empty() && plan.len() <= LIMITS.max_groups, "seed {seed}");
                 m.apply(&plan);
-                assert!(m.packs.len() < before);
+                assert!(freed > 0 && m.packs.len() <= before - freed);
                 rounds += 1;
             }
             assert!(rounds <= 2, "seed {seed}: {rounds} rounds");
             assert_eq!(m.records.len(), 450);
-            assert!(plan_relief(&m.packs, 0, LIMITS).is_empty());
+            assert!(plan_relief(&m.packs, 0, LIMITS).0.is_empty());
         }
     }
 
@@ -315,6 +323,16 @@ mod tests {
         let packs: BTreeMap<_, _> = (0..500u64)
             .map(|i| (i.to_string(), PackUse { group: i, payload: 2000, live: 2000 }))
             .collect();
-        assert!(plan_relief(&packs, 100, LIMITS).is_empty());
+        assert!(plan_relief(&packs, 100, LIMITS).0.is_empty());
+    }
+
+    #[test]
+    fn relief_copies_part_of_a_group_above_the_limit() {
+        let packs: BTreeMap<_, _> = (0..100u64)
+            .map(|i| (format!("{i:03}"), PackUse { group: 0, payload: TARGET / 5, live: TARGET / 5 }))
+            .collect();
+        let (plan, freed) = plan_relief(&packs, 90, LIMITS);
+        let copied = plan[&0].len() as u64 * (TARGET / 5);
+        assert!(copied <= LIMITS.max_bytes && copied > LIMITS.max_bytes - TARGET && freed > 25, "{copied} {freed}");
     }
 }
