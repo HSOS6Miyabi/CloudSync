@@ -45,6 +45,7 @@ impl Drive {
         Self::open_with_storage(config, None)
     }
     pub fn open_with_storage(config: &crate::remote_store::Config, storage_path: Option<&Path>) -> Result<Self> {
+        config.validate_processor_family()?;
         let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path,
             &config.backend,
@@ -61,6 +62,14 @@ impl Drive {
         })
     }
 
+    /// Actual authenticated Drive scope, required before new workspace binding.
+    pub fn verify_family_destination(&self,config:&crate::remote_store::Config)->Result<()>{
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        ensure!(config.backend=="google-drive"&&config.options.get("root_id").is_some_and(|id|id==&self.scope.root_id)
+            &&config.options.get("drive_id")==self.scope.drive_id.as_ref(),
+            "Google Drive authenticated folder differs from explicit family destination");
+        Ok(())
+    }
     fn walk(&self, path: &str, mkdir: bool) -> Result<Option<Item>> {
         ensure!(
             path.is_empty() || valid_path(path),

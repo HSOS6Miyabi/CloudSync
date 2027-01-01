@@ -434,6 +434,7 @@ impl Sync {
         storage_path: Option<&Path>,
         initialize: bool,
     ) -> Result<Self> {
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         let transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
             storage_path,
             &config.backend,
@@ -459,6 +460,24 @@ impl Sync {
         initialize: bool,
     ) -> Result<Self> {
         let state = State::open(root, state, &drive, initialize)?;
+        Self::from_owned_state(state,drive,transforms)
+    }
+    /// Registered startup consumes the exact owner acquired by the common
+    /// family gate. A verified existing family cannot initialize a new index.
+    pub fn with_owned_drive(
+        workspace:crate::model::Workspace,
+        verified:&crate::processor_family_gate::VerifiedProcessorFamily,
+        config:&Config,drive:Drive,initialize:bool,
+    )->Result<Self>{
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        verified.cloudsync()?;
+        verified.verify_workspace(&workspace,config)?;
+        ensure!(initialize==verified.was_fresh_enrollment(),"OneDrive index initialize requires actual fresh family enrollment");
+        drive.verify_family_destination(config)?;
+        let state=State::open_owned(workspace,&drive,initialize)?;
+        Self::from_owned_state(state,drive,None)
+    }
+    fn from_owned_state(state:State,drive:Drive,transforms:Option<crate::storage_transforms::WorkspaceTransforms>)->Result<Self>{
         drive.attach_token_cache(state.workspace.state.join(TOKEN_CACHE));
         let local = Local::open(&state.workspace.root)?;
         let reloader = crate::storage_transforms::TransformReloader::new(state.workspace.state.clone(), None);
@@ -482,6 +501,7 @@ impl Sync {
     }
 
     pub fn load_transforms_from_storage(&mut self, storage: &Path, config: &Config) -> Result<()> {
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         self.set_storage_config_path(storage.to_path_buf());
         self.transforms = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(
             Some(storage),

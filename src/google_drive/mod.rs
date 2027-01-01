@@ -352,6 +352,29 @@ impl Drive {
         delete_local: bool,
         delete_remote: bool,
     ) -> Result<()> {
+        ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
+        if let Some(path)=storage{Config::read(path)?.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;}
+        let w=Workspace::open(root,state)?;
+        self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,false)
+    }
+    /// Production registered sync consumes the gate's exact acquired owner.
+    pub fn run_owned_with_storage(
+        self,w:Workspace,verified:&crate::processor_family_gate::VerifiedProcessorFamily,config:&Config,
+        storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,
+    )->Result<()>{
+        ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        verified.cloudsync()?;
+        verified.verify_workspace(&w,config)?;
+        self.verify_family_destination(config)?;
+        // A genuine new enrollment is the only initialization permit. Once
+        // created, every normal pass/reload uses existing-only shared recovery.
+        drop(index::Index::open_owned(&w,&self.scope,&self.account,verified.was_fresh_enrollment())?);
+        self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,true)
+    }
+    fn run_with_workspace(
+        self,w:Workspace,storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,registered:bool,
+    )->Result<()>{
         ensure!(
             (1..=86400).contains(&interval),
             "Google Drive interval must be 1..86400 seconds"
@@ -362,7 +385,6 @@ impl Drive {
             account,
             mut transforms,
         } = self;
-        let w = Workspace::open(root, state)?;
         if transforms.is_none() {
             if let Some(storage_path) = storage {
                 let cfg = Config::read(storage_path)?;
@@ -431,7 +453,7 @@ impl Drive {
                     match crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                         Ok(next) => {
                             let ok = (|| -> bool {
-                                let Ok(idx) = index::Index::open(&w, &scope, &account) else { return true; };
+                                let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) else { return true; };
                                 let Ok(base) = idx.load() else { return true; };
                                 let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
                                 if !has_enc { return true; }
@@ -445,7 +467,7 @@ impl Drive {
                         Err(e) => eprintln!("Google Drive transform reload skipped: {e:#}"),
                     }
                 }
-                let mut result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
+                let mut result = sync::sync_with_review_and_transforms_mode(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered);
                 let mut auto_retries = 0u32;
                 while let Err(ref e) = result {
                     if once || auto_retries >= 3 || crate::upload_source::is_deferred(e.as_ref()) {
@@ -459,7 +481,7 @@ impl Drive {
                                 }
                                 crate::sync_autorepair::ErrorKind::StaleRemoteCursor => {
                                     token = None;
-                                    if let Ok(idx) = index::Index::open(&w, &scope, &account) {
+                                    if let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) {
                                         let _ = idx.clear_change_state();
                                     }
                                 }
@@ -478,7 +500,7 @@ impl Drive {
                                         let cfg = &prepared.config;
                                         if let Ok(next) = crate::storage_transforms::WorkspaceTransforms::from_config_with_context(storage, &cfg.backend, &cfg.options, &cfg.credentials) {
                                             let ok = (|| -> bool {
-                                                let Ok(idx) = index::Index::open(&w, &scope, &account) else { return true; };
+                                                let Ok(idx) = index::Index::open_for_sync(&w, &scope, &account,registered) else { return true; };
                                                 let Ok(base) = idx.load() else { return true; };
                                                 let has_enc = base.values().any(|r| r.local.kind == "file" && r.stored_codec.as_deref().is_some_and(|c| c.contains("crypt")));
                                                 if !has_enc { return true; }
@@ -515,7 +537,7 @@ impl Drive {
                     if let Some(obs) = &observer {
                         let _ = obs.take(false);
                     }
-                    result = sync::sync_with_review_and_transforms(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review);
+                    result = sync::sync_with_review_and_transforms_mode(&client, &w, &scope, &account, transforms.as_deref(), delete_local, delete_remote, &mut review,registered);
                 }
                 match result {
                     Ok(()) => {
@@ -523,7 +545,7 @@ impl Drive {
                         backoff.record_ok();
                         auto_repair.record_ok();
                         if cfg!(windows) && badges_dirty && crate::cloud::owned_root(&w.root).unwrap_or(false) {
-                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
+                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
                                 if let Ok(base) = idx.load() {
                                     for (p, rec) in &base {
                                         if let Ok(full) = w.path(p) {
@@ -547,7 +569,7 @@ impl Drive {
                         #[cfg(windows)]
                         if !audit_startup_done && crate::cloud::owned_root(&w.root).unwrap_or(false) {
                             audit_startup_done = true;
-                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
+                            if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
                                 if let Ok(base) = idx.load() {
                                     let _ = crate::cloud::audit_pending_generic(
                                         "google-drive", &w.root, &rules, &mut pending_audit, true,
@@ -600,7 +622,7 @@ impl Drive {
                 }
                 #[cfg(windows)]
                 if !paused && !last_error && pending_audit.should_run(Instant::now()) && crate::cloud::owned_root(&w.root).unwrap_or(false) {
-                    if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open(&w, &scope, &account)) {
+                    if let (Ok(rules), Ok(idx)) = (crate::exclusions::Rules::read(&w.state), index::Index::open_for_sync(&w, &scope, &account,registered)) {
                         if let Ok(base) = idx.load() {
                             if crate::cloud::audit_pending_generic(
                                 "google-drive", &w.root, &rules, &mut pending_audit, false,

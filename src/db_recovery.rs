@@ -487,12 +487,14 @@ fn salvage_sqlite_tables(src_path: &Path, dst_path: &Path, keep_full_sync: bool)
     Ok(Some((salvaged, lost)))
 }
 
-fn try_open_stage0(db_path: &Path, keep_full_sync: bool) -> rusqlite::Result<Connection> {
+fn try_open_stage0(db_path: &Path, keep_full_sync: bool, allow_create:bool) -> rusqlite::Result<Connection> {
     // A failed probe must not checkpoint on close: the WAL of a corrupt
     // database would be merged and deleted before the gate and the backup.
     // Without a WAL, closing normally removes the empty one this probe makes.
     let has_wal = fs::metadata(with_suffix(db_path, "-wal")).is_ok_and(|m| m.len() > 0);
-    let conn = Connection::open(db_path)?;
+    let conn = if allow_create{Connection::open(db_path)?}else{
+        Connection::open_with_flags(db_path,OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NO_MUTEX|OpenFlags::SQLITE_OPEN_NOFOLLOW)?
+    };
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)?;
     apply_standard_pragmas(&conn, keep_full_sync)?;
     probe_schema_o1(&conn)?;
@@ -541,8 +543,21 @@ pub fn open_or_recover_sqlite<G>(
 where
     G: FnOnce() -> RebuildSafety,
 {
+    recover_sqlite_mode(db_path,state_dir,backend,keep_full_sync,true,safety_gate)
+}
+/// Existing registered index: no CREATE and no Stage 4 empty rebuild, even
+/// if the main name disappears between checks. Qualified backup, SHM cleanup,
+/// REINDEX and complete row salvage are still the same recovery ladder.
+pub fn open_existing_sqlite_strict<G>(
+    db_path:&Path,state_dir:&Path,backend:&str,keep_full_sync:bool,safety_gate:G,
+)->Result<RecoveredDb> where G:FnOnce()->RebuildSafety{
+    recover_sqlite_mode(db_path,state_dir,backend,keep_full_sync,false,safety_gate)
+}
+fn recover_sqlite_mode<G>(
+    db_path:&Path,state_dir:&Path,backend:&str,keep_full_sync:bool,allow_create:bool,safety_gate:G,
+)->Result<RecoveredDb> where G:FnOnce()->RebuildSafety{
     // Stage 0: schema reachability, no full-DB scan or secondary-index proof.
-    let first_err = match try_open_stage0(db_path, keep_full_sync) {
+    let first_err = match try_open_stage0(db_path, keep_full_sync,allow_create) {
         Ok(conn) => {
             return Ok(RecoveredDb {
                 conn,
@@ -568,7 +583,7 @@ where
     let backup = quarantine_file(state_dir, db_path, true)
         .with_context(|| format!("SQLite database is corrupted and could not be backed up; original kept ({first_err})"))?;
     let _ = cleanup_orphan_shm(db_path);
-    if let Ok(conn) = try_open_stage0(db_path, keep_full_sync) {
+    if let Ok(conn) = try_open_stage0(db_path, keep_full_sync,allow_create) {
         if quick_check_ok(&conn) {
             sync_protocol::emit_auto_repair(
                 "sqlite-recovery",
@@ -624,7 +639,8 @@ where
         }
         // Stage 4: there is nothing to salvage, and the gate admitted a
         // non-deleting rebuild.
-        Ok(None) => replace_database(db_path, None, &backup).map(|()| None),
+        Ok(None) if allow_create => replace_database(db_path, None, &backup).map(|()| None),
+        Ok(None) => Err(anyhow!("registered SQLite authority has no qualified recoverable rows; original and backup retained ({first_err})")),
         Err(e) => Err(anyhow!(
             "SQLite database is corrupted and could not be salvaged; original kept: {e:#} ({first_err})"
         )),
@@ -636,7 +652,7 @@ where
             return Err(e);
         }
     };
-    let conn = try_open_stage0(db_path, keep_full_sync)
+    let conn = try_open_stage0(db_path, keep_full_sync,allow_create)
         .with_context(|| format!("open replaced SQLite db {}", db_path.display()))?;
     let (action, detail) = match rows {
         Some(rows) => ("row-salvage", format!("salvaged={rows}")),
@@ -685,6 +701,18 @@ pub(crate) fn break_schema_entry(path: &Path, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strict_existing_sqlite_no_create_and_normal_wal_reopen()->Result<()>{
+        let d=tempfile::tempdir()?;let p=d.path().join("registered.db");
+        assert!(open_existing_sqlite_strict(&p,d.path(),"fixture",true,||RebuildSafety::SafeNonDeletingRebuild).is_err());
+        assert!(!p.exists());
+        let c=Connection::open(&p)?;
+        apply_standard_pragmas(&c,true)?;
+        c.execute_batch("CREATE TABLE current(value TEXT); INSERT INTO current VALUES('kept');")?;
+        let r=open_existing_sqlite_strict(&p,d.path(),"fixture",true,||RebuildSafety::SafeNonDeletingRebuild)?;
+        assert_eq!(r.conn.query_row("SELECT value FROM current",[],|r|r.get::<_,String>(0))?,"kept");
+        assert!(!r.rebuilt_from_scratch);drop(r);drop(c);Ok(())
+    }
 
     #[test]
     fn stage2_repair_live_index_and_stage3_salvage_preserve_rows() -> Result<()> {

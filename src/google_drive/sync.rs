@@ -277,7 +277,14 @@ pub(super) fn sync_with_review_and_transforms(
     delete_remote: bool,
     review: &mut Review,
 ) -> Result<()> {
-    let index = Index::open(w, scope, account)?;
+    sync_with_review_and_transforms_mode(client,w,scope,account,transforms,delete_local,delete_remote,review,false)
+}
+pub(super) fn sync_with_review_and_transforms_mode(
+    client:&Client,w:&Workspace,scope:&Scope,account:&str,
+    transforms:Option<&crate::storage_transforms::WorkspaceTransforms>,
+    delete_local:bool,delete_remote:bool,review:&mut Review,registered:bool,
+)->Result<()>{
+    let index = Index::open_for_sync(w, scope, account,registered)?;
     let rules = Rules::read(&w.state)?;
     use crate::transfer::{Capabilities,Method};
     Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();

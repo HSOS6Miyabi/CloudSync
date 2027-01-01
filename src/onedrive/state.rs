@@ -282,6 +282,10 @@ impl State {
     pub(super) fn open(root: &Path, state: &Path, drive: &Drive, initialize: bool) -> Result<Self> {
         Self::bind(root, state, &drive.drive_id, &drive.root_id, initialize)
     }
+    pub(super) fn open_owned(workspace:Workspace,drive:&Drive,initialize:bool)->Result<Self>{
+        let root=workspace.root.clone();let state=workspace.state.clone();
+        Self::bind_impl(&root,&state,&drive.drive_id,&drive.root_id,initialize,Some(workspace))
+    }
 
     fn bind(
         root: &Path,
@@ -290,10 +294,13 @@ impl State {
         root_id: &str,
         initialize: bool,
     ) -> Result<Self> {
+        Self::bind_impl(root,state,drive_id,root_id,initialize,None)
+    }
+    fn bind_impl(root:&Path,state:&Path,drive_id:&str,root_id:&str,initialize:bool,owned:Option<Workspace>)->Result<Self>{
         ordinary(root, true)?;
         let root = root.canonicalize()?;
         separate(&root, &proposed_path(state)?)?;
-        if initialize {
+        if initialize&&owned.is_none() {
             fs::create_dir_all(state)?;
         }
         ordinary(state, true)?;
@@ -302,7 +309,7 @@ impl State {
         check_layout(&state, initialize)?;
         #[cfg(windows)]
         let _lease = crate::model::ordinary_directory_lease(&state)?;
-        let workspace = Workspace::open(&root, &state)?;
+        let workspace=match owned{Some(workspace)=>{workspace.require_exclusive_owner()?;workspace},None=>Workspace::open(&root,&state)?};
         ensure!(
             workspace.root == root && workspace.state == state,
             "OneDrive directories changed"
@@ -364,6 +371,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owned_binding_consumes_same_workspace_and_never_reopens_lock()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let root=d.path().join("root");let state=d.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;
+        let w=Workspace::open(&root,&state)?;
+        let drive=Drive::offline();
+        let owner=State::open_owned(w,&drive,true)?;
+        assert!(Workspace::open(&root,&state).is_err());
+        assert!(owner.snapshot.is_none());drop(owner);
+        let w=Workspace::open(&root,&state)?;
+        let owner=State::open_owned(w,&drive,false)?;
+        assert!(owner.snapshot.is_none());drop(owner);Ok(())
+    }
 
     #[test]
     fn damaged_index_is_replaced_only_after_it_was_quarantined() {

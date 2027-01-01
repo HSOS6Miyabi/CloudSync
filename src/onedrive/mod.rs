@@ -549,12 +549,22 @@ impl Drive {
         }
     }
     pub fn open(config: &Config) -> Result<Self> {
+        config.validate_processor_family()?;
         Self::connect(options(config)?)
+    }
+    /// Actual discovery result must agree before new workspace enrollment.
+    /// This is a read-only transport scope check, not a creation permit.
+    pub fn verify_family_destination(&self,config:&Config)->Result<()>{
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        ensure!(config.backend=="onedrive"&&config.options.get("drive_id").is_some_and(|id|id==&self.drive_id),
+            "OneDrive authenticated drive differs from explicit family destination");
+        Ok(())
     }
 
     /// Interactive sign-in is an explicit caller decision. A storage file
     /// alone must never trigger an unsolicited device-code prompt.
     pub fn sign_in(config: &Config) -> Result<Self> {
+        config.validate_processor_family()?;
         ensure!(
             config.credentials.is_empty(),
             "omit credentials when using --sign-in"

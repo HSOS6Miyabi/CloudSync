@@ -77,6 +77,16 @@ fn check_apply(a: &Apply) -> Result<()> {
 
 impl Index {
     pub(super) fn open(w: &Workspace, scope: &Scope, account: &str) -> Result<Self> {
+        Self::open_impl(w,scope,account,None)
+    }
+    pub(super) fn open_owned(w:&Workspace,scope:&Scope,account:&str,fresh:bool)->Result<Self>{
+        w.require_exclusive_owner()?;
+        Self::open_impl(w,scope,account,Some(fresh))
+    }
+    pub(super) fn open_for_sync(w:&Workspace,scope:&Scope,account:&str,registered:bool)->Result<Self>{
+        if registered{Self::open_owned(w,scope,account,false)}else{Self::open(w,scope,account)}
+    }
+    fn open_impl(w:&Workspace,scope:&Scope,account:&str,owned:Option<bool>)->Result<Self> {
         w.verify()?;
         ensure!(
             ordinary(&w.state, true)?
@@ -94,23 +104,29 @@ impl Index {
             "drive-v1", &w.root, key, scope, account,
         ))?);
         for suffix in ["", "-journal", "-wal", "-shm"] {
-            ordinary(&w.state.join(format!("{DB}{suffix}")), false)?;
+            let exists=ordinary(&w.state.join(format!("{DB}{suffix}")), false)?;
+            if owned==Some(true){ensure!(!exists,"fresh Google Drive index has prior authority or sidecar");}
+            if owned==Some(false)&&suffix.is_empty(){ensure!(exists,"registered Google Drive index missing; HOLD");}
         }
         let db_path = w.state.join(DB);
-        let recovered = crate::db_recovery::open_or_recover_sqlite(
-            &db_path,
-            &w.state,
-            "google-drive",
-            true,
-            || crate::db_recovery::staged_work_safety(&w.work, &w.state),
-        )?;
+        if owned==Some(true){
+            // Reserve only this new index name, never overwrite a foreign or
+            // interrupted authority. SQLite opens this exact existing file.
+            fs::OpenOptions::new().write(true).create_new(true).open(&db_path)?.sync_all()?;
+        }
+        let gate=||crate::db_recovery::staged_work_safety(&w.work,&w.state);
+        let recovered=if owned.is_some(){
+            crate::db_recovery::open_existing_sqlite_strict(&db_path,&w.state,"google-drive",true,gate)?
+        }else{
+            crate::db_recovery::open_or_recover_sqlite(&db_path,&w.state,"google-drive",true,gate)?
+        };
         let mut db = recovered.conn;
         db.execute_batch("PRAGMA foreign_keys=ON;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
-            r.get::<_, i64>(0)
-        })? == 0
-        {
+        let empty=tx.query_row("SELECT count(*) FROM sqlite_schema", [], |r|r.get::<_,i64>(0))?==0;
+        ensure!(owned!=Some(false)||!empty,"registered Google Drive index schema missing; HOLD");
+        ensure!(owned!=Some(true)||empty,"fresh Google Drive index changed; HOLD");
+        if empty {
             tx.execute_batch(
                 "CREATE TABLE binding(singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
                 CREATE TABLE baseline(path TEXT PRIMARY KEY, id TEXT NOT NULL UNIQUE, record TEXT NOT NULL);
@@ -530,6 +546,25 @@ mod tests {
     use super::*;
     use crate::model::{new_id, Entry};
 
+    #[test]
+    fn registered_index_never_creates_on_existing_loss_and_fresh_reuses_owner()->Result<()>{
+        let (_tmp,w,scope)=fixture()?;
+        let path=w.state.join(DB);
+        assert!(Index::open_owned(&w,&scope,"account",false).is_err());
+        assert!(!path.exists());
+        drop(Index::open_owned(&w,&scope,"account",true)?);
+        assert!(Index::open_owned(&w,&scope,"account",true).is_err());
+        drop(Index::open_owned(&w,&scope,"account",false)?);
+        let saved=w.state.join("fixture-retained-index.db");
+        fs::rename(&path,&saved)?;
+        let bytes=fs::read(&saved)?;
+        assert!(Index::open_owned(&w,&scope,"account",false).is_err());
+        assert!(!path.exists());assert_eq!(fs::read(&saved)?,bytes);
+        let wal=w.state.join(format!("{DB}-wal"));
+        fs::write(&wal,b"unknown prior evidence")?;
+        assert!(Index::open_owned(&w,&scope,"account",true).is_err());
+        assert!(!path.exists());assert_eq!(fs::read(wal)?,b"unknown prior evidence");Ok(())
+    }
     fn fixture() -> Result<(tempfile::TempDir, Workspace, Scope)> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("root");

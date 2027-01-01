@@ -2,7 +2,7 @@ use cloudsync::remote_store::OpenStore;
 #[cfg(all(target_arch = "x86_64", not(debug_assertions), not(target_feature = "avx2")))]
 compile_error!("CloudSync x64 requires AVX2. Build from the workspace without overriding .cargo/config.toml rustflags.");
 
-use anyhow::{ensure,Result};
+use anyhow::{ensure,Context,Result};
 use clap::{Parser,Subcommand};
 use cloudsync::{client::Client,server::Server,listener::{ListenOptions,parse_mode},processor_family::ProcessorFamily};
 use std::{path::PathBuf,time::Duration};
@@ -1079,6 +1079,31 @@ fn preflight_wps_workspace(a:&Args)->Result<Option<(cloudsync::processor_family_
     };
     Ok(Some((route,config)))
 }
+fn preflight_od_gd_workspace(a:&Args)->Result<Option<(cloudsync::processor_family_gate::RegisteredWorkspaceRoute,cloudsync::remote_store::Config)>>{
+    use cloudsync::processor_family_gate::RegisteredWorkspaceRoute;
+    let (root,state,storage,mode)=match &a.command{
+        Command::OneDrive{root,state,storage,initialize,..}=>{
+            ensure!(!*initialize||a.enroll_processor_family,"OneDrive initialize requires explicit family enrollment");
+            cloudsync::workspaces::check_onedrive_storage(root,state,storage)?;
+            (root,state,storage,"onedrive")
+        },
+        Command::GoogleDrive{root,state,storage,..}=>{
+            cloudsync::workspaces::check_google_drive_storage(root,storage)?;
+            (root,state,storage,"google-drive")
+        },
+        _=>return Ok(None),
+    };
+    ensure!(!a.enroll_processor_family||a.processor_family.as_deref()==Some("cloudsync"),
+        "explicit CloudSync family required for enrollment");
+    let profile=a.desktop_profile.as_deref().ok_or_else(||anyhow::anyhow!("registered profile required for cloud drive workspace"))?;
+    let config=cloudsync::remote_store::Config::read(storage)?;
+    config.require_processor_family(ProcessorFamily::CloudSync)?;
+    ensure!(config.backend==mode,"configured backend differs from cloud drive command");
+    // Existing owner preflight is noncreating. An alias without a stable
+    // explicit drive/folder identity is not an enrollment permission.
+    let route=RegisteredWorkspaceRoute::preflight(profile,root,state,mode,false,ProcessorFamily::CloudSync,&config,a.enroll_processor_family)?;
+    Ok(Some((route,config)))
+}
 fn preflight_restic_workspace(a:&Args,config:&cloudsync::remote_store::Config,password:&str)->Result<Option<cloudsync::restic::RegisteredWorkspaceRoute>>{
     use cloudsync::restic::RegisteredWorkspaceRoute;
     let Command::Restic{command,..}=&a.command else{return Ok(None)};
@@ -1149,6 +1174,8 @@ fn run()->Result<()>{
         }else if native{
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"Native workspace requires CloudSync family");
             ensure!(!a.transition_cloud_mode||matches!(&a.command,Command::Client{..}),"Native mode transition requires explicit existing client");
+        }else if matches!(&a.command,Command::OneDrive{..}|Command::GoogleDrive{..}){
+            ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync")&&!a.transition_cloud_mode,"Drive workspace requires CloudSync family");
         }else if matches!(&a.command,Command::Wps{..}|Command::WpsDetach{..}|Command::WpsSeedOnlyReconcile{..}|
             Command::WpsInspect{..}|Command::WpsHistory{..}|Command::WpsRecycle{..}|Command::WpsPathHistory{..}|Command::WpsCloudpushProbe{..}){
             ensure!(a.processor_family.as_deref().is_none_or(|f|f=="cloudsync"),"WPS requires CloudSync processor family");
@@ -1173,6 +1200,7 @@ fn run()->Result<()>{
     };
     let native_workspace_route=preflight_native_workspace(&a)?;
     let mut wps_workspace_route=preflight_wps_workspace(&a)?;
+    let od_gd_workspace_route=preflight_od_gd_workspace(&a)?;
     let direct_workspace_route=preflight_direct_workspace(&a)?;
     if matches!(&a.command,Command::DirectS3Route(_)){
         let Command::DirectS3Route(args)=a.command else{unreachable!()};
@@ -1711,9 +1739,7 @@ fn run()->Result<()>{
             cloudsync::workspaces::Registry::user()?.check_desktop_detach(profile,root,state,mode)?;
         }
     }
-    let register=|root:&std::path::Path,state:&std::path::Path,mode:&str,cloud:bool|->Result<()>{
-        if let Some(profile)=&a.desktop_profile{cloudsync::workspaces::Registry::user()?.register(profile,root,state,mode,cloud)?;}Ok(())
-    };
+
 
     match a.command{
         Command::TransportCapabilities=>unreachable!("reported before backend initialization"),
@@ -1787,52 +1813,58 @@ fn run()->Result<()>{
             return Ok(());
         }
 
-        Command::OneDrive{root,state,storage,sign_in,initialize,once,interval,delete_local,delete_remote}=>{
-            ensure!(a.desktop_profile.is_none()||!(sign_in||initialize||delete_local||delete_remote),
+        Command::OneDrive{root:_,state:_,storage,sign_in,initialize:_,once,interval,delete_local,delete_remote}=>{
+            ensure!(std::env::var_os("CLOUDSYNC_DESKTOP_PROFILE").is_none()||!(sign_in||delete_local||delete_remote),
                 "Desktop OneDrive requires configured credentials and non-deleting sync");
-            cloudsync::workspaces::check_onedrive_storage(&root,&state,&storage)?;
-            let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state))?;
+            let (route,mut config)=od_gd_workspace_route.context("OneDrive family preflight missing")?;
+            // New owner: authenticate the actual remote target using only
+            // read-only discovery before committing durable family authority.
+            let prebound=if a.enroll_processor_family{
+                let drive=if sign_in{cloudsync::onedrive::Drive::sign_in(&config)?}else{cloudsync::onedrive::Drive::open(&config)?};
+                drive.verify_family_destination(&config)?;
+                Some(drive)
+            }else{None};
+            let (workspace,verified)=route.open(&config)?;
+            let state=workspace.state.clone();
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
+            verified.verify_workspace(&workspace,&config)?;
             let config_cell=std::cell::RefCell::new(config);
-            let mut sync=cloudsync::sync_autorepair::open_with_repair_retry(
-                "onedrive",
-                Some(&state),
-                3,
-                ||false,
-                |_|{
-                    let cfg=config_cell.borrow();
-                    let drive=if sign_in{cloudsync::onedrive::Drive::sign_in(&cfg)?}else{cloudsync::onedrive::Drive::open(&cfg)?};
-                    if let Some(profile)=&a.desktop_profile{
-                        cloudsync::workspaces::Registry::user()?.open_onedrive(profile,&root,&state,drive)
-                    }else{cloudsync::onedrive::Sync::with_drive(&root,&state,drive,initialize)}
-                },
-                |kind,_err,_attempt|match kind{
-                    cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
-                        if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
-                            if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
-                                *config_cell.borrow_mut()=fresh;
-                                return !repairs.is_empty();
+            let drive=if let Some(drive)=prebound{drive}else{
+                cloudsync::sync_autorepair::open_with_repair_retry(
+                    "onedrive",Some(&state),3,||false,
+                    |_|{
+                        let cfg=config_cell.borrow();
+                        verified.verify_workspace(&workspace,&cfg)?;
+                        if sign_in{cloudsync::onedrive::Drive::sign_in(&cfg)}else{cloudsync::onedrive::Drive::open(&cfg)}
+                    },
+                    |kind,_err,_attempt|match kind{
+                        cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                            if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
+                                if verified.verify_workspace(&workspace,&fresh).is_err(){return false;}
+                                if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
+                                    if verified.verify_workspace(&workspace,&fresh).is_err(){return false;}
+                                    *config_cell.borrow_mut()=fresh;
+                                    return !repairs.is_empty();
+                                }
                             }
+                            false
                         }
-                        false
-                    }
-                    cloudsync::sync_autorepair::ErrorKind::AuthExpired=>{
-                        config_cell.borrow().credentials.contains_key("refresh_token")
-                            &&cloudsync::sync_autorepair::backup_and_remove_stale_file(
-                                &state.join("onedrive-token.json"),
-                                Some(&state),
-                                "onedrive-token",
-                            )
-                    }
-                    cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
-                    |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
-                    |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
-                    |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
-                    |cloudsync::sync_autorepair::ErrorKind::StaleRemoteCursor=>true,
-                    _=>false,
-                },
-            )?;
+                        cloudsync::sync_autorepair::ErrorKind::AuthExpired=>{
+                            config_cell.borrow().credentials.contains_key("refresh_token")
+                                &&cloudsync::sync_autorepair::backup_and_remove_stale_file(&state.join("onedrive-token.json"),Some(&state),"onedrive-token")
+                        }
+                        cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                        |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                        |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                        |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace
+                        |cloudsync::sync_autorepair::ErrorKind::StaleRemoteCursor=>true,
+                        _=>false,
+                    },
+                )?
+            };
             let config=config_cell.into_inner();
+            drive.verify_family_destination(&config)?;
+            let mut sync=cloudsync::onedrive::Sync::with_owned_drive(workspace,&verified,&config,drive,verified.was_fresh_enrollment())?;
             cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             sync.set_deletions(delete_local,delete_remote);
             sync.load_transforms_from_storage(&storage,&config)?;
@@ -2057,39 +2089,51 @@ fn run()->Result<()>{
             }
         }
         Command::DirectS3Route(_)=>unreachable!("handled before ordinary workspace initialization"),
-        Command::GoogleDrive{root,state,storage,once,interval,delete_local,delete_remote}=>{
-            cloudsync::workspaces::check_google_drive_storage(&root,&storage)?;
-            let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,Some(&state))?;
-            ensure!(config.backend=="google-drive","google-drive requires a Google Drive storage configuration");
+        Command::GoogleDrive{root:_,state:_,storage,once,interval,delete_local,delete_remote}=>{
+            let (route,mut config)=od_gd_workspace_route.context("Google Drive family preflight missing")?;
+            let prebound=if a.enroll_processor_family{
+                let drive=cloudsync::google_drive::Drive::open_with_storage(&config,Some(&storage))?;
+                drive.verify_family_destination(&config)?;
+                Some(drive)
+            }else{None};
+            let (workspace,verified)=route.open(&config)?;
+            let state=workspace.state.clone();
             let _=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut config);
+            verified.verify_workspace(&workspace,&config)?;
             let config_cell=std::cell::RefCell::new(config);
-            let drive=cloudsync::sync_autorepair::open_with_repair_retry(
-                "google-drive",
-                Some(&state),
-                3,
-                ||false,
-                |_|cloudsync::google_drive::Drive::open_with_storage(&config_cell.borrow(),Some(&storage)),
-                |kind,_err,_attempt|match kind{
-                    cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
-                        if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
-                            if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
-                                *config_cell.borrow_mut()=fresh;
-                                return !repairs.is_empty();
+            let drive=if let Some(drive)=prebound{drive}else{
+                cloudsync::sync_autorepair::open_with_repair_retry(
+                    "google-drive",Some(&state),3,||false,
+                    |_|{
+                        let cfg=config_cell.borrow();
+                        verified.verify_workspace(&workspace,&cfg)?;
+                        cloudsync::google_drive::Drive::open_with_storage(&cfg,Some(&storage))
+                    },
+                    |kind,_err,_attempt|match kind{
+                        cloudsync::sync_autorepair::ErrorKind::ConfigOrTransformDrift=>{
+                            if let Ok(mut fresh)=cloudsync::remote_store::Config::read(&storage){
+                                if verified.verify_workspace(&workspace,&fresh).is_err(){return false;}
+                                if let Ok(repairs)=cloudsync::sync_autorepair::auto_repair_storage_config(&storage,Some(&state),&mut fresh){
+                                    if verified.verify_workspace(&workspace,&fresh).is_err(){return false;}
+                                    *config_cell.borrow_mut()=fresh;
+                                    return !repairs.is_empty();
+                                }
                             }
+                            false
                         }
-                        false
-                    }
-                    cloudsync::sync_autorepair::ErrorKind::AuthExpired=>config_cell.borrow().credentials.contains_key("refresh_token"),
-                    cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
-                    |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
-                    |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
-                    |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace=>true,
-                    _=>false,
-                },
-            )?;
-            register(&root,&state,"google-drive",false)?;
-            cloudsync::sync_autorepair::save_last_known_good_config(&state,&config_cell.borrow());
-            drive.run_with_storage(&root,&state,Some(&storage),once,interval,delete_local,delete_remote)
+                        cloudsync::sync_autorepair::ErrorKind::AuthExpired=>config_cell.borrow().credentials.contains_key("refresh_token"),
+                        cloudsync::sync_autorepair::ErrorKind::NetworkOrTransport
+                        |cloudsync::sync_autorepair::ErrorKind::RateLimitOrService
+                        |cloudsync::sync_autorepair::ErrorKind::IndexBusyOrDiskStaging
+                        |cloudsync::sync_autorepair::ErrorKind::TransientLocalLockOrRace=>true,
+                        _=>false,
+                    },
+                )?
+            };
+            let config=config_cell.into_inner();
+            drive.verify_family_destination(&config)?;
+            cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
+            drive.run_owned_with_storage(workspace,&verified,&config,Some(&storage),once,interval,delete_local,delete_remote)
         }
         #[cfg(windows)]
         Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{
