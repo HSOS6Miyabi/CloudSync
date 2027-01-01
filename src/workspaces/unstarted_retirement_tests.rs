@@ -19,6 +19,7 @@ fn fixture(mode: &str, internal_index: bool, cloud: bool) -> Result<Fixture> {
     };
     let registry = Registry {
         directory: temp.path().join("registry"),
+        user_scope: None,
     };
     registry.register("fixture", &root, &state, mode, cloud)?;
     Ok(Fixture {
