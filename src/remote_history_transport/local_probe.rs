@@ -296,3 +296,43 @@ pub(crate) fn inspect_confirmable_root_enrollment(conn:&Connection,ready:&Direct
  let _qualified=qualified_enrollment_probe(conn,ready,purpose,probe_proof,policy_subject)?;
  observation_digest(("CS/confirmable-owned-root/v1",ready.scope(),ready.owner(),ready.binding_proof(),purpose,probe_proof,policy_subject))
 }
+ /// Exact actual owner state and current native root/marker after successful
+ /// policy CAS. Reconstitutes only original positive probe evidence; does not
+ /// select a strategy, guess native history or allow another root.
+ pub(crate) struct VerifiedActiveManagementRoute{
+  scope:[u8;32],owner:[u8;32],root:crate::remote_history_journal::EnrolledManagementRoot,
+  qualification:DurableProbeOutcome,native_warning_confirmed:bool,
+ }
+ impl VerifiedActiveManagementRoute{
+  pub(crate) fn scope(&self)->[u8;32]{self.scope}
+  pub(crate) fn owner(&self)->[u8;32]{self.owner}
+  pub(crate) fn native_warning_confirmed(&self)->bool{self.native_warning_confirmed}
+  pub(crate) fn root(&self)->&crate::remote_history_journal::EnrolledManagementRoot{&self.root}
+  pub(crate) fn history(&self)->Result<(&QualifiedHistoryMove,&QualifiedPermanentDelete)>{self.qualification.history()}
+  pub(crate) fn managed_recycle(&self)->Result<(cloudsync_base::remote_recycle::ScopedOwnedRecycleCapabilities,&QualifiedHistoryGroup)>{self.qualification.managed_recycle()}
+ }
+ pub(crate) fn load_active_management_route(
+  conn:&Connection,ready:&DirectLocalProbeReadiness,stamp:&crate::remote_history_journal::ActiveManagementPolicyStamp,
+ )->Result<VerifiedActiveManagementRoute>{
+  use crate::remote_history_journal::EnrolledManagementRoot;
+  ensure!(stamp.readiness==ready.binding_proof(),"active policy actual native readiness differs");
+  let scope=ready.scope();let owner=ready.owner();
+  let(probe,root,native_warning_confirmed)=crate::remote_history_journal::require_active_management_binding(conn,scope,owner,stamp)?;
+  let purpose=match &root{
+   EnrolledManagementRoot::History(actual)=>{ensure!(ready.roots.history.as_ref()==Some(actual),"active history marker/root differs");ProbePurpose::HistoryMoveAndArchive},
+   EnrolledManagementRoot::Trash(actual)=>{ensure!(ready.roots.trash.as_ref()==Some(actual),"active trash marker/root differs");ProbePurpose::ManagedRecycle},
+  };
+  // The previous readiness described actual absence before creation; the
+  // activation row binds the resulting current root/marker readiness. Only
+  // the same measured scope/current control directory can reuse evidence.
+  let(plan,dir_id,result):(Vec<u8>,String,Vec<u8>)=conn.query_row("SELECT plan,dir_id,result FROM remote_owned_capability_probe WHERE scope=?1 AND owner=?2 AND phase=2 AND result_b3=?3",
+   params![::hex::encode(scope),::hex::encode(owner),::hex::encode(probe)],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+  let (root_id,parent,parent_id,rel,actual_purpose,old_readiness,policy_subject):(String,String,String,String,ProbePurpose,[u8;32],[u8;32])=serde_json::from_slice(&plan)?;
+  ensure!(serde_json::to_vec(&(&root_id,&parent,&parent_id,&rel,actual_purpose,old_readiness,policy_subject))?==plan
+   &&root_id==ready.root_id()&&parent==ready.control_parent()&&parent_id==ready.control_parent_id()
+   &&actual_purpose==purpose&&old_readiness!=[0;32]&&policy_subject!=[0;32],"active original probe target differs");
+  let result:ProbeReceipt=serde_json::from_slice(&result)?;
+  ensure!(result.root_id==root_id&&result.parent_id==parent_id&&result.directory_id==dir_id,"active original probe identities differ");
+  let qualification=result.qualify(scope,purpose,probe)?;
+  Ok(VerifiedActiveManagementRoute{scope,owner,root,qualification,native_warning_confirmed})
+ }

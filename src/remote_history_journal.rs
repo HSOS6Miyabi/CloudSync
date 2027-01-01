@@ -207,6 +207,14 @@ pub(crate) struct PersistedManagementRoots {
 pub(crate) fn inspect_persisted_management_roots(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<PersistedManagementRoots>{
  ensure!(scope!=[0;32]&&owner!=[0;32],"management inspection scope absent");
  require_history_policy_transition_settled(conn,scope,owner)?;
+ inspect_runtime_persisted_management_roots(conn,scope,owner)
+}
+/// Read-only before restart projection reconciliation. Exact owner/root rows
+/// and capability ledger settle remain mandatory; ordinary operation phase
+/// is separately resolved before any normal scan or dispatch. No policy CAS.
+pub(crate) fn inspect_runtime_persisted_management_roots(conn:&Connection,scope:[u8;32],owner:[u8;32])->Result<PersistedManagementRoots>{
+ ensure!(scope!=[0;32]&&owner!=[0;32],"management runtime inspection scope absent");
+ require_probe_ledger_settled(conn,scope,owner)?;
  fn row<T:DeserializeOwned+Serialize>(conn:&Connection,module:&str,table:&str,sql:&str,scope:[u8;32],owner:[u8;32])->Result<Option<T>>{
   let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module=?1",[module],|r|r.get(0)).optional()?;
   let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",[table],|r|r.get(0))?;
@@ -550,7 +558,7 @@ pub(crate) enum OwnedRootKind{History,Trash}
 /// Unknown arm never reissues; marker verification remains the existing
 /// single-use root-create protocol.
 const ACTIVATION_MODULE:&str="remote_owned_capability_probe_activation";
-const ACTIVATION_SQL:&str="CREATE TABLE remote_owned_capability_probe_activation(scope TEXT NOT NULL,owner TEXT NOT NULL,probe TEXT NOT NULL,confirmation TEXT NOT NULL,plan BLOB NOT NULL,plan_b3 TEXT NOT NULL,phase INTEGER NOT NULL,receipt BLOB,receipt_b3 TEXT,PRIMARY KEY(scope,probe),UNIQUE(scope,confirmation),CHECK(phase IN(1,2)),CHECK((phase=2)=(receipt IS NOT NULL)),CHECK((receipt IS NULL)=(receipt_b3 IS NULL))) WITHOUT ROWID";
+const ACTIVATION_SQL:&str="CREATE TABLE remote_owned_capability_probe_activation(scope TEXT NOT NULL,owner TEXT NOT NULL,probe TEXT NOT NULL,confirmation TEXT NOT NULL,plan BLOB NOT NULL,plan_b3 TEXT NOT NULL,phase INTEGER NOT NULL,receipt BLOB,receipt_b3 TEXT,active BLOB,active_b3 TEXT,PRIMARY KEY(scope,probe),UNIQUE(scope,confirmation),CHECK(phase IN(1,2)),CHECK((phase=2)=(receipt IS NOT NULL)),CHECK((receipt IS NULL)=(receipt_b3 IS NULL)),CHECK((active IS NULL)=(active_b3 IS NULL)),CHECK(active IS NULL OR phase=2)) WITHOUT ROWID";
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RootEnrollmentPlan{
@@ -560,7 +568,7 @@ pub(crate) struct ArmedRootEnrollment{scope:[u8;32],owner:[u8;32],plan:RootEnrol
 impl ArmedRootEnrollment{
  pub(crate) fn marker_nonce(&self)->&str{&self.plan.marker_nonce}
 }
-pub(crate) struct RootEnrollmentOutcome{root:EnrolledManagementRoot,proof:[u8;32],probe:[u8;32]}
+pub(crate) struct RootEnrollmentOutcome{scope:[u8;32],owner:[u8;32],plan:RootEnrollmentPlan,root:EnrolledManagementRoot,proof:[u8;32],probe:[u8;32]}
 impl RootEnrollmentOutcome{
  pub(crate) fn root(&self)->&EnrolledManagementRoot{&self.root}
  pub(crate) fn proof(&self)->[u8;32]{self.proof}
@@ -608,7 +616,7 @@ impl HistoryJournal{
   let(raw,b3)=canonical(&ticket.plan)?;let(result,result_b3)=canonical(&root)?;
   ensure!(self.conn.execute("UPDATE remote_owned_capability_probe_activation SET phase=2,receipt=?6,receipt_b3=?7 WHERE scope=?1 AND owner=?2 AND probe=?3 AND plan=?4 AND plan_b3=?5 AND phase=1",params![hex(self.scope),hex(self.owner),hex(ticket.plan.probe),raw,b3,result,result_b3])?==1,"root enrollment completion CAS refused");
   let proof=*blake3::hash(&serde_json::to_vec(&("CS/owned-root-enrollment/v1",self.scope,self.owner,&ticket.plan,&root))?).as_bytes();
-  Ok(RootEnrollmentOutcome{root,proof,probe:ticket.plan.probe})
+  Ok(RootEnrollmentOutcome{scope:self.scope,owner:self.owner,probe:ticket.plan.probe,plan:ticket.plan,root,proof})
  }
 }
 
@@ -624,4 +632,73 @@ impl HistoryJournal{
   use crate::remote_history_logical_identity::{require_ordinary_version,IdentityState};
   require_ordinary_version(&self.conn,self.scope,self.owner,current.logical_id,&current.relative,&current.object_id,&current.object_version,current.stored_bytes,IdentityState::Live)
  }
+}
+
+
+/// Exact resulting enabled owner policy tuple, never the pre-probe revision.
+/// Authoritative only when atomically bound within the actual policy CAS.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActiveManagementPolicyStamp{
+ pub control_generation:u64,pub policy_revision:u64,pub split_revision:u64,
+ pub policy_digest:String,pub actual_config_owner_seal:[u8;32],pub readiness:[u8;32],
+}
+impl ActiveManagementPolicyStamp{
+ fn validate(&self)->Result<()>{
+  ensure!(self.control_generation>0&&self.policy_revision>0&&self.policy_digest.len()==64
+   &&self.policy_digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
+   &&self.actual_config_owner_seal!=[0;32]&&self.readiness!=[0;32],"active management policy stamp absent");Ok(())
+ }
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveRootBinding{scope:[u8;32],owner:[u8;32],root_enrollment_proof:[u8;32],probe:[u8;32],native_warning_confirmed:bool,stamp:ActiveManagementPolicyStamp}
+impl RootEnrollmentOutcome{
+ pub(crate) fn scope(&self)->[u8;32]{self.scope}
+ pub(crate) fn owner(&self)->[u8;32]{self.owner}
+ /// Exact positive root readback from the same SQLite authority transaction;
+ /// actual remote root/marker and current config still separately proved by
+ /// the owner immediately before the intended CAS.
+ pub(crate) fn require_current(&self,conn:&Connection)->Result<()>{
+  require_probe_ledger_settled(conn,self.scope,self.owner)?;
+  let(raw,b3)=canonical(&self.plan)?;let(root,root_b3)=canonical(&self.root)?;
+  let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND plan=?4 AND plan_b3=?5 AND receipt=?6 AND receipt_b3=?7)",params![hex(self.scope),hex(self.owner),hex(self.probe),raw,b3,root,root_b3],|r|r.get(0))?;
+  ensure!(exists,"actual root enrollment receipt changed");
+  require_root_readback_in_state(conn,self.scope,self.owner,&self.root)?;
+  Ok(())
+ }
+ /// Called within the actual owner policy CAS *only* after the product
+ /// dispatcher admitted that exact scope/root/route; never an independent
+ /// authority, never invokes policy writes or remote operations.
+ pub(crate) fn bind_resulting_policy_in_tx(&self,tx:&rusqlite::Transaction<'_>,stamp:ActiveManagementPolicyStamp,native_warning_confirmed:bool)->Result<()>{
+  stamp.validate()?;self.require_current(tx)?;
+  let binding=ActiveRootBinding{scope:self.scope,owner:self.owner,root_enrollment_proof:self.proof,probe:self.probe,native_warning_confirmed,stamp};
+  let(raw,b3)=canonical(&binding)?;
+  ensure!(tx.execute("UPDATE remote_owned_capability_probe_activation SET active=?4,active_b3=?5 WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND active IS NULL",params![hex(self.scope),hex(self.owner),hex(self.probe),raw,b3])?==1,"root activation policy binding already used");Ok(())
+ }
+}
+fn require_root_readback_in_state(conn:&Connection,scope:[u8;32],owner:[u8;32],root:&EnrolledManagementRoot)->Result<()>{
+ match root{
+  EnrolledManagementRoot::History(proof)=>{proof.validate()?;let(raw,b3)=canonical(proof)?;
+   let ok:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_history_root WHERE scope=?1 AND owner=?2 AND phase=2 AND proof=?3 AND proof_b3=?4)",params![hex(scope),hex(owner),raw,b3],|r|r.get(0))?;ensure!(ok,"durable actual history root changed");}
+  EnrolledManagementRoot::Trash(proof)=>{let(raw,b3)=canonical(proof)?;
+   let ok:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM remote_recycle_root WHERE scope=?1 AND owner=?2 AND phase=2 AND proof=?3 AND proof_b3=?4)",params![hex(scope),hex(owner),raw,b3],|r|r.get(0))?;ensure!(ok,"durable actual trash root changed");}
+ }
+ Ok(())
+}
+/// Noncreating active route binding. Reject disabled/old revision, an
+/// enrollment without successful policy CAS, or multiple matching rows.
+pub(crate) fn require_active_management_binding(conn:&Connection,scope:[u8;32],owner:[u8;32],stamp:&ActiveManagementPolicyStamp)->Result<([u8;32],EnrolledManagementRoot,bool)>{
+ stamp.validate()?;require_probe_ledger_settled(conn,scope,owner)?;
+ let mut stmt=conn.prepare("SELECT active,active_b3,plan,plan_b3,receipt,receipt_b3 FROM remote_owned_capability_probe_activation WHERE scope=?1 AND owner=?2 AND phase=2 AND active IS NOT NULL")?;
+ let mut rows=stmt.query(params![hex(scope),hex(owner)])?;
+ let row=rows.next()?.context("no actual policy-bound owned management activation")?;
+ let active:ActiveRootBinding=decode(&row.get::<_,Vec<u8>>(0)?,&row.get::<_,String>(1)?)?;
+ let plan:RootEnrollmentPlan=decode(&row.get::<_,Vec<u8>>(2)?,&row.get::<_,String>(3)?)?;
+ let root:EnrolledManagementRoot=decode(&row.get::<_,Vec<u8>>(4)?,&row.get::<_,String>(5)?)?;
+ ensure!(rows.next()?.is_none()&&active.scope==scope&&active.owner==owner&&active.probe==plan.probe&&&active.stamp==stamp,"active root policy/owner changed or ambiguous");
+ let proof=*blake3::hash(&serde_json::to_vec(&("CS/owned-root-enrollment/v1",scope,owner,&plan,&root))?).as_bytes();
+ ensure!(proof==active.root_enrollment_proof,"active root enrollment proof differs");
+ require_root_readback_in_state(conn,scope,owner,&root)?;
+ Ok((active.probe,root,active.native_warning_confirmed))
 }

@@ -674,6 +674,9 @@ impl DirectLocalManagementRoots{
 pub(crate) fn inspect_direct_local_management_roots(
  observed:&crate::direct::DirectRemoteManagementOwner<'_>,
 )->Result<DirectLocalManagementRoots>{
+ inspect_direct_local_management_roots_inner(observed,false)
+}
+fn inspect_direct_local_management_roots_inner(observed:&crate::direct::DirectRemoteManagementOwner<'_>,runtime:bool)->Result<DirectLocalManagementRoots>{
  let store=observed.store();
  ensure!(observed.config().backend=="local","actual Direct storage is not Local");
  let configured=PathBuf::from(observed.config().options.get("root").context("Direct Local configured root absent")?);
@@ -696,7 +699,7 @@ pub(crate) fn inspect_direct_local_management_roots(
  // through the common noncreating authorized live-or-checkpointed inspector.
  let persisted=crate::workspace_policy_state::with_owned_state_scope(observed.workspace(),|dir,state_scope|{
   let(_,roots)=cloudsync_workspace_state::inspect_live_or_checkpointed_authority_scoped(dir,state_scope,|tx,_|{
-   crate::remote_history_journal::inspect_persisted_management_roots(tx,scope,owner)
+   if runtime{crate::remote_history_journal::inspect_runtime_persisted_management_roots(tx,scope,owner)}else{crate::remote_history_journal::inspect_persisted_management_roots(tx,scope,owner)}
   })?;
   Ok(roots)
  })?;
@@ -737,7 +740,15 @@ impl DirectLocalProbeReadiness{
  pub(crate) fn binding_proof(&self)->[u8;32]{self.proof}
 }
 pub(crate) fn inspect_direct_local_probe_readiness(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<DirectLocalProbeReadiness>{
- let roots=inspect_direct_local_management_roots(observed)?;
+ inspect_direct_local_probe_readiness_inner(observed,false)
+}
+/// Existing active owner recovery only. Returned handle scope is read-only,
+/// and does not permit dispatch until common pending projection gate passes.
+pub(crate) fn inspect_direct_local_runtime_readiness(observed:&crate::direct::DirectRemoteManagementOwner<'_>)->Result<DirectLocalProbeReadiness>{
+ inspect_direct_local_probe_readiness_inner(observed,true)
+}
+fn inspect_direct_local_probe_readiness_inner(observed:&crate::direct::DirectRemoteManagementOwner<'_>,runtime:bool)->Result<DirectLocalProbeReadiness>{
+ let roots=inspect_direct_local_management_roots_inner(observed,runtime)?;
  let root=root_for(observed.store())?;
  const MARKER_PATH:&str=".cloudsync-direct/owner.json";
  let(path,parents)=direct_local_path_lease(&root,MARKER_PATH)?.context("Direct control parent absent")?;
