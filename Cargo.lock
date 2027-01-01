@@ -737,8 +737,11 @@ name = "cloudsync-workspace-state"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "libc",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "windows-sys 0.59.0",
 ]

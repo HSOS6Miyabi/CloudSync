@@ -1,6 +1,7 @@
 //! Durable, shared workspace state. Unlike a derived synchronization index,
 //! this database is never automatically rebuilt on corruption or ambiguity.
 pub mod allocation_retry;
+pub mod transfer_intent;
 mod wps_legacy_artifact;
 pub use wps_legacy_artifact::{WpsLegacyArtifact,WpsLegacyArtifactAnchor,read_wps_legacy_artifact,observe_wps_legacy_artifact,wps_legacy_artifact_name};
 use anyhow::{bail, ensure, Context, Result};
