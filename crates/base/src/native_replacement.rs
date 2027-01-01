@@ -106,6 +106,16 @@ impl DirectoryWitness{
         Ok(f)
     }
 }
+// Only native file-open boundaries of an exact replacement witness use
+// this conversion. Retain the actual OS cause; no generic IO, schema, ACL,
+// identity or ambiguous rename error can become a retryable file-local HOLD.
+fn replacement_file_open_error(error:anyhow::Error)->anyhow::Error{
+    match cloudsync_transfer_io::source::deferred_error(error.as_ref()){
+        Some(cloudsync_transfer_io::source::UploadSourceError::Busy)=>
+            error.context(cloudsync_transfer_io::source::UploadSourceError::Busy),
+        _=>error,
+    }
+}
 impl FileWitness{
     fn observe(p:&Path,bytes:u64,b3:&str,prior_id:Option<&str>)->Result<Self>{
         Self::observe_inner(p,bytes,b3,prior_id,false)
@@ -153,7 +163,7 @@ impl FileWitness{
     // Never read the body of a foreign same-name/same-byte candidate.
     fn acquire(&self,p:&Path,acl:&str,move_access:bool)->Result<(StableSource,File)>{
         let held=StableSource::open(p)?;
-        let f=if move_access{security::open_history_move_file(p)?}else{held.open_reader()?};
+        let f=if move_access{security::open_history_move_file(p).map_err(replacement_file_open_error)?}else{held.open_reader()?};
         self.verify_handle(&f,acl)?;security::locked_path_matches(&f,p)?;
         ensure!(held.legacy_file_key()==self.legacy_key&&held.len()==self.bytes,"replacement source guard differs");
         held.verify_no_body_content(ContentDigest::new(self.bytes,blake3::Hash::from_hex(&self.b3)?))?;
@@ -507,7 +517,7 @@ impl NativeDownloadProjectionHold{
 fn projection_readback(witness:&FileWitness,path:&Path,acl:&str)->Result<(File,model::Entry)>{
     // A short, final read-only publication fence (not used while receiving).
     // Same old history/readback primitive as native Server projection.
-    let file=model::open_history_read(path)?;
+    let file=model::open_history_read(path).map_err(replacement_file_open_error)?;
     witness.verify_handle(&file,acl)?;security::locked_path_matches(&file,path)?;
     let before=file.metadata()?;
     let measured=crate::ordinary_file::copy_checked(&mut cloudsync_transfer_io::file::input(&file)?,&mut std::io::sink(),witness.bytes)?;
