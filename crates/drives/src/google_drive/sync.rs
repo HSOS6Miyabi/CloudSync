@@ -643,6 +643,8 @@ fn scan_with_native(w: &Workspace,native_scope:Option<&str>) -> Result<(Entries,
     #[cfg(not(windows))]
     let _=native_scope;
     w.verify()?;
+    // Every file is read below, which proves all but the fresh ones.
+    w.begin_scan(None);
     let mut entries = Entries::new();
     let mut deferred = BTreeMap::new();
     let mut stack = vec![w.root.clone()];

@@ -1095,7 +1095,7 @@ impl Client{
         eprintln!("Preserved concurrent directory changes: {cp}");Ok(())
     }
     fn finish_reconcile(&self,s:&mut ClientState,p:&str,l:&Entry,b:&Entry,result:Entry,action:&str)->Result<()>{
-        let actual=self.w.inspect(p,Some(&result),false)?;
+        let actual=self.w.inspect_by_time(p,&result)?;
         self.db.save_reconciled(p,&result,Some(&actual))?;
         if actual.exists(){s.observed.insert(p.into(),actual);}else{s.observed.remove(p);}
         if !action.is_empty(){

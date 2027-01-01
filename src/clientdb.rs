@@ -317,6 +317,10 @@ pub fn observe_filtered_deferred(w:&Workspace,db:&Index,mode:Scan,rules:&crate::
 fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,force:bool,rules:&crate::exclusions::Rules)
     ->Result<BTreeMap<String,crate::upload_source::UploadSourceError>>{
     w.verify()?;
+    // Only a scan of everything proves the entries it kept.
+    let complete=paths.is_none();
+    let unproven=crate::index::scan_unproven(&db.db)?;
+    if complete{w.set_unproven(unproven.clone());w.begin_scan(crate::index::last_scan(&db.db)?);}
     let t=db.db.unchecked_transaction()?;
     t.execute_batch("
         DROP TABLE IF EXISTS temp.observed_stage;DROP TABLE IF EXISTS temp.observed_remove;
@@ -500,9 +504,24 @@ fn observe_inner(w:&Workspace,db:&Index,paths:Option<BTreeMap<String,bool>>,forc
         DELETE FROM content_paths WHERE path IN(SELECT path FROM observed_stage WHERE json_extract(entry,'$.kind')<>'file');
         INSERT INTO content_paths SELECT path,json_extract(entry,'$.hash') FROM observed_stage WHERE json_extract(entry,'$.kind')='file'
           ON CONFLICT(path) DO UPDATE SET file_hash=excluded.file_hash WHERE content_paths.file_hash<>excluded.file_hash;
-        DROP TABLE observed_stage;DROP TABLE observed_remove;
     ")?;
-    t.commit()?;Ok(deferred)
+    let mut proven=None;let mut unseen=BTreeSet::new();
+    if complete{
+        // With a file on hold every entry stays, also one that this scan did not
+        // see, for example because it is excluded.
+        if !deferred.is_empty(){
+            let mut q=t.prepare("SELECT path FROM client_entries WHERE scope=2 AND json_extract(entry,'$.kind')='file'
+                AND NOT EXISTS(SELECT 1 FROM observed_stage s WHERE s.path=client_entries.path)")?;
+            unseen=q.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        }
+        if unseen!=unproven{crate::index::set_scan_unproven(&t,&unseen)?;}
+        proven=crate::index::store_scan(&t,w)?;
+    }
+    t.execute_batch("DROP TABLE observed_stage;DROP TABLE observed_remove;")?;
+    t.commit()?;
+    if complete{w.set_unproven(unseen);}
+    if let Some(started)=proven{w.scan_stored(started);}
+    Ok(deferred)
 }
 pub fn begin_moves(db:&Index)->Result<()>{
     db.db.execute_batch("DROP TABLE IF EXISTS temp.handled_moves;CREATE TEMP TABLE handled_moves(path TEXT PRIMARY KEY) WITHOUT ROWID;")?;Ok(())
@@ -706,6 +725,56 @@ pub fn path_state(db:&Index,epoch:&str,seq:u64,p:&str)->Result<(ClientState,Entr
     if r.exists(){s.remote.insert(p.into(),r);}
     if l.exists(){s.observed.insert(p.into(),l.clone());}
     Ok((s,l))
+}
+
+#[cfg(test)]
+#[test]
+fn the_client_scan_reads_a_fresh_file_again(){
+    crate::index::scan_clock_tests::scenarios(|w,db|observe(w,db,Scan::Full(false)),|db|entry(&db.db,2,"a.txt").unwrap());
+}
+
+/// A scan that did not see a file proves nothing about it, whether the file was
+/// on hold or excluded then. An edit that left the same time is found later.
+#[cfg(test)]
+#[test]
+fn a_file_the_last_scan_did_not_see_is_read_again(){
+    use crate::{exclusions::Rules,index::scan_clock_tests::{write_to,SECOND}};
+    let start=1_700_000_000*SECOND;
+    let t=tempfile::tempdir().unwrap();let root=t.path().join("root");std::fs::create_dir(&root).unwrap();
+    let w=Workspace::open(&root,&t.path().join("state")).unwrap();
+    let db=Index::open(&w.state.join("index.db"),&w.root).unwrap();
+    let scan=|time:u64,rules:&Rules|{
+        w.take_files_read();w.set_disk_time(time);
+        observe_filtered_deferred(&w,&db,Scan::Full(false),rules).unwrap().len()
+    };
+    let hash=|name:&str|entry(&db.db,2,name).unwrap().hash;
+    let (all,without)=(Rules::parse("").unwrap(),Rules::parse("excluded.txt").unwrap());
+    for name in ["held.txt","excluded.txt","seen.txt"]{write_to(&w,name,b"one",start);}
+    assert_eq!(scan(start,&all),0);
+    for name in ["held.txt","excluded.txt"]{write_to(&w,name,b"two",start);}
+    // Another name outside the folder puts the file on hold.
+    let other=t.path().join("other-name");std::fs::hard_link(w.root.join("held.txt"),&other).unwrap();
+    for time in [10,20]{
+        assert_eq!(scan(start+time*SECOND,&without),1);
+        assert_eq!(hash("held.txt"),digest(b"one"));
+    }
+    assert_eq!(w.take_files_read(),0,"a file that was seen is not read again meanwhile");
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(scan(start+30*SECOND,&all),0);
+    for (name,content) in [("held.txt",b"two"),("excluded.txt",b"two"),("seen.txt",b"one")]{
+        assert_eq!(hash(name),digest(content),"{name}");
+    }
+    assert_eq!(w.take_files_read(),2);
+    assert_eq!(scan(start+40*SECOND,&all),0);
+    assert_eq!(w.take_files_read(),0);
+
+    // Excluded during a complete scan, then included again.
+    write_to(&w,"excluded.txt",b"six",start+50*SECOND);
+    scan(start+50*SECOND,&all);
+    write_to(&w,"excluded.txt",b"ten",start+50*SECOND);
+    scan(start+60*SECOND,&without);
+    scan(start+70*SECOND,&all);
+    assert_eq!(hash("excluded.txt"),digest(b"ten"));
 }
 
 #[cfg(test)]
