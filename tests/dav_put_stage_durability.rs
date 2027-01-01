@@ -28,7 +28,7 @@ impl LiveServer {
         let app = server.router();
         let (stop, done) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app)
+            axum::serve(cloudsync::listener::low_latency(listener), app)
                 .with_graceful_shutdown(async {
                     let _ = done.await;
                 })

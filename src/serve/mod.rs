@@ -443,7 +443,7 @@ pub fn run(a: Args) -> Result<()> {
         if let Some(sync_router) = sync_drive_router {
             router = sync_router.merge(router);
         }
-        let result = axum::serve(tcp, router)
+        let result = axum::serve(crate::listener::low_latency(tcp), router)
             .with_graceful_shutdown(shutdown_signal())
             .await;
         if let Some(ws) = sync_drive {

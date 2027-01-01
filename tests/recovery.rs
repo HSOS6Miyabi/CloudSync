@@ -65,7 +65,7 @@ fn serve_router(app:Router,addr:String)->Running{
         tokio::runtime::Runtime::new().unwrap().block_on(async{
             let l=tokio::net::TcpListener::bind(&addr).await.unwrap();
             tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
-            axum::serve(l,app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+            axum::serve(cloudsync::listener::low_latency(l),app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
         });
     });
     Running{url:rx.recv().unwrap(),stop,join}

@@ -104,7 +104,7 @@ fn large_webdav_stage_single_put_and_fault_retains_old_target() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send(listener.local_addr().unwrap()).unwrap();
-            axum::serve(listener, router)
+            axum::serve(cloudsync::listener::low_latency(listener), router)
                 .with_graceful_shutdown(async {
                     let _ = done.await;
                 })

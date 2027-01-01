@@ -50,7 +50,7 @@ fn document_routes_require_authentication_and_current_version() {
         }}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move { axum::serve(listener, sidecar).await.unwrap() });
+    let task = tokio::spawn(async move { axum::serve(cloudsync::listener::low_latency(listener), sidecar).await.unwrap() });
     let app = server.with_document_indexer(&url, "a".repeat(24)).unwrap().router();
     let request = |modified: &str, authorized: bool| {
         let mut b = Request::builder().uri(format!("/v1/thumbnail?path=report.txt&modified={modified}&size={}&max_edge=128",e.size));
@@ -159,7 +159,7 @@ async fn resident_pdf_mp4_reference_thumbnail_route_denies_physical_replacement(
         }
     }));
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}",listener.local_addr().unwrap());
-    let task=tokio::spawn(async move{axum::serve(listener,sidecar).await.unwrap()});
+    let task=tokio::spawn(async move{axum::serve(cloudsync::listener::low_latency(listener),sidecar).await.unwrap()});
     let app=server.with_document_indexer(&url,indexer_token.into()).unwrap().router();
     let request=|name:&str,edge:u32,authorized:bool|{
         let e=&records[name].0;let mut r=Request::builder().uri(format!("/v1/thumbnail?path={name}&modified={}&size={}&hash={}&max_edge={edge}",e.modified,e.size,e.hash));

@@ -1342,7 +1342,7 @@ fn p2_two_device_acceptance_driver() -> Result<()> {
                 let base_url = format!("http://{}", listener.local_addr()?);
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                 let srv = tokio::spawn(async move {
-                    axum::serve(listener, router)
+                    axum::serve(cloudsync::listener::low_latency(listener), router)
                         .with_graceful_shutdown(async {
                             let _ = rx.await;
                         })
@@ -1627,7 +1627,7 @@ fn p2_two_device_acceptance_driver() -> Result<()> {
                 fs::write(&ready_file, serde_json::to_vec_pretty(&endpoint_json)?)?;
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                 let srv = tokio::spawn(async move {
-                    axum::serve(listener, router)
+                    axum::serve(cloudsync::listener::low_latency(listener), router)
                         .with_graceful_shutdown(async {
                             let _ = rx.await;
                         })

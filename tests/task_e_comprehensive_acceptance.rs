@@ -197,7 +197,7 @@ impl HostedServer {
                 let listener = bound.unwrap_or_else(|| panic!("bind {target_addr} failed: {:?}", last_err));
                 let actual_addr = listener.local_addr().unwrap();
                 tx.send(actual_addr).unwrap();
-                axum::serve(listener, s.router())
+                axum::serve(cloudsync::listener::low_latency(listener), s.router())
                     .with_graceful_shutdown(async {
                         let _ = done.await;
                     })

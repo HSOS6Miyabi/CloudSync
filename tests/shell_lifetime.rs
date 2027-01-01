@@ -413,7 +413,7 @@ fn real_native_cloud_files_sync_drives_exclusion_conflict_error_folder_progress_
                     next.run(req).await
                 }
             }));
-            axum::serve(listener, router)
+            axum::serve(cloudsync::listener::low_latency(listener), router)
                 .with_graceful_shutdown(async { let _ = stop_rx.await; })
                 .await
                 .unwrap();

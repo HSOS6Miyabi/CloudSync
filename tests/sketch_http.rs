@@ -30,7 +30,7 @@ fn expired_journal_uses_sketch_and_verifies_exact_snapshot(){
     std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
         let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
-        axum::serve(l,app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        axum::serve(cloudsync::listener::low_latency(l),app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     }));
     let url=rx.recv().unwrap();
     let client=Client::open(&local,&t.path().join("client-index"),url,token.into(),false).unwrap();
@@ -82,7 +82,7 @@ fn expired_journal_reconciles_only_changed_merkle_leaves(){
     std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
         let l=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         tx.send(format!("http://{}",l.local_addr().unwrap())).unwrap();
-        axum::serve(l,app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        axum::serve(cloudsync::listener::low_latency(l),app).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     }));
     let client=Client::open(&local,&t.path().join("client-index"),rx.recv().unwrap(),token.into(),false).unwrap();
     client.db.save_remote(&Entries::new(),&snapshot.entries,&snapshot.epoch,snapshot.seq).unwrap();

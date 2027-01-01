@@ -416,7 +416,7 @@ fn w29_direct_webdav_loopback_universal_matrix_full_readback() -> Result<()> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
             addr_tx.send(base).unwrap();
-            axum::serve(listener, router.router())
+            axum::serve(cloudsync::listener::low_latency(listener), router.router())
                 .with_graceful_shutdown(async {
                     let _ = stop_rx.await;
                 })
@@ -966,7 +966,7 @@ fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
                 }
             });
 
-            axum::serve(listener, app)
+            axum::serve(cloudsync::listener::low_latency(listener), app)
                 .with_graceful_shutdown(async {
                     let _ = stop_rx.await;
                 })

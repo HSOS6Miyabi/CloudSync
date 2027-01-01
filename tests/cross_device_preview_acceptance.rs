@@ -813,7 +813,7 @@ fn readonly_receiver_png_cold_warm_http_206_lifecycle_and_revocation_without_wor
         let base_url = format!("http://{}", listener.local_addr()?);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let srv_task = tokio::spawn(async move {
-            axum::serve(listener, router)
+            axum::serve(cloudsync::listener::low_latency(listener), router)
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
                 })
@@ -1245,7 +1245,7 @@ fn real_worker_six_format_end_to_end_lifecycle_and_placeholder_matrix() -> Resul
             let base_url = format!("http://{}", listener.local_addr()?);
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let srv_task = tokio::spawn(async move {
-                axum::serve(listener, router)
+                axum::serve(cloudsync::listener::low_latency(listener), router)
                     .with_graceful_shutdown(async {
                         let _ = rx.await;
                     })
@@ -1814,7 +1814,7 @@ fn two_device_role_driver() -> Result<()> {
                 let base_url = format!("http://{}", listener.local_addr()?);
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                 let srv_task = tokio::spawn(async move {
-                    axum::serve(listener, router)
+                    axum::serve(cloudsync::listener::low_latency(listener), router)
                         .with_graceful_shutdown(async {
                             let _ = rx.await;
                         })
@@ -2008,7 +2008,7 @@ fn two_device_role_driver() -> Result<()> {
                 reset_preview_access_telemetry();
                 let (tx, rx) = tokio::sync::oneshot::channel::<()>();
                 let srv_task = tokio::spawn(async move {
-                    axum::serve(listener, router)
+                    axum::serve(cloudsync::listener::low_latency(listener), router)
                         .with_graceful_shutdown(async {
                             let _ = rx.await;
                         })

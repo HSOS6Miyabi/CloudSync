@@ -1336,7 +1336,7 @@ impl Server{
                 eprintln!("CloudSync listening on {}",listener.local_addr()?);
             }else{println!("CloudSync listening on {}",listener.local_addr()?);}
             let mut stop=shutdown.subscribe();let app=app.clone();
-            tasks.spawn(async move{axum::serve(listener,app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
+            tasks.spawn(async move{axum::serve(crate::listener::low_latency(listener),app).with_graceful_shutdown(async move{let _=stop.wait_for(|v|*v).await;}).await});
         }
         #[cfg(unix)]
         if let Some((listener,guard))=unix{

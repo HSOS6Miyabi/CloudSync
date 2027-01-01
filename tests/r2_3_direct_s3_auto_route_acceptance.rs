@@ -815,7 +815,7 @@ impl LocalHttpS3Server {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 tx.send(format!("http://{addr}")).unwrap();
-                axum::serve(listener, router)
+                axum::serve(cloudsync::listener::low_latency(listener), router)
                     .with_graceful_shutdown(async {
                         let _ = done.await;
                     })
@@ -909,7 +909,7 @@ impl LiveWebdavGuard {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 tx.send(format!("http://{}", listener.local_addr().unwrap()))
                     .unwrap();
-                axum::serve(listener, router.router())
+                axum::serve(cloudsync::listener::low_latency(listener), router.router())
                     .with_graceful_shutdown(async {
                         let _ = done.await;
                     })

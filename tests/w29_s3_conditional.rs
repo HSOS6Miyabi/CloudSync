@@ -686,7 +686,7 @@ fn start_controlled_s3_server(
         });
 
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let _ = axum::serve(cloudsync::listener::low_latency(listener), app)
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
                 })
