@@ -350,7 +350,7 @@ impl std::fmt::Display for DirectFamilyRouteHold{
     }
 }
 impl std::error::Error for DirectFamilyRouteHold{}
-pub struct Direct{#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,stages_checked:std::cell::Cell<bool>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
+pub struct Direct{#[cfg(windows)] management_requested:Option<bool>,#[cfg(windows)] management_due_ms:Option<u64>,review:crate::sync_decision::Review,w:Workspace,registered_family:Option<crate::processor_family_gate::VerifiedProcessorFamily>,#[cfg(windows)] admitted_config:Option<Config>,db:Index,store:Store,owner:Vec<u8>,#[cfg(windows)] local_update_owner:Option<direct_local_updates::LocalUpdateOwnerLease>,mode:DirectMode,bidir_opts:Option<BidirectionalOptions>,check_remote:bool,delete_remote:bool,selection_binding:crate::allow_roots::Binding,s3_processor_route:Option<crate::direct_s3_processor_route::DirectS3RouteAttachment>,transforms:Option<crate::storage_transforms::WorkspaceTransforms>,reloader:crate::storage_transforms::TransformReloader,badges:crate::storage_transforms::ExplorerBadgeCache,badges_dirty:bool,summary_cache:Option<SummaryReadCache>,mutated_in_pass:AtomicBool,#[cfg(test)] last_summary_reused:bool,#[cfg(test)] publication_before_commit:Option<Box<dyn Fn(&crate::remote_store::DirectPublishedLease)->Result<()>+Send+Sync>>}
 /// Opaque borrowed actual Direct owner observation, constructed only after
 /// the registered runtime/config and existing remote owner marker are
 /// verified in the current request. Config scope is not an owned history
@@ -580,7 +580,7 @@ impl Direct{
         #[cfg(windows)]
         if mode==DirectMode::LocalRecovery{
             let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-            let d=Self{#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,stages_checked:Default::default(),mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
+            let d=Self{#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route:None,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms:None,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None};
             writer.verify()?;
             let outcome=d.reconcile_local_update()?;
             writer.release().context("Direct Local recovery committed; writer release not confirmed")?;
@@ -610,7 +610,7 @@ impl Direct{
             crate::storage_transforms::WorkspaceTransforms::from_config(&config.options,&config.credentials)?
         }else{None};
         let reloader=crate::storage_transforms::TransformReloader::new(w.state.clone(),None);
-        Ok(Self{#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,stages_checked:Default::default(),mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
+        Ok(Self{#[cfg(windows)] management_requested:None,#[cfg(windows)] management_due_ms:None,review:Default::default(),w,registered_family:None,#[cfg(windows)] admitted_config:None,db,store,owner,#[cfg(windows)] local_update_owner,mode,bidir_opts:None,check_remote,delete_remote,selection_binding,s3_processor_route,reloader,badges:crate::storage_transforms::ExplorerBadgeCache::default(),badges_dirty:true,transforms,summary_cache:None,mutated_in_pass:AtomicBool::new(false),#[cfg(test)] last_summary_reused:false,#[cfg(test)] publication_before_commit:None})
     }
     pub(crate) fn registration_paths(&self)->Result<(&Path,&Path)>{self.w.verify()?;Ok((&self.w.root,&self.w.state))}
     pub fn set_storage_config_path(&mut self, path: std::path::PathBuf) {
@@ -1309,38 +1309,6 @@ impl Direct{
         if let Some(progress)=progress {progress.complete();}
         Ok(())
     }
-    /// Uploads to a local destination that a killed run left unfinished. They
-    /// lie next to files that are still pending, so only those folders are read.
-    /// Call it with the destination lock held and before this run uploads.
-    fn remove_interrupted_stages(&self,started:std::time::SystemTime){
-        let Store::Local(root)=&self.store else{return};
-        if self.mode!=DirectMode::OneWay{return}
-        let result=(||->Result<()>{
-            let mut folders=std::collections::BTreeSet::new();
-            {
-                let mut q=self.db.db.prepare("SELECT path FROM client_pending")?;
-                let mut rows=q.query([])?;
-                while let Some(r)=rows.next()?{
-                    let mut p:String=r.get(0)?;
-                    p.truncate(p.rfind('/').unwrap_or(0));folders.insert(p);
-                }
-            }
-            for p in folders{
-                let folder=crate::remote_store::local_path(root,if p.is_empty(){"files".into()}else{Self::remote_path(&p)}.as_str())?;
-                let entries=match fs::read_dir(&folder){Ok(v)=>v,Err(e) if matches!(e.kind(),std::io::ErrorKind::NotFound|std::io::ErrorKind::NotADirectory)=>continue,Err(e)=>return Err(e.into())};
-                for entry in entries{
-                    let entry=entry?;
-                    let own=entry.file_name().to_str().and_then(|n|n.strip_prefix(crate::remote_store::DIRECT_STAGE))
-                        .is_some_and(|id|id.len()==32&&id.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f')));
-                    if !own{continue}
-                    let m=fs::symlink_metadata(entry.path())?;
-                    if m.is_file()&&m.modified()?<started{fs::remove_file(entry.path())?;}
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error)=result{eprintln!("unfinished uploads of an earlier run stay at the destination: {error:#}");}
-    }
     #[allow(clippy::too_many_arguments)]
     fn commit_publication(&self,p:&str,e:&Entry,old:&Entry,stamp:Stat,
         wire_meta:Option<(String,crate::ordinary_file::Identity)>,
@@ -1445,7 +1413,6 @@ impl Direct{
         direct_webdav_move::gate(&self.db.db)?; // before pre-shards and pending observation
         direct_s3_publication::gate(&self.db.db)?; // before lock, rules, pending or provider I/O
         if self.mode==DirectMode::Bidirectional{direct_bidirectional::validate_bidir_persisted_shape(&self.db.db)?;}
-        let pass_started=std::time::SystemTime::now();
         let writer=self.store.lock(".cloudsync-direct/write.lock")?;
         let writer_lock_us=gap_lap(&mut at);
         ensure!(self.store.direct_owner_marker_matches(OWNER,&self.owner)?,"remote destination changed");
@@ -1552,7 +1519,6 @@ impl Direct{
         // same-size/same-mtime file retained its bytes. A readable checkpoint
         // keeps the normal journal path; otherwise verify the scoped tree once.
         let mode=if verify_boundary&&cursor.is_none(){Scan::Full(true)}else{mode};
-        if !self.stages_checked.replace(true){self.remove_interrupted_stages(pass_started);}
         let observation_setup_us=gap_lap(&mut at);
         clientdb::observe_filtered(&self.w,&self.db,mode,&rules)?;
         let observe_us=gap_lap(&mut at);
@@ -3536,7 +3502,7 @@ mod tests{
         Ok(())
     }
     #[test]
-    fn only_own_unfinished_uploads_of_an_earlier_run_are_removed()->Result<()>{
+    fn an_unregistered_stage_name_does_not_authorize_cleanup_after_restart()->Result<()>{
         let t=tempfile::tempdir()?;
         let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
         fs::create_dir_all(root.join("dir"))?;fs::write(root.join("dir/a"),b"old")?;
@@ -3552,7 +3518,9 @@ mod tests{
         fs::create_dir(dir.join(own(4)))?;
         fs::write(root.join("dir/a"),b"new")?;
         let mut d=Direct::open(&root,&state,&cfg,false,false,false)?;d.sync(true)?;
-        assert!(!dir.join(own(1)).exists());
+        // The fixture same-format older name was not created by an actual
+        // durable owned-stage reservation; preserve it and all unrelated data.
+        assert_eq!(fs::read(dir.join(own(1)))?,b"part");
         for name in kept{assert_eq!(fs::read(dir.join(name))?,b"part","{name}");}
         assert!(dir.join(own(4)).is_dir());assert_eq!(fs::read(dir.join("a"))?,b"new");
         Ok(())

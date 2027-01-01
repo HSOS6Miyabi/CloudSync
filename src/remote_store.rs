@@ -1139,7 +1139,7 @@ fn checked_relative(p:&str)->Result<()>{
     Ok(())
 }
 const MAX_DELETE_DEPTH:usize=128;
-/// Prefix of a file that is still being uploaded; an ID of 32 hex digits follows.
+/// Recognizable upload stage name only, never authority to reclaim an object.
 pub(crate) const DIRECT_STAGE:&str=".cloudsync-upload-";
 pub(crate) fn local_path(root:&Path,p:&str)->Result<PathBuf>{
     if p.is_empty(){return Ok(root.to_owned())}
@@ -2355,7 +2355,8 @@ impl Store{
             Self::Local(root)=>{
                 let dest=local_path(root,p)?;
                 let parent=dest.parent().context("storage path has no parent")?;
-                // A recognizable name: the next start removes what a kill leaves.
+                // A recognizable name for inspection. A killed run may leave it;
+                // without a durable same-object owner receipt it stays untouched.
                 let stage=format!("{DIRECT_STAGE}{}",crate::model::new_id());
                 let tmp=tempfile::Builder::new().prefix(&stage).rand_bytes(0).tempfile_in(parent)?;
                 let input=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
