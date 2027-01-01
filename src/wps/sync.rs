@@ -2901,6 +2901,50 @@ impl WpsSync {
     pub fn open_owned_loopback_fixture(temp:&tempfile::TempDir,listener:&std::net::TcpListener)->Result<Self>{
         Self::open_owned_sync_fixture(temp,listener,OwnedSyncFixture::Ordinary)
     }
+    /// Debug owned-loopback regression only: construct the real former
+    /// private archive layout for an already observed synthetic pending row.
+    /// No arbitrary state path, real account, positive receipt fabrication,
+    /// or production upload archive writer is introduced.
+    #[cfg(all(windows,debug_assertions,feature="owned-wps-loopback-fixture"))]
+    #[doc(hidden)]
+    pub fn fixture_make_legacy_unknown_archive(temp:&tempfile::TempDir,listener:&std::net::TcpListener,path:&str,data:&[u8])->Result<String>{
+        use std::io::Write;
+        let mut sync=Self::open_owned_loopback_fixture(temp,listener)?;
+        sync.w.verify()?;
+        ensure!(model::valid_path(path)&&!data.is_empty()&&data.len()<=1024*1024,"legacy fixture source extent invalid");
+        let (id,hash,size,group,parent,expected_id,expected_ver):(String,String,u64,i64,i64,i64,i64)=sync.db.query_row(
+            "SELECT id,hash,size,group_id,parent_id,expected_id,expected_ver FROM wps_upload_revision
+             WHERE path=?1 AND confirmed_id IS NULL AND confirmed_ver IS NULL",[path],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)))?;
+        ensure!(group==100&&parent==200&&expected_id==0&&expected_ver==0&&size==data.len() as u64&&hash==blake3::hash(data).to_hex().as_str()
+            &&metadata_only_upload_revision(&sync.db,&id)?,"legacy fixture pending identity differs");
+        let local=sync.w.inspect(path,None,true)?;
+        ensure!(local.kind=="file"&&local.hash==hash&&local.size==size,"legacy fixture local source differs");
+        let attempt_raw:String=sync.db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_attempt_v1_{id}")],|r|r.get(0))?;
+        let attempt:serde_json::Value=serde_json::from_str(&attempt_raw)?;
+        ensure!(attempt.get("receipt")==Some(&serde_json::Value::Null)&&attempt.get("file_key").and_then(|v|v.as_str())==Some(local.file_key.as_str()),
+            "legacy fixture must not replace positive observed evidence");
+        let r=UploadRevision{id:id.clone(),hash:hash.clone(),size};
+        let archive=sync.upload_archive_path(&r)?;
+        let f=crate::managed_local_security::create_wps_archive_io(&archive)?;
+        let native_id=seed_only_source_identity(&f)?.1;
+        crate::managed_local_security::private_file_locked(&f)?;
+        f.writer().write_all(data)?;f.sync_all()?;
+        let readback=recovery_exclusive(&f,size)?;
+        ensure!(readback.blake3==hash&&readback.size==size&&seed_only_source_identity(&f)?.1==native_id,"legacy fixture physical archive differs");
+        seed_only_held_path_matches(&f,&archive)?;drop(f);
+        // Only the exact synthetic metadata witness created by this test is
+        // retired, under the existing native checked owner.
+        sync.retire_metadata_upload_source_journal(&id)?;
+        let tx=sync.db.transaction()?;
+        ensure!(tx.execute("DELETE FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")])?==1,"fixture metadata marker disappeared");
+        ensure!(tx.execute("DELETE FROM wps_meta WHERE key=?1 AND value=?2",params![format!("upload_attempt_v1_{id}"),attempt_raw])?==1,"fixture original attempt marker changed");
+        let positive_wire:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)",[format!("upload_wire_v2_{id}")],|r|r.get(0))?;
+        ensure!(!positive_wire,"fixture unexpected positive wire receipt");
+        tx.commit()?;
+        Ok(id)
+    }
+
     #[cfg(feature="owned-wps-loopback-fixture")]
     fn owned_sync_paths(temp:&tempfile::TempDir,_cloud:bool)->Result<(PathBuf,PathBuf)>{
         let root=temp.path().join("workspace");

@@ -4625,11 +4625,15 @@ fn owned_loopback_legacy_pending_requires_full_bytes_and_archives_unknown_receip
     h.write_local(path,data);
     sync.sync(false).expect_err("absent receipt must hold");
     drop(sync);
+    // Build the actual former ACL-private archive and old metadata shape,
+    // under the owned-loopback fixture's exact TempDir and native handle.
+    let pending=WpsSync::fixture_make_legacy_unknown_archive(&h.temp,&h.server.fixture_listener,path,data).unwrap();
     let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
-    let pending:String=db.query_row("SELECT id FROM wps_upload_revision WHERE confirmed_id IS NULL",[],|r|r.get(0)).unwrap();
-    // Recreate the pre-fix journal shape in this isolated fixture only.
-    assert_eq!(db.execute("DELETE FROM wps_meta WHERE key=?1",[format!("upload_attempt_v1_{pending}")]).unwrap(),1);
     let archive=h.state.join("wps-upload-history-v1").join(format!("{pending}.revision"));
+    assert_eq!(fs::read(&archive).unwrap(),data);
+    let before_stage_census=||fs::read_dir(h.root.join(".cloudsync-work")).unwrap().flatten().filter(|e|
+        e.file_name().to_string_lossy().starts_with("wps-commit-readback-")).count();
+    assert_eq!(before_stage_census(),0);
     let before=h.server.requests().len();
     let mut reopened=h.open_upload();
     state_lock(&h.server.state).verification_blob_unavailable=true;
@@ -4655,6 +4659,7 @@ fn owned_loopback_legacy_pending_requires_full_bytes_and_archives_unknown_receip
     db.execute_batch("DROP TRIGGER stop_legacy_settlement").unwrap();
     sync_ok(&h,&mut reopened);
     assert_eq!(h.server.blob_downloads().len(),2);
+    assert_eq!(before_stage_census(),0,"verify-only legacy remote readback must not create a full stage/empty private child");
     assert_eq!(h.server.commits().len(),1);
     assert!(baseline_rows(&h.state)[path]["upload_revision"].is_null());
     let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",
@@ -4739,11 +4744,13 @@ fn owned_loopback_empty_checksum_with_positive_commit_requires_same_id_readback(
     assert_eq!(row["remote_id"],json!(original.id));assert_eq!(row["fver"],json!(original.fver));assert_eq!(row["fsha"],json!(""));
     let archive_id=row["upload_revision"]["id"].as_str().unwrap();
     assert!(archive_id.len()==32&&archive_id.bytes().all(|v|v.is_ascii_hexdigit()));
-    assert_eq!(fs::read(h.state.join("wps-upload-history-v1").join(format!("{archive_id}.revision"))).unwrap(),data);
+    assert!(!h.state.join("wps-upload-history-v1").join(format!("{archive_id}.revision")).exists());
     let db=rusqlite::Connection::open_with_flags(h.state.join("wps-sync.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let evidence:(Option<i64>,Option<i64>,String,u64)=db.query_row("SELECT confirmed_id,confirmed_ver,hash,size FROM wps_upload_revision WHERE id=?1",[archive_id],
         |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
     assert_eq!(evidence,(Some(original.id),Some(original.fver),blake3::hash(&data).to_hex().to_string(),data.len() as u64));
+    let raw:String=db.query_row("SELECT value FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{archive_id}")],|r|r.get(0)).unwrap();
+    let source:Value=serde_json::from_str(&raw).unwrap();assert_eq!(source["metadata_only"],true);assert_eq!(source["revision"]["hash"],blake3::hash(&data).to_hex().as_str());
     drop(db);drop(sync);
     let mut restarted=open_fixed_owned_deletion_fixture(&h);sync_ok(&h,&mut restarted);
     assert_eq!(h.server.commits().len(),commits+1);assert_eq!(h.server.commit_bodies().len(),bodies+1);
@@ -4791,7 +4798,7 @@ fn owned_loopback_missing_commit_identity_readback_retains_pending_across_restar
     assert_eq!(pending.6,expect_hash);assert_eq!(pending.7,data.len() as u64);
     assert!(pending.0.len()==32&&pending.0.bytes().all(|c|c.is_ascii_hexdigit()));
     let archive=h.state.join("wps-upload-history-v1").join(format!("{}.revision",pending.0));
-    assert_eq!(fs::read(&archive).unwrap(),data);
+    assert!(!archive.exists());assert_unknown_metadata_only(&h.state,&data);
     drop(sync);
     // Independently verify one actual GET from the owned server and exact
     // before/after known positive metadata. This is *content* proof, not the
@@ -4820,7 +4827,7 @@ fn owned_loopback_missing_commit_identity_readback_retains_pending_across_restar
     assert_eq!(h.server.delete_requests().len(),previous_deletes);
     assert_eq!(load_pending(),pending);
     assert!(!baseline_rows(&h.state).contains_key(path));
-    assert_eq!(h.read_local(path),data);assert_eq!(fs::read(archive).unwrap(),data);
+    assert_eq!(h.read_local(path),data);assert!(!archive.exists());assert_unknown_metadata_only(&h.state,&data);
     let after=h.server.node(committed.id).unwrap();
     assert_eq!((after.id,after.fver,after.content),(before.id,before.fver,before.content));
     assert!(h.server.protocol_errors().is_empty());
