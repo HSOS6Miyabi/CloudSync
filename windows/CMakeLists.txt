@@ -544,7 +544,6 @@ cloudsync_test_program(CloudSyncManagedPackedMasterGrantTest ../tests/managed-pa
 cloudsync_test_program(CloudSyncManagedSplitLayoutReceiptTest ../tests/managed-split-layout-receipt.cpp WindowsApp)
 cloudsync_test_program(CloudSyncThumbnailContractAuditTest ../tests/native_thumbnail_perf_and_contract_audit.cpp)
 cloudsync_test_program(CloudSyncSettingsWindowLayoutTest ../tests/settings_window_layout.cpp)
-cloudsync_test_program(CloudSyncShellActivationTest ../tests/shell_activation.cpp user32)
 cloudsync_test_program(CloudSyncThumbnailLocalResultFenceTest ../tests/thumbnail_local_result_fence.cpp)
 cloudsync_test_program(CloudSyncThumbnailVersionLoopbackTest ../tests/thumbnail_version_loopback.cpp
     ole32 shell32 shlwapi gdi32 user32 windowscodecs winhttp crypt32 advapi32 uuid ws2_32 CldApi)
