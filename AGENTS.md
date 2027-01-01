@@ -53,6 +53,7 @@
 | **接手项目、选择构建和验收范围** | [综合交接](docs/HANDOFF-ZH.md) · [构建验证](docs/build-verification.md) · [原生缓存内容签名](docs/NATIVE-ARCHIVE-CONTENT-CACHE-ZH.md) · [维护注意事项](docs/MAINTENANCE_AND_GOTCHAS.md) |
 | **调整并发、查询各驱动能力、排查启动蓝箭头/按需活动/父目录图标或动态菜单** | [设置、传输矩阵、验收与待办](docs/TRANSFER-AND-EXPLORER-V9-ZH.md) · [桌面能力事件](docs/desktop-ipc.md#shared-transfer-and-shell-events) |
 | **修改 IPC、预处理、选择性同步或缩略图** | [IPC](docs/desktop-ipc.md) · [大文件预处理](docs/LARGE-FILE-STREAMING-CHUNK-P5-CONTRACT-ZH.md) · [选择性同步](docs/MANAGED-ACTIVE-SELECTION-ENTRY-CONTRACT.md) · [缩略图](docs/windows-cloud-thumbnails.md) |
+| **平台执行层、条件编译与跨平台能力** | [共享业务中间层 / 静态平台执行接口](docs/PLATFORM-EXECUTION-LAYER-ZH.md) |
 | **工作区任务栏 Jump List、Shell 启动与应用身份** | [工作区 Jump List 生命周期](docs/WINDOWS-WORKSPACE-JUMP-LIST-ZH.md) |
 | **排查 WPS 上传卡在 100%、重启提示待核对、Explorer 蓝箭头或重复通知** | [排障与验收速查](docs/WPS-UPLOAD-RECOVERY-AND-EXPLORER-ZH.md) · [WPS 同步](docs/wps-sync.md) · [Explorer 验收边界](docs/windows-explorer-status-acceptance-zh.md) |
 | **修改处理按钮、合并提问、冲突下拉框或删除确认** | [处理按钮与批量确认](docs/SYNC-ONE-CLICK-RECOVERY-ZH.md) · [事件与选择协议](docs/desktop-ipc.md#shared-desktop-decisions) · [驱动范围及待办](docs/SYNC-ONE-CLICK-RECOVERY-ZH.md#驱动范围和待办) |

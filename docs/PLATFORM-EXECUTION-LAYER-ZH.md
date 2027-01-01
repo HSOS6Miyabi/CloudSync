@@ -1,0 +1,23 @@
+# 平台执行层（静态分派、共享业务中间层）
+
+2027-01-02 用户明确：新增统一平台执行层，以条件编译静态分派实现平台差异；业务中间层不应依赖 Windows、macOS 或 Linux 专有实现，驱动与平台适配都尽量薄。本文是架构契约和当前支持边界，不是各平台已实现或通过验收的声明。
+
+## 共同层 / 两类执行能力
+
+* 共同业务中间层负责实际 workspace/owner、processor family、状态 DB、同步/冲突、调度、预处理组合、历史/回收站组/保留/恢复、pack/split catalog/引用与 GC、完整性 BLAKE3、未知提交处理。不得在平台或供应商驱动中分别实现这些规则；定义一个公共接口及统一结果类型。
+* Storage provider driver 仅报告真正观察的 remote capability（原生 history/trash、条件创建/移动、permanent delete、exact identity/version、range/readback 等），并提供基础远端 API；平台执行层仅报告本机 capability（文件身份/版本、占用、路径/权限、原子 no-clobber rename、同卷 move、系统文件占位/水合/排除、进度/状态通知、本地系统回收站等）及基础本机操作。两者正交：远端支持不证明本机可用，本机支持也不授权或证明远端动作。业务由共同中间层依据两类实际能力选择，不按操作系统或 provider 名称猜。
+* 采用 Rust 公共类型、编译期确定平台实现：使用 cfg(windows)、cfg(target_os = "macos")、cfg(target_os = "linux") 选择平台模块，必要的 trait 通过静态类型参数/编译期具体类型实现；公共→平台薄执行接口全部采用直接具体调用并标注适当内联（inline），不额外构造运行时执行层。系统调用照常由 OS/内核完成，不能承诺内联进内核，也不能保证任意跨模块优化或底层 FFI 实现被编译器内联。禁止为此引入运行时 dyn trait object/vtable、每文件重复 OS 分派、反射或插件查找等不必要开销。平台适配器仅薄封装本机机制，不拥有远端同步 workflow。此要求针对平台执行分派，不要求将既有合法服务端协议选择、异步 I/O 或未知能力硬编码成假成功。
+* 真实返回结果明确区分 Supported/Unsupported/Unknown、实际完成/无副作用/未知；能力广告不是成功结果。没有支持或证据时 HOLD 或使用既有已核实适用的普通非占位路径，不能把 no-op、假成功、路径猜测或平台兼容 stub 当成真实执行。
+
+## 当前实际源与规划
+
+- Windows：现有 src/cloud_native.rs 使用 cfg(windows) 选择 src/cloud_native_windows.rs；src/cloud_windows.rs 与本机桥接承担现有 CFAPI/Windows Shell 占位、水合、状态和进度等。NTFS 实际本机身份/句柄、ACL、同卷安全移动以及非干扰源占用判断应通过共同平台接口薄接真实本机实现；不复制已有算法。当前 src/cloud.rs façade 的非 Windows provider start/hydrate/revert/unregister 明确 unavailable，部分展示探针仍 no-op/false；shared transfer-io 已有 Windows IOCP/Unix 文件 backend，但 Native replacement/OwnedFinalStage 当前 Windows-only，Linux POSIX 候选未完成 runtime 证明。本轮共同 façade 首批只迁移真实 shell presentation 入口，独立 DPAPI 密钥解析不伪装通用能力。当前具体版本功能与测试范围按各实际回执，不推断每项都已组合通过。
+- macOS：后续可接系统 File Provider（系统 API、权限及范围、标准占位/同步语义等），共同业务契约保持一致；当前没有证据证明完整 macOS File Provider 本机适配已经实现或验收。不要将 Windows CFAPI、NTFS 语义直接搬到 macOS 或宣称等价。
+- Linux：未来按照实际用户态文件系统/文件占位与本机操作能力接同一平台接口；当前普通文件/Serve/VFS 等实际路径与系统原生占位不是同一能力，不能从普通 POSIX 文件操作推断完整平台 provider 支持。Linux/mac 未实装或未实测的项明确标注；本轮不开发内核模块、驱动或未获授权的系统级功能。
+- 当前非 Windows 的 cfg stub/no-op 等实际代码是兼容入口，不是 proof。替换平台入口时保留已实际验证的旧行为，不能让 Windows 的 no-copy、占用延期、权限和源/目标条件保护退化。新平台未具备对应 capability 的操作明确保留安全状态。
+
+## 与安全红线、验收的关联
+
+所有平台遵守既有 no-copy/no-block：上传不复制源文件、不持有长期阻止其他应用使用源的锁；需要独立实际占用/身份检查。唯一必要最终 stage、同 native inode/文件身份的可证明原子发布与安全移动是允许的实际执行；不能为了平台差异添加完整中间副本、路径级猜测删除或无条件覆盖。历史和回收站组未知保留 SQLite 证据、不盲重放；缺绝对可靠的 move、永久删除或源/目标事实时 HOLD。远端能力与平台能力均须真实接线和行为证明，旧已通过的产品行为须持续回归。
+
+组合验收见 [共同前处理器组合验收计划](PROCESSOR-INTERACTION-ACCEPTANCE-ZH.md)：独立记录平台实际能力、driver actual capability、shared business matrix 和各自真实执行回执；纯静态编译或 Windows PASS 不等于 macOS/Linux 运行通过。未测试平台明确标未验证。实现、测试、仍未支持能力更新本文和 AGENTS.md 简索引。
