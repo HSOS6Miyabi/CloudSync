@@ -87,12 +87,29 @@ fn read_row_sql(r:&rusqlite::Row<'_>)->rusqlite::Result<Row>{Ok((r.get(0)?,r.get
 /// Indexed single-path lookup. Does not infer a logical identity from path.
 /// A casing alias or different physical membership remains HOLD.
 pub(crate) fn lookup_live(tx:&Connection,scope:[u8;32],owner:[u8;32],member:&PublishedMember)->Result<Option<LogicalIdentity>>{
+ let Some(value)=lookup_live_row(tx,scope,owner,member)? else{return Ok(None)};
+ ensure!(&value.member==member,"live logical membership differs; explicit owner transition required");
+ Ok(Some(value))
+}
+fn lookup_live_row(tx:&Connection,scope:[u8;32],owner:[u8;32],member:&PublishedMember)->Result<Option<LogicalIdentity>>{
  valid_scope(scope,owner)?;
  let (p,_)=member.keys()?;
  let row=tx.query_row("SELECT logical_id,sequence,state,path_guard,physical_guard,raw,b3 FROM remote_history_logical_identity WHERE scope=?1 AND path_guard=?2 AND state=0",params![hex::encode(scope),p],read_row_sql).optional()?;
- let Some(row)=row else{return Ok(None)};
- let value=read_row(row,scope,owner)?;
- ensure!(&value.member==member,"live logical membership differs; explicit owner transition required");
+ row.map(|r|read_row(r,scope,owner)).transpose()
+}
+/// Internal read-only equality check for an independent actual owner adapter
+/// observation. The witness domain can differ from the publication receipt;
+/// all semantic/physical content fields must be identical. Never overwrite the
+/// persisted receipt or sequence, never enroll on absence, and never infer a
+/// logical ID from a path/hash. The returned *original* row is the exact CAS
+/// predecessor; caller must retain its actual typed native/owner fence.
+/// Only the typed actual member adapter invokes this (not user/IPC input).
+pub(crate) fn reobserve_live(tx:&Connection,scope:[u8;32],owner:[u8;32],observed:&PublishedMember)->Result<Option<LogicalIdentity>>{
+ let Some(value)=lookup_live_row(tx,scope,owner,observed)? else{return Ok(None)};
+ let prior=&value.member;
+ ensure!(prior.logical_relative==observed.logical_relative&&prior.logical_len==observed.logical_len&&prior.logical_b3==observed.logical_b3&&prior.stored==observed.stored,
+  "reobserved logical or physical membership differs; explicit owner transition required");
+ // lookup_live_row validates both stored and observed proof nonzero.
  Ok(Some(value))
 }
 /// Explicit enrollment decision, produced only after the owner's committed
@@ -193,6 +210,18 @@ mod tests{
   let(scope,owner)=([1;32],[2;32]);let a=member("a.txt","obj-1","v1",3);
   let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
   let old=enroll(&tx,scope,owner,a.clone(),NewIdentityAdmission::FirstKnownCommitted{absence_proof:[5;32]})?;
+  assert_eq!(lookup_live(&tx,scope,owner,&a)?,Some(old.clone()));
+  let mut observed=a.clone();observed.committed_membership_proof=[77;32];
+  // Distinct actual observation domain does not replace publication proof.
+  assert!(lookup_live(&tx,scope,owner,&observed).is_err());
+  assert_eq!(reobserve_live(&tx,scope,owner,&observed)?,Some(old.clone()));
+  assert!(reobserve_live(&tx,scope,[9;32],&observed).is_err());
+  let mut wrong=observed.clone();wrong.committed_membership_proof=[0;32];assert!(reobserve_live(&tx,scope,owner,&wrong).is_err());
+  let mut wrong=observed.clone();wrong.logical_b3=[9;32];assert!(reobserve_live(&tx,scope,owner,&wrong).is_err());
+  let mut wrong=observed.clone();wrong.logical_relative="A.txt".into();assert!(reobserve_live(&tx,scope,owner,&wrong).is_err());
+  let mut wrong=observed.clone();wrong.logical_len+=1;assert!(reobserve_live(&tx,scope,owner,&wrong).is_err());
+  let mut wrong=observed.clone();if let StoredMember::Ordinary{object_version,..}=&mut wrong.stored{*object_version="v-other".into();}assert!(reobserve_live(&tx,scope,owner,&wrong).is_err());
+  let mut wrong=observed.clone();if let StoredMember::Ordinary{stored_relative,..}=&mut wrong.stored{*stored_relative="files/other.txt".into();}assert!(reobserve_live(&tx,scope,owner,&wrong).is_err());
   assert_eq!(lookup_live(&tx,scope,owner,&a)?,Some(old.clone()));
   assert!(lookup_live(&tx,scope,[9;32],&a).is_err());
   assert!(enroll(&tx,scope,owner,a.clone(),NewIdentityAdmission::FirstKnownCommitted{absence_proof:[5;32]}).is_err());tx.commit()?;
