@@ -5,6 +5,7 @@ fn retired_renamed_bindings_reject_reuse_but_leave_siblings_available() {
     let t = tempfile::tempdir().unwrap();
     let registry = Registry {
         directory: t.path().join("registry"),
+        user_scope: None,
     };
     let root = t.path().join("root");
     let state = t.path().join("state");
@@ -35,6 +36,7 @@ fn retired_renamed_bindings_reject_reuse_but_leave_siblings_available() {
         .is_err());
     let direct_registry = Registry {
         directory: registry.directory.clone(),
+        user_scope: None,
     };
     assert!(direct_registry
         .begin_direct_registration("other", &retained_root, &retained_state)
@@ -119,7 +121,7 @@ fn retired_renamed_bindings_reject_reuse_but_leave_siblings_available() {
 #[test]
 fn reconnect_checks_both_identities_before_creating_or_saving() -> Result<()> {
     let t = tempfile::tempdir()?;
-    let reg = Registry { directory: t.path().join("registry") };
+    let reg = Registry { directory: t.path().join("registry"), user_scope: None };
     let root = t.path().join("files");
     let state = t.path().join("index");
     fs::create_dir(&root)?;
@@ -167,7 +169,7 @@ fn reconnect_checks_both_identities_before_creating_or_saving() -> Result<()> {
 #[test]
 fn reconnect_never_recreates_a_missing_internal_index() -> Result<()> {
     let t = tempfile::tempdir()?;
-    let reg = Registry { directory: t.path().join("registry") };
+    let reg = Registry { directory: t.path().join("registry"), user_scope: None };
     let root = t.path().join("files");
     let state = root.join(crate::model::WORK).join("index");
     fs::create_dir(&root)?;
