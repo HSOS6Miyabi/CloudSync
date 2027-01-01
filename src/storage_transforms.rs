@@ -728,12 +728,9 @@ pub(crate) struct PreparedReload {
 
 impl TransformReloader {
     pub(crate) fn new(state_dir: PathBuf, storage_path: Option<PathBuf>) -> Self {
-        let last_stamp = storage_path.as_deref().and_then(Self::read_stamp);
-        Self {
-            storage_path,
-            state_dir,
-            last_stamp,
-        }
+        // A pathname is not evidence that this config is the one used by
+        // the actual provider owner. Only verified setup may pin its stamp.
+        Self {storage_path,state_dir,last_stamp:None}
     }
 
     pub(crate) fn storage_path(&self) -> Option<&Path> {
@@ -741,16 +738,37 @@ impl TransformReloader {
     }
 
     pub(crate) fn set_storage_path(&mut self, path: PathBuf) {
-        self.last_stamp = Self::read_stamp(&path);
-        self.storage_path = Some(path);
+        self.last_stamp=None;
+        self.storage_path=Some(path);
+    }
+    /// Pin only the exact configuration actually admitted by the owner.
+    /// This checks the complete parsed value and computes its stamp from the
+    /// very same bounded read. The caller still verifies durable owner/scope.
+    pub(crate) fn set_storage_path_verified(&mut self,path:PathBuf,expected:&crate::remote_store::Config)->Result<()>{
+        self.set_storage_path(path);
+        let (actual,stamp)=Self::read_config_stamp(self.storage_path.as_deref().expect("set path"))?;
+        ensure!(actual.backend==expected.backend&&actual.processor_family==expected.processor_family
+            &&actual.restic_native_compression==expected.restic_native_compression
+            &&actual.options==expected.options&&actual.credentials==expected.credentials,
+            "storage configuration changed from admitted owner snapshot");
+        self.last_stamp=Some(stamp);Ok(())
     }
 
-    fn read_stamp(path: &Path) -> Option<(Option<SystemTime>, u64, String)> {
-        let meta = fs::metadata(path).ok()?;
-        let bytes = fs::read(path).ok()?;
-        let raw = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let digest = blake3::hash(raw).to_hex().to_string();
-        Some((meta.modified().ok(), meta.len(), digest))
+    fn read_config_stamp(path:&Path)->Result<(crate::remote_store::Config,(Option<SystemTime>,u64,String))>{
+        use std::io::Read as _;
+        let file=fs::File::open(path)?;
+        let before=file.metadata()?;
+        ensure!(before.is_file()&&before.len()<=1024*1024,"invalid or oversized reload configuration");
+        let mut bytes=Vec::new();
+        (&file).take(1024*1024+1).read_to_end(&mut bytes)?;
+        let after=file.metadata()?;
+        ensure!(bytes.len() as u64==before.len()&&before.len()==after.len()
+            &&before.modified().ok()==after.modified().ok(),"configuration changed during reload read");
+        let raw=bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let config:crate::remote_store::Config=serde_json::from_slice(raw)?;
+        config.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
+        let digest=blake3::hash(raw).to_hex().to_string();
+        Ok((config,(after.modified().ok(),after.len(),digest)))
     }
 
     /// Phase 1 (read-only): inspect `policy.reload` and the storage config and
@@ -763,9 +781,10 @@ impl TransformReloader {
         let marker = self.state_dir.join(POLICY_RELOAD_FILE);
         let marker_bytes = fs::read(&marker).ok();
         let signaled = marker_bytes.is_some();
-        let Some(next_stamp) = Self::read_stamp(&path) else {
-            return Ok(None);
-        };
+        // Read-only strict snapshot: no repair, backup, or LKG fallback may
+        // run before the driver's durable owner and destination qualification.
+        let (config,next_stamp)=Self::read_config_stamp(&path)
+            .with_context(|| format!("reload storage config {}",path.display()))?;
         if !signaled && self.last_stamp.as_ref().is_some_and(|old| old.2 == next_stamp.2) {
             return Ok(None);
         }
@@ -778,8 +797,6 @@ impl TransformReloader {
             }
             return Ok(None);
         }
-        let config = crate::remote_store::Config::read_or_recover(&path, Some(&self.state_dir))
-            .with_context(|| format!("reload storage config {}", path.display()))?;
         Ok(Some(PreparedReload {
             config,
             stamp: next_stamp,
@@ -1392,6 +1409,8 @@ mod tests {
         fs::write(&cfg_path, r#"{"backend":"local","processor_family":"cloudsync","options":{"root":"a"}}"#)?;
 
         let mut reloader = TransformReloader::new(state.clone(), Some(cfg_path.clone()));
+        let admitted=crate::remote_store::Config::read(&cfg_path)?;
+        reloader.set_storage_path_verified(cfg_path.clone(),&admitted)?;
         assert!(reloader.prepare_reload()?.is_none());
 
         fs::write(&cfg_path, r#"{"backend":"local","processor_family":"cloudsync","options":{"root":"b"}}"#)?;
@@ -1416,6 +1435,41 @@ mod tests {
         let accepted2 = reloader.prepare_reload()?.expect("third candidate expected");
         reloader.confirm_reload(accepted2);
         assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn transform_reload_refuses_restic_family_and_preserves_pending_marker() -> Result<()> {
+        let dir=tempfile::tempdir()?;
+        let state=dir.path().join("state");fs::create_dir(&state)?;
+        let cfg=dir.path().join("storage.json");
+        fs::write(&cfg,br#"{"backend":"local","processor_family":"cloudsync","options":{"root":"a"}}"#)?;
+        let mut reloader=TransformReloader::new(state.clone(),Some(cfg.clone()));
+        let marker=state.join(POLICY_RELOAD_FILE);fs::write(&marker,b"new-family")?;
+        let wrong=br#"{"backend":"local","processor_family":"restic","options":{"root":"a"}}"#;
+        fs::write(&cfg,wrong)?;
+        assert!(reloader.prepare_reload().is_err());
+        assert_eq!(fs::read(&cfg)?,wrong);assert_eq!(fs::read(&marker)?,b"new-family");
+        fs::write(&cfg,br#"{"backend":"local","processor_family":"cloudsync","options":{"root":"a","transform_encrypt":"false"}}"#)?;
+        let prepared=reloader.prepare_reload()?.expect("pending same-family configuration");
+        reloader.confirm_reload(prepared);
+        assert!(!marker.exists());Ok(())
+    }
+
+    #[test]
+    fn reload_path_does_not_pin_unadmitted_bytes_or_salvage_invalid_config() -> Result<()> {
+        let dir=tempfile::tempdir()?;let state=dir.path().join("state");fs::create_dir(&state)?;
+        let path=dir.path().join("storage.json");
+        fs::write(&path,br#"{"backend":"local","processor_family":"cloudsync","options":{"root":"a"}}"#)?;
+        let admitted=crate::remote_store::Config::read(&path)?;
+        let mut reloader=TransformReloader::new(state.clone(),Some(path.clone()));
+        assert!(reloader.prepare_reload()?.is_some());
+        fs::write(&path,br#"{"backend":"local","processor_family":"cloudsync","options":{"root":"b"}}"#)?;
+        assert!(reloader.set_storage_path_verified(path.clone(),&admitted).is_err());
+        assert!(reloader.prepare_reload()?.is_some());
+        fs::write(&path,br#"{"backend":"local","processor_family":"cloudsync","options":{"check_seconds":1}}"#)?;
+        assert!(reloader.prepare_reload().is_err());
+        assert_eq!(fs::read_dir(&state)?.count(),0);
         Ok(())
     }
 
