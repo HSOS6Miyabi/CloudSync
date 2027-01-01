@@ -46,7 +46,33 @@ pub(crate) fn owned_state_scope_supplier(dir:&Path)->Result<Option<StateProof>>{
                 "foreign state exclusion");
             crate::model::ordinary_handle_identity(held,directory)?;
             crate::managed_local_security::locked_path_matches(held,path)?;
-            ensure!(crate::cloud::is_local_excluded_handle(held),"state object not exact local exclusion");
+            if crate::cloud::is_local_excluded_handle(held){return Ok(())}
+            // Native CF may create a regular resident UNPINNED child before
+            // its own placeholder exclusion is applied. A positive proof is
+            // the already-qualified held immediate parent (or its exact work
+            // parent if state directory itself was such a regular child).
+            fn ordinary_unpinned(f:&fs::File)->Result<bool>{
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FILE_ATTRIBUTE_TAG_INFO,FileAttributeTagInfo};
+                let mut i:FILE_ATTRIBUTE_TAG_INFO=unsafe{std::mem::zeroed()};
+                ensure!(unsafe{GetFileInformationByHandleEx(f.as_raw_handle() as _,FileAttributeTagInfo,
+                    (&mut i as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)}!=0,
+                    "owned inherited state metadata unavailable");
+                Ok(i.ReparseTag==0&&i.FileAttributes&0x100000!=0&&i.FileAttributes&(0x400|0x40|0x1000|0x40000|0x400000)==0)
+            }
+            ensure!(ordinary_unpinned(held)?,"state object not exact local exclusion");
+            let parent=if directory{&w.work}else{&w.state};
+            let parent_lease=crate::model::ordinary_directory_lease(parent)?;
+            crate::managed_local_security::locked_path_matches(&parent_lease,parent)?;
+            w.verify()?;
+            if crate::cloud::is_local_excluded_handle(&parent_lease){return Ok(())}
+            ensure!(!directory&&ordinary_unpinned(&parent_lease)?,
+                "state parent not positive local exclusion");
+            let work_lease=crate::model::ordinary_directory_lease(&w.work)?;
+            crate::managed_local_security::locked_path_matches(&work_lease,&w.work)?;
+            w.verify()?;
+            ensure!(crate::cloud::is_local_excluded_handle(&work_lease),
+                "state work parent not positive local exclusion");
             Ok(())
         });
         Ok(Some(proof))
