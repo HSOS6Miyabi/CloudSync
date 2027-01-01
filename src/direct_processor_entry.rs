@@ -26,7 +26,9 @@ const MASTER_ENV:&str="CLOUDSYNC_DIRECT_PROCESSOR_FIXTURE_MASTER";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InputPlan {schema:u32,selection:Selection,default:Effective,rules:Vec<Rule>,split_rules:Vec<SplitRuleV2>}
+struct InputPlan {schema:u32,selection:Selection,default:Effective,rules:Vec<Rule>,split_rules:Vec<SplitRuleV2>,
+    #[serde(default)] reference_pack_schema:Option<u32>,
+}
 struct PlanLease {path:PathBuf,file:File,id:String,digest:String,size:u64}
 impl PlanLease {
     fn open(path:&Path,excluded:&[&Path])->Result<(Self,InputPlan)>{
@@ -38,7 +40,7 @@ impl PlanLease {
         let id=security::locked_id(&file)?;let mut f=file.try_clone()?;f.seek(SeekFrom::Start(0))?;let mut raw=Vec::new();f.take(MAX_PLAN+1).read_to_end(&mut raw)?;
         ensure!(raw.len() as u64==m.len(),"processor plan extent changed");
         let plan:InputPlan=serde_json::from_slice(&raw)?;
-        ensure!(plan.schema==1&&plan.rules.len()<=64&&plan.split_rules.len()<=64,"processor plan schema/rule count");
+        ensure!(plan.schema==1&&plan.reference_pack_schema.is_none_or(|v|v==2)&&plan.rules.len()<=64&&plan.split_rules.len()<=64,"processor plan schema/rule count");
         let lease=Self{path,file,id,digest:blake3::hash(&raw).to_hex().to_string(),size:m.len()};lease.verify()?;Ok((lease,plan))
     }
     fn verify(&self)->Result<()> {
@@ -52,7 +54,13 @@ impl PlanLease {
 impl InputPlan {
     fn policies(&self,binding:&Binding)->Result<(Policy,LargeFileSplitPolicyV2,Selection)>{
         let selection=self.selection.clone().checked().map_err(|e|anyhow::anyhow!("processor selection: {e:?}"))?;
-        let policy=Policy::new(binding.clone(),self.default,self.rules.clone())?.for_initial_direct_processor_catalog()?;
+        let mut policy=Policy::new(binding.clone(),self.default,self.rules.clone())?.for_initial_direct_processor_catalog()?;
+        if self.reference_pack_schema==Some(2){
+            // Explicit owned fixture format, not enabling history/recycle
+            // or permitting real account data operations. Scope is only
+            // the fresh independently qualified loopback V2 path below.
+            policy=policy.with_recycle(Some(false),cloudsync_base::remote_recycle::RecycleStrategy::MoveToOwnedTrash,cloudsync_base::remote_recycle::RecycleRetention::default())?;
+        }
         let split=LargeFileSplitPolicyV2::new(binding.clone(),1,SplitSettingV2::Off,self.split_rules.clone())?;
         Ok((policy,split,selection))
     }
@@ -160,6 +168,7 @@ fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_s
     if let Some(physical)=physical_state{excluded.push(physical);}
     if let Some(stage)=zstd{excluded.push(stage);}
     let (plan_lease,input)=PlanLease::open(plan_path,&excluded)?;
+    ensure!(input.reference_pack_schema.is_none()||physical_state.is_some()&&!crypt&&zstd.is_none(),"explicit reference Pack fixture requires fresh raw physical-v2 route");
     let secret=master()?;
     // Local planning only, before any provider qualification. The provisional
     // binding never grants access, and real bound policies are rebuilt later.
@@ -179,6 +188,7 @@ fn run_scoped(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog_s
     pack.retain(|_,group|{let eligible=(2..=8).contains(&group.len())&&group.iter().map(HeldProcessorSource::size).sum::<u64>()<=PACK_LIMIT;if !eligible{held.extend(group.iter().map(|s|s.relative().to_owned()));}eligible});
     ensure!(pack.len()+split.len()<=16,"processor first-pass operation limit");
     ensure!(!pack.is_empty()||!split.is_empty(),"no eligible processor layout; HOLD without provider qualification");
+    if input.reference_pack_schema.is_some(){ensure!(!pack.is_empty()&&split.is_empty()&&held.is_empty(),"explicit reference Pack fixture requires complete Pack-only selection; HOLD before provider qualification");}
     ensure!(!crypt||physical_state.is_some()&&pack.is_empty()&&split.len()==1,"explicit v2 first crypt Split requires one eligible primary and no Pack; HOLD without provider qualification");
     ensure!(zstd.is_none()||physical_state.is_some()&&pack.is_empty()&&split.len()==1,"explicit v2 first Zstd Split requires one eligible source and no Pack; HOLD without provider qualification");
     ensure!(census(&root,&selection)?==observed,"processor selected census changed before qualification");
@@ -253,7 +263,8 @@ fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog
     let mut packed_files=0usize;let mut split_files=0usize;
     for group in pack.values(){
         plan_lease.verify()?;root_lease.verify()?;ensure!(census(root,&selection)?==observed,"v2 selected census changed before Pack prepare");
-        let refs=group.iter().collect::<Vec<_>>();let prepared=catalog.prepare(Layout::Pack,&refs)?;
+        let refs=group.iter().collect::<Vec<_>>();
+        let prepared=if input.reference_pack_schema==Some(2){catalog.prepare_initial_reference_pack(&refs)?}else{catalog.prepare(Layout::Pack,&refs)?};
         let(planned,session)=grant.create_planned_session_v2(&prepared)?;let armed=prepared.arm_session(&planned,&session)?;
         let(gate,proof)=publish_pack_v2_after_armed(armed,&refs,&codec)?;
         let witness=session.issue_p6_publication(&gate,&proof)?;
@@ -286,6 +297,11 @@ fn run_fresh_v2(root:&Path,state:&Path,storage:&Path,journal_state:&Path,catalog
             "split_files":split_files,"held_paths":held,"host_generation":generation,"ack_rows":rows,"catalog_digest":catalog_digest,
             "content_crypt":true,"name_encryption":false,"compression":false,"physical_journal_ack_verified":true,"legacy_raw_fallback":false,
             "ordinary_automatic":false,"prepublication_reopen_verified":false,"restart_supported":false}));return Ok(());
+    }
+    if input.reference_pack_schema==Some(2){
+        println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_reference_pack_physical_v2","reference_pack_schema":2,"packed_files":packed_files,
+            "split_files":split_files,"held_paths":held,"host_generation":generation,"ack_rows":rows,"catalog_digest":catalog_digest,
+            "physical_journal_ack_verified":true,"legacy_raw_fallback":false,"ordinary_automatic":false,"history_recycle_lifecycle_active":false,"restart_supported":false}));return Ok(());
     }
     println!("PROCESSOR SYNC {}",serde_json::json!({"scope":"owned_loopback_s3_fresh_once_raw_content_physical_v2","packed_files":packed_files,
         "split_files":split_files,"held_paths":held,"host_generation":generation,"ack_rows":rows,"catalog_digest":catalog_digest,
