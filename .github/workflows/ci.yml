@@ -67,6 +67,8 @@ jobs:
           filter: blob:none
       - name: Require every referenced build input to be tracked
         run: python3 scripts/check_tracked_sources.py
+      - name: Require one dependency direction and no stray source
+        run: python3 scripts/check_crate_layers.py
       - name: Choose the jobs for this change
         id: scope
         env:
@@ -105,6 +107,7 @@ jobs:
           python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
       - run: python tests/test_ci_scope.py -v
+      - run: python tests/test_crate_layers.py -v
       - run: python tests/test_package_release.py -v
       - run: python tests/test_release_transport.py -v
       - run: python tests/test_release_plan.py -v

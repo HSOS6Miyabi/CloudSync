@@ -13,7 +13,7 @@
 | 模块 | 核心导出符号与职责 |
 |---|---|
 | `src/sync_runtime.rs` | - `ControlFiles`：统一消费 `stop.request` / `sync.request` / `pause.request` / `detach.request`。内置 Windows `ERROR_SHARING_VIOLATION (32)` 重试（10 × 25 ms）、暂停期间保留 `sync.request`、`pause_requires_interrupt()` 读失败 fail-closed 中断。禁止裸调 `fs::remove_file(&stop)`。<br>- `RetryBackoff`：带上限指数退避（`record_ok` / `record_err` / `next_wait`）。<br>- `wait_until_next_pass` + `WaitConfig` + `WaitHooks`（`external_stop` / `poll_remote_hint` / `on_idle_tick` / `confirm_local_change`）：统一本地防抖监听、控制文件检查、远端变更提示与空闲维护。<br>- `classify_missing_side` + `ThreeWayDeletePolicy` + `MissingSideAction`：三向缺失/删除纯函数分类器，防止禁删时“僵尸复活”（`RetainBaselineNoResurrect`），双端缺失时清理陈旧基线（`ClearBothMissingBaseline`）。<br>- `parse_retry_after` / `parse_retry_after_at`（秒数与 RFC 9110 日期）与 `jittered_backoff`。 |
-| `src/sync_protocol.rs` | 守护进程 → 桌面端事件唯一真源：`CSAE` v1 二进制命名事件管道（`CLOUDSYNC_EVENT_PIPE` 启用时 fail-closed，失败严禁回退 `stdout`）；独立终端 CLI（未设 `CLOUDSYNC_EVENT_PIPE`）输出人类可读 `stdout`；含 `EventKind (1..=6)`、`ItemKind::{File, Dir}`、`EventSink`。 |
+| `crates/base/src/sync_protocol.rs` | 守护进程 → 桌面端事件唯一真源：`CSAE` v1 二进制命名事件管道（`CLOUDSYNC_EVENT_PIPE` 启用时 fail-closed，失败严禁回退 `stdout`）；独立终端 CLI（未设 `CLOUDSYNC_EVENT_PIPE`）输出人类可读 `stdout`；含 `EventKind (1..=6)`、`ItemKind::{File, Dir}`、`EventSink`。 |
 | `src/workspace_paths.rs` | 路径规范化与重叠校验唯一真源：`strip_verbatim_prefix`（剥离 `\\?\UNC\` 与 `\\?\`）、`paths_overlap`（双向、组件级、Windows 大小写不敏感）、`is_reserved_internal_index`、`validate_ordinary_state_layout`（仅允许外部独立 `StateLayout::External` 或精确 `<root>/.cloudsync-work/index` 即 `StateLayout::ReservedInternal`）。 |
 
 ### 1.2 C++ 共享原语（`windows/`，纯 Win32/C++20 + STL，零 WinUI 依赖）
@@ -59,7 +59,7 @@
 
 ### 2.2 长驻同步守护进程事件（`CSAE` v1 + `CSAP` v2）
 
-- **`CSAE` v1**（`src/sync_protocol.rs` <-> `windows/binary_event_pipe.h`，环境变量 `CLOUDSYNC_EVENT_PIPE`）：
+- **`CSAE` v1**（`crates/base/src/sync_protocol.rs` <-> `windows/binary_event_pipe.h`，环境变量 `CLOUDSYNC_EVENT_PIPE`）：
   - 12B 小端头：`CSAE` + `version=1` + `kind` (`1=SyncLifecycle`, `2=SyncError`, `3=SyncSummary`, `4=Activity`, `5=Transfer`, `6=ProviderNotice`) + `flags=0 (u16)` + `length (u32, <=4 MiB)` + UTF-8 JSON。
   - `Activity` **必须**携带显式 `"kind": "file" | "dir"` 以及删除前的真实文件大小（`l.size.max(b.size)`），否则桌面端会把无扩展名已删文件误渲染成文件夹、把带点目录误渲染成文件。
   - WPS 的 `wps-pending-upload` 记录本轮失败后仍有未确认上传的路径，`wps-upload-verified` 表示该路径已通过独立核对。后者仅撤销同路径的旧待确认提示。完整同步通过后才能发 `SYNC OK`。不要把活动记录中的最后一个路径套到另一个错误上。

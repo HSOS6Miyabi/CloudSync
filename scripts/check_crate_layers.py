@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Keep the engine crates in one dependency direction and every source in one place.
+
+A crate may depend only on the crates listed for it below. Cargo already rejects
+cycles, but not a new edge that later forces one. A source that no module declares
+is usually an old path restored by a merge, next to the file that replaced it.
+"""
+import posixpath
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SDK = {"wps365-sdk", "cloudsync-transfer-io", "protocol-digest", "cloudsync-workspace-state"}
+# Lowest layer first. The value is everything that the crate may name.
+LAYERS = {
+    "cloudsync-base": SDK,
+    "cloudsync": SDK | {"cloudsync-base"},
+}
+
+
+def dependencies(manifest):
+    """Names of the normal, build and dev dependencies, for every target."""
+    for table in [manifest, *manifest.get("target", {}).values()]:
+        for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+            for name, spec in table.get(kind, {}).items():
+                yield spec.get("package", name) if isinstance(spec, dict) else name
+
+
+def check_layers(manifests):
+    """`manifests` maps a path to its parsed Cargo.toml. Returns the violations."""
+    local = {m["package"]["name"]: path for path, m in manifests.items() if "package" in m}
+    errors = []
+    for path, manifest in manifests.items():
+        name = manifest.get("package", {}).get("name")
+        if name in SDK or name is None:
+            allowed = SDK
+        elif name in LAYERS:
+            allowed = LAYERS[name]
+        else:
+            errors.append((path, f"{name} has no entry in scripts/check_crate_layers.py"))
+            continue
+        for used in sorted(set(dependencies(manifest)) & set(local) - allowed):
+            errors.append((path, f"{name} must not depend on {used}"))
+    return errors
+
+
+def declared(path, text):
+    """Files that `path` can declare as modules or include."""
+    base, stem = posixpath.split(path)
+    stem = stem.removesuffix(".rs")
+    text = re.sub(r"(?m)^\s*//.*$", "", text)
+    own = base if stem in ("lib", "main", "mod") else posixpath.join(base, stem)
+    for name in re.findall(r"\bmod\s+(\w+)\s*;", text):
+        for folder in {base, own}:
+            yield posixpath.join(folder, name + ".rs")
+            yield posixpath.join(folder, name, "mod.rs")
+    for name in re.findall(r'#\s*\[\s*path\s*=\s*"([^"\n]+)"|\binclude!\s*\(\s*"([^"\n]+)"', text):
+        yield posixpath.normpath(posixpath.join(base, name[0] or name[1]))
+
+
+def orphans(sources):
+    """`sources` maps the tracked Rust files of the engine crates to their text."""
+    used = {name for path, text in sources.items() for name in declared(path, text)}
+    return sorted(path for path in sources
+                  if path not in used and not re.search(r"(?:^|/)src/(?:lib|main|bin/[^/]+)\.rs$", path))
+
+
+def main():
+    listed = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)**/Cargo.toml", "src", "crates"],
+                            cwd=ROOT, check=True, capture_output=True).stdout.decode("utf-8")
+    names = [name for name in listed.split("\0") if name and (ROOT / name).is_file()]
+    members = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["members"]
+    manifests = {path: tomllib.loads((ROOT / path).read_text(encoding="utf-8"))
+                 for path in ["Cargo.toml", *(member + "/Cargo.toml" for member in members)]}
+    sources = {name: (ROOT / name).read_text(encoding="utf-8", errors="replace")
+               for name in names if re.match(r"(?:crates/[^/]+/)?src/.*\.rs$", name)}
+    errors = check_layers(manifests)
+    errors += [(path, "no module declares this file") for path in orphans(sources)]
+    for path, message in errors:
+        print(f"::error file={path}::{message}")
+    print(f"{len(manifests)} manifests and {len(sources)} sources checked, {len(errors)} errors")
+    return 1 if errors or not sources else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

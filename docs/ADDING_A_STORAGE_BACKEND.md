@@ -26,7 +26,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 1. **通用对象/文件协议（S3 / WebDAV / SFTP / FTP / Local 变体）**
    - 接入 `src/remote_store/`，复用 `direct`（直连同步）与 `restic`（加密备份仓库）管线；仅需在 `Config`、连接测试 `storage-test` 与容量查询 `src/vfs_mount/capacity.rs` 中补充协议分支。
 2. **独立云盘 / 专有 API 后端（类比 `src/onedrive/`、`src/google_drive/`、`src/wps/`）**
-   - 在 `src/<backend>/` 建立独立模块，保留其原生特性（如 delta cursor、对象 ID 追踪、远端回收站语义、原生秒传/分片上传、OAuth/Cookie 刷新等），同时**组合复用** `src/sync_runtime.rs`、`src/sync_protocol.rs`、`src/workspace_paths.rs`、`src/exclusions.rs` 等共享原语。
+   - 在 `src/<backend>/` 建立独立模块，保留其原生特性（如 delta cursor、对象 ID 追踪、远端回收站语义、原生秒传/分片上传、OAuth/Cookie 刷新等），同时**组合复用** `src/sync_runtime.rs`、`crates/base/src/sync_protocol.rs`、`src/workspace_paths.rs`、`src/exclusions.rs` 等共享原语。
 
 下文以**独立云盘/专有同步后端**为例展开全链路步骤（通用协议后端可跳过独立子命令与独立 `WorkspaceMode` 步骤）。
 
@@ -86,7 +86,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 
 ## Step 3：接入结构化事件与常驻二进制 IPC
 
-### 3.1 同步守护进程事件（`src/sync_protocol.rs`）
+### 3.1 同步守护进程事件（`crates/base/src/sync_protocol.rs`）
 
 在同步循环的关键节点调用全局发射器（设置 `CLOUDSYNC_EVENT_PIPE` 时强制走 `CSAE` v1 二进制命名管道且失败直接报错、严禁回退 `stdout`；仅终端独立 CLI 运行时输出人类可读 `stdout`）：
 
@@ -146,7 +146,7 @@ CloudSync 遵循 **“组合优先于最小公分母 Trait — 零特性损失�
 - [ ] 使用本地 loopback mock（不依赖外网真实账号）覆盖：首次同步、增量上传/下载、冲突保留、重命名、限流 `Retry-After` 退避、断连重试。
 - [ ] 覆盖三向删除安全：`classify_missing_side` 禁止默认复活已删文件、双侧均删时清理陈旧基线、非空目录拒绝递归删除。
 - [ ] `src/workspace_paths.rs` 路径校验已接入，拒绝 `root == state`、嵌套路径及非法内部路径。
-- [ ] `src/sync_protocol.rs` `CSAE` v1 二进制事件帧（含断管不回退 `stdout`）与独立 CLI 输出均通过单测，`Activity` 包含 `kind: "file" | "dir"`，`stderr` 无协议事件混入。
+- [ ] `crates/base/src/sync_protocol.rs` `CSAE` v1 二进制事件帧（含断管不回退 `stdout`）与独立 CLI 输出均通过单测，`Activity` 包含 `kind: "file" | "dir"`，`stderr` 无协议事件混入。
 - [ ] `cloudsync storage-test`（只读与 `--write`）与 `cloudsync storage-usage`（诚实 `None` 配额）通过验证。
 - [ ] 所有凭据均通过环境变量引用 + `Zeroizing` 处理，日志与配置文件零明文泄露。
 

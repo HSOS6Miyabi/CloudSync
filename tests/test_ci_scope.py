@@ -56,6 +56,7 @@ class Scope(unittest.TestCase):
 
     def test_large_file_code(self):
         self.assertTrue(pick("src/large_file_chunk_local.rs")["large_file"])
+        self.assertTrue(pick("crates/base/src/large_file_chunk.rs")["large_file"])
         self.assertFalse(pick("src/links.rs")["large_file"])
 
     def test_code_keeps_its_jobs_when_it_moves_to_another_crate(self):

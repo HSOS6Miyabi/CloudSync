@@ -108,7 +108,8 @@ $required = @{
     'sdk/transfer-io/src/coop.rs' = @('jobs\s*\.\s*len\(\)\s*<=\s*32\b')
 }
 
-foreach ($dir in 'src','sdk/transfer-io/src','sdk/rust/src') {
+$crates = Get-ChildItem -LiteralPath (Join-Path $root 'crates') -Directory | ForEach-Object { "crates/$($_.Name)/src" }
+foreach ($dir in @('src','sdk/transfer-io/src','sdk/rust/src') + $crates) {
     $files = Get-ChildItem -LiteralPath (Join-Path $root $dir) -File -Recurse -Filter '*.rs'
     if (!$files) { throw "Missing Rust sources in $dir" }
     foreach ($file in $files) {
