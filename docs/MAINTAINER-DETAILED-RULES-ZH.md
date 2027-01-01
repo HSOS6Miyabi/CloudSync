@@ -64,7 +64,8 @@
 
 ## 目录速览
 
-- `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`src/sync_runtime.rs`、`src/sync_protocol.rs`、`src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
+- `src/` — Rust 核心同步引擎与 CLI（`cloudsync.exe`）；含 `src/serve/`（`cloudsync serve` 网页/WebDAV/S3 共享服务）、共享组合原语（`src/sync_runtime.rs`、`src/workspace_paths.rs`）与常驻多实例管道（`src/desktop_ipc.rs`）。
+- `crates/` — 从引擎拆出的 workspace crate。`crates/base/`（`cloudsync-base`）是最底层，含事件协议 `sync_protocol.rs`、协调记录与分块格式。依赖方向由 `scripts/check_crate_layers.py` 检查，新增 crate 须在其中登记。
 - `sdk/rust/` — `wps365-sdk` 与 `nwafu-captcha`（另含 `sdk/java/`、`sdk/captcha/`）。
 - `native/` — CFAPI 占位符桥接（`cloud.cpp`）、Explorer 状态列与更新通知（`shell.cpp`）、签名校验、Explorer 云端缩略图 COM 提供程序（`shell_thumbnail.cpp`）。
 - `windows/` — **WinUI 3 桌面端源码直接在此目录下**（`main.cpp`、`shell_command.cpp`、`desktop_ipc.h`、`binary_event_pipe.h`、`process_runner.h`、`provider_registry.h`、`ui_guards.h`、`ui_language.h`、`assets/make-assets.ps1`）。
