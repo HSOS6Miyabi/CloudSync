@@ -3091,7 +3091,6 @@ fn local_files(root: &Path) -> BTreeMap<String, Vec<u8>> {
 
 /// An upload keeps its identity and exact digest, never a second copy of the file
 /// (docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md).
-#[cfg(feature="owned-wps-loopback-fixture")]
 fn assert_upload_recorded(state: &Path, id: &str, data: &[u8]) {
     let db = rusqlite::Connection::open_with_flags(state.join("wps-sync.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let source: String = db.query_row("SELECT value FROM wps_meta WHERE key=?1", [format!("upload_source_v2_{id}")], |r| r.get(0)).unwrap();
