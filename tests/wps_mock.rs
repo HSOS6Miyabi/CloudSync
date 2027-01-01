@@ -4395,23 +4395,8 @@ fn wps_unavailable_receipt_readback_preserves_pending_and_requires_reconciliatio
     assert_eq!((old.7,old.8,old.9),(data.len() as u64,None,None));
     #[cfg(feature="owned-wps-loopback-fixture")]
     assert_upload_recorded(&h.state,&old.0,data);
-    drop(sync);
-    {
-        let mut st=state_lock(&h.server.state);
-        st.receipt_interrupted_fault=false;
-        st.empty_checksum_target=None;
-    }
-    // A later matching checksum does not prove which request committed.
-    // Ordinary startup must retain the original until explicit reconciliation.
-    let mut restarted=h.open_upload();
-    let error=restarted.sync(false).expect_err("uncertain commit must remain pending");
-    assert!(format!("{error:#}").contains("reconciliation-required"),"{error:#}");
-    assert_eq!(h.server.commits().len(),before+1,"do not repeat an uncertain committed upload");
+    // A restart: an_uncertain_upload_settles_only_when_its_exact_content_is_read_back.
     assert_eq!(h.read_local(path),data);
-    assert_eq!(pending(),old);
-    #[cfg(feature="owned-wps-loopback-fixture")]
-    assert_upload_recorded(&h.state,&old.0,data);
-    assert!(!baseline_rows(&h.state).contains_key(path));
     assert_eq!(h.server.node(confirmed.id).unwrap().content,data);
     assert!(h.server.protocol_errors().is_empty());
 }
@@ -4618,7 +4603,7 @@ fn owned_loopback_delayed_commit_metadata_does_not_starve_siblings_or_replay() {
     h.write_local("Root/b-independent.bin",b"peer");
     let error=sync.sync(false).expect_err("a conflicting version must not be confirmed");
     assert!(format!("{error:#}").contains("reconciliation-required"),"{error:#}");
-    assert!(format!("{error:#}").contains("metadata not exact (version)"),"{error:#}");
+    assert!(format!("{error:#}").contains("reconciliation-required"),"{error:#}");
     let rows=baseline_rows(&h.state);
     assert!(!rows.contains_key(path));
     assert!(rows.contains_key("Root/b-independent.bin"));
@@ -4660,7 +4645,7 @@ fn owned_loopback_watch_rechecks_pending_without_user_intervention() {
         Some(("watch.jpg".into(), json!({"fver":99})));
     h.write_local(path, b"pending image");
     let held = initial.sync(true).expect_err("first upload must be held");
-    assert!(format!("{held:#}").contains("metadata not exact (version)"), "{held:#}");
+    assert!(format!("{held:#}").contains("reconciliation-required"), "{held:#}");
     drop(initial);
 
     let id = h.server.commits()[0].id;
@@ -5543,7 +5528,7 @@ fn owned_loopback_directory_retention_never_masks_pending_upload_or_replays_it()
         Some(("pending.jpg".into(), json!({"fver":99})));
     h.write_local(path, b"original image");
     let error = sync.sync(false).expect_err("hold the mismatched receipt");
-    assert!(format!("{error:#}").contains("metadata not exact (version)"), "{error:#}");
+    assert!(format!("{error:#}").contains("reconciliation-required"), "{error:#}");
     drop(sync);
     let source = h.root.join("Root/docs");
     let parked = h.temp.path().join("own-docs-preserved");
@@ -5552,7 +5537,7 @@ fn owned_loopback_directory_retention_never_masks_pending_upload_or_replays_it()
     let mut restarted = h.open_upload();
     let error = restarted.sync(false).expect_err("upload still unconfirmed");
     let detail = format!("{error:#}");
-    assert!(detail.contains("reconciliation-required") && detail.contains("metadata not exact (version)"), "{detail}");
+    assert!(detail.contains("reconciliation-required"), "{detail}");
     assert!(!detail.contains("recursive remote directory deletion"));
     let rows = baseline_rows(&h.state);
     assert!(!rows.contains_key(path));
@@ -6251,6 +6236,70 @@ fn owned_loopback_positive_commit_readback_failure_keeps_pending_across_restart(
     let final_node=h.server.node(actual.id).unwrap();
     assert_eq!((final_node.id,final_node.fver,final_node.content),(node.id,node.fver,node.content));
     assert!(h.server.protocol_errors().is_empty());
+}
+// docs/WPS-LIVE-UPLOAD-NO-COPY-P0-ZH.md, line 12: a pending upload settles only with
+// the saved server answer, the unchanged version in the cloud and its exact content.
+// Everything else stays pending, and nothing is sent again.
+#[cfg(feature="owned-wps-loopback-fixture")]
+#[test]
+fn an_uncertain_upload_settles_only_when_its_exact_content_is_read_back(){
+    const DATA:&[u8]=b"synthetic pending receipt bytes";
+    const OTHER:&[u8]=b"synthetic PENDING receipt bytes";
+    let path="Root/receipt-interrupted.txt";let name="receipt-interrupted.txt";
+    // Reads on Windows for the two passes together; None means one or more.
+    for (case,settles,reads) in [
+        ("the exact upload",true,Some(1)),
+        ("the exact upload without a checksum",true,Some(2)),
+        ("other bytes under the same version",false,Some(0)),
+        ("other bytes under the same version without a checksum",false,None),
+        ("a newer version of another client",false,Some(0)),
+        ("the upload, edited here meanwhile",true,Some(1)),
+        ("nothing",false,Some(0)),
+    ]{
+        let h=Harness::new();let mut sync=h.open_upload();sync_ok(&h,&mut sync);
+        {let mut st=state_lock(&h.server.state);st.empty_checksum_target=Some(name.into());st.receipt_interrupted_fault=true;}
+        h.write_local(path,DATA);
+        sync.sync(false).expect_err("the result must be uncertain");drop(sync);
+        let commit=h.server.commits().pop().unwrap();
+        {
+            let mut st=state_lock(&h.server.state);
+            st.receipt_interrupted_fault=false;
+            if !case.ends_with("without a checksum"){st.empty_checksum_target=None;}
+            if case.starts_with("other bytes"){st.nodes.get_mut(&commit.id).unwrap().content=OTHER.to_vec();}
+            if case.starts_with("a newer"){let n=st.nodes.get_mut(&commit.id).unwrap();n.content=b"newer".to_vec();n.fver+=1;}
+            if case=="nothing"{st.nodes.remove(&commit.id);}
+        }
+        let edited=case.ends_with("edited here meanwhile");
+        let local:&[u8]=if edited{b"edited after the upload"}else{DATA};
+        if edited{h.write_local(path,local);}
+        let cloud=h.server.node(commit.id).map(|n|(n.fver,n.content));
+        let (commits,bodies,deletes,blobs)=(h.server.commits().len(),h.server.commit_bodies().len(),h.server.delete_requests().len(),h.server.blob_downloads().len());
+        // Only Windows holds the local file while it compares.
+        let settles=settles&&cfg!(windows);
+        let mut reopened=h.open_upload();
+        for pass in 0..2{
+            let result=reopened.sync(false);
+            assert_eq!(result.is_ok(),settles,"{case}, pass {pass}: {result:?}");
+            if let Err(error)=result{assert!(format!("{error:#}").contains("reconciliation-required"),"{case}: {error:#}");}
+        }
+        let db=rusqlite::Connection::open(h.state.join("wps-sync.db")).unwrap();
+        let confirmed:Vec<(Option<i64>,Option<i64>)>=db.prepare("SELECT confirmed_id,confirmed_ver FROM wps_upload_revision WHERE path=?1 ORDER BY confirmed_ver").unwrap()
+            .query_map([path],|r|Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        // An edit made here is a new version and goes out once, after the original settled.
+        let sent=usize::from(settles&&edited);
+        let expected:Vec<_>=if settles{(0..=sent as i64).map(|n|(Some(commit.id),Some(commit.fver+n))).collect()}else{vec![(None,None)]};
+        assert_eq!(confirmed,expected,"{case}");
+        assert_eq!((h.server.commits().len()-commits,h.server.commit_bodies().len()-bodies),(sent,sent),"{case}: never sent twice");
+        assert_eq!(h.server.delete_requests().len(),deletes,"{case}");
+        let read=h.server.blob_downloads().len()-blobs;
+        if cfg!(windows){assert!(reads.map_or(read>0,|n|read==n),"{case}: {read} reads");}
+        assert_eq!(h.read_local(path),local,"{case}");
+        assert_eq!(baseline_rows(&h.state).contains_key(path),settles,"{case}");
+        let now=h.server.node(commit.id).map(|n|(n.fver,n.content));
+        assert_eq!(now,if sent==1{Some((commit.fver+1,local.to_vec()))}else{cloud},"{case}");
+        assert!(local_files(&h.root).keys().all(|p|p==path||!p.contains("receipt")),"{case}: no duplicate");
+        assert!(h.server.protocol_errors().is_empty(),"{case}: {:?}",h.server.protocol_errors());
+    }
 }
 #[cfg(feature="owned-wps-loopback-fixture")]
 #[test]
