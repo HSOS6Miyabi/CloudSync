@@ -1139,6 +1139,8 @@ fn checked_relative(p:&str)->Result<()>{
     Ok(())
 }
 const MAX_DELETE_DEPTH:usize=128;
+/// Prefix of a file that is still being uploaded; an ID of 32 hex digits follows.
+pub(crate) const DIRECT_STAGE:&str=".cloudsync-upload-";
 pub(crate) fn local_path(root:&Path,p:&str)->Result<PathBuf>{
     if p.is_empty(){return Ok(root.to_owned())}
     checked_relative(p)?;
@@ -2353,7 +2355,9 @@ impl Store{
             Self::Local(root)=>{
                 let dest=local_path(root,p)?;
                 let parent=dest.parent().context("storage path has no parent")?;
-                let tmp=tempfile::NamedTempFile::new_in(parent)?;
+                // A recognizable name: the next start removes what a kill leaves.
+                let stage=format!("{DIRECT_STAGE}{}",crate::model::new_id());
+                let tmp=tempfile::Builder::new().prefix(&stage).rand_bytes(0).tempfile_in(parent)?;
                 let input=match checked{Some((held,_))=>held.open_reader()?,None=>File::open(source)?};
                 let mut reader=cloudsync_transfer_io::file::input(&input)?;
                 let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
