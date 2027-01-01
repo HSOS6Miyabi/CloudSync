@@ -389,6 +389,9 @@ pub(super) fn has_evidence_for_rebuild(state:&Path,scope:Option<&LocalExcludedSc
     if !legacy_names(state)?.is_empty(){return Ok(true)}
     if !exists{return Ok(false)}
     let (_,has)=cloudsync_workspace_state::inspect_qualified_authority_scoped(state,scope,|c,_|{
+        // Same qualified read-only state snapshot; host intent remains a
+        // separate authority from SDK allocation/native block tickets.
+        if cloudsync_workspace_state::transfer_intent::has_pending_evidence(c)?{return Ok(true)}
         let anchor_version:Option<i64>=c.query_row("SELECT version FROM schema_versions WHERE module=?1",[ANCHOR_MODULE],|r|r.get(0)).optional()?;
         if let Some(version)=anchor_version{ensure!(version==1,"WPS legacy anchor schema unknown");let latched:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM wps_block_legacy_hold)",[],|r|r.get(0))?;if latched{return Ok(true)}}
         let retry_version:Option<i64>=c.query_row("SELECT version FROM schema_versions WHERE module='upload_allocation_retry'",[],|r|r.get(0)).optional()?;
