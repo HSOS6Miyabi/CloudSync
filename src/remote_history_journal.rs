@@ -753,6 +753,35 @@ impl RootEnrollmentOutcome{
   Ok(())
  }
 }
+/// Exact same-root metadata-only policy restamp. All independently verified
+/// active roots are required and their original proof/warning/owner/receipt
+/// remain unchanged. No native mutation, root enrollment or capability mint.
+#[cfg(windows)]
+pub(crate) fn restamp_active_management_policy_in_tx(tx:&rusqlite::Transaction<'_>,
+ routes:&[crate::remote_history_transport::local::probe::VerifiedActiveManagementRoute],
+ old:&ActiveManagementPolicyStamp,new:&ActiveManagementPolicyStamp)->Result<()>{
+ old.validate()?;new.validate()?;
+ ensure!((1..=2).contains(&routes.len())&&old.control_generation.checked_add(1)==Some(new.control_generation)
+  &&old.policy_revision==new.policy_revision&&old.split_revision==new.split_revision
+  &&old.readiness==new.readiness&&old.policy_digest!=new.policy_digest
+  &&old.actual_config_owner_seal!=new.actual_config_owner_seal,"same-root resulting policy stamp differs");
+ let scope=routes[0].scope();let owner=routes[0].owner();
+ ensure!(routes.iter().all(|r|r.scope()==scope&&r.owner()==owner&&r.stamp()==old),"active route token owner/old stamp differs");
+ crate::remote_delete_delay::require_remote_management_policy_transition_settled(tx,scope,owner,false)?;
+ let bindings=active_root_bindings(tx,scope,owner,old)?;
+ ensure!(bindings.len()==routes.len(),"incomplete actual active root set");
+ for(mut binding,root)in bindings{
+  let mut matches=routes.iter().filter(|r|r.probe_proof()==binding.probe&&r.root()==&root&&r.native_warning_confirmed()==binding.native_warning_confirmed);
+  ensure!(matches.next().is_some()&&matches.next().is_none(),"same-root active route token differs or duplicate");
+  let(old_raw,old_b3)=canonical(&binding)?;
+  binding.stamp=new.clone();let(raw,b3)=canonical(&binding)?;
+  ensure!(tx.execute("UPDATE remote_owned_capability_probe_activation SET active=?6,active_b3=?7 WHERE scope=?1 AND owner=?2 AND probe=?3 AND phase=2 AND active=?4 AND active_b3=?5",
+   params![hex(scope),hex(owner),hex(binding.probe),old_raw,old_b3,raw,b3])?==1,"active management same-root CAS refused");
+ }
+ let after=active_root_bindings(tx,scope,owner,new)?;
+ ensure!(after.len()==routes.len()&&after.iter().all(|(b,root)|routes.iter().any(|r|r.probe_proof()==b.probe&&r.root()==root&&r.native_warning_confirmed()==b.native_warning_confirmed)),"same-root resulting readback differs");
+ Ok(())
+}
 /// Inactive ordinary owner: a qualification-only synthetic probe is not a
 /// request to alter normal files. Owned-root enrollment/group/delay/history
 /// evidence, however, cannot be bypassed by a disabled/missing policy.
