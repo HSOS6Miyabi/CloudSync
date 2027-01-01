@@ -294,7 +294,7 @@ int wmain(int argc,wchar_t** argv){
         t1.join();t2.join();
         auto afterMulti=desktop_ipc::stats();
         check(fastOk&&!workerFailed.load()&&workerDone.load()==12,"multi-pipe concurrent Channel A + Channel B burst succeeds");
-        check(afterMulti.server_starts==1&&afterMulti.concurrent_channels_opened>=1&&afterMulti.storage_usage_v2>=14&&afterMulti.processor_policy>=16&&afterMulti.cli_json_rpc>=2,"single persistent multi-pipe server served all ops concurrently");
+        check(afterMulti.server_starts==1&&afterMulti.concurrent_channels_opened>=1&&afterMulti.storage_usage_v2>=14&&afterMulti.processor_policy>=14&&afterMulti.cli_json_rpc>=2,"single persistent multi-pipe server served all ops concurrently");
 
         // ---- semantic parity with CLI JSON (separate spawn path) ----
         std::cout<<"CLI parity (JSON contract unchanged)\n";

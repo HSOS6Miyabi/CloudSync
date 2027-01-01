@@ -170,7 +170,7 @@ class RecognizerContract(unittest.TestCase):
                 self.assertIn(ep, obj["execution_providers"])
             else:
                 self.assertEqual(out.returncode, 3, out.stderr)
-                err = json.loads(out.stderr)
+                err = json.loads(out.stderr[out.stderr.index("{"):])
                 self.assertIn(p, err["error"])
                 self.assertIsNone(err["provider_used"])
 

@@ -512,6 +512,7 @@ fn processed(f: &mut Fixture) -> Result<wps365_sdk::transform::TransformV2> {
 
 /// The limit leaves room for the decoded file and nothing else: not for the
 /// stored bytes, not for a second decoded copy.
+#[cfg(debug_assertions)]
 #[test]
 fn a_processed_download_writes_the_file_only_once() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
@@ -527,6 +528,7 @@ fn a_processed_download_writes_the_file_only_once() -> Result<()> {
 }
 
 /// Without any setting the header of a compressed file still counts.
+#[cfg(debug_assertions)]
 #[test]
 fn a_compressed_download_without_settings_writes_the_file_only_once() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
@@ -541,6 +543,7 @@ fn a_compressed_download_without_settings_writes_the_file_only_once() -> Result<
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
@@ -582,6 +585,7 @@ fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
 
 /// A change of the same size that could not be stored locally is still missing.
 /// A later local edit must meet it as a conflict and never replace it.
+#[cfg(debug_assertions)]
 #[test]
 fn a_same_size_change_that_failed_locally_is_not_taken_as_received() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
