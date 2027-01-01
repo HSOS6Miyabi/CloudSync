@@ -2737,6 +2737,9 @@ fn bounded_one_object_decode_rejects_wrong_key_checksum_trailing_and_zero_pub(){
 
 mod histogram;
 include!("transform_entropy.rs");
+include!("unknown_decode.rs");
+#[path="transform_range.rs"] mod logical_range;
+pub use logical_range::{LogicalRangeSink, LogicalRangeReceipt};
 include!("transform_streaming_large.rs");
 include!("pair_replay.rs");
 include!("transform_policy.rs");

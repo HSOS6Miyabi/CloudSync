@@ -584,6 +584,19 @@ impl TransformPolicyV2 {
         Ok((written,detected))
     }
 
+    /// Same policy and private-sink verification with optional transport
+    /// framing. A missing Content-Length does not authorize a spill file.
+    pub fn decode_auto_stream_bounded<R:Read,W:Write>(
+        &self,relative_path:Option<&str>,recorded_codec:Option<&str>,
+        reader:R,stored_len:Option<u64>,output:W,budget:BoundedDecodeBudget,
+    )->Result<(u64,&'static str)>{
+        let expected_legacy=self.auto_legacy_hint(relative_path,recorded_codec)?;
+        let crypt=self.auto_decode_key()?;
+        let (written,detected)=decode_self_describing_stream_bounded(reader,stored_len,output,crypt.as_ref(),expected_legacy,budget)?;
+        Self::auto_recorded_check(recorded_codec,detected)?;
+        Ok((written,detected))
+    }
+
     /// Return the pre-initialized [`TransformV2`] for `relative_path`, or `None` when raw/off.
     pub fn transform_for_path(&self, relative_path: &str) -> Result<Option<&TransformV2>> {
         let eff = self.resolve(relative_path)?;

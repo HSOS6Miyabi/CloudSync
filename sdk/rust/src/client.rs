@@ -28,6 +28,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 #[path="state_journal.rs"]
 mod state_journal;
+#[path="client_transformed_range.rs"] mod transformed_range;
 
 /// Separate owner-provided limits for stored, final logical, and intermediate
 /// bytes. A volume snapshot is not a global disk reservation.
@@ -1547,6 +1548,128 @@ fn write_download_chunk(mut writer:impl Write,bytes:&[u8])->Result<()> {
 fn ordinary_download_retry_error(error:anyhow::Error)->Result<anyhow::Error> {
     if error.is::<LocalDownloadWriteFailure>() { return Err(error); }
     Ok(error.context("WPS download was truncated or interrupted"))
+}
+enum CompleteDownloadAttemptError{
+    Retry(anyhow::Error),
+    Terminal(anyhow::Error),
+}
+struct CompleteDownloadReader<'a,R>{
+    input:R,cap:Option<u64>,total:u64,sha1:protocol_digest::Sha1,
+    progress:Option<&'a TransferProgress>,display:Option<u64>,last:Instant,eof:bool,failed:bool,
+}
+impl<'a,R> CompleteDownloadReader<'a,R>{
+    fn new(input:R,cap:Option<u64>,progress:Option<&'a TransferProgress>,display:Option<u64>)->Self{
+        if let (Some(cb),Some(total))=(progress,display){cb(0,total);}
+        Self{input,cap,total:0,sha1:protocol_digest::Sha1::new(),progress,display,last:Instant::now(),eof:false,failed:false}
+    }
+    fn should_retry(&self)->bool{self.failed||self.eof&&self.cap.is_some_and(|n|n!=self.total)}
+}
+impl<R:Read> Read for CompleteDownloadReader<'_,R>{
+    fn read(&mut self,b:&mut[u8])->std::io::Result<usize>{
+        if b.is_empty(){return Ok(0)}if self.failed{return Err(std::io::Error::other("download reader already failed"))}if self.eof{return Ok(0)}
+        let limit=self.cap.map(|n|n.saturating_sub(self.total).saturating_add(1)).unwrap_or(u64::MAX).min(b.len() as u64) as usize;
+        match self.input.read(&mut b[..limit]){
+            Ok(0)=>{self.eof=true;Ok(0)}
+            Ok(n)=>{
+                let Some(next)=self.total.checked_add(n as u64) else{self.failed=true;return Err(std::io::Error::other("download extent overflow"))};
+                if self.cap.is_some_and(|max|next>max){self.failed=true;return Err(std::io::Error::other("download exceeds complete response extent"))}
+                self.sha1.update(&b[..n]);self.total=next;
+                if let (Some(cb),Some(total))=(self.progress,self.display){
+                    if self.total>=total||self.last.elapsed()>=Duration::from_millis(250){cb(self.total.min(total),total);self.last=Instant::now();}
+                }
+                Ok(n)
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>Err(e),
+            Err(e)=>{self.failed=true;Err(e)}
+        }
+    }
+}
+struct CompleteDownloadWriter<W>{
+    output:W,total:u64,blake:blake3::Hasher,sha1:protocol_digest::Sha1,failed:bool,
+}
+impl<W> CompleteDownloadWriter<W>{
+    fn new(output:W)->Self{Self{output,total:0,blake:blake3::Hasher::new(),sha1:protocol_digest::Sha1::new(),failed:false}}
+}
+impl<W:Write> Write for CompleteDownloadWriter<W>{
+    fn write(&mut self,b:&[u8])->std::io::Result<usize>{
+        match self.output.write(b){
+            Ok(n) if n<=b.len()=>{self.total=self.total.checked_add(n as u64).ok_or_else(||std::io::Error::other("download output overflow"))?;
+                self.blake.update(&b[..n]);self.sha1.update(&b[..n]);Ok(n)}
+            Ok(_)=>{self.failed=true;Err(std::io::Error::other("invalid download write count"))}
+            Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>Err(e),
+            Err(e)=>{self.failed=true;Err(e)}
+        }
+    }
+    fn flush(&mut self)->std::io::Result<()>{self.output.flush().map_err(|e|{self.failed=true;e})}
+}
+/// Full SDK downloads have no caller-provided logical extent. Bound both wire
+/// and expanded streams using the same supported large-source envelope as
+/// predeclared upload proof. Only the one unpublished logical destination
+/// consumes disk; no pre-decrypt or compressed wire file is produced.
+fn complete_download_budget()->BoundedDecodeBudget{
+    const CAP:u64=16*1024*1024*1024*1024;
+    BoundedDecodeBudget{max_cipher_bytes:CAP,max_decoded_bytes:CAP,max_intermediate_bytes:CAP,max_peak_bytes:2*CAP,max_zstd_window_log:27}
+}
+fn decode_complete_download<R:Read,W:Write>(mut reader:R,stored_len:Option<u64>,output:W,
+    relative_path:Option<&str>,recorded_codec:Option<&str>,legacy:Option<&TransformV2>,policy:Option<&TransformPolicyV2>,
+)->Result<(u64,&'static str)>{
+    let budget=complete_download_budget();
+    if let Some(policy)=policy{return policy.decode_auto_stream_bounded(relative_path,recorded_codec,reader,stored_len,output,budget)}
+    // Preserve the original legacy distinction: self-describing envelopes
+    // are always decoded, even with recorded plain/current transforms off.
+    let mut head=[0u8;crate::transform::CRYPT_HEADER_SIZE];let mut len=0;
+    while len<head.len(){match reader.read(&mut head[len..]){
+        Ok(0)=>break,Ok(n)=>len+=n,Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,Err(e)=>return Err(e.into()),
+    }}
+    let is_self_describing=head[..len].starts_with(crate::transform::CRYPT_MAGIC)||head[..len].starts_with(crate::transform::CS_COMP_MAGIC);
+    let replay=std::io::Cursor::new(&head[..len]).chain(reader);
+    let crypt=if let Some(tx)=legacy.filter(|t|t.config().encrypt){Some(crate::transform::RcloneCrypt::new(&tx.config().crypt_password,tx.config().crypt_password2.as_deref())?)}else{None};
+    if is_self_describing{
+        return crate::transform::decode_self_describing_stream_bounded(replay,stored_len,output,crypt.as_ref(),None,budget)
+    }
+    if recorded_codec==Some("plain"){
+        return crate::transform::decode_self_describing_stream_bounded(replay,stored_len,output,None,None,budget)
+    }
+    let Some(legacy)=legacy else{
+        if let Some(codec)=recorded_codec.filter(|c|*c!="plain"&&*c!="auto"){bail!("requires transform codec {codec:?}, which is not configured")}
+        return crate::transform::decode_self_describing_stream_bounded(replay,stored_len,output,None,None,budget)
+    };
+    let eff=TransformEffectiveV2{encrypt:legacy.config().encrypt,compress:legacy.config().compress};
+    // Legacy configured codec is strict here, unlike adaptive policy
+    // detection: never turn missing required crypt/gzip into plaintext.
+    let result=crate::transform::decode_self_describing_stream_bounded(replay,stored_len,output,crypt.as_ref(),Some(eff),budget)?;
+    ensure!(result.1==eff.codec_tag(),"legacy transform codec mismatch: expected {}, got {}",eff.codec_tag(),result.1);
+    Ok(result)
+}
+fn consume_complete_download_body<R:Read>(response:R,expected_len:Option<u64>,display_total:Option<u64>,
+    work:&Path,progress:Option<&TransferProgress>,decode:impl FnOnce(&mut CompleteDownloadReader<'_,R>,&mut CompleteDownloadWriter<payload::Writer>)->Result<(u64,&'static str)>,
+)->std::result::Result<(Download,&'static str),CompleteDownloadAttemptError>{
+    use CompleteDownloadAttemptError::{Retry,Terminal};
+    let mut tmp=tempfile::NamedTempFile::new_in(work).map_err(|e|Terminal(e.into()))?;
+    let mut input=CompleteDownloadReader::new(response,expected_len,progress,display_total);
+    let mut output=CompleteDownloadWriter::new(payload::Writer::new(tmp.as_file(),0).map_err(|e|Terminal(e.into()))?);
+    let decoded=decode(&mut input,&mut output);
+    let (size,codec)=match decoded{
+        Ok(v)=>v,
+        Err(e) if output.failed=>return Err(Terminal(e.context(LocalDownloadWriteFailure))),
+        Err(e) if input.should_retry()=>return Err(Retry(e.context("WPS download was truncated or interrupted"))),
+        Err(e)=>return Err(Terminal(e)),
+    };
+    if !input.eof||input.failed||expected_len.is_some_and(|n|n!=input.total){
+        return Err(Retry(anyhow!("WPS complete download EOF or extent differs")))
+    }
+    if output.total!=size{return Err(Terminal(anyhow!("WPS decoded output extent differs")))}
+    output.flush().map_err(|e|Terminal(anyhow!(e).context(LocalDownloadWriteFailure)))?;
+    let hash=output.blake.finalize().to_hex().to_string();let sha1=hex(&output.sha1.finalize());
+    let stored_size=input.total;let stored_sha1=hex(&input.sha1.finalize());drop(output.output);
+    tmp.flush().map_err(|e|Terminal(e.into()))?;tmp.as_file().sync_all().map_err(|e|Terminal(e.into()))?;
+    // Preserve independent physical readback for decoded files, but not
+    // another disk copy. Ordinary raw downloads retain prior inline receipt.
+    if codec!="plain"{
+        let actual=hash_file_blake3(tmp.as_file()).map_err(Terminal)?;
+        if actual!=(size,hash.clone(),sha1.clone()){return Err(Terminal(anyhow!("decoded download physical readback differs")))}
+    }
+    Ok((Download{file:tmp,size,hash,sha1,stored_size,stored_sha1},codec))
 }
 fn read_commit_exact_bytes(reader:impl Read,output:impl Write,size:u64,expected_sha1:&str,expected_blake3:&str,deadline:Instant)->Result<(String,String)>{
     let (blake,sha)=hash_exact_version_bytes(reader,output,size,deadline)?;
@@ -4304,70 +4427,14 @@ impl WpsClient {
         self.download_to_inner(group_id, file_id, Some(relative_path), recorded_codec, work, progress)
     }
     fn download_to_inner(&self, group_id:i64,file_id:i64,relative_path:Option<&str>,recorded_codec:Option<&str>,work:&Path,progress:Option<&TransferProgress>)->Result<(Download, &'static str)>{
-        let (legacy_opt, policy_opt) = self.snapshot_transforms();
-        let legacy_transform = select_path_transform(legacy_opt.as_ref(), policy_opt.as_ref(), relative_path)?.cloned();
-        let stored = self.download_stored(group_id, file_id, work, progress,None,None)?;
-        if let Some(policy) = &policy_opt {
-            let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
-            let (_, actual_codec) = policy
-                .decode_auto_file(relative_path, recorded_codec, stored.file.path(), plain.path())
-                .with_context(|| format!("decode WPS file {group_id}/{file_id}"))?;
-            if actual_codec == "plain" {
-                return Ok((stored, "plain"));
-            }
-            plain.flush().context("flush decoded download")?;
-            plain.as_file().sync_all().context("sync decoded download")?;
-            let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
-            return Ok((Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 }, actual_codec));
-        }
-        // Always inspect self-describing headers (`CSCOMP\0\x01`, `RCLONE\0\0`)
-        // even when no local transform policy or legacy transform is configured!
-        let header_kind = crate::transform::probe_file_self_describing_header(stored.file.path());
-        if matches!(header_kind, crate::transform::SelfDescribingKind::CsComp(_) | crate::transform::SelfDescribingKind::RcloneCrypt) {
-            let derived;
-            let crypt = if let Some(tx) = legacy_transform.as_ref().filter(|t| t.config().encrypt) {
-                derived = crate::transform::RcloneCrypt::new(&tx.config().crypt_password, tx.config().crypt_password2.as_deref())?;
-                Some(&derived)
-            } else {
-                None
-            };
-            let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
-            let (_, actual_codec) = crate::transform::decode_self_describing_file(
-                stored.file.path(),
-                plain.path(),
-                crypt,
-                None,
-            )
-            .with_context(|| format!("decode WPS file {group_id}/{file_id}"))?;
-            if actual_codec == "plain" {
-                return Ok((stored, "plain"));
-            }
-            plain.flush().context("flush decoded download")?;
-            plain.as_file().sync_all().context("sync decoded download")?;
-            let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
-            return Ok((Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 }, actual_codec));
-        }
-        if recorded_codec == Some("plain") {
-            return Ok((stored, "plain"));
-        }
-        let Some(transform) = legacy_transform else {
-            if let Some(codec) = recorded_codec.filter(|c| *c != "plain" && *c != "auto") {
-                bail!("WPS file {group_id}/{file_id} requires transform codec {codec:?}, which is not configured");
-            }
-            return Ok((stored, "plain"));
-        };
-        let eff = TransformEffectiveV2 { encrypt: transform.config().encrypt, compress: transform.config().compress };
-        let mut plain = tempfile::NamedTempFile::new_in(work).context("create decoded download staging file")?;
-        {
-            let input = payload::input(stored.file.as_file()).context("open stored download for decoding")?;
-            transform
-                .decode_reader(input, payload::Writer::new(plain.as_file(), 0)?)
-                .with_context(|| format!("decode WPS file {group_id}/{file_id} (decrypt then decompress)"))?;
-        }
-        plain.flush().context("flush decoded download")?;
-        plain.as_file().sync_all().context("sync decoded download")?;
-        let (size, hash, sha1) = hash_file_blake3(plain.as_file()).context("verify decoded download")?;
-        Ok((Download { file: plain, size, hash, sha1, stored_size: stored.size, stored_sha1: stored.sha1 }, eff.codec_tag()))
+        let (legacy_opt,policy_opt)=self.snapshot_transforms();
+        let legacy_transform=select_path_transform(legacy_opt.as_ref(),policy_opt.as_ref(),relative_path)?.cloned();
+        self.download_complete_with_consumer(group_id,file_id,None,None,|response,expected_len,display_total|{
+            consume_complete_download_body(response,expected_len,display_total,work,progress,|reader,writer|{
+                decode_complete_download(reader,expected_len,writer,relative_path,recorded_codec,legacy_transform.as_ref(),policy_opt.as_ref())
+                    .with_context(||format!("decode WPS file {group_id}/{file_id}"))
+            })
+        })
     }
 
     /// Host-only display denominator for a known ordinary remote listing.
@@ -4407,6 +4474,18 @@ impl WpsClient {
 
     /// Download the raw stored object (ciphertext when transforms are on).
     fn download_stored(&self, group_id: i64, file_id: i64, work: &Path, progress:Option<&TransferProgress>,seed_expected:Option<u64>,listing_progress_size:Option<u64>) -> Result<Download> {
+        self.download_complete_with_consumer(group_id,file_id,seed_expected,listing_progress_size,|response,expected_len,display_total|{
+            consume_complete_download_body(response,seed_expected.or(expected_len),display_total,work,progress,|reader,writer|{
+                // Retain the prior bounded download scratch throughput.
+                let mut buffer=vec![0u8;download_scratch_len(seed_expected.or(expected_len))];let mut n=0u64;
+                loop{let count=reader.read(&mut buffer)?;if count==0{break}writer.write_all(&buffer[..count])?;n=n.checked_add(count as u64).context("download extent overflow")?;}
+                Ok((n,"plain"))
+            }).map(|(download,_)|download)
+        })
+    }
+    fn download_complete_with_consumer<T>(&self,group_id:i64,file_id:i64,seed_expected:Option<u64>,listing_progress_size:Option<u64>,
+        mut consume:impl FnMut(cloudsync_transfer_io::http::Response,Option<u64>,Option<u64>)->std::result::Result<T,CompleteDownloadAttemptError>,
+    )->Result<T>{
         require_group_file(group_id,file_id)?;
         self.ensure_fresh()?;
         ensure!(!self.seed_only_ephemeral||seed_expected.is_some_and(|n|n<=SEED_ONLY_MAX_TRANSFER_BYTES),"saved-seed download requires exact bounded size");
@@ -4476,72 +4555,20 @@ impl WpsClient {
             // supply its listing size for presentation. A present malformed
             // header is already rejected above.
             let display_total=expected_len.or_else(||if response.headers().contains_key(CONTENT_LENGTH){None}else{listing_progress_size});
-            let mut tmp = tempfile::NamedTempFile::new_in(work)?;
-            let mut output=cloudsync_transfer_io::file::Writer::new(tmp.as_file(),0)?;
-            let mut response = response;
-            let mut blake = blake3::Hasher::new();
-            let mut sha1 = protocol_digest::Sha1::new();
-            let mut size = 0u64;
-            let mut buffer = vec![0u8; download_scratch_len(seed_expected.or(expected_len))];
-            let mut last=Instant::now();
-            if let (Some(cb),Some(total))=(progress,display_total){cb(0,total);}
-            let transfer: Result<()> = (|| {
-                loop {
-                    let limit=if let Some(expected)=seed_expected{
-                        let remaining=expected.checked_sub(size).context("saved-seed download exceeded expected length")?;
-                        remaining.saturating_add(1).min(buffer.len() as u64) as usize
-                    }else{buffer.len()};
-                    let count = response.read(&mut buffer[..limit])?;
-                    if count == 0 {
-                        break;
-                    }
-                    let next=size.checked_add(count as u64).context("WPS download byte count overflow")?;
-                    ensure!(seed_expected.is_none_or(|expected|next<=expected),"saved-seed download exceeded exact length");
-                    blake.update(&buffer[..count]);
-                    sha1.update(&buffer[..count]);
-                    write_download_chunk(&mut output,&buffer[..count])?;
-                    size=next;
-                    if let (Some(cb),Some(total))=(progress,display_total){
-                        if size>=total||last.elapsed()>=Duration::from_millis(250){
-                            cb(size.min(total),total);last=Instant::now();
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = transfer {
-                if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::BytesUnverified.into())}
-                if self.seed_only_ephemeral{return Err(anyhow!("saved-seed exact download failed before publication"))}
-                match ordinary_download_retry_error(error) {
-                    Ok(error) => last_error=Some(error),
-                    Err(error) => {
-                        // Stop immediately but use the common final return so
-                        // the public group/file context is retained.
-                        last_error=Some(error);
-                        break;
-                    }
-                }
-                // A truncated stream is resumed by requesting a fresh URL.
-                continue;
-            }
-            if let Some(expected)=seed_expected{
-                if self.seed_only_provider_signed_storage{seed_only_dynamic_check(size==expected,SeedOnlyStorageFault::BytesUnverified)?;}
-                else{ensure!(size==expected,"saved-seed exact download was short");}
-            }
-            if let Some(expected) = expected_len {
-                if size != expected {
-                    last_error = Some(anyhow!("WPS download was truncated: expected {expected} bytes, got {size}"));
-                    if attempt + 1 < max_attempts {
-                        cloudsync_transfer_io::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
-                    }
+            match consume(response,expected_len,display_total){
+                Ok(value)=>return Ok(value),
+                Err(CompleteDownloadAttemptError::Retry(error))=>{
+                    if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::BytesUnverified.into())}
+                    if self.seed_only_ephemeral{return Err(anyhow!("saved-seed exact download failed before publication"))}
+                    last_error=Some(error);
                     continue;
                 }
+                Err(CompleteDownloadAttemptError::Terminal(error))=>{
+                    if self.seed_only_provider_signed_storage{return Err(SeedOnlyStorageFault::BytesUnverified.into())}
+                    if self.seed_only_ephemeral{return Err(anyhow!("saved-seed exact download failed before publication"))}
+                    last_error=Some(error);break;
+                }
             }
-            drop(output);
-            tmp.flush()?;
-            tmp.as_file().sync_all()?;
-            let sha1_hex = hex(&sha1.finalize());
-            return Ok(Download { file: tmp, size, hash: blake.finalize().to_hex().to_string(), sha1: sha1_hex.clone(), stored_size: size, stored_sha1: sha1_hex });
         }
         Err(last_error.unwrap_or_else(|| anyhow!("WPS download failed"))).with_context(|| format!("download WPS file {group_id}/{file_id}"))
     }
@@ -4585,35 +4612,21 @@ impl WpsClient {
 
     fn read_range_observed_inner(&self, group_id:i64, file_id:i64, relative_path:Option<&str>,
         offset:u64, len:usize, expected_size:Option<u64>, mut report:impl FnMut(usize)) -> Result<Vec<u8>> {
-        let transform = self.select_transform_for_path(relative_path)?;
+        let (legacy,policy)=self.snapshot_transforms();
+        let transform=select_path_transform(legacy.as_ref(),policy.as_ref(),relative_path)?;
         ensure!(len <= 4 * 1024 * 1024, "WPS range read exceeds 4 MiB");
         let end = offset.checked_add(len as u64).ok_or_else(|| anyhow!("WPS range overflow"))?;
         if len == 0 {
             return Ok(Vec::new());
         }
         require_group_file(group_id,file_id)?;
-        if transform.is_some() {
-            // The stored object is a single compressed/encrypted stream, so
-            // seek-based range reads are not possible without decoding it.
-            // Decode the whole object and serve the requested plaintext slice.
-            let dir = tempfile::tempdir().context("create transformed range-read work directory")?;
-            let decoded = if let Some(rel) = relative_path {
-                self.download_to_for_path(group_id, file_id, rel, dir.path())?
-            } else {
-                self.download_to(group_id, file_id, dir.path())?
-            };
-            if let Some(expected) = expected_size {
-                ensure!(
-                    expected == decoded.size || expected == decoded.stored_size,
-                    "WPS range expected size {expected} differs from decoded size {} (stored {})",
-                    decoded.size, decoded.stored_size
-                );
-            }
-            ensure!(end <= decoded.size, "WPS range {offset}..{end} exceeds the decoded file size {}", decoded.size);
-            let mut file = payload::Reader::new(decoded.file.as_file(), offset).context("open decoded file for range read")?;
-            let mut body = vec![0u8; len];
-            file.read_exact(&mut body)?;
-            return Ok(body);
+        if let Some(transform)=transform {
+            let bytes=self.read_transformed_range_verified(group_id,file_id,relative_path,offset,len,expected_size,
+                transform,policy.as_ref())?;
+            // A decoded private slice becomes observable only after all wire,
+            // extent and revision proofs pass. No duplicate progress on retry.
+            report(bytes.len());
+            return Ok(bytes);
         }
         if let Some(total) = expected_size {
             ensure!(end <= total, "WPS range {offset}..{end} exceeds the expected file size {total}");
@@ -9561,4 +9574,47 @@ mod clear_history_stream_budget_tests{
   staged.as_file().sync_all().unwrap();assert!(staged.persist_noclobber(&target).is_err());
   assert_eq!(fs::read(&target).unwrap(),b"original");
  }
+}
+
+#[cfg(test)]
+mod complete_download_no_spool_tests {
+    use super::*;
+    #[test]
+    fn actual_512mib_wire_to_single_final_logical_file()->Result<()>{
+        let dir=tempfile::tempdir()?;let source=dir.path().join("source.bin");
+        let out=dir.path().join("final");fs::create_dir(&out)?;
+        let n=512*1024*1024u64;let mut building=File::create(&source)?;
+        let mut h=blake3::Hasher::new();let mut block=vec![0u8;1024*1024];
+        for i in 0..n/block.len() as u64{block[..8].copy_from_slice(&i.to_le_bytes());building.write_all(&block)?;h.update(&block);}
+        building.sync_all()?;drop(building);let expected=h.finalize();
+        let tx=TransformV2::new(TransformConfigV2{compress:crate::transform::CompressModeV2::Gzip,encrypt:true,crypt_password:"synthetic-full-download".into(),crypt_password2:None,gzip_level:1})?;
+        let held=std::sync::Arc::new(cloudsync_transfer_io::source::StableSource::open(&source)?);
+        let open=held.clone();
+        let plan=tx.plan_streaming_upload(Some("source.bin"),n,expected.to_hex().as_str(),move||Ok(open.open_reader()?))?.context("synthetic transform plan")?;
+        let prepared=plan.prepare_replay(true,false)?;let wire_len=prepared.wire_len();let wire_sha1=prepared.wire_sha1().to_owned();
+        let wire=prepared.start()?;
+        // Absent transport length is valid chunked framing. The producer
+        // supplies an exact wire EOF and independent planned SHA1 oracle.
+        let (download,codec)=consume_complete_download_body(wire,None,None,&out,None,|r,w|{
+            decode_complete_download(r,None,w,Some("source.bin"),None,Some(&tx),None)
+        }).map_err(|e|match e{CompleteDownloadAttemptError::Retry(e)|CompleteDownloadAttemptError::Terminal(e)=>e})?;
+        assert_eq!(codec,"gzip+crypt");assert_eq!(download.size,n);assert_eq!(download.hash,expected.to_hex().as_str());
+        assert_eq!(download.stored_size,wire_len);assert_eq!(download.stored_sha1,wire_sha1);
+        assert_eq!(out.read_dir()?.count(),1);assert_eq!(dir.path().read_dir()?.count(),2);
+        println!("logical={n} wire={wire_len} source_B3={expected} final={:?} no_extra_wire_files=0",download.file.path());
+        Ok(())
+    }
+    #[test]
+    fn complete_download_truncated_or_wrong_codec_does_not_leave_file()->Result<()>{
+        let dir=tempfile::tempdir()?;
+        let result=consume_complete_download_body(&b"short"[..],Some(7),None,dir.path(),None,|r,w|{
+            decode_complete_download(r,Some(7),w,None,None,None,None)
+        });
+        assert!(matches!(result,Err(CompleteDownloadAttemptError::Retry(_))));assert_eq!(dir.path().read_dir()?.count(),0);
+        let tx=TransformV2::new(TransformConfigV2{compress:crate::transform::CompressModeV2::Gzip,encrypt:false,crypt_password:String::new(),crypt_password2:None,gzip_level:1})?;
+        let result=consume_complete_download_body(&b"raw!"[..],Some(4),None,dir.path(),None,|r,w|{
+            decode_complete_download(r,Some(4),w,None,None,Some(&tx),None)
+        });
+        assert!(matches!(result,Err(CompleteDownloadAttemptError::Terminal(_))));assert_eq!(dir.path().read_dir()?.count(),0);Ok(())
+    }
 }
