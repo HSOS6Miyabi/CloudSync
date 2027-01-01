@@ -2188,3 +2188,63 @@ fn local_retained_exclude_preserves_local_and_keep_reuploads() -> Result<()> {
     assert!(f.remote().child(&new_keep_id, "a.txt").is_some());
     Ok(())
 }
+
+/// Actual Graph transport + ordinary sync pass, not a direct actor-only test.
+/// 512 MiB logical bytes travel through a bounded self-describing decoder;
+/// the test's synthetic wire is compressed so the mock does not need a 512
+/// MiB response buffer for each HTTP range.
+#[cfg(windows)]
+#[test]
+#[ignore="large native replacement acceptance; run explicitly"]
+fn existing_graph_replacement_512mib_projects_native_receipt_and_keeps_old_inode()->Result<()>{
+    use cloudsync_base::{managed_local_security as security,model};
+    use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
+    use std::io::Read;
+    let f=Fixture::new("personal")?;
+    let codec=TransformV2::new(TransformConfigV2{compress:CompressModeV2::Zstd,..Default::default()})?;
+    let extent=512usize*1024*1024;
+    let payload=noise(1024*1024,11).repeat(512);
+    assert_eq!(payload.len(),extent);
+    let old_digest=blake3::hash(&payload);
+    f.remote().put("a","large.bin",&codec.encode_bytes(&payload)?);
+    drop(payload);
+    let mut sync=f.open(true)?;
+    sync.sync_once()?;
+    let local=f.root.join("large.bin");
+    let old_file=fs::File::open(&local)?;
+    let old_id=security::full_file_identity_handle(&old_file)?;
+    let old_acl=security::acl_fingerprint_handle(&old_file)?;
+    drop(old_file);
+    let payload=noise(1024*1024,12).repeat(512);
+    let new_digest=blake3::hash(&payload);
+    f.remote().put("a","large.bin",&codec.encode_bytes(&payload)?);
+    drop(payload);
+    sync.sync_once()?;
+    drop(sync);
+    let digest=|path:&std::path::Path|->Result<blake3::Hash>{
+        let mut file=fs::File::open(path)?;assert_eq!(file.metadata()?.len(),extent as u64);
+        let mut buf=vec![0u8;1024*1024];let mut h=blake3::Hasher::new();
+        loop{let n=file.read(&mut buf)?;if n==0{break}h.update(&buf[..n]);}Ok(h.finalize())
+    };
+    assert_eq!(digest(&local)?,new_digest);
+    let current=fs::File::open(&local)?;
+    assert_ne!(security::full_file_identity_handle(&current)?,old_id);
+    assert_eq!(security::acl_fingerprint_handle(&current)?,old_acl);
+    drop(current);
+    let work=f.root.join(model::WORK);
+    let retained=fs::read_dir(&work)?.collect::<std::io::Result<Vec<_>>>()?;
+    let archived=retained.iter().filter(|e|e.file_name().to_string_lossy().starts_with("retired-")).collect::<Vec<_>>();
+    assert_eq!(archived.len(),1);
+    assert_eq!(security::full_file_identity_handle(&fs::File::open(archived[0].path())?)?,old_id);
+    assert_eq!(digest(&archived[0].path())?,old_digest);
+    for e in fs::read_dir(&f.root)?{
+        assert!(!cloudsync_base::native_replacement::is_target_parent_candidate_name(&e?.path()));
+    }
+    let db=rusqlite::Connection::open_with_flags(f.state.join("state.db"),rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let phases:Vec<i64>=db.prepare("SELECT phase FROM native_replacement_intent WHERE target='large.bin'")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    assert_eq!(phases,vec![8]);
+    drop(db);
+    f.open(false)?.sync_once()?;
+    assert_eq!(digest(&local)?,new_digest);
+    Ok(())
+}

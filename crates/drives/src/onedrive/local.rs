@@ -339,6 +339,13 @@ impl Local {
     pub(super) fn scan_included_deferred(
         &self, rules: &cloudsync_base::exclusions::Rules,
     ) -> Result<(BTreeMap<String, Entry>, BTreeMap<String, cloudsync_base::upload_source::UploadSourceError>)> {
+        self.scan_included_with_candidates(rules, |_,_|Ok(None))
+    }
+
+    pub(super) fn scan_included_with_candidates(
+        &self, rules:&cloudsync_base::exclusions::Rules,
+        mut qualify:impl FnMut(&str,&Path)->Result<Option<bool>>,
+    )->Result<(BTreeMap<String,Entry>,BTreeMap<String,cloudsync_base::upload_source::UploadSourceError>)>{
         self.verify()?;
         let mut entries = BTreeMap::new();
         let mut deferred = BTreeMap::new();
@@ -385,10 +392,19 @@ impl Local {
                     format!("{parent}/{name}")
                 };
                 ensure!(valid_path(&path), "invalid local path: {path}");
+                let child_path = child.path();
+                match qualify(&path,&child_path)? {
+                    Some(true)=>continue,
+                    Some(false)=>{
+                        deferred.insert(path,cloudsync_base::upload_source::UploadSourceError::Unknown(
+                            "native candidate ownership unqualified; retain".into()));
+                        continue;
+                    }
+                    None=>{}
+                }
                 if rules.excludes(&path) {
                     continue;
                 }
-                let child_path = child.path();
                 let projection = match cloudsync_base::links::inspect_symlink_as_strm(&child_path, &path, &self.root.path) {
                     Ok(value) => value,
                     Err(error) if child.file_type().ok().is_some_and(|kind| kind.is_file()) => {

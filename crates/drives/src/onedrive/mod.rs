@@ -6,6 +6,8 @@ mod hashes;
 mod http;
 mod items;
 mod local;
+#[cfg(windows)]
+mod native_replace;
 mod state;
 #[doc(hidden)] pub use state::SQLITE_INDEX_NAME;
 mod store;

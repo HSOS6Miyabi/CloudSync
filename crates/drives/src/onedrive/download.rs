@@ -43,7 +43,7 @@ fn copy_exact(mut body: impl Read, out: &mut impl Write, mut left: u64) -> Resul
 }
 
 impl Drive {
-    fn check_download_version(&self, item: &Item) -> Result<FileHashes> {
+    pub(super) fn check_download_version(&self, item: &Item) -> Result<FileHashes> {
         let current = self.get(&item.id)?.context("OneDrive file disappeared")?;
         ensure!(
             !current.folder

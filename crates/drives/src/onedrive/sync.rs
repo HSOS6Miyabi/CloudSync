@@ -734,6 +734,10 @@ impl Sync {
         use cloudsync_base::transfer::{Capabilities,Method};
         Capabilities{files:true,upload:Method::OrderedSession,download:Method::VerifiedRanges}.publish();
         let _shell_results=rules.publish_shell_scope(&self.state.workspace.state,None);
+        #[cfg(windows)]
+        let native_scope=self.state.native_replacement_scope(&self.drive)?;
+        #[cfg(windows)]
+        let native_holds=super::native_replace::recover_before_scan(&mut self.state,&self.drive,&native_scope)?;
         let prior = self.state.snapshot.as_ref();
         let mut snapshot = self.drive.delta(prior)?;
         snapshot.map_file_names(prior)?;
@@ -745,7 +749,28 @@ impl Sync {
         if let Some(prior) = prior {
             old.extend(prior.review_base.clone());
         }
+        #[cfg(not(windows))]
         let (mut local, scan_deferred) = self.local.scan_included_deferred(&rules)?;
+        #[cfg(windows)]
+        let (mut local, mut scan_deferred)=self.local.scan_included_with_candidates(&rules,|path,physical|{
+            use cloudsync_base::native_replacement::{inspect_existing_target_parent_candidate,NativeCandidateProvenance};
+            match inspect_existing_target_parent_candidate(&self.state.workspace,&native_scope,physical)?{
+                NativeCandidateProvenance::NotTransactionName=>Ok(None),
+                NativeCandidateProvenance::OwnedActive=>Ok(Some(!self.state.baseline.contains_key(path)&&!remote.contains_key(path)&&!old.contains_key(path))),
+                NativeCandidateProvenance::UnqualifiedRetain=>Ok(Some(false)),
+            }
+        })?;
+        #[cfg(windows)]
+        {
+            let held=||cloudsync_base::upload_source::UploadSourceError::Unknown("native replacement pending; retain".into());
+            for path in &native_holds.paths{scan_deferred.insert(path.clone(),held());}
+            for (path,entry) in &local{
+                if native_holds.local_keys.contains(&entry.local_id){scan_deferred.insert(path.clone(),held());}
+            }
+            for (path,item) in remote.iter().chain(old.iter()){
+                if native_holds.remote_ids.contains(&item.id){scan_deferred.insert(path.clone(),held());}
+            }
+        }
         let scan_incomplete = !scan_deferred.is_empty();
         let mut scan_holds = cloudsync_base::deferred_scan_paths::DeferredScanPaths::from_paths(scan_deferred.keys());
         let mut first_scan_deferred = scan_deferred.into_values().next().map(anyhow::Error::from);
@@ -1122,6 +1147,8 @@ impl Sync {
         let mut pass_mutated = false;
         let mut first_isolated_err: Option<anyhow::Error> = None;
         let mut first_deferred: Option<anyhow::Error> = first_scan_deferred;
+        #[cfg(windows)]
+        let mut native_pending=Vec::new();
         let mut isolated_count = 0usize;
         const MAX_ISOLATED: usize = 64;
         while let Some(path)=remaining.next(){
@@ -1140,6 +1167,11 @@ impl Sync {
             // uploads/downloads can run together, each on a distinct leaf.
             let direction=|p:&str|->Option<bool>{
                 if held_by_scan(p) { return None; }
+                #[cfg(windows)]
+                if local.contains_key(p)&&remote.contains_key(p)&&
+                    baseline.get(p)==local.get(p)&&!old.get(p).zip(remote.get(p)).is_some_and(|(a,b)|same_content(a,b)){
+                    return None; // owner-qualified native replacement is a serial barrier
+                }
                 if retire.contains(p)||recycle.contains(p)||drop_baseline.contains(p)||retain_local_missing.contains(p)
                     ||retain_remote_missing.contains(p)||decisions.contains_key(p){return None;}
                 let left=local.get(p);
@@ -1393,6 +1425,30 @@ impl Sync {
                 }
                 (_, Some(item)) => {
                     let recorded_codec = previous.and_then(|b| b.stored_codec.as_deref());
+                    #[cfg(windows)]
+                    let received=if let Some(entry)=l{
+                        // No native destructive replacement unless this is
+                        // the exact paired prior leaf and local generation.
+                        let qualified=previous.zip(old.get(path)).filter(|(base,prior)|
+                            *base==entry&&!prior.folder&&prior.id==item.id&&
+                            prior.parent_id==item.parent_id&&prior.name==item.name&&
+                            self.state.baseline.get(path).is_some_and(|persisted|super::native_replace::exact_entry(persisted,base)));
+                        let Some((prior_baseline,prior))=qualified else{
+                            if first_deferred.is_none(){first_deferred=Some(anyhow::anyhow!("native replacement paired owner unavailable; retain {path}"));}
+                            if let Some(prev)=previous{next.insert(path.clone(),prev.clone());}
+                            if let Some(prior)=old.get(path){snapshot.review_base.insert(path.clone(),prior.clone());}
+                            continue;
+                        };
+                        let mut progress=cloudsync_base::transfer::FileProgress::start(
+                            self.local.root_path(),path,false,item.size,Some(entry.local_id.as_str()));
+                        let (entry,pending)=super::native_replace::receive_existing(&self.state,&self.local,&self.drive,
+                            path,prior_baseline,item,prior,self.transforms.as_ref(),recorded_codec,&mut progress)?;
+                        if let Some(pending)=pending{native_pending.push(pending);}
+                        progress.complete();entry
+                    }else{
+                        receive_file(&self.local,&self.drive,self.transforms.as_ref(),recorded_codec,path,l,item)?
+                    };
+                    #[cfg(not(windows))]
                     let received = receive_file(
                         &self.local,
                         &self.drive,
@@ -1493,6 +1549,9 @@ impl Sync {
             if pass_mutated {
                 self.badges_dirty = true;
             }
+            #[cfg(windows)]
+            super::native_replace::commit_downloads(&mut self.state,&self.drive,snapshot, next,&native_pending)?;
+            #[cfg(not(windows))]
             self.state.commit(snapshot, next)?;
             return Err(err);
         }
@@ -1500,13 +1559,19 @@ impl Sync {
             if pass_mutated { self.badges_dirty = true; }
             // Healthy baseline updates are durable, deferred entries keep
             // their old identity and transform jobs are not completed.
+            #[cfg(windows)]
+            super::native_replace::commit_downloads(&mut self.state,&self.drive,snapshot, next,&native_pending)?;
+            #[cfg(not(windows))]
             self.state.commit(snapshot, next)?;
             return Err(deferred);
         }
         if pass_mutated || !self.active_reconcile_jobs.is_empty() {
             self.badges_dirty = true;
         }
-        self.state.commit(snapshot, next.clone())?;
+        #[cfg(windows)]
+            super::native_replace::commit_downloads(&mut self.state,&self.drive,snapshot, next.clone(),&native_pending)?;
+            #[cfg(not(windows))]
+            self.state.commit(snapshot, next.clone())?;
         self.publish_preprocessor_badges(&rules, &next);
         if !self.active_reconcile_jobs.is_empty() {
             let done = std::mem::take(&mut self.active_reconcile_jobs);

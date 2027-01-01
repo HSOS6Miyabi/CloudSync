@@ -27,6 +27,19 @@ struct Binding {
     root_id: String,
 }
 
+#[cfg(windows)]
+pub(super) struct DurableNativeProjection{
+    scope:String,paths:BTreeMap<String,super::Item>,baseline:Baseline,
+}
+#[cfg(windows)]
+impl DurableNativeProjection{
+    pub(super) fn row(&self,scope:&str,path:&str)->Result<(&Entry,&super::Item)>{
+        ensure!(self.scope==scope,"OneDrive durable projection owner differs");
+        Ok((self.baseline.get(path).context("OneDrive durable baseline row missing")?,
+            self.paths.get(path).context("OneDrive durable remote row missing")?))
+    }
+}
+
 pub(super) struct State {
     pub(super) workspace: Workspace,
     pub(super) snapshot: Option<Snapshot>,
@@ -362,6 +375,30 @@ impl State {
                     check_layout(&self.workspace.state,true)
             }else{Err(e)}
         })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn native_replacement_scope(&self,drive:&Drive)->Result<String>{
+        self.workspace.require_exclusive_owner()?;
+        self.verify_state_directory()?;
+        ensure!(self.binding.drive_id==drive.drive_id&&self.binding.root_id==drive.root_id,
+            "OneDrive native replacement remote owner differs");
+        let root=cloudsync_base::model::ordinary_directory_full_identity(&self.workspace.root)?;
+        let state=cloudsync_base::model::ordinary_directory_full_identity(&self.workspace.state)?;
+        Ok(cloudsync_base::model::digest(&serde_json::to_vec(&("onedrive-native-replacement-v1",root,state,&self.binding.drive_id,&self.binding.root_id))?))
+    }
+
+    /// One actual durable existing SQLite readback per committed batch, not
+    /// one full baseline load per file; the returned proof is not fabricable
+    /// by the native replacement caller.
+    #[cfg(windows)]
+    pub(super) fn native_projection_readback(&self,drive:&Drive)->Result<DurableNativeProjection>{
+        let scope=self.native_replacement_scope(drive)?;
+        let (snapshot,baseline)=sqlite::load(self)?;
+        let snapshot=snapshot.context("OneDrive durable snapshot missing")?;
+        validate(&self.binding.root_id,&snapshot,&baseline)?;
+        let paths=snapshot.paths(&self.binding.root_id)?;
+        Ok(DurableNativeProjection{scope,paths,baseline})
     }
 
     pub(super) fn commit(&mut self, snapshot: Snapshot, baseline: Baseline) -> Result<()> {
