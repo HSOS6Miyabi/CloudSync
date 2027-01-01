@@ -1,5 +1,6 @@
 //! In-memory loopback counterpart of the Windows-only audit S3 oracle.
 use super::*;
+use crate::immutable_pack::RecordCodec as _;
 use crate::remote_store::direct_s3_pack_split::RemoteDataPackHeadWire;
 use axum::{body::{to_bytes, Body}, extract::Request, http::{Method, Response}, Router};
 
@@ -12,6 +13,7 @@ struct Oracle {
     manifest_gets: usize,
     fail_manifest_after_ranges: bool,
     long_tags: bool,
+    on_manifest_put: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn longest_tag() -> String {
@@ -25,6 +27,14 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     let header = |name: &str| parts.headers.get(name).map(|h| h.to_str().unwrap());
     let mut s = state.lock().unwrap();
     let res = Response::builder();
+    if let Some(prefix) = parts.uri.query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("prefix=")) {
+        let prefix = format!("/fixture/{}", prefix.replace("%2F", "/"));
+        let found: String = s.objects.iter().filter(|(k, _)| k.starts_with(&prefix)).map(|(k, (data, tag))| format!(
+            "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>{tag}</ETag><Size>{}</Size></Contents>",
+            &k["/fixture/".len()..], data.len())).collect();
+        return res.header("content-type", "application/xml").body(Body::from(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{found}</ListBucketResult>"))).unwrap();
+    }
     if parts.method == Method::PUT {
         s.puts += 1;
         if key.contains("/data-pack/") {
@@ -36,9 +46,15 @@ async fn serve(state: Arc<Mutex<Oracle>>, req: Request) -> Response<Body> {
     {
         return res.status(412).body(Body::empty()).unwrap();
     }
+    if parts.method == Method::PUT && key.contains("/generations/") {
+        if let Some(hook) = s.on_manifest_put.take() {
+            hook();
+        }
+    }
     if parts.method == Method::PUT {
         let tag = if s.long_tags && !key.ends_with("/head") {
-            longest_tag()
+            // The longest legal tag that still differs for other content.
+            format!("\"{}{}\"", "\\".repeat(190), hash_b3(&bytes))
         } else {
             format!("\"{}\"", hash_b3(&bytes))
         };
@@ -135,7 +151,7 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
     let journal = adapter.pack_state_dir().join("s3-data-pack-journal");
     let baseline = fs::read(journal.join("latest-baseline.json"))?;
     let puts = oracle.lock().unwrap().puts;
-    // Model accumulated obsolete pack validators, without hundreds of network passes.
+    // Model many packs in use, without hundreds of network passes.
     let pad = |wire: &mut RemoteDataPackHeadWire, target: usize| -> Result<()> {
         let mut left = target - serde_json::to_vec(wire)?.len();
         while left > 280 {
@@ -159,7 +175,10 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
     set_head(&full)?;
     assert_eq!(session.observe_remote_head_readonly()?.unwrap().0.pointer_bytes, 65_536);
     // Same digit widths for generations 1 and 2 and both sealed manifest lengths.
+    // The replaced pair leaves its old pack, so only the padding and the new pack count.
     let mut next = wire.clone();
+    next.pack_etags.clear();
+    next.manifest.bytes = 111_111;
     next.predecessor_head_etag = Some(head.etag);
     next.predecessor_manifest_digest = Some(head.manifest.digest);
     next.manifest.etag = longest_tag();
@@ -167,7 +186,26 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
     next.pack_etags.insert(new_id.clone(), longest_tag());
     pad(&mut next, 65_537)?;
     next.pack_etags.remove(&new_id);
-    wire.pack_etags = next.pack_etags;
+    let mut manifest = session.observe_manifest_readonly(&wire.manifest, &codec)?;
+    let (pack, entry) = (manifest.packs.values().next().unwrap().clone(), manifest.entries.values().next().unwrap().clone());
+    for id in next.pack_etags.keys() {
+        let mut e = entry.clone();
+        e.identity.logical_id = random_hex64()?;
+        e.pack_id = id.clone();
+        manifest.entries.insert(format!("data:{}", e.identity.logical_id), e);
+        manifest.packs.insert(id.clone(), crate::immutable_pack::PackInfo { id: id.clone(), ..pack.clone() });
+    }
+    let sealed = codec.seal_manifest(&manifest)?;
+    assert_eq!(sealed.len().to_string().len(), 6);
+    let old_digest = std::mem::replace(&mut wire.manifest.digest, hash_b3(&sealed));
+    wire.manifest.bytes = sealed.len() as u64;
+    wire.manifest.etag = format!("\"{}\"", wire.manifest.digest);
+    {
+        let mut s = oracle.lock().unwrap();
+        let key = s.objects.keys().find(|k| k.ends_with(&old_digest)).unwrap().replace(&old_digest, &wire.manifest.digest);
+        s.objects.insert(key, (sealed, wire.manifest.etag.clone()));
+    }
+    wire.pack_etags.append(&mut next.pack_etags);
     set_head(&wire)?;
     oracle.lock().unwrap().long_tags = true;
     for _ in 0..2 {
@@ -185,30 +223,6 @@ fn pack_head_size_boundary_before_intent() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[test]
-fn pack_replacements_stop_before_unreadable_baseline() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (adapter, oracle) = fixture(dir.path())?;
-    oracle.lock().unwrap().long_tags = true;
-    let session = adapter.open_pack_session()?;
-    let codec = adapter.build_pack_codec()?;
-    for rev in 1..=120 {
-        let puts = oracle.lock().unwrap().puts;
-        let result = session.publish_directory_batch(&pair(rev), Format::Raw, false, None,
-            8 * 1024 * 1024, &codec, PackFaultBoundary::None);
-        if let Err(e) = result {
-            assert!(rev > 100 && e.to_string().contains("baseline") && e.to_string().contains("65536"), "{rev}: {e}");
-            assert_eq!(oracle.lock().unwrap().puts, puts);
-            assert!(matches!(session.reopen_inspect_and_confirm(&codec)?,
-                PackReopenStatus::CleanIdle { local_baseline_generation, .. } if local_baseline_generation == rev - 1));
-            return Ok(());
-        }
-        assert!(matches!(result?, PackPublishOutcome::Committed(_)));
-        session.reopen_inspect_and_confirm(&codec)?;
-    }
-    panic!("expected a capacity hold");
 }
 
 #[test]
@@ -492,8 +506,10 @@ fn direct_s3_prepared_remote_split_no_spool_and_source_fence() -> Result<()> {
         if change_before_head {
             assert!(result.is_err(),"changed source must withhold remote head CAS");
             assert!(matches!(session.reopen_split_inspect()?,
-                SplitReopenStatus::HeldAtManifest{..}|SplitReopenStatus::HeldMultiHeadOrUncommitted{..}),
-                "verified immutable member/envelope intent must be retained");
+                SplitReopenStatus::HeldAtPartBody{..}),
+                "the intent must be retained and show that no head request was sent");
+            assert!(session.resolve_interrupted()?.is_none());
+            assert!(matches!(session.reopen_split_inspect()?,SplitReopenStatus::CleanIdle{..}));
             println!("DIRECT-S3-REMOTE-SPLIT source changed, actual loopback head withheld; no local body files");
         } else {
             let SplitPublishOutcome::Committed(receipt)=result? else{bail!("remote Split not committed")};
@@ -508,3 +524,5 @@ fn direct_s3_prepared_remote_split_no_spool_and_source_fence() -> Result<()> {
     }
     Ok(())
 }
+#[path = "direct_s3_maintenance_tests.rs"]
+mod maintenance;

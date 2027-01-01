@@ -22,6 +22,14 @@
 - direct_processor_catalog_v2.rs 是独立 physical-v2 SQLite catalog；它的本地 WitnessRef 只保存引用，不是授权凭据。物理 journal E 的 issuer witness 必须真实、按相同 journal sequence 连续；SQL durable ACK CAS 和 journal final witness 都存在前，不能宣称完成。两个持久化域之间没有单一原子事务，跨域中断的处理是精确检查/HOLD，而非自动重建或对旧 v1 做静默迁移。
 - 维护者若新增共享字段或事务边界，优先加到已有共同模型/协议层，再补各驱动适配与真实测试；依次验证身份变化、旧对象重新打开、无变化同步、冲突/重试、拒绝路径、真实最终回执。不要仅根据单一内存 mock 或 HTTP 成功宣称向用户显示的状态正确。
 
+### Data Pack 的中断恢复与容量
+
+- 每次处理开始时先处理上次中断的发布。依据只有远端 head 和本地日志：head 就是本次提交，则补写本地基线并直接登记文件，不再上传；head 已离开原前驱，条件写入不可能再生效，则结束日志并采用当前修订号；没有 head 发送标记，说明请求从未发出。其余情况（标记存在且 head 未变）仍为 HOLD，之后每次处理都会重新读取 head。大文件分块没有发送标记，以分块回执代替。
+- 源文件在上传期间被改动时，发布在发送 head 之前停止，并撤销发送标记。保留标记会被误认为结果不明的提交，使之后的上传全部停止。
+- 新代次的 manifest 和 head 只列出仍有记录的包。旧代次、旧 manifest 和旧包对象都不删除，历史读取不受影响。
+- head 上限 64 KiB。超过 44 KiB 时，下次发布前先把同一目录的小包合并，直到低于 34 KiB。合并只搬移已存字节，不重新编码，也不改变逻辑修订号，而且会增加远端占用，所以只为腾出容量。策略在 `src/pack_maintenance.rs`。
+- 一个代次最多包含 8 个目录、64 MiB。一个包仍只含一个目录。
+
 ## 4. 本次窄重构和验收入口
 
 共享 Rule::applies_to 统一原来的两处路径匹配；reverse algorithm resolution 与 forward field application 保持原执行顺序及范围。新增 shared_rule_applicability_respects_path_boundaries_and_file_kind 测试；本地源精确提取 helper 和原/新匹配表达式独立对比 2/2 Rust 单测通过（非完整 CloudSync crate 验收）。完整 crate 与集成回归由维护者基于当前共同工作树执行，不能以此替代。相关文档：MANAGED-ACTIVE-SELECTION-ENTRY-CONTRACT.md、DIRECT-PACK-SPLIT-P6-ACCEPTANCE-20261228-ZH.md、DIRECT-S3-QUALIFIED-RECOVERY-DESIGN-HOLD.md、PACKED-DATA-STREAMING-V4-FIRST-ACCEPTANCE-20261228-ZH.md。代码或支持边界变化时更新本文和 AGENTS.md 的简短索引，详细实机证据留各具体验收文档。

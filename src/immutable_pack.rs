@@ -32,7 +32,7 @@ pub struct PackInfo{pub domain:Domain,pub class:PackClass,pub id:String,pub len:
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Placement{pub parent_id:String,pub temperature:u8}
-#[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
+#[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackClass{pub domain:Domain,pub binding_id:String,pub parent_id:String,pub directory_id:Option<String>,pub policy_revision:u64,pub key_version:Option<u32>,pub encrypted:bool,pub temperature:u8}
 #[derive(Clone,Copy,Debug)]pub enum GroupMode{Directory,SmallSiblings{max_dir_bytes:usize}}
@@ -50,6 +50,10 @@ pub struct Tombstone{pub logical_revision:u64,pub source_version:String}
 #[serde(deny_unknown_fields)]
 pub struct Manifest{pub generation:u64,pub binding_id:String,pub entries:BTreeMap<String,Entry>,pub packs:BTreeMap<String,PackInfo>,pub tombstones:BTreeMap<String,Tombstone>}
 pub struct Encoded{identity:Identity,placement:Placement,bytes:Vec<u8>}
+impl Encoded {
+ /// The exact stored bytes of a committed entry, for a move into a new pack.
+ pub(crate) fn from_stored(e:&Entry,bytes:Vec<u8>)->Result<Self>{ensure!(bytes.len() as u64==e.stored_len&&hash(&bytes)==e.stored_digest,"corrupt live stored record");Ok(Self{identity:e.identity.clone(),placement:e.placement.clone(),bytes})}
+}
 impl Encoded {pub fn with_placement(mut self,placement:Placement)->Result<Self>{ensure!(opaque(&placement.parent_id),"invalid stable parent hint");self.placement=placement;Ok(self)}}
 fn hash(b:&[u8])->String{blake3::hash(b).to_hex().to_string()}
 fn opaque(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}

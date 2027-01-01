@@ -19,7 +19,7 @@ use crate::direct_s3_processor_route::{
     plan, Admission, BackendEvidence, FileInput, Hold, Route, RouteContext, WireObservation,
 };
 use crate::exclusions::Rules;
-use crate::immutable_pack::{Domain, Format, PackBuilder, MAX_RECORD};
+use crate::immutable_pack::{Domain, Entry, Format, PackBuilder, MAX_RECORD};
 use crate::large_file_chunk::{self, Limits as ChunkLimits};
 use crate::large_file_chunk_policy::{
     LargeFileSplitPolicyV2, SplitDecisionV2, SplitFormatV2, SplitSettingV2,
@@ -27,20 +27,20 @@ use crate::large_file_chunk_policy::{
 use crate::model::valid_path;
 use crate::processor_policy::{Compression, Effective, NameMode, Policy as ProcessorPolicy};
 use crate::remote_store::direct_s3_pack_split::{
-    max_json_etag, qualify_direct_pack_split_store, DirectBackendMatrixRow, DirectPackSplitSupport,
-    DirectS3DataPackSession, LogicalPackInput, PackCapacityHold, PackFaultBoundary, PackPublishOutcome,
+    max_json_etag, qualify_direct_pack_split_store, CurrentPacks, DirectBackendMatrixRow,
+    DirectPackSplitSupport, DirectS3DataPackSession, InterruptedPack, LogicalPackInput, PackCapacityHold, PackFaultBoundary, PackPublishOutcome,
     PackReopenStatus,
 };
 #[cfg(windows)]
 use crate::remote_store::direct_s3_pack_split::{
     DirectS3SplitV4Session, SplitFaultBoundary, SplitPublishOutcome, SplitReopenStatus,
 };
-use crate::remote_store::s3_data_pack_scope::HistoricalSeal;
+use crate::remote_store::s3_data_pack_scope::{Head, HistoricalSeal};
 use crate::remote_store::Store;
 use crate::repository_key_codec::{pack_binding, DataPackKeySuite, PublicParameters};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -603,7 +603,7 @@ impl CommittedRouteRecord {
     }
 }
 
-/// Held, verified local source prepared for a ≥2-file same-directory Data Pack batch.
+/// Held, verified local source prepared for a Data Pack batch.
 #[derive(Clone, Debug)]
 pub struct PreparedPackMember {
     pub relative_path: String,
@@ -620,6 +620,8 @@ pub struct PreparedPackMember {
     pub held_source: Arc<RouteHeldSource>,
 }
 
+/// At least two files of each directory. One group may cover several
+/// directories; `directory_id` and `parent_dir` name the first one.
 #[derive(Clone, Debug)]
 pub struct PreparedPackGroup {
     pub directory_id: String,
@@ -790,6 +792,20 @@ pub struct DirectS3RouteRuntimeStatus {
 pub trait DirectS3DurableCatalogAdapter: Send + Sync {
     fn verify_owner_snapshot(&self, owner: &RouteOwnerSnapshot) -> Result<()>;
     fn inspect_unresolved_hold(&self) -> Result<Option<String>>;
+    /// Called at the start of a pass: ends an interrupted publication whose
+    /// outcome the remote head proves, and reports a hold for any other.
+    fn recover_interrupted(&self) -> Result<Option<String>> {
+        self.inspect_unresolved_hold()
+    }
+    /// Records, without an upload, which of these files the recovered remote
+    /// generation already contains.
+    fn adopt_recovered(
+        &self,
+        _owner: &RouteOwnerSnapshot,
+        _members: &[PreparedPackMember],
+    ) -> Result<Vec<CommittedRouteRecord>> {
+        Ok(Vec::new())
+    }
     fn lookup_committed(&self, canonical_path: &str) -> Result<Option<CommittedRouteRecord>>;
     fn list_committed(&self) -> Result<Vec<CommittedRouteRecord>>;
     fn next_pack_logical_revision(&self, logical_id: &str) -> Result<u64>;
@@ -869,6 +885,42 @@ fn catalog_record_bound(
     Ok(serde_json::to_vec_pretty(&delta)?.len() as u64)
 }
 
+fn pack_record(
+    owner: &RouteOwnerSnapshot,
+    m: &PreparedPackMember,
+    entry: &Entry,
+    head: &Head,
+    tag: &str,
+) -> CommittedRouteRecord {
+    CommittedRouteRecord {
+        relative_path: m.relative_path.clone(),
+        canonical_path: m.canonical_path.clone(),
+        directory_id: m.directory_id.clone(),
+        logical_id: m.logical_id.clone(),
+        source_identity_digest: m.source_identity_digest.clone(),
+        logical_bytes: m.logical_bytes,
+        logical_blake3: m.logical_blake3.clone(),
+        wire_bytes: m.wire_bytes,
+        selection_revision: owner.selection_revision,
+        policy_revision: owner.policy_revision,
+        split_revision: owner.split_revision,
+        layout: CommittedLayoutPointer::DataPack {
+            logical_id: m.logical_id.clone(),
+            logical_revision: entry.identity.logical_revision,
+            generation: head.manifest.generation,
+            pack_id: entry.pack_id.clone(),
+            offset: entry.offset,
+            stored_len: entry.stored_len,
+            head_etag: head.etag.clone(),
+            manifest_seal: head.manifest.clone(),
+            pack_etags: BTreeMap::from([(entry.pack_id.clone(), tag.to_owned())]),
+            format: entry.identity.format,
+            encrypted: entry.identity.encrypted,
+            key_version: entry.identity.key_version,
+        },
+    }
+}
+
 struct CachedAdapterCatalog {
     stamp: Option<(u64, std::time::SystemTime)>,
     catalog: PersistedAdapterCatalog,
@@ -924,6 +976,7 @@ pub struct P6SessionCatalogAdapter {
     master_key: Option<String>,
     qualified: AtomicBool,
     catalog_cache: Mutex<Option<CachedAdapterCatalog>>,
+    recovered: Mutex<Option<Box<CurrentPacks>>>,
 }
 
 impl P6SessionCatalogAdapter {
@@ -953,6 +1006,7 @@ impl P6SessionCatalogAdapter {
             master_key,
             qualified: AtomicBool::new(prequalified),
             catalog_cache: Mutex::new(None),
+            recovered: Mutex::new(None),
         })
     }
 
@@ -1243,6 +1297,68 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
         Ok(None)
     }
 
+    fn recover_interrupted(&self) -> Result<Option<String>> {
+        *self.recovered.lock().unwrap() = None;
+        if self.store.is_s3()
+            && self.pack_state_dir().join("s3-data-pack-journal").join("active-intent.json").exists()
+        {
+            let session = self.open_pack_session()?;
+            let outcome = session.resolve_interrupted(&self.build_pack_codec()?, |current| {
+                // The next publication must continue from the remote revisions.
+                self.reserve_catalog_update(0)?.commit(|cat| {
+                    cat.pack_revisions = current.manifest.entries.values()
+                        .map(|e| (e.identity.logical_id.clone(), e.identity.logical_revision))
+                        .collect();
+                    Ok(())
+                })
+            })?;
+            if let InterruptedPack::Superseded(current) = outcome {
+                *self.recovered.lock().unwrap() = Some(current);
+            }
+        }
+        #[cfg(windows)]
+        if self.store.is_s3()
+            && self.split_state_dir().join("s3-data-split-journal").join("active-split-intent.json").exists()
+        {
+            self.open_split_session()?.resolve_interrupted()?;
+        }
+        self.inspect_unresolved_hold()
+    }
+
+    fn adopt_recovered(
+        &self,
+        owner: &RouteOwnerSnapshot,
+        members: &[PreparedPackMember],
+    ) -> Result<Vec<CommittedRouteRecord>> {
+        let Some(current) = self.recovered.lock().unwrap().take() else { return Ok(Vec::new()) };
+        let mut growth = 0u64;
+        let mut records = Vec::new();
+        for m in members {
+            let Some(e) = current.manifest.entries.get(&format!("data:{}", m.logical_id)) else { continue };
+            if e.identity.plain_digest == m.logical_blake3
+                && e.identity.plain_len == m.logical_bytes
+                && e.identity.directory_id == m.directory_id
+                && e.identity.policy_revision == m.policy_revision
+            {
+                growth = growth.saturating_add(catalog_record_bound(
+                    &m.relative_path, &m.canonical_path, &m.directory_id, &m.logical_id,
+                    &m.source_identity_digest, None,
+                )?);
+                let tag = current.pack_etags.get(&e.pack_id).context("recovered pack has no ETag")?;
+                records.push(pack_record(owner, m, e, &current.head, tag));
+            }
+        }
+        if !records.is_empty() {
+            self.reserve_catalog_update(growth)?.commit(|cat| {
+                for r in &records {
+                    cat.records.insert(r.canonical_path.clone(), r.clone());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(records)
+    }
+
     fn lookup_committed(&self, canonical_path: &str) -> Result<Option<CommittedRouteRecord>> {
         self.with_catalog_locked(|cat| cat.records.get(canonical_path).cloned())
     }
@@ -1363,33 +1479,7 @@ impl DirectS3DurableCatalogAdapter for P6SessionCatalogAdapter {
                             })?;
                         let tag = receipt.pack_etags.get(&entry.pack_id)
                             .context("committed Data Pack missing selected pack ETag")?;
-                        let record = CommittedRouteRecord {
-                            relative_path: m.relative_path.clone(),
-                            canonical_path: m.canonical_path.clone(),
-                            directory_id: m.directory_id.clone(),
-                            logical_id: m.logical_id.clone(),
-                            source_identity_digest: m.source_identity_digest.clone(),
-                            logical_bytes: m.logical_bytes,
-                            logical_blake3: m.logical_blake3.clone(),
-                            wire_bytes: m.wire_bytes,
-                            selection_revision: owner.selection_revision,
-                            policy_revision: owner.policy_revision,
-                            split_revision: owner.split_revision,
-                            layout: CommittedLayoutPointer::DataPack {
-                                logical_id: m.logical_id.clone(),
-                                logical_revision: m.logical_revision,
-                                generation: receipt.generation,
-                                pack_id: entry.pack_id.clone(),
-                                offset: entry.offset,
-                                stored_len: entry.stored_len,
-                                head_etag: receipt.head.etag.clone(),
-                                manifest_seal: receipt.head.manifest.clone(),
-                                pack_etags: BTreeMap::from([(entry.pack_id.clone(), tag.clone())]),
-                                format: entry.identity.format,
-                                encrypted: entry.identity.encrypted,
-                                key_version: entry.identity.key_version,
-                            },
-                        };
+                        let record = pack_record(owner, m, entry, &receipt.head, tag);
                         cat.pack_revisions
                             .insert(m.logical_id.clone(), m.logical_revision);
                         cat.records.insert(m.canonical_path.clone(), record.clone());
@@ -2084,6 +2174,49 @@ pub struct DirectPassInputs<'a> {
     pub observed_files: &'a [String],
 }
 
+/// Limits of one generation: what it reserves in the head, and what it holds
+/// in memory while it is published.
+const GENERATION_DIRECTORIES: usize = 8;
+const GENERATION_BYTES: u64 = 64 * 1024 * 1024;
+
+fn batch_pack_groups(groups: Vec<PreparedPackGroup>) -> VecDeque<PreparedPackGroup> {
+    let bytes = |g: &PreparedPackGroup| g.members.iter().map(|m| m.logical_bytes).sum::<u64>();
+    let mut out: VecDeque<PreparedPackGroup> = VecDeque::new();
+    let (mut directories, mut total) = (0, 0);
+    for group in groups {
+        let size = bytes(&group);
+        match out.back_mut() {
+            Some(last)
+                if directories < GENERATION_DIRECTORIES
+                    && total + size <= GENERATION_BYTES
+                    && last.desired_format == group.desired_format
+                    && last.encrypted == group.encrypted
+                    && last.key_version == group.key_version =>
+            {
+                last.members.extend(group.members);
+                directories += 1;
+                total += size;
+            }
+            _ => {
+                out.push_back(group);
+                (directories, total) = (1, size);
+            }
+        }
+    }
+    out
+}
+
+fn split_by_directory(group: &PreparedPackGroup) -> Vec<PreparedPackGroup> {
+    group.members.chunk_by(|a, b| a.directory_id == b.directory_id)
+        .map(|members| PreparedPackGroup {
+            directory_id: members[0].directory_id.clone(),
+            parent_dir: parent_dir_of(&members[0].canonical_path).to_owned(),
+            members: members.to_vec(),
+            ..group.clone()
+        })
+        .collect()
+}
+
 /// Execute one opted-in Direct S3 Pack/Split routing pass.
 ///
 /// Guarantees:
@@ -2238,7 +2371,7 @@ pub fn execute_opted_in_direct_s3_pass(
             Hold::BindingOrRevision,
         );
     }
-    if let Some(hold_reason) = attachment.adapter.inspect_unresolved_hold()? {
+    if let Some(hold_reason) = attachment.adapter.recover_interrupted()? {
         return record_hold_and_fail(attachment, hold_reason, Hold::BindingOrRevision);
     }
 
@@ -2370,6 +2503,35 @@ pub fn execute_opted_in_direct_s3_pass(
         });
     }
 
+    let prepared = |c: &CandidateItem, wire_bytes: u64, logical_revision: u64| PreparedPackMember {
+        relative_path: c.held.relative_path.clone(),
+        canonical_path: c.held.canonical_path.clone(),
+        directory_id: c.held.directory_id.clone(),
+        parent_id: c.held.parent_id.clone(),
+        logical_id: c.held.logical_id.clone(),
+        logical_revision,
+        policy_revision: owner_snapshot.policy_revision,
+        source_identity_digest: c.held.source_identity_digest.clone(),
+        logical_bytes: c.held.logical_bytes,
+        logical_blake3: c.held.logical_blake3.clone(),
+        wire_bytes,
+        held_source: c.held.source.clone(),
+    };
+    // An interrupted publication may have committed these files already.
+    let pending: Vec<PreparedPackMember> = candidates
+        .iter()
+        .filter_map(|c| Some(prepared(c, c.observation.as_ref()?.wire_bytes, 0)))
+        .collect();
+    for record in attachment.adapter.adopt_recovered(&owner_snapshot, &pending)? {
+        candidates.retain(|c| c.held.canonical_path != record.canonical_path);
+        already_committed_files += 1;
+        outcomes.push(FileRouteOutcome::AlreadyCommitted {
+            relative_path: record.relative_path,
+            layout: "data_pack".into(),
+            logical_blake3: record.logical_blake3,
+        });
+    }
+
     // 5. Group uncommitted candidates by parent directory into bounded batches (<= 128)
     //    so `plan()` enforces exact batch/duplicate/class invariants without splitting
     //    a directory across batches unnecessarily.
@@ -2443,6 +2605,7 @@ pub fn execute_opted_in_direct_s3_pass(
 
         let planned = plan(&route_ctx, &inputs_view);
         let mut emitted_pack_groups: BTreeSet<Vec<usize>> = BTreeSet::new();
+        let mut pack_groups = Vec::new();
 
         for (local_i, route) in planned.iter().enumerate() {
             let ci = batch[local_i];
@@ -2601,20 +2764,7 @@ pub fn execute_opted_in_direct_s3_pass(
                         let logical_revision = attachment
                             .adapter
                             .next_pack_logical_revision(&peer.held.logical_id)?;
-                        members.push(PreparedPackMember {
-                            relative_path: peer.held.relative_path.clone(),
-                            canonical_path: peer.held.canonical_path.clone(),
-                            directory_id: peer.held.directory_id.clone(),
-                            parent_id: peer.held.parent_id.clone(),
-                            logical_id: peer.held.logical_id.clone(),
-                            logical_revision,
-                            policy_revision: owner_snapshot.policy_revision,
-                            source_identity_digest: peer.held.source_identity_digest.clone(),
-                            logical_bytes: peer.held.logical_bytes,
-                            logical_blake3: peer.held.logical_blake3.clone(),
-                            wire_bytes: p_obs.wire_bytes,
-                            held_source: peer.held.source.clone(),
-                        });
+                        members.push(prepared(peer, p_obs.wire_bytes, logical_revision));
                     }
                     let group = PreparedPackGroup {
                         directory_id: item.held.directory_id.clone(),
@@ -2625,80 +2775,95 @@ pub fn execute_opted_in_direct_s3_pass(
                         pack_target_bytes: cfg.pack_target_bytes,
                         members,
                     };
-                    let result = attachment.adapter.publish_pack_group(&owner_snapshot, &group);
-                    if let Some(hold) = result.as_ref().err().and_then(|e| e.downcast_ref::<PackCapacityHold>()) {
-                        held_other += group.members.len();
-                        for member in group.members {
-                            outcomes.push(FileRouteOutcome::Held {
-                                relative_path: member.relative_path,
-                                hold: Hold::BatchLimit,
-                                reason: hold.to_string(),
-                            });
-                        }
-                        continue;
+                    pack_groups.push(group);
+                }
+            }
+        }
+        if fatal_hold_reason.is_some() {
+            break;
+        }
+
+        // 7. One generation, and so one manifest upload, for several directories.
+        let mut queue = batch_pack_groups(pack_groups);
+        while let Some(group) = queue.pop_front() {
+            let result = attachment.adapter.publish_pack_group(&owner_snapshot, &group);
+            if let Some(hold) = result.as_ref().err().and_then(|e| e.downcast_ref::<PackCapacityHold>()) {
+                let parts = split_by_directory(&group);
+                if parts.len() > 1 {
+                    // Each directory may still fit on its own.
+                    parts.into_iter().rev().for_each(|g| queue.push_front(g));
+                    continue;
+                }
+                held_other += group.members.len();
+                for member in group.members {
+                    outcomes.push(FileRouteOutcome::Held {
+                        relative_path: member.relative_path,
+                        hold: Hold::BatchLimit,
+                        reason: hold.to_string(),
+                    });
+                }
+                continue;
+            }
+            match result? {
+                PackGroupCommitOutcome::Committed {
+                    generation,
+                    records,
+                    held_singleton_paths,
+                    ..
+                } => {
+                    let mut peers: BTreeMap<String, usize> = BTreeMap::new();
+                    for rec in &records {
+                        *peers.entry(rec.directory_id.clone()).or_default() += 1;
                     }
-                    match result? {
-                        PackGroupCommitOutcome::Committed {
+                    for rec in records {
+                        let pack_id = match &rec.layout {
+                            CommittedLayoutPointer::DataPack { pack_id, .. } => pack_id.clone(),
+                            _ => String::new(),
+                        };
+                        packed_files += 1;
+                        outcomes.push(FileRouteOutcome::Packed {
+                            relative_path: rec.relative_path,
+                            peer_count: peers[&rec.directory_id],
+                            directory_id: rec.directory_id,
                             generation,
-                            records,
-                            held_singleton_paths,
-                            ..
-                        } => {
-                            let peer_count = records.len();
-                            for rec in records {
-                                let pack_id = match &rec.layout {
-                                    CommittedLayoutPointer::DataPack { pack_id, .. } => {
-                                        pack_id.clone()
-                                    }
-                                    _ => String::new(),
-                                };
-                                packed_files += 1;
-                                outcomes.push(FileRouteOutcome::Packed {
-                                    relative_path: rec.relative_path,
-                                    directory_id: rec.directory_id,
-                                    generation,
-                                    pack_id,
-                                    logical_bytes: rec.logical_bytes,
-                                    wire_bytes: rec.wire_bytes,
-                                    logical_blake3: rec.logical_blake3,
-                                    peer_count,
-                                });
-                            }
-                            for sp in held_singleton_paths {
-                                held_singletons += 1;
-                                outcomes.push(FileRouteOutcome::Held {
-                                    relative_path: sp,
-                                    hold: Hold::Singleton,
-                                    reason: "trailing pack rollover singleton held (not published)".into(),
-                                });
-                            }
-                        }
-                        PackGroupCommitOutcome::SingletonPendingHold {
-                            held_singleton_paths,
-                        } => {
-                            for sp in held_singleton_paths {
-                                held_singletons += 1;
-                                outcomes.push(FileRouteOutcome::Held {
-                                    relative_path: sp,
-                                    hold: Hold::Singleton,
-                                    reason: "singleton peer held (not published)".into(),
-                                });
-                            }
-                        }
-                        PackGroupCommitOutcome::ConflictHold { reason, .. }
-                        | PackGroupCommitOutcome::InterruptedHold { reason, .. } => {
-                            held_other += sorted_peers.len();
-                            fatal_hold_reason = Some(reason.clone());
-                            for &peer_local_i in &sorted_peers {
-                                let peer = &candidates[batch[peer_local_i]];
-                                outcomes.push(FileRouteOutcome::ConflictOrInterruptedHold {
-                                    relative_path: peer.held.relative_path.clone(),
-                                    reason: reason.clone(),
-                                });
-                            }
-                            break;
-                        }
+                            pack_id,
+                            logical_bytes: rec.logical_bytes,
+                            wire_bytes: rec.wire_bytes,
+                            logical_blake3: rec.logical_blake3,
+                        });
                     }
+                    for sp in held_singleton_paths {
+                        held_singletons += 1;
+                        outcomes.push(FileRouteOutcome::Held {
+                            relative_path: sp,
+                            hold: Hold::Singleton,
+                            reason: "trailing pack rollover singleton held (not published)".into(),
+                        });
+                    }
+                }
+                PackGroupCommitOutcome::SingletonPendingHold {
+                    held_singleton_paths,
+                } => {
+                    for sp in held_singleton_paths {
+                        held_singletons += 1;
+                        outcomes.push(FileRouteOutcome::Held {
+                            relative_path: sp,
+                            hold: Hold::Singleton,
+                            reason: "singleton peer held (not published)".into(),
+                        });
+                    }
+                }
+                PackGroupCommitOutcome::ConflictHold { reason, .. }
+                | PackGroupCommitOutcome::InterruptedHold { reason, .. } => {
+                    held_other += group.members.len();
+                    fatal_hold_reason = Some(reason.clone());
+                    for member in group.members {
+                        outcomes.push(FileRouteOutcome::ConflictOrInterruptedHold {
+                            relative_path: member.relative_path,
+                            reason: reason.clone(),
+                        });
+                    }
+                    break;
                 }
             }
         }
