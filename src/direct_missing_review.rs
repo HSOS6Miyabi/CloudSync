@@ -284,7 +284,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn a_prune_is_reported_even_if_the_destination_lock_stays() -> Result<()> {
+    fn unqualified_pack_prune_holds_before_destination_lock() -> Result<()> {
         let t = tempfile::tempdir()?;
         let (root, state, remote) = (t.path().join("root"), t.path().join("state"), t.path().join("remote"));
         for dir in [&root, &state, &remote, &root.join("docs")] {
@@ -313,17 +313,15 @@ mod tests {
         d.store.put_bytes(OWNER, &d.owner)?;
 
         oracle.lock().unwrap().set_lock_behavior(true);
-        let report = d.prune_s3_packs(Duration::ZERO, true, None)?;
-        assert_eq!((report.removed_packs, report.stopped), (1, None));
-        assert!(report.lock_not_released.is_some());
-
-        // The lock is still there, so the next run must not start.
+        // Even with the fixture configured to refuse lock release, unqualified
+        // physical GC must never acquire it in the first place.
+        assert!(d.prune_s3_packs(Duration::ZERO, true, None).unwrap_err().to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+        assert!(d.store.stat(".cloudsync-direct/write.lock")?.is_none());
         assert!(d.prune_s3_packs(Duration::ZERO, true, None).is_err());
         oracle.lock().unwrap().set_lock_behavior(false);
-        d.store.delete_file(".cloudsync-direct/write.lock")?;
         publish("3")?;
-        let report = d.prune_s3_packs(Duration::ZERO, true, None)?;
-        assert_eq!((report.removed_packs, report.stopped, report.lock_not_released), (1, None, None));
+        assert!(d.prune_s3_packs(Duration::ZERO, true, None).unwrap_err().to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+        assert!(d.store.stat(".cloudsync-direct/write.lock")?.is_none());
         Ok(())
     }
 }

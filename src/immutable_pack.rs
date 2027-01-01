@@ -628,6 +628,18 @@ fn plan_compaction(all:&BTreeMap<String,PackInfo>,pinned:&[Manifest],pins_comple
 }
 #[derive(Debug,PartialEq,Eq)]pub struct Repack{pub pack_id:String,pub dead:u64,pub live:u64,pub write_budget:u64,pub network_budget:u64}
 #[derive(Debug,PartialEq,Eq)]pub struct PrunePlan{pub whole_dead:BTreeSet<String>,pub repack:Vec<Repack>,pub remaining_dead:u64,pub remaining_payload:u64}
+/// Physical GC is intentionally unavailable until the same authenticated
+/// publication binds ALL live/history/trash references, retained generation
+/// and pending/unknown intents, exact external head and actual permanent
+/// deletion qualification. An age-based manifest estimate is not authority.
+/// Uninhabited until a verified combined-reference publisher can issue this
+/// capability; no caller can construct one from a path or boolean.
+pub(crate) enum QualifiedPackGc {}
+pub(crate) const PACK_GC_HOLD:&str="physical Pack GC HOLD: authenticated combined reference publication, exact head and permanent deletion capability are not qualified";
+#[inline]
+pub(crate) fn require_pack_gc_authority(authority:Option<&QualifiedPackGc>)->Result<()>{
+ match authority{Some(never)=>match *never{},None=>anyhow::bail!(PACK_GC_HOLD)}
+}
 pub fn global_prune_plan(all:&BTreeMap<String,PackInfo>,pinned:&[Manifest],pins_complete:bool,unused_percent:u8,max_rewrite:u64,max_network:u64)->Result<PrunePlan>{
  ensure!(unused_percent<=100,"invalid unused byte budget");
  let mut plan=PrunePlan{whole_dead:BTreeSet::new(),repack:vec![],remaining_dead:0,remaining_payload:0};

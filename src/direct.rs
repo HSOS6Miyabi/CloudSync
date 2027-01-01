@@ -820,6 +820,7 @@ impl Direct{
     /// they are removed under the destination lock; older versions of files, and
     /// files deleted before `keep`, can then no longer be restored.
     pub fn prune_s3_packs(&self,keep:Duration,apply:bool,master_key_override:Option<String>)->Result<crate::remote_store::direct_s3_pack_split::PackPruneReport>{
+        if apply{crate::immutable_pack::require_pack_gc_authority(None)?;}
         let att=self.s3_processor_route.as_ref().context("Direct S3 Pack/Split route is not enabled on this workspace")?;
         let adapter=crate::direct_s3_processor_route::P6SessionCatalogAdapter::new(
             self.store.clone(),att.config.clone(),&self.w.state,master_key_override.or_else(||att.master_key.clone()))?;

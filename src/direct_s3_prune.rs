@@ -18,6 +18,9 @@ pub struct PackPruneReport {
     pub superseded_generations: usize,
     pub stored_packs: usize,
     pub stored_bytes: u64,
+    /// Potential old-generation estimate, NOT qualified physical deletion.
+    pub potential_packs: usize,
+    pub potential_bytes: u64,
     pub removable_packs: usize,
     pub removable_bytes: u64,
     /// Files that no kept generation has any version of. They cannot be
@@ -108,6 +111,7 @@ impl DirectS3DataPackSession {
         apply: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PackPruneReport> {
+        if apply{crate::immutable_pack::require_pack_gc_authority(None)?;}
         ensure!(!self.v2_only, "v2 Pack cannot be pruned");
         ensure!(!self.active_intent_path().exists(), "an upload is unresolved; synchronize first");
         let PruneScope { current, cited, keep, now } = scope;
@@ -179,8 +183,11 @@ impl DirectS3DataPackSession {
             .iter()
             .filter(|(id, p)| !used.contains(*id) && old_enough(p.modified) && s3_preview_strong_etag(&p.etag))
             .collect();
-        report.removable_packs = removable.len();
-        report.removable_bytes = removable.values().map(|p| p.len).sum();
+        report.potential_packs = removable.len();
+        report.potential_bytes = removable.values().map(|p| p.len).sum();
+        // Legacy estimator cannot see authenticated history/trash/unknown refs,
+        // nor prove irreversible provider deletion; eligible bytes stay zero.
+        report.stopped = Some(crate::immutable_pack::PACK_GC_HOLD.into());
         report.superseded_generations = superseded.len();
         if !removable.is_empty() {
             let mut lost = BTreeSet::new();
@@ -239,6 +246,8 @@ impl DirectS3DataPackSession {
     /// a moment between the comparison and the delete; nobody else may write
     /// then, because this run holds the destination lock.
     fn remove_packs(&self, batch: &[(&String, &Stored)], report: &mut PackPruneReport) -> Result<()> {
+        // Lowest actual delete boundary. Never rely only on the CLI/route.
+        crate::immutable_pack::require_pack_gc_authority(None)?;
         let (op, runtime) = self.s3_parts()?;
         let scope = self.build_scope(None)?;
         let jobs = batch.iter().map(|(id, p)| Ok((scope.pack_key(id)?, *p))).collect::<Result<Vec<_>>>()?;

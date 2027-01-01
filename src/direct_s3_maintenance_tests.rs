@@ -622,30 +622,31 @@ fn with_history(dir: &Path) -> Result<(Device, Arc<Mutex<Oracle>>)> {
 }
 
 #[test]
-fn prune_reports_first_and_removes_only_long_superseded_packs() -> Result<()> {
+fn prune_reports_potential_but_unqualified_physical_deletion_holds() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (mut d, oracle) = with_history(dir.path())?;
     let packs = stored(&oracle, "/packs/");
     assert_eq!(packs.len(), 3);
 
-    let recent = d.prune(29, true)?;
+    let recent = d.prune(29, false)?;
     assert_eq!((recent.kept_generations, recent.removable_packs, recent.removed_packs), (3, 0, 0));
     let plan = d.prune(31, false)?;
-    assert_eq!((plan.stored_packs, plan.removable_packs, plan.superseded_generations), (3, 2, 2));
+    assert_eq!((plan.stored_packs, plan.potential_packs, plan.superseded_generations), (3, 2, 2));
+    assert_eq!((plan.removable_packs,plan.removable_bytes),(0,0));
     assert_eq!((plan.lost_files, plan.lost_versions, plan.unreadable_superseded_generations), (2, 2, 0));
-    assert!(plan.removable_bytes > 0 && plan.removed_packs == 0 && plan.stopped.is_none());
+    assert!(plan.potential_bytes > 0 && plan.removed_packs == 0 && plan.stopped.as_deref()==Some(crate::immutable_pack::PACK_GC_HOLD));
     assert_eq!(stored(&oracle, "/packs/"), packs);
 
     let manifests = stored(&oracle, "/generations/");
-    let done = d.prune(31, true)?;
-    assert_eq!((done.removed_packs, done.removed_bytes), (2, plan.removable_bytes));
-    assert_eq!(stored(&oracle, "/packs/").len(), 1);
+    assert!(d.prune(31, true).unwrap_err().to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+    assert_eq!(stored(&oracle, "/packs/"), packs);
+    assert!(!oracle.lock().unwrap().deletes.iter().any(|(key,_,_)|key.contains("/packs/")));
     assert_eq!(stored(&oracle, "/generations/"), manifests);
     d.assert_readable()?;
     d.assert_readable_remote()?;
     // Again, also when more generations are kept than before.
-    assert_eq!(d.prune(31, true)?.removable_packs, 0);
-    assert_eq!(d.prune(1, true)?.removable_packs, 0);
+    assert!(d.prune(31, true).is_err());
+    assert!(d.prune(1, true).is_err());
     for name in ["docs/a", "docs/b", "gone/x", "gone/y"] {
         d.write(name, "again")?;
     }
@@ -671,14 +672,18 @@ fn prune_keeps_what_the_local_catalog_still_reads() -> Result<()> {
         Ok(())
     })?;
     b.pass()?;
-    assert_eq!(a.prune(31, true)?.removed_packs, 0);
+    let original=a.adapter.lookup_committed("more/x")?.context("record")?;
+    assert_eq!(a.prune(31, false)?.removable_packs, 0);
+    assert!(a.prune(31, true).is_err());
     a.assert_readable()?;
-    // more/x now reads through the head, which no longer needs generation 2.
+    // HOLD is before catalog reservation/projection: retain old pointer.
     let record = a.adapter.lookup_committed("more/x")?.context("record")?;
-    assert!(matches!(record.layout, CommittedLayoutPointer::DataPack { generation: 3, .. }));
-    // For the other device nothing cites the first version any more.
-    assert_eq!(b.prune(31, true)?.removed_packs, 1);
-    assert_eq!(stored(&oracle, "/packs/").len(), 2);
+    assert_eq!(record.layout,original.layout);
+    // Another device lacking citations is not a complete ownership proof.
+    assert_eq!(b.prune(31, false)?.removable_packs,0);
+    assert!(b.prune(31, true).is_err());
+    assert_eq!(stored(&oracle, "/packs/").len(), 3);
+    assert!(!oracle.lock().unwrap().deletes.iter().any(|(key,_,_)|key.contains("/packs/")));
     b.assert_readable()
 }
 
@@ -693,7 +698,7 @@ fn prune_refuses_whatever_it_cannot_prove() -> Result<()> {
     let refuse = |why: &str| -> Result<()> {
         for apply in [false, true] {
             let error = format!("{:#}", d.prune(31, apply).err().with_context(|| format!("accepted: {why}"))?);
-            assert!(error.contains(why), "{why}: {error}");
+            assert!(if apply{error.contains(crate::immutable_pack::PACK_GC_HOLD)}else{error.contains(why)}, "{why}: {error}");
         }
         assert!(stored(&oracle, "/packs/").len() >= packs.len() - 1);
         Ok(())
@@ -713,26 +718,22 @@ fn prune_refuses_whatever_it_cannot_prove() -> Result<()> {
     let key = manifest(2);
     let good = oracle.lock().unwrap().objects[&key].clone();
     oracle.lock().unwrap().objects.get_mut(&key).unwrap().0[40] ^= 1;
-    let error = format!("{:#}", d.prune(10, true).err().context("accepted a damaged manifest")?);
+    let error = format!("{:#}", d.prune(10, false).err().context("accepted a damaged manifest")?);
     assert!(error.contains("cannot be verified"), "{error}");
     // Superseded for long, it only makes the counts incomplete.
     assert_eq!(d.prune(31, false)?.unreadable_superseded_generations, 1);
     let error = format!("{:#}", d.prune(31, true).err().context("removed without knowing what is lost")?);
-    assert!(error.contains("would be lost are unknown"), "{error}");
+    assert!(error.contains(crate::immutable_pack::PACK_GC_HOLD), "{error}");
     oracle.lock().unwrap().objects.insert(key, good);
 
     // The destination is no longer exclusive, or an object changed after the listing.
     let keep = std::time::Duration::from_secs(30 * DAY);
-    let report = d.adapter.prune_packs(keep, days_later(31), true, &|| bail!("lock lost"))?;
-    assert_eq!((report.removed_packs, report.stopped.as_deref()), (0, Some("lock lost")));
-    let report = d.adapter.prune_packs(keep, days_later(31), true, &|| {
-        for (key, (_, tag)) in oracle.lock().unwrap().objects.iter_mut().filter(|(k, _)| k.contains("/packs/")) {
-            *tag = format!("\"{}\"", hash_b3(key.as_bytes()));
-        }
-        Ok(())
-    })?;
-    assert_eq!(report.removed_packs, 0);
-    assert!(report.stopped.is_some_and(|s| s.contains("changed")));
+    let error = d.adapter.prune_packs(keep, days_later(31), true, &|| bail!("lock lost")).unwrap_err();
+    assert!(error.to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+    let called=std::cell::Cell::new(false);
+    let error = d.adapter.prune_packs(keep, days_later(31), true, &|| {called.set(true);bail!("changed object")}).unwrap_err();
+    assert!(error.to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+    assert!(!called.get(),"unqualified GC must stop before mutation callback");
     assert_eq!(stored(&oracle, "/packs/"), packs);
 
     d.write("docs/a", "a3")?;
@@ -742,62 +743,38 @@ fn prune_refuses_whatever_it_cannot_prove() -> Result<()> {
 }
 
 #[test]
-fn prune_deletes_exactly_the_version_it_compared() -> Result<()> {
+fn prune_unqualified_versioned_objects_never_dispatches_delete() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (d, oracle) = with_history(dir.path())?;
     let packs = stored(&oracle, "/packs/");
-    let set = |ids: &[&str]| {
-        let mut s = oracle.lock().unwrap();
-        for key in &packs {
-            s.versions.insert(key.clone(), ids.iter().map(|v| v.to_string()).collect());
-        }
-        s.deletes.clear();
-    };
-    // Another writer stores a new version between the comparison and the delete.
-    set(&["older", "seen"]);
-    oracle.lock().unwrap().replace_pack_after_head = true;
-    assert_eq!(d.prune(31, true)?.removed_packs, 2);
-    {
-        let mut s = oracle.lock().unwrap();
-        s.replace_pack_after_head = false;
-        let deletes = std::mem::take(&mut s.deletes);
-        assert_eq!(deletes.len(), 2);
-        for (key, version, _) in &deletes {
-            assert_eq!(version.as_deref(), Some("seen"));
-            assert_eq!(s.versions[key], ["older", "replaced"]);
-            assert!(s.objects.contains_key(key), "the new version was deleted");
-        }
+    for seen in ["seen","null"]{
+        let mut state=oracle.lock().unwrap();
+        for key in &packs{state.versions.insert(key.clone(),vec!["older".into(),seen.into()]);}
+        state.deletes.clear();state.replace_pack_after_head=true;
+        drop(state);
+        assert!(d.prune(31,true).unwrap_err().to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+        let mut state=oracle.lock().unwrap();
+        assert!(state.deletes.is_empty());
+        for key in &packs{assert_eq!(state.versions[key],["older",seen]);assert!(state.objects.contains_key(key));}
+        assert!(state.replace_pack_after_head,"HOLD must precede remote head/read/dispatch");
+        state.replace_pack_after_head=false;
     }
-    // Objects from before versioning was switched on have the version "null".
-    set(&["older", "null"]);
-    assert_eq!(d.prune(31, true)?.removed_packs, 2);
-    let s = oracle.lock().unwrap();
-    assert!(s.deletes.len() == 2 && s.deletes.iter().all(|(key, v, _)| {
-        v.as_deref() == Some("null") && s.versions[key] == ["older"] && !s.objects.contains_key(key)
-    }));
-    drop(s);
     d.assert_readable()
 }
 
 #[test]
-fn prune_does_not_rely_on_conditional_deletes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (d, oracle) = with_history(dir.path())?;
-    oracle.lock().unwrap().ignores_if_match = true;
+fn prune_unqualified_conditional_delete_capability_never_dispatches() -> Result<()> {
+    let dir=tempfile::tempdir()?;
+    let (d,oracle)=with_history(dir.path())?;
+    oracle.lock().unwrap().ignores_if_match=true;
     oracle.lock().unwrap().deletes.clear();
-    let saved = oracle.lock().unwrap().objects.clone();
-    let keep = std::time::Duration::from_secs(30 * DAY);
-    let report = d.adapter.prune_packs(keep, days_later(31), true, &|| {
-        for (key, (_, tag)) in oracle.lock().unwrap().objects.iter_mut().filter(|(k, _)| k.contains("/packs/")) {
-            *tag = format!("\"{}\"", hash_b3(key.as_bytes()));
-        }
-        Ok(())
-    })?;
-    assert!(report.removed_packs == 0 && report.stopped.is_some());
-    assert!(oracle.lock().unwrap().deletes.is_empty(), "a changed object must not even be asked to go");
-    oracle.lock().unwrap().objects = saved;
-    assert_eq!(d.prune(31, true)?.removed_packs, 2);
-    assert!(oracle.lock().unwrap().deletes.iter().all(|(_, version, tag)| version.is_none() && tag.is_some()));
+    let saved=oracle.lock().unwrap().objects.clone();
+    let called=std::cell::Cell::new(false);
+    let error=d.adapter.prune_packs(std::time::Duration::from_secs(30*DAY),days_later(31),true,&||{called.set(true);bail!("must not dispatch")}).unwrap_err();
+    assert!(error.to_string().contains(crate::immutable_pack::PACK_GC_HOLD));
+    assert!(!called.get());
+    assert!(!oracle.lock().unwrap().deletes.iter().any(|(key,_,_)|key.contains("/packs/")));
+    assert_eq!(oracle.lock().unwrap().objects,saved);
     d.assert_readable()
 }
 

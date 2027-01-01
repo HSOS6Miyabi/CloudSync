@@ -1269,6 +1269,8 @@ impl P6SessionCatalogAdapter {
         apply: bool,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<PackPruneReport> {
+        // Before catalog reservation/projection or any remote write.
+        if apply{crate::immutable_pack::require_pack_gc_authority(None)?;}
         ensure!(self.store.is_s3(), "packs can only be pruned on S3");
         ensure!(
             active_journal_files_present(&self.state_root).is_empty(),
