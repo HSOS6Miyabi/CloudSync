@@ -703,7 +703,8 @@ mod tests {
     use super::*;
     #[test]
     fn strict_existing_sqlite_no_create_and_normal_wal_reopen()->Result<()>{
-        let d=tempfile::tempdir()?;let p=d.path().join("registered.db");
+        // No link anywhere in the path is allowed, and macOS has one before its temporary folder.
+        let d=tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;let p=d.path().join("registered.db");
         assert!(open_existing_sqlite_strict(&p,d.path(),"fixture",true,||RebuildSafety::SafeNonDeletingRebuild).is_err());
         assert!(!p.exists());
         let c=Connection::open(&p)?;

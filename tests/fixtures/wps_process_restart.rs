@@ -164,3 +164,172 @@ fn owned_pending_delete_process_restart_and_offline_batch() {
     assert!(h.server.delete_requests().is_empty());
     assert!(h.server.protocol_errors().is_empty());
 }
+
+/// Changes on both sides while no sync engine runs: new local files, new remote
+/// files. Returns every file that both sides must have afterwards.
+fn offline_batch(
+    server: &MockWps,
+    root: &Path,
+    prefix: &str,
+    mut expected: BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<String, Vec<u8>> {
+    for i in 0..4 {
+        let (name, bytes) = (format!("local-{i}.bin"), vec![i as u8 + 1; 4097 + i]);
+        fs::write(root.join(prefix).join(&name), &bytes).unwrap();
+        expected.insert(format!("{prefix}{name}"), bytes);
+        let (name, bytes) = (format!("remote-{i}.bin"), vec![i as u8 + 11; 8193 + i]);
+        server.fixture_add_file(ROOT_ID, &name, &bytes);
+        expected.insert(format!("{prefix}{name}"), bytes);
+    }
+    expected
+}
+
+fn open_sdk(server: &MockWps, root: &Path, state: &Path) -> wps365_sdk::Syncer {
+    state_lock(&server.state).current_kso = Some("fixture-fixed".into());
+    let client = WpsClient::from_owned_loopback_fixture(&server.fixture_listener).unwrap();
+    wps365_sdk::Syncer::open(
+        root,
+        state,
+        Arc::new(client),
+        wps365_sdk::SyncScope::folder(GROUP_ID, ROOT_ID),
+        wps365_sdk::SyncOptions::default(),
+    )
+    .unwrap()
+}
+
+const SDK_TEST: &str = "process_restart::sdk_pending_delete_survives_the_death_of_its_process";
+
+/// The SDK engine needs no host registration, so the next process can open the
+/// folder that the dead one left behind.
+#[test]
+fn sdk_pending_delete_survives_the_death_of_its_process() {
+    if std::env::var_os(CHILD).is_some() {
+        let h = Harness::with_server_in(
+            MockWps::start(),
+            tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        );
+        let mut sync = open_sdk(&h.server, &h.root, &h.state);
+        sync.sync_once().unwrap();
+        let db = rusqlite::Connection::open(h.state.join("wps-sdk-sync.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_settlement BEFORE DELETE ON sync_base
+             BEGIN SELECT RAISE(ABORT,'settlement fault'); END;",
+        )
+        .unwrap();
+        fs::remove_file(h.root.join("hello.txt")).unwrap();
+        let err = sync.sync_once().unwrap_err();
+        assert!(format!("{err:#}").contains("settlement fault"), "{err:#}");
+        assert_eq!(h.server.delete_requests().len(), 1);
+        db.execute_batch("DROP TRIGGER fail_settlement").unwrap();
+        // No drop(sync), SQLite close, workspace unlock or TempDir cleanup.
+        process::exit(INTERRUPTED)
+    }
+    let owner = tempfile::tempdir().unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", SDK_TEST, "--nocapture"])
+        .current_dir(owner.path())
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(INTERRUPTED),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let left = fs::read_dir(owner.path()).unwrap().next().unwrap().unwrap().path();
+    let (root, state) = (left.join("workspace"), left.join("state"));
+    let wal = fs::metadata(state.join("wps-sdk-sync.db-wal")).unwrap();
+    assert!(wal.len() > 0, "the process must leave its WAL behind");
+
+    // The server still lists the file, as after a lost or delayed answer.
+    let server = MockWps::start();
+    let expected = offline_batch(&server, &root, "", local_files(&root));
+    let mut resumed = open_sdk(&server, &root, &state);
+    let pending = || {
+        rusqlite::Connection::open(state.join("wps-sdk-sync.db"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM sync_meta WHERE key='remote_delete_v1'", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(pending(), 1, "the intent was committed before the request");
+    let err = resumed.sync_once().unwrap_err();
+    assert!(format!("{err:#}").contains("no delete was resubmitted"), "{err:#}");
+    assert_eq!(pending(), 1);
+    assert!(server.node(201).is_some());
+    assert!(server.delete_requests().is_empty(), "the deletion must not be sent again");
+    server.fixture_delete(201);
+    resumed.sync_once().unwrap();
+    assert_eq!(pending(), 0);
+    assert_eq!(local_files(&root), expected);
+    let remote: BTreeMap<_, _> = server
+        .remote_tree(ROOT_ID, "Root")
+        .into_iter()
+        .map(|(path, bytes)| (path.trim_start_matches("Root/").to_owned(), bytes))
+        .collect();
+    assert_eq!(remote, expected);
+    assert!(server.delete_requests().is_empty());
+    assert!(server.protocol_errors().is_empty());
+    assert!(!resumed.sync_once().unwrap().changed());
+}
+
+/// The host engine after a crash: its index is put back to the bytes that were on
+/// disk while it was still open, with the intent only in the WAL.
+#[test]
+fn host_pending_delete_survives_a_crash_image_of_its_index() {
+    let h = Harness::new();
+    state_lock(&h.server.state).current_kso = Some("fixture-fixed".into());
+    let mut sync = WpsSync::open_owned_sync_fixture(
+        &h.temp,
+        &h.family,
+        &h.server.fixture_listener,
+        OwnedSyncFixture::RemoteDeleteSettlementFailure,
+    )
+    .unwrap();
+    sync_ok(&h, &mut sync);
+    let baseline = owned_fixture_baseline_raw(&h, LEAF);
+    let leaf = h.server.node(201).unwrap();
+    fs::remove_file(h.root.join(LEAF)).unwrap();
+    let err = sync.sync(false).expect_err("settlement fault must fire");
+    assert!(format!("{err:#}").contains("fixture settlement interrupted"), "{err:#}");
+    assert_eq!(h.server.delete_requests().len(), 1);
+
+    let files = ["wps-sync.db", "wps-sync.db-wal"].map(|name| h.state.join(name));
+    let image = files.each_ref().map(|path| fs::read(path).unwrap());
+    let intent = pending(&h.state);
+    drop(sync);
+    for (path, bytes) in files.iter().zip(&image) {
+        fs::write(path, bytes).unwrap();
+    }
+    let alone = h.temp.path().join("main-file-only.db");
+    fs::write(&alone, &image[0]).unwrap();
+    let found: rusqlite::Result<i64> = rusqlite::Connection::open(&alone).unwrap().query_row(
+        "SELECT count(*) FROM wps_meta WHERE key='remote_delete_intent_v1'",
+        [],
+        |r| r.get(0),
+    );
+    assert_ne!(found.ok(), Some(1), "the WAL must be what carries the intent");
+
+    let expected = offline_batch(&h.server, &h.root, "Root/", local_files(&h.root));
+    let mut resumed = open_fixed_owned_deletion_fixture(&h);
+    assert!(!intent.is_empty());
+    assert_eq!(pending(&h.state), intent);
+    assert_eq!(owned_fixture_baseline_raw(&h, LEAF), baseline);
+    // The server still lists the file, as after a lost or delayed answer.
+    state_lock(&h.server.state).nodes.insert(201, leaf);
+    let _ = resumed.sync(false);
+    assert_eq!(pending(&h.state), intent);
+    assert!(h.server.node(201).is_some());
+    assert_eq!(h.server.delete_requests().len(), 1, "the deletion must not be sent again");
+    h.server.fixture_delete(201);
+    sync_ok(&h, &mut resumed);
+    assert!(pending(&h.state).is_empty());
+    assert!(!baseline_rows(&h.state).contains_key(LEAF));
+    assert_eq!(local_files(&h.root), expected);
+    assert_eq!(h.server.remote_tree(ROOT_ID, "Root"), expected);
+    assert_eq!(h.server.delete_requests().len(), 1);
+    assert!(h.server.protocol_errors().is_empty());
+}
