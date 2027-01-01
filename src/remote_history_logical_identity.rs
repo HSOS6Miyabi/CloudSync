@@ -249,6 +249,23 @@ mod tests{
  fn member(path:&str,id:&str,version:&str,b:u8)->PublishedMember{
   PublishedMember{logical_relative:path.into(),logical_len:9,logical_b3:[b;32],committed_membership_proof:[b+1;32],stored:StoredMember::Ordinary{stored_relative:format!("files/{path}"),object_id:id.into(),object_version:version.into(),stored_bytes:9}}
  }
+ #[test]fn unique_recycled_prior_requires_terminal_and_never_chooses_filename_latest()->Result<()>{
+  let state=tempfile::tempdir()?;let mut conn=cloudsync_workspace_state::open(state.path())?;ensure_schema(&mut conn)?;
+  let(scope,owner)=([33;32],[34;32]);let tx=conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+  assert!(unique_recycled_prior(&tx,scope,owner,"reuse.txt")?.is_none());
+  let old=enroll(&tx,scope,owner,member("reuse.txt","older","v1",3),NewIdentityAdmission::FirstKnownCommitted{absence_proof:[5;32]})?;
+  assert!(unique_recycled_prior(&tx,scope,owner,"reuse.txt").is_err());
+  let prior=settle(&tx,&old,IdentityAction::Recycle,None,[7;32])?;
+  assert_eq!(unique_recycled_prior(&tx,scope,owner,"reuse.txt")?,Some((prior.clone(),[7;32])));
+  assert!(unique_recycled_prior(&tx,scope,owner,"REUSE.txt").is_err());
+  assert!(unique_recycled_prior(&tx,scope,[99;32],"reuse.txt").is_err());
+  assert!(enroll(&tx,scope,owner,member("reuse.txt","newer","v1",8),NewIdentityAdmission::AfterConfirmedDeletion{prior:prior.clone(),settled_delete:[9;32],no_reactivation:[10;32]}).is_err());
+  let fresh=enroll(&tx,scope,owner,member("reuse.txt","newer","v1",8),NewIdentityAdmission::AfterConfirmedDeletion{prior:prior.clone(),settled_delete:[7;32],no_reactivation:[10;32]})?;
+  assert_ne!(fresh.logical_id,prior.logical_id);
+  let _=settle(&tx,&fresh,IdentityAction::Recycle,None,[11;32])?;
+  assert!(unique_recycled_prior(&tx,scope,owner,"reuse.txt").is_err());
+  tx.commit()?;Ok(())
+ }
  #[test]fn stable_logical_identity_cas_and_reappearance()->Result<()>{
   let state=tempfile::tempdir()?;let mut conn=cloudsync_workspace_state::open(state.path())?;ensure_schema(&mut conn)?;
   let(scope,owner)=([1;32],[2;32]);let a=member("a.txt","obj-1","v1",3);
