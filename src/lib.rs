@@ -34,6 +34,7 @@ pub mod direct_remote_selection;
 pub use cloudsync_base::processor_policy;
 pub use cloudsync_base::processor_family;
 pub mod processor_family_gate;
+#[cfg(windows)] #[doc(hidden)] pub mod drive_owner_policy;
 #[cfg(all(feature="owned-workspace-family-fixture",not(debug_assertions)))]
 compile_error!("owned-workspace-family-fixture is debug-test-only");
 pub(crate) mod workspace_policy_state;

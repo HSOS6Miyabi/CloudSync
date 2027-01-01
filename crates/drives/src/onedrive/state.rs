@@ -344,6 +344,11 @@ impl State {
         Ok(owner)
     }
 
+    pub(super) fn authenticated_config_scope(&self,drive:&Drive)->Result<String>{
+        self.workspace.require_exclusive_owner()?;self.verify_state_directory()?;
+        ensure!(self.binding.drive_id==drive.drive_id&&self.binding.root_id==drive.root_id,"OneDrive authenticated scope changed");
+        Ok(cloudsync_base::model::digest(&serde_json::to_vec(&("onedrive-authenticated-config-v1",&self.binding,&self.state_id))?))
+    }
     fn verify_state_directory(&self)->Result<()> {
         self.workspace.verify()?;
         ensure!(directory_id(&self.workspace.state)?==self.state_id,

@@ -1865,6 +1865,7 @@ fn parallel_range_download_overlapping_206_and_200_fallback() -> Result<()> {
         drive_id: "d".into(),
         root_id: "r".into(),
         drive_root_id: "r".into(),
+        actual_drive_type: None,
     };
 
     // 1. Overlapping 206 partial content responses.

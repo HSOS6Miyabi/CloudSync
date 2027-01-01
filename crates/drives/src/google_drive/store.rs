@@ -32,6 +32,11 @@ fn file_size(item: &Item) -> Result<u64> {
 }
 
 impl Drive {
+    #[doc(hidden)] #[inline]
+    pub fn history_transport_advertisement(&self)->cloudsync_base::remote_history::HistoryTransportAdvertisement{self.client.history_transport_advertisement()}
+
+    #[doc(hidden)] #[inline]
+    pub fn recycle_advertisement(&self)->cloudsync_base::remote_recycle::RecycleAdvertisement{self.client.recycle_advertisement()}
     #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)] pub fn offline() -> Self {
         Self {

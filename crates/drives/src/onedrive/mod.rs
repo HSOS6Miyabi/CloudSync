@@ -44,6 +44,7 @@ pub struct Drive {
     http: http::Http,
     drive_id: String,
     drive_root_id: String,
+    actual_drive_type: Option<String>,
     root_id: String,
 }
 
@@ -545,6 +546,7 @@ impl Drive {
             http: http::Http::new(&token).unwrap(),
             drive_id: "d".into(),
             drive_root_id: "r".into(),
+            actual_drive_type: None,
             root_id: "r".into(),
         }
     }
@@ -579,7 +581,7 @@ impl Drive {
         let http = http::Http::new(&options)?;
         let requested = options.get("drive_id").map(String::as_str);
         let expected = options.get("account_type").map_or("auto", String::as_str);
-        let (drive_id, _, _) = fetch_drive_info(
+        let (drive_id, actual_drive_type, _) = fetch_drive_info(
             &http,
             requested,
             expected,
@@ -611,6 +613,7 @@ impl Drive {
             drive_id,
             root_id: drive_root_id.clone(),
             drive_root_id,
+            actual_drive_type: Some(actual_drive_type),
         };
         if let Some(path) = options.get("root").filter(|s| !s.is_empty()) {
             drive.root_id = drive.resolve_root(path)?.id;
@@ -637,6 +640,24 @@ impl Drive {
         self.http.invalidate_cached_token();
     }
 
+    /// Authenticated discovery result, not configuration. Offline/mock
+    /// constructors without discovery remain unknown. No extra I/O.
+    #[inline]
+    #[doc(hidden)] pub fn actual_drive_type(&self)->Option<&str>{self.actual_drive_type.as_deref()}
+
+    /// Graph native version endpoint advertisement only; account retention unknown.
+    #[doc(hidden)] #[inline]
+    pub fn history_transport_advertisement(&self)->cloudsync_base::remote_history::HistoryTransportAdvertisement{cloudsync_base::remote_history::HistoryTransportAdvertisement::documented_drive_api()}
+    /// Authenticated discovery knows the account kind; no further operation qualification.
+    #[doc(hidden)] #[inline]
+    pub fn recycle_advertisement(&self)->cloudsync_base::remote_recycle::RecycleAdvertisement{
+        use cloudsync_base::remote_recycle::{NativeRecyclePresence::Present,RecycleOpEvidence::{Advertised,Unsupported,Unknown},RecycleAdvertisement,RecycleOperations};
+        RecycleAdvertisement{native_presence:Present,operations:RecycleOperations{
+            send:Advertised,list:Unsupported,preview:Unknown,
+            restore:match self.actual_drive_type(){Some("personal")=>Advertised,Some("business"|"documentLibrary")=>Unsupported,_=>Unknown},
+            permanent_delete:Advertised,purge:Unknown,
+        }}
+    }
     fn item_url(&self, id: &str) -> String {
         format!("/drives/{}/items/{}", segment(&self.drive_id), segment(id))
     }

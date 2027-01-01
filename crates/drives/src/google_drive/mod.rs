@@ -66,6 +66,23 @@ struct Scope {
     root_id: String,
     drive_id: Option<String>,
 }
+/// Borrowed live registered driver observation; fields cannot be fabricated.
+#[doc(hidden)]
+pub struct OwnerObservation<'a>{workspace:&'a Workspace,scope:&'a Scope,account:&'a str,client:&'a Client}
+impl OwnerObservation<'_>{
+    #[doc(hidden)] #[inline]
+    pub fn owner_history_advertisement(&self)->cloudsync_base::remote_history::HistoryTransportAdvertisement{self.client.history_transport_advertisement()}
+
+    #[doc(hidden)] #[inline]
+    pub fn owner_recycle_advertisement(&self)->cloudsync_base::remote_recycle::RecycleAdvertisement{self.client.recycle_advertisement()}
+    #[doc(hidden)]
+    pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&Workspace,String)>{
+        verified.require_cloudsync()?;verified.verify_workspace(self.workspace,config)?;
+        ensure!(config.backend=="google-drive"&&config.options.get("root_id")==Some(&self.scope.root_id)&&config.options.get("drive_id")==self.scope.drive_id.as_ref(),"Google Drive authenticated scope differs");
+        let index=index::Index::open_owned(self.workspace,self.scope,self.account,false)?;
+        Ok((self.workspace,index.authenticated_config_scope()?))
+    }
+}
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
@@ -355,13 +372,18 @@ impl Drive {
         ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
         if let Some(path)=storage{Config::read(path)?.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;}
         let w=Workspace::open(root,state)?;
-        self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,false)
+        self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,false,|_|Ok(()),|_,_|Ok(false))
     }
     /// Production registered sync consumes the gate's exact acquired owner.
     pub fn run_owned_with_storage(
         self,w:Workspace,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
         storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,
     )->Result<()>{
+        self.run_owned_with_storage_and_callback(w,verified,config,storage,once,interval,delete_local,delete_remote,|_|Ok(()),|_,_|Ok(false))
+    }
+    #[doc(hidden)]
+    pub fn run_owned_with_storage_and_callback<T,S,F>(self,w:Workspace,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config,
+        storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,start:S,owner:F)->Result<()> where S:FnOnce(&tokio::sync::mpsc::Sender<()>)->Result<T>,F:for<'a> FnMut(&mut T,OwnerObservation<'a>)->Result<bool>{
         ensure!((1..=86400).contains(&interval),"Google Drive interval must be 1..86400 seconds");
         config.require_processor_family(cloudsync_base::processor_family::ProcessorFamily::CloudSync)?;
         verified.require_cloudsync()?;
@@ -370,11 +392,11 @@ impl Drive {
         // A genuine new enrollment is the only initialization permit. Once
         // created, every normal pass/reload uses existing-only shared recovery.
         drop(index::Index::open_owned(&w,&self.scope,&self.account,verified.was_fresh_enrollment())?);
-        self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,true)
+        self.run_with_workspace(w,storage,once,interval,delete_local,delete_remote,true,start,owner)
     }
-    fn run_with_workspace(
-        self,w:Workspace,storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,registered:bool,
-    )->Result<()>{
+    fn run_with_workspace<T,S,F>(
+        self,w:Workspace,storage:Option<&Path>,once:bool,interval:u64,delete_local:bool,delete_remote:bool,registered:bool,start:S,mut owner:F,
+    )->Result<()> where S:FnOnce(&tokio::sync::mpsc::Sender<()>)->Result<T>,F:for<'a> FnMut(&mut T,OwnerObservation<'a>)->Result<bool>{
         ensure!(
             (1..=86400).contains(&interval),
             "Google Drive interval must be 1..86400 seconds"
@@ -400,6 +422,7 @@ impl Drive {
         let mut reloader = cloudsync_base::storage_transforms::TransformReloader::new(w.state.clone(), storage.map(Path::to_path_buf));
         let mut badges = cloudsync_base::storage_transforms::ExplorerBadgeCache::default();
         let (local_tx, mut local_rx) = cloudsync_base::observer::wake_channel();
+        let mut owner_state=start(&local_tx)?;
         let observer = if once {
             None
         } else {
@@ -429,6 +452,7 @@ impl Drive {
                 ensure!(!once, "Google Drive sync stopped before the requested pass");
                 return Ok(());
             }
+            if registered&&!once { let _=owner(&mut owner_state,OwnerObservation{workspace:&w,scope:&scope,account:&account,client:&client})?; }
             let active = controls.pause_active()?;
             ensure!(!once || !active, "Google Drive sync is paused");
             if paused != active {
@@ -651,6 +675,7 @@ impl Drive {
                     poll = Instant::now() + Duration::from_secs(5);
                 }
                 let signaled = local_rx.wait(Duration::from_millis(250));
+                if signaled&&registered&&owner(&mut owner_state,OwnerObservation{workspace:&w,scope:&scope,account:&account,client:&client})?&&!paused { break; }
                 if signaled
                     && !paused
                     && (!last_error || wait_started.elapsed() >= Duration::from_secs(2))

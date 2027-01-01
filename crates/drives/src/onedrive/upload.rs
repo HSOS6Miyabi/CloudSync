@@ -569,6 +569,7 @@ mod tests {
             drive_id: "drive".into(),
             root_id: "root".into(),
             drive_root_id: "root".into(),
+            actual_drive_type: None,
         };
         let calls = Arc::new(Mutex::new(0));
         let received = calls.clone();
@@ -751,6 +752,7 @@ mod tests {
             drive_id: "drive".into(),
             root_id: "root".into(),
             drive_root_id: "root".into(),
+            actual_drive_type: None,
         };
         let mut source = UploadSource::create_temp(&std::env::temp_dir())?;
         source.set_len(SIMPLE_UPLOAD_LIMIT + 1)?;
@@ -790,6 +792,7 @@ mod tests {
             drive_id: "drive".into(),
             root_id: "root".into(),
             drive_root_id: "root".into(),
+            actual_drive_type: None,
         };
         let total = SIMPLE_UPLOAD_LIMIT + 1;
         let bad_hash = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -885,6 +888,7 @@ mod tests {
             drive_id: "drive".into(),
             root_id: "root".into(),
             drive_root_id: "root".into(),
+            actual_drive_type: None,
         };
         let total = CHUNK + 1;
         let step = Arc::new(Mutex::new(0usize));

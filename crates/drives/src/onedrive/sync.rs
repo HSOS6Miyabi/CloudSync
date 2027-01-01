@@ -499,13 +499,33 @@ impl Sync {
         }
     }
 
+    #[doc(hidden)] #[inline]
+    pub fn owner_history_advertisement(&self)->cloudsync_base::remote_history::HistoryTransportAdvertisement{self.drive.history_transport_advertisement()}
+    #[doc(hidden)] #[inline]
+    pub fn owner_recycle_advertisement(&self)->cloudsync_base::remote_recycle::RecycleAdvertisement{self.drive.recycle_advertisement()}
+    /// Borrow the already-held workspace; this alone supplies no remote authority.
+    #[doc(hidden)] #[inline]
+    pub fn owner_workspace(&self)->&cloudsync_base::model::Workspace{&self.state.workspace}
+    /// Owner application controls policy; this driver only supplies actual held scope.
+    #[doc(hidden)]
+    pub fn authenticated_owner_observation(&self,verified:&impl cloudsync_base::processor_family::VerifiedWorkspaceFamily,config:&Config)->Result<(&cloudsync_base::model::Workspace,String)>{
+        verified.require_cloudsync()?;verified.verify_workspace(&self.state.workspace,config)?;
+        self.drive.verify_family_destination(config)?;
+        Ok((&self.state.workspace,self.state.authenticated_config_scope(&self.drive)?))
+    }
     pub fn run(&mut self, once: bool, interval: u64) -> Result<()> {
+        self.run_with_owner_callback(once,interval,|_|Ok(()),|_,_|Ok(false))
+    }
+    /// Compile-time callback at settled sync-loop boundaries; a no-op is inlined.
+    #[doc(hidden)]
+    pub fn run_with_owner_callback<T,S,F>(&mut self, once:bool, interval:u64,start:S,mut owner:F)->Result<()> where S:FnOnce(&tokio::sync::mpsc::Sender<()>)->Result<T>,F:FnMut(&mut T,&Self)->Result<bool>{
         use std::time::{Duration, Instant};
         ensure!(
             (1..=86400).contains(&interval),
             "OneDrive interval must be 1..86400 seconds"
         );
         let (local_tx, mut local_rx) = cloudsync_base::observer::wake_channel();
+        let mut owner_state=start(&local_tx)?;
         let observer = if once {
             None
         } else {
@@ -533,6 +553,7 @@ impl Sync {
                 ensure!(!once, "OneDrive stopped before the requested pass");
                 return Ok(());
             }
+            if !once { let _=owner(&mut owner_state,self)?; }
             let active = controls.pause_active()?;
             ensure!(!once || !active, "OneDrive sync is paused");
             if paused != active {
@@ -666,6 +687,7 @@ impl Sync {
                     }
                 }
                 let signaled = local_rx.wait(Duration::from_millis(250));
+                if signaled&&owner(&mut owner_state,self)?&&!paused { break; }
                 if signaled && !paused && (!last_error || start.elapsed() >= Duration::from_secs(2))
                 {
                     local_rx.clear();

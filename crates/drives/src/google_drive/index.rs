@@ -76,6 +76,11 @@ fn check_apply(a: &Apply) -> Result<()> {
 }
 
 impl Index {
+    pub(super) fn authenticated_config_scope(&self)->Result<String>{
+        let binding:String=self.0.query_row("SELECT identity FROM binding WHERE singleton=1",[],|r|r.get(0))?;
+        ensure!(model::valid_hash(&binding),"Google Drive authenticated index binding unavailable");
+        Ok(model::digest(&serde_json::to_vec(&("google-drive-authenticated-config-v1",binding))?))
+    }
     pub(super) fn open(w: &Workspace, scope: &Scope, account: &str) -> Result<Self> {
         Self::open_impl(w,scope,account,None)
     }

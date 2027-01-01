@@ -1908,7 +1908,8 @@ fn run()->Result<()>{
             cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
             sync.set_deletions(delete_local,delete_remote);
             sync.load_transforms_from_storage(&storage,&config)?;
-            sync.run(once,interval)
+            #[cfg(windows)] return cloudsync::drive_owner_policy::run_onedrive(&mut sync,&verified,&storage,&config,once,interval);
+            #[cfg(not(windows))] sync.run(once,interval)
         }
         Command::StorageTest{storage,write,saved_card_mode}=>{
             let mut config=cloudsync::remote_store::Config::read_or_recover(&storage,None)?;
@@ -2173,7 +2174,8 @@ fn run()->Result<()>{
             let config=config_cell.into_inner();
             drive.verify_family_destination(&config)?;
             cloudsync::sync_autorepair::save_last_known_good_config(&state,&config);
-            drive.run_owned_with_storage(workspace,&verified,&config,Some(&storage),once,interval,delete_local,delete_remote)
+            #[cfg(windows)] return cloudsync::drive_owner_policy::run_google_drive(drive,workspace,&verified,&storage,&config,once,interval,delete_local,delete_remote);
+            #[cfg(not(windows))] drive.run_owned_with_storage(workspace,&verified,&config,Some(&storage),once,interval,delete_local,delete_remote)
         }
         #[cfg(windows)]
         Command::WpsRestoreObservedOriginal{root,state,storage,path,nonce,receipt_digest,execute}=>{

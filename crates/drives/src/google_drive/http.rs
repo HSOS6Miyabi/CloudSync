@@ -245,6 +245,15 @@ impl Refresh {
 }
 
 impl Client {
+    #[inline]
+    pub(super) fn history_transport_advertisement(&self)->cloudsync_base::remote_history::HistoryTransportAdvertisement{cloudsync_base::remote_history::HistoryTransportAdvertisement::documented_drive_api()}
+    #[inline]
+    pub(super) fn recycle_advertisement(&self)->cloudsync_base::remote_recycle::RecycleAdvertisement{
+        use cloudsync_base::remote_recycle::{NativeRecyclePresence::Present,RecycleOpEvidence::{Advertised,Unknown},RecycleAdvertisement,RecycleOperations};
+        RecycleAdvertisement{native_presence:Present,operations:RecycleOperations{
+            send:Advertised,list:Advertised,preview:Advertised,restore:Advertised,permanent_delete:Advertised,purge:Unknown,
+        }}
+    }
     pub(super) fn new(config: &Config) -> Result<Self> {
         let credentials = credentials(config)?;
         Ok(Self {

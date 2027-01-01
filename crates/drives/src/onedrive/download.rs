@@ -255,6 +255,7 @@ mod tests {
             drive_id: "d".into(),
             root_id: "r".into(),
             drive_root_id: "r".into(),
+            actual_drive_type: None,
         };
         let mut stage = vec![];
         assert!(drive.download(&item, 2, u64::MAX, &mut stage).is_err());
@@ -333,6 +334,7 @@ mod tests {
             drive_id: "d".into(),
             root_id: "r".into(),
             drive_root_id: "r".into(),
+            actual_drive_type: None,
         };
         let mut out = Vec::new();
         drive.download(&item, 0, 4, &mut out).unwrap();
@@ -398,6 +400,7 @@ mod tests {
             drive_id: "d".into(),
             root_id: "r".into(),
             drive_root_id: "r".into(),
+            actual_drive_type: None,
         };
         let mut stage = Vec::new();
         drive.download(&item, 0, item.size, &mut stage).unwrap();
