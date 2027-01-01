@@ -338,9 +338,10 @@ jobs:
           $python = "$env:RUNNER_TEMP/p6-s3/Scripts/python.exe"
           & $python -m pip install --quiet 'moto[server]==5.2.2' boto3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $program = Get-ChildItem target/debug/deps/p6_direct_pack_split_acceptance-*.exe | Sort-Object LastWriteTime | Select-Object -Last 1
+          $program = cargo test --locked --workspace --bins --examples '--test=*' --no-run --message-format=json | ForEach-Object { ConvertFrom-Json $_ } |
+            Where-Object { $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq 'p6_direct_pack_split_acceptance' } | ForEach-Object executable
           if (!$program) { throw 'The pack and split test program was not built' }
-          & $python tests/p6_direct_pack_split_live_driver.py $program.FullName "$env:RUNNER_TEMP/p6-s3.json"
+          & $python tests/p6_direct_pack_split_live_driver.py $program "$env:RUNNER_TEMP/p6-s3.json"
           exit $LASTEXITCODE
       - name: Read and write the stored formats with rclone
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}

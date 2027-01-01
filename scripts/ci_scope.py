@@ -21,7 +21,7 @@ DESKTOP = re.compile(
 ARM64 = re.compile(
     r"(.*/)?(build|fiber|coop|[^/]*(simd|neon)[^/]*)\.rs$|\.cargo/|sdk/vendor/"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
-LARGE_FILE = re.compile(r".*/(large_file_|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
+LARGE_FILE = re.compile(r".*/(large_file_|native_replacement|direct_processor_|p5_|rclone\.|restic\.)[^/]*rs$")
 # transfer-io holds the file backend that macOS implements on its own.
 MACOS = re.compile(r"(.*/)?(build|[^/]*macos[^/]*)\.rs$|(.*/)?transfer-io/src/|\.cargo/|sdk/vendor/")
 # Programs in other languages that no Rust or desktop job builds.
