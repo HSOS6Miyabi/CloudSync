@@ -40,8 +40,9 @@ env:
 jobs:
   # scripts/ci_scope.py chooses the tier. Pushes and pull requests run Linux and
   # Windows x64, and a specific change adds its platform. Nightly, manual and
-  # signed runs run every job. No job waits for a compile check: the platforms
-  # start at once, and compile-check is only the first verdict.
+  # signed runs run every job. The platforms wait for neither the policy nor the
+  # compile check, so that one violation does not hide every other result. Both
+  # still block the package.
   tracked-sources:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -53,6 +54,7 @@ jobs:
       code: ${{ steps.scope.outputs.code }}
       core: ${{ steps.scope.outputs.core }}
       desktop: ${{ steps.scope.outputs.desktop }}
+      large_file: ${{ steps.scope.outputs.large_file }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,7 +124,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked -p cloudsync-transfer-io --lib
   core:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.code == 'true'
     # The parts compile different targets of the same crate, so splitting them
     # repeats no work: the unit tests, the other tests, and the WPS fixture builds.
@@ -189,6 +191,27 @@ jobs:
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'lib' && runner.os == 'Windows' }}
         shell: pwsh
         run: ./tests/hosted-owner-diagnostic.ps1
+      # These stream more than 1 GiB and compare the result with rclone, which takes
+      # minutes. The push tier runs them only when the large-file code changed.
+      - name: Install the pinned rclone release
+        id: rclone
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' && runner.os == 'Windows' && runner.arch == 'X64' && needs.tracked-sources.outputs.large_file == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'rclone-v1.76.1-windows-amd64'
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://downloads.rclone.org/v1.76.1/$name.zip" -OutFile $zip -MaximumRetryCount 5 -RetryIntervalSec 5
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ine 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8') { throw 'Unexpected rclone archive' }
+          Expand-Archive $zip $env:RUNNER_TEMP
+          $exe = Join-Path $env:RUNNER_TEMP "$name/rclone.exe"
+          & $exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RCLONE_BIN=$exe" >> $env:GITHUB_ENV
+      - name: Verify large-file streaming against rclone
+        if: ${{ !cancelled() && steps.rclone.outcome == 'success' }}
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite large-file
       - name: Verify exact owned storage quota restore fixture
         if: ${{ !cancelled() && steps.compile.outcome == 'success' && matrix.part == 'integration' }}
         shell: pwsh
@@ -274,7 +297,7 @@ jobs:
           path: dist/explorer-review/
           if-no-files-found: warn
   linux-release:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -301,7 +324,7 @@ jobs:
           bash tests/nginx-unix.sh
           bash tests/restic-compat.sh target/release/cloudsync
   macos-release:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
@@ -325,7 +348,7 @@ jobs:
   # The push tier builds and tests the desktop without the agent. Building the
   # agent takes most of the desktop job, which needs it for everything else.
   desktop-build:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.desktop == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
@@ -348,7 +371,7 @@ jobs:
           & tests/windows-thumbnail-registration.ps1 -InstallDirectory windows/build/Release
           if (-not $?) { exit 1 }
   desktop:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
     strategy:
       fail-fast: true
@@ -631,7 +654,7 @@ jobs:
           path: ${{ runner.temp }}/installer-smoke-evidence
           if-no-files-found: warn
   storage-mutex-build:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -677,7 +700,7 @@ jobs:
           "$RUNNER_TEMP/protocol-tests/bin/pip" install 'moto[server]' pyftpdlib pyopenssl boto3
       - run: '"$RUNNER_TEMP/protocol-tests/bin/python" tests/remote_protocols.py target/release/cloudsync ./storage_mutex ${{ matrix.backend }}'
   nightly:
-    needs: [tracked-sources, source-policy]
+    needs: tracked-sources
     if: needs.tracked-sources.outputs.full == 'true'
     uses: ./.github/workflows/nightly.yml
   signed-update:

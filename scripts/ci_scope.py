@@ -20,6 +20,7 @@ DESKTOP = re.compile(
 ARM64 = re.compile(
     r"build\.rs$|\.cargo/|sdk/(vendor|protocol-digest)/|sdk/transfer-io/src/(fiber|coop)\.rs$"
     r"|native/blake3/|native/[^/]+\.c$|.*\.(S|asm)$")
+LARGE_FILE = re.compile(r"src/(large_file|direct_processor)_|tests/p5_|sdk/rust/tests/support/rclone\.rs$")
 MACOS = re.compile(r"build\.rs$|\.cargo/|sdk/vendor/")
 ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")
@@ -48,6 +49,7 @@ def select(files, hunks, full):
         "code": code,
         "core": systems,
         "desktop": not full and touched(DESKTOP),
+        "large_file": touched(LARGE_FILE),
     }
 
 
