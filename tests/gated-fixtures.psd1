@@ -229,6 +229,17 @@
                 'wps_no_cas_two_clients_preserve_conflicting_versions'
             )
         }
+        # The same hold in a test that exists only on Windows.
+        @{
+            Name = 'wps-hold'
+            Platform = 'windows'
+            Select = @('--features', 'owned-wps-loopback-fixture', '--test', 'wps_mock')
+            Skip = $false
+            Expect = 'must be preserved by a qualified atomic conflict move'
+            Tests = @(
+                'owned_loopback_late_checksum_must_match_verified_upload_before_local_edit'
+            )
+        }
         @{
             Name = 'retirement-volume'
             Platform = 'windows'
