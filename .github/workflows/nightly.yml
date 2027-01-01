@@ -25,7 +25,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: release-h3
-          args: --profile release --features webdav-http3
       - run: cargo test --locked --release --features cloudsync/webdav-http3 --test scale --no-run
       - name: Million-record index benchmark
         run: /usr/bin/time -v cargo test --locked --release --features cloudsync/webdav-http3 --test scale million_record_streaming_index -- --ignored --nocapture
@@ -43,7 +42,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: release-h3
-          args: --profile release --features webdav-http3
       - run: cargo test --locked --release --features cloudsync/webdav-http3 --test client_scale --no-run
       - name: Million-file client initial and incremental synchronization
         env:
@@ -69,7 +67,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: release-h3
-          args: --profile release --features webdav-http3 --target ${{ matrix.target }}
       - name: Qualify Cloud Filter absence on the retirement volume
         shell: pwsh
         run: ./tests/gated-fixtures.ps1 -Suite retirement-volume -Shipping -Target ${{ matrix.target }}

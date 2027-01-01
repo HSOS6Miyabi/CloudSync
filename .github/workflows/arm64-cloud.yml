@@ -49,7 +49,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-          args: --tests --features=
       - name: Compile the lifecycle tests
         id: compile
         run: cargo test --locked --test sync --test shell_lifetime --no-run

@@ -1,30 +1,66 @@
 name: Rust dependencies
 description: >-
-  Restore the shared third-party layer and build what it lacks, before any
-  project crate is compiled. Jobs that name the same key and arguments share one entry.
+  Restore the shared third-party layer, build what it lacks and save it at once,
+  before any project crate is compiled.
 inputs:
   key:
-    description: Shared cache key. One name per set of arguments.
+    description: >-
+      check (cargo check), dev (dev and test builds) or release-h3 (the shipping
+      agent). Each key stands for one set of build arguments, listed below.
     required: true
-  args:
-    description: Arguments for scripts/prewarm-deps.mjs. They must match the build that follows.
-    required: true
-  writer:
-    description: "'true' in the one job that saves this key. Only main saves."
+  warm:
+    description: "'true' only in warm-cache.yml: do nothing when the exact entry exists."
     default: 'false'
 runs:
   using: composite
   steps:
-    # The key also covers the OS, CPU, toolchain, compiler variables, lockfile,
-    # manifests and .cargo/config.toml. Project crates are never stored.
-    - uses: Swatinem/rust-cache@v2
+    # One entry per key, OS, CPU, toolchain, profile variables and vendored source,
+    # then per manifests and lockfile. Blob ids do not depend on line endings.
+    - id: key
+      shell: bash
+      run: |
+        case '${{ inputs.key }}' in
+          check) args='--check --tests --features=' ;;
+          dev) args='--tests --features=' ;;
+          release-h3) args='--profile release --features webdav-http3' ;;
+          *) echo 'Unknown dependency key: ${{ inputs.key }}' >&2; exit 1 ;;
+        esac
+        # windows/installer/build.ps1 expects the agent below an explicit target.
+        if [ '${{ inputs.key }}' = release-h3 ] && [ '${{ runner.os }}' = Windows ]; then
+          args="$args --target $(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+        fi
+        digest() { tr -d '\r' | git hash-object --stdin | cut -c1-12; }
+        build=$({ rustc -vV; echo "$args"; env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL|CARGO_TARGET_|RUSTFLAGS)' | sort
+          git ls-files -s -- sdk/vendor .cargo; } | digest)
+        graph=$(git ls-files -s -- Cargo.lock ':(glob)**/Cargo.toml' scripts/prewarm-deps.mjs | digest)
+        prefix='deps-${{ inputs.key }}-${{ runner.os }}-${{ runner.arch }}'-$build-
+        { echo "args=$args"; echo "prefix=$prefix"; echo "key=$prefix$graph"; } >> "$GITHUB_OUTPUT"
+        # Cargo compares the vendored sources by time, and a checkout makes them
+        # newer than the entry. Their content is part of the prefix instead.
+        git ls-files -z -- sdk/vendor | xargs -0 touch -t 200001010000
+    - id: restore
+      uses: actions/cache/restore@v4
       with:
-        shared-key: ${{ inputs.key }}
-        save-if: ${{ inputs.writer == 'true' && github.ref == 'refs/heads/main' }}
-    - shell: bash
-      run: node scripts/prewarm-deps.mjs ${{ inputs.args }}
-    # An entry cannot be replaced, so a partial one would stay. rust-cache saves
-    # at the end of a failed job only with this variable: set it now that the
-    # layer is complete, whatever the project build does next.
-    - shell: bash
-      run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.key.outputs.key }}
+        # An older lockfile still supplies most crates. Warming starts clean, so
+        # that the saved entry holds no crates of earlier lockfiles.
+        restore-keys: ${{ inputs.warm != 'true' && steps.key.outputs.prefix || '' }}
+        lookup-only: ${{ inputs.warm == 'true' }}
+    # Not bash: on Windows it puts Git's Perl first, which cannot build OpenSSL.
+    - if: inputs.warm != 'true' || steps.restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: node scripts/prewarm-deps.mjs ${{ steps.key.outputs.args }}
+    # Save now, not in a post step: the job may be cancelled or fail later. Only
+    # main writes. Two jobs that miss together both build, and one of them saves.
+    - if: github.ref == 'refs/heads/main' && steps.restore.outputs.cache-matched-key == ''
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          target
+        key: ${{ steps.key.outputs.key }}

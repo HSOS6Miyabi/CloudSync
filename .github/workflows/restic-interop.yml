@@ -22,7 +22,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-          args: --tests --features=
       - run: sudo apt-get update -qq && sudo apt-get install -y restic
       - run: cargo test --lib restic::tests -- --nocapture
       - run: cargo build

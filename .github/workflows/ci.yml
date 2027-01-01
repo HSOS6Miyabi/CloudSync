@@ -70,8 +70,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: check
-          args: --check --tests --features=
-          writer: 'true'
       - run: cargo check --locked --all-targets
   core:
     needs: [source-policy, compile-check]
@@ -87,8 +85,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-          args: --tests --features=
-          writer: 'true'
       # Later steps only run what this step built. When it fails they are skipped,
       # so the compiler error is the one failure to read.
       - name: Compile all core test targets
@@ -219,8 +215,6 @@ jobs:
         if: ${{ !inputs.sign_release }}
         with:
           key: release-h3
-          args: --profile release --features webdav-http3
-          writer: 'true'
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities
@@ -247,8 +241,6 @@ jobs:
         if: ${{ !inputs.sign_release }}
         with:
           key: release-h3
-          args: --profile release --features webdav-http3
-          writer: 'true'
       - name: Build shipping agent with WebDAV H3
         run: cargo build --locked --release --features cloudsync/webdav-http3
       - name: Require shipping transport capabilities
@@ -284,8 +276,6 @@ jobs:
         if: ${{ !inputs.sign_release }}
         with:
           key: release-h3
-          args: --profile release --features webdav-http3 --target ${{ matrix.target }}
-          writer: 'true'
       - uses: ./.github/actions/configure-desktop
         with:
           arch: ${{ matrix.cmake }}
@@ -573,7 +563,6 @@ jobs:
       - uses: ./.github/actions/rust-deps
         with:
           key: dev
-          args: --tests --features=
       - name: Build the lock exclusion test once for every protocol
         run: |
           set -o pipefail
