@@ -46,3 +46,15 @@ R4 OD/GD 合成协议/真实本地文件 170/170，Direct/Restic/Server 34/35、
 
 此段为下一轮实现计划；r5 冻结的产品仍按原 proof 路径运行。
 23:42 实际独立 release Rust 原型 `target/adaptive-replay-single-preflight-r1`（flate2 + crypto_secretbox + BLAKE3），真实非稀疏 536,870,912B 混合随机/零数据，压缩后269,312,192B、crypt wire269,377,984B、257组。旧三遍路径实测测量14.035s、总preflight29.935s、总48.913s；新合并首两遍实测preflight18.504s、总36.051s（约−38.2%/−26.3%，缓存与此fixture特定，非生产网络）。所有组proof与wire BLAKE3 byte-identical；实际源同长度修改后在复用nonce前拒绝；目录只有唯一原文件，没有wire/decoded临时副本。自然0。该原型用标准gzip+同类XSalsa20Poly1305 framing，不是生产CSCOMP封装或WPS SHA/MD5路径，正式SDK需保留完整现格式/协议和实际整合接受标准。
+
+## 2027-01-02 P0 复审：普通上传通过并不等于公共抽象完整
+
+已实测 WPS 普通与 gzip+Crypt 512 MiB 上传均通过，额外 SQLite WAL 仅是会话/收据等元数据，而非文件载荷。后续源码复审明确发现以下绕开公共抽象的实际路径，仍为 P0，不可标为验收完成：
+
+- Direct S3 自动 Pack/Split：`direct_s3_route_runtime.rs` 原 `hold_and_stage_local_source` 全量写出 `held-*.bin`，并存在压缩探测的完整 wire stage；末端 `direct_s3_pack_split` 完整 PackBuilder / Split 导出再发布。仅把临时路径改成真实原件路径并不正确，必须把已持有、可复核的源能力传递到发布端，不得重新打开路径后假定仍为同一内容。
+- Managed 变换及分片：`streaming_object.rs` 的整份 wire stage 与 `large_file_chunk_prepare_v2.rs` 的分片落盘；显式 Direct Zstd Split first-pass 也有同类重复路径。
+- Serve/VFS：HTTP 入站不可重读时允许其唯一必要的原始持有 stage，但 `serve/preprocess.rs` 压缩/加密及 `vfs_mount/bridge.rs` 不得再写第二份完整载荷。可直接流式生成目标；若本地目标需原子发布，唯一实际最终字节 stage 同一物理身份发布。
+
+共同契约：业务入口交付带身份和逻辑 BLAKE3 的共享源能力；流式编码按既有远端格式生成可重放的 plan（wire 长度、BLAKE3、必要协议摘要、有界内存 proof/sidecar），上传或发布实际消费同一受控源及 proof，分片按有界流或经过验证的范围重放。最终 EOF/长度、实际 wire BLAKE3 和源的实时有效性核验必须在提交前完成；未知远端提交仅保存有界元数据收据。不得为只接受 Path 的旧 API 生成整份文件；该 API 本身必须增加公共流式入口。硬盘不可用于存储额外完整明文、完整 wire 或全部临时分片。已有用户文件或最终不可变目标原件不属于第二份暂存；需要为删除/覆盖保存的旧历史应按同一物理文件移动而非复制。
+
+验收必须对实际生产入口单独证明无重复磁盘载荷（至少 512 MiB、监测所有数据暂存位置、可恢复故障/提交证据），不仅验证普通上传适配器。当前这些路径正在收敛，未完成共用 Publisher 与跨协议实测之前不声称已修复。
