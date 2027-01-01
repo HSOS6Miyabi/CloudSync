@@ -14,7 +14,10 @@ mod platform;
 #[cfg(target_os = "linux")]
 #[path = "linux_file.rs"]
 mod platform;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[path = "macos_file.rs"]
+mod platform;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod platform {
     use super::*;
     pub(super) struct Port;
@@ -247,11 +250,12 @@ impl Writer {
         })
     }
     pub async fn write_at(&self, at: u64, data: Vec<u8>) -> io::Result<usize> {
-        if data.is_empty() {
+        let len = data.len();
+        if len == 0 {
             return Ok(0);
         }
-        let (bytes, n) = self.port.perform(at, data, true).await?;
-        if n > bytes.len() || n == 0 {
+        let (_, n) = self.port.perform(at, data, true).await?;
+        if n > len || n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "invalid file completion",
@@ -452,37 +456,93 @@ mod tests {
         assert!(!path.try_exists()?);
         Ok(())
     }
+}
+
+/// Every backend must pass these.
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+mod contract_tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    fn scratch(label: &str) -> io::Result<(std::path::PathBuf, File)> {
+        let path = std::env::temp_dir().join(format!("transfer-io-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let file = File::options().read(true).write(true).create_new(true).open(&path)?;
+        Ok((path, file))
+    }
 
     #[test]
-    fn completion_port_held_file_writes_and_reads_do_not_move_cursor() -> io::Result<()> {
-        use std::io::Seek;
-        use std::os::windows::fs::OpenOptionsExt;
-        let path = std::env::temp_dir().join(format!("cloudsync-iocp-{}", std::process::id()));
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE)
-            .open(path)?;
+    fn held_file_io_is_positional_and_does_not_move_the_cursor() -> io::Result<()> {
+        let (path, mut file) = scratch("positional")?;
+        // Offsets count from the start of the file wherever its cursor is.
+        for cursor in [0, 3, 40] {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(cursor))?;
+            let writer = Writer::new(&file, 0)?;
+            let reader = Reader::new(&file, 0)?;
+            super::super::wait(async {
+                let (a, b) = tokio::join!(
+                    writer.write_at(0, b"left".to_vec()),
+                    writer.write_at(4, b"right".to_vec())
+                );
+                assert_eq!((a?, b?), (4, 5));
+                let (x, y) = tokio::join!(reader.read_at(4, 12), reader.read_at(0, 4));
+                assert_eq!(x?, b"right");
+                assert_eq!(y?, b"left");
+                assert_eq!(reader.read_at(9, 4).await?.len(), 0);
+                assert_eq!(reader.read_exact_at(4, 5).await?, b"right");
+                assert!(reader.read_exact_at(u64::MAX, 0).await?.is_empty());
+                assert_eq!(reader.read_exact_at(4, 6).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(reader.read_exact_at(9, 1).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                io::Result::Ok(())
+            })?;
+            assert_eq!(file.stream_position()?, cursor);
+        }
+        drop(file);
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn many_overlapping_requests_keep_their_own_bytes() -> io::Result<()> {
+        const PART: usize = 64 * 1024 + 7;
+        let (path, file) = scratch("parts")?;
         let writer = Writer::new(&file, 0)?;
         let reader = Reader::new(&file, 0)?;
+        // More requests than any backend keeps in flight.
         super::super::wait(async {
-            let (a, b) = tokio::join!(
-                writer.write_at(0, b"left".to_vec()),
-                writer.write_at(4, b"right".to_vec())
-            );
-            assert_eq!((a?, b?), (4, 5));
-            let (x, y) = tokio::join!(reader.read_at(4, 12), reader.read_at(0, 4));
-            assert_eq!(x?, b"right");
-            assert_eq!(y?, b"left");
-            assert_eq!(reader.read_at(9, 4).await?.len(), 0);
-            assert_eq!(reader.read_exact_at(4, 5).await?, b"right");
-            assert!(reader.read_exact_at(u64::MAX, 0).await?.is_empty());
-            assert_eq!(reader.read_exact_at(4, 6).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-            assert_eq!(reader.read_exact_at(9, 1).await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            let parts = 0..300usize;
+            let writes = parts.clone().map(|i| writer.write_at((i * PART) as u64, vec![i as u8; PART]));
+            for written in futures_util::future::join_all(writes).await {
+                assert_eq!(written?, PART);
+            }
+            let reads = parts.map(|i| reader.read_exact_at((i * PART) as u64, PART));
+            for (i, data) in futures_util::future::join_all(reads).await.into_iter().enumerate() {
+                assert!(data?.iter().all(|byte| *byte == i as u8), "part {i}");
+            }
             io::Result::Ok(())
         })?;
-        assert_eq!(file.stream_position()?, 0);
-        Ok(())
+        drop((writer, reader, file));
+        std::fs::remove_file(path)
+    }
+
+    #[test]
+    fn readers_outlive_the_file() -> io::Result<()> {
+        let (path, file) = scratch("lifetime")?;
+        let data: Vec<u8> = (0..3 * STEP + 11).map(|i| (i % 251) as u8).collect();
+        Writer::new(&file, 0)?.write_all(&data)?;
+        let mut reader = Reader::new(&file, 0)?;
+        drop(file);
+        let mut copy = Vec::new();
+        reader.read_to_end(&mut copy)?;
+        assert!(copy == data);
+        drop(reader);
+        // Unix keeps the rights of the handle; Windows reopens the file.
+        #[cfg(unix)]
+        {
+            let readonly = File::open(&path)?;
+            assert!(Writer::new(&readonly, 0)?.write_all(b"x").is_err());
+            assert!(std::fs::read(&path)? == data);
+        }
+        std::fs::remove_file(path)
     }
 }

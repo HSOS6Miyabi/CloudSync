@@ -289,7 +289,7 @@ mod tests {
 
     // Synchronous public APIs (Server::open, workspace scans) read files and
     // may be called by an embedder from its own async code.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn synchronous_file_io_completes_on_threads_that_already_drive_a_runtime() {
         use std::io::{Read, Write};
