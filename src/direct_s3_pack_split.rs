@@ -1945,6 +1945,16 @@ impl DirectS3DataPackSession {
         remote_epoch: &str,
         state_dir: &Path,
     ) -> Result<Self> {
+        Self::open_scoped_pack_session(store,binding,repo_id,owner_incarnation,remote_epoch,state_dir,true)
+    }
+
+    /// Existing metadata-only session. Never runs qualification probes,
+    /// creates a stage/directory, repairs a journal, or opens a writer.
+    pub(crate) fn open_reference_observer(store:Store,binding:Binding,repo_id:&str,owner_incarnation:&str,remote_epoch:&str,state_dir:&Path)->Result<Self>{
+        Self::open_scoped_pack_session(store,binding,repo_id,owner_incarnation,remote_epoch,state_dir,false)
+    }
+
+    fn open_scoped_pack_session(store:Store,binding:Binding,repo_id:&str,owner_incarnation:&str,remote_epoch:&str,state_dir:&Path,create:bool)->Result<Self>{
         ensure!(
             valid_hex64(repo_id) && valid_hex64(owner_incarnation) && valid_hex64(remote_epoch),
             "invalid Data pack repository/owner/epoch digest identifiers"
@@ -1957,7 +1967,11 @@ impl DirectS3DataPackSession {
             "Direct Pack requires a dedicated non-root S3 prefix"
         );
         let binding_id = pack_binding(&binding)?;
-        fs::create_dir_all(state_dir)?;
+        if create{fs::create_dir_all(state_dir)?;}else{
+            let meta=fs::symlink_metadata(state_dir)?;
+            ensure!(meta.is_dir()&&!meta.file_type().is_symlink(),"existing reference observer state directory required");
+            #[cfg(windows)] {crate::managed_local_security::ordinary(state_dir,true)?;}
+        }
         Ok(Self {
             store,
             binding,
@@ -3312,6 +3326,30 @@ impl DirectS3DataPackSession {
         let (head,wire)=self.observe_remote_head_readonly()?.context("Data reference head absent")?;
         let combined=self.read_reference_manifest_for_head(&head,&wire,codec)?;
         ensure!(self.observe_remote_head_readonly()?.is_some_and(|(actual,actual_wire)|actual==head&&actual_wire==wire),"Data reference head changed during observation");
+        Ok((head,combined))
+    }
+    /// Exact settled local P6 baseline and independently reobserved provider
+    /// head/combined manifest. Absence, stale or orphan active evidence is
+    /// HOLD. Metadata-only, no provider capability or physical GC assertion.
+    pub(crate) fn observe_settled_reference_inventory(&self,codec:&impl RecordCodec)->Result<(Head,immutable_pack::reference_lifecycle::ReferenceManifest)>{
+        let no_pending=||->Result<()>{
+            for path in [self.active_intent_path(),self.active_body_receipt_path(),self.active_manifest_receipt_path(),self.active_head_dispatched_path(),self.active_head_receipt_path()]{
+                match fs::symlink_metadata(&path){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},_=>bail!("reference observer unresolved physical intent/receipt")}
+            }
+            Ok(())
+        };
+        no_pending()?;
+        let path=self.latest_baseline_path();
+        #[cfg(windows)] {crate::managed_local_security::ordinary(&self.journal_dir(),true)?;crate::managed_local_security::ordinary(&path,false)?;}
+        let(baseline,pin)=read_json_bounded::<PackBaselineRecord>(&path,HEAD_POINTER_MAX_BYTES)?;
+        baseline.check_size()?;
+        let(head,wire)=self.observe_remote_head_readonly()?.context("reference observer actual head absent")?;
+        ensure!(baseline.schema==1&&wire.reference_schema==Some(2)&&baseline.generation==head.manifest.generation&&baseline.head==head&&baseline.pack_etags==wire.pack_etags,"reference observer actual settled baseline/head differs");
+        let combined=self.read_reference_manifest_for_head(&head,&wire,codec)?;
+        ensure!(self.observe_remote_head_readonly()?.is_some_and(|(h,w)|h==head&&w==wire),"reference observer head changed");
+        no_pending()?;
+        let(actual,actual_pin)=read_json_bounded::<PackBaselineRecord>(&path,HEAD_POINTER_MAX_BYTES)?;
+        ensure!(actual==baseline&&actual_pin==pin,"reference observer local baseline changed");
         Ok((head,combined))
     }
     fn read_reference_manifest_for_head(&self,head:&Head,wire:&RemoteDataPackHeadWire,codec:&impl RecordCodec)->Result<immutable_pack::reference_lifecycle::ReferenceManifest>{
