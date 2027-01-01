@@ -58,6 +58,16 @@ impl ReplacementJournal{
         })?;
         Ok(Self{conn,scope:scope.to_owned()})
     }
+    /// Existing-only scanner admission. No module/table creation and no
+    /// attempt to adopt an unknown schema or damaged authority.
+    pub(crate) fn open_existing_module(conn:Connection,scope:&str)->Result<Option<Self>>{
+        ensure!(known_hex(scope,64),"native replacement scan scope invalid");
+        let version:Option<i64>=conn.query_row("SELECT version FROM schema_versions WHERE module='native_replacement'",[],|r|r.get(0)).optional()?;
+        let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='native_replacement_intent')",[],|r|r.get(0))?;
+        if version.is_none(){ensure!(!exists,"native replacement table without owner schema");return Ok(None)}
+        ensure!(version==Some(2)&&exists,"native replacement scan schema unavailable");
+        Ok(Some(Self{conn,scope:scope.into()}))
+    }
     pub(crate) fn reserve<T:Serialize>(&mut self,op:&str,target:&str,intent:&T)->Result<()>{
         ensure!(identity(op)&&!target.is_empty()&&target.len()<=32768&&!target.contains('\0'),"native replacement operation/target invalid");
         // Caller supplies the canonical relative target under its owner root.
@@ -93,6 +103,14 @@ impl ReplacementJournal{
             params![scope,t],|r|r.get(0))?;
         if active{return Err(PendingReplacementOverlap.into())}
         Ok(())
+    }
+    /// A generated leaf is not ownership. This lookup is only the first
+    /// half of a physical provenance proof; caller must bind actual same
+    /// parent/name/native file identity to a durable active operation.
+    pub(crate) fn lookup_active_target(&self,op:&str)->Result<Option<String>>{
+        ensure!(identity(op),"native replacement operation identity invalid");
+        Ok(self.conn.query_row("SELECT target FROM native_replacement_intent WHERE scope=?1 AND op=?2 AND phase>=-2 AND phase<8",
+            params![self.scope,op],|r|r.get(0)).optional()?)
     }
     /// Write the exact owner-selected old generation, parent/ACL, physical
     /// candidate name and expected remote revision BEFORE CreateNew. A

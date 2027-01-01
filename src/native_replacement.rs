@@ -234,6 +234,65 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         Ok(intent)
     }
 }
+/// Recognition is not an exclusion instruction, deletion right or
+/// recovery policy. The caller may skip a proved owned internal object;
+/// a same-name stranger or unbound CREATE_NEW gap remains HOLD/retain.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum NativeCandidateProvenance{NotTransactionName,OwnedActive,UnqualifiedRetain}
+pub(crate) fn is_target_parent_candidate_name(path:&Path)->bool{
+    let Some(leaf)=path.file_name().and_then(|s|s.to_str()) else{return false};
+    let leaf=leaf.to_ascii_lowercase();
+    [".cloudsync-localapply-stage-",".cloudsync-localapply-quarantine-"].iter().any(|prefix|
+        leaf.strip_prefix(prefix).and_then(|x|x.strip_suffix(".tmp")).is_some_and(|op|hex(op,64)))
+}
+pub(crate) fn inspect_existing_target_parent_candidate(w:&model::Workspace,scope:&str,path:&Path)
+    ->Result<NativeCandidateProvenance>{
+    if !is_target_parent_candidate_name(path){return Ok(NativeCandidateProvenance::NotTransactionName)}
+    let Some(conn)=crate::workspace_policy_state::open_owned_workspace_state(w,false)?
+        else{return Ok(NativeCandidateProvenance::UnqualifiedRetain)};
+    let Some(journal)=ReplacementJournal::open_existing_module(conn,scope)?
+        else{return Ok(NativeCandidateProvenance::UnqualifiedRetain)};
+    recognize_target_parent_candidate(&journal,w,path,&||w.verify())
+}
+pub(crate) fn recognize_target_parent_candidate(journal:&ReplacementJournal,w:&model::Workspace,path:&Path,
+    owner:&dyn Fn()->Result<()>)->Result<NativeCandidateProvenance>{
+    use NativeCandidateProvenance::*;
+    owner()?;w.verify()?;
+    let Some(leaf)=path.file_name().and_then(|s|s.to_str()) else{return Ok(NotTransactionName)};
+    let leaf_lower=leaf.to_ascii_lowercase();
+    let(stage,op)=if let Some(op)=leaf_lower.strip_prefix(".cloudsync-localapply-stage-").and_then(|s|s.strip_suffix(".tmp")){
+        (true,op)
+    }else if let Some(op)=leaf_lower.strip_prefix(".cloudsync-localapply-quarantine-").and_then(|s|s.strip_suffix(".tmp")){
+        (false,op)
+    }else{return Ok(NotTransactionName)};
+    if !hex(op,64){return Ok(NotTransactionName)}
+    let Some(target)=journal.lookup_active_target(op)? else{return Ok(UnqualifiedRetain)};
+    // WPS exact remote basis is already canonical serde_json::Value.
+    let (reservation,bound,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(op,&target)?;
+    let paths=reservation.qualified_paths(owner)?;
+    if reservation.root.path!=utf8(&w.root)?||reservation.work.path!=utf8(&w.work)?||
+        path!=if stage{paths.stage.as_path()}else{paths.quarantine.as_path()}{
+        return Ok(UnqualifiedRetain)
+    }
+    let Some(bound)=bound else{return Ok(UnqualifiedRetain)};
+    let (want_id,want_acl)=if stage{
+        if phase==-1{(bound.physical.as_str(),bound.private_acl.as_str())}
+        else if (0..=3).contains(&phase){(bound.physical.as_str(),reservation.old.acl.as_str())}
+        else{return Ok(UnqualifiedRetain)}
+    }else if (1..=5).contains(&phase){
+        (reservation.old.full_id.as_str(),reservation.old.acl.as_str())
+    }else{return Ok(UnqualifiedRetain)};
+    let source=match StableSource::open(path){Ok(v)=>v,Err(_)=>return Ok(UnqualifiedRetain)};
+    let file=source.open_reader()?;
+    // No full payload read during scanning. Physical ownership is separate
+    // from logical content verification; the publisher performs full B3.
+    if security::full_file_identity_handle(&file)?!=want_id||security::acl_fingerprint_handle(&file)?!=want_acl{
+        return Ok(UnqualifiedRetain)
+    }
+    security::locked_path_matches(&file,path)?;source.verify_unchanged()?;
+    reservation.qualified_paths(owner)?;
+    Ok(OwnedActive)
+}
 impl NativeReplacementIntent{
     fn paths(&self,owner:&dyn Fn()->Result<()>)->Result<ReplacementPaths>{
         owner()?;
@@ -485,5 +544,32 @@ mod same_parent_replacement_tests{
         assert_eq!(security::full_file_identity_handle(&archived)?,old_id);
         assert!(!stage_path.exists());assert!(!w.root.join(format!(".cloudsync-localapply-quarantine-{op}.tmp")).exists());
         journal.projected(&op,&receipt,&"d".repeat(64))?;Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scan_provenance_tests{
+    use super::*;
+    #[test]
+    fn replacement_scan_generated_leaf_requires_durable_native_provenance()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().join("workspace");let state=temp.path().join("state");
+        fs::create_dir(&root)?;fs::create_dir(&state)?;let w=model::Workspace::open(&root,&state)?;
+        fs::write(w.root.join("file.bin"),b"old")?;
+        let scope="a".repeat(64);let op="b".repeat(64);let history="c".repeat(32);let owner=||w.verify();
+        let conn=crate::workspace_policy_state::open_owned_workspace_state(&w,true)?.context("fixture state missing")?;
+        let mut journal=ReplacementJournal::open(conn,&scope)?;
+        let old=w.inspect("file.bin",None,true)?;
+        let r=NativeReplacementReservation::capture(&w.root,&w.work,&scope,&op,"file.bin",&history,&old,
+            serde_json::json!({"fixture":1}),&owner)?;
+        let expected=w.root.join(StageLocation::TargetParent.leaf(&op));
+        fs::write(&expected,b"foreign name not owned")?;
+        assert_eq!(recognize_target_parent_candidate(&journal,&w,&expected,&owner)?,NativeCandidateProvenance::UnqualifiedRetain);
+        assert_eq!(fs::read(&expected)?,b"foreign name not owned");
+        fs::remove_file(&expected)?;r.reserve_name(&mut journal)?;
+        fs::write(&expected,b"unbound candidate must remain")?;
+        assert_eq!(recognize_target_parent_candidate(&journal,&w,&expected,&owner)?,NativeCandidateProvenance::UnqualifiedRetain);
+        assert_eq!(fs::read(&expected)?,b"unbound candidate must remain");
+        assert_eq!(recognize_target_parent_candidate(&journal,&w,&w.root.join("ordinary.txt"),&owner)?,NativeCandidateProvenance::NotTransactionName);
+        Ok(())
     }
 }
