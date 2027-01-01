@@ -447,8 +447,26 @@ impl HistoryJournal{
   ensure!(reactivation_source_binding(&source_plan)?==source_proof,"reactivation durable source plan digest differs");
   ensure!(&decode::<ReactivateHistoryPlan>(&raw,&b3)?==plan&&source==hex(source_proof),"reactivation plan or local stable source changed");Ok(phase)
  }
+ /// Actual CS-owned recent group only. Return its durable previously
+ /// published ordinary membership, not a path-derived identity or physical
+ /// authority. The adapter must independently qualify its exact stored
+ /// destination and parent before any member dispatch.
+ pub(crate) fn recent_ordinary_destination(&mut self,authority:&RecentHistoryAuthority,relative:&str,now_ms:u64,window_seconds:u32)->Result<Option<(RecentDeletedGroup,crate::remote_history_logical_identity::LogicalIdentity)>>{
+  let recent=match self.recent_delete_decision(Some(authority),relative,now_ms,window_seconds)?{
+   RecentDeleteDecision::NewLogical=>return Ok(None),
+   RecentDeleteDecision::Hold=>anyhow::bail!("recent ordinary destination unresolved"),
+   RecentDeleteDecision::Reactivate(v)=>v,
+  };
+  let(raw,b3):(Vec<u8>,String)=self.conn.query_row("SELECT raw,b3 FROM remote_history_recycle_group WHERE scope=?1 AND owner=?2 AND op=?3 AND phase=1",params![hex(self.scope),hex(self.owner),recent.group_op],|r|Ok((r.get(0)?,r.get(1)?)))?;
+  let group:HistoryDeleteGroup=decode(&raw,&b3)?;
+  ensure!(group.logical_id==recent.logical_id&&self.group_owned_trash(&recent.group_op)?.as_ref()==Some(authority.trash()),"recent ordinary group authority differs");
+  let prior=logical_group_version(&self.conn,self.scope,self.owner,&group,crate::remote_history_logical_identity::IdentityState::Recycled)?;
+  ensure!(prior.member.logical_relative==relative,"recent ordinary logical spelling differs; exact rename mapping required");
+  Ok(Some((recent,prior)))
+ }
  pub(crate) fn begin_reactivation(&mut self,authority:&RecentHistoryAuthority,cap:&QualifiedHistoryReactivation,group:&HistoryDeleteGroup,plan:&ReactivateHistoryPlan,now_ms:u64,window_seconds:u32,preflight:[u8;32],source_plan:&flow::ReplacementSourcePlan)->Result<()>{
-  logical_group_version(&self.conn,self.scope,self.owner,group,crate::remote_history_logical_identity::IdentityState::Recycled)?;
+  let prior=logical_group_version(&self.conn,self.scope,self.owner,group,crate::remote_history_logical_identity::IdentityState::Recycled)?;
+  ensure!(prior.member.logical_relative==plan.new_current_relative,"reactivation exact logical spelling differs; rename qualification required");
   cap.require_scope(self.scope)?;let source_proof=reactivation_source_binding(source_plan)?;
   ensure!(source_plan.logical_id==plan.logical_id&&source_plan.relative==plan.new_current_relative&&identity(&source_plan.native_source_identity)&&source_plan.logical_blake3!=[0;32]&&source_plan.source_proof!=[0;32],"reactivation exact source plan differs");
   self.require_recent_history_authority(authority)?;ensure!(self.group_owned_trash(&plan.group_op)?.as_ref()==Some(authority.trash()),"reactivation origin not CS owned");
@@ -523,6 +541,7 @@ impl HistoryJournal{
   ensure!(tx.execute("UPDATE remote_history_reactivation SET phase=2 WHERE scope=?1 AND op=?2 AND phase=1",params![scope,plan.group_op])?==1&&tx.execute("UPDATE remote_history_recycle_group SET phase=4 WHERE scope=?1 AND op=?2 AND phase=1",params![scope,plan.group_op])?==1,"reactivation terminal CAS refused");
   use crate::remote_history_logical_identity as ids;
   let prior=logical_group_version(&tx,self.scope,self.owner,group,ids::IdentityState::Recycled)?;
+  ensure!(matches!(&prior.member.stored,ids::StoredMember::Ordinary{stored_relative,..} if stored_relative==&publication.stored_relative)&&prior.member.logical_relative==current.relative,"reactivation actual publication destination differs from durable ordinary locator");
   ids::settle(&tx,&prior,ids::IdentityAction::Reactivate,Some(publication.membership()?),exact_publication_proof)?;
   tx.execute("DELETE FROM remote_history_recent_lookup WHERE scope=?1 AND op=?2",params![scope,plan.group_op])?;tx.commit()?;Ok(())
  }
