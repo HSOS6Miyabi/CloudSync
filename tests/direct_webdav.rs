@@ -17,7 +17,7 @@ fn direct_webdav_refuses_unsafe_deletion_and_preserves_baselines() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
-            axum::serve(listener, router.router())
+            axum::serve(cloudsync::listener::low_latency(listener), router.router())
                 .with_graceful_shutdown(async {
                     let _ = done.await;
                 })
@@ -284,7 +284,7 @@ fn direct_webdav_move_condition_412_lost_response_and_digest_mismatch_hold() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
-            axum::serve(listener, app)
+            axum::serve(cloudsync::listener::low_latency(listener), app)
                 .with_graceful_shutdown(async {
                     let _ = done.await;
                 })

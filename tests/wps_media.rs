@@ -143,7 +143,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
             }
         }))
         .with_state(counters.clone());
-    let wps_task = tokio::spawn(async move { axum::serve(wps_listener, wps_app).await.unwrap() });
+    let wps_task = tokio::spawn(async move { axum::serve(cloudsync::listener::low_latency(wps_listener), wps_app).await.unwrap() });
 
     // ---- mock local DocumentIndexer. It can succeed (PNG) or be unavailable.
     async fn start_local(mode: LocalMode) -> (String, Arc<AtomicUsize>) {
@@ -164,7 +164,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::spawn(async move { axum::serve(cloudsync::listener::low_latency(listener), app).await.unwrap() });
         (base, calls)
     }
 

@@ -1107,7 +1107,7 @@ fn real_disk_sqlite_e2e_local_http_remote_head_evidence_commit_and_readonly_reco
         });
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            axum::serve(listener, router)
+            axum::serve(cloudsync::listener::low_latency(listener), router)
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
                 })

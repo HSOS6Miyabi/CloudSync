@@ -138,7 +138,7 @@ async fn spawn_mock_s3(
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(cloudsync::listener::low_latency(listener), app).await;
     });
     Ok((addr, handle))
 }
@@ -164,7 +164,7 @@ fn cloudsync_server_remote_storage_usage_auth_and_cli() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(cloudsync::listener::low_latency(listener), app).await;
         });
         Ok::<_, anyhow::Error>((addr, handle))
     })?;

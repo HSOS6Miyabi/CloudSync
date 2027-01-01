@@ -181,7 +181,7 @@ fn native_client_and_server_internal_indexes_are_not_in_sync_namespace(){
     let thread=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         tx.send(format!("http://{}",listener.local_addr().unwrap())).unwrap();
-        axum::serve(listener,thread_server.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        axum::serve(cloudsync::listener::low_latency(listener),thread_server.router()).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     }));
     let url=rx.recv().unwrap();
     let mut c=Client::open(&client_root,&client_state,url,token.into(),false).unwrap();

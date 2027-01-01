@@ -45,7 +45,7 @@ impl Local {
         let addr = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app).with_graceful_shutdown(async { let _ = done.await; }).await
+            axum::serve(cloudsync::listener::low_latency(listener), app).with_graceful_shutdown(async { let _ = done.await; }).await
         });
         Self { addr, stop, task }
     }

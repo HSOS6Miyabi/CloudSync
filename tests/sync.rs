@@ -66,7 +66,7 @@ fn fixture_in(t:tempfile::TempDir,observe_commit_409:Option<std::sync::Arc<std::
         let router=if let Some(failed)=observe_commit_409{
             router.layer(axum::middleware::from_fn_with_state(failed,owned_commit_409_observer))
         }else{router};
-        axum::serve(l,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        axum::serve(cloudsync::listener::low_latency(l),router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     });});
     let url=rx.recv().unwrap();(t,s,url,stop)
 }
@@ -126,7 +126,7 @@ fn native_progress_fixture_with_fault(fault:Option<OwnedProgressFault>)->(Native
         let listener=tokio::net::TcpListener::from_std(listener).unwrap();
         let router=hosted.router();
         let router=if let Some(gate)=fault{router.layer(axum::middleware::from_fn_with_state(gate,refuse_owned_progress_commit))}else{router};
-        axum::serve(listener,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+        axum::serve(cloudsync::listener::low_latency(listener),router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
     }));
     (NativeProgressServer{scratch,stop:Some(stop),thread:Some(thread)},server,url)
 }
@@ -377,7 +377,7 @@ fn ordinary_native_committed_upload_receipt_checks_content(){
         let thread=std::thread::spawn(move||tokio::runtime::Runtime::new().unwrap().block_on(async{
             let listener=tokio::net::TcpListener::from_std(listener).unwrap();
             let router=hosted.server.router().layer(axum::middleware::from_fn_with_state(hosted,owned_upload_receipt_response));
-            axum::serve(listener,router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
+            axum::serve(cloudsync::listener::low_latency(listener),router).with_graceful_shutdown(async{let _=done.await;}).await.unwrap();
         }));
         let mut fixture=NativeProgressServer{scratch,stop:Some(stop),thread:Some(thread)};
         let mut local=client(fixture.scratch.path(),"client",&url);put(&local.w.root,"receipt.bin",&data);
@@ -1241,7 +1241,7 @@ fn ordinary_native_f1_watch_pause_mid_transfer_interrupts_and_reuses_staged_chun
                     resp
                 }
             }));
-            axum::serve(listener,router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+            axum::serve(cloudsync::listener::low_latency(listener),router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
         });
     });
     let url=url_rx.recv().unwrap();
@@ -1418,7 +1418,7 @@ fn ordinary_native_f1_cloud_files_upload_hydration_and_explorer_transfer_progres
                     next.run(req).await
                 }
             }));
-            axum::serve(listener,router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+            axum::serve(cloudsync::listener::low_latency(listener),router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
         });
     });
     let url=url_rx.recv().unwrap();
@@ -1574,7 +1574,7 @@ fn ordinary_native_f1_watch_409_error_then_recovery_clears_interrupted_and_conve
                     resp
                 }
             }));
-            axum::serve(listener,router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
+            axum::serve(cloudsync::listener::low_latency(listener),router).with_graceful_shutdown(async{let _=stop_rx.await;}).await.unwrap();
         });
     });
     let url=url_rx.recv().unwrap();

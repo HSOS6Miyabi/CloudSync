@@ -11,6 +11,18 @@ pub struct ListenOptions {
     pub pipe: Option<String>,
 }
 
+/// Send every response at once. Headers and body are separate writes, and
+/// without this the body of a small response waits about 40 ms for the client
+/// to acknowledge the headers.
+pub fn low_latency(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    axum::serve::ListenerExt::tap_io(listener, |stream| {
+        // Only a speed setting: the connection also works without it.
+        let _ = stream.set_nodelay(true);
+    })
+}
+
 pub fn validate_media_pipe_name(name: &str) -> Result<()> {
     ensure!(
         name.starts_with(MEDIA_PIPE_PREFIX),

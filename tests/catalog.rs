@@ -26,7 +26,7 @@ async fn server_reconstructs_copy_without_network_payload(){
     let m=manifest(&data[..]).unwrap();
     let mutation=Mutation{id:digest(b"copy test"),path:"copy".into(),epoch,basis:0,entry:m.entry()};
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}",listener.local_addr().unwrap());
-    let app=server.router();let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap();});
+    let app=server.router();let task=tokio::spawn(async move{axum::serve(cloudsync::listener::low_latency(listener),app).await.unwrap();});
     let h=reqwest::Client::new();
     let missing:Missing=h.post(format!("{url}/v1/upload")).bearer_auth(token).json(&Upload{mutation:mutation.clone(),manifest:m.clone()}).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(missing.missing.is_empty(),"identical data must be reconstructed from ordinary files");
