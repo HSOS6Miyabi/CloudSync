@@ -1472,6 +1472,20 @@
    Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
   }
 
+  /// Reopen a previously bound, private final-replacement candidate only.
+  /// There is no create/truncate fallback. WRITE_DAC is required solely for
+  /// the later exact final ACL transition; no original user file is opened.
+  pub(crate) fn reopen_private_replacement_stage_io(path:&Path,expected_id:&str,expected_acl:&str)->Result<cloudsync_transfer_io::file::Exclusive>{
+   use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ,FILE_GENERIC_WRITE,DELETE,WRITE_DAC,FILE_FLAG_OPEN_REPARSE_POINT,FILE_FLAG_OVERLAPPED};
+   ordinary(path,false)?;
+   let file=fs::OpenOptions::new().access_mode(FILE_GENERIC_READ|FILE_GENERIC_WRITE|DELETE|WRITE_DAC)
+       .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_OVERLAPPED).open(path)?;
+   ensure!(full_file_identity_handle(&file)?==expected_id&&acl_fingerprint_handle(&file)?==expected_acl,
+       "bound replacement stage identity or ACL differs");
+   locked_path_matches(&file,path)?;private_acl_handle(&file,true)?;
+   // SAFETY: original newly opened overlapped handle, no prior association.
+   Ok(unsafe{cloudsync_transfer_io::file::Exclusive::from_overlapped(file)}?)
+  }
   /// Restore ONLY the current held original DACL to the complete, privately
   /// decoded same-generation candidate before no-replace publication. No
   /// SDDL from a journal or a caller is applied. The old source's actual

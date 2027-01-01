@@ -935,7 +935,7 @@ pub fn verify_manifest(p:&Path,m:&Manifest)->Result<()>{
     // valid() proves contiguous offsets; this freshly opened handle is at 0.
     verify_valid_manifest_stream(cloudsync_transfer_io::file::input(&file)?,m)
 }
-fn verify_valid_manifest_stream(mut file:impl Read,m:&Manifest)->Result<()>{
+pub(crate) fn verify_valid_manifest_stream(mut file:impl Read,m:&Manifest)->Result<()>{
     let mut h=blake3::Hasher::new();let mut data=Vec::new();
     for c in &m.chunks{
         data.resize(c.len as usize,0);file.read_exact(&mut data)?;

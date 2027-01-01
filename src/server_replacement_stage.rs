@@ -1,0 +1,175 @@
+//! Native Server adapter over the common single-stage replacement contract.
+//! This module does not publish an Index receipt or expose stage names to the
+//! protocol. The server route must supply the exact admitted mutation/basis
+//! and durable upload descriptor, then settle the shared journal before index
+//! projection. No user object is locked across HTTP requests.
+use anyhow::{ensure,Context,Result};
+use serde::{Serialize,Deserialize};
+use std::{io::{Read,Write},path::PathBuf};
+use crate::{model::{self,Workspace,Entry,Chunk,Manifest},native_replacement::{NativeReplacementReservation,NativeBoundCandidate,NativeReplacementIntent,NativeReplacementReceipt},native_replacement_journal::{ReplacementJournal,Phase}};
+use super::{Upload,server_upload_state::StageOwner};
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadDescriptor {
+    upload_b3:String, epoch:String, basis:u64, manifest_b3:String, bytes:u64,
+}
+impl UploadDescriptor {
+    fn qualified(u:&Upload,descriptor:&str)->Result<Self>{
+        ensure!(model::valid_hash(&u.mutation.id)&&model::valid_path(&u.mutation.path)&&u.manifest.valid()
+            &&u.manifest.entry().same(&u.mutation.entry)&&model::digest(&serde_json::to_vec(u)?)==descriptor,
+            "unqualified Server replacement descriptor");
+        Ok(Self{upload_b3:descriptor.into(),epoch:u.mutation.epoch.clone(),basis:u.mutation.basis,
+            manifest_b3:u.manifest.hash.clone(),bytes:u.manifest.size})
+    }
+}
+fn owner(w:&Workspace)->Result<()>{
+    w.require_exclusive_owner()?;w.verify()
+}
+fn scope(w:&Workspace)->Result<String>{
+    owner(w)?;
+    let physical=model::ordinary_directory_full_identity(&w.root)?;
+    let state=model::ordinary_directory_full_identity(&w.state)?;
+    let value=model::digest(&serde_json::to_vec(&("native-server-replacement-v1",physical,state))?);
+    owner(w)?;Ok(value)
+}
+fn journal(w:&Workspace,create:bool)->Result<ReplacementJournal>{
+    let scope=scope(w)?;
+    let conn=crate::workspace_policy_state::open_owned_workspace_state(w,create)?
+        .context("owned Server replacement journal unavailable")?;
+    if !create{
+        let version:Option<i64>=rusqlite::OptionalExtension::optional(conn.query_row(
+            "SELECT version FROM schema_versions WHERE module='native_replacement'",[],|r|r.get(0)))?;
+        ensure!(version.is_some(),"Server replacement authority absent; retain");
+    }
+    let j=ReplacementJournal::open(conn,&scope)?;owner(w)?;Ok(j)
+}
+pub(super) struct BoundStage{
+    journal:ReplacementJournal,
+    reservation:NativeReplacementReservation<serde_json::Value>,
+    bound:NativeBoundCandidate,
+    file:cloudsync_transfer_io::file::Exclusive,
+    path:PathBuf,
+    descriptor:UploadDescriptor,
+}
+impl BoundStage{
+    /// Caller already owns the upload-id lock and exact durable descriptor.
+    /// Only an explicitly admitted fresh upload may allocate a new name.
+    /// Resume always uses the durable exact candidate, never a pathname.
+    pub(super) fn open(w:&Workspace,u:&Upload,descriptor:&str,old:&Entry,fresh:bool)->Result<Self>{
+        let expected=UploadDescriptor::qualified(u,descriptor)?;
+        // Use the common canonical JSON basis representation recognized by
+        // the exact owned-stage provenance scanner.
+        let canonical=serde_json::to_value(&expected)?;
+        let scope=scope(w)?;let mut journal=journal(w,fresh)?;
+        let op=&u.mutation.id;let target=&u.mutation.path;
+        let authority=||owner(w);
+        let (reservation,file,bound,path)=if journal.operation_present(op,target)?{
+            ensure!(!fresh,"fresh Server upload cannot reuse existing replacement intent");
+            let (reservation,_,phase)=journal.inspect_candidate::<NativeReplacementReservation<serde_json::Value>,NativeBoundCandidate>(op,target)?;
+            ensure!(phase==-1,"Server replacement not in resumable candidate phase");
+            reservation.require_remote(&canonical)?;
+            let (file,bound,path)=reservation.open_bound_candidate(&journal,&authority)?;
+            (reservation,file,bound,path)
+        }else{
+            ensure!(fresh&&old.kind=="file"&&!old.same(&u.mutation.entry)&&old.revision==u.mutation.basis,
+                "new Server replacement requires exact admitted previous generation");
+            let reservation=NativeReplacementReservation::capture(&w.root,&w.work,&scope,op,target,&model::new_id(),
+                old,canonical,&authority)?;
+            reservation.reserve_name(&mut journal)?;
+            let (file,bound,path)=reservation.create_candidate(&mut journal,&authority)?;
+            (reservation,file,bound,path)
+        };
+        let result=Self{journal,reservation,bound,file,path,descriptor:expected};
+        result.verify(w)?;Ok(result)
+    }
+    pub(super) fn verify(&self,w:&Workspace)->Result<()>{
+        self.reservation.verify_private_candidate(&self.bound,&self.path,&self.file,&||owner(w))
+    }
+    pub(super) fn owner(&self)->Result<StageOwner>{StageOwner::from_handle(&self.file)}
+    pub(super) fn size(&self)->Result<u64>{Ok(self.file.metadata()?.len())}
+    pub(super) fn resize(&self,w:&Workspace,len:u64)->Result<()>{
+        self.verify(w)?;ensure!(len==self.descriptor.bytes,"replacement stage extent differs");
+        self.file.set_len(len)?;self.verify(w)
+    }
+    pub(super) fn chunk(&self,c:&Chunk)->Result<Vec<u8>>{
+        ensure!(c.len as usize<=model::MAX_CHUNK&&c.offset.checked_add(c.len as u64).is_some_and(|end|end<=self.descriptor.bytes),
+            "replacement chunk outside bound extent");
+        let mut data=vec![0;c.len as usize];
+        self.file.reader_at(c.offset).read_exact(&mut data)?;
+        ensure!(model::digest(&data)==c.hash,"chunk changed");Ok(data)
+    }
+    pub(super) fn write_chunk(&self,w:&Workspace,c:&Chunk,data:&[u8])->Result<()>{
+        self.verify(w)?;
+        ensure!(c.len as usize<=model::MAX_CHUNK&&c.offset.checked_add(c.len as u64).is_some_and(|end|end<=self.descriptor.bytes)
+            &&data.len()==c.len as usize&&model::digest(data)==c.hash,"invalid replacement chunk");
+        self.file.writer_at(c.offset).write_all(data)?;self.verify(w)
+    }
+    pub(super) fn sync(&self,w:&Workspace)->Result<()>{
+        self.verify(w)?;self.file.sync_all()?;self.verify(w)
+    }
+    pub(super) fn history_leaf(&self)->&str{self.reservation.history_leaf()}
+    /// Caller verifies current Index predecessor immediately before this
+    /// seal. Shared proof validates all chunks and whole B3 in one read,
+    /// rechecks old physical identity/ACL, then freezes exact final ACL.
+    pub(super) fn seal(mut self,w:&Workspace,manifest:&Manifest)->Result<NativeReplacementIntent>{
+        ensure!(manifest.hash==self.descriptor.manifest_b3&&manifest.size==self.descriptor.bytes,
+            "replacement manifest descriptor changed");
+        self.sync(w)?;
+        let intent=self.reservation.seal_candidate_manifest(&mut self.journal,&self.bound,&self.file,manifest,&||owner(w))?;
+        drop(self.file);Ok(intent)
+    }
+}
+/// Reopen actual durable prepared/advanced intent; no filesystem mutation
+/// before caller also qualifies its typed Index pending predecessor.
+pub(super) fn settle(w:&Workspace,op:&str,target:&str,intent:&NativeReplacementIntent)->Result<(NativeReplacementReceipt,Entry)>{
+    let mut journal=journal(w,false)?;
+    let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
+    ensure!(&record.intent==intent,"Server replacement durable intent differs");
+    let receipt=intent.recover(&mut journal,&||owner(w),&mut |_|Ok(()))?;
+    let entry=intent.verify_visible_entry(&receipt,w,&||owner(w))?;
+    Ok((receipt,entry))
+}
+/// Only called after the actual Index receipt/history projection committed.
+pub(super) fn projected(w:&Workspace,op:&str,target:&str,receipt:&NativeReplacementReceipt,projection:&str)->Result<()>{
+    let mut journal=journal(w,false)?;
+    let record=journal.load::<NativeReplacementIntent,NativeReplacementReceipt>(op,target)?;
+    ensure!(record.receipt.as_ref()==Some(receipt),"Server replacement receipt differs");
+    if record.phase==Phase::Projected{
+        ensure!(record.projection.as_deref()==Some(projection),"Server replacement projection differs");
+        return Ok(());
+    }
+    journal.projected(op,receipt,projection)
+}
+
+#[cfg(test)]
+#[test]
+fn server_replacement_adapter_resumes_actual_same_stage_and_retires_old_inode()->Result<()>{
+    let t=tempfile::tempdir()?;let root=t.path().join("root");let state=t.path().join("state");
+    std::fs::create_dir(&root)?;
+    let w=Workspace::open(&root,&state)?;
+    let active=w.root.join("item");std::fs::write(&active,b"old native bytes")?;
+    let mut old=w.inspect("item",None,true)?;old.revision=7;
+    let old_id=crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(&active)?)?;
+    let bytes=b"first second";
+    let chunks=vec![Chunk{offset:0,len:5,hash:model::digest(&bytes[..5])},Chunk{offset:5,len:7,hash:model::digest(&bytes[5..])}];
+    let manifest=Manifest{size:bytes.len() as u64,hash:model::digest(bytes),chunks};
+    let upload=Upload{mutation:crate::index::Mutation{id:"a".repeat(64),path:"item".into(),epoch:"synthetic".into(),basis:7,entry:manifest.entry()},manifest};
+    let descriptor=model::digest(&serde_json::to_vec(&upload)?);
+    let stage=BoundStage::open(&w,&upload,&descriptor,&old,true)?;
+    stage.resize(&w,bytes.len() as u64)?;
+    stage.write_chunk(&w,&upload.manifest.chunks[0],&bytes[..5])?;
+    let first=stage.owner()?;let history=stage.history_leaf().to_owned();stage.sync(&w)?;drop(stage);
+    let stage=BoundStage::open(&w,&upload,&descriptor,&old,false)?;
+    assert_eq!(stage.owner()?,first);
+    assert_eq!(stage.chunk(&upload.manifest.chunks[0])?,&bytes[..5]);
+    stage.write_chunk(&w,&upload.manifest.chunks[1],&bytes[5..])?;
+    let intent=stage.seal(&w,&upload.manifest)?;
+    let(receipt,entry)=settle(&w,&upload.mutation.id,&upload.mutation.path,&intent)?;
+    assert_eq!(entry.hash,upload.manifest.hash);
+    assert_eq!(crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(&active)?)?,first.physical);
+    assert_eq!(crate::managed_local_security::full_file_identity_handle(&std::fs::File::open(w.work.join(history))?)?,old_id);
+    assert_eq!(std::fs::read(active)?,bytes);
+    projected(&w,&upload.mutation.id,&upload.mutation.path,&receipt,&"c".repeat(64))?;
+    Ok(())
+}

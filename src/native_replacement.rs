@@ -190,6 +190,25 @@ impl<R:Serialize> NativeReplacementReservation<R>{
         journal.bind_candidate(&self.op,&self.target,self,&candidate)?;
         Ok((file,candidate,paths.stage))
     }
+    /// Reopen the exact durable CandidateBound object between independent
+    /// requests (e.g. Server chunk upload). No ownership from path spelling,
+    /// no replay after sealing or unknown physical creation.
+    pub(crate) fn open_bound_candidate(&self,journal:&ReplacementJournal,owner:&dyn Fn()->Result<()>)
+        ->Result<(cloudsync_transfer_io::file::Exclusive,NativeBoundCandidate,PathBuf)>
+        where R:DeserializeOwned+PartialEq{
+        let(saved,bound,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
+        ensure!(&saved==self&&phase==-1,"replacement candidate is not durably bound and writable");
+        let bound=bound.context("bound replacement candidate missing")?;
+        let paths=self.qualified_paths(owner)?;
+        let file=security::reopen_private_replacement_stage_io(&paths.stage,&bound.physical,&bound.private_acl)?;
+        self.verify_private_candidate(&bound,&paths.stage,&file,owner)?;
+        Ok((file,bound,paths.stage))
+    }
+    pub(crate) fn require_remote(&self,remote:&R)->Result<()> where R:PartialEq{
+        ensure!(&self.remote==remote,"replacement remote descriptor changed");
+        Ok(())
+    }
+    pub(crate) fn history_leaf(&self)->&str{&self.history_leaf}
     /// The actual old native object was captured with full B3, and the
     /// already-durable bound operation must archive that SAME inode. This
     /// can avoid a redundant payload copy of an independently confirmed
@@ -237,12 +256,32 @@ impl<R:Serialize> NativeReplacementReservation<R>{
     pub(crate) fn seal_candidate(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
         candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,owner:&dyn Fn()->Result<()>)
         ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
+        self.seal_candidate_content(journal,bound,candidate,digest,len,None,owner)
+    }
+    /// Multi-request upload already carries a canonical chunk manifest.
+    /// One held-stage pass proves *both* each chunk and the whole BLAKE3.
+    pub(crate) fn seal_candidate_manifest(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+        candidate:&cloudsync_transfer_io::file::Exclusive,manifest:&model::Manifest,owner:&dyn Fn()->Result<()>)
+        ->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
+        ensure!(manifest.valid(),"invalid replacement manifest");
+        self.seal_candidate_content(journal,bound,candidate,&manifest.hash,manifest.size,Some(manifest),owner)
+    }
+    fn seal_candidate_content(&self,journal:&mut ReplacementJournal,bound:&NativeBoundCandidate,
+        candidate:&cloudsync_transfer_io::file::Exclusive,digest:&str,len:u64,manifest:Option<&model::Manifest>,
+        owner:&dyn Fn()->Result<()>)->Result<NativeReplacementIntent> where R:DeserializeOwned+PartialEq{
         let (saved,actual,phase)=journal.inspect_candidate::<Self,NativeBoundCandidate>(&self.op,&self.target)?;
         ensure!(&saved==self&&actual.as_ref()==Some(bound)&&phase==-1&&hex(digest,64),"replacement binding or sealed digest unqualified");
         let paths=self.qualified_paths(owner)?;
         self.verify_private_candidate(bound,&paths.stage,candidate,owner)?;
-        let measured=crate::ordinary_file::copy_checked(&mut candidate.reader(),&mut std::io::sink(),len)?;
-        ensure!(measured.size==len&&measured.digest==digest&&candidate.metadata()?.len()==len,"replacement physical candidate bytes differ");
+        ensure!(candidate.metadata()?.len()==len,"replacement candidate extent differs");
+        if let Some(manifest)=manifest{
+            ensure!(manifest.size==len&&manifest.hash==digest,"replacement manifest proof differs");
+            model::verify_valid_manifest_stream(candidate.reader(),manifest)?;
+        }else{
+            let measured=crate::ordinary_file::copy_checked(&mut candidate.reader(),&mut std::io::sink(),len)?;
+            ensure!(measured.size==len&&measured.digest==digest,"replacement physical candidate bytes differ");
+        }
+        ensure!(candidate.metadata()?.len()==len,"replacement physical candidate extent changed");
         // No prolonged lock during remote fetch. Reacquire a short true
         // original fence now and verify exact old content before ACL copy.
         let old=security::open_move_io(&paths.target,false)?;

@@ -164,6 +164,16 @@ impl ReplacementJournal{
             params![self.scope,op,target,proof,ph,n,nh,c,ch])?==1,"unpublished candidate release CAS refused");
         tx.commit()?;Ok(())
     }
+    /// Only a successful exact DB absence may start a fresh reservation.
+    /// An existing operation with different target is evidence, never absent.
+    pub(crate) fn operation_present(&self,op:&str,target:&str)->Result<bool>{
+        ensure!(identity(op)&&!target.is_empty()&&!target.contains('\0'),"replacement operation lookup invalid");
+        let old:Option<String>=self.conn.query_row(
+            "SELECT target FROM native_replacement_intent WHERE scope=?1 AND op=?2",
+            params![self.scope,op],|r|r.get(0)).optional()?;
+        ensure!(old.as_deref().is_none_or(|p|p==target),"replacement operation target changed");
+        Ok(old.is_some())
+    }
     /// Read only, for actual native recovery decisions. Neither a name-only
     /// reservation nor a bound unsealed candidate authorizes publication,
     /// path cleanup, recreation, or release of the target reservation.
