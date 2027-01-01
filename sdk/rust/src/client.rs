@@ -4678,6 +4678,18 @@ impl WpsClient {
             })
         })
     }
+    /// Saved-seed exact raw digest-only receipt. The caller retains its
+    /// existing strict selected account/group/file/version observations
+    /// before and after; this adds no authority and writes no payload.
+    pub fn observe_seed_only_exact(&self,group_id:i64,file_id:i64,expected_size:u64,
+        progress:Option<&TransferProgress>)->Result<OwnedDownloadReceipt>{
+        ensure!(self.seed_only_ephemeral&&!self.transform_active()&&expected_size<=SEED_ONLY_MAX_TRANSFER_BYTES,
+            "saved-seed exact digest readback size or policy unavailable");
+        self.download_complete_with_consumer(group_id,file_id,Some(expected_size),None,|response,_,display_total|{
+            consume_decoded_download(response,std::io::sink(),Some(expected_size),display_total,progress,Some(expected_size),
+                |reader,writer|Ok((std::io::copy(reader,writer)?,"plain")))
+        })
+    }
     /// Exact bounded complete ordinary download for the qualified test only.
     pub fn download_seed_only_exact(&self,group_id:i64,file_id:i64,work:&Path,expected_size:u64,progress:Option<&TransferProgress>)->Result<Download>{
         ensure!(self.seed_only_ephemeral&&!self.transform_active()&&expected_size<=SEED_ONLY_MAX_TRANSFER_BYTES,
