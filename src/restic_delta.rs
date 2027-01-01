@@ -243,13 +243,13 @@ mod tests {
         assert_eq!(after.read_range(&second.id,"workspace/z-healthy",0,12)?,b"new z source");
         Ok(())
     }
+    #[ignore="needs the program restic"]
     #[test]
     fn incremental_archive_preserves_version_one_repository_format(){
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");
         fs::create_dir(&root).unwrap();fs::write(root.join("a"),b"before").unwrap();
         let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="version-one-test";
-        if std::process::Command::new("restic").arg("version").output().is_err(){return}
         let initialized=std::process::Command::new("restic").args(["-r",config.options["root"].as_str(),"init","--repository-version","1"]).env("RESTIC_PASSWORD",password).output().unwrap();
         assert!(initialized.status.success(),"{}",String::from_utf8_lossy(&initialized.stderr));
         let first=backup(&root,&state,&config,password,"version-one").unwrap().unwrap();

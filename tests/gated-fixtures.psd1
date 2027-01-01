@@ -405,6 +405,12 @@
             Filter = 'journal::tests::ntfs_replay_when_volume_access_is_available'
         }
         @{
+            Name = 'usn-journal-library'
+            Platform = 'windows'
+            Select = @('--lib')
+            Filter = 'optional_usn_detects_active_mapped_write_without_full_reread'
+        }
+        @{
             Name = 'wps-detach'
             Platform = 'windows'
             Select = @('--test', 'wps_cloud_files')

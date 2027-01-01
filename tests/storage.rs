@@ -6,7 +6,10 @@ const TOKEN:&str="storage-test-token-123456";
 async fn request(app:&Router,method:Method,uri:&str,data:Vec<u8>)->(StatusCode,Vec<u8>){
     let r=app.clone().oneshot(Request::builder().method(method).uri(uri).header("authorization",format!("Bearer {TOKEN}"))
         .header("content-type","application/json").body(Body::from(data)).unwrap()).await.unwrap();
-    (r.status(),to_bytes(r.into_body(),64*1024*1024).await.unwrap().to_vec())
+    let answer=(r.status(),to_bytes(r.into_body(),64*1024*1024).await.unwrap().to_vec());
+    // A failed test then shows why the server refused.
+    if !answer.0.is_success(){eprintln!("{uri}: {} {}",answer.0,String::from_utf8_lossy(&answer.1));}
+    answer
 }
 async fn upload(app:&Router,m:Mutation,bytes:&[u8])->StatusCode{
     let manifest=manifest(bytes).unwrap();

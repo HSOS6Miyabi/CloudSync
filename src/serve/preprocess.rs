@@ -3487,14 +3487,12 @@ mod tests {
         let created = std::os::windows::fs::symlink_file(&outside, &link);
         #[cfg(unix)]
         let created = std::os::unix::fs::symlink(&outside, &link);
-        if created.as_ref().err().and_then(|e| e.raw_os_error()) != Some(1314) {
-            created?;
-            let name = "Links/physical.strma";
-            let expected = format!("{}\n", outside.display());
-            assert!(pp.list_logical(&store, "Links")?.iter().any(|(p, _)| p == name));
-            assert_eq!(pp.stat_logical(&store, name)?.unwrap().size, expected.len() as u64);
-            assert_eq!(pp.read_logical_range(&store, name, 0, expected.len() as u64)?.as_ref(), expected.as_bytes());
-        }
+        created.context("creating a symbolic link needs Windows developer mode or an administrator")?;
+        let name = "Links/physical.strma";
+        let expected = format!("{}\n", outside.display());
+        assert!(pp.list_logical(&store, "Links")?.iter().any(|(p, _)| p == name));
+        assert_eq!(pp.stat_logical(&store, name)?.unwrap().size, expected.len() as u64);
+        assert_eq!(pp.read_logical_range(&store, name, 0, expected.len() as u64)?.as_ref(), expected.as_bytes());
         // Directory .strm resolves cleanly
         let list = pp.list_logical(&store, "Links/abs_root.strm")?;
         assert_eq!(list.len(), 1);

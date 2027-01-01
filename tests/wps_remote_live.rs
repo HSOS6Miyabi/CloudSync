@@ -70,10 +70,8 @@ fn live_wps_delete_named_folder() {
     let client = WpsClient::from_config(&config, None).expect("build live WPS client");
     let group: i64 = std::env::var("WPS365_LIVE_DELETE_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(2_438_391_622);
     let children = client.list_children(group, 0).expect("list team root");
-    let Some(folder) = children.into_iter().find(|f| f.fname == name) else {
-        eprintln!("live WPS delete target {name:?} not present in group {group}");
-        return;
-    };
+    let folder = children.into_iter().find(|f| f.fname == name)
+        .unwrap_or_else(|| panic!("live WPS delete target {name:?} not present in group {group}"));
     let inside = client.list_children(group, folder.id).expect("list delete target");
     eprintln!("live WPS delete probe: name={} id={} inside={} is_folder={}", folder.fname, folder.id, inside.len(), folder.is_folder());
     match client.delete_node(group, folder.id) {

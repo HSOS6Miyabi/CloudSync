@@ -800,10 +800,7 @@ mod tests {
         fs::write(&target, b"external target")?;
         let link = root.join("video");
         #[cfg(windows)]
-        if let Err(err) = std::os::windows::fs::symlink_file(&target, &link) {
-            if err.raw_os_error() == Some(1314) { return Ok(()); }
-            return Err(err.into());
-        }
+        std::os::windows::fs::symlink_file(&target, &link).context("creating a symbolic link needs Windows developer mode or an administrator")?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link)?;
         let name = "video.strma";
