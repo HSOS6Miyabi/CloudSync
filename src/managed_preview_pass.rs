@@ -830,4 +830,49 @@ mod tests {
         assert_eq!(Fixture::shade(&f.session, path)?, 40);
         Ok(())
     }
+
+    /// A reader that loaded the head just before another device replaced it
+    /// continues on the new one; a removed pack is never reported as damage.
+    #[test]
+    fn readers_follow_a_head_that_moves_while_they_read() -> Result<()> {
+        let f = Fixture::new()?;
+        let path = "Projects/A/photo.png";
+        f.put(path, 40)?;
+        f.pass()?;
+        let repo = LocalManagedRepository::open(
+            &f.repo,
+            f.public.binding.clone(),
+            &f.public.repo_id,
+            &f.session.authority,
+        )?;
+        let binding = crate::repository_key_codec::pack_binding(&f.public.binding)?;
+        let codec = &f.session.keys.manifest;
+        let old = f.head()?;
+        let (id, pack) = old.entries.values().map(|e| (e.identity.logical_id.clone(), e.pack_id.clone())).next().context("entry")?;
+        let calls = std::cell::Cell::new(0);
+        let read = |generation: u64| -> Result<Vec<u8>> {
+            let manifest = immutable_pack::load_manifest(&repo, &binding, generation, codec)?;
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                // The other device publishes and removes the replaced pack.
+                f.put(path, 90)?;
+                f.pass()?;
+                fs::remove_file(f.repo.join("packs").join(&pack))?;
+            }
+            immutable_pack::read_loaded_preview(&repo, &manifest, &id, codec)
+        };
+        let bytes = repo.at_latest_pack(read)?;
+        assert_eq!(calls.get(), 2);
+        assert_eq!(image::load_from_memory(&bytes)?.to_rgb8().get_pixel(0, 0).0[0], 90);
+
+        let current = f.head()?.entries.values().next().context("entry")?.pack_id.clone();
+        fs::remove_file(f.repo.join("packs").join(current))?;
+        let error = repo.at_latest_pack(read).err().context("removed pack was read")?;
+        assert_eq!(calls.get(), 3);
+        assert_eq!(error.to_string(), "preview absent");
+        // The next pass renders it again.
+        assert_eq!(f.pass()?, (1, 0, 0));
+        assert_eq!(Fixture::shade(&f.session, path)?, 90);
+        Ok(())
+    }
 }
