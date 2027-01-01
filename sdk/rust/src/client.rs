@@ -75,8 +75,9 @@ impl HistoryDownloadBudget {
 /// No default grant, arbitrary path, or internally chosen spill directory.
 pub trait HistoryPrivateStage {
     fn checkpoint(&self,output:&Path,remaining_peak:u64)->Result<()>;
-    /// Return a tighter cap for simultaneous decoded and intermediate bytes
-    /// after allocating the stored file. Fixed-budget owners keep their checks.
+    /// Return a tighter capacity for the actual final logical stage. The
+    /// decoder no longer stores the wire/intermediate payload on disk; fixed
+    /// budget owners continue their existing parent/space checks.
     fn decode_capacity(&self,output:&Path,limit:u64)->Result<u64>{
         self.checkpoint(output,limit)?;
         Ok(limit)
@@ -154,6 +155,37 @@ fn publish_history_copy_from_declared_stream_engine<S:HistoryPrivateStage>(
         Err(e)=>return Err(e.into()),
         Ok(_)=>bail!("history output path already exists"),
     }
+    if let Some(transform)=transform{
+        // Retain caller's conservative aggregate stored+logical cap; the
+        // stored length is an accounting bound, not an allocated file.
+        let remain=budget.max_peak_bytes.checked_sub(length).context("historical-copy aggregate budget exhausted")?;
+        let decode_limit=budget.max_logical_bytes.min(remain);
+        let capacity=stage.decode_capacity(output,decode_limit)?.min(decode_limit);
+        stage.checkpoint(output,capacity)?;
+        let mut decoded=OwnedHistoryStage::create(stage)?;
+        let mut stored=CompleteDownloadReader::new(source,Some(length),None,None);
+        let mut decode_budget=budget.transform_budget();
+        decode_budget.max_peak_bytes=length+capacity;
+        let (count,logical_hash,logical_sha1)={
+            let mut writer=CompleteDownloadWriter::new(payload::Writer::new(decoded.file_mut()?.as_file(),0)?);
+            // Strict selected history codec, not adaptive inference. The
+            // shared authenticated-frame decoder consumes exact outer EOF,
+            // including trailing/short body rejection. No spill is supplied.
+            let count=transform.decode_reader_bounded(&mut stored,length,&mut writer,None,decode_budget)?;
+            writer.flush()?;
+            ensure!(writer.total==count,"bounded historical decoded extent differs");
+            (count,writer.blake.finalize().to_hex().to_string(),hex(&writer.sha1.finalize()))
+        };
+        ensure!(stored.eof&&!stored.failed&&stored.total==length,"WPS historical stored extent or EOF differs");
+        ensure!(hex(&stored.sha1.finalize())==digest,"WPS historical revision SHA-1 mismatch");
+        let f=decoded.file_mut()?.as_file_mut();f.sync_all()?;
+        let actual=hash_file_blake3(f)?;
+        ensure!(actual==(count,logical_hash,logical_sha1),"historical logical stage physical readback differs");
+        // SHA1 above authenticates stored bytes against provider history
+        // metadata. The logical readback verifies local writes only, not an
+        // unavailable independent remote logical digest.
+        decoded.verify()?;stage.checkpoint(output,0)?;decoded.publish(output)?;
+    }else{
         stage.checkpoint(output,length)?;
         let mut stored=OwnedHistoryStage::create(stage)?;
         {
@@ -162,32 +194,8 @@ fn publish_history_copy_from_declared_stream_engine<S:HistoryPrivateStage>(
             f.sync_all()?;
             copy_history_stored(payload::Reader::new(f,0)?,std::io::sink(),length,digest,budget)?;
         }
-        stored.verify()?;
-        if let Some(transform)=transform{
-            let remain=budget.max_peak_bytes.checked_sub(length).context("historical-copy aggregate budget exhausted")?;
-            let decode_peak=budget.max_logical_bytes.saturating_add(budget.max_intermediate_bytes).min(remain);
-            let mut spill=OwnedHistoryStage::create(stage)?;
-            let mut decoded=OwnedHistoryStage::create(stage)?;
-            // The stored file may occupy more than its logical length on disk.
-            // Never require that the initial free-space ceiling still be free.
-            let capacity=stage.decode_capacity(output,decode_peak)?.min(decode_peak);
-            let mut decode_budget=budget.transform_budget();
-            decode_budget.max_peak_bytes=length+capacity; // capacity <= max_peak_bytes - length
-            let count=transform.decode_reader_bounded(
-                payload::input(stored.file_mut()?.as_file())?,length,payload::Writer::new(decoded.file_mut()?.as_file(),0)?,
-                Some(spill.file_mut()?.as_file_mut()),decode_budget)?;
-            let f=decoded.file_mut()?.as_file_mut();f.sync_all()?;
-            ensure!(f.metadata()?.len()==count,"bounded historical decoded stage length changed");
-            stored.verify()?;spill.verify()?;decoded.verify()?;
-            // WPS history metadata describes stored, not plaintext bytes.
-            // Decoder authentication/checksum and exact byte caps are checked;
-            // do not claim an unavailable independent logical digest.
-            stage.checkpoint(output,0)?;
-            decoded.publish(output)?;
-        }else{
-            stage.checkpoint(output,0)?;
-            stored.publish(output)?;
-        }
+        stored.verify()?;stage.checkpoint(output,0)?;stored.publish(output)?;
+    }
     Ok(())
 }
 
@@ -5429,7 +5437,9 @@ impl WpsClient {
         let length=if transform.is_some(){budget.stored_len(entry.fsize,&entry.fsha)?}
             else{budget.clear_len(entry.fsize,&entry.fsha)?};
         if transform.is_some(){ensure!((10..=27).contains(&budget.max_zstd_window_log),"invalid bounded zstd window");}
-        stage.checkpoint(output,length)?;
+        // A transformed history response is streamed into one logical final
+        // stage; the wire length is not reserved as an additional disk file.
+        stage.checkpoint(output,if transform.is_some(){0}else{length})?;
         let response=self.history_download_response(group_id,file_id,history_id)?;
         let declared_cl=Self::parse_single_content_length(response.headers(),"WPS historical revision download")?;
         ensure!(declared_cl.is_none_or(|n|n==length),"WPS historical revision response length mismatch");
@@ -9616,5 +9626,90 @@ mod complete_download_no_spool_tests {
             decode_complete_download(r,Some(4),w,None,None,Some(&tx),None)
         });
         assert!(matches!(result,Err(CompleteDownloadAttemptError::Terminal(_))));assert_eq!(dir.path().read_dir()?.count(),0);Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transformed_history_single_stage_tests{
+    use super::*;
+    use std::cell::Cell;
+    /// Synthetic local owner for SDK dataflow tests. Actual product owner ACL,
+    /// held file ID, directory identity and no-clobber are a separate host test.
+    struct Owner{root:PathBuf,output:PathBuf,created:Cell<usize>,published:Cell<usize>,race:bool}
+    impl Owner{
+        fn new(root:&Path,name:&str,race:bool)->Result<Self>{
+            let private=root.join(format!("{name}-private"));fs::create_dir(&private)?;
+            Ok(Self{root:private,output:root.join(name),created:Cell::new(0),published:Cell::new(0),race})
+        }
+    }
+    impl HistoryPrivateStage for Owner{
+        fn checkpoint(&self,output:&Path,_remaining:u64)->Result<()>{ensure!(output==self.output,"fixture output differs");Ok(())}
+        fn create(&self)->Result<tempfile::NamedTempFile>{
+            self.created.set(self.created.get()+1);
+            ensure!(self.created.get()==1,"a history operation created an additional payload stage");
+            Ok(tempfile::NamedTempFile::new_in(&self.root)?)
+        }
+        fn verify(&self,file:&tempfile::NamedTempFile)->Result<()>{
+            ensure!(file.path().parent()==Some(self.root.as_path())&&file.as_file().metadata()?.is_file(),"fixture stage outside local private directory");Ok(())
+        }
+        fn discard(&self,file:&tempfile::NamedTempFile)->Result<()>{self.verify(file)?;fs::remove_file(file.path())?;Ok(())}
+        fn publish(&self,file:tempfile::NamedTempFile,output:&Path)->Result<()>{
+            self.verify(&file)?;self.checkpoint(output,0)?;
+            if self.race{let mut f=fs::OpenOptions::new().create_new(true).write(true).open(output)?;f.write_all(b"concurrent sentinel")?;f.sync_all()?;}
+            match file.persist_noclobber(output){
+                Ok(f)=>{drop(f);self.published.set(self.published.get()+1);Ok(())}
+                Err(e)=>{self.discard(&e.file)?;Err(e.error.into())}
+            }
+        }
+    }
+    #[test]
+    fn actual_512mib_transformed_history_one_final_stage()->Result<()>{
+        let dir=tempfile::tempdir()?;let source=dir.path().join("source.bin");
+        let n=512*1024*1024u64;let mut f=File::create(&source)?;
+        let mut h=blake3::Hasher::new();let mut block=vec![0;1024*1024];let mut rng=0x92de8472f19b792du64;
+        // 256 MiB high-entropy material + 256 MiB compressible blocks, so wire
+        // is also hundreds of MiB (not merely a tiny repetitive fixture).
+        for i in 0..n/block.len() as u64{
+            if i%2==0{for chunk in block.chunks_exact_mut(8){rng^=rng<<13;rng^=rng>>7;rng^=rng<<17;chunk.copy_from_slice(&rng.to_le_bytes());}}
+            else{block.fill(0);block[..8].copy_from_slice(&i.to_le_bytes());}
+            f.write_all(&block)?;h.update(&block);
+        }
+        f.sync_all()?;drop(f);let expected=h.finalize();
+        let tx=TransformV2::new(TransformConfigV2{compress:crate::transform::CompressModeV2::Gzip,encrypt:true,crypt_password:"synthetic-history-no-spool".into(),crypt_password2:None,gzip_level:1})?;
+        let held=std::sync::Arc::new(cloudsync_transfer_io::source::StableSource::open(&source)?);
+        let open=held.clone();
+        let plan=tx.plan_streaming_upload(Some("source.bin"),n,expected.to_hex().as_str(),move||Ok(open.open_reader()?))?.context("history fixture plan")?;
+        let prepared=plan.prepare_replay(true,false)?;let wire=prepared.wire_len();let sha=prepared.wire_sha1().to_owned();
+        ensure!(wire>200*1024*1024&&wire<n,"history fixture wire magnitude");
+        let owner=Owner::new(dir.path(),"final.bin",false)?;
+        let budget=HistoryDownloadBudget{max_stored_bytes:wire,max_logical_bytes:n,max_intermediate_bytes:wire,
+            max_peak_bytes:wire+n,max_zstd_window_log:27};
+        publish_history_copy_from_declared_stream_v2(prepared.start()?,wire as i64,&sha,Some(&tx),&owner.output,budget,&owner)?;
+        assert_eq!(owner.created.get(),1);assert_eq!(owner.published.get(),1);assert_eq!(owner.root.read_dir()?.count(),0);
+        let actual=hash_file_blake3(&File::open(&owner.output)?)?;
+        assert_eq!(actual.0,n);assert_eq!(actual.1,expected.to_hex().as_str());
+        println!("history logical={n} actual_wire={wire} original_B3={expected} final_stage_count=1 wire_spill_count=0");
+        Ok(())
+    }
+    #[test]
+    fn bad_sha_short_wrong_key_capacity_race_all_no_publication()->Result<()>{
+        let dir=tempfile::tempdir()?;let body=b"synthetic history exact digest".repeat(30000);
+        let tx=TransformV2::new(TransformConfigV2{compress:crate::transform::CompressModeV2::Gzip,encrypt:true,crypt_password:"synthetic-history".into(),crypt_password2:None,gzip_level:1})?;
+        let wrong=TransformV2::new(TransformConfigV2{crypt_password:"wrong".into(),..tx.config().clone()})?;
+        let wire=tx.encode_bytes(&body)?;let digest=hex(&protocol_digest::Sha1::digest(&wire));
+        let budget=HistoryDownloadBudget::from_peak(8*1024*1024);
+        for (i,bytes,sha,codec,limit,race) in [
+            (0,&wire[..],"0".repeat(40),&tx,budget,false),
+            (1,&wire[..wire.len()-1],digest.clone(),&tx,budget,false),
+            (2,&wire[..],digest.clone(),&wrong,budget,false),
+            (3,&wire[..],digest.clone(),&tx,HistoryDownloadBudget{max_logical_bytes:1,..budget},false),
+            (4,&wire[..],digest.clone(),&tx,budget,true),
+        ]{
+            let owner=Owner::new(dir.path(),&format!("final-{i}"),race)?;
+            assert!(publish_history_copy_from_declared_stream_v2(bytes,wire.len() as i64,&sha,Some(codec),&owner.output,limit,&owner).is_err());
+            assert_eq!(owner.created.get(),1);assert_eq!(owner.published.get(),0);assert_eq!(owner.root.read_dir()?.count(),0);
+            if race{assert_eq!(fs::read(&owner.output)?,b"concurrent sentinel")}else{assert!(!owner.output.exists())}
+        }
+        Ok(())
     }
 }

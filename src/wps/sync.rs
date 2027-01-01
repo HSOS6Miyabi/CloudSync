@@ -10004,6 +10004,23 @@ mod history_private_stage_actual_caller_tests{
         ensure!(fs::read_dir(&path)?.next().is_none(),"owned history stages not completely cleaned");
         drop(stage);ensure!(!path.exists(),"owned private history directory cleanup failed");Ok(())
     }
+    // Exercise the real protected same-volume owner, not a generic test
+    // tempfile. The data path is allowed one final unpublished stage only.
+    struct SingleHistoryStage<'a,'b>{
+        inner:&'a HistoryPrivateStageOwner<'b>, created:std::cell::Cell<usize>,
+    }
+    impl HistoryPrivateStage for SingleHistoryStage<'_,'_>{
+        fn checkpoint(&self,output:&Path,remaining:u64)->Result<()>{self.inner.checkpoint(output,remaining)}
+        fn decode_capacity(&self,output:&Path,limit:u64)->Result<u64>{self.inner.decode_capacity(output,limit)}
+        fn create(&self)->Result<tempfile::NamedTempFile>{
+            self.created.set(self.created.get()+1);
+            ensure!(self.created.get()==1,"historical copy attempted an additional wire or decode stage");
+            self.inner.create()
+        }
+        fn verify(&self,file:&tempfile::NamedTempFile)->Result<()>{self.inner.verify(file)}
+        fn discard(&self,file:&tempfile::NamedTempFile)->Result<()>{self.inner.discard(file)}
+        fn publish(&self,file:tempfile::NamedTempFile,output:&Path)->Result<()>{self.inner.publish(file,output)}
+    }
     struct RaceAtPublish<'a,'b>(&'a HistoryPrivateStageOwner<'b>);
     impl HistoryPrivateStage for RaceAtPublish<'_,'_>{
         fn checkpoint(&self,output:&Path,remaining:u64)->Result<()>{self.0.checkpoint(output,remaining)}
@@ -10033,8 +10050,10 @@ mod history_private_stage_actual_caller_tests{
             let t=target(&root,&format!("success-{i}"))?;
             let stage=HistoryPrivateStageOwner::new(&t)?;
             stage.verify_directory()?;
+            let counted=SingleHistoryStage{inner:&stage,created:std::cell::Cell::new(0)};
             publish_history_copy_from_declared_stream_v2(Cursor::new(&stored),stored.len() as i64,&sha(&stored),
-                active.as_ref(),&t.output,budget,&stage)?;
+                active.as_ref(),&t.output,budget,&counted)?;
+            assert_eq!(counted.created.get(),1);
             ensure!(fs::read(&t.output)?==bytes,"actual private stage published wrong content");
             finish_stage(stage)?;
         }
