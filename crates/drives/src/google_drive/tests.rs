@@ -713,6 +713,67 @@ fn transformed_drive_resumable_replays_partial_ack_and_decodes_exact_bytes() -> 
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn transformed_drive_download_512mib_uses_one_final_stage_and_same_inode()->Result<()>{
+    use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+    use wps365_sdk::transform::{CompressModeV2,TransformConfigV2,TransformV2};
+    let f=Fixture::new();
+    let path="large-transform.bin";
+    let options=BTreeMap::from([
+        ("transform_compress".into(),"zstd".into()),
+        ("transform_encrypt".into(),"true".into()),
+        ("transform_crypt_password".into(),"gd-512-synthetic-password".into()),
+    ]);
+    let tx=cloudsync_base::storage_transforms::WorkspaceTransforms::from_config(&options,&Default::default())?.unwrap();
+    let mut plain=vec![0u8;512*1024*1024];
+    let mut random=0xd1b54a32d192ed03u64;
+    for (i,chunk) in plain.chunks_mut(1024*1024).enumerate(){
+        if i%2!=0{for cell in chunk.chunks_exact_mut(8){
+            random^=random<<13;random^=random>>7;random^=random<<17;
+            cell.copy_from_slice(&random.to_le_bytes());
+        }}
+    }
+    let digest=blake3::hash(&plain).to_hex().to_string();
+    let wire=TransformV2::new(TransformConfigV2{encrypt:true,compress:CompressModeV2::Zstd,
+        crypt_password:"gd-512-synthetic-password".into(),..Default::default()})?.encode_bytes(&plain)?;
+    assert!(wire.len()>64*1024*1024&&wire.len()<plain.len(),"fixture requires large stored and logical bodies");
+    drop(plain);
+    f.drive().insert("large-transform",ROOT,path,Some(&wire));drop(wire);
+    let w=Workspace::open(&f.root,&f.temp.path().join("state"))?;
+    let stop=Arc::new(AtomicBool::new(false));let peak=Arc::new(AtomicUsize::new(0));
+    let keys=Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let (s,p,k)=(stop.clone(),peak.clone(),keys.clone());let work=w.work.clone();
+    let monitor=std::thread::spawn(move||{
+        while !s.load(Ordering::Acquire){
+            let mut large=0;
+            if let Ok(entries)=fs::read_dir(&work){for e in entries.flatten(){
+                if !e.file_name().to_string_lossy().starts_with("google-drive-download-"){continue}
+                let Ok(md)=e.metadata() else{continue};
+                if md.is_file()&&md.len()>8*1024*1024{
+                    large+=1;
+                    let key=cloudsync_base::model::file_key(&e.path(),&md);
+                    if !key.is_empty(){k.lock().unwrap().insert(key);}
+                }
+            }}
+            p.fetch_max(large,Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let scope=Scope{root_id:ROOT.into(),drive_id:None};
+    let result=super::sync::sync_with_review_and_transforms(&f.client,&w,&scope,ACCOUNT,Some(&tx),false,false,
+        &mut cloudsync_base::sync_decision::Review::default());
+    stop.store(true,Ordering::Release);monitor.join().unwrap();result?;
+    assert_eq!(peak.load(Ordering::Acquire),1,"observe exactly one large unpublished stage");
+    let final_entry=w.inspect(path,None,true)?;
+    assert_eq!(final_entry.size,512*1024*1024);
+    assert_eq!(final_entry.hash,digest);
+    assert!(!final_entry.file_key.is_empty()&&keys.lock().unwrap().contains(&final_entry.file_key),
+        "published final name must be the exact observed native stage inode");
+    assert!(fs::read_dir(&w.work)?.all(|e|!e.unwrap().file_name().to_string_lossy().starts_with("google-drive-download-")));
+    Ok(())
+}
+
 #[test]
 fn multipart_local_digest_failure_preserves_typed_deferred_across_redaction() -> Result<()> {
     let f = Fixture::new();
