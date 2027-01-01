@@ -20,10 +20,24 @@ pub(crate) struct DirectoryWitness{path:String,id:String,acl:String}
 pub(crate) struct FileWitness{
     id:String,full_id:String,legacy_key:String,acl:String,bytes:u64,b3:String,
 }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+pub(crate) enum StageLocation{#[default] Work,TargetParent}
+impl StageLocation{
+    fn is_work(&self)->bool{*self==Self::Work}
+    fn leaf(self,op:&str)->String{match self{
+        Self::Work=>format!("upload-{op}"),
+        Self::TargetParent=>format!(".cloudsync-localapply-stage-{op}.tmp"),
+    }}
+    fn path(self,target:&Path,work:&Path,stage_leaf:&str)->Result<PathBuf>{
+        Ok(match self{Self::Work=>work.join(stage_leaf),
+            Self::TargetParent=>target.parent().context("replacement stage parent missing")?.join(stage_leaf)})
+    }
+}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeReplacementIntent{
     version:u32,scope:String,op:String,target:String,
+    #[serde(default,skip_serializing_if="StageLocation::is_work")] stage_location:StageLocation,
     root:DirectoryWitness,work:DirectoryWitness,parents:Vec<DirectoryWitness>,
     stage_leaf:String,quarantine_leaf:String,history_leaf:String,
     old:FileWitness,new:FileWitness,old_acl:security::HistoryAclTransition,
@@ -101,7 +115,7 @@ impl NativeReplacementIntent{
         owner()?;
         ensure!(self.version==3&&hex(&self.scope,64)&&hex(&self.op,64)&&model::valid_path(&self.target)
             &&leaf(&self.stage_leaf)&&leaf(&self.quarantine_leaf)&&leaf(&self.history_leaf)
-            &&self.stage_leaf==format!("upload-{}",self.op)
+            &&self.stage_leaf==self.stage_location.leaf(&self.op)
             &&self.quarantine_leaf==format!("replace-quarantine-{}",self.op)
             &&self.history_leaf.starts_with("retired-")
             &&hex(self.history_leaf.strip_prefix("retired-").unwrap_or_default(),32)
@@ -119,7 +133,8 @@ impl NativeReplacementIntent{
         }
         ensure!(chain==self.parents&&target.parent()==Some(cursor.as_path()),"replacement target ancestry changed");
         ensure!(!target.starts_with(w),"replacement target is internal work path");
-        let paths=ReplacementPaths{target,stage:w.join(&self.stage_leaf),quarantine:w.join(&self.quarantine_leaf),archive:w.join(&self.history_leaf)};
+        let stage=self.stage_location.path(&target,w,&self.stage_leaf)?;
+        let paths=ReplacementPaths{target,stage,quarantine:w.join(&self.quarantine_leaf),archive:w.join(&self.history_leaf)};
         ensure!(paths.stage!=paths.quarantine&&paths.stage!=paths.archive&&paths.quarantine!=paths.archive,"replacement names alias");
         Ok(paths)
     }
@@ -153,7 +168,7 @@ impl NativeReplacementIntent{
         held.verify_unchanged()?;
         let intent=Self{version:3,scope:scope.into(),op:op.into(),target:target.into(),
             root:DirectoryWitness::capture(&root)?,work:DirectoryWitness::capture(&work)?,parents,
-            stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl};
+            stage_location:StageLocation::Work,stage_leaf,quarantine_leaf,history_leaf,old:old_file,new:new_file,old_acl};
         intent.paths(owner)?;
         Ok(intent)
     }
