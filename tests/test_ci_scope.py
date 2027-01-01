@@ -110,5 +110,27 @@ class Moves(unittest.TestCase):
         self.assertIn("windows-11-arm", self.scope(lambda text: text.replace("fn f3()", "fn h3()")))
 
 
+class TestedCommit(unittest.TestCase):
+    def tested(self, *core, run="failure"):
+        """`core` holds a (job conclusion, compile step conclusion) pair for each core job."""
+        jobs = [{"name": "core (x)", "conclusion": job, "steps": [{"name": ci_scope.COMPILE, "conclusion": step}]}
+                for job, step in core]
+        return ci_scope.was_tested({"conclusion": run}, jobs + [{"name": "scripts", "conclusion": "failure", "steps": []}])
+
+    def test_failed_tests_are_a_result(self):
+        self.assertTrue(self.tested(("failure", "success"), ("success", "success")))
+
+    def test_one_platform_without_a_build_or_an_end_leaves_the_commit_untested(self):
+        for job in (("failure", "failure"), ("cancelled", "success"), ("skipped", None)):
+            self.assertFalse(self.tested(("success", "success"), job), job)
+
+    def test_a_policy_failure_before_any_platform_is_no_result(self):
+        self.assertFalse(self.tested())
+
+    def test_the_compile_step_exists_under_this_name(self):
+        text = (pathlib.Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(text.count(f"- name: {ci_scope.COMPILE}\n"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

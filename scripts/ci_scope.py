@@ -28,6 +28,8 @@ ARM64_CODE = re.compile(r"aarch64|arm64|target_arch", re.I)
 VERSION = re.compile(r"^[-+]version *= ", re.M)
 MACOS_CODE = re.compile(r"target_os *= *\"macos\"|target_vendor *= *\"apple\"")
 SOURCES = (".rs", ".c", ".h", ".cpp")
+# The step of the core jobs in ci.yml that builds their tests.
+COMPILE = "Compile the test targets of this part"
 
 
 def select(files, hunks, full, moved=()):
@@ -87,22 +89,32 @@ def changes(base):
     return files, moved, origin
 
 
-def tested_base(repo, branch):
-    """Newest commit whose run was not cancelled before the platform jobs.
+def was_tested(run, jobs):
+    """Whether the tests of a completed run started on every platform it chose.
 
-    Comparing with the previous push would lose the changes of a cancelled run.
+    Failed tests are results. A build that was cancelled or did not compile gives none.
     """
+    if run["conclusion"] != "failure":
+        return run["conclusion"] == "success"
+    core = [job for job in jobs if job["name"].startswith("core")]
+    return bool(core) and all(
+        job["conclusion"] in ("success", "failure")
+        and any(step["name"] == COMPILE and step["conclusion"] == "success" for step in job["steps"])
+        for job in core)
+
+
+def tested_base(repo, branch):
+    """Newest tested commit. The previous push may have been cancelled or skipped."""
     def api(path):
         return json.loads(subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True).stdout)
 
     runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch={branch}&status=completed&per_page=30")
     for run in runs["workflow_runs"]:
-        if str(run["id"]) == os.environ.get("GITHUB_RUN_ID") or run["conclusion"] not in ("success", "failure"):
+        if run["conclusion"] not in ("success", "failure"):
             continue
         jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
-        ran = any(job["name"].startswith("core") and job["conclusion"] in ("success", "failure") for job in jobs)
         ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", run["head_sha"], "HEAD"]).returncode == 0
-        if ancestor and (run["conclusion"] == "success" or ran):
+        if ancestor and was_tested(run, jobs):
             return run["head_sha"]
     return None
 
