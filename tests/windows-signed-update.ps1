@@ -136,7 +136,7 @@ try {
     $env:CLOUDSYNC_NEW_VERSION=$next
     $env:CLOUDSYNC_VERIFIED_UPDATE_RESULT=Join-Path $test 'verified.txt'
     Write-Host '=== Verify trusted signer, invalid checksum and unrelated publisher ==='
-    & cargo test --target $target --lib update::tests::signed_update_fixture -- --nocapture
+    & cargo test --target $target --lib update::tests::signed_update_fixture -- --ignored --nocapture
     if ($LASTEXITCODE -ne 0) { throw 'Signed update verification test failed' }
     $verified = (Get-Content $env:CLOUDSYNC_VERIFIED_UPDATE_RESULT -Raw).Trim()
     if (-not (Test-Path $verified)) { throw 'Verified update missing' }

@@ -28,36 +28,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn resolve_desktop_icon_exe() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE") {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Some(pb);
-        }
+/// The settings of this fixture. Returns the program whose icons Explorer shows.
+fn explorer_settings() -> PathBuf {
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
-        let home = PathBuf::from(home);
-        for cand in [
-            home.join(r"cpb05f-o-ad53a25da99e488e\b\installer-stage\CloudSyncDesktop.exe"),
-            home.join(r"cp7dd4-o-32dc0c1a9dc640ed\b\installer-stage\CloudSyncDesktop.exe"),
-            home.join(r"attn-d9e7a3fcda30\gui\CloudSyncDesktop.exe"),
-        ] {
-            if cand.is_file() {
-                std::env::set_var("CLOUDSYNC_DESKTOP_ICON_EXE", &cand);
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn ensure_explorer_test_env() -> Option<PathBuf> {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return None;
-    }
-    resolve_desktop_icon_exe()
+    let icon = PathBuf::from(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").expect("CLOUDSYNC_DESKTOP_ICON_EXE"));
+    assert!(icon.is_file(), "CLOUDSYNC_DESKTOP_ICON_EXE names no file: {}", icon.display());
+    icon
 }
 
 fn run_cli(
@@ -112,11 +90,10 @@ fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn joint_v3_cli_full_product_lifecycle_create_join_stop_rearm_retire_rejoin() -> Result<()> {
-    let Some(icon_exe) = ensure_explorer_test_env() else {
-        return Ok(());
-    };
+    let icon_exe = explorer_settings();
     let mut temp = cloud::sync_root_tempdir("r2-2-v3-prod-")?;
     temp.disable_cleanup(true);
     let base = temp.path().canonicalize()?;
@@ -843,11 +820,10 @@ fn joint_v3_cli_full_product_lifecycle_create_join_stop_rearm_retire_rejoin() ->
     Ok(())
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn joint_v3_never_auto_upgrades_v2_and_sticky_uncertain_holds_all_mutations() -> Result<()> {
-    let Some(icon_exe) = ensure_explorer_test_env() else {
-        return Ok(());
-    };
+    let icon_exe = explorer_settings();
     let mut temp = cloud::sync_root_tempdir("r2-2-v3-hold-")?;
     temp.disable_cleanup(true);
     let base = temp.path().canonicalize()?;

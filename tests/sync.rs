@@ -424,6 +424,51 @@ fn delta_and_resume(){
 fn download_stage(c:&Client,p:&str,bytes:&[u8])->std::path::PathBuf{
     c.w.work.join(format!("download-{}",digest(format!("{p}\0{}",digest(bytes)).as_bytes())))
 }
+/// A change of the same size that could not be stored is still missing. It must
+/// come again, and a later local edit must not replace it.
+#[test]
+fn a_same_size_change_that_failed_locally_is_not_taken_as_received(){
+    use cloudsync_transfer_io::fault::{arm,Fault};
+    // None: on Windows another program holds the file open.
+    for fault in [Some(Fault::Full(0)),Some(Fault::Sync),None]{
+        if fault.is_none()&&!cfg!(windows){continue;}
+        for edited in [false,true]{
+            let (t,_server,url,_stop)=fixture();
+            let mut other=client(t.path(),"other",&url);
+            let mut c=client(t.path(),"mine",&url);let root=t.path().join("mine");
+            put(&t.path().join("other"),"note.txt",b"old!");
+            for client in [&mut other,&mut c]{client.sync_once(true).unwrap();}
+            put(&t.path().join("other"),"note.txt",b"new!");
+            other.sync_once(true).unwrap();
+            {
+                #[cfg(windows)]
+                let _held=fault.is_none().then(||cloudsync_transfer_io::fault::hold_open(&root.join("note.txt")).unwrap());
+                let disk=fault.map(|fault|arm(&root,fault));
+                let failed=c.sync_once(true);
+                assert!(failed.is_err(),"{fault:?} must be reported");
+                assert!(disk.is_none_or(|disk|disk.hits()>0),"{fault:?} did not happen: {failed:?}");
+                assert_eq!(get(&root,"note.txt"),b"old!");
+            }
+            if edited{put(&root,"note.txt",b"mine");}
+            let result=(c.sync_once(true),c.sync_once(true));
+            if !edited{
+                assert_eq!(get(&root,"note.txt"),b"new!","{fault:?} {result:?}");
+                continue;
+            }
+            let mut kept=Vec::new();
+            for folder in [root.clone(),t.path().join("server")]{
+                for entry in fs::read_dir(folder).unwrap(){
+                    let path=entry.unwrap().path();
+                    if path.is_file(){kept.push(fs::read(path).unwrap());}
+                }
+            }
+            for version in [b"new!",b"mine"]{
+                assert!(kept.iter().any(|bytes|bytes==version),"{fault:?} lost {version:?}: {result:?}");
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn download_stage_left_linked_after_publish_preserves_renamed_file(){
@@ -509,9 +554,10 @@ fn cleanup_verified_fixture(mut t:tempfile::TempDir,s:Server,stop:tokio::sync::o
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn cloud_filter_hydration(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let(mut t,s,url,stop)=cf_fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let path=t.path().join("cloud");fs::create_dir(&path).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
@@ -562,9 +608,10 @@ fn pause_requests_and_activity_history(){
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn cloud_filter_detach_preserves_files(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("detach-root");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     put(&s.w.root,"online.txt",b"online only");put(&s.w.root,"local.txt",b"will be edited");s.refresh(true).unwrap();
@@ -761,9 +808,10 @@ fn stable_object_locator_survives_move_and_path_reuse(){
     let _=stop.send(());
 }
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("cloud-moves");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     let payload=vec![0x41;2*MAX_CHUNK];
@@ -819,9 +867,10 @@ fn cloud_filter_moves_preserve_identity_and_hydrated_ranges(){
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn cloud_filter_rejects_marking_unverified_content(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("mark-content");fs::create_dir(&root).unwrap();
     let root=root.canonicalize().unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
@@ -885,9 +934,10 @@ fn excluded_descendant_blocks_parent_deletion(){
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let diagnostic_failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let(mut t,s,url,stop)=cf_fixture_with_commit_409_observer(Some(diagnostic_failed.clone()));let root=t.path().join("cloud-excluded");let state=t.path().join("cloud-excluded-index");
     fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
@@ -926,9 +976,10 @@ fn cloud_filter_exclusion_preserves_local_data_and_can_resume(){
     cleanup_verified_fixture(t,s,stop);
 }
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn cloud_filter_honors_shell_pin_attributes(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "CLOUDSYNC_CFAPI_TEST");
     let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("cloud-policy");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     let payload=vec![7;2*MAX_CHUNK];put(&s.w.root,"file.bin",&payload);s.refresh(true).unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
@@ -948,9 +999,10 @@ fn cloud_filter_honors_shell_pin_attributes(){
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_EXPLORER_TEST=1"]
 #[test]
 fn cloud_filter_shell_registration_lifecycle(){
-    if std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1"){return;}
+    assert_eq!(std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref(), Ok("1"), "CLOUDSYNC_EXPLORER_TEST");
     let(mut t,s,url,stop)=cf_fixture();let root=t.path().join("explorer-root");fs::create_dir(&root).unwrap();let root=root.canonicalize().unwrap();
     // Retain the owned native fixture even if registration or detach is uncertain.
     t.disable_cleanup(true);
@@ -1371,15 +1423,14 @@ fn ordinary_native_f1_watch_pause_mid_transfer_interrupts_and_reuses_staged_chun
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1"]
 #[test]
 fn ordinary_native_f1_cloud_files_upload_hydration_and_explorer_transfer_progress(){
     use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
     use std::time::{Duration,Instant};
 
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1")
-        ||std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1")
-    {
-        return;
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
 
     let mut temp=cloudsync::cloud::sync_root_tempdir("f1-cf-explorer-").unwrap();

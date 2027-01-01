@@ -1527,7 +1527,7 @@ impl Direct {
             }else{
                 obs=self.store.read_direct_verified(&remote_key,remote_obs,&mut output)?;
             }
-            drop(output);stage_file.sync_all()?;
+            drop(output);cloudsync_transfer_io::file::sync(&stage_file)?;
             if plan.is_none(){
                 use std::io::Read;
                 #[cfg(windows)]
@@ -3522,6 +3522,53 @@ mod tests {
         let (op,status):(String,String)=d.db.db.query_row("SELECT op_id,state FROM direct_bidirectional_journal_v1 WHERE path='item' AND action='PULL_UPDATE'",[],|r|Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(status,"CONFLICT_HELD");
         assert_eq!(fs::read(d.w.work.join(format!("bidir-stage-{op}")))?,b"remote-new");
+        Ok(())
+    }
+
+    /// A change of the same size that could not be stored is still missing. It
+    /// must come again, and a later local edit must not replace it.
+    #[test]
+    fn a_same_size_change_that_failed_locally_is_not_taken_as_received() -> Result<()> {
+        use cloudsync_transfer_io::fault::{arm, Fault};
+        // None: on Windows another program holds the file open.
+        for fault in [Some(Fault::Full(0)), Some(Fault::Sync), None] {
+            if fault.is_none() && !cfg!(windows) { continue; }
+            for edited in [false, true] {
+                let tmp = tempfile::tempdir()?;
+                let [root, state, peer] = ["root", "state", "peer"].map(|name| tmp.path().join(name));
+                for directory in [&root, &state, &peer] { fs::create_dir(directory)?; }
+                fs::write(root.join("note.txt"), b"old!")?;
+                let mut d = open_bidir(&root, &state, &local_cfg(&peer), true, BidirectionalOptions::default())?;
+                d.sync(true)?;
+                fs::write(peer.join("files/note.txt"), b"new!")?;
+                {
+                    #[cfg(windows)]
+                    let _held = fault.is_none().then(|| cloudsync_transfer_io::fault::hold_open(&root.join("note.txt"))).transpose()?;
+                    let disk = fault.map(|fault| arm(&root, fault));
+                    let failed = d.sync(true);
+                    assert!(failed.is_err(), "{fault:?} must be reported");
+                    assert!(disk.is_none_or(|disk| disk.hits() > 0), "{fault:?} did not happen: {failed:?}");
+                    assert_eq!(fs::read(root.join("note.txt"))?, b"old!");
+                }
+                if !edited {
+                    d.sync(true)?;
+                    assert_eq!(fs::read(root.join("note.txt"))?, b"new!", "{fault:?}");
+                    continue;
+                }
+                fs::write(root.join("note.txt"), b"mine")?;
+                let result = d.sync(true);
+                let mut kept = Vec::new();
+                for folder in [root.clone(), peer.join("files")] {
+                    for entry in fs::read_dir(folder)? {
+                        let path = entry?.path();
+                        if path.is_file() { kept.push(fs::read(path)?); }
+                    }
+                }
+                for version in [b"new!", b"mine"] {
+                    assert!(kept.iter().any(|bytes| bytes == version), "{fault:?} lost {version:?}: {result:?}");
+                }
+            }
+        }
         Ok(())
     }
 

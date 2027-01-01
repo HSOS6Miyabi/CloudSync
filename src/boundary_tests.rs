@@ -57,11 +57,12 @@ fn strma_scan_and_reread_agree_on_suffix() -> Result<()> {
 }
 
 #[cfg(windows)]
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_INDEX_FOLDER_TEST=1"]
 #[test]
 fn owned_registered_cfapi_work_name_icon_metadata_survives_local_exclusion(){
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref()!=Ok("1")
-        ||std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref()!=Ok("1")
-        ||std::env::var("CLOUDSYNC_INDEX_FOLDER_TEST").as_deref()!=Ok("1"){return}
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST", "CLOUDSYNC_INDEX_FOLDER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
+    }
     // Unique actual provider registration, never the user's workspace.
     let mut temp=crate::cloud::sync_root_tempdir("index-folder-owned-").unwrap();
     temp.disable_cleanup(true);let root=temp.path().join("root");let state=temp.path().join("state");

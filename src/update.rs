@@ -182,9 +182,10 @@ mod tests{
         }
     }
     #[cfg(windows)]
+    #[ignore = "needs CLOUDSYNC_SIGNED_TEST=1"]
     #[test]
     fn signed_update_fixture(){
-        if std::env::var("CLOUDSYNC_SIGNED_TEST").as_deref()!=Ok("1"){return;}
+        assert_eq!(std::env::var("CLOUDSYNC_SIGNED_TEST").as_deref(), Ok("1"), "CLOUDSYNC_SIGNED_TEST");
         use std::{fs::{self,File},path::PathBuf};
         let desktop=PathBuf::from(std::env::var_os("CLOUDSYNC_SIGNED_DESKTOP").unwrap());
         let setup=PathBuf::from(std::env::var_os("CLOUDSYNC_SIGNED_INSTALLER").unwrap());

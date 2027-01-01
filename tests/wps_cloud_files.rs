@@ -1834,8 +1834,8 @@ mod windows_cloud {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    fn live() -> bool {
-        std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() == Ok("1")
+    fn require_cloud_files() {
+        assert_eq!(std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref(), Ok("1"), "set CLOUDSYNC_CFAPI_TEST=1");
     }
 
     fn new_root(temp: &tempfile::TempDir, name: &str) -> (PathBuf, PathBuf) {
@@ -1907,9 +1907,7 @@ mod windows_cloud {
     #[test]
     #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn cloud_files_placeholders_hydrate_update_delete_and_conflict() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         let mock = MockWps::start();
         let report = data(1, 9 * 1024 + 123);
         let notes = data(2, 700);
@@ -2132,11 +2130,10 @@ mod windows_cloud {
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_detach_restores_offline_placeholders_without_a_running_agent() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         let mock = MockWps::start();
         let content = data(21, 5_500);
         mock.add_file(0, "offline.txt", &content);
@@ -2179,9 +2176,10 @@ mod windows_cloud {
         assert!(String::from_utf8_lossy(&again.stdout).contains("DETACH OK"));
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn uninstall_preflights_offline_files_before_any_detach() {
-        if !live() { return; }
+        require_cloud_files();
         // Never point the registry at the signed-in desktop. Run this single
         // case in a child with an empty, private LocalAppData.
         let app = std::env::current_dir().unwrap().join("uninstall-test-app");
@@ -2189,7 +2187,7 @@ mod windows_cloud {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().canonicalize().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact","windows_cloud::uninstall_preflights_offline_files_before_any_detach",
+                .args(["--exact","--include-ignored","windows_cloud::uninstall_preflights_offline_files_before_any_detach",
                        "--nocapture","--test-threads=1"])
                 .current_dir(&dir)
                 .env("CS_UNINSTALL_FIXTURE_CHILD","1")
@@ -2288,9 +2286,10 @@ mod windows_cloud {
         fs::write(app.join("verified"),b"ok").unwrap();
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_detach_cannot_treat_a_lockless_existing_index_as_unstarted() {
-        if !live() { return; }
+        require_cloud_files();
         let mock = MockWps::start();
         let temp = tempfile::tempdir().unwrap();
         let (root,state) = new_root(&temp,"lockless-history");
@@ -2310,9 +2309,10 @@ mod windows_cloud {
         assert!(mock.blob_requests().is_empty());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_detach_unregistered_plain_workspace_refuses_without_metadata() {
-        if !live() { return; }
+        require_cloud_files();
         let mock = MockWps::start();
         let temp = tempfile::tempdir().unwrap();
         let (root,state) = new_root(&temp,"unstarted");
@@ -2326,9 +2326,10 @@ mod windows_cloud {
         assert!(mock.blob_requests().is_empty());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn resident_wps_detach_needs_no_online_session_or_new_download() {
-        if !live() { return; }
+        require_cloud_files();
         let mock = MockWps::start();
         let content = data(77, 6831);
         mock.add_file(0, "resident.txt", &content);
@@ -2366,11 +2367,10 @@ mod windows_cloud {
         assert!(mock.errors().is_empty());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn desktop_wps_detach_preflights_profile_and_index_before_hydration() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         let mock = MockWps::start();
         let content = data(22, 5_700);
         mock.add_file(0, "preflight.txt", &content);
@@ -2556,11 +2556,10 @@ mod windows_cloud {
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_agent_run_handles_detach_request_and_restores_files() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         use std::process::Stdio;
         use std::time::Instant;
         let mock = MockWps::start();
@@ -2654,9 +2653,7 @@ mod windows_cloud {
     #[test]
     #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn wps_fod_uploaded_ordinary_files_become_in_sync_placeholders_and_pins_reconcile() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         let mock = MockWps::start();
         let existing = data(40, 1_200);
         let remote_id = mock.add_file(0, "remote.txt", &existing);
@@ -2767,7 +2764,7 @@ mod windows_cloud {
     #[test]
     #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn wps_fod_exclusion_and_folder_operations_preserve_real_files() {
-        if !live() { return; }
+        require_cloud_files();
         let mock=MockWps::start();
         let observation=if cfg!(feature="owned-wps-loopback-fixture")
             &&std::env::var("CLOUDSYNC_CFAPI_OBSERVE").as_deref()==Ok("1") {
@@ -3099,11 +3096,12 @@ mod windows_cloud {
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_refreshes_previously_uploaded_exes_before_unrelated_upload_failure() -> anyhow::Result<()> {
         use rusqlite::Connection;
         use std::os::windows::fs::OpenOptionsExt;
-        if !live(){return Ok(());}
+        require_cloud_files();
         for hold_read in [false,true] {
             let mock=MockWps::start();
             let mut temp=retained_cloud_status_temp();
@@ -3203,9 +3201,10 @@ mod windows_cloud {
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_restart_clears_stale_queue_after_dirty_placeholder_write_and_retrofits_legacy() -> anyhow::Result<()> {
-        if !live(){return Ok(());}
+        require_cloud_files();
         let mock=MockWps::start();
         let mut temp=retained_cloud_status_temp();
     let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
@@ -3297,11 +3296,12 @@ mod windows_cloud {
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_restart_repairs_old_exe_keys_and_same_version_legacy_receipt_before_peer_failure() -> anyhow::Result<()> {
         use anyhow::Context;
         use rusqlite::{params, Connection};
-        if !live(){return Ok(());}
+        require_cloud_files();
 
         let mock=MockWps::start();
         let mut temp=retained_cloud_status_temp();
@@ -3493,9 +3493,10 @@ mod windows_cloud {
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_restart_repairs_unsynced_directory_chain_without_reupload() -> anyhow::Result<()> {
-        if !live(){return Ok(());}
+        require_cloud_files();
         use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_READ_ATTRIBUTES,FILE_SHARE_DELETE,FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_WRITE_ATTRIBUTES,WRITE_DAC};
         #[link(name="cldapi")]
@@ -3621,9 +3622,10 @@ mod windows_cloud {
     include!("support/wps_shell_overlap_preflight.rs");
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_selected_team_scope_badges_outside_entries_then_clears_on_move() -> anyhow::Result<()> {
-        if !live(){return Ok(());}
+        require_cloud_files();
         use cloudsync::cloud;
         let mock=MockWps::start();
         let team_id=mock.add_folder(0,"Team");
@@ -3699,9 +3701,10 @@ mod windows_cloud {
     }
 
     #[cfg(feature="owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_failure_severity_restart_and_recovery_clear_transfer() -> anyhow::Result<()> {
-        if !live() { return Ok(()); }
+        require_cloud_files();
         let mock=MockWps::start();
         let mut temp=retained_cloud_status_temp();
     let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
@@ -3957,9 +3960,10 @@ mod windows_cloud {
         Ok(())
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_thumbnail_metadata_check_does_not_hydrate_real_png(){
-        if !live(){return;}
+        require_cloud_files();
         let mock=MockWps::start();
         let png=include_bytes!("fixtures/cloud_thumbnail_test.png");
         let id=mock.add_file(0,"synthetic.png",png);
@@ -3992,15 +3996,18 @@ mod windows_cloud {
     // Unlike the visual fixture, keep a valid receipt and recover on the
     // next complete snapshot, without a manual clear or a second upload.
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_internal_index_rechecks_receipt_and_finishes_siblings() -> anyhow::Result<()> {
         check_internal_index_recovery(false)
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_batch_latest_three_files_stable_after_two_rescans() -> anyhow::Result<()> {
-        if !live() || !wps_repair_pipe::child(
+        require_cloud_files();
+        if !wps_repair_pipe::child(
             "windows_cloud::wps_fod_batch_latest_three_files_stable_after_two_rescans",
         ) {
             return Ok(());
@@ -4108,18 +4115,21 @@ mod windows_cloud {
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_batch_conflict_keep_remote_replaces_only_after_choice() -> anyhow::Result<()> {
         reviewed_cloud_conflict("wps_fod_batch_conflict_keep_remote_replaces_only_after_choice", "KeepRemote", "remote")
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_batch_conflict_keep_both_preserves_local_edit() -> anyhow::Result<()> {
         reviewed_cloud_conflict("wps_fod_batch_conflict_keep_both_preserves_local_edit", "KeepBoth", "signal")
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_batch_conflict_keep_local_updates_once() -> anyhow::Result<()> {
         reviewed_cloud_conflict("wps_fod_batch_conflict_keep_local_updates_once", "KeepLocal", "local")
@@ -4127,7 +4137,8 @@ mod windows_cloud {
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
     fn reviewed_cloud_conflict(name: &str, action: &'static str, key: &'static str) -> anyhow::Result<()> {
-        if !live() || !wps_repair_pipe::child(&format!("windows_cloud::{name}")) {
+        require_cloud_files();
+        if !wps_repair_pipe::child(&format!("windows_cloud::{name}")) {
             return Ok(());
         }
         use cloudsync::{cloud,sync_protocol::EventKind};
@@ -4219,9 +4230,11 @@ mod windows_cloud {
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_ask_for_missing_item_and_restore_without_downloading() -> anyhow::Result<()> {
-        if !live() || !wps_repair_pipe::child("windows_cloud::wps_fod_ask_for_missing_item_and_restore_without_downloading") {
+        require_cloud_files();
+        if !wps_repair_pipe::child("windows_cloud::wps_fod_ask_for_missing_item_and_restore_without_downloading") {
             return Ok(());
         }
         use cloudsync::{cloud, sync_protocol::EventKind};
@@ -4291,6 +4304,7 @@ mod windows_cloud {
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_directory_retention_preserves_hidden_child_and_settles_siblings() -> anyhow::Result<()> {
         check_internal_index_recovery(true)
@@ -4298,9 +4312,7 @@ mod windows_cloud {
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
     fn check_internal_index_recovery(retain_directory: bool) -> anyhow::Result<()> {
-        if !live() {
-            return Ok(());
-        }
+        require_cloud_files();
         use cloudsync::cloud;
         let mock = MockWps::start();
         let mut temp = retained_cloud_status_temp();
@@ -4485,11 +4497,10 @@ mod windows_cloud {
     }
 
     #[cfg(feature = "owned-wps-loopback-fixture")]
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_live_observer_deletes_witnessed_items_but_reviews_offline_deletion() -> anyhow::Result<()> {
-        if !live() {
-            return Ok(());
-        }
+        require_cloud_files();
         use cloudsync::sync_protocol::EventKind;
 
         let mock = MockWps::start();
@@ -4599,10 +4610,11 @@ mod windows_cloud {
         Ok(())
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     #[cfg(feature="owned-wps-loopback-fixture")]
     fn wps_fod_internal_index_restart_upload_and_detach(){
-        if !live(){return;}
+        require_cloud_files();
         let mock=MockWps::start();
         mock.add_file(0,"remote.bin",&data(17,4096));
         mock.add_folder(0,"Settled");
@@ -4629,9 +4641,10 @@ mod windows_cloud {
         assert!(!cloudsync::cloud::owned_root(&root).unwrap());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_fod_internal_index_is_hidden_and_never_synchronized(){
-        if !live(){return;}
+        require_cloud_files();
         use std::os::windows::fs::MetadataExt;
         let mock=MockWps::start();
         let preserved=mock.add_folder(0,".cloudsync-work");
@@ -4673,9 +4686,7 @@ mod windows_cloud {
     #[test]
     #[cfg_attr(not(feature = "owned-wps-loopback-fixture"), ignore = "requires an owned loopback upload listener (--features owned-wps-loopback-fixture)")]
     fn wps_fod_retrofits_existing_synced_ordinary_files_without_reupload() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         let mock = MockWps::start();
         let temp = tempfile::tempdir().unwrap();
     let fixture_family=cloudsync::wps::sync::OwnedWpsFixtureFamily::new(&temp).unwrap();
@@ -4763,11 +4774,10 @@ mod windows_cloud {
         assert!(mock.errors().is_empty(), "{:?}", mock.errors());
     }
 
+    #[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
     #[test]
     fn wps_pause_third_party_reads_respect_hydration_policy_and_resident_bytes() {
-        if !live() {
-            return;
-        }
+        require_cloud_files();
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         use std::sync::mpsc;

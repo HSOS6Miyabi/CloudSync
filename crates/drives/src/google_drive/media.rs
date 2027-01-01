@@ -357,14 +357,15 @@ pub(super) fn download_decoded(
         Ok(request)
     });
     w.verify()?;
-    let mut stage = tempfile::Builder::new()
+    let stage = tempfile::Builder::new()
         .prefix("google-drive-download-")
         .rand_bytes(32)
         .tempfile_in(&w.work)?;
     let mut progress = cloudsync_base::transfer::FileProgress::start(&w.root, display_path, false, size,
         previous.exists().then_some(previous.file_key.as_str()));
     let feedback_path=w.path(policy_path).ok();
-    let mut logical=LogicalSink::new(&mut stage);
+    let mut out=cloudsync_transfer_io::file::Writer::new(stage.as_file(),0)?;
+    let mut logical=LogicalSink::new(&mut out);
     let mut decoder=cloudsync_base::storage_transforms::LogicalDownloadWriter::new(
         transforms,recorded_codec,feedback_path.as_deref(),policy_path,size,&mut logical)?;
     // The Drive-native wire checksum adapter is also used by uploads.
@@ -411,7 +412,7 @@ pub(super) fn download_decoded(
     if let Some(modified) = item.modified_time.as_deref().and_then(parse_rfc3339) {
         stage.as_file().set_modified(modified)?;
     }
-    stage.as_file().sync_all()?;
+    cloudsync_transfer_io::file::sync(stage.as_file())?;
     w.verify()?;
     cloudsync_base::model::sync_dir(&w.work)?;
     let leaf = stage
@@ -480,6 +481,11 @@ mod tests {
         stage.read_block(0, &mut exact)?;
         assert_eq!(exact, original);
         std::fs::write(&file, vec![0xcd; original.len()])?;
+        // Two writes within one tick of the clock leave the same time. Then only
+        // the digest of the sent bytes tells them apart, see
+        // multipart_local_digest_failure_preserves_typed_deferred_across_redaction.
+        let later = std::fs::metadata(&file)?.modified()? + std::time::Duration::from_secs(1);
+        File::options().write(true).open(&file)?.set_modified(later)?;
         assert!(stage.reader_at(0).is_err(), "edited ordinary source must be deferred, not copied");
         assert!(snapshot(&w, "example.bin", &expected).is_err());
         Ok(())

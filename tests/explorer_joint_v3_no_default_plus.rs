@@ -23,27 +23,14 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-fn ensure_r3_8_env() -> bool {
-    if std::env::var("CLOUDSYNC_CFAPI_TEST").as_deref() != Ok("1")
-        || std::env::var("CLOUDSYNC_EXPLORER_TEST").as_deref() != Ok("1")
-    {
-        return false;
+/// The settings of this fixture. Returns the program whose icons Explorer shows.
+fn explorer_settings() -> PathBuf {
+    for name in ["CLOUDSYNC_CFAPI_TEST", "CLOUDSYNC_EXPLORER_TEST"] {
+        assert_eq!(std::env::var(name).as_deref(), Ok("1"), "{name}");
     }
-    if std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_none() {
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            let home = PathBuf::from(home);
-            for cand in [
-                home.join(r"cpb05f-o-ad53a25da99e488e\b\installer-stage\CloudSyncDesktop.exe"),
-                home.join(r"attn-d9e7a3fcda30\gui\CloudSyncDesktop.exe"),
-            ] {
-                if cand.is_file() {
-                    std::env::set_var("CLOUDSYNC_DESKTOP_ICON_EXE", &cand);
-                    break;
-                }
-            }
-        }
-    }
-    std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").is_some()
+    let icon = PathBuf::from(std::env::var_os("CLOUDSYNC_DESKTOP_ICON_EXE").expect("CLOUDSYNC_DESKTOP_ICON_EXE"));
+    assert!(icon.is_file(), "CLOUDSYNC_DESKTOP_ICON_EXE names no file: {}", icon.display());
+    icon
 }
 
 fn blake3_hex(bytes: &[u8]) -> String {
@@ -56,11 +43,10 @@ fn file_digest_and_id(path: &Path) -> Result<(String, String)> {
     Ok((blake3_hex(&bytes), id))
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn r3_8_v3_no_default_plus_empty_ack_transitions_negatives_and_retirement() -> Result<()> {
-    if !ensure_r3_8_env() {
-        return Ok(());
-    }
+    explorer_settings();
 
     let mut temp = cloud::sync_root_tempdir("r3-8-no-plus-")?;
     temp.disable_cleanup(true);
@@ -407,11 +393,10 @@ fn r3_8_v3_no_default_plus_empty_ack_transitions_negatives_and_retirement() -> R
     Ok(())
 }
 
+#[ignore = "needs CLOUDSYNC_CFAPI_TEST=1, CLOUDSYNC_EXPLORER_TEST=1, CLOUDSYNC_DESKTOP_ICON_EXE"]
 #[test]
 fn r3_8_legacy_same_semantics_republish_fence_enforced() -> Result<()> {
-    if !ensure_r3_8_env() {
-        return Ok(());
-    }
+    explorer_settings();
 
     let mut temp = cloud::sync_root_tempdir("r3-8-fence-")?;
     temp.disable_cleanup(true);

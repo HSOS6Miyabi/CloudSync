@@ -744,7 +744,7 @@ $child=[Diagnostics.Process]::new()
 $psi=[Diagnostics.ProcessStartInfo]::new($testFile.FullName)
 $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
 $psi.WorkingDirectory=$outputCanonical
-$psi.Arguments="--exact $Selector --nocapture"
+$psi.Arguments="--exact $Selector --ignored --nocapture"
 $psi.RedirectStandardOutput=$true;$psi.RedirectStandardError=$true;$psi.RedirectStandardInput=$true
 foreach($key in @($psi.EnvironmentVariables.Keys)){
  if($key -match '^(CLOUDSYNC_|CS_|WPS_|NWAFU_|RESTIC_|AWS_|CARGO_|RUST)'){$psi.EnvironmentVariables.Remove($key)}

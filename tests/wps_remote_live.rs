@@ -9,12 +9,10 @@
 
 use wps365_sdk::{Config, WpsClient};
 
+#[ignore = "uses a real WPS account: WPS365_LIVE_COOKIE_FILE"]
 #[test]
 fn live_wps_list_and_range_read() {
-    let Some(cookie_file) = std::env::var_os("WPS365_LIVE_COOKIE_FILE") else {
-        eprintln!("skipping live WPS range test: WPS365_LIVE_COOKIE_FILE is not set");
-        return;
-    };
+    let cookie_file = std::env::var_os("WPS365_LIVE_COOKIE_FILE").expect("WPS365_LIVE_COOKIE_FILE");
     let cookie = std::fs::read_to_string(&cookie_file).expect("read WPS live cookie file").trim().to_owned();
     assert!(!cookie.is_empty(), "WPS live cookie file is empty");
     std::env::set_var("CLOUDSYNC_WPS_LIVE_COOKIE", &cookie);
@@ -61,12 +59,11 @@ fn live_wps_list_and_range_read() {
 
 /// Optional cleanup/delete probe: set `WPS365_LIVE_DELETE_NAME` to a top-level
 /// folder name in the team space selected by `WPS365_LIVE_DELETE_GROUP`.
+#[ignore = "uses a real WPS account: WPS365_LIVE_COOKIE_FILE, WPS365_LIVE_DELETE_NAME"]
 #[test]
 fn live_wps_delete_named_folder() {
-    let (Some(cookie_file), Some(name)) = (std::env::var_os("WPS365_LIVE_COOKIE_FILE"), std::env::var("WPS365_LIVE_DELETE_NAME").ok()) else {
-        eprintln!("skipping live WPS delete test: WPS365_LIVE_COOKIE_FILE / WPS365_LIVE_DELETE_NAME is not set");
-        return;
-    };
+    let cookie_file = std::env::var_os("WPS365_LIVE_COOKIE_FILE").expect("WPS365_LIVE_COOKIE_FILE");
+    let name = std::env::var("WPS365_LIVE_DELETE_NAME").expect("WPS365_LIVE_DELETE_NAME");
     let cookie = std::fs::read_to_string(&cookie_file).expect("read WPS live cookie file").trim().to_owned();
     std::env::set_var("CLOUDSYNC_WPS_LIVE_COOKIE", &cookie);
     let config = Config::wps().with_cookie_env("CLOUDSYNC_WPS_LIVE_COOKIE");
@@ -99,12 +96,10 @@ fn live_wps_delete_named_folder() {
 /// Live bridge-level read/write probe (no WinFsp helper): mount the MoeTeam
 /// space root over the loopback WPS bridge, create/write/read/rename/delete a
 /// uniquely named scratch folder, then clean it up.
+#[ignore = "uses a real WPS account: WPS365_LIVE_COOKIE_FILE, WPS365_LIVE_BRIDGE_RW"]
 #[test]
 fn live_wps_bridge_http_rw_probe() {
-    if std::env::var_os("WPS365_LIVE_BRIDGE_RW").is_none() {
-        eprintln!("skipping live WPS bridge RW probe: WPS365_LIVE_BRIDGE_RW is not set");
-        return;
-    }
+    assert!(std::env::var_os("WPS365_LIVE_BRIDGE_RW").is_some(), "WPS365_LIVE_BRIDGE_RW allows this test to write");
     let cookie_file = std::env::var_os("WPS365_LIVE_COOKIE_FILE").expect("WPS365_LIVE_COOKIE_FILE");
     let cookie = std::fs::read_to_string(cookie_file).expect("read WPS live cookie file").trim().to_owned();
     std::env::set_var("CLOUDSYNC_WPS_LIVE_COOKIE", &cookie);

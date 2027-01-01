@@ -581,23 +581,38 @@ fn a_disk_fault_keeps_the_old_file_and_a_retry_succeeds() -> Result<()> {
 #[test]
 fn a_same_size_change_that_failed_locally_is_not_taken_as_received() -> Result<()> {
     use cloudsync_transfer_io::fault::{arm, Fault};
-    let f = Fixture::new("personal")?;
-    let local = f.root.join("note.txt");
-    f.remote().put("a", "note.txt", b"old!");
-    let mut sync = f.open(true)?;
-    sync.sync_once()?;
-    f.remote().put("a", "note.txt", b"new!");
-    {
-        let disk = arm(f._tmp.path(), Fault::Sync);
-        assert!(sync.sync_once().is_err());
-        assert!(disk.hits() > 0);
+    // None: on Windows another program holds the file open.
+    for fault in [Some(Fault::Full(0)), Some(Fault::Sync), None] {
+        if fault.is_none() && !cfg!(windows) { continue; }
+        for edited in [false, true] {
+            let f = Fixture::new("personal")?;
+            let local = f.root.join("note.txt");
+            f.remote().put("a", "note.txt", b"old!");
+            let mut sync = f.open(true)?;
+            sync.sync_once()?;
+            f.remote().put("a", "note.txt", b"new!");
+            {
+                #[cfg(windows)]
+                let _held = fault.is_none().then(|| cloudsync_transfer_io::fault::hold_open(&local)).transpose()?;
+                let disk = fault.map(|fault| arm(f._tmp.path(), fault));
+                let failed = sync.sync_once();
+                assert!(failed.is_err(), "{fault:?} must be reported");
+                assert!(disk.is_none_or(|disk| disk.hits() > 0), "{fault:?} did not happen: {failed:?}");
+                assert_eq!(fs::read(&local)?, b"old!");
+            }
+            if !edited {
+                sync.sync_once()?;
+                assert_eq!(fs::read(&local)?, b"new!", "{fault:?}");
+                continue;
+            }
+            fs::write(&local, b"mine, edited after the failure")?;
+            sync.sync_once()?;
+            let names: Vec<_> = fs::read_dir(&f.root)?.collect::<std::io::Result<_>>()?;
+            let kept = |bytes: &[u8]| names.iter().any(|e| e.path().is_file() && fs::read(e.path()).is_ok_and(|b| b == bytes));
+            assert!(kept(b"new!"), "{fault:?}: the remote change was lost");
+            assert!(kept(b"mine, edited after the failure"), "{fault:?}: the local edit was lost");
+        }
     }
-    fs::write(&local, b"mine, edited after the failure")?;
-    sync.sync_once()?;
-    let names: Vec<_> = fs::read_dir(&f.root)?.collect::<std::io::Result<_>>()?;
-    let kept = |bytes: &[u8]| names.iter().any(|e| e.path().is_file() && fs::read(e.path()).is_ok_and(|b| b == bytes));
-    assert!(kept(b"new!"), "the remote change was lost");
-    assert!(kept(b"mine, edited after the failure"), "the local edit was lost");
     Ok(())
 }
 

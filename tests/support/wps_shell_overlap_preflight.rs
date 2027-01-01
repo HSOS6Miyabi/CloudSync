@@ -1,12 +1,11 @@
+#[ignore = "needs Cloud Files: CLOUDSYNC_CFAPI_TEST=1"]
 #[test]
 fn wps_shell_register_overlap_preflight_returns_access_denied_without_crash() -> anyhow::Result<()> {
     use anyhow::ensure;
     use cloudsync::cloud;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-    if !live() {
-        return Ok(());
-    }
+    require_cloud_files();
     const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
     const ROOT_IDENTITY: &[u8] = b"CloudSync.Native\0";
 

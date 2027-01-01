@@ -167,7 +167,7 @@ impl Link<'_> {
                     },
                 )?;
                 // Retain the checked Unix handle or Windows no-delete handle across all writes.
-                out.sync_all()?;
+                cloudsync_transfer_io::file::sync(&out)?;
                 if !completed || interrupt.is_some_and(|f| f()) {
                     return Err(WatchInterrupted.into());
                 }

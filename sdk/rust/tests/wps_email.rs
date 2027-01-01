@@ -484,10 +484,7 @@ fn node_available() -> bool {
 
 #[test]
 fn node_mjs_helper_receives_credentials_only_through_env_and_uses_isolated_cookie_file() {
-    if !node_available() {
-        eprintln!("skipping Node .mjs helper test: node not found on PATH");
-        return;
-    }
+    assert!(node_available(), "this test needs node on PATH");
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("mock-wps-email-login.mjs");
     let script_body = [

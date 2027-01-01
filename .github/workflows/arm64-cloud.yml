@@ -51,11 +51,14 @@ jobs:
           key: dev
       - name: Compile the lifecycle tests
         id: compile
-        run: cargo test --locked --test sync --test shell_lifetime --no-run
-      - run: cargo test --test sync cloud_filter -- --nocapture --test-threads=1
+        run: cargo test --locked --workspace --test sync --test shell_lifetime --no-run
+      - name: Verify native Cloud Filter synchronization
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite cloud-filter
       - name: Verify COM apartment and activation factory lifetimes
         if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
-        run: cargo test --test shell_lifetime -- --nocapture --test-threads=1
+        shell: pwsh
+        run: ./tests/gated-fixtures.ps1 -Suite shell-lifetime
       - run: cargo build
       - name: Verify Explorer UI independently
         if: matrix.arch == 'arm64'

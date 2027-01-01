@@ -135,6 +135,34 @@ fn path(file: &File) -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&name[..n])))
 }
 
+/// Another program that reads a file and lets nobody replace it, until dropped.
+#[cfg(windows)]
+pub struct HeldOpen(std::process::Child);
+
+#[cfg(windows)]
+pub fn hold_open(path: &Path) -> io::Result<HeldOpen> {
+    use std::{io::BufRead, process::{Command, Stdio}};
+    let script = "$f = [IO.File]::Open($env:CLOUDSYNC_HELD_FILE, 'Open', 'Read', 'ReadWrite'); 'held'; [void][Console]::In.Read()";
+    let mut held = HeldOpen(Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("CLOUDSYNC_HELD_FILE", path)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
+    let mut line = String::new();
+    io::BufReader::new(held.0.stdout.take().expect("piped output")).read_line(&mut line)?;
+    if line.trim() != "held" {
+        return Err(io::Error::other("the other program could not open the file"));
+    }
+    Ok(held)
+}
+
+#[cfg(windows)]
+impl Drop for HeldOpen {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

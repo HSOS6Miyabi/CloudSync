@@ -3,7 +3,7 @@
 #[test]
 #[ignore = "registers a private NTFS root and writes 988 MiB; requires CLOUDSYNC_CFAPI_TEST=1"]
 fn wps_fod_large_exe_progress() -> anyhow::Result<()> {
-    anyhow::ensure!(live(), "CLOUDSYNC_CFAPI_TEST=1 required");
+    require_cloud_files();
     const CHILD: &str = "CLOUDSYNC_OWNED_LARGE_PROGRESS_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe()?)

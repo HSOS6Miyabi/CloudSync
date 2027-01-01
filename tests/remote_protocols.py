@@ -283,11 +283,13 @@ def exercise(directory, backend, options, read, head=None):
                                  check=True, timeout=60, stdout=subprocess.PIPE, text=True)
         actual = [line.removesuffix(": test") for line in listing.stdout.splitlines() if line.endswith(": test")]
         assert len(actual) == len(names) and set(actual) == names
-        result = subprocess.run([str(MUTEX_TEST), "--nocapture"], env=mutex_env,
+        other = [f"concurrent_{kind}_directory_creation" for kind in ("sftp", "webdav") if kind != backend]
+        skip = [word for name in other for word in ("--skip", name)]
+        result = subprocess.run([str(MUTEX_TEST), "--nocapture", "--include-ignored", *skip], env=mutex_env,
                                 timeout=600, stdout=subprocess.PIPE, text=True)
         print(result.stdout, end="", flush=True)
         result.check_returncode()
-        assert any(line.startswith("test result: ok. 4 passed; 0 failed; 0 ignored;")
+        assert any(line.startswith(f"test result: ok. {len(names) - len(other)} passed; 0 failed; 0 ignored;")
                    for line in result.stdout.splitlines())
 
     # The result of one stage must not hide the others.

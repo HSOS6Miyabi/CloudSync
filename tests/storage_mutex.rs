@@ -2,9 +2,10 @@ use cloudsync::remote_store::OpenStore;
 use cloudsync::remote_store::Config;
 use std::sync::{Arc,Barrier,atomic::{AtomicUsize,Ordering}};
 
+#[ignore = "needs a storage server: CLOUDSYNC_MUTEX_TEST_CONFIG"]
 #[test]
 fn independent_remote_connections_exclude_competing_writers(){
-    let Some(path)=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG")else{return};
+    let path=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG").expect("CLOUDSYNC_MUTEX_TEST_CONFIG");
     let config=Config::read(std::path::Path::new(&path)).unwrap();
     let first=config.open().unwrap();let second=config.open().unwrap();
     let guard=first.lock("cloudsync/test.lock").unwrap();
@@ -82,11 +83,12 @@ fn writer_ownership_survives_process_boundaries() {
     store.lock(LOCK).unwrap().release().unwrap();
 }
 
+#[ignore = "needs a storage server: CLOUDSYNC_MUTEX_TEST_CONFIG"]
 #[test]
 fn concurrent_webdav_directory_creation(){
-    let Some(path)=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG")else{return};
+    let path=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG").expect("CLOUDSYNC_MUTEX_TEST_CONFIG");
     let config=Config::read(std::path::Path::new(&path)).unwrap();
-    if config.backend!="webdav"{return}
+    assert_eq!(config.backend,"webdav");
     let start=Arc::new(Barrier::new(12));
     std::thread::scope(|scope|{
         let mut workers=Vec::new();
@@ -107,11 +109,12 @@ fn concurrent_webdav_directory_creation(){
     store.delete_file("cloudsync/shared-directory/probe").unwrap();
 }
 
+#[ignore = "needs a storage server: CLOUDSYNC_MUTEX_TEST_CONFIG"]
 #[test]
 fn concurrent_sftp_directory_creation(){
-    let Some(path)=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG")else{return};
+    let path=std::env::var_os("CLOUDSYNC_MUTEX_TEST_CONFIG").expect("CLOUDSYNC_MUTEX_TEST_CONFIG");
     let config=Config::read(std::path::Path::new(&path)).unwrap();
-    if config.backend!="sftp"{return}
+    assert_eq!(config.backend,"sftp");
     let start=Arc::new(Barrier::new(4));
     std::thread::scope(|scope|{
         let mut workers=Vec::new();

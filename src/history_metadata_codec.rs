@@ -218,8 +218,9 @@ pub(crate) fn restore(codec:&Codec,backend:&impl Backend,operation:&str,authoriz
    restore(&codec,&fixture,&intent.operation,&intent.target,&output,"restored.bin",2*1024*1024).unwrap();
    assert_eq!(fs::read(output.join("restored.bin")).unwrap(),vec![11;1024*1024+17]);println!("ACTUAL_SECOND_DEVICE_HISTORY_RESTORE_OK");
  }
+ #[ignore = "needs an SFTP server: CLOUDSYNC_HISTORY_FIXTURE_CONFIG"]
  #[test]fn mature_sftp_cross_device_history_restore(){
-   if std::env::var_os("CLOUDSYNC_HISTORY_FIXTURE_CONFIG").is_none(){println!("fixture not supplied");return}
+   assert!(std::env::var_os("CLOUDSYNC_HISTORY_FIXTURE_CONFIG").is_some(),"CLOUDSYNC_HISTORY_FIXTURE_CONFIG");
    let fixture=RemoteFixture::open();
    assert!(fixture.store.list("") .unwrap().is_empty(),"history fixture must be dedicated empty storage");
    fixture.store.mkdir(".cloudsync-direct/history").unwrap();

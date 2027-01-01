@@ -23,11 +23,8 @@ use wps365_sdk::{Config, WpsClient};
 #[test]
 #[ignore = "performs one real WPS native email/password browser-helper login; set WPS_EMAIL and WPS_PASSWORD"]
 fn live_native_email_login_then_session_reuse_without_second_login() {
-    let email_set = std::env::var("WPS_EMAIL").map(|value| !value.trim().is_empty()).unwrap_or(false);
-    let password_set = std::env::var("WPS_PASSWORD").map(|value| !value.trim().is_empty()).unwrap_or(false);
-    if !email_set || !password_set {
-        eprintln!("skipping live WPS email login: WPS_EMAIL and WPS_PASSWORD must be set");
-        return;
+    for name in ["WPS_EMAIL", "WPS_PASSWORD"] {
+        assert!(std::env::var(name).is_ok_and(|value| !value.trim().is_empty()), "set {name}");
     }
 
     let state = tempfile::tempdir().expect("temporary WPS state directory");
