@@ -2597,7 +2597,9 @@ mod windows_cloud {
         assert!(String::from_utf8_lossy(&refused.stdout).contains("SYNC OK"));
         assert!(cloudsync::cloud::owned_root(&root).unwrap());
         assert_eq!(cloudsync::cloud::placeholder_on_disk_bytes(&online).unwrap(), Some(0));
-        assert!(mock.blob_requests().is_empty());
+        // A new file's first 32 bytes show whether it is encrypted or compressed.
+        let requests = mock.blob_requests();
+        assert!(requests.iter().all(|r| r.range.as_deref() == Some("bytes=0-31")), "content was requested: {requests:?}");
         drop(writer);
         assert_eq!(fs::read(&marker).unwrap(), b"1");
         fs::remove_file(&marker).unwrap();
