@@ -1180,6 +1180,8 @@ fn storage_quota_handles_unlimited_workspace_and_shared_drives_honestly() -> Res
     let env_key = "CLOUDSYNC_TEST_GDRIVE_SHARED_QUOTA_TOK";
     std::env::set_var(env_key, "dummy-token-value");
     let cfg = Config {
+        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "google-drive".into(),
         options: [
             ("root_id".into(), "folder123".into()),

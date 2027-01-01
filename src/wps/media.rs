@@ -547,7 +547,7 @@ mod tests {
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::copy(dir.path().join("wps-sync.db"), state.join("wps-sync.db")).unwrap();
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test"},"credentials":{}}"#).unwrap();
         let service = WpsMediaService::open(&storage, &state).expect("open service offline");
         assert_eq!(service.policy(), ThumbnailPolicy::Local);
 
@@ -615,7 +615,7 @@ mod tests {
         let e=server.db.lock().unwrap().entry("photo.jpg").unwrap();let db=Connection::open(state.join("wps-sync.db")).unwrap();
         db.execute_batch("CREATE TABLE wps_base(path TEXT PRIMARY KEY,data TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO wps_meta VALUES('transform_fingerprint','off');").unwrap();
         let mut row=serde_json::json!({"kind":"file","hash":e.hash,"size":e.size,"group_id":1,"remote_id":2,"fver":3,"remote_size":e.size,"fsha":"fixture"});baseline(&db,"photo.jpg",&row);
-        let config=dir.path().join("wps.json");std::fs::write(&config,r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first"},"credentials":{}}"#).unwrap();
+        let config=dir.path().join("wps.json");std::fs::write(&config,r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first"},"credentials":{}}"#).unwrap();
         let service=WpsMediaService::open(&config,&state).unwrap();let expected=service.lookup_untransformed_thumbnail("photo.jpg",&e).unwrap();
         assert!(service.thumbnail_mapping_is_current(&server.w,"photo.jpg",&e,&expected));
         // Model an intervening observation without a provider request: the
@@ -635,7 +635,7 @@ mod tests {
         let storage = dir.path().join("wps.json");
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first"},"credentials":{}}"#).unwrap();
         let cloud = WpsMediaService::open(&storage, &state).unwrap();
         assert_eq!(cloud.policy(), ThumbnailPolicy::CloudFirst);
         assert_eq!(cloud.policy().sources(true), &[ThumbnailSource::Cloud, ThumbnailSource::Local]);
@@ -643,7 +643,7 @@ mod tests {
         // An enabled transform in the current media client keeps the configured
         // policy so rows proven `stored_codec: "plain"` can still serve vendor
         // thumbnails while transformed or unverified rows are rejected per file.
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first","transform_compress":"gzip"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test","thumbnail_policy":"cloud_first","transform_compress":"gzip"},"credentials":{}}"#).unwrap();
         let transformed=WpsMediaService::open(&storage,&state).unwrap();
         assert_eq!(transformed.policy(),ThumbnailPolicy::CloudFirst);
         {
@@ -664,21 +664,21 @@ mod tests {
             assert!(transformed.lookup_untransformed_thumbnail("legacy.jpg",&legacy_e).is_some(),"legacy row allowed when transform_fingerprint == off");
         }
 
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","cloud_thumbnail_preferred":"true"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test","cloud_thumbnail_preferred":"true"},"credentials":{}}"#).unwrap();
         let preferred = WpsMediaService::open(&storage, &state).unwrap();
         assert_eq!(preferred.policy(), ThumbnailPolicy::CloudFirst);
 
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"local_first"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test","thumbnail_policy":"local_first"},"credentials":{}}"#).unwrap();
         let local_first = WpsMediaService::open(&storage, &state).unwrap();
         assert_eq!(local_first.policy(), ThumbnailPolicy::LocalFirst);
         assert_eq!(local_first.policy().sources(true), &[ThumbnailSource::Local, ThumbnailSource::Cloud]);
 
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test"},"credentials":{}}"#).unwrap();
         assert_eq!(WpsMediaService::open(&storage, &state).unwrap().policy(), ThumbnailPolicy::Local);
 
-        std::fs::write(&storage, r#"{"backend":"wps","options":{"cookie":"wps_sid=test","thumbnail_policy":"nonsense"},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=test","thumbnail_policy":"nonsense"},"credentials":{}}"#).unwrap();
         assert!(WpsMediaService::open(&storage, &state).is_err());
-        std::fs::write(&storage, r#"{"backend":"local","options":{},"credentials":{}}"#).unwrap();
+        std::fs::write(&storage, r#"{"backend":"local","processor_family":"cloudsync","options":{},"credentials":{}}"#).unwrap();
         assert!(WpsMediaService::open(&storage, &state).is_err());
     }
 }

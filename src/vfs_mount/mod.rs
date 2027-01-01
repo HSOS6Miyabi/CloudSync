@@ -1248,7 +1248,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("files/docs")).unwrap();
         let cfg = root.join("storage.json");
-        fs::write(&cfg, serde_json::json!({"backend":"local","options":{"root":root.display().to_string()}}).to_string()).unwrap();
+        fs::write(&cfg, serde_json::json!({"backend":"local","processor_family":"cloudsync","options":{"root":root.display().to_string()}}).to_string()).unwrap();
         // A valid embedded subpath resolves below <root>/files.
         let args = MountArgs { paths: vec![format!("storage:{}:docs", cfg.display()), "R:".into()], ..parse_default_mount_args() };
         let (resolved, _) = resolve_remote(&args, false).unwrap();
@@ -1287,7 +1287,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cs-vfs-wps-resolve-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("wps.json");
-        fs::write(&cfg, serde_json::json!({"backend":"wps","options":{}}).to_string()).unwrap();
+        fs::write(&cfg, serde_json::json!({"backend":"wps","processor_family":"cloudsync","options":{}}).to_string()).unwrap();
         let workspace = dir.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
 
@@ -1337,7 +1337,7 @@ mod tests {
         }
 
         // Unsupported scope is rejected in the resolver.
-        fs::write(&cfg, serde_json::json!({"backend":"wps","options":{"scope":"bogus"}}).to_string()).unwrap();
+        fs::write(&cfg, serde_json::json!({"backend":"wps","processor_family":"cloudsync","options":{"scope":"bogus"}}).to_string()).unwrap();
         let args = MountArgs { paths: vec!["R:".into()], storage: Some(cfg.clone()), ..parse_default_mount_args() };
         assert!(resolve_remote(&args, false).is_err());
         let _ = fs::remove_dir_all(&dir);

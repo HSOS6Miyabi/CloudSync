@@ -250,6 +250,8 @@ mod tests {
             fs::create_dir(&root)?;
             fs::write(root.join("a"), b"base")?;
             let cfg = Config {
+                processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+                restic_native_compression:None,
                 backend: "local".into(),
                 options: std::collections::BTreeMap::from([(
                     "root".into(),

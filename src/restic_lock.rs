@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn compatible_readers_exclude_maintenance(){
         let temp=tempfile::tempdir().unwrap();let repo=temp.path().join("repo");
-        let config=Config{backend:"local".into(),options:BTreeMap::from([("root".into(),repo.to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:BTreeMap::from([("root".into(),repo.to_str().unwrap().into())]),credentials:Default::default()};
         restic::init(&config,"lock-test-password").unwrap();
         let session=restic::Session::open(&config,"lock-test-password",None).unwrap();
         let store=config.open().unwrap();

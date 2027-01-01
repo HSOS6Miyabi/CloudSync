@@ -205,6 +205,7 @@ def main():
                     opts.update(extra_options)
                 cfg = {
                     "backend": "s3",
+                    "processor_family":"cloudsync",
                     "options": opts,
                     "credentials": {
                         "access_key_id": ak_var,

@@ -43,7 +43,7 @@ fn writer_ownership_survives_process_boundaries() {
             let path = temp.path().join("storage.json");
             let root = temp.path().join("repository");
             fs::write(&path, serde_json::to_vec(&serde_json::json!({
-                "backend":"local", "options":{"root": root}
+                "backend":"local", "processor_family":"cloudsync", "options":{"root": root}
             })).unwrap()).unwrap();
             path
         }

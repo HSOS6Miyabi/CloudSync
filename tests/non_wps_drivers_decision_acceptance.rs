@@ -707,6 +707,8 @@ impl ControlledS3 {
         std::env::set_var("NONWPS_S3_SYNTHETIC_AK", "nonwps-synthetic-access");
         std::env::set_var("NONWPS_S3_SYNTHETIC_SK", "nonwps-synthetic-secret");
         Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "s3".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), self.endpoint.clone()),
@@ -892,6 +894,8 @@ fn direct_bidirectional_local_conflict_latest_and_nonempty_dir_protection() -> R
     }
     let storage = tmp.path().join("local.json");
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -1030,6 +1034,8 @@ fn direct_bidirectional_webdav_hides_overwrite_and_delete_options() -> Result<()
     let srv = LoopbackServer::start(&srv_root, &srv_state)?;
 
     let base_store = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{}/dav", srv.url)),
@@ -1042,6 +1048,8 @@ fn direct_bidirectional_webdav_hides_overwrite_and_delete_options() -> Result<()
     base_store.mkdir("dav-bidir")?;
 
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{}/dav/dav-bidir", srv.url)),
@@ -1290,6 +1298,8 @@ fn direct_one_way_mirror_missing_review_exact_hash_and_no_reverse_discovery() ->
         fs::create_dir_all(d)?;
     }
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -1380,6 +1390,8 @@ fn direct_one_way_mirror_webdav_protects_missing_remote_delete() -> Result<()> {
     let srv = LoopbackServer::start(&srv_root, &srv_state)?;
 
     let base_store = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{}/dav", srv.url)),
@@ -1392,6 +1404,8 @@ fn direct_one_way_mirror_webdav_protects_missing_remote_delete() -> Result<()> {
     base_store.mkdir("dav-mirror")?;
 
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{}/dav/dav-mirror", srv.url)),
@@ -1596,6 +1610,8 @@ fn restic_watch_never_offers_delete_or_overwrite_decisions() -> Result<()> {
         fs::create_dir_all(d)?;
     }
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::Restic,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), repo.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -1676,6 +1692,8 @@ fn direct_sftp_unconfined_endpoint_fails_closed() -> Result<()> {
     fs::create_dir_all(&root)?;
     fs::write(root.join("guard.txt"), b"must-not-sync")?;
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "sftp".into(),
         options: BTreeMap::from([
             ("endpoint".into(), "sftp://127.0.0.1:1".into()),

@@ -121,6 +121,8 @@ pub(super) fn verify_upload(
 #[test]
 fn large_scope_refuses_alternate_origins_before_client_creation() {
     let mut config = crate::remote_store::Config {
+        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "wps".into(),
         options: Default::default(),
         credentials: Default::default(),

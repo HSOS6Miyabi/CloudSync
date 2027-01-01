@@ -41,7 +41,7 @@ fn config_read_or_recover_handles_bom_typed_fields_salvage_lkg_and_corrupt_creds
     let cfg_path = dir.path().join("storage.json");
 
     // 1. UTF-8 BOM + valid config.
-    let valid_json = r#"{"backend":"local","options":{"root":"C:\\tmp"},"credentials":{}}"#;
+    let valid_json = r#"{"backend":"local","processor_family":"cloudsync","options":{"root":"C:\\tmp"},"credentials":{}}"#;
     let mut with_bom = b"\xEF\xBB\xBF".to_vec();
     with_bom.extend_from_slice(valid_json.as_bytes());
     fs::write(&cfg_path, &with_bom)?;
@@ -53,7 +53,7 @@ fn config_read_or_recover_handles_bom_typed_fields_salvage_lkg_and_corrupt_creds
     // 2. Typed bool/number options + unknown field -> salvaged cleanly.
     fs::write(
         &cfg_path,
-        r#"{"backend":"s3","options":{"multipart_part_mib":64,"use_ssl":true,"ignored_nested":{"x":1}},"credentials":{"access_key_id":"MY_KEY_ENV"},"unknown_top_level":42}"#,
+        r#"{"backend":"s3","processor_family":"cloudsync","options":{"multipart_part_mib":64,"use_ssl":true,"ignored_nested":{"x":1}},"credentials":{"access_key_id":"MY_KEY_ENV"},"unknown_top_level":42}"#,
     )?;
     let salvaged = Config::read_or_recover(&cfg_path, Some(&state))?;
     assert_eq!(salvaged.backend, "s3");
@@ -71,17 +71,18 @@ fn config_read_or_recover_handles_bom_typed_fields_salvage_lkg_and_corrupt_creds
     );
     assert!(has_quarantine_dir(&state));
 
-    // 3. Truncated garbage JSON -> falls back to last-known-good-config.json.
+    // 3. Truncated garbage JSON has no authoritative family. Never guess
+    // from an otherwise valid last-known-good backup.
     fs::write(&cfg_path, b"{truncated garbage")?;
-    let restored = Config::read_or_recover(&cfg_path, Some(&state))?;
-    assert_eq!(restored.backend, "local");
+    assert!(Config::read_or_recover(&cfg_path, Some(&state)).is_err());
+    assert_eq!(fs::read(&cfg_path)?,b"{truncated garbage");
 
     // 4. Corrupt non-object credentials without LKG -> fails closed!
     let state_no_lkg = dir.path().join("state-no-lkg");
     fs::create_dir(&state_no_lkg)?;
     fs::write(
         &cfg_path,
-        r#"{"backend":"s3","options":{},"credentials":["bad"]}"#,
+        r#"{"backend":"s3","processor_family":"cloudsync","options":{},"credentials":["bad"]}"#,
     )?;
     assert!(
         Config::read_or_recover(&cfg_path, Some(&state_no_lkg)).is_err(),
@@ -112,6 +113,8 @@ fn partial_transform_rules_salvage_and_s3_multipart_clamping() -> Result<()> {
     let cfg_path = dir.path().join("storage.json");
 
     let mut cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             (

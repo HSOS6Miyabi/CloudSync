@@ -325,7 +325,7 @@ mod tests {
         let state=t.path().join("state");
         let remote=t.path().join("remote");
         fs::create_dir(&root)?;
-        let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([
+        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([
             ("root".into(),remote.to_str().context("fixture path")?.into())
         ]),credentials:Default::default()};
         let open=|initialize|Direct::open_additions(&root,&state,&cfg,initialize,

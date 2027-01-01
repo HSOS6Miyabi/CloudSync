@@ -1403,6 +1403,7 @@ fn w29_sftp_openssh_extensions_windows_drive_mapping_and_statvfs() -> Result<()>
         &cfg_path,
         serde_json::to_vec_pretty(&json!({
             "backend": "sftp",
+            "processor_family":"cloudsync",
             "options": {
                 "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                 "root": lower_root,
@@ -1548,6 +1549,7 @@ fn w29_sftp_openssh_symlink_and_junction_escape_rejected() -> Result<()> {
         &cfg_path,
         serde_json::to_vec_pretty(&json!({
             "backend": "sftp",
+            "processor_family":"cloudsync",
             "options": {
                 "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                 "root": srv.sftp_drive_root("scoped_root"),
@@ -1681,6 +1683,7 @@ fn w29_sftp_controlled_extensions_volume1_mapping_escape_and_bad_statvfs() -> Re
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/documents/课题",
@@ -1750,6 +1753,7 @@ fn w29_sftp_controlled_extensions_volume1_mapping_escape_and_bad_statvfs() -> Re
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/documents/vol",
@@ -1816,6 +1820,7 @@ fn w29_sftp_controlled_extensions_volume1_mapping_escape_and_bad_statvfs() -> Re
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/documents/vol",
@@ -1926,6 +1931,7 @@ fn w29_sftp_controlled_extensions_volume1_mapping_escape_and_bad_statvfs() -> Re
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/vol",
@@ -2015,6 +2021,7 @@ fn w29_sftp_controlled_extensions_volume1_mapping_escape_and_bad_statvfs() -> Re
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/documents/课题",
@@ -2118,6 +2125,7 @@ fn w29_sftp_disconnect_reconnect_and_identity_change_rejection() -> Result<()> {
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": srv.sftp_drive_root("reconn_vol"),
@@ -2277,6 +2285,7 @@ fn w29_sftp_disconnect_reconnect_and_identity_change_rejection() -> Result<()> {
             &cfg,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/documents/课题",
@@ -2381,6 +2390,7 @@ fn w29_sftp_openssh_full_general_matrix_end_to_end() -> Result<()> {
         &cfg,
         serde_json::to_vec_pretty(&json!({
             "backend": "sftp",
+            "processor_family":"cloudsync",
             "options": {
                 "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                 "root": srv.sftp_drive_root("matrix_root"),
@@ -2439,6 +2449,7 @@ fn w29_sftp_controlled_volume1_full_general_matrix_end_to_end() -> Result<()> {
         &cfg,
         serde_json::to_vec_pretty(&json!({
             "backend": "sftp",
+            "processor_family":"cloudsync",
             "options": {
                 "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                 "root": "/documents/课题矩阵",
@@ -2512,6 +2523,7 @@ fn w29_sftp_f0_universal_matrix_openssh_and_volume1() -> Result<()> {
             &cfg_path,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": srv.sftp_drive_root("f0_openssh_root"),
@@ -2575,6 +2587,7 @@ fn w29_sftp_f0_universal_matrix_openssh_and_volume1() -> Result<()> {
             &cfg_path,
             serde_json::to_vec_pretty(&json!({
                 "backend": "sftp",
+                "processor_family":"cloudsync",
                 "options": {
                     "endpoint": format!("sftp://127.0.0.1:{}", srv.port),
                     "root": "/documents/f0_vol1_root",

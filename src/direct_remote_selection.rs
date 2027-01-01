@@ -881,6 +881,8 @@ mod tests {
         let mut options = BTreeMap::new();
         options.insert("root".into(), peer.to_string_lossy().into_owned());
         Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "local".into(),
             options,
             credentials: BTreeMap::new(),

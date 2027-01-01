@@ -2116,6 +2116,7 @@ mod tests {
             &storage_cfg,
             serde_json::to_vec(&json!({
                 "backend": "local",
+                "processor_family":"cloudsync",
                 "options": { "root": storage_root.to_string_lossy() }
             }))
             .unwrap(),
@@ -2206,7 +2207,7 @@ mod tests {
         assert!(!state.exists(), "an unsupported backend must not create a draft");
 
         let storage = temp.path().join("storage.json");
-        let original = br#"{"backend":"wps","options":{},"credentials":{}}"#;
+        let original = br#"{"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{}}"#;
         std::fs::write(&storage, original).unwrap();
         set_default["storage"] = json!(storage);
         for (field, value) in [("pack","on"), ("self_preview","on"), ("split_mode","rclone_simple_json"), ("content_crypt","on")] {

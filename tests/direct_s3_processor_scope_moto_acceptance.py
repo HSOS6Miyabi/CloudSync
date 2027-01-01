@@ -464,7 +464,7 @@ def main():
                                         retries={"max_attempts": 0}, connect_timeout=5, read_timeout=15))
         s3.create_bucket(Bucket=bucket)
         storage, plan = fixture / "storage.json", fixture / "plan.json"
-        new_json(storage, {"backend": "s3", "options": {"endpoint": endpoint, "bucket": bucket,
+        new_json(storage, {"backend": "s3", "processor_family":"cloudsync", "options": {"endpoint": endpoint, "bucket": bucket,
                  "root": "/" + prefix, "region": "us-east-1", "access_key_id": "fixture-access",
                  "secret_access_key": "fixture-secret"}, "credentials": {}})
         new_json(plan, {"schema": 1, "selection": {"mode": "only", "value": ["Docs"]},

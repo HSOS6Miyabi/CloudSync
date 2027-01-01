@@ -41,6 +41,8 @@ resident-preview-worker = []
 owned-wps-recycle-fixture = []
 # Debug-only test integration; never enable for a distributable binary.
 owned-wps-loopback-fixture = ["wps365-sdk/owned-wps-loopback-fixture"]
+# Explicit debug-only legacy projection test harness. Never enable in product.
+owned-workspace-family-fixture = []
 
 [dependencies]
 xml-rs = "=0.8.29"

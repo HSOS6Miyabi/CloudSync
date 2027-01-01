@@ -2715,7 +2715,7 @@ mod pin_reconcile_tests{
         // (and returns processor_mask=3 for WPS transform backend) while still rejecting junctions.
         let cfg_dir = sync_root_tempdir("cs-work-excluded-cfg-")?;
         let wps_cfg = cfg_dir.path().join("wps-storage.json");
-        std::fs::write(&wps_cfg, r#"{"backend":"wps","options":{}}"#)?;
+        std::fs::write(&wps_cfg, r#"{"backend":"wps","processor_family":"cloudsync","options":{}}"#)?;
         let snap = crate::managed_local_profile::processor_policy_control::workspace_explorer_policy_get_with_storage(
             &root, &state, Some(&wps_cfg), None,
         )?;

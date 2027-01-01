@@ -398,6 +398,8 @@ impl Fixture {
         let socket = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", 0)))?;
         let origin = format!("http://{}", socket.local_addr()?);
         let config = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([
                 ("test_endpoint".into(), format!("{origin}/v1.0")),
@@ -1539,6 +1541,8 @@ fn multipage_delta_pagination_cross_page_hierarchy_and_failed_page_safety() -> R
     runtime.spawn(async move { axum::serve(socket, router).await.unwrap() });
 
     let config = Config {
+        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("test_endpoint".into(), format!("{origin}/v1.0")),
@@ -1619,6 +1623,8 @@ fn same_name_replacement_preserves_both_and_403_fails_closed() -> Result<()> {
     });
     denied_runtime.spawn(async move { axum::serve(socket, denied_router).await.unwrap() });
     let denied_cfg = Config {
+        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("test_endpoint".into(), format!("{denied_origin}/v1.0")),

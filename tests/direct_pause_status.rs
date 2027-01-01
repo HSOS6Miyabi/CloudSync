@@ -69,6 +69,7 @@ fn direct_local_cli_reports_real_pause_and_resume() {
         &config,
         serde_json::to_vec(&serde_json::json!({
             "backend": "local",
+            "processor_family":"cloudsync",
             "options": {"root": remote},
             "credentials": {}
         })).unwrap(),
@@ -159,7 +160,7 @@ fn desktop_profile_registers_a_new_direct_workspace_and_reopens_it() {
     fs::write(
         &config,
         serde_json::to_vec(&serde_json::json!({
-            "backend": "local", "options": {"root": remote}, "credentials": {}
+            "backend": "local", "processor_family":"cloudsync", "options": {"root": remote}, "credentials": {}
         })).unwrap(),
     ).unwrap();
     for (name, initialize) in [("first.txt", true), ("second.txt", false)] {

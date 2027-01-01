@@ -888,6 +888,8 @@ mod tests {
         let mut creds = std::collections::BTreeMap::new();
         creds.insert("transform_crypt_password".into(), "NONEXISTENT_ONEDRIVE_TEST_KEY".into());
         let cfg = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: opts,
             credentials: creds,

@@ -59,6 +59,7 @@ fn combined_output(output: &Output) -> String {
 fn make_onedrive_config_json(access_env: &str) -> serde_json::Value {
     json!({
         "backend": "onedrive",
+        "processor_family":"cloudsync",
         "options": {
             "account_type": "auto",
             "drive_id": "drive-acceptance-001"
@@ -390,6 +391,7 @@ fn cli_storage_test_saved_card_mode_onedrive_enforces_readonly_and_backend_bindi
         &local_storage,
         &json!({
             "backend": "local",
+            "processor_family":"cloudsync",
             "options": { "root": local_root.to_str().unwrap() }
         }),
     )?;
@@ -518,6 +520,7 @@ fn cli_missing_credential_env_fails_closed_without_leaking_unrelated_env() -> Re
         &refresh_cfg,
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": { "client_id": "public-app-id" },
             "credentials": { "refresh_token": MISSING_REFRESH_ENV }
         }),
@@ -690,6 +693,7 @@ fn cli_production_binary_rejects_test_endpoint_and_inline_secrets() -> Result<()
             &cfg_path,
             &json!({
                 "backend": "onedrive",
+                "processor_family":"cloudsync",
                 "options": {
                     key: value,
                     "drive_id": "drive-1"
@@ -766,6 +770,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
     let out = run(
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": { "client_id": "public-app" },
             "credentials": { "access_token": "CS_OD_TMP_TOKEN" }
         }),
@@ -781,7 +786,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
 
     // 2. --sign-in requires client_id.
     let out = run(
-        &json!({ "backend": "onedrive", "options": {}, "credentials": {} }),
+        &json!({ "backend": "onedrive", "processor_family":"cloudsync", "options": {}, "credentials": {} }),
         &["--sign-in"],
         &[],
     )?;
@@ -795,7 +800,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
 
     // 3. No credentials and no --sign-in fails closed.
     let out = run(
-        &json!({ "backend": "onedrive", "options": {}, "credentials": {} }),
+        &json!({ "backend": "onedrive", "processor_family":"cloudsync", "options": {}, "credentials": {} }),
         &[],
         &[],
     )?;
@@ -811,6 +816,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
     let out = run(
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": {},
             "credentials": { "refresh_token": "CS_OD_REFRESH_TMP" }
         }),
@@ -829,6 +835,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
     let out = run(
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": { "client_id": "app" },
             "credentials": {
                 "access_token": "CS_OD_ACC_TMP",
@@ -854,6 +861,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
     let out = run(
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": {},
             "credentials": { "access_token": "CS_OD_BAD_TOKEN" }
         }),
@@ -873,6 +881,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
         let out = run(
             &json!({
                 "backend": "onedrive",
+                "processor_family":"cloudsync",
                 "options": { "tenant": bad_tenant },
                 "credentials": { "access_token": "CS_OD_ACC_TMP" }
             }),
@@ -891,6 +900,7 @@ fn cli_onedrive_sign_in_and_auth_option_guards_fail_closed_offline() -> Result<(
     let out = run(
         &json!({
             "backend": "local",
+            "processor_family":"cloudsync",
             "options": { "root": tmp.path().join("other").to_str().unwrap() }
         }),
         &[],
@@ -1032,6 +1042,7 @@ fn lib_remote_store_config_onedrive_read_fingerprint_and_open_guards() -> Result
         &unknown_field_path,
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": {},
             "credentials": {},
             "unexpected_top_level": true
@@ -1082,6 +1093,8 @@ fn lib_remote_store_config_onedrive_read_fingerprint_and_open_guards() -> Result
     // 5. Missing or whitespace drive_id fails both destination_fingerprint() and Config::open() offline.
     for bad_drive in [None, Some(""), Some("   ")] {
         let mut cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([("access_token".into(), MISSING_ACCESS_ENV.into())]),
@@ -1118,6 +1131,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
         ("unknown_key", "value"),
     ] {
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([(key.into(), value.into())]),
             credentials: BTreeMap::new(),
@@ -1134,6 +1149,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
 
     // 2. Wrong backend rejected.
     let wrong_backend = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::new(),
         credentials: BTreeMap::new(),
@@ -1147,6 +1164,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     // 3. Invalid account_type rejected.
     for bad_type in ["", "enterprise", "PERSONAL"] {
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([("account_type".into(), bad_type.into())]),
             credentials: BTreeMap::new(),
@@ -1175,6 +1194,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
         ".CloudSync-Work",
     ] {
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([("root".into(), bad_root.into())]),
             credentials: BTreeMap::new(),
@@ -1192,6 +1213,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
     // 5. Invalid drive_id rejected.
     for bad_id in ["", "..", ".", "a/b", "a\\b", "a%2fb", "x?query", "x#frag"] {
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::from([("drive_id".into(), bad_id.into())]),
             credentials: BTreeMap::new(),
@@ -1214,6 +1237,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
         ("refresh_token", "BAD\0ENV"),
     ] {
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([(cred_key.into(), env_name.into())]),
@@ -1230,6 +1255,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
 
     // 7. Missing credential env var fails cleanly without network.
     let missing_cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([("drive_id".into(), "drive-1".into())]),
         credentials: BTreeMap::from([("access_token".into(), MISSING_ACCESS_ENV.into())]),
@@ -1241,6 +1268,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
 
     // 8. Drive::sign_in rejects configured credentials and missing client_id offline.
     let sign_in_with_creds = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([("client_id".into(), "public-app".into())]),
         credentials: BTreeMap::from([("access_token".into(), MISSING_ACCESS_ENV.into())]),
@@ -1252,6 +1281,8 @@ fn lib_onedrive_drive_open_and_sign_in_validate_options_and_reject_test_endpoint
         .contains("omit credentials when using --sign-in"));
 
     let sign_in_no_client = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::new(),
         credentials: BTreeMap::new(),
@@ -1271,6 +1302,8 @@ fn lib_direct_pack_split_qualify_local_baseline_and_onedrive_non_bypass() -> Res
     fs::create_dir_all(&local_root)?;
 
     let local_cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), local_root.to_str().unwrap().into())]),
         credentials: BTreeMap::new(),
@@ -1288,6 +1321,8 @@ fn lib_direct_pack_split_qualify_local_baseline_and_onedrive_non_bypass() -> Res
     // Confirm Config::open cannot forge a Store::OneDrive via loopback test_endpoint
     // outside unit tests (preserving production HTTPS-only Microsoft Graph security).
     let forged_od = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("drive_id".into(), "drive-1".into()),

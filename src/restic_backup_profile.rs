@@ -102,7 +102,7 @@ pub(super) fn checked_session_store(config:&Config,session:&SharedSession)->Resu
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn fixture()->Config{Config{backend:"webdav".into(),options:std::collections::BTreeMap::from([
+    fn fixture()->Config{Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"webdav".into(),options:std::collections::BTreeMap::from([
       ("endpoint".into(),"https://127.0.0.1:1/dav".into()),("root".into(),"/fixture".into()),
       ("username".into(),"fixture".into()),("password".into(),"synthetic".into()),
       ("tls_ca_file".into(),"synthetic-first-path".into())

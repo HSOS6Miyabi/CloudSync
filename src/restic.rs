@@ -1097,7 +1097,7 @@ mod tests{
         let t=tempfile::tempdir()?;
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root)?;
-        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([
             ("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="isolated-restic-mmap-repository";
         init(&config,password)?;
@@ -1213,7 +1213,7 @@ mod tests{
         fs::write(root.join("dir/keep.txt"),b"preserved remote file").unwrap();
         fs::write(root.join("dir/remove.txt"),b"deleted remote file").unwrap();
         fs::write(root.join("edit.txt"),b"old").unwrap();
-        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="preserve-test";
         init(&config,password).unwrap();
         let a=backup(&root,&state,&config,password,"preserve").unwrap().unwrap();
@@ -1234,7 +1234,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("source");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
-        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),t.path().join("repository").to_str().unwrap().into())]),credentials:Default::default()};
         let password="native-test-repository-password";
         init(&config,password).unwrap();
         fs::write(root.join("file"),b"original-data").unwrap();

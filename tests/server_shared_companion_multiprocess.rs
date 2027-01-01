@@ -327,7 +327,7 @@ fn multiprocess_wps_memory_companion_no_durable_index_and_hold() -> Result<()> {
     let wps_config = t.path().join("wps.json");
     fs::write(
         &wps_config,
-        r#"{"backend":"wps","options":{"cookie":"wps_sid=synthetic-offline","thumbnail_policy":"local"},"credentials":{}}"#,
+        r#"{"backend":"wps","processor_family":"cloudsync","options":{"cookie":"wps_sid=synthetic-offline","thumbnail_policy":"local"},"credentials":{}}"#,
     )?;
 
     let (mut companion_proc, companion_url) =

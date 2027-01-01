@@ -217,6 +217,34 @@ impl Workspace {
     pub fn open(root: &Path, state: &Path) -> Result<Self> {
         Self::open_mode(root, state, false)
     }
+    /// Explicit fresh family enrollment only. Registry has already checked
+    /// prior owner absence and created the exact unstarted index layout.
+    /// Acquire new lock names, never adopt an old instance's lock files.
+    pub(crate) fn open_fresh_family_workspace(root:&Path,state:&Path)->Result<Self>{
+        let root=root.canonicalize()?;
+        let (state,internal)=prepare_state_directory(&root,state,false)?;
+        let root_id=file_key(&root,&ordinary_directory(&root)?);
+        let state_id=file_key(&state,&ordinary_directory(&state)?);
+        ensure!(!root_id.is_empty()&&!state_id.is_empty(),"fresh family owner identities unavailable");
+        #[cfg(windows)]
+        let _layout=hold_unstarted_layout(&root,&state)?;
+        #[cfg(not(windows))]
+        {
+            let work=root.join(WORK);
+            match fs::symlink_metadata(&work){
+                Ok(_)=>{ordinary_directory(&work)?;for e in fs::read_dir(&work)?{ensure!(internal&&e?.path()==state,"foreign unstarted work metadata");}},
+                Err(e) if !internal&&e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(e)=>return Err(e.into()),
+            }
+            for e in fs::read_dir(&state)?{ensure!(internal&&e?.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER),"foreign unstarted index metadata");}
+        }
+        let w=Self::open_mode_impl(&root,&state,false,true)?;
+        ensure!(file_key(&w.root,&ordinary_directory(&w.root)?)==root_id
+            &&file_key(&w.state,&ordinary_directory(&w.state)?)==state_id,
+            "fresh family owner changed during acquisition");
+        w.require_exclusive_owner()?;
+        Ok(w)
+    }
     // New explicit processor draft only: share the ordinary Workspace lock
     // names/order, but do not adopt pre-existing directories or lock files.
     // On failure retain any created owner markers; no retry or migration.
@@ -274,6 +302,10 @@ impl Workspace {
         Self::open_mode(root, state, true)
     }
     fn open_mode(root: &Path, state: &Path, shared: bool) -> Result<Self> {
+        Self::open_mode_impl(root,state,shared,false)
+    }
+    fn open_mode_impl(root:&Path,state:&Path,shared:bool,fresh_family:bool)->Result<Self> {
+        ensure!(!fresh_family||!shared,"fresh owner must be exclusive");
         #[cfg(windows)]
         crate::managed_local_security::own_created_objects()?;
         let root=root.canonicalize().context("open workspace")?;
@@ -292,12 +324,20 @@ impl Workspace {
         let work_identity=file_key(&work,&m);
         #[cfg(any(unix,windows))]
         ensure!(!identity.is_empty()&&!work_identity.is_empty(),"cannot determine workspace identity");
-        fn lock(p:&Path)->Result<ExclusiveLock>{
-            if let Ok(m)=fs::symlink_metadata(p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid workspace lock");}
-            let f=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(p)?;
+        fn lock(p:&Path,fresh:bool)->Result<ExclusiveLock>{
+            if let Ok(m)=fs::symlink_metadata(p){ensure!(!fresh&&m.is_file()&&!m.file_type().is_symlink(),"invalid/family-existing workspace lock");}
+            let f=fs::OpenOptions::new().create(!fresh).create_new(fresh).truncate(false).read(true).write(true).open(p)?;
             ExclusiveLock::try_new(f).with_context(||format!("workspace or index already in use: {}",p.display()))
         }
-        let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"))?,lock(&state.join("instance.lock"))?)))};
+        let locks=if shared{None}else{Some(std::sync::Arc::new((lock(&work.join("instance.lock"),fresh_family)?,lock(&state.join("instance.lock"),fresh_family)?)))};
+        if fresh_family{
+            for e in fs::read_dir(&work)?{
+                let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.path()==state),"foreign metadata appeared during family creation");
+            }
+            for e in fs::read_dir(&state)?{
+                let e=e?;ensure!(e.file_name()==std::ffi::OsStr::new("instance.lock")||(internal&&e.file_name()==std::ffi::OsStr::new(INTERNAL_MARKER)),"foreign index metadata appeared during family creation");
+            }
+        }
         let workspace=Self{root,state,work,identity,work_identity,internal_state_identity,_locks:locks};
         #[cfg(windows)]
         if !shared{workspace.decorate_index_folder();}
@@ -1744,6 +1784,31 @@ pub(crate) fn ordinary_handle_identity(file:&File,directory:bool)->Result<String
         (directory||info.nNumberOfLinks==1)&&info.dwVolumeSerialNumber!=0&&
         (info.nFileIndexHigh!=0||info.nFileIndexLow!=0),"ordinary handle identity unavailable");
     Ok(format!("{:08x}:{:08x}{:08x}",info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow))
+}
+/// New physical directory authority uses native FILE_ID_INFO (64-bit
+/// volume + 128-bit object) instead of the legacy shell/registry ID64.
+/// Retain the qualified ordinary directory handle while querying it.
+#[cfg(windows)]
+pub(crate) fn ordinary_directory_full_identity(path:&Path)->Result<String>{
+    use std::{os::windows::io::AsRawHandle,fmt::Write as _};
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx,FileIdInfo,FILE_ID_INFO};
+    let file=ordinary_directory_lease(path)?;
+    let mut info:FILE_ID_INFO=unsafe{std::mem::zeroed()};
+    ensure!(unsafe{GetFileInformationByHandleEx(file.as_raw_handle() as _,FileIdInfo,
+        (&mut info as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32)}!=0
+        &&info.VolumeSerialNumber!=0&&info.FileId.Identifier!=[0;16],"native directory FILE_ID_INFO unavailable");
+    let mut result=format!("{:016x}:",info.VolumeSerialNumber);
+    for byte in info.FileId.Identifier{write!(&mut result,"{byte:02x}").expect("write String");}
+    Ok(result)
+}
+#[cfg(all(test,windows))]
+#[test]
+fn native_directory_full_identity_distinguishes_replacement()->Result<()>{
+    let d=tempfile::tempdir()?;let p=d.path().join("first");let moved=d.path().join("moved");
+    fs::create_dir(&p)?;let first=ordinary_directory_full_identity(&p)?;
+    assert_eq!(first.len(),49);fs::rename(&p,&moved)?;
+    assert_eq!(ordinary_directory_full_identity(&moved)?,first);
+    fs::create_dir(&p)?;assert_ne!(ordinary_directory_full_identity(&p)?,first);Ok(())
 }
 #[cfg(windows)]
 pub(crate) fn ordinary_directory_lease(path:&Path)->Result<File>{

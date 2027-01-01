@@ -7,6 +7,8 @@ fn owned_loopback_history_uses_verified_workspace_path_and_never_overwrites() ->
     let temp = tempfile::tempdir()?;
     let dir = temp.path().canonicalize()?;
     let config = Config {
+        processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "wps".into(),
         options: BTreeMap::from([(
             "transform_rules".into(),

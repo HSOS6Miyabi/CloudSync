@@ -23,6 +23,8 @@ use w29_direct_support::{
 fn write_local_storage_json(dir: &Path, peer: &Path) -> Result<PathBuf> {
     fs::create_dir_all(peer)?;
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -77,6 +79,8 @@ fn w29_direct_same_name_same_timestamp_and_bidirectional_delete_archives() -> Re
     fs::create_dir_all(&peer)?;
 
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -214,6 +218,8 @@ fn w29_direct_crash_journal_all_boundaries_recovery() -> Result<()> {
     fs::create_dir_all(&peer)?;
 
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -422,6 +428,8 @@ fn w29_direct_webdav_loopback_universal_matrix_full_readback() -> Result<()> {
     let base_url = addr_rx.recv().context("receive WebDAV loopback address")?;
     {
         let bootstrap = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav")),
@@ -435,6 +443,8 @@ fn w29_direct_webdav_loopback_universal_matrix_full_readback() -> Result<()> {
     }
 
     let dav_cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "webdav".into(),
         options: BTreeMap::from([
             ("endpoint".into(), format!("{base_url}/dav/w29-f0-dav")),
@@ -974,6 +984,8 @@ fn w29_direct_s3_loopback_universal_matrix_full_readback() -> Result<()> {
     std::env::set_var("W29_F0_S3_SYNTHETIC_SK", "w29-f0-synthetic-sk-only");
 
     let s3_cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             ("endpoint".into(), endpoint),
@@ -1049,6 +1061,8 @@ fn w29_direct_sftp_openssh_universal_matrix_full_readback() -> Result<()> {
 
     let sftp_root_unix = format!("/{}", sftp_storage_dir.to_string_lossy().replace('\\', "/"));
     let sftp_cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "sftp".into(),
         options: BTreeMap::from([
             ("endpoint".into(), "sftp://127.0.0.1:22".into()),

@@ -6,6 +6,7 @@ use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf}};
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Registration{
     pub profile:String,pub root:PathBuf,pub state:PathBuf,pub mode:String,pub cloud:bool,
+    pub processor_family:crate::processor_family::ProcessorFamily,
     root_id:String,state_id:String,
     #[serde(default,skip_serializing_if="is_false")]
     retired:bool,
@@ -45,7 +46,23 @@ pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded
 /// Report only committed rule state and requested (not acknowledged) refresh.
 #[derive(Debug,Serialize)]
 pub struct ExclusionReport{pub schema:u8,pub rule_committed:bool,pub refresh_requested:bool,pub effective_excluded:Option<bool>}
+#[derive(Clone)]
 pub struct Registry{directory:PathBuf}
+#[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
+struct FixtureRegistryIdentity{anchor:PathBuf,anchor_id:String,parent:PathBuf,parent_id:String,registry_id:String}
+#[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
+fn fixture_registries()->&'static std::sync::Mutex<std::collections::BTreeMap<PathBuf,FixtureRegistryIdentity>>{
+    static OWNED:std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<PathBuf,FixtureRegistryIdentity>>>=std::sync::OnceLock::new();
+    OWNED.get_or_init(Default::default)
+}
+#[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
+fn fixture_directory_identity(path:&Path)->Result<String>{
+    ensure!(path.canonicalize()?==path,"fixture path is not canonical");
+    #[cfg(windows)]{
+        crate::model::ordinary_directory_full_identity(path)
+    }
+    #[cfg(not(windows))]{identity(path)}
+}
 #[cfg(windows)]
 pub struct RecoveryTarget{path:PathBuf,parent_id:String}
 #[cfg(windows)]
@@ -57,10 +74,150 @@ impl RecoveryTarget{
 pub struct PendingDirectRegistration{registry:Registry,record:Registration,_lock:File}
 impl PendingDirectRegistration{
     pub fn commit(self,direct:&crate::direct::Direct)->Result<()>{
+        self.registry.require_legacy_fixture_projection()?;
         let (root,state)=direct.registration_paths()?;
         ensure!(root==self.record.root&&state==self.record.state
             &&identity(root)?==self.record.root_id&&identity(state)?==self.record.state_id,"Direct registration identity changed");
         self.registry.save(&self.record)
+    }
+}
+/// Explicit setup holds the registry lock and real newly acquired workspace.
+    /// There is no public constructor for the fresh owner witness.
+pub struct PendingFamilyRegistration{
+    registry:Registry,
+    record:Registration,
+    workspace:crate::model::Workspace,
+    _lock:File,
+}
+pub struct FreshRegisteredOwner<'a>{pending:&'a PendingFamilyRegistration}
+impl FreshRegisteredOwner<'_>{
+    pub fn verify_current(&self)->Result<()>{self.pending.fresh_owner().map(|_|())}
+    pub fn profile(&self)->&str{&self.pending.record.profile}
+    pub fn root_id(&self)->&str{&self.pending.record.root_id}
+    pub fn state_id(&self)->&str{&self.pending.record.state_id}
+    pub fn family(&self)->crate::processor_family::ProcessorFamily{self.pending.record.processor_family}
+    pub fn workspace(&self)->&crate::model::Workspace{&self.pending.workspace}
+    pub(crate) fn registry(&self)->&Registry{&self.pending.registry}
+    pub fn verify_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
+        ensure!(self.pending.record.mode==mode&&self.pending.record.cloud==cloud,"registered runtime mode differs");Ok(())
+    }
+}
+/// Actual existing registration and live writer owner. Construction compares
+/// exact registry data/current physical IDs; no public field/constructor.
+pub struct RegisteredFamilyOwner<'a>{
+    registry:&'a Registry,
+    record:Registration,
+    workspace:&'a crate::model::Workspace,
+}
+impl RegisteredFamilyOwner<'_>{
+    pub fn profile(&self)->&str{&self.record.profile}
+    pub fn root_id(&self)->&str{&self.record.root_id}
+    pub fn state_id(&self)->&str{&self.record.state_id}
+    pub fn family(&self)->crate::processor_family::ProcessorFamily{self.record.processor_family}
+    pub fn workspace(&self)->&crate::model::Workspace{self.workspace}
+    pub(crate) fn registry(&self)->&Registry{self.registry}
+    pub fn verify_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
+        ensure!(self.record.mode==mode&&self.record.cloud==cloud,"registered runtime mode differs");Ok(())
+    }
+    pub fn verify_current(&self)->Result<()>{
+        self.workspace.require_exclusive_owner()?;
+        verify_current_family_record(self.registry,&self.record,self.workspace)
+    }
+}
+/// Noncreating read-side preflight of the registered projection and real
+/// shared workspace. No writer token is obtained by this holder.
+pub struct RegisteredFamilyInspection<'a>{
+    registry:&'a Registry,
+    record:Registration,
+    workspace:crate::model::Workspace,
+}
+impl RegisteredFamilyInspection<'_>{
+    pub fn profile(&self)->&str{&self.record.profile}
+    pub fn root_id(&self)->&str{&self.record.root_id}
+    pub fn state_id(&self)->&str{&self.record.state_id}
+    pub fn family(&self)->crate::processor_family::ProcessorFamily{self.record.processor_family}
+    pub fn workspace(&self)->&crate::model::Workspace{&self.workspace}
+    pub(crate) fn registry(&self)->&Registry{self.registry}
+    pub fn runtime_mode(&self)->&str{&self.record.mode}
+    pub fn cloud_enabled(&self)->bool{self.record.cloud}
+    pub fn verify_runtime_mode(&self,mode:&str,cloud:bool)->Result<()>{
+        ensure!(self.record.mode==mode&&self.record.cloud==cloud,"registered runtime mode differs");Ok(())
+    }
+    pub fn verify_current(&self)->Result<()>{
+        verify_current_family_record(self.registry,&self.record,&self.workspace)
+    }
+}
+/// A transition changes only the existing physical owner's runtime cloud
+/// attachment bit, never its processor family or driver. Begin before
+/// provider register/detach; commit after positive authoritative native proof.
+pub struct PendingRuntimeModeTransition<'a,'b>{
+    owner:&'a RegisteredFamilyOwner<'b>,
+    verified:&'a crate::processor_family_gate::VerifiedProcessorFamily,
+    cloud:bool,
+}
+impl PendingRuntimeModeTransition<'_,'_>{
+    pub fn target_cloud(&self)->bool{self.cloud}
+    pub fn commit(self)->Result<()>{
+        #[cfg(not(windows))]
+        anyhow::bail!("native runtime cloud transition requires Windows");
+        #[cfg(windows)]
+        {
+            self.owner.verify_current()?;
+            let record=&self.owner.record;
+            let workspace=self.owner.workspace;
+            self.verified.verify_registry(self.owner.registry)?;
+            self.verified.verify_registration_owner(self.owner.profile(),self.owner.root_id(),self.owner.state_id(),self.owner.family())?;
+            let prove=||->Result<()>{
+                workspace.require_exclusive_owner()?;
+                if self.cloud{
+                    let r=crate::cloud::shell_query_sync_root(&workspace.root)?;
+                    ensure!(r.cf_owned&&r.by_id_found&&r.by_folder_found&&crate::cloud::owned_root(&workspace.root)?,
+                        "runtime cloud attachment not positively verified");
+                }else{
+                    crate::cloud::ensure_retirement_unregistered_root(&workspace.root)?;
+                    crate::cloud::ensure_plain_tree(&workspace.root)?;
+                }
+                Ok(())
+            };
+            prove()?;
+            let _lock=self.owner.registry.lock()?;
+            let mut actual=self.owner.registry.list_unlocked()?.into_iter().find(|r|r.profile==record.profile).context("runtime transition owner missing")?;
+            ensure!(serde_json::to_vec(&actual)?==serde_json::to_vec(record)?
+                &&identity(&actual.root)?==actual.root_id&&identity(&actual.state)?==actual.state_id,
+                "runtime transition owner changed; registration retained");
+            prove()?;
+            actual.cloud=self.cloud;
+            self.owner.registry.save(&actual)
+        }
+    }
+}
+fn verify_current_family_record(registry:&Registry,record:&Registration,workspace:&crate::model::Workspace)->Result<()>{
+    workspace.verify()?;
+    let records=registry.read_registry_snapshot()?;
+    let actual=records.iter().find(|r|r.profile==record.profile).context("registered family owner unavailable")?;
+    ensure!(serde_json::to_vec(actual)?==serde_json::to_vec(record)?
+        &&!actual.retired&&workspace.root==actual.root&&workspace.state==actual.state
+        &&identity(&actual.root)?==actual.root_id&&identity(&actual.state)?==actual.state_id,
+        "registered family owner changed");
+    workspace.verify()
+}
+impl PendingFamilyRegistration{
+    pub fn fresh_owner(&self)->Result<FreshRegisteredOwner<'_>>{
+        self.workspace.require_exclusive_owner()?;
+        ensure!(self.workspace.root==self.record.root&&self.workspace.state==self.record.state
+            &&identity(&self.record.root)?==self.record.root_id&&identity(&self.record.state)?==self.record.state_id,
+            "fresh family owner physical identity changed");
+        Ok(FreshRegisteredOwner{pending:self})
+    }
+    /// Durable family is written first. If the process dies before registry
+    /// publication, the surviving state and lock names prevent any new
+    /// enrollment. Do not reconstruct an absent family from this projection.
+    pub fn commit(self,verified:&crate::processor_family_gate::VerifiedProcessorFamily)->Result<crate::model::Workspace>{
+        let fresh=self.fresh_owner()?;
+        verified.verify_registry(&self.registry)?;
+        verified.verify_registration_owner(fresh.profile(),fresh.root_id(),fresh.state_id(),fresh.family())?;
+        self.registry.save_new(&self.record)?;
+        Ok(self.workspace)
     }
 }
 impl Registration{
@@ -104,8 +261,11 @@ pub fn check_onedrive_storage(root:&Path,state:&Path,storage:&Path)->Result<()>{
     ensure!(!overlap(&root,&storage)&&!overlap(&state,&storage),"keep OneDrive configuration outside the workspace and index");
     Ok(())
 }
+fn valid_mode_family(mode:&str,cloud:bool,family:crate::processor_family::ProcessorFamily)->bool{
+    valid_mode(mode,cloud)&&((mode=="restic")== (family==crate::processor_family::ProcessorFamily::Restic))
+}
 fn valid_mode(mode:&str,cloud:bool)->bool{
-    matches!(mode,"native"|"direct"|"restic"|"wps")||(matches!(mode,"google-drive"|"onedrive")&&!cloud)
+    matches!(mode,"native"|"direct"|"restic"|"wps")||(matches!(mode,"google-drive"|"onedrive"|"native-server"|"managed-local")&&!cloud)
 }
 // A rename changes the canonical path but preserves the directory identity.
 // Check ancestors too, so a new profile cannot adopt a subtree of a moved
@@ -138,6 +298,67 @@ pub(crate) struct DetachLocks {
 }
 
 impl Registry{
+    /// Integration tests use a private new registry in an owned TempDir, not
+    /// LOCALAPPDATA or a caller-provided path. Clones share only locator, not
+    /// owner or authorization; every operation still takes the real lock.
+    #[cfg(any(test,debug_assertions,feature="owned-workspace-family-fixture"))]
+    pub fn owned_fixture(temp:&tempfile::TempDir)->Result<Self>{
+        let parent=temp.path().canonicalize()?;
+        ensure!(parent.is_dir(),"owned fixture temp directory unavailable");
+        let dir=tempfile::Builder::new().prefix("family-registry-").tempdir_in(&parent)?.keep();
+        let directory=dir.canonicalize()?;
+        ensure!(directory.parent()==Some(parent.as_path()),"fixture registry escaped owned parent");
+        #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
+        {
+            let witness=FixtureRegistryIdentity{anchor:parent.clone(),anchor_id:fixture_directory_identity(&parent)?,
+                parent:parent.clone(),parent_id:fixture_directory_identity(&parent)?,registry_id:fixture_directory_identity(&directory)?};
+            fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?.insert(directory.clone(),witness);
+        }
+        Ok(Self{directory})
+    }
+    /// Legacy subprocess fixture may read the standard registry location from
+    /// its own LOCALAPPDATA. Create exactly fresh CloudSync/Workspaces under a
+    /// real owned TempDir, never accept an arbitrary appdata path. The
+    /// process-local projection permission is not inherited by the child.
+    #[cfg(any(test,debug_assertions,feature="owned-workspace-family-fixture"))]
+    pub fn owned_fixture_appdata(temp:&tempfile::TempDir)->Result<Self>{
+        let anchor=temp.path().canonicalize()?;
+        let parent=anchor.join("CloudSync");
+        let directory=parent.join("Workspaces");
+        fs::create_dir(&parent).context("fixture appdata parent occupied")?;
+        fs::create_dir(&directory).context("fixture registry occupied")?;
+        ensure!(parent.canonicalize()?==parent&&directory.canonicalize()?==directory
+            &&parent.parent()==Some(anchor.as_path())&&directory.parent()==Some(parent.as_path()),"fixture appdata escaped TempDir");
+        #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
+        {
+            let witness=FixtureRegistryIdentity{anchor:anchor.clone(),anchor_id:fixture_directory_identity(&anchor)?,
+                parent:parent.clone(),parent_id:fixture_directory_identity(&parent)?,registry_id:fixture_directory_identity(&directory)?};
+            fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?.insert(directory.clone(),witness);
+        }
+        Ok(Self{directory})
+    }
+    pub(crate) fn same_authority(&self,other:&Registry)->bool{self.directory==other.directory}
+    /// Legacy projection writers exist only for explicit registry fixtures.
+    /// Unit tests may exercise validation internals; integration test callers
+    /// must hold a registry uniquely created under a real owned TempDir with
+    /// the dedicated debug feature and unchanged native parent/directory IDs.
+    /// No production/debug Registry::user path can use this to create owner.
+    fn require_legacy_fixture_projection(&self)->Result<()>{
+        #[cfg(test)]{let _=self;return Ok(())}
+        #[cfg(all(not(test),debug_assertions,feature="owned-workspace-family-fixture"))]{
+            let fixtures=fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?;
+            let witness=fixtures.get(&self.directory).context("legacy registry projection requires an owned fixture")?;
+            ensure!(self.directory.parent()==Some(witness.parent.as_path())
+                &&(witness.parent==witness.anchor||witness.parent.parent()==Some(witness.anchor.as_path()))
+                &&fixture_directory_identity(&witness.anchor)?==witness.anchor_id
+                &&fixture_directory_identity(&witness.parent)?==witness.parent_id
+                &&fixture_directory_identity(&self.directory)?==witness.registry_id,
+                "fixture registry owner changed");
+            Ok(())
+        }
+        #[cfg(all(not(test),not(all(debug_assertions,feature="owned-workspace-family-fixture"))))]
+        {anyhow::bail!("legacy registry projection is unavailable; use typed processor family owner")}
+    }
     pub fn user()->Result<Self>{
         let directory=std::env::var_os("LOCALAPPDATA").context("desktop workspace directory unavailable")?;
         Ok(Self{directory:PathBuf::from(directory).join("CloudSync").join("Workspaces")})
@@ -195,7 +416,7 @@ impl Registry{
             file.take(65537).read_to_end(&mut bytes).with_context(&hold)?;
             ensure!(bytes.len()<=65536,"{}",hold());
             let v:Registration=serde_json::from_slice(&bytes).with_context(&hold)?;
-            ensure!(v.profile==profile&&valid_mode(&v.mode,v.cloud),"{}",hold());
+            ensure!(v.profile==profile&&valid_mode_family(&v.mode,v.cloud,v.processor_family),"{}",hold());
             out.push(v);
         }
         Ok(out)
@@ -418,6 +639,54 @@ impl Registry{
         let prior = std::slice::from_ref(old);
         check_unclaimed(prior, None, root)?;
         check_unclaimed(prior, None, state)
+    }
+    /// Existing profile comparison is a read-only preflight, never creation
+    /// authority. False means unregistered, not that an old index is fresh.
+    pub fn check_processor_family(&self,profile:&str,family:crate::processor_family::ProcessorFamily)->Result<bool>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let records=self.read_registry_snapshot()?;
+        let Some(record)=records.iter().find(|r|r.profile==profile)else{return Ok(false)};
+        ensure!(!record.retired&&record.processor_family==family,"processor family is immutable or workspace retired");
+        Ok(true)
+    }
+    /// Bind an already acquired real workspace writer to an existing
+    /// registration. Neither a missing profile nor a shared read companion
+    /// can create a family authority or obtain this writer witness.
+    pub fn inspect_registered_family<'a>(&'a self,profile:&str,root:&Path,state:&Path,family:crate::processor_family::ProcessorFamily)->Result<RegisteredFamilyInspection<'a>>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        let records=self.read_registry_snapshot()?;
+        let record=records.into_iter().find(|r|r.profile==profile).context("registered family unavailable")?;
+        ensure!(record.processor_family==family&&!record.retired,"processor family differs from immutable workspace");
+        let root=root.canonicalize()?;let state=state.canonicalize()?;
+        ensure!(root==record.root&&state==record.state&&identity(&root)?==record.root_id&&identity(&state)?==record.state_id,"registered family physical owner mismatch");
+        let workspace=crate::model::Workspace::open_shared(&root,&state)?;
+        let inspection=RegisteredFamilyInspection{registry:self,record,workspace};
+        inspection.verify_current()?;
+        Ok(inspection)
+    }
+    pub fn registered_family_owner<'a>(&'a self,profile:&str,w:&'a crate::model::Workspace,family:crate::processor_family::ProcessorFamily)->Result<RegisteredFamilyOwner<'a>>{
+        ensure!(valid_profile(profile),"invalid desktop profile");
+        w.require_exclusive_owner()?;
+        let records=self.read_registry_snapshot()?;
+        let record=records.into_iter().find(|r|r.profile==profile).context("registered family owner unavailable")?;
+        ensure!(record.processor_family==family&&!record.retired,"processor family differs from immutable workspace");
+        let owner=RegisteredFamilyOwner{registry:self,record,workspace:w};
+        owner.verify_current()?;
+        Ok(owner)
+    }
+    /// Explicit same-owner runtime attachment change. No arbitrary bool is
+    /// a creation permit: the old exact registered owner, durable family token
+    /// and later independent native qualification are all required.
+    pub fn begin_runtime_mode_transition<'a,'b>(&self,owner:&'a RegisteredFamilyOwner<'b>,verified:&'a crate::processor_family_gate::VerifiedProcessorFamily,cloud:bool)->Result<PendingRuntimeModeTransition<'a,'b>>{
+        ensure!(self.directory==owner.registry.directory,"runtime transition registry differs");
+        owner.verify_current()?;
+        verified.verify_registry(owner.registry)?;
+        verified.verify_registration_owner(owner.profile(),owner.root_id(),owner.state_id(),owner.family())?;
+        let record=&owner.record;
+        ensure!(record.cloud!=cloud&&matches!(record.mode.as_str(),"native"|"wps"|"restic")
+            &&valid_mode_family(&record.mode,cloud,record.processor_family),
+            "unsupported runtime cloud attachment transition");
+        Ok(PendingRuntimeModeTransition{owner,verified,cloud})
     }
     pub fn retirement_status(&self,profile:&str)->Result<&'static str>{
         ensure!(valid_profile(profile),"invalid desktop profile");
@@ -658,17 +927,61 @@ impl Registry{
     }
     /// Hold the existing registry serialization and check all bindings before
     /// a genuine Direct connection. Do not publish a registration on failure.
+    /// Called only by an explicit new workspace setup route, never reconnect.
+    /// An unavailable/corrupt prior registration or any pre-existing work
+    /// metadata fails closed; ordinary user data in root is not touched.
+    pub fn begin_fresh_family_registration(self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool,family:crate::processor_family::ProcessorFamily)->Result<PendingFamilyRegistration>{
+        ensure!(valid_profile(profile)&&valid_mode_family(mode,cloud,family),"invalid fresh processor family registration");
+        let lock=self.lock()?;
+        let existing=self.list_unlocked()?;
+        ensure!(!existing.iter().any(|r|r.profile==profile),"fresh setup cannot reuse existing profile");
+        let root=root.canonicalize()?;
+        check_unclaimed(&existing,None,&root)?;
+        check_unclaimed(&existing,None,state)?;
+        let work=root.join(crate::model::WORK);
+        match fs::symlink_metadata(&work){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Ok(_)=>anyhow::bail!("workspace already contains work authority; retained"),
+            Err(e)=>return Err(e.into()),
+        }
+        match fs::symlink_metadata(state){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Ok(m)=>{
+                ensure!(m.is_dir()&&!m.file_type().is_symlink()&&fs::read_dir(state)?.next().transpose()?.is_none(),"index directory is not fresh; retained");
+                #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"fresh index reparse rejected");}
+            }
+            Err(e)=>return Err(e.into()),
+        }
+        // Managed Local always had a separate new private directory. Do
+        // not adopt an ordinary existing directory, or repair its ACL later.
+        if mode=="managed-local"{
+            ensure!(!cloud&&family==crate::processor_family::ProcessorFamily::CloudSync,"Managed Local requires ordinary CloudSync family");
+            let proposed=crate::managed_local_security::new_path(state)?;
+            ensure!(!overlap(&root,&proposed),"managed private state must be separate from workspace");
+            crate::managed_local_security::create_private(&proposed)?;
+            crate::managed_local_security::private_dir(&proposed)?;
+        }
+        let record=self.prepare_registration(profile,&root,state,mode,cloud,family)?;
+        if mode=="managed-local"{crate::managed_local_security::private_dir(&record.state)?;}
+        let workspace=crate::model::Workspace::open_fresh_family_workspace(&record.root,&record.state)?;
+        if mode=="managed-local"{crate::managed_local_security::private_dir(&workspace.state)?;}
+        let pending=PendingFamilyRegistration{registry:self,record,workspace,_lock:lock};
+        pending.fresh_owner()?;
+        Ok(pending)
+    }
     pub fn begin_direct_registration(self,profile:&str,root:&Path,state:&Path)->Result<PendingDirectRegistration>{
+        self.require_legacy_fixture_projection()?;
         ensure!(valid_profile(profile),"invalid desktop profile");
         let lock=self.lock()?;
-        let record=self.prepare_registration(profile,root,state,"direct",false)?;
+        let record=self.prepare_registration(profile,root,state,"direct",false,crate::processor_family::ProcessorFamily::CloudSync)?;
         Ok(PendingDirectRegistration{registry:self,record,_lock:lock})
     }
     pub fn open_onedrive(&self,profile:&str,root:&Path,state:&Path,drive:crate::onedrive::Drive)->Result<crate::onedrive::Sync>{
+        self.require_legacy_fixture_projection()?;
         ensure!(valid_profile(profile),"invalid OneDrive profile");
         let _lock=self.lock()?;
         let previous=self.list_unlocked()?.into_iter().find(|r|r.profile==profile);
-        let record=self.prepare_registration(profile,root,state,"onedrive",false)?;
+        let record=self.prepare_registration(profile,root,state,"onedrive",false,crate::processor_family::ProcessorFamily::CloudSync)?;
         // Either existing authority (including a damaged/dangling object) is
         // not a new workspace. The OD owner validates it under the lease.
         let exists=|name:&str|->Result<bool>{
@@ -686,18 +999,24 @@ impl Registry{
         Ok(sync)
     }
     pub fn register(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<()>{
-        ensure!(valid_profile(profile)&&valid_mode(mode,cloud),"invalid desktop profile");
+        self.register_with_family(profile,root,state,mode,cloud,crate::processor_family::ProcessorFamily::CloudSync)
+    }
+    pub fn register_with_family(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool,family:crate::processor_family::ProcessorFamily)->Result<()>{
+        self.require_legacy_fixture_projection()?;
+        ensure!(valid_profile(profile)&&valid_mode_family(mode,cloud,family),"invalid desktop profile or processor family");
         let _lock=self.lock()?;
-        self.save(&self.prepare_registration(profile,root,state,mode,cloud)?)
+        self.save(&self.prepare_registration(profile,root,state,mode,cloud,family)?)
     }
     // Called under the registry lock by both ordinary and staged registration.
-    fn prepare_registration(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool)->Result<Registration>{
+    fn prepare_registration(&self,profile:&str,root:&Path,state:&Path,mode:&str,cloud:bool,family:crate::processor_family::ProcessorFamily)->Result<Registration>{
+        ensure!(valid_mode_family(mode,cloud,family),"invalid processor family/runtime mode");
         let root=root.canonicalize()?;
         if mode=="direct"&&!state.join("direct.db").try_exists()?{self.reject_missing_direct_binding_unlocked(profile,&root,state)?;}
         let records=self.list_unlocked()?;
         let prior=records.iter().find(|old|old.profile==profile);
         if let Some(old)=prior{
             ensure!(!old.retired,"workspace is retired; original binding and index are retained");
+            ensure!(old.processor_family==family,"processor family cannot be changed after creation");
             if old.cloud{
                 ensure!(cloud&&old.mode==mode&&identity(&root)?==old.root_id
                     &&identity(&state.canonicalize()?)?==old.state_id,"detach existing online-only workspace first");
@@ -711,7 +1030,21 @@ impl Registry{
         if let Some(old)=prior.filter(|old|old.cloud){
             ensure!(old.root_id==root_id&&old.state_id==state_id,"workspace or index changed during registration");
         }
-        Ok(Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,root_id,state_id,retired:false,cleanup_pending:false})
+        Ok(Registration{profile:profile.into(),root,state,mode:mode.into(),cloud,processor_family:family,root_id,state_id,retired:false,cleanup_pending:false})
+    }
+    /// Fresh projection is committed only after durable family enrollment.
+    /// A noncooperating process can still occupy the destination despite our
+    /// registry lock. Do not replace it; retain the already bound state.
+    fn save_new(&self,r:&Registration)->Result<()>{
+        let mut tmp=tempfile::NamedTempFile::new_in(&self.directory)?;
+        serde_json::to_writer(&mut tmp,r)?;tmp.write_all(b"
+")?;tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(self.directory.join(format!("{}.json",r.profile)))
+            .map_err(|e|e.error).context("fresh registry name occupied; durable workspace authority retained")?;
+        crate::model::sync_dir(&self.directory)?;
+        let actual=self.list_unlocked()?.into_iter().find(|v|v.profile==r.profile).context("fresh registration readback unavailable")?;
+        ensure!(serde_json::to_vec(&actual)?==serde_json::to_vec(r)?,"fresh registration readback differs");
+        Ok(())
     }
     fn save(&self,r:&Registration)->Result<()>{
         let mut tmp=tempfile::NamedTempFile::new_in(&self.directory)?;
@@ -745,6 +1078,7 @@ impl Registry{
         Ok(())
     }
     pub fn detached(&self,profile:&str)->Result<()>{
+        self.require_legacy_fixture_projection()?;
         let _lock=self.lock()?;
         if let Some(mut r)=self.list_unlocked()?.into_iter().find(|r|r.profile==profile){ensure!(!r.retired,"workspace is retired");
             if r.cloud{
@@ -871,6 +1205,82 @@ impl Registry{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn explicit_fresh_family_owner_never_reuses_old_work_or_profile()->Result<()>{
+        use crate::processor_family::ProcessorFamily as F;
+        let d=tempfile::tempdir()?;
+        let registry=d.path().join("registry");
+        let root=d.path().join("root");fs::create_dir(&root)?;fs::write(root.join("user.txt"),b"kept")?;
+        let state=root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
+        let pending=Registry{directory:registry.clone()}.begin_fresh_family_registration("fixture",&root,&state,"direct",false,F::CloudSync)?;
+        let witness=pending.fresh_owner()?;
+        witness.verify_current()?;
+        assert_eq!(witness.family(),F::CloudSync);
+        assert_eq!(witness.profile(),"fixture");
+        assert_eq!(fs::read(root.join("user.txt"))?,b"kept");
+        assert!(witness.workspace().state.join("instance.lock").exists());
+        assert!(!registry.join("fixture.json").exists());
+        drop(pending);
+        // An interrupted setup retains its actual locks/marker. No retry may
+        // infer fresh from the absent registration projection.
+        assert!(Registry{directory:registry.clone()}.begin_fresh_family_registration("fixture",&root,&state,"direct",false,F::CloudSync).is_err());
+        assert!(!registry.join("fixture.json").exists());
+        let peer=d.path().join("peer");fs::create_dir(&peer)?;
+        let unused=d.path().join("unused");
+        fs::create_dir(peer.join(crate::model::WORK))?;fs::write(peer.join(crate::model::WORK).join("foreign"),b"evidence")?;
+        assert!(Registry{directory:registry}.begin_fresh_family_registration("peer",&peer,&unused,"restic",false,F::Restic).is_err());
+        assert!(!unused.exists());
+        assert_eq!(fs::read(peer.join(crate::model::WORK).join("foreign"))?,b"evidence");
+        Ok(())
+    }
+    #[test] fn fresh_projection_noclobber_keeps_external_collision()->Result<()>{
+        use crate::processor_family::ProcessorFamily as F;
+        let d=tempfile::tempdir()?;
+        let root=d.path().join("root");fs::create_dir(&root)?;
+        let state=d.path().join("state");
+        let registry=d.path().join("registry");
+        let r=Registry{directory:registry.clone()};
+        let _lock=r.lock()?;
+        let record=r.prepare_registration("fixture",&root,&state,"native",false,F::CloudSync)?;
+        let p=registry.join("fixture.json");fs::write(&p,b"foreign collision")?;
+        assert!(r.save_new(&record).is_err());assert_eq!(fs::read(&p)?,b"foreign collision");
+        fs::remove_file(&p)?;
+        r.save_new(&record)?;
+        let bytes=fs::read(&p)?;
+        assert_eq!(serde_json::from_slice::<Registration>(&bytes)?.processor_family,F::CloudSync);
+        assert!(r.save_new(&record).is_err());assert_eq!(fs::read(&p)?,bytes);
+        Ok(())
+    }
+    #[test] fn registration_projection_rejects_family_change_without_writes()->Result<()>{
+        use crate::processor_family::ProcessorFamily as F;
+        let d=tempfile::tempdir()?;let registry=d.path().join("registry");
+        let root=d.path().join("root");fs::create_dir(&root)?;
+        let state=d.path().join("state");
+        let r=Registry{directory:registry.clone()};
+        r.register_with_family("fixture",&root,&state,"direct",false,F::CloudSync)?;
+        let bytes=fs::read(registry.join("fixture.json"))?;
+        assert!(r.check_processor_family("fixture",F::CloudSync)?);
+        assert!(r.inspect_registered_family("fixture",&root,&state,F::CloudSync).is_err());
+        assert!(!root.join(crate::model::WORK).exists());
+        assert!(!state.join("instance.lock").exists());
+        let w=crate::model::Workspace::open(&root,&state)?;
+        let before=fs::read_dir(&state)?.count();
+        let inspection=r.inspect_registered_family("fixture",&root,&state,F::CloudSync)?;
+        inspection.verify_current()?;
+        inspection.verify_runtime_mode("direct",false)?;
+        assert!(inspection.verify_runtime_mode("wps",false).is_err());
+        assert!(inspection.verify_runtime_mode("direct",true).is_err());
+        assert_eq!(fs::read_dir(&state)?.count(),before);
+        assert!(r.inspect_registered_family("fixture",&root,&state,F::Restic).is_err());
+        let owner=r.registered_family_owner("fixture",&w,F::CloudSync)?;
+        owner.verify_current()?;drop(owner);drop(inspection);drop(w);
+        assert!(r.register_with_family("fixture",&root,&state,"restic",false,F::Restic).is_err());
+        assert_eq!(fs::read(registry.join("fixture.json"))?,bytes);
+        let mut legacy:serde_json::Value=serde_json::from_slice(&bytes)?;
+        legacy.as_object_mut().unwrap().remove("processor_family");
+        let legacy=serde_json::to_vec(&legacy)?;fs::write(registry.join("fixture.json"),&legacy)?;
+        assert!(r.check_processor_family("fixture",F::CloudSync).is_err());
+        assert_eq!(fs::read(registry.join("fixture.json"))?,legacy);Ok(())
+    }
     fn registry_entry_names(reg:&Registry)->Result<Vec<std::ffi::OsString>>{
         let mut names=fs::read_dir(&reg.directory)?
             .map(|entry|entry.map(|entry|entry.file_name()))

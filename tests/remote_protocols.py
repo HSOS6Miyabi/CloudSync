@@ -185,6 +185,7 @@ def exercise(directory, backend, options, read, head=None):
     def config(name):
         path = directory / (name + ".json")
         path.write_text(json.dumps({"backend": backend,
+            "processor_family":"cloudsync",
             "options": dict(options, root="/" + name)}))
         return path
     source = directory / "source"
@@ -385,7 +386,7 @@ FTPServer(("127.0.0.1", int(sys.argv[2])), handler).serve_forever()
                     bypass = ",".join(filter(None, [env.get("NO_PROXY", ""), host, bucket_host]))
                     env.update(NO_PROXY=bypass, no_proxy=bypass)
                     virtual = directory / "virtual.json"
-                    virtual.write_text(json.dumps({"backend": "s3", "options": dict(
+                    virtual.write_text(json.dumps({"backend": "s3", "processor_family":"cloudsync", "options": dict(
                         opts, endpoint=f"http://{host}:{p}", enable_virtual_host_style="true",
                         root="/virtual")}))
                     subprocess.run([EXE, "storage-test", "--storage", str(virtual), "--write"],

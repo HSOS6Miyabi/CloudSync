@@ -474,7 +474,7 @@ mod tests{
         let root=outer.join("root");let state=outer.join("state");let journal=outer.join("journal");let catalog=outer.join("catalog");let cfg=outer.join("storage.json");
         fs::create_dir(&root)?;for p in [&state,&journal,&catalog]{security::create_private(p)?;}
         let prefix=format!("/owned-active-{}/",model::new_id());
-        fs::write(&cfg,serde_json::to_vec(&serde_json::json!({"backend":"s3","options":{"endpoint":endpoint,"bucket":bucket,"root":prefix,"region":"us-east-1","access_key_id":"fixture-access","secret_access_key":"fixture-secret"},"credentials":{}}))?)?;
+        fs::write(&cfg,serde_json::to_vec(&serde_json::json!({"backend":"s3","processor_family":"cloudsync","options":{"endpoint":endpoint,"bucket":bucket,"root":prefix,"region":"us-east-1","access_key_id":"fixture-access","secret_access_key":"fixture-secret"},"credentials":{}}))?)?;
         let draft=run(&root,&state,&cfg,true,false)?;
         let original=(fs::read(state.join(LEAF))?,fs::read(state.join(INTENT))?);
         assert!(qualify_owned_loopback_draft(&root,&state,&cfg,&journal,&catalog,&draft.scope_digest,false).is_err());

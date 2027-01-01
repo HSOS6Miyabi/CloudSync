@@ -53,6 +53,8 @@ fn ensure_test_s3_env() {
 fn build_s3_store(endpoint: &str) -> Result<Store> {
     ensure_test_s3_env();
     let cfg = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             ("endpoint".into(), endpoint.to_owned()),

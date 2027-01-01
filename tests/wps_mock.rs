@@ -2367,7 +2367,7 @@ impl Harness {
         options.insert("delete_remote".into(), "true".into());
         options.insert("delete_local".into(), "true".into());
         options.insert("cookie".into(), INITIAL_COOKIE.into());
-        let config = Config { backend: "wps".into(), options, credentials: BTreeMap::new() };
+        let config = Config { processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync, restic_native_compression:None, backend: "wps".into(), options, credentials: BTreeMap::new() };
         Self { server, temp, root, state, config }
     }
 
@@ -8214,6 +8214,7 @@ fn owned_loopback_dotfile_compat_escapes_and_bypasses_403() {
 fn write_storage_json(path: &Path, cfg: &Config) {
     let json = serde_json::json!({
         "backend": cfg.backend,
+        "processor_family":cfg.processor_family,
         "options": cfg.options,
         "credentials": cfg.credentials,
     });

@@ -119,7 +119,7 @@ mod tests{
     #[test]
     fn standalone_backup_completes_pending_publication_before_new_edits(){
         let temp=tempfile::tempdir().unwrap();let root=temp.path().join("root");let state=temp.path().join("state");fs::create_dir(&root).unwrap();
-        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::Restic,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),temp.path().join("repo").to_str().unwrap().into())]),credentials:Default::default()};
         let password="publication-retry-test";init(&config,password).unwrap();fs::write(root.join("file"),b"before").unwrap();
         let first=backup(&root,&state,&config,password,"retry").unwrap().unwrap();
         let w=Workspace::open(&root,&state).unwrap();let store=config.open().unwrap();let session=Session::open(&config,password,None).unwrap();

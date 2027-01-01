@@ -2549,7 +2549,7 @@ mod tests {
         fs::create_dir_all(root.join("CompFolder"))?;
         fs::write(root.join("CompFolder/before.txt"), b"hello world")?;
         fs::create_dir(&state)?;
-        fs::write(&storage, br#"{"backend":"wps","options":{}}"#)?;
+        fs::write(&storage, br#"{"backend":"wps","processor_family":"cloudsync","options":{}}"#)?;
         let v_root = desktop_reconcile_directory(&root, &state, Some(&storage), Some(""))?;
         assert_eq!(v_root["ok"], true);
         assert_eq!(v_root["kind"], "dir");
@@ -2616,7 +2616,7 @@ mod tests {
         let storage = temp.path().join("wps.json");
         fs::create_dir_all(root.join("Team"))?;
         fs::create_dir(&state)?;
-        fs::write(&storage, br#"{"backend":"wps","options":{"transform_compress":"zstd","transform_compress_level":"21"}}"#)?;
+        fs::write(&storage, br#"{"backend":"wps","processor_family":"cloudsync","options":{"transform_compress":"zstd","transform_compress_level":"21"}}"#)?;
         let split = match SplitChoice::parse("rclone", Some(256 * MIB), Some(16 * MIB))? {
             SplitChoice::Set(value) => value,
             _ => unreachable!(),
@@ -2689,7 +2689,7 @@ mod tests {
         let storage=temp.path().join("wps.json");
         fs::create_dir_all(root.join("Team"))?;
         fs::create_dir(&state)?;
-        let original=br#"{"backend":"wps","options":{}}"#;
+        let original=br#"{"backend":"wps","processor_family":"cloudsync","options":{}}"#;
         fs::write(&storage,original)?;
         let db=rusqlite::Connection::open(state.join("wps-sync.db"))?;
         db.execute_batch(r#"CREATE TABLE wps_meta(key TEXT PRIMARY KEY,value TEXT);
@@ -2937,6 +2937,7 @@ mod tests {
         let storage_path = base.join("wps.json");
         let initial_storage = serde_json::json!({
             "backend": "wps",
+            "processor_family":"cloudsync",
             "options": {
                 "drive_id": "drv-123",
                 "transform_encrypt": "false",
@@ -3045,6 +3046,7 @@ mod tests {
             &storage_path,
             serde_json::to_vec_pretty(&serde_json::json!({
                 "backend": "s3",
+                "processor_family":"cloudsync",
                 "options": { "bucket": "test-bucket", "endpoint": "https://s3.example.test" }
             }))?,
         )?;
@@ -3566,6 +3568,7 @@ mod tests {
         bom_bytes.extend_from_slice(
             serde_json::to_vec_pretty(&serde_json::json!({
                 "backend": "wps",
+                "processor_family":"cloudsync",
                 "options": {
                     "folders": "12345:0",
                     "cloud_files": "true"
@@ -3662,6 +3665,7 @@ mod tests {
                     &p,
                     serde_json::to_vec_pretty(&serde_json::json!({
                         "backend": b,
+                        "processor_family":"cloudsync",
                         "options": {}
                     }))
                     .unwrap(),
@@ -3886,6 +3890,7 @@ mod tests {
             &wps_cfg,
             serde_json::to_vec_pretty(&serde_json::json!({
                 "backend": "wps",
+                "processor_family":"cloudsync",
                 "options": { "drive_id": "drv-chunk" }
             }))?,
         )?;
@@ -3924,6 +3929,7 @@ mod tests {
             &s3_cfg,
             serde_json::to_vec_pretty(&serde_json::json!({
                 "backend": "s3",
+                "processor_family":"cloudsync",
                 "options": { "bucket": "b", "endpoint": "https://s3.example.test" }
             }))?,
         )?;

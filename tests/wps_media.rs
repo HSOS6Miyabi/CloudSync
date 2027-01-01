@@ -196,6 +196,7 @@ async fn cloud_first_falls_back_to_local_and_local_first_only_falls_back_when_lo
         let storage = directory.path().join("wps.json");
         let config = json!({
             "backend":"wps",
+            "processor_family":"cloudsync",
             "options":{
                 "cookie":"wps_sid=test-cookie",
                 "drive_base":wps_base,

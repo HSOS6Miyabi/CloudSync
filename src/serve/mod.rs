@@ -204,6 +204,8 @@ pub fn run(a: Args) -> Result<()> {
         quota_root = Some(canon.clone());
         source_kind = "root".into();
         Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "local".into(),
             options: [(
                 "root".into(),

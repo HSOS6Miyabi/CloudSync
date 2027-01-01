@@ -82,6 +82,36 @@ pub(crate) fn owned_state_scope_supplier(dir:&Path)->Result<Option<StateProof>>{
 fn scope<'a>(dir:&'a Path, proof:Option<&'a StateProof>)->Result<Option<cloudsync_workspace_state::LocalExcludedScope<'a>>>{
     proof.map(|p|cloudsync_workspace_state::LocalExcludedScope::new(dir,p.as_ref())).transpose()
 }
+/// Application-owned state operations share one exact CF/local directory scope.
+/// A shared workspace reader cannot authorize migration, creation or recovery.
+/// The SDK remains the only low-level authority opener/initializer.
+pub(crate) fn with_owned_state_scope<T>(
+    w:&crate::model::Workspace,
+    callback:impl FnOnce(&Path,Option<&cloudsync_workspace_state::LocalExcludedScope<'_>>)->Result<T>,
+)->Result<T>{
+    w.require_exclusive_owner()?;
+    let proof=owned_state_scope_supplier(&w.state)?;
+    let scope=scope(&w.state,proof.as_ref())?;
+    let result=callback(&w.state,scope.as_ref())?;
+    w.verify()?;
+    Ok(result)
+}
+/// Only a real owner mutation may request creation. False is existing writer
+/// access (possibly SQLite recovery), not a read-only inspection. Pure probes
+/// use with_owned_state_scope + existing_authority_present_scoped / inspect.
+pub(crate) fn open_owned_workspace_state(w:&crate::model::Workspace,create:bool)->Result<Option<Connection>>{
+    with_owned_state_scope(w,|dir,scope|{
+        let exists=cloudsync_workspace_state::existing_authority_present_scoped(dir,scope)?;
+        if !exists&&!create{return Ok(None)}
+        let c=match (exists,scope){
+            (true,Some(s))=>cloudsync_workspace_state::open_existing_scoped(dir,s)?,
+            (true,None)=>cloudsync_workspace_state::open_existing(dir)?,
+            (false,Some(s))=>cloudsync_workspace_state::open_scoped(dir,s)?,
+            (false,None)=>cloudsync_workspace_state::open(dir)?,
+        };
+        Ok(Some(c))
+    })
+}
 fn parse_policy(raw:&[u8])->Result<ExplorerProcessorPolicyConfig>{
     ensure!(raw.len() as u64<=MAX_BYTES,"policy row exceeds bound");
     let cfg=serde_json::from_slice(raw).context("parse internal processor policy")?;validate(&cfg)?;Ok(cfg)
@@ -344,6 +374,33 @@ mod tests {
     use crate::{allow_roots::Binding,processor_policy::Effective};
     fn fixture_policy(binding:Binding,revision:u64)->Policy{
         serde_json::from_value(serde_json::json!({"binding":binding,"revision":revision,"default":Effective::default(),"rules":[]})).unwrap()
+    }
+    #[test] fn owner_scoped_state_dispatch_is_noncreating_and_rejects_shared() -> Result<()> {
+        let d=tempfile::tempdir()?;
+        let root=d.path().join("root");fs::create_dir(&root)?;
+        let state=d.path().join("state");
+        let w=crate::model::Workspace::open(&root,&state)?;
+        assert!(open_owned_workspace_state(&w,false)?.is_none());
+        assert!(!w.state.join(cloudsync_workspace_state::DATABASE_FILE).exists());
+        let orphan=w.state.join(".cloudsync-state-init-AbCd12.sqlite");
+        fs::write(&orphan,b"unknown candidate")?;
+        assert!(open_owned_workspace_state(&w,false).is_err());
+        assert!(open_owned_workspace_state(&w,true).is_err());
+        assert_eq!(fs::read(&orphan)?,b"unknown candidate");
+        assert!(!w.state.join(cloudsync_workspace_state::AUTHORITY_WITNESS).exists());
+        fs::remove_file(orphan)?;
+        let mut c=open_owned_workspace_state(&w,true)?.context("explicit creation missing")?;
+        cloudsync_workspace_state::ensure_schema(&mut c,"scope_fixture",1,|tx|{
+            tx.execute_batch("CREATE TABLE scope_fixture(value TEXT); INSERT INTO scope_fixture VALUES('kept');")?;Ok(())
+        })?;
+        drop(c);
+        let c=open_owned_workspace_state(&w,false)?.context("existing authority missing")?;
+        assert_eq!(c.query_row("SELECT value FROM scope_fixture",[],|r|r.get::<_,String>(0))?,"kept");drop(c);
+        let shared=crate::model::Workspace::open_shared(&root,&state)?;
+        assert!(open_owned_workspace_state(&shared,true).is_err());
+        assert!(open_owned_workspace_state(&shared,false).is_err());
+        assert!(with_owned_state_scope(&shared,|_,_|Ok(())).is_err());
+        Ok(())
     }
     #[test] fn policy_load_never_bypasses_orphan_state_authority() -> Result<()> {
         let d=tempfile::tempdir()?;

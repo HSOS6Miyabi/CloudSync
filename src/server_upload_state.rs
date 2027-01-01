@@ -37,22 +37,8 @@ pub(super) struct UploadState{connection:Mutex<Connection>}
 fn now()->Result<i64>{Ok(i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?)}
 impl UploadState{
     pub(super) fn open(w:&Workspace)->Result<Self>{
-        w.require_exclusive_owner()?;w.verify()?;
-        // Share the application-level exact CFAPI local-exclusion qualifier,
-        // not a permissive reparse flag. External ordinary state stays strict.
-        let proof=crate::workspace_policy_state::owned_state_scope_supplier(&w.state)?;
-        let scope=proof.as_ref().map(|p|
-            cloudsync_workspace_state::LocalExcludedScope::new(&w.state,p.as_ref())).transpose()?;
-        let exists=match std::fs::symlink_metadata(w.state.join(cloudsync_workspace_state::DATABASE_FILE)){
-            Ok(_)=>true,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into()),
-        };
-        let mut connection=match (exists,scope.as_ref()){
-            (true,Some(s))=>cloudsync_workspace_state::open_existing_scoped(&w.state,s)?,
-            (true,None)=>cloudsync_workspace_state::open_existing(&w.state)?,
-            (false,Some(s))=>cloudsync_workspace_state::open_scoped(&w.state,s)?,
-            (false,None)=>cloudsync_workspace_state::open(&w.state)?,
-        };
-        w.verify()?;
+        let mut connection=crate::workspace_policy_state::open_owned_workspace_state(w,true)?
+            .context("owned upload state authority unavailable")?;
         cloudsync_workspace_state::ensure_schema(&mut connection,"server_upload",1,|tx|{
             tx.execute_batch("CREATE TABLE server_upload_intents(
                 id TEXT PRIMARY KEY NOT NULL,

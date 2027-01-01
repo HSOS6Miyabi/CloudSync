@@ -6,8 +6,8 @@ trap 'rm -rf "$tmp"' EXIT
 export RESTIC_PASSWORD=cloudsync-interop-test-password
 mkdir -p "$tmp/source" "$tmp/rust-repo" "$tmp/go-repo"
 printf 'first version' > "$tmp/source/sample"
-printf '{"backend":"local","options":{"root":"%s"}}\n' "$tmp/rust-repo" > "$tmp/rust.json"
-printf '{"backend":"local","options":{"root":"%s"}}\n' "$tmp/go-repo" > "$tmp/go.json"
+printf '{"backend":"local","processor_family":"restic","options":{"root":"%s"}}\n' "$tmp/rust-repo" > "$tmp/rust.json"
+printf '{"backend":"local","processor_family":"restic","options":{"root":"%s"}}\n' "$tmp/go-repo" > "$tmp/go.json"
 
 "$agent" restic --storage "$tmp/rust.json" init
 "$agent" restic --storage "$tmp/rust.json" backup --root "$tmp/source" --state "$tmp/state" --label interop

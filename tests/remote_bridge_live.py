@@ -287,7 +287,7 @@ def start_backend(backend: str, work: Path, servers: Servers):
         root = remote / "webdav"
         root.mkdir()
         port = py_server(root, servers, "webdav")
-        cfg = {"backend": "webdav", "options": {
+        cfg = {"backend": "webdav", "processor_family":"cloudsync", "options": {
             "endpoint": f"http://127.0.0.1:{port}", "username": USER, "password": PASSWORD,
             "root": "/"}}
         return cfg, root
@@ -295,7 +295,7 @@ def start_backend(backend: str, work: Path, servers: Servers):
         root = remote / "ftp"
         root.mkdir()
         port = py_server(root, servers, "ftp")
-        cfg = {"backend": "ftp", "options": {
+        cfg = {"backend": "ftp", "processor_family":"cloudsync", "options": {
             "endpoint": f"ftp://127.0.0.1:{port}", "user": USER, "password": PASSWORD, "root": "/"}}
         return cfg, root
     if backend == "ftps":
@@ -304,7 +304,7 @@ def start_backend(backend: str, work: Path, servers: Servers):
         ca, cert, key = make_ftps_cert(work)
         trust_ftps_ca(ca, servers)
         port = py_server(root, servers, "ftps", [str(cert), str(key)])
-        cfg = {"backend": "ftps", "options": {
+        cfg = {"backend": "ftps", "processor_family":"cloudsync", "options": {
             "endpoint": f"ftps://127.0.0.1:{port}", "user": USER, "password": PASSWORD, "root": "/"}}
         return cfg, root
     if backend == "sftp":
@@ -320,7 +320,7 @@ def start_backend(backend: str, work: Path, servers: Servers):
                               "--user", USER, "--pass", PASSWORD, "--key", str(hostkey)],
                              work / "sftp.server.log")
         wait_port(port, prog)
-        cfg = {"backend": "sftp", "options": {
+        cfg = {"backend": "sftp", "processor_family":"cloudsync", "options": {
             "endpoint": f"sftp://127.0.0.1:{port}", "known_hosts": str(known),
             "user": USER, "password": PASSWORD, "root": "/"}}
         return cfg, root
@@ -335,7 +335,7 @@ def start_backend(backend: str, work: Path, servers: Servers):
                               aws_access_key_id="test", aws_secret_access_key="test")
         bucket = "cloudsync-live"
         client.create_bucket(Bucket=bucket)
-        cfg = {"backend": "s3", "options": {
+        cfg = {"backend": "s3", "processor_family":"cloudsync", "options": {
             "endpoint": endpoint, "bucket": bucket, "region": "us-east-1",
             "access_key_id": "test", "secret_access_key": "test",
             "enable_virtual_host_style": "false", "disable_config_load": "true",

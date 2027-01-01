@@ -43,6 +43,8 @@ fn s3_test_config(endpoint: &str, bucket: &str, root: &str, extra_opts: &[(&str,
         ("secret_access_key".into(), "W29_S3_SYNTHETIC_SK".into()),
     ]);
     Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "s3".into(),
         options,
         credentials,
@@ -1294,6 +1296,8 @@ fn w29_s3_exact_5mib_boundary_and_complete_error_preserves_bidir_pending() -> Re
 fn w29_s3_public_wire_plan_offline_diagnostic() -> Result<()> {
     const MIB:u64=1024*1024;
     let mut cfg=Config{
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend:"s3".into(),
         options:BTreeMap::from([
             ("endpoint".into(),"http://127.0.0.1:1".into()),

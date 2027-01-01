@@ -154,7 +154,7 @@ mod tests {
             actual.insert(SECONDARY.into(),salt.into());
             let policy=wps365_sdk::TransformPolicyV2::from_options(&actual,&BTreeMap::new())?;
             put("transform_fingerprint",&policy.fingerprint().unwrap())?;
-            std::fs::write(&storage,serde_json::to_vec(&serde_json::json!({"backend":"wps","options":options,"credentials":refs}))?)?;
+            std::fs::write(&storage,serde_json::to_vec(&serde_json::json!({"backend":"wps","processor_family":"cloudsync","options":options,"credentials":refs}))?)?;
             assert_eq!(run(password,salt),Some(1));
             assert_eq!(run("synthetic other key",salt),None);
             assert_eq!(run(password,""),None);
@@ -163,13 +163,13 @@ mod tests {
             assert_eq!(run(password,salt),None);
             put("local_root_v1",&id)?;
         }
-        std::fs::write(&storage,br#"{"backend":"wps","options":{"transform_compress":"zstd"}}"#)?;
+        std::fs::write(&storage,br#"{"backend":"wps","processor_family":"cloudsync","options":{"transform_compress":"zstd"}}"#)?;
         assert_eq!(run("",""),None);
         let compressed=wps365_sdk::TransformPolicyV2::from_options(
             &BTreeMap::from([("transform_compress".into(),"zstd".into())]),&BTreeMap::new())?;
         put("transform_fingerprint",&compressed.fingerprint().unwrap())?;
         assert_eq!(run("",""),Some(2));
-        std::fs::write(&storage,br#"{"backend":"wps"}"#)?;
+        std::fs::write(&storage,br#"{"backend":"wps","processor_family":"cloudsync"}"#)?;
         put("transform_fingerprint","off")?;
         assert_eq!(run("",""),Some(2));
         db.execute("DELETE FROM wps_meta WHERE key='transform_fingerprint'",[])?;

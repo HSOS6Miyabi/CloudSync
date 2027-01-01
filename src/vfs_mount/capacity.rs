@@ -342,6 +342,8 @@ fn parse_restic_s3_uri(raw: &str) -> Result<Config> {
         credentials.insert("secret_access_key".into(), "AWS_SECRET_ACCESS_KEY".into());
     }
     Ok(Config {
+        processor_family:crate::processor_family::ProcessorFamily::Restic,
+        restic_native_compression:None,
         backend: "s3".into(),
         options,
         credentials,
@@ -398,6 +400,8 @@ pub fn report_restic(repo: &str, storage: Option<&Path>, root: Option<&Path>) ->
         let mut options = BTreeMap::new();
         options.insert("endpoint".into(), endpoint);
         let config = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "webdav".into(),
             options,
             credentials: BTreeMap::new(),
@@ -982,7 +986,7 @@ mod tests {
     fn read_config_with_retry_reads_valid_config_and_classifies_wps_auth() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("wps.json");
-        std::fs::write(&cfg_path, r#"{"backend":"wps","options":{},"credentials":{}}"#).unwrap();
+        std::fs::write(&cfg_path, r#"{"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{}}"#).unwrap();
         let cfg = read_config_with_retry(&cfg_path).unwrap();
         assert_eq!(cfg.backend, "wps");
         let auth_err = anyhow::Error::new(wps365_sdk::ApiError {
@@ -1009,7 +1013,7 @@ mod tests {
         assert!((0.0..=100.0).contains(&percent));
         // Explicit nulls for unsupported remote quota; no synthetic total.
         let cfg = std::env::temp_dir().join(format!("cs-cap-storage-{}.json", std::process::id()));
-        std::fs::write(&cfg, br#"{"backend":"s3","options":{"endpoint":"https://example.invalid","bucket":"b"}}"#).unwrap();
+        std::fs::write(&cfg, br#"{"backend":"s3","processor_family":"cloudsync","options":{"endpoint":"https://example.invalid","bucket":"b"}}"#).unwrap();
         let r = report_storage(&cfg, Some(&dir));
         assert_eq!(r.state, "unknown");
         assert_eq!(r.total_bytes, None);
@@ -1110,6 +1114,8 @@ mod tests {
         });
 
         let mut cfg = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "s3".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("http://{addr}")),
@@ -1245,6 +1251,8 @@ mod tests {
     #[test]
     fn report_storage_config_handles_onedrive_and_google_drive_errors_without_leaking_secrets() {
         let od_cfg = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([(
@@ -1266,6 +1274,8 @@ mod tests {
         ));
 
         let gd_cfg = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "google-drive".into(),
             options: BTreeMap::new(),
             credentials: BTreeMap::from([(
@@ -1305,6 +1315,7 @@ mod tests {
             (base, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
         });
         let mut cfg: Config = serde_json::from_str(r#"{"backend":"wps",
+            "processor_family":"cloudsync",
             "options":{"cookie":"synthetic=only","transform_encrypt":"true","transform_rules":"broken"},
             "credentials":{"transform_crypt_password":"CLOUDSYNC_QUOTA_TEST_MISSING_KEY"}}"#).unwrap();
         cfg.options.insert("account_base".into(), base.clone());
@@ -1320,6 +1331,7 @@ mod tests {
     #[test]
     fn wps_quota_missing_explicit_cookie_is_not_a_config_or_fallback_login() {
         let cfg: Config = serde_json::from_str(r#"{"backend":"wps",
+            "processor_family":"cloudsync",
             "options":{"cookie":"unused=inline"},
             "credentials":{"cookie":"CLOUDSYNC_QUOTA_TEST_MISSING_COOKIE"}}"#).unwrap();
         let report = report_storage_config(&cfg, None, None, false);
@@ -1334,7 +1346,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("wps.json");
-        std::fs::write(&cfg, br#"{"backend":"wps","options":{},"credentials":{}}"#).unwrap();
+        std::fs::write(&cfg, br#"{"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{}}"#).unwrap();
         // Without a saved session or env cookie, WPS quota reports config invalid.
         let without_state = report_with_state(None, Some(&cfg), None);
         assert_eq!(without_state.backend, "wps");

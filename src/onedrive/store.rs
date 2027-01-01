@@ -239,6 +239,8 @@ mod tests {
     #[test]
     fn generic_destination_requires_drive_and_ignores_credential_rotation() {
         let mut config = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "onedrive".into(),
             options: Default::default(),
             credentials: [("access_token".into(), "OLD".into())].into(),

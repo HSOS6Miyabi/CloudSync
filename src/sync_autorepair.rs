@@ -1827,6 +1827,8 @@ mod tests {
 
     fn cfg(backend: &str, opts: &[(&str, &str)]) -> Config {
         Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: backend.into(),
             options: opts
                 .iter()
@@ -2174,6 +2176,8 @@ mod tests {
 
         // Candidate-first repair: persist + strict readback updates caller config.
         let mut cfg = Config {
+            processor_family:crate::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "s3".into(),
             options: BTreeMap::from([
                 ("check_seconds".into(), "1".into()),
@@ -2302,7 +2306,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_config_is_restored_from_the_newest_backup() {
+    fn corrupt_config_without_explicit_family_never_restores_from_backup() {
         let dir = tempfile::tempdir().unwrap();
         for n in [9, 10] {
             let name = format!("repaired-config-backup-1700000000-42-{n}.json");
@@ -2311,8 +2315,9 @@ mod tests {
         }
         let storage = dir.path().join("storage.json");
         fs::write(&storage, b"{").unwrap();
-        let restored = Config::read_or_recover(&storage, Some(dir.path())).unwrap();
-        assert_eq!(restored.options["bucket"], "10");
+        assert!(Config::read_or_recover(&storage, Some(dir.path())).is_err());
+        assert_eq!(fs::read(&storage).unwrap(),b"{");
+        assert!(dir.path().join("repaired-config-backup-1700000000-42-10.json").exists());
     }
 
     fn unchanged_after_failed_repair(storage: &Path, state: &Path, mut config: Config) {

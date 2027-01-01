@@ -120,6 +120,8 @@ fn make_s3_config(
     sk_env: &str,
 ) -> Config {
     Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             ("endpoint".into(), endpoint.to_owned()),
@@ -917,6 +919,8 @@ impl LiveWebdavGuard {
         });
         let base_url = rx.recv()?;
         let root_store = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav")),
@@ -929,6 +933,8 @@ impl LiveWebdavGuard {
         root_store.mkdir(collection)?;
 
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav/{collection}")),

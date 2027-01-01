@@ -98,7 +98,7 @@ def setup_scope(base, sid, endpoint, bucket, prefix, logical, data):
     neighbor.parent.mkdir()
     new_bytes(neighbor,b"excluded owned crypt fixture neighbor")
     storage, plan = base / "storage.json", base / "plan.json"
-    new_json(storage, {"backend": "s3", "options": {"endpoint": endpoint, "bucket": bucket,
+    new_json(storage, {"backend": "s3", "processor_family":"cloudsync", "options": {"endpoint": endpoint, "bucket": bucket,
               "root": "/" + prefix, "region": "us-east-1", "access_key_id": "fixture-access",
               "secret_access_key": "fixture-secret"}, "credentials": {}})
     new_json(plan, {"schema": 1, "selection": {"mode": "only", "value": ["Docs"]},

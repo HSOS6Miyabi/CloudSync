@@ -51,7 +51,7 @@ fn owned_s3_publication_wal_and_marker_only_startup_hold()->Result<()> {
         Ok::<_,anyhow::Error>((endpoint,stop,task))
     })?;
     let outcome:Result<()>= (||{
-        let cfg=Config{backend:"s3".into(),options:std::collections::BTreeMap::from([
+        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"s3".into(),options:std::collections::BTreeMap::from([
             ("endpoint".into(),endpoint),("bucket".into(),"fixture".into()),("region".into(),"us-east-1".into()),
             ("access_key_id".into(),"local-fixture".into()),("secret_access_key".into(),"local-fixture-key".into()),
             ("disable_config_load".into(),"true".into()),("disable_ec2_metadata".into(),"true".into()),

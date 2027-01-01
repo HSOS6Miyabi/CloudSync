@@ -110,7 +110,7 @@ fn live_wps_bridge_http_rw_probe() {
     std::env::set_var("CLOUDSYNC_WPS_LIVE_COOKIE", &cookie);
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("wps.json");
-    std::fs::write(&cfg, r#"{"backend":"wps","options":{},"credentials":{"cookie":"CLOUDSYNC_WPS_LIVE_COOKIE"}}"#).unwrap();
+    std::fs::write(&cfg, r#"{"backend":"wps","processor_family":"cloudsync","options":{},"credentials":{"cookie":"CLOUDSYNC_WPS_LIVE_COOKIE"}}"#).unwrap();
     let handle = cloudsync::vfs_mount::wps_bridge::start(&cfg, "MoeTeam", None, false).expect("start live WPS bridge");
     let base = handle.endpoint.clone();
     let client = reqwest::blocking::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(120)).build().unwrap();

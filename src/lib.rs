@@ -29,6 +29,10 @@ pub mod selection_tree;
 pub mod direct_selection;
 pub mod direct_remote_selection;
 pub mod processor_policy;
+pub mod processor_family;
+pub mod processor_family_gate;
+#[cfg(all(feature="owned-workspace-family-fixture",not(debug_assertions)))]
+compile_error!("owned-workspace-family-fixture is debug-test-only");
 pub(crate) mod workspace_policy_state;
 pub mod extension_rules;
 pub mod links;

@@ -1389,12 +1389,12 @@ mod tests {
         let state = dir.path().join("state");
         fs::create_dir(&state)?;
         let cfg_path = dir.path().join("storage.json");
-        fs::write(&cfg_path, r#"{"backend":"local","options":{"root":"a"}}"#)?;
+        fs::write(&cfg_path, r#"{"backend":"local","processor_family":"cloudsync","options":{"root":"a"}}"#)?;
 
         let mut reloader = TransformReloader::new(state.clone(), Some(cfg_path.clone()));
         assert!(reloader.prepare_reload()?.is_none());
 
-        fs::write(&cfg_path, r#"{"backend":"local","options":{"root":"b"}}"#)?;
+        fs::write(&cfg_path, r#"{"backend":"local","processor_family":"cloudsync","options":{"root":"b"}}"#)?;
         let marker = state.join(POLICY_RELOAD_FILE);
         fs::write(&marker, b"sig-1")?;
 
@@ -1412,7 +1412,7 @@ mod tests {
         assert_eq!(fs::read(&marker)?, b"sig-2", "newer concurrent marker must survive");
 
         // Confirming with matching marker bytes removes it cleanly.
-        fs::write(&cfg_path, r#"{"backend":"local","options":{"root":"c"}}"#)?;
+        fs::write(&cfg_path, r#"{"backend":"local","processor_family":"cloudsync","options":{"root":"c"}}"#)?;
         let accepted2 = reloader.prepare_reload()?.expect("third candidate expected");
         reloader.confirm_reload(accepted2);
         assert!(!marker.exists());

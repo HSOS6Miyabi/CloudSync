@@ -35,7 +35,7 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
     fs::write(
         &config,
         serde_json::to_vec(&serde_json::json!({
-            "backend":"wps","options":{"scope":"drive"},"credentials":{}
+            "backend":"wps","processor_family":"cloudsync","options":{"scope":"drive"},"credentials":{}
         })).unwrap(),
     ).unwrap();
 
@@ -104,7 +104,7 @@ fn wps_history_rejects_unproven_local_paths_before_authentication() {
         INSERT INTO wps_meta VALUES('binding','synthetic');
         BEGIN IMMEDIATE; DELETE FROM wps_base;").unwrap();
     // Stop at config validation, after checking the last committed snapshot.
-    fs::write(&config,br#"{"backend":"wps","options":{"scope":"invalid-fixture"},"credentials":{}}"#).unwrap();
+    fs::write(&config,br#"{"backend":"wps","processor_family":"cloudsync","options":{"scope":"invalid-fixture"},"credentials":{}}"#).unwrap();
     let live = invoke("fixture",&file);
     assert!(live.contains("WPS option scope"),"{live}");
     connection.execute_batch("ROLLBACK").unwrap();

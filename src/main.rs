@@ -944,6 +944,8 @@ fn ordinary_wps_retirement_config(mut config:cloudsync::remote_store::Config)->R
 #[test]
 fn retirement_ignores_dormant_key_references_but_rejects_active_transforms()->Result<()>{
     let mut saved=cloudsync::remote_store::Config{
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend:"wps".into(),options:Default::default(),credentials:Default::default(),
     };
     for (key,letter) in [("cookie","a"),("transform_crypt_password","b"),("transform_crypt_password2","c")]{

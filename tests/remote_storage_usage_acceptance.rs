@@ -316,6 +316,7 @@ fn direct_s3_storage_usage_reports_exact_used_bytes_and_null_quota() -> Result<(
     let cfg_path = tmp.path().join("s3-storage.json");
     let cfg_json = serde_json::json!({
         "backend": "s3",
+        "processor_family":"cloudsync",
         "options": {
             "endpoint": endpoint,
             "bucket": "test-bucket",
@@ -460,6 +461,7 @@ fn restic_local_repo_storage_usage_reports_volume_and_repo_size() -> Result<()> 
         &local_cfg,
         serde_json::to_vec_pretty(&serde_json::json!({
             "backend": "local",
+            "processor_family":"cloudsync",
             "options": {
                 "root": repo_dir.to_str().unwrap()
             }

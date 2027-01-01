@@ -2031,7 +2031,7 @@ mod tests{
         for (label,remote_root) in [("posix","/owned/posix-scope"),("windows","/D:/owned-scope")]{
             let root=t.path().join(label);let state=t.path().join(format!("state-{label}"));
             fs::create_dir(&root)?;fs::write(root.join("safe.txt"),b"SAFE_BASELINE")?;
-            let cfg=Config{backend:"sftp".to_owned(),options:std::collections::BTreeMap::from([("root".to_owned(),remote_root.to_owned())]),credentials:std::collections::BTreeMap::new()};
+            let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"sftp".to_owned(),options:std::collections::BTreeMap::from([("root".to_owned(),remote_root.to_owned())]),credentials:std::collections::BTreeMap::new()};
             let error=cfg.open_direct().err().context("Direct transport admission unexpectedly succeeded")?;
             ensure!(error.to_string().contains("SFTP_DIRECT_CONFINEMENT_UNAVAILABLE"),"wrong transport HOLD");
             let error=Direct::open(&root,&state,&cfg,true,false,false).err().context("ordinary Direct admission unexpectedly succeeded")?;
@@ -2186,7 +2186,7 @@ mod tests{
         Ok(())
     }
     fn local_config(remote:&Path)->Config{
-        Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()}
+        Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()}
     }
     fn baseline_paths(d:&Direct)->Vec<String>{
         d.db.db.prepare("SELECT path FROM direct_files ORDER BY path").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
@@ -2891,7 +2891,7 @@ mod tests{
     fn direct_local_copy_index_resume_and_exclusions(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
         fs::create_dir(&root).unwrap();fs::write(root.join("a"),b"old").unwrap();fs::write(root.join("temp.tmp"),b"temporary").unwrap();
-        let config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()};
+        let config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()};
         let mut d=Direct::open(&root,&state,&config,true,false,true).unwrap();d.sync(true).unwrap();
         assert_eq!(fs::read(remote.join("files/a")).unwrap(),b"old");assert!(!remote.join("files/temp.tmp").exists());
         let shard=remote.join(format!(".cloudsync-direct/index/{:02x}.sqlite",model::prefix("a")));
@@ -3060,7 +3060,7 @@ mod tests{
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("root");let state=t.path().join("state");let remote=t.path().join("remote");
         fs::create_dir(&root).unwrap();
-        let mut config=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()};
+        let mut config=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().unwrap().into())]),credentials:Default::default()};
         let d=Direct::open(&root,&state,&config,true,false,false).unwrap();
         d.db.db.execute("DELETE FROM meta WHERE key='direct_destination'",[]).unwrap();drop(d);
         config.options.insert("extra".into(),"changed".into());
@@ -3483,7 +3483,7 @@ mod direct_recycle_ordinary_shield_tests{
         for p in [&root,&remote]{fs::create_dir(p)?;}
         fs::write(root.join("restored"),b"synthetic restored file")?;
         fs::write(root.join("neighbor"),b"untouched neighbor")?;
-        let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
+        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
         let mut d=Direct::open(&root,&state,&cfg,true,false,true)?;
         d.sync(true)?;
         let key=model::prefix("restored") as i64;
@@ -3585,7 +3585,7 @@ mod direct_task_f_safety_and_bench_tests{
         for p in [&root,&remote]{fs::create_dir(p)?;}
         fs::write(root.join("alpha.bin"),b"alpha-v1")?;
         fs::write(root.join("beta.bin"),b"beta-v1")?;
-        let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
+        let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
         let mut d=Direct::open(&root,&state,&cfg,true,false,true)?;
         d.sync(true)?;
         let shard_a=model::prefix("alpha.bin") as i64;
@@ -3641,7 +3641,7 @@ mod direct_task_f_safety_and_bench_tests{
                 file_bytes+=payload.as_bytes().len() as u64;
             }
             ensure!(concat.finalize().to_hex().as_str()=="2025d136f2599c219264f948eefb9bd1547e1a5eb034c658be232a4ce25782b9","benchmark dataset hash mismatch");
-            let cfg=Config{backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
+            let cfg=Config{processor_family:crate::processor_family::ProcessorFamily::CloudSync,restic_native_compression:None,backend:"local".into(),options:std::collections::BTreeMap::from([("root".into(),remote.to_str().context("fixture path")?.into())]),credentials:Default::default()};
             let mut d=Direct::open(&root,&state,&cfg,true,false,true)?;
             let start=std::time::Instant::now();
             d.sync(true)?;

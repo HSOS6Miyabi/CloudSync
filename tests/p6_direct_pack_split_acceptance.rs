@@ -69,6 +69,8 @@ fn make_s3_config(
     sk_env: &str,
 ) -> Config {
     Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "s3".into(),
         options: BTreeMap::from([
             ("endpoint".into(), endpoint.to_owned()),
@@ -117,6 +119,8 @@ impl LiveWebdavGuard {
         });
         let base_url = rx.recv()?;
         let root_store = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav")),
@@ -129,6 +133,8 @@ impl LiveWebdavGuard {
         root_store.mkdir(collection)?;
 
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "webdav".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("{base_url}/dav/{collection}")),
@@ -261,6 +267,8 @@ impl LiveOpenSshGuard {
             storage_dir.to_string_lossy().replace('\\', "/")
         );
         let cfg = Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "sftp".into(),
             options: BTreeMap::from([
                 ("endpoint".into(), format!("sftp://127.0.0.1:{port}")),
@@ -312,6 +320,8 @@ fn p6_direct_webdav_local_and_ftp_matrix_and_zero_raw_fallback() -> Result<()> {
     let local_peer = tmp.path().join("local-peer");
     fs::create_dir_all(&local_peer)?;
     let local_store = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),
@@ -577,6 +587,8 @@ fn p6_live_standard_s3_pack_split_faults_concurrency_and_backend_matrix() -> Res
     let local_peer = tmp.path().join("local-ntfs-peer");
     fs::create_dir_all(&local_peer)?;
     let local_store = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "local".into(),
         options: BTreeMap::from([("root".into(), local_peer.to_string_lossy().into_owned())]),
         credentials: BTreeMap::new(),

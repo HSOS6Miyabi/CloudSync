@@ -159,6 +159,7 @@ fn cli_onedrive_and_google_drive_enforce_parallel_transfer_flag_bounds() -> Resu
         &od_cfg,
         &json!({
             "backend": "onedrive",
+            "processor_family":"cloudsync",
             "options": { "drive_id": "drive-001" },
             "credentials": { "access_token": MISSING_OD_ENV }
         }),
@@ -168,6 +169,7 @@ fn cli_onedrive_and_google_drive_enforce_parallel_transfer_flag_bounds() -> Resu
         &gd_cfg,
         &json!({
             "backend": "google-drive",
+            "processor_family":"cloudsync",
             "options": { "root_id": "folder-001" },
             "credentials": { "access_token": MISSING_GD_ENV }
         }),
@@ -351,6 +353,8 @@ fn csae_decision_and_capability_frames_roundtrip_without_unsafe_options() -> Res
 #[test]
 fn production_library_blocks_loopback_overrides_for_both_drivers() {
     let od = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "onedrive".into(),
         options: BTreeMap::from([
             ("drive_id".into(), "d1".into()),
@@ -365,6 +369,8 @@ fn production_library_blocks_loopback_overrides_for_both_drivers() {
     assert!(!od_msg.contains("inline-secret-canary"));
 
     let gd = Config {
+        processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+        restic_native_compression:None,
         backend: "google-drive".into(),
         options: BTreeMap::from([
             ("root_id".into(), "folder1".into()),

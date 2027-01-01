@@ -45,6 +45,7 @@ async fn live_cloudsync_thumbnail_cloud_first_and_properties_without_download() 
     let storage = directory.path().join("wps.json");
     let config = serde_json::json!({
         "backend":"wps",
+        "processor_family":"cloudsync",
         "options":{
             "cookie":cookie,
             "thumbnail_policy":"cloud_first",

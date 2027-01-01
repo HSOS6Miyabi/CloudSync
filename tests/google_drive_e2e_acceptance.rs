@@ -53,6 +53,7 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 fn gdrive_access_config_json(root_id: &str, token_env: &str) -> Value {
     json!({
         "backend": "google-drive",
+        "processor_family":"cloudsync",
         "options": {
             "root_id": root_id
         },
@@ -70,6 +71,7 @@ fn gdrive_offline_config_json(
 ) -> Value {
     json!({
         "backend": "google-drive",
+        "processor_family":"cloudsync",
         "options": {
             "root_id": root_id
         },
@@ -347,6 +349,7 @@ fn google_drive_cli_rejects_non_google_drive_backends_fail_closed() -> Result<()
             "local.json",
             json!({
                 "backend": "local",
+                "processor_family":"cloudsync",
                 "options": { "root": local_store_dir },
                 "credentials": {}
             }),
@@ -355,6 +358,7 @@ fn google_drive_cli_rejects_non_google_drive_backends_fail_closed() -> Result<()
             "s3.json",
             json!({
                 "backend": "s3",
+                "processor_family":"cloudsync",
                 "options": { "endpoint": "https://s3.invalid", "bucket": "b" },
                 "credentials": {}
             }),
@@ -363,6 +367,7 @@ fn google_drive_cli_rejects_non_google_drive_backends_fail_closed() -> Result<()
             "wps.json",
             json!({
                 "backend": "wps",
+                "processor_family":"cloudsync",
                 "options": { "space_id": "1" },
                 "credentials": {}
             }),
@@ -371,6 +376,7 @@ fn google_drive_cli_rejects_non_google_drive_backends_fail_closed() -> Result<()
             "onedrive.json",
             json!({
                 "backend": "onedrive",
+                "processor_family":"cloudsync",
                 "options": { "drive_id": "drive1" },
                 "credentials": {}
             }),
@@ -488,6 +494,7 @@ fn google_drive_storage_test_saved_card_modes_rejected_fail_closed() -> Result<(
         &local_cfg,
         &json!({
             "backend": "local",
+            "processor_family":"cloudsync",
             "options": { "root": local_dir },
             "credentials": {}
         }),
@@ -684,6 +691,8 @@ fn google_drive_shared_storage_root_alias_and_destination_fingerprint() -> Resul
         let mut credentials = BTreeMap::new();
         credentials.insert("access_token".to_string(), cred_var.to_string());
         Config {
+            processor_family:cloudsync::processor_family::ProcessorFamily::CloudSync,
+            restic_native_compression:None,
             backend: "google-drive".to_string(),
             options,
             credentials,
@@ -853,6 +862,7 @@ fn google_drive_missing_and_invalid_credentials_fail_closed_without_leaking_secr
         &mixed_cfg,
         &json!({
             "backend": "google-drive",
+            "processor_family":"cloudsync",
             "options": { "root_id": "folder1" },
             "credentials": {
                 "access_token": missing_access_env,
@@ -881,6 +891,7 @@ fn google_drive_missing_and_invalid_credentials_fail_closed_without_leaking_secr
             &override_cfg,
             &json!({
                 "backend": "google-drive",
+                "processor_family":"cloudsync",
                 "options": {
                     "root_id": "folder1",
                     forbidden_opt: "http://127.0.0.1:8080"

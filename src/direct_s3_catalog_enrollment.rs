@@ -403,7 +403,7 @@ mod tests{
         let tmp=tempfile::tempdir()?;let outer=tmp.path().canonicalize()?;
         let root=outer.join("root");let state=outer.join("state");let cfg=outer.join("storage.json");
         fs::create_dir(&root)?;security::create_private(&state)?;
-        let config=br#"{"backend":"s3","options":{"bucket":"owned-fixture","root":"/local-draft/","endpoint":"https://unreachable.invalid"},"credentials":{}}"#;
+        let config=br#"{"backend":"s3","processor_family":"cloudsync","options":{"bucket":"owned-fixture","root":"/local-draft/","endpoint":"https://unreachable.invalid"},"credentials":{}}"#;
         fs::write(&cfg,config)?;
         let status=run(&root,&state,&cfg,true,false)?;
         let db=state.join(LEAF);let intent=state.join(INTENT);let lock=state.join("instance.lock");
@@ -419,7 +419,7 @@ mod tests{
             assert!(OpenOptions::new().write(true).open(p).is_err(),"held object admitted a writer");
             assert!(fs::rename(p,outer.join("unexpected-rename")).is_err(),"held object renamed");
         }
-        fs::write(&cfg,br#"{"backend":"s3","options":{"bucket":"different-fixture","root":"/local-draft/","endpoint":"https://unreachable.invalid"},"credentials":{}}"#)?;
+        fs::write(&cfg,br#"{"backend":"s3","processor_family":"cloudsync","options":{"bucket":"different-fixture","root":"/local-draft/","endpoint":"https://unreachable.invalid"},"credentials":{}}"#)?;
         assert!(witness.verify().is_err(),"changed destination admitted");
         fs::write(&cfg,config)?;witness.verify()?;drop(witness);
         // A stopped observer must reject an actual shared-domain owner and
@@ -457,7 +457,7 @@ mod tests{
         let tmp=tempfile::tempdir()?;let outer=tmp.path().canonicalize()?;
         let root=outer.join("root");let state=outer.join("state");let cfg=outer.join("storage.json");
         fs::create_dir(&root)?;security::create_private(&state)?;
-        fs::write(&cfg,br#"{"backend":"s3","options":{"bucket":"fixture","root":"/draft-only/","endpoint":"https://unreachable.invalid"},"credentials":{"access_key_id":"UNSET_FIXTURE_CREDENTIAL"} }"#)?;
+        fs::write(&cfg,br#"{"backend":"s3","processor_family":"cloudsync","options":{"bucket":"fixture","root":"/draft-only/","endpoint":"https://unreachable.invalid"},"credentials":{"access_key_id":"UNSET_FIXTURE_CREDENTIAL"} }"#)?;
         assert!(run(&root,&state,&cfg,false,false).is_err());
         assert!(run(&root,&state,&cfg,false,true).is_err());
         assert!(fs::read_dir(&state)?.next().is_none());

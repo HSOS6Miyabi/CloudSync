@@ -11,20 +11,92 @@ pub fn initialize_tls(){
     static TLS:std::sync::OnceLock<()> = std::sync::OnceLock::new();
     TLS.get_or_init(||{let _=rustls::crypto::ring::default_provider().install_default();});
 }
-#[derive(Clone,Deserialize,Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone,Serialize)]
 pub struct Config{
     pub backend:String,
-    #[serde(default)]
+    pub processor_family:crate::processor_family::ProcessorFamily,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub restic_native_compression:Option<i32>,
     pub options:BTreeMap<String,String>,
-    #[serde(default)]
     pub credentials:BTreeMap<String,String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigWire{
+    backend:String,
+    processor_family:crate::processor_family::ProcessorFamily,
+    #[serde(default,deserialize_with="deserialize_native_compression")]
+    restic_native_compression:Option<i32>,
+    #[serde(default)] options:BTreeMap<String,String>,
+    #[serde(default)] credentials:BTreeMap<String,String>,
+}
+impl<'de> Deserialize<'de> for Config{
+    fn deserialize<D:serde::Deserializer<'de>>(d:D)->std::result::Result<Self,D::Error>{
+        let wire=ConfigWire::deserialize(d)?;
+        let cfg=Self{backend:wire.backend,processor_family:wire.processor_family,
+            restic_native_compression:wire.restic_native_compression,options:wire.options,credentials:wire.credentials};
+        cfg.validate_processor_family().map_err(serde::de::Error::custom)?;
+        Ok(cfg)
+    }
+}
+fn deserialize_native_compression<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<i32>,D::Error>{
+    i32::deserialize(d).map(Some)
+}
+#[cfg(test)]
+#[test] fn processor_family_required_and_restic_transform_rejected()->Result<()>{
+    use crate::processor_family::ProcessorFamily;
+    let dir=tempfile::tempdir()?;let p=dir.path().join("storage.json");
+    let old=br#"{"backend":"local","options":{}}"#;fs::write(&p,old)?;
+    assert!(Config::read(&p).is_err());assert!(Config::read_or_recover(&p,Some(dir.path())).is_err());
+    assert_eq!(fs::read(&p)?,old);assert_eq!(fs::read_dir(dir.path())?.count(),1);
+    fs::write(&p,br#"{"backend":"local","processor_family":"cloudsync","options":{"transform_encrypt":"false"}}"#)?;
+    Config::read(&p)?.require_processor_family(ProcessorFamily::CloudSync)?;
+    assert!(Config::read(&p)?.require_processor_family(ProcessorFamily::Restic).is_err());
+    let invalid=br#"{"backend":"local","processor_family":"restic","options":{"transform_encrypt":"false"}}"#;
+    fs::write(&p,invalid)?;assert!(Config::read_or_recover(&p,Some(dir.path())).is_err());assert_eq!(fs::read(&p)?,invalid);
+    fs::write(&p,br#"{"backend":"local","processor_family":"restic"}"#)?;
+    Config::read(&p)?.require_processor_family(ProcessorFamily::Restic)?;
+    assert_eq!(Config::read(&p)?.restic_native_compression,None);
+    fs::write(&p,br#"{"backend":"local","processor_family":"restic","restic_native_compression":0}"#)?;
+    assert_eq!(Config::read(&p)?.restic_native_compression,Some(0));
+    for invalid in [
+        br#"{"backend":"local","processor_family":"cloudsync","restic_native_compression":0}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"cloudsync","restic_native_compression":null}"#.as_slice(),
+        br#"{"backend":"local","processor_family":"restic","restic_native_compression":2147483647}"#.as_slice(),
+    ]{
+        assert!(serde_json::from_slice::<Config>(invalid).is_err());
+        fs::write(&p,invalid)?;assert!(Config::read_or_recover(&p,Some(dir.path())).is_err());assert_eq!(fs::read(&p)?,invalid);
+    }
+    fs::write(&p,br#"{"backend":"restic","processor_family":"restic"}"#)?;
+    assert!(Config::read(&p).is_err());Ok(())
 }
 // No installed SFTP provider issues a trusted server-enforced confinement
 // witness for ordinary Direct sync. Protocol metadata alone is insufficient.
 pub(crate) const DIRECT_SFTP_CONFINEMENT_HOLD:&str="SFTP_DIRECT_CONFINEMENT_UNAVAILABLE: remote endpoint cannot prove safe path confinement for Direct sync; no data transfer or state change";
 impl Config{
+    /// Family is persisted explicitly; the underlying transport is not the
+    /// processor. Validate before any workspace, credential or network access.
+    pub fn validate_processor_family(&self)->Result<()>{
+        use crate::processor_family::ProcessorFamily;
+        ensure!(self.backend!="restic","Restic is a processor family, not a storage driver");
+        if self.processor_family==ProcessorFamily::Restic{
+            if let Some(level)=self.restic_native_compression{
+                ensure!(zstd::compression_level_range().contains(&level),"unsupported native Restic compression level");
+            }
+            ensure!(!self.options.keys().chain(self.credentials.keys()).any(|k|k.starts_with("transform_")),
+                "Restic family cannot contain CloudSync transform settings");
+        }else{
+            ensure!(self.restic_native_compression.is_none(),"CloudSync family cannot contain Restic native compression");
+        }
+        Ok(())
+    }
+    pub fn require_processor_family(&self,expected:crate::processor_family::ProcessorFamily)->Result<()>{
+        self.validate_processor_family()?;
+        ensure!(self.processor_family==expected,"processor family differs from immutable workspace owner");
+        Ok(())
+    }
     pub(crate) fn require_ordinary_direct_admission(&self)->Result<()>{
+        self.require_processor_family(crate::processor_family::ProcessorFamily::CloudSync)?;
         ensure!(self.backend!="sftp","{DIRECT_SFTP_CONFINEMENT_HOLD}");
         Ok(())
     }
@@ -34,7 +106,9 @@ impl Config{
         File::open(p)?.take(1024*1024+1).read_to_end(&mut raw)?;
         ensure!(raw.len()<=1024*1024,"storage configuration is too large");
         let bytes=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-        Ok(serde_json::from_slice(bytes)?)
+        let cfg:Self=serde_json::from_slice(bytes)?;
+        cfg.validate_processor_family()?;
+        Ok(cfg)
     }
     /// Read a storage config with fail-closed recovery:
     /// 1) Try normal BOM-tolerant `Config::read`.
@@ -59,11 +133,22 @@ impl Config{
                 if file.take(1024*1024+1).read_to_end(&mut raw).is_err() || raw.len()>1024*1024{
                     return Err(orig_err);
                 }
+                let trimmed=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+                // Without the original explicit family there is no authority
+                // for selecting a backup or interpreting old mode/config.
+                let Ok(serde_json::Value::Object(original))=serde_json::from_slice::<serde_json::Value>(trimmed)else{return Err(orig_err)};
+                let Some(family)=original.get("processor_family").cloned().and_then(|v|serde_json::from_value::<crate::processor_family::ProcessorFamily>(v).ok())
+                    else{return Err(orig_err)};
+                // Restic settings must be exact. Never salvage away an
+                // incompatible ordinary transform or infer repository secrets.
+                if family==crate::processor_family::ProcessorFamily::Restic
+                    ||original.contains_key("restic_native_compression")
+                    ||original.get("backend").and_then(serde_json::Value::as_str)==Some("restic"){return Err(orig_err)}
                 if let Some(dir)=state_dir{
                     let _=crate::db_recovery::quarantine_file(dir,p,false);
                 }
-                let trimmed=raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-                if let Ok(serde_json::Value::Object(map))=serde_json::from_slice::<serde_json::Value>(trimmed){
+                {
+                    let map=&original;
                     if let Some(backend)=map.get("backend").and_then(|v|v.as_str()).map(str::trim).filter(|s|!s.is_empty()){
                         let mut options=BTreeMap::new();
                         if let Some(opts)=map.get("options").and_then(|v|v.as_object()){
@@ -90,9 +175,9 @@ impl Config{
                             Some(_)=>false,
                         };
                         if creds_ok{
-                            let mut cfg=Config{backend:backend.to_owned(),options,credentials};
+                            let mut cfg=Config{backend:backend.to_owned(),processor_family:family,restic_native_compression:None,options,credentials};
                             let within_limit=serde_json::to_vec(&cfg).is_ok_and(|b|b.len()<=1024*1024);
-                            if within_limit{
+                            if within_limit&&cfg.validate_processor_family().is_ok(){
                                 let _=crate::sync_autorepair::auto_repair_storage_config(p,state_dir,&mut cfg);
                                 crate::sync_protocol::emit_auto_repair("config-recovery","salvaged-config-json",true,&cfg.backend);
                                 return Ok(cfg);
@@ -105,6 +190,7 @@ impl Config{
                     candidates.extend(crate::sync_autorepair::config_backups(dir).into_iter().rev());
                     for cand in candidates{
                         if let Ok(cfg)=Self::read(&cand){
+                            if cfg.processor_family!=family{continue}
                             crate::sync_protocol::emit_auto_repair("config-recovery","restored-lkg-config",true,&cfg.backend);
                             return Ok(cfg);
                         }
@@ -116,6 +202,8 @@ impl Config{
     }
     pub fn fingerprint(&self)->Result<String>{
         let mut identity=self.clone();
+        // Repository creation policy does not change the transport identity.
+        identity.restic_native_compression=None;
         identity.options.retain(|k,_|!k.starts_with("transform_"));
         identity.credentials.retain(|k,_|!k.starts_with("transform_"));
         for key in ["multipart_part_mib","multipart_concurrency"]{
