@@ -3092,15 +3092,15 @@ impl WpsSync {
         let readback=recovery_exclusive(&f,size)?;
         ensure!(readback.blake3==hash&&readback.size==size&&seed_only_source_identity(&f)?.1==native_id,"legacy fixture physical archive differs");
         seed_only_held_path_matches(&f,&archive)?;drop(f);
-        // Only the exact synthetic metadata witness created by this test is
-        // retired, under the existing native checked owner.
-        sync.retire_metadata_upload_source_journal(&id)?;
+        // A former client had neither this marker nor a shared transfer intent.
         let tx=sync.db.transaction()?;
         ensure!(tx.execute("DELETE FROM wps_meta WHERE key=?1",[format!("upload_source_v2_{id}")])?==1,"fixture metadata marker disappeared");
         ensure!(tx.execute("DELETE FROM wps_meta WHERE key=?1 AND value=?2",params![format!("upload_attempt_v1_{id}"),attempt_raw])?==1,"fixture original attempt marker changed");
         let positive_wire:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM wps_meta WHERE key=?1)",[format!("upload_wire_v2_{id}")],|r|r.get(0))?;
         ensure!(!positive_wire,"fixture unexpected positive wire receipt");
         tx.commit()?;
+        let shared=Connection::open(sync.w.state.join("state.db"))?;
+        ensure!(shared.execute("DELETE FROM transfer_intent WHERE op=?1",[&id])?==1,"fixture shared transfer intent disappeared");
         Ok(id)
     }
 
