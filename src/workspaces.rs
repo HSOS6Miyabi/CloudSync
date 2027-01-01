@@ -47,7 +47,7 @@ pub struct Selection{pub workspace:Registration,pub relative:String,pub excluded
 #[derive(Debug,Serialize)]
 pub struct ExclusionReport{pub schema:u8,pub rule_committed:bool,pub refresh_requested:bool,pub effective_excluded:Option<bool>}
 #[derive(Clone)]
-pub struct Registry{directory:PathBuf}
+pub struct Registry{directory:PathBuf,user_scope:Option<PathBuf>}
 #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
 struct FixtureRegistryIdentity{anchor:PathBuf,anchor_id:String,parent:PathBuf,parent_id:String,registry_id:String}
 #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
@@ -297,6 +297,76 @@ pub(crate) struct DetachLocks {
     pub(crate) unstarted: bool,
 }
 
+#[cfg(unix)]
+fn unix_registry_base(xdg:Option<std::ffi::OsString>,home:Option<std::ffi::OsString>,macos:bool)->Result<PathBuf>{
+    // XDG relative or empty values are invalid and ignored. macOS uses its
+    // normal Application Support scope. Never fall back to a shared temp path.
+    let absolute=|v:std::ffi::OsString|{let p=PathBuf::from(v);p.is_absolute().then_some(p)};
+    if !macos{if let Some(base)=xdg.and_then(absolute){return Ok(base)}}
+    let home=home.and_then(absolute).context("absolute user HOME unavailable")?;
+    Ok(home.join(if macos{"Library/Application Support"}else{".local/state"}))
+}
+#[cfg(unix)]
+fn qualify_unix_registry(base:&Path,directory:&Path,create:bool)->Result<bool>{
+    use std::{ffi::CString,os::fd::{AsRawFd,FromRawFd},os::unix::{ffi::OsStrExt,fs::MetadataExt}};
+    ensure!(directory==base.join("CloudSync/Workspaces"),"workspace registry locator changed");
+    let uid=unsafe{libc::geteuid()};
+    // Walk actual directory handles using openat(O_NOFOLLOW); no arbitrary
+    // app-parent or registry symlink is traversed and no read probe creates.
+    // A missing path is created only below a user-owned non-writable-by-others
+    // parent. Existing modes/ownership are never rewritten.
+    let mut dir=File::open("/")?;
+    let mut lexical=PathBuf::from("/");
+    for c in directory.components(){
+        let name=match c{std::path::Component::RootDir=>continue,std::path::Component::Normal(v)=>v,
+            _=>anyhow::bail!("workspace registry requires a normalized absolute path")};
+        let leaf=CString::new(name.as_bytes())?;
+        let open=|parent:&File|unsafe{libc::openat(parent.as_raw_fd(),leaf.as_ptr(),
+            libc::O_RDONLY|libc::O_DIRECTORY|libc::O_NOFOLLOW|libc::O_CLOEXEC)};
+        let mut fd=open(&dir);
+        if fd<0{
+            let error=std::io::Error::last_os_error();
+            if error.kind()!=std::io::ErrorKind::NotFound{return Err(error).context("workspace registry path is not an ordinary directory")}
+            if !create{return Ok(false)}
+            let m=dir.metadata()?;
+            ensure!(m.uid()==uid&&m.mode()&0o022==0,"registry creation requires user-owned directory");
+            if unsafe{libc::mkdirat(dir.as_raw_fd(),leaf.as_ptr(),0o700)}!=0{
+                let error=std::io::Error::last_os_error();
+                if error.kind()!=std::io::ErrorKind::AlreadyExists{return Err(error.into())}
+            }
+            fd=open(&dir);
+            if fd<0{return Err(std::io::Error::last_os_error().into())}
+        }
+        dir=unsafe{File::from_raw_fd(fd)};
+        lexical.push(name);
+        let m=dir.metadata()?;
+        if lexical==base{ensure!(m.uid()==uid&&m.mode()&0o022==0,"registry state base is not user-owned")}
+        else if lexical.starts_with(base){
+            ensure!(m.uid()==uid&&m.mode()&0o077==0,"registry application directory must be private and user-owned");
+        }
+    }
+    Ok(true)
+}
+#[cfg(unix)]
+#[test]
+fn unix_registry_scope_no_create_private_and_no_follow()->Result<()>{
+    use std::os::unix::fs::{MetadataExt,PermissionsExt,symlink};
+    let t=tempfile::tempdir()?;let root=t.path().canonicalize()?;
+    assert_eq!(unix_registry_base(Some("relative".into()),Some(root.as_os_str().to_owned()),false)?,root.join(".local/state"));
+    assert_eq!(unix_registry_base(Some(root.as_os_str().to_owned()),None,false)?,root);
+    assert_eq!(unix_registry_base(None,Some(root.as_os_str().to_owned()),true)?,root.join("Library/Application Support"));
+    let base=root.join("state");let directory=base.join("CloudSync/Workspaces");
+    assert!(!qualify_unix_registry(&base,&directory,false)?);assert!(!base.exists());
+    assert!(qualify_unix_registry(&base,&directory,true)?);
+    assert_eq!(fs::metadata(&directory)?.mode()&0o777,0o700);
+    fs::set_permissions(&directory,fs::Permissions::from_mode(0o755))?;
+    assert!(qualify_unix_registry(&base,&directory,false).is_err());
+    assert_eq!(fs::metadata(&directory)?.mode()&0o777,0o755);
+    fs::rename(&directory,root.join("retained"))?;
+    symlink(root.join("retained"),&directory)?;
+    assert!(qualify_unix_registry(&base,&directory,true).is_err());
+    assert!(fs::symlink_metadata(&directory)?.file_type().is_symlink());Ok(())
+}
 impl Registry{
     /// Integration tests use a private new registry in an owned TempDir, not
     /// LOCALAPPDATA or a caller-provided path. Clones share only locator, not
@@ -314,7 +384,7 @@ impl Registry{
                 parent:parent.clone(),parent_id:fixture_directory_identity(&parent)?,registry_id:fixture_directory_identity(&directory)?};
             fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?.insert(directory.clone(),witness);
         }
-        Ok(Self{directory})
+        Ok(Self{directory,user_scope:None})
     }
     /// Legacy subprocess fixture may read the standard registry location from
     /// its own LOCALAPPDATA. Create exactly fresh CloudSync/Workspaces under a
@@ -325,8 +395,10 @@ impl Registry{
         let anchor=temp.path().canonicalize()?;
         let parent=anchor.join("CloudSync");
         let directory=parent.join("Workspaces");
-        fs::create_dir(&parent).context("fixture appdata parent occupied")?;
-        fs::create_dir(&directory).context("fixture registry occupied")?;
+        let mut builder=fs::DirBuilder::new();
+        #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+        builder.create(&parent).context("fixture appdata parent occupied")?;
+        builder.create(&directory).context("fixture registry occupied")?;
         ensure!(parent.canonicalize()?==parent&&directory.canonicalize()?==directory
             &&parent.parent()==Some(anchor.as_path())&&directory.parent()==Some(parent.as_path()),"fixture appdata escaped TempDir");
         #[cfg(all(debug_assertions,feature="owned-workspace-family-fixture"))]
@@ -335,7 +407,7 @@ impl Registry{
                 parent:parent.clone(),parent_id:fixture_directory_identity(&parent)?,registry_id:fixture_directory_identity(&directory)?};
             fixture_registries().lock().map_err(|_|anyhow::anyhow!("fixture registry guard unavailable"))?.insert(directory.clone(),witness);
         }
-        Ok(Self{directory})
+        Ok(Self{directory,user_scope:None})
     }
     pub(crate) fn same_authority(&self,other:&Registry)->bool{self.directory==other.directory}
     /// Legacy projection writers exist only for explicit registry fixtures.
@@ -360,8 +432,27 @@ impl Registry{
         {anyhow::bail!("legacy registry projection is unavailable; use typed processor family owner")}
     }
     pub fn user()->Result<Self>{
-        let directory=std::env::var_os("LOCALAPPDATA").context("desktop workspace directory unavailable")?;
-        Ok(Self{directory:PathBuf::from(directory).join("CloudSync").join("Workspaces")})
+        #[cfg(windows)]{
+            let base=std::env::var_os("LOCALAPPDATA").context("desktop workspace directory unavailable")?;
+            Ok(Self{directory:PathBuf::from(base).join("CloudSync").join("Workspaces"),user_scope:None})
+        }
+        #[cfg(unix)]{
+            let base=unix_registry_base(std::env::var_os("XDG_STATE_HOME"),std::env::var_os("HOME"),cfg!(target_os="macos"))?;
+            Ok(Self{directory:base.join("CloudSync").join("Workspaces"),user_scope:Some(base)})
+        }
+        #[cfg(not(any(windows,unix)))]{anyhow::bail!("user workspace registry unavailable on this platform")}
+    }
+    pub(crate) fn existing_user_directory()->Result<PathBuf>{
+        let registry=Self::user()?;
+        ensure!(registry.qualify_user_directory(false)?,"workspace registry does not exist");
+        Ok(registry.directory)
+    }
+    fn qualify_user_directory(&self,create:bool)->Result<bool>{
+        #[cfg(unix)] if let Some(base)=&self.user_scope{
+            return qualify_unix_registry(base,&self.directory,create);
+        }
+        let _=(create,&self.user_scope);
+        Ok(true)
     }
     // Background status checks can overlap a new primary agent. Retry only
     // contention on this short registry operation, never a live profile lease.
@@ -380,11 +471,15 @@ impl Registry{
         Ok(())
     }
     fn lock(&self)->Result<File>{
+        ensure!(self.qualify_user_directory(true)?,"workspace registry directory unavailable");
         fs::create_dir_all(&self.directory)?;
         ensure!(!fs::symlink_metadata(&self.directory)?.file_type().is_symlink(),"invalid registry directory");
         let p=self.directory.join("registry.lock");
         if let Ok(m)=fs::symlink_metadata(&p){ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");}
-        let f=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
+        let mut opts=OpenOptions::new();opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
+        let f=opts.open(p)?;
+        #[cfg(unix)] Self::qualify_unix_lock(&f)?;
         Self::wait_registry_lock(&f,false)?;
         Ok(f)
     }
@@ -400,6 +495,7 @@ impl Registry{
             let ordinary=|m:&fs::Metadata|->Result<()>{
                 ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=65536,"{}",hold());
                 #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"{}",hold());}
+                #[cfg(unix)] {use std::os::unix::fs::MetadataExt;ensure!(m.uid()==unsafe{libc::geteuid()}&&m.nlink()==1&&m.mode()&0o022==0,"{}",hold());}
                 Ok(())
             };
             ordinary(&fs::symlink_metadata(&path).with_context(&hold)?)?;
@@ -426,6 +522,7 @@ impl Registry{
     // Keep this lease for the entire desktop agent/editor lifetime, and use
     // the same lease for retirement. No wait while holding the registry lock.
     fn retirement_registry_lock(&self)->Result<File>{
+        ensure!(self.qualify_user_directory(true)?,"workspace registry directory unavailable");
         let ordinary=|m:fs::Metadata|->Result<()>{
             ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
             #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid registry directory");}
@@ -447,6 +544,7 @@ impl Registry{
             Err(e)=>return Err(e.into()),
         }
         let mut options=OpenOptions::new();options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
         #[cfg(windows)]{
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
@@ -455,6 +553,7 @@ impl Registry{
         let lock=options.open(&path)?;
         let m=lock.metadata()?;ensure!(m.is_file()&&m.len()==0,"invalid opened registry lock");
         #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
+        #[cfg(unix)] Self::qualify_unix_lock(&lock)?;
         Self::wait_registry_lock(&lock,false)?;
         Ok(lock)
     }
@@ -474,6 +573,7 @@ impl Registry{
             #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid profile lifecycle lock");}
         }
         let mut options=OpenOptions::new();options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
         #[cfg(windows)]{
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
@@ -484,6 +584,7 @@ impl Registry{
         ensure!(m.is_file()&&m.len()==0,"invalid opened profile lifecycle lock");
         #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid opened profile lifecycle lock");}
         #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
+        #[cfg(unix)] Self::qualify_unix_lock(&lock)?;
         (if exclusive{fs2::FileExt::try_lock_exclusive(&lock)}else{fs2::FileExt::try_lock_shared(&lock)}).context("workspace agent, helper or maintenance is active")?;
         Ok(lock)
     }
@@ -496,6 +597,14 @@ impl Registry{
         let lease=self.profile_lock(profile,true,false)?;
         ensure!(matches!(self.retirement_status(profile)?,"active"|"unregistered"),"workspace is retired or cleanup pending; original binding and index are retained");
         Ok(lease)
+    }
+    #[cfg(unix)]
+    fn qualify_unix_lock(file:&File)->Result<()>{
+        use std::os::unix::fs::MetadataExt;
+        let m=file.metadata()?;
+        ensure!(m.is_file()&&m.len()==0&&m.nlink()==1&&m.uid()==unsafe{libc::geteuid()}
+            &&m.mode()&0o022==0,"invalid ordinary current-user registry lock");
+        Ok(())
     }
     #[cfg(windows)]
     fn qualify_lock_handle(file:&File)->Result<()>{
@@ -565,6 +674,7 @@ impl Registry{
         Ok(retained)
     }
     fn read_registry_snapshot(&self)->Result<Vec<Registration>>{
+        if !self.qualify_user_directory(false)?{return Ok(Vec::new())}
         match fs::symlink_metadata(&self.directory){
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Vec::new()),
             Err(e)=>return Err(e.into()),
@@ -586,6 +696,7 @@ impl Registry{
             }
         }
         let mut options=OpenOptions::new();options.read(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
         #[cfg(windows)] {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
@@ -594,6 +705,7 @@ impl Registry{
         let lock=options.open(&path)?;
         let meta=lock.metadata()?;ensure!(meta.is_file()&&meta.len()==0,"invalid opened registry lock");
         #[cfg(windows)] Self::qualify_lock_handle(&lock)?;
+        #[cfg(unix)] Self::qualify_unix_lock(&lock)?;
         Self::wait_registry_lock(&lock,true)?;
         self.list_unlocked()
     }
@@ -900,6 +1012,7 @@ impl Registry{
     /// Missing-index preflight must not create the registry, its lock, a new
     /// workspace record or metadata directory.
     pub fn check_direct_fresh(&self,profile:&str,root:&Path,state:&Path)->Result<()>{
+        if !self.qualify_user_directory(false)?{return Ok(())}
         let m=match fs::symlink_metadata(&self.directory){Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into())};
         ensure!(m.is_dir()&&!m.file_type().is_symlink(),"invalid registry directory");
         #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"registry directory is a reparse point");}
@@ -909,6 +1022,7 @@ impl Registry{
         },Err(e)=>return Err(e.into())};
         ensure!(m.is_file()&&!m.file_type().is_symlink(),"invalid registry lock");
         let mut options=OpenOptions::new();options.read(true).write(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK);}
         #[cfg(windows)] {
             use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
             use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ,FILE_SHARE_WRITE,FILE_FLAG_OPEN_REPARSE_POINT};
@@ -918,6 +1032,7 @@ impl Registry{
         let lock=options.open(&p)?;
         let m=lock.metadata()?;ensure!(m.is_file(),"invalid opened registry lock");
         #[cfg(windows)] {use std::os::windows::fs::MetadataExt;ensure!(m.file_attributes()&0x400==0,"invalid opened registry lock");}
+        #[cfg(unix)] Self::qualify_unix_lock(&lock)?;
         fs2::FileExt::try_lock_exclusive(&lock).context("workspace registry is busy")?;
         self.reject_missing_direct_binding_unlocked(profile,root,state)?;
         let records=self.list_unlocked()?;
@@ -1211,7 +1326,7 @@ mod tests{
         let registry=d.path().join("registry");
         let root=d.path().join("root");fs::create_dir(&root)?;fs::write(root.join("user.txt"),b"kept")?;
         let state=root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
-        let pending=Registry{directory:registry.clone()}.begin_fresh_family_registration("fixture",&root,&state,"direct",false,F::CloudSync)?;
+        let pending=Registry{directory:registry.clone(),user_scope:None}.begin_fresh_family_registration("fixture",&root,&state,"direct",false,F::CloudSync)?;
         let witness=pending.fresh_owner()?;
         witness.verify_current()?;
         assert_eq!(witness.family(),F::CloudSync);
@@ -1222,12 +1337,12 @@ mod tests{
         drop(pending);
         // An interrupted setup retains its actual locks/marker. No retry may
         // infer fresh from the absent registration projection.
-        assert!(Registry{directory:registry.clone()}.begin_fresh_family_registration("fixture",&root,&state,"direct",false,F::CloudSync).is_err());
+        assert!(Registry{directory:registry.clone(),user_scope:None}.begin_fresh_family_registration("fixture",&root,&state,"direct",false,F::CloudSync).is_err());
         assert!(!registry.join("fixture.json").exists());
         let peer=d.path().join("peer");fs::create_dir(&peer)?;
         let unused=d.path().join("unused");
         fs::create_dir(peer.join(crate::model::WORK))?;fs::write(peer.join(crate::model::WORK).join("foreign"),b"evidence")?;
-        assert!(Registry{directory:registry}.begin_fresh_family_registration("peer",&peer,&unused,"restic",false,F::Restic).is_err());
+        assert!(Registry{directory:registry,user_scope:None}.begin_fresh_family_registration("peer",&peer,&unused,"restic",false,F::Restic).is_err());
         assert!(!unused.exists());
         assert_eq!(fs::read(peer.join(crate::model::WORK).join("foreign"))?,b"evidence");
         Ok(())
@@ -1238,7 +1353,7 @@ mod tests{
         let root=d.path().join("root");fs::create_dir(&root)?;
         let state=d.path().join("state");
         let registry=d.path().join("registry");
-        let r=Registry{directory:registry.clone()};
+        let r=Registry{directory:registry.clone(),user_scope:None};
         let _lock=r.lock()?;
         let record=r.prepare_registration("fixture",&root,&state,"native",false,F::CloudSync)?;
         let p=registry.join("fixture.json");fs::write(&p,b"foreign collision")?;
@@ -1255,7 +1370,7 @@ mod tests{
         let d=tempfile::tempdir()?;let registry=d.path().join("registry");
         let root=d.path().join("root");fs::create_dir(&root)?;
         let state=d.path().join("state");
-        let r=Registry{directory:registry.clone()};
+        let r=Registry{directory:registry.clone(),user_scope:None};
         r.register_with_family("fixture",&root,&state,"direct",false,F::CloudSync)?;
         let bytes=fs::read(registry.join("fixture.json"))?;
         assert!(r.check_processor_family("fixture",F::CloudSync)?);
@@ -1292,7 +1407,7 @@ mod tests{
     #[test]
     fn unreadable_canonical_registration_holds_snapshot_without_restoring_backup()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root)?;
         reg.register("existing",&root,&state,"wps",false)?;
@@ -1315,7 +1430,7 @@ mod tests{
     #[test]
     fn unreadable_canonical_registration_blocks_disjoint_registration_without_backup()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");
         let other_root=t.path().join("other-root");let other_state=t.path().join("other-state");
         fs::create_dir(&root)?;
@@ -1359,7 +1474,7 @@ mod tests{
     #[test]
     fn google_drive_registry_is_ordinary_and_storage_stays_outside(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");
         let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
@@ -1379,7 +1494,7 @@ mod tests{
     #[test]
     fn exact_internal_index_is_only_overlap_exception(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("one");let other=t.path().join("two");
         fs::create_dir(&root).unwrap();fs::create_dir(&other).unwrap();
         let state=root.join(crate::model::WORK).join(crate::model::INTERNAL_INDEX);
@@ -1394,7 +1509,7 @@ mod tests{
     #[test]
     fn isolated_profiles_and_manual_rules(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let a=t.path().join("one");let b=t.path().join("two");
         let x=t.path().join("ix");let y=t.path().join("iy");
         fs::create_dir(&a).unwrap();fs::create_dir(&b).unwrap();
@@ -1418,16 +1533,16 @@ mod direct_missing_registry_tests{
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let directory=t.path().join("registry");
         fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
         let record=directory.join("fixture.json");
-        let pending=Registry{directory:directory.clone()}.begin_direct_registration("fixture",&root,&state).unwrap();
+        let pending=Registry{directory:directory.clone(),user_scope:None}.begin_direct_registration("fixture",&root,&state).unwrap();
         assert!(!record.exists());drop(pending);assert!(!record.exists());
-        let pending=Registry{directory:directory.clone()}.begin_direct_registration("fixture",&root,&state).unwrap();
+        let pending=Registry{directory:directory.clone(),user_scope:None}.begin_direct_registration("fixture",&root,&state).unwrap();
         assert!(!record.exists());drop(pending);assert!(!record.exists());
     }
     #[test]
     fn prior_direct_registration_missing_index_is_retained(){
         let t=tempfile::tempdir().unwrap();let root=t.path().join("root");let state=t.path().join("state");let directory=t.path().join("registry");
         fs::create_dir(&root).unwrap();fs::create_dir(&state).unwrap();
-        let registry=Registry{directory:directory.clone()};
+        let registry=Registry{directory:directory.clone(),user_scope:None};
         registry.check_direct_fresh("fixture",&root,&state).unwrap();assert!(!directory.exists());
         registry.register("fixture",&root,&state,"direct",false).unwrap();
         let record=directory.join("fixture.json");let before=fs::read(&record).unwrap();
@@ -1444,7 +1559,7 @@ mod exclusion_report_tests{
     fn notification_failure_does_not_undo_rule_and_refresh_only_keeps_custom_glob(){
         let t=tempfile::tempdir().unwrap();
         let root=t.path().join("root");let state=t.path().join("index");
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         fs::create_dir(&root).unwrap();
         reg.register("fixture",&root,&state,"native",false).unwrap();
         let file=root.join("cache.tmp");fs::write(&file,b"own").unwrap();
@@ -1475,7 +1590,7 @@ mod retirement_tests{
     #[test]
     fn reconnect_waits_for_registry_but_rejects_a_live_profile()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");
         let state=t.path().join("index");
         fs::create_dir(&root)?;
@@ -1503,7 +1618,7 @@ mod retirement_tests{
     #[test]
     fn detached_workspace_preserves_binding_until_both_live_locks_release()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");
         let state=t.path().join("state");
         let work=root.join(crate::model::WORK);
@@ -1539,7 +1654,7 @@ mod retirement_tests{
     #[test]
     fn retirement_retains_files_index_and_binding_and_fences_startup(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");let peer=t.path().join("peer");
         fs::create_dir(&root).unwrap();fs::create_dir(&peer).unwrap();
         reg.register("fixture",&root,&state,"direct",false).unwrap();
@@ -1558,7 +1673,7 @@ mod retirement_tests{
         assert!(reg.retire_with("fixture",&root,&state,|_|->Result<()>{anyhow::bail!("synthetic unresolved placeholder")}).is_err());
         assert_eq!(reg.retirement_status("fixture").unwrap(),"active");
         reg.retire_with("fixture",&root,&state,|_|Ok(())).unwrap();
-        let reopened=Registry{directory:reg.directory.clone()};
+        let reopened=Registry{directory:reg.directory.clone(),user_scope:None};
         assert_eq!(reopened.retirement_status("fixture").unwrap(),"retired");
         assert!(reopened.admit_desktop_profile("fixture").is_err());
         assert!(reopened.admit_desktop_auxiliary("fixture").is_err());
@@ -1576,7 +1691,7 @@ mod retirement_tests{
     #[test]
     fn desktop_detach_checks_binding_before_acting()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");
         let other=t.path().join("other");let other_state=t.path().join("other-state");
         for path in [&root,&state,&other,&other_state]{fs::create_dir(path)?;}
@@ -1599,7 +1714,7 @@ mod retirement_tests{
     #[test]
     fn detach_rejects_replacement_root_without_clearing_cloud_binding(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();
         reg.register("fixture",&root,&state,"wps",true).unwrap();
@@ -1612,7 +1727,7 @@ mod retirement_tests{
     #[test]
     fn retirement_legacy_record_and_cloud_hold(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();
         reg.register("fixture",&root,&state,"wps",true).unwrap();
         let record=reg.directory.join("fixture.json");let raw=fs::read(&record).unwrap();
@@ -1621,7 +1736,7 @@ mod retirement_tests{
         assert_eq!(fs::read(&record).unwrap(),raw);
         assert_eq!(reg.retirement_status("fixture").unwrap(),"active");
         assert_eq!(reg.retirement_status("unknown").unwrap(),"unregistered");
-        let empty=Registry{directory:t.path().join("empty-registry")};
+        let empty=Registry{directory:t.path().join("empty-registry"),user_scope:None};
         assert_eq!(empty.retirement_status("fixture").unwrap(),"unregistered");
         assert!(!empty.directory.exists());
         fs::create_dir(&empty.directory).unwrap();
@@ -1631,7 +1746,7 @@ mod retirement_tests{
     #[test]
     fn retiring_one_workspace_preserves_sibling_roots_and_blocks_cross_adoption()->Result<()>{
         let t=tempfile::tempdir()?;
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let alpha_root=t.path().join("alpha-root");
         let alpha_state=t.path().join("alpha-state");
         let beta_root=t.path().join("beta-root");
@@ -1688,7 +1803,7 @@ mod retirement_existing_lock_tests{
     #[test]
     fn uninstall_handles_unstarted_plain_workspace_without_creating_locks()->Result<()>{
         let temp=tempfile::tempdir()?;
-        let reg=Registry{directory:temp.path().join("registry")};
+        let reg=Registry{directory:temp.path().join("registry"),user_scope:None};
         let root=temp.path().join("plain");
         let state=temp.path().join("state");
         fs::create_dir(&root)?;
@@ -1704,7 +1819,7 @@ mod retirement_existing_lock_tests{
     #[test]
     fn uninstall_preflights_every_workspace_before_clearing_plain_registrations()->Result<()>{
         let temp=tempfile::tempdir()?;
-        let reg=Registry{directory:temp.path().join("registry")};
+        let reg=Registry{directory:temp.path().join("registry"),user_scope:None};
         for name in ["first","second"]{
             let root=temp.path().join(name);
             let state=temp.path().join(format!("{name}-index"));
@@ -1742,7 +1857,7 @@ mod retirement_existing_lock_tests{
     #[test]
     fn existing_workspace_lock_qualification_retains_and_rejects_hardlink(){
         let t=tempfile::tempdir().unwrap();
-        let reg=Registry{directory:t.path().join("registry")};
+        let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");
         fs::create_dir(&root).unwrap();reg.register("fixture",&root,&state,"wps",false).unwrap();
         let record=reg.list().unwrap().pop().unwrap();
@@ -1779,12 +1894,12 @@ mod retirement_cloud_pending_tests{
     use super::*;
     #[test]
     fn retired_cloud_pending_cannot_start_or_be_adopted(){
-        let t=tempfile::tempdir().unwrap();let reg=Registry{directory:t.path().join("registry")};
+        let t=tempfile::tempdir().unwrap();let reg=Registry{directory:t.path().join("registry"),user_scope:None};
         let root=t.path().join("root");let state=t.path().join("state");fs::create_dir(&root).unwrap();
         reg.register("fixture",&root,&state,"wps",true).unwrap();
         fs::write(root.join("ordinary"),b"retained").unwrap();
         reg.retire_with_policy("fixture",&root,&state,true,|_|Ok(())).unwrap();
-        let reopened=Registry{directory:reg.directory.clone()};
+        let reopened=Registry{directory:reg.directory.clone(),user_scope:None};
         assert_eq!(reopened.retirement_status("fixture").unwrap(),"retired_pending");
         assert!(reopened.admit_desktop_profile("fixture").is_err());
         assert!(reopened.admit_desktop_auxiliary("fixture").is_err());

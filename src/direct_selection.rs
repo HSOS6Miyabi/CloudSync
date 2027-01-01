@@ -144,7 +144,7 @@ fn serve_session(mut session:Session,mut input:impl BufRead,mut output:impl Writ
     session.tree.cancel();Ok(())
 }
 pub fn serve(profile:&str)->Result<()> {
-    let directory=PathBuf::from(std::env::var_os("LOCALAPPDATA").context("desktop workspace registry unavailable")?).join("CloudSync").join("Workspaces");
+    let directory=crate::workspaces::Registry::existing_user_directory()?;
     let session=Session::open(directory,profile).map_err(|_|anyhow::anyhow!("Direct selective-sync editor unavailable; disconnect and confirm the registered workspace"))?;
     serve_session(session,io::stdin().lock(),io::stdout().lock())
 }
